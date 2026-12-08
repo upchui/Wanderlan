@@ -69,7 +69,7 @@ use super::*;
 
 /// The params of the record (the daemon's, with its overrides).
 fn params(overrides: &Value) -> Params {
-    let mut p = Params::default();
+    let mut p = Params::prototype_knee();
     for (key, value) in overrides.as_object().unwrap() {
         let number = || value.as_f64().unwrap();
         match key.as_str() {
@@ -153,6 +153,8 @@ fn replay(name: &str, json: &str) {
             free,
             pace_soon: false,
             stay: false,
+            hold: false,
+            rtt_probe: 0.0,
         };
         let o = law.tick(&x);
         let w = |j: usize| want[j].as_f64().unwrap();
@@ -571,12 +573,12 @@ fn a_seeded_start_that_loses_before_the_pacing_keeps_its_seed() {
     clippy::cast_sign_loss,
     clippy::float_cmp
 )]
-fn bbr_on_a_line_that_drops(budget: f64, ticks: u32) -> Vec<(TickOut, u64, u64)> {
+fn bbr_on_a_line_that_drops(params: Params, budget: f64, ticks: u32) -> Vec<(TickOut, u64, u64)> {
     const MSS: f64 = 1448.0;
     let (r0, buf) = (0.02, 125e3);
     let params = Params {
         step_aside: true,
-        ..Params::default()
+        ..params
     };
     let start = Start {
         mss: MSS,
@@ -669,24 +671,31 @@ fn bbr_on_a_line_that_drops(budget: f64, ticks: u32) -> Vec<(TickOut, u64, u64)>
 /// not at its allowance. The law probes all the same, UP's lossy stall
 /// sets the edge from bbr's own in flight, and the window binds it again:
 /// the second half loses no more than the budget (3.2 % without the
-/// probe, as law3 runs it).
+/// probe, as law3 runs it). With the prototype's knee test: the aimed one
+/// finds the knee of the line before it drops (W 1.05 x the BDP and a
+/// little), so the window binds bbr at the drop and the cruise's W_lo
+/// answers its loss; the second half keeps the budget either way.
 #[test]
 fn the_box_s_bbr_under_a_stale_window_is_held_to_the_budget() {
-    let ticks = bbr_on_a_line_that_drops(0.01, 300);
-    let said = |what: &str| {
-        ticks
+    for (params, stale) in [(Params::prototype_knee(), true), (Params::default(), false)] {
+        let ticks = bbr_on_a_line_that_drops(params, 0.01, 300);
+        let said = |what: &str| {
+            ticks
+                .iter()
+                .position(|(o, ..)| o.events.iter().any(|e| e == what))
+                .map(|i| i + 1)
+        };
+        if stale {
+            assert!(said("edge from the lossy stall").is_some_and(|k| k > 100));
+        }
+        let (sent, lost) = ticks[150..]
             .iter()
-            .position(|(o, ..)| o.events.iter().any(|e| e == what))
-            .map(|i| i + 1)
-    };
-    assert!(said("edge from the lossy stall").is_some_and(|k| k > 100));
-    let (sent, lost) = ticks[150..]
-        .iter()
-        .fold((0, 0), |(sent, lost), (_, s, l)| (sent + s, lost + l));
-    assert!(
-        float(lost) <= 0.01 * float(sent),
-        "{lost} of {sent} sent again"
-    );
+            .fold((0, 0), |(sent, lost), (_, s, l)| (sent + s, lost + l));
+        assert!(
+            float(lost) <= 0.01 * float(sent),
+            "{lost} of {sent} sent again (stale {stale})"
+        );
+    }
 }
 
 /// A line of the recorder's model: a FIFO of `buf` bytes at `c` bytes/s
@@ -751,6 +760,8 @@ struct Tick {
     sent: u64,
     lost: u64,
     cut: bool,
+    /// The RTT of the tick (0: not reported).
+    rtt: f64,
 }
 
 impl Tick {
@@ -885,6 +896,7 @@ fn on_a_line(
             sent,
             lost,
             cut: cut_gen.is_some(),
+            rtt,
         });
     }
     out
@@ -1229,12 +1241,52 @@ fn transfers(
     seed: Option<f64>,
     plan: &[(u32, Option<Senders>)],
     ticks: u32,
+    before: impl FnMut(u32, &mut Law) -> u64,
+) -> (Law, Vec<Tick>) {
+    transfers_on(
+        Params::default(),
+        Extra::default(),
+        line,
+        seed,
+        plan,
+        ticks,
+        before,
+    )
+}
+
+/// What a line of [`transfers_on`] does besides [`Line`]: `jitter`, a
+/// zero-mean deterministic +-share of each tick's delivery (a line that
+/// grants in bursts), and `rtt_idle`, the RTT it reports while the in
+/// flight is below its BDP, which may be above the loaded one (a line
+/// that schedules its sending time).
+#[derive(Clone, Copy, Default)]
+struct Extra {
+    jitter: f64,
+    rtt_idle: Option<f64>,
+}
+
+/// [`transfers`] with the law's `params` (stepping aside on) and the
+/// line's `extra`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_cmp,
+    clippy::too_many_lines
+)]
+fn transfers_on(
+    params: Params,
+    extra: Extra,
+    line: impl Fn(u32) -> Line,
+    seed: Option<f64>,
+    plan: &[(u32, Option<Senders>)],
+    ticks: u32,
     mut before: impl FnMut(u32, &mut Law) -> u64,
 ) -> (Law, Vec<Tick>) {
     let params = Params {
         step_aside: true,
-        ..Params::default()
+        ..params
     };
+    let mut noise = Rng::new(4242);
     let start = Start {
         mss: MSS,
         budget: 0.01,
@@ -1275,9 +1327,15 @@ fn transfers(
         } else {
             0.0
         };
-        let delivered = (line.c * (f / bdp).min(1.0) * 0.1).trunc();
+        let mut delivered = (line.c * (f / bdp).min(1.0) * 0.1).trunc();
+        if extra.jitter > 0.0 {
+            delivered = (delivered * (1.0 + extra.jitter * (2.0 * noise.random() - 1.0))).trunc();
+        }
         let lost = line.lost(f, line.edge(), delivered);
-        let rtt = line.r0 + (f - bdp).max(0.0) / line.c;
+        let rtt = match extra.rtt_idle {
+            Some(idle) if f < bdp => idle,
+            _ => line.r0 + (f - bdp).max(0.0) / line.c,
+        };
         let bound = w < INF && f >= 0.97 * w;
         let ctl = if law.act && f >= 0.8 * w { lost } else { 0 } + bg;
         rabs += ctl;
@@ -1352,6 +1410,7 @@ fn transfers(
             sent,
             lost,
             cut: cut_gen.is_some(),
+            rtt: if senders.is_some() { rtt } else { 0.0 },
         });
     }
     (law, out)
@@ -1391,7 +1450,9 @@ const CUBIC: Senders = Senders::Cubic {
 #[test]
 fn the_box_s_bbr_after_a_device_s_cubic_upload_probes_on_the_free_class_s_schedule() {
     let switch = 840;
-    let (_, ticks) = transfers(
+    let (_, ticks) = transfers_on(
+        Params::prototype_knee(),
+        Extra::default(),
         |_| LINE_145,
         None,
         &[(1, Some(CUBIC)), (801, None), (switch, Some(Senders::Bbr))],
@@ -1452,7 +1513,9 @@ fn the_box_s_bbr_after_a_device_s_cubic_upload_probes_on_the_free_class_s_schedu
 fn a_device_s_cubic_after_the_box_s_bbr_probes_on_the_cubic_class_s_schedule() {
     let switch = 181;
     let mut lossy = None;
-    let (_, ticks) = transfers(
+    let (_, ticks) = transfers_on(
+        Params::prototype_knee(),
+        Extra::default(),
         |_| LINE_145,
         None,
         &[(1, Some(Senders::Bbr)), (171, None), (switch, Some(CUBIC))],
@@ -1514,7 +1577,15 @@ fn a_device_s_cubic_after_the_box_s_bbr_probes_on_the_cubic_class_s_schedule() {
 /// CUBIC every time it paused.
 #[test]
 fn a_device_s_cubic_that_pauses_for_a_tick_keeps_the_cubic_class_s_schedule() {
-    let (mut law, ticks) = transfers(|_| LINE_145, None, &[(1, Some(CUBIC))], 840, |_, _| 0);
+    let (mut law, ticks) = transfers_on(
+        Params::prototype_knee(),
+        Extra::default(),
+        |_| LINE_145,
+        None,
+        &[(1, Some(CUBIC))],
+        840,
+        |_, _| 0,
+    );
     let last = &ticks.last().unwrap().o;
     assert_eq!(last.phase, Phase::Cruise);
     assert!(last.t_probe >= 120.0, "the next probe at {}", last.t_probe);
@@ -1793,7 +1864,10 @@ fn a_seed_is_the_measured_edge_and_ages_from_it() {
 /// loss brought forward never started (the senders never filled W). The
 /// cubic class's cruise sets W_lo just below where they lost: the minute
 /// after loses 0.2 % at 99 % of the line, and the next probe clears W_lo
-/// and leaves an edge below the line's new one.
+/// and leaves an edge below the line's new one. On the prototype's knee
+/// test (the aimed one takes the cruise to the knee before the FIFO
+/// shrinks, which the setup must not have); with the aimed one the minute
+/// after keeps the budget and the rate too.
 #[test]
 fn a_line_whose_queue_overflows_below_the_edge_loses_no_more_than_the_budget() {
     let shrink = 600;
@@ -1802,7 +1876,25 @@ fn a_line_whose_queue_overflows_below_the_edge_loses_no_more_than_the_budget() {
         drop: 0.2,
         ..LINE_145
     };
-    let (_, ticks) = transfers(line, None, &[(1, Some(CUBIC))], 1300, |_, _| 0);
+    let (_, aimed) = transfers(line, None, &[(1, Some(CUBIC))], 1300, |_, _| 0);
+    let minute = &aimed[shrink as usize - 1..shrink as usize + 599];
+    let lost: u64 = minute.iter().map(|tk| tk.lost).sum();
+    let sent: u64 = minute.iter().map(|tk| tk.sent).sum();
+    assert!(
+        float(lost) <= 0.01 * float(sent),
+        "aimed: {lost} of {sent} lost"
+    );
+    let share = share_of(minute, LINE_145.c);
+    assert!(share >= 0.9, "aimed: {share} of the line");
+    let (_, ticks) = transfers_on(
+        Params::prototype_knee(),
+        Extra::default(),
+        line,
+        None,
+        &[(1, Some(CUBIC))],
+        1300,
+        |_, _| 0,
+    );
     let at = |k: u32| &ticks[k as usize - 1];
     let before = &at(shrink - 1).o;
     assert_eq!(before.phase, Phase::Cruise);
@@ -1924,4 +2016,177 @@ fn python_arithmetic() {
     let x = rng.uniform(0.8, 1.2);
     assert!((0.8..1.2).contains(&x));
     assert_ne!(Rng::new(1).next_u64(), Rng::new(2).next_u64());
+}
+
+/// The real line of 2026-12-08 as the model has it: about 100 Mbit/s up,
+/// 18 ms, a deep FIFO (500 KB, a DOCSIS-like modem), a device's CUBIC.
+const LINE_DEEP: Line = Line {
+    c: 12.5e6,
+    r0: 0.018,
+    buf: 500e3,
+    burst_at: INF,
+    acked: 0.0,
+    drop: 0.0,
+};
+
+/// ... that grants in bursts: 5 % of each tick's delivery up or down.
+const BURSTS: Extra = Extra {
+    jitter: 0.05,
+    rtt_idle: None,
+};
+
+/// The median of the RTTs reported in `ticks`.
+fn median_rtt(ticks: &[Tick]) -> f64 {
+    let v: Vec<f64> = ticks.iter().map(|tk| tk.rtt).filter(|r| *r > 0.0).collect();
+    median(&v).unwrap()
+}
+
+/// The bytes delivered in `ticks`, as a share of what `c` delivers then.
+fn share_of(ticks: &[Tick], c: f64) -> f64 {
+    let bytes: f64 = ticks.iter().map(|tk| tk.delivered).sum();
+    bytes / (c * 0.1 * float(ticks.len() as u64))
+}
+
+/// A device's CUBIC on a deep FIFO that grants in bursts: the loss edge is
+/// the BDP plus 500 KB, the cruise below it held 30-40 ms of queue on the
+/// real line, and the prototype's knee test set no knee within 30 s there
+/// (one tick against two decides, three passes in a row). The aimed test
+/// steps by the share of the RTT that is queue, judges means, and one pass
+/// whose RTT fell with the queue sets the knee: from 15 s on the median RTT
+/// is within 3 ms of the idle 18 ms, W within 15 % of the BDP for most
+/// ticks, at 97 % of the line.
+#[test]
+fn a_deep_fifo_line_cruises_at_its_knee() {
+    let bdp = LINE_DEEP.c * LINE_DEEP.r0;
+    let run = |params: Params, ticks| {
+        transfers_on(
+            params,
+            BURSTS,
+            |_| LINE_DEEP,
+            None,
+            &[(1, Some(CUBIC))],
+            ticks,
+            |_, _| 0,
+        )
+        .1
+    };
+    let before = run(Params::prototype_knee(), 300);
+    assert!(
+        before.iter().all(|tk| tk.o.w_knee.is_none()),
+        "the prototype's test set a knee within 30 s"
+    );
+    assert!(median_rtt(&before[150..]) > 0.040, "the prototype's queue");
+    let ticks = run(Params::default(), 600);
+    let knee = first(&ticks, "knee test");
+    assert!(knee < 100, "the first knee test at {knee}");
+    let late = &ticks[150..];
+    let rtt = median_rtt(late);
+    assert!(rtt <= LINE_DEEP.r0 + 0.003, "median RTT {rtt}");
+    let ws: Vec<f64> = late.iter().map(|tk| tk.o.w).collect();
+    let w = median(&ws).unwrap();
+    assert!(w <= 1.15 * bdp, "median W {w}, BDP {bdp}");
+    let share = share_of(late, LINE_DEEP.c);
+    assert!(share >= 0.97, "{share} of the line");
+}
+
+/// A first knee test that fails low (a dip of the line during it puts its
+/// window's rate 40 % down) blocks no test at a window well above it: the
+/// next one comes after the quiet of a cruise, not 60 s later, and its
+/// step lands above the failed window.
+#[test]
+fn a_knee_test_that_failed_low_does_not_block_one_at_a_higher_window() {
+    use std::cell::Cell;
+    let dip = Cell::new(1.0);
+    let failed = Cell::new(false);
+    let line = |_| Line {
+        c: LINE_DEEP.c * dip.get(),
+        ..LINE_DEEP
+    };
+    let (_, ticks) = transfers_on(
+        Params::default(),
+        BURSTS,
+        line,
+        None,
+        &[(1, Some(CUBIC))],
+        400,
+        |_, law| {
+            let testing = law.kt.is_some() && !failed.get();
+            dip.set(if testing { 0.6 } else { 1.0 });
+            if law.kt.is_none() && dip.get() == 1.0 && law.knee_floor.is_some() {
+                failed.set(true);
+            }
+            0
+        },
+    );
+    let fail = first(&ticks, "knee fail");
+    let floor = ticks[fail].o.w;
+    let next = (fail + 1..ticks.len())
+        .find(|&i| ticks[i].o.w_knee.is_some())
+        .expect("a knee after the fail");
+    assert!(next - fail <= 50, "the knee {next}, the fail {fail}");
+    assert!(ticks[next].o.w >= 0.5 * floor, "W {}", ticks[next].o.w);
+}
+
+/// A line that schedules its sending time (the earlier finding: a least
+/// RTT of 12.8 ms under load against 26.7 ms idle): a cap of the rate x
+/// the least RTT would be far too small, and a step below the BDP reports
+/// the idle RTT. R_base is the loaded RTT, the aim finds the queue above
+/// it only, and no W below the rate x 12.8 ms comes of it: the line's rate.
+#[test]
+fn a_line_that_schedules_its_sending_keeps_its_rate() {
+    let line = Line {
+        c: 12.5e6,
+        r0: 0.0128,
+        buf: 300e3,
+        burst_at: INF,
+        acked: 0.0,
+        drop: 0.0,
+    };
+    let extra = Extra {
+        jitter: 0.0,
+        rtt_idle: Some(0.0267),
+    };
+    let (_, ticks) = transfers_on(
+        Params::default(),
+        extra,
+        |_| line,
+        None,
+        &[(1, Some(CUBIC))],
+        600,
+        |_, _| 0,
+    );
+    let late = &ticks[150..];
+    let share = share_of(late, line.c);
+    assert!(share >= 0.97, "{share} of the line");
+    let bdp = line.c * line.r0;
+    for tk in late {
+        if let Some(knee) = tk.o.w_knee {
+            assert!(knee >= bdp, "knee {knee}, the rate x 12.8 ms {bdp}");
+        }
+    }
+}
+
+/// A shallow FIFO (a quarter of the BDP): the aimed tests find no queue
+/// worth a step, or fail and bracket themselves; the rate stays within 3 %
+/// of the prototype's.
+#[test]
+fn a_shallow_fifo_sets_no_knee_that_costs_rate() {
+    let run = |params: Params| {
+        transfers_on(
+            params,
+            Extra::default(),
+            |_| LINE_145,
+            None,
+            &[(1, Some(CUBIC))],
+            600,
+            |_, _| 0,
+        )
+        .1
+    };
+    let before = share_of(&run(Params::prototype_knee())[150..], LINE_145.c);
+    let after = share_of(&run(Params::default())[150..], LINE_145.c);
+    assert!(
+        after >= 0.97 * before,
+        "{after} of the line, before {before}"
+    );
 }

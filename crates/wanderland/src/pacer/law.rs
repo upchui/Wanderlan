@@ -225,6 +225,29 @@ pub struct Params {
     pub knee_up: f64,
     pub knee_gain: f64,
     pub knee_rises: u32,
+    /// The knee test aimed by the round trip (`knee`): its step from the
+    /// share of the smoothed RTT that is no queue (R_base / R^s x
+    /// knee_aim_margin, within knee_step_min and knee_step_max; above the
+    /// latter no test runs), its verdict on the mean rate of
+    /// knee_meas_ticks ticks after its first round trip against that of
+    /// the knee_r0_ticks cruise ticks before it, one pass enough where its
+    /// RTT fell by half the queue it took away, a fail that blocks only
+    /// the windows below 1.25 x its own, the knee knee_set x the least
+    /// window that passed, the quiet before a test up to knee_quiet_loss x
+    /// the budget lost and knee_quiet_allow of its ticks at the allowance.
+    /// Off: the prototype's test (`Params::prototype_knee`).
+    pub knee_aim: bool,
+    pub knee_aim_margin: f64,
+    pub knee_step_min: f64,
+    pub knee_step_max: f64,
+    pub knee_meas_ticks: i64,
+    pub knee_r0_ticks: usize,
+    pub knee_quiet_loss: f64,
+    pub knee_quiet_allow: f64,
+    pub knee_floor_up: f64,
+    /// R_base: the least RTT of the last knee_base_win seconds (TCP's, and
+    /// the tunnel's probes, [`TickIn::rtt_probe`]).
+    pub knee_base_win: f64,
     /// The lead limit while ramping (s).
     pub lead_ramp: f64,
     /// The lead limit at the cap: 2 R within these (s).
@@ -311,16 +334,26 @@ impl Default for Params {
             knee_step: 0.8,
             knee_ticks: 2,
             knee_pass: 0.97,
-            knee_passes: 3,
-            knee_set: 0.9,
+            knee_passes: 2,
+            knee_set: 1.05,
             knee_gap: 60.0,
-            knee_desc_gap: 3.0,
+            knee_desc_gap: 1.0,
             knee_fail_gap: 600.0,
             knee_quiet: 2.0,
             knee_age: 3600.0,
             knee_up: 1.15,
             knee_gain: 1.03,
             knee_rises: 2,
+            knee_aim: true,
+            knee_aim_margin: 1.05,
+            knee_step_min: 0.6,
+            knee_step_max: 0.92,
+            knee_meas_ticks: 3,
+            knee_r0_ticks: 5,
+            knee_quiet_loss: 0.5,
+            knee_quiet_allow: 0.8,
+            knee_floor_up: 1.25,
+            knee_base_win: 600.0,
             lead_ramp: 0.003,
             lead_lo: 0.020,
             lead_hi: 0.200,
@@ -332,6 +365,24 @@ impl Default for Params {
             aside_after: 600.0,
             queue_min: 0.005,
             queue_frac: 0.5,
+        }
+    }
+}
+
+impl Params {
+    /// The params of the prototype's knee test (`law3.py`): a step to 0.8 x
+    /// W judged by the rate of its last tick against the 2 ticks before,
+    /// three passes in a row 3 s apart for the first knee at 0.9 x the
+    /// window before the step, a fail that blocks every test for 60 s
+    /// doubling to 10 min. The records of the prototype were made with it.
+    #[cfg(test)]
+    pub fn prototype_knee() -> Self {
+        Self {
+            knee_passes: 3,
+            knee_set: 0.9,
+            knee_desc_gap: 3.0,
+            knee_aim: false,
+            ..Self::default()
         }
     }
 }
@@ -385,6 +436,13 @@ pub struct TickIn {
     /// The tunnel is in no LAN: its law does not step aside. Not in
     /// `law3.TickIn`: the prototype paced every tunnel all along.
     pub stay: bool,
+    /// Start no probe and no knee test (one that runs goes on): another law
+    /// of the same tunnel probes or tests (the lanes of a tunnel probe one
+    /// at a time), or a trial of the lanes' ports runs.
+    pub hold: bool,
+    /// The round trip of the tunnel's own probes (s; 0: none): a part of
+    /// the knee test's R_base (a probe behind a queue only raises it).
+    pub rtt_probe: f64,
 }
 
 /// A phase of the law.
@@ -575,10 +633,14 @@ struct Win1 {
     pk: f64,
     at_allow: f64,
     r: f64,
+    /// The mean RTT of the tick (0: no sample).
+    rtt: f64,
 }
 
 /// A knee test: the window before it, the rate then, ticks left, whether
-/// it saw loss, the least in flight during it.
+/// it saw loss, the least in flight during it; the aimed test also its
+/// window, the RTT before it, the ticks of its first round trip (not
+/// judged) and the sums of the rate and the RTT of the ticks after.
 #[derive(Debug, Clone, Copy)]
 struct KneeTest {
     w: f64,
@@ -586,6 +648,13 @@ struct KneeTest {
     left: i64,
     loss: bool,
     fmin: f64,
+    wt: f64,
+    rtt0: f64,
+    skip: i64,
+    r_sum: f64,
+    r_n: f64,
+    rtt_sum: f64,
+    rtt_n: f64,
 }
 
 /// The law of one tunnel.
@@ -704,6 +773,16 @@ pub struct Law {
     knee_desc: bool,
     knee_back: f64,
     kt: Option<KneeTest>,
+    /// The aimed knee test: the highest test window that failed (none
+    /// after knee_fail_gap), when, and when the last test ended.
+    knee_floor: Option<f64>,
+    knee_floor_t: f64,
+    knee_last: f64,
+    /// Aimed tests that failed in a row (the second sets the floor).
+    knee_failn: u32,
+    /// The least RTT per 10 s of the last knee_base_win (TCP's samples and
+    /// the probes'): R_base.
+    base_hist: VecDeque<(i64, f64)>,
     /// The probes since the start.
     probes: u64,
     // Stepping aside.
@@ -927,6 +1006,11 @@ impl Law {
             knee_desc: false,
             knee_back: p.knee_gap,
             kt: None,
+            knee_floor: None,
+            knee_floor_t: -INF,
+            knee_last: -INF,
+            knee_failn: 0,
+            base_hist: VecDeque::new(),
             probes: 0,
             act: true,
             need_t: t0,
@@ -1862,6 +1946,12 @@ impl Law {
         if !self.rtt_win.is_empty() {
             self.r_min = Some(self.rtt_win.iter().map(|(_, v)| *v).fold(INF, f64::min));
         }
+        let tick_rtt = if x.rtt_cnt > 0 {
+            x.rtt_sum / float(x.rtt_cnt)
+        } else {
+            0.0
+        };
+        self.note_base(x, tick_rtt);
         let clean = l == 0 && !self.after_loss;
         self.after_loss = l > 0;
         if clean && x.delivered > 0.0 {
@@ -1906,6 +1996,7 @@ impl Law {
             pk: f_pk,
             at_allow: x.at_allow,
             r,
+            rtt: tick_rtt,
         });
         let lw = self.win(self.p.lo_win).max(self.p.knee_quiet);
         while self.win1.front().is_some_and(|e| e.t <= t - lw) {
@@ -2338,6 +2429,7 @@ impl Law {
                 }
                 self.knee_rises = 0;
                 self.w_knee = None;
+                self.knee_floor = None;
                 ev.push("knee dropped (rate above it)".into());
             }
         }
@@ -2582,6 +2674,7 @@ impl Law {
         if self.w_knee.is_some() && t - self.t_knee > self.p.knee_age {
             self.w_knee = None;
             self.knee_rises = 0;
+            self.knee_floor = None;
             ev.push("knee aged out".into());
             let target = self.target();
             self.set_w(target);
@@ -2604,7 +2697,7 @@ impl Law {
             && float(l1) / float(s1) <= self.budget
             && float(w1.iter().map(|e| e.lall).sum::<u64>()) / float(s1) > self.budget
             && self.enough(self.budget, s1);
-        if t >= self.next_probe() && (x.at_allow >= 0.5 || lossy) && self.kt.is_none() {
+        if t >= self.next_probe() && (x.at_allow >= 0.5 || lossy) && self.kt.is_none() && !x.hold {
             self.refill(ev);
         }
     }
@@ -2676,6 +2769,7 @@ impl Law {
         if ok {
             self.t_probe = self.t;
             ev.push("rate trigger".into());
+            self.knee_floor = None;
             if self.w_knee.is_some() {
                 self.w_knee = None;
                 self.knee_rises = 0;
@@ -2685,12 +2779,22 @@ impl Law {
         }
     }
 
-    /// The descending knee test: W x 0.8 for a few ticks; it passes if the
-    /// rate of the last tick is at least 0.97 x the mean of the 2 ticks
-    /// before. The first knee needs 3 passes in a row, 3 s apart; after it
-    /// each pass steps W_knee down by 10 %; a fail ends the descent;
-    /// descents at most once per 60 s, after a fail 60 s doubling to 10 min.
+    /// The knee test: the aimed one, or the prototype's (`knee_aim` off).
     fn knee(&mut self, x: &TickIn, r: f64, l: u64, ev: &mut Vec<String>) {
+        if self.p.knee_aim {
+            self.knee_aimed(x, r, l, ev);
+        } else {
+            self.knee_prototype(x, r, l, ev);
+        }
+    }
+
+    /// The prototype's descending knee test: W x 0.8 for a few ticks; it
+    /// passes if the rate of the last tick is at least 0.97 x the mean of
+    /// the 2 ticks before. The first knee needs 3 passes in a row, 3 s
+    /// apart; after it each pass steps W_knee down by 10 %; a fail ends the
+    /// descent; descents at most once per 60 s, after a fail 60 s doubling
+    /// to 10 min.
+    fn knee_prototype(&mut self, x: &TickIn, r: f64, l: u64, ev: &mut Vec<String>) {
         let t = self.t;
         if let Some(mut k) = self.kt {
             k.left -= 1;
@@ -2749,7 +2853,7 @@ impl Law {
             }
             return;
         }
-        if t < self.knee_next || t - self.cr_t0 < self.p.knee_quiet {
+        if x.hold || t < self.knee_next || t - self.cr_t0 < self.p.knee_quiet {
             return;
         }
         // Not before a probe found the edge by loss (the first test ran at
@@ -2791,10 +2895,274 @@ impl Law {
             left: ticks,
             loss: false,
             fmin: INF,
+            wt: self.p.knee_step * self.w,
+            rtt0: 0.0,
+            skip: 0,
+            r_sum: 0.0,
+            r_n: 0.0,
+            rtt_sum: 0.0,
+            rtt_n: 0.0,
         });
         self.w *= self.p.knee_step;
         // A due test postpones the probe (the free class's 2-3 s cruises
         // left no room for one).
+        #[allow(clippy::cast_precision_loss)]
+        let until = t + ticks as f64 * self.p.tick + 0.5;
+        self.t_probe = self.t_probe.max(until);
+        ev.push("knee test".into());
+    }
+
+    /// Keeps the least RTT of the tick (`rtt`, its mean; the least sample
+    /// where the programs have one) and of the tunnel's probes per 10 s for
+    /// R_base.
+    fn note_base(&mut self, x: &TickIn, rtt: f64) {
+        let mut least = INF;
+        if x.rtt_cnt > 0 {
+            least = if x.rtt_min > 0.0 { x.rtt_min } else { rtt };
+        }
+        if x.rtt_probe > 0.0 {
+            least = least.min(x.rtt_probe);
+        }
+        let t = self.t;
+        #[allow(clippy::cast_possible_truncation)]
+        let slot = floordiv(t, 10.0) as i64;
+        if least < INF {
+            match self.base_hist.back_mut() {
+                Some((at, v)) if *at == slot => *v = v.min(least),
+                _ => self.base_hist.push_back((slot, least)),
+            }
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let oldest = slot - (self.p.knee_base_win / 10.0) as i64;
+        while self.base_hist.front().is_some_and(|(at, _)| *at < oldest) {
+            self.base_hist.pop_front();
+        }
+    }
+
+    /// R_base: the least RTT of the last knee_base_win (TCP's and the
+    /// probes'), or none.
+    fn r_base(&self) -> Option<f64> {
+        let least = self
+            .base_hist
+            .iter()
+            .map(|(_, v)| *v)
+            .chain(truthy(self.r_min))
+            .fold(INF, f64::min);
+        (least < INF && least > 0.0).then_some(least)
+    }
+
+    /// The aimed knee test (DESIGN of the lanes, §4B.3): the knee is found
+    /// by the rate, never computed; the round trip only aims the step and
+    /// shortens the proof.
+    ///
+    /// On a line with a deep FIFO the cruise sat at 0.93 x the loss edge,
+    /// the BDP plus the FIFO: 30-50 ms of standing queue on a real line of
+    /// 100 Mbit/s and 18 ms, where in 8 runs of 30 s the prototype's test
+    /// never set a knee. Its step of 0.8 x W from 2.8 BDP needed three
+    /// passes 3 s apart, each after 2 s of a cruise without a single
+    /// retransmission and all of its ticks at the allowance, each judged on
+    /// one tick against two (a line that grants in bursts varies by more
+    /// than the 3 % allowed), and one fail at the BDP blocked every later
+    /// test for 60 s doubling to 10 min, whatever W the probes brought back.
+    ///
+    /// Here the test window is W x (R_base / R^s) x knee_aim_margin within
+    /// knee_step_min and knee_step_max: the share of the round trip that is
+    /// no queue, a margin above it (R^s the mean RTT of the ticks before
+    /// the test). Where that is above knee_step_max no test runs (no queue
+    /// worth one); on a line that schedules its sending time, whose RTT
+    /// under load is below the idle one, R_base is the loaded one and no
+    /// test runs either. The test lasts its first round trip and
+    /// knee_meas_ticks ticks after, and passes where the mean rate of those
+    /// ticks is knee_pass x that of the knee_r0_ticks cruise ticks before.
+    /// A pass whose RTT fell by half the queue it took away ((W - W') / r0)
+    /// sets the knee at once; else knee_passes in a row do. The knee is
+    /// knee_set x the least window that passed, and each pass of the
+    /// descent after it aims the next step from the RTT then, knee_desc_gap
+    /// apart, until the aim says there is no queue left. A fail is tried
+    /// again knee_desc_gap later; a second in a row sets the floor of the
+    /// knee: no test window at or below it (knee_set x it at least), and
+    /// the back-off after it holds only while W is under knee_floor_up x
+    /// it. A test with loss or whose senders left the window is void.
+    #[allow(clippy::too_many_lines)]
+    fn knee_aimed(&mut self, x: &TickIn, r: f64, l: u64, ev: &mut Vec<String>) {
+        let t = self.t;
+        if let Some(mut k) = self.kt {
+            k.left -= 1;
+            if l > 0 {
+                k.loss = true;
+            }
+            k.fmin = k.fmin.min(x.inflight);
+            if k.skip > 0 {
+                k.skip -= 1;
+            } else {
+                k.r_sum += r;
+                k.r_n += 1.0;
+                if x.rtt_cnt > 0 {
+                    k.rtt_sum += x.rtt_sum / float(x.rtt_cnt);
+                    k.rtt_n += 1.0;
+                }
+            }
+            if k.left > 0 {
+                self.kt = Some(k);
+                return;
+            }
+            self.kt = None;
+            self.w = k.w;
+            self.knee_last = t;
+            if k.loss || k.r_n == 0.0 || k.fmin < 0.5 * k.wt {
+                // A loss (not the test's: a smaller window loses nothing)
+                // or senders that left the window (bbr's ProbeRTT): no
+                // verdict, test again soon.
+                ev.push("knee test void".into());
+                self.knee_next = t + self.p.knee_desc_gap.max(20.0 * self.rs());
+                return;
+            }
+            let rate = k.r_sum / k.r_n;
+            if rate >= self.p.knee_pass * k.r0 {
+                self.knee_failn = 0;
+                let queue = (k.w - k.wt) / k.r0;
+                let agreed =
+                    k.rtt_n > 0.0 && k.rtt0 > 0.0 && k.rtt0 - k.rtt_sum / k.rtt_n >= 0.5 * queue;
+                self.knee_passn += 1;
+                self.knee_back = self.p.knee_gap;
+                let need = if self.knee_desc || agreed {
+                    1
+                } else {
+                    self.p.knee_passes
+                };
+                if self.knee_passn >= need {
+                    let knee = (self.p.knee_set * k.wt).min(k.w);
+                    self.w_knee = Some(knee);
+                    self.r_knee = Some(k.r0);
+                    self.t_knee = t;
+                    self.knee_rises = 0;
+                    self.knee_desc = true;
+                    self.knee_passn = 0;
+                    ev.push(format!("knee {knee:.0}"));
+                    let target = self.target();
+                    self.set_w(target);
+                } else {
+                    ev.push(format!("knee pass {}", self.knee_passn));
+                }
+                self.knee_next = t + self.p.knee_desc_gap;
+            } else if self.knee_failn == 0 {
+                // One fail may be the line's noise (a line that grants in
+                // bursts varies by more than 3 % over a few ticks): the
+                // same step again soon, and the second fail counts.
+                self.knee_failn = 1;
+                ev.push("knee fail once".into());
+                self.knee_next = t + self.p.knee_desc_gap;
+            } else {
+                ev.push("knee fail".into());
+                self.knee_failn = 0;
+                self.knee_floor = Some(self.knee_floor.map_or(k.wt, |f| f.max(k.wt)));
+                self.knee_floor_t = t;
+                if self.knee_desc {
+                    self.knee_next = t + self.p.knee_gap;
+                } else {
+                    self.knee_next = t + self.knee_back;
+                    self.knee_back = (2.0 * self.knee_back).min(self.p.knee_fail_gap);
+                }
+                self.knee_passn = 0;
+                self.knee_desc = false;
+            }
+            return;
+        }
+        if x.hold {
+            return;
+        }
+        if self.knee_floor.is_some() && t - self.knee_floor_t > self.p.knee_fail_gap {
+            self.knee_floor = None;
+        }
+        let quiet = if self.knee_desc {
+            self.p.knee_desc_gap
+        } else {
+            self.p.knee_quiet
+        };
+        // A fail blocks only the windows near its own: once W is well above
+        // it, a test is due again (its step lands above the failed one).
+        let above_fail = !self.knee_desc
+            && self
+                .knee_floor
+                .is_some_and(|f| self.w >= self.p.knee_floor_up * f)
+            && t >= self.knee_last + self.p.knee_quiet;
+        if (t < self.knee_next && !above_fail) || t - self.cr_t0 < quiet {
+            return;
+        }
+        // An edge to stand on: one a probe found, or the seed's.
+        if !self.edge_found && self.w_hi.is_none() {
+            return;
+        }
+        let recent: Vec<Win1> = self
+            .win1
+            .iter()
+            .filter(|e| e.t > t - quiet)
+            .copied()
+            .collect();
+        #[allow(clippy::cast_possible_truncation)]
+        let quiet_ticks = (quiet / self.p.tick).round_ties_even() as i64;
+        let n = recent.len();
+        if n < 2 || i64::try_from(n).unwrap_or(i64::MAX) < quiet_ticks - 1 {
+            return;
+        }
+        // Quiet: a bursty line loses a segment now and then below its edge,
+        // and a CUBIC sender climbs back under W after each loss event.
+        let lq: u64 = recent.iter().map(|e| e.l).sum();
+        let sq: u64 = recent.iter().map(|e| e.sent).sum();
+        if float(lq) > self.p.knee_quiet_loss * self.budget * float(sq) {
+            return;
+        }
+        let at = recent
+            .iter()
+            .filter(|e| e.at_allow >= self.p.trig_allow)
+            .count();
+        if float(at as u64) < self.p.knee_quiet_allow * float(n as u64) {
+            return;
+        }
+        let before = &recent[n - self.p.knee_r0_ticks.clamp(1, n)..];
+        let r0 = psum(before.iter().map(|e| e.r)) / float(before.len() as u64);
+        if r0 <= 0.0 {
+            return;
+        }
+        let rtts: Vec<f64> = before.iter().map(|e| e.rtt).filter(|v| *v > 0.0).collect();
+        let rtt0 = if rtts.is_empty() {
+            0.0
+        } else {
+            psum(rtts.iter().copied()) / float(rtts.len() as u64)
+        };
+        let Some(base) = self.r_base() else {
+            return;
+        };
+        let srtt = if rtt0 > 0.0 { rtt0 } else { self.rs() };
+        let aim = base / srtt * self.p.knee_aim_margin;
+        let mut wt = self.w * aim.clamp(self.p.knee_step_min, self.p.knee_step_max);
+        if let Some(f) = self.knee_floor {
+            wt = wt.max(self.p.knee_set * f);
+        }
+        if aim > self.p.knee_step_max || wt > self.p.knee_step_max * self.w || wt < self.floor() {
+            // No queue worth a test (or none above the failed window): the
+            // descent is over.
+            self.knee_desc = false;
+            return;
+        }
+        let skip = ceil(srtt / self.p.tick).max(1);
+        let ticks = skip + self.p.knee_meas_ticks;
+        self.kt = Some(KneeTest {
+            w: self.w,
+            r0,
+            left: ticks,
+            loss: false,
+            fmin: INF,
+            wt,
+            rtt0,
+            skip,
+            r_sum: 0.0,
+            r_n: 0.0,
+            rtt_sum: 0.0,
+            rtt_n: 0.0,
+        });
+        self.w = wt;
+        // A due test postpones the probe.
         #[allow(clippy::cast_precision_loss)]
         let until = t + ticks as f64 * self.p.tick + 0.5;
         self.t_probe = self.t_probe.max(until);

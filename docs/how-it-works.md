@@ -777,7 +777,24 @@ user space; the end points keep their TCP.
   upload outside the tunnel each loss event costs a CUBIC flow a few
   segments, under the budget over a second, and the bound stays away.
   Where the round trip grows without loss (a queue in front of the
-  line), knee tests step the window back as long as the rate holds.
+  line), knee tests step the window back as long as the rate holds: the
+  tunnel runs at the knee, the smallest window that still gives the
+  line's rate, not at the loss edge, so it adds no more delay than that
+  rate needs. A test aims its step by the share of the round trip that is
+  queue (the window × the least round trip of the last 10 min ÷ the
+  current one, + 5 %, within 0.6 and 0.92 of the window; above that no
+  test runs) and is judged by the rate alone: the mean of three ticks
+  after its first round trip against the five ticks before, 97 % passes.
+  One pass whose round trip fell by half the queue it took away sets the
+  knee at 1.05 × the window that passed, and the next step follows a
+  second later from the new round trip, until no queue is left worth a
+  step; a fail is tried once more, and two in a row only keep later tests
+  above that window (they do not block the tests for minutes). On a line
+  of 100 Mbit/s and 18 ms with a deep FIFO (500 KB) the law's model runs
+  at 19.8 ms instead of 55 ms at the full rate. On a line that schedules
+  its sending (its round trip under load below the idle one) the least
+  loaded round trip is the reference, and no test steps below the rate
+  it gives.
 * **The start**: a tunnel's law starts with its first connection: at the
   last edge of the tunnel less the headroom where a law measured that
   edge less than an hour ago (the edges are kept in `pacer.json` in the

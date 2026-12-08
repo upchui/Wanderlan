@@ -595,6 +595,21 @@ is 1.2.x.
   connection's packets could take several and come in out of order. A
   tunnel through NAT was not affected: its program set the hash already.
 
+### The pacer runs a tunnel at its knee: the full rate, no standing queue
+
+- On lines with a deep FIFO (a cable modem's upload) the law cruised just
+  below the loss edge, the BDP plus the whole FIFO: on a real line of
+  100 Mbit/s and 18 ms, 50–69 ms of round trip under load, and the knee
+  test never held (it needed three passes 3 s apart, each judged on one
+  tick of a line that grants in bursts, and one fail blocked every later
+  test for a minute and more). The test now aims its step by the share of
+  the round trip that is queue, judges the mean rate of three ticks after
+  its first round trip against the five before, sets the knee after one
+  pass whose round trip fell with the queue, descends a step per second
+  from the new round trip, and a fail keeps later tests only above its
+  own window. In the law's model of that line: 19.8 ms (median; 95 % of
+  ticks under 21.1) instead of 55 ms, at the full rate.
+
 ### A tunnel can be given WireGuard lanes
 
 - `[tunnels."<identity>"] lanes = 1` to `4` in `local.toml`, `wanderlan

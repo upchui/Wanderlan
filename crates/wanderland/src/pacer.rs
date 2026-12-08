@@ -928,6 +928,8 @@ fn tick_in(e: &Estimates) -> TickIn {
         free: e.class == Class::Free,
         pace_soon: false,
         stay: false,
+        hold: false,
+        rtt_probe: 0.0,
     }
 }
 
@@ -1271,6 +1273,7 @@ impl Tunnel {
         let o = law.tick(&TickIn {
             pace_soon: soon,
             stay,
+            rtt_probe: self.spec.rtt.filter(|r| *r > 0.0).unwrap_or(0.0),
             ..tick_in(e)
         });
         if found_edge(self.out.as_ref(), &o) {
