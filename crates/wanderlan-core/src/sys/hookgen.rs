@@ -119,8 +119,8 @@ use super::hook::{Count, HookSpec};
 use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, dhcp, ecn, flowhash, frag, learn, mss, nat, neigh, pace, prio, rehash, split,
-    storm, vlan, win,
+    breakout_hook, dhcp, ecn, flowhash, frag, lanes, learn, mss, nat, neigh, pace, prio, rehash,
+    split, storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -141,6 +141,25 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let mut a = Asm::default();
     let drop = a.label();
     a.mov(R6, R1);
+    if let Some(base) = spec.to_base {
+        lanes::emit_to_base(&mut a, base);
+        return a;
+    }
+    if let Some(up) = &spec.lanes {
+        let next = a.label();
+        match spec.direction {
+            Direction::Ingress => {
+                lanes::emit_ingress(&mut a, spec.access, up, counts(spec), next, drop)
+            }
+            Direction::Egress => lanes::emit_egress(&mut a, spec.access, up, next, drop),
+        }
+        a.bind(next);
+    }
+    if let Some(steer) = &spec.steer {
+        let next = a.label();
+        lanes::emit_steer(&mut a, spec.access, steer, next);
+        a.bind(next);
+    }
     if let Some(learn) = &spec.learn {
         let next = a.label();
         learn::emit(&mut a, spec.access, learn, next);
@@ -244,7 +263,18 @@ pub fn counts(spec: &HookSpec) -> bool {
     spec.count
         && (spec.frag.is_some()
             || spec.storm.is_some()
-            || spec.vlan.iter().any(|(_, a)| *a == TcAction::Drop))
+            || spec.vlan.iter().any(|(_, a)| *a == TcAction::Drop)
+            || (spec.direction == Direction::Ingress
+                && spec.lanes.as_ref().is_some_and(|l| !l.serve.is_empty())))
+}
+
+/// True if the program for `spec` uses the maps of the WireGuard lanes
+/// ([`lanes::kernel_maps`]): it steers flows, or counts the trials of a
+/// lane server.
+pub fn uses_lanes(spec: &HookSpec) -> bool {
+    spec.steer.as_ref().is_some_and(|s| !s.peers.is_empty())
+        || (spec.direction == Direction::Ingress
+            && spec.lanes.as_ref().is_some_and(|l| !l.serve.is_empty()))
 }
 
 /// One more in the counter `what` of the interface the program runs on
@@ -309,6 +339,8 @@ pub struct Maps<'a> {
     pub neigh: Option<NeighMaps<'a>>,
     /// The maps of the pacer of the tunnels ([`super::pacer`]).
     pub pacer: Option<PacerFds<'a>>,
+    /// The maps of the WireGuard lanes ([`super::lanes`]).
+    pub lanes: Option<lanes::LaneFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -391,6 +423,17 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_TUN_STAT, m.stat.as_raw_fd()));
         fds.push((MAP_TUN_ZEROS, m.zeros.as_raw_fd()));
         fds.push((MAP_TUN_STATE, m.state.as_raw_fd()));
+    }
+    if uses_lanes(spec) {
+        let Some(m) = maps.lanes else {
+            return Err(LoadError::other(
+                "load the BPF program: it steers or counts for the WireGuard lanes, but has no maps for that"
+                    .into(),
+            ));
+        };
+        fds.push((MAP_LANES, m.pins.as_raw_fd()));
+        fds.push((MAP_LANE_W, m.weights.as_raw_fd()));
+        fds.push((MAP_LANE_TRIAL, m.trials.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -830,9 +873,40 @@ mod tests {
                         ecn: packets(),
                         ..HookSpec::new(Direction::Ingress)
                     });
+                    // The WireGuard lanes: a lane server, a lane client,
+                    // both, alone and before the others.
+                    for lanes in crate::sys::lanes::tests::uplinks(l3, v6, many) {
+                        out.push(HookSpec {
+                            lanes: Some(lanes.clone()),
+                            ..HookSpec::new(Direction::Egress)
+                        });
+                        out.push(HookSpec {
+                            lanes: Some(lanes.clone()),
+                            ..HookSpec::new(Direction::Ingress)
+                        });
+                        out.push(HookSpec {
+                            lanes: Some(lanes),
+                            learn: learning(),
+                            rehash: packets(),
+                            ecn: packets(),
+                            ..HookSpec::new(Direction::Ingress)
+                        });
+                    }
                 }
             }
         }
+        // The steering of a network's WireGuard device (one tunnel with
+        // two lanes, three tunnels with up to four), a lane device.
+        for many in [false, true] {
+            out.push(HookSpec {
+                steer: Some(crate::sys::lanes::tests::steer(many)),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        out.push(HookSpec {
+            to_base: Some(7),
+            ..HookSpec::new(Direction::Ingress)
+        });
         // The local breakouts: a trunk port (incoming: after its VLAN
         // rules; with a few exceptions and with the most), a tunnel (in,
         // out), a trunk port (out: one router and many), the port of a
@@ -1169,8 +1243,13 @@ mod tests {
             }
             // Pass on (UNSPEC) or drop: never end the classification with
             // OK (the filters after ours would not see the frame).
+            // (A lane device's program only hands every packet on to the
+            // network's device: a redirect, nothing passes on.)
             let returns = returns(&insns);
-            assert!(returns.contains(&TC_ACT_UNSPEC), "{what}");
+            assert!(
+                returns.contains(&TC_ACT_UNSPEC) || what.contains("base="),
+                "{what}"
+            );
             assert!(
                 returns
                     .iter()
@@ -1521,8 +1600,8 @@ mod tests {
     /// l4 checksum, clone redirect, VLAN push and pop, redirect, csum diff,
     /// get hash, change tail, clear the hash, set hash, adjust room, l3
     /// checksum, set the departure time.
-    const READ_ONLY: [i32; 19] = [
-        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50, 192,
+    const READ_ONLY: [i32; 22] = [
+        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50, 85, 86, 124, 192,
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
@@ -1850,11 +1929,19 @@ mod tests {
     fn helper_args(helper: i32) -> usize {
         match helper {
             KTIME_GET_NS | GET_PRANDOM_U32 => 0,
-            SKB_VLAN_POP | GET_HASH_RECALC | SET_HASH_INVALID => 1,
+            SKB_VLAN_POP | GET_HASH_RECALC | SET_HASH_INVALID | lanes::SK_RELEASE => 1,
             MAP_LOOKUP_ELEM | MAP_DELETE_ELEM | REDIRECT | SET_HASH => 2,
-            CLONE_REDIRECT | SKB_VLAN_PUSH | SKB_CHANGE_TAIL | SKB_SET_TSTAMP => 3,
+            CLONE_REDIRECT
+            | SKB_VLAN_PUSH
+            | SKB_CHANGE_TAIL
+            | SKB_SET_TSTAMP
+            | lanes::SK_ASSIGN => 3,
             MAP_UPDATE_ELEM | SKB_LOAD_BYTES | SKB_ADJUST_ROOM => 4,
-            SKB_STORE_BYTES | L3_CSUM_REPLACE | L4_CSUM_REPLACE | CSUM_DIFF => 5,
+            SKB_STORE_BYTES
+            | L3_CSUM_REPLACE
+            | L4_CSUM_REPLACE
+            | CSUM_DIFF
+            | lanes::SK_LOOKUP_UDP => 5,
             other => panic!("helper {other}"),
         }
     }
@@ -1994,10 +2081,15 @@ mod tests {
                         Some(Reg::Map(
                             MAP_TUN_CTL | MAP_TUN_STAT | MAP_TUN_ZEROS | MAP_TUN_STATE,
                         )) => (4, 0),
+                        Some(Reg::Map(MAP_LANES)) => (i64::from(lanes::PIN_KEY_SIZE), 8),
+                        // (The lanes' weights and trial counts are only
+                        // looked up by the programs.)
+                        Some(Reg::Map(MAP_LANE_W | MAP_LANE_TRIAL)) => (8, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
                         SKB_STORE_BYTES | CSUM_DIFF => vec![(3, len(4))],
+                        lanes::SK_LOOKUP_UDP => vec![(2, len(3))],
                         MAP_LOOKUP_ELEM | MAP_DELETE_ELEM => vec![(2, key)],
                         MAP_UPDATE_ELEM if value == 0 => vec![(2, key)],
                         MAP_UPDATE_ELEM => vec![(2, key), (3, value)],
@@ -2089,6 +2181,7 @@ mod tests {
             storm: [Map; 2],
             neigh: [[Map; 3]; 2],
             pacer: [KernelMaps; 2],
+            lanes: [crate::sys::lanes::LaneMaps; 2],
         }
 
         impl DaemonMaps {
@@ -2128,6 +2221,7 @@ mod tests {
                         maps.set_ctl(1, &ctl).unwrap();
                         maps
                     }),
+                    lanes: [(), ()].map(|()| crate::sys::lanes::LaneMaps::create().unwrap()),
                 }
             }
 
@@ -2151,6 +2245,7 @@ mod tests {
                     storm: spec.storm.is_some().then(|| self.storm[k].fd()),
                     neigh: spec.neigh.is_some().then(|| self.neigh(k)),
                     pacer: spec.pacer.then(|| self.pacer[k].fds()),
+                    lanes: uses_lanes(spec).then(|| self.lanes[k].fds()),
                 }
             }
         }
@@ -2174,6 +2269,7 @@ mod tests {
                     storm: Some(maps.storm[0].fd()),
                     neigh: Some(maps.neigh(0)),
                     pacer: Some(maps.pacer[0].fds()),
+                    lanes: Some(maps.lanes[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -2186,6 +2282,7 @@ mod tests {
                     needs.storm.map(|_| Maps { storm: None, ..all }),
                     needs.neigh.map(|_| Maps { neigh: None, ..all }),
                     needs.pacer.map(|_| Maps { pacer: None, ..all }),
+                    needs.lanes.map(|_| Maps { lanes: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -2989,6 +3086,7 @@ mod tests {
                 storm: None,
                 neigh: None,
                 pacer: None,
+                lanes: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -3016,6 +3114,7 @@ mod tests {
                 storm: None,
                 neigh: None,
                 pacer: None,
+                lanes: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

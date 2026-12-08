@@ -17,6 +17,7 @@ pub mod flowhash;
 pub mod frag;
 pub mod hook;
 pub mod hookgen;
+pub mod lanes;
 pub mod learn;
 pub mod linux;
 pub mod mss;

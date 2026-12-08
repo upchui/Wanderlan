@@ -1,0 +1,1131 @@
+//! The data path of the WireGuard lanes ([`crate::lanes`]): the blocks that
+//! steer the flows of a tunnel to its lanes, bring what a lane decrypts back
+//! to the network's device, and mark, unmark, mux and unmux the lanes'
+//! packets on the uplinks, so that every lane reaches the lane server on its
+//! one WireGuard port; and the maps they use.
+//!
+//! | Block | Hook | Does |
+//! |---|---|---|
+//! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: room per lane, less a step per new flow), and redirects it to that lane's device |
+//! | [`emit_to_base`] | ingress of `wlg<t>L` | redirects everything to the ingress of `wlg<t>`: firewalls, the guard and the bridge see one device |
+//! | [`emit_ingress`] (mux, trials, pings) | ingress of every uplink, lane server | a marked WireGuard message to its WireGuard port: the mark cleared, the packet handed to the socket of its lane's device (`bpf_sk_assign`; it keeps its ports, so the host's firewall sees only the WireGuard port); a trial packet counted ([`TRIAL_MAP`]) and dropped; a ping with an armed token reflected as a pong |
+//! | [`emit_ingress`] (unmark) | ingress of every uplink, lane client | a reply from the server's WireGuard port to a lane's port on the wire: its ports back to what the lane device's peer expects (the server's lane device, the lane's own port) |
+//! | [`emit_egress`] (mark) | egress of every uplink, lane client | a packet of a lane device to the server: source port the lane's port on the wire, destination the server's WireGuard port, the lane in reserved byte 1 of the WireGuard header |
+//! | [`emit_egress`] (unmux) | egress of every uplink, lane server | a packet from a lane device's port: source port the WireGuard port |
+//!
+//! None of them buffers or holds a packet; none writes a value all CPUs
+//! write per packet: the steering writes per new flow only (two map
+//! updates, racy by design: a lost count of new flows only weighs the
+//! next choice a little less), the trial counts go to this CPU's copy of a
+//! per-CPU map, the others write nothing but the packet.
+//!
+//! The mark: WireGuard compares the first four bytes of a message (type and
+//! three reserved bytes) as one little-endian number with its types, so a
+//! non-zero reserved byte makes it drop the message. The lane client puts
+//! `0xA0 | L` into byte 1 of every message of lane L (handshakes, cookies,
+//! data) as it leaves; the lane server clears it before WireGuard sees it,
+//! so its MACs (computed with zero bytes) verify. A reserved byte with
+//! another high nibble passes untouched (WireGuard drops it, as before).
+//!
+//! The checksums: on the way out WireGuard's packets are
+//! `CHECKSUM_PARTIAL` (only the pseudo header is in the field; ports and
+//! payload are summed later, after tc), and `bpf_l4_csum_replace` without
+//! the pseudo header leaves such a field alone; on a packet with the full
+//! sum (a first fragment, a box without offload) it updates the field. On
+//! the way in (`CHECKSUM_COMPLETE`) a change of the data and the opposite
+//! change of the field keep the sum over the packet, and with it
+//! `skb->csum`, as it was (the bytes are stored without
+//! `BPF_F_RECOMPUTE_CSUM`). `BPF_F_MARK_MANGLED_0` keeps a zero (no sum)
+//! zero. The reflection of a ping swaps addresses and ports, which changes
+//! no sum, and only the type through the helper.
+//!
+//! Fragments: a fragment with an offset has no UDP header, so every block
+//! passes it untouched; the mux also passes a first fragment (its
+//! prefetched socket does not survive the reassembly). The packet then
+//! stays marked and lane 0's WireGuard drops it: a lane whose packets
+//! fragment stalls, and the daemon takes it as a lane failure. IPv4 with
+//! options and IPv6 with extension headers pass untouched too (WireGuard
+//! sends neither).
+//!
+//! Each block ends the program where it acts (the other blocks of an uplink
+//! look at tunnel ports, never at a WireGuard port) and touches nothing of
+//! a packet it lets pass on: it only loads what it compares (onto the
+//! stack where the helper reads, [`read`]), so no spill of it meets a later
+//! block's stores.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, OnceLock};
+
+use super::bpf::*;
+use super::hook::{Count, LanePeer, LaneServe, Steer, SteerPeer, UplinkLanes};
+
+/// The pins of the flows and the counts of new flows per lane (LRU hash,
+/// one for all tunnels of the box): key [`PinKey`] (12 bytes), value 8
+/// bytes: of a pin the lane (u32) and 0; of the cursor of a tunnel (the
+/// key with hash 0) the generation of the weights it counts in (u32) and
+/// the new flows per lane since (4 bytes).
+pub const PINS_MAP: &str = "wl_lanes";
+/// Its entries: flows through the lanes of the box.
+pub const PINS_MAP_SIZE: u32 = 16384;
+/// The size of a key and a value of it.
+pub const PIN_KEY_SIZE: u32 = 12;
+pub const PIN_VALUE_SIZE: u32 = 8;
+/// The weights of the lanes of each tunnel (hash): key the network's
+/// device (ifindex, u32) and the peer's inner address (4 bytes as on the
+/// wire); value [`Weights`]. Written by the daemon (the whole value), read
+/// by the programs per new flow only. A program that reads half of an old
+/// value and half of a new one only chooses less well: which lanes it may
+/// choose is a constant of its code.
+pub const WEIGHTS_MAP: &str = "wl_lane_w";
+/// Its entries: tunnels with lanes.
+pub const WEIGHTS_MAP_SIZE: u32 = 1024;
+/// The counts of the port trials (a hash with a value per CPU): key
+/// [`TrialKey`], value [`TrialCount`]. The daemon makes an entry for each
+/// candidate of a trial (armed) and deletes it after; the program adds to
+/// its CPU's copy of an armed entry, without atomics, and reflects the
+/// pings of an armed one.
+pub const TRIAL_MAP: &str = "wl_lane_trial";
+/// Its entries: candidates of the trials that run at once.
+pub const TRIAL_MAP_SIZE: u32 = 64;
+
+/// The tag of the mark in byte 1 of a WireGuard message (its high
+/// nibble); the low nibble is the lane.
+pub const MARK: u8 = 0xa0;
+/// Byte 0 of a trial packet (no WireGuard type), counted.
+pub const TRIAL: u8 = 0x57;
+/// Byte 0 of a trial packet of the warm-up: dropped, not counted.
+pub const WARMUP: u8 = 0x56;
+/// Byte 0 of a ping of a candidate port: reflected as [`PONG`].
+pub const PING: u8 = 0x58;
+/// Byte 0 of a reflected ping.
+pub const PONG: u8 = 0x59;
+
+/// `bpf_sk_lookup_udp(ctx, tuple, size, netns, flags)`.
+pub(super) const SK_LOOKUP_UDP: i32 = 85;
+/// `bpf_sk_release(sk)`.
+pub(super) const SK_RELEASE: i32 = 86;
+/// `bpf_sk_assign(skb, sk, flags)` (5.7 on, tc ingress only).
+pub(super) const SK_ASSIGN: i32 = 124;
+/// `bpf_l4_csum_replace`: a computed 0 becomes `0xffff`, a 0 in the field
+/// (no checksum) stays.
+const BPF_F_MARK_MANGLED_0: i32 = 0x20;
+/// The network namespace of the packet (`BPF_F_CURRENT_NETNS`, -1).
+const CURRENT_NETNS: i32 = -1;
+/// `bpf_redirect` to the egress of the interface.
+const TO_EGRESS: i32 = 0;
+
+/// The key of a pin ([`PINS_MAP`]): the network's device, the peer's inner
+/// address (as on the wire) and the flow hash (1 or more; 0 is the cursor
+/// of the tunnel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PinKey {
+    pub ifindex: u32,
+    pub peer: Ipv4Addr,
+    pub hash: u32,
+}
+
+impl PinKey {
+    /// Its bytes in the map.
+    pub fn to_bytes(self) -> [u8; PIN_KEY_SIZE as usize] {
+        let mut out = [0u8; PIN_KEY_SIZE as usize];
+        out[..4].copy_from_slice(&self.ifindex.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.peer.octets());
+        out[8..].copy_from_slice(&self.hash.to_ne_bytes());
+        out
+    }
+
+    /// It from the bytes of a key of the map.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: [u8; PIN_KEY_SIZE as usize] = b.try_into().ok()?;
+        Some(Self {
+            ifindex: u32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+            peer: Ipv4Addr::new(b[4], b[5], b[6], b[7]),
+            hash: u32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+        })
+    }
+}
+
+/// The weights of the lanes of a tunnel ([`WEIGHTS_MAP`]), by lane: a new
+/// flow goes to the live lane with the most `score − new × step`, `new`
+/// the new flows the lane got in this generation; ties to the lower lane.
+/// Generation 0: no weights (the program takes its static lane).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Weights {
+    pub generation: u32,
+    /// Room per lane (any unit; the daemon's: KiB/s).
+    pub score: [u32; 4],
+    /// What each new flow takes off its lane's score.
+    pub step: [u32; 4],
+}
+
+impl Weights {
+    /// The size of a value of the map.
+    pub const SIZE: usize = 40;
+
+    /// Its bytes in the map.
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[..4].copy_from_slice(&self.generation.to_ne_bytes());
+        for l in 0..4 {
+            out[8 + 4 * l..12 + 4 * l].copy_from_slice(&self.score[l].to_ne_bytes());
+            out[24 + 4 * l..28 + 4 * l].copy_from_slice(&self.step[l].to_ne_bytes());
+        }
+        out
+    }
+
+    /// The lane the program gives a new flow among `live` (sorted, lane 0
+    /// first) after `new` new flows per lane: the same choice, for the
+    /// tests and the daemon's own reckoning.
+    pub fn choose(&self, live: &[u8], new: [u8; 4]) -> u8 {
+        let mut best: Option<(i64, u8)> = None;
+        for &l in live {
+            let i = usize::from(l.min(3));
+            let s = i64::from(self.score[i]) - i64::from(new[i]) * i64::from(self.step[i]);
+            if best.is_none_or(|(b, _)| s > b) {
+                best = Some((s, l));
+            }
+        }
+        best.map_or(0, |(_, l)| l)
+    }
+}
+
+/// The key of an armed candidate of a trial ([`TRIAL_MAP`]): the trial's
+/// token and the candidate's index, as the trial packets carry them
+/// (bytes 4 to 10 of their payload, as on the wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TrialKey {
+    pub token: u32,
+    pub index: u16,
+}
+
+impl TrialKey {
+    /// The size of a key of the map.
+    pub const SIZE: usize = 8;
+
+    /// Its bytes in the map: the token and the index as on the wire (big
+    /// endian), two zero bytes.
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[..4].copy_from_slice(&self.token.to_be_bytes());
+        out[4..6].copy_from_slice(&self.index.to_be_bytes());
+        out
+    }
+}
+
+/// What arrived of a candidate of a trial, summed over the CPUs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrialCount {
+    /// Trial packets counted (after the warm-up).
+    pub pkts: u64,
+    /// Their bytes (`skb->len` at the uplink).
+    pub bytes: u64,
+    /// When the first and the last came (ns, `CLOCK_MONOTONIC`).
+    pub first_ns: u64,
+    pub last_ns: u64,
+    /// The source port the server saw (after the client's NAT), as on the
+    /// wire turned to host order; 0: none came.
+    pub sport: u16,
+}
+
+impl TrialCount {
+    /// The size of a value of the map.
+    pub const SIZE: usize = 40;
+
+    /// The count of one CPU's copy.
+    fn from_bytes(b: &[u8]) -> Self {
+        let u64_at = |at: usize| {
+            let mut x = [0u8; 8];
+            x.copy_from_slice(&b[at..at + 8]);
+            u64::from_ne_bytes(x)
+        };
+        Self {
+            pkts: u64_at(0),
+            bytes: u64_at(8),
+            first_ns: u64_at(16),
+            last_ns: u64_at(24),
+            sport: u16::from_be_bytes([b[32], b[33]]),
+        }
+    }
+
+    /// The counts of the CPUs as one: sums, the first of the first, the
+    /// last of the last, a port seen.
+    fn merged(copies: impl IntoIterator<Item = Self>) -> Self {
+        copies.into_iter().fold(Self::default(), |a, c| Self {
+            pkts: a.pkts + c.pkts,
+            bytes: a.bytes + c.bytes,
+            first_ns: match (a.first_ns, c.first_ns) {
+                (0, x) | (x, 0) => x,
+                (x, y) => x.min(y),
+            },
+            last_ns: a.last_ns.max(c.last_ns),
+            sport: if c.sport != 0 { c.sport } else { a.sport },
+        })
+    }
+}
+
+// Fields of a weights value.
+const W_GEN: i16 = 0;
+const W_SCORE: i16 = 8;
+const W_STEP: i16 = 24;
+// Fields of a trial count.
+const T_PKTS: i16 = 0;
+const T_BYTES: i16 = 8;
+const T_FIRST: i16 = 16;
+const T_LAST: i16 = 24;
+const T_SPORT: i16 = 32;
+
+// The stack. The lane blocks run first in the program of an uplink and
+// end it where they act; where they do not, only the header they loaded
+// (with the helper, like the blocks after them) is on the stack.
+/// The headers: IP, UDP and the first 12 bytes of the payload.
+const S_HDR: i16 = -480;
+/// The socket tuple of the mux (36 bytes over IPv6).
+const S_TUP: i16 = -416;
+/// The key of a pin, of the weights, of a trial (16 bytes).
+const S_KEY: i16 = -376;
+/// The flow hash of a new flow, while the cursor is written.
+const S_HASH: i16 = -360;
+/// A value to write (into the frame or a map).
+const S_VAL: i16 = -352;
+/// The swapped addresses of a pong (32 bytes over IPv6).
+const S_ADDR: i16 = -344;
+/// The Ethernet addresses of a pong (12 bytes).
+const S_MAC: i16 = -312;
+
+/// The headers a block reads, per IP version.
+#[derive(Debug, Clone, Copy)]
+struct Fam {
+    v6: bool,
+}
+
+impl Fam {
+    /// Where the UDP header starts in what [`read`] loaded.
+    const fn udp(self) -> i16 {
+        if self.v6 { 40 } else { 20 }
+    }
+    /// The payload of UDP.
+    const fn pay(self) -> i16 {
+        self.udp() + 8
+    }
+    /// What is read: the headers and 12 bytes of payload.
+    const fn len(self) -> i32 {
+        self.pay() as i32 + 12
+    }
+    const fn proto(self) -> i16 {
+        if self.v6 { 6 } else { 9 }
+    }
+    const fn saddr(self) -> i16 {
+        if self.v6 { 8 } else { 12 }
+    }
+    const fn daddr(self) -> i16 {
+        if self.v6 { 24 } else { 16 }
+    }
+    /// The bytes of an address.
+    const fn alen(self) -> i16 {
+        if self.v6 { 16 } else { 4 }
+    }
+}
+
+/// A port as a 16-bit load of the frame gives it.
+fn port16(p: u16) -> i32 {
+    be16(p)
+}
+
+/// Two ports (source, destination) as a 32-bit load of the frame gives
+/// them.
+fn ports32(sport: u16, dport: u16) -> u64 {
+    let mut b = [0u8; 4];
+    b[..2].copy_from_slice(&sport.to_be_bytes());
+    b[2..].copy_from_slice(&dport.to_be_bytes());
+    u64::from(u32::from_ne_bytes(b))
+}
+
+/// On to `miss` unless the address at `at` of `h` is `addr` (of the family
+/// of `f`; one of the other family never matches). r2, r3 used.
+fn addr_is(a: &mut Asm, h: Bytes, at: i16, f: Fam, addr: IpAddr, miss: Label) {
+    match (addr, f.v6) {
+        (IpAddr::V4(v4), false) => {
+            h.ldx(a, Size::W, R2, at);
+            a.jmp32i(JNE, R2, u32::from_ne_bytes(v4.octets()), miss);
+        }
+        (IpAddr::V6(v6), true) => {
+            let o = v6.octets();
+            for half in 0..2 {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&o[8 * half..8 * half + 8]);
+                h.ldx(a, Size::DW, R2, at + 8 * i16::from(half == 1));
+                a.jmp64(JNE, R2, u64::from_ne_bytes(b), R3, miss);
+            }
+        }
+        _ => a.ja(miss),
+    }
+}
+
+/// The IP header of `f` that a lane block takes: UDP, no fragment with an
+/// offset (`first_too`: none at all), IPv4 without options; else on to
+/// `next`. r2 used.
+fn plain_udp(a: &mut Asm, h: Bytes, f: Fam, first_too: bool, next: Label) {
+    h.ldx(a, Size::B, R2, f.proto());
+    a.jmpi(JNE, R2, PROTO_UDP, next);
+    if !f.v6 {
+        h.ldx(a, Size::B, R2, 0);
+        a.jmpi(JNE, R2, 0x45, next);
+        h.ldx(a, Size::H, R2, 6);
+        let mask = if first_too { 0x3fff } else { 0x1fff };
+        a.alui(AND, R2, be16(mask));
+        a.jmpi(JNE, R2, 0, next);
+    }
+}
+
+/// `bpf_l4_csum_replace` of the UDP checksum (at `check`, from the start of
+/// the frame) for a field of `size` bytes from r3 to r4; on to `drop` where
+/// it fails. r0 to r5 used.
+fn csum(a: &mut Asm, check: i32, size: i32, drop: Label) {
+    a.mov(R1, R6);
+    a.movi(R2, check);
+    a.movi(R5, BPF_F_MARK_MANGLED_0 | size);
+    a.call(L4_CSUM_REPLACE);
+    a.jmpi(JNE, R0, 0, drop);
+}
+
+/// `bpf_skb_store_bytes` of `len` bytes from the stack at `from` to `at`
+/// of the frame (flags 0: `skb->csum` stays, see the module doc); on to
+/// `drop` where it fails. r0 to r5 used.
+fn store(a: &mut Asm, at: i32, from: i16, len: i32, drop: Label) {
+    a.mov(R1, R6);
+    a.movi(R2, at);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(from));
+    a.movi(R4, len);
+    a.movi(R5, 0);
+    a.call(SKB_STORE_BYTES);
+    a.jmpi(JNE, R0, 0, drop);
+}
+
+/// Rewrites the field of `size` bytes (2 or 4) at `at` of the frame from
+/// the value in r7 to that in r8 (both as a load of the frame gives
+/// them), the UDP checksum at `check` with it. r0 to r5 used.
+fn rewrite(a: &mut Asm, at: i32, check: i32, size: i32, drop: Label) {
+    a.mov(R3, R7);
+    a.mov(R4, R8);
+    csum(a, check, size, drop);
+    a.stx(Size::DW, R10, S_VAL, R8);
+    store(a, at, S_VAL, size, drop);
+}
+
+/// The program goes on with the frame as it is now (nothing else of the
+/// program looks at it).
+fn pass(a: &mut Asm) {
+    a.movi(R0, TC_ACT_UNSPEC);
+    a.exit();
+}
+
+// --- The steering ------------------------------------------------------------
+
+/// The block of the egress of a network's WireGuard device: each new flow
+/// to a peer with lanes (UDP of IPv4 to the inner port of VXLAN, no
+/// fragment) is pinned to one of its live lanes ([`Steer`]), every later
+/// packet goes where its pin says (one hash read and one lookup); a lane
+/// other than 0 by a redirect to its device. Everything else, and a flow
+/// on lane 0, on to `next`.
+pub(super) fn emit_steer(a: &mut Asm, access: Access, steer: &Steer, next: Label) {
+    if steer.peers.is_empty() {
+        return;
+    }
+    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JNE, R2, be16(0x0800), next);
+    let h = read(a, access, (0, 28), S_HDR, R5, next);
+    plain_udp(a, h, Fam { v6: false }, true, next);
+    h.ldx(a, Size::H, R2, 22);
+    a.jmpi(JNE, R2, port16(steer.port), next);
+    h.ldx(a, Size::W, R9, 16);
+    let labels: Vec<Label> = steer.peers.iter().map(|_| a.label()).collect();
+    for (p, l) in steer.peers.iter().zip(&labels) {
+        a.jmp32i(JEQ, R9, u32::from_ne_bytes(p.inner.octets()), *l);
+    }
+    a.ja(next);
+    for (p, l) in steer.peers.iter().zip(labels) {
+        a.bind(l);
+        steer_peer(a, p, next);
+    }
+}
+
+/// The lanes a new flow of `p` may take, lane 0 first.
+fn live(p: &SteerPeer) -> Vec<u8> {
+    let mut out = vec![0u8];
+    out.extend(
+        p.lanes
+            .iter()
+            .map(|(l, _)| *l)
+            .filter(|l| (1..4).contains(l)),
+    );
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The steering of one peer, r9 its inner address (as on the wire).
+fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
+    let live = live(p);
+    let first = if live.contains(&p.first) { p.first } else { 0 };
+    let send: Vec<(u8, Label)> = live.iter().map(|l| (*l, a.label())).collect();
+    let fresh = a.label();
+    // The key: the device, the peer, the flow hash (never 0: that is the
+    // cursor).
+    a.mov(R1, R6);
+    a.call(GET_HASH_RECALC);
+    let hashed = a.label();
+    a.jmpi(JNE, R0, 0, hashed);
+    a.alui(ADD, R0, 1);
+    a.bind(hashed);
+    a.zext32(R0);
+    a.stx(Size::DW, R10, S_KEY + 8, R0);
+    a.ldx(Size::W, R2, R6, SKB_IFINDEX);
+    a.mov(R3, R9);
+    a.alui(LSH, R3, 32);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_KEY, R2);
+    lookup(a, MAP_LANES, S_KEY);
+    a.jmpi(JEQ, R0, 0, fresh);
+    a.ldx(Size::W, R7, R0, 0);
+    to_lane(a, &send, fresh);
+
+    // A new flow (or one whose lane is no longer live).
+    a.bind(fresh);
+    let pin = a.label();
+    let counted = a.label();
+    let write = a.label();
+    a.ldx(Size::DW, R2, R10, S_KEY + 8);
+    a.stx(Size::DW, R10, S_HASH, R2);
+    a.sti(Size::DW, R10, S_KEY + 8, 0);
+    a.movi(R7, i32::from(first));
+    if live.len() > 1 {
+        lookup(a, MAP_LANE_W, S_KEY);
+        a.jmpi(JEQ, R0, 0, pin);
+        a.mov(R8, R0);
+        a.ldx(Size::W, R2, R8, W_GEN);
+        a.jmpi(JEQ, R2, 0, pin);
+        // The new flows of this generation (from the cursor).
+        lookup(a, MAP_LANES, S_KEY);
+        a.movi(R9, 0);
+        a.jmpi(JEQ, R0, 0, counted);
+        a.ldx(Size::DW, R2, R0, 0);
+        a.ldx(Size::W, R3, R8, W_GEN);
+        a.mov(R4, R2);
+        a.zext32(R4);
+        a.jmp(JNE, R4, R3, counted);
+        a.mov(R9, R2);
+        a.alui(RSH, R9, 32);
+        a.bind(counted);
+        // The lane with the most score less its steps (ties: the lower).
+        for (i, l) in live.iter().enumerate() {
+            let at = i16::from(*l) * 4;
+            a.ldx(Size::W, R2, R8, W_SCORE + at);
+            a.mov(R3, R9);
+            if *l > 0 {
+                a.alui(RSH, R3, i32::from(*l) * 8);
+            }
+            a.alui(AND, R3, 0xff);
+            a.ldx(Size::W, R4, R8, W_STEP + at);
+            a.alu(MUL, R3, R4);
+            a.alu(SUB, R2, R3);
+            if i == 0 {
+                a.mov(R5, R2);
+                a.movi(R7, i32::from(*l));
+            } else {
+                let worse = a.label();
+                a.jmp(JSLE, R2, R5, worse);
+                a.mov(R5, R2);
+                a.movi(R7, i32::from(*l));
+                a.bind(worse);
+            }
+        }
+        // One more new flow on it (at most 255).
+        for l in &live {
+            let other = a.label();
+            a.jmpi(JNE, R7, i32::from(*l), other);
+            a.mov(R2, R9);
+            if *l > 0 {
+                a.alui(RSH, R2, i32::from(*l) * 8);
+            }
+            a.alui(AND, R2, 0xff);
+            a.jmpi(JEQ, R2, 0xff, write);
+            a.alui(ADD, R9, 1 << (8 * i32::from(*l)));
+            a.ja(write);
+            a.bind(other);
+        }
+        a.bind(write);
+        a.ldx(Size::W, R2, R8, W_GEN);
+        a.alui(LSH, R9, 32);
+        a.alu(OR, R2, R9);
+        a.stx(Size::DW, R10, S_VAL, R2);
+        update(a, MAP_LANES, S_KEY, S_VAL);
+    }
+    // The pin.
+    a.bind(pin);
+    a.ldx(Size::DW, R2, R10, S_HASH);
+    a.stx(Size::DW, R10, S_KEY + 8, R2);
+    a.stx(Size::DW, R10, S_VAL, R7);
+    update(a, MAP_LANES, S_KEY, S_VAL);
+    let lost = a.label();
+    to_lane(a, &send, lost);
+    a.bind(lost);
+    a.ja(next);
+    // Out through its lane.
+    for (l, label) in send {
+        a.bind(label);
+        if l == 0 {
+            a.ja(next);
+        } else if let Some((_, ifindex)) = p.lanes.iter().find(|(x, _)| *x == l) {
+            a.movi(R1, i32::try_from(*ifindex).unwrap_or(0));
+            a.movi(R2, TO_EGRESS);
+            a.call(REDIRECT);
+            a.exit();
+        }
+    }
+}
+
+/// On to the label of the lane in r7 among `send`, else to `other`.
+fn to_lane(a: &mut Asm, send: &[(u8, Label)], other: Label) {
+    for (l, label) in send {
+        a.jmpi(JEQ, R7, i32::from(*l), *label);
+    }
+    a.ja(other);
+}
+
+/// r0 = the value of `map` at the key on the stack at `key`. r0 to r5 used.
+fn lookup(a: &mut Asm, map: i32, key: i16) {
+    a.ld_map_fd(R1, map);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(key));
+    a.call(MAP_LOOKUP_ELEM);
+}
+
+/// The value at `value` for the key at `key` into `map` (`BPF_ANY`). r0 to
+/// r5 used.
+fn update(a: &mut Asm, map: i32, key: i16, value: i16) {
+    a.ld_map_fd(R1, map);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(key));
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(value));
+    a.movi(R4, 0);
+    a.call(MAP_UPDATE_ELEM);
+}
+
+/// The program of the ingress of a lane device: everything to the ingress
+/// of the network's device (`base`, its ifindex).
+pub(super) fn emit_to_base(a: &mut Asm, base: u32) {
+    a.movi(R1, i32::try_from(base).unwrap_or(0));
+    a.movi(R2, BPF_F_INGRESS);
+    a.call(REDIRECT);
+    a.exit();
+}
+
+// --- The uplinks ---------------------------------------------------------------
+
+/// The blocks of the lanes on the ingress of an uplink: the mux of the
+/// networks this box is the lane server of (with the trial counts and the
+/// pings), the unmark of the tunnels it is the lane client of. On to
+/// `next` with every packet they do not act on; a marked packet that no
+/// lane here takes is dropped (and counted where `count`).
+pub(super) fn emit_ingress(
+    a: &mut Asm,
+    access: Access,
+    lanes: &UplinkLanes,
+    count: bool,
+    next: Label,
+    drop: Label,
+) {
+    if lanes.serve.is_empty() && lanes.peers.is_empty() {
+        return;
+    }
+    let off = if lanes.l3 { 0 } else { ETH };
+    let v6 = lanes.v6.then(|| a.label());
+    let shot = a.label();
+    a.ldx(Size::W, R2, R6, SKB_PKT_TYPE);
+    a.jmpi(JEQ, R2, PACKET_OTHERHOST, next);
+    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JNE, R2, be16(0x0800), v6.unwrap_or(next));
+    ingress_of(a, access, lanes, Fam { v6: false }, off, next, shot);
+    if let Some(v6) = v6 {
+        a.bind(v6);
+        a.jmpi(JNE, R2, be16(0x86dd), next);
+        ingress_of(a, access, lanes, Fam { v6: true }, off, next, shot);
+    }
+    if a.is_used(shot) {
+        a.bind(shot);
+        if count {
+            super::hookgen::count(a, Count::LaneDrop);
+        }
+        a.ja(drop);
+    }
+}
+
+/// [`emit_ingress`] of one IP version.
+fn ingress_of(
+    a: &mut Asm,
+    access: Access,
+    lanes: &UplinkLanes,
+    f: Fam,
+    off: i32,
+    next: Label,
+    shot: Label,
+) {
+    let h = read(a, access, (off, f.len()), S_HDR, R5, next);
+    plain_udp(a, h, f, false, next);
+    let unmark = a.label();
+    if !lanes.serve.is_empty() {
+        let serve: Vec<(&LaneServe, Label)> = lanes.serve.iter().map(|s| (s, a.label())).collect();
+        h.ldx(a, Size::H, R2, f.udp() + 2);
+        for (s, l) in &serve {
+            a.jmpi(JEQ, R2, port16(s.port), *l);
+        }
+        a.ja(unmark);
+        for (s, l) in serve {
+            a.bind(l);
+            mux(a, h, f, off, s, next, shot);
+        }
+    }
+    a.bind(unmark);
+    for p in lanes.peers.iter().filter(|p| p.server.is_ipv6() == f.v6) {
+        let other = a.label();
+        unmark_peer(a, h, f, off, p, other, shot);
+        a.bind(other);
+    }
+    a.ja(next);
+}
+
+/// The mux of one network: a packet to its WireGuard port `s.port`.
+fn mux(a: &mut Asm, h: Bytes, f: Fam, off: i32, s: &LaneServe, next: Label, shot: Label) {
+    let trial = a.label();
+    let ping = a.label();
+    if !f.v6 {
+        // A first fragment too (more fragments follow).
+        h.ldx(a, Size::H, R2, 6);
+        a.alui(AND, R2, be16(0x2000));
+        a.jmpi(JNE, R2, 0, next);
+    }
+    h.ldx(a, Size::B, R3, f.pay() + 1);
+    a.mov(R2, R3);
+    a.alui(AND, R2, 0xf0);
+    a.jmpi(JNE, R2, i32::from(MARK), next);
+    h.ldx(a, Size::B, R2, f.pay());
+    a.jmpi(JEQ, R2, i32::from(TRIAL), trial);
+    a.jmpi(JEQ, R2, i32::from(PING), ping);
+    a.jmpi(JEQ, R2, i32::from(WARMUP), shot);
+    a.alui(SUB, R2, 1);
+    a.jmpi(JGT, R2, 3, next);
+    a.alui(AND, R3, 0x0f);
+    let lanes: Vec<(u16, Label)> = s.lanes.iter().map(|p| (*p, a.label())).collect();
+    for (i, (_, l)) in lanes.iter().enumerate() {
+        a.jmpi(JEQ, R3, i32::try_from(i + 1).unwrap_or(0), *l);
+    }
+    a.ja(shot);
+    for (port, l) in lanes {
+        a.bind(l);
+        assign(a, h, f, off, port, shot);
+    }
+    a.bind(trial);
+    count_trial(a, h, f);
+    a.bind(ping);
+    reflect(a, h, f, off, shot);
+}
+
+/// A marked message of the lane whose device listens on `port`: the mark
+/// cleared, the packet to that device's socket.
+fn assign(a: &mut Asm, h: Bytes, f: Fam, off: i32, port: u16, shot: Label) {
+    // The tuple of the socket, from the packet's addresses and source port
+    // (before any helper: the bytes may be in the frame).
+    let alen = f.alen();
+    if f.v6 {
+        for at in (0..2 * alen).step_by(8) {
+            h.ldx(a, Size::DW, R2, f.saddr() + at);
+            a.stx(Size::DW, R10, S_TUP + at, R2);
+        }
+    } else {
+        addr_pair(a, h, f.saddr(), f.daddr());
+        a.stx(Size::DW, R10, S_TUP, R2);
+    }
+    h.ldx(a, Size::H, R2, f.udp());
+    a.ld_imm64(R3, ports32(0, port) & 0xffff_0000);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_TUP + 2 * alen, R2);
+    // The mark cleared: the checksum, then the bytes.
+    h.ldx(a, Size::H, R7, f.pay());
+    a.mov(R8, R7);
+    a.alui(AND, R8, 0xff);
+    let pay = off + i32::from(f.pay());
+    rewrite(a, pay, off + i32::from(f.udp()) + 6, 2, shot);
+    // The socket of the lane's device, then the packet to it.
+    a.mov(R1, R6);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_TUP));
+    a.movi(R3, i32::from(2 * alen + 4));
+    a.movi(R4, CURRENT_NETNS);
+    a.movi(R5, 0);
+    a.call(SK_LOOKUP_UDP);
+    a.jmpi(JEQ, R0, 0, shot);
+    a.mov(R7, R0);
+    a.mov(R1, R6);
+    a.mov(R2, R7);
+    a.movi(R3, 0);
+    a.call(SK_ASSIGN);
+    a.mov(R8, R0);
+    a.mov(R1, R7);
+    a.call(SK_RELEASE);
+    a.jmpi(JNE, R8, 0, shot);
+    pass(a);
+}
+
+/// The IPv4 addresses at `first` and `second` of `h` into r2 as 8 bytes
+/// in that order (two loads of 4: the address of the source is not 8-byte
+/// aligned in the copy on the stack, and the verifier refuses such a load
+/// there). r3 used.
+fn addr_pair(a: &mut Asm, h: Bytes, first: i16, second: i16) {
+    h.ldx(a, Size::W, R2, first);
+    h.ldx(a, Size::W, R3, second);
+    a.alui(LSH, R3, 32);
+    a.alu(OR, R2, R3);
+}
+
+/// The trial key of a trial packet or ping onto the stack at [`S_KEY`]:
+/// token and index as on the wire, two zero bytes. r2, r3 used.
+fn trial_key(a: &mut Asm, h: Bytes, f: Fam) {
+    h.ldx(a, Size::W, R2, f.pay() + 4);
+    h.ldx(a, Size::H, R3, f.pay() + 8);
+    a.alui(LSH, R3, 32);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_KEY, R2);
+}
+
+/// A trial packet: counted into this CPU's copy of its armed entry, and
+/// dropped either way.
+fn count_trial(a: &mut Asm, h: Bytes, f: Fam) {
+    let drop = a.label();
+    trial_key(a, h, f);
+    h.ldx(a, Size::H, R9, f.udp());
+    a.ldx(Size::W, R8, R6, SKB_LEN);
+    lookup(a, MAP_LANE_TRIAL, S_KEY);
+    a.jmpi(JEQ, R0, 0, drop);
+    a.mov(R7, R0);
+    a.ldx(Size::DW, R2, R7, T_PKTS);
+    a.alui(ADD, R2, 1);
+    a.stx(Size::DW, R7, T_PKTS, R2);
+    a.ldx(Size::DW, R2, R7, T_BYTES);
+    a.alu(ADD, R2, R8);
+    a.stx(Size::DW, R7, T_BYTES, R2);
+    a.stx(Size::H, R7, T_SPORT, R9);
+    a.call(KTIME_GET_NS);
+    a.stx(Size::DW, R7, T_LAST, R0);
+    a.ldx(Size::DW, R2, R7, T_FIRST);
+    a.jmpi(JNE, R2, 0, drop);
+    a.stx(Size::DW, R7, T_FIRST, R0);
+    a.bind(drop);
+    a.movi(R0, TC_ACT_SHOT);
+    a.exit();
+}
+
+/// A ping of an armed candidate: sent back out of the same uplink as a
+/// pong, addresses, ports (and Ethernet addresses) swapped. One of no
+/// armed candidate is dropped.
+fn reflect(a: &mut Asm, h: Bytes, f: Fam, off: i32, shot: Label) {
+    trial_key(a, h, f);
+    // Everything from the frame first: the addresses swapped onto the
+    // stack, the ports swapped into r8, the type word into r7.
+    let alen = f.alen();
+    if f.v6 {
+        for (from, to) in [(0, 16), (8, 24), (16, 0), (24, 8)] {
+            h.ldx(a, Size::DW, R2, f.saddr() + from);
+            a.stx(Size::DW, R10, S_ADDR + to, R2);
+        }
+    } else {
+        addr_pair(a, h, f.daddr(), f.saddr());
+        a.stx(Size::DW, R10, S_ADDR, R2);
+    }
+    h.ldx(a, Size::W, R8, f.udp());
+    a.mov(R2, R8);
+    a.alu32i(RSH, R2, 16);
+    a.alu32i(LSH, R8, 16);
+    a.alu32(OR, R8, R2);
+    h.ldx(a, Size::H, R7, f.pay());
+    lookup(a, MAP_LANE_TRIAL, S_KEY);
+    a.jmpi(JEQ, R0, 0, shot);
+    store(
+        a,
+        off + i32::from(f.saddr()),
+        S_ADDR,
+        i32::from(2 * alen),
+        shot,
+    );
+    a.stx(Size::DW, R10, S_VAL, R8);
+    store(a, off + i32::from(f.udp()), S_VAL, 4, shot);
+    // The type: ping to pong.
+    a.mov(R8, R7);
+    a.alui(AND, R8, 0xff00);
+    a.alui(OR, R8, i32::from(PONG));
+    rewrite(
+        a,
+        off + i32::from(f.pay()),
+        off + i32::from(f.udp()) + 6,
+        2,
+        shot,
+    );
+    if off != 0 {
+        load_bytes(a, 0, 12, S_MAC, shot);
+        store(a, 0, S_MAC + 6, 6, shot);
+        store(a, 6, S_MAC, 6, shot);
+    }
+    a.ldx(Size::W, R1, R6, SKB_IFINDEX);
+    a.movi(R2, TO_EGRESS);
+    a.call(REDIRECT);
+    a.exit();
+}
+
+/// The unmark of the tunnel to `p`: a reply from its WireGuard port to a
+/// lane's port on the wire. On to `other` with anything else.
+fn unmark_peer(a: &mut Asm, h: Bytes, f: Fam, off: i32, p: &LanePeer, other: Label, shot: Label) {
+    addr_is(a, h, f.saddr(), f, p.server, other);
+    h.ldx(a, Size::H, R2, f.udp());
+    a.jmpi(JNE, R2, port16(p.port), other);
+    h.ldx(a, Size::H, R2, f.udp() + 2);
+    let mut hits = Vec::new();
+    for w in &p.lanes {
+        let l = a.label();
+        a.jmpi(JEQ, R2, port16(w.wire), l);
+        if let Some(old) = w.old {
+            a.jmpi(JEQ, R2, port16(old), l);
+        }
+        hits.push((w, l));
+    }
+    a.ja(other);
+    for (w, l) in hits {
+        a.bind(l);
+        h.ldx(a, Size::W, R7, f.udp());
+        a.ld_imm64(R8, ports32(w.remote, w.local));
+        rewrite(
+            a,
+            off + i32::from(f.udp()),
+            off + i32::from(f.udp()) + 6,
+            4,
+            shot,
+        );
+        pass(a);
+    }
+}
+
+/// The blocks of the lanes on the egress of an uplink: the mark of the
+/// tunnels this box is the lane client of, then the unmux of the networks
+/// it is the lane server of. On to `next` with everything else.
+pub(super) fn emit_egress(
+    a: &mut Asm,
+    access: Access,
+    lanes: &UplinkLanes,
+    next: Label,
+    drop: Label,
+) {
+    if lanes.serve.is_empty() && lanes.peers.is_empty() {
+        return;
+    }
+    let off = if lanes.l3 { 0 } else { ETH };
+    let v6 = lanes.v6.then(|| a.label());
+    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JNE, R2, be16(0x0800), v6.unwrap_or(next));
+    egress_of(a, access, lanes, Fam { v6: false }, off, next, drop);
+    if let Some(v6) = v6 {
+        a.bind(v6);
+        a.jmpi(JNE, R2, be16(0x86dd), next);
+        egress_of(a, access, lanes, Fam { v6: true }, off, next, drop);
+    }
+}
+
+/// [`emit_egress`] of one IP version.
+fn egress_of(
+    a: &mut Asm,
+    access: Access,
+    lanes: &UplinkLanes,
+    f: Fam,
+    off: i32,
+    next: Label,
+    drop: Label,
+) {
+    let h = read(a, access, (off, f.len()), S_HDR, R5, next);
+    plain_udp(a, h, f, false, next);
+    let udp = off + i32::from(f.udp());
+    for p in lanes.peers.iter().filter(|p| p.server.is_ipv6() == f.v6) {
+        let other = a.label();
+        addr_is(a, h, f.daddr(), f, p.server, other);
+        h.ldx(a, Size::H, R2, f.udp());
+        let mut hits = Vec::new();
+        for w in &p.lanes {
+            let l = a.label();
+            a.jmpi(JEQ, R2, port16(w.local), l);
+            hits.push((w, l));
+        }
+        a.ja(other);
+        for (w, l) in hits {
+            a.bind(l);
+            // Never marked twice.
+            h.ldx(a, Size::H, R9, f.pay());
+            a.mov(R2, R9);
+            a.alui(RSH, R2, 8);
+            a.jmpi(JNE, R2, 0, drop);
+            h.ldx(a, Size::W, R7, f.udp());
+            a.ld_imm64(R8, ports32(w.wire, p.port));
+            rewrite(a, udp, udp + 6, 4, drop);
+            a.mov(R7, R9);
+            a.mov(R8, R9);
+            a.alui(OR, R8, i32::from(MARK | w.lane) << 8);
+            rewrite(a, udp + 8, udp + 6, 2, drop);
+            pass(a);
+        }
+        a.bind(other);
+    }
+    if !lanes.serve.is_empty() {
+        h.ldx(a, Size::H, R2, f.udp());
+        let mut hits = Vec::new();
+        for s in &lanes.serve {
+            let l = a.label();
+            for port in &s.lanes {
+                a.jmpi(JEQ, R2, port16(*port), l);
+            }
+            hits.push((s, l));
+        }
+        a.ja(next);
+        for (s, l) in hits {
+            a.bind(l);
+            h.ldx(a, Size::H, R7, f.udp());
+            a.movi(R8, port16(s.port));
+            rewrite(a, udp, udp + 6, 2, drop);
+            pass(a);
+        }
+    } else {
+        a.ja(next);
+    }
+}
+
+// --- The maps of the daemon ------------------------------------------------------
+
+/// The descriptors of the maps of the lanes, for [`super::hookgen::load`].
+#[derive(Debug, Clone, Copy)]
+pub struct LaneFds<'a> {
+    pub pins: std::os::fd::BorrowedFd<'a>,
+    pub weights: std::os::fd::BorrowedFd<'a>,
+    pub trials: std::os::fd::BorrowedFd<'a>,
+}
+
+/// The maps of the lanes of this process: made once (at the first program
+/// of a lane), kept while it runs, never pinned (as those of the pacer,
+/// [`super::pacer::kernel_maps`]).
+#[derive(Debug)]
+pub struct LaneMaps {
+    pins: Map,
+    weights: Map,
+    trials: Map,
+}
+
+impl LaneMaps {
+    /// Makes them.
+    pub fn create() -> Result<Self, String> {
+        Ok(Self {
+            pins: Map::lru_hash(PINS_MAP, PIN_KEY_SIZE, PIN_VALUE_SIZE, PINS_MAP_SIZE)?,
+            weights: Map::hash(WEIGHTS_MAP, 8, Weights::SIZE as u32, WEIGHTS_MAP_SIZE)?,
+            trials: Map::percpu_hash(
+                TRIAL_MAP,
+                TrialKey::SIZE as u32,
+                TrialCount::SIZE as u32,
+                TRIAL_MAP_SIZE,
+            )?,
+        })
+    }
+
+    /// Their descriptors.
+    pub fn fds(&self) -> LaneFds<'_> {
+        LaneFds {
+            pins: self.pins.fd(),
+            weights: self.weights.fd(),
+            trials: self.trials.fd(),
+        }
+    }
+
+    /// The key of the weights of the tunnel to `peer` through the network's
+    /// device `ifindex`.
+    fn weights_key(ifindex: u32, peer: Ipv4Addr) -> [u8; 8] {
+        let mut k = [0u8; 8];
+        k[..4].copy_from_slice(&ifindex.to_ne_bytes());
+        k[4..].copy_from_slice(&peer.octets());
+        k
+    }
+
+    /// Sets the weights of the lanes of the tunnel to `peer` (its inner
+    /// address) through the network's device `ifindex`.
+    pub fn set_weights(&self, ifindex: u32, peer: Ipv4Addr, w: &Weights) -> Result<(), String> {
+        self.weights
+            .update(&Self::weights_key(ifindex, peer), &w.to_bytes())
+            .map_err(|e| format!("{WEIGHTS_MAP}: {e}"))
+    }
+
+    /// Removes them (the tunnel has no lanes any more).
+    pub fn forget_weights(&self, ifindex: u32, peer: Ipv4Addr) -> Result<(), String> {
+        self.weights
+            .delete(&Self::weights_key(ifindex, peer))
+            .map_err(|e| format!("{WEIGHTS_MAP}: {e}"))
+    }
+
+    /// The pins of the flows (and the cursors, hash 0), with their lane.
+    pub fn pins(&self) -> Result<Vec<(PinKey, u32)>, String> {
+        Ok(self
+            .pins
+            .lookup_batch()
+            .map_err(|e| format!("{PINS_MAP}: {e}"))?
+            .iter()
+            .filter_map(|(k, v)| {
+                let key = PinKey::from_bytes(k)?;
+                let lane = u32::from_ne_bytes(v.get(..4)?.try_into().ok()?);
+                Some((key, lane))
+            })
+            .collect())
+    }
+
+    /// Arms a candidate of a trial: its packets are counted, its pings
+    /// reflected.
+    pub fn arm(&self, key: TrialKey) -> Result<(), String> {
+        let zeros = vec![0u8; self.trials.value_len()];
+        self.trials
+            .update(&key.to_bytes(), &zeros)
+            .map_err(|e| format!("{TRIAL_MAP}: {e}"))
+    }
+
+    /// What arrived of an armed candidate.
+    pub fn trial(&self, key: TrialKey) -> Result<Option<TrialCount>, String> {
+        match self.trials.lookup(&key.to_bytes()) {
+            Ok(None) => Ok(None),
+            Ok(Some(_)) => Ok(Some(TrialCount::merged(
+                self.trials
+                    .per_cpu(&key.to_bytes())
+                    .map_err(|e| format!("{TRIAL_MAP}: {e}"))?
+                    .iter()
+                    .map(|b| TrialCount::from_bytes(b)),
+            ))),
+            Err(e) => Err(format!("{TRIAL_MAP}: {e}")),
+        }
+    }
+
+    /// Disarms a candidate.
+    pub fn disarm(&self, key: TrialKey) -> Result<(), String> {
+        self.trials
+            .delete(&key.to_bytes())
+            .map_err(|e| format!("{TRIAL_MAP}: {e}"))
+    }
+}
+
+/// The maps of the lanes of this process, made at the first call (an error
+/// is kept: the kernel takes no programs of lanes then).
+pub fn kernel_maps() -> Result<Arc<LaneMaps>, String> {
+    static MAPS: OnceLock<Result<Arc<LaneMaps>, String>> = OnceLock::new();
+    MAPS.get_or_init(|| LaneMaps::create().map(Arc::new))
+        .clone()
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

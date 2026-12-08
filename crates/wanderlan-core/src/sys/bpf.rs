@@ -136,6 +136,13 @@ pub(super) const MAP_TUN_CTL: i32 = 7;
 pub(super) const MAP_TUN_STAT: i32 = 9;
 pub(super) const MAP_TUN_ZEROS: i32 = 13;
 pub(super) const MAP_TUN_STATE: i32 = 14;
+/// The maps of the WireGuard lanes ([`super::lanes`]): the pins of the
+/// flows ([`super::lanes::PINS_MAP`]), the counts of the port trials
+/// ([`super::lanes::TRIAL_MAP`]), the weights of the lanes
+/// ([`super::lanes::WEIGHTS_MAP`]).
+pub(super) const MAP_LANES: i32 = 15;
+pub(super) const MAP_LANE_TRIAL: i32 = 16;
+pub(super) const MAP_LANE_W: i32 = 17;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -946,7 +953,7 @@ impl Map {
 
     /// The bytes the kernel copies for the value of a key: of a map with a
     /// value per CPU those of every possible CPU, each padded to 8 bytes.
-    fn value_len(&self) -> usize {
+    pub(super) fn value_len(&self) -> usize {
         match self.cpus {
             Some(cpus) => cpus * self.value_size.next_multiple_of(8),
             None => self.value_size,

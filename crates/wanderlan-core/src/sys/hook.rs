@@ -125,6 +125,92 @@ pub struct HookSpec {
     /// nothing decided it). Not in the name: the code, and with it the
     /// hash, differs where the program paces.
     pub stamp: Stamp,
+    /// The steering of the flows of the tunnels with WireGuard lanes to
+    /// their lanes (outgoing frames of a network's WireGuard device,
+    /// [`super::lanes`]).
+    pub steer: Option<Steer>,
+    /// Everything to the ingress of the network's WireGuard device with
+    /// this index (incoming frames of a lane device, [`super::lanes`]).
+    pub to_base: Option<u32>,
+    /// The lanes on an uplink: marked, unmarked, muxed and unmuxed
+    /// (both directions of every uplink of a box with lanes,
+    /// [`super::lanes`]).
+    pub lanes: Option<UplinkLanes>,
+}
+
+/// Where the steering of a network's WireGuard device sends the flows of
+/// the tunnels with lanes ([`super::lanes::emit_steer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Steer {
+    /// The UDP port of the VXLAN tunnels inside (only their packets are
+    /// steered; the box's other traffic to a peer stays on lane 0).
+    pub port: u16,
+    /// The tunnels with live lanes, by the inner address of the peer.
+    pub peers: Vec<SteerPeer>,
+}
+
+/// A tunnel whose flows are steered to its lanes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteerPeer {
+    /// The inner address of the peer (where the flows go).
+    pub inner: std::net::Ipv4Addr,
+    /// Its live lanes beyond 0, with the index of their device.
+    pub lanes: Vec<(u8, u32)>,
+    /// The lane a new flow takes where the daemon wrote no weights (one of
+    /// `lanes`, or 0).
+    pub first: u8,
+}
+
+/// What the programs of an uplink do for the WireGuard lanes
+/// ([`super::lanes::emit_ingress`], [`super::lanes::emit_egress`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UplinkLanes {
+    /// The interface carries IP packets without an Ethernet header (see
+    /// [`Learn::l3`]).
+    pub l3: bool,
+    /// The blocks look at IPv6 packets too.
+    pub v6: bool,
+    /// The networks this box is the lane server of, sorted by port.
+    pub serve: Vec<LaneServe>,
+    /// The tunnels this box is the lane client of.
+    pub peers: Vec<LanePeer>,
+}
+
+/// A network this box is the lane server of: its WireGuard port, where
+/// every lane of its tunnels arrives, and the ports of its lane devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneServe {
+    /// The WireGuard port (on the wire and on the box).
+    pub port: u16,
+    /// The port of the device of lane 1, 2, ... on the box.
+    pub lanes: Vec<u16>,
+}
+
+/// A tunnel this box is the lane client of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanePeer {
+    /// Where the server is (the address its WireGuard packets come from).
+    pub server: IpAddr,
+    /// Its WireGuard port.
+    pub port: u16,
+    /// The lanes with a port on the wire.
+    pub lanes: Vec<LaneWire>,
+}
+
+/// A lane of a tunnel this box is the lane client of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneWire {
+    /// The lane (1 on).
+    pub lane: u8,
+    /// The port of this box's lane device.
+    pub local: u16,
+    /// The port of the server's lane device (the endpoint of the lane's
+    /// peer).
+    pub remote: u16,
+    /// The source port on the wire.
+    pub wire: u16,
+    /// The port before a re-roll, whose replies are still taken.
+    pub old: Option<u16>,
 }
 
 /// What the block that learns the devices needs to know of its interface
@@ -355,6 +441,9 @@ pub enum Count {
     /// A broadcast or multicast frame of this VLAN beyond its limit
     /// (outgoing frames of a tunnel, [`super::storm`]).
     StormDrop(u16),
+    /// A marked packet of a WireGuard lane that no lane here took
+    /// (incoming frames of an uplink, [`super::lanes`]).
+    LaneDrop,
 }
 
 impl Count {
@@ -367,6 +456,7 @@ impl Count {
             Self::MappedDropIn => 3,
             Self::MappedDropOut => 4,
             Self::StormDrop(vid) => 5 | u32::from(vid) << 16,
+            Self::LaneDrop => 6,
         }
     }
 
@@ -380,6 +470,7 @@ impl Count {
             Self::PacketTooBig,
             Self::MappedDropIn,
             Self::MappedDropOut,
+            Self::LaneDrop,
         ]
         .into_iter()
         .find(|c| c.code() == kind)
@@ -518,6 +609,9 @@ impl HookSpec {
             neigh: None,
             pacer: false,
             stamp: Stamp::decided(),
+            steer: None,
+            to_base: None,
+            lanes: None,
         }
     }
 
@@ -550,6 +644,12 @@ impl HookSpec {
             && self.prio.is_empty()
             && self.neigh.is_none()
             && !self.pacer
+            && self.steer.as_ref().is_none_or(|s| s.peers.is_empty())
+            && self.to_base.is_none()
+            && self
+                .lanes
+                .as_ref()
+                .is_none_or(|l| l.serve.is_empty() && l.peers.is_empty())
     }
 
     /// The hash identifying the program: FNV-1a over the direction, what
@@ -682,6 +782,34 @@ impl HookSpec {
         }
         if self.neigh.is_some() {
             rest.push("neigh".into());
+        }
+        if let Some(steer) = &self.steer {
+            let lanes: Vec<String> = steer
+                .peers
+                .iter()
+                .map(|p| {
+                    let l: Vec<String> = p.lanes.iter().map(|(l, _)| l.to_string()).collect();
+                    format!("{}:{}", p.inner, l.join("+"))
+                })
+                .collect();
+            rest.push(format!("steer={}", lanes.join(",")));
+        }
+        if let Some(base) = self.to_base {
+            rest.push(format!("base={base}"));
+        }
+        if let Some(lanes) = &self.lanes {
+            if !lanes.serve.is_empty() {
+                let ports: Vec<String> = lanes.serve.iter().map(|s| s.port.to_string()).collect();
+                rest.push(format!("mux={}", ports.join(",")));
+            }
+            if !lanes.peers.is_empty() {
+                let wire: Vec<String> = lanes
+                    .peers
+                    .iter()
+                    .flat_map(|p| p.lanes.iter().map(|w| w.wire.to_string()))
+                    .collect();
+                rest.push(format!("mark={}", wire.join(",")));
+            }
         }
         let mut tokens = Vec::new();
         if !self.vlan.is_empty() {
