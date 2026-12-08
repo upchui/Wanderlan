@@ -402,6 +402,12 @@ pub struct Runtime {
     /// and DHCP names of the devices for the MAC table
     /// ([`crate::sys::neigh`]). The daemon turns it on.
     pub learn_devices: bool,
+    /// What this box offers of WireGuard lanes per encrypted tunnel, by
+    /// peer ([`crate::lanes`]); a peer without an entry gets one lane.
+    pub lane_offers: BTreeMap<SiteId, crate::lanes::LaneOffer>,
+    /// What the peers offer of WireGuard lanes for their tunnel to this
+    /// site, as their probes say it; a peer without an entry says nothing.
+    pub peer_lanes: BTreeMap<SiteId, crate::lanes::LaneOffer>,
 }
 
 impl Runtime {
@@ -417,6 +423,18 @@ impl Runtime {
         self.peer_ports
             .get(&peer)
             .map_or_else(|| network.tunnel_port_of(peer), |p| p.1)
+    }
+
+    /// The WireGuard lanes of the tunnel to `peer` both ends agree on
+    /// (lane 0 included; [`crate::lanes::agreed`]).
+    pub fn lanes_agreed(&self, peer: SiteId) -> u8 {
+        crate::lanes::agreed(
+            self.lane_offers
+                .get(&peer)
+                .copied()
+                .unwrap_or(crate::lanes::LaneOffer::ONE),
+            self.peer_lanes.get(&peer).copied(),
+        )
     }
 
     /// How the tunnel `t` runs: through NAT where `local` says so
@@ -1099,7 +1117,7 @@ fn is_own_interface(name: &str, bridge: &str) -> bool {
 pub fn is_own_name(name: &str) -> bool {
     name.starts_with(SEGMENT_PREFIX)
         || topology::is_tunnel_name(name)
-        || topology::is_wireguard_name(name)
+        || topology::is_wg_device(name)
         || crate::breakout::is_breakout_name(name)
 }
 

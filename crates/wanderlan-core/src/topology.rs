@@ -57,6 +57,36 @@ pub fn is_wireguard_name(name: &str) -> bool {
     })
 }
 
+/// The name of the WireGuard device of lane `lane` (1 to
+/// [`crate::lanes::LANES_MAX`] − 1) of the network with `tag`: `wlgx1` in
+/// the default network ([`crate::lanes`]). Lane 0 is the network's device
+/// ([`wireguard_name`]).
+pub fn lane_name(tag: char, lane: u8) -> String {
+    format!("{WIREGUARD_PREFIX}{tag}{lane}")
+}
+
+/// The lane of the name of a lane device ([`lane_name`]): `wlg`, a tag and
+/// a lane from 1 to [`crate::lanes::LANES_MAX`] − 1; with the tag.
+pub fn lane_of_name(name: &str) -> Option<(char, u8)> {
+    let rest = name.strip_prefix(WIREGUARD_PREFIX)?;
+    let mut chars = rest.chars();
+    let tag = chars.next().filter(|c| is_tag(*c))?;
+    let lane = chars.next()?.to_digit(10)?;
+    let lane = u8::try_from(lane).ok()?;
+    (chars.next().is_none() && (1..crate::lanes::LANES_MAX).contains(&lane)).then_some((tag, lane))
+}
+
+/// True for the name of a lane device ([`lane_name`]).
+pub fn is_lane_name(name: &str) -> bool {
+    lane_of_name(name).is_some()
+}
+
+/// True for the name of a WireGuard device of wanderlan: that of a network
+/// ([`is_wireguard_name`]) or of one of its lanes ([`is_lane_name`]).
+pub fn is_wg_device(name: &str) -> bool {
+    is_wireguard_name(name) || is_lane_name(name)
+}
+
 /// True for an inner address of some site ([`inner_address`]): one of
 /// `240.0.0.0/5`.
 pub fn is_inner_address(address: &Ipv4Addr) -> bool {
@@ -426,6 +456,19 @@ mod tests {
 
     fn site(name: &str, last: u8) -> Site {
         Site::new(name, Ipv4Addr::new(10, 0, 0, last))
+    }
+
+    #[test]
+    fn lane_devices_are_told_apart_from_the_devices_of_networks() {
+        assert_eq!(lane_name('x', 1), "wlgx1");
+        assert_eq!(lane_of_name("wlga3"), Some(('a', 3)));
+        for name in ["wlgx", "wlgx0", "wlgx4", "wlgX1", "wlgx12", "wlg1", "vx-a"] {
+            assert!(!is_lane_name(name), "{name}");
+        }
+        assert!(is_wg_device("wlgx") && is_wg_device("wlg71"));
+        assert!(!is_wireguard_name("wlgx1") && !is_wg_device("wlgxx1"));
+        assert_eq!(crate::config::lane_port_for(51822, 1), Some(51825));
+        assert_eq!(crate::config::lane_port_for(65534, 1), None);
     }
 
     fn client(name: &str, last: u8, uplink: &str) -> Site {

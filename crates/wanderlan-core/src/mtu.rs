@@ -352,6 +352,12 @@ where
 ///          ciphertext of: <flags:1> <received:2> <revision:8> <fingerprint:32>
 /// ```
 ///
+/// The flags of a request: bit 0 [`wire::FLAG_TEST_ME`], bit 1
+/// [`wire::FLAG_REACHED`], bit 2 [`wire::FLAG_NO_WIREGUARD`], bits 3-5 the
+/// number of WireGuard lanes the sender offers for the tunnel (0: it says
+/// nothing), bit 6 [`wire::FLAG_LANES_FOLLOW`], bit 7 reserved (0). Older
+/// versions test the bits they know one by one.
+///
 /// A request carries the sender's identity, a nonce of its run, the ports
 /// it uses now, the public key of its WireGuard device and the version of
 /// wanderlan it runs ([`crate::version_line`]). A reply is bound to that
@@ -462,6 +468,34 @@ pub mod wire {
     /// lacks it), so its encrypted tunnels stay down. Versions before
     /// ignore it.
     pub const FLAG_NO_WIREGUARD: u8 = 4;
+    /// The bits of every request that carry the sender's offer of WireGuard
+    /// lanes for the tunnel to the receiver ([`crate::lanes::LaneOffer`]),
+    /// shifted by [`FLAG_LANES_SHIFT`]: 0 says nothing (every version
+    /// before lanes), 1 to 7 the number (above [`crate::lanes::LANES_MAX`]
+    /// it counts as that).
+    pub const FLAG_LANES_MASK: u8 = 0x38;
+    /// The shift of [`FLAG_LANES_MASK`].
+    pub const FLAG_LANES_SHIFT: u8 = 3;
+    /// Flag of a request with a lane offer: nothing is set at the sender for
+    /// this tunnel, it follows the receiver (the number is what it can).
+    pub const FLAG_LANES_FOLLOW: u8 = 0x40;
+
+    /// The flags of a request that carry `offer`.
+    pub fn lane_flags(offer: crate::lanes::LaneOffer) -> u8 {
+        let n = offer.n.clamp(1, crate::lanes::LANES_MAX);
+        let follow = if offer.follow { FLAG_LANES_FOLLOW } else { 0 };
+        (n << FLAG_LANES_SHIFT) & FLAG_LANES_MASK | follow
+    }
+
+    /// The lane offer in the flags of a request; `None` where it says
+    /// nothing (whatever the follow bit says then).
+    pub fn lane_offer(flags: u8) -> Option<crate::lanes::LaneOffer> {
+        let n = (flags & FLAG_LANES_MASK) >> FLAG_LANES_SHIFT;
+        (n != 0).then(|| crate::lanes::LaneOffer {
+            n: n.min(crate::lanes::LANES_MAX),
+            follow: flags & FLAG_LANES_FOLLOW != 0,
+        })
+    }
 
     /// The clear header of a request, as decoded (nothing of it checked
     /// yet).
@@ -483,7 +517,7 @@ pub mod wire {
         /// Received payload length (not sent: the size of the packet).
         pub len: usize,
         /// Flags ([`FLAG_TEST_ME`], [`FLAG_REACHED`],
-        /// [`FLAG_NO_WIREGUARD`]).
+        /// [`FLAG_NO_WIREGUARD`], the lane offer: [`lane_flags`]).
         pub flags: u8,
         /// The sender's configuration state.
         pub announce: Announce,
@@ -1112,6 +1146,34 @@ mod tests {
         assert_eq!(wire::legacy::sender(&old), Some(a.id()));
         assert_eq!(wire::legacy::version(&old, &ba).as_deref(), Some("1.1.9"));
         assert_eq!(wire::legacy::version(&old, &ca), None);
+    }
+
+    #[test]
+    fn the_lane_offer_rides_in_the_request_flags_beside_the_others() {
+        use crate::lanes::LaneOffer;
+        let all = wire::FLAG_TEST_ME | wire::FLAG_REACHED | wire::FLAG_NO_WIREGUARD;
+        for n in 1..=crate::lanes::LANES_MAX {
+            for follow in [false, true] {
+                let offer = LaneOffer { n, follow };
+                let flags = wire::lane_flags(offer) | all;
+                assert_eq!(wire::lane_offer(flags), Some(offer));
+                assert_eq!(flags & all, all);
+                assert_eq!(flags & 0x80, 0);
+            }
+        }
+        // Every version before lanes says nothing, with or without its
+        // other flags; the follow bit alone says nothing either.
+        for flags in [0, all, wire::FLAG_LANES_FOLLOW] {
+            assert_eq!(wire::lane_offer(flags), None);
+        }
+        // A later version's larger number counts as the most this one has.
+        assert_eq!(
+            wire::lane_offer(7 << wire::FLAG_LANES_SHIFT),
+            Some(LaneOffer {
+                n: crate::lanes::LANES_MAX,
+                follow: false
+            })
+        );
     }
 
     #[test]

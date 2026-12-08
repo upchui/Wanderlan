@@ -9,6 +9,7 @@ mod backup;
 mod calibration;
 mod change;
 mod join;
+mod lanes;
 mod publish;
 mod report;
 mod signing;
@@ -2725,6 +2726,9 @@ impl Controller {
                 self.peer_version(peer, version);
             }
             Input::Probe(ProbeEvent::Older { peer, version }) => self.peer_older(peer, version),
+            Input::Probe(ProbeEvent::Lanes { peer, offer }) => {
+                self.peer_lanes(peer, offer).await;
+            }
             Input::Probe(ProbeEvent::WireguardKey { peer, key }) => {
                 if self.runtime.wg_keys.insert(peer, key) != Some(key) {
                     debug!(
@@ -3627,6 +3631,11 @@ impl Controller {
             events.info(said);
         }
         self.follow_own_address(&cfg);
+        // What this box offers of WireGuard lanes per tunnel: the peers
+        // hear a change with the next probe.
+        if self.refresh_lane_offers() {
+            self.publish();
+        }
         let (mtus, underlay, ether) = self.underlay(&cfg).await;
         self.runtime.underlay_mtu = mtus;
         self.runtime.underlay_ether = ether;

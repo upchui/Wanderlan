@@ -16,6 +16,7 @@ pub mod forwarding;
 pub mod identity;
 pub mod join;
 pub mod kernel;
+pub mod lanes;
 pub mod loopguard;
 pub mod merge;
 pub mod merge3;

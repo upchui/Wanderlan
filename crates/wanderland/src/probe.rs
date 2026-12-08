@@ -85,6 +85,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use wanderlan_core::identity::{Identity, PairKeys, PeerIdentity, SiteId};
+use wanderlan_core::lanes::LaneOffer;
 use wanderlan_core::mtu::{self, wire};
 use wanderlan_core::nat;
 
@@ -237,6 +238,10 @@ pub struct ProbeConfig {
     /// This box has no WireGuard (its kernel lacks it): every request says
     /// so ([`wire::FLAG_NO_WIREGUARD`]).
     pub no_wireguard: bool,
+    /// What this box offers of WireGuard lanes per encrypted tunnel, by
+    /// peer: in every request to it ([`wire::lane_flags`]); a peer without
+    /// an entry gets none (its tunnel is not encrypted).
+    pub lanes: BTreeMap<SiteId, LaneOffer>,
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -264,20 +269,26 @@ impl ProbeConfig {
             ports.push(own.tunnel);
             ports.push(wanderlan_core::config::wireguard_port_for(own.tunnel));
             ports.push(wanderlan_core::config::inner_port_for(own.tunnel));
+            // Those of the devices of WireGuard lanes, built or not.
+            ports.extend(
+                (1..wanderlan_core::lanes::LANES_MAX)
+                    .filter_map(|l| wanderlan_core::config::lane_port_for(own.tunnel, l)),
+            );
         }
         ports.extend(self.former.iter().map(SocketAddr::port));
         ports.extend(self.other_ports.iter().copied());
         ports
     }
 
-    /// The flags of every request of this site
-    /// ([`wire::FLAG_NO_WIREGUARD`]).
-    fn own_flags(&self) -> u8 {
-        if self.no_wireguard {
+    /// The flags of every request of this site to `peer`
+    /// ([`wire::FLAG_NO_WIREGUARD`], the lane offer for the tunnel to it).
+    fn own_flags(&self, peer: SiteId) -> u8 {
+        let wireguard = if self.no_wireguard {
             wire::FLAG_NO_WIREGUARD
         } else {
             0
-        }
+        };
+        wireguard | self.lanes.get(&peer).map_or(0, |o| wire::lane_flags(*o))
     }
 
     /// What to announce to `peer`.
@@ -376,6 +387,11 @@ pub struct PeerProbe {
     /// WireGuard ([`wire::FLAG_NO_WIREGUARD`]).
     #[serde(skip)]
     pub no_wireguard: bool,
+    /// What the peer offers of WireGuard lanes for its tunnel to this site,
+    /// in its last authenticated request (`None`: it says nothing, a
+    /// version before lanes; [`wire::lane_offer`]).
+    #[serde(skip)]
+    pub lanes: Option<LaneOffer>,
     /// When a request of the peer arrived last at the socket of this
     /// daemon's control port (not at a former one).
     #[serde(skip)]
@@ -475,6 +491,14 @@ pub enum ProbeEvent {
     Older {
         peer: SiteId,
         version: Option<String>,
+    },
+    /// What a peer offers of WireGuard lanes for its tunnel to this site,
+    /// as its authenticated requests say it (told when it changes, before
+    /// its WireGuard key: the reconcile that puts the peer into the device
+    /// knows it; `None`: it says nothing).
+    Lanes {
+        peer: SiteId,
+        offer: Option<LaneOffer>,
     },
     /// The public key of a peer's WireGuard device, as its authenticated
     /// requests say it (told when it is new).
@@ -958,7 +982,7 @@ fn former_answer(
         nudged.insert(peer, now);
         let ask = own_request(
             seq.fetch_add(1, Ordering::Relaxed),
-            cfg.own_flags(),
+            cfg.own_flags(peer),
             announce,
             &me.0,
             *nonce,
@@ -1442,8 +1466,8 @@ fn answer(
 /// verified `request` that counts the ports it says it uses, the version it
 /// says it runs and the key of its WireGuard device (a change is told to
 /// the controller, kept as known only once told, so a full queue gets it
-/// with the next request), and whether it says it has no WireGuard (read
-/// with the status).
+/// with the next request), its offer of WireGuard lanes (told the same
+/// way), and whether it says it has no WireGuard (read with the status).
 fn note_request(
     table: &ProbeTable,
     events: &mpsc::Sender<ProbeEvent>,
@@ -1470,6 +1494,14 @@ fn note_request(
             .is_ok()
     {
         entry.version = Some(version.clone());
+    }
+    let lanes = wire::lane_offer(request.flags);
+    if entry.lanes != lanes
+        && events
+            .try_send(ProbeEvent::Lanes { peer, offer: lanes })
+            .is_ok()
+    {
+        entry.lanes = lanes;
     }
     let key = request.wireguard;
     if entry.wireguard != Some(key)
@@ -1743,7 +1775,7 @@ async fn probe_seq(
             cfg.me.clone(),
             cfg.keys.get(&name).cloned(),
             cfg.ports,
-            cfg.own_flags(),
+            cfg.own_flags(name),
         )
     };
     let (Some(me), Some(PeerKeys { id, keys })) = (me, keys) else {
@@ -2852,6 +2884,48 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(without(), Some(true));
+    }
+
+    /// A box offers lanes per tunnel in its requests; its peer notes the
+    /// offer and tells it once, before the key of its WireGuard device.
+    #[tokio::test]
+    async fn a_box_offers_lanes_per_tunnel_and_its_peer_hears_it() {
+        let a = Arc::new(Identity::from_secret([6; 32]));
+        let b = Arc::new(Identity::from_secret([7; 32]));
+        let offer = LaneOffer {
+            n: 3,
+            follow: false,
+        };
+        let (sa, _, _) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+            c.lanes.insert(OTHER, offer);
+        })
+        .await
+        .unwrap();
+        let (sb, table_b, mut events_b) = service_with(&b, Some(a.id()), "127.0.0.1:0", |_| {})
+            .await
+            .unwrap();
+        let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, Duration::from_millis(500)).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        let heard = || table_b.read().unwrap().get(&OTHER).and_then(|p| p.lanes);
+        for _ in 0..50 {
+            if heard().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(heard(), Some(offer));
+        let told: Vec<&str> = drain(&mut events_b)
+            .iter()
+            .filter_map(|e| match e {
+                ProbeEvent::Lanes { offer: o, .. } => {
+                    assert_eq!(*o, Some(offer));
+                    Some("lanes")
+                }
+                ProbeEvent::WireguardKey { .. } => Some("key"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["lanes", "key"]);
     }
 
     #[tokio::test]

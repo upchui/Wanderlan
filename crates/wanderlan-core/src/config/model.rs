@@ -1100,6 +1100,17 @@ pub const fn inner_port_for(tunnel: u16) -> u16 {
     tunnel.saturating_add(2)
 }
 
+/// The UDP port the device of WireGuard lane `lane` (1 or more,
+/// [`crate::lanes`]) listens on and sends from that goes with a tunnel
+/// port: the tunnel port + 2 + the lane (51825 to 51827 by default), in the
+/// step of 10 ports a network of the box has. On the box only: between
+/// the ends of a tunnel the programs of the uplinks translate it. `None`
+/// past 65535. Such a port yields to the ports of the other networks of
+/// the box: the lane is not built then.
+pub const fn lane_port_for(tunnel: u16, lane: u8) -> Option<u16> {
+    tunnel.checked_add(2 + lane as u16)
+}
+
 /// The VLANs of a site with a local breakout, by VLAN ID in the network.
 pub type Breakouts = BTreeMap<u16, Breakout>;
 

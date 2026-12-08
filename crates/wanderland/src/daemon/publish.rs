@@ -102,6 +102,7 @@ impl Controller {
             self.publish_due = true;
             return;
         }
+        self.refresh_lane_offers();
         let peers = self.direct_peers();
         // The addresses in the network of the peers this box reaches at
         // another one (`peers` has where it reaches them, `local.toml` may
@@ -318,6 +319,7 @@ impl Controller {
                     .collect()
             }),
             no_wireguard: self.runtime.wg_unavailable.is_some(),
+            lanes: self.runtime.lane_offers.clone(),
         });
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
