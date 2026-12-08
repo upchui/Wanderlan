@@ -27,6 +27,11 @@
 #   --encrypt-b           `wanderlan encrypt site1 site2 on`); default in the
 #                         clear. The same ref with it on one side is an A/B:
 #                           scripts/bench.sh --ref . --ref . --encrypt-b
+#   --budget-a B          the loss budget of the tunnel on side A (B), set at
+#   --budget-b B          both sites (`wanderlan settings loss-budget`): off
+#                         turns the pacer off; default the sites' own. The
+#                         pacer off against on:
+#                           scripts/bench.sh --ref . --ref . --budget-a off
 #   --rounds N            rounds (default 7)
 #   --duration S          seconds per iperf3 run (default 6; TCP 1 s more,
 #                         omitted)
@@ -168,6 +173,7 @@ log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
 refs=("" "")
 ACCESS=(auto auto)
 ENCRYPT=(0 0)
+BUDGET=("" "")
 name=""
 build_args=()
 set_ref() { # set_ref <slot|next> <ref>
@@ -189,6 +195,8 @@ while [ $# -gt 0 ]; do
       [[ ${2:-} =~ ^(helper|auto)$ ]] || die "$1: helper or auto"
       if [ "$1" = --access-a ]; then ACCESS[0]=$2; else ACCESS[1]=$2; fi
       shift 2 ;;
+    --budget-a) BUDGET[0]=${2:?}; shift 2 ;;
+    --budget-b) BUDGET[1]=${2:?}; shift 2 ;;
     --encrypt-a) ENCRYPT[0]=1; shift ;;
     --encrypt-b) ENCRYPT[1]=1; shift ;;
     --rounds) ROUNDS=${2:?}; shift 2 ;;
@@ -244,6 +252,7 @@ if [ ${#SIDES[@]} = 2 ]; then
     [ "${ACCESS[0]}" = "${ACCESS[1]}" ] || MODE=ab
     # (Or with the tunnel encrypted on one side only.)
     [ "${ENCRYPT[0]}" = "${ENCRYPT[1]}" ] || MODE=ab
+    [ "${BUDGET[0]}" = "${BUDGET[1]}" ] || MODE=ab
   else
     MODE=ab
     [ "${NAME[0]}" != "${NAME[1]}" ] || NAME[1]="${NAME[1]}-b"
@@ -259,6 +268,7 @@ if [ -z "$name" ]; then
   for i in "${SIDES[@]}"; do
     [ "${ACCESS[i]}" = auto ] || name="$name-${SID[i],,}-${ACCESS[i]}"
     [ "${ENCRYPT[i]}" = 0 ] || name="$name-${SID[i],,}-encrypted"
+    [ -z "${BUDGET[i]}" ] || name="$name-${SID[i],,}-budget-${BUDGET[i]}"
   done
 fi
 export BENCH_TOOLS_IMAGE=wanderlan-bench-tools
@@ -596,6 +606,10 @@ for S in "${SIDES[@]}"; do
     for s in site1 site2; do
       wait_until 120 "${SID[S]}: $s: tunnel encrypted, WireGuard handshake, up" encrypted "$s" || give_up
     done
+  fi
+  if [ -n "${BUDGET[S]}" ]; then
+    x site1 "wanderlan settings loss-budget site2 ${BUDGET[S]} --confirm" >/dev/null || give_up
+    x site2 "wanderlan settings loss-budget site1 ${BUDGET[S]} --confirm" >/dev/null || give_up
   fi
   for c in 1 2; do
     x "c-site$c" "ip link add link trunk0 name trunk0.20 type vlan id 20 &&
