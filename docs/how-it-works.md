@@ -667,9 +667,13 @@ the measuring itself changes, holds back or drops no frame.
 * **Rate and bandwidth**: what was delivered per 100 ms, shown over the
   last second; the best 100 ms of the last second is the bandwidth the
   tunnel showed.
-* **Own and forwarded**: the connections of the box itself (its own
-  sockets: a speed test, the sync, a service on the box) are counted apart
-  from those of the devices behind it, which it only carries. `class` in
+* **Own and forwarded**: the connections of the box itself are counted
+  apart from those of the devices behind it, which it only carries. Its
+  own TCP reaches a tunnel only where the box has an address in a network
+  the tunnel carries (a service on the box that a device at the other site
+  uses). The sync runs between the boxes' own addresses, beside the
+  tunnels, and a speed test through a tunnel sends frames, not TCP
+  connections: neither is measured here. `class` in
   `--json`: `free` where every connection that sends is the box's own and
   its TCP is BBR, else `cubic` (the congestion control of a device is its
   own, mostly CUBIC).
