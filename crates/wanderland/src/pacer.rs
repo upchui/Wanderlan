@@ -1174,15 +1174,13 @@ struct Tunnel {
     stopped: bool,
     /// With lanes: a law per lane beside its own (pacer/lanes.rs), the
     /// rolling second of their losses, whether its own law holds its next
-    /// probe for another's, the share of its last tick's ACKs at its
-    /// allowance, its ticks.
+    /// probe for another's, its ticks.
     lanes: Vec<Lane>,
     coord: Coord,
     hold: bool,
     /// The last second its lanes lost in was a path one: its programs do
     /// not cut its probe ([`lanes::Split::cut`]).
     path_second: bool,
-    at_allow: f64,
     ticks: u64,
 }
 
@@ -1304,7 +1302,6 @@ impl Tunnel {
             coord: Coord::default(),
             hold: false,
             path_second: false,
-            at_allow: 0.0,
             ticks: 0,
         }
     }
@@ -1528,9 +1525,12 @@ impl Tunnel {
     /// With lanes: which law takes the tick's losses ([`Coord::split`]),
     /// into the estimates of the tunnel `e` and of the lanes; the cut of
     /// its probe reaches the tunnel's law in shared seconds only. Then
-    /// which laws hold their next probe ([`holds`]).
+    /// which laws hold their next probe ([`holds`]). Without lanes its own
+    /// law holds nothing: the hold of the last tick with lanes held its
+    /// probes and knee tests for as long as the tunnel ran without them.
     fn split(&mut self, e: &mut Estimates, lanes: &[Option<Estimates>], params: &Params) {
         if self.lanes.is_empty() {
+            self.hold = false;
             return;
         }
         let ins: Vec<LaneIn> = lanes
@@ -1563,12 +1563,8 @@ impl Tunnel {
                 x.retrans = all + x.dsack;
             }
         }
-        let mut turns = vec![self.out.as_ref().map(|o| Turn::of(o, self.at_allow))];
-        turns.extend(
-            self.lanes
-                .iter()
-                .map(|l| l.out.as_ref().map(|o| Turn::of(o, l.at_allow))),
-        );
+        let mut turns = vec![self.out.as_ref().map(Turn::of)];
+        turns.extend(self.lanes.iter().map(|l| l.out.as_ref().map(Turn::of)));
         let held = holds(&turns, e.t, self.ticks);
         self.hold = held[0];
         for (lane, hold) in self.lanes.iter_mut().zip(&held[1..]) {
@@ -1862,7 +1858,6 @@ impl Tunnel {
             rtt_probe: self.spec.rtt.filter(|r| *r > 0.0).unwrap_or(0.0),
             ..tick_in(e)
         };
-        self.at_allow = input.at_allow;
         let o = law.tick(&input);
         if found_edge(self.out.as_ref(), &o) {
             self.est.edge();
@@ -2919,6 +2914,7 @@ mod tests {
             w: 100_000.0,
             fair: 100_000.0,
             phase,
+            bound: true,
             generation: 1,
             act: true,
             lost: false,
@@ -3362,6 +3358,52 @@ mod tests {
         assert_eq!(ctl.lane_live, 0);
         assert!(ctl.lanes.iter().all(|l| *l == CtlLane::default()));
         assert!(core.status()[device].lanes.is_empty());
+    }
+
+    /// A tunnel whose lanes are gone holds its law's probes for none. The
+    /// hold of its last tick with lanes stayed, and its law held every due
+    /// probe and knee test for as long as the tunnel ran without lanes.
+    #[test]
+    fn a_tunnel_whose_lanes_are_gone_holds_no_probe() {
+        let maps = Arc::new(FakeMaps::default());
+        let device = "v1unlane";
+        let lanes = vec![
+            LaneFeed {
+                lane: 0,
+                port: 0,
+                live: true,
+            },
+            LaneFeed {
+                lane: 1,
+                port: 61423,
+                live: true,
+            },
+        ];
+        let spec = PacerTunnel {
+            lanes,
+            ..tunnel(device, IF)
+        };
+        let mut core = core(&maps, &[spec]);
+        let (mut sim, mut sims) = (Sim::default(), [Sim::default(), Sim::default()]);
+        for step in 0..5 {
+            let epoch = core.tunnels[device].epoch;
+            maps.put_stat(IF, &sim.tick(epoch, &transfer(0)));
+            for (lane, sim) in sims.iter_mut().enumerate() {
+                maps.put_lane_stat(IF, lane as u32, &sim.tick(epoch, &transfer(0)));
+            }
+            core.tick(at(step), 0);
+        }
+        // Its last tick with lanes held its law (a lane's probe ran).
+        core.tunnels.get_mut(device).unwrap().hold = true;
+        core.follow(&BTreeMap::from([(
+            "default".to_string(),
+            vec![tunnel(device, IF)],
+        )]));
+        assert!(core.tunnels[device].lanes.is_empty());
+        let epoch = core.tunnels[device].epoch;
+        maps.put_stat(IF, &sim.tick(epoch, &transfer(0)));
+        core.tick(at(5), 0);
+        assert!(!core.tunnels[device].hold, "the law holds its probe");
     }
 
     fn core_of(maps: &Arc<FakeMaps>, tunnels: &[PacerTunnel]) -> Core {

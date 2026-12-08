@@ -181,7 +181,7 @@ impl Coord {
 
 /// What [`holds`] needs of a law's last tick: whether its probe or knee
 /// test runs, when its next probe is due (s), and whether its window bound
-/// the ACKs (a law starts a probe only then).
+/// the senders (a law starts a probe only then).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Turn {
     pub running: bool,
@@ -190,12 +190,16 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// The turn of a law that said `o` to a tick whose share of ACKs at
-    /// its allowance was `at_allow`.
+    /// The turn of a law that said `o` to a tick: bound as the law itself
+    /// reads it for the start of its probe ([`TickOut::bound`]: its peak in
+    /// flight at its window, or most ACKs at its allowance). On the share
+    /// of ACKs alone, a law whose window bound senders with few ACKs at the
+    /// edge counted as unbound here: another law had the turn, and the
+    /// law held its due probe.
     /// A seeded start runs only while its window binds: one whose senders
     /// stay below it (the lanes' windows bind them) holds no other law.
-    pub fn of(o: &TickOut, at_allow: f64) -> Self {
-        let bound = at_allow >= 0.5;
+    pub fn of(o: &TickOut) -> Self {
+        let bound = o.bound;
         Self {
             running: o.knee_test
                 || matches!(o.phase, Phase::Startup | Phase::Refill | Phase::Up)

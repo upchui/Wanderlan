@@ -23,7 +23,13 @@
 //! of what it sent, at 8 x the line's edge, and W comes down by steps of
 //! 0.7 x until the probe that loss brought forward), and its next probe is
 //! due where W held its senders for T0 without that loss (no record meets
-//! it: knee tests or earlier probes end the runs).
+//! it: knee tests or earlier probes end the runs). And a due probe starts
+//! where W binds the senders by their peak in flight too (the recorder's
+//! model has the ACKs at the allowance where the in flight, its peak too,
+//! is 0.97 x W: the records start theirs in the same ticks), W_lo goes
+//! after a second without a transfer, and the cubic class's probe is due
+//! T0 after its last W_lo where W_lo binds the senders (no record meets
+//! either).
 //! The inputs are short decimals, so the port is given the very same
 //! doubles; the random numbers of the probe schedule come from the same
 //! xorshift.
@@ -62,6 +68,9 @@
 //! The cubic class's
 //! cruise W_lo and its probe after T0 at W have tests on that model: a
 //! line whose queue overflows below the edge, a seed far below the line.
+//! So have the start of a due probe, the end of W_lo and the probe after
+//! it, with uploads a few seconds apart: senders whose ACKs come in
+//! bunches, a W_lo after a second without a transfer, a W_lo T0 old.
 
 use serde_json::Value;
 
@@ -1258,11 +1267,25 @@ fn transfers(
 /// zero-mean deterministic +-share of each tick's delivery (a line that
 /// grants in bursts), and `rtt_idle`, the RTT it reports while the in
 /// flight is below its BDP, which may be above the loaded one (a line
-/// that schedules its sending time).
+/// that schedules its sending time). And how the programs see senders
+/// the window binds, where `bunched` (none: as the recorder's model, every
+/// ACK at the allowance, the in flight as it is).
 #[derive(Clone, Copy, Default)]
 struct Extra {
     jitter: f64,
     rtt_idle: Option<f64>,
+    bunched: Option<Bunched>,
+}
+
+/// Senders the window binds as the programs see them where their ACKs
+/// come in bunches (or the sender holds a send back for a larger burst):
+/// the share of their ACKs that find them at the edge, and the mean and
+/// the peak in flight at the ACKs as shares of the sum.
+#[derive(Clone, Copy)]
+struct Bunched {
+    at_allow: f64,
+    mean: f64,
+    peak: f64,
 }
 
 /// [`transfers`] with the law's `params` (stepping aside on) and the
@@ -1349,6 +1372,13 @@ fn transfers_on(
         if at_allow < 0.97 {
             at_allow *= 0.5;
         }
+        let (mut mean, mut peak) = (f, f.max(f_prev));
+        if let Some(b) = extra.bunched {
+            if bound {
+                at_allow = b.at_allow;
+            }
+            (mean, peak) = ((b.mean * mean).trunc(), (b.peak * peak).trunc());
+        }
         let (cut_gen, cut_inflight) = cut_pending
             .take()
             .map_or((None, 0.0), |(g, f)| (Some(g), f));
@@ -1361,8 +1391,8 @@ fn transfers_on(
             t: f64::from(k) / 10.0,
             dt: 0.1,
             delivered,
-            inflight: f,
-            inflight_pk: f.max(f_prev),
+            inflight: mean,
+            inflight_pk: peak,
             inflight_now: f,
             rtt_sum: if senders.is_some() { rtt } else { 0.0 },
             rtt_cnt: u64::from(senders.is_some()),
@@ -1991,6 +2021,200 @@ fn a_seed_far_below_the_line_rises_by_a_probe_within_t0() {
     assert!(edge < 200, "the line's edge in tick {}", edge + 1);
 }
 
+/// A plan of a device's CUBIC uploads of `on` ticks each from tick 1 on,
+/// the gaps between them (ticks) in turn from `gaps`, up to tick `end`;
+/// and the ticks in which they start.
+fn uploads(on: u32, gaps: &[u32], end: u32) -> (Vec<(u32, Option<Senders>)>, Vec<u32>) {
+    let (mut plan, mut starts) = (Vec::new(), Vec::new());
+    let mut k = 1;
+    for gap in gaps.iter().cycle() {
+        if k + on > end {
+            break;
+        }
+        plan.extend([(k, Some(CUBIC)), (k + on, None)]);
+        starts.push(k);
+        k += on + gap;
+    }
+    (plan, starts)
+}
+
+/// On a real line a device's CUBIC uploads of 10 s each, 3-10 s apart,
+/// ran into W after a W_lo: their peak in flight 0.97-0.996 x W in every
+/// run, the rate about W / RTT, no loss. As the programs saw them, few of
+/// their ACKs found them at the allowance (here 3 of 10; the ACKs came in
+/// bunches), and the mean in flight was 0.79 x the sum. law3 started a
+/// due probe on the ACKs at the allowance alone: the probe, due since the
+/// W_lo, never started, neither its REFILL (which clears W_lo) nor UP
+/// came in 15 minutes and 30 runs. Here three of the first uploads lose
+/// more than the budget in their cruise (W_lo), and over 15 minutes every
+/// due probe starts in the first tick in which W binds the senders (their
+/// peak in flight): the probes come on the schedule.
+#[test]
+fn a_due_probe_starts_where_w_binds_senders_whose_acks_come_in_bunches() {
+    let extra = Extra {
+        bunched: Some(Bunched {
+            at_allow: 0.3,
+            mean: 0.79,
+            peak: 0.97,
+        }),
+        ..Extra::default()
+    };
+    let end = 9300;
+    let (plan, starts) = uploads(100, &[30, 70, 45, 100, 55, 85, 40, 60], end);
+    let (_, ticks) = transfers_on(
+        Params::default(),
+        extra,
+        |_| LINE_145,
+        None,
+        &plan,
+        end,
+        |k, law| {
+            if law.phase == Phase::Cruise && starts[2..5].iter().any(|s| s + 30 == k) {
+                250
+            } else {
+                0
+            }
+        },
+    );
+    let at = |k: u32| &ticks[k as usize - 1];
+    let lo = (1..=end).find(|&k| at(k).said("W_lo")).expect("W_lo");
+    let mut due = 0;
+    for k in lo + 1..=end {
+        let before = &at(k - 1).o;
+        let t = f64::from(k) / 10.0;
+        if before.phase == Phase::Cruise
+            && !before.knee_test
+            && t >= before.t_probe
+            && at(k).o.bound
+        {
+            assert!(
+                at(k).said("REFILL"),
+                "tick {k}: the probe due at {:.1}, W binds the senders: {:?}",
+                before.t_probe,
+                at(k).o.events
+            );
+            due += 1;
+        }
+    }
+    let probes = (lo..=end).filter(|&k| at(k).said("REFILL")).count();
+    assert!(
+        due >= 10 && probes >= 10,
+        "{probes} probes in 15 minutes, {due} of them on the schedule"
+    );
+}
+
+/// The uploads of a test on a real line (10 s each, 3-10 s apart): the
+/// slow starts of some of them overflowed a queue below W and lost more
+/// than the budget, seven W_lo in four minutes, down to 0.45 x the edge,
+/// and law3 held every upload after them there until the next probe, for
+/// more than 15 minutes. Here the slow start of an upload loses 300
+/// segments below W (W_lo 0.7 x W), the schedule's probe minutes away: a
+/// second after the upload ended W_lo is gone, and the next upload runs
+/// at the target without it. The next upload that loses as much sets it
+/// again, and a pause of half a second within a transfer keeps it.
+#[test]
+fn a_w_lo_goes_after_a_second_without_a_transfer() {
+    let plan = [
+        (1, Some(CUBIC)),
+        (300, None),
+        (330, Some(CUBIC)),
+        (430, None),
+        (460, Some(CUBIC)),
+        (560, None),
+        (570, Some(CUBIC)),
+        (620, None),
+        (625, Some(CUBIC)),
+        (700, None),
+    ];
+    let (_, ticks) = transfers(
+        |_| LINE_145,
+        None,
+        &plan,
+        720,
+        |k, law| {
+            if k == 300 {
+                law.interval = law.tmax();
+                law.t_probe = law.t + law.tmax();
+            }
+            if k == 334 || k == 574 { 300 } else { 0 }
+        },
+    );
+    let at = |k: u32| &ticks[k as usize - 1];
+    assert_eq!(at(299).o.phase, Phase::Cruise, "{:?}", at(299).o.events);
+    let w = at(329).o.w;
+    let lo = (330..340).find(|&k| at(k).said("W_lo")).expect("W_lo");
+    let w_lo = at(lo).o.w_lo.expect("W_lo");
+    assert!(w_lo < 0.75 * w, "W_lo {w_lo}, W {w}");
+    // The first idle tick still has the last one's peak in flight.
+    let gone = (430..460)
+        .find(|&k| at(k).said("W_lo gone (idle)"))
+        .expect("W_lo gone");
+    assert_eq!(gone, 440, "W_lo gone in tick {gone}");
+    assert!(at(gone - 1).o.w_lo.is_some() && at(gone).o.w_lo.is_none());
+    assert!(near(at(gone).o.w, w, 1.0), "W {}, before {w}", at(gone).o.w);
+    let peak = (460..560).map(|k| at(k).f).fold(0.0, f64::max);
+    assert!(peak >= 0.97 * w, "the next upload at {peak}, W {w}");
+    assert!(
+        (460..570).all(|k| !at(k).said("REFILL")),
+        "no probe brought it back"
+    );
+    let again = (570..580)
+        .find(|&k| at(k).said("W_lo"))
+        .expect("W_lo again");
+    assert!(
+        (again..640).all(|k| at(k).o.w_lo.is_some()),
+        "W_lo kept over a pause of half a second"
+    );
+}
+
+/// The cubic class's probe is due T0 after its last W_lo. The uploads of
+/// a real line, 5 s each and half a second apart, the slow start of the
+/// first lost more than the budget below W (W_lo 0.7 x W), and W_lo binds
+/// them from then on; the schedule's probe a minute away. Neither the
+/// cruise loss (the senders below W at the loss) nor a run at W for T0
+/// (the uploads end before) made a probe due, and W_lo held the uploads
+/// until the schedule's. Now the probe comes 10 s after the W_lo, in a
+/// tick in which W_lo binds the senders, and its REFILL clears W_lo.
+#[test]
+fn a_probe_is_due_t0_after_the_last_w_lo() {
+    let mut plan = vec![(1, Some(CUBIC)), (300, None)];
+    let mut k = 305;
+    while k + 50 <= 900 {
+        plan.extend([(k, Some(CUBIC)), (k + 50, None)]);
+        k += 55;
+    }
+    let (_, ticks) = transfers(
+        |_| LINE_145,
+        None,
+        &plan,
+        900,
+        |k, law| {
+            if k == 300 {
+                law.interval = law.tmax();
+                law.t_probe = law.t + law.tmax();
+            }
+            if k == 309 { 300 } else { 0 }
+        },
+    );
+    let at = |k: u32| &ticks[k as usize - 1];
+    assert_eq!(at(299).o.phase, Phase::Cruise, "{:?}", at(299).o.events);
+    let lo = (305..315).find(|&k| at(k).said("W_lo")).expect("W_lo");
+    let refill = (lo..=900).find(|&k| at(k).said("REFILL")).expect("a probe");
+    let due = (lo..=refill)
+        .find(|&k| at(k).o.events.iter().any(|e| e.ends_with("s old: probe")))
+        .expect("the probe due after W_lo");
+    let t0 = Params::default().t0_cubic;
+    assert!(
+        f64::from(due - lo) / 10.0 >= t0 - 0.05 && f64::from(refill - lo) / 10.0 <= t0 + 1.0,
+        "W_lo in tick {lo}, the probe due in {due}, REFILL in {refill}"
+    );
+    assert!(at(refill).o.bound && at(refill).o.w_lo.is_none());
+    assert!(
+        (lo..refill).all(|k| at(k).o.w_lo.is_some()),
+        "W_lo kept until the probe"
+    );
+}
+
 /// The helpers that mirror Python: `sum` (Neumaier's compensated sum from
 /// 3.12 on), `//` of floats, the median, the t table.
 #[test]
@@ -2033,6 +2257,7 @@ const LINE_DEEP: Line = Line {
 const BURSTS: Extra = Extra {
     jitter: 0.05,
     rtt_idle: None,
+    bunched: None,
 };
 
 /// The median of the RTTs reported in `ticks`.
@@ -2143,8 +2368,8 @@ fn a_line_that_schedules_its_sending_keeps_its_rate() {
         drop: 0.0,
     };
     let extra = Extra {
-        jitter: 0.0,
         rtt_idle: Some(0.0267),
+        ..Extra::default()
     };
     let (_, ticks) = transfers_on(
         Params::default(),
@@ -2554,7 +2779,7 @@ fn lanes_on_paths(
             (cut, cut_pending) = (None, None);
         }
         (at_gen, segs, h_cut) = (o.retrans_at_gen, o.cut_segs, o.h_cut);
-        turns[0] = Some(Turn::of(&o, x.at_allow));
+        turns[0] = Some(Turn::of(&o));
         outs.push(o.clone());
         // The lanes: their laws, their senders.
         for l in 0..n {
@@ -2583,7 +2808,7 @@ fn lanes_on_paths(
                     ..TickIn::default()
                 };
                 let o = g.tick(&x);
-                turns[l + 1] = Some(Turn::of(&o, x.at_allow));
+                turns[l + 1] = Some(Turn::of(&o));
                 o
             });
             let bound = lane_bound[l] || tun_bound[l];

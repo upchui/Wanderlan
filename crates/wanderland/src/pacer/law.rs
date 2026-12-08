@@ -64,7 +64,17 @@
 //! cubic class's next probe is due where W held its senders for T0
 //! without loss over the budget (see `held_due`): law3 kept its schedule,
 //! up to a minute away where the probes had found the same edge, and a
-//! seed below the line held a download at the seed for 12.7 s.
+//! seed below the line held a download at the seed for 12.7 s. And a due
+//! probe (SEEDED's hold at the seed too) starts where W binds the senders
+//! as UP judges it, by the tick's peak in flight or the ACKs at the
+//! allowance (see `bound_now`): law3 read the ACKs at the allowance
+//! alone, and where the ACKs of a sender W bound came in bunches, a probe
+//! due since a W_lo never started in 15 minutes. And W_lo does not
+//! outlive its senders: it goes after a second without a transfer (see
+//! `lo_expire`), and the cubic class's probe is due T0 after the last
+//! W_lo where W_lo binds them (see `lo_due`). law3 cleared it only at the
+//! next REFILL, and short uploads that a W_lo held ran at it for as long
+//! as that probe did not come.
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one,
@@ -187,6 +197,9 @@ pub struct Params {
     /// The cubic class's W_lo comes down at most to this share of W per
     /// second that lost more than the budget (BBRv3's beta).
     pub lo_step: f64,
+    /// W_lo goes after the tunnel carried no transfer for this long (s, at
+    /// least win_rtts RTTs; see `lo_expire`).
+    pub lo_idle: f64,
     /// Windows of at least this many RTTs.
     pub win_rtts: f64,
     /// The seed: REFILL after this long at it (s).
@@ -317,6 +330,7 @@ impl Default for Params {
             bg_win: 60.0,
             rmin_win: 10.0,
             lo_step: 0.7,
+            lo_idle: 1.0,
             win_rtts: 10.0,
             seed_hold: 1.0,
             seed_full: 0.95,
@@ -515,6 +529,9 @@ pub struct TickOut {
     pub w: f64,
     pub fair: f64,
     pub phase: Phase,
+    /// W bound the senders in this tick (see `filled`): where its probe is
+    /// due, the law starts it only then.
+    pub bound: bool,
     /// Bumped at REFILL and DOWN.
     pub generation: u32,
     /// Act: rewrite windows, write departure times (not: stepped aside).
@@ -805,6 +822,12 @@ pub struct Law {
     held_since: Option<f64>,
     held_l: u64,
     held_s: u64,
+    /// W bound the senders in this tick (`filled`, by its peak in flight).
+    bound: bool,
+    /// When W_lo was set last, and the last tick whose senders had more
+    /// than the least window in flight (see `lo_expire`).
+    lo_t: f64,
+    busy_t: f64,
 }
 
 /// A value of Python's truth: neither none nor zero.
@@ -1023,6 +1046,9 @@ impl Law {
             held_since: None,
             held_l: 0,
             held_s: 0,
+            bound: false,
+            lo_t: t0,
+            busy_t: t0,
             p,
         };
         // The seed.
@@ -1751,11 +1777,12 @@ impl Law {
     }
 
     /// The senders filled W in this tick: the in flight `f` the caller
-    /// compares (UP: the tick's peak, at least the mean; the cruise: the
-    /// mean) is at least f_full x W less `slack` (law3's test), or most of
-    /// the tick's ACKs came from connections at their allowance (their
-    /// sender reached the edge the programs set, within 2 segments, in
-    /// that round or the one before), as the probe's start reads it.
+    /// compares (UP and the start of a probe, `bound`: the tick's peak, at
+    /// least the mean; the cruise loss: the mean) is at least f_full x W
+    /// less `slack` (law3's test), or most of the tick's ACKs came from
+    /// connections at their allowance (their sender reached the edge the
+    /// programs set, within 2 segments, in that round or the one before),
+    /// as law3's start of a probe read it alone.
     ///
     /// The in flight is sampled at ACKs, after their bytes left: a sender
     /// the window binds peaks an ACK below W, 2 segments for a delayed
@@ -1773,17 +1800,38 @@ impl Law {
         f >= self.p.f_full * self.w - slack || x.at_allow >= 0.5
     }
 
+    /// W bound the senders in this tick, as UP judges it (`filled`: the
+    /// tick's peak in flight `f_pk` within f_full x W less up_slack
+    /// segments, or most ACKs at the allowance): what a due probe (the
+    /// cruise's, SEEDED's hold at the seed) waits for, and what the lanes
+    /// take for a law whose window binds ([`TickOut::bound`]). law3 started
+    /// a probe on the share of ACKs at the allowance alone.
+    ///
+    /// That share misses senders the window binds where too few of their
+    /// ACKs find them at the edge the programs set: on a real line a
+    /// device's CUBIC uploads of 10 s each, a few seconds apart, ran into
+    /// W after a W_lo (the peak in flight 0.97-0.996 x W in every run, the
+    /// rate about W / RTT over a standing queue, no loss), and the probe,
+    /// due since the W_lo, never started in 15 minutes and 30 runs: neither
+    /// its REFILL, which clears W_lo, nor UP, which reads the peak, came.
+    /// A connection whose ACKs come in bunches, or whose sender holds a
+    /// send back for a larger burst or paces itself, can be more than 2
+    /// segments short of the edge at most of its ACKs; its peak in flight
+    /// shows that W held it all the same.
+    fn bound_now(&self, x: &TickIn, f_pk: f64) -> bool {
+        self.filled(x, f_pk, self.p.up_slack * self.mss)
+    }
+
     /// The run of ticks in which W holds the senders of the cubic class: in
     /// SEEDED and the cruise, no knee test running, the senders fill W as
-    /// UP judges it (the tick's peak in flight `f_pk`, or most ACKs at the
-    /// allowance). It counts the controlled retransmissions `l` and the
-    /// segments sent; a tick that does not hold them ends it (see
+    /// UP judges it (`bound`). It counts the controlled retransmissions `l`
+    /// and the segments sent; a tick that does not hold them ends it (see
     /// `held_due`).
-    fn held(&mut self, x: &TickIn, l: u64, f_pk: f64) {
+    fn held(&mut self, x: &TickIn, l: u64) {
         let held = self.cls == Class::Cubic
             && matches!(self.phase, Phase::Seeded | Phase::Cruise)
             && self.kt.is_none()
-            && self.filled(x, f_pk, self.p.up_slack * self.mss);
+            && self.bound;
         if !held {
             self.held_since = None;
             return;
@@ -1894,11 +1942,89 @@ impl Law {
             return;
         }
         self.w_lo = self.w_lo.min(lo);
+        self.lo_t = self.t;
         ev.push("W_lo".into());
         let target = self.target();
         self.set_w(target);
         self.win1.clear();
         self.held_since = None;
+    }
+
+    /// W_lo goes with its senders: once the tunnel carried no transfer
+    /// (nothing above the least window in flight; `f_pk` this tick's peak)
+    /// for lo_idle (1 s, at least 10 RTTs). The cruise (and DOWN) takes the
+    /// target without it at once. Not in the competition mode: there W_lo
+    /// is the yield beside an outside upload, which the mode keeps while
+    /// that upload is there. (A W_lo that binds senders still sending goes
+    /// at its probe: see `lo_due`.)
+    ///
+    /// A W_lo is where the senders of its second lost: a bound on them, not
+    /// on the line (that is W_hi, from the probes). law3 cleared it only at
+    /// the next REFILL (BBRv3 resets inflight_lo at each probe, and its
+    /// lower bounds last a round of probing), so where that probe did not
+    /// come, W_lo held every later transfer below the edge: on a real line
+    /// a device's CUBIC uploads of 10 s each, 3-10 s apart, met seven W_lo
+    /// in four minutes (the slow starts of some of them lost more than the
+    /// budget), down to 0.45 x the edge, and every upload after them ran
+    /// at that window for more than 15 minutes (100-140 Mbit/s, 160-200 at
+    /// a window of 1.8 MB earlier that day).
+    ///
+    /// After a second without a transfer the senders of that W_lo have
+    /// ended or start anew: a Linux sender idle for longer than its RTO
+    /// (200 ms and more) restarts from a part of its window (RFC 5681's
+    /// restart after idle, `tcp_slow_start_after_idle`, on by default),
+    /// and the slow start of a new transfer is no loss of the old one. The
+    /// gaps between the uploads of a test are longer than that, a pause of
+    /// a sender within its transfer mostly shorter. A new transfer that
+    /// loses more than the budget sets W_lo again within its second, at
+    /// least lo_step x W, as before.
+    fn lo_expire(&mut self, f_pk: f64, ev: &mut Vec<String>) {
+        if self.above_floor(f_pk) {
+            self.busy_t = self.t;
+        }
+        if self.w_lo == INF
+            || self.competing()
+            || self.t - self.busy_t < self.win(self.p.lo_idle) - 1e-9
+        {
+            return;
+        }
+        self.w_lo = INF;
+        ev.push("W_lo gone (idle)".into());
+        if matches!(self.phase, Phase::Cruise | Phase::Down) {
+            let target = self.target();
+            self.set_w(target);
+        }
+    }
+
+    /// The cubic class's probe is due T0 (at least 10 RTTs) after its last
+    /// W_lo, in the first tick from then on in which W binds the senders
+    /// (`bound`: W_lo holds them; it starts in that tick), and its REFILL
+    /// clears W_lo, as BBRv3 resets inflight_lo at each probe. A W_lo that
+    /// binds no sender makes no probe due: idle, it goes (`lo_expire`), and
+    /// the next transfer meets no probe for it. The
+    /// probe a cruise loss brings forward comes only where the senders
+    /// filled W at the loss (a CUBIC that overflows a queue below W sets
+    /// W_lo without), and `held_due` only after T0 of a run at W: uploads
+    /// shorter than T0 that W_lo held met neither, and the schedule's probe
+    /// was up to Tmax away (a minute and more). After T0 without a new
+    /// W_lo the senders that lost have recovered (T0 is at least the time
+    /// CUBIC needs after a loss). W_lo is not dropped at T0 instead: the
+    /// senders it held grew back over the edge that had moved down and
+    /// overflowed it again, every T0, where the probe finds the new edge.
+    /// A sender that keeps losing more than the budget sets W_lo again
+    /// with each such second, which puts the probe off again. The free
+    /// class probes every 2.5 s, below W too where it loses
+    /// (`cruise_tick`), and in its competition mode W_lo is the yield.
+    fn lo_due(&mut self, ev: &mut Vec<String>) {
+        if self.w_lo == INF || self.cls != Class::Cubic || !self.bound {
+            return;
+        }
+        let t = self.t;
+        if t - self.lo_t < self.win(self.t0()) - 1e-9 || self.next_probe() <= t {
+            return;
+        }
+        self.t_probe = t;
+        ev.push(format!("W_lo {:.1} s old: probe", t - self.lo_t));
     }
 
     // ---------------------------------------------------------------- the tick
@@ -2023,7 +2149,9 @@ impl Law {
         if self.p.step_aside {
             self.need(x, &mut ev);
         }
-        self.held(x, l, f_pk);
+        self.bound = self.bound_now(x, f_pk);
+        self.held(x, l);
+        self.lo_expire(f_pk, &mut ev);
         // The phases.
         let phase = self.phase;
         if phase.probes() {
@@ -2131,7 +2259,9 @@ impl Law {
             self.seed_since = None;
             return;
         }
-        if x.at_allow >= 0.5 && l == 0 {
+        // The seed holds the senders (`bound`: law3 read the ACKs at the
+        // allowance alone).
+        if self.bound && l == 0 {
             if self.seed_since.is_none() {
                 self.seed_since = Some(self.t - x.dt);
                 self.seed_rsum = 0.0;
@@ -2607,6 +2737,7 @@ impl Law {
                 // the cruise lowers W_lo, as BBRv3's inflight_lo: beside an
                 // outside CUBIC the overflows split by window share.
                 self.w_lo = self.w_lo.min((1.0 - self.h()) * self.p.hi_factor * f);
+                self.lo_t = t;
                 ev.push("W_lo".into());
                 let target = self.target();
                 self.set_w(target);
@@ -2625,6 +2756,7 @@ impl Law {
                 // (a few segments in flight are no bound: see `enough`,
                 // `above_floor`).
                 self.w_lo = self.w_lo.min((1.0 - self.h()) * self.p.hi_factor * fm);
+                self.lo_t = t;
                 self.comp_mark(ev, Some(self.p.hi_factor * fm));
                 ev.push("W_lo".into());
                 if let Some(w_hi) = self.w_hi
@@ -2670,6 +2802,7 @@ impl Law {
                 self.cubic_lo(&w1, ev);
             }
             self.held_due(ev);
+            self.lo_due(ev);
         }
         self.trigger(x, r, dt, ev);
         self.knee(x, r, l, ev);
@@ -2699,7 +2832,9 @@ impl Law {
             && float(l1) / float(s1) <= self.budget
             && float(w1.iter().map(|e| e.lall).sum::<u64>()) / float(s1) > self.budget
             && self.enough(self.budget, s1);
-        if t >= self.next_probe() && (x.at_allow >= 0.5 || lossy) && self.kt.is_none() && !x.hold {
+        // A due probe starts where W binds the senders (`bound`), or the
+        // box's own bbr loses more than the budget below it.
+        if t >= self.next_probe() && (self.bound || lossy) && self.kt.is_none() && !x.hold {
             self.refill(ev);
         }
     }
@@ -3205,6 +3340,7 @@ impl Law {
             w,
             fair: w / float(n),
             phase: self.phase,
+            bound: self.bound,
             generation: self.generation,
             act: self.act,
             lost: self.lost,

@@ -756,7 +756,12 @@ user space; the end points keep their TCP.
   the bytes an ACK covers left), or most ACKs come from connections whose
   sender reached the edge the window sets (an ACK that covers several
   segments, behind a receiver's GRO or a line that delivers in slots,
-  keeps the measured in flight further below a small window). Where
+  keeps the measured in flight further below a small window). A probe
+  that is due starts only where the senders fill the window so, by the
+  most they had in flight in the 100 ms or by the ACKs: on a real line
+  the ACKs of a device's CUBIC that the window held came in bunches, few
+  of them at the edge, while its peak in flight was 97–99.6 % of the
+  window, and a probe that waited for the ACKs never started. Where
   devices with CUBIC fill the window so for 10 s (at least 10 round
   trips, and the time CUBIC needs to recover from a probe's loss) at a
   start from an edge or in the cruise, without a loss over the budget,
@@ -781,10 +786,23 @@ user space; the end points keep their TCP.
   the cruise with enough of them: the window comes down to just below
   what they had in flight when they lost, at most to 0.7 × the window per
   such second and never below the last second's rate × the shortest
-  round trip, until the next probe. A device's CUBIC that overflows a
-  smaller queue on the way below the window (on a WAN tunnel 2.4 % of a
-  download sent again, at a budget of 1 %) is held just below where it
-  lost instead of losing on until a probe. That cuts no sender more than
+  round trip, until the next probe. Where devices with CUBIC send, that
+  probe comes 10 s (at least 10 round trips, and the time CUBIC needs to
+  recover from a loss) after the last such second, once the bound holds
+  the senders, not at a doubled interval. And the bound goes once the
+  tunnel carried no transfer for a second (at least 10 round trips; a
+  pause of a sender within its transfer is mostly shorter), except while
+  the box's BBR yields to an upload outside the tunnel: the senders it
+  held ended, or start anew from a part of their window (Linux does so
+  after it sent nothing for longer than its retransmission timeout), and
+  a new transfer that loses more than the budget sets it again within
+  its first second. On a real line uploads of 10 s, a few seconds apart,
+  met bounds that their slow starts set, down to 45 % of the edge, and
+  every upload after them ran at that for more than 15 minutes. A
+  device's CUBIC that overflows a smaller queue on the way below the
+  window (on a WAN tunnel 2.4 % of a download sent again, at a budget of
+  1 %) is held just below where it lost instead of losing on until a
+  probe. That cuts no sender more than
   its own loss did (CUBIC took 30 % of its window there); beside an
   upload outside the tunnel each loss event costs a CUBIC flow a few
   segments, under the budget over a second, and the bound stays away.
@@ -1017,8 +1035,10 @@ reads where the losses were: on every busy lane at once they are the
 shared links' (the tunnel's law takes them, the lanes' laws hold), on
 some lanes while the others stay within the budget they are those
 lanes' paths (their laws take them alone, the tunnel's window stays).
-One law of a tunnel probes or tests its knee at a time. A lane's law
-starts from its seed (`pacer.json`, under `<interface>/<lane>@<port>`: a
+One law of a tunnel probes or tests its knee at a time: of the laws
+whose window holds their senders (as the start of a probe reads it) the
+one whose probe is due first; a tunnel whose lanes are gone holds its
+probes for none. A lane's law starts from its seed (`pacer.json`, under `<interface>/<lane>@<port>`: a
 lane on another port is another path and starts anew), else from the
 tunnel's whole edge (not split by the lanes: one connection on one lane
 would run at that part for many seconds, and the tunnel's window caps
