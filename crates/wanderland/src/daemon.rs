@@ -1489,6 +1489,8 @@ async fn teardown(host: &Host, limit: Duration) -> anyhow::Result<Vec<Change>> {
 }
 /// How long `wanderland --cleanup` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the cleanup may take for the device of the hold of the ACKs.
+const HOLD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the MAC table is read for the names of the devices
 /// (`names.json`) where nobody asks for it.
@@ -1520,6 +1522,29 @@ pub async fn cleanup(args: &Args) -> Result<()> {
             CLEANUP_TIMEOUT.as_secs()
         )),
     };
+    // The ifb of the hold of the ACKs (an experiment; no alias of
+    // wanderlan, so the teardown leaves it): also where a run ended without
+    // its stop or made it and then failed. One of the name of another kind
+    // stays. Only once the teardown went through: a program of a tunnel
+    // left behind would drop each frame it redirects to a device that is
+    // gone (the next cleanup, before the start, tries again).
+    if result.is_ok() {
+        let device = wanderlan_core::sys::win::HOLD_DEVICE;
+        match tokio::time::timeout(
+            HOLD_CLEANUP_TIMEOUT,
+            wanderlan_core::sys::hold_dev::remove(&sys.net),
+        )
+        .await
+        {
+            Ok(Ok(true)) => info!("Cleanup: removed {device}"),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!("Cleanup: {e}"),
+            Err(_) => warn!(
+                "Cleanup: {device} not removed within {} s",
+                HOLD_CLEANUP_TIMEOUT.as_secs()
+            ),
+        }
+    }
     // The pins of TCX links left (those of interfaces that are gone went
     // with the teardown), the names of their programs and the directory of
     // the pins (/sys/fs/bpf/wanderlan, made by the unit before the start).

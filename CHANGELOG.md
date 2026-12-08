@@ -594,8 +594,10 @@ is 1.2.x.
   they ack passed the box plus the target, for the first `window` ms of
   the connection, so that a sender's slow start sees an even round trip
   (see How it works). Data of the other side, a retransmission and a
-  segment late at the box end it; data never waits behind a held ACK.
-  Unset, the programs stay as they were, byte for byte.
+  segment late at the box end it; data never waits behind a held ACK,
+  nor does anything after data of the other side (its FIN too).
+  `wanderland --cleanup` removes an ifb named `wlhold`, so none stays
+  after a crash. Unset, the programs stay as they were, byte for byte.
 
 ### The packets of a connection leave a tunnel from one source port
 

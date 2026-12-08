@@ -7,7 +7,9 @@
 //! cannot (the programs follow with the reconcile it asks for). Frames the
 //! device drops (an ifb drops what a redirect did not mark; the box itself
 //! sends nothing out of it, its IPv6 is off) are in the log once. At a
-//! clean stop the device goes where this run made it.
+//! clean stop the device goes where this run made it; `wanderland
+//! --cleanup` (after every end of the service, a crash too) removes an ifb
+//! of its name in any case ([`hold_dev::remove`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;

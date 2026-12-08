@@ -205,9 +205,10 @@ pub const HOLD_ENV: &str = "WANDERLAN_ACK_HOLD";
 
 /// The device the held frames go through: an ifb the daemon makes (or
 /// takes where there is an ifb of the name), sets up and gives wanderlan's
-/// fq with [`hold_fq`]. Not wanderlan's alias: the reconcile and the
-/// cleanup leave it alone (the daemon removes it when it stops, where it
-/// made it).
+/// fq with [`hold_fq`]. Not wanderlan's alias: the reconcile leaves it
+/// alone (the daemon removes it when it stops, where it made it, and
+/// `wanderland --cleanup` removes an ifb of the name,
+/// [`super::hold_dev::remove`]).
 pub const HOLD_DEVICE: &str = "wlhold";
 
 /// The fq of [`HOLD_DEVICE`]: room for every held frame (the kernel's
@@ -391,18 +392,22 @@ fn timestamp(a: &mut Asm, at: i32, none: Label) {
 /// ([`conn::HOLD_LAST`], the order kept), than now plus [`HOLD_LEAD_NS`],
 /// at most [`HOLD_CAP_NS`] ahead. After it, its frames without payload go
 /// on through the device behind the last held one until
-/// [`HOLD_DRAIN_NS`] past its time.
+/// [`HOLD_DRAIN_NS`] past its time, but for a hold that data of the other
+/// side ended ([`HE_DATA`]).
 ///
 /// Data from the other side never waits behind a held ACK: it ends the
 /// hold and passes at once (it acks as much as the ACKs before it, which
-/// then come as old ones). So a request whose answer follows its ACK (an
-/// HTTP request, a TLS ClientHello) gets the answer as without the hold:
-/// at most that ACK is held, and nothing behind it. Which connections are
-/// held cannot be told by what they sent first: CUBIC's delay_min is the
-/// least of all the round trips its connection saw, so a hold that began
-/// after the first ACKs would be the very rise of the delay that makes
-/// HyStart leave its slow start (and iperf3 sends 37 bytes on a
-/// connection before its bulk). r0 to r5 used.
+/// then come as old ones), and so does every frame of the connection after
+/// it: what follows the data (more of it, pure ACKs, a FIN) acks at least
+/// as much, so it need not wait behind ACKs that come as old ones anyway.
+/// So a request whose answer follows its ACK (an HTTP request, a TLS
+/// ClientHello) gets the answer as without the hold: at most that ACK is
+/// held, and nothing behind it. Which connections are held cannot be told
+/// by what they sent first: CUBIC's delay_min is the least of all the
+/// round trips its connection saw, so a hold that began after the first
+/// ACKs would be the very rise of the delay that makes HyStart leave its
+/// slow start (and iperf3 sends 37 bytes on a connection before its
+/// bulk). r0 to r5 used.
 fn hold(a: &mut Asm, h: AckHold) {
     let done = a.label();
     let drain = a.label();
@@ -487,8 +492,12 @@ fn hold(a: &mut Asm, h: AckHold) {
         a.ja(drain);
     }
     // After it: a frame without payload through the device behind the
-    // last held frame while that may still wait there; data at once.
+    // last held frame while that may still wait there; data at once, and
+    // every frame once data of the other side ended it (its FIN after the
+    // answer too).
     a.bind(drain);
+    a.ldx(Size::B, R2, R8, conn::HOLD_END);
+    a.jmpi(JEQ, R2, i32::from(HE_DATA), done);
     a.ldx(Size::DW, R2, R10, S_PAY);
     a.jmpi(JNE, R2, 0, done);
     a.ldx(Size::DW, R2, R8, conn::HOLD_LAST);

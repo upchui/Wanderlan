@@ -970,7 +970,8 @@ future, more than a second back).
 
 Data from the other side never waits behind a held ACK: it ends the
 hold and passes at once (it acks at least what the held ACKs ack, which
-then come as old ones). A request whose answer follows its ACK (an HTTP
+then come as old ones), and every frame of the connection after it
+passes at once as well (a FIN after the answer waits for nothing). A request whose answer follows its ACK (an HTTP
 request, a TLS ClientHello) gets its answer as without the hold: at most
 the ACK of the request is held, nothing behind it. A connection is not
 judged by how much it sent first: CUBIC's delay_min is the least round
@@ -989,9 +990,12 @@ bound what waits there). The ifb hands it back to the receive path of
 the tunnel, past its filters. No ACK is dropped or changed by it; the
 pacer measures before the hold. Every 5 s the daemon puts the device
 back where it went (made anew with its index, set up, its fq back) and
-holds nothing while it cannot. It has no alias of wanderlan, so no
-reconcile or cleanup touches it; the daemon removes it when it stops,
-where it made it. The first ifb loads the module `ifb`, which then makes
+holds nothing while it cannot (also where its qdisc cannot be read). It
+has no alias of wanderlan, so no reconcile touches it; the daemon
+removes it when it stops, where it made it, and `wanderland --cleanup`
+(after every end of the service, a crash too, and before every start)
+removes an ifb named `wlhold` in any case (one of another kind stays).
+The first ifb loads the module `ifb`, which then makes
 `ifb0` and `ifb1` as well (unless `options ifb numifbs=0`).
 
 It needs the helper for departure times (`bpf_skb_set_tstamp`, 5.18 on)

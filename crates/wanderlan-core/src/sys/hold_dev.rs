@@ -5,8 +5,10 @@
 //! frame until the departure time the program of its tunnel gave it, drops
 //! none of them and hands them back to the receive path of their tunnel.
 //! A device of that name of another kind (a NIC, a veth) is never taken:
-//! the hold stays off. It has no alias of wanderlan: the reconcile and the
-//! cleanup leave it alone (as any interface not wanderlan's).
+//! the hold stays off. It has no alias of wanderlan: the reconcile leaves
+//! it alone (as any interface not wanderlan's). `wanderland --cleanup`
+//! (after every end of the service) removes an ifb of the name
+//! ([`remove`]), so none stays after a crash or a start that failed.
 
 use super::netlink::Netlink;
 use super::shape::{Owner, ShapeOps as _};
@@ -32,7 +34,8 @@ pub struct HoldDevice {
 /// ([`quiet`]), up, with
 /// wanderlan's fq with [`hold_fq`] as its root (changed in place where it
 /// has other options; another root is replaced). Why not where it cannot
-/// be: a device of the name that is no ifb is left as it is.
+/// be: a device of the name that is no ifb is left as it is; where the
+/// qdiscs cannot be read, its fq is not known to be in place.
 pub async fn ensure(net: &Netlink, index: u32) -> Result<HoldDevice, String> {
     let find = async || -> Result<Option<super::LinkState>, String> {
         Ok(net
@@ -80,12 +83,18 @@ pub async fn ensure(net: &Netlink, index: u32) -> Result<HoldDevice, String> {
             .await
             .map_err(|e| e.to_string())?;
     }
+    // Where the qdiscs could not be read, its fq is not known to be there
+    // (only fq keeps a frame until its departure time): the hold stays off
+    // until a later look finds it in place.
     let state = net.shape_state().await;
+    if let Some(e) = &state.error {
+        return Err(format!("{HOLD_DEVICE}: its qdisc could not be read: {e}"));
+    }
     let ours = state
         .roots
         .get(&link.index)
         .is_some_and(|r| r.owner() == Owner::Fq && r.fq == Some(hold_fq()));
-    if !ours && state.error.is_none() {
+    if !ours {
         net.set_fq(link.index, hold_fq())
             .await
             .map_err(|e| format!("{HOLD_DEVICE}: {e}"))?;
@@ -95,6 +104,25 @@ pub async fn ensure(net: &Netlink, index: u32) -> Result<HoldDevice, String> {
         made,
         rx_dropped: link.traffic.rx_dropped,
     })
+}
+
+/// Removes the device of the hold where there is one of the name and it is
+/// an ifb (`wanderland --cleanup`: also where a run ended without its stop,
+/// or made it and then could not put it in place): true where it went. A
+/// device of the name of another kind is left as it is.
+pub async fn remove(net: &Netlink) -> Result<bool, String> {
+    let ifb = LinkKind::Other("ifb".into());
+    let links = net.links().await.map_err(|e| e.to_string())?;
+    let Some(link) = links
+        .iter()
+        .find(|l| l.name == HOLD_DEVICE && l.kind == ifb)
+    else {
+        return Ok(false);
+    };
+    net.delete_link(link.index)
+        .await
+        .map_err(|e| format!("{HOLD_DEVICE}: {e}"))?;
+    Ok(true)
 }
 
 /// The box sends nothing out of the device (an ifb drops it, counted as
@@ -118,8 +146,9 @@ mod tests {
         /// The device of the hold: made where it is not, up, with
         /// wanderlan's fq; taken as it is the next time (its root put back
         /// where someone changed it); made anew with its index of before
-        /// once it is gone. A device of the name that is no ifb is refused
-        /// and left as it is. With the capabilities of the service.
+        /// once it is gone; removed by the cleanup. A device of the name
+        /// that is no ifb is refused and left as it is, by the cleanup too.
+        /// With the capabilities of the service.
         #[tokio::test]
         #[ignore = "needs CAP_NET_ADMIN and the module ifb"]
         async fn the_device_of_the_hold_is_an_ifb_up_with_fq() {
@@ -151,13 +180,18 @@ mod tests {
             net.delete_link(first.index).await.unwrap();
             let anew = ensure(&net, first.index).await.unwrap();
             assert_eq!((anew.index, anew.made), (first.index, true));
-            net.delete_link(anew.index).await.unwrap();
-            // A veth of the name: not taken.
+            // The cleanup removes it; nothing to remove the next time.
+            assert_eq!(remove(&net).await, Ok(true));
+            let links = net.links().await.unwrap();
+            assert!(!links.iter().any(|l| l.name == HOLD_DEVICE));
+            assert_eq!(remove(&net).await, Ok(false));
+            // A veth of the name: not taken, and not removed.
             net.create_veth(HOLD_DEVICE, "wlholdp", [2, 0, 0, 0, 0, 9])
                 .await
                 .unwrap();
             let refused = ensure(&net, 0).await.unwrap_err();
             assert!(refused.contains("veth, not an ifb"), "{refused}");
+            assert_eq!(remove(&net).await, Ok(false));
             let links = net.links().await.unwrap();
             let veth = links.iter().find(|l| l.name == HOLD_DEVICE).unwrap();
             assert!(!veth.admin_up);

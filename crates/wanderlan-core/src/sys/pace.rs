@@ -4280,9 +4280,10 @@ mod tests {
             /// second segment (held to its time plus the target), one that
             /// echoes the first (whose own time is earlier: no earlier than
             /// the one before), a segment with payload and another ACK.
-            /// The first and the data at once (the data ends the hold,
-            /// counted), the two held ACKs after about the target, in
-            /// order, the last one behind them; every frame as it was sent.
+            /// The first, the data and the ACK after it at once (the data
+            /// ends the hold, counted, and nothing after it waits), the two
+            /// held ACKs after about the target, in order; every frame as
+            /// it was sent.
             /// A second connection whose segment passes late (it fills a
             /// gap) and a third that sends a segment again: their holds
             /// end (counted), and their next ACKs pass at once.
@@ -4374,8 +4375,8 @@ mod tests {
                 let frames: Vec<&Vec<u8>> = came.iter().map(|(_, f)| f).collect();
                 assert_eq!(
                     frames,
-                    [&sent[0], &sent[3], &sent[1], &sent[2], &sent[4]],
-                    "the data first, then the ACKs in order, as sent"
+                    [&sent[0], &sent[3], &sent[4], &sent[1], &sent[2]],
+                    "the data and the ACK after it first, then the held ACKs in order, as sent"
                 );
                 let ms = |at: Instant, from: Instant| at.duration_since(from).as_secs_f64() * 1e3;
                 let at_once = ms(came[0].0, sending);
@@ -4385,27 +4386,33 @@ mod tests {
                 );
                 let data_at = ms(came[1].0, sending);
                 assert!(data_at < 10.0, "the data at once: {data_at:.2} ms");
+                let after_data = ms(came[2].0, sending);
+                assert!(
+                    after_data < 10.0,
+                    "the ACK after the data at once: {after_data:.2} ms"
+                );
                 // The second segment passed at `second` (its timestamp's ms
                 // up to 1 ms before): held until then plus the target.
-                let held = ms(came[2].0, second);
+                let held = ms(came[3].0, second);
                 let target = f64::from(TARGET_MS);
                 assert!(
                     (target - 1.5..target + 20.0).contains(&held),
                     "held {held:.2} ms after its data, the target {target} ms"
                 );
-                let behind = ms(came[4].0, came[2].0);
-                assert!(behind < 5.0, "the others right behind it: {behind:.2} ms");
+                let behind = ms(came[4].0, came[3].0);
+                assert!(behind < 5.0, "the other right behind it: {behind:.2} ms");
                 let stat = maps.stat(b).unwrap().expect("the counters of the tunnel");
-                assert_eq!((stat.hold_acks, stat.hold_data), (3, 1), "{stat:?}");
+                assert_eq!((stat.hold_acks, stat.hold_data), (2, 1), "{stat:?}");
                 assert!(
                     stat.hold_max >= u64::from(TARGET_MS - 3) * 1000,
                     "the longest hold {} µs",
                     stat.hold_max
                 );
                 println!(
-                    "hold: no connection {at_once:.2} ms, the data {data_at:.2} ms; the first \
-                     held {held:.2} ms after its data (target {target} ms), the last \
-                     {behind:.2} ms behind it; counted {} held, the longest {} µs",
+                    "hold: no connection {at_once:.2} ms, the data {data_at:.2} ms, the ACK after \
+                     it {after_data:.2} ms; the first held {held:.2} ms after its data (target \
+                     {target} ms), the last {behind:.2} ms behind it; counted {} held, the \
+                     longest {} µs",
                     stat.hold_acks, stat.hold_max
                 );
 
@@ -4436,7 +4443,7 @@ mod tests {
                         stat.hold_window,
                         stat.hold_odd
                     ),
-                    (3, 1, 1, 1, 0, 0),
+                    (2, 1, 1, 1, 0, 0),
                     "{stat:?}"
                 );
                 net.delete_link(a).await.unwrap();
