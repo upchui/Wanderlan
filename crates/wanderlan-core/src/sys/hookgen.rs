@@ -271,10 +271,12 @@ pub fn counts(spec: &HookSpec) -> bool {
 }
 
 /// True if the program for `spec` uses the maps of the WireGuard lanes
-/// ([`lanes::kernel_maps`]): it steers flows, or counts the trials of a
-/// lane server.
+/// ([`lanes::kernel_maps`]): it steers flows, counts the trials of a lane
+/// server, or measures for the pacer of a tunnel with lanes (which reads
+/// the steering's pins).
 pub fn uses_lanes(spec: &HookSpec) -> bool {
     spec.steer.as_ref().is_some_and(|s| !s.peers.is_empty())
+        || (spec.pacer && spec.pacer_lanes.is_some())
         || (spec.direction == Direction::Ingress
             && spec.lanes.as_ref().is_some_and(|l| !l.serve.is_empty()))
 }

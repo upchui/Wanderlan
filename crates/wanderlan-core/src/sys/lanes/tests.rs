@@ -163,6 +163,37 @@ fn the_keys_are_those_of_the_programs() {
     );
 }
 
+/// A program that reads the pins of the steering is given their map: the
+/// pacer's egress block of a tunnel with lanes reads them, and a program
+/// loaded without the map would look up whatever the placeholder's number
+/// is as a descriptor of the daemon.
+#[test]
+fn the_pacer_of_a_tunnel_with_lanes_gets_the_map_of_the_pins() {
+    use crate::sys::bpf::{IMM, LD, MAP_LANES, PSEUDO_MAP_FD, Size};
+    use crate::sys::hook::PacerLanes;
+    use crate::sys::hookgen::{program, uses_lanes};
+    let reads_pins = |spec: &HookSpec| {
+        program(spec).iter().any(|i| {
+            i.code == LD | IMM | Size::DW as u8
+                && i.regs >> 4 == PSEUDO_MAP_FD
+                && i.imm == MAP_LANES
+        })
+    };
+    for direction in [Direction::Ingress, Direction::Egress] {
+        let plain = HookSpec::measuring(direction);
+        assert!(!reads_pins(&plain) && !uses_lanes(&plain));
+        let spec = HookSpec {
+            pacer_lanes: Some(PacerLanes {
+                base: 6,
+                peer: std::net::Ipv4Addr::new(192, 0, 2, 2),
+                n: 2,
+            }),
+            ..HookSpec::measuring(direction)
+        };
+        assert!(!reads_pins(&spec) || uses_lanes(&spec), "{direction:?}");
+    }
+}
+
 /// What a spec of the lanes asks for: a program, its tokens, the maps.
 #[test]
 fn the_programs_of_the_lanes() {
