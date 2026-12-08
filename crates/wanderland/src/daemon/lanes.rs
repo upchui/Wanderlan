@@ -544,9 +544,49 @@ impl Controller {
             self.runtime.lanes_live = live;
             again = true;
         }
+        if let Some(relay) = &self.relay {
+            relay.feed(&self.network, self.relay_input(spec));
+        }
         if again {
             self.reconcile().await;
         }
+    }
+
+    /// What the lane relay needs of this network ([`crate::relay`], an
+    /// experiment): its inner address, its lane devices, its tunnels with
+    /// lanes (the lanes live as the steering takes them, the MTU of the
+    /// leg by the path to the peer).
+    fn relay_input(&self, spec: &WgSpec) -> Option<crate::relay::NetInput> {
+        let cfg = self.config.as_ref()?;
+        let mut devices: BTreeMap<u8, String> = spec
+            .lanes
+            .iter()
+            .map(|l| (l.lane, l.name.clone()))
+            .collect();
+        devices.insert(0, spec.name.clone());
+        let peers = spec
+            .lane_tunnels
+            .iter()
+            .filter_map(|t| {
+                let site = cfg.network.site(t.peer)?;
+                let v6 = cfg.reach(site).is_ipv6();
+                Some(crate::relay::PeerInput {
+                    inner: t.inner,
+                    role: t.role,
+                    lanes: t.lanes,
+                    live: t.live.clone(),
+                    mtu: wanderlan_core::relay::leg_mtu(
+                        self.runtime.pmtu.get(&t.peer).copied(),
+                        v6,
+                    ),
+                })
+            })
+            .collect();
+        Some(crate::relay::NetInput {
+            own: spec.address,
+            devices,
+            peers,
+        })
     }
 
     /// Looks for an interface with `rx-gro-list` on (not one of wanderlan):

@@ -14,6 +14,10 @@ NAT_MODULES+=(sch_cake)
 # For the fast path of the local breakout (a flowtable), and `conntrack -L`
 # that shows its connections; the case skips its checks without.
 NAT_MODULES+=(nf_flow_table nf_flow_table_inet nft_flow_offload nf_conntrack_netlink)
+# For the lane relay (an experiment, case 96): the join guard's TCP reset
+# (it drops without), and ss's view of the MPTCP connections and their
+# subflows.
+NAT_MODULES+=(nft_reject nft_reject_ipv4 inet_diag tcp_diag mptcp_diag)
 
 modprobe_host() { # modprobe_host <modprobe arguments...>
   if [ "${GITHUB_ACTIONS:-}" = true ]; then

@@ -183,7 +183,12 @@ pub fn ifindex(name: &str) -> u32 {
 
 /// `setsockopt` with a plain value.
 #[allow(unsafe_code)]
-fn set<T>(fd: libc::c_int, level: libc::c_int, name: libc::c_int, value: &T) -> io::Result<()> {
+pub(crate) fn set<T>(
+    fd: libc::c_int,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: &T,
+) -> io::Result<()> {
     let len = libc::socklen_t::try_from(std::mem::size_of::<T>())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // SAFETY: `fd` is an open socket of the caller; `value` points to a `T`

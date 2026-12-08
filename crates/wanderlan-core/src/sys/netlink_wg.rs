@@ -210,7 +210,7 @@ fn inner_route(msg: &RouteMessage, index: u32) -> Option<Ipv4Addr> {
 
 impl Netlink {
     /// The generic netlink connection, opened at its first use.
-    async fn genl(&self) -> SysResult<GenetlinkHandle> {
+    pub(super) async fn genl(&self) -> SysResult<GenetlinkHandle> {
         let mut slot = self.genl.lock().await;
         if let Some(handle) = slot.as_ref() {
             return Ok(handle.clone());
@@ -225,7 +225,7 @@ impl Netlink {
     /// After a failure: the next request opens the connection anew (and
     /// looks up the family again: a module loaded anew may have another
     /// number).
-    async fn forget_genl(&self) {
+    pub(super) async fn forget_genl(&self) {
         *self.genl.lock().await = None;
     }
 

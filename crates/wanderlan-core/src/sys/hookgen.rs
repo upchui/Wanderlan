@@ -142,7 +142,7 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let drop = a.label();
     a.mov(R6, R1);
     if let Some(base) = spec.to_base {
-        lanes::emit_to_base(&mut a, base);
+        lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
         return a;
     }
     if let Some(r) = &spec.reseq {

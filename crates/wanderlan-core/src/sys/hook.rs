@@ -146,6 +146,11 @@ pub struct HookSpec {
     /// only under strict reverse path filtering
     /// ([`super::lanes::rp_strict`]).
     pub to_base: Option<u32>,
+    /// With [`Self::to_base`]: TCP of IPv4 from or to a port of this range
+    /// (first, last) stays on the lane it came in on, the subflows of the
+    /// lane relay's legs (an experiment, [`crate::relay::kept_ports`]):
+    /// their reverse path is their lane. `None`: everything goes.
+    pub to_base_keep: Option<(u16, u16)>,
     /// The lanes on an uplink: marked, unmarked, muxed and unmuxed
     /// (both directions of every uplink of a box with lanes,
     /// [`super::lanes`]).
@@ -697,6 +702,7 @@ impl HookSpec {
             stamp: Stamp::decided(),
             steer: None,
             to_base: None,
+            to_base_keep: None,
             lanes: None,
             reseq: None,
         }
@@ -899,6 +905,9 @@ impl HookSpec {
         }
         if let Some(base) = self.to_base {
             rest.push(format!("base={base}"));
+            if let Some((first, last)) = self.to_base_keep {
+                rest.push(format!("keep={first}-{last}"));
+            }
         }
         if let Some(lanes) = &self.lanes {
             if !lanes.serve.is_empty() {
@@ -1140,6 +1149,11 @@ impl HookSpec {
             parts.push(
                 "what the WireGuard lane decrypts goes on as from its network's device".into(),
             );
+            if let Some((first, last)) = self.to_base_keep {
+                parts.push(format!(
+                    "but TCP of the ports {first} to {last} (the legs of the lane relay, an experiment), which stays on the lane"
+                ));
+            }
         }
         if let Some(lanes) = &self.lanes {
             for s in &lanes.serve {

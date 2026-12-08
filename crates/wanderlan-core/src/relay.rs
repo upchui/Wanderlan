@@ -1,0 +1,998 @@
+//! The lane relay, an experiment (v0, [`ENV`] in the daemon's environment
+//! on both boxes; off unless set, and then nothing of it is made): one TCP
+//! connection of a device through an encrypted tunnel uses all WireGuard
+//! lanes ([`crate::lanes`]). The box on the device's side ends the
+//! device's connection and carries it as one MPTCP connection (the *leg*,
+//! one subflow per lane) to the box on the other side, which opens the
+//! connection on to the server. The payload stays in the kernel: the relay
+//! joins the sockets with `splice(2)` through a pipe, never with a read and
+//! a write of its own.
+//!
+//! This module holds what is pure: the ports, tables and rule priorities of
+//! the leg, its routes and rules, the guards of nftables, the header that
+//! opens a leg and its reply, and the settings of the experiment.
+//!
+//! The leg (between the inner addresses `I` of two boxes, IPv4):
+//!
+//! | What | Where |
+//! |---|---|
+//! | the daemon's MPTCP listener | `I:`[`PORTS`]`[0]` (51824), accepting only the inner addresses of the peers it relays with |
+//! | the path manager's three signal endpoints | `I:`[`PORTS`]`[1..4]` (51825 to 51827), announced on every leg; limits [`LIMIT_SUBFLOWS`] and [`LIMIT_ADD_ADDR_ACCEPTED`] |
+//! | the subflow of lane `L` | port [`PORTS`]`[L]` at one end, routed by port into table [`table`]`(L)` at both ends ([`rules`]), where the peer's inner address leaves through lane `L`'s device ([`routes`]) |
+//! | the join guard | the lane client's joins survive, the lane server's are reset ([`nft_script`]): one subflow per lane |
+//!
+//! Nothing of the leg leaves but through WireGuard: every lane table ends
+//! in `unreachable 240.0.0.0/5`, and the guards of nftables drop what of
+//! its ports comes in or goes out on another device.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The switch of the experiment: `1` on (both boxes need it), unset, empty
+/// or `0` off.
+pub const ENV: &str = "WANDERLAN_LANE_RELAY";
+/// Which relay sockets send at once (`TCP_NODELAY`) instead of coalescing
+/// with Nagle: `none` (the default, measured best), `msk` (the legs),
+/// `lan` (the device and server legs), `all`.
+pub const NODELAY_ENV: &str = "WANDERLAN_LANE_RELAY_NODELAY";
+/// The size of the relay's pipes (bytes; default [`PIPE_DEFAULT`]).
+pub const PIPE_ENV: &str = "WANDERLAN_LANE_RELAY_PIPE";
+/// The warm legs per peer (default [`POOL_DEFAULT`], 1 to [`POOL_MAX`]).
+pub const POOL_ENV: &str = "WANDERLAN_LANE_RELAY_POOL";
+
+/// The TCP ports of the leg on a box's inner address, by lane: the
+/// daemon's listener (lane 0), the path manager's endpoints (lanes 1 to
+/// 3). The TCP twins of the default inner and lane UDP ports; fixed, never
+/// reachable but through WireGuard.
+pub const PORTS: [u16; 4] = [51824, 51825, 51826, 51827];
+/// The first and the last of [`PORTS`].
+pub const PORT_FIRST: u16 = PORTS[0];
+/// See [`PORT_FIRST`].
+pub const PORT_LAST: u16 = PORTS[3];
+/// The routing table of lane `L` is `TABLE_BASE + L` (the breakout's are
+/// `0x5742…` to `0x5746…`).
+pub const TABLE_BASE: u32 = 0x5747_0000;
+/// The priority of the rule of lane `L` by source port (a subflow this box
+/// accepted) is `PREF_SPORT + L`; by destination port (one it opened)
+/// `PREF_DPORT + L`. Before the breakout's 1100.
+pub const PREF_SPORT: u32 = 1090;
+/// See [`PREF_SPORT`].
+pub const PREF_DPORT: u32 = 1094;
+/// The routing protocol of the relay's rules and routes (`proto 88`; the
+/// breakout's are 87 and its reconcile removes every other of 87).
+pub const RT_PROTOCOL: u8 = 88;
+/// The inner addresses of all sites ([`crate::topology::inner_address`]).
+pub const INNER_NET: (Ipv4Addr, u8) = (Ipv4Addr::new(240, 0, 0, 0), 5);
+/// The MTU of a leg's route at most (its MSS 40 less): a subflow's packet
+/// fragments never, padded by WireGuard included, on a path of 1484 bytes
+/// or more.
+pub const MTU_CAP: u16 = 1420;
+/// The path manager's limits while the relay runs: subflows per MPTCP
+/// connection (the three joins of the lane client, and the transient of
+/// the lane server's three, which the join guard resets).
+pub const LIMIT_SUBFLOWS: u32 = 6;
+/// See [`LIMIT_SUBFLOWS`]: the announcements a connection takes (the
+/// other box's three endpoints).
+pub const LIMIT_ADD_ADDR_ACCEPTED: u32 = 3;
+/// `SO_RCVBUF` and `SO_SNDBUF` of a leg (8 MiB, as measured).
+pub const LEG_BUFFER: u32 = 8 << 20;
+/// The pipes of the relay by default (1 MiB, as measured).
+pub const PIPE_DEFAULT: usize = 1 << 20;
+/// The size of a pipe at least and at most.
+pub const PIPE_MIN: usize = 4096;
+/// See [`PIPE_MIN`].
+pub const PIPE_MAX: usize = 64 << 20;
+/// Warm legs per peer by default, and at most.
+pub const POOL_DEFAULT: usize = 2;
+/// See [`POOL_DEFAULT`].
+pub const POOL_MAX: usize = 8;
+/// The congestion control of the legs (set on the MPTCP socket only: the
+/// kernel syncs it to every subflow).
+pub const LEG_CC: &str = "cubic";
+
+/// The routing table of lane `lane`.
+pub const fn table(lane: u8) -> u32 {
+    TABLE_BASE + lane as u32
+}
+
+/// The lane whose port `port` is.
+pub fn lane_of_port(port: u16) -> Option<u8> {
+    PORTS
+        .iter()
+        .position(|p| *p == port)
+        .and_then(|l| u8::try_from(l).ok())
+}
+
+/// The experiment is on for `value` of [`ENV`]: `1`; unset, empty or `0`:
+/// off; anything else is an error (and off).
+pub fn switch(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(v) => Err(format!("{ENV}={v} is neither 1 nor 0")),
+    }
+}
+
+/// Which relay sockets send at once ([`NODELAY_ENV`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Nodelay {
+    /// The legs (MPTCP).
+    pub msk: bool,
+    /// The device's and the server's connections.
+    pub lan: bool,
+}
+
+/// [`Nodelay`] of `value` (unset: none).
+pub fn nodelay(value: Option<&str>) -> Result<Nodelay, String> {
+    let (msk, lan) = match value.map(str::trim) {
+        None | Some("" | "none") => (false, false),
+        Some("msk") => (true, false),
+        Some("lan") => (false, true),
+        Some("all") => (true, true),
+        Some(v) => return Err(format!("{NODELAY_ENV}={v} is none of none, msk, lan, all")),
+    };
+    Ok(Nodelay { msk, lan })
+}
+
+/// The size of the pipes ([`PIPE_ENV`], bytes; unset: [`PIPE_DEFAULT`]).
+pub fn pipe(value: Option<&str>) -> Result<usize, String> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(PIPE_DEFAULT);
+    };
+    match v.parse::<usize>() {
+        Ok(n) if (PIPE_MIN..=PIPE_MAX).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{PIPE_ENV}={v} is no number of bytes from {PIPE_MIN} to {PIPE_MAX}"
+        )),
+    }
+}
+
+/// The warm legs per peer ([`POOL_ENV`]; unset: [`POOL_DEFAULT`]).
+pub fn pool(value: Option<&str>) -> Result<usize, String> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(POOL_DEFAULT);
+    };
+    match v.parse::<usize>() {
+        Ok(n) if (1..=POOL_MAX).contains(&n) => Ok(n),
+        _ => Err(format!("{POOL_ENV}={v} is no number from 1 to {POOL_MAX}")),
+    }
+}
+
+/// The relay runs on this box: the programs of the lanes keep the leg's
+/// subflows where they come in ([`kept_ports`]).
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Called by the daemon once the relay passed its checks, before the
+/// networks make their programs.
+pub fn set_on() {
+    ON.store(true, Ordering::SeqCst);
+}
+
+/// The TCP ports (first, last) that a lane device's program keeps on the
+/// lane where it would hand everything to the network's device (strict
+/// reverse path filtering, [`crate::sys::lanes::emit_to_base`]): the
+/// leg's subflows, whose reverse path is their lane. `None`: the relay
+/// does not run (nothing is kept, the programs are those of before).
+pub fn kept_ports() -> Option<(u16, u16)> {
+    ON.load(Ordering::SeqCst).then_some((PORT_FIRST, PORT_LAST))
+}
+
+// --- The header and its reply ------------------------------------------------
+
+/// The first bytes of a header.
+pub const MAGIC: [u8; 4] = *b"WLR1";
+/// The version of the header and of the reply.
+pub const VERSION: u8 = 1;
+/// The bytes of a header (the box that opens the leg writes them first).
+pub const HEADER_LEN: usize = 96;
+/// The bytes of a reply (the other box's answer to a header).
+pub const REPLY_LEN: usize = 8;
+
+/// What a header asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Whether the other box relays: a warm leg that waits for a split.
+    Hello,
+    /// A device's connection to relay.
+    Split,
+}
+
+impl Kind {
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Hello => 1,
+            Self::Split => 2,
+        }
+    }
+}
+
+/// The header that opens a leg (or a split on a warm leg), network byte
+/// order:
+///
+/// | Off | Size | Field |
+/// |---|---|---|
+/// | 0 | 4 | [`MAGIC`] |
+/// | 4 | 1 | [`VERSION`] |
+/// | 5 | 1 | [`Kind`]: 1 hello, 2 split |
+/// | 6 | 2 | the flags of the device's SYN ([`SYN_SACK`] …) |
+/// | 8 | 8 | split id |
+/// | 16 | 8 | network: the inner addresses of the two boxes ([`network_id`]) |
+/// | 24 | 2 | VLAN (in the network) |
+/// | 26 | 1 | family (4) |
+/// | 27 | 1 | TTL of the SYN |
+/// | 28 | 16 + 16 | device address, server address (IPv4-mapped) |
+/// | 60 | 2 + 2 | device port, server port |
+/// | 64 | 6 + 6 | device MAC (the SYN's source), next hop MAC (its destination) |
+/// | 76 | 2 + 1 + 1 | MSS, window scale, TOS of the SYN |
+/// | 80 | 16 | zero |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub kind: Kind,
+    pub syn_flags: u16,
+    pub split_id: u64,
+    pub network: [u8; 8],
+    pub vlan: u16,
+    pub ttl: u8,
+    pub device: SocketAddrV4,
+    pub server: SocketAddrV4,
+    pub device_mac: [u8; 6],
+    pub next_mac: [u8; 6],
+    pub mss: u16,
+    pub wscale: u8,
+    pub tos: u8,
+}
+
+/// SYN flags of a [`Header`]: SACK permitted.
+pub const SYN_SACK: u16 = 1;
+/// Timestamps.
+pub const SYN_TS: u16 = 2;
+/// Window scale.
+pub const SYN_WS: u16 = 4;
+/// ECN setup.
+pub const SYN_ECN: u16 = 8;
+
+/// The network field of a header: the inner address of the box that opens
+/// the leg, then that of the other (identities of one network, never
+/// names).
+pub fn network_id(opener: Ipv4Addr, other: Ipv4Addr) -> [u8; 8] {
+    let mut out = [0; 8];
+    out[..4].copy_from_slice(&opener.octets());
+    out[4..].copy_from_slice(&other.octets());
+    out
+}
+
+/// An IPv4 address as the 16 bytes of an IPv4-mapped IPv6 address.
+fn mapped(a: Ipv4Addr) -> [u8; 16] {
+    a.to_ipv6_mapped().octets()
+}
+
+/// The IPv4 address of 16 IPv4-mapped bytes.
+fn unmapped(b: &[u8]) -> Option<Ipv4Addr> {
+    let b: [u8; 16] = b.try_into().ok()?;
+    std::net::Ipv6Addr::from(b).to_ipv4_mapped()
+}
+
+impl Header {
+    /// A hello with `split_id` (its low 4 bytes come back in the reply) in
+    /// the network `network`.
+    pub fn hello(split_id: u64, network: [u8; 8]) -> Self {
+        let none = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+        Self {
+            kind: Kind::Hello,
+            syn_flags: 0,
+            split_id,
+            network,
+            vlan: 0,
+            ttl: 0,
+            device: none,
+            server: none,
+            device_mac: [0; 6],
+            next_mac: [0; 6],
+            mss: 0,
+            wscale: 0,
+            tos: 0,
+        }
+    }
+
+    /// Its bytes.
+    pub fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut b = [0u8; HEADER_LEN];
+        b[0..4].copy_from_slice(&MAGIC);
+        b[4] = VERSION;
+        b[5] = self.kind.byte();
+        b[6..8].copy_from_slice(&self.syn_flags.to_be_bytes());
+        b[8..16].copy_from_slice(&self.split_id.to_be_bytes());
+        b[16..24].copy_from_slice(&self.network);
+        b[24..26].copy_from_slice(&self.vlan.to_be_bytes());
+        b[26] = 4;
+        b[27] = self.ttl;
+        b[28..44].copy_from_slice(&mapped(*self.device.ip()));
+        b[44..60].copy_from_slice(&mapped(*self.server.ip()));
+        b[60..62].copy_from_slice(&self.device.port().to_be_bytes());
+        b[62..64].copy_from_slice(&self.server.port().to_be_bytes());
+        b[64..70].copy_from_slice(&self.device_mac);
+        b[70..76].copy_from_slice(&self.next_mac);
+        b[76..78].copy_from_slice(&self.mss.to_be_bytes());
+        b[78] = self.wscale;
+        b[79] = self.tos;
+        b
+    }
+
+    /// The header of `b`, or the status that refuses it: [`Status::Version`]
+    /// for another magic, version, kind or family.
+    pub fn decode(b: &[u8; HEADER_LEN]) -> Result<Self, Status> {
+        if b[0..4] != MAGIC || b[4] != VERSION || b[26] != 4 {
+            return Err(Status::Version);
+        }
+        let kind = match b[5] {
+            1 => Kind::Hello,
+            2 => Kind::Split,
+            _ => return Err(Status::Version),
+        };
+        let u16_at = |at: usize| u16::from_be_bytes([b[at], b[at + 1]]);
+        let addr = |at: usize, port: usize| -> Result<SocketAddrV4, Status> {
+            let ip = unmapped(&b[at..at + 16]).ok_or(Status::Version)?;
+            Ok(SocketAddrV4::new(ip, u16_at(port)))
+        };
+        let mut split_id = [0u8; 8];
+        split_id.copy_from_slice(&b[8..16]);
+        let mut network = [0u8; 8];
+        network.copy_from_slice(&b[16..24]);
+        let mut device_mac = [0u8; 6];
+        device_mac.copy_from_slice(&b[64..70]);
+        let mut next_mac = [0u8; 6];
+        next_mac.copy_from_slice(&b[70..76]);
+        Ok(Self {
+            kind,
+            syn_flags: u16_at(6),
+            split_id: u64::from_be_bytes(split_id),
+            network,
+            vlan: u16_at(24),
+            ttl: b[27],
+            device: addr(28, 60)?,
+            server: addr(44, 62)?,
+            device_mac,
+            next_mac,
+            mss: u16_at(76),
+            wscale: b[78],
+            tos: b[79],
+        })
+    }
+}
+
+/// What a box answers to a header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Relayed (a split: the connection to the server is open; a hello:
+    /// this box relays).
+    Ok,
+    /// The server refused the connection.
+    Refused,
+    /// An ICMP error came back (its type and code in the reply).
+    Unreachable,
+    /// No answer of the server in time.
+    Timeout,
+    /// The next hop is not on this box's trunk.
+    NotLocal,
+    /// This box takes no more now.
+    Busy,
+    /// Not allowed (another network, a VLAN the opener may not reach).
+    Policy,
+    /// A header of another version (or none).
+    Version,
+    /// A status of a later version.
+    Other(u8),
+}
+
+impl Status {
+    /// Its byte.
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Refused => 1,
+            Self::Unreachable => 2,
+            Self::Timeout => 3,
+            Self::NotLocal => 4,
+            Self::Busy => 5,
+            Self::Policy => 6,
+            Self::Version => 7,
+            Self::Other(b) => b,
+        }
+    }
+
+    /// The status of `b`.
+    pub const fn of(b: u8) -> Self {
+        match b {
+            0 => Self::Ok,
+            1 => Self::Refused,
+            2 => Self::Unreachable,
+            3 => Self::Timeout,
+            4 => Self::NotLocal,
+            5 => Self::Busy,
+            6 => Self::Policy,
+            7 => Self::Version,
+            b => Self::Other(b),
+        }
+    }
+
+    /// As the log says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Refused => "refused",
+            Self::Unreachable => "unreachable",
+            Self::Timeout => "timeout",
+            Self::NotLocal => "not local",
+            Self::Busy => "busy",
+            Self::Policy => "policy",
+            Self::Version => "version",
+            Self::Other(_) => "unknown",
+        }
+    }
+}
+
+/// The reply to a header: version, status, ICMP type and code (of
+/// [`Status::Unreachable`]), the low 4 bytes of the split id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reply {
+    pub version: u8,
+    pub status: Status,
+    pub icmp_type: u8,
+    pub icmp_code: u8,
+    pub id_low: u32,
+}
+
+impl Reply {
+    /// The reply of this version with `status` to the header with
+    /// `split_id`.
+    pub fn new(status: Status, split_id: u64) -> Self {
+        Self {
+            version: VERSION,
+            status,
+            icmp_type: 0,
+            icmp_code: 0,
+            // (The low 4 bytes, by design.)
+            id_low: (split_id & 0xffff_ffff) as u32,
+        }
+    }
+
+    /// Its bytes.
+    pub fn encode(&self) -> [u8; REPLY_LEN] {
+        let mut b = [0u8; REPLY_LEN];
+        b[0] = self.version;
+        b[1] = self.status.byte();
+        b[2] = self.icmp_type;
+        b[3] = self.icmp_code;
+        b[4..8].copy_from_slice(&self.id_low.to_be_bytes());
+        b
+    }
+
+    /// The reply of `b`.
+    pub fn decode(b: &[u8; REPLY_LEN]) -> Self {
+        Self {
+            version: b[0],
+            status: Status::of(b[1]),
+            icmp_type: b[2],
+            icmp_code: b[3],
+            id_low: u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+        }
+    }
+
+    /// It answers the header with `split_id` with OK, in this version.
+    pub fn ok_for(&self, split_id: u64) -> bool {
+        self.version == VERSION
+            && self.status == Status::Ok
+            && u64::from(self.id_low) == split_id & 0xffff_ffff
+    }
+}
+
+// --- Routing ------------------------------------------------------------------
+
+/// A routing rule of the relay (`proto` [`RT_PROTOCOL`], TCP only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RelayRule {
+    /// Its priority.
+    pub pref: u32,
+    /// The table it looks up.
+    pub table: u32,
+    /// From this address (/32).
+    pub from: Option<Ipv4Addr>,
+    /// To this prefix.
+    pub to: Option<(Ipv4Addr, u8)>,
+    /// TCP from this port.
+    pub sport: Option<u16>,
+    /// TCP to this port.
+    pub dport: Option<u16>,
+}
+
+/// The rules of a box whose inner address is `own`, the same on every box
+/// and for every number of tunnels: per lane `L`, what leaves from `own`
+/// and port `P_L` (a subflow this box accepted) and what goes to an inner
+/// address and port `P_L` (one it opened) looks up the table of lane `L`.
+/// The rules by source port come first: a box's own ephemeral ports never
+/// are its `P_L` (its listeners hold them).
+pub fn rules(own: Ipv4Addr) -> Vec<RelayRule> {
+    let mut out = Vec::new();
+    for (lane, port) in (0u8..).zip(PORTS) {
+        out.push(RelayRule {
+            pref: PREF_SPORT + u32::from(lane),
+            table: table(lane),
+            from: Some(own),
+            to: None,
+            sport: Some(port),
+            dport: None,
+        });
+    }
+    for (lane, port) in (0u8..).zip(PORTS) {
+        out.push(RelayRule {
+            pref: PREF_DPORT + u32::from(lane),
+            table: table(lane),
+            from: None,
+            to: Some(INNER_NET),
+            sport: None,
+            dport: Some(port),
+        });
+    }
+    out
+}
+
+/// Where a route of a lane table leads.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RouteTarget {
+    /// Out of a device (a WireGuard device of the network), from the inner
+    /// address `src`, with the MTU `mtu` (and the MSS 40 less).
+    Dev {
+        dev: String,
+        src: Ipv4Addr,
+        mtu: u16,
+    },
+    /// Nowhere (`unreachable`): a connect fails at once.
+    Unreachable,
+}
+
+/// A route of the relay in a lane table (`proto` [`RT_PROTOCOL`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RelayRoute {
+    /// The table.
+    pub table: u32,
+    /// The destination and its prefix length.
+    pub dst: (Ipv4Addr, u8),
+    /// Where it leads.
+    pub target: RouteTarget,
+}
+
+/// A peer this box relays with, as the routes need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegPeer {
+    /// Its inner address.
+    pub inner: Ipv4Addr,
+    /// The lanes of the tunnel both ends agreed on (lane 0 included).
+    pub lanes: u8,
+    /// The lanes (beyond 0) that are live.
+    pub live: BTreeSet<u8>,
+    /// The MTU of the leg's routes to it ([`leg_mtu`]).
+    pub mtu: u16,
+}
+
+/// The lane whose device carries the subflow of lane `slot` of a tunnel
+/// with `lanes` lanes, `live` of them live: lane 0 always on lane 0; a
+/// lane while it is live on itself, else on the next live lane above (round
+/// to 1), else on lane 0; `None` for a lane the tunnel does not have (its
+/// join fails at once).
+pub fn lane_for(slot: u8, lanes: u8, live: &BTreeSet<u8>) -> Option<u8> {
+    if slot == 0 {
+        return Some(0);
+    }
+    if slot >= lanes {
+        return None;
+    }
+    if live.contains(&slot) {
+        return Some(slot);
+    }
+    let above = (slot + 1..lanes).chain(1..slot);
+    Some(above.into_iter().find(|l| live.contains(l)).unwrap_or(0))
+}
+
+/// The routes of the lane tables of a box whose inner address is `own`:
+/// for each peer the route of lane `L` to its inner address out of the
+/// device of the lane that carries it ([`lane_for`]; `device(0)` is the
+/// network's device), and in every lane table `unreachable 240.0.0.0/5`.
+pub fn routes(
+    own: Ipv4Addr,
+    device: impl Fn(u8) -> String,
+    peers: &[LegPeer],
+) -> BTreeSet<RelayRoute> {
+    let mut out = BTreeSet::new();
+    for lane in (0u8..).take(PORTS.len()) {
+        out.insert(RelayRoute {
+            table: table(lane),
+            dst: INNER_NET,
+            target: RouteTarget::Unreachable,
+        });
+        for p in peers {
+            if let Some(on) = lane_for(lane, p.lanes, &p.live) {
+                out.insert(RelayRoute {
+                    table: table(lane),
+                    dst: (p.inner, 32),
+                    target: RouteTarget::Dev {
+                        dev: device(on),
+                        src: own,
+                        mtu: p.mtu,
+                    },
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The MTU of a leg's routes over a path of `pmtu` bytes (unknown: 1500;
+/// `v6`: an underlay of IPv6): what WireGuard can carry without a
+/// fragment, padding included (a multiple of 16 below the path less its
+/// headers), at most [`MTU_CAP`].
+pub fn leg_mtu(pmtu: Option<u16>, v6: bool) -> u16 {
+    let headers = if v6 { 80 } else { 60 };
+    let room = pmtu.unwrap_or(1500).saturating_sub(headers);
+    (room / 16 * 16).clamp(576, MTU_CAP)
+}
+
+// --- nftables -----------------------------------------------------------------
+
+/// The base chains of the relay in the table `ip wanderlan` (beside the
+/// reconcile's own, which it flushes): what comes in, goes out, and the
+/// join guard.
+pub const NFT_CHAINS: [&str; 3] = ["relay-pre", "relay-out", "relay-in"];
+/// The comment prefix of the relay's rules.
+pub const NFT_COMMENT: &str = "wl relay";
+
+/// The script that puts the relay's guards into the table `ip wanderlan`
+/// for the inner address `own`:
+/// - TCP to `own` at the leg's ports that did not come in on a WireGuard
+///   device of wanderlan is dropped;
+/// - TCP from `own` from or to the leg's ports that would leave on another
+///   device is dropped;
+/// - the join guard: a SYN from a peer this box is the lane client of
+///   (`clients_of`: their inner addresses) to a lane port of `own` is reset
+///   (`reject`; else dropped), so that only the lane client's joins
+///   survive on every leg, one subflow per lane. Without such peers its
+///   chain goes.
+pub fn nft_script(own: Ipv4Addr, clients_of: &BTreeSet<Ipv4Addr>, reject: bool) -> String {
+    let t = "ip wanderlan";
+    let [pre, out, input] = NFT_CHAINS;
+    let ports = format!("{PORT_FIRST}-{PORT_LAST}");
+    let lanes = format!("{}-{PORT_LAST}", PORTS[1]);
+    let mut s = String::new();
+    let _ = writeln!(s, "add table {t}");
+    let _ = writeln!(
+        s,
+        "add chain {t} {pre} {{ type filter hook prerouting priority -300; policy accept; }}"
+    );
+    let _ = writeln!(
+        s,
+        "add chain {t} {out} {{ type filter hook output priority -300; policy accept; }}"
+    );
+    let _ = writeln!(
+        s,
+        "add chain {t} {input} {{ type filter hook input priority 0; policy accept; }}"
+    );
+    for chain in NFT_CHAINS {
+        let _ = writeln!(s, "flush chain {t} {chain}");
+    }
+    let _ = writeln!(
+        s,
+        "add rule {t} {pre} ip daddr {own} tcp dport {ports} iifname != \"wlg*\" drop comment \"{NFT_COMMENT} in\""
+    );
+    for dir in ["sport", "dport"] {
+        let _ = writeln!(
+            s,
+            "add rule {t} {out} ip saddr {own} tcp {dir} {ports} oifname != \"wlg*\" drop comment \"{NFT_COMMENT} out\""
+        );
+    }
+    if clients_of.is_empty() {
+        let _ = writeln!(s, "delete chain {t} {input}");
+    } else {
+        let peers: Vec<String> = clients_of.iter().map(ToString::to_string).collect();
+        let verdict = if reject {
+            "reject with tcp reset"
+        } else {
+            "drop"
+        };
+        let _ = writeln!(
+            s,
+            "add rule {t} {input} ip daddr {own} ip saddr {{ {} }} tcp dport {lanes} tcp flags & (syn | ack) == syn {verdict} comment \"{NFT_COMMENT} join\"",
+            peers.join(", ")
+        );
+    }
+    s
+}
+
+/// The script that removes the relay's chains of `present` (those the
+/// table has).
+pub fn nft_delete_script(present: &BTreeSet<String>) -> String {
+    let mut s = String::new();
+    for chain in NFT_CHAINS.iter().filter(|c| present.contains(**c)) {
+        let _ = writeln!(s, "delete chain ip wanderlan {chain}");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_1_and_nothing_else() {
+        assert_eq!(switch(None), Ok(false));
+        assert_eq!(switch(Some("")), Ok(false));
+        assert_eq!(switch(Some("0")), Ok(false));
+        assert_eq!(switch(Some("1")), Ok(true));
+        assert_eq!(switch(Some(" 1 ")), Ok(true));
+        assert!(switch(Some("yes")).is_err());
+    }
+
+    #[test]
+    fn the_settings_have_their_defaults_and_bounds() {
+        assert_eq!(nodelay(None), Ok(Nodelay::default()));
+        assert_eq!(nodelay(Some("none")), Ok(Nodelay::default()));
+        assert_eq!(
+            nodelay(Some("msk")),
+            Ok(Nodelay {
+                msk: true,
+                lan: false
+            })
+        );
+        assert_eq!(
+            nodelay(Some("lan")),
+            Ok(Nodelay {
+                msk: false,
+                lan: true
+            })
+        );
+        assert_eq!(
+            nodelay(Some("all")),
+            Ok(Nodelay {
+                msk: true,
+                lan: true
+            })
+        );
+        assert!(nodelay(Some("some")).is_err());
+        assert_eq!(pipe(None), Ok(1 << 20));
+        assert_eq!(pipe(Some("65536")), Ok(65536));
+        assert!(pipe(Some("100")).is_err());
+        assert!(pipe(Some("1g")).is_err());
+        assert_eq!(pool(None), Ok(2));
+        assert_eq!(pool(Some("1")), Ok(1));
+        assert!(pool(Some("0")).is_err());
+        assert!(pool(Some("9")).is_err());
+    }
+
+    #[test]
+    fn the_ports_tables_and_priorities_are_those_of_the_design() {
+        assert_eq!(PORTS, [51824, 51825, 51826, 51827]);
+        assert_eq!(table(0), 0x5747_0000);
+        assert_eq!(table(3), 0x5747_0003);
+        assert_eq!(lane_of_port(51826), Some(2));
+        assert_eq!(lane_of_port(51828), None);
+        // Before the breakout's rules.
+        const { assert!(PREF_DPORT + 3 < crate::breakout::RULE_PRIORITY) };
+        assert_ne!(RT_PROTOCOL, crate::breakout::RT_PROTOCOL);
+        // The inner port of the default tunnel port, and its lanes.
+        assert_eq!(crate::config::inner_port_for(51822), PORTS[0]);
+        for lane in 1..4u8 {
+            assert_eq!(
+                crate::config::lane_port_for(51822, lane),
+                Some(PORTS[usize::from(lane)])
+            );
+        }
+        assert!(crate::topology::is_inner_address(&INNER_NET.0));
+        assert!(crate::topology::is_inner_address(&Ipv4Addr::new(
+            247, 255, 255, 255
+        )));
+    }
+
+    #[test]
+    fn a_header_and_its_reply_are_their_bytes() {
+        let h = Header {
+            kind: Kind::Split,
+            syn_flags: SYN_SACK | SYN_WS,
+            split_id: 0x0102_0304_0506_0708,
+            network: network_id(Ipv4Addr::new(241, 1, 2, 3), Ipv4Addr::new(242, 4, 5, 6)),
+            vlan: 20,
+            ttl: 64,
+            device: SocketAddrV4::new(Ipv4Addr::new(10, 20, 0, 31), 40000),
+            server: SocketAddrV4::new(Ipv4Addr::new(10, 20, 0, 11), 5201),
+            device_mac: [2, 0, 0, 0, 0, 1],
+            next_mac: [2, 0, 0, 0, 0, 2],
+            mss: 1460,
+            wscale: 7,
+            tos: 0x10,
+        };
+        let b = h.encode();
+        assert_eq!(b.len(), 96);
+        assert_eq!(&b[0..4], b"WLR1");
+        assert_eq!(b[4], 1);
+        assert_eq!(b[5], 2);
+        assert_eq!(&b[6..8], &[0, 5]);
+        assert_eq!(&b[8..16], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&b[16..24], &[241, 1, 2, 3, 242, 4, 5, 6]);
+        assert_eq!(&b[24..26], &[0, 20]);
+        assert_eq!(b[26], 4);
+        assert_eq!(b[27], 64);
+        assert_eq!(
+            &b[28..44],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 20, 0, 31]
+        );
+        assert_eq!(
+            &b[44..60],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 20, 0, 11]
+        );
+        assert_eq!(&b[60..64], &[0x9c, 0x40, 0x14, 0x51]);
+        assert_eq!(&b[64..76], &[2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2]);
+        assert_eq!(&b[76..80], &[0x05, 0xb4, 7, 0x10]);
+        assert_eq!(&b[80..], &[0; 16]);
+        assert_eq!(Header::decode(&b), Ok(h));
+        // A hello: everything but the id and the network zero.
+        let hello = Header::hello(9, [1; 8]);
+        let hb = hello.encode();
+        assert_eq!(hb[5], 1);
+        assert_eq!(Header::decode(&hb), Ok(hello));
+        // Another magic, version, kind or family: VERSION.
+        for (at, value) in [(0, b'X'), (4, 2), (5, 3), (26, 6)] {
+            let mut bad = b;
+            bad[at] = value;
+            assert_eq!(Header::decode(&bad), Err(Status::Version), "byte {at}");
+        }
+        let r = Reply::new(Status::Ok, h.split_id);
+        let rb = r.encode();
+        assert_eq!(rb, [1, 0, 0, 0, 5, 6, 7, 8]);
+        assert_eq!(Reply::decode(&rb), r);
+        assert!(r.ok_for(h.split_id));
+        assert!(!r.ok_for(h.split_id + 1));
+        assert!(!Reply::new(Status::Busy, h.split_id).ok_for(h.split_id));
+        for s in 0..=9u8 {
+            assert_eq!(Status::of(s).byte(), s);
+        }
+        assert_eq!(Status::of(4), Status::NotLocal);
+    }
+
+    #[test]
+    fn the_rules_send_each_lane_port_to_its_table_source_ports_first() {
+        let own = Ipv4Addr::new(241, 1, 2, 3);
+        let r = rules(own);
+        assert_eq!(r.len(), 8);
+        let prefs: Vec<u32> = r.iter().map(|r| r.pref).collect();
+        assert_eq!(prefs, (1090..1098).collect::<Vec<_>>());
+        for (i, rule) in r.iter().enumerate() {
+            let lane = (i % 4) as u8;
+            assert_eq!(rule.table, table(lane));
+            if i < 4 {
+                assert_eq!(rule.from, Some(own));
+                assert_eq!(rule.sport, Some(PORTS[i % 4]));
+                assert_eq!((rule.to, rule.dport), (None, None));
+            } else {
+                assert_eq!(rule.to, Some((Ipv4Addr::new(240, 0, 0, 0), 5)));
+                assert_eq!(rule.dport, Some(PORTS[i % 4]));
+                assert_eq!((rule.from, rule.sport), (None, None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_lane_that_is_down_is_carried_by_the_next_live_one() {
+        let live = |l: &[u8]| l.iter().copied().collect::<BTreeSet<u8>>();
+        assert_eq!(lane_for(0, 4, &live(&[])), Some(0));
+        assert_eq!(lane_for(1, 4, &live(&[1, 2, 3])), Some(1));
+        assert_eq!(lane_for(1, 4, &live(&[2, 3])), Some(2));
+        assert_eq!(lane_for(3, 4, &live(&[1, 2])), Some(1));
+        assert_eq!(lane_for(2, 4, &live(&[])), Some(0));
+        // Not agreed: no route (unreachable).
+        assert_eq!(lane_for(3, 3, &live(&[1, 2])), None);
+        assert_eq!(lane_for(1, 1, &live(&[])), None);
+    }
+
+    #[test]
+    fn the_routes_lead_each_lane_out_of_its_device_and_nowhere_else() {
+        let own = Ipv4Addr::new(241, 1, 2, 3);
+        let a = Ipv4Addr::new(242, 0, 0, 1);
+        let b = Ipv4Addr::new(243, 0, 0, 2);
+        let peers = [
+            LegPeer {
+                inner: a,
+                lanes: 3,
+                live: [1, 2].into(),
+                mtu: 1420,
+            },
+            LegPeer {
+                inner: b,
+                lanes: 4,
+                live: [1, 3].into(),
+                mtu: 1408,
+            },
+        ];
+        let dev = |l: u8| {
+            if l == 0 {
+                "wlgx".to_string()
+            } else {
+                format!("wlgx{l}")
+            }
+        };
+        let got = routes(own, dev, &peers);
+        let route = |lane: u8, to: Ipv4Addr, on: &str, mtu: u16| RelayRoute {
+            table: table(lane),
+            dst: (to, 32),
+            target: RouteTarget::Dev {
+                dev: on.into(),
+                src: own,
+                mtu,
+            },
+        };
+        let mut want: BTreeSet<RelayRoute> = (0..4)
+            .map(|l| RelayRoute {
+                table: table(l),
+                dst: INNER_NET,
+                target: RouteTarget::Unreachable,
+            })
+            .collect();
+        want.extend([
+            route(0, a, "wlgx", 1420),
+            route(1, a, "wlgx1", 1420),
+            route(2, a, "wlgx2", 1420),
+            route(0, b, "wlgx", 1408),
+            route(1, b, "wlgx1", 1408),
+            // Lane 2 of b is down: lane 3 carries it.
+            route(2, b, "wlgx3", 1408),
+            route(3, b, "wlgx3", 1408),
+        ]);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_mtu_of_a_leg_never_fragments_its_lane() {
+        assert_eq!(leg_mtu(None, false), 1420);
+        assert_eq!(leg_mtu(Some(1500), false), 1420);
+        // PPPoE: 1432 → 1424 → the cap.
+        assert_eq!(leg_mtu(Some(1492), false), 1420);
+        // An underlay of IPv6: 1420 padded would be 1424 + 80 > 1500.
+        assert_eq!(leg_mtu(Some(1500), true), 1408);
+        assert_eq!(leg_mtu(Some(1400), false), 1328);
+        assert_eq!(leg_mtu(Some(9000), false), 1420);
+        assert_eq!(leg_mtu(Some(100), false), 576);
+        for pmtu in 700..1600u16 {
+            for v6 in [false, true] {
+                let m = leg_mtu(Some(pmtu), v6);
+                let padded = m.div_ceil(16) * 16;
+                let headers = if v6 { 80 } else { 60 };
+                assert!(padded + headers <= pmtu, "{pmtu} {v6}: {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_guards_drop_the_leg_outside_wireguard_and_reset_the_servers_joins() {
+        let own = Ipv4Addr::new(241, 1, 2, 3);
+        let none = BTreeSet::new();
+        let s = nft_script(own, &none, true);
+        assert!(s.contains("add chain ip wanderlan relay-pre { type filter hook prerouting priority -300; policy accept; }"));
+        assert!(s.contains("add rule ip wanderlan relay-pre ip daddr 241.1.2.3 tcp dport 51824-51827 iifname != \"wlg*\" drop comment \"wl relay in\""));
+        assert!(s.contains("add rule ip wanderlan relay-out ip saddr 241.1.2.3 tcp sport 51824-51827 oifname != \"wlg*\" drop"));
+        assert!(s.contains("add rule ip wanderlan relay-out ip saddr 241.1.2.3 tcp dport 51824-51827 oifname != \"wlg*\" drop"));
+        assert!(s.contains("delete chain ip wanderlan relay-in"));
+        assert!(!s.contains("reject"));
+        // Never the reconcile's own chains.
+        assert!(!s.contains(" pre ") && !s.contains(" out "));
+        let servers: BTreeSet<Ipv4Addr> =
+            [Ipv4Addr::new(242, 0, 0, 1), Ipv4Addr::new(243, 0, 0, 2)].into();
+        let s = nft_script(own, &servers, true);
+        assert!(!s.contains("delete chain"));
+        assert!(s.contains("add rule ip wanderlan relay-in ip daddr 241.1.2.3 ip saddr { 242.0.0.1, 243.0.0.2 } tcp dport 51825-51827 tcp flags & (syn | ack) == syn reject with tcp reset comment \"wl relay join\""));
+        let s = nft_script(own, &servers, false);
+        assert!(s.contains("== syn drop comment"));
+        let present: BTreeSet<String> = ["relay-pre".to_string(), "relay-in".to_string()].into();
+        assert_eq!(
+            nft_delete_script(&present),
+            "delete chain ip wanderlan relay-pre\ndelete chain ip wanderlan relay-in\n"
+        );
+    }
+}

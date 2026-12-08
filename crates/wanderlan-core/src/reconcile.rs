@@ -96,6 +96,10 @@ pub struct Actual {
     /// on ([`crate::sys::lanes::reseq::state`]): the programs of the lanes
     /// stamp and clear ([`crate::datapath::hooks`]).
     pub lane_reseq: Option<crate::sys::hook::LaneReseq>,
+    /// The lane relay runs (an experiment, [`crate::relay::kept_ports`]):
+    /// the programs of the lane devices that hand on to the network's
+    /// device keep its subflows ([`crate::datapath::hooks`]).
+    pub relay_keep: Option<(u16, u16)>,
     /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
     pub shape: ShapeState,
     /// The programs go on TCX links ([`crate::sys::tcx`]); else on filters
@@ -226,6 +230,7 @@ impl Actual {
             hooks_refused: net.hooks_refused(),
             ack_hold: crate::sys::win::hold_acks(),
             lane_reseq: crate::sys::lanes::reseq::state(),
+            relay_keep: crate::relay::kept_ports(),
             shape: net.shape_state().await,
             tcx: net.tcx(),
             wireguard,
@@ -2935,6 +2940,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         hooks_refused: BTreeMap::new(),
         ack_hold: None,
         lane_reseq: None,
+        relay_keep: None,
         // (The tunnels take their shapers along.)
         shape: ShapeState::default(),
         tcx: false,

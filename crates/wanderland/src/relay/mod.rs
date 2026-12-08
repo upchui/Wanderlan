@@ -1,0 +1,454 @@
+//! The lane relay, an experiment ([`relay::ENV`], off unless set to 1 on
+//! both boxes of a tunnel; read at the start): a device's TCP connection
+//! through a tunnel with lanes rides, between the two boxes, one MPTCP
+//! connection (a leg) with one subflow on each lane, and the kernel spreads
+//! it over the lanes. This is its first stage, the legs themselves:
+//! - the checks at the start ([`start`]): an x86_64 box, a kernel of 6.12
+//!   or later, MPTCP on (`net.mptcp.enabled`), its sockets and its path
+//!   manager there, no MPTCP endpoints of another;
+//! - what the kernel needs ([`setup`]): the path manager's signal
+//!   endpoints at the inner address and the ports of the lanes and its
+//!   limits, the rules by TCP port and the lane tables
+//!   ([`relay::rules`], [`relay::routes`]), the guards in `ip wanderlan`
+//!   ([`relay::nft_script`]): only the lane client's joins survive, one
+//!   subflow per lane;
+//! - the legs ([`leg`]): the listener at the inner address and port
+//!   [`relay::PORT_FIRST`], which takes the relay's peers only and answers
+//!   their hello, and a pool of warm legs to every peer that answered its
+//!   own ([`relay::pool`]); a peer with one is ready ([`Relay::ready`]).
+//!
+//! One network of the box relays (the first with lanes): the path
+//! manager's endpoints are the box's, every MPTCP connection announces
+//! them. The lanes tick of that network feeds it ([`Relay::feed`]); a task
+//! applies it every [`TICK`]. A stop removes what the relay added
+//! ([`Relay::stop`]); the cleanup after a run does where its record is
+//! ([`cleanup`]). Unset: nothing is made, nothing is read.
+
+pub mod leg;
+mod setup;
+mod sock;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::{error, info, warn};
+use wanderlan_core::lanes::Role;
+use wanderlan_core::relay::{self, Nodelay};
+use wanderlan_core::sys::netlink::Netlink;
+
+/// How often the task applies what the networks fed.
+pub const TICK: Duration = Duration::from_secs(1);
+/// A network's input that is not fed again within this is gone (its
+/// tunnels went, it stopped).
+const STALE: Duration = Duration::from_secs(10);
+/// The kernel version from which on the relay runs.
+const KERNEL_MIN: (u32, u32) = (6, 12);
+/// The record of what the relay added to the box (in the state
+/// directory): what the cleanup removes after a run that ended without its
+/// stop.
+pub const RECORD: &str = "relay.json";
+
+/// What a network gives the relay at every lanes tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetInput {
+    /// The box's inner address in the network.
+    pub own: Ipv4Addr,
+    /// The devices of the lanes: 0 the network's WireGuard device, 1 on
+    /// its lane devices.
+    pub devices: BTreeMap<u8, String>,
+    /// The tunnels with lanes.
+    pub peers: Vec<PeerInput>,
+}
+
+/// A tunnel with lanes, as the relay needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerInput {
+    /// The inner address of the peer.
+    pub inner: Ipv4Addr,
+    /// This box's part ([`Role::Client`]: it rejects the peer's joins).
+    pub role: Role,
+    /// The lanes both agreed on (lane 0 included).
+    pub lanes: u8,
+    /// The lanes (beyond 0) that take new flows.
+    pub live: BTreeSet<u8>,
+    /// The MTU of the leg's routes ([`relay::leg_mtu`]).
+    pub mtu: u16,
+}
+
+impl NetInput {
+    /// The device of lane `lane` (that of lane 0 where it has none).
+    fn device(&self, lane: u8) -> String {
+        self.devices
+            .get(&lane)
+            .or_else(|| self.devices.get(&0))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The peers whose joins this box rejects: those it is the lane client
+    /// of.
+    fn clients_of(&self) -> BTreeSet<Ipv4Addr> {
+        self.peers
+            .iter()
+            .filter(|p| p.role == Role::Client)
+            .map(|p| p.inner)
+            .collect()
+    }
+
+    /// The routes of its lane tables.
+    fn routes(&self) -> BTreeSet<relay::RelayRoute> {
+        let peers: Vec<relay::LegPeer> = self
+            .peers
+            .iter()
+            .map(|p| relay::LegPeer {
+                inner: p.inner,
+                lanes: p.lanes,
+                live: p.live.clone(),
+                mtu: p.mtu,
+            })
+            .collect();
+        relay::routes(self.own, |l| self.device(l), &peers)
+    }
+}
+
+/// The settings of a run (its environment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// `TCP_NODELAY` on the legs and on the device's connections.
+    pub nodelay: Nodelay,
+    /// The bytes of a splice pipe (the next stage).
+    pub pipe: usize,
+    /// The warm legs to each peer.
+    pub pool: usize,
+}
+
+impl Settings {
+    /// The settings of the environment, or what is wrong with them.
+    fn from_env() -> Result<Self, String> {
+        let var = |name: &str| std::env::var(name).ok();
+        let nodelay = relay::nodelay(var(relay::NODELAY_ENV).as_deref())
+            .map_err(|e| format!("{}: {e}", relay::NODELAY_ENV))?;
+        let pipe = relay::pipe(var(relay::PIPE_ENV).as_deref())
+            .map_err(|e| format!("{}: {e}", relay::PIPE_ENV))?;
+        let pool = relay::pool(var(relay::POOL_ENV).as_deref())
+            .map_err(|e| format!("{}: {e}", relay::POOL_ENV))?;
+        Ok(Self {
+            nodelay,
+            pipe,
+            pool,
+        })
+    }
+}
+
+/// The relay of a run, shared by the networks, its task and the stop.
+#[derive(Clone)]
+pub struct Relay {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    net: Netlink,
+    settings: Settings,
+    /// The record ([`RECORD`]).
+    record: PathBuf,
+    /// What the networks fed last, with when.
+    inputs: Mutex<Inputs>,
+    /// The legs.
+    legs: leg::Legs,
+    /// What the relay put into the kernel (its task alone changes it).
+    setup: tokio::sync::Mutex<setup::Setup>,
+    /// The stop came: the task changes nothing any more.
+    stopped: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct Inputs {
+    by_network: BTreeMap<String, (NetInput, Instant)>,
+    /// The network the relay serves.
+    claim: Option<String>,
+    /// The networks with lanes it does not serve (logged once each).
+    told: BTreeSet<String>,
+}
+
+/// The network the relay serves among `inputs` (fed within [`STALE`] of
+/// `now`): the one it serves while it still has tunnels with lanes, else
+/// the first (by name) that has.
+fn claim(
+    inputs: &BTreeMap<String, (NetInput, Instant)>,
+    current: Option<&str>,
+    now: Instant,
+) -> Option<String> {
+    let usable = |name: &str| {
+        inputs
+            .get(name)
+            .is_some_and(|(i, at)| !i.peers.is_empty() && now.duration_since(*at) < STALE)
+    };
+    if let Some(c) = current.filter(|c| usable(c)) {
+        return Some(c.to_string());
+    }
+    inputs.keys().find(|n| usable(n)).cloned()
+}
+
+impl Relay {
+    fn inputs(&self) -> std::sync::MutexGuard<'_, Inputs> {
+        self.inner
+            .inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What network `network` has for the relay now (`None`: nothing, no
+    /// tunnels with lanes or no inner address).
+    pub fn feed(&self, network: &str, input: Option<NetInput>) {
+        let mut inputs = self.inputs();
+        match input {
+            Some(input) => {
+                inputs
+                    .by_network
+                    .insert(network.to_string(), (input, Instant::now()));
+            }
+            None => {
+                inputs.by_network.remove(network);
+            }
+        }
+    }
+
+    /// The network the relay serves now and its input.
+    fn claimed(&self) -> Option<NetInput> {
+        let now = Instant::now();
+        let mut inputs = self.inputs();
+        let next = claim(&inputs.by_network, inputs.claim.as_deref(), now);
+        if next != inputs.claim {
+            match &next {
+                Some(n) => info!("Lane relay: serves network \"{n}\""),
+                None => info!("Lane relay: no network with lanes"),
+            }
+            inputs.claim.clone_from(&next);
+        }
+        let others: Vec<String> = inputs
+            .by_network
+            .iter()
+            .filter(|(n, (i, _))| Some(*n) != next.as_ref() && !i.peers.is_empty())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in others {
+            if inputs.told.insert(n.clone()) {
+                warn!(
+                    "Lane relay: network \"{n}\" has lanes too; the relay serves one network of the box only"
+                );
+            }
+        }
+        let next = next?;
+        inputs.by_network.get(&next).map(|(i, _)| i.clone())
+    }
+
+    /// One tick of its task: the kernel and the legs as the network it
+    /// serves wants them.
+    async fn tick(&self) {
+        let input = self.claimed();
+        let mut setup = self.inner.setup.lock().await;
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        setup
+            .apply(&self.inner.net, &self.inner.record, input.as_ref())
+            .await;
+        self.inner.legs.tick(input.as_ref(), self.inner.settings);
+    }
+
+    /// The peer (its inner address) has a warm leg: a device's connection
+    /// to it may be relayed.
+    #[allow(dead_code)] // (The next stage relays.)
+    pub fn ready(&self, peer: Ipv4Addr) -> bool {
+        self.inner.legs.ready(peer)
+    }
+
+    /// A warm leg to `peer` for a split (the pool dials another).
+    #[allow(dead_code)] // (The next stage relays.)
+    pub fn take(&self, peer: Ipv4Addr) -> Option<leg::Leg> {
+        self.inner.legs.take(peer)
+    }
+
+    /// At the stop: the legs closed, what the relay added to the kernel
+    /// removed, the limits back.
+    pub async fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::SeqCst);
+        // (After a tick that runs.)
+        let mut setup = self.inner.setup.lock().await;
+        self.inner.legs.tick(None, self.inner.settings);
+        setup.remove(&self.inner.net, &self.inner.record).await;
+        info!("Lane relay: stopped, its endpoints, rules, routes and guards removed");
+    }
+}
+
+/// At the start of the daemon (before the networks make their programs):
+/// the relay where [`relay::ENV`] asks for it and the box can; else an
+/// error in the log and nothing. Unset: nothing at all.
+pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
+    let value = std::env::var(relay::ENV).ok();
+    let env = relay::ENV;
+    match relay::switch(value.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            error!("{e}; the lane relay does not run");
+            return None;
+        }
+    }
+    let settings = match Settings::from_env() {
+        Ok(s) => s,
+        Err(e) => {
+            error!("{e}; the lane relay does not run");
+            return None;
+        }
+    };
+    let record = state_dir.join(RECORD);
+    // What a run left that ended without its stop (and no cleanup ran).
+    setup::cleanup(net, &record).await;
+    if let Err(e) = gates(net).await {
+        error!("{env}=1: {e}; the lane relay does not run");
+        return None;
+    }
+    relay::set_on();
+    warn!(
+        "{env}: an experiment: TCP through the tunnels with lanes may ride one MPTCP connection over all lanes (legs at port {} of the inner address, lanes at {}-{}; Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
+        relay::PORT_FIRST,
+        relay::PORTS[1],
+        relay::PORT_LAST,
+        match (settings.nodelay.msk, settings.nodelay.lan) {
+            (false, false) => "none",
+            (true, false) => "the legs",
+            (false, true) => "the device's connections",
+            (true, true) => "all",
+        },
+        settings.pipe,
+        settings.pool,
+    );
+    Some(Relay {
+        inner: Arc::new(Inner {
+            net: net.clone(),
+            settings,
+            record,
+            inputs: Mutex::default(),
+            legs: leg::Legs::new(),
+            setup: tokio::sync::Mutex::default(),
+            stopped: AtomicBool::new(false),
+        }),
+    })
+}
+
+/// What the box lacks for the relay, if anything.
+async fn gates(net: &Netlink) -> Result<(), String> {
+    if !cfg!(target_arch = "x86_64") {
+        return Err(format!(
+            "this box is {}, the relay runs on x86_64 only",
+            std::env::consts::ARCH
+        ));
+    }
+    match crate::offload::kernel() {
+        Some(v) if v >= KERNEL_MIN => {}
+        Some((major, minor)) => {
+            return Err(format!(
+                "the kernel is {major}.{minor}, the relay needs {}.{} or later",
+                KERNEL_MIN.0, KERNEL_MIN.1
+            ));
+        }
+        None => return Err("the version of the kernel is unknown".into()),
+    }
+    let enabled = std::fs::read_to_string("/proc/sys/net/mptcp/enabled")
+        .map_err(|e| format!("MPTCP is not there (net.mptcp.enabled: {e})"))?;
+    if enabled.trim() != "1" {
+        return Err("MPTCP is off (net.mptcp.enabled = 0)".into());
+    }
+    sock::mptcp_socket().map_err(|e| format!("no MPTCP socket: {e}"))?;
+    net.pm_limits()
+        .await
+        .map_err(|e| format!("the MPTCP path manager does not answer: {e}"))?;
+    let endpoints = net
+        .pm_endpoints()
+        .await
+        .map_err(|e| format!("the MPTCP endpoints cannot be read: {e}"))?;
+    if !endpoints.is_empty() {
+        return Err(format!(
+            "the box has MPTCP endpoints of its own ({}), which every MPTCP connection would announce",
+            endpoints.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The task of the relay (it never ends).
+pub fn spawn(relay: Relay) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            relay.tick().await;
+        }
+    })
+}
+
+/// The cleanup after a run (`wanderland --cleanup`): what the record says
+/// the relay added goes (also without the variable: a run that had it).
+pub async fn cleanup(net: &Netlink, state_dir: &Path) {
+    setup::cleanup(net, &state_dir.join(RECORD)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(peers: usize) -> NetInput {
+        NetInput {
+            own: Ipv4Addr::new(240, 0, 0, 1),
+            devices: [(0, "wlgx".into()), (1, "wlgx1".into())].into(),
+            peers: (0..peers)
+                .map(|i| PeerInput {
+                    inner: Ipv4Addr::new(240, 0, 0, 10 + u8::try_from(i).unwrap()),
+                    role: if i == 0 { Role::Client } else { Role::Server },
+                    lanes: 3,
+                    live: [1].into(),
+                    mtu: 1420,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_relay_serves_one_network_and_keeps_it() {
+        let now = Instant::now();
+        let mut inputs = BTreeMap::new();
+        assert_eq!(claim(&inputs, None, now), None);
+        inputs.insert("b".to_string(), (input(1), now));
+        inputs.insert("c".to_string(), (input(0), now));
+        assert_eq!(claim(&inputs, None, now).as_deref(), Some("b"));
+        // A network that comes later and sorts first does not take it.
+        inputs.insert("a".to_string(), (input(2), now));
+        assert_eq!(claim(&inputs, Some("b"), now).as_deref(), Some("b"));
+        assert_eq!(claim(&inputs, None, now).as_deref(), Some("a"));
+        // One without tunnels with lanes, or not fed for a while, gives it up.
+        inputs.insert("b".to_string(), (input(0), now));
+        assert_eq!(claim(&inputs, Some("b"), now).as_deref(), Some("a"));
+        let later = now + STALE;
+        assert_eq!(claim(&inputs, Some("a"), later), None);
+    }
+
+    #[test]
+    fn a_lane_without_a_device_takes_that_of_lane_0() {
+        let i = input(2);
+        assert_eq!(i.device(1), "wlgx1");
+        assert_eq!(i.device(2), "wlgx");
+        assert_eq!(i.clients_of(), [Ipv4Addr::new(240, 0, 0, 10)].into());
+        let routes = i.routes();
+        // Per lane table the unreachable route and one per peer where the
+        // tunnel has the lane (lane 2 rides lane 1, lane 3 is none's).
+        assert_eq!(routes.len(), 3 * 3 + 1);
+    }
+}

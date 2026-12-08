@@ -31,6 +31,7 @@ mod perf;
 mod probe;
 mod random;
 mod rawframe;
+mod relay;
 mod reseq;
 mod revisions;
 mod secure;

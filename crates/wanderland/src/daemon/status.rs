@@ -772,6 +772,9 @@ impl Controller {
         ) else {
             self.wg_ready.clear();
             self.wg_watch.feed(&[]);
+            if let Some(relay) = &self.relay {
+                relay.feed(&self.network, None);
+            }
             return;
         };
         // (Read again next time: without the links every tunnel would look

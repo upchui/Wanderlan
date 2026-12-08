@@ -801,6 +801,37 @@ async fn read_table(family: &str) -> SysResult<String> {
     .await
 }
 
+/// The chains of the lane relay (an experiment, [`crate::relay::NFT_CHAINS`])
+/// in the table `ip wanderlan`; `None` without the table (the relay never
+/// makes it: the reconcile does, for the guards of the inner ports, and
+/// would remove a table without its own rules).
+pub async fn relay_chains() -> SysResult<Option<BTreeSet<String>>> {
+    if !present().await?.0 {
+        return Ok(None);
+    }
+    Ok(Some(relay_chains_of(&read_table("ip").await?)))
+}
+
+/// The relay's chains in the JSON of a table.
+fn relay_chains_of(json: &str) -> BTreeSet<String> {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    value
+        .get("nftables")
+        .and_then(|n| n.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.get("chain")?.get("name")?.as_str())
+        .filter(|n| crate::relay::NFT_CHAINS.contains(n))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Runs a script of the lane relay ([`crate::relay::nft_script`],
+/// [`crate::relay::nft_delete_script`]).
+pub async fn apply_relay(what: &str, script: &str) -> SysResult<()> {
+    apply_script(what, script).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +855,29 @@ mod tests {
             .into(),
             guards: BTreeSet::new(),
         }
+    }
+
+    /// The relay's chains are found by name; its rules are none of the
+    /// reconcile's (their comments), and its chains leave the reconcile's
+    /// state alone.
+    #[test]
+    fn the_chains_of_the_relay_are_its_own() {
+        let json = r#"{"nftables": [
+          {"metainfo": {"json_schema_version": 1}},
+          {"table": {"family": "ip", "name": "wanderlan", "handle": 1}},
+          {"chain": {"family": "ip", "table": "wanderlan", "name": "pre", "handle": 1, "type": "filter", "hook": "prerouting", "prio": -300, "policy": "accept"}},
+          {"chain": {"family": "ip", "table": "wanderlan", "name": "relay-pre", "handle": 2, "type": "filter", "hook": "prerouting", "prio": -300, "policy": "accept"}},
+          {"chain": {"family": "ip", "table": "wanderlan", "name": "relay-in", "handle": 3, "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}},
+          {"rule": {"family": "ip", "table": "wanderlan", "chain": "pre", "handle": 4, "comment": "wl guard 51824 wlgx", "expr": []}},
+          {"rule": {"family": "ip", "table": "wanderlan", "chain": "relay-pre", "handle": 5, "comment": "wl relay in", "expr": []}},
+          {"rule": {"family": "ip", "table": "wanderlan", "chain": "relay-in", "handle": 6, "comment": "wl relay join", "expr": []}}
+        ]}"#;
+        let chains: Vec<String> = relay_chains_of(json).into_iter().collect();
+        assert_eq!(chains, ["relay-in", "relay-pre"]);
+        let state = parse_state(json).unwrap();
+        assert!(state.ip && !state.empty_chain);
+        assert_eq!(state.table.guards.len(), 1);
+        assert!(state.table.rules.is_empty() && state.table.notrack.is_empty());
     }
 
     #[test]

@@ -647,9 +647,12 @@ fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
         // where it comes in.
         for l in wg.lanes.iter().filter(|l| !l.local) {
             if actual.links.contains_key(&l.name) {
-                out.entry((l.name.clone(), Direction::Ingress))
-                    .or_insert_with(|| HookSpec::new(Direction::Ingress))
-                    .to_base = Some(base.index);
+                let spec = out
+                    .entry((l.name.clone(), Direction::Ingress))
+                    .or_insert_with(|| HookSpec::new(Direction::Ingress));
+                spec.to_base = Some(base.index);
+                // The subflows of the lane relay stay (an experiment).
+                spec.to_base_keep = actual.relay_keep;
             }
         }
         // The lane server: the lanes of its tunnels, in order from 1, as

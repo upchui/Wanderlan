@@ -751,6 +751,9 @@ struct Controller {
     /// How often the pacer's wishes for fq on the tunnels of this network
     /// had changed at the last reconcile ([`wanderlan_core::sys::pacer_fq`]).
     fq_wishes: u64,
+    /// The lane relay (an experiment), where it runs: fed with this
+    /// network's tunnels with lanes ([`crate::relay::Relay::feed`]).
+    relay: Option<crate::relay::Relay>,
 }
 
 /// A network of the daemon: its controller and how to reach it.
@@ -773,6 +776,8 @@ struct Shared {
     /// What the box measures in the tunnels of every network
     /// ([`crate::pacer`]).
     pacer: crate::pacer::Pacer,
+    /// The lane relay (an experiment), where it runs.
+    relay: Option<crate::relay::Relay>,
 }
 
 /// Runs the daemon until SIGTERM or SIGINT.
@@ -790,6 +795,9 @@ pub async fn run(args: Args) -> Result<()> {
     // The resequencing of striped lanes (an experiment, off unless set),
     // its device the same.
     let reseq = crate::reseq::start(&sys.net).await;
+    // The lane relay (an experiment, off unless set), the same: the
+    // programs of the lanes keep its subflows.
+    let relay = crate::relay::start(&sys.net, &args.state_dir).await;
     let mut sigterm = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
     let mut sigint = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
     let mut sighup = signal(SignalKind::hangup()).context("cannot handle SIGHUP")?;
@@ -837,6 +845,9 @@ pub async fn run(args: Args) -> Result<()> {
             crate::reseq::spawn(sys.net.clone(), host.clone(), r.clone()),
         ));
     }
+    if let Some(r) = &relay {
+        tasks.push(("lane relay", crate::relay::spawn(r.clone())));
+    }
     // The maps of the measuring, made once for the run before the programs
     // of a tunnel need them (where that fails, why stays for the run), and
     // the thread that reads them.
@@ -857,6 +868,7 @@ pub async fn run(args: Args) -> Result<()> {
         history,
         reconcile_interval: args.reconcile_interval.max(1),
         pacer,
+        relay,
     };
     let mut networks: Vec<NetworkHandle> = Vec::new();
     for (name, tag) in found {
@@ -933,6 +945,17 @@ pub async fn run(args: Args) -> Result<()> {
     }
     for network in networks {
         stopped(&network.name, network.task, aborted, STOP_ABORTED).await;
+    }
+    // The legs of the lane relay close, what it added goes (its rules and
+    // routes are none of the teardown's).
+    if let Some(r) = &shared.relay {
+        let left = stop_by.saturating_duration_since(Instant::now());
+        if tokio::time::timeout(left.min(RELAY_STOP), r.stop())
+            .await
+            .is_err()
+        {
+            warn!("The lane relay did not stop in time; the cleanup removes the rest");
+        }
     }
     // The programs of the tunnels measure no more before the teardown
     // removes them.
@@ -1151,6 +1174,7 @@ impl Controller {
             pacer: shared.pacer.clone(),
             pacer_fed: Vec::new(),
             fq_wishes: 0,
+            relay: shared.relay.clone(),
         };
         let interval = shared.reconcile_interval;
         let task = tokio::spawn(ctl.run(inputs, probe_events, services, interval));
@@ -1305,6 +1329,9 @@ async fn remove_network(
     stopped(name, handle.task, Instant::now(), STOP_WAIT).await;
     registry.remove(name);
     shared.pacer.feed(name, Vec::new());
+    if let Some(r) = &shared.relay {
+        r.feed(name, None);
+    }
     shared.host.remove_network(name).await;
     if let Err(e) = layout.remove(name) {
         report.problems.push(format!("{e:#}"));
@@ -1503,6 +1530,9 @@ async fn teardown(host: &Host, limit: Duration) -> anyhow::Result<Vec<Change>> {
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the cleanup may take for the device of the hold of the ACKs.
 const HOLD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the stop of the lane relay may take (the cleanup after the
+/// service does the rest).
+const RELAY_STOP: Duration = Duration::from_secs(3);
 
 /// How often the MAC table is read for the names of the devices
 /// (`names.json`) where nobody asks for it.
@@ -1556,6 +1586,17 @@ pub async fn cleanup(args: &Args) -> Result<()> {
                 HOLD_CLEANUP_TIMEOUT.as_secs()
             ),
         }
+    }
+    // What the lane relay added (an experiment) where its record says so:
+    // MPTCP endpoints and limits, rules and routes of its own protocol.
+    if tokio::time::timeout(
+        HOLD_CLEANUP_TIMEOUT,
+        crate::relay::cleanup(&sys.net, &args.state_dir),
+    )
+    .await
+    .is_err()
+    {
+        warn!("Cleanup: the lane relay's rest not removed in time");
     }
     // The pins of TCX links left (those of interfaces that are gone went
     // with the teardown), the names of their programs and the directory of

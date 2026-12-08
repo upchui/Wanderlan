@@ -838,7 +838,40 @@ fn update_with(a: &mut Asm, map: i32, key: i16, value: i16) {
 /// backlog of the CPU at hand, and WireGuard's delivery of a peer moves
 /// between CPUs: the segments of a connection overtake each other (on a
 /// real line 20 to 110 late ones in 8 s).
-pub(super) fn emit_to_base(a: &mut Asm, base: u32) {
+///
+/// `keep` (the lane relay, an experiment, [`crate::relay::kept_ports`]):
+/// TCP of IPv4 without options and not a later fragment, from or to a
+/// port of this range, stays: its reverse path is this lane (the relay's
+/// rules route its ports by lane), so the lane hands it on itself.
+pub(super) fn emit_to_base(a: &mut Asm, access: Access, base: u32, keep: Option<(u16, u16)>) {
+    if let Some((first, last)) = keep {
+        let redirect = a.label();
+        let stays = a.label();
+        a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+        a.jmpi(JNE, R2, be16(0x0800), redirect);
+        // The IPv4 header and the TCP ports (from offset 0: a WireGuard
+        // device has no MAC header).
+        let h = read(a, access, (0, 24), S_HDR, R5, redirect);
+        h.ldx(a, Size::B, R2, 0);
+        a.jmpi(JNE, R2, 0x45, redirect);
+        h.ldx(a, Size::B, R2, 9);
+        a.jmpi(JNE, R2, 6, redirect);
+        h.ldx(a, Size::H, R2, 6);
+        a.alui(AND, R2, be16(0x1fff));
+        a.jmpi(JNE, R2, 0, redirect);
+        for at in [20, 22] {
+            let next = a.label();
+            h.ldx(a, Size::H, R2, at);
+            a.swap16(R2);
+            a.jmpi(JLT, R2, i32::from(first), next);
+            a.jmpi(JLE, R2, i32::from(last), stays);
+            a.bind(next);
+        }
+        a.ja(redirect);
+        a.bind(stays);
+        pass(a);
+        a.bind(redirect);
+    }
     a.movi(R1, i32::try_from(base).unwrap_or(0));
     a.movi(R2, BPF_F_INGRESS);
     a.call(REDIRECT);

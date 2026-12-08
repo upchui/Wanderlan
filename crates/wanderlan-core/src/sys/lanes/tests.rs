@@ -345,6 +345,14 @@ fn the_programs_of_the_lanes() {
     };
     assert_eq!(base.tokens(), "base=7");
     assert_eq!(program(&base).len(), 5, "a redirect, nothing else");
+    // With the lane relay (an experiment) its subflows stay.
+    let keep = HookSpec {
+        to_base_keep: Some((51824, 51827)),
+        ..base.clone()
+    };
+    assert_eq!(keep.tokens(), "base=7 keep=51824-51827");
+    assert!(program(&keep).len() > 5);
+    assert_ne!(keep.hash(), base.hash());
     // Nothing to do: no program.
     let none = HookSpec {
         steer: Some(Steer {
@@ -777,6 +785,59 @@ mod in_kernel {
         for (_, prog) in programs(&spec, &maps) {
             let f = frame((client(false), 1), (server(false), 2), [0; 4], 64, false);
             assert_eq!(test_run(&prog, &f).unwrap().0, REDIRECT_ACT);
+        }
+    }
+
+    /// An IPv4 packet as a WireGuard device has it (no MAC header; the
+    /// source 8.0.0.1 makes a test run's Ethernet type IPv4): protocol
+    /// `proto`, ports `sport` and `dport`, the fragment field `frag`.
+    fn l3(proto: u8, sport: u16, dport: u16, frag: u16) -> Vec<u8> {
+        let mut f = vec![
+            0x45, 0, 0, 60, 0, 0, 0, 0, 64, proto, 0, 0, 8, 0, 0, 1, 10, 0, 0, 2,
+        ];
+        f[6..8].copy_from_slice(&frag.to_be_bytes());
+        f.extend_from_slice(&sport.to_be_bytes());
+        f.extend_from_slice(&dport.to_be_bytes());
+        f.resize(60, 0);
+        f
+    }
+
+    /// With the lane relay (an experiment) the program of a lane device
+    /// keeps TCP from or to the relay's ports on the lane and sends
+    /// everything else to the network's device: UDP to those ports, TCP to
+    /// others, a later fragment, a header with options.
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn a_lane_device_keeps_the_relay_s_subflows() {
+        let maps = maps();
+        let spec = HookSpec {
+            to_base: Some(1),
+            to_base_keep: Some((51824, 51827)),
+            ..HookSpec::new(Direction::Ingress)
+        };
+        for (access, prog) in programs(&spec, &maps) {
+            for (what, f, want) in [
+                ("to P_0", l3(6, 40000, 51824, 0), UNSPEC),
+                ("to P_3", l3(6, 40000, 51827, 0), UNSPEC),
+                ("from P_2", l3(6, 51826, 40000, 0x4000), UNSPEC),
+                ("UDP to P_0", l3(17, 40000, 51824, 0), REDIRECT_ACT),
+                ("TCP elsewhere", l3(6, 40000, 51823, 0), REDIRECT_ACT),
+                ("TCP above", l3(6, 51828, 443, 0), REDIRECT_ACT),
+                (
+                    "a later fragment",
+                    l3(6, 40000, 51824, 0x0010),
+                    REDIRECT_ACT,
+                ),
+            ] {
+                assert_eq!(test_run(&prog, &f).unwrap().0, want, "{access:?}: {what}");
+            }
+            let mut options = l3(6, 40000, 51824, 0);
+            options[0] = 0x46;
+            assert_eq!(
+                test_run(&prog, &options).unwrap().0,
+                REDIRECT_ACT,
+                "{access:?}"
+            );
         }
     }
 

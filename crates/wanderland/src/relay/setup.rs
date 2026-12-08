@@ -1,0 +1,430 @@
+//! What the relay puts into the kernel for the network it serves, compared
+//! with the kernel when that changes and every [`CHECK_EVERY`]:
+//! - the path manager's limits, raised to [`relay::LIMIT_SUBFLOWS`] and
+//!   [`relay::LIMIT_ADD_ADDR_ACCEPTED`] (never lowered), and its signal
+//!   endpoints at the inner address and the ports of lanes 1 to 3 (the
+//!   kernel listens there for joins and announces them on every MPTCP
+//!   connection);
+//! - the rules by TCP port and the routes of the lane tables (`proto`
+//!   [`relay::RT_PROTOCOL`]);
+//! - its chains in the table `ip wanderlan` where that is there (the
+//!   reconcile makes it), with the join guard rejecting the joins of the
+//!   peers this box is the lane client of (dropping them where the kernel
+//!   cannot reject).
+//!
+//! What it adds to the path manager is in the record ([`super::RECORD`])
+//! before it is added: the cleanup after a run removes it, and puts the
+//! limits back.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+use tracing::{debug, info, warn};
+use wanderlan_core::relay::{
+    self, LIMIT_ADD_ADDR_ACCEPTED, LIMIT_SUBFLOWS, PORTS, RelayRoute, RelayRule, RouteTarget,
+};
+use wanderlan_core::sys::netlink::Netlink;
+use wanderlan_core::sys::netlink_mptcp::{FLAG_SIGNAL, PmLimits};
+use wanderlan_core::sys::{NetOps as _, nft_ip};
+
+use super::NetInput;
+
+/// How often the kernel is compared with what the relay wants while that
+/// does not change.
+pub const CHECK_EVERY: Duration = Duration::from_secs(10);
+
+/// What the relay added to the path manager.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The limits before it raised them.
+    #[serde(default)]
+    pub limits: Option<PmLimits>,
+    /// The endpoints it added (address, port).
+    #[serde(default)]
+    pub endpoints: BTreeSet<(Ipv4Addr, u16)>,
+}
+
+impl Record {
+    fn load(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        match serde_json::from_str(&text) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                warn!("Lane relay: {}: {e}", path.display());
+                Some(Self::default())
+            }
+        }
+    }
+
+    fn save(&self, path: &Path) {
+        let text = serde_json::to_string_pretty(self).unwrap_or_default();
+        if let Err(e) = crate::files::write_atomic(path, &text) {
+            warn!("Lane relay: {e:#}");
+        }
+    }
+}
+
+/// What the relay wants of the kernel: its inner address, its routes, the
+/// peers whose joins it rejects.
+type Want = (Ipv4Addr, BTreeSet<RelayRoute>, BTreeSet<Ipv4Addr>);
+
+/// What the relay put into the kernel.
+#[derive(Debug, Default)]
+pub struct Setup {
+    record: Record,
+    /// The record was read (from a run before: the cleanup at the start
+    /// took it, so it is this run's).
+    loaded: bool,
+    /// What it wanted at the last comparison, and when that was (`None`:
+    /// at the next tick).
+    applied: Option<Want>,
+    checked: Option<Instant>,
+    /// The guards as put (address, peers, rejecting).
+    nft: Option<(Ipv4Addr, BTreeSet<Ipv4Addr>, bool)>,
+    /// The kernel cannot reject (`nft_reject`): the join guard drops.
+    drop_joins: bool,
+    /// Failures by what failed, as logged (once until they change).
+    told: BTreeMap<&'static str, String>,
+}
+
+impl Setup {
+    /// The kernel as `input` wants it (`None`: nothing of the relay but
+    /// the limits).
+    pub async fn apply(&mut self, net: &Netlink, path: &Path, input: Option<&NetInput>) {
+        if !self.loaded {
+            self.record = Record::load(path).unwrap_or_default();
+            self.loaded = true;
+        }
+        let want = input.map(|i| (i.own, i.routes(), i.clients_of()));
+        let due = want != self.applied || self.checked.is_none_or(|at| at.elapsed() >= CHECK_EVERY);
+        if !due {
+            return;
+        }
+        let mut complete = true;
+        match &want {
+            None => {
+                if self.applied.is_some() {
+                    self.withdraw(net, path).await;
+                }
+            }
+            Some((own, routes, clients)) => {
+                let r = self.limits(net, path).await;
+                complete &= self.told("limits", r);
+                let r = self.endpoints(net, path, Some(*own)).await;
+                complete &= self.told("endpoints", r);
+                let r = rules(net, *own).await;
+                complete &= self.told("rules", r);
+                let r = put_routes(net, routes).await;
+                complete &= self.told("routes", r);
+                let r = self.guards(*own, clients).await;
+                complete &= self.told("guards", r);
+            }
+        }
+        self.applied = want;
+        self.checked = complete.then(Instant::now);
+    }
+
+    /// Logs the failure of `what` once (and that it passed after one):
+    /// true where it passed.
+    fn told(&mut self, what: &'static str, r: Result<(), String>) -> bool {
+        match r {
+            Ok(()) => {
+                if let Some(why) = self.told.remove(what) {
+                    info!("Lane relay: the {what} are in place (they were not: {why})");
+                }
+                true
+            }
+            Err(why) => {
+                if self.told.get(what) != Some(&why) {
+                    warn!("Lane relay: the {what}: {why}");
+                    self.told.insert(what, why);
+                }
+                false
+            }
+        }
+    }
+
+    /// The path manager's limits at least those of the relay (the ones
+    /// before in the record first).
+    async fn limits(&mut self, net: &Netlink, path: &Path) -> Result<(), String> {
+        let now = net.pm_limits().await.map_err(|e| e.to_string())?;
+        let want = PmLimits {
+            add_addr_accepted: now.add_addr_accepted.max(LIMIT_ADD_ADDR_ACCEPTED),
+            subflows: now.subflows.max(LIMIT_SUBFLOWS),
+        };
+        if want == now {
+            return Ok(());
+        }
+        if self.record.limits.is_none() {
+            self.record.limits = Some(now);
+            self.record.save(path);
+        }
+        net.pm_set_limits(want).await.map_err(|e| e.to_string())?;
+        info!(
+            "Lane relay: MPTCP limits subflows {}, add_addr_accepted {} (were {}, {})",
+            want.subflows, want.add_addr_accepted, now.subflows, now.add_addr_accepted
+        );
+        Ok(())
+    }
+
+    /// The signal endpoints at `own` and the ports of lanes 1 to 3
+    /// (`None`: none); those of the record elsewhere go.
+    async fn endpoints(
+        &mut self,
+        net: &Netlink,
+        path: &Path,
+        own: Option<Ipv4Addr>,
+    ) -> Result<(), String> {
+        let want: BTreeSet<(Ipv4Addr, u16)> = own
+            .map(|own| PORTS[1..].iter().map(|p| (own, *p)).collect())
+            .unwrap_or_default();
+        let have = net.pm_endpoints().await.map_err(|e| e.to_string())?;
+        let mut present = BTreeSet::new();
+        for e in &have {
+            let IpAddr::V4(addr) = e.addr else {
+                continue;
+            };
+            let key = (addr, e.port);
+            if want.contains(&key) {
+                present.insert(key);
+            } else if self.record.endpoints.contains(&key) {
+                net.pm_del_endpoint(e.id).await.map_err(|e| e.to_string())?;
+                debug!("Lane relay: MPTCP endpoint {addr} port {} removed", e.port);
+            }
+        }
+        let gone: Vec<_> = self
+            .record
+            .endpoints
+            .iter()
+            .filter(|k| !want.contains(k))
+            .copied()
+            .collect();
+        if !gone.is_empty() {
+            for k in gone {
+                self.record.endpoints.remove(&k);
+            }
+            self.record.save(path);
+        }
+        for (addr, port) in want.difference(&present) {
+            if self.record.endpoints.insert((*addr, *port)) {
+                self.record.save(path);
+            }
+            net.pm_add_endpoint(IpAddr::V4(*addr), *port, FLAG_SIGNAL)
+                .await
+                .map_err(|e| e.to_string())?;
+            info!("Lane relay: MPTCP signal endpoint {addr} port {port}");
+        }
+        Ok(())
+    }
+
+    /// The guards in `ip wanderlan` for `own`, rejecting the joins of
+    /// `clients` (where the table is there).
+    async fn guards(&mut self, own: Ipv4Addr, clients: &BTreeSet<Ipv4Addr>) -> Result<(), String> {
+        let Some(chains) = nft_ip::relay_chains().await.map_err(|e| e.to_string())? else {
+            // (The reconcile makes the table; the next check puts them.)
+            self.nft = None;
+            return Err("the table ip wanderlan is not there yet".into());
+        };
+        let complete = if clients.is_empty() {
+            chains.len() == 2 && !chains.contains(relay::NFT_CHAINS[2])
+        } else {
+            chains.len() == 3
+        };
+        let reject = !self.drop_joins;
+        if complete && self.nft.as_ref() == Some(&(own, clients.clone(), reject)) {
+            return Ok(());
+        }
+        let what = "put the guards of the lane relay";
+        let mut result = nft_ip::apply_relay(what, &relay::nft_script(own, clients, reject)).await;
+        if result.is_err() && reject && !clients.is_empty() {
+            // (No nft_reject: the joins are dropped, which leaves them
+            // pending at the other end for a while.)
+            warn!(
+                "Lane relay: the join guard cannot reject ({}); it drops",
+                result
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
+            );
+            self.drop_joins = true;
+            result = nft_ip::apply_relay(what, &relay::nft_script(own, clients, false)).await;
+        }
+        result.map_err(|e| e.to_string())?;
+        debug!("Lane relay: guards for {own}, joins of {clients:?} refused");
+        self.nft = Some((own, clients.clone(), !self.drop_joins));
+        Ok(())
+    }
+
+    /// Everything of the relay out of the kernel but the limits.
+    async fn withdraw(&mut self, net: &Netlink, path: &Path) {
+        let r = self.endpoints(net, path, None).await;
+        self.told("endpoints", r);
+        let r = remove_routing(net).await;
+        self.told("rules", r);
+        let r = remove_guards().await;
+        self.told("guards", r);
+        self.nft = None;
+    }
+
+    /// At the stop: everything of the relay out, the limits back, the
+    /// record gone.
+    pub async fn remove(&mut self, net: &Netlink, path: &Path) {
+        if !self.loaded {
+            self.record = Record::load(path).unwrap_or_default();
+            self.loaded = true;
+        }
+        self.withdraw(net, path).await;
+        restore_limits(net, &self.record).await;
+        self.applied = None;
+        self.checked = None;
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The rules of the relay for `own` (others of its protocol go).
+async fn rules(net: &Netlink, own: Ipv4Addr) -> Result<(), String> {
+    let want: BTreeSet<RelayRule> = relay::rules(own).into_iter().collect();
+    let mut present = BTreeSet::new();
+    for (rule, msg) in net.relay_rules().await.map_err(|e| e.to_string())? {
+        match rule {
+            Some(r) if want.contains(&r) && present.insert(r) => {}
+            _ => net.del_relay_rule(msg).await.map_err(|e| e.to_string())?,
+        }
+    }
+    for r in want.difference(&present) {
+        net.add_relay_rule(r).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The routes of the lane tables: the wanted ones put first (a route that
+/// changes its device changes in one step), then the others of the
+/// relay's protocol removed.
+async fn put_routes(net: &Netlink, want: &BTreeSet<RelayRoute>) -> Result<(), String> {
+    let have = net.relay_routes().await.map_err(|e| e.to_string())?;
+    let present: BTreeSet<&RelayRoute> = have.iter().filter_map(|(r, _)| r.as_ref()).collect();
+    let index: BTreeMap<String, u32> = net
+        .links()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|l| (l.name, l.index))
+        .collect();
+    let mut missing = Vec::new();
+    for r in want.iter().filter(|r| !present.contains(r)) {
+        let idx = match &r.target {
+            RouteTarget::Dev { dev, .. } => match index.get(dev) {
+                Some(i) => Some(*i),
+                None => {
+                    missing.push(dev.clone());
+                    continue;
+                }
+            },
+            RouteTarget::Unreachable => None,
+        };
+        net.put_relay_route(r, idx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    // (One the put replaced is not there any more; one to a destination
+    // still wanted stays until its device is.)
+    let keys: BTreeSet<(u32, (Ipv4Addr, u8))> = want.iter().map(|r| (r.table, r.dst)).collect();
+    for (r, msg) in have {
+        let stays = r
+            .as_ref()
+            .is_some_and(|r| want.contains(r) || keys.contains(&(r.table, r.dst)));
+        if !stays {
+            net.del_relay_route(msg).await.map_err(|e| e.to_string())?;
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        missing.dedup();
+        Err(format!("no device {} yet", missing.join(", ")))
+    }
+}
+
+/// Every rule and route of the relay's protocol out.
+async fn remove_routing(net: &Netlink) -> Result<(), String> {
+    for (_, msg) in net.relay_rules().await.map_err(|e| e.to_string())? {
+        net.del_relay_rule(msg).await.map_err(|e| e.to_string())?;
+    }
+    for (_, msg) in net.relay_routes().await.map_err(|e| e.to_string())? {
+        net.del_relay_route(msg).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The relay's chains out of `ip wanderlan`.
+async fn remove_guards() -> Result<(), String> {
+    let Some(chains) = nft_ip::relay_chains().await.map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    if chains.is_empty() {
+        return Ok(());
+    }
+    nft_ip::apply_relay(
+        "remove the guards of the lane relay",
+        &relay::nft_delete_script(&chains),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The limits of the record back (where they are still the relay's).
+async fn restore_limits(net: &Netlink, record: &Record) {
+    let Some(before) = record.limits else {
+        return;
+    };
+    match net.pm_set_limits(before).await {
+        Ok(()) => info!(
+            "Lane relay: MPTCP limits back to subflows {}, add_addr_accepted {}",
+            before.subflows, before.add_addr_accepted
+        ),
+        Err(e) => warn!("Lane relay: {e}"),
+    }
+}
+
+/// After a run (the cleanup, the start): what its record says the relay
+/// added goes, with its rules, routes and guards; nothing without a
+/// record.
+pub async fn cleanup(net: &Netlink, path: &Path) {
+    let Some(record) = Record::load(path) else {
+        return;
+    };
+    let mut setup = Setup {
+        record,
+        loaded: true,
+        ..Setup::default()
+    };
+    setup.remove(net, path).await;
+    info!("Cleanup: what the lane relay added is removed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_record_reads_back() {
+        let record = Record {
+            limits: Some(PmLimits {
+                add_addr_accepted: 0,
+                subflows: 2,
+            }),
+            endpoints: [(Ipv4Addr::new(240, 0, 0, 1), 51825)].into(),
+        };
+        let text = serde_json::to_string(&record).unwrap();
+        assert_eq!(serde_json::from_str::<Record>(&text).unwrap(), record);
+        assert_eq!(
+            serde_json::from_str::<Record>("{}").unwrap(),
+            Record::default()
+        );
+    }
+}

@@ -103,7 +103,7 @@ fn is_default(msg: &RouteMessage) -> bool {
 impl Netlink {
     /// Interface names by index, and the flags up (operationally),
     /// point-to-point and set up (`IFF_UP`, with a carrier or without).
-    async fn link_flags(&self) -> SysResult<BTreeMap<u32, (String, bool, bool, bool)>> {
+    pub(super) async fn link_flags(&self) -> SysResult<BTreeMap<u32, (String, bool, bool, bool)>> {
         let _dump = self.dump_guard().await;
         let mut stream = self.handle().link().get().execute();
         let mut out = BTreeMap::new();
@@ -129,7 +129,7 @@ impl Netlink {
         Ok(out)
     }
 
-    async fn dump_routes(&self, v6: bool) -> SysResult<Vec<RouteMessage>> {
+    pub(super) async fn dump_routes(&self, v6: bool) -> SysResult<Vec<RouteMessage>> {
         let _dump = self.dump_guard().await;
         let msg = if v6 {
             RouteMessageBuilder::<Ipv6Addr>::new().build()
@@ -148,7 +148,7 @@ impl Netlink {
         Ok(out)
     }
 
-    async fn dump_rules(&self, v6: bool) -> SysResult<Vec<RuleMessage>> {
+    pub(super) async fn dump_rules(&self, v6: bool) -> SysResult<Vec<RuleMessage>> {
         let _dump = self.dump_guard().await;
         let version = if v6 { IpVersion::V6 } else { IpVersion::V4 };
         let mut stream = self.handle().rule().get(version).execute();

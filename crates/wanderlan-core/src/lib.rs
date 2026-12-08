@@ -24,6 +24,7 @@ pub mod mtu;
 pub mod nat;
 pub mod policy;
 pub mod reconcile;
+pub mod relay;
 pub mod rename;
 pub mod signed;
 pub mod sync;
