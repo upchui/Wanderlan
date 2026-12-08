@@ -36,7 +36,7 @@ pub const LANES_MAX: u8 = 4;
 /// and mark, unmark, mux and unmux them on the uplinks) is in this build.
 /// Without it every tunnel offers one lane, whatever is set, and the status
 /// says why ([`OFFER_NO_DATAPATH`]).
-pub const DATAPATH: bool = false;
+pub const DATAPATH: bool = true;
 
 /// Why a box offers one lane where more are set, while [`DATAPATH`] is
 /// false.

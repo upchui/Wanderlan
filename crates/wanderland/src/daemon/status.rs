@@ -851,7 +851,8 @@ impl Controller {
             let level = if news.warn { Level::Warn } else { Level::Info };
             self.events.emit(level, Some(&news.peer), news.text);
         }
-        self.tick_lanes(&spec, device.as_ref(), &lane_devices).await;
+        self.tick_lanes(&spec, &links, device.as_ref(), &lane_devices)
+            .await;
     }
 
     /// The local breakouts of this site as the status has them, without

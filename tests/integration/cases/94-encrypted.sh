@@ -217,6 +217,39 @@ wait_eq 90 "site3: the tunnel to natc1 runs through WireGuard again" "confirmed 
 wait_eq 30 "natc1 too" "confirmed wg up true" enc_state natc1 site3
 wait_for 30 "VLAN 20: natc1 reaches site3's client again" ping_once c-natc1 10.20.0.11
 
+begin "Encryption: WireGuard lanes reach site3 through its one forwarded port"
+
+# natc1 asks for three lanes, site3 follows. natc1 is the lane client: its
+# lanes leave from ports of their own on the wire, marked, to site3's
+# WireGuard port, the only one the router forwards (its lane ports 51825
+# and 51826 are not); site3 hands each to its lane's device.
+lanes94() { # lanes94 <site> <peer>: the states of the lanes 1 on
+  enc_peer "$1" "$2" '[.wireguard.lanes.lanes[]?.state] | join(" ")'
+}
+lane_rx94() { # lane_rx94: what site3's lanes from natc1 received, bytes
+  enc_peer site3 natc1 '[.wireguard.lanes.lanes[]?.rx_bytes] | add // 0'
+}
+check "natc1 sets three lanes for its tunnel to site3" x natc1 "wanderlan settings lanes site3 3 --confirm"
+wait_eq 60 "natc1 and site3 agree on three lanes" 3 enc_peer natc1 site3 '.wireguard.lanes.agreed // 1'
+wait_eq 120 "natc1: its lanes 1 and 2 shook hands through the one port" "up up" lanes94 natc1 site3
+wait_eq 60 "site3: the same" "up up" lanes94 site3 natc1
+before=$(lane_rx94)
+# New flows spread over the lanes: 40 UDP flows, each from a port of its
+# own (pings between two hosts are one flow: VXLAN takes the source port
+# of its packets from the inner flow).
+xq c-natc1 "for p in \$(seq 40001 40040); do head -c 1200 /dev/zero | nc -u -w 1 -p \$p 10.20.0.11 9; done" || true
+check "VLAN 20: natc1 still reaches site3's client" ping_once c-natc1 10.20.0.11
+after=$(lane_rx94)
+check "site3's lanes carried flows of natc1 (${before:-?} → ${after:-?} bytes)" \
+  test "$(( ${after:-0} - ${before:-0} ))" -gt 10000
+if out=$(x natc1 "wanderlan settings lanes site3 default --confirm" 2>&1); then
+  pass "natc1 goes back to one lane"
+else
+  fail "natc1 goes back to one lane: $out"
+fi
+wait_eq 60 "natc1 and site3 are back on one lane" 1 enc_peer natc1 site3 '.wireguard.lanes.agreed // 1'
+wait_for 30 "VLAN 20: natc1 reaches site3's client on one lane" ping_once c-natc1 10.20.0.11
+
 begin "Encryption: plain VXLAN from outside does not get to the inner port"
 
 # The router sends VXLAN to site3 as natc1 would inside WireGuard, but in

@@ -998,6 +998,32 @@ impl HookSpec {
         if self.neigh.is_some() {
             parts.push("the IP addresses and DHCP names of the devices are learned".into());
         }
+        if let Some(steer) = self.steer.as_ref().filter(|s| !s.peers.is_empty()) {
+            let peers: Vec<String> = steer.peers.iter().map(|p| p.inner.to_string()).collect();
+            parts.push(format!(
+                "new flows to {} are spread over the WireGuard lanes",
+                peers.join(", ")
+            ));
+        }
+        if self.to_base.is_some() {
+            parts.push(
+                "what the WireGuard lane decrypts goes on as from its network's device".into(),
+            );
+        }
+        if let Some(lanes) = &self.lanes {
+            for s in &lanes.serve {
+                parts.push(format!(
+                    "the WireGuard lanes reach port {} as one port",
+                    s.port
+                ));
+            }
+            for p in &lanes.peers {
+                parts.push(format!(
+                    "the WireGuard lanes to {} reach it on its port {}",
+                    p.server, p.port
+                ));
+            }
+        }
         if parts.is_empty() {
             return "nothing".into();
         }

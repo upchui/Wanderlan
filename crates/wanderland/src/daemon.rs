@@ -646,6 +646,15 @@ struct Controller {
     lane_weak: BTreeMap<(SiteId, u8), crate::lanes::Weak>,
     /// The re-rolls of the lanes' ports on the wire.
     lane_rerolls: crate::lanes::Rerolls,
+    /// The bytes each lane had sent at the last WireGuard watch, by
+    /// (peer, lane), lane 0 the network's device: the rates the steering
+    /// weighs.
+    lane_tx: BTreeMap<(SiteId, u8), (Instant, u64)>,
+    /// The generation of the steering weights written last.
+    lane_gen: u32,
+    /// An interface of the box with `rx-gro-list` on: no lanes while it is
+    /// (a list of packets comes in as one, only the first rewritten).
+    lane_gro_list: Option<String>,
     /// A push to the uplink is running.
     pushing: bool,
     /// The tunnels this site sends keepalives through.
@@ -1063,6 +1072,9 @@ impl Controller {
             lane_paused: BTreeMap::new(),
             lane_weak: BTreeMap::new(),
             lane_rerolls: crate::lanes::Rerolls::default(),
+            lane_tx: BTreeMap::new(),
+            lane_gen: 0,
+            lane_gro_list: None,
             pushing: false,
             keepalive: keepalive_tx,
             switch_check: switch_tx,

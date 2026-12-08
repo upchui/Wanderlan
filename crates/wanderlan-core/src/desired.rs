@@ -2344,6 +2344,41 @@ mod tests {
             .await
             .unwrap();
         assert!(again.is_empty(), "{again:?}");
+        // Their programs: each lane device hands what it decrypts to the
+        // network's device; that steers new flows once lanes are live.
+        use crate::sys::tc::Direction;
+        let base = net.link("wlgx").unwrap().index;
+        for name in ["wlgx1", "wlgx2"] {
+            let hook = net.hook(name, Direction::Ingress).unwrap();
+            assert_eq!(hook.to_base, Some(base), "{name}");
+        }
+        assert!(
+            net.hook("wlgx", Direction::Egress)
+                .is_none_or(|h| h.steer.is_none())
+        );
+        let mut live = runtime(&heim, &["nat1", "nat2"], Some(3));
+        live.lanes_live.insert("nat1".into(), [1, 2].into());
+        let steering = derive(&heim, &live);
+        crate::reconcile::reconcile(&net, &steering, |_| {})
+            .await
+            .unwrap();
+        let steer = net.hook("wlgx", Direction::Egress).unwrap().steer.unwrap();
+        assert_eq!(steer.port, wg.inner_port);
+        let lane = |name: &str| net.link(name).unwrap().index;
+        let nat1 = wg
+            .lane_tunnels
+            .iter()
+            .find(|t| t.peer == "nat1".into())
+            .unwrap();
+        assert_eq!(steer.peers.len(), 1);
+        assert_eq!(steer.peers[0].inner, nat1.inner);
+        assert_eq!(
+            steer.peers[0].lanes,
+            [(1, lane("wlgx1")), (2, lane("wlgx2"))]
+        );
+        crate::reconcile::reconcile(&net, &server, |_| {})
+            .await
+            .unwrap();
         // Two lanes: the third goes, the rest stays as it is.
         let two = derive(&heim, &runtime(&heim, &["nat1", "nat2"], Some(2)));
         let changes = crate::reconcile::reconcile(&net, &two, |_| {})

@@ -595,7 +595,7 @@ is 1.2.x.
   connection's packets could take several and come in out of order. A
   tunnel through NAT was not affected: its program set the hash already.
 
-### A tunnel can be given WireGuard lanes, which this version does not run yet
+### A tunnel can be given WireGuard lanes
 
 - `[tunnels."<identity>"] lanes = 1` to `4` in `local.toml`, `wanderlan
   settings lanes <site> <n>|default`, or "Lanes" in the form of the site
@@ -606,11 +606,18 @@ is 1.2.x.
   Without the key a tunnel follows its other end; `1` is never more than
   one. The two ends offer their counts in the probes and the tunnel gets
   as many as both can.
-- This version has no data path for lanes yet: every box offers one, so
-  every tunnel keeps its one WireGuard device and nothing on the wire
-  changes. `wanderlan status --json` (`lanes` in `wireguard`), `wanderlan
-  inspect` and the peer details show the offer, what the peer offers, the
-  agreement and why there are fewer lanes than set.
+- On the wire every lane goes to the one WireGuard port of the lane
+  server, from a source port of its own (at random, kept for 24 h in
+  `lanes.json`), marked in a reserved byte of the WireGuard header; the
+  server's uplinks hand it to its lane's device. No port forward and no
+  firewall rule for the lanes.
+- New flows inside the tunnel are pinned to a lane that is up, the one
+  that sent the least lately; a flow never changes its lane. A kernel
+  that refuses the lanes' programs (before 5.7) runs the tunnel on one
+  lane, as does a box with `rx-gro-list` on an interface.
+- `wanderlan status --json` (`lanes` in `wireguard`), `wanderlan inspect`
+  and the peer details show the offer, what the peer offers, the
+  agreement, why there are fewer lanes than set, and each lane.
 - A box that set `lanes` must take it back before a downgrade: older
   versions refuse a `local.toml` with it.
 

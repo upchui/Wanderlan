@@ -60,8 +60,8 @@ use crate::reconcile::{Actual, is_owned};
 use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, keep_ranges};
 use crate::sys::hook::{
-    BreakoutHook, BreakoutVlan, DhcpFrom, Divert, HookSpec, Learn, Mss, Neigh, SplitFrom, ToPort,
-    TunnelPackets,
+    BreakoutHook, BreakoutVlan, DhcpFrom, Divert, HookSpec, LanePeer, LaneServe, LaneWire, Learn,
+    Mss, Neigh, SplitFrom, Steer, SteerPeer, ToPort, TunnelPackets, UplinkLanes,
 };
 use crate::sys::nft::{MssRule, PortDir};
 use crate::sys::nft_ip::FixedRule;
@@ -76,6 +76,15 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
     for spec in out.values_mut() {
         if without_pace(spec, actual) {
             spec.pacer = false;
+        }
+        // The lanes come second to everything else of a program (a
+        // kernel before 5.7 has no bpf_sk_assign): without them the
+        // tunnels run on lane 0, whose health shows it.
+        if (spec.steer.is_some() || spec.lanes.is_some())
+            && actual.hooks_refused.contains_key(&spec.hash())
+        {
+            spec.steer = None;
+            spec.lanes = None;
         }
         if without_neigh(spec, actual) {
             spec.neigh = None;
@@ -355,6 +364,7 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
             });
         }
     }
+    lanes_of(desired, actual, &mut out);
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
     // bridge gave it for its port, as the nftables rule of older versions
@@ -421,6 +431,124 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     out
 }
 
+/// The programs of the WireGuard lanes ([`crate::sys::lanes`]): on the
+/// egress of each network's device the steering of the tunnels with live
+/// lanes, on the ingress of each lane device the way back to the network's
+/// device, and on every uplink the mux and unmux of the networks this box
+/// is the lane server of, the mark and unmark of the tunnels it is the
+/// lane client of (those whose ports on the wire are chosen).
+fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSpec>) {
+    use crate::lanes::Role;
+    let mut serve = Vec::new();
+    let mut peers = Vec::new();
+    for wg in desired
+        .wireguard
+        .iter()
+        .filter(|w| !w.lane_tunnels.is_empty())
+    {
+        let Some(base) = actual.links.get(&wg.name) else {
+            continue;
+        };
+        let device = |lane: u8| {
+            wg.lane(lane)
+                .and_then(|l| actual.links.get(&l.name).map(|link| (l, link.index)))
+        };
+        // The steering.
+        let steer: Vec<SteerPeer> = wg
+            .lane_tunnels
+            .iter()
+            .map(|t| SteerPeer {
+                inner: t.inner,
+                lanes: t
+                    .live
+                    .iter()
+                    .filter_map(|l| device(*l).map(|(_, index)| (*l, index)))
+                    .collect(),
+                first: 0,
+            })
+            .filter(|p| !p.lanes.is_empty())
+            .collect();
+        if !steer.is_empty() {
+            out.entry((wg.name.clone(), Direction::Egress))
+                .or_insert_with(|| HookSpec::new(Direction::Egress))
+                .steer = Some(Steer {
+                port: wg.inner_port,
+                peers: steer,
+            });
+        }
+        // Back to the network's device.
+        for l in &wg.lanes {
+            if actual.links.contains_key(&l.name) {
+                out.entry((l.name.clone(), Direction::Ingress))
+                    .or_insert_with(|| HookSpec::new(Direction::Ingress))
+                    .to_base = Some(base.index);
+            }
+        }
+        // The lane server: the lanes of its tunnels, in order from 1, as
+        // far as their devices are there.
+        let served = wg
+            .lane_tunnels
+            .iter()
+            .filter(|t| t.role == Role::Server)
+            .map(|t| t.lanes)
+            .max()
+            .unwrap_or(0);
+        let ports: Vec<u16> = (1..served)
+            .map_while(|lane| device(lane).map(|(l, _)| l.listen_port))
+            .collect();
+        if !ports.is_empty() {
+            serve.push(LaneServe {
+                port: wg.listen_port,
+                lanes: ports,
+            });
+        }
+        // The lane client.
+        for t in wg.lane_tunnels.iter().filter(|t| t.role == Role::Client) {
+            let Some(server) = t.server else {
+                continue;
+            };
+            let lanes: Vec<LaneWire> = t
+                .wire_ports
+                .iter()
+                .filter_map(|(lane, wire)| {
+                    Some(LaneWire {
+                        lane: *lane,
+                        local: device(*lane)?.0.listen_port,
+                        remote: crate::config::lane_port_for(t.peer_tunnel_port, *lane)?,
+                        wire: *wire,
+                        old: None,
+                    })
+                })
+                .collect();
+            if !lanes.is_empty() {
+                peers.push(LanePeer {
+                    server: server.ip(),
+                    port: server.port(),
+                    lanes,
+                });
+            }
+        }
+    }
+    if serve.is_empty() && peers.is_empty() {
+        return;
+    }
+    // (A lane server does not know the families of its clients.)
+    let v6 = !serve.is_empty() || peers.iter().any(|p| p.server.is_ipv6());
+    for link in uplinks(desired, actual) {
+        let lanes = UplinkLanes {
+            l3: link.link_type != ARPHRD_ETHER,
+            v6,
+            serve: serve.clone(),
+            peers: peers.clone(),
+        };
+        for direction in [Direction::Ingress, Direction::Egress] {
+            out.entry((link.name.clone(), direction))
+                .or_insert_with(|| HookSpec::new(direction))
+                .lanes = Some(lanes.clone());
+        }
+    }
+}
+
 /// The tunnels whose VXLAN packets come in through the uplinks: those in
 /// the clear. The encrypted ones come out of their WireGuard device, which
 /// zeroes the flow hash of each packet as it unpacks it (`wg_reset_packet`),
@@ -453,9 +581,11 @@ fn tunnel_ports(desired: &Desired) -> BTreeSet<u16> {
 
 /// True if the programs of the uplinks are wanted ([`uplinks`]): on a box
 /// with tunnels (ECN, and RPS on the tunnel interfaces), for clients behind
-/// NAT.
+/// NAT, for the WireGuard lanes.
 pub fn wants_uplinks(desired: &Desired) -> bool {
-    !desired.learn.rules.is_empty() || !tunnel_ports(desired).is_empty()
+    !desired.learn.rules.is_empty()
+        || !tunnel_ports(desired).is_empty()
+        || desired.wireguard.iter().any(|w| !w.lane_tunnels.is_empty())
 }
 
 /// The veth pair of `spec` is in place: both ends ours and veths, the port

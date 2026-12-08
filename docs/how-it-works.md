@@ -920,12 +920,34 @@ of the lanes so that the server takes them for lane 0), the lanes of
 that tunnel are off for 30 minutes. A lane that
 cannot be built (its port taken) is left out; lane 0 never waits for one.
 
-This version builds and shows all of this, but has **no data path for
-lanes yet**: every box offers one lane, so every tunnel keeps its one
-WireGuard device and nothing on the wire changes. `wanderlan status
---json` (`lanes` in `wireguard`), `wanderlan inspect` and the peer details
-say what each end offers, what they agreed and why there are fewer lanes
-than set.
+**On the wire.** Every lane reaches the lane server on its one WireGuard
+port: the uplinks of the lane client give a lane's packets a source port
+of its own on the wire (chosen at random in 49152–65535, kept in
+`lanes.json` beside the pacer's seeds for 24 h) and the server's
+WireGuard port as destination, and mark them (`0xA0` and the lane in a
+reserved byte of the WireGuard header); the uplinks of the lane server
+clear the mark and hand each packet to its lane's device (`bpf_sk_assign`:
+it keeps its ports, so the firewall and the port forward see only the
+WireGuard port), and its lanes answer from that port. The client's
+uplinks give the answers back the ports its lane device expects. No
+packet waits anywhere for this: each is rewritten in place (its UDP
+checksum with it) as it passes.
+
+**Steering.** A program on the way out of `wlgx` pins each new flow
+inside the tunnel (by the flow hash of its VXLAN packets) to a lane that
+is up, and every later packet of the flow follows its pin, so no flow is
+ever reordered; what a lane decrypts goes on as from `wlgx`. New flows go
+to the lane that sent the least since the last look (every 5 s, from the
+WireGuard counters of each lane), each new flow counted against its lane
+until then. A kernel that refuses the programs of the lanes runs the
+tunnels on lane 0; an interface with `rx-gro-list` on keeps the box at one
+lane (a list of packets comes in as one, and only its first would be
+rewritten).
+
+`wanderlan status --json` (`lanes` in `wireguard`), `wanderlan inspect`
+and the peer details say what each end offers, what they agreed, why
+there are fewer lanes than set, and each lane's state, port on the wire
+and traffic.
 
 ## Loops
 

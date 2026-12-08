@@ -357,6 +357,12 @@ impl Paths {
         self.state_dir.join("measured.json")
     }
 
+    /// The ports the WireGuard lanes take on the wire (see
+    /// `crate::lanes::PortsFile`), for the next start.
+    pub fn lanes(&self) -> PathBuf {
+        self.state_dir.join("lanes.json")
+    }
+
     /// Which client tunnels ran direct (see `crate::direct`), for the next
     /// start.
     pub fn direct(&self) -> PathBuf {

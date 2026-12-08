@@ -44,6 +44,11 @@ impl Controller {
         if let Some(why) = &self.runtime.bpf_unavailable {
             return one(why);
         }
+        if let Some(dev) = &self.lane_gro_list {
+            return one(&format!(
+                "{dev} has rx-gro-list on (a list of packets comes in as one, the lanes' programs would rewrite only its first)"
+            ));
+        }
         if self.runtime.wg_private.is_none() {
             return one("this site has no WireGuard key");
         }
@@ -272,10 +277,16 @@ impl Controller {
     pub(super) async fn tick_lanes(
         &mut self,
         spec: &WgSpec,
+        links: &[LinkState],
         base: Option<&WgDevice>,
         devices: &LaneDevices,
     ) {
         let now = Instant::now();
+        let mut again = self.gro_list_seen(links);
+        again |= self.choose_lane_ports(spec);
+        if let Some(index) = links.iter().find(|l| l.name == spec.name).map(|l| l.index) {
+            self.write_lane_weights(spec, index, base, devices, now);
+        }
         let mut tunnels = BTreeMap::new();
         for t in &spec.lane_tunnels {
             let Some(lane0) = spec.peer(t.peer) else {
@@ -334,7 +345,6 @@ impl Controller {
         let before = self.lane_paused.len();
         self.lane_paused.retain(|_, (until, _)| *until > now);
         offers_changed |= self.lane_paused.len() != before;
-        let mut again = false;
         if offers_changed && self.refresh_lane_offers() {
             self.publish();
             again = true;
@@ -348,4 +358,174 @@ impl Controller {
             self.reconcile().await;
         }
     }
+
+    /// Looks for an interface with `rx-gro-list` on (not one of wanderlan):
+    /// whether that changed what this box offers.
+    fn gro_list_seen(&mut self, links: &[LinkState]) -> bool {
+        let seen = links
+            .iter()
+            .filter(|l| {
+                l.admin_up && l.oper_up && l.link_type != wanderlan_core::sys::ARPHRD_LOOPBACK
+            })
+            .filter(|l| !wanderlan_core::reconcile::is_owned(l))
+            .find(|l| crate::offload::features(&l.name).is_ok_and(|f| f.get("rx-gro-list").active))
+            .map(|l| l.name.clone());
+        if seen == self.lane_gro_list {
+            return false;
+        }
+        self.lane_gro_list = seen;
+        if self.refresh_lane_offers() {
+            self.publish();
+        }
+        true
+    }
+
+    /// The ports on the wire of the lanes this box is the lane client of
+    /// that have none: one kept from before where young enough, else one
+    /// at random in 49152–65535 that nothing on the box binds and no
+    /// network of wanderlan takes. Whether any was chosen (the lane peers
+    /// get their endpoints with it).
+    fn choose_lane_ports(&mut self, spec: &WgSpec) -> bool {
+        let path = self.paths.lanes();
+        let mut file: crate::lanes::PortsFile = crate::files::read_optional(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let owners = self.host.port_owners(&self.network);
+        let mut chosen = false;
+        for t in spec
+            .lane_tunnels
+            .iter()
+            .filter(|t| t.role == lanes::Role::Client)
+        {
+            let key = t.peer.to_string();
+            let kept = file.young(&key, unix);
+            for lane in 1..t.lanes {
+                if self.runtime.lane_ports.contains_key(&(t.peer, lane)) {
+                    continue;
+                }
+                let taken: Vec<u16> = self.runtime.lane_ports.values().copied().collect();
+                let free = |port: u16| {
+                    !taken.contains(&port)
+                        && !owners.contains_key(&port)
+                        && std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
+                };
+                let port = kept.get(&lane).copied().filter(|p| free(*p)).or_else(|| {
+                    (0..32).find_map(|_| {
+                        let r = crate::random::bytes::<2>().ok()?;
+                        let port = 49152 + u16::from_ne_bytes(r) % 16384;
+                        free(port).then_some(port)
+                    })
+                });
+                let Some(port) = port else {
+                    continue;
+                };
+                debug!(
+                    "WireGuard lane {lane} to \"{}\" takes port {port} on the wire",
+                    self.peer_label(t.peer)
+                );
+                self.runtime.lane_ports.insert((t.peer, lane), port);
+                let peer = file.peers.entry(key.clone()).or_default();
+                peer.retain(|k| k.lane != lane);
+                peer.push(crate::lanes::KeptPort {
+                    lane,
+                    port,
+                    score_bps: 0.0,
+                    base_rtt_ms: 0.0,
+                    t: unix,
+                });
+                chosen = true;
+            }
+        }
+        if chosen
+            && let Ok(text) = serde_json::to_string_pretty(&file)
+            && let Err(e) = crate::files::write_atomic(&path, &text)
+        {
+            debug!("{e:#}");
+        }
+        chosen
+    }
+
+    /// The weights of the steering of each tunnel with live lanes
+    /// ([`wanderlan_core::sys::lanes::Weights`]), a new generation every
+    /// watch: each live lane's score is its room, a ceiling less the rate
+    /// it sent since the last watch (all its traffic, from WireGuard's
+    /// counters), so that new flows go where the least is sent; each new
+    /// flow takes [`STEP_KIB`] off its lane until the next generation.
+    /// (The lane laws of the pacer replace the ceiling by what each lane
+    /// can carry, and weigh the round trips.)
+    fn write_lane_weights(
+        &mut self,
+        spec: &WgSpec,
+        index: u32,
+        base: Option<&WgDevice>,
+        devices: &LaneDevices,
+        now: Instant,
+    ) {
+        use wanderlan_core::sys::lanes::{Weights, kernel_maps};
+        if spec.lane_tunnels.iter().all(|t| t.live.is_empty()) {
+            return;
+        }
+        let maps = match kernel_maps() {
+            Ok(maps) => maps,
+            Err(e) => {
+                debug!("{e}");
+                return;
+            }
+        };
+        self.lane_gen = self.lane_gen.wrapping_add(1).max(1);
+        for t in &spec.lane_tunnels {
+            let Some(lane0) = spec.peer(t.peer) else {
+                continue;
+            };
+            let mut w = Weights {
+                generation: self.lane_gen,
+                ..Weights::default()
+            };
+            let sent = |lane: u8| -> Option<u64> {
+                if lane == 0 {
+                    return base?.peer(&lane0.set.public_key).map(|s| s.tx_bytes);
+                }
+                let key = spec
+                    .lane(lane)?
+                    .peers
+                    .iter()
+                    .find(|p| p.peer == t.peer)?
+                    .set
+                    .public_key;
+                devices.get(&lane)?.1.peer(&key).map(|s| s.tx_bytes)
+            };
+            for lane in std::iter::once(0).chain(t.live.iter().copied()) {
+                let i = usize::from(lane.min(3));
+                let rate = sent(lane).map_or(0, |tx| {
+                    let before = self.lane_tx.insert((t.peer, lane), (now, tx));
+                    before.map_or(0, |(at, b)| {
+                        let secs = now.saturating_duration_since(at).as_secs_f64();
+                        if secs > 0.0 {
+                            ((tx.saturating_sub(b) as f64 / secs) / 1024.0) as u32
+                        } else {
+                            0
+                        }
+                    })
+                });
+                w.score[i] = CEILING_KIB.saturating_sub(rate);
+                w.step[i] = STEP_KIB;
+            }
+            if let Err(e) = maps.set_weights(index, t.inner, &w) {
+                debug!("{e}");
+            }
+        }
+    }
 }
+
+/// The room the steering gives a lane that sends nothing, KiB/s (about
+/// 8 Gbit/s): above what one lane carries.
+const CEILING_KIB: u32 = 1 << 20;
+
+/// What each new flow takes off its lane's score until the next weights,
+/// KiB/s (about 128 Mbit/s): a lane that sends that much more than
+/// another gets one new flow less.
+const STEP_KIB: u32 = 16 << 10;
