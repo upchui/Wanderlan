@@ -46,9 +46,11 @@
 //!   not counted) and after the MSS clamping (the MSS it sees is the one
 //!   that holds); it drops only an ACK whose checksum it could not keep
 //!   right;
-//! * the hash from which a tunnel through NAT picks its source port,
-//!   outgoing ([`super::nat`]): after every block that may still drop or
-//!   change the frame, for every part of the split;
+//! * the hash of the flow of every frame of a tunnel, outgoing
+//!   ([`super::flowhash`]), or through NAT the hash from which the tunnel
+//!   picks its source port ([`super::nat`]): after every block that may
+//!   still drop or change the frame, for every part of the split, and
+//!   before the kernel puts the VLAN tag into the frame;
 //! * the VLAN rules of a trunk port ([`super::vlan`]);
 //! * learning the IPv6 routers and diverting frames to the routers of the
 //!   local breakouts, incoming on a trunk port and a tunnel
@@ -117,8 +119,8 @@ use super::hook::{Count, HookSpec};
 use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, dhcp, ecn, frag, learn, mss, nat, neigh, pace, prio, rehash, split, storm, vlan,
-    win,
+    breakout_hook, dhcp, ecn, flowhash, frag, learn, mss, nat, neigh, pace, prio, rehash, split,
+    storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -195,6 +197,8 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     }
     if spec.nat.is_some() {
         nat::emit(&mut a);
+    } else if spec.flow_hash {
+        flowhash::emit(&mut a);
     }
     if !spec.vlan.is_empty() {
         let next = a.label();

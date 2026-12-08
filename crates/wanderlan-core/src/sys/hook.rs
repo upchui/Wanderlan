@@ -71,6 +71,10 @@ pub struct HookSpec {
     /// [`super::nat`]): every frame gets a hash from which the kernel picks
     /// this port.
     pub nat: Option<u16>,
+    /// Every frame gets the hash of its flow before the kernel puts its
+    /// VLAN tag into it (outgoing frames of a tunnel, [`super::flowhash`]):
+    /// the tunnel packets of a flow leave from one source port.
+    pub flow_hash: bool,
     /// Learning where the clients behind NAT are (incoming frames of an
     /// uplink, [`super::learn`]).
     pub learn: Option<Learn>,
@@ -501,6 +505,7 @@ impl HookSpec {
             dhcp: Vec::new(),
             mss: None,
             nat: None,
+            flow_hash: false,
             learn: None,
             rehash: None,
             ecn: None,
@@ -535,6 +540,7 @@ impl HookSpec {
             && self.dhcp.is_empty()
             && self.mss.is_none()
             && self.nat.is_none()
+            && !self.flow_hash
             && self.learn.is_none()
             && self.rehash.is_none()
             && self.ecn.is_none()
@@ -645,6 +651,8 @@ impl HookSpec {
         }
         if let Some(port) = self.nat {
             rest.push(format!("nat={port}"));
+        } else if self.flow_hash {
+            rest.push("hash".into());
         }
         if let Some(learn) = &self.learn {
             let ports: Vec<String> = learn.ports.keys().map(ToString::to_string).collect();
@@ -818,6 +826,11 @@ impl HookSpec {
             parts.push(format!(
                 "tunnel packets leave from port {port} (through NAT)"
             ));
+        } else if self.flow_hash {
+            parts.push(
+                "the tunnel packets of a flow leave from one source port (the hash of the flow, before the VLAN tag goes into the frame)"
+                    .into(),
+            );
         }
         if let Some(learn) = &self.learn {
             let ports: Vec<String> = learn.ports.keys().map(ToString::to_string).collect();

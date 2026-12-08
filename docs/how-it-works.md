@@ -77,7 +77,11 @@ once more before every start in case that could not run):
   (`nat=51822`: the VXLAN interface sends from the tunnel port or the port
   above, as Linux includes the upper end of a port range since March 2026;
   the program gives every packet a flow hash from which the kernel picks
-  the tunnel port); on the way in of every uplink (an interface that is up,
+  the tunnel port); on the way out of every other tunnel, the hash of the
+  flow of each frame (`hash`: the kernel puts the VLAN tag into the frame
+  only after the program, and the hash it computes from a frame with the
+  tag inside is one of the packet's length, not of its flow; see
+  [`flowhash`](../crates/wanderlan-core/src/sys/flowhash.rs)); on the way in of every uplink (an interface that is up,
   with an IPv4 address, on a box with a tunnel over IPv6 also one with a
   global or unique local IPv6 address, not the loopback, not of wanderlan
   and no port of a
@@ -294,7 +298,8 @@ Both modes are VXLAN to the same address and tunnel port of the peer (see
 UDP flows the transport sees:
 
 * **`direct`**: each end sends from a source port per inner connection
-  (the kernel picks it by the hash of the inner flow) to the tunnel port of
+  (the kernel picks it by the hash of the inner flow, which the program on
+  the tunnel computes before the VLAN tag goes into the frame) to the tunnel port of
   the other end: A:x → B:51822 and B:y → A:51822. Those are many flows,
   each one way and never answered. They spread over the receive queues and
   cores of the network cards, which is why `direct` is the default where

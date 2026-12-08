@@ -127,10 +127,11 @@ fn without_neigh(spec: &HookSpec, actual: &Actual) -> bool {
 
 /// The program of a tunnel with the split horizon (`spec`, the helper
 /// variant) whose program the kernel refused ([`Actual::hooks_refused`]),
-/// reduced to the split horizon and the drops of the breakouts: no MSS
-/// clamping, splitting of packets, DHCP rewrite, classes of the VLANs
-/// (its cake has one tin then) or limit of the broadcasts there. `None`
-/// for any other, and where there is nothing to leave out.
+/// reduced to the split horizon, the drops of the breakouts and the hash
+/// of the flows ([`crate::sys::flowhash`]): no MSS clamping, splitting of
+/// packets, DHCP rewrite, classes of the VLANs (its cake has one tin then)
+/// or limit of the broadcasts there. `None` for any other, and where there
+/// is nothing to leave out.
 fn reduced(spec: &HookSpec, actual: &Actual) -> Option<HookSpec> {
     if spec.split.is_empty() || !actual.hooks_refused.contains_key(&spec.hash()) {
         return None;
@@ -138,6 +139,7 @@ fn reduced(spec: &HookSpec, actual: &Actual) -> Option<HookSpec> {
     let less = HookSpec {
         split: spec.split.clone(),
         breakout: spec.breakout.clone(),
+        flow_hash: spec.flow_hash,
         count: spec.count,
         ..HookSpec::new(spec.direction)
     };
@@ -297,6 +299,10 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                 .or_insert_with(|| HookSpec::new(direction))
                 .pacer = true;
         }
+        // The hash of its flow for every frame, before its tag goes in.
+        out.entry((tunnel.name.clone(), Direction::Egress))
+            .or_insert_with(|| HookSpec::new(Direction::Egress))
+            .flow_hash = true;
         let through_nat = FixedRule {
             port: tunnel.params.port,
             vni: tunnel.params.vni,
@@ -1570,7 +1576,8 @@ mod tests {
     #[test]
     fn with_nothing_else_to_do_the_tunnels_only_measure() {
         // heim maps nothing: its tunnels measure for their pacer, both
-        // ways; a tunnel that is not there gets none.
+        // ways, and give their outgoing frames the hash of their flow; a
+        // tunnel that is not there gets none.
         let mut d = desired("heim");
         let all = hooks(&d, &actual(&d, &[]));
         assert_eq!(all.len(), 2 * d.tunnels.len());
@@ -1578,6 +1585,7 @@ mod tests {
             let only = HookSpec {
                 pacer: true,
                 count: true,
+                flow_hash: spec.direction == Direction::Egress,
                 ..HookSpec::new(spec.direction)
             };
             assert_eq!(spec, &only);

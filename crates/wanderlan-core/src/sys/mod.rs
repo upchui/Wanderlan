@@ -13,6 +13,7 @@ pub mod clsact;
 pub mod dhcp;
 pub mod ecn;
 pub mod fake;
+pub mod flowhash;
 pub mod frag;
 pub mod hook;
 pub mod hookgen;

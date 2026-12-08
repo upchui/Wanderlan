@@ -581,6 +581,20 @@ is 1.2.x.
   horizon of fq). The lease of 3 s stays: a daemon that hangs leaves no
   tunnel steered for longer.
 
+### The packets of a connection leave a tunnel from one source port
+
+- The program on the way out of every tunnel gives each frame the hash of
+  its flow (`hash` in its name in `wanderlan status`), before the kernel
+  puts the frame's VLAN tag into it. A VXLAN interface cannot send a tag
+  beside the frame, and once the kernel moved it in, the hash it computed
+  for the source port was one of the packet's length and TOS, not of its
+  flow: a connection's packets left from as many ports as it had sizes of
+  GSO packets (on a real line seven in 6 s), and all connections of the
+  box sent their packets of one size from the same port. Where the port
+  picks the path (the receive queue of the other box, a router's ECMP), a
+  connection's packets could take several and come in out of order. A
+  tunnel through NAT was not affected: its program set the hash already.
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry

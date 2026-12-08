@@ -122,11 +122,12 @@ fn split(limit: u16) -> HookSpec {
 }
 
 /// The program of a tunnel with nothing else to do but measure for its
-/// pacer.
+/// pacer (and, on the frames going out, give each the hash of its flow).
 fn measuring(direction: Direction) -> HookSpec {
     HookSpec {
         pacer: true,
         count: true,
+        flow_hash: direction == Direction::Egress,
         ..HookSpec::new(direction)
     }
 }
