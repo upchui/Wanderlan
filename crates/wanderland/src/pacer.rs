@@ -61,6 +61,7 @@
 //! departure time, and keeps the edges of the tunnels for the next start.
 
 mod estimate;
+mod lanes;
 mod law;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

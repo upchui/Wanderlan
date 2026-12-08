@@ -2190,3 +2190,733 @@ fn a_shallow_fifo_sets_no_knee_that_costs_rate() {
         "{after} of the line, before {before}"
     );
 }
+
+// The lanes of a tunnel: a law per lane beside the tunnel's (pacer/lanes.rs).
+
+use super::super::lanes::{Coord, LaneIn, Row, Split, Turn, holds};
+
+/// A link that every lane of a tunnel passes (the access link of a box):
+/// `c` bytes/s, a FIFO of `buf` bytes.
+#[derive(Clone, Copy)]
+struct Access {
+    c: f64,
+    buf: f64,
+}
+
+/// A lane of the model: its law (none on a tunnel with one lane), its
+/// senders and their state, its ticks.
+struct LaneRun {
+    law: Option<Law>,
+    senders: Option<Senders>,
+    /// The class of its last senders (none yet: `None`).
+    free: Option<bool>,
+    cwnd: f64,
+    slow_start: bool,
+    lost_prev: u64,
+    f_prev: f64,
+    rabs: u64,
+    ticks: Vec<Tick>,
+}
+
+/// A run of [`lanes_on_paths`]: the tunnel law and its ticks, the lanes,
+/// the row of each tick's losses, and the laws that held in each tick
+/// (the tunnel's first).
+struct LanesRun {
+    law: Law,
+    ticks: Vec<Tick>,
+    lanes: Vec<LaneRun>,
+    rows: Vec<Row>,
+    holds: Vec<Vec<bool>>,
+}
+
+impl LanesRun {
+    /// The bytes lane `l` delivered in ticks `a..b` as a share of `c`.
+    fn share(&self, l: usize, a: usize, b: usize, c: f64) -> f64 {
+        share_of(&self.lanes[l].ticks[a..b], c)
+    }
+}
+
+/// A lane's law: seeded with its path's edge from the trial (`seed`, its
+/// score times its round trip), never in STARTUP.
+fn lane_law(seed: f64, r0: f64, k: u32) -> Law {
+    let start = Start {
+        mss: MSS,
+        budget: 0.01,
+        probe_rtt: Some(r0),
+        last_w_hi: Some(seed),
+        last_w_hi_age: Some(600.0),
+        t0: f64::from(k) / 10.0,
+        ..Start::default()
+    };
+    Law::new(
+        Params {
+            step_aside: true,
+            ..Params::default()
+        },
+        start,
+        Rng::new(7 + u64::from(k)),
+    )
+}
+
+/// [`transfers`] over a tunnel with lanes: `paths(k, l)` is lane l's path
+/// in tick k, `access` a link they all pass in front of their paths,
+/// `plan` starts (or with `None` stops) lane l's senders at tick k,
+/// `seeds` the lanes' trial seeds (a lane law each where there are two
+/// or more lanes), `seed` the tunnel law's, and `reroll` makes lane l's law
+/// anew at tick k from a trial's seed (a new port: a new path). Each lane's
+/// senders take the smaller of the room their lane's window and the
+/// tunnel's leave (the tunnel's shared by the lanes' demands); where the
+/// access link's demand passes c, each lane gets its share of c in
+/// proportion to its demand, its queue adds to every lane's RTT, and its
+/// losses fall on the lanes in proportion to their rates. The losses go to
+/// the laws as [`Coord::split`] says, the holds as [`holds`] says, the
+/// cut of the tunnel's probe counts the retransmissions of connections the
+/// tunnel bound and reaches its law in shared seconds only. Without a
+/// `seed` the tunnel law of two or more lanes starts from the sum of
+/// theirs. With one lane:
+/// [`transfers`] tick for tick.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_cmp,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
+fn lanes_on_paths(
+    paths: impl Fn(u32, usize) -> Line,
+    access: Option<Access>,
+    seed: Option<f64>,
+    seeds: &[f64],
+    plan: &[(u32, usize, Option<Senders>)],
+    reroll: &[(u32, usize, f64)],
+    ticks: u32,
+) -> LanesRun {
+    let n = seeds.len().max(1);
+    let params = Params {
+        step_aside: true,
+        ..Params::default()
+    };
+    // The tunnel law of a tunnel with lanes starts from the lanes' seeds
+    // where it has none: no STARTUP over lanes that bind.
+    let seed = seed.or_else(|| (n > 1).then(|| seeds.iter().sum()));
+    let start = Start {
+        mss: MSS,
+        budget: 0.01,
+        probe_rtt: Some(paths(1, 0).r0),
+        last_w_hi: seed,
+        last_w_hi_age: seed.map(|_| 600.0),
+        ..Start::default()
+    };
+    let mut law = Law::new(params, start, Rng::new(7));
+    let mut lanes: Vec<LaneRun> = (0..n)
+        .map(|l| LaneRun {
+            law: (n > 1).then(|| lane_law(seeds[l], paths(1, l).r0, 0)),
+            senders: None,
+            free: None,
+            cwnd: 0.0,
+            slow_start: true,
+            lost_prev: 0,
+            f_prev: 0.0,
+            rabs: 0,
+            ticks: Vec::new(),
+        })
+        .collect();
+    let mut coord = Coord::default();
+    let mut rabs_tun = 0;
+    let (mut cut, mut cut_pending) = (None::<f64>, None);
+    let (mut generation, mut at_gen, mut segs, mut h_cut) = (law.generation, 0, 3, 0.93);
+    let (mut outs, mut turns): (Vec<TickOut>, Vec<Option<Turn>>) = (Vec::new(), vec![None; n + 1]);
+    let (mut rows, mut held) = (Vec::new(), Vec::new());
+    for k in 1..=ticks {
+        for (l, lane) in lanes.iter_mut().enumerate() {
+            if let Some((_, _, s)) = plan.iter().find(|(at, x, _)| *at == k && *x == l) {
+                lane.senders = *s;
+                if let Some(s) = *s {
+                    lane.free = Some(s == Senders::Bbr);
+                    lane.cwnd = match s {
+                        Senders::Cubic { iw, .. } => iw * MSS,
+                        Senders::Bbr => 10.0 * MSS,
+                    };
+                    (lane.slow_start, lane.lost_prev) = (true, 0);
+                }
+            }
+            if let Some((_, _, s)) = reroll.iter().find(|(at, x, _)| *at == k && *x == l) {
+                lane.law = Some(lane_law(*s, paths(k, l).r0, k));
+                turns[l + 1] = None;
+            }
+        }
+        let line: Vec<Line> = (0..n).map(|l| paths(k, l)).collect();
+        let hold = if n > 1 {
+            holds(&turns, f64::from(k) / 10.0, u64::from(k))
+        } else {
+            vec![false]
+        };
+        let mut w_t = if law.act { law.w } else { INF };
+        if let Some(cut) = cut {
+            w_t = w_t.min(cut);
+        }
+        let w_l: Vec<f64> = lanes
+            .iter()
+            .map(|x| {
+                x.law
+                    .as_ref()
+                    .map_or(INF, |g| if g.act { g.w } else { INF })
+            })
+            .collect();
+        // What each lane's senders would send under their lane's window,
+        // then the tunnel's window shared by those demands.
+        let want: Vec<f64> = (0..n)
+            .map(|l| {
+                if lanes[l].senders.is_some() {
+                    lanes[l].cwnd.min(w_l[l])
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut share = vec![INF; n];
+        if w_t < INF {
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|a, b| want[*a].total_cmp(&want[*b]));
+            let mut left = w_t;
+            for (i, &l) in order.iter().enumerate() {
+                let even = left / float((n - i) as u64);
+                let others: f64 = (0..n).filter(|x| *x != l).map(|x| want[x]).sum();
+                share[l] = if want.iter().sum::<f64>() > w_t {
+                    even.max(want[l].min(even))
+                } else {
+                    w_t - others
+                };
+                left -= want[l].min(share[l]);
+            }
+        }
+        // A lane whose law probes is not held by the tunnel's window: the
+        // tunnel's control leaves it room up to its own (`lift`).
+        for (l, lane) in lanes.iter().enumerate() {
+            if lane
+                .law
+                .as_ref()
+                .is_some_and(|g| matches!(g.phase, Phase::Refill | Phase::Up))
+            {
+                share[l] = share[l].max(w_l[l]);
+            }
+        }
+        let alloc: Vec<f64> = (0..n).map(|l| w_l[l].min(share[l])).collect();
+        let f: Vec<f64> = (0..n)
+            .map(|l| {
+                if lanes[l].senders.is_some() {
+                    lanes[l].cwnd.min(alloc[l]).trunc()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let lane_bound: Vec<bool> = (0..n)
+            .map(|l| w_l[l] < INF && w_l[l] <= share[l] && f[l] >= 0.97 * w_l[l])
+            .collect();
+        let tun_bound: Vec<bool> = (0..n)
+            .map(|l| !lane_bound[l] && alloc[l] < INF && f[l] >= 0.97 * alloc[l])
+            .collect();
+        // The lines.
+        let mut rate: Vec<f64> = (0..n)
+            .map(|l| line[l].c * (f[l] / (line[l].c * line[l].r0)).min(1.0))
+            .collect();
+        let mut lost: Vec<u64> = vec![0; n];
+        let mut rtt: Vec<f64> = (0..n)
+            .map(|l| line[l].r0 + (f[l] - line[l].c * line[l].r0).max(0.0) / line[l].c)
+            .collect();
+        let demand: f64 = rate.iter().sum();
+        let shared = access.filter(|a| demand > a.c);
+        if let Some(a) = shared {
+            for r in &mut rate {
+                *r *= a.c / demand;
+            }
+            let q: f64 = (0..n).map(|l| (f[l] - rate[l] * line[l].r0).max(0.0)).sum();
+            for l in 0..n {
+                rtt[l] = line[l].r0 + q / a.c;
+                if q > a.buf {
+                    lost[l] = ((q - a.buf) / MSS * rate[l] / a.c) as u64;
+                }
+            }
+        }
+        let delivered: Vec<f64> = rate.iter().map(|r| (r * 0.1).trunc()).collect();
+        if shared.is_none() {
+            for l in 0..n {
+                lost[l] = line[l].lost(f[l], line[l].edge(), delivered[l]);
+            }
+        }
+        let w_ok = n > 1 || law.act;
+        let ctl: Vec<u64> = (0..n)
+            .map(|l| {
+                if w_ok && alloc[l] < INF && f[l] >= 0.8 * alloc[l] {
+                    lost[l]
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let lost_tun: Vec<u64> = (0..n)
+            .map(|l| if lane_bound[l] { 0 } else { ctl[l] })
+            .collect();
+        let sent: Vec<u64> = (0..n)
+            .map(|l| (delivered[l] / MSS) as u64 + lost[l])
+            .collect();
+        let at_allow = |w: f64, f: f64, bound: bool, on: bool| {
+            let a = if w == INF || !on {
+                0.0
+            } else if bound {
+                1.0
+            } else {
+                (f / w).min(1.0)
+            };
+            if a < 0.97 { a * 0.5 } else { a }
+        };
+        let split = (n > 1).then(|| {
+            let ins: Vec<LaneIn> = (0..n)
+                .map(|l| LaneIn {
+                    lost: ctl[l],
+                    lost_tun: lost_tun[l],
+                    lost_all: lost[l],
+                    sent: sent[l],
+                })
+                .collect();
+            coord.split(&ins, 0.01, 3)
+        });
+        if let Some(s) = &split {
+            rows.push(s.row);
+        }
+        held.push(hold.clone());
+        // The tunnel law.
+        let on: Vec<bool> = lanes.iter().map(|x| x.senders.is_some()).collect();
+        let ft: f64 = f.iter().sum();
+        rabs_tun += lost_tun.iter().sum::<u64>();
+        let (cut_gen, cut_inflight) = cut_pending
+            .take()
+            .map_or((None, 0.0), |(g, f)| (Some(g), f));
+        let take_cut = split.as_ref().is_none_or(Split::cut);
+        if law.act && law.phase.probes() && cut.is_none() && rabs_tun.saturating_sub(at_gen) >= segs
+        {
+            cut = Some((ft * h_cut).trunc());
+            cut_pending = Some((generation, ft));
+        }
+        let (t_ctl, t_all) = split.as_ref().map_or((ctl[0], lost[0]), |s| s.tunnel);
+        let tun_on = on.iter().any(|x| *x);
+        let any_tun = tun_bound.iter().any(|x| *x);
+        let rtt_on: Vec<f64> = (0..n).filter(|l| on[*l]).map(|l| rtt[l]).collect();
+        let x = TickIn {
+            t: f64::from(k) / 10.0,
+            dt: 0.1,
+            delivered: delivered.iter().sum(),
+            inflight: ft,
+            inflight_pk: (0..n).map(|l| f[l].max(lanes[l].f_prev)).sum(),
+            inflight_now: ft,
+            rtt_sum: rtt_on.iter().sum(),
+            rtt_cnt: rtt_on.len() as u64,
+            rtt_min: rtt_on.iter().copied().fold(INF, f64::min).min(INF),
+            sent_segs: sent.iter().sum(),
+            retrans_ctl: t_ctl,
+            retrans_all: t_all,
+            retrans_ctl_abs: rabs_tun,
+            n_bulk: tun_bound.iter().filter(|x| **x).count() as u64,
+            at_allow: if n == 1 {
+                at_allow(w_t, f[0], tun_bound[0], on[0])
+            } else if any_tun {
+                let r: f64 = rate.iter().sum();
+                (0..n)
+                    .filter(|l| tun_bound[*l])
+                    .map(|l| rate[l])
+                    .sum::<f64>()
+                    / r.max(1.0)
+            } else {
+                at_allow(w_t, ft, false, tun_on)
+            },
+            cut_gen: cut_gen.filter(|_| take_cut),
+            cut_inflight,
+            free: lanes.iter().any(|x| x.free.is_some())
+                && lanes.iter().all(|x| x.free != Some(false)),
+            hold: hold[0],
+            ..TickIn::default()
+        };
+        let x = TickIn {
+            rtt_min: if rtt_on.is_empty() { 0.0 } else { x.rtt_min },
+            ..x
+        };
+        let o = law.tick(&x);
+        if o.generation != generation {
+            generation = o.generation;
+            (cut, cut_pending) = (None, None);
+        }
+        (at_gen, segs, h_cut) = (o.retrans_at_gen, o.cut_segs, o.h_cut);
+        turns[0] = Some(Turn::of(&o, x.at_allow));
+        outs.push(o.clone());
+        // The lanes: their laws, their senders.
+        for l in 0..n {
+            let lane = &mut lanes[l];
+            let lo = lane.law.as_mut().map(|g| {
+                let (c, a) = split.as_ref().map_or((0, 0), |s| s.lanes[l]);
+                lane.rabs += c;
+                let x = TickIn {
+                    t: f64::from(k) / 10.0,
+                    dt: 0.1,
+                    delivered: delivered[l],
+                    inflight: f[l],
+                    inflight_pk: f[l].max(lane.f_prev),
+                    inflight_now: f[l],
+                    rtt_sum: if on[l] { rtt[l] } else { 0.0 },
+                    rtt_cnt: u64::from(on[l]),
+                    rtt_min: if on[l] { rtt[l] } else { 0.0 },
+                    sent_segs: sent[l],
+                    retrans_ctl: c,
+                    retrans_all: a,
+                    retrans_ctl_abs: lane.rabs,
+                    n_bulk: u64::from(lane_bound[l]),
+                    at_allow: at_allow(w_l[l], f[l], lane_bound[l], on[l]),
+                    free: lane.free == Some(true),
+                    hold: hold[l + 1],
+                    ..TickIn::default()
+                };
+                let o = g.tick(&x);
+                turns[l + 1] = Some(Turn::of(&o, x.at_allow));
+                o
+            });
+            let bound = lane_bound[l] || tun_bound[l];
+            let w = alloc[l];
+            match lane.senders {
+                Some(Senders::Cubic { climb, kept, .. }) => {
+                    if lost[l] > 0 && lane.lost_prev == 0 {
+                        lane.cwnd *= 0.7;
+                        lane.slow_start = false;
+                    } else if lane.slow_start {
+                        lane.cwnd *= 2.0;
+                    } else if !kept || lane.cwnd < w {
+                        lane.cwnd += MSS.max(climb * lane.cwnd);
+                    }
+                    if bound && !kept {
+                        lane.cwnd = lane.cwnd.min(1.1 * w);
+                    }
+                }
+                Some(Senders::Bbr) => {
+                    let bdp = line[l].c * line[l].r0;
+                    lane.cwnd = (2.0 * lane.cwnd).min(2.0 * bdp);
+                }
+                None => {}
+            }
+            lane.lost_prev = lost[l];
+            lane.f_prev = f[l];
+            lane.ticks.push(Tick {
+                o: lo.unwrap_or_else(|| o.clone()),
+                f: f[l],
+                delivered: delivered[l],
+                sent: sent[l],
+                lost: lost[l],
+                cut: false,
+                rtt: if on[l] { rtt[l] } else { 0.0 },
+            });
+        }
+    }
+    let ticks = outs
+        .into_iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let ls = || lanes.iter().map(move |x| &x.ticks[i]);
+            Tick {
+                o,
+                f: ls().map(|t| t.f).sum(),
+                delivered: ls().map(|t| t.delivered).sum(),
+                sent: ls().map(|t| t.sent).sum(),
+                lost: ls().map(|t| t.lost).sum(),
+                cut: false,
+                rtt: ls().map(|t| t.rtt).fold(0.0, f64::max),
+            }
+        })
+        .collect();
+    LanesRun {
+        law,
+        ticks,
+        lanes,
+        rows,
+        holds: held,
+    }
+}
+
+/// A path of a lane: `mbit` Mbit/s, 25 ms, a FIFO of one BDP.
+fn path(mbit: f64) -> Line {
+    let c = mbit * 1e6 / 8.0;
+    Line {
+        c,
+        r0: 0.025,
+        buf: c * 0.025,
+        burst_at: INF,
+        acked: 0.0,
+        drop: 0.0,
+    }
+}
+
+/// The access link of the real line's client: 500 Mbit/s, a FIFO of one
+/// BDP at 25 ms.
+const ACCESS: Access = Access {
+    c: 62.5e6,
+    buf: 62.5e6 * 0.025,
+};
+
+/// The edge a law measured last (none: `None`).
+fn edge_of(ticks: &[Tick]) -> Option<f64> {
+    ticks.last().and_then(|t| t.o.w_hi)
+}
+
+/// T1: lanes on paths of 370 and 250 Mbit/s with nothing shared run each
+/// at its path: the narrow one does not cap the wide one, the tunnel law
+/// takes no edge from either, neither lane law collapses.
+#[test]
+fn two_lanes_of_different_room_without_a_shared_link_each_run_at_their_path() {
+    let (a, b) = (path(370.0), path(250.0));
+    let run = lanes_on_paths(
+        |_, l| if l == 0 { a } else { b },
+        None,
+        None,
+        &[a.c * a.r0, b.c * b.r0],
+        &[(1, 0, Some(CUBIC)), (1, 1, Some(CUBIC))],
+        &[],
+        600,
+    );
+    for (l, x) in [a, b].iter().enumerate() {
+        let share = run.share(l, 200, 600, x.c);
+        let ws: Vec<(u64, u64)> = run.lanes[l].ticks[200..600]
+            .iter()
+            .step_by(40)
+            .map(|t| (t.o.w as u64, t.f as u64))
+            .collect();
+        assert!(share >= 0.95, "lane {l}: {share} of its path: {ws:?}");
+        let w_hi = edge_of(&run.lanes[l].ticks).unwrap_or(INF);
+        assert!(w_hi >= 0.9 * x.c * x.r0, "lane {l}: edge {w_hi}");
+    }
+    assert!(
+        run.rows.iter().all(|r| *r != Row::Shared),
+        "a second read as shared"
+    );
+    let low = run.ticks[100..]
+        .iter()
+        .filter_map(|t| t.o.w_hi)
+        .fold(INF, f64::min);
+    assert!(low >= a.c * a.r0 + b.c * b.r0, "the tunnel's edge {low}");
+}
+
+/// T2: the same lanes behind the 500 Mbit/s access link they share: the
+/// tunnel law finds the shared link and the lanes share it; their own laws
+/// keep their paths' edges (or set none).
+#[test]
+fn two_lanes_behind_a_shared_link_share_it_and_keep_their_edges() {
+    let (a, b) = (path(370.0), path(250.0));
+    let run = lanes_on_paths(
+        |_, l| if l == 0 { a } else { b },
+        Some(ACCESS),
+        None,
+        &[a.c * a.r0, b.c * b.r0],
+        &[(1, 0, Some(CUBIC)), (1, 1, Some(CUBIC))],
+        &[],
+        600,
+    );
+    let share = share_of(&run.ticks[200..600], ACCESS.c);
+    assert!(share >= 0.95, "{share} of the access link");
+    let bdp = ACCESS.c * 0.025;
+    let w_hi = edge_of(&run.ticks).expect("the tunnel's edge");
+    assert!(
+        w_hi >= 0.9 * bdp && w_hi <= 1.1 * (bdp + ACCESS.buf),
+        "the tunnel's edge {w_hi}, the access BDP {bdp}"
+    );
+    for (l, x) in [a, b].iter().enumerate() {
+        let w_hi = edge_of(&run.lanes[l].ticks).unwrap_or(INF);
+        assert!(w_hi >= 0.9 * x.c * x.r0, "lane {l}: edge {w_hi}");
+    }
+}
+
+/// T3: T2 where lane 1's path falls to 120 Mbit/s at 30 s: its losses
+/// are its path's (no second of them reads as shared), so the tunnel's
+/// window stays, lane 0 gets most of what the access link leaves it, and lane 1
+/// loses no more than about the budget (its senders' sawtooth on its own
+/// FIFO: its law takes an edge where they lose more).
+#[test]
+fn one_bad_lane_takes_its_edge_alone() {
+    let (a, b, c) = (path(370.0), path(250.0), path(120.0));
+    let run = lanes_on_paths(
+        |k, l| match (l, k) {
+            (0, _) => a,
+            (_, k) if k < 300 => b,
+            _ => c,
+        },
+        Some(ACCESS),
+        None,
+        &[a.c * a.r0, b.c * b.r0],
+        &[(1, 0, Some(CUBIC)), (1, 1, Some(CUBIC))],
+        &[],
+        600,
+    );
+    assert!(
+        run.rows[300..].iter().all(|r| *r != Row::Shared),
+        "a second of lane 1's losses read as shared"
+    );
+    let w0 = run.ticks[299].o.w;
+    let low = run.ticks[300..].iter().map(|t| t.o.w).fold(INF, f64::min);
+    assert!(low >= 0.9 * w0, "the tunnel's W {low} from {w0}");
+    // 0.93 in the model: the tunnel's window, at the knee of the shared
+    // link from before, is the sum of the lanes' mean in flight, and lane
+    // 1's sawtooth takes lane 0's room at its peaks; the tunnel's probes
+    // stall where lane 0 runs at its path then (a constant of §4.13).
+    let share = run.share(0, 350, 600, a.c.min(ACCESS.c - c.c));
+    assert!(share >= 0.9, "lane 0: {share}");
+    let late = &run.lanes[1].ticks[350..];
+    let lost: u64 = late.iter().map(|t| t.lost).sum();
+    let sent: u64 = late.iter().map(|t| t.sent).sum();
+    let p = float(lost) / float(sent);
+    assert!(p <= 0.02, "lane 1 loses {p}");
+    let share = run.share(1, 350, 600, c.c);
+    assert!(share >= 0.9, "lane 1: {share} of its new path");
+}
+
+/// T4: a lane given a new port (a new path of 360 Mbit/s) at 20 s starts
+/// from its trial's seed, not from the edge of its old path, and runs at
+/// the new path within 5 s.
+#[test]
+fn a_rerolled_lane_starts_from_its_trial_not_its_old_seed() {
+    let (a, b, d) = (path(370.0), path(250.0), path(360.0));
+    let trial = d.c * d.r0;
+    let run = lanes_on_paths(
+        |k, l| match (l, k) {
+            (0, _) => a,
+            (_, k) if k < 200 => b,
+            _ => d,
+        },
+        None,
+        None,
+        &[a.c * a.r0, b.c * b.r0],
+        &[(1, 1, Some(CUBIC))],
+        &[(200, 1, trial)],
+        400,
+    );
+    let w_hi = run.lanes[1].ticks[199].o.w_hi.unwrap_or(INF);
+    assert!(
+        (w_hi - trial).abs() <= 0.05 * trial,
+        "the new law's edge {w_hi}, the trial's {trial}"
+    );
+    let share = run.share(1, 250, 300, d.c);
+    assert!(share >= 0.95, "lane 1 after the switch: {share}");
+}
+
+/// T5: one connection on one lane, the other idle, behind the access link
+/// it does not fill: it runs as on a tunnel without lanes (its lane's law
+/// is the law of its path), and the tunnel law sets no edge from it.
+#[test]
+fn one_connection_on_one_lane_runs_as_a_tunnel_without_lanes() {
+    let (a, b) = (path(370.0), path(250.0));
+    let run = lanes_on_paths(
+        |_, l| if l == 0 { a } else { b },
+        Some(ACCESS),
+        None,
+        &[a.c * a.r0, b.c * b.r0],
+        &[(1, 0, Some(CUBIC))],
+        &[],
+        600,
+    );
+    let (_, alone) = transfers(|_| a, Some(a.c * a.r0), &[(1, Some(CUBIC))], 600, |_, _| 0);
+    let (got, want) = (
+        share_of(&run.lanes[0].ticks[200..], a.c),
+        share_of(&alone[200..], a.c),
+    );
+    assert!((got - want).abs() <= 0.02, "{got} on a lane, {want} alone");
+    let seed = run.ticks[0].o.w_hi.unwrap_or(0.0);
+    assert!(
+        run.ticks.iter().all(|t| t.o.w_hi.is_none_or(|w| w >= seed)),
+        "the tunnel law took an edge"
+    );
+}
+
+/// T6: the box's bbr on two lanes behind the access link: never two
+/// probes of the tunnel at once, and each law still probes, its schedule
+/// stretched by the others' turns to at most twice its interval per law
+/// (the free class's 2.5 s to 15 s with a tunnel of two lanes).
+#[test]
+fn the_box_s_bbr_on_two_lanes_probes_on_one_schedule() {
+    let (a, b) = (path(370.0), path(250.0));
+    let run = lanes_on_paths(
+        |_, l| if l == 0 { a } else { b },
+        Some(ACCESS),
+        Some(ACCESS.c * 0.025 + ACCESS.buf),
+        &[a.c * a.r0, b.c * b.r0],
+        &[(1, 0, Some(Senders::Bbr)), (1, 1, Some(Senders::Bbr))],
+        &[],
+        600,
+    );
+    let laws: Vec<&[Tick]> = std::iter::once(&run.ticks[..])
+        .chain(run.lanes.iter().map(|x| &x.ticks[..]))
+        .collect();
+    let started = 50;
+    for k in started..600 {
+        let busy = laws
+            .iter()
+            .filter(|t| matches!(t[k].o.phase, Phase::Refill | Phase::Up) || t[k].o.knee_test)
+            .count();
+        assert!(busy <= 1, "{busy} laws probe at tick {k}");
+    }
+    for (i, t) in laws.iter().enumerate() {
+        let refills: Vec<usize> = (started..600).filter(|&k| t[k].said("REFILL")).collect();
+        assert!(refills.len() >= 2, "law {i}: probes at {refills:?}");
+        // The laws take turns: a schedule stretches by the others' probes
+        // and knee tests, to at most twice its interval per law.
+        let interval = t[started..]
+            .iter()
+            .map(|x| x.o.interval)
+            .fold(0.0, f64::max);
+        let most = 2.0 * interval * float(laws.len() as u64) + 2.0;
+        for g in refills.windows(2) {
+            let gap = float((g[1] - g[0]) as u64) / 10.0;
+            assert!(
+                gap <= most,
+                "law {i}: {gap} s between probes, interval {interval}"
+            );
+        }
+    }
+    assert!(
+        run.holds
+            .iter()
+            .all(|h| h.iter().filter(|x| !**x).count() == 1)
+    );
+    let _ = run.law;
+}
+
+/// T7: a tunnel with one lane is a tunnel without lanes: the model with
+/// one path and no access link is [`transfers`] tick for tick.
+#[test]
+fn lanes_one_is_today_s_law() {
+    type Plan = Vec<(u32, Option<Senders>)>;
+    let cases: [(Line, Option<f64>, Plan); 4] = [
+        (LINE_145, None, vec![(1, Some(CUBIC))]),
+        (LINE_DEEP, None, vec![(1, Some(CUBIC))]),
+        (LINE_145, Some(400e3), vec![(1, Some(Senders::Bbr))]),
+        (
+            LINE_145,
+            None,
+            vec![(1, Some(CUBIC)), (150, None), (190, Some(Senders::Bbr))],
+        ),
+    ];
+    for (i, (line, seed, plan)) in cases.iter().enumerate() {
+        let (_, want) = transfers(|_| *line, *seed, plan, 400, |_, _| 0);
+        let plan: Vec<(u32, usize, Option<Senders>)> =
+            plan.iter().map(|(k, s)| (*k, 0, *s)).collect();
+        let got = lanes_on_paths(|_, _| *line, None, *seed, &[], &plan, &[], 400);
+        assert!(got.rows.is_empty() && got.lanes[0].law.is_none());
+        for (k, (g, w)) in got.ticks.iter().zip(&want).enumerate() {
+            assert!(
+                g.o == w.o
+                    && g.f == w.f
+                    && g.delivered == w.delivered
+                    && g.sent == w.sent
+                    && g.lost == w.lost
+                    && g.rtt == w.rtt,
+                "case {i}, tick {k}: {:?} against {:?}",
+                (g.f, g.delivered, g.lost, &g.o.events),
+                (w.f, w.delivered, w.lost, &w.o.events)
+            );
+        }
+        let _ = got.law;
+    }
+}
