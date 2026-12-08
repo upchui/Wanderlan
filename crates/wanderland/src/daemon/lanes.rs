@@ -680,13 +680,11 @@ impl Controller {
 
     /// The weights of the steering of each tunnel with live lanes
     /// ([`wanderlan_core::sys::lanes::Weights`]), a new generation every
-    /// watch: a new flow goes to the live lane with the fewest connections
-    /// (those that sent data in the last second, as the pacer counts them
-    /// per lane, and the new flows of this generation), a lane on a slower
-    /// path counting one more; among as many, to the one that sent the
-    /// least since the last watch ([`weights`]). Connections of the same
-    /// size thus go round the lanes, one each, and a short one lands where
-    /// the least waits.
+    /// watch: each live lane's score is its room, what its lane law says
+    /// it carries (before it has one: a ceiling) less the rate it sent
+    /// since the last watch (all its traffic, from WireGuard's counters),
+    /// weighed by its round trip ([`weights`]), so that new flows go where
+    /// there is room near the least round trip.
     fn write_lane_weights(
         &mut self,
         spec: &WgSpec,
@@ -749,10 +747,19 @@ impl Controller {
                     })
                 });
                 let law = laws.iter().find(|l| l.lane == lane);
-                lanes.push(LaneLoad {
+                // What it carries: the law's edge over its least round
+                // trip (where the lane's path loses), or what it delivered
+                // at most lately where that is more.
+                let kib = |bps: f64| (bps / 8.0 / 1024.0).clamp(0.0, f64::from(u32::MAX)) as u32;
+                let edge = law.and_then(|l| {
+                    let rtt = l.rtt_min_ms.filter(|r| *r > 0.0)?;
+                    Some(kib(l.edge_bytes? as f64 * 8.0 / (rtt / 1e3)))
+                });
+                let delivered = law.and_then(|l| l.bandwidth_bps).map(|b| kib(b as f64));
+                lanes.push(LaneRoom {
                     lane,
                     rate,
-                    connections: law.and_then(|l| l.connections).unwrap_or(0),
+                    cap: edge.max(delivered),
                     rtt_ms: law.and_then(|l| l.rtt_min_ms),
                 });
             }
@@ -779,144 +786,95 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The room the steering gives a lane that sends nothing, KiB/s (about
+/// 8 Gbit/s): above what one lane carries.
+const CEILING_KIB: u32 = 1 << 20;
+
 /// A live lane at the weights: what it sent lately (KiB/s, WireGuard's
-/// counters: all its traffic), its connections (as the pacer counts them:
-/// TCP that sent data in the last second) and its least round trip (ms).
+/// counters: all its traffic), what its law says it carries (KiB/s; `None`:
+/// no law yet) and its least round trip (ms).
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct LaneLoad {
+struct LaneRoom {
     lane: u8,
     rate: u32,
-    connections: u32,
+    cap: Option<u32>,
     rtt_ms: Option<f64>,
 }
 
-/// The steering's score and step of each lane: the fewer connections the
-/// more score, one [`STEP`] each, one more for a lane whose least round
-/// trip is not within max(2 ms, 8 %) of the least of the lanes (a lane
-/// whose round trip is not known yet counts as near: it gets flows to
-/// learn it); below one step, the less it sent the more. Each new flow
-/// takes a step off its lane's score until the next weights: new flows
-/// go round the lanes with the fewest connections, the least busy first.
-fn weights(lanes: &[LaneLoad]) -> Vec<(u32, u32)> {
+/// The steering's score and step of each lane (delta §3.6): its room (what
+/// its law says it carries, less what it sent) times f, 1 where its least
+/// round trip is within max(2 ms, 8 %) of the least of the lanes, else 1/4
+/// (a lane on a slower path gets new flows only where it has four times
+/// the room: new flows, small ones above all, go to the lanes near the
+/// least round trip); each new flow takes an eighth of its cap times f off
+/// its score until the next weights. A lane its law does not know yet
+/// counts as carrying what the best known lane carries (none known: the
+/// ceiling), and, where the round trip of another is known, as far: it
+/// gets new flows to learn it, but not ahead of a lane known to be near.
+fn weights(lanes: &[LaneRoom]) -> Vec<(u32, u32)> {
     let least = lanes
         .iter()
         .filter_map(|l| l.rtt_ms)
         .fold(f64::INFINITY, f64::min);
-    let busiest = lanes.iter().map(|l| l.rate).max().unwrap_or(0);
+    let known = lanes.iter().filter_map(|l| l.cap).max();
     lanes
         .iter()
         .map(|l| {
-            let far = l
-                .rtt_ms
-                .is_some_and(|r| r > least + (0.08 * least).max(2.0));
-            let n = l
-                .connections
-                .saturating_add(u32::from(far))
-                .min(MOST_CONNECTIONS);
-            // Below a step: how much less than the busiest lane it sent.
-            let idle = if busiest == 0 {
-                STEP - 1
-            } else {
-                let share = u64::from(busiest - l.rate) * u64::from(STEP - 1) / u64::from(busiest);
-                u32::try_from(share).unwrap_or(STEP - 1)
+            let near = match l.rtt_ms {
+                Some(r) => r <= least + (0.08 * least).max(2.0),
+                None => least.is_infinite(),
             };
-            (SCORE - n * STEP + idle, STEP)
+            let cap = l.cap.or(known).unwrap_or(CEILING_KIB);
+            let room = cap.saturating_sub(l.rate);
+            let (score, step) = match (near, l.cap) {
+                (true, Some(cap)) => (room, (cap / 8).max(1)),
+                (false, Some(cap)) => (room / 4, (cap / 32).max(1)),
+                (true, None) => (room, STEP_KIB),
+                (false, None) => (room / 4, STEP_KIB / 4),
+            };
+            (score, step)
         })
         .collect()
 }
 
-/// The score of a lane without connections.
-const SCORE: u32 = 1 << 24;
-/// What a connection takes off its lane's score.
-const STEP: u32 = 1 << 12;
-/// The most connections a lane's score tells apart (its score stays above
-/// a step: the program's sums stay positive).
-const MOST_CONNECTIONS: u32 = SCORE / STEP - 2;
+/// What each new flow takes off its lane's score until the next weights,
+/// KiB/s (about 128 Mbit/s): a lane that sends that much more than
+/// another gets one new flow less.
+const STEP_KIB: u32 = 16 << 10;
 
 #[cfg(test)]
 mod weight_tests {
     use super::*;
 
-    fn load(lane: u8, rate: u32, connections: u32, rtt_ms: Option<f64>) -> LaneLoad {
-        LaneLoad {
+    fn room(lane: u8, rate: u32, cap: Option<u32>, rtt_ms: Option<f64>) -> LaneRoom {
+        LaneRoom {
             lane,
             rate,
-            connections,
+            cap,
             rtt_ms,
         }
     }
 
-    /// The lane a new flow takes after `new` new flows per lane.
-    fn pick(w: &[(u32, u32)], new: [u8; 4]) -> u8 {
-        let mut weights = wanderlan_core::sys::lanes::Weights::default();
-        for (i, (score, step)) in w.iter().enumerate() {
-            weights.score[i] = *score;
-            weights.step[i] = *step;
-        }
-        let live: Vec<u8> = (0..w.len()).filter_map(|i| u8::try_from(i).ok()).collect();
-        weights.choose(&live, new)
-    }
-
-    /// New connections go round the lanes: four at once one per lane, the
-    /// fifth to the least busy; a lane with more connections gets new ones
-    /// only once the others have as many.
+    /// New flows go where the room is, near the least round trip: a lane
+    /// 6 ms slower needs four times the room for the same score; a lane the
+    /// laws do not know yet never ahead of one known to be near.
     #[test]
-    fn new_flows_go_to_the_lane_with_the_fewest_connections() {
-        let idle = [
-            load(0, 0, 0, Some(20.0)),
-            load(1, 0, 0, Some(20.5)),
-            load(2, 0, 0, Some(21.0)),
-            load(3, 0, 0, None),
-        ];
-        let w = weights(&idle);
-        let mut new = [0u8; 4];
-        let mut order = Vec::new();
-        for _ in 0..8 {
-            let l = pick(&w, new);
-            new[usize::from(l)] += 1;
-            order.push(l);
-        }
-        assert_eq!(order, [0, 1, 2, 3, 0, 1, 2, 3]);
-        // Lane 1 has three connections, the others one: the next three new
-        // ones go to 0, 2 and 3 (the least busy of them first).
+    fn the_weights_are_the_room_near_the_least_round_trip() {
         let w = weights(&[
-            load(0, 30_000, 1, Some(20.0)),
-            load(1, 40_000, 3, Some(20.0)),
-            load(2, 10_000, 1, Some(20.0)),
-            load(3, 20_000, 1, Some(20.0)),
+            room(0, 10_000, Some(40_000), Some(24.0)),
+            room(1, 0, Some(45_000), Some(30.0)),
+            room(2, 30_000, Some(40_000), Some(25.0)),
         ]);
-        let mut new = [0u8; 4];
-        let mut order = Vec::new();
-        for _ in 0..4 {
-            let l = pick(&w, new);
-            new[usize::from(l)] += 1;
-            order.push(l);
-        }
-        assert_eq!(order, [2, 3, 0, 2]);
-    }
-
-    /// A lane on a slower path counts one connection more; one the laws do
-    /// not know yet counts as near.
-    #[test]
-    fn a_lane_on_a_slower_path_counts_one_connection_more() {
-        let w = weights(&[
-            load(0, 0, 0, Some(24.0)),
-            load(1, 0, 0, Some(30.0)),
-            load(2, 0, 0, None),
-        ]);
-        assert_eq!(w[0], (SCORE + STEP - 1, STEP));
-        assert_eq!(w[1], (SCORE - STEP + STEP - 1, STEP));
-        assert_eq!(w[2], (SCORE + STEP - 1, STEP));
-        let mut new = [0u8; 4];
-        let mut order = Vec::new();
-        for _ in 0..5 {
-            let l = pick(&w, new);
-            new[usize::from(l)] += 1;
-            order.push(l);
-        }
-        assert_eq!(order, [0, 2, 0, 1, 2]);
-        // As many connections as there are: still below the program's sums.
-        let w = weights(&[load(0, 0, u32::MAX, Some(24.0)), load(1, 0, 0, Some(40.0))]);
-        assert!(w[0].0 >= STEP);
+        assert_eq!(w[0], (30_000, 5_000));
+        assert_eq!(w[1], (11_250, 1_406));
+        assert_eq!(w[2], (10_000, 5_000));
+        // Before the laws know a lane: the ceiling less what it sent.
+        let w = weights(&[room(0, 100, None, None), room(1, 0, None, None)]);
+        assert_eq!(w[0], (CEILING_KIB - 100, STEP_KIB));
+        assert_eq!(w[1], (CEILING_KIB, STEP_KIB));
+        // One known: the other counts as carrying as much, but far.
+        let w = weights(&[room(0, 0, Some(40_000), Some(24.0)), room(1, 0, None, None)]);
+        assert_eq!(w[0], (40_000, 5_000));
+        assert_eq!(w[1], (10_000, STEP_KIB / 4));
     }
 }

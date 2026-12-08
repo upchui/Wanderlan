@@ -1454,40 +1454,6 @@ impl LanesStatus {
     }
 }
 
-impl WgPeerStatus {
-    /// The lines of its lanes, lane 0 (the peer in the network's own
-    /// device) first: "lane 0: up, handshake 12 s ago, 3.1 GB in, 2.0 GB
-    /// out", then [`LaneStatus::text`] of each. None without lanes.
-    pub fn lane_texts(&self) -> Vec<String> {
-        let Some(lanes) = &self.lanes else {
-            return Vec::new();
-        };
-        let state = if self.handshake_secs.is_some() {
-            "up"
-        } else {
-            "waiting"
-        };
-        let mut zero = format!("lane 0: {state}");
-        if let Some(secs) = self.handshake_secs {
-            zero.push_str(&format!(", handshake {secs} s ago"));
-        }
-        zero.push_str(&format!(
-            ", {} in, {} out",
-            bytes_text(self.rx_bytes),
-            bytes_text(self.tx_bytes)
-        ));
-        if self.waits {
-            zero.push_str(&format!(", UDP {}", self.port));
-        }
-        if let (Some(at), "server") = (&self.endpoint, lanes.role.as_str()) {
-            zero.push_str(&format!(", from {at}"));
-        }
-        std::iter::once(zero)
-            .chain(lanes.lanes.iter().map(LaneStatus::text))
-            .collect()
-    }
-}
-
 impl LaneStatus {
     /// In words: "lane 2: up, handshake 40 s ago, 1.2 GB in, 0.9 GB out,
     /// UDP 51826 (61423 on the wire)".
@@ -1741,15 +1707,11 @@ pub struct PacerLaneStatus {
     pub loss_permille: Option<f64>,
     #[serde(default)]
     pub rtt_min_ms: Option<f64>,
-    /// Connections that sent data on it, the most in a tick of the last
-    /// second: what the steering spreads new flows by.
-    #[serde(default)]
-    pub connections: Option<u32>,
 }
 
 impl PacerLaneStatus {
     /// "lane 2 (UDP 61423): cruise, window 412 KB, edge 431 KB, 288mbit,
-    /// loss 0.3 %, RTT 24.1 ms, 3 connections".
+    /// loss 0.3 %, RTT 24.1 ms".
     pub fn text(&self) -> String {
         let mut out = format!("lane {}", self.lane);
         if let Some(port) = self.port {
@@ -1774,12 +1736,6 @@ impl PacerLaneStatus {
         }
         if let Some(rtt) = self.rtt_min_ms {
             out.push_str(&format!(", RTT {rtt:.1} ms"));
-        }
-        if let Some(n) = self.connections {
-            out.push_str(&format!(
-                ", {n} connection{}",
-                if n == 1 { "" } else { "s" }
-            ));
         }
         out
     }
@@ -3117,17 +3073,6 @@ mod tests {
             lanes.lanes[0].text(),
             "lane 1: up, handshake 40 s ago, 1.2 GB in, 900.0 MB out, UDP 51825 (61001 on the wire)"
         );
-        // Lane 0 (the network's own device) first, from the peer itself.
-        wg.rx_bytes = 3_100_000_000;
-        wg.tx_bytes = 2_000_000_000;
-        let texts = wg.lane_texts();
-        assert_eq!(
-            texts[0],
-            "lane 0: up, handshake 12 s ago, 3.1 GB in, 2.0 GB out"
-        );
-        assert_eq!(texts[1], lanes.lanes[0].text());
-        assert_eq!(texts.len(), 3);
-        assert!(WgPeerStatus::default().lane_texts().is_empty());
         // Without lanes nothing of them is in the JSON (older clients and
         // daemons read the rest as before).
         let plain = serde_json::to_value(WgPeerStatus::default()).unwrap();

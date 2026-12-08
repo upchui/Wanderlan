@@ -644,13 +644,11 @@ is 1.2.x.
   server's uplinks hand it to its lane's device. No port forward and no
   rule at the router for the lanes; a firewall on the box lets in the
   lane devices as it does `wlgx` (`wlg*`).
-- New flows inside the tunnel are pinned to a lane that is up, round the
-  lanes by connection: the one with the fewest connections that sent
-  data in the last second (as the pacer counts them per lane; a lane on
-  a path more than 2 ms longer than the best lane's counts one more),
-  among as many the one that sent the least. Four connections at once
-  take a lane each. A flow never changes its lane (spread by packet, a
-  connection's segments would arrive out of order). A kernel that refuses the lanes'
+- New flows inside the tunnel are pinned to a lane that is up, the one
+  with the most room near the least round trip (what its pacer law says
+  it carries, less what it sent; a quarter of that on a path more than
+  2 ms longer than the best lane's), so small flows go to a short path;
+  a flow never changes its lane. A kernel that refuses the lanes'
   programs (before 5.7) runs the tunnel on one lane, as does a box with
   `rx-gro-list` on an interface.
 - What a lane decrypts goes to the tunnels inside where it comes in, as
@@ -675,11 +673,10 @@ is 1.2.x.
   the lanes share; a connection takes the smaller room and the slower
   pacing of the two. Losses on one lane are its path's, losses on all
   busy lanes the shared link's; one law probes at a time. The status
-  shows a line per lane, with its connections.
+  shows a line per lane.
 - `wanderlan status` (and `--json`: `lanes` in `wireguard`) and the
   peer details show the offer, what the peer offers, the
-  agreement, why there are fewer lanes than set, and each lane, lane 0
-  (the network's own device) first.
+  agreement, why there are fewer lanes than set, and each lane.
 - A box that set `lanes` must take it back before a downgrade: older
   versions refuse a `local.toml` with it.
 

@@ -548,11 +548,14 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             Span::styled(text, if stuck { theme::warn() } else { theme::dim() }),
         ]));
         // Its WireGuard lanes: the agreement, then a line per lane.
-        if let Some(wg) = peer.wireguard.as_ref()
-            && let Some(lanes) = &wg.lanes
-        {
+        if let Some(lanes) = peer.wireguard.as_ref().and_then(|w| w.lanes.as_ref()) {
             let mut texts = vec![lanes.text()];
-            texts.extend(wg.lane_texts());
+            texts.extend(
+                lanes
+                    .lanes
+                    .iter()
+                    .map(wanderlan_core::api::LaneStatus::text),
+            );
             for (i, text) in texts.into_iter().enumerate() {
                 let head = if i == 0 { label("Lanes") } else { label("") };
                 lines.push(Line::from(vec![head, Span::styled(text, theme::dim())]));

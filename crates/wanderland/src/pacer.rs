@@ -1203,9 +1203,6 @@ struct Lane {
     at_allow: f64,
     hold: bool,
     seed: Option<Seed>,
-    /// The connections that sent data in each of its ticks of the last
-    /// second: when (ns), how many.
-    active: VecDeque<(u64, u64)>,
 }
 
 impl Lane {
@@ -1220,22 +1217,6 @@ impl Lane {
             at_allow: 0.0,
             hold: false,
             seed,
-            active: VecDeque::new(),
-        }
-    }
-
-    /// Keeps the connections of its tick at `now` (`None`: its programs
-    /// counted nothing), those of the last second.
-    fn keep_active(&mut self, now: u64, n: Option<u64>) {
-        while self
-            .active
-            .front()
-            .is_some_and(|(at, _)| at.saturating_add(SECOND_NS) <= now)
-        {
-            self.active.pop_front();
-        }
-        if let Some(n) = n {
-            self.active.push_back((now, n));
         }
     }
 
@@ -1279,12 +1260,6 @@ impl Lane {
             status.loss_permille = Some(e.loss_60s * 1000.0);
             status.rtt_min_ms = (e.r_min > 0.0).then_some(e.r_min * 1e3);
         }
-        status.connections = self
-            .active
-            .iter()
-            .map(|(_, n)| *n)
-            .max()
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         status
     }
 }
@@ -1528,7 +1503,6 @@ impl Tunnel {
             ) {
                 x.retrans_ctl = sums.retrans_ctl.wrapping_sub(sums.retrans_tun);
             }
-            lane.keep_active(now, e.map(|e| e.n_act));
             lane.e = e;
             out.push(e);
         }
