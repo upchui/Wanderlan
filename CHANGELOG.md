@@ -644,9 +644,18 @@ is 1.2.x.
   server's uplinks hand it to its lane's device. No port forward and no
   firewall rule for the lanes.
 - New flows inside the tunnel are pinned to a lane that is up, the one
-  that sent the least lately; a flow never changes its lane. A kernel
-  that refuses the lanes' programs (before 5.7) runs the tunnel on one
-  lane, as does a box with `rx-gro-list` on an interface.
+  with the most room near the least round trip (what its pacer law says
+  it carries, less what it sent; a quarter of that on a path more than
+  2 ms longer than the best lane's), so small flows go to a short path;
+  a flow never changes its lane. A kernel that refuses the lanes'
+  programs (before 5.7) runs the tunnel on one lane, as does a box with
+  `rx-gro-list` on an interface.
+- The pacer runs a law per lane beside the tunnel's: each lane's path
+  gets its own window, edge and knee, the tunnel's law keeps the links
+  the lanes share; a connection takes the smaller room and the slower
+  pacing of the two. Losses on one lane are its path's, losses on all
+  busy lanes the shared link's; one law probes at a time. The status
+  shows a line per lane.
 - `wanderlan status --json` (`lanes` in `wireguard`), `wanderlan inspect`
   and the peer details show the offer, what the peer offers, the
   agreement, why there are fewer lanes than set, and each lane.

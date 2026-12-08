@@ -964,12 +964,35 @@ checksum with it) as it passes.
 inside the tunnel (by the flow hash of its VXLAN packets) to a lane that
 is up, and every later packet of the flow follows its pin, so no flow is
 ever reordered; what a lane decrypts goes on as from `wlgx`. New flows go
-to the lane that sent the least since the last look (every 5 s, from the
-WireGuard counters of each lane), each new flow counted against its lane
-until then. A kernel that refuses the programs of the lanes runs the
-tunnels on lane 0; an interface with `rx-gro-list` on keeps the box at one
-lane (a list of packets comes in as one, and only its first would be
-rewritten).
+to the lane with the most room near the least round trip (every 5 s):
+what the lane's law of the pacer says it carries less what it sent (from
+the WireGuard counters of each lane; a ceiling before its law knows it),
+a quarter of that for a lane whose least round trip is more than 2 ms
+(or 8 %) above the best lane's, each new flow counted against its lane
+until then. So a small flow (DNS, a web request, SSH) goes to a lane on
+the shortest path that has room, and a lane on a longer path takes new
+flows only with four times the room. A kernel that refuses the programs
+of the lanes runs the tunnels on lane 0; an interface with `rx-gro-list`
+on keeps the box at one lane (a list of packets comes in as one, and only
+its first would be rewritten).
+
+**The pacer with lanes.** Lanes lie on paths of different room, so the
+pacer runs a law per lane beside the tunnel's law: each lane's law for
+its own path (its window, edge, knee, probes, seed), the tunnel's law, as
+on every tunnel, for the links all lanes share (the uplinks of both
+boxes). The pacer's programs keep the lane of each connection (from the
+steering's pin; the ACKs count on the lane its data took, whatever lane
+they came back on), and a connection gets the smaller room and the slower
+pacing of its lane's window and the tunnel's. Each second the daemon
+reads where the losses were: on every busy lane at once they are the
+shared links' (the tunnel's law takes them, the lanes' laws hold), on
+some lanes while the others stay within the budget they are those
+lanes' paths (their laws take them alone, the tunnel's window stays).
+One law of a tunnel probes or tests its knee at a time. A lane's law
+starts from its seed (`pacer.json`, under `<interface>/<lane>@<port>`: a
+lane on another port is another path and starts anew), else from the
+tunnel's edge split by the lanes. `wanderlan inspect` and the peer
+details show a line per lane under the pacer's.
 
 `wanderlan status --json` (`lanes` in `wireguard`), `wanderlan inspect`
 and the peer details say what each end offers, what they agreed, why

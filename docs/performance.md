@@ -346,6 +346,47 @@ rewrote the windows of the ACKs; what a tunnel costs where the box acts
 on it (a time per frame, a window and its checksum per ACK) is not
 measured yet.
 
+**The pacer on many cores.** Each tunnel's control is a map of its own
+that the daemon rewrites once per tick, with a barrier after it, so no
+program reads it torn. The pacer's counters are per CPU, per tunnel and
+lane, and the daemon sums them; one add per packet is left shared, the
+lane's bytes in flight. What a block costs from several cores at once,
+all on one tunnel, each with its own connection
+(`scripts/bpf-cost.sh --threads`, ns per run, host 7.3, 16 cores):
+
+| Threads | ACK sent again, before | after | Segment sent again, before | after |
+|---:|---:|---:|---:|---:|
+| 1 | 222 | 260 | 196 | 228 |
+| 2 | 514 | 350 | 350 | 229 |
+| 4 | 775 | 403 | 391 | 276 |
+| 8 | 1713 | 295 | 1093 | 229 |
+| 16 | 4788 | 291 | 3163 | 250 |
+
+Before, the cost grew 7.7 and 5.6 times from 1 to 8 threads; now it stays
+within 1.13 times. One thread pays 30–40 ns more, for the two more lookups.
+
+The pacer's `fq` stays the root of the tunnel's device, which has one TX
+queue: every frame of the tunnel takes its lock, and one core at a time
+sends what leaves it (for an encrypted tunnel with WireGuard's work of
+handing off each segment). An `mq` with an `fq` per TX queue is not
+built, for three reasons. Bulk TCP comes as GSO frames, so the lock is
+taken once per 20 to 45 segments; by estimate the one sending core binds
+at about 4 to 6 Gbit/s of encrypted traffic in one tunnel, about what
+WireGuard carries per tunnel on a fast x86 (see below). The number of TX queues of
+a device is fixed when it is made, so every existing tunnel would keep
+one until it is made anew. And lanes already move WireGuard's work to a
+worker per lane. In the bench (`scripts/bench.sh --ref . --ref .
+--budget-a off --encrypt-a --encrypt-b --flows 8 --rounds 3`, two sites
+in Docker on a laptop of 16 cores, both tunnels encrypted, A with the
+pacer off, B with it on) the pacer cost no case anything that stood out
+of the noise: TCP with 1 flow 1.12 against 1.21 Gbit/s, with 8 flows
+0.98 against 1.48, reverse 1.23 against 1.09 (not significant), small
+UDP packets within the noise. One core carried WireGuard's worker and
+was busy to 96–99 % in both, so the bench measures that core, not the
+pacer's lock; the gains of B are the lottery of that core (see
+[Encrypted and plain tunnels](#encrypted-and-plain-tunnels)) more than
+the pacing.
+
 `scripts/vm-bench.sh` measures in VMs on KVM like a Proxmox setup (QEMU in
 a container, virtio-net with vhost; one queue, receive rings of 256 and the
 CPU model `qemu64` unless `--queues`, `--vcpus`, `--rx-ring 1024` or `--cpu
