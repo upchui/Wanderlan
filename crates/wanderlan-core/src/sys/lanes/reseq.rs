@@ -239,10 +239,14 @@ impl Window {
 
     /// The packet with `d` at `now_ns` seen: the offset after it, as the
     /// program has it. A half window on, the earliest of the one before
-    /// stays (two or more on: the windows start anew from `d`); a `d`
-    /// earlier than the earliest is the new earliest at once. A time
-    /// before the start (another CPU turned the window with a later time)
-    /// is in the window.
+    /// stays; two or more on (a pause), the offset of before the pause
+    /// stays for the half window that starts: the first burst after a
+    /// pause comes all at once (the line hands it on in batches), each
+    /// of its later packets would be a new earliest and wait `D` from
+    /// when it came, in the order they came, not in the order they were
+    /// sent. A `d` earlier than the earliest is the new earliest at once.
+    /// A time before the start (another CPU turned the window with a
+    /// later time) is in the window.
     pub fn observe(&mut self, now_ns: u64, d: u32) -> u32 {
         let elapsed = now_ns.wrapping_sub(self.start_ns) as i64;
         let halves = if elapsed <= 0 {
@@ -251,7 +255,12 @@ impl Window {
             elapsed >> HALF_SHIFT
         };
         if halves > 0 {
-            self.prev = if halves == 1 { self.cur } else { d };
+            let before = if earlier(self.prev, self.cur) {
+                self.prev
+            } else {
+                self.cur
+            };
+            self.prev = if halves == 1 { self.cur } else { before };
             self.cur = d;
             self.start_ns = now_ns;
         } else if earlier(d, self.cur) {
@@ -692,12 +701,17 @@ fn window(a: &mut Asm, offset: Label) {
     a.jmpi(JSLE, R3, 0, same);
     a.alui(RSH, R3, HALF_SHIFT);
     a.jmpi(JEQ, R3, 0, same);
-    // A turn: the earliest of the half before (two or more on: d), d the
+    // A turn: the earliest of the half before (two or more on, a pause:
+    // the offset of before it, the earlier of the two halves), d the
     // earliest of the new one.
     let keep = a.label();
     a.ldx(Size::W, R4, R0, W_CUR);
     a.jmpi(JEQ, R3, 1, keep);
-    a.mov(R4, R7);
+    a.ldx(Size::W, R5, R0, W_PREV);
+    a.mov(R2, R5);
+    a.alu32(SUB, R2, R4);
+    a.jmp32i(JLE, R2, 0x7fff_ffff, keep);
+    a.mov(R4, R5);
     a.bind(keep);
     a.stx(Size::W, R0, W_PREV, R4);
     a.stx(Size::W, R0, W_CUR, R7);
@@ -784,8 +798,8 @@ mod tests {
 
     /// The offset is the earliest d of this and the last half window: a
     /// smaller d at once, a larger one only once the earlier ones are out
-    /// of both halves; a long pause starts anew; across the wrap of the
-    /// ticks as well.
+    /// of both halves; after a long pause the offset of before it stays
+    /// for one more half window; across the wrap of the ticks as well.
     #[test]
     fn the_offset_is_the_earliest_of_two_half_windows() {
         let half = 1u64 << HALF_SHIFT;
@@ -801,12 +815,30 @@ mod tests {
             assert_eq!(w.observe(t0 + half + 9, at(1400)), at(900));
             // Another half on: the old earliest is gone.
             assert_eq!(w.observe(t0 + 2 * half + 10, at(1600)), at(1400));
-            // A long pause: anew from d.
-            assert_eq!(w.observe(t0 + 9 * half, at(2000)), at(2000));
-            assert_eq!(w, Window::new(t0 + 9 * half, at(2000)));
+            // A long pause: the offset of before it (1400) stays for the
+            // half that starts, d (later) its earliest.
+            assert_eq!(w.observe(t0 + 9 * half, at(2000)), at(1400));
+            assert_eq!(
+                w,
+                Window {
+                    start_ns: t0 + 9 * half,
+                    cur: at(2000),
+                    prev: at(1400),
+                }
+            );
             // A time before the start (another CPU turned it later).
-            assert_eq!(w.observe(t0 + 9 * half - 50, at(1990)), at(1990));
+            assert_eq!(w.observe(t0 + 9 * half - 50, at(1990)), at(1400));
             assert_eq!(w.start_ns, t0 + 9 * half);
+            // The next half: the old offset is out.
+            assert_eq!(w.observe(t0 + 10 * half + 1, at(2100)), at(1990));
+            // A pause where the newer half had the earlier d: that one.
+            let mut w = Window {
+                start_ns: t0,
+                cur: at(800),
+                prev: at(1000),
+            };
+            assert_eq!(w.observe(t0 + 5 * half, at(1200)), at(800));
+            assert_eq!(w.prev, at(800));
         }
         let w = Window {
             start_ns: 7,
@@ -1098,6 +1130,45 @@ mod tests {
                     (4, 3, 1, 0),
                     "{access:?}: {st:?}"
                 );
+                // After a pause (the window started three halves ago, its
+                // halves the offset and 2 ms after it): the offset of before
+                // stays, the frame (no lag) its new half's earliest.
+                let off = offset();
+                let w = Window {
+                    start_ns: monotonic_ns() - 3 * (1u64 << HALF_SHIFT),
+                    cur: off.wrapping_add(2 * MS),
+                    prev: off,
+                };
+                restricted(|| maps.state.update(&key(7, src), &w.to_bytes())).unwrap();
+                let (ret, out, stamp, at, (before, _), f) = run(0, PORT);
+                assert_eq!(ret, REDIRECT_ACT, "{access:?}");
+                held(&out, &f);
+                let w = restricted(|| maps.window(7, src)).unwrap().unwrap();
+                assert_eq!(w.prev, off, "{access:?}: the offset of before the pause");
+                assert_eq!(
+                    w.cur,
+                    tick(w.start_ns).wrapping_sub(stamp),
+                    "{access:?}: the new half's earliest"
+                );
+                assert!(w.start_ns >= before, "{access:?}");
+                assert_eq!(offset(), off, "{access:?}");
+                assert_eq!(
+                    tick(at),
+                    stamp.wrapping_add(off).wrapping_add(d_t),
+                    "{access:?}"
+                );
+                // The same pause where the later half had the earlier d.
+                let w = Window {
+                    start_ns: monotonic_ns() - 3 * (1u64 << HALF_SHIFT),
+                    cur: off,
+                    prev: off.wrapping_add(2 * MS),
+                };
+                restricted(|| maps.state.update(&key(7, src), &w.to_bytes())).unwrap();
+                let (ret, _, _, _, _, _) = run(0, PORT);
+                assert_eq!(ret, REDIRECT_ACT, "{access:?}");
+                let w = restricted(|| maps.window(7, src)).unwrap().unwrap();
+                assert_eq!(w.prev, off, "{access:?}: the earlier half");
+                assert_eq!(offset(), off, "{access:?}");
                 assert_eq!(st.hold_max, u64::from(d_t), "{access:?}: {st:?}");
                 // (The 3 ms of the second up to the ticks of the runs.)
                 let want = u64::from(3 * d_t - 3 * MS);
