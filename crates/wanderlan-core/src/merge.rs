@@ -477,6 +477,11 @@ fn drop_tunnels(part: &mut Desired, names: &BTreeSet<String>) {
     part.frag.retain(|name, _| !names.contains(name));
     for device in &mut part.wireguard {
         device.peers.retain(|p| !names.contains(&p.tunnel));
+        for lane in &mut device.lanes {
+            lane.peers.retain(|p| !names.contains(&p.tunnel));
+        }
+        device.lanes.retain(|l| !l.peers.is_empty());
+        device.lane_tunnels.retain(|t| !names.contains(&t.tunnel));
     }
     part.split = std::mem::take(&mut part.split)
         .into_iter()

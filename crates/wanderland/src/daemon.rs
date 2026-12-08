@@ -629,6 +629,13 @@ struct Controller {
     wg_watch: crate::wg_watch::WgWatch,
     /// When to look at WireGuard next.
     wg_watch_next: Instant,
+    /// The lowest WireGuard lane of the network that failed in a reconcile,
+    /// with the error: this box offers fewer lanes from then on, until its
+    /// daemon starts again (see `daemon/lanes.rs`).
+    lane_failure: Option<(u8, String)>,
+    /// When the reconciles put the peers of the lanes into their devices,
+    /// by (peer, lane).
+    lane_set: BTreeMap<(SiteId, u8), Instant>,
     /// A push to the uplink is running.
     pushing: bool,
     /// The tunnels this site sends keepalives through.
@@ -1040,6 +1047,8 @@ impl Controller {
             wg_ready: BTreeMap::new(),
             wg_watch: crate::wg_watch::WgWatch::default(),
             wg_watch_next: Instant::now(),
+            lane_failure: None,
+            lane_set: BTreeMap::new(),
             pushing: false,
             keepalive: keepalive_tx,
             switch_check: switch_tx,
@@ -2373,6 +2382,35 @@ impl Controller {
                 self.wg_set.insert(peer, Instant::now());
             }
             Err(e) => warn!("{e}"),
+        }
+        // Its lanes alike, right after (where this site knows where they
+        // are: the lane client).
+        let links = self.sys.links().await.unwrap_or_default();
+        for lane in &device.lanes {
+            let Some(spec) = lane
+                .peers
+                .iter()
+                .find(|p| p.peer == peer && p.set.endpoint.is_some())
+            else {
+                continue;
+            };
+            let Some(link) = links
+                .iter()
+                .find(|l| l.name == lane.name && desired::is_owner_alias(l.alias.as_deref()))
+            else {
+                continue;
+            };
+            let set = std::slice::from_ref(&spec.set);
+            match self
+                .sys
+                .set_wg_peers(link.index, &lane.name, set, &[spec.set.public_key])
+                .await
+            {
+                Ok(()) => {
+                    self.lane_set.insert((peer, lane.lane), Instant::now());
+                }
+                Err(e) => warn!("{e}"),
+            }
         }
     }
 
@@ -3715,13 +3753,30 @@ impl Controller {
         // The peers this put into the WireGuard device of the network.
         let device = topology::wireguard_name(self.tag);
         for change in &changes {
-            if let Change::SetWgPeers { name, upsert, .. } = change
-                && *name == device
-            {
-                let now = Instant::now();
-                self.wg_set.extend(upsert.iter().map(|p| (p.peer, now)));
+            let now = Instant::now();
+            match change {
+                Change::SetWgPeers { name, upsert, .. } if *name == device => {
+                    self.wg_set.extend(upsert.iter().map(|p| (p.peer, now)));
+                }
+                Change::SetWgPeers { name, upsert, .. } => {
+                    if let Some((_, lane)) = topology::lane_of_name(name) {
+                        self.lane_set
+                            .extend(upsert.iter().map(|p| ((p.peer, lane), now)));
+                    }
+                }
+                Change::AddWgPeers { peers } => {
+                    for (name, p) in peers {
+                        if *name == device {
+                            self.wg_set.insert(p.peer, now);
+                        } else if let Some((_, lane)) = topology::lane_of_name(name) {
+                            self.lane_set.insert((p.peer, lane), now);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        self.lanes_failed(&applied.lanes_failed);
         for conflict in &applied.conflicts {
             self.error_once(format!(
                 "Left out because another network on this box has it: {conflict}"

@@ -57,9 +57,36 @@ impl Controller {
                 return LaneCap { n: lane, fewer };
             }
         }
-        LaneCap {
-            n: lanes::LANES_MAX,
-            fewer: None,
+        match &self.lane_failure {
+            Some((lane, why)) => LaneCap {
+                n: *lane,
+                fewer: Some(format!("lane {lane} failed: {why}")),
+            },
+            None => LaneCap {
+                n: lanes::LANES_MAX,
+                fewer: None,
+            },
+        }
+    }
+
+    /// The lanes of the network that failed in the last reconcile (by
+    /// lane): this box offers fewer from the lowest on.
+    pub(super) fn lanes_failed(&mut self, failed: &BTreeMap<u8, String>) {
+        let Some((lane, why)) = failed.first_key_value() else {
+            return;
+        };
+        if self.lane_failure.as_ref().is_some_and(|(l, _)| l <= lane) {
+            return;
+        }
+        self.events.warn(format!(
+            "WireGuard lane {lane} of network \"{}\" failed, this site offers {} lane{} from now on: {why}",
+            self.network,
+            lane,
+            if *lane == 1 { "" } else { "s" }
+        ));
+        self.lane_failure = Some((*lane, why.clone()));
+        if self.refresh_lane_offers() {
+            self.publish();
         }
     }
 

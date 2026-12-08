@@ -49,6 +49,9 @@ pub struct Applied {
     /// The root qdiscs of the interfaces then (whether wanderlan's fq paces
     /// a tunnel; `None`: nothing was reconciled).
     pub shape: Option<ShapeState>,
+    /// The WireGuard lanes of the network that failed (by lane, with the
+    /// error): the reconcile left them out, and those after them.
+    pub lanes_failed: BTreeMap<u8, String>,
 }
 
 impl Applied {
@@ -61,8 +64,30 @@ impl Applied {
             waiting: true,
             links: None,
             shape: None,
+            lanes_failed: BTreeMap::new(),
         }
     }
+}
+
+/// Of the lane devices that failed (by name), those of the network with
+/// the desired state `own`, by lane.
+fn lanes_of_network(
+    own: Option<&Desired>,
+    failed: &BTreeMap<String, String>,
+) -> BTreeMap<u8, String> {
+    let Some(tag) = own
+        .and_then(|d| d.wireguard.first())
+        .and_then(|w| w.name.chars().last())
+    else {
+        return BTreeMap::new();
+    };
+    failed
+        .iter()
+        .filter_map(|(name, e)| {
+            let (t, lane) = wanderlan_core::topology::lane_of_name(name)?;
+            (t == tag).then(|| (lane, e.clone()))
+        })
+        .collect()
 }
 
 /// The box.
@@ -526,6 +551,7 @@ impl Host {
                         conflicts: merged.conflicts.get(network).cloned().unwrap_or_default(),
                         ports: merged.has_ports(network),
                         waiting: false,
+                        lanes_failed: lanes_of_network(own, &actual.lanes_failed),
                         links: Some(Arc::new(by_index(actual.links))),
                         shape: Some(actual.shape),
                     });

@@ -27,7 +27,9 @@ use crate::sys::{
     BridgeOptions, LinkKind, LinkState, LinkUpdate, PortVlans, SysError, System, VlanFlags,
     VxlanParams, WgDevice, WgKey, WgPeerSet, WgPeerState,
 };
-use crate::topology::{is_inner_address, is_tunnel_name, is_wireguard_name};
+use crate::topology::{
+    is_inner_address, is_lane_name, is_tunnel_name, is_wg_device, is_wireguard_name, lane_of_name,
+};
 
 mod hooks;
 mod shape;
@@ -91,12 +93,18 @@ pub struct Actual {
     /// The programs go on TCX links ([`crate::sys::tcx`]); else on filters
     /// of `cls_bpf`.
     pub tcx: bool,
-    /// The WireGuard devices of wanderlan (its links with such a name), by
-    /// name: key, port and peers, the inner addresses on them and the
-    /// routes through them. A link missing here is no WireGuard device.
+    /// The WireGuard devices of wanderlan (its links with such a name, the
+    /// lane devices too), by name: key, port and peers, the inner
+    /// addresses on them and the routes through them. A link missing here
+    /// is no WireGuard device.
     pub wireguard: BTreeMap<String, WgDevice>,
     /// Why they could not be read: nothing of them changes.
     pub wireguard_error: Option<String>,
+    /// The lane devices that failed in the reconcile that read this last,
+    /// by name, with the error ([`reconcile_seen`] fills it): the lanes
+    /// from there on were left out of it (and stay so until the daemon's
+    /// offer drops below them).
+    pub lanes_failed: BTreeMap<String, String>,
 }
 
 impl Actual {
@@ -141,7 +149,7 @@ impl Actual {
         let mut wireguard_error = None;
         for l in links
             .values()
-            .filter(|l| is_owned(l) && is_wireguard_name(&l.name))
+            .filter(|l| is_owned(l) && is_wg_device(&l.name))
         {
             match net.wireguard(l.index).await {
                 Ok(Some(device)) => {
@@ -212,6 +220,7 @@ impl Actual {
             tcx: net.tcx(),
             wireguard,
             wireguard_error,
+            lanes_failed: BTreeMap::new(),
         })
     }
 
@@ -312,6 +321,13 @@ pub enum Change {
         private_key: WgSecret,
         port: u16,
     },
+    /// Add new peers to the WireGuard devices of a network with lanes, in
+    /// this order (device, peer): remote by remote, each on the network's
+    /// device and then on its lanes. WireGuard runs the sending of each
+    /// peer on a CPU by the order the peers of the box were made in, so
+    /// the lanes of one remote, made one after the other, land on
+    /// different CPUs.
+    AddWgPeers { peers: Vec<(String, WgPeerSpec)> },
     /// Add or change the peers `upsert` of a WireGuard device, and remove
     /// those with the keys `remove` (with their sessions).
     SetWgPeers {
@@ -495,10 +511,27 @@ impl fmt::Display for Change {
             Self::SetRemote { name, remote: None } => {
                 write!(f, "Tunnel {name} sends nowhere until its client is seen")
             }
+            Self::CreateWireguard { name, mtu, .. } if is_lane_name(name) => write!(
+                f,
+                "Creating WireGuard device {name} for a lane of the encrypted tunnels (MTU {mtu})"
+            ),
             Self::CreateWireguard { name, mtu, .. } => write!(
                 f,
                 "Creating WireGuard device {name} for the encrypted tunnels (MTU {mtu})"
             ),
+            Self::AddWgPeers { peers } => {
+                let parts: Vec<String> = peers
+                    .iter()
+                    .map(|(dev, p)| match p.set.endpoint {
+                        Some(at) => format!("{dev}: peer \"{}\" at {at}", p.peer_name),
+                        None => format!(
+                            "{dev}: peer \"{}\" (where its handshakes come from)",
+                            p.peer_name
+                        ),
+                    })
+                    .collect();
+                write!(f, "WireGuard peers {}", parts.join(", "))
+            }
             Self::SetWireguard { name, port, .. } => {
                 write!(
                     f,
@@ -1028,8 +1061,24 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                     reason: "no tunnel of its network is encrypted any more".into(),
                 });
             }
+            if is_owned(link)
+                && is_lane_name(&link.name)
+                && !desired
+                    .wireguard
+                    .iter()
+                    .any(|w| w.lanes.iter().any(|l| l.name == link.name))
+            {
+                deletes.push(Change::DeleteLink {
+                    name: link.name.clone(),
+                    reason: "no tunnel has its lane any more".into(),
+                });
+            }
         }
         for spec in &desired.wireguard {
+            if !spec.lanes.is_empty() {
+                wg_changes.extend(wireguard_with_lanes(spec, actual, &mut deletes)?);
+                continue;
+            }
             let create = Change::CreateWireguard {
                 name: spec.name.clone(),
                 alias: spec.alias.clone(),
@@ -1511,6 +1560,208 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
     out
 }
 
+/// The changes of the WireGuard device of a network with lanes (`spec`)
+/// and of its lane devices: each device made where it is missing (another
+/// link of ours with its name goes first; one of another program is left
+/// alone: [`reconcile_seen`] takes that as a failure of the lane); then,
+/// of each device there, alias, MTU, key and port, the peers that change
+/// or go; then the new peers of all of them in one [`Change::AddWgPeers`],
+/// remote by remote (a remote whose peer on the network's device is new
+/// waits until every lane device that carries it is there, so its lanes
+/// are made right after it); then, as of a device without lanes, the
+/// network's device up with its address and routes, and the lane devices
+/// up (they have no address and no route).
+fn wireguard_with_lanes(
+    spec: &WgSpec,
+    actual: &Actual,
+    deletes: &mut Vec<Change>,
+) -> Result<Vec<Change>, PlanError> {
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    let mut lane_ups = Vec::new();
+    // The new peers of each device that is there, by device.
+    let mut new: BTreeMap<&str, Vec<&WgPeerSpec>> = BTreeMap::new();
+    let devices = std::iter::once((spec.name.as_str(), spec.listen_port, spec.peers.as_slice()))
+        .chain(
+            spec.lanes
+                .iter()
+                .map(|l| (l.name.as_str(), l.listen_port, l.peers.as_slice())),
+        );
+    for (name, port, peers) in devices {
+        let lane = name != spec.name;
+        let create = Change::CreateWireguard {
+            name: name.to_string(),
+            alias: spec.alias.clone(),
+            mtu: spec.mtu,
+        };
+        let (link, device) = match (actual.links.get(name), actual.wireguard.get(name)) {
+            (Some(link), _) if !is_owned(link) => {
+                if lane {
+                    continue;
+                }
+                return Err(PlanError::Foreign(link.name.clone()));
+            }
+            (Some(link), Some(device)) => (link, device),
+            (Some(link), None) => {
+                deletes.push(Change::DeleteLink {
+                    name: link.name.clone(),
+                    reason: "it is not a WireGuard device".into(),
+                });
+                pre.push(create);
+                continue;
+            }
+            (None, _) => {
+                pre.push(create);
+                continue;
+            }
+        };
+        let own = || name.to_string();
+        if link.alias.as_deref() != Some(spec.alias.as_str()) {
+            pre.push(Change::SetAlias {
+                name: own(),
+                alias: spec.alias.clone(),
+            });
+        }
+        if link.mtu != spec.mtu {
+            pre.push(Change::SetMtu {
+                name: own(),
+                mtu: spec.mtu,
+            });
+        }
+        if device.public_key != Some(spec.public_key) || device.listen_port != port {
+            pre.push(Change::SetWireguard {
+                name: own(),
+                private_key: spec.private_key.clone(),
+                port,
+            });
+        }
+        let (fresh, upsert): (Vec<&WgPeerSpec>, Vec<&WgPeerSpec>) = peers
+            .iter()
+            .filter(|p| {
+                !device
+                    .peer(&p.set.public_key)
+                    .is_some_and(|have| peer_holds(have, &p.set))
+            })
+            .partition(|p| device.peer(&p.set.public_key).is_none());
+        let remove: Vec<WgKey> = device
+            .peers
+            .iter()
+            .map(|p| p.public_key)
+            .filter(|key| !peers.iter().any(|p| p.set.public_key == *key))
+            .collect();
+        if !upsert.is_empty() || !remove.is_empty() {
+            pre.push(Change::SetWgPeers {
+                name: own(),
+                upsert: upsert.into_iter().cloned().collect(),
+                remove,
+            });
+        }
+        new.insert(name, fresh);
+        if lane {
+            if !link.admin_up {
+                lane_ups.push(Change::SetUp {
+                    name: own(),
+                    up: true,
+                    reason: None,
+                });
+            }
+        } else {
+            // Up, the address and the routes as without lanes (the peers
+            // are left out there: they are above and in the burst).
+            post.extend(
+                wireguard_changes(spec, link, device)
+                    .into_iter()
+                    .filter(|c| {
+                        !matches!(
+                            c,
+                            Change::SetAlias { .. }
+                                | Change::SetMtu { .. }
+                                | Change::SetWireguard { .. }
+                                | Change::SetWgPeers { .. }
+                        )
+                    }),
+            );
+        }
+    }
+    // Remote by remote: on the network's device, then on its lanes.
+    let missing = |remote: crate::identity::SiteId| {
+        spec.lanes.iter().any(|l| {
+            l.peers.iter().any(|p| p.peer == remote) && !actual.wireguard.contains_key(&l.name)
+        })
+    };
+    let mut adds = Vec::new();
+    for base in &spec.peers {
+        let remote = base.peer;
+        let base_new = new
+            .get(spec.name.as_str())
+            .is_some_and(|n| n.iter().any(|p| p.peer == remote));
+        if base_new && missing(remote) {
+            continue;
+        }
+        for (dev, peers) in std::iter::once(spec.name.as_str())
+            .chain(spec.lanes.iter().map(|l| l.name.as_str()))
+            .filter_map(|d| Some((d, new.get(d)?)))
+        {
+            adds.extend(
+                peers
+                    .iter()
+                    .filter(|p| p.peer == remote)
+                    .map(|p| (dev.to_string(), (*p).clone())),
+            );
+        }
+    }
+    let mut out = pre;
+    if !adds.is_empty() {
+        out.push(Change::AddWgPeers { peers: adds });
+    }
+    out.extend(post);
+    out.extend(lane_ups);
+    Ok(out)
+}
+
+/// The lanes (tag of the network, lane) a change concerns where it fails:
+/// one on a lane device; of new peers of a network with lanes all of its
+/// lanes from 1 on (which entry failed is not known: the next round adds
+/// the peers of the network's device alone, as without lanes).
+fn lanes_of(change: &Change) -> Vec<(char, u8)> {
+    match change {
+        Change::CreateWireguard { name, .. }
+        | Change::SetWireguard { name, .. }
+        | Change::SetWgPeers { name, .. }
+        | Change::SetAlias { name, .. }
+        | Change::SetMtu { name, .. }
+        | Change::SetUp { name, .. } => lane_of_name(name).into_iter().collect(),
+        Change::AddWgPeers { peers } => {
+            let tags: BTreeSet<char> = peers
+                .iter()
+                .filter_map(|(dev, _)| lane_of_name(dev))
+                .map(|(tag, _)| tag)
+                .collect();
+            tags.into_iter().map(|tag| (tag, 1)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The lane devices of `desired` whose name a link of another program has
+/// (by name, with its tag and lane): the lowest of each network.
+fn foreign_lanes(desired: &Desired, actual: &Actual) -> Vec<(String, (char, u8))> {
+    desired
+        .wireguard
+        .iter()
+        .filter_map(|w| {
+            w.lanes.iter().find_map(|l| {
+                let link = actual.links.get(&l.name)?;
+                if is_owned(link) {
+                    None
+                } else {
+                    Some((l.name.clone(), lane_of_name(&l.name)?))
+                }
+            })
+        })
+        .collect()
+}
+
 /// The peer `have` of a device is as `want` sets it: its preshared key,
 /// keepalive and inner address, and where it is, where that is set.
 fn peer_holds(have: &WgPeerState, want: &WgPeerSet) -> bool {
@@ -1701,7 +1952,7 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
     // The WireGuard devices right after the tunnels in them.
     let (wireguard, bridges): (Vec<Change>, Vec<Change>) = bridges
         .into_iter()
-        .partition(|c| matches!(c, Change::DeleteLink { name, .. } if is_wireguard_name(name)));
+        .partition(|c| matches!(c, Change::DeleteLink { name, .. } if is_wg_device(name)));
     // A trunk port the loop guard shut comes up again, as when it leaves
     // the bridge in a reconcile: after wanderlan nothing would.
     let detach = actual
@@ -1818,6 +2069,14 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             let sets: Vec<WgPeerSet> = upsert.iter().map(|p| p.set.clone()).collect();
             net.set_wg_peers(index_of(name)?, name, &sets, remove)
                 .await?;
+        }
+        // One message per run of peers of one device, in their order.
+        Change::AddWgPeers { peers } => {
+            for run in peers.chunk_by(|a, b| a.0 == b.0) {
+                let name = &run[0].0;
+                let sets: Vec<WgPeerSet> = run.iter().map(|(_, p)| p.set.clone()).collect();
+                net.set_wg_peers(index_of(name)?, name, &sets, &[]).await?;
+            }
         }
         Change::AddInnerAddress { name, address } => {
             net.add_inner_address(index_of(name)?, name, *address)
@@ -2080,10 +2339,12 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
         .filter(|t| t.encap.wireguard)
         .map(|t| t.name.as_str())
         .collect();
+    // (Those of the lane devices are lanes, [`lanes_of`].)
     let is_wireguard = |c: &Change| match c {
-        Change::CreateWireguard { .. }
-        | Change::SetWireguard { .. }
-        | Change::SetWgPeers { .. }
+        Change::CreateWireguard { name, .. }
+        | Change::SetWireguard { name, .. }
+        | Change::SetWgPeers { name, .. } => !is_lane_name(name),
+        Change::AddWgPeers { .. }
         | Change::AddInnerAddress { .. }
         | Change::DelInnerAddress { .. }
         | Change::AddInnerRoute { .. }
@@ -2104,8 +2365,26 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
         .collect();
     let trunks: BTreeSet<String> = desired.trunks.iter().map(|t| t.name.clone()).collect();
     let observe = || Actual::observe_with(net, breakout, uplinks, Some(&trunks));
+    // The WireGuard lanes that failed, by device, with the error: the
+    // lanes from there on are left out of the rest of this reconcile
+    // (`cut`, the desired state without them); lane 0 goes on.
+    let mut lanes_failed: BTreeMap<String, String> = BTreeMap::new();
+    let mut cut: Option<Desired> = None;
+    let whole = desired;
     'rounds: for _ in 0..MAX_ROUNDS {
         let mut actual = observe().await?;
+        // A link of another program with the name of a lane: that lane
+        // fails.
+        for (name, lane) in foreign_lanes(cut.as_ref().unwrap_or(whole), &actual) {
+            let (tag, lane) = lane;
+            lanes_failed.insert(
+                name.clone(),
+                format!("the name {name} belongs to another program"),
+            );
+            cut = Some(cut.as_ref().unwrap_or(whole).lanes_below(tag, lane));
+        }
+        let desired = cut.as_ref().unwrap_or(whole);
+        actual.lanes_failed.clone_from(&lanes_failed);
         // (Also when the plan stops with an error.)
         let mut left = hooks::left_out(desired, &actual);
         left.extend(shape::left_out(desired, &actual));
@@ -2237,6 +2516,19 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
                     root_failed = Some((e, failing.clone()));
                     continue;
                 }
+                // A lane failed: the next round plans without it and the
+                // lanes after it (their peers and devices go), lane 0 and
+                // the lanes below go on.
+                Err(e) if !lanes_of(failing).is_empty() => {
+                    tracing::warn!("{e}");
+                    let mut next = desired.clone();
+                    for (tag, lane) in lanes_of(failing) {
+                        lanes_failed.insert(crate::topology::lane_name(tag, lane), e.to_string());
+                        next = next.lanes_below(tag, lane);
+                    }
+                    cut = Some(next);
+                    continue 'rounds;
+                }
                 Err(e) if is_wireguard(failing) => {
                     wg_failed = Some(e);
                     continue;
@@ -2306,8 +2598,9 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
             applied.push(change);
         }
     }
-    let actual = observe().await?;
-    let mut pending = plan(desired, &actual)?;
+    let mut actual = observe().await?;
+    actual.lanes_failed = lanes_failed;
+    let mut pending = plan(cut.as_ref().unwrap_or(whole), &actual)?;
     pending.retain(|c| {
         !refused.holds(c)
             && !(table_failed.is_some() && matches!(c, Change::DeleteNftTable))
@@ -2594,6 +2887,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         tcx: false,
         wireguard: BTreeMap::new(),
         wireguard_error: None,
+        lanes_failed: BTreeMap::new(),
     };
     Ok((actual, problems))
 }

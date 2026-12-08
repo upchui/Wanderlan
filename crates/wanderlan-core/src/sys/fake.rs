@@ -67,6 +67,9 @@ pub struct FakeState {
     /// Putting a program on a TCX link fails, and the programs go on
     /// cls_bpf from then on (as [`super::tcx::failed`]).
     pub tcx_fails: bool,
+    /// UDP ports another program holds: a WireGuard device cannot take
+    /// them.
+    pub udp_taken: BTreeSet<u16>,
     /// Bridge FDB entries.
     pub fdb: Vec<FdbEntry>,
     /// Log of all mutating calls, e.g. `create_bridge br0`.
@@ -202,6 +205,11 @@ impl FakeNet {
     /// Deleting the nftables table fails from now on.
     pub fn fail_nft_delete(&self) {
         self.lock().nft_delete_fails = true;
+    }
+
+    /// Another program holds UDP `port` from now on.
+    pub fn take_udp_port(&self, port: u16) {
+        self.lock().udp_taken.insert(port);
     }
 
     /// Reading the tc state fails from now on.
@@ -1051,6 +1059,9 @@ impl NetOps for FakeNet {
     ) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("set_wireguard {name} port {port}"));
+        if s.udp_taken.contains(&port) {
+            return Err(err("set wireguard", "Address in use"));
+        }
         let Some((device, key)) = s.wireguard.get_mut(&index) else {
             return Err(err("set wireguard", "Operation not supported"));
         };

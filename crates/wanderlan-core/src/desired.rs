@@ -181,6 +181,13 @@ pub struct WgSpec {
     pub mtu: u32,
     /// The peers whose keys are known, by the name of their tunnel.
     pub peers: Vec<WgPeerSpec>,
+    /// Its lane devices ([`crate::lanes`]): one per lane that a tunnel of
+    /// the network has, by lane; empty without lanes. Key, alias and MTU
+    /// are those of this device.
+    pub lanes: Vec<WgLaneSpec>,
+    /// The tunnels with lanes, as the programs of the lanes need them
+    /// (in the order of the peers); empty without lanes.
+    pub lane_tunnels: Vec<LaneTunnelSpec>,
 }
 
 impl WgSpec {
@@ -188,6 +195,75 @@ impl WgSpec {
     pub fn peer(&self, site: SiteId) -> Option<&WgPeerSpec> {
         self.peers.iter().find(|p| p.peer == site)
     }
+
+    /// Its lane device of lane `lane`.
+    pub fn lane(&self, lane: u8) -> Option<&WgLaneSpec> {
+        self.lanes.iter().find(|l| l.lane == lane)
+    }
+
+    /// The same without the lanes `from` and above (`1`: none), the
+    /// tunnels with lanes cut to below it: where a lane failed.
+    pub fn lanes_below(&self, from: u8) -> Self {
+        let mut out = self.clone();
+        out.lanes.retain(|l| l.lane < from);
+        for t in &mut out.lane_tunnels {
+            t.lanes = t.lanes.min(from);
+            t.live.retain(|l| *l < from);
+            t.wire_ports.retain(|l, _| *l < from);
+        }
+        out.lane_tunnels.retain(|t| t.lanes > 1);
+        out
+    }
+}
+
+/// A lane device of a network ([`crate::lanes`]): one more WireGuard device
+/// with the network's key, a port of its own on the box, and a peer for
+/// each tunnel that has the lane. It has no address and no route: what it
+/// decrypts goes on as if it came out of the network's device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgLaneSpec {
+    /// The lane, 1 to [`crate::lanes::LANES_MAX`] − 1.
+    pub lane: u8,
+    /// Interface name ([`topology::lane_name`]).
+    pub name: String,
+    /// The UDP port it listens on and sends from on the box
+    /// ([`crate::config::lane_port_for`]).
+    pub listen_port: u16,
+    /// Its peers: the tunnels with this lane, with the preshared key of
+    /// the lane ([`crate::lanes::lane_psk`]); at the lane client where the
+    /// lane server's device of the lane is (its port on the server's box,
+    /// which the programs of the uplinks translate), at the lane server
+    /// learned from the handshakes.
+    pub peers: Vec<WgPeerSpec>,
+}
+
+/// An encrypted tunnel with lanes, as the programs of the lanes need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneTunnelSpec {
+    /// The remote site.
+    pub peer: SiteId,
+    /// The tunnel (VXLAN) inside.
+    pub tunnel: String,
+    /// The inner address of the peer: where the flows to steer go.
+    pub inner: Ipv4Addr,
+    /// The part of this site.
+    pub role: crate::lanes::Role,
+    /// The lanes both ends agree on, lane 0 included (2 or more; devices
+    /// and peers may stay for more a while, [`Runtime::lanes_kept`]).
+    pub lanes: u8,
+    /// The lanes (beyond 0, below `lanes`) that take new flows
+    /// ([`Runtime::lanes_live`]).
+    pub live: BTreeSet<u8>,
+    /// At the lane client: the peer's WireGuard port, where all its lanes
+    /// reach it on the wire; `None` at the lane server.
+    pub server: Option<SocketAddr>,
+    /// The tunnel port of the peer: its lane `L` listens on
+    /// [`crate::config::lane_port_for`] of it on its box.
+    pub peer_tunnel_port: u16,
+    /// At the lane client, by lane (1 on): the source port the lane takes
+    /// on the wire ([`Runtime::lane_ports`]); a lane without one has no
+    /// peer yet.
+    pub wire_ports: BTreeMap<u8, u16>,
 }
 
 /// A peer of a WireGuard device: the site at the other end of an encrypted
@@ -268,6 +344,19 @@ impl Desired {
     /// The default trunk.
     pub fn default_trunk(&self) -> Option<&TrunkSpec> {
         self.trunks.first()
+    }
+
+    /// The same without the WireGuard lanes `from` and above of the
+    /// network with `tag` (`1`: none): where a lane failed.
+    pub fn lanes_below(&self, tag: char, from: u8) -> Self {
+        let name = topology::wireguard_name(tag);
+        let mut out = self.clone();
+        for w in &mut out.wireguard {
+            if w.name == name {
+                *w = w.lanes_below(from);
+            }
+        }
+        out
     }
 
     /// The sysctls the breakouts set (to read before comparing).
@@ -408,6 +497,17 @@ pub struct Runtime {
     /// What the peers offer of WireGuard lanes for their tunnel to this
     /// site, as their probes say it; a peer without an entry says nothing.
     pub peer_lanes: BTreeMap<SiteId, crate::lanes::LaneOffer>,
+    /// Lanes a tunnel keeps for a while beyond its agreement (devices and
+    /// peers; no new flow goes there): after this box's offer for it
+    /// dropped, the peer stops sending on them before they go.
+    pub lanes_kept: BTreeMap<SiteId, u8>,
+    /// At the lane client of a tunnel: the source port of each lane on the
+    /// wire, by (peer, lane), as the port trials chose it. A lane peer of
+    /// the lane client waits for its port.
+    pub lane_ports: BTreeMap<(SiteId, u8), u16>,
+    /// The lanes (beyond 0) of each tunnel that take new flows: those that
+    /// shook hands and did not stall ([`LaneTunnelSpec::live`]).
+    pub lanes_live: BTreeMap<SiteId, BTreeSet<u8>>,
 }
 
 impl Runtime {
@@ -435,6 +535,14 @@ impl Runtime {
                 .unwrap_or(crate::lanes::LaneOffer::ONE),
             self.peer_lanes.get(&peer).copied(),
         )
+    }
+
+    /// The lanes of the tunnel to `peer` that have devices and peers: the
+    /// agreed ones, or more while it keeps them ([`Self::lanes_kept`]).
+    pub fn lanes_built(&self, peer: SiteId) -> u8 {
+        self.lanes_agreed(peer)
+            .max(self.lanes_kept.get(&peer).copied().unwrap_or(1))
+            .min(crate::lanes::LANES_MAX)
     }
 
     /// How the tunnel `t` runs: through NAT where `local` says so
@@ -544,6 +652,9 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let mut vni_of: BTreeMap<u32, String> = BTreeMap::new();
     let mut tunnels: Vec<TunnelSpec> = Vec::new();
     let mut wg_peers: Vec<WgPeerSpec> = Vec::new();
+    // The peers of the lane devices, by lane, and the tunnels with lanes.
+    let mut lane_peers: BTreeMap<u8, Vec<WgPeerSpec>> = BTreeMap::new();
+    let mut lane_tunnels: Vec<LaneTunnelSpec> = Vec::new();
     // The inner addresses of the encrypted tunnels so far, with their
     // sites: WireGuard gives an address to one peer only.
     let mut inner_of: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
@@ -689,6 +800,22 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                         inner: peer_inner,
                     },
                 });
+                lane_peers_of(
+                    &LaneTunnel {
+                        peer,
+                        name: &name,
+                        label: &label,
+                        role: crate::lanes::role(t.kind, me, peer),
+                        server: endpoint_at,
+                        peer_port,
+                        key,
+                        psk,
+                        inner: peer_inner,
+                    },
+                    runtime,
+                    &mut lane_peers,
+                    &mut lane_tunnels,
+                );
             }
             // Inside WireGuard: from the inner address and port of this
             // site to those of the peer, from a port per flow, without a
@@ -838,8 +965,24 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .then_some(tunnel_port)
         .into_iter()
         .collect();
+    // The lane devices: one per lane that a tunnel has, on its port.
+    let lanes: Vec<WgLaneSpec> = lane_peers
+        .into_iter()
+        .filter_map(|(lane, peers)| {
+            Some(WgLaneSpec {
+                lane,
+                name: topology::lane_name(tag, lane),
+                listen_port: crate::config::lane_port_for(tunnel_port, lane)?,
+                peers,
+            })
+        })
+        .collect();
     if runtime.conntrack && skips && encrypted {
         notrack.insert(wg_port);
+        // Those of the lanes alike (their ports on the box: on the wire the
+        // programs of the uplinks translate them, after connection
+        // tracking on the way out and before it on the way in).
+        notrack.extend(lanes.iter().map(|l| l.listen_port));
     }
     // A server sends to the tunnel port of each direct peer from a port per
     // flow (through NAT from its own: the rule above).
@@ -894,6 +1037,8 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             address: inner,
             mtu: u32::from(mtu::WIREGUARD_MTU),
             peers: wg_peers,
+            lanes,
+            lane_tunnels,
         }],
         _ => Vec::new(),
     };
@@ -953,6 +1098,86 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         breakout,
         wireguard,
     }
+}
+
+/// An encrypted tunnel whose WireGuard peer is known, for its lanes.
+struct LaneTunnel<'a> {
+    peer: SiteId,
+    name: &'a str,
+    label: &'a str,
+    role: crate::lanes::Role,
+    /// Where the peer's WireGuard port is.
+    server: SocketAddr,
+    peer_port: u16,
+    key: &'a [u8; KEY_LEN],
+    psk: &'a WgSecret,
+    inner: Ipv4Addr,
+}
+
+/// The lane peers of the tunnel `t` (into `peers`, by lane) and the tunnel
+/// for the programs of the lanes (into `tunnels`), where it has lanes: the
+/// lane client knows where the server's lanes are (their ports on the
+/// server's box, which its programs translate to the server's one
+/// WireGuard port on the wire) once a port on the wire is chosen for the
+/// lane; the lane server learns where the client's lanes are.
+fn lane_peers_of(
+    t: &LaneTunnel<'_>,
+    runtime: &Runtime,
+    peers: &mut BTreeMap<u8, Vec<WgPeerSpec>>,
+    tunnels: &mut Vec<LaneTunnelSpec>,
+) {
+    use crate::lanes::Role;
+    let built = runtime.lanes_built(t.peer);
+    if built < 2 {
+        return;
+    }
+    let agreed = runtime.lanes_agreed(t.peer);
+    let mut wire_ports = BTreeMap::new();
+    for lane in 1..built {
+        let (endpoint, keepalive) = match t.role {
+            Role::Client => {
+                let (Some(port), Some(wire)) = (
+                    crate::config::lane_port_for(t.peer_port, lane),
+                    runtime.lane_ports.get(&(t.peer, lane)),
+                ) else {
+                    continue;
+                };
+                wire_ports.insert(lane, *wire);
+                (Some(SocketAddr::new(t.server.ip(), port)), WG_KEEPALIVE)
+            }
+            Role::Server => (None, 0),
+        };
+        peers.entry(lane).or_default().push(WgPeerSpec {
+            tunnel: t.name.to_string(),
+            peer: t.peer,
+            peer_name: t.label.to_string(),
+            set: WgPeerSet {
+                public_key: *t.key,
+                psk: crate::lanes::lane_psk(t.psk, lane),
+                endpoint,
+                keepalive,
+                inner: t.inner,
+            },
+        });
+    }
+    if agreed < 2 {
+        return;
+    }
+    tunnels.push(LaneTunnelSpec {
+        peer: t.peer,
+        tunnel: t.name.to_string(),
+        inner: t.inner,
+        role: t.role,
+        lanes: agreed,
+        live: runtime
+            .lanes_live
+            .get(&t.peer)
+            .map(|l| l.iter().copied().filter(|l| *l < agreed).collect())
+            .unwrap_or_default(),
+        server: (t.role == Role::Client).then_some(t.server),
+        peer_tunnel_port: t.peer_port,
+        wire_ports,
+    });
 }
 
 /// The local breakouts of this site: for every segment with its tunnel to
@@ -1977,6 +2202,199 @@ mod tests {
     /// the /32 route to the peer in place, and brings the tunnel up once
     /// the guard of the inner port is there. Of two peers with one inner
     /// address only the first gets a tunnel.
+    /// A tunnel whose ends agree on lanes gets lane devices with a peer of
+    /// their own on both ends: at the lane server without an endpoint, at
+    /// the lane client where the server's lane device is once a port on the
+    /// wire is chosen; the reconcile builds them, the peers remote by
+    /// remote, and takes them away when the agreement drops. A lane that
+    /// fails takes the lanes after it along, never lane 0.
+    #[tokio::test]
+    async fn a_tunnel_with_lanes_gets_lane_devices_at_both_ends() {
+        use crate::lanes::{LaneOffer, Role};
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.heim]\naddress = \"10.8.0.1\"\n\n[site.nat1]\naddress = \"10.8.0.30\"\nserver = \"heim\"\n\n[site.nat2]\naddress = \"10.8.0.31\"\nserver = \"heim\"\n";
+        let cfg = |me: &str| {
+            let local = format!("self = \"{me}\"\ntrunk = \"ens19\"\n");
+            let Loaded::Configured(mut cfg) = load(NET, &local).unwrap().loaded else {
+                panic!("configured")
+            };
+            for c in ["nat1", "nat2"] {
+                cfg.network
+                    .set_tunnel_encrypted("heim".into(), c.into(), true);
+            }
+            cfg
+        };
+        let runtime = |cfg: &Config, peers: &[&str], lanes: Option<u8>| {
+            let mut runtime = keyed(
+                cfg,
+                &Runtime {
+                    conntrack: true,
+                    ..Runtime::default()
+                },
+            );
+            runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+            for (i, peer) in peers.iter().enumerate() {
+                let peer = SiteId::from(*peer);
+                let i = u8::try_from(i).unwrap();
+                runtime.wg_keys.insert(peer, [2 + i; 32]);
+                runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+                if let Some(n) = lanes {
+                    runtime.lane_offers.insert(peer, LaneOffer::new(Some(n), 4));
+                    runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+                }
+            }
+            runtime
+        };
+        // One lane agreed (both follow, or nothing said): the same as
+        // without lanes.
+        let heim = cfg("heim");
+        let plain = derive(&heim, &runtime(&heim, &["nat1", "nat2"], None));
+        let mut ones = runtime(&heim, &["nat1", "nat2"], None);
+        for p in ["nat1", "nat2"] {
+            ones.lane_offers.insert(p.into(), LaneOffer::ONE);
+            ones.peer_lanes.insert(p.into(), LaneOffer::new(None, 4));
+        }
+        assert_eq!(derive(&heim, &ones), plain);
+        assert!(plain.wireguard[0].lanes.is_empty());
+
+        // Three lanes at the lane server.
+        let server = derive(&heim, &runtime(&heim, &["nat1", "nat2"], Some(3)));
+        let wg = &server.wireguard[0];
+        let lanes: Vec<(&str, u16, usize)> = wg
+            .lanes
+            .iter()
+            .map(|l| (l.name.as_str(), l.listen_port, l.peers.len()))
+            .collect();
+        assert_eq!(lanes, [("wlgx1", 51825, 2), ("wlgx2", 51826, 2)]);
+        let psk0 = WgSecret::from_bytes([3; 32]);
+        for l in &wg.lanes {
+            for p in &l.peers {
+                assert_eq!((p.set.endpoint, p.set.keepalive), (None, 0));
+                assert_eq!(p.set.psk, crate::lanes::lane_psk(&psk0, l.lane));
+                assert_eq!(p.set.inner, wg.peer(p.peer).unwrap().set.inner);
+            }
+        }
+        let t = &wg.lane_tunnels[0];
+        assert_eq!((t.role, t.lanes, t.server), (Role::Server, 3, None));
+        assert_eq!(wg.lane_tunnels.len(), 2);
+        // Their ports skip connection tracking with the WireGuard port.
+        assert_eq!(
+            server.learn.notrack,
+            [51822, 51823, 51824, 51825, 51826].into()
+        );
+
+        // At the lane client its lanes wait for their ports on the wire.
+        let nat1 = cfg("nat1");
+        let mut rt = runtime(&nat1, &["heim"], Some(3));
+        let client = derive(&nat1, &rt);
+        assert!(client.wireguard[0].lanes.is_empty());
+        assert_eq!(client.wireguard[0].lane_tunnels[0].role, Role::Client);
+        rt.lane_ports.insert(("heim".into(), 1), 61001);
+        rt.lane_ports.insert(("heim".into(), 2), 61002);
+        let client = derive(&nat1, &rt);
+        let wg1 = &client.wireguard[0];
+        let ends: Vec<(Option<SocketAddr>, u16)> = wg1
+            .lanes
+            .iter()
+            .map(|l| (l.peers[0].set.endpoint, l.peers[0].set.keepalive))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                (Some("10.8.0.1:51825".parse().unwrap()), WG_KEEPALIVE),
+                (Some("10.8.0.1:51826".parse().unwrap()), WG_KEEPALIVE)
+            ]
+        );
+        let t = &wg1.lane_tunnels[0];
+        assert_eq!(t.server, Some("10.8.0.1:51823".parse().unwrap()));
+        assert_eq!(t.wire_ports, [(1, 61001), (2, 61002)].into());
+
+        // The reconcile at the server: the devices, then the peers remote
+        // by remote, each on lane 0 and its lanes.
+        let net = crate::sys::fake::FakeNet::new();
+        net.add_physical("ens19");
+        crate::reconcile::reconcile(&net, &server, |_| {})
+            .await
+            .unwrap();
+        let peers_calls: Vec<String> = net
+            .take_calls()
+            .into_iter()
+            .filter(|c| c.starts_with("set_wg_peers"))
+            .collect();
+        assert_eq!(
+            peers_calls,
+            [
+                "set_wg_peers wlgx +1 -0",
+                "set_wg_peers wlgx1 +1 -0",
+                "set_wg_peers wlgx2 +1 -0",
+                "set_wg_peers wlgx +1 -0",
+                "set_wg_peers wlgx1 +1 -0",
+                "set_wg_peers wlgx2 +1 -0",
+            ]
+        );
+        for (name, port) in [("wlgx1", 51825), ("wlgx2", 51826)] {
+            let link = net.link(name).unwrap();
+            assert!(link.admin_up && crate::reconcile::is_owned(&link), "{name}");
+            let (device, _) = net.state().wireguard[&link.index].clone();
+            assert_eq!(device.listen_port, port);
+            assert_eq!(device.public_key, Some(wg.public_key));
+            assert_eq!(device.peers.len(), 2);
+            assert!(device.addresses.is_empty() && device.routes.is_empty());
+        }
+        let again = crate::reconcile::reconcile(&net, &server, |_| {})
+            .await
+            .unwrap();
+        assert!(again.is_empty(), "{again:?}");
+        // Two lanes: the third goes, the rest stays as it is.
+        let two = derive(&heim, &runtime(&heim, &["nat1", "nat2"], Some(2)));
+        let changes = crate::reconcile::reconcile(&net, &two, |_| {})
+            .await
+            .unwrap();
+        // (And its port leaves the exceptions of connection tracking.)
+        assert!(
+            changes.iter().all(|c| matches!(
+                c,
+                crate::reconcile::Change::DeleteLink { name, .. } if name == "wlgx2"
+            ) || matches!(c, crate::reconcile::Change::SetLearn { .. })),
+            "{changes:?}"
+        );
+        assert!(net.link("wlgx2").is_none() && net.link("wlgx1").is_some());
+        // One lane: none.
+        crate::reconcile::reconcile(&net, &plain, |_| {})
+            .await
+            .unwrap();
+        assert!(net.link("wlgx1").is_none());
+        assert_eq!(net.state().wireguard.len(), 1);
+
+        // A port another program holds: that lane and those after it fail,
+        // the rest is built.
+        let net = crate::sys::fake::FakeNet::new();
+        net.add_physical("ens19");
+        net.take_udp_port(51826);
+        let (_, actual) = crate::reconcile::reconcile_seen(&net, &server, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            actual.lanes_failed.keys().collect::<Vec<_>>(),
+            ["wlgx2"],
+            "{:?}",
+            actual.lanes_failed
+        );
+        assert!(net.link("wlgx1").is_some() && net.link("wlgx2").is_none());
+        let link = net.link("wlgx").unwrap();
+        assert_eq!(net.state().wireguard[&link.index].0.peers.len(), 2);
+        // A link of another program with the name of a lane: the same.
+        let net = crate::sys::fake::FakeNet::new();
+        net.add_physical("ens19");
+        net.add_physical("wlgx1");
+        let (_, actual) = crate::reconcile::reconcile_seen(&net, &server, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(actual.lanes_failed.keys().collect::<Vec<_>>(), ["wlgx1"]);
+        assert!(net.link("wlgx2").is_none());
+        let link = net.link("wlgx").unwrap();
+        assert_eq!(net.state().wireguard[&link.index].0.peers.len(), 2);
+    }
+
     #[tokio::test]
     async fn an_encrypted_tunnel_runs_inside_wireguard() {
         let cfg = |me: &str| {
