@@ -87,7 +87,7 @@ x router "nft add table ip wlfrag && nft add chain ip wlfrag pre '{ type filter 
 wait_for 60 "site1 finds the fragments to site2 lost (a full frame without DF)" \
   x site1 "grep -q 'Fragmented packets to \"site2\" are lost on the way' /var/log/wanderland.log"
 wait_for 30 "site1 splits IPv4 packets larger than 1446 bytes on its tunnel to site2 (BPF, the program that clamps the MSS)" \
-  x site1 "wl-hooks \$(tun site2) egress | grep -qE '^wl e[0-9a-f]{8} mss=1406/1386 (pace )?frag=1446( |$)'"
+  x site1 "wl-hooks \$(tun site2) egress | grep -qE '^wl e[0-9a-f]{8} mss=1406/1386 (pace )?(hash )?frag=1446( |$)'"
 check "site1 says so in its status" \
   x site1 "wanderlan status | grep -q 'IPv4 packets larger than 1446 bytes are split by this box'"
 reasm_host=$(x c-site2 "nstat -az IpReasmOKs | awk '/IpReasmOKs/ {print \$2}'")

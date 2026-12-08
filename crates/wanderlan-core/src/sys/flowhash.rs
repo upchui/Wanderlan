@@ -22,22 +22,28 @@
 //! on a real line (Linux 6.12, 2026-12-08), a single connection left from
 //! seven ports in 6 s, its packets of one segment always from one, those of
 //! two from another, and so on. Where the port picks the path (the RSS
-//! queue of the receiving card, a router's ECMP, a WireGuard lane), a
-//! connection's packets took several and came in out of order; the lanes of
-//! a tunnel ([`super::lanes`]) steered one connection onto all of them.
+//! queue of the receiving card, a router's ECMP, a steering by the hash), a
+//! connection's packets took several and came in out of order.
 //!
 //! This block ([`emit`]) of the program on the outgoing frames of every
 //! tunnel ([`super::hook`]), which runs before the tag goes in, asks for the
 //! hash (`bpf_get_hash_recalc`). The dissector reads the frame right then
 //! (the tag beside it, its network header at the IP header) and gives the
-//! hash of the flow, one of layer 4 (addresses and ports, or the IPv6 flow
-//! label), which the skb keeps: `udp_flow_src_port` takes it as it is, and
-//! the encapsulation keeps it. A frame with a hash already (one of the box
-//! itself, its socket's; a part of a split packet, that of its flow,
-//! [`super::frag`]) keeps that. A tunnel through NAT gets its hash from
-//! [`super::nat`], which asks for it the same way. Two instructions and one
-//! helper per packet: the dissector runs once per packet as it did, only
-//! before the tag goes in.
+//! hash of the flow, which the skb keeps: `udp_flow_src_port` takes it as
+//! it is. For TCP, UDP and every flow with ports or an IPv6 flow label it
+//! is one of layer 4, and the encapsulation keeps it too; that of a frame
+//! without (ICMP, a fragment, ARP) is one of its addresses, from which the
+//! port is still picked per flow, and which the encapsulation clears as
+//! before. A frame with a hash already keeps that: one of the box itself
+//! (its socket's), a part of a split packet (that of its flow,
+//! [`super::frag`]), and a frame that came in through another tunnel and
+//! kept the hash of layer 4 of its tunnel packet (`__iptunnel_pull_header`
+//! clears only others; [`super::rehash`] clears it on the uplinks where RPS
+//! on the tunnels asks for it): those of one tunnel through NAT then leave
+//! the box's other tunnels from one port, as before. A tunnel through NAT
+//! gets its hash from [`super::nat`], which asks for it the same way. Two
+//! instructions and one helper per packet: the dissector runs once per
+//! packet as it did, only before the tag goes in.
 
 use super::bpf::*;
 

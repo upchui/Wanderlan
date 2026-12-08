@@ -754,6 +754,23 @@ mod tests {
                 ..HookSpec::new(Direction::Egress)
             });
         }
+        // The hash of the flows, alone and with every other block of a
+        // tunnel not through NAT (the outgoing program of every such
+        // tunnel), the pacer too where the kernel takes its maps.
+        out.push(HookSpec {
+            flow_hash: true,
+            ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            split: split(true),
+            dhcp: dhcp(),
+            mss: Some(MSS),
+            flow_hash: true,
+            frag: Some(1446),
+            storm: Some(storm(true)),
+            prio: prio(true),
+            ..HookSpec::new(Direction::Egress)
+        });
         // A tunnel through NAT: alone, and with every other block of a
         // tunnel.
         out.push(HookSpec {
