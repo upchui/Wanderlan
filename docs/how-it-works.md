@@ -1022,10 +1022,10 @@ starts from its seed (`pacer.json`, under `<interface>/<lane>@<port>`: a
 lane on another port is another path and starts anew), else from the
 tunnel's whole edge (not split by the lanes: one connection on one lane
 would run at that part for many seconds, and the tunnel's window caps
-the lanes' sum anyway). `wanderlan inspect` and the peer
+the lanes' sum anyway). `wanderlan status` and the peer
 details show a line per lane under the pacer's.
 
-`wanderlan status --json` (`lanes` in `wireguard`), `wanderlan inspect`
+`wanderlan status` (and `--json`: `lanes` in `wireguard`)
 and the peer details say what each end offers, what they agreed, why
 there are fewer lanes than set, and each lane's state, port on the wire
 and traffic.

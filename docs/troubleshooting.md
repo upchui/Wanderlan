@@ -377,7 +377,7 @@ phases, edges and probes of the law at the debug level).
 
 ### Fewer WireGuard lanes than set
 
-`wanderlan inspect <site>` (a line `lanes:`), the row `Lanes` in the peer
+`wanderlan status` (a line `lanes:` at the tunnel), the row `Lanes` in the peer
 details and `lanes` in `wanderlan status --json` say what both ends
 offer, what they agreed and, in `fewer`, why the tunnel has fewer lanes
 than set here (see [WireGuard lanes](how-it-works.md#wireguard-lanes)):

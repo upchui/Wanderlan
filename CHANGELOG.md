@@ -674,8 +674,8 @@ is 1.2.x.
   pacing of the two. Losses on one lane are its path's, losses on all
   busy lanes the shared link's; one law probes at a time. The status
   shows a line per lane.
-- `wanderlan status --json` (`lanes` in `wireguard`), `wanderlan inspect`
-  and the peer details show the offer, what the peer offers, the
+- `wanderlan status` (and `--json`: `lanes` in `wireguard`) and the
+  peer details show the offer, what the peer offers, the
   agreement, why there are fewer lanes than set, and each lane.
 - A box that set `lanes` must take it back before a downgrade: older
   versions refuse a `local.toml` with it.
