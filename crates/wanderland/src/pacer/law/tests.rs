@@ -46,7 +46,13 @@
 //! less than W in UP does not grow it. The switch of the class has tests
 //! on that model with senders that change: the box's bbr after a device's
 //! CUBIC upload, a device's CUBIC after the box's bbr in the competition
-//! mode, a device's CUBIC that pauses for a tick.
+//! mode, a device's CUBIC that pauses for a tick. A handful of segments
+//! moves nothing (a loss share on enough data only, an edge only from above
+//! the least window): every loss over the budget in the records rests on
+//! 2500 segments a second and more, at an in flight of 33 MSS and more.
+//! Tests of a near-idle tunnel show it: its STARTUP sets no edge, the box's
+//! bbr keeps the edge it found, a law aside in a LAN stays aside; and the
+//! seed is the edge a law measured, aging from then.
 
 use serde_json::Value;
 
@@ -1497,6 +1503,237 @@ fn a_device_s_cubic_that_pauses_for_a_tick_keeps_the_cubic_class_s_schedule() {
             o.events
         );
     }
+}
+
+/// Tick `k` of a near-idle tunnel as the daemon saw one (13 segments sent
+/// in a minute, 7 sent again for each one sent anew): a keepalive every
+/// 2 s, one segment in flight at `rtt`; a connection that retries into a
+/// dead host sends a segment again in 7 of every 20 ticks (the first with
+/// the keepalive), three at once once a minute, and one of them comes back
+/// D-SACKed now and then. Nothing is counted as controlled: no sender is
+/// near a window.
+fn near_idle(k: u32, mss: f64, rtt: f64) -> TickIn {
+    let phase = k % 20;
+    let sent = u64::from(phase == 0);
+    let again = match phase {
+        0 if k.is_multiple_of(600) => 3,
+        0 | 4 | 7 | 10 | 13 | 16 | 19 => 1,
+        _ => 0,
+    };
+    TickIn {
+        t: f64::from(k) / 10.0,
+        dt: 0.1,
+        delivered: 100.0 * float(sent),
+        inflight: mss,
+        inflight_pk: mss,
+        inflight_now: mss,
+        rtt_sum: rtt,
+        rtt_cnt: 1,
+        rtt_min: rtt,
+        sent_segs: sent,
+        retrans_all: again,
+        dsack_all: u64::from(phase == 3),
+        ..TickIn::default()
+    }
+}
+
+/// A near-idle tunnel in no LAN (27 ms, an MSS of 1346) whose law is in
+/// STARTUP: what it sends again never ends STARTUP, nothing sets an edge,
+/// and there is no seed. law3 added it up until it was cut_segs (3), and
+/// STARTUP's edge was 0.98 x 4 MSS (5276.32 bytes, as the daemon showed
+/// it, with a seed of that edge at a bandwidth of 0).
+#[test]
+fn a_near_idle_tunnel_sets_no_edge_from_what_it_sends_again() {
+    let mss = 1346.0;
+    let start = Start {
+        mss,
+        budget: 0.01,
+        probe_rtt: Some(0.027),
+        ..Start::default()
+    };
+    let mut law = Law::new(Params::default(), start, Rng::new(1));
+    for k in 1..=6000 {
+        let o = law.tick(&TickIn {
+            stay: true,
+            ..near_idle(k, mss, 0.027)
+        });
+        assert_eq!(
+            (o.phase, o.w_hi),
+            (Phase::Startup, None),
+            "{:.1} s: {:?}",
+            f64::from(k) / 10.0,
+            o.events
+        );
+    }
+    assert_eq!(law.seed(), None);
+}
+
+/// The box's own bbr found the edge of the line, its transfer ended, and
+/// the tunnel (in no LAN) carries what a near-idle box sends for 10 min:
+/// the edge and the window stay, and no probe starts. law3's loss over the
+/// budget in all retransmissions (more than the budget of 1 segment sent
+/// anew) started a probe every few seconds, whose lossy stall took 0.98 x
+/// the keepalive's in flight for the edge: held at 0.85 x the old one,
+/// confirmed by the next probe.
+#[test]
+fn a_near_idle_tunnel_keeps_its_edge() {
+    let (mut law, ticks) = transfers(
+        LINE_145,
+        &[(1, Some(Senders::Bbr)), (301, None)],
+        400,
+        |_, _| 0,
+    );
+    let o = &ticks.last().unwrap().o;
+    assert_eq!((o.phase, o.class), (Phase::Cruise, Class::Free));
+    let (w_hi, w) = (o.w_hi.expect("an edge"), o.w);
+    for k in 401..=6400 {
+        let o = law.tick(&TickIn {
+            free: true,
+            stay: true,
+            ..near_idle(k, MSS, LINE_145.r0)
+        });
+        let at = f64::from(k) / 10.0;
+        assert_eq!(o.w_hi, Some(w_hi), "{at:.1} s: {:?}", o.events);
+        assert!(near(o.w, w, 1e-6), "{at:.1} s: W {} != {w}", o.w);
+        assert!(!o.phase.probes(), "{at:.1} s: {:?}", o.events);
+    }
+}
+
+/// A law that stepped aside in a LAN (0.7 ms) on a tunnel that then
+/// carries a few segments for a minute: none of it is a loss over the
+/// budget (one segment sent again with one sent anew is less than cut_min;
+/// three at once rest on a few segments, at the floor), and it stays
+/// aside without an edge. law3 acted again at the first one: "act, DOWN,
+/// CRUISE (W 5384, edge 5276)", a window at the floor that capped the next
+/// transfer. A transfer that loses more than the budget brings it back.
+#[test]
+fn a_law_aside_in_a_lan_does_not_act_on_a_few_segments_sent_again() {
+    let (mss, rtt) = (1346.0, 0.0007);
+    let params = Params {
+        step_aside: true,
+        aside_after: 5.0,
+        ..Params::default()
+    };
+    let start = Start {
+        mss,
+        budget: 0.01,
+        probe_rtt: Some(rtt),
+        ..Start::default()
+    };
+    let mut law = Law::new(params, start, Rng::new(1));
+    let transfer = |k: u32, lost: u64| TickIn {
+        t: f64::from(k) / 10.0,
+        dt: 0.1,
+        delivered: 125_000.0,
+        inflight: 60_000.0,
+        inflight_pk: 60_000.0,
+        inflight_now: 60_000.0,
+        rtt_sum: rtt,
+        rtt_cnt: 1,
+        rtt_min: rtt,
+        sent_segs: 93,
+        retrans_all: lost,
+        n_bulk: 1,
+        at_allow: 1.0,
+        ..TickIn::default()
+    };
+    for k in 1..=60 {
+        law.tick(&transfer(k, 0));
+    }
+    assert_eq!((law.phase, law.act), (Phase::Measure, false));
+    for k in 61..=660 {
+        let o = law.tick(&near_idle(k, mss, rtt));
+        assert!(
+            !o.act && !o.lost && o.w_hi.is_none(),
+            "{:.1} s: {:?}",
+            f64::from(k) / 10.0,
+            o.events
+        );
+    }
+    for k in 661..=664 {
+        assert!(!law.tick(&transfer(k, 0)).act);
+    }
+    let o = law.tick(&transfer(665, 5));
+    assert!(o.act && o.lost, "{:?}", o.events);
+    assert_eq!(o.w_hi, Some(0.98 * 60_000.0));
+}
+
+/// The seed of a law is the edge it measured, the bandwidth then and how
+/// long ago on its clock: none while its edge is the seed it started from
+/// (that one stays as old as it was), and an hour later it is too old to
+/// start from. A seed at the floor (4 MSS) is none: STARTUP. The daemon
+/// stamped a seed anew at each save, and an edge never aged out.
+#[test]
+fn a_seed_is_the_measured_edge_and_ages_from_it() {
+    let start = Start {
+        mss: 1448.0,
+        budget: 0.01,
+        probe_rtt: Some(0.02),
+        last_w_hi: Some(2_500_000.0),
+        last_w_hi_age: Some(600.0),
+        ..Start::default()
+    };
+    let mut law = Law::new(Params::default(), start, Rng::new(1));
+    assert_eq!(law.phase, Phase::Seeded);
+    let tick = |k: u32, dt: f64, lost: u64| TickIn {
+        t: f64::from(k) / 10.0,
+        dt,
+        delivered: 150_000.0 * float(u64::from(dt < 1.0)),
+        inflight: 75_000.0,
+        inflight_pk: 150_000.0,
+        inflight_now: 150_000.0,
+        rtt_sum: 0.02,
+        rtt_cnt: 1,
+        rtt_min: 0.02,
+        sent_segs: 1000,
+        retrans_ctl: lost,
+        retrans_all: lost,
+        n_bulk: 1,
+        at_allow: 1.0,
+        ..TickIn::default()
+    };
+    for k in 1..=4 {
+        law.tick(&tick(k, 0.1, 0));
+        assert_eq!(law.seed(), None, "the seed's own edge");
+    }
+    let o = law.tick(&tick(5, 0.1, 20));
+    assert_eq!(o.phase, Phase::Down, "{:?}", o.events);
+    let (w_hi, bhat, age) = law.seed().expect("the edge it measured");
+    assert_eq!((Some(w_hi), age), (o.w_hi, 0.0));
+    assert!(near(bhat, 1.5e6, 1.0), "bhat {bhat}");
+    // An hour without traffic, a tick a second.
+    for s in 1..=3600 {
+        law.tick(&TickIn {
+            sent_segs: 0,
+            retrans_ctl: 0,
+            retrans_all: 0,
+            inflight: 0.0,
+            inflight_pk: 0.0,
+            inflight_now: 0.0,
+            rtt_cnt: 0,
+            at_allow: 0.0,
+            ..tick(5 + 10 * s, 1.0, 0)
+        });
+    }
+    let (_, _, age) = law.seed().expect("the edge it measured");
+    assert!(near(age, 3600.0, 1e-6), "age {age}");
+    let again = Start {
+        last_w_hi: Some(w_hi),
+        last_w_hi_age: Some(age),
+        ..start
+    };
+    assert_eq!(
+        Law::new(Params::default(), again, Rng::new(1)).phase,
+        Phase::Startup
+    );
+    let floor = Start {
+        last_w_hi: Some(0.98 * 4.0 * 1448.0),
+        ..start
+    };
+    assert_eq!(
+        Law::new(Params::default(), floor, Rng::new(1)).phase,
+        Phase::Startup
+    );
 }
 
 /// The helpers that mirror Python: `sum` (Neumaier's compensated sum from

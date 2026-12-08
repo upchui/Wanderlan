@@ -42,7 +42,18 @@
 //! the old class's next probe (the cubic class's, up to a minute away),
 //! and took the losses of a bbr's STARTUP for a cruise that lost more
 //! than the budget, whose W_lo held the box's bbr at a quarter of the
-//! line until that probe.
+//! line until that probe. And a handful of segments moves nothing (see
+//! `enough` and `above_floor`): a loss share counts only where the last
+//! second (or the stretch it covers) carried enough segments that the
+//! budget is a share of them at all, a share of one tick only where that
+//! tick lost cut_min segments, and an edge comes only from an in flight
+//! above the least window; STARTUP counts the senders' own loss only in
+//! ticks above it. law3 took a share of one or two segments for a loss
+//! over the budget and set the edge from what was in flight then, at
+//! least the least window: on a near-idle tunnel (keepalives, a connection
+//! that retries into a dead host, 7 segments sent again for each one sent
+//! anew) the edge became 0.98 x 4 MSS, and a law in a LAN that stepped
+//! aside acted again at that window.
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one for
@@ -435,6 +446,9 @@ pub struct TickOut {
     pub generation: u32,
     /// Act: rewrite windows, write departure times (not: stepped aside).
     pub act: bool,
+    /// The tick lost more than the budget as the step aside counts it (see
+    /// `Law::lost_now`): what has fq pace a tunnel in a LAN for a while.
+    pub lost: bool,
     /// The BPF cut: segments since `retrans_at_gen` that end the probe,
     /// and what the allowance falls to then (a share of the in flight).
     pub cut_segs: u64,
@@ -583,6 +597,9 @@ pub struct Law {
     bh_hour: VecDeque<(i64, f64)>,
     c_line: f64,
     win1: VecDeque<Win1>,
+    /// The segments sent in each tick of the last second (10 RTTs at
+    /// least): what the tunnel carried, never cleared (see `enough`).
+    sent1: VecDeque<(f64, u64)>,
     /// The mean rate of the last cruise (set at REFILL).
     cr_rate: f64,
     b: f64,
@@ -613,6 +630,12 @@ pub struct Law {
     last_was_loss: bool,
     edges_hist: VecDeque<f64>,
     edge_found: bool,
+    /// When this law measured W_hi as it is (its clock), and the bandwidth
+    /// then: the seed of the next start (none: no W_hi, or the seed's).
+    edge_t: Option<f64>,
+    edge_bhat: f64,
+    /// This tick lost more than the budget (`lost_now`).
+    lost: bool,
     bg_blocks: VecDeque<(f64, f64, f64)>,
     bg_cur: [f64; 2],
     /// (t, L, F_pk) of the ticks since the last change of the generation.
@@ -789,9 +812,10 @@ fn float(n: u64) -> f64 {
 
 impl Law {
     /// A law that starts at `start` (`Law3.__init__`): SEEDED at the last
-    /// edge of the tunnel less the headroom where it is under an hour old,
-    /// else at 0.9 x the line x the RTT where both are known; else
-    /// STARTUP at 32 MSS.
+    /// edge of the tunnel less the headroom where it is under an hour old
+    /// and above the least window (4 MSS: an edge at it is no seed, see
+    /// `seed_ok`), else at 0.9 x the line x the RTT where both are known;
+    /// else STARTUP at 32 MSS.
     pub fn new(p: Params, start: Start, rng: Rng) -> Self {
         let t0 = start.t0;
         let c_test = truthy(start.c_line_test);
@@ -813,6 +837,7 @@ impl Law {
             bh_hour: VecDeque::new(),
             c_line: c_test.unwrap_or(0.0),
             win1: VecDeque::new(),
+            sent1: VecDeque::new(),
             cr_rate: 0.0,
             b: 0.0,
             cls: Class::Cubic,
@@ -838,6 +863,9 @@ impl Law {
             last_was_loss: false,
             edges_hist: VecDeque::new(),
             edge_found: false,
+            edge_t: None,
+            edge_bhat: 0.0,
+            lost: false,
             bg_blocks: VecDeque::new(),
             bg_cur: [0.0; 2],
             pticks: Vec::new(),
@@ -892,6 +920,7 @@ impl Law {
         let mut w0 = None;
         if let Some(w_hi) = truthy(start.last_w_hi)
             && start.last_w_hi_age.unwrap_or(0.0) < law.p.seed_age
+            && w_hi > law.floor()
         {
             law.w_hi = Some(w_hi);
             w0 = Some((1.0 - law.h()) * w_hi);
@@ -901,7 +930,7 @@ impl Law {
         match truthy(w0) {
             Some(w0) => {
                 law.phase = Phase::Seeded;
-                law.w = w0.max(4.0 * law.mss);
+                law.w = w0.max(law.floor());
             }
             None => {
                 law.phase = Phase::Startup;
@@ -912,16 +941,86 @@ impl Law {
         law
     }
 
-    /// The last edge and the bandwidth: the seed of the next start (none
-    /// before a probe found an edge).
-    pub fn seed(&self) -> Option<(f64, f64)> {
-        self.w_hi.map(|w_hi| (w_hi, self.bhat))
+    /// The seed of the next start: the edge this law measured, the
+    /// bandwidth then, and how long ago (s, on the law's clock: a seed ages
+    /// from its edge, not from when it was kept). None before the law
+    /// measured an edge (one it started from is the seed's own), nor where
+    /// the edge says nothing about the line (`seed_ok`).
+    pub fn seed(&self) -> Option<(f64, f64, f64)> {
+        let (w_hi, at) = (self.w_hi?, self.edge_t?);
+        let bhat = self.edge_bhat;
+        Self::seed_ok(&self.p, self.mss, w_hi, bhat).then(|| (w_hi, bhat, (self.t - at).max(0.0)))
+    }
+
+    /// An edge `w_hi` measured at the bandwidth `bhat` is worth a start at
+    /// `mss`: it lies above the least window (4 MSS; an in flight at that
+    /// floor, all that a tunnel that carries a few segments has, made 0.98
+    /// x 4 MSS), and the tunnel delivered a segment per tick at least then
+    /// (no transfer set an edge at 0 or a few bytes per second).
+    pub fn seed_ok(p: &Params, mss: f64, w_hi: f64, bhat: f64) -> bool {
+        w_hi > 4.0 * mss && bhat >= mss / p.tick
     }
 
     // ---------------------------------------------------------------- helpers
 
     fn rs(&self) -> f64 {
         truthy(self.rs).unwrap_or(0.03)
+    }
+
+    /// The least window: 4 MSS.
+    fn floor(&self) -> f64 {
+        4.0 * self.mss
+    }
+
+    /// An in flight `f` above the least window: one at it or below is all
+    /// that a tunnel that carries a few segments has in flight (keepalives,
+    /// a connection that retries into a dead host), whose loss says nothing
+    /// about the line, and where a window could not hold the senders any
+    /// lower. The edge from it was 0.98 x 4 MSS, the window the floor, for
+    /// good (no probe starts while no sender is at its allowance).
+    fn above_floor(&self, f: f64) -> bool {
+        f > self.floor()
+    }
+
+    /// The segments the tunnel sent in the last second (10 RTTs at least).
+    fn sent_1s(&self) -> u64 {
+        self.sent1.iter().map(|(_, n)| n).sum()
+    }
+
+    /// A loss share against `share` rests on enough data: the `sent`
+    /// segments it is a share of hold cut_min0 segments of the budget.
+    /// With fewer, any count of losses that is one at all (cut_min) is over
+    /// the budget, and the share says nothing that the count does not: a
+    /// near-idle tunnel "lost more than the budget" in every tick with a
+    /// retransmission (the evidence: 13 segments sent in a minute, one of
+    /// them again; 7 sent again for each one sent anew). At 1 % that is
+    /// 300 segments in a second (3.5 Mbit/s at an MSS of 1448), at 0.5 %
+    /// 600; the rules of a tick take the segments of the last second, whose
+    /// tick shares a CUBIC loss event or a cut of the probe still decides
+    /// alone (3 of 512 segments in the record `budget`).
+    fn enough(&self, share: f64, sent: u64) -> bool {
+        share * float(sent) >= float(self.p.cut_min0)
+    }
+
+    /// The tick lost more than the budget, as the step aside counts it (and
+    /// the daemon, which has fq pace a tunnel in a LAN for a while after):
+    /// `lall` (every segment sent again, less the D-SACKed ones) at least
+    /// cut_min, more than the budget's share of the tick's segments, on
+    /// enough data (`enough`) and from an in flight above the floor
+    /// (`above_floor`). law3 took any share over the budget: one segment of
+    /// one.
+    fn lost_now(&self, x: &TickIn, lall: u64) -> bool {
+        lall >= self.cut_min(Some(x.dt))
+            && x.sent_segs > 0
+            && float(lall) / float(x.sent_segs) > self.budget
+            && self.enough(self.budget, self.sent_1s())
+            && self.above_floor(self.f_pk_prev.max(x.inflight_pk))
+    }
+
+    /// W_hi was measured now: the time and the bandwidth of the seed.
+    fn measured(&mut self) {
+        self.edge_t = Some(self.t);
+        self.edge_bhat = self.bhat;
     }
 
     /// A window of at least win_rtts RTTs.
@@ -1033,7 +1132,7 @@ impl Law {
             // 28 ms): p_b x W made the cut 28 segments, and a CUBIC
             // device's loss events went on for 103 s. One window is what
             // is in flight.
-            wc = self.w.min(self.f_pk_prev.max(self.f).max(4.0 * self.mss));
+            wc = self.w.min(self.f_pk_prev.max(self.f).max(self.floor()));
         }
         let share = ceil(self.p_b() * wc / self.mss);
         self.cut_min(None).max(u64::try_from(share).unwrap_or(0))
@@ -1082,7 +1181,7 @@ impl Law {
         if let Some(knee) = self.w_knee {
             w = w.min(knee);
         }
-        w.max(4.0 * self.mss)
+        w.max(self.floor())
     }
 
     fn rand(&mut self) -> f64 {
@@ -1250,6 +1349,7 @@ impl Law {
                 self.w_hi_low = None;
             }
         }
+        self.measured();
         let mut reference = self.prev_hi.or(old);
         if prov {
             // No change against STARTUP's (no yield test, no spread).
@@ -1438,7 +1538,9 @@ impl Law {
     }
 
     /// The in flight at which a probe ended on loss, or none: the BPF cut
-    /// of this generation, or a tick with L >= cut_min and L / sent > p_b.
+    /// of this generation, or a tick with L >= cut_min and L / sent > p_b
+    /// on enough data (`enough`). Its callers set an edge from it only
+    /// above the floor (`above_floor`).
     fn probe_loss(&self, x: &TickIn, l: u64) -> Option<f64> {
         let mut hit = None;
         if x.cut_gen == Some(self.generation) && x.cut_inflight != 0.0 {
@@ -1446,8 +1548,9 @@ impl Law {
         } else if l >= self.cut_min(Some(x.dt))
             && x.sent_segs > 0
             && float(l) / float(x.sent_segs) > self.p_b()
+            && self.enough(self.p_b(), self.sent_1s())
         {
-            hit = Some(self.prev_pk(x).max(4.0 * self.mss));
+            hit = Some(self.prev_pk(x).max(self.floor()));
         }
         if let Some(h) = hit
             && self.cls == Class::Free
@@ -1654,6 +1757,11 @@ impl Law {
         while self.win1.front().is_some_and(|e| e.t <= t - lw) {
             self.win1.pop_front();
         }
+        self.sent1.push_back((t, x.sent_segs));
+        let sw = self.win(self.p.lo_win);
+        while self.sent1.front().is_some_and(|(at, _)| *at <= t - sw) {
+            self.sent1.pop_front();
+        }
         let cls = if x.free { Class::Free } else { Class::Cubic };
         if cls != self.cls {
             self.cls = cls;
@@ -1666,8 +1774,9 @@ impl Law {
         // measures only, so retrans_ctl stays 0 and a tunnel that stepped
         // aside would never act again (and a queue counts then without
         // connections at their allowance, see `need`).
+        self.lost = self.lost_now(x, x.retrans_all.saturating_sub(x.dsack_all));
         if self.p.step_aside {
-            self.need(x, x.retrans_all.saturating_sub(x.dsack_all), &mut ev);
+            self.need(x, &mut ev);
         }
         // The phases.
         let phase = self.phase;
@@ -1710,26 +1819,37 @@ impl Law {
     /// there. A law that stepped aside in a LAN acts again in no LAN from
     /// what is in flight, as on a queue: the loss of that tick was not
     /// paced, and sets no edge.
-    fn need(&mut self, x: &TickIn, l: u64, ev: &mut Vec<String>) {
+    ///
+    /// The loss is the tick's as `lost_now` counts it: at least cut_min
+    /// segments, on enough data, from an in flight above the floor; and a
+    /// queue counts only above the floor too. law3 took one segment sent
+    /// again of one sent anew for a loss over the budget: a tunnel in a LAN
+    /// that carried 13 segments in a minute acted again at once, its edge
+    /// 0.98 x 4 MSS and its window the floor, which capped the next
+    /// transfer. A window at the floor holds no sender lower than a few
+    /// segments in flight are anyway; it only caps those that come next.
+    fn need(&mut self, x: &TickIn, ev: &mut Vec<String>) {
         let p = &self.p;
-        let loss = x.sent_segs > 0 && float(l) / float(x.sent_segs) > self.budget;
-        let queue = match (self.rs, self.r_min) {
-            (Some(rs), Some(r_min)) => {
-                (!self.act || x.at_allow >= 0.5)
-                    && rs - r_min > p.queue_min.max(p.queue_frac * r_min)
-            }
-            _ => false,
-        };
-        if loss || queue || x.stay {
+        let f = self.f_pk_prev.max(x.inflight_pk);
+        let queue = self.above_floor(f)
+            && match (self.rs, self.r_min) {
+                (Some(rs), Some(r_min)) => {
+                    (!self.act || x.at_allow >= 0.5)
+                        && rs - r_min > p.queue_min.max(p.queue_frac * r_min)
+                }
+                _ => false,
+            };
+        if self.lost || queue || x.stay {
             self.need_t = self.t;
             if !self.act {
                 self.act = true;
                 ev.push("act".into());
-                let f = self.f_pk_prev.max(x.inflight_pk).max(4.0 * self.mss);
+                let f = f.max(self.floor());
                 self.w = f;
                 self.w_base = Some(f);
-                if loss && !x.stay {
+                if self.lost && !x.stay {
                     self.w_hi = Some(self.p.hi_factor * f);
+                    self.measured();
                 }
                 self.down(ev);
             }
@@ -1743,18 +1863,24 @@ impl Law {
 
     fn seeded(&mut self, x: &TickIn, r: f64, l: u64, ev: &mut Vec<String>) {
         if let Some(fl) = self.probe_loss(x, l) {
-            if !(x.pace_soon && self.cls == Class::Cubic) {
+            let unpaced = x.pace_soon && self.cls == Class::Cubic;
+            if !unpaced && self.above_floor(fl) {
                 self.set_edge(fl, ev);
                 self.down(ev);
                 return;
             }
             // As in STARTUP: a device's slow start before fq paces the
             // tunnel lost its bursts far below the edge (a seed from the
-            // speed test has no edge to hold W_hi at 0.85 of). No edge: the
-            // seed holds, from a new generation (the programs' cut of the
-            // old one caps the window no more), its hold from the next tick
-            // at the allowance without loss.
-            ev.push("SEEDED loss before pacing".into());
+            // speed test has no edge to hold W_hi at 0.85 of), and a loss
+            // at the floor is no edge either. No edge: the seed holds, from
+            // a new generation (the programs' cut of the old one caps the
+            // window no more), its hold from the next tick at the allowance
+            // without loss.
+            ev.push(if unpaced {
+                "SEEDED loss before pacing".into()
+            } else {
+                "SEEDED loss at the floor".into()
+            });
             self.set_gen();
             self.seed_since = None;
             return;
@@ -1797,7 +1923,7 @@ impl Law {
     /// it.
     fn startup_edge(&self, f_loss: f64) -> f64 {
         if self.cls == Class::Free && self.p.startup_free_div > 1.0 {
-            return (f_loss / self.p.startup_free_div).max(4.0 * self.mss);
+            return (f_loss / self.p.startup_free_div).max(self.floor());
         }
         f_loss
     }
@@ -1812,7 +1938,7 @@ impl Law {
         // bbr paces itself.
         let unpaced = x.pace_soon && self.cls == Class::Cubic;
         if let Some(fl) = self.probe_loss(x, l) {
-            if !unpaced {
+            if !unpaced && self.above_floor(fl) {
                 let f = self.startup_edge(fl);
                 self.set_edge(f, ev);
                 self.hi_prov = true;
@@ -1820,7 +1946,7 @@ impl Law {
                 self.down(ev);
                 return;
             }
-            self.startup_unpaced(ev);
+            self.startup_no_edge(unpaced, ev);
         } else if self.startup_loss(x, f_pk, unpaced, ev) {
             return;
         }
@@ -1832,11 +1958,16 @@ impl Law {
         self.w = self.w.max(g * f_pk);
     }
 
-    /// A loss of the cubic class's STARTUP before the pacing came: no edge;
+    /// A loss of STARTUP that sets no edge: the cubic class's before the
+    /// pacing came (`unpaced`), or one whose in flight was at the floor.
     /// STARTUP goes on from a new generation (the programs' cut of the old
     /// one caps the window no more), its count from 0.
-    fn startup_unpaced(&mut self, ev: &mut Vec<String>) {
-        ev.push("STARTUP loss before pacing".into());
+    fn startup_no_edge(&mut self, unpaced: bool, ev: &mut Vec<String>) {
+        ev.push(if unpaced {
+            "STARTUP loss before pacing".into()
+        } else {
+            "STARTUP loss at the floor".into()
+        });
         self.st_raw = 0;
         self.set_gen();
     }
@@ -1848,13 +1979,31 @@ impl Law {
         // here, so a CUBIC device past its slow start is below 0.8 x its
         // cap and its losses never count in retrans_ctl: STARTUP lasted
         // 18-100 s. Before the first edge there is nothing to protect from
-        // the background: every retransmission the box sends counts.
-        self.st_raw += x.retrans_all.saturating_sub(x.dsack_all);
+        // the background: every retransmission the box sends counts. But
+        // only in ticks whose peak in flight is above the floor: a tick at
+        // it (a tunnel that carries a few segments) begins the count anew.
+        // law3 added up what a near-idle tunnel sent again for as long as
+        // its STARTUP lasted (minutes, hours), and its edge was 0.98 x
+        // 4 MSS; and a transfer after it ended STARTUP in its first tick.
+        if self.above_floor(f_pk) {
+            self.st_raw += x.retrans_all.saturating_sub(x.dsack_all);
+        } else {
+            self.st_raw = 0;
+        }
         if self.st_raw < self.cut_segs() {
             return false;
         }
         if unpaced {
-            self.startup_unpaced(ev);
+            self.startup_no_edge(true, ev);
+            return false;
+        }
+        let f_loss = if self.cls == Class::Free {
+            self.prev_pk(x).max(f_pk)
+        } else {
+            self.prev_pk(x).max(x.inflight_pk / 2.0)
+        };
+        if !self.above_floor(f_loss) {
+            self.startup_no_edge(false, ev);
             return false;
         }
         ev.push("STARTUP loss".into());
@@ -1870,9 +2019,9 @@ impl Law {
         // tick, and 4 MSS where a law already running met it in a
         // transfer's first.)
         let f = if self.cls == Class::Free {
-            self.startup_edge(self.prev_pk(x).max(f_pk).max(4.0 * self.mss))
+            self.startup_edge(f_loss)
         } else {
-            self.prev_pk(x).max(x.inflight_pk / 2.0).max(4.0 * self.mss)
+            f_loss
         };
         self.set_edge(f, ev);
         self.hi_prov = true;
@@ -1881,10 +2030,23 @@ impl Law {
         true
     }
 
+    /// A probe that ended on loss at `fl` in flight: the edge from it where
+    /// that is above the floor (`above_floor`; a probe whose senders had a
+    /// few segments in flight found nothing), and DOWN from a new
+    /// generation either way (the programs' cut of the old one would cap
+    /// the window).
+    fn probe_end(&mut self, fl: f64, ev: &mut Vec<String>) {
+        if self.above_floor(fl) {
+            self.set_edge(fl, ev);
+        } else {
+            ev.push("probe loss at the floor".into());
+        }
+        self.down(ev);
+    }
+
     fn refill_tick(&mut self, x: &TickIn, l: u64, ev: &mut Vec<String>) {
         if let Some(fl) = self.probe_loss(x, l) {
-            self.set_edge(fl, ev);
-            self.down(ev);
+            self.probe_end(fl, ev);
             return;
         }
         let mut goal = self.p.refill_to * self.prev_hi.unwrap_or(self.w);
@@ -1958,8 +2120,7 @@ impl Law {
     #[allow(clippy::too_many_lines)]
     fn up(&mut self, x: &TickIn, r: f64, l: u64, f: f64, ev: &mut Vec<String>) {
         if let Some(fl) = self.probe_loss(x, l) {
-            self.set_edge(fl, ev);
-            self.down(ev);
+            self.probe_end(fl, ev);
             return;
         }
         // The early probe has no end without loss: it goes on as long as
@@ -1987,6 +2148,7 @@ impl Law {
             self.w_hi_low = None;
             self.hi_prov = false;
             self.last_was_loss = false;
+            self.measured();
             // A probe without loss disturbed no CUBIC sender: the next one
             // need not wait tau_rec; the free class's T0, at least 10 RTTs.
             self.interval = self
@@ -2055,9 +2217,11 @@ impl Law {
                 // and the cruise lost every few seconds. Not below
                 // STARTUP's edge in the early probe: senders that did not
                 // follow W (a CUBIC device still growing back after
-                // STARTUP's loss) lost on their way, not at the edge.
+                // STARTUP's loss) lost on their way, not at the edge. Nor
+                // from an in flight at the floor.
                 if let Some(fl) = truthy(self.first_loss_f())
                     && (!self.fast || self.p.hi_factor * fl > self.w_hi.unwrap_or(0.0))
+                    && self.above_floor(fl)
                 {
                     self.set_edge(fl, ev);
                     ev.push("edge from the stall".into());
@@ -2066,21 +2230,27 @@ impl Law {
                 }
             }
             if self.cls == Class::Free
-                && self.up_fmax > 0.0
+                && self.above_floor(self.up_fmax)
                 && float(self.up_rall)
                     >= float(self.p.cut_min0).max(self.budget * float(self.up_sent))
+                && self.enough(self.budget, self.up_sent)
             {
                 // The box's bbr stopped below W by itself and lost more
                 // than the budget on the way: its own in flight found the
                 // edge, and its losses never reached retrans_ctl (below 0.8
-                // x its cap a connection is not counted).
+                // x its cap a connection is not counted). Where UP carried
+                // enough segments for that share, from above the floor: a
+                // near-idle box's keepalives and what it sent again brought
+                // the edge down to 0.98 x their in flight in two probes.
                 let fmax = self.up_fmax;
                 self.set_edge(fmax, ev);
                 ev.push("edge from the lossy stall".into());
                 self.down(ev);
                 return;
             }
-            if self.up_fmax > self.w_hi.unwrap_or(0.0) {
+            // Neither from what senders with a few segments in flight
+            // reached (above the floor only).
+            if self.up_fmax > self.w_hi.unwrap_or(0.0) && self.above_floor(self.up_fmax) {
                 // The senders reached up_fmax without loss: keep it as the
                 // edge (a bbr that paces itself below the cap never let UP
                 // reach up_end, and W stayed at the seed: 93 % of the line).
@@ -2088,17 +2258,19 @@ impl Law {
                 self.w_hi_low = None;
                 self.hi_prov = false;
                 self.last_was_loss = false;
+                self.measured();
                 ev.push("edge raised to the stall".into());
-            } else if self.hi_prov && self.cls == Class::Free && self.up_fmax > 0.0 {
+            } else if self.hi_prov && self.cls == Class::Free && self.above_floor(self.up_fmax) {
                 // The box's bbr stopped below STARTUP's provisional W_hi by
                 // itself and filled nothing above up_fmax: that is the first
                 // measured value (the cruise at 0.98 x STARTUP's never bound
                 // bbr, whose own probes lost 0.7 %). A CUBIC device that
                 // stalls is still growing back after a cut: not its edge.
-                self.w_hi = Some(self.up_fmax.max(4.0 * self.mss));
+                self.w_hi = Some(self.up_fmax);
                 self.w_hi_low = None;
                 self.hi_prov = false;
                 self.last_was_loss = false;
+                self.measured();
                 ev.push("STARTUP's edge replaced by the stall".into());
             }
             self.down(ev);
@@ -2176,6 +2348,11 @@ impl Law {
             let l_lo: u64 = lo.iter().map(|e| e.l).sum();
             let s_lo: u64 = lo.iter().map(|e| e.sent).sum();
             let full_lo = i64::try_from(lo.len()).unwrap_or(i64::MAX) >= n_full;
+            let fm = if lo.is_empty() {
+                0.0
+            } else {
+                psum(lo.iter().map(|e| e.f)) / float(lo.len() as u64)
+            };
             if comp_lo {
                 // In the competition mode and its test every loss event of
                 // the cruise lowers W_lo, as BBRv3's inflight_lo: beside an
@@ -2189,13 +2366,15 @@ impl Law {
                 && s_lo > 0
                 && float(l_lo) / float(s_lo) > self.budget
                 && self.kt.is_none()
+                && self.enough(self.budget, s_lo)
+                && self.above_floor(fm)
             {
-                let n = float(lo.len() as u64);
-                let fm = psum(lo.iter().map(|e| e.f)) / n;
                 // The box's own bbr sets its in flight itself (below W): a
                 // loss share over the budget sets W_lo from it whether the
                 // senders filled W or not (it lost 1.8 % at 0.79 W, and W
-                // never bound it).
+                // never bound it). On enough data, and from above the floor
+                // (a few segments in flight are no bound: see `enough`,
+                // `above_floor`).
                 self.w_lo = self.w_lo.min((1.0 - self.h()) * self.p.hi_factor * fm);
                 self.comp_mark(ev, Some(self.p.hi_factor * fm));
                 ev.push("W_lo".into());
@@ -2213,9 +2392,10 @@ impl Law {
                     if !self.hi_prov {
                         new = new.max(self.p.hi_floor * w_hi);
                     }
-                    self.w_hi = Some(new.max(4.0 * self.mss));
+                    self.w_hi = Some(new.max(self.floor()));
                     self.w_hi_low = None;
                     self.hi_prov = false;
+                    self.measured();
                     ev.push("edge from W_lo".into());
                 }
                 let target = self.target();
@@ -2254,12 +2434,15 @@ impl Law {
         // more than the budget in all it probes all the same (unlike law3):
         // UP's lossy stall sets the edge from bbr's own peak, and W binds
         // it from then on. W_lo stays with the controlled losses (L-F1:
-        // the background never moves it).
+        // the background never moves it). On enough data: the keepalives
+        // of a near-idle box and what it sent again started a probe every
+        // 2.5 s.
         let lossy = self.cls == Class::Free
             && full
             && s1 > 0
             && float(l1) / float(s1) <= self.budget
-            && float(w1.iter().map(|e| e.lall).sum::<u64>()) / float(s1) > self.budget;
+            && float(w1.iter().map(|e| e.lall).sum::<u64>()) / float(s1) > self.budget
+            && self.enough(self.budget, s1);
         if t >= self.next_probe() && (x.at_allow >= 0.5 || lossy) && self.kt.is_none() {
             self.refill(ev);
         }
@@ -2493,6 +2676,7 @@ impl Law {
             phase: self.phase,
             generation: self.generation,
             act: self.act,
+            lost: self.lost,
             cut_segs: self.cut_segs(),
             retrans_at_gen: self.cut_base(),
             h_cut: (1.0 - self.h()) * p.hi_factor,

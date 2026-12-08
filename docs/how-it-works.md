@@ -751,9 +751,12 @@ user space; the end points keep their TCP.
   trip grows without loss (a queue in front of the line), knee tests
   step the window back as long as the rate holds.
 * **The start**: a tunnel's law starts with its first connection: at the
-  last edge of the tunnel less the headroom where that is under an hour
-  old (the edges are kept in `pacer.json` in the state directory, over a
-  restart of the daemon), else at 0.9 × the rate of the last speed test
+  last edge of the tunnel less the headroom where a law measured that
+  edge less than an hour ago (the edges are kept in `pacer.json` in the
+  state directory, over a restart of the daemon, with the time they were
+  measured; an edge of 4 segments or less, or one measured while the
+  tunnel delivered less than a segment per 100 ms, is none), else at
+  0.9 × the rate of the last speed test
   with the peer × the round trip of the probes, else at 32 segments,
   doubled every round trip until a loss over the budget. A slow start
   sees its loss about a round after the line began to drop, with up to
@@ -807,6 +810,20 @@ user space; the end points keep their TCP.
   acts as long as it runs: its fq stays, and the next transfer leaves
   paced, under the window the law kept, not in bursts that a small
   buffer on the way drops far below the edge.
+* **A few segments**: a loss counts as more than the budget only where
+  it rests on enough segments: those the tunnel sent in the last second
+  (or in the stretch the loss is a share of) hold three segments of the
+  budget at least (300 at 1 %, about 3.5 Mbit/s), and the loss of a
+  single 100 ms is three segments at least. An edge, a lower bound, the
+  end of a start and a return from stepping aside need more than
+  4 segments in flight (the least window, below which the window never
+  goes). A near-idle tunnel (keepalives, a connection that retries into
+  a dead host and sends its segment again and again) loses "more than the
+  budget" in every 100 ms in which it sends anything again: its edge
+  would be 0.98 × 4 segments, its window the least one, and a tunnel in
+  a LAN that stepped aside would act again at that window and cap the
+  next transfer. Such a tunnel keeps the edge it has, its start sets
+  none, and a tunnel in a LAN stays aside.
 * **fq**: the daemon asks for wanderlan's fq on a tunnel while its law
   acts: from its first connection on, so that a slow start through the
   tunnel leaves paced instead of in bursts that overflow a small buffer

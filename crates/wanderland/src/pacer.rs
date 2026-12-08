@@ -172,8 +172,18 @@ struct Seed {
     w_hi: f64,
     /// The bandwidth then (bytes/s).
     bhat: f64,
-    /// When (s since 1970).
+    /// When the law measured it (s since 1970; older versions wrote the
+    /// time of each save, so that a seed never aged out).
     t: f64,
+}
+
+impl Seed {
+    /// It is worth a start at `mss` ([`Law::seed_ok`]): older versions
+    /// also kept the edge of a near-idle tunnel (0.98 x 4 MSS, at a
+    /// bandwidth of 0 or a few bytes per second).
+    fn usable(&self, mss: u32, params: &Params) -> bool {
+        Law::seed_ok(params, f64::from(mss), self.w_hi, self.bhat)
+    }
 }
 
 /// The seeds of the tunnels in `path`, by interface (none where it cannot
@@ -475,7 +485,7 @@ impl Core {
             }
         }
         for (device, (network, spec)) in wanted {
-            let seed = self.seeds.get(device).copied();
+            let seed = self.seed_of(device, spec.mss);
             match self.tunnels.get_mut(device) {
                 Some(tunnel) if tunnel.spec.ifindex == spec.ifindex => {
                     tunnel.spec = spec.clone();
@@ -503,6 +513,17 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// The seed kept for `device` where it is worth a start at `mss`; one
+    /// that is not goes (from the file too, at its next write).
+    fn seed_of(&mut self, device: &str, mss: u32) -> Option<Seed> {
+        let seed = self.seeds.get(device).copied()?;
+        if seed.usable(mss, &self.params) {
+            return Some(seed);
+        }
+        self.seeds.remove(device);
+        None
     }
 
     /// The seed of the law of `tunnel` (interface `device`), for its next
@@ -1038,16 +1059,16 @@ impl Tunnel {
         }
     }
 
-    /// The seed for its next law: the edge of its law now, else the one
-    /// kept.
+    /// The seed for its next law: the edge its law measured, from when it
+    /// measured it (its age on the law's clock), else the one kept.
     fn seed(&self) -> Option<Seed> {
         self.law
             .as_ref()
             .and_then(Law::seed)
-            .map(|(w_hi, bhat)| Seed {
+            .map(|(w_hi, bhat, age)| Seed {
                 w_hi,
                 bhat,
-                t: unix_now(),
+                t: unix_now() - age,
             })
             .or(self.seed)
     }
@@ -1103,7 +1124,7 @@ impl Tunnel {
         if let Some(e) = &estimates {
             let soon = self.pace_soon(e, now);
             self.decide(e, params, soon);
-            self.note_loss(e, now);
+            self.note_loss(now);
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let aside_ns = (params.aside_after * 1e9) as u64;
@@ -1184,15 +1205,13 @@ impl Tunnel {
         }
     }
 
-    /// A tick `e` at `now` that lost more than the budget: every segment
-    /// sent again less those reported twice, as the law's step aside counts.
-    #[allow(clippy::cast_precision_loss)]
-    fn note_loss(&mut self, e: &Estimates, now: u64) {
-        let lost = e.retrans.saturating_sub(e.dsack) as f64;
-        if let Some(budget) = budget_share(self.spec.budget)
-            && e.sent_segs > 0
-            && lost > budget * e.sent_segs as f64
-        {
+    /// The law's tick at `now` lost more than the budget, as its step aside
+    /// counts it ([`TickOut::lost`]: every segment sent again less those
+    /// reported twice, at least cut_min of them, on enough data, from an in
+    /// flight above the floor). A share of one segment sent again of one
+    /// sent anew had a near-idle tunnel in a LAN paced for 10 min.
+    fn note_loss(&mut self, now: u64) {
+        if self.out.as_ref().is_some_and(|o| o.lost) {
             self.lost_at = Some(now);
         }
     }
@@ -2022,6 +2041,8 @@ mod tests {
     /// until a tick loses more than the budget, then it asks for fq;
     /// without loss over the budget or a queue it measures only, and its
     /// fq goes; the next loss over the budget makes it act again, with fq.
+    /// (The loss of a tick counts once the transfer sent enough for its
+    /// share: 300 segments in the last second at 1 %, here half a second.)
     #[test]
     fn a_tunnel_without_loss_steps_aside() {
         let maps = Arc::new(FakeMaps::default());
@@ -2036,7 +2057,7 @@ mod tests {
             &mut sim,
             &mut step,
             device,
-            2,
+            5,
             &in_a_lan(0),
         );
         assert_eq!(maps.ctl(IF).unwrap().flags & CF_ON, CF_ON);
@@ -2067,6 +2088,80 @@ mod tests {
         assert!(!wished());
         let status = &core.status()[device];
         assert_eq!(status.why_not.as_deref(), Some(WHY_ASIDE));
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            1,
+            &in_a_lan(5),
+        );
+        assert_eq!(maps.ctl(IF).unwrap().flags & CF_ON, CF_ON);
+        assert!(wished());
+    }
+
+    /// A tunnel in a LAN whose law stepped aside, and that then carries a
+    /// few segments for 10 s (a keepalive at 0.7 ms, one segment of them
+    /// sent again and D-SACKed later; three at once): none of it is a loss
+    /// over the budget. The law stays aside: no window, no fq. Before, the
+    /// first one (one segment sent again with one sent anew) made it act
+    /// at a window of 4 MSS ("act, DOWN, CRUISE (W 5384, edge 5276)" at an
+    /// MSS of 1346), which capped the next transfer. A transfer's loss over
+    /// the budget brings it back.
+    #[test]
+    fn a_near_idle_tunnel_in_a_lan_stays_aside() {
+        let maps = Arc::new(FakeMaps::default());
+        let device = "v1idle";
+        let mut core = core(&maps, &[tunnel(device, IF)]);
+        core.params.aside_after = 5.0;
+        let (mut sim, mut step) = (Sim::default(), 0);
+        let wished = || pacer_fq::wanted().contains_key(device);
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            60,
+            &in_a_lan(0),
+        );
+        assert_eq!(maps.ctl(IF).unwrap().flags, CF_MEASURE);
+        // `sent` segments sent anew in a tick, `retrans` sent again, `dsack`
+        // of them reported twice; one segment in flight.
+        let few = |sent: u64, retrans: u64, dsack: u64| Traffic {
+            delivered: 60 * sent,
+            sent_segs: sent,
+            retrans,
+            dsack,
+            rtts: vec![0.0007],
+            fl: vec![1448],
+            act: 1,
+            ..Traffic::default()
+        };
+        for k in 0..100 {
+            let traffic = match k % 20 {
+                0 => few(1, 1, 0),
+                3 => few(0, 0, 1),
+                10 => few(2, 3, 0),
+                _ => few(0, 0, 0),
+            };
+            run(&mut core, &maps, &mut sim, &mut step, device, 1, &traffic);
+            let ctl = maps.ctl(IF).unwrap();
+            assert_eq!((ctl.flags, ctl.phase), (CF_MEASURE, PH_MEASURE), "tick {k}");
+            assert!(!wished(), "tick {k}");
+        }
+        assert_eq!(core.status()[device].why_not.as_deref(), Some(WHY_ASIDE));
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            4,
+            &in_a_lan(0),
+        );
+        assert_eq!(maps.ctl(IF).unwrap().flags, CF_MEASURE);
         run(
             &mut core,
             &maps,
@@ -2230,6 +2325,7 @@ mod tests {
             phase,
             generation: 1,
             act: true,
+            lost: false,
             cut_segs: 0,
             retrans_at_gen: 0,
             h_cut: 0.0,
@@ -2577,6 +2673,115 @@ mod tests {
         written(&core);
         assert_eq!(read_seeds(&path), seeds);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The seed of a tunnel is the edge its law measured, from when it
+    /// measured it: an hour and a minute without traffic later it is too
+    /// old, and the law of the tunnel made anew starts in STARTUP. Before,
+    /// each save stamped it with its own time (every 5 min while the law
+    /// ran), and no edge ever aged out.
+    #[test]
+    fn a_seed_ages_from_its_edge() {
+        let maps = Arc::new(FakeMaps::default());
+        let device = "v1seed";
+        let mut core = core(&maps, &[tunnel(device, IF)]);
+        let (mut sim, mut step) = (Sim::default(), 0);
+        // A transfer in a LAN whose slow start loses: STARTUP's edge.
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            5,
+            &in_a_lan(0),
+        );
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            1,
+            &in_a_lan(20),
+        );
+        let o = core.tunnels[device].out.clone().unwrap();
+        assert_eq!(o.phase, law::Phase::Down, "{:?}", o.events);
+        let seed = core.tunnels[device].seed().expect("a seed");
+        assert!((unix_now() - seed.t).abs() < 1.0, "t {}", seed.t);
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            36_600,
+            &Traffic::default(),
+        );
+        let seed = core.tunnels[device].seed().expect("a seed");
+        let age = unix_now() - seed.t;
+        assert!(age >= 3600.0, "{age} s old");
+        let anew = tunnel(device, IF + 1);
+        core.follow(&BTreeMap::from([("default".to_string(), vec![anew])]));
+        let mut sim = Sim::default();
+        for _ in 0..2 {
+            let epoch = core.tunnels[device].epoch;
+            maps.put_stat(IF + 1, &sim.tick(epoch, &in_a_lan(0)));
+            core.tick(at(step), 0);
+            step += 1;
+        }
+        let o = core.tunnels[device].out.clone().unwrap();
+        assert_eq!(o.phase, law::Phase::Startup, "{:?}", o.events);
+    }
+
+    /// A seed that older versions kept of a near-idle tunnel (its edge
+    /// 0.98 x 4 MSS at an MSS of 1346, its bandwidth 0 or 52 bytes per
+    /// second, as the daemon showed them) is none: the law starts in
+    /// STARTUP, not SEEDED at the floor, and the seed goes from the file.
+    /// One of a transfer is kept.
+    #[test]
+    fn a_seed_of_a_near_idle_tunnel_is_none() {
+        let maps = Arc::new(FakeMaps::default());
+        let device = "v1floor";
+        for (w_hi, bhat, kept) in [
+            (5276.32, 0.0, false),
+            (5276.32, 51.99, false),
+            (250_000.0, 51.99, false),
+            (250_000.0, 1.25e6, true),
+        ] {
+            let mut core = Core::new(maps.clone(), || "cubic".to_string());
+            let seed = Seed {
+                w_hi,
+                bhat,
+                t: unix_now() - 60.0,
+            };
+            core.seeds = BTreeMap::from([(device.to_string(), seed)]);
+            let spec = PacerTunnel {
+                mss: 1346,
+                ..tunnel(device, IF)
+            };
+            core.follow(&BTreeMap::from([("default".to_string(), vec![spec])]));
+            assert_eq!(core.tunnels[device].seed.is_some(), kept, "{seed:?}");
+            assert_eq!(core.seeds.contains_key(device), kept, "{seed:?}");
+            let mut sim = Sim::default();
+            let mut step = 0;
+            run(
+                &mut core,
+                &maps,
+                &mut sim,
+                &mut step,
+                device,
+                2,
+                &in_a_lan(0),
+            );
+            let o = core.tunnels[device].out.clone().unwrap();
+            let want = if kept {
+                law::Phase::Seeded
+            } else {
+                law::Phase::Startup
+            };
+            assert_eq!(o.phase, want, "{seed:?}: {:?}", o.events);
+        }
     }
 
     /// A map that fails: the status notes why, the thread goes on, the

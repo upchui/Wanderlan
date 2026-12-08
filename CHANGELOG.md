@@ -507,8 +507,11 @@ is 1.2.x.
   losses of its start had held it at about a quarter of the line until
   the old class's probe).
   The law starts with the first connection, from the last edge of the
-  tunnel where that is under an hour old (kept in `pacer.json` in the
-  state directory over a restart), else from the last speed test with
+  tunnel where a law measured it less than an hour ago (kept in
+  `pacer.json` in the state directory over a restart, with the time it
+  was measured: each save had stamped it anew, and no edge aged out; one
+  of 4 segments or less, or measured while the tunnel delivered less than
+  a segment per 100 ms, is none), else from the last speed test with
   the peer, else from 32 segments, doubled every round trip; where that
   loses, the edge is at least half the peak in flight of the tick that
   lost, and where only the box's own BBR sends half what was in flight at
@@ -526,6 +529,15 @@ is 1.2.x.
   window ACKs that cover several segments (a receiver's GRO, a line that
   delivers in slots) kept the in flight measured at them below the test,
   and no probe grew it.
+- A handful of segments moves nothing: a loss counts as more than the
+  budget only where the segments it is a share of hold three of the
+  budget at least (those of the last second: 300 at 1 %), and the loss of
+  a single 100 ms is three segments at least; an edge, a lower bound, the
+  end of a start and a return from stepping aside need more than
+  4 segments in flight. A near-idle tunnel (keepalives, a connection that
+  retries into a dead host) got the edge 0.98 × 4 segments from one
+  segment sent again, kept it as its seed, and a tunnel in a LAN that had
+  stepped aside acted again at that window and capped the next transfer.
 - The loss budget steers: `auto` (1 %), `"0.1%"` to `"10%"`, or `off`:
   the tunnel is only measured. A tunnel in a LAN (the least round trip
   of its probes and its TCP under 2 ms) without loss over its budget and
