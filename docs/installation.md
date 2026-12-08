@@ -95,8 +95,14 @@ unless it has one of its own) and the two ports after the tunnel port
   not let them in. A firewall of IPv4 alone that drops by default in
   INPUT drops them too: the handshakes work, but the tunnel carries
   nothing. For example `iifname "wlg*" accept` in nftables, `iptables -A
-  INPUT -i wlg+ -j ACCEPT`, `ufw allow in on wlgx`. The tunnels
-  themselves (`vx*`) are ports of the bridge and see no input chain.
+  INPUT -i wlg+ -j ACCEPT`, `ufw allow in on wlg+`: by the prefix, as a
+  tunnel with lanes takes in on its lane devices too (`wlgx1` to
+  `wlgx3`). A strict reverse path check of the firewall (nftables `fib
+  saddr . iif oif missing drop`, iptables `-m rpfilter`, NixOS
+  `checkReversePath = true`) must let in `wlg*` too, or be loose: what a
+  lane decrypts comes from the peer's inner address, which is routed
+  through `wlgx`. The tunnels themselves (`vx*`) are ports of the bridge
+  and see no input chain.
 * No WireGuard handshake with a peer that answers the probes:
   `wanderlan status` and the log name the port after 30 s (`no WireGuard
   handshake with "hq" 30 s after it was set, though its control port

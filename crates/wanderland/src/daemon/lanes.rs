@@ -97,19 +97,43 @@ impl Controller {
         }
     }
 
-    /// How many lanes this box can build for its tunnel to `peer`: the
-    /// box's cap, one while a failure rule pauses the lanes of the tunnel.
-    pub(super) fn tunnel_lane_cap(&self, peer: SiteId, now: Instant) -> LaneCap {
-        match self.lane_paused.get(&peer) {
-            Some((until, why)) if *until > now => LaneCap {
+    /// How many lanes this box can build for its tunnel to `peer`, where
+    /// it has the part `role`: the box's cap, one while a failure rule
+    /// pauses the lanes of the tunnel, and one at the lane server where
+    /// connection tracking takes the packets of its WireGuard port
+    /// (`skip_conntrack = "off"`): the kernel's NAT drops the socket the
+    /// lane server's program chose for a tracked packet (its check that
+    /// early demux found the right one takes the reply's port for the
+    /// socket's, and an unconnected socket has none), and UDP hands it to
+    /// lane 0.
+    pub(super) fn tunnel_lane_cap(&self, peer: SiteId, role: lanes::Role, now: Instant) -> LaneCap {
+        if let Some((until, why)) = self.lane_paused.get(&peer)
+            && *until > now
+        {
+            return LaneCap {
                 n: 1,
                 fewer: Some(format!(
                     "lanes off for {} min more: {why}",
                     until.saturating_duration_since(now).as_secs().div_ceil(60)
                 )),
-            },
-            _ => self.lane_cap(),
+            };
         }
+        if role == lanes::Role::Server
+            && self.runtime.conntrack
+            && self
+                .config
+                .as_ref()
+                .is_some_and(|c| c.local.skip_conntrack == config::ConntrackSkip::Off)
+        {
+            return LaneCap {
+                n: 1,
+                fewer: Some(
+                    "skip_conntrack is off and this site is the lane server: the kernel's NAT would hand the lanes' packets to lane 0"
+                        .to_string(),
+                ),
+            };
+        }
+        self.lane_cap()
     }
 
     /// What is set here for the tunnel to `peer` (`None`: nothing, follow
@@ -177,7 +201,8 @@ impl Controller {
             .into_iter()
             .filter(|t| cfg.network.tunnel_encrypted(cfg.self_id(), t.peer.id))
             .map(|t| {
-                let cap = self.tunnel_lane_cap(t.peer.id, now);
+                let role = lanes::role(t.kind, cfg.self_id(), t.peer.id);
+                let cap = self.tunnel_lane_cap(t.peer.id, role, now);
                 (
                     t.peer.id,
                     LaneOffer::new(self.lane_setting(t.peer.id), cap.n),
@@ -281,7 +306,7 @@ impl Controller {
             .kind;
         let role = lanes::role(kind, cfg.self_id(), peer);
         let wanted = set.unwrap_or_else(|| theirs.map_or(1, |t| t.n));
-        let cap = self.tunnel_lane_cap(peer, Instant::now());
+        let cap = self.tunnel_lane_cap(peer, role, Instant::now());
         let lanes = spec
             .lanes
             .iter()
@@ -344,6 +369,17 @@ impl Controller {
     ) {
         let now = Instant::now();
         let mut again = self.gro_list_seen(links);
+        // A lane device just made took its reverse path filtering from
+        // `default` when the reconcile read it, and udev may set its own
+        // right after (`net.ipv4.conf.*.rp_filter`): the lanes deliver as
+        // the filtering now says.
+        let strict = wanderlan_core::sys::lanes::rp_strict(std::path::Path::new(
+            wanderlan_core::sys::breakout::SYSCTL_ROOT,
+        ));
+        if strict != self.runtime.lanes_rp_strict {
+            self.runtime.lanes_rp_strict = strict;
+            again = true;
+        }
         // A failed lane is tried again after its pause.
         if self
             .lane_failure

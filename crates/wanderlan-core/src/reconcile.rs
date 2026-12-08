@@ -701,7 +701,13 @@ impl fmt::Display for Change {
                     let guards: Vec<String> = table
                         .guards
                         .iter()
-                        .map(|g| format!("UDP {} only from {}", g.port, g.dev))
+                        .map(|g| {
+                            let devs: Vec<&str> = std::iter::once(&g.dev)
+                                .chain(&g.lanes)
+                                .map(String::as_str)
+                                .collect();
+                            format!("UDP {} only from {}", g.port, devs.join(", "))
+                        })
                         .collect();
                     let notrack: BTreeSet<u16> =
                         table.notrack.union(&table.notrack6).copied().collect();
@@ -1571,7 +1577,9 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
 /// waits until every lane device that carries it is there, so its lanes
 /// are made right after it); then, as of a device without lanes, the
 /// network's device up with its address and routes, and the lane devices
-/// up (they have no address and no route).
+/// up, those that deliver where they decrypt ([`crate::desired::WgLaneSpec::local`]) with
+/// the network's address, the others without (no lane device has a
+/// route).
 fn wireguard_with_lanes(
     spec: &WgSpec,
     actual: &Actual,
@@ -1666,6 +1674,25 @@ fn wireguard_with_lanes(
                     reason: None,
                 });
             }
+            // The network's address where it delivers what it decrypts
+            // itself (reverse path filtering), no other.
+            let local = spec.lanes.iter().any(|l| l.name == name && l.local);
+            if local && !device.addresses.contains(&spec.address) {
+                lane_ups.push(Change::AddInnerAddress {
+                    name: own(),
+                    address: spec.address,
+                });
+            }
+            for address in device
+                .addresses
+                .iter()
+                .filter(|a| is_inner_address(a) && !(local && **a == spec.address))
+            {
+                lane_ups.push(Change::DelInnerAddress {
+                    name: own(),
+                    address: *address,
+                });
+            }
         } else {
             // Up, the address and the routes as without lanes (the peers
             // are left out there: they are above and in the burst).
@@ -1740,7 +1767,9 @@ fn lanes_of(change: &Change) -> Vec<(char, u8)> {
         | Change::SetWgPeers { name, .. }
         | Change::SetAlias { name, .. }
         | Change::SetMtu { name, .. }
-        | Change::SetUp { name, .. } => lane_of_name(name).into_iter().collect(),
+        | Change::SetUp { name, .. }
+        | Change::AddInnerAddress { name, .. }
+        | Change::DelInnerAddress { name, .. } => lane_of_name(name).into_iter().collect(),
         Change::AddWgPeers { peers }
             if peers.iter().all(|(dev, _)| lane_of_name(dev).is_some()) =>
         {
@@ -2355,12 +2384,12 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
     let is_wireguard = |c: &Change| match c {
         Change::CreateWireguard { name, .. }
         | Change::SetWireguard { name, .. }
-        | Change::SetWgPeers { name, .. } => !is_lane_name(name),
-        Change::AddWgPeers { .. }
-        | Change::AddInnerAddress { .. }
-        | Change::DelInnerAddress { .. }
-        | Change::AddInnerRoute { .. }
-        | Change::DelInnerRoute { .. } => true,
+        | Change::SetWgPeers { name, .. }
+        | Change::AddInnerAddress { name, .. }
+        | Change::DelInnerAddress { name, .. } => !is_lane_name(name),
+        Change::AddWgPeers { .. } | Change::AddInnerRoute { .. } | Change::DelInnerRoute { .. } => {
+            true
+        }
         Change::SetUp { name, up: true, .. } => {
             is_wireguard_name(name) || encrypted.contains(name.as_str())
         }

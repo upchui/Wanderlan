@@ -7,7 +7,7 @@
 //! | Block | Hook | Does |
 //! |---|---|---|
 //! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: room per lane, less a step per new flow), and redirects it to that lane's device |
-//! | [`emit_to_base`] | ingress of `wlg<t>L` | redirects everything to the ingress of `wlg<t>`: firewalls, the guard and the bridge see one device |
+//! | [`emit_to_base`] | ingress of `wlg<t>L`, only under strict reverse path filtering ([`rp_strict`]) | redirects everything to the ingress of `wlg<t>`, where the source address of the peer has its route |
 //! | [`emit_ingress`] (mux, trials, pings) | ingress of every uplink, lane server | a marked WireGuard message to its WireGuard port: the mark cleared, the packet handed to the socket of its lane's device (`bpf_sk_assign`; it keeps its ports, so the host's firewall sees only the WireGuard port); a trial packet counted ([`TRIAL_MAP`]) and dropped; a ping with an armed token reflected as a pong |
 //! | [`emit_ingress`] (unmark) | ingress of every uplink, lane client | a reply from the server's WireGuard port to a lane's port on the wire: its ports back to what the lane device's peer expects (the server's lane device, the lane's own port) |
 //! | [`emit_egress`] (mark) | egress of every uplink, lane client | a packet of a lane device to the server: source port the lane's port on the wire, destination the server's WireGuard port, the lane in reserved byte 1 of the WireGuard header |
@@ -640,7 +640,13 @@ fn update_with(a: &mut Asm, map: i32, key: i16, value: i16) {
 }
 
 /// The program of the ingress of a lane device: everything to the ingress
-/// of the network's device (`base`, its ifindex).
+/// of the network's device (`base`, its ifindex). Only where strict
+/// reverse path filtering would drop what the lane decrypts where it comes
+/// in ([`rp_strict`]); elsewhere the lane device hands it on itself, in the
+/// order WireGuard delivers it. The redirect puts each packet into the
+/// backlog of the CPU at hand, and WireGuard's delivery of a peer moves
+/// between CPUs: the segments of a connection overtake each other (on a
+/// real line 20 to 110 late ones in 8 s).
 pub(super) fn emit_to_base(a: &mut Asm, base: u32) {
     a.movi(R1, i32::try_from(base).unwrap_or(0));
     a.movi(R2, BPF_F_INGRESS);
@@ -1178,6 +1184,34 @@ pub fn kernel_maps() -> Result<Arc<LaneMaps>, String> {
     static MAPS: OnceLock<Result<Arc<LaneMaps>, String>> = OnceLock::new();
     MAPS.get_or_init(|| LaneMaps::create().map(Arc::new))
         .clone()
+}
+
+/// Whether strict reverse path filtering (`rp_filter` 1) holds for a lane
+/// device of the box: the kernel takes the larger of `all` and the
+/// device's own value (that of `default` for a device still to come: `all`
+/// at 2, loose, outweighs a device at 1, and `all` at 1 a device at 0), and
+/// a strict check drops what a lane decrypts where it comes in (its
+/// source, the inner address of the peer, is routed through the network's
+/// device; a loose one lets it in, as the lane device has an address,
+/// [`crate::desired::WgLaneSpec::local`]). `root`: the sysctls below `net`
+/// ([`super::breakout::SYSCTL_ROOT`]).
+pub fn rp_strict(root: &std::path::Path) -> bool {
+    let conf = root.join("ipv4/conf");
+    let level = |dev: &str| {
+        std::fs::read_to_string(conf.join(dev).join("rp_filter"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+    };
+    let all = level("all");
+    let mut devices = vec!["default".to_string()];
+    if let Ok(dir) = std::fs::read_dir(&conf) {
+        devices.extend(
+            dir.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|n| crate::topology::lane_of_name(n).is_some()),
+        );
+    }
+    devices.iter().any(|d| all.max(level(d)) == 1)
 }
 
 #[cfg(test)]

@@ -41,7 +41,7 @@
   or udp port 51823`. An encrypted tunnel with handshakes that carries
   nothing: the firewall of a box drops what comes in at `wlg*` (the VXLAN
   packets inside, IPv4 to the tunnel port + 2; `tcpdump -ni wlgx` shows
-  them arrive); it must accept them (see [Firewall and port
+  them arrive, with lanes also `wlgx1` and so on); it must accept them (see [Firewall and port
   forwarding](installation.md#firewall-and-port-forwarding)).
 * <a id="no-handshake"></a>**"no WireGuard handshake with "hq" 45 s
   after it was set, though its control port answers: is UDP 51823

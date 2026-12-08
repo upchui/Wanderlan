@@ -218,8 +218,10 @@ impl WgSpec {
 
 /// A lane device of a network ([`crate::lanes`]): one more WireGuard device
 /// with the network's key, a port of its own on the box, and a peer for
-/// each tunnel that has the lane. It has no address and no route: what it
-/// decrypts goes on as if it came out of the network's device.
+/// each tunnel that has the lane. It has no route: what it decrypts goes
+/// to the inner port where it comes in (with the network's address on
+/// it), or as if it came out of the network's device (without)
+/// ([`Self::local`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgLaneSpec {
     /// The lane, 1 to [`crate::lanes::LANES_MAX`] − 1.
@@ -229,6 +231,22 @@ pub struct WgLaneSpec {
     /// The UDP port it listens on and sends from on the box
     /// ([`crate::config::lane_port_for`]).
     pub listen_port: u16,
+    /// What it decrypts is taken where it comes in, in the order WireGuard
+    /// delivers it (the guard of the inner port lets it in, [`Guard`]). It
+    /// then carries the inner address of the network's device
+    /// ([`WgSpec::address`]): loose reverse path filtering drops what comes
+    /// in on a device without an IPv4 address unless the route back to its
+    /// source leaves there, and the route to the peer's inner address
+    /// leaves through the network's device. Where strict reverse path
+    /// filtering holds
+    /// ([`Runtime::lanes_rp_strict`]) the kernel would drop it there (the
+    /// inner address of the peer is routed through the network's device),
+    /// so it goes to the ingress of that device instead
+    /// ([`crate::sys::lanes::emit_to_base`]): a redirect, which hands each
+    /// packet to the backlog of the CPU that decrypted it last, and lets a
+    /// connection's segments overtake each other where WireGuard's
+    /// delivery moves between CPUs.
+    pub local: bool,
     /// Its peers: the tunnels with this lane, with the preshared key of
     /// the lane ([`crate::lanes::lane_psk`]); at the lane client where the
     /// lane server's device of the lane is (its port on the server's box,
@@ -351,7 +369,9 @@ impl Desired {
     }
 
     /// The same without the WireGuard lanes `from` and above of the
-    /// network with `tag` (`1`: none): where a lane failed.
+    /// network with `tag` (`1`: none): where a lane failed. The guard of
+    /// its inner port no longer lets them in (a link of another program
+    /// may have the name of one).
     pub fn lanes_below(&self, tag: char, from: u8) -> Self {
         let name = topology::wireguard_name(tag);
         let mut out = self.clone();
@@ -360,6 +380,16 @@ impl Desired {
                 *w = w.lanes_below(from);
             }
         }
+        out.learn.guards = std::mem::take(&mut out.learn.guards)
+            .into_iter()
+            .map(|mut g| {
+                if g.dev == name {
+                    g.lanes
+                        .retain(|l| topology::lane_of_name(l).is_some_and(|(_, lane)| lane < from));
+                }
+                g
+            })
+            .collect();
         out
     }
 
@@ -520,6 +550,10 @@ pub struct Runtime {
     /// The lane of each tunnel with the least round trip, where the daemon
     /// knows it ([`LaneTunnelSpec::first`]).
     pub lane_first: BTreeMap<SiteId, u8>,
+    /// Strict reverse path filtering holds for the lane devices of this
+    /// box ([`crate::sys::lanes::rp_strict`]): what a lane decrypts goes to
+    /// the network's device ([`WgLaneSpec::local`]).
+    pub lanes_rp_strict: bool,
 }
 
 impl Runtime {
@@ -985,11 +1019,23 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 lane,
                 name: topology::lane_name(tag, lane),
                 listen_port: crate::config::lane_port_for(tunnel_port, lane)?,
+                local: !runtime.lanes_rp_strict,
                 peers,
             })
         })
         .collect();
-    if runtime.conntrack && skips && encrypted {
+    // A lane server skips it for its WireGuard port also where the setting
+    // would not (a server without clients), but `off`, where it runs no
+    // lanes (the daemon offers one): the lanes' packets come in there, and
+    // for a tracked packet the kernel's NAT drops the socket the program of
+    // the uplink chose (its check that early demux found the right socket
+    // takes the reply's port for the socket's, which an unconnected socket
+    // does not have), so that UDP hands it to lane 0.
+    let lane_server = lane_tunnels
+        .iter()
+        .any(|t| t.role == crate::lanes::Role::Server);
+    let wg_skips = skips || (lane_server && skip != ConntrackSkip::Off);
+    if runtime.conntrack && wg_skips && encrypted {
         notrack.insert(wg_port);
         // Those of the lanes alike where this box is only the lane server
         // (what comes in comes to the WireGuard port, what goes out leaves
@@ -1034,14 +1080,20 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 .filter_map(|t| t.remote.map(|r| r.port())),
         );
     }
-    // The inner port takes only what came out of the WireGuard device: a
-    // VXLAN socket takes every packet to its port, also one from outside
-    // with the address of a peer.
+    // The inner port takes only what came out of the WireGuard device (or
+    // a lane device that hands it on where it comes in): a VXLAN socket
+    // takes every packet to its port, also one from outside with the
+    // address of a peer.
     let wg_name = topology::wireguard_name(tag);
     let guards: BTreeSet<Guard> = encrypted
         .then(|| Guard {
             port: inner_port,
             dev: wg_name.clone(),
+            lanes: lanes
+                .iter()
+                .filter(|l| l.local)
+                .map(|l| l.name.clone())
+                .collect(),
         })
         .into_iter()
         .collect();
@@ -2227,14 +2279,72 @@ mod tests {
         );
     }
 
-    /// An encrypted client tunnel runs inside WireGuard: a peer without an
-    /// endpoint at the server (it learns it from the handshakes), with the
-    /// server's and a keepalive at the client, the VXLAN inside on the
-    /// inner port between the inner addresses, nothing learned, the
-    /// overhead of WireGuard; the reconcile puts the device, its peer and
-    /// the /32 route to the peer in place, and brings the tunnel up once
-    /// the guard of the inner port is there. Of two peers with one inner
-    /// address only the first gets a tunnel.
+    /// Between two servers without clients (`skip_conntrack` at its
+    /// default, which tracks their tunnel packets), the lane server skips
+    /// connection tracking for its WireGuard port and its lanes' ports:
+    /// for a tracked packet the kernel's NAT would drop the socket the
+    /// program of the uplink chose. The lane client keeps tracking; `off`
+    /// keeps it at the server too (the daemon offers one lane there).
+    #[test]
+    fn a_lane_server_skips_connection_tracking_for_its_wireguard_port() {
+        use crate::lanes::{LaneOffer, Role};
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.a]\naddress = \"10.8.0.1\"\n\n[site.b]\naddress = \"10.8.0.2\"\n";
+        let derived = |me: &str, skip: Option<&str>| {
+            let skip = skip.map_or(String::new(), |s| format!("skip_conntrack = \"{s}\"\n"));
+            let local = format!("self = \"{me}\"\ntrunk = \"ens19\"\n{skip}");
+            let Loaded::Configured(mut cfg) = load(NET, &local).unwrap().loaded else {
+                panic!("configured")
+            };
+            cfg.network
+                .set_tunnel_encrypted("a".into(), "b".into(), true);
+            let mut runtime = keyed(
+                &cfg,
+                &Runtime {
+                    conntrack: true,
+                    ..Runtime::default()
+                },
+            );
+            runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+            let peer = SiteId::from(if me == "a" { "b" } else { "a" });
+            runtime.wg_keys.insert(peer, [2; 32]);
+            runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+            runtime.lane_offers.insert(peer, LaneOffer::new(Some(2), 4));
+            runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+            derive(&cfg, &runtime)
+        };
+        let server = derived("b", None);
+        assert_eq!(server.wireguard[0].lane_tunnels[0].role, Role::Server);
+        assert_eq!(server.learn.notrack, [51823, 51825].into());
+        let client = derived("a", None);
+        assert_eq!(client.wireguard[0].lane_tunnels[0].role, Role::Client);
+        assert!(
+            client.learn.notrack.is_empty(),
+            "{:?}",
+            client.learn.notrack
+        );
+        let off = derived("b", Some("off"));
+        assert!(off.learn.notrack.is_empty(), "{:?}", off.learn.notrack);
+        // Without lanes nothing changes: the tunnel packets of two servers
+        // are tracked.
+        let Loaded::Configured(mut cfg) = load(NET, "self = \"b\"\ntrunk = \"ens19\"\n")
+            .unwrap()
+            .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("a".into(), "b".into(), true);
+        let plain = derive(
+            &cfg,
+            &Runtime {
+                conntrack: true,
+                wg_private: Some(WgSecret::from_bytes([1; 32])),
+                ..keyed(&cfg, &Runtime::default())
+            },
+        );
+        assert!(plain.learn.notrack.is_empty(), "{:?}", plain.learn.notrack);
+    }
+
     /// A tunnel whose ends agree on lanes gets lane devices with a peer of
     /// their own on both ends: at the lane server without an endpoint, at
     /// the lane client where the server's lane device is once a port on the
@@ -2314,6 +2424,22 @@ mod tests {
             server.learn.notrack,
             [51822, 51823, 51824, 51825, 51826].into()
         );
+        // What they decrypt is taken where it comes in: the guard of the
+        // inner port lets them in, each by its name.
+        assert!(wg.lanes.iter().all(|l| l.local));
+        let guard = server.learn.guards.first().unwrap();
+        assert_eq!(guard.lanes, ["wlgx1", "wlgx2"]);
+        // A lane cut where it failed is let in no longer.
+        let guard_lanes = |d: &Desired| d.learn.guards.first().unwrap().lanes.clone();
+        assert_eq!(guard_lanes(&server.lanes_below('x', 2)), ["wlgx1"]);
+        assert!(guard_lanes(&server.lanes_below('x', 1)).is_empty());
+        // Strict reverse path filtering would drop it there: it goes to
+        // the network's device, which alone passes the guard.
+        let mut strict = runtime(&heim, &["nat1", "nat2"], Some(3));
+        strict.lanes_rp_strict = true;
+        let strict = derive(&heim, &strict);
+        assert!(strict.wireguard[0].lanes.iter().all(|l| !l.local));
+        assert!(strict.learn.guards.first().unwrap().lanes.is_empty());
 
         // At the lane client its lanes wait for their ports on the wire.
         let nat1 = cfg("nat1");
@@ -2378,20 +2504,44 @@ mod tests {
             assert_eq!(device.listen_port, port);
             assert_eq!(device.public_key, Some(wg.public_key));
             assert_eq!(device.peers.len(), 2);
-            assert!(device.addresses.is_empty() && device.routes.is_empty());
+            // The network's address (reverse path filtering lets in what
+            // it decrypts), no route.
+            assert_eq!(device.addresses, [wg.address].into(), "{name}");
+            assert!(device.routes.is_empty(), "{name}");
         }
         let again = crate::reconcile::reconcile(&net, &server, |_| {})
             .await
             .unwrap();
         assert!(again.is_empty(), "{again:?}");
-        // Their programs: each lane device hands what it decrypts to the
-        // network's device; that steers new flows once lanes are live.
+        // Their programs: no lane device redirects what it decrypts (it
+        // is taken where it comes in), but under strict reverse path
+        // filtering, to the network's device; that steers new flows once
+        // lanes are live.
         use crate::sys::tc::Direction;
         let base = net.link("wlgx").unwrap().index;
         for name in ["wlgx1", "wlgx2"] {
+            assert!(
+                net.hook(name, Direction::Ingress)
+                    .is_none_or(|h| h.to_base.is_none()),
+                "{name}"
+            );
+        }
+        crate::reconcile::reconcile(&net, &strict, |_| {})
+            .await
+            .unwrap();
+        let lane_addresses = |name: &str| {
+            let link = net.link(name).unwrap();
+            net.state().wireguard[&link.index].0.addresses.clone()
+        };
+        for name in ["wlgx1", "wlgx2"] {
             let hook = net.hook(name, Direction::Ingress).unwrap();
             assert_eq!(hook.to_base, Some(base), "{name}");
+            assert!(lane_addresses(name).is_empty(), "{name}");
         }
+        crate::reconcile::reconcile(&net, &server, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(lane_addresses("wlgx1"), [wg.address].into());
         assert!(
             net.hook("wlgx", Direction::Egress)
                 .is_none_or(|h| h.steer.is_none())
@@ -2476,6 +2626,14 @@ mod tests {
         assert_eq!(net.state().wireguard[&link.index].0.peers.len(), 2);
     }
 
+    /// An encrypted client tunnel runs inside WireGuard: a peer without an
+    /// endpoint at the server (it learns it from the handshakes), with the
+    /// server's and a keepalive at the client, the VXLAN inside on the
+    /// inner port between the inner addresses, nothing learned, the
+    /// overhead of WireGuard; the reconcile puts the device, its peer and
+    /// the /32 route to the peer in place, and brings the tunnel up once
+    /// the guard of the inner port is there. Of two peers with one inner
+    /// address only the first gets a tunnel.
     #[tokio::test]
     async fn an_encrypted_tunnel_runs_inside_wireguard() {
         let cfg = |me: &str| {
@@ -2532,7 +2690,8 @@ mod tests {
             server.learn.guards,
             [Guard {
                 port: 51824,
-                dev: "wlgx".into()
+                dev: "wlgx".into(),
+                lanes: Vec::new(),
             }]
             .into()
         );

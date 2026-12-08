@@ -57,8 +57,10 @@ once more before every start in case that could not run):
   restarted is set anew at once (no wait for the next handshake). A device
   of the run before is taken over as it is, its sessions kept. A rule in
   the chain `pre` of the nftables table `ip wanderlan` drops UDP to the
-  tunnel port + 2 that did not come in at the device (comment `wl guard
-  51824 wlgx`). Nothing of it needs IPv6, nor a sysctl: a box with IPv6
+  tunnel port + 2 that did not come in at the device or, with
+  [lanes](#wireguard-lanes), at one of its lane devices that takes in what
+  it decrypts (comment `wl guard 51824 wlgx`, `wl guard 51824
+  wlgx,wlgx1,wlgx2`). Nothing of it needs IPv6, nor a sysctl: a box with IPv6
   off (`ipv6.disable=1`, or `disable_ipv6` and a read-only /proc/sys)
   runs it. Two peers with one inner address (by chance): the tunnel to
   the second stays down and says so;
@@ -958,12 +960,39 @@ it keeps its ports, so the firewall and the port forward see only the
 WireGuard port), and its lanes answer from that port. The client's
 uplinks give the answers back the ports its lane device expects. No
 packet waits anywhere for this: each is rewritten in place (its UDP
-checksum with it) as it passes.
+checksum with it) as it passes. The lane server skips connection tracking
+for its WireGuard port (also where `skip_conntrack` would not, but `off`,
+where it runs one lane), and for its lanes' ports where it is the lane
+server of every tunnel with lanes: for a tracked packet the kernel's NAT
+drops the socket the program chose (it checks that early demux found the
+right one by the port of the connection, which an unconnected socket has
+not), and UDP would hand the packet to lane 0. As at a server with
+clients, a firewall on the box then lets the WireGuard port in by the port,
+not by the state of a connection.
 
 **Steering.** A program on the way out of `wlgx` pins each new flow
 inside the tunnel (by the flow hash of its VXLAN packets) to a lane that
 is up, and every later packet of the flow follows its pin, so no flow is
-ever reordered; what a lane decrypts goes on as from `wlgx`. New flows go
+ever reordered. What a lane decrypts goes to the VXLAN tunnels inside
+where it comes in, as what `wlgx` decrypts does (the guard of the inner
+port lets in `wlgx` and its lane devices, each by its name; a firewall on
+the box must let in the lane devices as it does `wlgx`, `wlg*` takes them
+all). For this each lane device has the inner address of `wlgx`: reverse
+path filtering drops what comes in at a device without an address
+unless the route back to its source leaves there, and the peer's inner
+address is routed through `wlgx`. Strict reverse path filtering drops it
+even so (`rp_filter` 1, where the kernel takes the larger of `all` and
+the device's own value: 1 on a lane device or `default` with `all` at 0
+or 1, or `all` at 1 with neither at 2): then each lane hands it to `wlgx`
+(a redirect, the lane without an address), at a cost: the redirect adds a stop in the backlog of the CPU
+at hand, and WireGuard's delivery of a peer moves between CPUs, so a
+connection's segments overtake each other more often. A strict reverse
+path check in the firewall itself (nftables `fib saddr . iif oif missing
+drop`, iptables `-m rpfilter` without `--loose`, NixOS
+`networking.firewall.checkReversePath = true`) drops what a lane takes in
+whatever `rp_filter` says, and the daemon does not see it (the lane stays
+up, the flows pinned to it get nothing through): exempt `wlg*` from it
+(`iifname "wlg*" accept` ahead of it in its chain) or make it loose. New flows go
 to the lane with the most room near the least round trip (every 5 s):
 what the lane's law of the pacer says it carries less what it sent (from
 the WireGuard counters of each lane; a ceiling before its law knows it),

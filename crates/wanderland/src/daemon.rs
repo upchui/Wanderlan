@@ -4491,6 +4491,10 @@ impl Controller {
         if self.runtime.wg_unavailable.is_some() != had {
             self.publish();
         }
+        // Whether what the lanes decrypt can be taken where it comes in.
+        self.runtime.lanes_rp_strict = wanderlan_core::sys::lanes::rp_strict(std::path::Path::new(
+            wanderlan_core::sys::breakout::SYSCTL_ROOT,
+        ));
         if !breaks {
             self.runtime.sysctls.clear();
             self.forward_drops.clear();

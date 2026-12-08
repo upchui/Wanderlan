@@ -89,6 +89,40 @@ pub(crate) fn steer(many: bool) -> Steer {
     Steer { port: 51829, peers }
 }
 
+#[test]
+fn strict_reverse_path_filtering_of_a_lane_device_is_the_larger_of_all_and_its_own() {
+    let dir = std::env::temp_dir().join(format!("wl-lanes-rp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let set = |dev: &str, v: &str| {
+        let path = dir.join("ipv4/conf").join(dev);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("rp_filter"), format!("{v}\n")).unwrap();
+    };
+    // Loose everywhere (Debian, Ubuntu): taken where it comes in.
+    set("all", "0");
+    set("default", "2");
+    set("wlgx1", "2");
+    set("ens18", "1");
+    assert!(!rp_strict(&dir), "the uplink's own does not count");
+    // A lane device made strict, or new ones (RHEL's default).
+    set("wlgx1", "1");
+    assert!(rp_strict(&dir));
+    set("wlgx1", "2");
+    set("default", "1");
+    assert!(rp_strict(&dir));
+    // `all` loose over a strict device: the larger, loose, holds.
+    set("all", "2");
+    assert!(!rp_strict(&dir));
+    // `all` strict over loose ones.
+    set("all", "1");
+    set("default", "0");
+    set("wlgx1", "0");
+    assert!(rp_strict(&dir));
+    // Nothing to read (no IPv4 sysctls): not strict.
+    assert!(!rp_strict(&dir.join("none")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The weights choose as the program does: the most score less the steps,
 /// ties to the lower lane, only among the live ones.
 #[test]

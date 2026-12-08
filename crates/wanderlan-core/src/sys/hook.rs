@@ -135,7 +135,9 @@ pub struct HookSpec {
     /// [`super::lanes`]).
     pub steer: Option<Steer>,
     /// Everything to the ingress of the network's WireGuard device with
-    /// this index (incoming frames of a lane device, [`super::lanes`]).
+    /// this index (incoming frames of a lane device, [`super::lanes`]),
+    /// only under strict reverse path filtering
+    /// ([`super::lanes::rp_strict`]).
     pub to_base: Option<u32>,
     /// The lanes on an uplink: marked, unmarked, muxed and unmuxed
     /// (both directions of every uplink of a box with lanes,

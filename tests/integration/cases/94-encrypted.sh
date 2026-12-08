@@ -242,6 +242,22 @@ check "VLAN 20: natc1 still reaches site3's client" ping_once c-natc1 10.20.0.11
 after=$(lane_rx94)
 check "site3's lanes carried flows of natc1 (${before:-?} → ${after:-?} bytes)" \
   test "$(( ${after:-0} - ${before:-0} ))" -gt 10000
+# What a lane decrypts is taken where it comes in (the source check of the
+# containers is loose, as on most hosts): the guard of the inner port
+# names the lane devices, they carry the inner address of wlgx (loose
+# reverse path filtering drops what comes in at a device without one), and
+# no lane program sends it on to wlgx. Each TCP connection below is a flow
+# of its own both ways (a port of its own), so they spread over the lanes
+# at both ends; one a lane dropped would time out instead of being
+# refused.
+check "site3: the guard of the inner port lets in wlgx and its lanes, each by its name" \
+  x site3 "nft -a list chain ip wanderlan pre | grep 'udp dport 51824' | grep -q 'wl guard 51824 wlgx,wlgx1,wlgx2'"
+check "site3: its lane devices carry the inner address of wlgx" \
+  x site3 "a=\$(ip -4 -br a show dev wlgx | awk '{print \$3}'); [ -n \"\$a\" ] && ip -4 -br a show dev wlgx1 | grep -qF \"\$a\" && ip -4 -br a show dev wlgx2 | grep -qF \"\$a\""
+check "site3: no lane hands on to wlgx (no redirect)" \
+  x site3 "wl-hooks wlgx1 ingress >/dev/null && ! wl-hooks wlgx1 ingress | grep -q base= && ! wl-hooks wlgx2 ingress | grep -q base="
+check "VLAN 20: 30 TCP connections of their own (new flows, spread over the lanes) all answered" \
+  x c-natc1 "for i in \$(seq 30); do timeout 3 bash -c 'exec 3<>/dev/tcp/10.20.0.11/9' 2>/dev/null; [ \$? -ne 124 ] || exit 1; done"
 if out=$(x natc1 "wanderlan settings lanes site3 default --confirm" 2>&1); then
   pass "natc1 goes back to one lane"
 else

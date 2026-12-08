@@ -642,7 +642,8 @@ is 1.2.x.
   server, from a source port of its own (at random, kept for 24 h in
   `lanes.json`), marked in a reserved byte of the WireGuard header; the
   server's uplinks hand it to its lane's device. No port forward and no
-  firewall rule for the lanes.
+  rule at the router for the lanes; a firewall on the box lets in the
+  lane devices as it does `wlgx` (`wlg*`).
 - New flows inside the tunnel are pinned to a lane that is up, the one
   with the most room near the least round trip (what its pacer law says
   it carries, less what it sent; a quarter of that on a path more than
@@ -650,6 +651,23 @@ is 1.2.x.
   a flow never changes its lane. A kernel that refuses the lanes'
   programs (before 5.7) runs the tunnel on one lane, as does a box with
   `rx-gro-list` on an interface.
+- What a lane decrypts goes to the tunnels inside where it comes in, as
+  what `wlgx` decrypts does: the guard of the inner port lets in the lane
+  devices too, each by its name, and they carry the inner address of
+  `wlgx`, so loose reverse path filtering lets it in. Only under strict
+  reverse path filtering (`rp_filter` 1) it goes through `wlgx` (a
+  redirect, which lets segments of a connection overtake each other more
+  often: on a real line 20 to 110 late ones in 8 s). A strict reverse
+  path check of the firewall itself (nftables `fib saddr . iif oif`,
+  iptables `-m rpfilter`) must exempt `wlg*` or be loose.
+- The lane server skips connection tracking for its WireGuard port also
+  where `skip_conntrack = "clients"` would not (a server whose peers are
+  servers), and for its lanes' ports where it is the lane server of every
+  tunnel with lanes: for a tracked packet the kernel's NAT drops the
+  socket the lane server's program chose, and the lane's handshakes went
+  to lane 0. A firewall on such a box lets the WireGuard port in by the
+  port, as at a server with clients. With `skip_conntrack = "off"` it
+  offers one lane, and says why.
 - The pacer runs a law per lane beside the tunnel's: each lane's path
   gets its own window, edge and knee, the tunnel's law keeps the links
   the lanes share; a connection takes the smaller room and the slower

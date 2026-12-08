@@ -121,23 +121,58 @@ impl LearnRule {
 
 /// The guard of an inner port (table `ip wanderlan`): UDP packets to it,
 /// addressed to this box (its addresses, broadcast, multicast), that did
-/// not come in by the WireGuard device `dev` are dropped. Forwarded ones
-/// pass.
+/// not come in by the WireGuard device `dev` or one of its `lanes` are
+/// dropped. Forwarded ones pass.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Guard {
     /// The inner port of a network.
     pub port: u16,
     /// Its WireGuard device.
     pub dev: String,
+    /// Its lane devices that hand what they decrypt on where it comes in
+    /// ([`crate::desired::WgLaneSpec::local`]), by name (each named, no
+    /// wildcard: another network's device may begin alike).
+    pub lanes: Vec<String>,
 }
 
 impl Guard {
-    /// The guard by the comment of its rule (`wl guard <port> <dev>`).
+    /// The guard by the comment of its rule (`wl guard <port> <dev>`, with
+    /// lanes `wl guard <port> <dev>,<lane>,...`).
     fn from_comment(comment: &str) -> Option<Self> {
         let mut parts = comment.strip_prefix(GUARD_PREFIX)?.split_whitespace();
         let port = parts.next()?.parse().ok()?;
-        let dev = parts.next()?.to_string();
-        parts.next().is_none().then_some(Self { port, dev })
+        let mut devs = parts.next()?.split(',').map(str::to_string);
+        let dev = devs.next().filter(|d| !d.is_empty())?;
+        let lanes: Vec<String> = devs.collect();
+        (parts.next().is_none() && lanes.iter().all(|l| !l.is_empty())).then_some(Self {
+            port,
+            dev,
+            lanes,
+        })
+    }
+
+    /// The devices it lets in, as nftables writes them after `iifname !=`:
+    /// one name, or an anonymous set of them.
+    fn devices(&self) -> String {
+        if self.lanes.is_empty() {
+            format!("\"{}\"", self.dev)
+        } else {
+            let names: Vec<String> = std::iter::once(&self.dev)
+                .chain(&self.lanes)
+                .map(|d| format!("\"{d}\""))
+                .collect();
+            format!("{{ {} }}", names.join(", "))
+        }
+    }
+
+    /// The text of its comment after [`GUARD_PREFIX`].
+    fn label(&self) -> String {
+        let mut out = format!("{} {}", self.port, self.dev);
+        for lane in &self.lanes {
+            out.push(',');
+            out.push_str(lane);
+        }
+        out
     }
 }
 
@@ -445,10 +480,11 @@ fn family_script(
     }
     // Before the exceptions would not matter (a drop ends it); first all
     // the same.
-    for Guard { port, dev } in guards {
+    for guard in guards {
+        let (port, devices, label) = (guard.port, guard.devices(), guard.label());
         let _ = writeln!(
             out,
-            "insert rule {t} {CHAIN} udp dport {port} iifname != \"{dev}\" fib daddr type {{ local, broadcast, multicast }} drop comment \"{GUARD_PREFIX}{port} {dev}\""
+            "insert rule {t} {CHAIN} udp dport {port} iifname != {devices} fib daddr type {{ local, broadcast, multicast }} drop comment \"{GUARD_PREFIX}{label}\""
         );
     }
 }
@@ -867,6 +903,7 @@ mod tests {
             guards: [Guard {
                 port: 51824,
                 dev: "wlgx".into(),
+                lanes: Vec::new(),
             }]
             .into(),
             ..LearnTable::default()
@@ -918,6 +955,7 @@ mod tests {
             guards: [Guard {
                 port: 51824,
                 dev: "wlgx".into(),
+                lanes: Vec::new(),
             }]
             .into(),
             ..six.clone()
@@ -932,6 +970,29 @@ mod tests {
             !script.contains("rule ip6 wanderlan pre udp dport 51824"),
             "{script}"
         );
+        // Lane devices that hand on where it comes in are let in too, each
+        // by its name; the comment names them, and reads back the same.
+        let laned = Guard {
+            port: 51824,
+            dev: "wlgx".into(),
+            lanes: vec!["wlgx1".into(), "wlgx2".into()],
+        };
+        let script = learn_script(
+            &LearnTable {
+                guards: [laned.clone()].into(),
+                ..LearnTable::default()
+            },
+            &LearnState::default(),
+        );
+        assert!(
+            script.contains("insert rule ip wanderlan pre udp dport 51824 iifname != { \"wlgx\", \"wlgx1\", \"wlgx2\" } fib daddr type { local, broadcast, multicast } drop comment \"wl guard 51824 wlgx,wlgx1,wlgx2\""),
+            "{script}"
+        );
+        assert_eq!(
+            Guard::from_comment("wl guard 51824 wlgx,wlgx1,wlgx2"),
+            Some(laned)
+        );
+        assert_eq!(Guard::from_comment("wl guard 51824 wlgx,"), None);
         // Without connection tracking to skip, the chain out of the table ip
         // gets no rules: it goes in the same transaction (whether it was
         // there or not); the others stay.

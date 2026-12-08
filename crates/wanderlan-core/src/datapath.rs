@@ -567,8 +567,9 @@ fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
                 peers: steer,
             });
         }
-        // Back to the network's device.
-        for l in &wg.lanes {
+        // Back to the network's device, where the lane cannot hand on
+        // where it comes in.
+        for l in wg.lanes.iter().filter(|l| !l.local) {
             if actual.links.contains_key(&l.name) {
                 out.entry((l.name.clone(), Direction::Ingress))
                     .or_insert_with(|| HookSpec::new(Direction::Ingress))
