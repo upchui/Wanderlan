@@ -345,6 +345,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             if let Some(steering) = pacer.steering_text() {
                 println!("  steering: {steering}");
             }
+            for lane in &pacer.lanes {
+                println!("    {}", lane.text());
+            }
         }
         if let Some(note) = p.storm_note() {
             println!("  broadcasts dropped (storm): {note}");

@@ -3943,6 +3943,7 @@ impl Controller {
                     testing: false,
                     paced: owner == Some(Owner::Fq),
                     unpaced,
+                    lanes: pacer_lanes(desired, &t.name),
                 };
                 Some((t.peer, tunnel))
             })
@@ -5345,6 +5346,27 @@ fn rule_port(
     m: &wanderlan_core::upnp::PortMapping,
 ) -> (wanderlan_core::upnp::Proto, u16, std::net::Ipv4Addr, u16) {
     (m.proto, m.external, m.client, m.port)
+}
+
+/// The WireGuard lanes of tunnel `name` for its pacer, lane 0 first (none:
+/// a tunnel without lanes): each with its port on the wire at the lane
+/// client, and whether it takes new flows.
+fn pacer_lanes(desired: &desired::Desired, name: &str) -> Vec<crate::pacer::LaneFeed> {
+    let Some(t) = desired
+        .wireguard
+        .iter()
+        .flat_map(|w| &w.lane_tunnels)
+        .find(|t| t.tunnel == name)
+    else {
+        return Vec::new();
+    };
+    (0..t.lanes)
+        .map(|lane| crate::pacer::LaneFeed {
+            lane,
+            port: t.wire_ports.get(&lane).copied().unwrap_or(0),
+            live: lane == 0 || t.live.contains(&lane),
+        })
+        .collect()
 }
 
 #[cfg(test)]

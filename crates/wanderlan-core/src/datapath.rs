@@ -74,17 +74,20 @@ use crate::topology::is_tunnel_name;
 pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = hooks_of(desired, actual);
     for spec in out.values_mut() {
-        if without_pace(spec, actual) {
-            spec.pacer = false;
-        }
         // The lanes come second to everything else of a program (a
         // kernel before 5.7 has no bpf_sk_assign): without them the
-        // tunnels run on lane 0, whose health shows it.
-        if (spec.steer.is_some() || spec.lanes.is_some())
+        // tunnels run on lane 0, whose health shows it; the pacer's
+        // blocks then count every connection on lane 0.
+        if (spec.steer.is_some() || spec.lanes.is_some() || spec.pacer_lanes.is_some())
             && actual.hooks_refused.contains_key(&spec.hash())
         {
             spec.steer = None;
             spec.lanes = None;
+            spec.pacer_lanes = None;
+        }
+        if without_pace(spec, actual) {
+            spec.pacer = false;
+            spec.pacer_lanes = None;
         }
         if without_neigh(spec, actual) {
             spec.neigh = None;
@@ -164,6 +167,7 @@ pub fn reduced_notes(desired: &Desired, actual: &Actual) -> Vec<String> {
         .map(|(key, mut spec)| {
             if without_pace(&spec, actual) {
                 spec.pacer = false;
+                spec.pacer_lanes = None;
             }
             (key, spec)
         })
@@ -365,6 +369,7 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
         }
     }
     lanes_of(desired, actual, &mut out);
+    pacer_lanes_of(desired, actual, &mut out);
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
     // bridge gave it for its port, as the nftables rule of older versions
@@ -437,6 +442,35 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
 /// device, and on every uplink the mux and unmux of the networks this box
 /// is the lane server of, the mark and unmark of the tunnels it is the
 /// lane client of (those whose ports on the wire are chosen).
+/// The pacer's blocks of a tunnel with lanes know them
+/// ([`crate::sys::hook::PacerLanes`]): the network's WireGuard device,
+/// whose pins of the steering give each connection its lane, the peer's
+/// inner address, the lanes agreed.
+fn pacer_lanes_of(
+    desired: &Desired,
+    actual: &Actual,
+    out: &mut BTreeMap<(String, Direction), HookSpec>,
+) {
+    for wg in &desired.wireguard {
+        let Some(base) = actual.links.get(&wg.name) else {
+            continue;
+        };
+        for t in wg.lane_tunnels.iter().filter(|t| t.lanes >= 2) {
+            for direction in [Direction::Ingress, Direction::Egress] {
+                if let Some(spec) = out.get_mut(&(t.tunnel.clone(), direction))
+                    && spec.pacer
+                {
+                    spec.pacer_lanes = Some(crate::sys::hook::PacerLanes {
+                        base: base.index,
+                        peer: t.inner,
+                        n: t.lanes,
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSpec>) {
     use crate::lanes::Role;
     let mut serve = Vec::new();

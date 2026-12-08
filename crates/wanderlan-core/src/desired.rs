@@ -2379,7 +2379,8 @@ mod tests {
         crate::reconcile::reconcile(&net, &server, |_| {})
             .await
             .unwrap();
-        // Two lanes: the third goes, the rest stays as it is.
+        // Two lanes: the third goes, the rest stays as it is but for the
+        // pacer's programs of the tunnels, which know the lanes.
         let two = derive(&heim, &runtime(&heim, &["nat1", "nat2"], Some(2)));
         let changes = crate::reconcile::reconcile(&net, &two, |_| {})
             .await
@@ -2389,7 +2390,12 @@ mod tests {
             changes.iter().all(|c| matches!(
                 c,
                 crate::reconcile::Change::DeleteLink { name, .. } if name == "wlgx2"
-            ) || matches!(c, crate::reconcile::Change::SetLearn { .. })),
+            ) || matches!(c, crate::reconcile::Change::SetLearn { .. })
+                || matches!(
+                    c,
+                    crate::reconcile::Change::SetHook { dev, spec, .. }
+                        if dev.starts_with("vx-") && spec.pacer_lanes.is_some_and(|l| l.n == 2)
+                )),
             "{changes:?}"
         );
         assert!(net.link("wlgx2").is_none() && net.link("wlgx1").is_some());

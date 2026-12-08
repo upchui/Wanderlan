@@ -46,10 +46,6 @@
 //!   connection and its pacing are what the lane-bound connections leave,
 //!   shared by the others.
 
-// The daemon's tick takes it up in the next step; until then only the
-// law's harness runs it.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::VecDeque;
 
 use super::law::{Phase, TickOut};

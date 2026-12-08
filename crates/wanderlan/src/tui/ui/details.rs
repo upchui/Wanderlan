@@ -519,6 +519,13 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             label("Steering"),
             Span::styled(steering, theme::dim()),
         ]));
+        // The laws of its lanes, one line each.
+        for lane in peer.pacer.iter().flat_map(|p| &p.lanes) {
+            lines.push(Line::from(vec![
+                label(""),
+                Span::styled(lane.text(), theme::dim()),
+            ]));
+        }
     }
     if let Some(pacer) = &peer.pacer {
         // (A long line: wrapped below its label.)

@@ -1666,6 +1666,71 @@ pub struct PacerStatus {
     /// probes further apart).
     #[serde(default)]
     pub competition: Option<bool>,
+    /// The laws of its WireGuard lanes, beside the tunnel's (empty: a
+    /// tunnel without lanes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<PacerLaneStatus>,
+}
+
+/// The law of one WireGuard lane of a tunnel: for its path what the
+/// tunnel's law is for the links all lanes share.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PacerLaneStatus {
+    /// The lane (0: the network's own WireGuard device).
+    pub lane: u8,
+    /// Its UDP port on the wire at the lane client (`None`: lane 0, or the
+    /// lane server).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// The phase of its law (`None`: no law yet).
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub window_bytes: Option<u64>,
+    #[serde(default)]
+    pub edge_bytes: Option<u64>,
+    #[serde(default)]
+    pub knee_bytes: Option<u64>,
+    /// TCP payload delivered on it in its last tick (bit/s).
+    #[serde(default)]
+    pub rate_bps: Option<u64>,
+    /// Retransmitted per thousand segments over 60 s.
+    #[serde(default)]
+    pub loss_permille: Option<f64>,
+    #[serde(default)]
+    pub rtt_min_ms: Option<f64>,
+}
+
+impl PacerLaneStatus {
+    /// "lane 2 (UDP 61423): cruise, window 412 KB, edge 431 KB, 288mbit,
+    /// loss 0.3 %, RTT 24.1 ms".
+    pub fn text(&self) -> String {
+        let mut out = format!("lane {}", self.lane);
+        if let Some(port) = self.port {
+            out.push_str(&format!(" (UDP {port})"));
+        }
+        out.push_str(": ");
+        out.push_str(self.phase.as_deref().unwrap_or("no law yet"));
+        if let Some(w) = self.window_bytes {
+            out.push_str(&format!(", window {}", bytes_text(w)));
+        }
+        if let Some(w) = self.edge_bytes {
+            out.push_str(&format!(", edge {}", bytes_text(w)));
+        }
+        if let Some(w) = self.knee_bytes {
+            out.push_str(&format!(", knee {}", bytes_text(w)));
+        }
+        if let Some(rate) = self.rate_bps {
+            out.push_str(&format!(", {}", rate3(rate)));
+        }
+        if let Some(loss) = self.loss_permille {
+            out.push_str(&format!(", loss {:.1} %", loss / 10.0));
+        }
+        if let Some(rtt) = self.rtt_min_ms {
+            out.push_str(&format!(", RTT {rtt:.1} ms"));
+        }
+        out
+    }
 }
 
 impl PacerStatus {
