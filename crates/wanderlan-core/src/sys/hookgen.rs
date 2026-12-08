@@ -209,8 +209,10 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     if spec.pacer {
         let next = a.label();
         match spec.direction {
-            Direction::Egress => pace::emit(&mut a, spec.access, spec.stamp, next),
-            Direction::Ingress => win::emit(&mut a, spec.access, next, drop),
+            Direction::Egress => {
+                pace::emit(&mut a, spec.access, spec.stamp, spec.pacer_lanes, next)
+            }
+            Direction::Ingress => win::emit(&mut a, spec.access, spec.pacer_lanes, next, drop),
         }
         a.bind(next);
     }
@@ -1326,11 +1328,12 @@ mod tests {
     /// `bpf_map_lookup_elem` returned (or a copy), on the way where a
     /// comparison found it not 0. On every way through the program.
     fn stray_stores(insns: &[Insn]) -> Vec<String> {
-        // The registers, and as a twelfth the slot of the stack the pacer
-        // spills its shared sums into ([`super::pace::S_FLY`]).
-        const FLY: usize = 11;
-        let mut states: Vec<Option<[Ptr; 12]>> = vec![None; insns.len() + 1];
-        states[0] = Some([Ptr::Other; 12]);
+        // The registers, then the slots of the stack the pacer spills its
+        // shared sums into ([`super::pace::S_FLY`], [`super::pace::S_LFLY`]).
+        const SLOTS: [i16; 2] = [super::pace::S_FLY, super::pace::S_LFLY];
+        let slot = |off: i16| SLOTS.iter().position(|s| *s == off).map(|k| 11 + k);
+        let mut states: Vec<Option<[Ptr; 13]>> = vec![None; insns.len() + 1];
+        states[0] = Some([Ptr::Other; 13]);
         let mut out = Vec::new();
         for at in 0..insns.len() {
             let Some(mut regs) = states[at].take() else {
@@ -1341,7 +1344,7 @@ mod tests {
             let (class, op) = (i.code & 0x07, i.code & 0xf0);
             let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
             // Where to go on, with the registers there.
-            let next: Vec<(usize, [Ptr; 12])> = match class {
+            let next: Vec<(usize, [Ptr; 13])> = match class {
                 // The priority of the frame, into the skb (r6, from a
                 // register: the classes in the shaper); its departure time
                 // (the pacer of the tunnels).
@@ -1352,8 +1355,10 @@ mod tests {
                     if dst != usize::from(R10) && regs[dst] != Ptr::Value {
                         out.push(format!("a store at {at} through r{dst} ({:?})", regs[dst]));
                     }
-                    if dst == usize::from(R10) && i.off == super::pace::S_FLY {
-                        regs[FLY] = if class == STX && i.code & 0x18 == Size::DW as u8 {
+                    if dst == usize::from(R10)
+                        && let Some(k) = slot(i.off)
+                    {
+                        regs[k] = if class == STX && i.code & 0x18 == Size::DW as u8 {
                             regs[src]
                         } else {
                             Ptr::Other
@@ -1366,16 +1371,18 @@ mod tests {
                     vec![(at + 2, regs)]
                 }
                 LDX => {
-                    regs[dst] = if src == usize::from(R10) && i.off == super::pace::S_FLY {
-                        regs[FLY]
-                    } else {
-                        Ptr::Other
+                    regs[dst] = match slot(i.off) {
+                        Some(k) if src == usize::from(R10) => regs[k],
+                        _ => Ptr::Other,
                     };
                     vec![(at + 1, regs)]
                 }
                 ALU | ALU64 => {
                     regs[dst] = match (class, op, i.code & X != 0) {
                         (ALU64, MOV, true) => regs[src],
+                        // (A constant into a value: its bounds are the
+                        // verifier's.)
+                        (ALU64, ADD, false) if regs[dst] == Ptr::Value => Ptr::Value,
                         _ => Ptr::Other,
                     };
                     vec![(at + 1, regs)]

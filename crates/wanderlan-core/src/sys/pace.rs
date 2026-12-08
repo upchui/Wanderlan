@@ -66,6 +66,7 @@
 //! where only blocks before the pacer's write (the storm limits).
 
 use super::bpf::*;
+use super::hook::PacerLanes;
 use super::pacer::{
     CF_CUT, CF_MEASURE, CF_ON, CF_PACE, CN_OWN, CN_PACEONLY, CUT_TAG, HOLE0, HOLE1, HS_FIN, HS_SYN,
     HS_SYNACK, HS_WS, LEAD_BOUNDS_MS, LEAD_MAX_DEFAULT_NS, LEAD_RAMP_DEFAULT_NS, ST_DONE, ST_OURS,
@@ -152,6 +153,8 @@ pub(super) mod conn {
     pub(in crate::sys) const HOLES: i16 = 149;
     pub(in crate::sys) const AT_CAP: i16 = 150;
     pub(in crate::sys) const LIM_STREAK: i16 = 151;
+    pub(in crate::sys) const LANE: i16 = 152;
+    pub(in crate::sys) const BOUND: i16 = 153;
 }
 
 /// Where the fields of what the daemon says to the programs of a tunnel
@@ -182,6 +185,20 @@ pub(super) mod ctl {
     pub(in crate::sys) const LEAD_RAMP: i16 = 116;
     pub(in crate::sys) const HOLD: i16 = 120;
     pub(in crate::sys) const OWN_IIF: i16 = 124;
+    /// Lane 0's part ([`super::pacer::CtlLane`]); lane L's [`LANE_SIZE`] ×
+    /// L further.
+    pub(in crate::sys) const LANES: i16 = 128;
+    pub(in crate::sys) const LANE_SIZE: i16 = 24;
+    pub(in crate::sys) const LANE_LIVE: i16 = 224;
+}
+
+/// Where the fields of a lane's part of the control
+/// ([`super::pacer::CtlLane`]) are in it.
+pub(super) mod ctl_lane {
+    pub(in crate::sys) const BIAS: i16 = 0;
+    pub(in crate::sys) const ALLOW: i16 = 8;
+    pub(in crate::sys) const FAIR: i16 = 12;
+    pub(in crate::sys) const NPK: i16 = 16;
 }
 
 /// Where the fields of what the programs keep of a tunnel besides its
@@ -198,11 +215,13 @@ pub(super) mod tstate {
 /// ([`super::pacer::FlyLane`]) are in its value of
 /// [`super::pacer::FLY_MAP`] (block 0 is [`tstate`]).
 pub(super) mod fly {
-    /// The block of lane 0 (lane L's 128 × L further), and the fields in
-    /// a block.
+    /// The block of lane 0 (lane L's [`BLOCK`] × L further), and the
+    /// fields in a block.
     pub(in crate::sys) const LANE0: i16 = 128;
+    pub(in crate::sys) const BLOCK: i16 = 128;
     pub(in crate::sys) const INFLIGHT: i16 = 0;
     pub(in crate::sys) const RETRANS_CTL: i16 = 8;
+    pub(in crate::sys) const RETRANS_TUN: i16 = 16;
 }
 
 /// Where the counters of a tunnel ([`super::pacer::TunStat`]) are in its
@@ -242,6 +261,7 @@ pub(super) mod stat {
     pub(in crate::sys) const RTT_MAX: [i16; 2] = [320, 328];
     pub(in crate::sys) const FMAX: [i16; 2] = [336, 344];
     pub(in crate::sys) const STALE: i16 = 352;
+    pub(in crate::sys) const LIM_ACKS_T: i16 = 360;
 }
 
 // The stack (offsets from r10).
@@ -251,6 +271,17 @@ pub(super) mod stat {
 pub(super) const S_IDX: i16 = -312;
 /// The shared sums of the tunnel (a pointer into [`super::pacer::FLY_MAP`]).
 pub(super) const S_FLY: i16 = -472;
+/// With lanes: the key of the counters of the connection's lane (ifindex,
+/// lane).
+const S_LKEY: i16 = -480;
+/// With lanes: the key of a pin of the steering (16 bytes).
+const S_PIN: i16 = -496;
+/// The block of the shared sums of the connection's lane (lane 0 without
+/// lanes; a pointer into the value of [`S_FLY`]).
+pub(super) const S_LFLY: i16 = -504;
+/// With lanes: the part of the control of the connection's lane (a pointer
+/// into the control).
+pub(super) const S_LCTL: i16 = -512;
 /// The control entry of the tunnel (a pointer into the map).
 pub(super) const S_CTL: i16 = -320;
 /// The time (ns, `bpf_ktime_get_ns`).
@@ -304,17 +335,144 @@ pub(super) fn add(a: &mut Asm, field: i16, reg: u8) {
     a.atomic_add(Size::DW, R7, field, reg);
 }
 
-/// The shared sum `field` of lane 0 of the tunnel ([`fly`]) += `reg`
-/// (atomic: every CPU adds to it), `t` used.
+/// The shared sum `field` of the connection's lane ([`fly`], [`S_LFLY`])
+/// += `reg` (atomic: every CPU adds to it), `t` used.
 pub(super) fn fly_add(a: &mut Asm, field: i16, reg: u8, t: u8) {
-    a.ldx(Size::DW, t, R10, S_FLY);
-    a.atomic_add(Size::DW, t, fly::LANE0 + field, reg);
+    a.ldx(Size::DW, t, R10, S_LFLY);
+    a.atomic_add(Size::DW, t, field, reg);
 }
 
-/// `out` = the shared sum `field` of lane 0 of the tunnel.
+/// `out` = the shared sum `field` of the connection's lane.
 pub(super) fn fly_load(a: &mut Asm, field: i16, out: u8) {
-    a.ldx(Size::DW, out, R10, S_FLY);
-    a.ldx(Size::DW, out, out, fly::LANE0 + field);
+    a.ldx(Size::DW, out, R10, S_LFLY);
+    a.ldx(Size::DW, out, out, field);
+}
+
+/// `out` = the sum of the shared sums `field` of the lanes of a tunnel
+/// with `n` lanes; `t` used.
+pub(super) fn fly_sum(a: &mut Asm, n: u8, field: i16, out: u8, t: u8) {
+    a.ldx(Size::DW, t, R10, S_FLY);
+    a.ldx(Size::DW, out, t, fly::LANE0 + field);
+    for k in 1..i16::from(n) {
+        a.ldx(Size::DW, t, R10, S_FLY);
+        a.ldx(Size::DW, t, t, fly::LANE0 + k * fly::BLOCK + field);
+        a.alu(ADD, out, t);
+    }
+}
+
+/// With lanes: [`S_LFLY`], [`S_LCTL`] and r7 (the counters) those of the
+/// lane of the connection (r8; lane 0 where it has none yet). r0 to r5
+/// used.
+pub(super) fn lane_point(a: &mut Asm, lanes: PacerLanes) {
+    let done = a.label();
+    let pointed = a.label();
+    let ways: Vec<Label> = (0..lanes.n).map(|_| a.label()).collect();
+    a.ldx(Size::B, R2, R8, conn::LANE);
+    for (k, way) in ways.iter().enumerate().skip(1) {
+        a.jmpi(JEQ, R2, i32::try_from(k + 1).unwrap_or(0), *way);
+    }
+    // Lane 0 (also: none yet, or one beyond the lanes).
+    a.ja(ways[0]);
+    for (k, way) in ways.into_iter().enumerate() {
+        let k16 = i16::try_from(k).unwrap_or(0);
+        a.bind(way);
+        a.ldx(Size::DW, R3, R10, S_FLY);
+        a.alui(ADD, R3, i32::from(fly::LANE0 + k16 * fly::BLOCK));
+        a.stx(Size::DW, R10, S_LFLY, R3);
+        a.ldx(Size::DW, R3, R10, S_CTL);
+        a.alui(ADD, R3, i32::from(ctl::LANES + k16 * ctl::LANE_SIZE));
+        a.stx(Size::DW, R10, S_LCTL, R3);
+        a.movi(R4, i32::try_from(k).unwrap_or(0));
+        a.ja(pointed);
+    }
+    // The counters of a lane beyond 0 (its own entry: the daemon makes it
+    // where the lane is live; none, lane 0's).
+    a.bind(pointed);
+    a.jmpi(JEQ, R4, 0, done);
+    a.ldx(Size::W, R2, R6, SKB_IFINDEX);
+    a.alui(LSH, R4, 32);
+    a.alu(OR, R2, R4);
+    a.stx(Size::DW, R10, S_LKEY, R2);
+    lookup(a, MAP_TUN_STAT, S_LKEY);
+    a.jmpi(JEQ, R0, 0, done);
+    a.mov(R7, R0);
+    a.bind(done);
+}
+
+/// With lanes, the egress block at a connection (r8): its lane from the pin
+/// of the steering (the flow hash, as the steering at `wlg<t>` reads it)
+/// where it has none yet or its lane is no longer live; where the pin
+/// moves it, what it has in flight moves with it from the old lane's sum to
+/// the new; no pin (the steering pins the flow as this frame passes it):
+/// as it was. Then [`lane_point`]. r0 to r5 and r9 used.
+fn lane_of(a: &mut Asm, lanes: PacerLanes) {
+    let resolve = a.label();
+    let point = a.label();
+    a.ldx(Size::B, R2, R8, conn::LANE);
+    a.jmpi(JEQ, R2, 0, resolve);
+    a.ldx(Size::DW, R3, R10, S_CTL);
+    a.ldx(Size::W, R3, R3, ctl::LANE_LIVE);
+    a.alui(ADD, R2, -1);
+    a.alu(RSH, R3, R2);
+    a.alui(AND, R3, 1);
+    a.jmpi(JNE, R3, 0, point);
+    a.bind(resolve);
+    a.mov(R1, R6);
+    a.call(GET_HASH_RECALC);
+    let hashed = a.label();
+    a.jmpi(JNE, R0, 0, hashed);
+    a.alui(ADD, R0, 1);
+    a.bind(hashed);
+    a.zext32(R0);
+    a.stx(Size::DW, R10, S_PIN + 8, R0);
+    a.ld_imm64(
+        R2,
+        u64::from(lanes.base) | u64::from(u32::from_ne_bytes(lanes.peer.octets())) << 32,
+    );
+    a.stx(Size::DW, R10, S_PIN, R2);
+    lookup(a, MAP_LANES, S_PIN);
+    a.jmpi(JEQ, R0, 0, point);
+    // r3 = the pin's lane + 1, r2 = the connection's.
+    a.ldx(Size::W, R3, R0, 0);
+    a.jmpi(JGT, R3, i32::from(lanes.n) - 1, point);
+    a.alui(ADD, R3, 1);
+    a.ldx(Size::B, R2, R8, conn::LANE);
+    a.jmp(JEQ, R2, R3, point);
+    a.stx(Size::B, R8, conn::LANE, R3);
+    // Its in flight (where it counts) from the old lane's sum to the new.
+    a.ldx(Size::B, R4, R8, conn::STATE);
+    a.alui(AND, R4, i32::from(ST_DONE));
+    a.jmpi(JNE, R4, 0, point);
+    a.ldx(Size::W, R9, R8, conn::SND_NXT);
+    a.ldx(Size::W, R4, R8, conn::M);
+    a.alu32(SUB, R9, R4);
+    a.jmpi(JEQ, R9, 0, point);
+    a.jmp32i(JGE, R9, HALF, point);
+    a.movi(R4, 0);
+    a.alu(SUB, R4, R9);
+    for (lane, value) in [(R2, R4), (R3, R9)] {
+        let moved = a.label();
+        let ways: Vec<Label> = (0..lanes.n).map(|_| a.label()).collect();
+        for (k, way) in ways.iter().enumerate().skip(1) {
+            a.jmpi(JEQ, lane, i32::try_from(k + 1).unwrap_or(0), *way);
+        }
+        a.ja(ways[0]);
+        for (k, way) in ways.into_iter().enumerate() {
+            let k16 = i16::try_from(k).unwrap_or(0);
+            a.bind(way);
+            a.ldx(Size::DW, R5, R10, S_FLY);
+            a.atomic_add(
+                Size::DW,
+                R5,
+                fly::LANE0 + k16 * fly::BLOCK + fly::INFLIGHT,
+                value,
+            );
+            a.ja(moved);
+        }
+        a.bind(moved);
+    }
+    a.bind(point);
+    lane_point(a, lanes);
 }
 
 /// The counter `field` of the tunnel += 1, `reg` used.
@@ -355,7 +513,8 @@ fn difference(a: &mut Asm, x: u8, y: u8, t: u8) {
 /// this CPU (on to `next` where it has none: the daemon makes them before
 /// its first control), [`S_FLY`] its shared sums (made from zeros where it
 /// has none yet; on to `next` where that fails: more tunnels than the map
-/// holds), and [`S_CTL`], [`S_NOW`]. r0 to r5 and r9 used.
+/// holds), [`S_LFLY`] lane 0's block of them, and [`S_CTL`], [`S_NOW`].
+/// r0 to r5 and r9 used.
 pub(super) fn gate(a: &mut Asm, next: Label) {
     let counting = a.label();
     let drain = a.label();
@@ -396,6 +555,8 @@ pub(super) fn gate(a: &mut Asm, next: Label) {
     a.bind(counting);
     entry(a, MAP_TUN_FLY, next);
     a.stx(Size::DW, R10, S_FLY, R0);
+    a.alui(ADD, R0, i32::from(fly::LANE0));
+    a.stx(Size::DW, R10, S_LFLY, R0);
     lookup(a, MAP_TUN_STAT, S_IDX);
     a.jmpi(JEQ, R0, 0, next);
     a.mov(R7, R0);
@@ -826,7 +987,13 @@ fn free_rate(a: &mut Asm) {
 /// `next`, always, the frame as it was but for its departure time
 /// ([`departure`], written as `stamp` says). Nothing is left in the
 /// registers.
-pub(super) fn emit(a: &mut Asm, access: Access, stamp: Stamp, next: Label) {
+pub(super) fn emit(
+    a: &mut Asm,
+    access: Access,
+    stamp: Stamp,
+    lanes: Option<PacerLanes>,
+    next: Label,
+) {
     let nontcp = a.label();
     let depart = a.label();
     gate(a, next);
@@ -956,6 +1123,9 @@ pub(super) fn emit(a: &mut Asm, access: Access, stamp: Stamp, next: Label) {
     a.stx(Size::DW, R8, conn::T_LAST, R2);
     add1(a, stat::PACEONLY_NEW, R2);
     a.bind(have);
+    if let Some(lanes) = lanes {
+        lane_of(a, lanes);
+    }
 
     // A RST: the connection ends; its entry goes after its departure time
     // is set (never before its queue).
@@ -981,7 +1151,7 @@ pub(super) fn emit(a: &mut Asm, access: Access, stamp: Stamp, next: Label) {
     a.stx(Size::W, R8, conn::GEN_NXT, R2);
     a.stx(Size::W, R8, conn::GEN_SEEN, R3);
     a.bind(same);
-    data(a, depart);
+    data(a, lanes, depart);
     a.bind(depart);
     departure(a, stamp, next);
 
@@ -1007,7 +1177,7 @@ const BACK_TO_END: i32 = 2;
 /// where none is), old data (sent before or first seen in a hole), the
 /// FIN; then on to `next` with r9 the end of the timed segment (0: none).
 /// A pure ACK or window update goes on at once (r9 0 as it came).
-fn data(a: &mut Asm, next: Label) {
+fn data(a: &mut Asm, lanes: Option<PacerLanes>, next: Label) {
     let new = a.label();
     let old = a.label();
     let end = a.label();
@@ -1123,7 +1293,7 @@ fn data(a: &mut Asm, next: Label) {
     a.stx(Size::DW, R10, S_X[2], R2);
 
     a.bind(old_data_at);
-    old_data(a, new, end);
+    old_data(a, lanes, new, end);
 
     // The new data counted: in flight, sent, its segments; the connection
     // active in this epoch; r9 = the end of the timed segment (0: none).
@@ -1590,7 +1760,7 @@ fn hole_take(a: &mut Asm, i: usize) {
 /// the tunnel answers for, [`ctl_retrans`], and the probe's [`cut`]). Then
 /// back to `new` or `end` (`S_X[2]`, [`BACK_TO_NEW`] or [`BACK_TO_END`];
 /// r9 = 0 there). r0 to r5 and r9 used.
-fn old_data(a: &mut Asm, new: Label, end: Label) {
+fn old_data(a: &mut Asm, lanes: Option<PacerLanes>, new: Label, end: Label) {
     a.ldx(Size::DW, R1, R10, S_X[0]);
     a.mov(R2, R1);
     a.zext32(R1);
@@ -1644,7 +1814,15 @@ fn old_data(a: &mut Asm, new: Label, end: Label) {
     add(a, stat::RETRANS_SEGS, R5);
     ctl_retrans(a, back);
     fly_add(a, fly::RETRANS_CTL, R5, R1);
-    cut(a, back);
+    if lanes.is_some() {
+        // (Those of connections the tunnel's window bound: its cut's.)
+        let lane_bound = a.label();
+        a.ldx(Size::B, R1, R8, conn::BOUND);
+        a.jmpi(JNE, R1, 0, lane_bound);
+        fly_add(a, fly::RETRANS_TUN, R5, R1);
+        a.bind(lane_bound);
+    }
+    cut(a, lanes, back);
     a.bind(back);
     a.ldx(Size::DW, R1, R10, S_X[2]);
     a.jmpi(JEQ, R1, BACK_TO_NEW, new);
@@ -1695,7 +1873,7 @@ fn ctl_retrans(a: &mut Asm, no: Label) {
 /// [`tstate::CUT`] with the generation (`generation ^ CUT_TAG` in the high
 /// half: a state of zeros matches none) in one store; the in flight, the
 /// time and the count with it. r0 to r5 and r9 used.
-fn cut(a: &mut Asm, done: Label) {
+fn cut(a: &mut Asm, lanes: Option<PacerLanes>, done: Label) {
     let positive = a.label();
     let fits = a.label();
     a.ldx(Size::DW, R1, R10, S_CTL);
@@ -1713,8 +1891,12 @@ fn cut(a: &mut Asm, done: Label) {
     a.ldx(Size::DW, R3, R9, tstate::CUT);
     a.alui(RSH, R3, 32);
     a.jmp(JEQ, R3, R2, done);
-    // r3 = retrans_ctl: enough since the generation began?
-    a.ldx(Size::DW, R3, R9, fly::LANE0 + fly::RETRANS_CTL);
+    // r3 = retrans_ctl (with lanes: retrans_tun of all lanes): enough
+    // since the generation began?
+    match lanes {
+        None => a.ldx(Size::DW, R3, R9, fly::LANE0 + fly::RETRANS_CTL),
+        Some(l) => fly_sum(a, l.n, fly::RETRANS_TUN, R3, R4),
+    }
     a.mov(R0, R3);
     a.ldx(Size::DW, R4, R1, ctl::RETRANS_AT_GEN);
     a.alu(SUB, R0, R4);
@@ -1722,7 +1904,10 @@ fn cut(a: &mut Asm, done: Label) {
     a.jmp(JLT, R0, R4, done);
     // r4 = the tunnel's in flight (not below 0), r0 = the window it leaves
     // (at most 32 bits).
-    a.ldx(Size::DW, R4, R9, fly::LANE0 + fly::INFLIGHT);
+    match lanes {
+        None => a.ldx(Size::DW, R4, R9, fly::LANE0 + fly::INFLIGHT),
+        Some(l) => fly_sum(a, l.n, fly::INFLIGHT, R4, R0),
+    }
     a.ldx(Size::DW, R0, R1, ctl::BIAS);
     a.alu(SUB, R4, R0);
     a.jmpi(JSGT, R4, 0, positive);
@@ -1926,7 +2111,7 @@ mod tests {
 
         use super::*;
         use crate::sys::bpf::{SKB_SIZE, restricted, restricted_perfmon, test_run_skb};
-        use crate::sys::hook::HookSpec;
+        use crate::sys::hook::{HookSpec, PacerLanes};
         use crate::sys::hookgen;
         use crate::sys::pacer::{ConnKey, KernelMaps, PacerMaps as _, ST_CTRL, ST_OURS};
 
@@ -2391,6 +2576,148 @@ mod tests {
             fn in_flight(&self) -> u32 {
                 let conns = self.maps.conns().unwrap();
                 conns.iter().map(|(_, c)| c.in_flight()).sum()
+            }
+        }
+
+        /// The blocks of both directions of a tunnel with `lanes`, in the
+        /// variant `access`, with maps of their own and a map of pins (as
+        /// the steering's); the tunnel measures with every lane live.
+        fn lane_rig(access: Access, lanes: PacerLanes) -> (Rig, crate::sys::bpf::Map) {
+            use crate::sys::lanes::{PIN_KEY_SIZE, PIN_VALUE_SIZE, PINS_MAP};
+            let maps = restricted(KernelMaps::create).unwrap();
+            let pins = restricted(|| {
+                crate::sys::bpf::Map::lru_hash(PINS_MAP, PIN_KEY_SIZE, PIN_VALUE_SIZE, 64)
+            })
+            .unwrap();
+            let perfmon =
+                access == Access::Direct && restricted(crate::sys::bpf::probe_direct).is_err();
+            let load = |direction| {
+                let spec = HookSpec {
+                    access,
+                    pacer_lanes: Some(lanes),
+                    ..HookSpec::measuring(direction)
+                };
+                let mut insns = program(&spec, &maps, None);
+                set_maps(&mut insns, &[(MAP_LANES, pins.fd().as_raw_fd())]);
+                let load = || crate::sys::bpf::load(&insns, "test_pacer");
+                if perfmon {
+                    restricted_perfmon(load)
+                } else {
+                    restricted(load)
+                }
+                .unwrap()
+            };
+            let rig = Rig {
+                egress: load(Direction::Egress),
+                ingress: load(Direction::Ingress),
+                maps,
+                iif: false,
+            };
+            rig.set_ctl(|c| c.lane_live = (1 << lanes.n) - 1);
+            (rig, pins)
+        }
+
+        /// The flow hash of `frame` as a program on it reads it
+        /// (`bpf_get_hash_recalc`; never 0, as the steering keys it).
+        fn hash_of(frame: &[u8]) -> u32 {
+            let mut a = Asm::default();
+            a.call(GET_HASH_RECALC);
+            a.exit();
+            let prog = restricted(|| crate::sys::bpf::load(&a.finish(), "test_hash")).unwrap();
+            let (run, _) = test_run_skb(&prog, frame, &skb(Meta::default()), 1).unwrap();
+            run.ret.max(1)
+        }
+
+        /// With lanes: a connection without a pin counts on lane 0; once
+        /// the steering pinned its flow, its next frame takes the lane and
+        /// moves what it has in flight there; its ACKs (whatever lane they
+        /// come on) take it off that lane; its allowance is the smaller of
+        /// the room its lane's window and the tunnel's leave it, and which
+        /// one bound it is in its entry; where its lane is no longer live,
+        /// it follows the pin again.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn with_lanes_a_connection_counts_on_its_lane_and_takes_the_smaller_room() {
+            let lanes = PacerLanes {
+                base: 77,
+                peer: Ipv4Addr::new(192, 0, 2, 2),
+                n: 3,
+            };
+            for access in Access::ALL {
+                println!("{access:?}");
+                let (rig, pins) = lane_rig(access, lanes);
+                let f = Flow::v4(40100);
+                let lane = |l: u32| rig.maps.lane_stat(IF, l).unwrap().unwrap_or_default();
+                rig.handshake(f, ISN, 0);
+                let nxt = rig.data(f, S0, 4, MSS);
+                assert_eq!(rig.conn(f).lane, 0, "no pin yet");
+                assert_eq!(lane(0).inflight, i64::from(4 * MSS));
+                // The steering pins the flow to lane 2.
+                let pin = |l: u32| {
+                    let mut key = Vec::new();
+                    key.extend_from_slice(&lanes.base.to_ne_bytes());
+                    key.extend_from_slice(&lanes.peer.octets());
+                    key.extend_from_slice(&hash_of(&f.out(&Seg::data(S0, MSS))).to_ne_bytes());
+                    let mut value = l.to_ne_bytes().to_vec();
+                    value.extend_from_slice(&[0; 4]);
+                    pins.update(&key, &value).unwrap();
+                };
+                pin(2);
+                let nxt = rig.data(f, nxt, 1, MSS);
+                assert_eq!(rig.conn(f).lane, 3);
+                assert_eq!(lane(0).inflight, 0, "moved");
+                assert_eq!(lane(2).inflight, i64::from(5 * MSS));
+                assert_eq!(
+                    lane(2).sent,
+                    u64::from(MSS),
+                    "counted on lane 2 from then on"
+                );
+                assert_eq!(rig.stat().inflight, i64::from(5 * MSS), "the tunnel's sum");
+                // Its ACK takes it off lane 2.
+                rig.ack(f, S0 + MSS, 32768, &[]);
+                assert_eq!(lane(2).inflight, i64::from(4 * MSS));
+                assert_eq!(lane(2).delivered, u64::from(MSS));
+                // Acting: the lane's window is the smaller room.
+                rig.set_ctl(|c| {
+                    c.flags = CF_ON;
+                    c.lane_live = 0b111;
+                    c.allow = 1 << 30;
+                    c.fair = 1 << 30;
+                    c.lanes[2].allow = 6 * MSS;
+                });
+                test_run_skb(
+                    &rig.ingress,
+                    &f.back(&Seg::ack(S0 + 2 * MSS, 32768, &[])),
+                    &skb(Meta::default()),
+                    1,
+                )
+                .unwrap();
+                let c = rig.conn(f);
+                assert_eq!(c.bound, 1, "its lane's window bound it");
+                assert!(c.cap <= 6 * MSS, "cap {} within the lane's room", c.cap);
+                rig.set_ctl(|c| {
+                    c.flags = CF_ON;
+                    c.lane_live = 0b111;
+                    c.allow = 6 * MSS;
+                    c.fair = 1 << 30;
+                    c.lanes[2].allow = 1 << 30;
+                });
+                test_run_skb(
+                    &rig.ingress,
+                    &f.back(&Seg::ack(S0 + 3 * MSS, 32768, &[])),
+                    &skb(Meta::default()),
+                    1,
+                )
+                .unwrap();
+                assert_eq!(rig.conn(f).bound, 0, "the tunnel's window bound it");
+                // Lane 2 is no longer live: the pin (lane 1 now) moves it.
+                rig.set_ctl(|c| c.lane_live = 0b011);
+                pin(1);
+                rig.data(f, nxt, 1, MSS);
+                assert_eq!(rig.conn(f).lane, 2);
+                assert_eq!(lane(2).inflight, 0);
+                assert_eq!(lane(1).inflight, i64::from(3 * MSS));
+                assert_eq!(lane(0).inflight, 0);
             }
         }
 

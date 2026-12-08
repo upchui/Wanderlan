@@ -444,6 +444,16 @@ layout! {
         at_cap: u8,
         /// Ingress: rounds in a row at its allowance.
         lim_streak: u8,
+        /// Egress, on a tunnel with lanes: its lane + 1 (0: none yet, lane
+        /// 0's sums meanwhile).
+        lane: u8,
+        /// Ingress, with lanes: its lane's window bound its last allowance
+        /// (1), or the tunnel's (0).
+        bound: u8,
+        /// Zero.
+        pad: u16,
+        /// Zero.
+        pad2: u32,
     }
 }
 
@@ -523,6 +533,46 @@ layout! {
         /// Frames from this interface count as the box's own too (0: none;
         /// the emulation's own sockets came in through a veth).
         own_iif: u32,
+        /// With lanes: what each lane's law says ([`CtlLane`], lane L at
+        /// 128 + 24 L).
+        lanes: [CtlLane; LANES_MAX],
+        /// With lanes: the lanes that are live (bit L).
+        lane_live: u32,
+        /// Zero.
+        reserved: [u8; 28],
+    }
+}
+
+layout! {
+    /// What the daemon says to the programs of one lane of a tunnel with
+    /// lanes, in its [`TunCtl`] (all zero without lanes).
+    pub struct CtlLane {
+        /// What the lane's sum in flight has too much (as [`TunCtl::bias`]).
+        bias: i64,
+        /// The lane law's window (bytes; 0: no bound by the lane).
+        allow: u32,
+        /// Its share per connection at its allowance (bytes; 0: none).
+        fair: u32,
+        /// ns per KiB at `1.1 B_L / n_bulk,L` (0: none).
+        npk: u32,
+        /// Zero.
+        pad: u32,
+    }
+}
+
+impl Field for [CtlLane; LANES_MAX] {
+    const SIZE: usize = CtlLane::SIZE * LANES_MAX;
+    fn put(self, out: &mut [u8]) {
+        for (lane, chunk) in self.iter().zip(out.chunks_mut(CtlLane::SIZE)) {
+            chunk.copy_from_slice(&lane.to_bytes());
+        }
+    }
+    fn get(bytes: &[u8]) -> Self {
+        let mut out = [CtlLane::default(); LANES_MAX];
+        for (lane, chunk) in out.iter_mut().zip(bytes.chunks(CtlLane::SIZE)) {
+            *lane = CtlLane::from_bytes(chunk).unwrap_or_default();
+        }
+        out
     }
 }
 
@@ -599,7 +649,7 @@ pub fn sum_stat(cpus: &[TunStat]) -> TunStat {
         delivered sent sent_segs retrans_segs late_segs dsack_segs dsack_ctl hole_full
         own_bytes fwd_bytes nontcp_bytes paceonly_bytes paceonly_new unk_acks acks rewritten
         lim_acks capped sk_fwd seterr lead_sum lead_b0 lead_b1 lead_b2 lead_b3 lead_b4 lead_b5
-        rtt_sum rtt_cnt fsum fcnt bulk act act_own stale
+        rtt_sum rtt_cnt fsum fcnt bulk act act_own stale lim_acks_t
     );
     // The slots: (epoch, lowest RTT, highest RTT, peak in flight).
     type Slot = (u64, u64, u64, i64);
@@ -731,6 +781,10 @@ layout! {
         fmax1: i64,
         /// Frames whose stale departure time was raised to the queue's.
         stale: u64,
+        /// With lanes: ACKs of connections at their allowance where the
+        /// tunnel's window bound it (`lim_acks` counts those its lane's
+        /// window bound).
+        lim_acks_t: u64,
     }
 }
 
@@ -754,9 +808,13 @@ pub struct PacerFds<'a> {
 /// [`FakeMaps`]). A call that fails says why; none panics.
 pub trait PacerMaps: Send + Sync + std::fmt::Debug {
     /// The counters of the tunnel on the interface `ifindex`, summed over
-    /// the CPUs, with its sums in flight and of retransmissions
-    /// ([`FlyLane`]); `None` until its first control.
+    /// the CPUs and its lanes, with its sums in flight and of
+    /// retransmissions ([`FlyLane`]); `None` until its first control.
     fn stat(&self, ifindex: u32) -> Result<Option<TunStat>, String>;
+
+    /// Those of its lane `lane` alone (with lanes; lane 0 its own device);
+    /// `None` until the lane is live in a control.
+    fn lane_stat(&self, ifindex: u32, lane: u32) -> Result<Option<TunStat>, String>;
 
     /// What its programs keep besides the counters; `None` until its
     /// programs counted a frame (they make the entry).
@@ -899,13 +957,34 @@ fn ifindex_of(key: &[u8]) -> Result<u32, String> {
 
 impl PacerMaps for KernelMaps {
     fn stat(&self, ifindex: u32) -> Result<Option<TunStat>, String> {
-        let Some(cpus) = self.stat_cpus(ifindex, 0)? else {
+        let Some(mut cpus) = self.stat_cpus(ifindex, 0)? else {
+            return Ok(None);
+        };
+        for lane in 1..LANES_MAX as u32 {
+            if let Some(more) = self.stat_cpus(ifindex, lane)? {
+                cpus.extend(more);
+            }
+        }
+        let mut stat = sum_stat(&cpus);
+        if let Some((_, lanes)) = self.fly(ifindex)? {
+            for lane in lanes {
+                stat.inflight = stat.inflight.wrapping_add(lane.inflight);
+                stat.retrans_ctl = stat.retrans_ctl.wrapping_add(lane.retrans_ctl);
+            }
+        }
+        Ok(Some(stat))
+    }
+
+    fn lane_stat(&self, ifindex: u32, lane: u32) -> Result<Option<TunStat>, String> {
+        let Some(cpus) = self.stat_cpus(ifindex, lane)? else {
             return Ok(None);
         };
         let mut stat = sum_stat(&cpus);
-        if let Some((_, lanes)) = self.fly(ifindex)? {
-            stat.inflight = lanes[0].inflight;
-            stat.retrans_ctl = lanes[0].retrans_ctl;
+        if let Some((_, lanes)) = self.fly(ifindex)?
+            && let Some(fly) = lanes.get(lane as usize)
+        {
+            stat.inflight = fly.inflight;
+            stat.retrans_ctl = fly.retrans_ctl;
         }
         Ok(Some(stat))
     }
@@ -917,6 +996,13 @@ impl PacerMaps for KernelMaps {
     fn set_ctl(&self, ifindex: u32, ctl: &TunCtl) -> Result<(), String> {
         let fail = |e: String| format!("{CTL_MAP}, interface {ifindex}: {e}");
         let key = ifindex.to_ne_bytes();
+        // The counters of the lanes that are live (those of lane 0 come
+        // with the first control).
+        for lane in 1..LANES_MAX as u32 {
+            if ctl.lane_live & (1 << lane) != 0 {
+                self.make_stat(ifindex, lane)?;
+            }
+        }
         let mut ctls = self.ctls();
         if let Some(inner) = ctls.get(&ifindex) {
             return inner
@@ -1051,6 +1137,7 @@ struct Fake {
     ctl: BTreeMap<u32, Vec<u8>>,
     state: BTreeMap<u32, Vec<u8>>,
     stat: BTreeMap<u32, Vec<u8>>,
+    lane_stat: BTreeMap<(u32, u32), Vec<u8>>,
     conn: BTreeMap<Vec<u8>, Vec<u8>>,
     ctl_writes: u64,
     /// The fences, and the writes of the control before the last one.
@@ -1076,6 +1163,15 @@ impl FakeMaps {
     /// The counters of the tunnel on `ifindex` are `stat`.
     pub fn put_stat(&self, ifindex: u32, stat: &TunStat) {
         self.lock().stat.insert(ifindex, stat.to_bytes());
+    }
+
+    /// The counters of its lane `lane` are `stat` (what
+    /// [`PacerMaps::lane_stat`] gives; [`PacerMaps::stat`] stays what
+    /// [`FakeMaps::put_stat`] put).
+    pub fn put_lane_stat(&self, ifindex: u32, lane: u32, stat: &TunStat) {
+        self.lock()
+            .lane_stat
+            .insert((ifindex, lane), stat.to_bytes());
     }
 
     /// Its state is `state`.
@@ -1129,6 +1225,15 @@ impl PacerMaps for FakeMaps {
             .transpose()
     }
 
+    fn lane_stat(&self, ifindex: u32, lane: u32) -> Result<Option<TunStat>, String> {
+        let fake = self.ok()?;
+        fake.lane_stat
+            .get(&(ifindex, lane))
+            .map(Vec::as_slice)
+            .map(TunStat::from_bytes)
+            .transpose()
+    }
+
     fn state(&self, ifindex: u32) -> Result<Option<TunState>, String> {
         let fake = self.ok()?;
         fake.state
@@ -1176,6 +1281,7 @@ impl PacerMaps for FakeMaps {
         fake.ctl.remove(&ifindex);
         fake.state.remove(&ifindex);
         fake.stat.remove(&ifindex);
+        fake.lane_stat.retain(|(i, _), _| *i != ifindex);
         Ok(())
     }
 }
@@ -1242,8 +1348,9 @@ mod tests {
 
     #[test]
     fn conn_layout() {
-        // rwlayout.py: CONN = "<5Q25I2H8B" over CONN_FIELDS.
-        assert_eq!(Conn::SIZE, 152);
+        // rwlayout.py: CONN = "<5Q25I2H8B" over CONN_FIELDS, then the lane
+        // part (lane, bound, pad).
+        assert_eq!(Conn::SIZE, 160);
         assert_eq!(
             fields(&Conn::layout()),
             "t_last@0:8 rtt_mark@8:8 last_ns@16:8 lim_ns@24:8 delivered@32:8 \
@@ -1253,7 +1360,8 @@ mod tests {
              syn_win@104:4 hole_lo0@108:4 hole_lo1@112:4 hole_hi0@116:4 hole_hi1@120:4 \
              gen_seen@124:4 gen_nxt@128:4 ns_per_kib@132:4 act_epoch@136:4 \
              mss@140:2 mss_in@142:2 hs_out@144:1 hs_in@145:1 rshift@146:1 state@147:1 \
-             flags@148:1 holes@149:1 at_cap@150:1 lim_streak@151:1"
+             flags@148:1 holes@149:1 at_cap@150:1 lim_streak@151:1 lane@152:1 bound@153:1 \
+             pad@154:2 pad2@156:4"
         );
         let b = ramp(Conn::SIZE);
         let c = Conn::from_bytes(&b).unwrap();
@@ -1290,15 +1398,20 @@ mod tests {
 
     #[test]
     fn tun_ctl_layout() {
-        // rwlayout.py: CTL = "<QQqQQQ20I" over CTL_FIELDS.
-        assert_eq!(TunCtl::SIZE, 128);
+        // rwlayout.py: CTL = "<QQqQQQ20I" over CTL_FIELDS, then the lane
+        // part.
+        assert_eq!(TunCtl::SIZE, 256);
         assert_eq!(
             fields(&TunCtl::layout()),
             "lease_ns@0:8 off_ns@8:8 bias@16:8 retrans_at_gen@24:8 cap_k@32:8 ramp_k@40:8 \
              flags@48:4 generation@52:4 phase@56:4 epoch@60:4 allow@64:4 fair@68:4 grow_k@72:4 \
              head@76:4 slack@80:4 floor@84:4 init_cap@88:4 cut_segs@92:4 h_cut@96:4 \
              bhat_npk@100:4 free_npk@104:4 line_npk@108:4 lead_max@112:4 lead_ramp@116:4 \
-             hold@120:4 own_iif@124:4"
+             hold@120:4 own_iif@124:4 lanes@128:96 lane_live@224:4 reserved@228:28"
+        );
+        assert_eq!(
+            fields(&CtlLane::layout()),
+            "bias@0:8 allow@8:4 fair@12:4 npk@16:4 pad@20:4"
         );
         let ctl = TunCtl {
             lease_ns: 3_000_000_000,
@@ -1306,6 +1419,20 @@ mod tests {
             flags: CF_MEASURE,
             epoch: 41,
             own_iif: 9,
+            lanes: [
+                CtlLane::default(),
+                CtlLane {
+                    bias: -7,
+                    allow: 2,
+                    ..CtlLane::default()
+                },
+                CtlLane::default(),
+                CtlLane {
+                    npk: 4,
+                    ..CtlLane::default()
+                },
+            ],
+            lane_live: 0b1011,
             ..TunCtl::default()
         };
         let b = ctl.to_bytes();
@@ -1314,6 +1441,9 @@ mod tests {
         assert_eq!(u32_at(&b, 48), CF_MEASURE);
         assert_eq!(u32_at(&b, 60), 41);
         assert_eq!(u32_at(&b, 124), 9);
+        assert_eq!(i64::from_ne_bytes(b[152..160].try_into().unwrap()), -7);
+        assert_eq!((u32_at(&b, 160), u32_at(&b, 128 + 72 + 16)), (2, 4));
+        assert_eq!(u32_at(&b, 224), 0b1011);
         assert_eq!(TunCtl::from_bytes(&b).unwrap(), ctl);
     }
 
@@ -1333,13 +1463,15 @@ mod tests {
 
     #[test]
     fn tun_stat_layout() {
-        // rwlayout.py: STAT = "<q44Q" over STAT_FIELDS: 45 fields of 8 bytes.
-        assert_eq!(TunStat::SIZE, 360);
+        // rwlayout.py: STAT = "<q44Q" over STAT_FIELDS: 45 fields of 8 bytes,
+        // then lim_acks_t.
+        assert_eq!(TunStat::SIZE, 368);
         let names = "inflight delivered sent sent_segs retrans_segs retrans_ctl late_segs \
              dsack_segs dsack_ctl hole_full own_bytes fwd_bytes nontcp_bytes paceonly_bytes \
              paceonly_new unk_acks acks rewritten lim_acks capped sk_fwd seterr lead_sum \
              lead_b0 lead_b1 lead_b2 lead_b3 lead_b4 lead_b5 rtt_sum rtt_cnt fsum fcnt bulk \
-             act act_own ep0 ep1 rtt_min0 rtt_min1 rtt_max0 rtt_max1 fmax0 fmax1 stale";
+             act act_own ep0 ep1 rtt_min0 rtt_min1 rtt_max0 rtt_max1 fmax0 fmax1 stale \
+             lim_acks_t";
         let want: Vec<String> = names
             .split_whitespace()
             .enumerate()
@@ -1489,9 +1621,12 @@ mod tests {
             load_program(&insns, "wl_k6").unwrap()
         }
 
-        /// A control whose 16 words are all `n`.
+        /// A control whose words are all `n` (the reader compares the first
+        /// 16).
         fn uniform(n: u64) -> Vec<u8> {
-            (0..16).flat_map(|_| n.to_ne_bytes()).collect()
+            (0..TunCtl::SIZE / 8)
+                .flat_map(|_| n.to_ne_bytes())
+                .collect()
         }
 
         /// Four threads read the control of tunnel A (the loopback

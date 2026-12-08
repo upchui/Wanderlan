@@ -120,6 +120,11 @@ pub struct HookSpec {
     /// their windows rewritten), in the maps of the pacer
     /// ([`super::pacer`]) while the daemon asks for it.
     pub pacer: bool,
+    /// The lanes of the tunnel, for the pacer (with [`HookSpec::pacer`]):
+    /// each connection's lane from the pins of the steering, its in flight
+    /// and counters per lane, its allowance the smaller of its lane's and
+    /// the tunnel's. `None`: no lane code at all.
+    pub pacer_lanes: Option<PacerLanes>,
     /// How the pacer gives a frame its departure time: the variant the
     /// daemon decided at its start ([`super::caps::tstamp`]; a store where
     /// nothing decided it). Not in the name: the code, and with it the
@@ -136,6 +141,18 @@ pub struct HookSpec {
     /// (both directions of every uplink of a box with lanes,
     /// [`super::lanes`]).
     pub lanes: Option<UplinkLanes>,
+}
+
+/// The lanes of a tunnel as its pacer sees them ([`super::pace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacerLanes {
+    /// The index of the network's WireGuard device (`wlg<t>`): the key of
+    /// the pins of the steering.
+    pub base: u32,
+    /// The inner address of the peer (where the tunnel's packets go).
+    pub peer: std::net::Ipv4Addr,
+    /// The lanes, lane 0 included (2 to 4).
+    pub n: u8,
 }
 
 /// Where the steering of a network's WireGuard device sends the flows of
@@ -608,6 +625,7 @@ impl HookSpec {
             access: Access::Helper,
             neigh: None,
             pacer: false,
+            pacer_lanes: None,
             stamp: Stamp::decided(),
             steer: None,
             to_base: None,
@@ -748,6 +766,9 @@ impl HookSpec {
                 }
                 .into(),
             );
+            if let Some(lanes) = self.pacer_lanes {
+                rest.push(format!("planes={}", lanes.n));
+            }
         }
         if let Some(port) = self.nat {
             rest.push(format!("nat={port}"));

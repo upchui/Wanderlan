@@ -28,10 +28,12 @@
 //! prototype walks them, its blocks (at most 4) behind the walk once.
 
 use super::bpf::*;
+use super::hook::PacerLanes;
 use super::pace::{
-    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_FLY, S_HDRW, S_KEY, S_L4, S_NOW, S_OPT, S_PAY,
-    S_SEG, S_X, SYN, add, add1, before, conn, ctl, fly, fly_add, fly_load, gate, lookup,
-    not_before, opened, option, parse, retire, stat, syn_options, tracked, tstate,
+    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_FLY, S_HDRW, S_KEY, S_L4, S_LCTL, S_NOW, S_OPT,
+    S_PAY, S_SEG, S_X, SYN, add, add1, before, conn, ctl, ctl_lane, fly, fly_add, fly_load,
+    fly_sum, gate, lane_point, lookup, not_before, opened, option, parse, retire, stat,
+    syn_options, tracked, tstate,
 };
 use super::pacer::{
     CF_MEASURE, CF_ON, CN_PACEONLY, CUT_TAG, HOLD_DEFAULT_NS, HS_FIN, HS_SYN, HS_SYNACK, HS_WS,
@@ -64,7 +66,13 @@ const S_RCV_EDGE: i16 = S_X[3];
 /// `next`, the frame as it was but for its window ([`window`]); on to
 /// `drop` where its checksum could not be kept right. Nothing is left in
 /// the registers.
-pub(super) fn emit(a: &mut Asm, access: Access, next: Label, drop: Label) {
+pub(super) fn emit(
+    a: &mut Asm,
+    access: Access,
+    lanes: Option<PacerLanes>,
+    next: Label,
+    drop: Label,
+) {
     gate(a, next);
     parse(a, access, Direction::Ingress, next);
     lookup(a, MAP_CONN, S_KEY);
@@ -121,6 +129,10 @@ pub(super) fn emit(a: &mut Asm, access: Access, next: Label, drop: Label) {
     add1(a, stat::UNK_ACKS, R2);
     a.ja(next);
     a.bind(have);
+    // (Its ACKs count on its data's lane, whatever lane they came on.)
+    if let Some(lanes) = lanes {
+        lane_point(a, lanes);
+    }
 
     reset(a, next);
     a.ldx(Size::DW, R2, R10, S_HDRW);
@@ -132,8 +144,8 @@ pub(super) fn emit(a: &mut Asm, access: Access, next: Label, drop: Label) {
     sack_walk(a);
     acked(a, next);
     per_ack(a);
-    rounds(a, next);
-    window(a, next, drop);
+    rounds(a, lanes, next);
+    window(a, lanes, next, drop);
 }
 
 /// A RST (r8 the connection): it ends and its entry goes; on to `next`.
@@ -573,7 +585,7 @@ fn slot(a: &mut Asm, s: usize) {
 /// flight in a round. Made mid-stream, on to `next` (never rewritten: no
 /// scale seen). Whether it is at its allowance: the sender used the window
 /// up to the edge the box set.
-fn rounds(a: &mut Asm, next: Label) {
+fn rounds(a: &mut Asm, lanes: Option<PacerLanes>, next: Label) {
     let open = a.label();
     a.ldx(Size::B, R2, R8, conn::HS_OUT);
     a.alui(AND, R2, i32::from(HS_FIN));
@@ -618,7 +630,7 @@ fn rounds(a: &mut Asm, next: Label) {
     a.ldx(Size::W, R2, R8, conn::MAX_IN);
     a.stx(Size::W, R8, conn::LAST_MAX_IN, R2);
     a.sti(Size::W, R8, conn::MAX_IN, 0);
-    pace_interval(a);
+    pace_interval(a, lanes);
     a.bind(in_round);
     let most = a.label();
     a.ldx(Size::W, R2, R8, conn::MAX_IN);
@@ -653,7 +665,21 @@ fn rounds(a: &mut Asm, next: Label) {
     a.ldx(Size::W, R3, R8, conn::LIM_ROUND);
     a.alu32(SUB, R2, R3);
     a.jmp32i(JSGT, R2, 1, unlimited);
-    add1(a, stat::LIM_ACKS, R2);
+    if lanes.is_some() {
+        // Its lane's window bound it (lim_acks of the lane), or the
+        // tunnel's (lim_acks_t).
+        let counted = a.label();
+        let tunnel = a.label();
+        a.ldx(Size::B, R2, R8, conn::BOUND);
+        a.jmpi(JEQ, R2, 0, tunnel);
+        add1(a, stat::LIM_ACKS, R2);
+        a.ja(counted);
+        a.bind(tunnel);
+        add1(a, stat::LIM_ACKS_T, R2);
+        a.bind(counted);
+    } else {
+        add1(a, stat::LIM_ACKS, R2);
+    }
     a.ldx(Size::DW, R2, R10, S_CTL);
     a.ldx(Size::W, R2, R2, ctl::EPOCH);
     a.ldx(Size::W, R3, R8, conn::BULK_EPOCH);
@@ -683,6 +709,37 @@ fn slow_start(a: &mut Asm) {
     a.bind(done);
 }
 
+/// With lanes: r4 (the tunnel's ns per KiB) the slower of it and its
+/// lane's (where that is set). r0 used.
+fn lane_rate(a: &mut Asm, lanes: Option<PacerLanes>) {
+    if lanes.is_none() {
+        return;
+    }
+    let kept = a.label();
+    a.ldx(Size::DW, R0, R10, S_LCTL);
+    a.ldx(Size::W, R0, R0, ctl_lane::NPK);
+    a.jmp(JLE, R0, R4, kept);
+    a.mov(R4, R0);
+    a.bind(kept);
+}
+
+/// `out` = the share per connection: the tunnel's (`fair`), with lanes the
+/// lower of it and its lane's (where that is set); `t` used.
+fn fair(a: &mut Asm, lanes: Option<PacerLanes>, out: u8, t: u8) {
+    a.ldx(Size::DW, out, R10, S_CTL);
+    a.ldx(Size::W, out, out, ctl::FAIR);
+    if lanes.is_none() {
+        return;
+    }
+    let kept = a.label();
+    a.ldx(Size::DW, t, R10, S_LCTL);
+    a.ldx(Size::W, t, t, ctl_lane::FAIR);
+    a.jmpi(JEQ, t, 0, kept);
+    a.jmp(JGE, t, out, kept);
+    a.mov(out, t);
+    a.bind(kept);
+}
+
 /// The pacing interval of the connection (r8) for its next round (DESIGN
 /// 1.3; r5 = [`slow_start`]), its `ns_per_kib` and `at_cap`: at its
 /// allowance for 2 rounds, by its cap (`cap_k / cap`, the window binds and
@@ -691,7 +748,7 @@ fn slow_start(a: &mut Asm) {
 /// the share of the line (`bhat_npk`). Else ramping (`ramp_k /
 /// last_max_in`, no slower than the free line, `free_npk`; at_cap 0). A
 /// zero is no bound (a division by 0 gives 0 in BPF). r1 to r5 used.
-fn pace_interval(a: &mut Asm) {
+fn pace_interval(a: &mut Asm, lanes: Option<PacerLanes>) {
     let second = a.label();
     let ramp = a.label();
     let bound = a.label();
@@ -706,6 +763,7 @@ fn pace_interval(a: &mut Asm) {
     a.ldx(Size::DW, R3, R1, ctl::CAP_K);
     a.alu(DIV, R3, R2);
     a.ldx(Size::W, R4, R1, ctl::BHAT_NPK);
+    lane_rate(a, lanes);
     a.movi(R5, 1);
     a.ja(bound);
     a.bind(second);
@@ -715,6 +773,7 @@ fn pace_interval(a: &mut Asm) {
     a.ldx(Size::DW, R3, R1, ctl::CAP_K);
     a.alu(DIV, R3, R2);
     a.ldx(Size::W, R4, R1, ctl::BHAT_NPK);
+    lane_rate(a, lanes);
     a.movi(R5, 2);
     a.ja(bound);
     a.bind(ramp);
@@ -750,7 +809,7 @@ fn pace_interval(a: &mut Asm) {
 /// window passes as it is: the edge the sender sees is the receiver's, the
 /// one a later rewrite never goes below (`re_adv`), and the connection is
 /// not the box's ([`ST_OURS`]). r0 to r5 and r9 used.
-fn window(a: &mut Asm, next: Label, drop: Label) {
+fn window(a: &mut Asm, lanes: Option<PacerLanes>, next: Label, drop: Label) {
     let receivers = a.label();
     let release = a.label();
     a.ldx(Size::DW, R1, R10, S_CTL);
@@ -760,7 +819,7 @@ fn window(a: &mut Asm, next: Label, drop: Label) {
     a.ldx(Size::DW, R2, R1, ctl::LEASE_NS);
     a.ldx(Size::DW, R3, R10, S_NOW);
     a.jmp(JGT, R3, R2, receivers);
-    allowance(a);
+    allowance(a, lanes);
     edge(a, next, release, drop);
     // r2 = the receiver's edge: the ACK and its window, scaled.
     a.bind(receivers);
@@ -796,7 +855,7 @@ fn window(a: &mut Asm, next: Label, drop: Label) {
 /// least 4 segments: bbr's ProbeRTT, an idle sender). At most the room, or
 /// `slack` beyond it where that is below `fair`, at most `fair` then; at
 /// least `floor` and 2 segments. r0 to r5 and r9 used.
-fn allowance(a: &mut Asm) {
+fn allowance(a: &mut Asm, lanes: Option<PacerLanes>) {
     // r9 = the window of the tunnel.
     let uncut = a.label();
     a.ldx(Size::DW, R1, R10, S_CTL);
@@ -817,7 +876,10 @@ fn allowance(a: &mut Asm) {
     let positive = a.label();
     let others = a.label();
     a.ldx(Size::DW, R1, R10, S_CTL);
-    fly_load(a, fly::INFLIGHT, R2);
+    match lanes {
+        None => fly_load(a, fly::INFLIGHT, R2),
+        Some(l) => fly_sum(a, l.n, fly::INFLIGHT, R2, R3),
+    }
     a.ldx(Size::DW, R3, R1, ctl::BIAS);
     a.alu(SUB, R2, R3);
     a.ldx(Size::W, R3, R8, conn::SND_NXT);
@@ -831,6 +893,9 @@ fn allowance(a: &mut Asm) {
     a.movi(R2, 0);
     a.bind(others);
     a.alu(SUB, R9, R2);
+    if lanes.is_some() {
+        lane_room(a);
+    }
 
     // r2 = the cap: its growth (r4 what was acked), or its validation.
     let bound = a.label();
@@ -848,7 +913,8 @@ fn allowance(a: &mut Asm) {
     a.alui(LSH, R5, 1);
     a.alu(ADD, R5, R2);
     a.jmp(JSGT, R9, R5, grow);
-    a.ldx(Size::W, R5, R1, ctl::FAIR);
+    fair(a, lanes, R5, R0);
+    a.ldx(Size::DW, R1, R10, S_CTL);
     a.jmp(JGE, R2, R5, bound);
     a.alu(SUB, R5, R2);
     a.jmp(JLE, R5, R4, added);
@@ -896,8 +962,8 @@ fn allowance(a: &mut Asm) {
     let lower = a.label();
     let floor = a.label();
     let two = a.label();
+    fair(a, lanes, R4, R0);
     a.ldx(Size::DW, R1, R10, S_CTL);
-    a.ldx(Size::W, R4, R1, ctl::FAIR);
     a.mov(R5, R9);
     a.jmp(JSLE, R4, R5, room);
     a.ldx(Size::W, R5, R1, ctl::SLACK);
@@ -918,6 +984,35 @@ fn allowance(a: &mut Asm) {
     a.mov(R2, R4);
     a.bind(two);
     a.stx(Size::W, R8, conn::CAP, R2);
+}
+
+/// With lanes: r9 (the room the tunnel's window leaves the connection, r3
+/// what it has in flight) the smaller of it and the room its lane's window
+/// leaves it (that less what the lane's others have in flight), where its
+/// lane has a window; which one bound it into its `bound`. r0, r2, r4 used.
+fn lane_room(a: &mut Asm) {
+    let tunnel = a.label();
+    let others = a.label();
+    let done = a.label();
+    a.ldx(Size::DW, R0, R10, S_LCTL);
+    a.ldx(Size::W, R4, R0, ctl_lane::ALLOW);
+    a.jmpi(JEQ, R4, 0, tunnel);
+    fly_load(a, fly::INFLIGHT, R2);
+    a.ldx(Size::DW, R0, R10, S_LCTL);
+    a.ldx(Size::DW, R0, R0, ctl_lane::BIAS);
+    a.alu(SUB, R2, R0);
+    a.alu(SUB, R2, R3);
+    a.jmpi(JSGT, R2, 0, others);
+    a.movi(R2, 0);
+    a.bind(others);
+    a.alu(SUB, R4, R2);
+    a.jmp(JSLE, R9, R4, tunnel);
+    a.mov(R9, R4);
+    a.sti(Size::B, R8, conn::BOUND, 1);
+    a.ja(done);
+    a.bind(tunnel);
+    a.sti(Size::B, R8, conn::BOUND, 0);
+    a.bind(done);
 }
 
 /// The edge of the connection (r8) for the allowance r2 (DESIGN 1.1): the

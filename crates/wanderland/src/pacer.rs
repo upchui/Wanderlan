@@ -1455,6 +1455,7 @@ impl Tunnel {
             lead_ramp: u32_of(lead_ramp * 1e9),
             hold: u32_of(hold * 1e9),
             own_iif: 0,
+            ..TunCtl::default()
         }
     }
 
