@@ -109,6 +109,9 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=bpf
+# The pacer waits for the programs that may still read a control before
+# it writes the next one (an RCU grace period).
+SystemCallFilter=membarrier
 SystemCallErrorNumber=EPERM
 
 [Install]

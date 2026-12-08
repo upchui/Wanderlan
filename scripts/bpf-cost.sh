@@ -23,7 +23,12 @@
 # core), then run pinned to one core. Nothing else should run on the box
 # meanwhile.
 #
-# Usage: scripts/bpf-cost.sh [--core N] [--name NAME] [--veth | --pacer]
+# With --threads, the same blocks from 1, 2, 4, 8 and 16 threads at once,
+# each pinned to a core of its own (the test `cost::contention`): what the
+# values every CPU writes cost when many CPUs write them (unpinned run, on
+# the cores a container may use).
+#
+# Usage: scripts/bpf-cost.sh [--core N] [--name NAME] [--veth | --pacer | --threads]
 #   --core N     the core to run on (default: the fastest a container may
 #                use, by its highest frequency)
 #   --name NAME  the report: target/bench/NAME.md (default bpf-cost, with
@@ -31,6 +36,7 @@
 #                whole output of the tests in target/bench/NAME.log
 #   --veth       only the frames through the veth pair (to repeat them)
 #   --pacer      only the blocks of the pacer
+#   --threads    only the blocks of the pacer from several cores at once
 set -euo pipefail
 cd "$(dirname "$0")/.."
 core=""
@@ -42,6 +48,7 @@ while [ $# -gt 0 ]; do
     --name) name=${2:?--name needs a name}; shift 2 ;;
     --veth) test=veth_only; shift ;;
     --pacer) test=pacer; shift ;;
+    --threads) test=threads; shift ;;
     -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -51,6 +58,7 @@ if [ -z "$name" ]; then
   case "$test" in
     veth_only) name=bpf-cost-veth ;;
     pacer) name=bpf-cost-pacer ;;
+    threads) name=bpf-cost-threads ;;
     *) name=bpf-cost ;;
   esac
 fi
@@ -59,6 +67,7 @@ fi
 case "$test" in
   per_block) tests=(sys::hookgen::tests::cost::per_block sys::pace::tests::cost::per_frame) ;;
   pacer) tests=(sys::pace::tests::cost::per_frame) ;;
+  threads) tests=(sys::pace::tests::cost::contention) ;;
   *) tests=("sys::hookgen::tests::cost::$test") ;;
 esac
 
@@ -98,7 +107,11 @@ LOG=target/bench/$name.log
 mkdir -p target/bench
 # A test that fails still leaves its output (and what it measured before).
 rc=0
-out=$(in_base --cpuset-cpus "$core" -- -- --ignored --exact "${tests[@]}" \
+# (With --threads on every core a container may use: the test pins its
+# threads itself.)
+cpuset=(--cpuset-cpus "$core")
+[ "$test" != threads ] || cpuset=()
+out=$(in_base "${cpuset[@]}" -- -- --ignored --exact "${tests[@]}" \
   --nocapture --test-threads=1) || rc=$?
 printf '%s\n' "$out" >"$LOG"
 if [ "$rc" != 0 ]; then
@@ -131,7 +144,7 @@ mhz=$(awk '{ printf "%d", $1 / 1000 }' "$cpufreq/cpuinfo_max_freq" 2>/dev/null |
 {
   if [ "$test" = veth_only ]; then
     echo "# Cost of the BPF programs on a veth pair ($(scripts/version.sh --commit), wanderlan $(scripts/version.sh))"
-  elif [ "$test" = pacer ]; then
+  elif [ "$test" = pacer ] || [ "$test" = threads ]; then
     echo "# Cost of the BPF blocks of the pacer ($(scripts/version.sh --commit), wanderlan $(scripts/version.sh))"
   else
     echo "# Cost of the BPF blocks ($(scripts/version.sh --commit), wanderlan $(scripts/version.sh))"

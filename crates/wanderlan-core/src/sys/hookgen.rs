@@ -422,7 +422,7 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_TUN_CTL, m.ctl.as_raw_fd()));
         fds.push((MAP_TUN_STAT, m.stat.as_raw_fd()));
         fds.push((MAP_TUN_ZEROS, m.zeros.as_raw_fd()));
-        fds.push((MAP_TUN_STATE, m.state.as_raw_fd()));
+        fds.push((MAP_TUN_FLY, m.fly.as_raw_fd()));
     }
     if uses_lanes(spec) {
         let Some(m) = maps.lanes else {
@@ -1326,8 +1326,11 @@ mod tests {
     /// `bpf_map_lookup_elem` returned (or a copy), on the way where a
     /// comparison found it not 0. On every way through the program.
     fn stray_stores(insns: &[Insn]) -> Vec<String> {
-        let mut states: Vec<Option<[Ptr; 11]>> = vec![None; insns.len() + 1];
-        states[0] = Some([Ptr::Other; 11]);
+        // The registers, and as a twelfth the slot of the stack the pacer
+        // spills its shared sums into ([`super::pace::S_FLY`]).
+        const FLY: usize = 11;
+        let mut states: Vec<Option<[Ptr; 12]>> = vec![None; insns.len() + 1];
+        states[0] = Some([Ptr::Other; 12]);
         let mut out = Vec::new();
         for at in 0..insns.len() {
             let Some(mut regs) = states[at].take() else {
@@ -1338,7 +1341,7 @@ mod tests {
             let (class, op) = (i.code & 0x07, i.code & 0xf0);
             let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
             // Where to go on, with the registers there.
-            let next: Vec<(usize, [Ptr; 11])> = match class {
+            let next: Vec<(usize, [Ptr; 12])> = match class {
                 // The priority of the frame, into the skb (r6, from a
                 // register: the classes in the shaper); its departure time
                 // (the pacer of the tunnels).
@@ -1349,6 +1352,13 @@ mod tests {
                     if dst != usize::from(R10) && regs[dst] != Ptr::Value {
                         out.push(format!("a store at {at} through r{dst} ({:?})", regs[dst]));
                     }
+                    if dst == usize::from(R10) && i.off == super::pace::S_FLY {
+                        regs[FLY] = if class == STX && i.code & 0x18 == Size::DW as u8 {
+                            regs[src]
+                        } else {
+                            Ptr::Other
+                        };
+                    }
                     vec![(at + 1, regs)]
                 }
                 LD => {
@@ -1356,7 +1366,11 @@ mod tests {
                     vec![(at + 2, regs)]
                 }
                 LDX => {
-                    regs[dst] = Ptr::Other;
+                    regs[dst] = if src == usize::from(R10) && i.off == super::pace::S_FLY {
+                        regs[FLY]
+                    } else {
+                        Ptr::Other
+                    };
                     vec![(at + 1, regs)]
                 }
                 ALU | ALU64 => {
@@ -1956,6 +1970,10 @@ mod tests {
         Unknown,
     }
 
+    /// The placeholder the checker gives a tunnel's own hash of its control
+    /// (found in the outer map, no descriptor of its own).
+    const CTL_INNER: i32 = -7;
+
     /// The reads of registers or bytes of the stack that nothing wrote, on
     /// any way through the program, every jump taken and not taken. The
     /// verifier of kernels up to 6.12 follows those ways too where a
@@ -2078,9 +2096,11 @@ mod tests {
                         // (The values of the pacer are made from those of
                         // its zeros, not on the stack.)
                         Some(Reg::Map(MAP_CONN)) => (44, 0),
-                        Some(Reg::Map(
-                            MAP_TUN_CTL | MAP_TUN_STAT | MAP_TUN_ZEROS | MAP_TUN_STATE,
-                        )) => (4, 0),
+                        Some(Reg::Map(MAP_TUN_CTL | CTL_INNER | MAP_TUN_ZEROS | MAP_TUN_FLY)) => {
+                            (4, 0)
+                        }
+                        // (Its key: the ifindex and the lane.)
+                        Some(Reg::Map(MAP_TUN_STAT)) => (8, 0),
                         Some(Reg::Map(MAP_LANES)) => (i64::from(lanes::PIN_KEY_SIZE), 8),
                         // (The lanes' weights and trial counts are only
                         // looked up by the programs.)
@@ -2109,7 +2129,12 @@ mod tests {
                     {
                         st.stack[from..end].fill(true);
                     }
-                    st.regs[0] = Some(Reg::Unknown);
+                    // (The outer map of the pacer's controls gives the
+                    // tunnel's own hash, looked up with a key of 4.)
+                    st.regs[0] = Some(match (i.imm, st.regs[1]) {
+                        (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_TUN_CTL))) => Reg::Map(CTL_INNER),
+                        _ => Reg::Unknown,
+                    });
                     for r in &mut st.regs[1..=5] {
                         *r = None;
                     }

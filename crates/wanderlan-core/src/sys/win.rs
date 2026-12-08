@@ -29,9 +29,9 @@
 
 use super::bpf::*;
 use super::pace::{
-    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_HDRW, S_IDX, S_KEY, S_L4, S_NOW, S_OPT, S_PAY,
-    S_SEG, S_X, SYN, add, add1, before, conn, ctl, gate, lookup, not_before, opened, option, parse,
-    retire, stat, syn_options, tracked, tstate,
+    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_FLY, S_HDRW, S_KEY, S_L4, S_NOW, S_OPT, S_PAY,
+    S_SEG, S_X, SYN, add, add1, before, conn, ctl, fly, fly_add, fly_load, gate, lookup,
+    not_before, opened, option, parse, retire, stat, syn_options, tracked, tstate,
 };
 use super::pacer::{
     CF_MEASURE, CF_ON, CN_PACEONLY, CUT_TAG, HOLD_DEFAULT_NS, HS_FIN, HS_SYN, HS_SYNACK, HS_WS,
@@ -462,7 +462,7 @@ fn acked(a: &mut Asm, next: Label) {
     add(a, stat::DELIVERED, R2);
     a.movi(R4, 0);
     a.alu(SUB, R4, R2);
-    add(a, stat::INFLIGHT, R4);
+    fly_add(a, fly::INFLIGHT, R4, R3);
     a.bind(left);
 }
 
@@ -498,7 +498,7 @@ fn per_ack(a: &mut Asm) {
     a.ldx(Size::DW, R1, R10, S_CTL);
     a.ldx(Size::DW, R2, R1, ctl::BIAS);
     a.ldx(Size::W, R1, R1, ctl::EPOCH);
-    a.ldx(Size::DW, R9, R7, stat::INFLIGHT);
+    fly_load(a, fly::INFLIGHT, R9);
     a.alu(SUB, R9, R2);
     add(a, stat::FSUM, R9);
     add1(a, stat::FCNT, R2);
@@ -536,8 +536,8 @@ fn per_ack(a: &mut Asm) {
     a.bind(slotted);
 }
 
-/// The epoch fields of slot `s` of the counters: a new epoch (r1) starts
-/// them empty (racy: a CPU may still add a sample of the one before); the
+/// The epoch fields of slot `s` of the counters (this CPU's copy): a new
+/// epoch (r1) starts them empty; the
 /// peak in flight (r9, signed); the RTT r4 where r5 is not 0. r2 used.
 fn slot(a: &mut Asm, s: usize) {
     let same = a.label();
@@ -801,8 +801,7 @@ fn allowance(a: &mut Asm) {
     let uncut = a.label();
     a.ldx(Size::DW, R1, R10, S_CTL);
     a.ldx(Size::W, R9, R1, ctl::ALLOW);
-    lookup(a, MAP_TUN_STATE, S_IDX);
-    a.jmpi(JEQ, R0, 0, uncut);
+    a.ldx(Size::DW, R0, R10, S_FLY);
     a.ldx(Size::DW, R2, R0, tstate::CUT);
     a.mov(R3, R2);
     a.alui(RSH, R3, 32);
@@ -818,7 +817,7 @@ fn allowance(a: &mut Asm) {
     let positive = a.label();
     let others = a.label();
     a.ldx(Size::DW, R1, R10, S_CTL);
-    a.ldx(Size::DW, R2, R7, stat::INFLIGHT);
+    fly_load(a, fly::INFLIGHT, R2);
     a.ldx(Size::DW, R3, R1, ctl::BIAS);
     a.alu(SUB, R2, R3);
     a.ldx(Size::W, R3, R8, conn::SND_NXT);

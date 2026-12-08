@@ -5,7 +5,8 @@
 //! The blocks follow the TCP connections through the tunnel, one entry per
 //! connection in [`super::pacer::CONN_MAP`] (the key: the tunnel, the VLAN,
 //! the local end, behind this box, and the remote one), and add what they
-//! see to the counters of the tunnel in [`super::pacer::STAT_MAP`]: the
+//! see to the counters of the tunnel in [`super::pacer::STAT_MAP`] (each
+//! CPU its own copy; what all CPUs need now in [`super::pacer::FLY_MAP`]): the
 //! bytes in flight (what left less what left the network, by the ACKs and
 //! their SACK blocks), what was delivered, sent and sent again, what was
 //! lost or reordered before the box (first seen after a gap), what the
@@ -16,12 +17,12 @@
 //! departure times of the data ([`departure`]), the windows of the ACKs
 //! ([`super::win`]) and the cut of the probe ([`cut`]).
 //!
-//! Only while the daemon asks for it: the entry of the tunnel in
-//! [`super::pacer::CTL_MAP`] with [`CF_MEASURE`] or [`CF_ON`], its lease
-//! not over, or while the departure times written before drain
-//! ([`CF_PACE`], [`gate`]). Without it a frame costs one lookup. The
-//! counters of a tunnel are made from the zeros of
-//! [`super::pacer::ZEROS_MAP`] by its first frame, the entry of a
+//! Only while the daemon asks for it: the control of the tunnel (its own
+//! hash in [`super::pacer::CTL_MAP`]) with [`CF_MEASURE`] or [`CF_ON`],
+//! its lease not over, or while the departure times written before drain
+//! ([`CF_PACE`], [`gate`]). Without it a frame costs two lookups. The
+//! counters of a tunnel are made by the daemon, its shared sums from the
+//! zeros of [`super::pacer::ZEROS_MAP`] by its first frame, the entry of a
 //! connection likewise by its SYN (either way), or by its first data where
 //! the box did not see it open (made mid-stream, [`CN_PACEONLY`]). A
 //! connection counts once both sides of its handshake passed (or made
@@ -60,7 +61,9 @@
 //! and the options the helper loads in [-104, -33], where `mss` loads its
 //! headers too (and the window the block of the ACKs writes). The other
 //! blocks of a tunnel write elsewhere (the storm limits below -464, the
-//! counters at -136 and -144, the breakouts and the devices above -312).
+//! counters at -136 and -144, the breakouts and the devices above -312;
+//! the neighbours of IPv6 in [-304, -145]), but for [`S_FLY`] at -472,
+//! where only blocks before the pacer's write (the storm limits).
 
 use super::bpf::*;
 use super::pacer::{
@@ -191,15 +194,24 @@ pub(super) mod tstate {
     pub(in crate::sys) const CUT_RETRANS: i16 = 32;
 }
 
-/// Where the counters of a tunnel ([`super::pacer::TunStat`]) are in its
-/// value.
-pub(super) mod stat {
+/// Where the shared sums of the lanes of a tunnel
+/// ([`super::pacer::FlyLane`]) are in its value of
+/// [`super::pacer::FLY_MAP`] (block 0 is [`tstate`]).
+pub(super) mod fly {
+    /// The block of lane 0 (lane L's 128 × L further), and the fields in
+    /// a block.
+    pub(in crate::sys) const LANE0: i16 = 128;
     pub(in crate::sys) const INFLIGHT: i16 = 0;
+    pub(in crate::sys) const RETRANS_CTL: i16 = 8;
+}
+
+/// Where the counters of a tunnel ([`super::pacer::TunStat`]) are in its
+/// value (`inflight` and `retrans_ctl` unused: they are in [`fly`]).
+pub(super) mod stat {
     pub(in crate::sys) const DELIVERED: i16 = 8;
     pub(in crate::sys) const SENT: i16 = 16;
     pub(in crate::sys) const SENT_SEGS: i16 = 24;
     pub(in crate::sys) const RETRANS_SEGS: i16 = 32;
-    pub(in crate::sys) const RETRANS_CTL: i16 = 40;
     pub(in crate::sys) const LATE_SEGS: i16 = 48;
     pub(in crate::sys) const DSACK_SEGS: i16 = 56;
     pub(in crate::sys) const DSACK_CTL: i16 = 64;
@@ -234,8 +246,11 @@ pub(super) mod stat {
 
 // The stack (offsets from r10).
 /// The interface (`__sk_buff.ifindex`, the key of its entries in the
-/// control map and the counters, 4 bytes), then 0 (the key of the zeros).
+/// control map and the shared sums, 4 bytes), then 0 (the key of the zeros;
+/// the 8 bytes the key of the counters of lane 0).
 pub(super) const S_IDX: i16 = -312;
+/// The shared sums of the tunnel (a pointer into [`super::pacer::FLY_MAP`]).
+pub(super) const S_FLY: i16 = -472;
 /// The control entry of the tunnel (a pointer into the map).
 pub(super) const S_CTL: i16 = -320;
 /// The time (ns, `bpf_ktime_get_ns`).
@@ -281,9 +296,25 @@ pub(super) fn lookup(a: &mut Asm, map: i32, key: i16) {
     a.call(MAP_LOOKUP_ELEM);
 }
 
-/// The counter `field` of the tunnel (r7) += `reg` (atomic).
+/// The counter `field` of the tunnel (r7) += `reg`: its CPU's copy, which
+/// no other CPU writes (an atomic add all the same: one instruction where a
+/// plain add would need a register more, and on a cache line no other CPU
+/// holds it costs a few cycles).
 pub(super) fn add(a: &mut Asm, field: i16, reg: u8) {
     a.atomic_add(Size::DW, R7, field, reg);
+}
+
+/// The shared sum `field` of lane 0 of the tunnel ([`fly`]) += `reg`
+/// (atomic: every CPU adds to it), `t` used.
+pub(super) fn fly_add(a: &mut Asm, field: i16, reg: u8, t: u8) {
+    a.ldx(Size::DW, t, R10, S_FLY);
+    a.atomic_add(Size::DW, t, fly::LANE0 + field, reg);
+}
+
+/// `out` = the shared sum `field` of lane 0 of the tunnel.
+pub(super) fn fly_load(a: &mut Asm, field: i16, out: u8) {
+    a.ldx(Size::DW, out, R10, S_FLY);
+    a.ldx(Size::DW, out, out, fly::LANE0 + field);
 }
 
 /// The counter `field` of the tunnel += 1, `reg` used.
@@ -320,16 +351,24 @@ fn difference(a: &mut Asm, x: u8, y: u8, t: u8) {
 /// goes on ([`CF_PACE`] without that: until [`off_deadline`], and after it
 /// while a time written before may still wait in fq, up to the latest of
 /// the tunnel, [`tstate::T_HI`]; both blocks count then too, so that the
-/// sum in flight stays whole). Then r7 = the counters of the tunnel (made
-/// from zeros where it has none yet; on to `next` where that fails: more
-/// tunnels than the map holds), and [`S_CTL`], [`S_NOW`]. r0 to r5 and r9
-/// used.
+/// sum in flight stays whole). Then r7 = the counters of the tunnel of
+/// this CPU (on to `next` where it has none: the daemon makes them before
+/// its first control), [`S_FLY`] its shared sums (made from zeros where it
+/// has none yet; on to `next` where that fails: more tunnels than the map
+/// holds), and [`S_CTL`], [`S_NOW`]. r0 to r5 and r9 used.
 pub(super) fn gate(a: &mut Asm, next: Label) {
     let counting = a.label();
     let drain = a.label();
     a.ldx(Size::W, R2, R6, SKB_IFINDEX);
     a.stx(Size::DW, R10, S_IDX, R2);
+    // The tunnel's own hash, then its control (key 0: the upper half of
+    // the 8 bytes at S_IDX).
     lookup(a, MAP_TUN_CTL, S_IDX);
+    a.jmpi(JEQ, R0, 0, next);
+    a.mov(R1, R0);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_IDX + 4));
+    a.call(MAP_LOOKUP_ELEM);
     a.jmpi(JEQ, R0, 0, next);
     a.stx(Size::DW, R10, S_CTL, R0);
     a.ldx(Size::W, R9, R0, ctl::FLAGS);
@@ -349,19 +388,22 @@ pub(super) fn gate(a: &mut Asm, next: Label) {
     a.jmpi(JEQ, R9, 0, next);
     off_deadline(a, R1, R2, R3);
     a.jmp(JLE, R0, R2, counting);
-    lookup(a, MAP_TUN_STATE, S_IDX);
+    lookup(a, MAP_TUN_FLY, S_IDX);
     a.jmpi(JEQ, R0, 0, next);
     a.ldx(Size::DW, R2, R0, tstate::T_HI);
     a.ldx(Size::DW, R3, R10, S_NOW);
     a.jmp(JGT, R3, R2, next);
     a.bind(counting);
-    entry(a, MAP_TUN_STAT, next);
+    entry(a, MAP_TUN_FLY, next);
+    a.stx(Size::DW, R10, S_FLY, R0);
+    lookup(a, MAP_TUN_STAT, S_IDX);
+    a.jmpi(JEQ, R0, 0, next);
     a.mov(R7, R0);
 }
 
-/// r0 = the entry of the tunnel in `map` (its counters, what the programs
-/// keep of it), made from zeros where it has none yet; on to `none` where
-/// that fails (more tunnels than the map holds). r0 to r5 used.
+/// r0 = the entry of the tunnel in `map` (its shared sums), made from
+/// zeros where it has none yet; on to `none` where that fails (more tunnels
+/// than the map holds). r0 to r5 used.
 fn entry(a: &mut Asm, map: i32, none: Label) {
     let have = a.label();
     lookup(a, map, S_IDX);
@@ -730,7 +772,7 @@ pub(super) fn retire(a: &mut Asm) {
     a.jmp32i(JGE, R2, HALF, done);
     a.movi(R3, 0);
     a.alu(SUB, R3, R2);
-    add(a, stat::INFLIGHT, R3);
+    fly_add(a, fly::INFLIGHT, R3, R2);
     a.bind(done);
     a.ldx(Size::B, R2, R8, conn::STATE);
     a.alui(OR, R2, i32::from(ST_DONE));
@@ -905,9 +947,8 @@ pub(super) fn emit(a: &mut Asm, access: Access, stamp: Stamp, next: Label) {
     // latest of now and t_hi (its entry may have gone while a queue of it
     // waits in fq).
     let behind = a.label();
-    lookup(a, MAP_TUN_STATE, S_IDX);
+    a.ldx(Size::DW, R0, R10, S_FLY);
     a.ldx(Size::DW, R2, R10, S_NOW);
-    a.jmpi(JEQ, R0, 0, behind);
     a.ldx(Size::DW, R3, R0, tstate::T_HI);
     a.jmp(JLE, R3, R2, behind);
     a.mov(R2, R3);
@@ -1099,7 +1140,7 @@ fn data(a: &mut Asm, next: Label) {
     mark(a);
     a.stx(Size::W, R8, conn::SND_NXT, R4);
     a.alu32(SUB, R4, R0);
-    add(a, stat::INFLIGHT, R4);
+    fly_add(a, fly::INFLIGHT, R4, R0);
     add(a, stat::SENT, R4);
     let segs = a.label();
     a.ldx(Size::DW, R1, R10, S_X[4]);
@@ -1284,7 +1325,7 @@ fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
     a.ldx(Size::W, R2, R2, ctl::FLAGS);
     a.alui(AND, R2, CF_PACE as i32);
     a.jmpi(JEQ, R2, 0, marked);
-    entry(a, MAP_TUN_STATE, highest);
+    a.ldx(Size::DW, R0, R10, S_FLY);
     a.ldx(Size::DW, R2, R10, S_T);
     a.ldx(Size::DW, R3, R0, tstate::T_HI);
     a.jmp(JLE, R2, R3, highest);
@@ -1602,7 +1643,7 @@ fn old_data(a: &mut Asm, new: Label, end: Label) {
     a.sti(Size::DW, R8, conn::RTT_MARK, 0);
     add(a, stat::RETRANS_SEGS, R5);
     ctl_retrans(a, back);
-    add(a, stat::RETRANS_CTL, R5);
+    fly_add(a, fly::RETRANS_CTL, R5, R1);
     cut(a, back);
     a.bind(back);
     a.ldx(Size::DW, R1, R10, S_X[2]);
@@ -1664,8 +1705,7 @@ fn cut(a: &mut Asm, done: Label) {
     a.ldx(Size::DW, R2, R1, ctl::LEASE_NS);
     a.ldx(Size::DW, R3, R10, S_NOW);
     a.jmp(JGT, R3, R2, done);
-    entry(a, MAP_TUN_STATE, done);
-    a.mov(R9, R0);
+    a.ldx(Size::DW, R9, R10, S_FLY);
     // r2 = the tag of the generation; cut already?
     a.ldx(Size::DW, R1, R10, S_CTL);
     a.ldx(Size::W, R2, R1, ctl::GENERATION);
@@ -1674,7 +1714,7 @@ fn cut(a: &mut Asm, done: Label) {
     a.alui(RSH, R3, 32);
     a.jmp(JEQ, R3, R2, done);
     // r3 = retrans_ctl: enough since the generation began?
-    a.ldx(Size::DW, R3, R7, stat::RETRANS_CTL);
+    a.ldx(Size::DW, R3, R9, fly::LANE0 + fly::RETRANS_CTL);
     a.mov(R0, R3);
     a.ldx(Size::DW, R4, R1, ctl::RETRANS_AT_GEN);
     a.alu(SUB, R0, R4);
@@ -1682,7 +1722,7 @@ fn cut(a: &mut Asm, done: Label) {
     a.jmp(JLT, R0, R4, done);
     // r4 = the tunnel's in flight (not below 0), r0 = the window it leaves
     // (at most 32 bits).
-    a.ldx(Size::DW, R4, R7, stat::INFLIGHT);
+    a.ldx(Size::DW, R4, R9, fly::LANE0 + fly::INFLIGHT);
     a.ldx(Size::DW, R0, R1, ctl::BIAS);
     a.alu(SUB, R4, R0);
     a.jmpi(JSGT, R4, 0, positive);
@@ -1710,7 +1750,7 @@ fn cut(a: &mut Asm, done: Label) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::pacer::{Conn, TunCtl, TunStat, TunState};
+    use crate::sys::pacer::{Conn, FLY_BLOCK, FlyLane, TunCtl, TunStat, TunState};
 
     /// The fields of a layout the blocks use: name, offset, size.
     fn check(layout: &[(&str, usize, usize)], fields: &[(&str, i16, usize)]) {
@@ -1811,13 +1851,19 @@ mod tests {
                 ("cut_retrans", tstate::CUT_RETRANS, 8),
             ],
         );
+        check(
+            &FlyLane::layout(),
+            &[
+                ("inflight", fly::INFLIGHT, 8),
+                ("retrans_ctl", fly::RETRANS_CTL, 8),
+            ],
+        );
+        assert_eq!(usize::try_from(fly::LANE0).unwrap(), FLY_BLOCK);
         let mut counters = vec![
-            ("inflight", stat::INFLIGHT, 8),
             ("delivered", stat::DELIVERED, 8),
             ("sent", stat::SENT, 8),
             ("sent_segs", stat::SENT_SEGS, 8),
             ("retrans_segs", stat::RETRANS_SEGS, 8),
-            ("retrans_ctl", stat::RETRANS_CTL, 8),
             ("late_segs", stat::LATE_SEGS, 8),
             ("dsack_segs", stat::DSACK_SEGS, 8),
             ("dsack_ctl", stat::DSACK_CTL, 8),
@@ -2164,7 +2210,7 @@ mod tests {
                     (MAP_TUN_CTL, fds.ctl.as_raw_fd()),
                     (MAP_TUN_STAT, fds.stat.as_raw_fd()),
                     (MAP_TUN_ZEROS, fds.zeros.as_raw_fd()),
-                    (MAP_TUN_STATE, fds.state.as_raw_fd()),
+                    (MAP_TUN_FLY, fds.fly.as_raw_fd()),
                 ],
             );
             assert!(placed > 0);
@@ -2913,7 +2959,11 @@ mod tests {
                     rig.data(f, S0, 4, MSS);
                     rig.ack(f, S0 + MSS, 32768, &[]);
                     rig.out(&udp(100), Meta::default());
-                    assert_eq!(rig.maps.stat(IF), Ok(None), "{what}");
+                    // (The daemon makes the counters with the first
+                    // control: zero; the programs make nothing.)
+                    let zero = ctl.map(|_| TunStat::default());
+                    assert_eq!(rig.maps.stat(IF), Ok(zero), "{what}");
+                    assert_eq!(rig.maps.state(IF), Ok(None), "{what}");
                     assert_eq!(rig.maps.conns().map(|c| c.len()), Ok(0), "{what}");
                 }
                 rig.set_ctl(|_| {});
@@ -3741,6 +3791,112 @@ mod tests {
             );
             println!();
             println!("{head}\n{line}\n{}", rows.join("\n"));
+            println!("--- bpf-cost end ---");
+        }
+
+        /// The cores this thread may run on.
+        #[allow(unsafe_code)]
+        fn allowed_cores() -> Vec<usize> {
+            // SAFETY: a zeroed cpu_set_t is a valid empty set; the kernel
+            // writes at most its size.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set)
+                    != 0
+                {
+                    return vec![0];
+                }
+                (0..libc::CPU_SETSIZE as usize)
+                    .filter(|&c| libc::CPU_ISSET(c, &set))
+                    .collect()
+            }
+        }
+
+        /// Pins this thread to `core`.
+        #[allow(unsafe_code)]
+        fn pin(core: usize) {
+            // SAFETY: as in `allowed_cores`.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(core, &mut set);
+                assert_eq!(
+                    libc::sched_setaffinity(
+                        0,
+                        std::mem::size_of::<libc::cpu_set_t>(),
+                        &raw const set
+                    ),
+                    0,
+                    "pin to core {core}"
+                );
+            }
+        }
+
+        /// K7: ns per run of the frames that only count (the same ACK again,
+        /// the same segment again: sent again), from N threads at once,
+        /// each pinned to a core of its own and with a connection of its
+        /// own, all on the same tunnel: what the values every CPU writes
+        /// cost when many CPUs write them (with `CAP_PERFMON`, through
+        /// helpers).
+        #[test]
+        #[ignore = "a measurement: scripts/bpf-cost.sh --threads"]
+        fn contention() {
+            let rig = Rig::load(Access::Helper, Stamp::Store, true, None).unwrap();
+            let at = |i: u32| S0 + i * MSS;
+            let cores = allowed_cores();
+            // Each thread's connection: its segment sent again, its ACK.
+            let frames: Vec<(Vec<u8>, Vec<u8>)> = (0..cores.len().min(16))
+                .map(|k| {
+                    let f = Flow::v4(40030 + u16::try_from(k).unwrap());
+                    rig.handshake(f, ISN, 0);
+                    rig.data(f, at(0), 64, MSS);
+                    rig.ack(f, at(1), 32768, &[]);
+                    (
+                        f.back(&Seg::ack(at(1), 32768, &[])),
+                        f.out(&Seg::data(at(1), MSS)),
+                    )
+                })
+                .collect();
+            let runs = REPEAT / 4;
+            let mut rows = Vec::new();
+            for n in [1usize, 2, 4, 8, 16] {
+                if n > cores.len() {
+                    break;
+                }
+                let mut cells = Vec::new();
+                for (prog, egress) in [(&rig.ingress, false), (&rig.egress, true)] {
+                    let per_thread: Vec<u32> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = cores[..n]
+                            .iter()
+                            .zip(&frames)
+                            .map(|(&core, (ack, data))| {
+                                let frame = if egress { data } else { ack };
+                                scope.spawn(move || {
+                                    pin(core);
+                                    let (run, _) =
+                                        test_run_skb(prog, frame, &skb(Meta::default()), runs)
+                                            .unwrap();
+                                    run.ns
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    let mean = per_thread.iter().map(|&v| u64::from(v)).sum::<u64>()
+                        / per_thread.len() as u64;
+                    cells.push(mean.to_string());
+                }
+                rows.push(format!("| {n} | {} |", cells.join(" | ")));
+            }
+            println!("--- bpf-cost begin ---");
+            println!(
+                "The blocks of the pacer from N threads at once, each on a core of its own with \
+                 a connection of its own, the same tunnel, ns per run (the mean of {runs} runs per thread, \
+                 the mean over the threads; helpers, CAP_PERFMON):"
+            );
+            println!();
+            println!("| Threads | the same ACK again | the same segment again (sent again) |");
+            println!("|---:|---:|---:|");
+            println!("{}", rows.join("\n"));
             println!("--- bpf-cost end ---");
         }
     }

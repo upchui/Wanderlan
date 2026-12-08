@@ -706,7 +706,17 @@ the data in flight of all connections it follows and corrects the sum of
 each tunnel by it (connections that ended without the box seeing it, or
 that a full table forgot: it holds 16384, for at most 1024 tunnels). The
 maps of the measuring belong to the daemon: made at its start, gone with
-it. Where the kernel refuses the programs of a tunnel with the measuring,
+it. The measuring scales with the cores: each core that sends or receives
+through a tunnel counts into a copy of its own (the daemon adds them up
+every 100 ms), and what the cores share is one sum per packet with new
+data or an ACK of it (the data in flight, which every connection's
+window needs as it is now) and one per retransmission; on 8 cores at
+once a frame costs as much as on one (before, about seven times as
+much: every core wrote the same counters). The control the daemon
+writes is read whole, never half old and half new: each tunnel has a
+map of its own for it, and after its writes of a tick the daemon waits
+until no program still reads what it replaced (`membarrier`, one system
+call per tick). Where the kernel refuses the programs of a tunnel with the measuring,
 the tunnel gets them without it (its MSS clamping, splitting and the rest
 stay), and the status says why (`pacer: none: …`); `wanderlan kernel`
 says whether this kernel takes them (`Measuring of the tunnels`).

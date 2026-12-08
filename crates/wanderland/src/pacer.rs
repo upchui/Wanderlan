@@ -435,6 +435,9 @@ struct Core {
     /// The write of the seeds in flight, on a thread of its own: whether it
     /// went.
     seeds_writing: Option<JoinHandle<bool>>,
+    /// Why the last fence did not wait for the programs (logged when it
+    /// changes).
+    fence_note: Option<String>,
 }
 
 impl Core {
@@ -453,6 +456,7 @@ impl Core {
             seeds_at: 0,
             seeds_kept: BTreeMap::new(),
             seeds_writing: None,
+            fence_note: None,
         }
     }
 
@@ -636,6 +640,35 @@ impl Core {
                 });
             tunnel.noted(device, done);
             tunnel.log(device, now, lag_ms);
+        }
+        self.fence();
+    }
+
+    /// After the writes of a tick: no program reads a control written
+    /// before once this returns, so the next tick's write may reuse its
+    /// element ([`PacerMaps::fence`]). Where the kernel refuses, a tick
+    /// lies between two writes of a tunnel (a program would have to run
+    /// for 100 ms to see a torn value); the log says so once.
+    fn fence(&mut self) {
+        if self.tunnels.is_empty() {
+            return;
+        }
+        let fenced = self.maps.fence();
+        let note = match &fenced {
+            Ok(true) => None,
+            Ok(false) => Some("the kernel refuses membarrier".to_string()),
+            Err(e) => Some(e.clone()),
+        };
+        if note != self.fence_note {
+            match &note {
+                Some(why) => info!(
+                    "The pacer writes the control of a tunnel at most once a tick without waiting for its programs ({why})"
+                ),
+                None => {
+                    info!("The pacer waits for the programs of the tunnels again after each tick")
+                }
+            }
+            self.fence_note = note;
         }
     }
 
@@ -1838,6 +1871,8 @@ mod tests {
             (3, -1448, at(1) + LEASE_NS)
         );
         assert_eq!(maps.ctl_writes(), 4);
+        // One fence per tick, after its writes.
+        assert_eq!(maps.fences(), (2, 4));
         // Before TCP went through, the status says so.
         let status = &core.status()["v1a2b"];
         assert_eq!(status.text(), "measuring; no TCP through it yet");

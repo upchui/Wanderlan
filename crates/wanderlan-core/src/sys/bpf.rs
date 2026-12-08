@@ -129,13 +129,14 @@ pub(super) const MAP_DHCP_SCRATCH: i32 = 12;
 /// connections ([`super::pacer::CONN_MAP`]), what the daemon says to the
 /// programs of a tunnel ([`super::pacer::CTL_MAP`]), their counters
 /// ([`super::pacer::STAT_MAP`]), the zeros new entries are made from
-/// ([`super::pacer::ZEROS_MAP`]) and what they keep besides
-/// ([`super::pacer::STATE_MAP`]: the latest departure time, the cut).
+/// ([`super::pacer::ZEROS_MAP`]) and what they share between CPUs
+/// ([`super::pacer::FLY_MAP`]: the latest departure time, the cut, the sums
+/// in flight).
 pub(super) const MAP_CONN: i32 = 6;
 pub(super) const MAP_TUN_CTL: i32 = 7;
 pub(super) const MAP_TUN_STAT: i32 = 9;
 pub(super) const MAP_TUN_ZEROS: i32 = 13;
-pub(super) const MAP_TUN_STATE: i32 = 14;
+pub(super) const MAP_TUN_FLY: i32 = 14;
 /// The maps of the WireGuard lanes ([`super::lanes`]): the pins of the
 /// flows ([`super::lanes::PINS_MAP`]), the counts of the port trials
 /// ([`super::lanes::TRIAL_MAP`]), the weights of the lanes
@@ -816,6 +817,9 @@ const BPF_MAP_TYPE_ARRAY: u32 = 2;
 const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
 const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+const BPF_MAP_TYPE_HASH_OF_MAPS: u32 = 13;
+/// A map flag: entries allocated when made, not with the map.
+const BPF_F_NO_PREALLOC: u32 = 1;
 /// The flags of an update: an entry whether there is one or not, only a
 /// new one.
 const BPF_ANY: u64 = 0;
@@ -873,11 +877,37 @@ impl Map {
     /// update fills (`htab_map_update_elem`, 5.15 to 6.18;
     /// `BPF_F_NO_PREALLOC` is no help: from 6.1 on its allocator hands a
     /// freed element out again as soon). So a value the programs must read
-    /// whole has a map of its own. A value the programs add to is created
+    /// whole has a map of its own, written again only after every program
+    /// that may still read its old element is done ([`membarrier`]). A value the programs add to is created
     /// once ([`Map::insert`]) and never updated: their adds would go to the
     /// old element.
     pub fn hash(name: &str, key_size: u32, value_size: u32, max: u32) -> Result<Self, String> {
         Self::create(BPF_MAP_TYPE_HASH, name, (key_size, value_size, max), None)
+    }
+
+    /// Creates a hash of maps (`BPF_MAP_TYPE_HASH_OF_MAPS`) named `name`,
+    /// keys of `key_size` bytes, at most `max` entries, whose values are
+    /// maps like `inner` (its kind, sizes and entries): a program looks the
+    /// outer map up and gets the inner map, which it looks up in turn. An
+    /// entry is set with the descriptor of a map ([`Map::insert_map`]).
+    /// Each inner map has spare elements of its own: an update of one
+    /// never reuses an element of another (see [`Map::hash`]).
+    pub fn hash_of_maps(name: &str, key_size: u32, inner: &Map, max: u32) -> Result<Self, String> {
+        let fd = u32::try_from(inner.fd.as_raw_fd()).unwrap_or(u32::MAX);
+        Self::create_with(
+            BPF_MAP_TYPE_HASH_OF_MAPS,
+            name,
+            (key_size, 4, max),
+            None,
+            (0, Some(fd)),
+        )
+    }
+
+    /// Puts the map `inner` into the hash of maps at `key` where there is
+    /// none: whether it did.
+    pub fn insert_map(&self, key: &[u8], inner: &Map) -> Result<bool, String> {
+        let fd = u32::try_from(inner.fd.as_raw_fd()).unwrap_or(u32::MAX);
+        self.insert(key, &fd.to_ne_bytes())
     }
 
     /// Creates an array (`BPF_MAP_TYPE_ARRAY`) named `name` (at most 15
@@ -922,12 +952,43 @@ impl Map {
         )
     }
 
-    #[allow(unsafe_code)]
+    /// [`Map::percpu_hash`], each entry allocated when it is made
+    /// (`BPF_F_NO_PREALLOC`), not all with the map: for a map whose entries
+    /// are made by the daemon and few of `max` are ever used.
+    pub fn percpu_hash_sparse(
+        name: &str,
+        key_size: u32,
+        value_size: u32,
+        max: u32,
+    ) -> Result<Self, String> {
+        let cpus = possible_cpus().map_err(|e| format!("create the BPF map {name}: {e}"))?;
+        Self::create_with(
+            BPF_MAP_TYPE_PERCPU_HASH,
+            name,
+            (key_size, value_size, max),
+            Some(cpus),
+            (BPF_F_NO_PREALLOC, None),
+        )
+    }
+
     fn create(
+        kind: u32,
+        name: &str,
+        sizes: (u32, u32, u32),
+        cpus: Option<usize>,
+    ) -> Result<Self, String> {
+        Self::create_with(kind, name, sizes, cpus, (0, None))
+    }
+
+    /// [`Map::create`] with flags, and of a map of maps the descriptor of the
+    /// map its inner maps are like.
+    #[allow(unsafe_code)]
+    fn create_with(
         kind: u32,
         name: &str,
         (key_size, value_size, max): (u32, u32, u32),
         cpus: Option<usize>,
+        (flags, inner): (u32, Option<u32>),
     ) -> Result<Self, String> {
         let fail = |e: &dyn std::fmt::Display| format!("create the BPF map {name}: {e}");
         raise_memlock();
@@ -936,6 +997,10 @@ impl Map {
         put32(&mut attr, 4, key_size);
         put32(&mut attr, 8, value_size);
         put32(&mut attr, 12, max);
+        put32(&mut attr, 16, flags);
+        if let Some(inner) = inner {
+            put32(&mut attr, 20, inner);
+        }
         let bytes = &name.as_bytes()[..name.len().min(15)];
         attr[28..28 + bytes.len()].copy_from_slice(bytes);
         let fd = sys_bpf(BPF_MAP_CREATE, &mut attr).map_err(|e| fail(&e))?;
@@ -1170,6 +1235,27 @@ pub fn prog_id(fd: BorrowedFd<'_>) -> Result<u32, String> {
     sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)
         .map_err(|e| format!("read the id of a BPF program: {e}"))?;
     Ok(u32::from_ne_bytes([info[4], info[5], info[6], info[7]]))
+}
+
+/// Waits until every BPF program that runs now has ended
+/// (`membarrier(MEMBARRIER_CMD_GLOBAL)`: `synchronize_rcu`, and every
+/// program of tc runs inside an RCU read section): an element of a hash a
+/// program may have looked up before this call is no longer read after it.
+/// `Ok(false)` where the kernel refuses (`nohz_full`: `EINVAL`; a seccomp
+/// filter without it: `EPERM`; before 4.3: `ENOSYS`).
+#[allow(unsafe_code)]
+pub fn membarrier() -> Result<bool, String> {
+    const MEMBARRIER_CMD_GLOBAL: libc::c_long = 1;
+    // SAFETY: membarrier takes two integers and touches no memory of ours.
+    let r = unsafe { libc::syscall(libc::SYS_membarrier, MEMBARRIER_CMD_GLOBAL, 0, 0) };
+    if r == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL | libc::EPERM | libc::ENOSYS) => Ok(false),
+        _ => Err(format!("membarrier: {e}")),
+    }
 }
 
 /// How many CPUs the kernel copies a value for in a map with a value per

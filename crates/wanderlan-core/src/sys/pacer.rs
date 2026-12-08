@@ -8,7 +8,8 @@
 //! on the frames that leave into the tunnel (the data of the devices behind
 //! this box and of the box itself) and on those that come out of it (the
 //! ACKs). The blocks keep an entry per connection ([`CONN_MAP`]) and add
-//! what they see to the counters of the tunnel ([`STAT_MAP`]), but only
+//! what they see to the counters of the tunnel ([`STAT_MAP`], a copy per
+//! CPU) and the sums it shares between CPUs ([`FLY_MAP`]), but only
 //! while the daemon says so in [`CTL_MAP`] ([`CF_MEASURE`] or [`CF_ON`],
 //! until [`TunCtl::lease_ns`]). The thread of the pacer in the daemon reads
 //! the counters every 100 ms and renews the lease; every 5 s it reads all
@@ -26,22 +27,41 @@
 //! | Map | Kind, entries | Key | Value | Written by | Read by |
 //! |---|---|---|---|---|---|
 //! | [`CONN_MAP`] | LRU hash, [`CONN_MAP_SIZE`] | [`ConnKey`] | [`Conn`] | the programs | the programs; the daemon every 5 s |
-//! | [`CTL_MAP`] | hash, [`TUN_MAP_SIZE`] | ifindex (u32) | [`TunCtl`] | the daemon, the whole value | the programs |
-//! | [`STATE_MAP`] | hash, [`TUN_MAP_SIZE`] | ifindex | [`TunState`] | the programs, plain stores | the daemon |
-//! | [`STAT_MAP`] | hash, [`TUN_MAP_SIZE`] | ifindex | [`TunStat`] | the programs, atomic adds | the daemon |
+//! | [`CTL_MAP`] | hash of maps, [`TUN_MAP_SIZE`] | ifindex (u32) | a hash of its own ([`CTL_INNER`], one entry at 0: [`TunCtl`]) | the daemon, the whole value | the programs |
+//! | [`FLY_MAP`] | hash, [`TUN_MAP_SIZE`] | ifindex | [`FLY_SIZE`] bytes: [`TunState`] in block 0, [`FlyLane`] of lane L in block 1 + L | the programs, plain stores (block 0) and atomic adds | the programs; the daemon |
+//! | [`STAT_MAP`] | hash with a value per CPU, [`STAT_MAP_SIZE`], allocated per entry | [`StatKey`] (ifindex, lane) | [`TunStat`] | the programs, adds to their CPU's copy | the daemon, summed |
 //! | [`ZEROS_MAP`] | array, 1 | 0 | [`ZEROS_SIZE`] zero bytes | nobody | the programs |
 //!
-//! Every field has one writer. The programs make the entries of a tunnel in
-//! [`STATE_MAP`] and [`STAT_MAP`], and those of new connections, from the
-//! zeros of [`ZEROS_MAP`] (the stack is too small for them), the former
-//! only where there is none (`BPF_NOEXIST`). The daemon never updates an
-//! entry the programs write: an update of a hash or an LRU hash links a new
-//! element in the place of the old one, and what a program writes into the
-//! old one meanwhile is lost ([`Map::hash`]). It only deletes the entries
-//! of an interface that is no tunnel any more ([`PacerMaps::forget`]). For
-//! [`CTL_MAP`] that swap is the point: a program reads a value the daemon
-//! wrote whole, never half of the old one and half of the new (an update of
-//! an array copies in place).
+//! Every field has one writer. The programs make the entry of a tunnel in
+//! [`FLY_MAP`], and those of new connections, from the zeros of
+//! [`ZEROS_MAP`] (the stack is too small for them), the former only where
+//! there is none (`BPF_NOEXIST`). The daemon makes the counters of a
+//! tunnel ([`STAT_MAP`]) before its first control: a frame of a tunnel
+//! without them is not counted. The daemon never updates an entry the
+//! programs write: an update of a hash or an LRU hash links a new element
+//! in the place of the old one, and what a program writes into the old one
+//! meanwhile is lost ([`Map::hash`]). It only deletes the entries of an
+//! interface that is no tunnel any more ([`PacerMaps::forget`]).
+//!
+//! What every CPU that sends or receives through a tunnel writes is kept
+//! apart: each adds its counts to a copy of its own ([`STAT_MAP`], no cache
+//! line passes between CPUs), and only what a program needs of all CPUs
+//! *now* is shared: the tunnel's sum in flight (one atomic add per frame
+//! with new data and per ACK that acks data) and its retransmissions since
+//! the generation (per retransmission), each lane's on cache lines of its
+//! own ([`FLY_BLOCK`]).
+//!
+//! The control of a tunnel is read whole, never half of the old value and
+//! half of the new: each tunnel has a hash of its own in [`CTL_MAP`], and
+//! the daemon writes it at most once a tick, then waits until every
+//! program that may still read the old element is done
+//! ([`PacerMaps::fence`]). An update links a new element and makes the old
+//! one the updating CPU's spare of that map, which its next update of the
+//! same map fills in place ([`Map::hash`]): with one hash for all tunnels
+//! the update of another tunnel right after reused the element a program
+//! of the first was still reading (an update of an array copies in place,
+//! no better). With a hash per tunnel only that tunnel's next update, a
+//! tick later and after the fence, reuses it.
 //!
 //! The values are in the byte order of the host, every field at an offset
 //! that is a multiple of its size (the atomic adds need 8-byte fields on
@@ -69,19 +89,33 @@ pub const CONN_MAP: &str = "wl_conn";
 /// Its entries: connections through the tunnels of the box (the least
 /// recently used go first).
 pub const CONN_MAP_SIZE: u32 = 16384;
-/// The map of what the programs of a tunnel do (hash by its ifindex).
+/// The map of what the programs of a tunnel do (a hash of maps by its
+/// ifindex: each tunnel's control in a hash of its own).
 pub const CTL_MAP: &str = "wl_tun_ctl";
-/// The map of what the programs keep of a tunnel besides its counters.
-pub const STATE_MAP: &str = "wl_tun_state";
-/// The map of the counters of a tunnel.
+/// The name of a tunnel's own hash (one entry, key 0: its [`TunCtl`]).
+pub const CTL_INNER: &str = "wl_tun_ctl1";
+/// The map of what the programs of a tunnel share between CPUs: its
+/// [`TunState`] and the sums of its lanes ([`FlyLane`]).
+pub const FLY_MAP: &str = "wl_tun_fly";
+/// A block of its value: a cache line or two (128 bytes), so that the
+/// fields of two lanes never share one, wherever the hash puts the value.
+pub const FLY_BLOCK: usize = 128;
+/// The lanes of a tunnel the pacer keeps apart (lane 0 its own device).
+pub const LANES_MAX: usize = 4;
+/// The value: block 0 the tunnel, block 1 + L lane L.
+pub const FLY_SIZE: usize = FLY_BLOCK * (1 + LANES_MAX);
+/// The map of the counters of a tunnel, per lane, a copy per CPU.
 pub const STAT_MAP: &str = "wl_tun_stat";
 /// Entries of each map by tunnel: tunnels of the box (more than the 256 of
 /// the prototype: a hub has more sites).
 pub const TUN_MAP_SIZE: u32 = 1024;
+/// Entries of [`STAT_MAP`]: every lane of every tunnel.
+pub const STAT_MAP_SIZE: u32 = TUN_MAP_SIZE * LANES_MAX as u32;
 /// The map a new entry starts from (an array of one zero value).
 pub const ZEROS_MAP: &str = "wl_tun_zeros";
-/// Its value: as large as the largest entry made from it ([`TunStat`]).
-pub const ZEROS_SIZE: usize = TunStat::SIZE;
+/// Its value: as large as the largest entry made from it (the value of
+/// [`FLY_MAP`]).
+pub const ZEROS_SIZE: usize = FLY_SIZE;
 
 // Conn::hs_out and Conn::hs_in.
 /// A SYN without ACK came this way.
@@ -493,8 +527,9 @@ layout! {
 }
 
 layout! {
-    /// What the programs keep of a tunnel besides its counters, in
-    /// [`STATE_MAP`]: plain stores of the programs, read by the daemon.
+    /// What the programs keep of a tunnel besides its counters, block 0 of
+    /// its value in [`FLY_MAP`]: plain stores of the programs, read by the
+    /// daemon.
     pub struct TunState {
         /// The latest departure time written, rounded up.
         t_hi: u64,
@@ -507,6 +542,91 @@ layout! {
         /// [`TunStat::retrans_ctl`] at the cut.
         cut_retrans: u64,
     }
+}
+
+layout! {
+    /// The sums of a lane of a tunnel that every CPU needs as they are now,
+    /// block 1 + L of its value in [`FLY_MAP`]: atomic adds of the programs,
+    /// read by the programs and the daemon. A tunnel without lanes has
+    /// lane 0 only.
+    pub struct FlyLane {
+        /// The sum of `snd_nxt - m` of its connections ([`TunStat::inflight`]).
+        inflight: i64,
+        /// [`TunStat::retrans_ctl`] of its connections.
+        retrans_ctl: u64,
+        /// ... of those the tunnel's window bound (with lanes; else 0).
+        retrans_tun: u64,
+    }
+}
+
+layout! {
+    /// The key of the counters of a lane of a tunnel in [`STAT_MAP`].
+    pub struct StatKey {
+        /// The tunnel interface.
+        ifindex: u32,
+        /// The lane (0: the tunnel's own device, or a tunnel without lanes).
+        lane: u32,
+    }
+}
+
+/// The [`TunState`] of a value of [`FLY_MAP`], and its lanes.
+pub fn fly_of(bytes: &[u8]) -> Result<(TunState, [FlyLane; LANES_MAX]), String> {
+    if bytes.len() != FLY_SIZE {
+        return Err(format!("{} bytes for a value of {FLY_MAP}", bytes.len()));
+    }
+    let state = TunState::from_bytes(&bytes[..TunState::SIZE])?;
+    let mut lanes = [FlyLane::default(); LANES_MAX];
+    for (l, lane) in lanes.iter_mut().enumerate() {
+        let at = FLY_BLOCK * (1 + l);
+        *lane = FlyLane::from_bytes(&bytes[at..at + FlyLane::SIZE])?;
+    }
+    Ok((state, lanes))
+}
+
+/// The counters of a tunnel from the copies of every CPU: each count their
+/// sum (wrapping), the fields of each slot of the epoch from the CPUs whose
+/// slot has the latest epoch (the least of their lowest RTTs, the greatest
+/// of their highest and of their peaks in flight). `inflight` and
+/// `retrans_ctl` are the programs' shared sums ([`FlyLane`]), 0 here.
+pub fn sum_stat(cpus: &[TunStat]) -> TunStat {
+    let mut out = TunStat::default();
+    macro_rules! sum {
+        ($($field:ident)*) => {$(
+            out.$field = cpus.iter().fold(0u64, |acc, s| acc.wrapping_add(s.$field));
+        )*};
+    }
+    sum!(
+        delivered sent sent_segs retrans_segs late_segs dsack_segs dsack_ctl hole_full
+        own_bytes fwd_bytes nontcp_bytes paceonly_bytes paceonly_new unk_acks acks rewritten
+        lim_acks capped sk_fwd seterr lead_sum lead_b0 lead_b1 lead_b2 lead_b3 lead_b4 lead_b5
+        rtt_sum rtt_cnt fsum fcnt bulk act act_own stale
+    );
+    // The slots: (epoch, lowest RTT, highest RTT, peak in flight).
+    type Slot = (u64, u64, u64, i64);
+    let slots = |s: &TunStat| -> [Slot; 2] {
+        [
+            (s.ep0, s.rtt_min0, s.rtt_max0, s.fmax0),
+            (s.ep1, s.rtt_min1, s.rtt_max1, s.fmax1),
+        ]
+    };
+    let mut merged: [Option<Slot>; 2] = [None, None];
+    for s in cpus {
+        for (k, slot) in slots(s).into_iter().enumerate() {
+            merged[k] = Some(match merged[k] {
+                None => slot,
+                Some(m) if slot.0 > m.0 => slot,
+                Some(m) if slot.0 < m.0 => m,
+                Some(m) => (m.0, m.1.min(slot.1), m.2.max(slot.2), m.3.max(slot.3)),
+            });
+        }
+    }
+    if let Some((ep, lo, hi, peak)) = merged[0] {
+        (out.ep0, out.rtt_min0, out.rtt_max0, out.fmax0) = (ep, lo, hi, peak);
+    }
+    if let Some((ep, lo, hi, peak)) = merged[1] {
+        (out.ep1, out.rtt_min1, out.rtt_max1, out.fmax1) = (ep, lo, hi, peak);
+    }
+    out
 }
 
 layout! {
@@ -622,8 +742,8 @@ pub struct PacerFds<'a> {
     pub conn: BorrowedFd<'a>,
     /// [`CTL_MAP`].
     pub ctl: BorrowedFd<'a>,
-    /// [`STATE_MAP`].
-    pub state: BorrowedFd<'a>,
+    /// [`FLY_MAP`].
+    pub fly: BorrowedFd<'a>,
     /// [`STAT_MAP`].
     pub stat: BorrowedFd<'a>,
     /// [`ZEROS_MAP`].
@@ -633,11 +753,13 @@ pub struct PacerFds<'a> {
 /// What the daemon reads and writes in the maps ([`KernelMaps`]; in tests
 /// [`FakeMaps`]). A call that fails says why; none panics.
 pub trait PacerMaps: Send + Sync + std::fmt::Debug {
-    /// The counters of the tunnel on the interface `ifindex`; `None` until
-    /// its programs counted a frame (they make the entry).
+    /// The counters of the tunnel on the interface `ifindex`, summed over
+    /// the CPUs, with its sums in flight and of retransmissions
+    /// ([`FlyLane`]); `None` until its first control.
     fn stat(&self, ifindex: u32) -> Result<Option<TunStat>, String>;
 
-    /// What its programs keep besides the counters; `None` the same way.
+    /// What its programs keep besides the counters; `None` until its
+    /// programs counted a frame (they make the entry).
     fn state(&self, ifindex: u32) -> Result<Option<TunState>, String>;
 
     /// Sets what the programs of the tunnel on `ifindex` do: the whole
@@ -648,12 +770,19 @@ pub trait PacerMaps: Send + Sync + std::fmt::Debug {
     /// for up to 1024; one that comes or goes meanwhile may be missing).
     fn conns(&self) -> Result<Vec<(ConnKey, Conn)>, String>;
 
-    /// The interfaces with an entry in [`CTL_MAP`], [`STATE_MAP`] or
+    /// The interfaces with an entry in [`CTL_MAP`], [`FLY_MAP`] or
     /// [`STAT_MAP`].
     fn interfaces(&self) -> Result<BTreeSet<u32>, String>;
 
+    /// Waits until no program reads a control written before
+    /// ([`super::bpf::membarrier`]), once after the writes of a tick, so
+    /// that the next write may reuse its element: whether it could
+    /// (`false`: the kernel refuses, and a tick between two writes of a
+    /// tunnel is all that keeps a program from a torn read).
+    fn fence(&self) -> Result<bool, String>;
+
     /// Removes the entries of the interface `ifindex` from [`CTL_MAP`],
-    /// [`STATE_MAP`] and [`STAT_MAP`] (it went, or is no tunnel any more;
+    /// [`FLY_MAP`] and [`STAT_MAP`] (it went, or is no tunnel any more;
     /// none there: no error). Its connections age out of [`CONN_MAP`].
     fn forget(&self, ifindex: u32) -> Result<(), String>;
 }
@@ -663,9 +792,16 @@ pub trait PacerMaps: Send + Sync + std::fmt::Debug {
 pub struct KernelMaps {
     conn: Map,
     ctl: Map,
-    state: Map,
+    fly: Map,
     stat: Map,
     zeros: Map,
+    /// The control of each tunnel: its own hash, as put into [`CTL_MAP`].
+    ctls: Mutex<BTreeMap<u32, Map>>,
+}
+
+/// A tunnel's own hash of its control ([`CTL_INNER`]).
+fn ctl_inner() -> Result<Map, String> {
+    Map::hash(CTL_INNER, 4, TunCtl::SIZE as u32, 1)
 }
 
 impl KernelMaps {
@@ -678,10 +814,16 @@ impl KernelMaps {
                 Conn::SIZE as u32,
                 CONN_MAP_SIZE,
             )?,
-            ctl: Map::hash(CTL_MAP, 4, TunCtl::SIZE as u32, TUN_MAP_SIZE)?,
-            state: Map::hash(STATE_MAP, 4, TunState::SIZE as u32, TUN_MAP_SIZE)?,
-            stat: Map::hash(STAT_MAP, 4, TunStat::SIZE as u32, TUN_MAP_SIZE)?,
+            ctl: Map::hash_of_maps(CTL_MAP, 4, &ctl_inner()?, TUN_MAP_SIZE)?,
+            fly: Map::hash(FLY_MAP, 4, FLY_SIZE as u32, TUN_MAP_SIZE)?,
+            stat: Map::percpu_hash_sparse(
+                STAT_MAP,
+                StatKey::SIZE as u32,
+                TunStat::SIZE as u32,
+                STAT_MAP_SIZE,
+            )?,
             zeros: Map::array(ZEROS_MAP, ZEROS_SIZE as u32, 1)?,
+            ctls: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -690,19 +832,46 @@ impl KernelMaps {
         PacerFds {
             conn: self.conn.fd(),
             ctl: self.ctl.fd(),
-            state: self.state.fd(),
+            fly: self.fly.fd(),
             stat: self.stat.fd(),
             zeros: self.zeros.fd(),
         }
     }
 
-    /// The maps by tunnel, with their names.
-    fn by_tunnel(&self) -> [(&Map, &'static str); 3] {
-        [
-            (&self.ctl, CTL_MAP),
-            (&self.state, STATE_MAP),
-            (&self.stat, STAT_MAP),
-        ]
+    /// The value of [`FLY_MAP`] of the tunnel on `ifindex`.
+    fn fly(&self, ifindex: u32) -> Result<Option<(TunState, [FlyLane; LANES_MAX])>, String> {
+        read(&self.fly, FLY_MAP, ifindex, fly_of)
+    }
+
+    /// The counters of lane `lane` of the tunnel on `ifindex`, of every CPU.
+    fn stat_cpus(&self, ifindex: u32, lane: u32) -> Result<Option<Vec<TunStat>>, String> {
+        let fail = |e: String| format!("{STAT_MAP}, interface {ifindex}: {e}");
+        let key = StatKey { ifindex, lane }.to_bytes();
+        if self.stat.lookup(&key).map_err(fail)?.is_none() {
+            return Ok(None);
+        }
+        self.stat
+            .per_cpu(&key)
+            .map_err(fail)?
+            .iter()
+            .map(|b| TunStat::from_bytes(b).map_err(fail))
+            .collect::<Result<Vec<_>, String>>()
+            .map(Some)
+    }
+
+    /// Makes the counters of lane `lane` of the tunnel on `ifindex` (zero
+    /// on every CPU) where it has none.
+    fn make_stat(&self, ifindex: u32, lane: u32) -> Result<(), String> {
+        let key = StatKey { ifindex, lane }.to_bytes();
+        self.stat
+            .insert(&key, &vec![0u8; self.stat.value_len()])
+            .map(drop)
+            .map_err(|e| format!("{STAT_MAP}, interface {ifindex}: {e}"))
+    }
+
+    /// The controls of the tunnels.
+    fn ctls(&self) -> MutexGuard<'_, BTreeMap<u32, Map>> {
+        self.ctls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -730,17 +899,47 @@ fn ifindex_of(key: &[u8]) -> Result<u32, String> {
 
 impl PacerMaps for KernelMaps {
     fn stat(&self, ifindex: u32) -> Result<Option<TunStat>, String> {
-        read(&self.stat, STAT_MAP, ifindex, TunStat::from_bytes)
+        let Some(cpus) = self.stat_cpus(ifindex, 0)? else {
+            return Ok(None);
+        };
+        let mut stat = sum_stat(&cpus);
+        if let Some((_, lanes)) = self.fly(ifindex)? {
+            stat.inflight = lanes[0].inflight;
+            stat.retrans_ctl = lanes[0].retrans_ctl;
+        }
+        Ok(Some(stat))
     }
 
     fn state(&self, ifindex: u32) -> Result<Option<TunState>, String> {
-        read(&self.state, STATE_MAP, ifindex, TunState::from_bytes)
+        Ok(self.fly(ifindex)?.map(|(state, _)| state))
     }
 
     fn set_ctl(&self, ifindex: u32, ctl: &TunCtl) -> Result<(), String> {
-        self.ctl
-            .update(&ifindex.to_ne_bytes(), &ctl.to_bytes())
-            .map_err(|e| format!("{CTL_MAP}, interface {ifindex}: {e}"))
+        let fail = |e: String| format!("{CTL_MAP}, interface {ifindex}: {e}");
+        let key = ifindex.to_ne_bytes();
+        let mut ctls = self.ctls();
+        if let Some(inner) = ctls.get(&ifindex) {
+            return inner
+                .update(&0u32.to_ne_bytes(), &ctl.to_bytes())
+                .map_err(fail);
+        }
+        // A tunnel's first control: its counters, then its own hash,
+        // filled before the programs can find it, put in once (an entry of
+        // the outer map is never replaced: a program may hold the inner map
+        // it found).
+        self.make_stat(ifindex, 0)?;
+        let inner = ctl_inner().map_err(fail)?;
+        inner
+            .update(&0u32.to_ne_bytes(), &ctl.to_bytes())
+            .map_err(fail)?;
+        self.ctl.delete(&key).map_err(fail)?;
+        self.ctl.insert_map(&key, &inner).map_err(fail)?;
+        ctls.insert(ifindex, inner);
+        Ok(())
+    }
+
+    fn fence(&self) -> Result<bool, String> {
+        super::bpf::membarrier()
     }
 
     fn conns(&self) -> Result<Vec<(ConnKey, Conn)>, String> {
@@ -755,20 +954,31 @@ impl PacerMaps for KernelMaps {
     }
 
     fn interfaces(&self) -> Result<BTreeSet<u32>, String> {
-        let mut out = BTreeSet::new();
-        for (map, name) in self.by_tunnel() {
-            let fail = |e: String| format!("{name}: {e}");
-            for (key, _) in map.lookup_batch().map_err(fail)? {
-                out.insert(ifindex_of(&key).map_err(fail)?);
-            }
+        let mut out: BTreeSet<u32> = self.ctls().keys().copied().collect();
+        let fail = |e: String| format!("{FLY_MAP}: {e}");
+        for (key, _) in self.fly.lookup_batch().map_err(fail)? {
+            out.insert(ifindex_of(&key).map_err(fail)?);
+        }
+        let fail = |e: String| format!("{STAT_MAP}: {e}");
+        for (key, _) in self.stat.entries().map_err(fail)? {
+            out.insert(StatKey::from_bytes(&key).map_err(fail)?.ifindex);
         }
         Ok(out)
     }
 
     fn forget(&self, ifindex: u32) -> Result<(), String> {
-        for (map, name) in self.by_tunnel() {
-            map.delete(&ifindex.to_ne_bytes())
-                .map_err(|e| format!("{name}, interface {ifindex}: {e}"))?;
+        // (The kernel frees the inner map once no program holds it.)
+        self.ctl
+            .delete(&ifindex.to_ne_bytes())
+            .map_err(|e| format!("{CTL_MAP}, interface {ifindex}: {e}"))?;
+        self.ctls().remove(&ifindex);
+        self.fly
+            .delete(&ifindex.to_ne_bytes())
+            .map_err(|e| format!("{FLY_MAP}, interface {ifindex}: {e}"))?;
+        for lane in 0..LANES_MAX as u32 {
+            self.stat
+                .delete(&StatKey { ifindex, lane }.to_bytes())
+                .map_err(|e| format!("{STAT_MAP}, interface {ifindex}: {e}"))?;
         }
         Ok(())
     }
@@ -843,6 +1053,9 @@ struct Fake {
     stat: BTreeMap<u32, Vec<u8>>,
     conn: BTreeMap<Vec<u8>, Vec<u8>>,
     ctl_writes: u64,
+    /// The fences, and the writes of the control before the last one.
+    fences: u64,
+    fenced_writes: u64,
     failing: Option<String>,
 }
 
@@ -893,6 +1106,13 @@ impl FakeMaps {
         self.lock().ctl_writes
     }
 
+    /// How often the daemon fenced ([`PacerMaps::fence`]), and how many
+    /// writes of the control came before its last fence.
+    pub fn fences(&self) -> (u64, u64) {
+        let fake = self.lock();
+        (fake.fences, fake.fenced_writes)
+    }
+
     /// Every call fails with `why` from now on (`None`: none does).
     pub fn fail(&self, why: Option<&str>) {
         self.lock().failing = why.map(str::to_string);
@@ -931,6 +1151,13 @@ impl PacerMaps for FakeMaps {
             .iter()
             .map(|(key, value)| Ok((ConnKey::from_bytes(key)?, Conn::from_bytes(value)?)))
             .collect()
+    }
+
+    fn fence(&self) -> Result<bool, String> {
+        let mut fake = self.ok()?;
+        fake.fences += 1;
+        fake.fenced_writes = fake.ctl_writes;
+        Ok(true)
     }
 
     fn interfaces(&self) -> Result<BTreeSet<u32>, String> {
@@ -1135,5 +1362,210 @@ mod tests {
         assert_eq!(u64_at(&b, 0), (-3i64).cast_unsigned());
         assert_eq!(u64_at(&b, 344), u64::MAX);
         assert_eq!(TunStat::from_bytes(&b).unwrap(), neg);
+    }
+
+    #[test]
+    fn fly_layout() {
+        assert_eq!(FlyLane::SIZE, 24);
+        assert_eq!(
+            fields(&FlyLane::layout()),
+            "inflight@0:8 retrans_ctl@8:8 retrans_tun@16:8"
+        );
+        assert_eq!(fields(&StatKey::layout()), "ifindex@0:4 lane@4:4");
+        const { assert!(TunState::SIZE <= FLY_BLOCK && FlyLane::SIZE <= FLY_BLOCK) };
+        assert_eq!((FLY_SIZE, ZEROS_SIZE), (640, 640));
+        let mut b = vec![0u8; FLY_SIZE];
+        b[8..16].copy_from_slice(&7u64.to_ne_bytes());
+        b[FLY_BLOCK..FLY_BLOCK + 8].copy_from_slice(&(-5i64).to_ne_bytes());
+        b[3 * FLY_BLOCK + 8..3 * FLY_BLOCK + 16].copy_from_slice(&9u64.to_ne_bytes());
+        let (state, lanes) = fly_of(&b).unwrap();
+        assert_eq!(state.cut, 7);
+        assert_eq!(lanes[0].inflight, -5);
+        assert_eq!(lanes[2].retrans_ctl, 9);
+        assert!(fly_of(&b[1..]).is_err());
+    }
+
+    /// The counters of every CPU make those of the tunnel: the counts
+    /// summed (wrapping), each slot of the epoch from the CPUs with its
+    /// latest epoch.
+    #[test]
+    fn the_copies_of_the_cpus_sum_to_the_counters_of_the_tunnel() {
+        let a = TunStat {
+            acks: 3,
+            sent: u64::MAX,
+            ep0: 10,
+            rtt_min0: 50,
+            rtt_max0: 70,
+            fmax0: 1000,
+            ep1: 9,
+            rtt_min1: 1,
+            rtt_max1: 900,
+            fmax1: 5,
+            ..TunStat::default()
+        };
+        let b = TunStat {
+            acks: 4,
+            sent: 2,
+            ep0: 10,
+            rtt_min0: 40,
+            rtt_max0: 60,
+            fmax0: 2000,
+            ep1: 11,
+            rtt_min1: 30,
+            rtt_max1: 31,
+            fmax1: -3,
+            ..TunStat::default()
+        };
+        // A CPU that never counted: zeros (epoch 0), left out of both slots.
+        let idle = TunStat::default();
+        let s = sum_stat(&[a, idle, b]);
+        assert_eq!((s.acks, s.sent), (7, 1));
+        assert_eq!((s.ep0, s.rtt_min0, s.rtt_max0, s.fmax0), (10, 40, 70, 2000));
+        assert_eq!((s.ep1, s.rtt_min1, s.rtt_max1, s.fmax1), (11, 30, 31, -3));
+        assert_eq!(sum_stat(&[a]), a);
+        assert_eq!(sum_stat(&[]), TunStat::default());
+    }
+
+    /// The tests that need a real kernel (see the tests of
+    /// [`crate::sys::frag`]).
+    mod in_kernel {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use super::*;
+        use crate::sys::bpf::*;
+
+        /// A program that reads the whole control of the tunnel of its frame
+        /// (the loopback interface of a test run) as the pacer's gate finds
+        /// it (`outer`: in the tunnel's own hash in [`CTL_MAP`]; else in a
+        /// plain hash by ifindex, the layout before) and adds 1 to the
+        /// counter at key 0 where its 16 words are not all alike (the writer
+        /// writes each value with all its words equal).
+        fn reader(outer: bool, ctl: &Map, count: &Map) -> std::os::fd::OwnedFd {
+            let mut a = Asm::default();
+            let done = a.label();
+            let torn = a.label();
+            a.mov(R6, R1);
+            a.ldx(Size::W, R2, R6, SKB_IFINDEX);
+            a.stx(Size::DW, R10, -8, R2);
+            a.ld_map_fd(R1, MAP_TUN_CTL);
+            a.mov(R2, R10);
+            a.alui(ADD, R2, -8);
+            a.call(MAP_LOOKUP_ELEM);
+            a.jmpi(JEQ, R0, 0, done);
+            if outer {
+                a.mov(R1, R0);
+                a.mov(R2, R10);
+                a.alui(ADD, R2, -4);
+                a.call(MAP_LOOKUP_ELEM);
+                a.jmpi(JEQ, R0, 0, done);
+            }
+            a.ldx(Size::DW, R7, R0, 0);
+            for w in 1..16 {
+                a.ldx(Size::DW, R8, R0, w * 8);
+                a.jmp(JNE, R7, R8, torn);
+            }
+            a.ja(done);
+            a.bind(torn);
+            a.sti(Size::DW, R10, -16, 0);
+            a.ld_map_fd(R1, MAP_COUNT);
+            a.mov(R2, R10);
+            a.alui(ADD, R2, -16);
+            a.call(MAP_LOOKUP_ELEM);
+            a.jmpi(JEQ, R0, 0, done);
+            a.movi(R1, 1);
+            a.atomic_add(Size::DW, R0, 0, R1);
+            a.bind(done);
+            a.movi(R0, TC_ACT_UNSPEC);
+            a.exit();
+            let mut insns = a.finish();
+            set_maps(
+                &mut insns,
+                &[
+                    (MAP_TUN_CTL, ctl.fd().as_raw_fd()),
+                    (MAP_COUNT, count.fd().as_raw_fd()),
+                ],
+            );
+            load_program(&insns, "wl_k6").unwrap()
+        }
+
+        /// A control whose 16 words are all `n`.
+        fn uniform(n: u64) -> Vec<u8> {
+            (0..16).flat_map(|_| n.to_ne_bytes()).collect()
+        }
+
+        /// Four threads read the control of tunnel A (the loopback
+        /// interface) in test runs while the writer updates A and another
+        /// tunnel B alternately as fast as it can, as the daemon's tick
+        /// writes every tunnel: how many reads were torn. `outer`: the
+        /// per-tunnel hashes and a fence per round, as the daemon does now.
+        fn torn_reads(outer: bool, secs: f64) -> (u64, u64) {
+            let count = Map::array("wl_k6_count", 8, 1).unwrap();
+            let maps = KernelMaps::create().unwrap();
+            let plain = Map::hash("wl_k6_ctl", 4, TunCtl::SIZE as u32, 4).unwrap();
+            let ctl = if outer { &maps.ctl } else { &plain };
+            let (a, b) = (1u32, 2u32);
+            let write = |ifindex: u32, n: u64| {
+                if outer {
+                    let ctl = TunCtl::from_bytes(&uniform(n)).unwrap();
+                    maps.set_ctl(ifindex, &ctl).unwrap();
+                } else {
+                    plain.update(&ifindex.to_ne_bytes(), &uniform(n)).unwrap();
+                }
+            };
+            write(a, 1);
+            write(b, 1);
+            let prog = reader(outer, ctl, &count);
+            let stop = AtomicBool::new(false);
+            let runs = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            test_run_repeat(&prog, &[0u8; 64], 0, 10_000).unwrap();
+                            runs.fetch_add(10_000, Ordering::Relaxed);
+                        }
+                    });
+                }
+                let start = std::time::Instant::now();
+                let mut n = 2;
+                while start.elapsed().as_secs_f64() < secs {
+                    write(a, n);
+                    write(b, n);
+                    if outer {
+                        maps.fence().unwrap();
+                    }
+                    n += 1;
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            let torn = count
+                .lookup(&0u32.to_ne_bytes())
+                .unwrap()
+                .map_or(0, |v| u64::from_ne_bytes(v[..8].try_into().unwrap()));
+            (torn, runs.load(Ordering::Relaxed))
+        }
+
+        /// No program reads a torn control: each tunnel's control is a hash
+        /// of its own, written once per round and fenced. The layout before
+        /// (one hash for all tunnels, no fence) is run too, for the record:
+        /// there the update of B reuses the element of A that a program may
+        /// still read.
+        #[test]
+        #[ignore = "needs CAP_BPF; run by scripts/kernel-tests.sh"]
+        fn no_program_reads_a_torn_control() {
+            let (before, runs) = torn_reads(false, 2.0);
+            eprintln!("one hash, no fence: {before} torn reads of {runs}");
+            let (after, runs) = torn_reads(true, 4.0);
+            eprintln!("a hash per tunnel, fenced: {after} torn reads of {runs}");
+            assert!(runs > 1_000_000, "{runs} runs");
+            assert_eq!(after, 0, "{after} torn reads of {runs}");
+            assert!(maps_fence_works(), "membarrier refused");
+        }
+
+        /// The fence waits on this kernel (membarrier is allowed).
+        fn maps_fence_works() -> bool {
+            membarrier().unwrap()
+        }
     }
 }

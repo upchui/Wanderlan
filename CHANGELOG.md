@@ -595,6 +595,23 @@ is 1.2.x.
   connection's packets could take several and come in out of order. A
   tunnel through NAT was not affected: its program set the hash already.
 
+### The pacer's programs scale with the cores and never read a control half written
+
+- Every core that sent or received through a tunnel added to the same
+  counters (about ten atomic adds per frame on the same cache lines): on
+  8 cores at once a frame cost 5–8 times what it cost on one. The
+  counters are now one copy per core (the daemon adds them up), and the
+  cores share only the data in flight (one add per frame with new data
+  and per ACK of it) and the retransmissions since the generation: from
+  1 to 8 cores 1.0–1.1 times the cost of one, at 30–40 ns more for a
+  frame on one core (two lookups more).
+- The control of every tunnel was one entry of one map, and a program
+  could read the control of one tunnel while the daemon wrote that of
+  another into the same memory (the kernel reuses the element of an
+  update). Each tunnel's control is now a map of its own, and the daemon
+  waits after its writes of a tick until no program reads what it
+  replaced (`membarrier`; the service allows that system call).
+
 ### The pacer runs a tunnel at its knee: the full rate, no standing queue
 
 - On lines with a deep FIFO (a cable modem's upload) the law cruised just
