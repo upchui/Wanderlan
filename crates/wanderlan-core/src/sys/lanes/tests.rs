@@ -556,6 +556,13 @@ mod in_kernel {
                 }
                 let f = frame((c, 61001), (s, 51821), [4, MARK | 5, 0, 0], 148, false);
                 assert_eq!(test_run(&prog, &f).unwrap().0, SHOT, "{what}");
+                // From the wire straight to a lane device's own port (a
+                // client whose mark is not in place yet): dropped, only
+                // the mux hands packets there.
+                for port in [51825, 51826, 51827] {
+                    let f = frame((c, 61001), (s, port), [1, 0, 0, 0], 148, false);
+                    assert_eq!(test_run(&prog, &f).unwrap().0, SHOT, "{what}: to {port}");
+                }
             }
             for (access, prog) in programs(&out, &maps) {
                 let what = format!("{access:?}, IPv6 {v6}");

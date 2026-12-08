@@ -15,9 +15,11 @@
 //!
 //! None of them buffers or holds a packet; none writes a value all CPUs
 //! write per packet: the steering writes per new flow only (two map
-//! updates, racy by design: a lost count of new flows only weighs the
-//! next choice a little less), the trial counts go to this CPU's copy of a
-//! per-CPU map, the others write nothing but the packet.
+//! updates: the count of new flows racy by design, a lost one only weighs
+//! the next choice a little less; the pin only where there is none, so
+//! that two CPUs that see a new flow at once send it the same way, the
+//! one that loses taking the other's lane), the trial counts go to this
+//! CPU's copy of a per-CPU map, the others write nothing but the packet.
 //!
 //! The mark: WireGuard compares the first four bytes of a message (type and
 //! three reserved bytes) as one little-endian number with its types, so a
@@ -65,8 +67,9 @@ use super::hook::{Count, LanePeer, LaneServe, Steer, SteerPeer, UplinkLanes};
 /// key with hash 0) the generation of the weights it counts in (u32) and
 /// the new flows per lane since (4 bytes).
 pub const PINS_MAP: &str = "wl_lanes";
-/// Its entries: flows through the lanes of the box.
-pub const PINS_MAP_SIZE: u32 = 16384;
+/// Its entries: flows through the lanes of the box (a flow idle long
+/// enough for the LRU to drop its pin is pinned anew, maybe elsewhere).
+pub const PINS_MAP_SIZE: u32 = 65536;
 /// The size of a key and a value of it.
 pub const PIN_KEY_SIZE: u32 = 12;
 pub const PIN_VALUE_SIZE: u32 = 8;
@@ -285,6 +288,10 @@ const S_TUP: i16 = -416;
 const S_KEY: i16 = -376;
 /// The flow hash of a new flow, while the cursor is written.
 const S_HASH: i16 = -360;
+/// The steering: the flags of the write of a new flow's pin.
+const S_FLAGS: i16 = S_TUP;
+/// `BPF_NOEXIST`.
+const BPF_NOEXIST: i32 = 1;
 /// A value to write (into the frame or a map).
 const S_VAL: i16 = -352;
 /// The swapped addresses of a pong (32 bytes over IPv6).
@@ -485,9 +492,14 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
     a.alui(LSH, R3, 32);
     a.alu(OR, R2, R3);
     a.stx(Size::DW, R10, S_KEY, R2);
+    // r8: how the pin is written: only where there is none (another CPU
+    // may pin the same new flow at once: the first pin holds), or over one
+    // whose lane is no longer live.
+    a.movi(R8, BPF_NOEXIST);
     lookup(a, MAP_LANES, S_KEY);
     a.jmpi(JEQ, R0, 0, fresh);
     a.ldx(Size::W, R7, R0, 0);
+    a.movi(R8, 0);
     to_lane(a, &send, fresh);
 
     // A new flow (or one whose lane is no longer live).
@@ -495,6 +507,7 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
     let pin = a.label();
     let counted = a.label();
     let write = a.label();
+    a.stx(Size::DW, R10, S_FLAGS, R8);
     a.ldx(Size::DW, R2, R10, S_KEY + 8);
     a.stx(Size::DW, R10, S_HASH, R2);
     a.sti(Size::DW, R10, S_KEY + 8, 0);
@@ -566,7 +579,15 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
     a.ldx(Size::DW, R2, R10, S_HASH);
     a.stx(Size::DW, R10, S_KEY + 8, R2);
     a.stx(Size::DW, R10, S_VAL, R7);
-    update(a, MAP_LANES, S_KEY, S_VAL);
+    a.ldx(Size::DW, R4, R10, S_FLAGS);
+    update_with(a, MAP_LANES, S_KEY, S_VAL);
+    let pinned = a.label();
+    a.jmpi(JEQ, R0, 0, pinned);
+    // Another CPU pinned the flow first: its lane.
+    lookup(a, MAP_LANES, S_KEY);
+    a.jmpi(JEQ, R0, 0, pinned);
+    a.ldx(Size::W, R7, R0, 0);
+    a.bind(pinned);
     let lost = a.label();
     to_lane(a, &send, lost);
     a.bind(lost);
@@ -604,12 +625,17 @@ fn lookup(a: &mut Asm, map: i32, key: i16) {
 /// The value at `value` for the key at `key` into `map` (`BPF_ANY`). r0 to
 /// r5 used.
 fn update(a: &mut Asm, map: i32, key: i16, value: i16) {
+    a.movi(R4, 0);
+    update_with(a, map, key, value);
+}
+
+/// [`update`] with the flags in r4. r0 to r5 used.
+fn update_with(a: &mut Asm, map: i32, key: i16, value: i16) {
     a.ld_map_fd(R1, map);
     a.mov(R2, R10);
     a.alui(ADD, R2, i32::from(key));
     a.mov(R3, R10);
     a.alui(ADD, R3, i32::from(value));
-    a.movi(R4, 0);
     a.call(MAP_UPDATE_ELEM);
 }
 
@@ -647,11 +673,11 @@ pub(super) fn emit_ingress(
     a.jmpi(JEQ, R2, PACKET_OTHERHOST, next);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JNE, R2, be16(0x0800), v6.unwrap_or(next));
-    ingress_of(a, access, lanes, Fam { v6: false }, off, next, shot);
+    ingress_of(a, access, lanes, Fam { v6: false }, off, (next, shot, drop));
     if let Some(v6) = v6 {
         a.bind(v6);
         a.jmpi(JNE, R2, be16(0x86dd), next);
-        ingress_of(a, access, lanes, Fam { v6: true }, off, next, shot);
+        ingress_of(a, access, lanes, Fam { v6: true }, off, (next, shot, drop));
     }
     if a.is_used(shot) {
         a.bind(shot);
@@ -662,15 +688,15 @@ pub(super) fn emit_ingress(
     }
 }
 
-/// [`emit_ingress`] of one IP version.
+/// [`emit_ingress`] of one IP version; `(next, shot, drop)`: on with the
+/// packet, drop it counted, drop it without a count.
 fn ingress_of(
     a: &mut Asm,
     access: Access,
     lanes: &UplinkLanes,
     f: Fam,
     off: i32,
-    next: Label,
-    shot: Label,
+    (next, shot, drop): (Label, Label, Label),
 ) {
     let h = read(a, access, (off, f.len()), S_HDR, R5, next);
     plain_udp(a, h, f, false, next);
@@ -681,10 +707,22 @@ fn ingress_of(
         for (s, l) in &serve {
             a.jmpi(JEQ, R2, port16(s.port), *l);
         }
+        // From the wire to a lane device's own port: only the mux hands
+        // packets to it. A lane client whose mark is not in place yet (its
+        // first handshake, a program the kernel refused) would else shake
+        // hands there directly, and both lane peers would learn endpoints
+        // no packet of the lane takes later (the server's reply goes out
+        // from the WireGuard port, which the client's unmark does not
+        // take back).
+        for s in &lanes.serve {
+            for port in &s.lanes {
+                a.jmpi(JEQ, R2, port16(*port), shot);
+            }
+        }
         a.ja(unmark);
         for (s, l) in serve {
             a.bind(l);
-            mux(a, h, f, off, s, next, shot);
+            mux(a, h, f, off, s, (next, shot, drop));
         }
     }
     a.bind(unmark);
@@ -697,7 +735,14 @@ fn ingress_of(
 }
 
 /// The mux of one network: a packet to its WireGuard port `s.port`.
-fn mux(a: &mut Asm, h: Bytes, f: Fam, off: i32, s: &LaneServe, next: Label, shot: Label) {
+fn mux(
+    a: &mut Asm,
+    h: Bytes,
+    f: Fam,
+    off: i32,
+    s: &LaneServe,
+    (next, shot, drop): (Label, Label, Label),
+) {
     let trial = a.label();
     let ping = a.label();
     if !f.v6 {
@@ -710,10 +755,15 @@ fn mux(a: &mut Asm, h: Bytes, f: Fam, off: i32, s: &LaneServe, next: Label, shot
     a.mov(R2, R3);
     a.alui(AND, R2, 0xf0);
     a.jmpi(JNE, R2, i32::from(MARK), next);
+    // A packet of several (GRO of UDP on the way, e.g. a host's
+    // forwarding before a VM): only its first message could be unmarked,
+    // the socket would split the others off with their marks on.
+    a.ldx(Size::W, R2, R6, SKB_GSO_SEGS);
+    a.jmpi(JGT, R2, 1, shot);
     h.ldx(a, Size::B, R2, f.pay());
     a.jmpi(JEQ, R2, i32::from(TRIAL), trial);
     a.jmpi(JEQ, R2, i32::from(PING), ping);
-    a.jmpi(JEQ, R2, i32::from(WARMUP), shot);
+    a.jmpi(JEQ, R2, i32::from(WARMUP), drop);
     a.alui(SUB, R2, 1);
     a.jmpi(JGT, R2, 3, next);
     a.alui(AND, R3, 0x0f);
@@ -965,11 +1015,14 @@ fn egress_of(
         a.ja(other);
         for (w, l) in hits {
             a.bind(l);
-            // Never marked twice.
+            // Never marked twice; never a packet of several (only its
+            // first message would carry the mark).
             h.ldx(a, Size::H, R9, f.pay());
             a.mov(R2, R9);
             a.alui(RSH, R2, 8);
             a.jmpi(JNE, R2, 0, drop);
+            a.ldx(Size::W, R2, R6, SKB_GSO_SEGS);
+            a.jmpi(JGT, R2, 1, drop);
             h.ldx(a, Size::W, R7, f.udp());
             a.ld_imm64(R8, ports32(w.wire, p.port));
             rewrite(a, udp, udp + 6, 4, drop);
