@@ -32,7 +32,10 @@
 //!   is (l_tun,L: the connections the tunnel's window bound), as on a
 //!   tunnel without lanes. The BPF cut of the tunnel's probe counts only
 //!   the retransmissions of connections the tunnel bound; the tunnel law
-//!   takes it only in a shared second. Lane laws have no cut: they end a
+//!   takes it but in a path second, and after one the programs cut no
+//!   more until a second is no path one (a lane's own path is no edge of
+//!   the tunnel's: else its law kept probing against a window it did not
+//!   know was cut, or took a lane's edge for its own). Lane laws have no cut: they end a
 //!   probe on a tick's loss over its budget.
 //! - **One probe at a time** ([`holds`]). A lane's probe during the
 //!   tunnel's would pass the shared edge and be misplaced, so at most one
@@ -93,9 +96,12 @@ pub struct Split {
 }
 
 impl Split {
-    /// The tunnel law takes the BPF cut of its probe.
+    /// The tunnel law takes the BPF cut of its probe: but in a second
+    /// whose losses are the lanes' own paths, where the programs cut no
+    /// more either (the daemon clears [`CF_CUT`](wanderlan_core::sys::pacer::CF_CUT)
+    /// until a second is no such one).
     pub fn cut(&self) -> bool {
-        self.row == Row::Shared
+        self.row != Row::Path
     }
 }
 

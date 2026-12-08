@@ -143,7 +143,7 @@ pub(super) fn emit(
     control(a);
     sack_walk(a);
     acked(a, next);
-    per_ack(a);
+    per_ack(a, lanes);
     rounds(a, lanes, next);
     window(a, lanes, next, drop);
 }
@@ -481,11 +481,13 @@ fn acked(a: &mut Asm, next: Label) {
 /// Per ACK: the segments of a D-SACK block (also as those the window of
 /// the tunnel answers for, where the box rewrites the connection's,
 /// [`ST_OURS`]), the window, the ACK; the
-/// tunnel's in flight (its sum and count, the peak of the epoch) and the
+/// tunnel's in flight (its sum and count, the peak of the epoch; with
+/// lanes its lane's, less the lane's bias: the daemon adds the lanes up)
+/// and the
 /// RTT of the timed segment where this ACK covers it (the lowest and the
 /// highest of the epoch), in the slot of the epoch the daemon names (two
 /// straight copies, one per slot).
-fn per_ack(a: &mut Asm) {
+fn per_ack(a: &mut Asm, lanes: Option<PacerLanes>) {
     let no_dsack = a.label();
     a.ldx(Size::DW, R2, R10, S_X[0]);
     a.zext32(R2);
@@ -506,9 +508,14 @@ fn per_ack(a: &mut Asm) {
     add1(a, stat::ACKS, R2);
 
     // r1 = the epoch, r9 = the tunnel's in flight (its sum less what the
-    // daemon found too much in it).
+    // daemon found too much in it; with lanes the lane's).
     a.ldx(Size::DW, R1, R10, S_CTL);
-    a.ldx(Size::DW, R2, R1, ctl::BIAS);
+    if lanes.is_some() {
+        a.ldx(Size::DW, R2, R10, S_LCTL);
+        a.ldx(Size::DW, R2, R2, ctl_lane::BIAS);
+    } else {
+        a.ldx(Size::DW, R2, R1, ctl::BIAS);
+    }
     a.ldx(Size::W, R1, R1, ctl::EPOCH);
     fly_load(a, fly::INFLIGHT, R9);
     a.alu(SUB, R9, R2);

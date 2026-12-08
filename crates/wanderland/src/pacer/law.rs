@@ -2150,7 +2150,9 @@ impl Law {
                 self.w_base = Some(self.w);
                 ev.push("seed full".into());
                 self.cruise(ev);
-            } else {
+            } else if !x.hold {
+                // (While another law of the tunnel probes, this one's
+                // probe waits: the seed holds on.)
                 self.refill(ev);
             }
         }

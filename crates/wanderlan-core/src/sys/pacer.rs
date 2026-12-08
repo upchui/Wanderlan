@@ -820,6 +820,29 @@ pub trait PacerMaps: Send + Sync + std::fmt::Debug {
     /// programs counted a frame (they make the entry).
     fn state(&self, ifindex: u32) -> Result<Option<TunState>, String>;
 
+    /// The shared sums of each of its lanes ([`FlyLane`]; lane 0 that of a
+    /// tunnel without lanes), all [`LANES_MAX`] blocks: a lane that went
+    /// keeps what its connections left in its block, which the programs
+    /// of fewer lanes no longer read. `None` until its programs counted a
+    /// frame. (By default those of [`PacerMaps::lane_stat`], lane 0's else
+    /// the tunnel's, without `retrans_tun`.)
+    fn fly_lanes(&self, ifindex: u32) -> Result<Option<[FlyLane; LANES_MAX]>, String> {
+        let Some(tunnel) = self.stat(ifindex)? else {
+            return Ok(None);
+        };
+        let mut out = [FlyLane::default(); LANES_MAX];
+        for (lane, fly) in (0u32..).zip(out.iter_mut()) {
+            let st = match self.lane_stat(ifindex, lane)? {
+                Some(st) => st,
+                None if lane == 0 => tunnel,
+                None => continue,
+            };
+            fly.inflight = st.inflight;
+            fly.retrans_ctl = st.retrans_ctl;
+        }
+        Ok(Some(out))
+    }
+
     /// Sets what the programs of the tunnel on `ifindex` do: the whole
     /// value at once.
     fn set_ctl(&self, ifindex: u32, ctl: &TunCtl) -> Result<(), String>;
@@ -991,6 +1014,10 @@ impl PacerMaps for KernelMaps {
 
     fn state(&self, ifindex: u32) -> Result<Option<TunState>, String> {
         Ok(self.fly(ifindex)?.map(|(state, _)| state))
+    }
+
+    fn fly_lanes(&self, ifindex: u32) -> Result<Option<[FlyLane; LANES_MAX]>, String> {
+        Ok(self.fly(ifindex)?.map(|(_, lanes)| lanes))
     }
 
     fn set_ctl(&self, ifindex: u32, ctl: &TunCtl) -> Result<(), String> {

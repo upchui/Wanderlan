@@ -2324,6 +2324,7 @@ fn lanes_on_paths(
     let mut coord = Coord::default();
     let mut rabs_tun = 0;
     let (mut cut, mut cut_pending) = (None::<f64>, None);
+    let mut path_second = false;
     let (mut generation, mut at_gen, mut segs, mut h_cut) = (law.generation, 0, 3, 0.93);
     let (mut outs, mut turns): (Vec<TickOut>, Vec<Option<Turn>>) = (Vec::new(), vec![None; n + 1]);
     let (mut rows, mut held) = (Vec::new(), Vec::new());
@@ -2494,7 +2495,13 @@ fn lanes_on_paths(
             .take()
             .map_or((None, 0.0), |(g, f)| (Some(g), f));
         let take_cut = split.as_ref().is_none_or(Split::cut);
-        if law.act && law.phase.probes() && cut.is_none() && rabs_tun.saturating_sub(at_gen) >= segs
+        let path_before = std::mem::replace(&mut path_second, !take_cut);
+        // (The programs cut no more after a path second.)
+        if law.act
+            && law.phase.probes()
+            && cut.is_none()
+            && !path_before
+            && rabs_tun.saturating_sub(at_gen) >= segs
         {
             cut = Some((ft * h_cut).trunc());
             cut_pending = Some((generation, ft));

@@ -76,8 +76,8 @@ use tracing::{debug, info, warn};
 use wanderlan_core::api::{PacerLaneStatus, PacerStatus};
 use wanderlan_core::config::LossBudget;
 use wanderlan_core::sys::pacer::{
-    CF_CUT, CF_MEASURE, CF_ON, CF_PACE, CtlLane, LANES_MAX, PH_MEASURE, PacerMaps, TUN_MAP_SIZE,
-    TunCtl, missing, monotonic_ns,
+    CF_CUT, CF_MEASURE, CF_ON, CF_PACE, CtlLane, FlyLane, LANES_MAX, PH_MEASURE, PacerMaps,
+    TUN_MAP_SIZE, TunCtl, missing, monotonic_ns,
 };
 use wanderlan_core::sys::pacer_fq;
 use wanderlan_core::sys::shape::FqOptions;
@@ -98,6 +98,8 @@ const RECONCILE_NS: u64 = 5_000_000_000;
 const IDLE_TICKS: u32 = 10;
 /// A tick this late puts the lease at risk (ns).
 const LATE_NS: u64 = 1_000_000_000;
+/// A fence that takes this long is logged ([`Core::fence`]).
+const FENCE_SLOW: Duration = Duration::from_millis(50);
 /// The window of the rate and the connections the status shows (ns).
 const SECOND_NS: u64 = 1_000_000_000;
 /// The window of the lag the status shows (ns).
@@ -180,6 +182,9 @@ pub struct LaneFeed {
     /// It takes new flows.
     pub live: bool,
 }
+
+/// Days a lane's seed by its port on the wire is kept ([`lane_key`]).
+const LANE_SEED_DAYS: f64 = 2.0;
 
 /// The key of a lane's seed among those of the tunnels: `<interface>/<lane>`
 /// and its port on the wire where it has one (`@<port>`): a lane given
@@ -466,6 +471,8 @@ struct Core {
     /// Why the last fence did not wait for the programs (logged when it
     /// changes).
     fence_note: Option<String>,
+    /// When a slow fence was logged last (`Instant`; at most once a minute).
+    fence_slow_said: Option<Instant>,
 }
 
 impl Core {
@@ -485,6 +492,7 @@ impl Core {
             seeds_kept: BTreeMap::new(),
             seeds_writing: None,
             fence_note: None,
+            fence_slow_said: None,
         }
     }
 
@@ -609,6 +617,11 @@ impl Core {
                 }
             }
         }
+        // A lane's seed by its port on the wire goes after two days: its
+        // port has long been chosen anew (each new one a key of its own).
+        let now_s = unix_now();
+        self.seeds
+            .retain(|key, seed| !key.contains('@') || now_s - seed.t <= LANE_SEED_DAYS * 86_400.0);
         let Some(path) = self.seeds_path.clone() else {
             return;
         };
@@ -694,7 +707,23 @@ impl Core {
         if self.tunnels.is_empty() {
             return;
         }
+        let started = Instant::now();
         let fenced = self.maps.fence();
+        // One RCU grace period: a few ms, more under a storm of softirqs or
+        // on a kernel of HZ=100. Too long and the ticks come late (the
+        // lease of the measuring is 3 s): the log says so.
+        let took = started.elapsed();
+        if took >= FENCE_SLOW
+            && self
+                .fence_slow_said
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            warn!(
+                "The pacer waited {} ms for the programs of the tunnels after a tick (membarrier); its ticks come late if that grows",
+                took.as_millis()
+            );
+            self.fence_slow_said = Some(Instant::now());
+        }
         let note = match &fenced {
             Ok(true) => None,
             Ok(false) => Some("the kernel refuses membarrier".to_string()),
@@ -720,18 +749,18 @@ impl Core {
     fn reconcile(&mut self) {
         let started = Instant::now();
         let maps = &*self.maps;
-        let inflight = |ifindex| maps.stat(ifindex).ok().flatten().map(|s| s.inflight);
-        let before: Vec<Option<i64>> = self
-            .tunnels
-            .values()
-            .map(|t| inflight(t.spec.ifindex))
-            .collect();
+        // (Of the blocks its programs read: a lane that went keeps what its
+        // connections left in its block, and the bias would make up for
+        // bytes no program counts.)
+        let inflight = |t: &Tunnel| {
+            maps.fly_lanes(t.spec.ifindex)
+                .ok()
+                .flatten()
+                .map(|fly| read_sums(&fly, t.lanes_read()).0)
+        };
+        let before: Vec<Option<i64>> = self.tunnels.values().map(inflight).collect();
         let conns = maps.conns();
-        let after: Vec<Option<i64>> = self
-            .tunnels
-            .values()
-            .map(|t| inflight(t.spec.ifindex))
-            .collect();
+        let after: Vec<Option<i64>> = self.tunnels.values().map(inflight).collect();
         self.reconcile_ms = Some(started.elapsed().as_secs_f64() * 1e3);
         match conns {
             Ok(conns) => {
@@ -740,6 +769,11 @@ impl Core {
                     let sum = sums.entry(key.ifindex).or_default();
                     *sum = sum.saturating_add(i64::from(conn.in_flight()));
                 }
+                let read: BTreeMap<u32, usize> = self
+                    .tunnels
+                    .values()
+                    .map(|t| (t.spec.ifindex, t.lanes_read()))
+                    .collect();
                 let tunnels = self.tunnels.values_mut().zip(before.into_iter().zip(after));
                 for (tunnel, sides) in tunnels {
                     // (One without counters keeps its bias.)
@@ -749,13 +783,15 @@ impl Core {
                     }
                 }
                 // Each lane's from its connections (by the lane each keeps;
-                // none yet: lane 0), read after the connections: a lane's
-                // sum moves less in between than the tunnel's.
+                // none yet, or one beyond the lanes the programs read: lane
+                // 0, as they count it), read after the connections: a
+                // lane's sum moves less in between than the tunnel's.
                 let mut lane_sums: BTreeMap<(u32, u8), i64> = BTreeMap::new();
                 for (key, conn) in &conns {
-                    let sum = lane_sums
-                        .entry((key.ifindex, conn.lane.saturating_sub(1)))
-                        .or_default();
+                    let n = read.get(&key.ifindex).copied().unwrap_or(1);
+                    let lane = conn.lane.saturating_sub(1);
+                    let lane = if usize::from(lane) < n { lane } else { 0 };
+                    let sum = lane_sums.entry((key.ifindex, lane)).or_default();
                     *sum = sum.saturating_add(i64::from(conn.in_flight()));
                 }
                 for tunnel in self.tunnels.values_mut() {
@@ -982,6 +1018,21 @@ fn u32_of(x: f64) -> u32 {
     x as u32
 }
 
+/// What the programs of a tunnel with `n` lanes (1: none) read of its
+/// lanes' sums `fly`: in flight that of its first `n` blocks; the count of
+/// its probe's cut with lanes the retransmissions its own window bound
+/// (`retrans_tun`), else lane 0's of controlled connections.
+fn read_sums(fly: &[FlyLane; LANES_MAX], n: usize) -> (i64, u64) {
+    let read = &fly[..n.clamp(1, LANES_MAX)];
+    let inflight = read.iter().fold(0i64, |a, l| a.wrapping_add(l.inflight));
+    let retrans = if n >= 2 {
+        read.iter().fold(0u64, |a, l| a.wrapping_add(l.retrans_tun))
+    } else {
+        fly[0].retrans_ctl
+    };
+    (inflight, retrans)
+}
+
 /// A number of packets as a multiple of `step` above it (fq's limits grow
 /// in steps: each change is a reconcile).
 fn in_steps(n: u32, step: u32) -> u32 {
@@ -1128,6 +1179,9 @@ struct Tunnel {
     lanes: Vec<Lane>,
     coord: Coord,
     hold: bool,
+    /// The last second its lanes lost in was a path one: its programs do
+    /// not cut its probe ([`lanes::Split::cut`]).
+    path_second: bool,
     at_allow: f64,
     ticks: u64,
 }
@@ -1249,6 +1303,7 @@ impl Tunnel {
             lanes: Vec::new(),
             coord: Coord::default(),
             hold: false,
+            path_second: false,
             at_allow: 0.0,
             ticks: 0,
         }
@@ -1358,6 +1413,12 @@ impl Tunnel {
         // all the same, they count only once it is there.)
         let mut stat = maps.stat(self.spec.ifindex)?;
         let state = maps.state(self.spec.ifindex)?;
+        let fly = maps.fly_lanes(self.spec.ifindex)?;
+        // In flight what its programs read (the blocks of its lanes).
+        let sums = fly.as_ref().map(|fly| read_sums(fly, self.lanes_read()));
+        if let (Some(st), Some((inflight, _))) = (stat.as_mut(), sums) {
+            st.inflight = inflight;
+        }
         if !self.lanes.is_empty()
             && let Some(st) = stat.as_mut()
         {
@@ -1371,8 +1432,13 @@ impl Tunnel {
         if let (Some(e), Some(state)) = (estimates.as_mut(), state.as_ref()) {
             e.cut = self.est.cut(state, self.generation);
         }
-        let lanes = self.lane_estimates(maps, now, box_cc)?;
+        if let (Some(e), Some((_, retrans))) = (estimates.as_mut(), sums) {
+            // The count its programs' cut compares with the baseline.
+            e.retrans_ctl = retrans;
+        }
+        let lanes = self.lane_estimates(maps, now, box_cc, fly.as_ref())?;
         if let Some(e) = estimates.as_mut() {
+            self.sum_lanes(e, &lanes);
             self.split(e, &lanes, params);
         }
         if let Some(e) = &estimates {
@@ -1393,6 +1459,9 @@ impl Tunnel {
                 .is_some_and(|at| now.saturating_sub(at) <= aside_ns);
         let mut ctl = self.ctl(estimates.as_ref(), now);
         let on = ctl.flags & CF_ON != 0;
+        if self.path_second && !self.lanes.is_empty() {
+            ctl.flags &= !CF_CUT;
+        }
         self.lane_ctl(&mut ctl, on, estimates.as_ref());
         self.write(maps, &ctl)?;
         self.want_fq(now);
@@ -1415,21 +1484,45 @@ impl Tunnel {
     }
 
     /// With lanes: the estimates of each lane's tick (`None`: its programs
-    /// counted nothing yet).
+    /// counted nothing yet); its law's count of retransmissions those of
+    /// the connections its own window bound (from the lanes' sums `fly`).
     fn lane_estimates(
         &mut self,
         maps: &dyn PacerMaps,
         now: u64,
         box_cc: &str,
+        fly: Option<&[FlyLane; LANES_MAX]>,
     ) -> Result<Vec<Option<Estimates>>, String> {
         let mut out = Vec::with_capacity(self.lanes.len());
         for lane in &mut self.lanes {
             let st = maps.lane_stat(self.spec.ifindex, u32::from(lane.feed.lane))?;
-            let e = st.and_then(|st| lane.est.update(now, &st, self.epoch, lane.bias, box_cc));
+            let mut e = st.and_then(|st| lane.est.update(now, &st, self.epoch, lane.bias, box_cc));
+            if let (Some(x), Some(sums)) = (
+                e.as_mut(),
+                fly.and_then(|f| f.get(usize::from(lane.feed.lane))),
+            ) {
+                x.retrans_ctl = sums.retrans_ctl.wrapping_sub(sums.retrans_tun);
+            }
             lane.e = e;
             out.push(e);
         }
         Ok(out)
+    }
+
+    /// The lanes its programs read (1: none).
+    fn lanes_read(&self) -> usize {
+        self.lanes.len().max(1)
+    }
+
+    /// With lanes: the tunnel's in flight in `e` the sum of its lanes'
+    /// (each ACK samples its own lane's, less the lane's bias): its mean,
+    /// and its peak as the sum of theirs.
+    fn sum_lanes(&self, e: &mut Estimates, lanes: &[Option<Estimates>]) {
+        if self.lanes.is_empty() || lanes.iter().all(Option::is_none) {
+            return;
+        }
+        e.f = lanes.iter().flatten().map(|x| x.f).sum();
+        e.f_pk = lanes.iter().flatten().map(|x| x.f_pk).sum::<f64>().max(e.f);
     }
 
     /// With lanes: which law takes the tick's losses ([`Coord::split`]),
@@ -1458,6 +1551,7 @@ impl Tunnel {
             .collect();
         let budget = budget_share(self.spec.budget).unwrap_or(0.01);
         let split = self.coord.split(&ins, budget, params.cut_min0);
+        self.path_second = !split.cut();
         e.l = split.tunnel.0;
         e.retrans = split.tunnel.1 + e.dsack;
         if !split.cut() {
@@ -1484,8 +1578,10 @@ impl Tunnel {
 
     /// With lanes: each lane's law on its tick (`lanes`, as [`Tunnel::split`]
     /// left them in each lane), made at its first connection from its seed,
-    /// else from the tunnel's edge `e` split by the lanes (none before the
-    /// tunnel's law has one: the tunnel's window alone holds them). A lane
+    /// else from the tunnel's whole edge (none before the tunnel's law has
+    /// one: the tunnel's window alone holds them). Not the edge split by
+    /// the lanes: one connection on one lane would run at that part for
+    /// many seconds, and the tunnel's window caps their sum anyway. A lane
     /// law never starts in STARTUP and has no cut; none while the budget is
     /// off.
     #[allow(clippy::cast_precision_loss)]
@@ -1501,7 +1597,6 @@ impl Tunnel {
         let stay = self.wan(Some(e));
         let mss = f64::from(self.spec.mss);
         let edge = self.out.as_ref().and_then(|o| o.w_hi);
-        let n = self.lanes.len() as f64;
         let ifindex = self.spec.ifindex;
         let probe_rtt = self.spec.rtt.filter(|r| *r > 0.0);
         for lane in &mut self.lanes {
@@ -1512,7 +1607,7 @@ impl Tunnel {
                 let seed = lane
                     .seed
                     .map(|s| (s.w_hi, (unix_now() - s.t).max(0.0)))
-                    .or(edge.map(|w| (w / n, 0.0)));
+                    .or(edge.map(|w| (w, 0.0)));
                 let Some((w_hi, age)) = seed.filter(|_| x.n_act > 0) else {
                     continue;
                 };
@@ -1552,7 +1647,10 @@ impl Tunnel {
     /// `e`: its estimates): each lane's window, share and pacing where its
     /// law acts, the lanes that are live; the tunnel's window lifted for a
     /// lane whose law probes (the room its own window leaves it: else each
-    /// level's probe stalls at the other's window); the tunnel's share and
+    /// level's probe stalls at the other's window), up to the tunnel's edge
+    /// where it has one (above it a lane's probe overflows the links the
+    /// lanes share, and a second there gives the lanes no loss to end it
+    /// on); the tunnel's share and
     /// pacing what the lanes whose own window binds leave ([`fill`]).
     #[allow(
         clippy::cast_possible_truncation,
@@ -1596,6 +1694,7 @@ impl Tunnel {
             return;
         }
         let fly = |l: &Lane| l.e.as_ref().map_or(0.0, |x| x.f);
+        let edge = self.out.as_ref().and_then(|o| o.w_hi).unwrap_or(f64::MAX);
         for lane in self.lanes.iter().filter(|l| l.probes()) {
             let others: f64 = self
                 .lanes
@@ -1604,7 +1703,7 @@ impl Tunnel {
                 .map(fly)
                 .sum();
             let w = lane.out.as_ref().map_or(0.0, |o| o.w);
-            ctl.allow = ctl.allow.max(u32_of(w + others));
+            ctl.allow = ctl.allow.max(u32_of((w + others).min(edge)));
         }
         let Some(e) = e else {
             return;
@@ -3172,11 +3271,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The seed of a tunnel is the edge its law measured, from when it
-    /// measured it: an hour and a minute without traffic later it is too
-    /// old, and the law of the tunnel made anew starts in STARTUP. Before,
-    /// each save stamped it with its own time (every 5 min while the law
-    /// ran), and no edge ever aged out.
     /// A tunnel with two lanes: a law per lane from its seed (kept by its
     /// lane and its port on the wire), their windows, shares and the lanes
     /// that are live in the control, a line per lane in the status, the
@@ -3278,6 +3372,11 @@ mod tests {
         tunnel(device, IF)
     }
 
+    /// The seed of a tunnel is the edge its law measured, from when it
+    /// measured it: an hour and a minute without traffic later it is too
+    /// old, and the law of the tunnel made anew starts in STARTUP. Before,
+    /// each save stamped it with its own time (every 5 min while the law
+    /// ran), and no edge ever aged out.
     #[test]
     fn a_seed_ages_from_its_edge() {
         let maps = Arc::new(FakeMaps::default());
