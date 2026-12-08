@@ -1020,7 +1020,9 @@ lanes' paths (their laws take them alone, the tunnel's window stays).
 One law of a tunnel probes or tests its knee at a time. A lane's law
 starts from its seed (`pacer.json`, under `<interface>/<lane>@<port>`: a
 lane on another port is another path and starts anew), else from the
-tunnel's edge split by the lanes. `wanderlan inspect` and the peer
+tunnel's whole edge (not split by the lanes: one connection on one lane
+would run at that part for many seconds, and the tunnel's window caps
+the lanes' sum anyway). `wanderlan inspect` and the peer
 details show a line per lane under the pacer's.
 
 `wanderlan status --json` (`lanes` in `wireguard`), `wanderlan inspect`
