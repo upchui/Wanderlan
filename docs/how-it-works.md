@@ -993,14 +993,21 @@ drop`, iptables `-m rpfilter` without `--loose`, NixOS
 whatever `rp_filter` says, and the daemon does not see it (the lane stays
 up, the flows pinned to it get nothing through): exempt `wlg*` from it
 (`iifname "wlg*" accept` ahead of it in its chain) or make it loose. New flows go
-to the lane with the most room near the least round trip (every 5 s):
-what the lane's law of the pacer says it carries less what it sent (from
-the WireGuard counters of each lane; a ceiling before its law knows it),
-a quarter of that for a lane whose least round trip is more than 2 ms
-(or 8 %) above the best lane's, each new flow counted against its lane
-until then. So a small flow (DNS, a web request, SSH) goes to a lane on
-the shortest path that has room, and a lane on a longer path takes new
-flows only with four times the room. A kernel that refuses the programs
+round the lanes by connection, never by packet: a new flow goes to the
+lane with the fewest connections (the TCP connections that sent data on
+it in the last second, as the pacer counts them per lane, read every
+5 s, plus the new flows pinned to it since), a lane whose least round
+trip is more than 2 ms (or 8 %) above the best lane's counting one more;
+among lanes with as many, to the one that sent the least since the last
+read (the WireGuard counters of each lane). Four connections that start
+at once take a lane each, ten take 3, 3, 2 and 2, and a small flow (DNS,
+a web request, SSH) lands on a lane with few connections, where the least
+waits. The packets of one connection stay on one lane: spread over
+several (each its own WireGuard device, its own queue, its own CPUs for
+the crypto) they would arrive out of order, which TCP takes for loss,
+and putting them back in order would wait for the slowest lane. So one
+connection gets what one lane's path gives (on the real lines as much as
+without the tunnel); the lanes add up over several. A kernel that refuses the programs
 of the lanes runs the tunnels on lane 0; an interface with `rx-gro-list`
 on keeps the box at one lane (a list of packets comes in as one, and only
 its first would be rewritten).

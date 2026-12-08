@@ -67,7 +67,10 @@ pub const SECTIONS: &[Section] = &[
                retransmitted segments it may have (auto: 1 %; 0.1 % to 10 %; or off: only \
                measured), which the pacer holds its TCP to; only on this box, applied at once. \
                The row Steering shows what the pacer does (its phase, the window, whether fq \
-               paces the tunnel, or why it does not steer), the row Pacer what it measures.",
+               paces the tunnel, or why it does not steer), with lanes a line per lane (its \
+               law, its connections: new ones go to the lane with the fewest), the row Pacer \
+               what it measures; the rows Lanes each lane, lane 0 (the network's own device) \
+               first.",
     },
     Section {
         title: "2 Sites",

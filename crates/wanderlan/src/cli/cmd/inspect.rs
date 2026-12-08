@@ -311,10 +311,12 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         if let Some(text) = p.encryption_text() {
             println!("  {text}");
         }
-        if let Some(lanes) = p.wireguard.as_ref().and_then(|w| w.lanes.as_ref()) {
+        if let Some(wg) = p.wireguard.as_ref()
+            && let Some(lanes) = &wg.lanes
+        {
             println!("  lanes: {}", lanes.text());
-            for lane in &lanes.lanes {
-                println!("    {}", lane.text());
+            for text in wg.lane_texts() {
+                println!("    {text}");
             }
         }
         match p.version.as_deref() {

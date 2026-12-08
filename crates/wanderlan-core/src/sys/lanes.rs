@@ -6,7 +6,7 @@
 //!
 //! | Block | Hook | Does |
 //! |---|---|---|
-//! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: room per lane, less a step per new flow), and redirects it to that lane's device |
+//! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: a score per lane, less a step per new flow), and redirects it to that lane's device |
 //! | [`emit_to_base`] | ingress of `wlg<t>L`, only under strict reverse path filtering ([`rp_strict`]) | redirects everything to the ingress of `wlg<t>`, where the source address of the peer has its route |
 //! | [`emit_ingress`] (mux, trials, pings) | ingress of every uplink, lane server | a marked WireGuard message to its WireGuard port: the mark cleared, the packet handed to the socket of its lane's device (`bpf_sk_assign`; it keeps its ports, so the host's firewall sees only the WireGuard port); a trial packet counted ([`TRIAL_MAP`]) and dropped; a ping with an armed token reflected as a pong |
 //! | [`emit_ingress`] (unmark) | ingress of every uplink, lane client | a reply from the server's WireGuard port to a lane's port on the wire: its ports back to what the lane device's peer expects (the server's lane device, the lane's own port) |
@@ -155,9 +155,11 @@ impl PinKey {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Weights {
     pub generation: u32,
-    /// Room per lane (any unit; the daemon's: KiB/s).
+    /// The score of each lane (the daemon's: the fewer connections the
+    /// more, a step each; below a step, the less it sent the more).
     pub score: [u32; 4],
-    /// What each new flow takes off its lane's score.
+    /// What each new flow takes off its lane's score (the daemon's: one
+    /// connection).
     pub step: [u32; 4],
 }
 
