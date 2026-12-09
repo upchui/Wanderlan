@@ -218,9 +218,11 @@ pub struct Intercept {
     /// The MACs splits went to that the bridges had behind the tunnels of
     /// the peers with B1: the VXLAN port and when last ([`behind`]).
     seen: BTreeMap<FdbKey, (u32, Instant)>,
-    /// Where they are kept over a restart ([`super::DESTINATIONS`]), the
-    /// MACs last saved there, and when.
+    /// Where they are kept over a restart ([`super::DESTINATIONS`]), those
+    /// read back there that wait for their peer's tunnel, the MACs last
+    /// saved there, and when.
     seen_path: PathBuf,
+    restored: Vec<Restored>,
     saved: BTreeSet<FdbKey>,
     saved_at: Instant,
     fdb_told: Option<String>,
@@ -289,8 +291,9 @@ impl Intercept {
             hooked: BTreeSet::new(),
             ready: BTreeSet::new(),
             fdb: BTreeMap::new(),
-            seen: load_seen(seen_path, Instant::now()),
+            seen: BTreeMap::new(),
             seen_path: seen_path.to_path_buf(),
+            restored: load_seen(seen_path, Instant::now()),
             saved: BTreeSet::new(),
             saved_at: Instant::now(),
             fdb_told: None,
@@ -390,16 +393,17 @@ impl Intercept {
     /// The MACs behind the tunnels of the peers with B1, as the bridges'
     /// FDBs have them, into [`relay_hook::FDB_MAP`] (only what changed).
     async fn mirror(&mut self, net: &Netlink, input: Option<&NetInput>) {
-        // The VXLAN ports of those tunnels with their bridges.
-        let ports: BTreeMap<u32, u32> = input
+        // The tunnels of the peers with B1: their VXLAN ports and bridges.
+        let tunnels: BTreeMap<Ipv4Addr, (u32, u32)> = input
             .map(|i| {
                 i.peers
                     .iter()
                     .filter(|p| self.hooked.contains(&p.inner))
-                    .filter_map(|p| p.tunnel.as_ref().map(|t| (t.vx, t.bridge)))
+                    .filter_map(|p| p.tunnel.as_ref().map(|t| (p.inner, (t.vx, t.bridge))))
                     .collect()
             })
             .unwrap_or_default();
+        let ports: BTreeMap<u32, u32> = tunnels.values().copied().collect();
         let max = usize::try_from(relay_hook::FDB_MAX).unwrap_or(usize::MAX);
         let split_to = self.shared.take_split_to();
         let mut want = BTreeMap::new();
@@ -412,15 +416,12 @@ impl Intercept {
                     if self.fdb_told.take().is_some() {
                         info!("Lane relay: the bridges' FDBs are read again");
                     }
-                    (want, live) = behind(
-                        &entries,
-                        &ports,
-                        &split_to,
-                        &mut self.seen,
-                        Instant::now(),
-                        max,
-                    );
-                    self.save_seen();
+                    let now = Instant::now();
+                    restore(&mut self.restored, &tunnels, &mut self.seen, now);
+                    (want, live) = behind(&entries, &ports, &split_to, &mut self.seen, now, max);
+                    let peer_of: BTreeMap<u32, Ipv4Addr> =
+                        tunnels.iter().map(|(peer, (vx, _))| (*vx, *peer)).collect();
+                    self.save_seen(&peer_of);
                 }
                 Err(e) => {
                     // (What is mirrored stays.)
@@ -458,14 +459,14 @@ impl Intercept {
 
     /// The remembered MACs into their file, when some came or went, or
     /// after [`SAVE_EVERY`] (their times).
-    fn save_seen(&mut self) {
+    fn save_seen(&mut self, peer_of: &BTreeMap<u32, Ipv4Addr>) {
         let keys: BTreeSet<FdbKey> = self.seen.keys().copied().collect();
         if keys == self.saved && (keys.is_empty() || self.saved_at.elapsed() < SAVE_EVERY) {
             return;
         }
         let now = Instant::now();
-        let text =
-            serde_json::to_string(&saved_seen(&self.seen, now, unix_now())).unwrap_or_default();
+        let saved = saved_seen(&self.seen, peer_of, &self.restored, now, unix_now());
+        let text = serde_json::to_string(&saved).unwrap_or_default();
         if let Err(e) = crate::files::write_atomic(&self.seen_path, &text) {
             warn!("Lane relay: {e:#}");
         }
@@ -728,16 +729,21 @@ pub async fn cleanup(net: &Netlink) {
     }
 }
 
-/// A remembered MAC as saved: the bridge, the network VLAN, the MAC, the
-/// VXLAN port, when last (UNIX seconds).
+/// A remembered MAC as saved: the peer whose tunnel it is behind (its
+/// inner address: the bridge and the VXLAN port get new indexes when the
+/// daemon starts again), the network VLAN, the MAC, when last (UNIX
+/// seconds).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Saved {
-    net: u32,
+    peer: Ipv4Addr,
     vlan: u16,
     mac: [u8; 6],
-    vx: u32,
     at: u64,
 }
+
+/// A remembered MAC read back that waits for its peer's tunnel: the peer,
+/// the network VLAN, the MAC, when last.
+type Restored = (Ipv4Addr, u16, [u8; 6], Instant);
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -745,61 +751,93 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// `seen` to save (`now` and `wall` the same moment).
-fn saved_seen(seen: &BTreeMap<FdbKey, (u32, Instant)>, now: Instant, wall: u64) -> Vec<Saved> {
+/// What to save (`now` and `wall` the same moment): `seen`, by the peers
+/// of the VXLAN ports (`peer_of`), and those of `restored` that still wait.
+fn saved_seen(
+    seen: &BTreeMap<FdbKey, (u32, Instant)>,
+    peer_of: &BTreeMap<u32, Ipv4Addr>,
+    restored: &[Restored],
+    now: Instant,
+    wall: u64,
+) -> Vec<Saved> {
+    let at = |t: Instant| wall.saturating_sub(now.saturating_duration_since(t).as_secs());
     seen.iter()
-        .map(|(k, (vx, at))| Saved {
-            net: k.net,
-            vlan: k.vlan,
-            mac: k.mac,
-            vx: *vx,
-            at: wall.saturating_sub(now.saturating_duration_since(*at).as_secs()),
+        .filter_map(|(k, (vx, t))| {
+            peer_of.get(vx).map(|peer| Saved {
+                peer: *peer,
+                vlan: k.vlan,
+                mac: k.mac,
+                at: at(*t),
+            })
         })
+        .chain(restored.iter().map(|(peer, vlan, mac, t)| Saved {
+            peer: *peer,
+            vlan: *vlan,
+            mac: *mac,
+            at: at(*t),
+        }))
         .collect()
 }
 
 /// What `saved` gives back at `now` (the same moment as `wall`): those
-/// younger than [`REMEMBER`], at most [`REMEMBER_MAX`]. Their tunnels and
-/// bridges are those of the run that saved them; the mirror's first tick
-/// drops those that are no longer so ([`behind`]).
-fn seen_of(saved: Vec<Saved>, now: Instant, wall: u64) -> BTreeMap<FdbKey, (u32, Instant)> {
+/// younger than [`REMEMBER`], at most [`REMEMBER_MAX`].
+fn restored_of(saved: Vec<Saved>, now: Instant, wall: u64) -> Vec<Restored> {
     saved
         .into_iter()
         .filter_map(|s| {
             let age = Duration::from_secs(wall.saturating_sub(s.at));
-            (age < REMEMBER).then(|| {
-                let key = FdbKey {
-                    net: s.net,
-                    vlan: s.vlan,
-                    mac: s.mac,
-                };
-                (key, (s.vx, now.checked_sub(age).unwrap_or(now)))
-            })
+            (age < REMEMBER).then(|| (s.peer, s.vlan, s.mac, now.checked_sub(age).unwrap_or(now)))
         })
         .take(REMEMBER_MAX)
         .collect()
 }
 
+/// Those of `restored` whose peer has its tunnel now (`tunnels`: the peer →
+/// the VXLAN port and the bridge) into `seen` (where it has none of its
+/// own); those older than [`REMEMBER`] go.
+fn restore(
+    restored: &mut Vec<Restored>,
+    tunnels: &BTreeMap<Ipv4Addr, (u32, u32)>,
+    seen: &mut BTreeMap<FdbKey, (u32, Instant)>,
+    now: Instant,
+) {
+    restored.retain(|(peer, vlan, mac, at)| {
+        if now.saturating_duration_since(*at) >= REMEMBER {
+            return false;
+        }
+        let Some((vx, bridge)) = tunnels.get(peer) else {
+            return true;
+        };
+        let key = FdbKey {
+            net: *bridge,
+            vlan: *vlan,
+            mac: *mac,
+        };
+        seen.entry(key).or_insert((*vx, *at));
+        false
+    });
+}
+
 /// The remembered MACs of the file at `path` (none where it is missing or
 /// unreadable).
-fn load_seen(path: &Path, now: Instant) -> BTreeMap<FdbKey, (u32, Instant)> {
+fn load_seen(path: &Path, now: Instant) -> Vec<Restored> {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
+        return Vec::new();
     };
     match serde_json::from_str(&text) {
         Ok(saved) => {
-            let seen = seen_of(saved, now, unix_now());
-            if !seen.is_empty() {
+            let restored = restored_of(saved, now, unix_now());
+            if !restored.is_empty() {
                 info!(
                     "Lane relay: {} MACs splits went to are remembered from the last run",
-                    seen.len()
+                    restored.len()
                 );
             }
-            seen
+            restored
         }
         Err(e) => {
             warn!("Lane relay: {}: {e}", path.display());
-            BTreeMap::new()
+            Vec::new()
         }
     }
 }
@@ -1027,25 +1065,51 @@ mod tests {
     }
 
     #[test]
-    fn the_remembered_macs_come_back_after_a_restart_with_their_age() {
+    fn the_remembered_macs_come_back_after_a_restart_by_their_peer_with_their_age() {
         let t = Instant::now() + Duration::from_secs(3 * 24 * 3600);
         let wall = 1_800_000_000;
+        let peer = Ipv4Addr::new(242, 0, 0, 1);
+        let other = Ipv4Addr::new(243, 0, 0, 2);
+        // Behind vx 11 of bridge 10 (the peer's), and one of a vx no peer
+        // has now (not saved); one read back earlier still waits (`other`).
         let seen: BTreeMap<FdbKey, (u32, Instant)> = [
             (key(1, 14), (11, t - Duration::from_secs(100))),
             (key(2, 14), (11, t - REMEMBER - Duration::from_secs(1))),
+            (key(3, 14), (12, t - Duration::from_secs(100))),
         ]
         .into();
-        let text = serde_json::to_string(&saved_seen(&seen, t, wall)).unwrap();
+        let waiting = [(other, 15, [2, 0, 0, 0, 0, 4], t - Duration::from_secs(50))];
+        let peer_of = BTreeMap::from([(11, peer)]);
+        let text = serde_json::to_string(&saved_seen(&seen, &peer_of, &waiting, t, wall)).unwrap();
         let saved: Vec<Saved> = serde_json::from_str(&text).unwrap();
-        // Read back an hour later: the young one, an hour older.
+        assert_eq!(saved.len(), 3);
+        // Read back an hour later: the young ones, an hour older.
         let later = t + Duration::from_secs(5);
-        let back = seen_of(saved, later, wall + 3600);
-        assert_eq!(back.len(), 1);
-        let (vx, at) = back[&key(1, 14)];
-        assert_eq!(vx, 11);
+        let mut restored = restored_of(saved, later, wall + 3600);
+        assert_eq!(restored.len(), 2);
+        // The daemon made the bridge and the vx anew (20, 21): only the
+        // peer with its tunnel comes into the mirror's memory; the other
+        // waits.
+        let mut back = BTreeMap::new();
+        restore(
+            &mut restored,
+            &BTreeMap::from([(peer, (21, 20))]),
+            &mut back,
+            later,
+        );
+        let k = FdbKey {
+            net: 20,
+            vlan: 14,
+            mac: [2, 0, 0, 0, 0, 1],
+        };
+        let (vx, at) = back[&k];
+        assert_eq!((back.len(), vx), (1, 21));
         assert_eq!(
             later.saturating_duration_since(at),
             Duration::from_secs(3700)
         );
+        assert_eq!(restored.len(), 1);
+        restore(&mut restored, &BTreeMap::new(), &mut back, later + REMEMBER);
+        assert!(restored.is_empty());
     }
 }
