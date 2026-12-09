@@ -722,6 +722,7 @@ impl Controller {
         }
         file.peers.retain(|_, kept| !kept.is_empty());
         let owners = self.host.port_owners(&self.network);
+        let own = self.own_ports();
         let mut chosen = false;
         for t in spec
             .lane_tunnels
@@ -735,7 +736,8 @@ impl Controller {
                     continue;
                 }
                 let taken = self.taken_lane_ports();
-                let Some(port) = free_lane_port(kept.get(&lane).copied(), &taken, &owners) else {
+                let Some(port) = free_lane_port(kept.get(&lane).copied(), &taken, &own, &owners)
+                else {
                     continue;
                 };
                 debug!(
@@ -759,6 +761,23 @@ impl Controller {
             self.write_lane_ports(&file);
         }
         chosen
+    }
+
+    /// The ports of this network on the box, bound now or not: its control
+    /// port, its tunnel port and the four after it (WireGuard, the VXLAN
+    /// inside it, the lanes 1 to 3), and those its last reconcile took. No
+    /// lane takes one on the wire: the programs of the uplinks would take
+    /// what comes back to it for the lane's.
+    fn own_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self.host.own_ports(&self.network).into_iter().collect();
+        if let Some(cfg) = &self.config {
+            let tunnel = cfg.tunnel_port();
+            ports.push(cfg.control_port());
+            ports.extend(
+                (0..=2 + u16::from(lanes::LANES_MAX - 1)).filter_map(|i| tunnel.checked_add(i)),
+            );
+        }
+        ports
     }
 
     /// The ports on the wire the lanes take: their own, and those they
@@ -813,7 +832,7 @@ impl Controller {
         let owners = self.host.port_owners(&self.network);
         // (Its own port is among those taken: never the same again.)
         let taken = self.taken_lane_ports();
-        let Some(port) = free_lane_port(None, &taken, &owners) else {
+        let Some(port) = free_lane_port(None, &taken, &self.own_ports(), &owners) else {
             return false;
         };
         debug!(
@@ -983,11 +1002,18 @@ impl Controller {
 const KEEP_AFTER_DROP: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// A port on the wire for a lane: `kept` where it is free, else one at
-/// random in 49152–65535 that is: no other lane takes it (`taken`), no
-/// other network of wanderlan (`owners`), nothing on the box binds it.
-fn free_lane_port(kept: Option<u16>, taken: &[u16], owners: &BTreeMap<u16, String>) -> Option<u16> {
+/// random in 49152–65535 that is: no other lane takes it (`taken`), none
+/// of its network's own ports (`own`, bound now or not), no other network
+/// of wanderlan (`owners`), nothing on the box binds it.
+fn free_lane_port(
+    kept: Option<u16>,
+    taken: &[u16],
+    own: &[u16],
+    owners: &BTreeMap<u16, String>,
+) -> Option<u16> {
     let free = |port: u16| {
         !taken.contains(&port)
+            && !own.contains(&port)
             && !owners.contains_key(&port)
             && std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
     };
@@ -1085,6 +1111,21 @@ mod weight_tests {
             cap,
             rtt_ms,
         }
+    }
+
+    /// A lane's port seen in use by another program, and a lane's port on
+    /// the wire never one of its network's own (kept or not).
+    #[test]
+    fn a_lane_port_in_use_is_seen_and_the_wire_takes_no_port_of_the_network() {
+        let held = std::net::UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(udp_port_in_use(port));
+        let own = [60_001, 60_002];
+        let chosen = free_lane_port(Some(60_001), &[], &own, &BTreeMap::new());
+        assert!(
+            chosen.is_some_and(|p| p >= 49_152 && !own.contains(&p)),
+            "{chosen:?}"
+        );
     }
 
     /// New flows go where the room is, near the least round trip: a lane
