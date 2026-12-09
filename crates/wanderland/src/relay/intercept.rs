@@ -20,8 +20,9 @@
 //!   and that are ready (blocks in place, a warm leg, no run of refusals)
 //!   are ready in [`relay_hook::READY_MAP`] for [`READY_FOR`] (only then
 //!   does B1 split a SYN); the MACs behind their tunnels (the bridges'
-//!   FDBs) are mirrored into [`relay_hook::FDB_MAP`] (B1 splits no copy of
-//!   a flood); entries of flows no split holds go after [`SWEEP_AGE`]; the
+//!   FDBs, and for [`REMEMBER`] those the bridge forgot that no other port
+//!   has: [`behind`]) are mirrored into [`relay_hook::FDB_MAP`] (B1 splits
+//!   no copy of a flood); entries of flows no split holds go after [`SWEEP_AGE`]; the
 //!   counters go to the log when they changed.
 //! - At the stop ([`Intercept::stop`]): nothing split any more, the veths
 //!   and the pins gone; the cleanup after a run removes what is left
@@ -37,7 +38,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 use wanderlan_core::relay::{self, LISTEN_PORT, VETHS_MAX};
 use wanderlan_core::sys::netlink::Netlink;
-use wanderlan_core::sys::observe::ObserveOps as _;
+use wanderlan_core::sys::observe::{FdbEntry, ObserveOps as _};
 use wanderlan_core::sys::relay_hook::{
     self, Counter, FdbKey, Flow, InjKey, RelayMaps, VethKey, VethValue, now_ns,
 };
@@ -52,6 +53,12 @@ pub const READY_FOR: Duration = Duration::from_millis(2500);
 const SWEEP_EVERY: Duration = Duration::from_secs(10);
 /// The age from which an entry nobody holds goes.
 const SWEEP_AGE: Duration = Duration::from_secs(30);
+/// How long the mirror keeps a MAC the bridge had behind a tunnel after
+/// the bridge forgot it (its ageing, 300 s by default). Otherwise the first
+/// SYN after a quiet while (the router's MAC aged out) is a flood to B1,
+/// and so are the connections right behind it until the mirror's next
+/// tick: an iperf3 run's two, a browser's burst.
+const REMEMBER: Duration = Duration::from_secs(3600);
 /// How long a network VLAN whose veth failed waits for the next try.
 const RETRY: Duration = Duration::from_secs(60);
 /// How long the blocks of a peer may take into the kernel before the log
@@ -185,6 +192,9 @@ pub struct Intercept {
     /// The mirror of the FDBs as written ([`relay_hook::FDB_MAP`]), and
     /// why it is not (logged once).
     fdb: BTreeMap<FdbKey, u32>,
+    /// The MACs the bridges had behind the tunnels of the peers with B1:
+    /// the VXLAN port and when ([`behind`]).
+    seen: BTreeMap<FdbKey, (u32, Instant)>,
     fdb_told: Option<String>,
     /// The log said the mirror is full.
     fdb_full: bool,
@@ -250,6 +260,7 @@ impl Intercept {
             hooked: BTreeSet::new(),
             ready: BTreeSet::new(),
             fdb: BTreeMap::new(),
+            seen: BTreeMap::new(),
             fdb_told: None,
             fdb_full: false,
             foreign: BTreeSet::new(),
@@ -358,26 +369,15 @@ impl Intercept {
             })
             .unwrap_or_default();
         let mut want = BTreeMap::new();
-        if !ports.is_empty() {
+        if ports.is_empty() {
+            self.seen.clear();
+        } else {
             match net.fdb().await {
                 Ok(entries) => {
                     if self.fdb_told.take().is_some() {
                         info!("Lane relay: the bridges' FDBs are read again");
                     }
-                    for e in entries {
-                        let (Some(bridge), Some(vlan)) = (ports.get(&e.port), e.vlan) else {
-                            continue;
-                        };
-                        if e.bridge.is_some_and(|b| b != *bridge) {
-                            continue;
-                        }
-                        let key = FdbKey {
-                            net: *bridge,
-                            vlan,
-                            mac: e.mac,
-                        };
-                        want.insert(key, e.port);
-                    }
+                    want = behind(&entries, &ports, &mut self.seen, Instant::now());
                 }
                 Err(e) => {
                     // (What is mirrored stays.)
@@ -670,5 +670,139 @@ pub async fn cleanup(net: &Netlink) {
     }
     if relay_hook::remove_pins(&relay_hook::pin_dir()) {
         info!("Cleanup: removed the pins of the lane relay's maps");
+    }
+}
+
+/// The MACs B1 may split toward (key → the VXLAN port): those `entries`
+/// (the bridges' FDBs) has behind the VXLAN ports of `ports` (port →
+/// bridge), and those `seen` had there within [`REMEMBER`] that no other
+/// port of their bridge has now (where the bridge of an entry is unknown,
+/// none of them). `seen` takes the first and forgets the rest.
+fn behind(
+    entries: &[FdbEntry],
+    ports: &BTreeMap<u32, u32>,
+    seen: &mut BTreeMap<FdbKey, (u32, Instant)>,
+    now: Instant,
+) -> BTreeMap<FdbKey, u32> {
+    let bridges: BTreeSet<u32> = ports.values().copied().collect();
+    let mut want = BTreeMap::new();
+    // Elsewhere: (bridge, VLAN, MAC), or (bridge, MAC) for every VLAN.
+    let mut elsewhere = BTreeSet::new();
+    let mut elsewhere_any = BTreeSet::new();
+    for e in entries {
+        if let Some(bridge) = ports.get(&e.port) {
+            let Some(vlan) = e.vlan else {
+                continue;
+            };
+            if e.bridge.is_some_and(|b| b != *bridge) {
+                continue;
+            }
+            let key = FdbKey {
+                net: *bridge,
+                vlan,
+                mac: e.mac,
+            };
+            want.insert(key, e.port);
+            continue;
+        }
+        let on: Vec<u32> = match e.bridge {
+            Some(b) if bridges.contains(&b) => vec![b],
+            Some(_) => continue,
+            None => bridges.iter().copied().collect(),
+        };
+        for net in on {
+            match e.vlan {
+                Some(vlan) => {
+                    elsewhere.insert(FdbKey {
+                        net,
+                        vlan,
+                        mac: e.mac,
+                    });
+                }
+                None => {
+                    elsewhere_any.insert((net, e.mac));
+                }
+            }
+        }
+    }
+    for (k, vx) in &want {
+        seen.insert(*k, (*vx, now));
+    }
+    seen.retain(|k, (vx, at)| {
+        ports.contains_key(vx)
+            && !elsewhere.contains(k)
+            && !elsewhere_any.contains(&(k.net, k.mac))
+            && now.saturating_duration_since(*at) < REMEMBER
+    });
+    for (k, (vx, _)) in seen.iter() {
+        want.entry(*k).or_insert(*vx);
+    }
+    want
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(mac: u8, vlan: Option<u16>, port: u32, bridge: Option<u32>) -> FdbEntry {
+        FdbEntry {
+            mac: [2, 0, 0, 0, 0, mac],
+            vlan,
+            port,
+            bridge,
+            permanent: false,
+            updated_secs: Some(0),
+        }
+    }
+
+    fn key(mac: u8, vlan: u16) -> FdbKey {
+        FdbKey {
+            net: 10,
+            vlan,
+            mac: [2, 0, 0, 0, 0, mac],
+        }
+    }
+
+    #[test]
+    fn a_mac_the_bridge_forgot_stays_behind_its_tunnel_until_another_port_has_it_or_an_hour_passed()
+    {
+        // Bridge 10 with the VXLAN port 11 of a hooked tunnel and the trunk 3.
+        let ports: BTreeMap<u32, u32> = [(11, 10)].into();
+        let mut seen = BTreeMap::new();
+        let t0 = Instant::now();
+        let fdb = [
+            entry(1, Some(14), 11, Some(10)),
+            entry(2, Some(14), 11, Some(10)),
+            entry(3, Some(14), 3, Some(10)),
+            // Another bridge's tunnel, and an entry without a VLAN there.
+            entry(4, Some(14), 21, Some(20)),
+            entry(5, None, 11, Some(10)),
+        ];
+        let want = behind(&fdb, &ports, &mut seen, t0);
+        assert_eq!(want, [(key(1, 14), 11), (key(2, 14), 11)].into());
+        // Both aged out of the bridge: still behind the tunnel.
+        let t1 = t0 + Duration::from_secs(600);
+        let want = behind(&fdb[2..], &ports, &mut seen, t1);
+        assert_eq!(want, [(key(1, 14), 11), (key(2, 14), 11)].into());
+        // MAC 2 shows up at the trunk (in its VLAN), MAC 1 on a local port
+        // without a VLAN: neither is behind the tunnel any more.
+        let moved = [entry(2, Some(14), 3, Some(10)), entry(1, None, 5, None)];
+        assert!(behind(&moved, &ports, &mut seen, t1).is_empty());
+        assert!(seen.is_empty());
+        // Learned again, then forgotten for an hour.
+        behind(&fdb[..1], &ports, &mut seen, t1);
+        let late = t1 + REMEMBER;
+        assert!(
+            behind(&[], &ports, &mut seen, late - Duration::from_secs(1)).contains_key(&key(1, 14))
+        );
+        assert!(behind(&[], &ports, &mut seen, late).is_empty());
+        // A MAC in another VLAN elsewhere does not count; one whose tunnel
+        // lost B1 goes.
+        behind(&fdb[..1], &ports, &mut seen, t1);
+        assert!(
+            behind(&[entry(1, Some(15), 3, Some(10))], &ports, &mut seen, t1)
+                .contains_key(&key(1, 14))
+        );
+        assert!(behind(&[], &BTreeMap::from([(12, 10)]), &mut seen, t1).is_empty());
     }
 }
