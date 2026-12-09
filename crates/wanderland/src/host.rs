@@ -347,6 +347,15 @@ impl Host {
         self.port_owners(network).into_keys().collect()
     }
 
+    /// The ports network `network` takes, as its last reconcile wanted
+    /// them (those of its lane devices with them).
+    pub fn own_ports(&self, network: &str) -> BTreeSet<u16> {
+        self.ports_lock()
+            .get(network)
+            .map(|p| p.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// The ports the other networks of the box take, each with the network
     /// that takes it.
     pub fn port_owners(&self, network: &str) -> BTreeMap<u16, String> {

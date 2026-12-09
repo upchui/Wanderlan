@@ -60,11 +60,15 @@ impl Controller {
             fewer: None,
         };
         // Each lane takes a port of its own on the box (the tunnel port +
-        // 2 + the lane), which yields to the ports of the other networks
-        // and to the network's own control port.
+        // 2 + the lane), which yields to the ports of the other networks,
+        // to the network's own control port and to any other program that
+        // binds it (tried with a socket of its own where this network has
+        // no lane device on it: its device would fail, and its lanes pause
+        // for a while, again and again).
         let tunnel = cfg.tunnel_port();
         let control = cfg.control_port();
         let owners = self.host.port_owners(&self.network);
+        let own = self.host.own_ports(&self.network);
         for lane in 1..lanes::LANES_MAX {
             let fewer = match config::lane_port_for(tunnel, lane) {
                 None => Some(format!(
@@ -73,9 +77,13 @@ impl Controller {
                 Some(port) if port == control => {
                     Some(format!("UDP {port} is the control port of this site"))
                 }
-                Some(port) => owners
-                    .get(&port)
-                    .map(|n| format!("UDP {port} belongs to network \"{n}\"")),
+                Some(port) => match owners.get(&port) {
+                    Some(n) => Some(format!("UDP {port} belongs to network \"{n}\"")),
+                    None if !own.contains(&port) && udp_port_in_use(port) => {
+                        Some(format!("UDP {port} is in use on this box"))
+                    }
+                    None => None,
+                },
             };
             if fewer.is_some() {
                 cap = LaneCap { n: lane, fewer };
@@ -990,6 +998,17 @@ fn free_lane_port(kept: Option<u16>, taken: &[u16], owners: &BTreeMap<u16, Strin
             free(port).then_some(port)
         })
     })
+}
+
+/// Something on the box binds UDP `port`, in IPv4 or IPv6: a socket of
+/// its own cannot (as a WireGuard device there could not).
+fn udp_port_in_use(port: u16) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    let in_use = |at: SocketAddr| {
+        UdpSocket::bind(at).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    };
+    in_use(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+        || in_use(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
 }
 
 /// Seconds since the epoch.
