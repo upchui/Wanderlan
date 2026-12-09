@@ -1326,6 +1326,33 @@ default): a kernel drops an announcement that comes while it still
 handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came
 two minutes late.
 
+**The legs' cap.** The legs pass by the tunnel's pacer, and a leg's
+congestion control fills the queue at the narrowest point of the path
+as any bulk TCP does: with 2 MiB of send buffer a ping beside one split
+on a line of 100 Mbit/s took 35 to 53 ms more. An MPTCP connection keeps
+each byte it was given in its send buffer until the peer acknowledged it
+at the connection's level, so its send buffer bounds what it has on the
+way (`SO_SNDBUF` on the MPTCP socket reaches every subflow, those that
+join later too; `SO_MAX_PACING_RATE` is refused on it, and
+`TCP_NOTSENT_LOWAT` bounds only what is not sent yet). Once a second the
+relay takes per peer the rate its busy legs delivered while they were
+the limit (the most of the last 10 s; a new transfer starts from the
+most of the last 10 minutes) and the round trip floor of the lanes (the
+lowest of each lane's subflows over 150 to 300 s, checked once in that
+window by a short drain), and caps the send buffers of the busy legs
+together at 3/2 × rate × (floor + queue) in the kernel's measure (it
+doubles what is set), the queue `WANDERLAN_LANE_RELAY_QUEUE_MS` (default
+10 ms, a quarter of the floor at least), in equal shares, each between
+32 KiB and the 2 MiB. A gain per peer raises the cap
+where the legs keep less than that queue (never below the base), and the
+splits that begin within the same second share one cap. The cap only
+ever lowers the send buffer; the receive buffer keeps its 16 MiB. In an
+emulation (100 Mbit/s, 28 ms, four lanes) one CUBIC connection through a
+split went at 85.5 Mbit/s instead of 88 with a ping beside it at +12 ms
+instead of +35; four at 89.9 instead of 89 with +12.7 instead of +53.
+The first transfer to a peer without a rate of the last 10 minutes runs
+uncapped for its first second.
+
 **When a peer is ready.** A box splits toward a peer only while the peer
 answered a hello with OK (a box without the relay, or of an older
 version, never does: nothing is split toward it), the relay's blocks are
@@ -1363,7 +1390,10 @@ is left (a reset, the last tunnel gone), all of it goes, the limits and
 the resend time back; the stop removes it all, and `wanderland
 --cleanup` what a killed run left. The relay's pipes count for root's
 pipe pages, its descriptors (6 per split) for the daemon's limit, which
-it raises up to the unit's 524288. A device that floods SYNs through a
+it raises up to the unit's 524288; within 256 of that limit, or for 10 s
+after an accept that ran out of descriptors, the box is ready for no
+peer and new connections pass unsplit (the log says so once a minute at
+most). A device that floods SYNs through a
 ready tunnel fills the relay listener's queue of its VLAN (no SYN
 cookies there) for up to half a minute.
 
@@ -1374,7 +1404,8 @@ to the APT repository, so unattended upgrades reset them too.
 
 **Status.** `wanderlan status` has a line `lane relay:` at every
 encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);
-64.0 MB to the peer, 1.2 MB from it; 2 warm legs`, or `off (…)` with
+64.0 MB to the peer, 1.2 MB from it; 2 warm legs; legs capped at
+302.2 KB (100.0 Mbit/s, round trip floor 30.3 ms)`, or `off (…)` with
 why) and a line per lane with the subflows of the legs (`relay lane 1: 2
 subflows, 19.0 MB out, 400.0 KB in`); the peer details of the terminal UI
 have the row `Lane relay`; `--json`: `relay` (see [API](api.md)). The
@@ -1401,6 +1432,7 @@ aarch64.
 | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
+| `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10; `0`: no cap, the legs send from their buffers) |
 
 ## Loops
 

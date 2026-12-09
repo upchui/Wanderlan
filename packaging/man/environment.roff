@@ -44,3 +44,9 @@ server), \fBall\fR.
 .B WANDERLAN_LANE_RELAY_PIPE\fR, \fBWANDERLAN_LANE_RELAY_POOL
 The bytes of each pipe of a split (default 1 MiB); the warm connections
 to each peer (default 2, 1 to 8).
+.TP
+.B WANDERLAN_LANE_RELAY_QUEUE_MS
+The queue in milliseconds that the lane relay's connections to a peer may
+keep at the narrowest point of the path (default 10): their send buffers
+are capped at the rate they delivered times the round trip plus that
+queue. \fB0\fR: no cap, they send from the buffers above.

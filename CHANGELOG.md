@@ -743,8 +743,8 @@ is 1.2.x.
 - `WANDERLAN_LANE_RELAY=0` in the daemon's environment (`systemctl edit
   wanderland`, `Environment=WANDERLAN_LANE_RELAY=0`) turns it off;
   nothing of it is made then. `WANDERLAN_LANE_RELAY_PORTS`, `_CC`,
-  `_SNDBUF`, `_RCVBUF`, `_NODELAY`, `_PIPE` and `_POOL` change it for a
-  diagnosis (`man wanderlan`, ENVIRONMENT).
+  `_SNDBUF`, `_RCVBUF`, `_NODELAY`, `_PIPE`, `_POOL` and `_QUEUE_MS`
+  change it for a diagnosis (`man wanderlan`, ENVIRONMENT).
 - **Four lanes by default where both ends run the relay.** The lane
   offer in the probes carries a relay bit: a tunnel set at neither end
   gets as many lanes as both can (four) where both boxes run the relay
@@ -797,6 +797,16 @@ is 1.2.x.
   crawls), two warm legs per peer. Every lane table ends in
   `unreachable 240.0.0.0/5` and the relay's chains drop what of these
   ports would leave by another device.
+- **The legs keep about 10 ms of queue at the narrowest point of the
+  path**, not their whole send buffer: once a second the relay caps the
+  send buffers of a peer's busy legs at 3/2 of the rate they delivered
+  times the round trip floor of the lanes plus that queue
+  (`WANDERLAN_LANE_RELAY_QUEUE_MS`, `0` turns the cap off). In an
+  emulation (100 Mbit/s, 28 ms, four lanes) a ping beside one connection
+  through the relay took 12 ms more instead of 35, at 85.5 Mbit/s instead
+  of 88; beside four, 12.7 instead of 53 at the same speed. A box near its
+  limit of descriptors lets new connections pass unsplit, and a failed
+  accept is logged once a minute at most.
 - **Upgrade: a firewall on the box** that lets in `wlgx` by its name must
   let in `wlg*` too (the tunnels set at neither end now get lanes 1 to 3
   where both boxes run the relay), and one that filters by port inside
@@ -804,10 +814,12 @@ is 1.2.x.
   51824 nothing is split, without the others the legs run on fewer lanes.
 - `wanderlan status` has a line `lane relay:` at every encrypted tunnel
   (`on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the
-  peer, 1.2 MB from it; 2 warm legs`, or `off (…)` with why) and a line
+  peer, 1.2 MB from it; 2 warm legs`, with the legs' cap where one holds,
+  or `off (…)` with why) and a line
   per lane with the subflows of the legs; the line `lanes:` says `lane
   relay at both ends`, and why a tunnel has fewer than four lanes.
-  `--json`: `relay` (`RelayStatus`) at each peer, `relay`, `peer_relay`,
+  `--json`: `relay` (`RelayStatus`, with `cap_bytes`, `rate_bps` and
+  `rtt_floor_us` where the cap holds) at each peer, `relay`, `peer_relay`,
   `relay_why` and `fewer` in `lanes`. The peer details of the terminal UI
   have a row `Lane relay` below `Lanes`, and the lanes of a tunnel set at
   neither end read `default` there, no longer "follow the other end".

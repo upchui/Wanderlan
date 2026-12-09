@@ -101,7 +101,7 @@
 //! whose device sends it is reset); a lane that goes down at one end only
 //! (the other end's subflow on it stalls until its lanes see it too, about
 //! 12 s; MPTCP sends on the others); Pi and vendor kernels (the gates
-//! switch it off there); a setting per tunnel, the terminal UI, the docs.
+//! switch it off there); a setting per tunnel.
 
 mod cap;
 mod intercept;
@@ -138,8 +138,9 @@ pub const TICK: Duration = Duration::from_secs(1);
 /// every second with them: a read of its links that fails now and then
 /// does not move the claim.
 const STALE: Duration = Duration::from_secs(30);
-/// The kernel version from which on the relay runs.
-const KERNEL_MIN: (u32, u32) = (6, 12);
+/// The kernel version from which on the relay runs (the one `wanderlan
+/// kernel` checks for it).
+const KERNEL_MIN: (u32, u32) = wanderlan_core::kernel::LANE_RELAY_KERNEL;
 /// The record of what the relay added to the box (in the state
 /// directory): what the cleanup removes after a run that ended without its
 /// stop.
