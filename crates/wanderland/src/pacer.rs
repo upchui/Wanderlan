@@ -1276,6 +1276,10 @@ struct Tunnel {
     /// The lane (its place in `lanes`) busy alone over the last second
     /// ([`lanes::Split::alone`]).
     alone: Option<usize>,
+    /// Its programs cut its window in a second whose losses were a
+    /// lane's: its law's next tick begins a new generation
+    /// ([`Law::cut_not_ours`]).
+    cut_not_ours: bool,
     ticks: u64,
 }
 
@@ -1399,6 +1403,7 @@ impl Tunnel {
             hold: false,
             path_second: false,
             alone: None,
+            cut_not_ours: false,
             ticks: 0,
         }
     }
@@ -1656,6 +1661,12 @@ impl Tunnel {
         e.l = split.tunnel.0;
         e.retrans = split.tunnel.1 + e.dsack;
         if !split.cut() {
+            // The programs cut before they learnt that the second's losses
+            // were a lane's (the first ticks of a loss episode): that cut
+            // capped the tunnel's window for its generation, and with one
+            // busy lane a STARTUP never began another (it met no loss):
+            // one connection ran at a fifth of the line for good.
+            self.cut_not_ours |= e.cut.is_some();
             e.cut = None;
         }
         for (lane, (ctl, all)) in self.lanes.iter_mut().zip(&split.lanes) {
@@ -1974,6 +1985,9 @@ impl Tunnel {
             return;
         };
         law.budget = budget;
+        if std::mem::take(&mut self.cut_not_ours) {
+            law.cut_not_ours();
+        }
         let input = TickIn {
             pace_soon: soon,
             stay,
@@ -3630,6 +3644,73 @@ mod tests {
             ctl.allow >= lane + 8 * MSS_DEFAULT,
             "the tunnel's window {} holds lane 1's {lane}",
             ctl.allow
+        );
+    }
+
+    /// A cut of the programs in a second whose losses were a lane's is not
+    /// the tunnel law's: its law begins a new generation, which that cut
+    /// caps no more. A STARTUP over one busy lane met no loss of its own
+    /// and kept its generation: the cut of the device's first burst held
+    /// one connection at a fifth of the line for good.
+    #[test]
+    fn a_cut_for_a_lane_s_loss_caps_the_tunnel_s_window_no_more() {
+        let device = "v1notours";
+        let maps = Arc::new(FakeMaps::default());
+        let mut core = Core::new(maps.clone(), || "cubic".to_string());
+        let spec = PacerTunnel {
+            lanes: vec![
+                LaneFeed {
+                    lane: 0,
+                    port: 0,
+                    live: true,
+                },
+                LaneFeed {
+                    lane: 1,
+                    port: 61423,
+                    live: true,
+                },
+            ],
+            ..tunnel(device, IF)
+        };
+        core.follow(&BTreeMap::from([("default".to_string(), vec![spec])]));
+        let (mut sim, mut sims) = (Sim::default(), [Sim::default(), Sim::default()]);
+        let mut tick = |core: &mut Core, step: u64, t: &Traffic| {
+            let epoch = core.tunnels[device].epoch;
+            maps.put_stat(IF, &sim.tick(epoch, t));
+            maps.put_lane_stat(IF, 0, &sims[0].tick(epoch, &Traffic::default()));
+            maps.put_lane_stat(IF, 1, &sims[1].tick(epoch, t));
+            core.tick(at(step), 0);
+        };
+        for step in 0..5 {
+            tick(&mut core, step, &transfer(0));
+        }
+        assert_eq!(maps.ctl(IF).unwrap().generation, 0);
+        // The device's first burst lost on lane 1, and the programs cut
+        // generation 0.
+        maps.put_state(
+            IF,
+            &TunState {
+                cut: (u64::from(CUT_TAG) << 32) | 40_000,
+                cut_inflight: 60_000,
+                cut_ns: at(5),
+                ..TunState::default()
+            },
+        );
+        let lossy = Traffic {
+            retrans_ctl: 20,
+            ..transfer(20)
+        };
+        tick(&mut core, 5, &lossy);
+        let tunnel = &core.tunnels[device];
+        assert!(tunnel.path_second);
+        assert_eq!(
+            tunnel.out.as_ref().map(|o| (o.phase, o.w_hi)),
+            Some((Phase::Startup, None))
+        );
+        assert_ne!(
+            maps.ctl(IF).unwrap().generation,
+            0,
+            "the cut for lane 1's loss caps the tunnel's window"
         );
     }
 

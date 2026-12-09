@@ -1169,7 +1169,9 @@ pacing of its lane's window and the tunnel's. Each second the daemon
 reads where the losses were: on every busy lane at once they are the
 shared links' (the tunnel's law takes them, the lanes' laws hold), on
 some lanes while the others stay within the budget they are those
-lanes' paths (their laws take them alone, the tunnel's window stays).
+lanes' paths (their laws take them alone, the tunnel's window stays:
+where the programs cut it before the daemon read the second, its law
+begins a new generation, which that cut caps no more).
 On a lane busy alone its law takes every loss, so the tunnel's window
 leaves that lane's window a few segments of room, also above the
 tunnel's edge: the tunnel's law could not raise an edge that held such a

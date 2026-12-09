@@ -1098,6 +1098,14 @@ impl Law {
         w_hi > 4.0 * mss && bhat >= mss / p.tick
     }
 
+    /// The programs cut this generation for a loss that was not the law's
+    /// (a lane's path took it): a new generation, which that cut caps no
+    /// more, its count from the retransmissions as they are. Nothing else
+    /// changes: the law met no loss.
+    pub fn cut_not_ours(&mut self) {
+        self.set_gen();
+    }
+
     // ---------------------------------------------------------------- helpers
 
     fn rs(&self) -> f64 {
