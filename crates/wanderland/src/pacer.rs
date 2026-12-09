@@ -1090,6 +1090,25 @@ fn tick_in(e: &Estimates) -> TickIn {
     }
 }
 
+/// A law's state after its tick `o` at `t` (s), for the log.
+fn law_state(o: &TickOut, t: f64) -> String {
+    let known = |w: Option<f64>| w.map_or_else(|| "-".to_string(), |w| format!("{w:.0}"));
+    format!(
+        "W {:.0}, edge {}, W_lo {}, knee {}{}, h {:.2}, class {}, b {:.2}/s, probe every {:.1} s (next in {:.1} s, {} so far)",
+        o.w,
+        known(o.w_hi),
+        known(o.w_lo),
+        known(o.w_knee),
+        if o.knee_test { " (testing)" } else { "" },
+        o.h,
+        o.class,
+        o.b,
+        o.interval,
+        (o.t_probe - t).max(0.0),
+        o.probes,
+    )
+}
+
 /// The law found the edge in its tick `o` (`before`: its tick before,
 /// `None` in its first): its start (STARTUP, SEEDED) ended but by stepping
 /// aside (at a loss, or the senders held the seed's window), or its edge
@@ -2206,8 +2225,20 @@ impl Tunnel {
 
     /// What the law did in the tick, in the log: when it acts again or
     /// steps aside, and the competition mode (info); the phases, edges and
-    /// knees (debug).
+    /// knees (debug), also those of its lanes' laws.
     fn log_law(&self, device: &str) {
+        for lane in &self.lanes {
+            if let (Some(o), Some(x)) = (&lane.out, &lane.e)
+                && !o.events.is_empty()
+            {
+                debug!(
+                    "pacer {device} lane {}: {} ({})",
+                    lane.feed.lane,
+                    o.events.join(", "),
+                    law_state(o, x.t)
+                );
+            }
+        }
         let Some(o) = &self.out else {
             return;
         };
@@ -2215,21 +2246,7 @@ impl Tunnel {
             return;
         }
         let events = o.events.join(", ");
-        let known = |w: Option<f64>| w.map_or_else(|| "-".to_string(), |w| format!("{w:.0}"));
-        let state = format!(
-            "W {:.0}, edge {}, W_lo {}, knee {}{}, h {:.2}, class {}, b {:.2}/s, probe every {:.1} s (next in {:.1} s, {} so far)",
-            o.w,
-            known(o.w_hi),
-            known(o.w_lo),
-            known(o.w_knee),
-            if o.knee_test { " (testing)" } else { "" },
-            o.h,
-            o.class,
-            o.b,
-            o.interval,
-            (o.t_probe - self.out_t()).max(0.0),
-            o.probes,
-        );
+        let state = law_state(o, self.out_t());
         let notable = o.events.iter().any(|e| {
             matches!(
                 e.as_str(),
@@ -2267,10 +2284,35 @@ impl Tunnel {
             return;
         }
         self.logged = Some(now);
+        let lanes: String = self
+            .lanes
+            .iter()
+            .filter_map(|l| {
+                let (o, x) = (l.out.as_ref()?, l.e.as_ref()?);
+                Some(format!(
+                    "; lane {} {} at {:.0} B (edge {}), {:.2} Mbit/s, peak {:.0} B{}",
+                    l.feed.lane,
+                    o.phase.name(),
+                    o.w,
+                    o.w_hi
+                        .map_or_else(|| "-".to_string(), |w| format!("{w:.0}")),
+                    x.r * 8e-6,
+                    x.f_pk,
+                    if self
+                        .alone
+                        .is_some_and(|i| self.lanes[i].feed.lane == l.feed.lane)
+                    {
+                        ", busy alone"
+                    } else {
+                        ""
+                    },
+                ))
+            })
+            .collect();
         debug!(
             "pacer {device}: {:.2} Mbit/s (best {:.2}, line {:.2}), RTT {:.2} ms (min {:.2} over 10 s; tick mean {:.2}, min {:.2}), \
              in flight {:.0} B (peak {:.0}, sum {}, bias {}), {} connections ({} own, {} bulk), L {} ({} in 1 s), \
-             retransmitted {:.3} % over 60 s ({:.3} % in all), class {}, lag {:.1} ms; {}",
+             retransmitted {:.3} % over 60 s ({:.3} % in all), class {}, lag {:.1} ms; {}{lanes}",
             e.r * 8e-6,
             e.bhat * 8e-6,
             e.c_line * 8e-6,
