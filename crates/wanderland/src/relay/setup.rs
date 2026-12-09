@@ -1,7 +1,8 @@
 //! What the relay puts into the kernel for the network it serves, compared
 //! with the kernel when that changes and every [`CHECK_EVERY`]:
 //! - the path manager's limits, raised to [`relay::LIMIT_SUBFLOWS`] and
-//!   [`relay::LIMIT_ADD_ADDR_ACCEPTED`] (never lowered), and its signal
+//!   [`relay::LIMIT_ADD_ADDR_ACCEPTED`] (never lowered), its resend time
+//!   of announcements lowered to [`ADD_ADDR_TIMEOUT`], and its signal
 //!   endpoints at the inner address and the ports of lanes 1 to 3 (the
 //!   kernel listens there for joins and announces them on every MPTCP
 //!   connection);
@@ -45,12 +46,31 @@ use super::NetInput;
 /// does not change.
 pub const CHECK_EVERY: Duration = Duration::from_secs(10);
 
+/// The path manager's resend time of an announcement (ADD_ADDR) that was
+/// not echoed, in seconds, while the relay runs (the kernel's default is
+/// 120). The in-kernel path manager holds one received announcement until
+/// its worker takes it; one that comes while another still waits is
+/// dropped (`MPTcpExtAddAddrDrop`) and not echoed, so the announcer sends
+/// it again only after `net.mptcp.add_addr_timeout`. A leg's three
+/// announcements come within a few milliseconds of each other, and on a
+/// real 6.12 box the last one was dropped for most legs where the lane
+/// client is the MPTCP server: that lane's subflow came two minutes late.
+/// Resent after a second, its join comes within the leg's settle time.
+pub const ADD_ADDR_TIMEOUT: u32 = 1;
+
+/// Where the kernel has it (per network namespace: the legs are in the
+/// box's own).
+const ADD_ADDR_TIMEOUT_PATH: &str = "/proc/sys/net/mptcp/add_addr_timeout";
+
 /// What the relay added to the path manager.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// The limits before it raised them.
     #[serde(default)]
     pub limits: Option<PmLimits>,
+    /// The resend time of announcements before it lowered it (seconds).
+    #[serde(default)]
+    pub add_addr_timeout: Option<u32>,
     /// The endpoints it added (address, port).
     #[serde(default)]
     pub endpoints: BTreeSet<(Ipv4Addr, u16)>,
@@ -130,6 +150,10 @@ impl Setup {
             Some((own, routes, clients)) => {
                 let r = self.limits(net, path).await;
                 complete &= self.told("limits", r);
+                // (Without it a dropped announcement only comes late: a
+                // failure is told, and does not make every tick compare.)
+                let r = self.add_addr_timeout(path);
+                self.told("announcement resends", r);
                 let r = self.endpoints(net, path, Some(*own)).await;
                 complete &= self.told("endpoints", r);
                 let r = rules(net, *own).await;
@@ -189,6 +213,24 @@ impl Setup {
         info!(
             "Lane relay: MPTCP limits subflows {}, add_addr_accepted {} (were {}, {})",
             want.subflows, want.add_addr_accepted, now.subflows, now.add_addr_accepted
+        );
+        Ok(())
+    }
+
+    /// The path manager's resend time of announcements
+    /// [`ADD_ADDR_TIMEOUT`] (the one before in the record first).
+    fn add_addr_timeout(&mut self, path: &Path) -> Result<(), String> {
+        let now = read_add_addr_timeout()?;
+        if now == ADD_ADDR_TIMEOUT {
+            return Ok(());
+        }
+        if self.record.add_addr_timeout.is_none() {
+            self.record.add_addr_timeout = Some(now);
+            self.record.save(path);
+        }
+        write_add_addr_timeout(ADD_ADDR_TIMEOUT)?;
+        info!(
+            "Lane relay: MPTCP add_addr_timeout {ADD_ADDR_TIMEOUT} s (was {now} s): an announcement the peer's path manager dropped comes again at once"
         );
         Ok(())
     }
@@ -305,9 +347,10 @@ impl Setup {
         }
         let complete = self.withdraw(net, path).await;
         let limits = restore_limits(net, &self.record).await;
+        let resends = restore_add_addr_timeout(&self.record);
         self.applied = None;
         self.checked = None;
-        if complete && limits {
+        if complete && limits && resends {
             let _ = std::fs::remove_file(path);
         } else {
             warn!(
@@ -430,6 +473,42 @@ async fn restore_limits(net: &Netlink, record: &Record) -> bool {
     }
 }
 
+/// The resend time of announcements of the record back, where it is still
+/// the relay's (one set since stays): whether nothing of it is left.
+fn restore_add_addr_timeout(record: &Record) -> bool {
+    let Some(before) = record.add_addr_timeout else {
+        return true;
+    };
+    let r = match read_add_addr_timeout() {
+        Ok(now) if now != ADD_ADDR_TIMEOUT => return true,
+        Ok(_) => write_add_addr_timeout(before),
+        Err(e) => Err(e),
+    };
+    match r {
+        Ok(()) => {
+            info!("Lane relay: MPTCP add_addr_timeout back to {before} s");
+            true
+        }
+        Err(e) => {
+            warn!("Lane relay: {e}");
+            false
+        }
+    }
+}
+
+fn read_add_addr_timeout() -> Result<u32, String> {
+    let text = std::fs::read_to_string(ADD_ADDR_TIMEOUT_PATH)
+        .map_err(|e| format!("{ADD_ADDR_TIMEOUT_PATH}: {e}"))?;
+    text.trim()
+        .parse()
+        .map_err(|e| format!("{ADD_ADDR_TIMEOUT_PATH}: {e}"))
+}
+
+fn write_add_addr_timeout(seconds: u32) -> Result<(), String> {
+    std::fs::write(ADD_ADDR_TIMEOUT_PATH, seconds.to_string())
+        .map_err(|e| format!("{ADD_ADDR_TIMEOUT_PATH}: {e}"))
+}
+
 /// The cleanup without a record (it was lost, unreadable, or never
 /// written): the rules and routes of the relay's protocol go, its signal
 /// endpoints (at an inner address and a lane port: only the relay makes
@@ -490,6 +569,7 @@ mod tests {
                 add_addr_accepted: 0,
                 subflows: 2,
             }),
+            add_addr_timeout: Some(120),
             endpoints: [(Ipv4Addr::new(240, 0, 0, 1), 51825)].into(),
         };
         let text = serde_json::to_string(&record).unwrap();
