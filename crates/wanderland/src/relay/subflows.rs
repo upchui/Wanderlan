@@ -5,8 +5,10 @@
 //! task takes a sample every tick ([`dump`]); [`Tally`] keeps how many
 //! subflows each lane of each peer has now and what those sent and
 //! received (a split of a fraction of a second may end between two
-//! samples: the bytes of the splits are the splice workers' count). Read
-//! only for the status.
+//! samples: the bytes of the splits are the splice workers' count), and
+//! the lowest round trip each subflow saw (`tcpi_min_rtt`, the kernel's
+//! over its last five minutes), from which the splits take the round trip
+//! floor of each lane for the send caps of the legs ([`floors`]). Read only.
 //!
 //! One thing here does touch sockets: [`clear_time_wait`] destroys
 //! (`SOCK_DESTROY`) the sockets in TIME_WAIT whose local end is the inner
@@ -50,6 +52,9 @@ const DIAG_MSG: usize = 72;
 /// `tcpi_bytes_acked` and `tcpi_bytes_received` in `struct tcp_info`.
 const ACKED_AT: usize = 120;
 const RECEIVED_AT: usize = 128;
+/// `tcpi_rtt` and `tcpi_min_rtt` (µs; `~0` before the first sample).
+const RTT_AT: usize = 68;
+const MIN_RTT_AT: usize = 148;
 
 /// One subflow of a leg, as sampled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +65,9 @@ pub struct Subflow {
     /// The bytes it sent that were acknowledged, and those it received.
     pub acked: u64,
     pub received: u64,
+    /// The lowest round trip it saw (µs; its smoothed one where the kernel
+    /// tells no lowest; 0: none yet).
+    pub min_rtt_us: u32,
 }
 
 /// An operation of the bytecode: its code, where to jump when true and
@@ -263,6 +271,7 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
         lane,
         acked: 0,
         received: 0,
+        min_rtt_us: 0,
     };
     let mut at = DIAG_MSG;
     while at + 4 <= msg.len() {
@@ -275,6 +284,8 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
             let info = &msg[at + 4..at + len];
             s.acked = u64_at(info, ACKED_AT).unwrap_or(0);
             s.received = u64_at(info, RECEIVED_AT).unwrap_or(0);
+            let rtt = |at| u32_at(info, at).filter(|r| *r != 0 && *r != u32::MAX);
+            s.min_rtt_us = rtt(MIN_RTT_AT).or_else(|| rtt(RTT_AT)).unwrap_or(0);
         }
         at += len.next_multiple_of(4);
     }
@@ -440,6 +451,17 @@ pub fn clear_time_wait(own: Ipv4Addr) -> io::Result<usize> {
     Ok(cleared)
 }
 
+/// The round trip floor of each peer and lane in `sample`: the lowest of
+/// its subflows (µs; lanes without a sample of one are not there).
+pub fn floors(sample: &[Subflow]) -> BTreeMap<(Ipv4Addr, u8), u32> {
+    let mut out = BTreeMap::new();
+    for s in sample.iter().filter(|s| s.min_rtt_us > 0) {
+        let f = out.entry((s.peer, s.lane)).or_insert(u32::MAX);
+        *f = (*f).min(s.min_rtt_us);
+    }
+    out
+}
+
 /// The subflows of each peer and lane at the last sample.
 #[derive(Debug, Default)]
 pub struct Tally {
@@ -546,6 +568,9 @@ mod tests {
         let mut info = vec![0u8; 232];
         info[ACKED_AT..ACKED_AT + 8].copy_from_slice(&1000u64.to_ne_bytes());
         info[RECEIVED_AT..RECEIVED_AT + 8].copy_from_slice(&50u64.to_ne_bytes());
+        info[RTT_AT..RTT_AT + 4].copy_from_slice(&31_000u32.to_ne_bytes());
+        info[MIN_RTT_AT..MIN_RTT_AT + 4]
+            .copy_from_slice(&u32::from(sport % 7 + 28_000).to_ne_bytes());
         m.extend_from_slice(&u16::try_from(4 + info.len()).unwrap().to_ne_bytes());
         m.extend_from_slice(&INFO.to_ne_bytes());
         m.extend_from_slice(&info);
@@ -578,15 +603,25 @@ mod tests {
                     peer,
                     lane: 2,
                     acked: 1000,
-                    received: 50
+                    received: 50,
+                    min_rtt_us: 28_000 + 40000 % 7,
                 },
                 Subflow {
                     peer,
                     lane: 0,
                     acked: 1000,
-                    received: 50
+                    received: 50,
+                    min_rtt_us: 28_000 + 51824 % 7,
                 },
             ]
+        );
+        assert_eq!(
+            floors(&out),
+            [
+                ((peer, 0), 28_000 + 51824 % 7),
+                ((peer, 2), 28_000 + 40000 % 7)
+            ]
+            .into()
         );
         let mut error = vec![0u8; 36];
         error[0..4].copy_from_slice(&36u32.to_ne_bytes());
@@ -628,6 +663,8 @@ mod tests {
         let acked: u64 = mine.iter().map(|s| s.acked).sum();
         let received: u64 = mine.iter().map(|s| s.received).sum();
         assert!(acked >= 5000 && received >= 5000, "{mine:?}");
+        // (Both ends have a round trip: of the handshake at least.)
+        assert!(mine.iter().all(|s| s.min_rtt_us > 0), "{mine:?}");
     }
 
     #[test]
@@ -773,6 +810,7 @@ mod tests {
             lane,
             acked,
             received,
+            min_rtt_us: 0,
         };
         let mut t = Tally::default();
         t.update(&[s(0, 100, 10), s(1, 200, 20)]);

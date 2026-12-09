@@ -33,6 +33,8 @@
 //!   ([`Splitter::prune`]), before its routes go.
 //! - The status ([`Splitter::count`]): per peer the splits that run, those
 //!   since the start and those that failed, and the bytes each way.
+//! - The send caps of the legs ([`super::cap`], [`Splitter::steer`]): per
+//!   peer at every tick, a new split's at its start.
 //! - Descriptors: a box near its limit (6 per split) or out of them (an
 //!   accept that failed for it within [`FD_HOLD`]) is ready for no peer
 //!   ([`Splitter::short_of_fds`]): new connections pass unsplit; the log
@@ -59,6 +61,7 @@ use wanderlan_core::sys::relay_hook::{
 };
 use wanderlan_core::sys::relay_net::{self, RelayNs};
 
+use super::cap::{self, Caps};
 use super::intercept::{Intercept, Shared};
 use super::leg::{self, Legs};
 use super::splice::{Counts, End, Engine, How, Job};
@@ -189,6 +192,8 @@ pub struct Splitter {
     refusals: Mutex<BTreeMap<Ipv4Addr, (u32, Option<Instant>)>>,
     generation: u32,
     count: AtomicU32,
+    /// The send caps of the legs.
+    caps: Mutex<Caps>,
     /// The descriptors the process may open.
     nofile: u64,
     /// When an accept failed for lack of descriptors last; when the log
@@ -240,6 +245,7 @@ impl Splitter {
             refusals: Mutex::default(),
             generation,
             count: AtomicU32::new(0),
+            caps: Mutex::new(Caps::new(settings.queue_ms, relay::leg_buffers().0)),
             nofile,
             fds_out: Mutex::default(),
             accept_told: Mutex::default(),
@@ -341,6 +347,21 @@ impl Splitter {
             }
         })
         .await;
+    }
+
+    /// The send caps of the legs after a tick: the round trip floors of the
+    /// subflows now (per peer and lane, µs; [`super::subflows::floors`]).
+    pub fn steer(&self, floors: &BTreeMap<(Ipv4Addr, u8), u32>) {
+        let legs: Vec<cap::Leg> = lock(&self.splits)
+            .iter()
+            .map(|(id, c)| (*id, c.peer, c.counts.clone()))
+            .collect();
+        lock(&self.caps).tick(std::time::Instant::now(), floors, &legs);
+    }
+
+    /// What the status shows of the caps of the legs to `peer`.
+    pub fn caps(&self, peer: Ipv4Addr) -> Option<cap::View> {
+        lock(&self.caps).view(peer, std::time::Instant::now())
     }
 
     /// The box is near its limit of descriptors, or an accept ran out of
@@ -798,6 +819,10 @@ impl Splitter {
     fn run(&self, ctx: Ctx, mut job: Job) {
         let id = job.id;
         job.counts = ctx.counts.clone();
+        job.counts.cap.store(
+            lock(&self.caps).initial(ctx.peer, std::time::Instant::now()),
+            Ordering::Relaxed,
+        );
         debug!("Lane relay: {} begins", ctx.name());
         lock(&self.splits).insert(id, ctx);
         if let Err(job) = self.engine.add(job) {

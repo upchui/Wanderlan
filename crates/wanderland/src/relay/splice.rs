@@ -26,11 +26,19 @@
 //!   them) before the leg's way to the device starts; a reply but OK, the
 //!   leg's end before it or none within [`REPLY_WAIT`] ends the split (the
 //!   device's connection reset). The device's way starts at once.
+//! - The send cap of the leg ([`Counts::cap`], set by the splits'
+//!   [`super::cap`]) goes onto the leg (`SO_SNDBUF`) at the split's next
+//!   event or tick of its worker. The way into the leg counts its backlog
+//!   ([`Counts::backlog_bytes`], [`Counts::backlog_ns`]): while the leg
+//!   took less than the pipe held (its send buffer was full: the path or
+//!   the cap was the limit, not the LAN), how long, and what it took
+//!   meanwhile, which is what the other box acknowledged: the rate of the
+//!   leg where it is the limit.
 
 use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -78,6 +86,15 @@ pub struct Job {
 pub struct Counts {
     pub out: AtomicU64,
     pub back: AtomicU64,
+    /// The way into the leg was backlogged (the leg took less than the
+    /// pipe held) this long in all (ns), and the leg took this many bytes
+    /// meanwhile.
+    pub backlog_ns: AtomicU64,
+    pub backlog_bytes: AtomicU64,
+    /// The send buffer the leg should have (`SO_SNDBUF` as set; 0: that of
+    /// the legs, [`wanderlan_core::relay::leg_buffers`]). Its worker puts
+    /// it on the leg.
+    pub cap: AtomicU32,
 }
 
 /// How a split ended.
@@ -216,6 +233,12 @@ struct Way {
     shut: bool,
     /// The bytes it moved.
     bytes: u64,
+    /// Since when its destination is the limit (it took less than the pipe
+    /// held), where it is now; how long it was before, and what it took
+    /// meanwhile (counted for the way into the leg only).
+    backlog: Option<Instant>,
+    backlog_ns: u64,
+    backlog_bytes: u64,
 }
 
 impl Drop for Way {
@@ -239,12 +262,25 @@ impl Way {
             eof: false,
             shut: false,
             bytes: 0,
+            backlog: None,
+            backlog_ns: 0,
+            backlog_bytes: 0,
         })
+    }
+
+    /// The time it was backlogged in all (ns), up to `now` where it is.
+    fn backlog_ns(&self, now: Instant) -> u64 {
+        let open = self
+            .backlog
+            .map_or(0, |since| now.saturating_duration_since(since).as_nanos());
+        self.backlog_ns
+            .saturating_add(u64::try_from(open).unwrap_or(u64::MAX))
     }
 
     /// Moves what it can from `src` to `dst`; an error with whether it was
     /// `src`'s.
     fn pump(&mut self, src: RawFd, dst: RawFd) -> Result<(), (bool, io::Error)> {
+        let backlogged = self.backlog.is_some();
         loop {
             let mut moved = false;
             if !self.eof && self.fill < self.cap {
@@ -270,6 +306,9 @@ impl Way {
                     Ok(n) => {
                         self.fill = self.fill.saturating_sub(n);
                         self.bytes += n as u64;
+                        if backlogged {
+                            self.backlog_bytes += n as u64;
+                        }
                         moved |= n > 0;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -279,6 +318,18 @@ impl Way {
             }
             if !moved {
                 break;
+            }
+        }
+        if self.lan {
+            // (Bytes left in the pipe: the destination refused more.)
+            match (self.fill > 0, self.backlog) {
+                (true, None) => self.backlog = Some(Instant::now()),
+                (false, Some(since)) => {
+                    let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.backlog_ns = self.backlog_ns.saturating_add(ns);
+                    self.backlog = None;
+                }
+                _ => {}
             }
         }
         if self.eof && self.fill == 0 && !self.shut {
@@ -310,6 +361,9 @@ struct Split {
     back: Way,
     wait: Option<Wait>,
     counts: Arc<Counts>,
+    /// The send cap on the leg ([`Counts::cap`]; 0: none, its buffer as
+    /// made).
+    applied: u32,
 }
 
 impl Split {
@@ -317,10 +371,40 @@ impl Split {
     /// or the leg's, `Some(true)`, had an error): how it ended, if it did.
     /// What it moved is counted ([`Counts`]).
     fn step(&mut self, error: Option<bool>) -> Option<How> {
+        self.cap();
         let how = self.moves(error);
-        self.counts.out.store(self.out.bytes, Ordering::Relaxed);
-        self.counts.back.store(self.back.bytes, Ordering::Relaxed);
+        self.count();
         how
+    }
+
+    /// Its counts as they are now.
+    fn count(&self) {
+        let c = &self.counts;
+        c.out.store(self.out.bytes, Ordering::Relaxed);
+        c.back.store(self.back.bytes, Ordering::Relaxed);
+        c.backlog_bytes
+            .store(self.out.backlog_bytes, Ordering::Relaxed);
+        if self.out.backlog.is_some() || self.out.backlog_ns > 0 {
+            c.backlog_ns
+                .store(self.out.backlog_ns(Instant::now()), Ordering::Relaxed);
+        }
+    }
+
+    /// The send cap asked for onto the leg, where it changed (one that the
+    /// kernel refuses stays asked: tried again at the next event).
+    fn cap(&mut self) {
+        let want = self.counts.cap.load(Ordering::Relaxed);
+        if want == self.applied {
+            return;
+        }
+        let bytes = if want == 0 {
+            wanderlan_core::relay::leg_buffers().0
+        } else {
+            want
+        };
+        if super::sock::set_send_buffer(&self.leg, bytes).is_ok() {
+            self.applied = want;
+        }
     }
 
     /// See [`Self::step`].
@@ -491,6 +575,7 @@ impl Loop {
                 until: Instant::now() + REPLY_WAIT,
             }),
             counts: job.counts,
+            applied: 0,
         };
         self.slots[slot] = Some(split);
         if let Err(e) = registered {
@@ -533,8 +618,13 @@ impl Loop {
         (self.ended)(end);
     }
 
-    /// The splits whose reply did not come in time.
+    /// The splits whose reply did not come in time; the caps and counts of
+    /// the others (also of those without events).
     fn deadlines(&mut self) {
+        for s in self.slots.iter_mut().flatten() {
+            s.cap();
+            s.count();
+        }
         let now = Instant::now();
         let late: Vec<usize> = self
             .slots
@@ -958,6 +1048,64 @@ mod tests {
         d7.write_all(b"x").unwrap();
         s7.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"x");
+        e.stop();
+    }
+
+    /// A leg that takes less than the pipe holds counts its backlog (the
+    /// time, then what it takes while backlogged), and takes the cap its
+    /// counts ask for.
+    #[test]
+    fn a_full_leg_counts_its_backlog_and_takes_its_cap() {
+        let (e, _ended) = engine();
+        let (mut device, lan) = pair();
+        let (leg, mut server) = pair();
+        for s in [&lan, &leg] {
+            s.set_nonblocking(true).unwrap();
+            linger0(s);
+        }
+        let probe = leg.try_clone().unwrap();
+        let counts = Arc::new(Counts::default());
+        counts.cap.store(64 << 10, Ordering::Relaxed);
+        e.add(Job {
+            id: 9,
+            lan: lan.into(),
+            leg: leg.into(),
+            reply_of: None,
+            counts: counts.clone(),
+        })
+        .unwrap();
+        let up = bytes(16 << 20, 4);
+        let n = up.len();
+        let writer = std::thread::spawn(move || device.write_all(&up).map(|()| device));
+        // (The server reads nothing yet: everything on the way fills, what
+        // its socket acknowledged counts; the worker's tick counts the
+        // time.)
+        std::thread::sleep(Duration::from_millis(1500));
+        let ns = counts.backlog_ns.load(Ordering::Relaxed);
+        assert!(ns >= 300_000_000, "backlogged {ns} ns");
+        let before = counts.backlog_bytes.load(Ordering::Relaxed);
+        let mut size: libc::c_int = 0;
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap();
+        // SAFETY: an open socket; an int and its length that live for the
+        // call.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::getsockopt(
+                probe.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw mut size).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!((rc, size), (0, 128 << 10), "the cap, doubled by the kernel");
+        let mut got = vec![0u8; n];
+        server.read_exact(&mut got).unwrap();
+        drop(writer.join().unwrap().unwrap());
+        // (What the server read went into the leg while it was backlogged,
+        // all but what the leg and the server's socket held before.)
+        let after = counts.backlog_bytes.load(Ordering::Relaxed);
+        assert!(after > before + (8 << 20), "{before} → {after}");
         e.stop();
     }
 

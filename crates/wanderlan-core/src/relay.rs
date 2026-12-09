@@ -51,6 +51,10 @@ pub const CC_ENV: &str = "WANDERLAN_LANE_RELAY_CC";
 /// The destination ports of the devices' connections the relay takes
 /// ([`ports`]): a comma list, or `all` (the default).
 pub const PORTS_ENV: &str = "WANDERLAN_LANE_RELAY_PORTS";
+/// The queue the legs to a peer may keep at the bottleneck of the path, in
+/// milliseconds ([`queue_ms`], [`leg_cap`]; default [`QUEUE_DEFAULT_MS`]);
+/// `0`: no cap, every leg sends from [`leg_buffers`] (for an A/B).
+pub const QUEUE_ENV: &str = "WANDERLAN_LANE_RELAY_QUEUE_MS";
 
 /// The TCP ports of the leg on a box's inner address, by lane: the
 /// daemon's listener (lane 0), the path manager's endpoints (lanes 1 to
@@ -292,6 +296,52 @@ pub fn leg_buffers() -> (u32, u32) {
         .get()
         .copied()
         .unwrap_or((LEG_SNDBUF, LEG_RCVBUF))
+}
+
+/// The queue allowance of the legs by default ([`QUEUE_ENV`], ms), and at
+/// most.
+pub const QUEUE_DEFAULT_MS: u32 = 10;
+/// See [`QUEUE_DEFAULT_MS`].
+pub const QUEUE_MAX_MS: u32 = 1000;
+/// The send buffer of a capped leg at least (as set; [`leg_cap`]).
+pub const LEG_CAP_MIN: u32 = 32 << 10;
+
+/// The queue allowance of [`QUEUE_ENV`] (ms; unset or empty:
+/// [`QUEUE_DEFAULT_MS`]; `0`: no cap).
+pub fn queue_ms(value: Option<&str>) -> Result<u32, String> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(QUEUE_DEFAULT_MS);
+    };
+    match v.parse::<u32>() {
+        Ok(n) if n <= QUEUE_MAX_MS => Ok(n),
+        _ => Err(format!(
+            "{QUEUE_ENV}={v} is no number of milliseconds from 0 to {QUEUE_MAX_MS}"
+        )),
+    }
+}
+
+/// The send buffer (`SO_SNDBUF` as set; the kernel doubles it) of each of
+/// `legs` legs that share a peer whose legs delivered `rate` bytes per
+/// second over a path with the round trip floor `rtt_us`, so that they
+/// keep about `queue_ms` of queue at its bottleneck (a quarter of the round
+/// trip at least). An MPTCP connection keeps every byte it was given until
+/// the peer acknowledged it at its level, and takes more only below its
+/// send buffer: that bounds what is on the way. The kernel wakes a writer
+/// only once a third of the buffer is free, so the legs hold 2/3 to all of
+/// it, 5/6 on average: their buffers together are 6/5 of rate × (RTT +
+/// queue), and a path with room lets them grow by (RTT + queue) / RTT
+/// (1.25 at least) where the rate is measured again. At least
+/// [`LEG_CAP_MIN`], at most `max` (the legs' buffer as set, which the cap
+/// only ever lowers: [`LEG_SNDBUF`] stays clear of the other end's window).
+pub fn leg_cap(rate: u64, rtt_us: u32, queue_ms: u32, legs: usize, max: u32) -> u32 {
+    let rtt = u128::from(rtt_us);
+    let time_us = rtt + (u128::from(queue_ms) * 1000).max(rtt / 4);
+    let legs = u128::try_from(legs.max(1)).unwrap_or(u128::MAX);
+    // (Bytes per second × µs × 6/5, halved for the kernel's doubling.)
+    let bytes = u128::from(rate) * time_us * 3 / 5_000_000 / legs;
+    u32::try_from(bytes)
+        .unwrap_or(u32::MAX)
+        .clamp(LEG_CAP_MIN.min(max), max)
 }
 
 /// The warm legs per peer ([`POOL_ENV`]; unset: [`POOL_DEFAULT`]).
@@ -1194,6 +1244,31 @@ mod tests {
         assert!(cc(Some("BBR")).is_err());
         assert!(cc(Some("bbr; x")).is_err());
         assert!(cc(Some("a_name_too_long_x")).is_err());
+        assert_eq!(queue_ms(None), Ok(QUEUE_DEFAULT_MS));
+        assert_eq!(queue_ms(Some(" 0 ")), Ok(0));
+        assert_eq!(queue_ms(Some("15")), Ok(15));
+        assert!(queue_ms(Some("1001")).is_err());
+        assert!(queue_ms(Some("10ms")).is_err());
+    }
+
+    #[test]
+    fn a_legs_cap_is_its_share_of_rate_times_rtt_and_queue_within_its_buffer() {
+        // 100 Mbit/s, 30 ms, 10 ms of queue: 500 kB on the way on average
+        // in the kernel's measure, 6/5 of it at most, half of that set.
+        let rate = 12_500_000;
+        assert_eq!(leg_cap(rate, 30_000, 10, 1, LEG_SNDBUF), 300_000);
+        assert_eq!(leg_cap(rate, 30_000, 10, 2, LEG_SNDBUF), 150_000);
+        // (No legs counts as one.)
+        assert_eq!(leg_cap(rate, 30_000, 10, 0, LEG_SNDBUF), 300_000);
+        // A long round trip has a queue of a quarter of it at least.
+        assert_eq!(leg_cap(rate, 100_000, 10, 1, LEG_SNDBUF), 937_500);
+        assert_eq!(leg_cap(rate, 100_000, 0, 1, LEG_SNDBUF), 937_500);
+        // Never above the buffer as set, never below the least.
+        assert_eq!(leg_cap(rate * 100, 30_000, 10, 1, LEG_SNDBUF), LEG_SNDBUF);
+        assert_eq!(leg_cap(u64::MAX, u32::MAX, 1000, 1, LEG_SNDBUF), LEG_SNDBUF);
+        assert_eq!(leg_cap(rate, 30_000, 10, 64, LEG_SNDBUF), LEG_CAP_MIN);
+        assert_eq!(leg_cap(0, 0, 0, 1, LEG_SNDBUF), LEG_CAP_MIN);
+        assert_eq!(leg_cap(rate, 30_000, 10, 1, 16 << 10), 16 << 10);
     }
 
     #[test]

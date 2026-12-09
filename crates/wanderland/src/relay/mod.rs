@@ -20,10 +20,13 @@
 //! on every lane (where none has, those with the most lanes serve,
 //! degraded, while the pool looks for one)
 //! ([`leg`]); the namespace, its veths and the
-//! programs B1 to B4 ([`intercept`]); the splits ([`split`]); the subflows
-//! for the status ([`subflows`]). `wanderlan status` shows per encrypted
-//! tunnel whether the relay is on and ready, the splits now and since the
-//! start, the bytes each way and the subflows per lane ([`Relay::status`]).
+//! programs B1 to B4 ([`intercept`]); the splits ([`split`]); the send
+//! caps of the legs, which keep them from filling the queue at the
+//! bottleneck of the path ([`cap`]); the subflows for the status and the
+//! caps' round trip floors ([`subflows`]). `wanderlan status` shows per
+//! encrypted tunnel whether the relay is on and ready, the splits now and
+//! since the start, the bytes each way, the legs' cap, rate and round trip
+//! floor, and the subflows per lane ([`Relay::status`]).
 //! Start and stop go to the log at info, each split at debug
 //! (`RUST_LOG=info,wanderland::relay=debug`).
 //!
@@ -45,6 +48,7 @@
 //! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
+//! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; default 10 ms; `0`: no cap, the legs send from their buffer) |
 //!
 //! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
 //! its log, at info, and in the status of every encrypted tunnel, and
@@ -88,7 +92,8 @@
 //! the unit runs before every start and after every stop, and so does the
 //! next start.
 //!
-//! Not done yet: the per-subflow pacing (`sock_ops`, the latency lever);
+//! Not done yet: the per-subflow pacing (`sock_ops`; the send caps stand
+//! in for it);
 //! keeping the splits over a restart of the daemon; IPv6 (the leg and the
 //! devices' side are IPv4); ICMP of a split flow (not diverted: a smaller
 //! MTU on the server's side, or an unreachable server, shows only as a
@@ -98,6 +103,7 @@
 //! 12 s; MPTCP sends on the others); Pi and vendor kernels (the gates
 //! switch it off there); a setting per tunnel, the terminal UI, the docs.
 
+mod cap;
 mod intercept;
 pub mod leg;
 mod setup;
@@ -228,6 +234,8 @@ pub struct Settings {
     pub pipe: usize,
     /// The warm legs to each peer.
     pub pool: usize,
+    /// The queue allowance of the legs' send caps (ms; 0: none).
+    pub queue_ms: u32,
 }
 
 impl Settings {
@@ -240,10 +248,13 @@ impl Settings {
             .map_err(|e| format!("{}: {e}", relay::PIPE_ENV))?;
         let pool = relay::pool(var(relay::POOL_ENV).as_deref())
             .map_err(|e| format!("{}: {e}", relay::POOL_ENV))?;
+        let queue_ms = relay::queue_ms(var(relay::QUEUE_ENV).as_deref())
+            .map_err(|e| format!("{}: {e}", relay::QUEUE_ENV))?;
         Ok(Self {
             nodelay,
             pipe,
             pool,
+            queue_ms,
         })
     }
 }
@@ -483,16 +494,21 @@ impl Relay {
         if let Some(s) = &self.inner.splitter {
             s.tick(input.as_ref());
         }
-        self.observe(input.as_ref(), peers);
+        let floors = self.observe(input.as_ref(), peers);
+        if let Some(s) = &self.inner.splitter {
+            s.steer(&floors);
+        }
     }
 
     /// What the status shows after a tick: the network, the peers, the
-    /// subflows of the legs (a sample of the kernel's).
+    /// subflows of the legs (a sample of the kernel's). Their round trip
+    /// floors per peer and lane (µs; none where they are not read).
     fn observe(
         &self,
         input: Option<&NetInput>,
         (hooked, ready): (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>),
-    ) {
+    ) -> BTreeMap<(Ipv4Addr, u8), u32> {
+        let mut floors = BTreeMap::new();
         let sample = input.map(|i| subflows::dump(i.own));
         let network = self.inputs().claim.clone();
         let mut v = self.view();
@@ -508,6 +524,7 @@ impl Relay {
                     debug!("Lane relay: the subflows of its legs are read again");
                 }
                 v.subflows.update(&sample);
+                floors = subflows::floors(&sample);
             }
             Some(Err(e)) => {
                 let why = e.to_string();
@@ -518,6 +535,7 @@ impl Relay {
             }
             None => v.subflows.update(&[]),
         }
+        floors
     }
 
     fn view(&self) -> std::sync::MutexGuard<'_, View> {
@@ -585,6 +603,7 @@ impl Relay {
             .as_ref()
             .map(|s| s.count(peer))
             .unwrap_or_default();
+        let caps = self.inner.splitter.as_ref().and_then(|s| s.caps(peer));
         RelayStatus {
             on,
             ready,
@@ -596,6 +615,9 @@ impl Relay {
             rx_bytes: count.back,
             warm: u64::try_from(warm).unwrap_or(u64::MAX),
             replaced: pool.replaced,
+            cap_bytes: caps.map(|c| c.cap),
+            rate_bps: caps.map(|c| c.rate.saturating_mul(8)),
+            rtt_floor_us: caps.map(|c| u64::from(c.rtt_us)),
             lanes: v.subflows.lanes(peer, lanes),
         }
     }
@@ -712,13 +734,17 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     };
     relay::set_on();
     info!(
-        "Lane relay: on: TCP through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
+        "Lane relay: on: TCP through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, {}, Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
         relay::PORT_FIRST,
         relay::PORTS[1],
         relay::PORT_LAST,
         relay::leg_cc(),
         relay::leg_buffers().0,
         relay::leg_buffers().1,
+        match settings.queue_ms {
+            0 => "send buffers not capped".to_string(),
+            q => format!("send buffers capped at rate × round trip floor + {q} ms"),
+        },
         match (settings.nodelay.msk, settings.nodelay.lan) {
             (false, false) => "none",
             (true, false) => "the legs",

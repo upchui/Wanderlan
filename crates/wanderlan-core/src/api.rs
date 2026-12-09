@@ -1608,6 +1608,19 @@ pub struct RelayStatus {
     /// lane lacked its subflow a while after the hello.
     #[serde(default)]
     pub replaced: u64,
+    /// The send buffers of this box's legs to the peer together (bytes as
+    /// set; the kernel holds twice that): their rate times the round trip
+    /// floor plus the queue allowance, where a recent transfer measured
+    /// the rate (`WANDERLAN_LANE_RELAY_QUEUE_MS`); none: not capped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_bytes: Option<u64>,
+    /// The rate the legs delivered toward the peer where they were the
+    /// limit (the most of the last 10 s), and the round trip floor of the
+    /// lanes, both where the cap holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_floor_us: Option<u64>,
     /// The subflows of the relay's MPTCP connections with the peer, per
     /// lane (by the port of the lane, 0 the first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1664,6 +1677,17 @@ impl RelayStatus {
             out.push_str(&format!(
                 " ({} replaced: a lane lacked its subflow)",
                 self.replaced
+            ));
+        }
+        if let (Some(cap), Some(rate), Some(rtt)) =
+            (self.cap_bytes, self.rate_bps, self.rtt_floor_us)
+        {
+            #[allow(clippy::cast_precision_loss)]
+            out.push_str(&format!(
+                "; legs capped at {} ({:.1} Mbit/s, round trip floor {:.1} ms)",
+                bytes_text(cap),
+                rate as f64 / 1e6,
+                rtt as f64 / 1000.0
             ));
         }
         out
@@ -3746,6 +3770,19 @@ mod tests {
         assert_eq!(
             replaced.text(),
             "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs (1 replaced: a lane lacked its subflow)"
+        );
+        let capped = RelayStatus {
+            cap_bytes: Some(302_250),
+            rate_bps: Some(100_000_000),
+            rtt_floor_us: Some(30_300),
+            ..on.clone()
+        };
+        assert!(
+            capped.text().ends_with(
+                "; 2 warm legs; legs capped at 302.2 KB (100.0 Mbit/s, round trip floor 30.3 ms)"
+            ),
+            "{}",
+            capped.text()
         );
         let waiting = RelayStatus {
             on: true,

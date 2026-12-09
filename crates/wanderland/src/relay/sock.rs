@@ -98,18 +98,35 @@ pub fn leg_options(fd: &impl AsRawFd, nodelay: bool) -> io::Result<()> {
     set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, cc.as_bytes())
         .map_err(|e| io::Error::new(e.kind(), format!("congestion control {cc}: {e}")))?;
     let (send, receive) = wanderlan_core::relay::leg_buffers();
-    for (force, plain, size) in [
-        (SO_SNDBUFFORCE, libc::SO_SNDBUF, send),
-        (SO_RCVBUFFORCE, libc::SO_RCVBUF, receive),
-    ] {
-        let bytes = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
-        if set(fd, libc::SOL_SOCKET, force, &bytes).is_err() {
-            set(fd, libc::SOL_SOCKET, plain, &bytes)?;
-        }
-    }
+    set_send_buffer(&fd, send)?;
+    set_buffer(fd, (SO_RCVBUFFORCE, libc::SO_RCVBUF), receive)?;
     let on = libc::c_int::from(nodelay);
     set(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, &on)?;
     keepalive(fd)
+}
+
+/// A buffer of a socket (`size` bytes as set; the kernel doubles it),
+/// forced past the box's limits where this process may (`CAP_NET_ADMIN`),
+/// else as far as they let it.
+fn set_buffer(
+    fd: libc::c_int,
+    (force, plain): (libc::c_int, libc::c_int),
+    size: u32,
+) -> io::Result<()> {
+    let bytes = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
+    if set(fd, libc::SOL_SOCKET, force, &bytes).is_err() {
+        set(fd, libc::SOL_SOCKET, plain, &bytes)?;
+    }
+    Ok(())
+}
+
+/// The send buffer of a leg (`size` bytes as set): at its start, and the
+/// cap of its split later. On an MPTCP socket it bounds what the
+/// connection holds that the peer has not acknowledged at its level, and
+/// the kernel sets the same on every subflow, those that join later too
+/// (6.12: `mptcp_sol_socket_sync_intval`, `sync_socket_options`).
+pub fn set_send_buffer(fd: &impl AsRawFd, size: u32) -> io::Result<()> {
+    set_buffer(fd.as_raw_fd(), (SO_SNDBUFFORCE, libc::SO_SNDBUF), size)
 }
 
 /// The keepalive of [`KEEPALIVE`].
