@@ -326,19 +326,22 @@ pub fn queue_ms(value: Option<&str>) -> Result<u32, String> {
 /// keep about `queue_ms` of queue at its bottleneck (a quarter of the round
 /// trip at least). An MPTCP connection keeps every byte it was given until
 /// the peer acknowledged it at its level, and takes more only below its
-/// send buffer: that bounds what is on the way. The kernel wakes a writer
-/// only once a third of the buffer is free, so the legs hold 2/3 to all of
-/// it, 5/6 on average: their buffers together are 6/5 of rate × (RTT +
-/// queue), and a path with room lets them grow by (RTT + queue) / RTT
-/// (1.25 at least) where the rate is measured again. At least
+/// send buffer: that bounds what is on the way. How much of the buffer is
+/// on the way is the kernel's: a writer is woken only once a third of it is
+/// free (5/6 of it on average at most), and in the lab one leg kept about
+/// 0.6 of it on the way, four legs about 0.8. So the legs' buffers together
+/// are 3/2 of rate × (RTT + queue) in the kernel's measure (3/4 as set):
+/// one leg on a path with room still grows by 0.9 × (RTT + queue) / RTT
+/// (1.12 at least) where the rate is measured again, and four keep about
+/// 1.25 × (RTT + queue) on the way. At least
 /// [`LEG_CAP_MIN`], at most `max` (the legs' buffer as set, which the cap
 /// only ever lowers: [`LEG_SNDBUF`] stays clear of the other end's window).
 pub fn leg_cap(rate: u64, rtt_us: u32, queue_ms: u32, legs: usize, max: u32) -> u32 {
     let rtt = u128::from(rtt_us);
     let time_us = rtt + (u128::from(queue_ms) * 1000).max(rtt / 4);
     let legs = u128::try_from(legs.max(1)).unwrap_or(u128::MAX);
-    // (Bytes per second × µs × 6/5, halved for the kernel's doubling.)
-    let bytes = u128::from(rate) * time_us * 3 / 5_000_000 / legs;
+    // (Bytes per second × µs × 3/2, halved for the kernel's doubling.)
+    let bytes = u128::from(rate) * time_us * 3 / 4_000_000 / legs;
     u32::try_from(bytes)
         .unwrap_or(u32::MAX)
         .clamp(LEG_CAP_MIN.min(max), max)
@@ -1253,16 +1256,16 @@ mod tests {
 
     #[test]
     fn a_legs_cap_is_its_share_of_rate_times_rtt_and_queue_within_its_buffer() {
-        // 100 Mbit/s, 30 ms, 10 ms of queue: 500 kB on the way on average
-        // in the kernel's measure, 6/5 of it at most, half of that set.
+        // 100 Mbit/s, 30 ms, 10 ms of queue: 500 kB on the way, 3/2 of it
+        // in the kernel's measure, half of that set.
         let rate = 12_500_000;
-        assert_eq!(leg_cap(rate, 30_000, 10, 1, LEG_SNDBUF), 300_000);
-        assert_eq!(leg_cap(rate, 30_000, 10, 2, LEG_SNDBUF), 150_000);
+        assert_eq!(leg_cap(rate, 30_000, 10, 1, LEG_SNDBUF), 375_000);
+        assert_eq!(leg_cap(rate, 30_000, 10, 2, LEG_SNDBUF), 187_500);
         // (No legs counts as one.)
-        assert_eq!(leg_cap(rate, 30_000, 10, 0, LEG_SNDBUF), 300_000);
+        assert_eq!(leg_cap(rate, 30_000, 10, 0, LEG_SNDBUF), 375_000);
         // A long round trip has a queue of a quarter of it at least.
-        assert_eq!(leg_cap(rate, 100_000, 10, 1, LEG_SNDBUF), 937_500);
-        assert_eq!(leg_cap(rate, 100_000, 0, 1, LEG_SNDBUF), 937_500);
+        assert_eq!(leg_cap(rate, 100_000, 10, 1, LEG_SNDBUF), 1_171_875);
+        assert_eq!(leg_cap(rate, 100_000, 0, 1, LEG_SNDBUF), 1_171_875);
         // Never above the buffer as set, never below the least.
         assert_eq!(leg_cap(rate * 100, 30_000, 10, 1, LEG_SNDBUF), LEG_SNDBUF);
         assert_eq!(leg_cap(u64::MAX, u32::MAX, 1000, 1, LEG_SNDBUF), LEG_SNDBUF);

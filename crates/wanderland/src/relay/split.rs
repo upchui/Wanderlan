@@ -350,13 +350,15 @@ impl Splitter {
     }
 
     /// The send caps of the legs after a tick: the round trip floors of the
-    /// subflows now (per peer and lane, µs; [`super::subflows::floors`]).
-    pub fn steer(&self, floors: &BTreeMap<(Ipv4Addr, u8), u32>) {
+    /// subflows now (per peer and lane, µs; [`super::subflows::floors`]),
+    /// the smoothed round trips of those that send
+    /// ([`super::subflows::sending`]).
+    pub fn steer(&self, floors: &BTreeMap<(Ipv4Addr, u8), u32>, rtts: &super::subflows::Rtts) {
         let legs: Vec<cap::Leg> = lock(&self.splits)
             .iter()
             .map(|(id, c)| (*id, c.peer, c.counts.clone()))
             .collect();
-        lock(&self.caps).tick(std::time::Instant::now(), floors, &legs);
+        lock(&self.caps).tick(std::time::Instant::now(), floors, rtts, &legs);
     }
 
     /// What the status shows of the caps of the legs to `peer`.
@@ -819,10 +821,7 @@ impl Splitter {
     fn run(&self, ctx: Ctx, mut job: Job) {
         let id = job.id;
         job.counts = ctx.counts.clone();
-        job.counts.cap.store(
-            lock(&self.caps).initial(ctx.peer, std::time::Instant::now()),
-            Ordering::Relaxed,
-        );
+        lock(&self.caps).start(ctx.peer, &job.counts, std::time::Instant::now());
         debug!("Lane relay: {} begins", ctx.name());
         lock(&self.splits).insert(id, ctx);
         if let Err(job) = self.engine.add(job) {

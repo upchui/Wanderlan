@@ -494,21 +494,23 @@ impl Relay {
         if let Some(s) = &self.inner.splitter {
             s.tick(input.as_ref());
         }
-        let floors = self.observe(input.as_ref(), peers);
+        let (floors, rtts) = self.observe(input.as_ref(), peers);
         if let Some(s) = &self.inner.splitter {
-            s.steer(&floors);
+            s.steer(&floors, &rtts);
         }
     }
 
     /// What the status shows after a tick: the network, the peers, the
     /// subflows of the legs (a sample of the kernel's). Their round trip
-    /// floors per peer and lane (µs; none where they are not read).
+    /// floors per peer and lane (µs) and the round trips of those that send
+    /// (none where they are not read).
     fn observe(
         &self,
         input: Option<&NetInput>,
         (hooked, ready): (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>),
-    ) -> BTreeMap<(Ipv4Addr, u8), u32> {
+    ) -> (BTreeMap<(Ipv4Addr, u8), u32>, subflows::Rtts) {
         let mut floors = BTreeMap::new();
+        let mut rtts = subflows::Rtts::new();
         let sample = input.map(|i| subflows::dump(i.own));
         let network = self.inputs().claim.clone();
         let mut v = self.view();
@@ -525,6 +527,7 @@ impl Relay {
                 }
                 v.subflows.update(&sample);
                 floors = subflows::floors(&sample);
+                rtts = subflows::sending(&sample);
             }
             Some(Err(e)) => {
                 let why = e.to_string();
@@ -535,7 +538,7 @@ impl Relay {
             }
             None => v.subflows.update(&[]),
         }
-        floors
+        (floors, rtts)
     }
 
     fn view(&self) -> std::sync::MutexGuard<'_, View> {
