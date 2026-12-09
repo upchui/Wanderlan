@@ -51,7 +51,9 @@
 //!   seen on legs a split dialed and filled at once); an echoed
 //!   announcement never comes again, so such a leg would ride fewer lanes
 //!   for its life. The pool's legs take their joins idle, and a split
-//!   takes them only with every lane.
+//!   takes them only with every lane; and the listener is a thread of its
+//!   own that accepts a leg at once, not a task of the busy runtime
+//!   ([`accept`]).
 //! - A leg that lacks a lane [`SETTLE`] after its hello lacks it for
 //!   longer: the lane client's kernel dropped an announcement of the
 //!   peer's (`MPTcpExtAddAddrDrop`) and the announcer's resends (every
@@ -90,7 +92,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
 use wanderlan_core::lanes::Role;
@@ -125,6 +126,8 @@ const TAKE_LOOK: Duration = Duration::from_millis(10);
 /// How often a leg waiting for a split checks that this box still serves
 /// its peer.
 const SERVE_CHECK: Duration = Duration::from_secs(1);
+/// How often the listener's thread looks whether its claim ended.
+const LISTEN_LOOK: Duration = Duration::from_millis(250);
 
 /// A warm leg: an MPTCP connection to `peer` whose hello it answered.
 #[derive(Debug)]
@@ -154,8 +157,8 @@ pub struct Legs {
 struct State {
     /// The inner address the legs are at.
     own: Option<Ipv4Addr>,
-    /// The listener's task.
-    listener: Option<JoinHandle<()>>,
+    /// The listener's thread runs ([`accept`]; it ends with the epoch).
+    listening: bool,
     /// Why the listener is not there (logged once).
     listener_told: Option<String>,
     /// The peers the listener takes.
@@ -730,9 +733,8 @@ impl Legs {
         if s.own != own {
             // Another claim, another address, or none: everything of the
             // old goes (its legs reset, while their routes are there).
-            if let Some(l) = s.listener.take() {
-                l.abort();
-            }
+            // (The listener's thread ends within a look.)
+            s.listening = false;
             for pool in std::mem::take(&mut s.pools).into_values() {
                 pool.abort_all();
             }
@@ -748,19 +750,23 @@ impl Legs {
             return;
         };
         s.allowed = input.peers.iter().map(|p| p.inner).collect();
-        if s.listener.is_none() && guarded {
+        if !s.listening && guarded {
             let at = SocketAddrV4::new(input.own, PORT_FIRST);
-            match sock::listen(at, settings.nodelay.msk) {
-                Ok(listener) => {
+            let started = sock::listen(at, settings.nodelay.msk)
+                .and_then(TcpListener::into_std)
+                .and_then(|listener| {
+                    let (state, own, epoch) =
+                        (self.state.clone(), input.own, self.epoch.subscribe());
+                    let rt = tokio::runtime::Handle::current();
+                    std::thread::Builder::new()
+                        .name("wl-relay-legs".into())
+                        .spawn(move || accept(&listener, &state, own, settings, &epoch, &rt))
+                });
+            match started {
+                Ok(_) => {
                     info!("Lane relay: legs are taken at {at}");
                     s.listener_told = None;
-                    s.listener = Some(tokio::spawn(accept(
-                        listener,
-                        self.state.clone(),
-                        input.own,
-                        settings,
-                        self.epoch.subscribe(),
-                    )));
+                    s.listening = true;
                 }
                 Err(e) => {
                     // (The inner address may not be there yet.)
@@ -1191,24 +1197,33 @@ async fn open(own: Ipv4Addr, peer: Ipv4Addr, settings: Settings) -> Result<TcpSt
     Ok(stream)
 }
 
-/// The listener's task: the legs of the relay's peers, each served apart.
-async fn accept(
-    listener: TcpListener,
-    state: Arc<Mutex<State>>,
+/// The listener's thread: the legs of the relay's peers, each served apart
+/// in a task of `rt`, until `epoch` changes or its sender is gone (the
+/// listener closes within [`LISTEN_LOOK`]). A thread that waits in the
+/// kernel takes a leg within microseconds, where a task of the busy
+/// runtime may take milliseconds, and the kernel cannot join an
+/// announcement of the peer's that comes to a leg not accepted yet
+/// (`MPTcpExtMPJoinSynTxCreatSkErr`; it is echoed and never comes again):
+/// the peer's announcements come a round trip or so after the leg's
+/// start, well under a millisecond between boxes that are close.
+fn accept(
+    listener: &std::net::TcpListener,
+    state: &Arc<Mutex<State>>,
     own: Ipv4Addr,
     settings: Settings,
-    mut epoch: watch::Receiver<u64>,
+    epoch: &watch::Receiver<u64>,
+    rt: &tokio::runtime::Handle,
 ) {
-    loop {
-        let accepted = tokio::select! {
-            r = listener.accept() => r,
-            _ = epoch.changed() => return,
-        };
-        let (stream, from) = match accepted {
+    while matches!(epoch.has_changed(), Ok(false)) {
+        if !sock::readable_within(listener, LISTEN_LOOK) {
+            continue;
+        }
+        let (stream, from) = match listener.accept() {
             Ok(a) => a,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => {
                 warn!("Lane relay: accept: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
@@ -1216,7 +1231,7 @@ async fn accept(
             continue;
         };
         let peer = *from.ip();
-        if !lock(&state).allowed.contains(&peer) {
+        if !lock(state).allowed.contains(&peer) {
             debug!("Lane relay: a leg from {from}, not a peer of the relay: reset");
             sock::reset_on_close(&stream);
             continue;
@@ -1226,9 +1241,21 @@ async fn accept(
         if let Err(e) = sock::leg_options(&stream, settings.nodelay.msk) {
             debug!("Lane relay: the options of a leg from {from}: {e}");
         }
+        if let Err(e) = stream.set_nonblocking(true) {
+            debug!("Lane relay: a leg from {from}: {e}");
+            sock::reset_on_close(&stream);
+            continue;
+        }
         let mut epoch = epoch.clone();
         let state = state.clone();
-        tokio::spawn(async move {
+        rt.spawn(async move {
+            let stream = match TcpStream::from_std(stream) {
+                Ok(s) => s,
+                Err(e) => {
+                    debug!("Lane relay: a leg from {from}: {e}");
+                    return;
+                }
+            };
             tokio::select! {
                 () = serve(stream, peer, own, &state) => {}
                 _ = epoch.changed() => {}

@@ -223,6 +223,21 @@ pub fn alive(fd: &impl AsRawFd) -> bool {
     n == 0
 }
 
+/// Waits up to `wait` until `fd` is readable (a listener: a connection to
+/// accept); false after the wait, or on an error of the wait.
+#[allow(unsafe_code)]
+pub fn readable_within(fd: &impl AsRawFd, wait: Duration) -> bool {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: one `pollfd` that lives for the call.
+    let n = unsafe { libc::poll(&raw mut p, 1, ms) };
+    n > 0
+}
+
 /// Ends a leg at once: `connect(AF_UNSPEC)` disconnects it, which sends
 /// the MPTCP fast close (a reset of every subflow) on every kernel the
 /// relay runs on (a close with `SO_LINGER` {1, 0} does so only from 6.12.88
