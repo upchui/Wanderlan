@@ -74,6 +74,20 @@ fn main() -> ExitCode {
         eprintln!("{TERMINAL_HINT}");
         return ExitCode::from(2);
     }
+    // The network namespace of the lane relay (an experiment, only with its
+    // switch; wanderlan_core::sys::relay_net): first of all, in a thread of
+    // its own, with CAP_SYS_ADMIN (its drop-in grants it), which this
+    // thread then drops for good (it would count as CAP_PERFMON below).
+    // Without the switch nothing happens here.
+    if !args.cleanup
+        && wanderlan_core::relay::switch(std::env::var(wanderlan_core::relay::ENV).ok().as_deref())
+            == Ok(true)
+    {
+        let _ = wanderlan_core::sys::relay_net::start();
+        if let Err(e) = caps::drop_caps(1 << caps::CAP_SYS_ADMIN) {
+            eprintln!("wanderland: CAP_SYS_ADMIN not dropped: {e}");
+        }
+    }
     // Before any other thread (capabilities belong to a thread, and a new
     // one inherits those of the thread that makes it): CAP_PERFMON dropped
     // for good (an override of the unit may grant it), and the way the BPF

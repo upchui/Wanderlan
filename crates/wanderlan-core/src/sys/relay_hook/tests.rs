@@ -1,0 +1,988 @@
+use super::*;
+
+const DEV: Ipv4Addr = Ipv4Addr::new(10, 96, 0, 1);
+const SRV: Ipv4Addr = Ipv4Addr::new(10, 96, 0, 2);
+
+fn flow() -> Flow {
+    Flow {
+        saddr: DEV,
+        daddr: SRV,
+        sport: 40000,
+        dport: 8080,
+    }
+}
+
+/// The entries are laid out as the blocks read and write them: the
+/// integers in the byte order of the box, the addresses and ports as in
+/// the frame; a key of the veths is the start of a key of the flows, and
+/// a value of the veths the start of a value of the flows.
+#[test]
+fn the_entries_are_laid_out_as_the_blocks_read_them() {
+    let f = flow();
+    let dk = DivKey {
+        net: 7,
+        vlan: 20,
+        flow: f,
+    };
+    let b = dk.bytes();
+    assert_eq!(b[..4], 7u32.to_ne_bytes());
+    assert_eq!(b[4..6], 20u16.to_ne_bytes());
+    assert_eq!(b[6..8], [0, 0]);
+    assert_eq!(b[8..12], DEV.octets());
+    assert_eq!(b[12..16], SRV.octets());
+    assert_eq!(b[16..18], 40000u16.to_be_bytes());
+    assert_eq!(b[18..20], 8080u16.to_be_bytes());
+    assert_eq!(b[20..], [0; 4]);
+    assert_eq!(DivKey::of(&b), dk);
+    assert_eq!(VethKey { net: 7, vlan: 20 }.bytes()[..], b[..8]);
+
+    let dv = DivValue {
+        wlr: 11,
+        rv_mac: [2, 0x77, 0x6c, 0x72, 2, 0],
+        vx: 5,
+        t: 99,
+    };
+    let b = dv.bytes();
+    assert_eq!(b[..4], 11u32.to_ne_bytes());
+    assert_eq!(b[12..16], 5u32.to_ne_bytes());
+    assert_eq!(DivValue::of(&b), dv);
+    let vv = VethValue {
+        wlr: 11,
+        rv_mac: dv.rv_mac,
+    };
+    assert_eq!(vv.bytes()[..10], b[..10]);
+
+    let ik = InjKey {
+        wlr: 11,
+        flow: f.reversed(),
+    };
+    let b = ik.bytes();
+    assert_eq!(b[4..8], SRV.octets());
+    assert_eq!(b[8..12], DEV.octets());
+    assert_eq!(b[12..14], 8080u16.to_be_bytes());
+    assert_eq!(InjKey::of(&b), ik);
+    assert_eq!(f.reversed().reversed(), f);
+
+    let iv = InjValue {
+        peer: Ipv4Addr::new(10, 97, 0, 2),
+        vlan: 20,
+        dst: [2, 0, 0, 0, 0x0e, 1],
+        src: [2, 0, 0, 0, 0x0e, 2],
+        vx: 5,
+        t: 99,
+    };
+    let b = iv.bytes();
+    assert_eq!(b[..4], [10, 97, 0, 2]);
+    assert_eq!(b[8..14], iv.dst);
+    assert_eq!(b[14..20], iv.src);
+    assert_eq!(InjValue::of(&b), iv);
+}
+
+/// The blocks name the peer in the program's name, and the counters have
+/// names of their own in the order of their slots.
+#[test]
+fn the_blocks_and_counters_say_what_they_are() {
+    let d = RelayHook::Divert(RelayDivert {
+        net: 3,
+        peer: Ipv4Addr::new(10, 97, 0, 2),
+        trunks: vec![4],
+        ports: None,
+    });
+    assert_eq!(d.token(), "relay=10.97.0.2");
+    assert_eq!(RelayHook::Skip.token(), "relay");
+    assert!(d.describe().contains("10.97.0.2"));
+    let names: std::collections::BTreeSet<&str> = Counter::ALL.iter().map(|c| c.name()).collect();
+    assert_eq!(names.len(), Counter::ALL.len());
+    for (i, c) in Counter::ALL.iter().enumerate() {
+        assert_eq!(*c as usize, i);
+    }
+}
+
+/// The tests that need a real kernel (see the tests of
+/// [`crate::sys::frag`]).
+mod in_kernel {
+    use std::net::SocketAddrV4;
+    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::relay::LISTEN_PORT;
+    use crate::sys::bpf::{restricted, restricted_async, restricted_perfmon};
+    use crate::sys::hook::{HookSpec, Mss};
+    use crate::sys::netlink::Netlink;
+    use crate::sys::relay_net::{self, RelayNs};
+    use crate::sys::tc::{Direction, TcOps as _};
+    use crate::sys::{BridgeOptions, LinkUpdate, NetOps as _, VlanFlags};
+
+    const PACKET_AUXDATA: libc::c_int = 8;
+    const TP_STATUS_VLAN_VALID: u32 = 1 << 4;
+
+    /// The device and the server's router (MACs), a second pair for the
+    /// server's side of a split; the peer of the tunnel.
+    const D_MAC: [u8; 6] = [2, 0, 0, 0, 0x0e, 1];
+    const S_MAC: [u8; 6] = [2, 0, 0, 0, 0x0e, 2];
+    const D2_MAC: [u8; 6] = [2, 0, 0, 0, 0x0e, 3];
+    const S2_MAC: [u8; 6] = [2, 0, 0, 0, 0x0e, 4];
+    const DEV2: Ipv4Addr = Ipv4Addr::new(10, 96, 0, 3);
+    const SRV2: Ipv4Addr = Ipv4Addr::new(10, 96, 0, 4);
+    const PEER: Ipv4Addr = Ipv4Addr::new(10, 97, 0, 2);
+    /// The VLAN with a veth of the relay, one without.
+    const VID: u16 = 20;
+    const VID_OTHER: u16 = 30;
+    const SYN_F: u8 = 0x02;
+    const ACK_F: u8 = 0x10;
+    const PSH_F: u8 = 0x08;
+    /// The options of a device's SYN: MSS 1460, a NOP, the window scale,
+    /// SACK permitted, two NOPs.
+    const SYN_OPTS: [u8; 12] = [2, 4, 5, 0xb4, 1, 3, 3, 7, 4, 2, 1, 1];
+    /// Those of a SYN that asks for a Fast Open cookie.
+    const TFO_OPTS: [u8; 8] = [2, 4, 5, 0xb4, 34, 2, 1, 1];
+
+    /// The relay runs on 6.12 and later only (its gates).
+    fn relay_kernel() -> bool {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut v = release
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse::<u32>().ok());
+        (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (6, 12)
+    }
+
+    /// A TCP segment of IPv4 in a tagged frame.
+    #[derive(Debug, Clone)]
+    struct Seg {
+        vid: u16,
+        dst_mac: [u8; 6],
+        src_mac: [u8; 6],
+        from: SocketAddrV4,
+        to: SocketAddrV4,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        ttl: u8,
+        opts: Vec<u8>,
+        data: Vec<u8>,
+    }
+
+    fn sum(data: &[u8], mut s: u32) -> u32 {
+        for pair in data.chunks(2) {
+            s += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+        }
+        s
+    }
+
+    fn fold(mut s: u32) -> [u8; 2] {
+        while s >> 16 != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        (!u16::try_from(s).unwrap()).to_be_bytes()
+    }
+
+    /// The tagged frame of an IPv4 packet of protocol `proto` (checksums
+    /// right).
+    fn ip_frame(
+        vid: u16,
+        (dst_mac, src_mac): ([u8; 6], [u8; 6]),
+        (from, to): (Ipv4Addr, Ipv4Addr),
+        (proto, ttl): (u8, u8),
+        l4: &[u8],
+    ) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&dst_mac);
+        f.extend_from_slice(&src_mac);
+        f.extend_from_slice(&[0x81, 0]);
+        f.extend_from_slice(&vid.to_be_bytes());
+        f.extend_from_slice(&[8, 0]);
+        let total = u16::try_from(20 + l4.len()).unwrap();
+        let mut ip = vec![0x45, 0];
+        ip.extend_from_slice(&total.to_be_bytes());
+        ip.extend_from_slice(&[0, 1, 0x40, 0, ttl, proto, 0, 0]);
+        ip.extend_from_slice(&from.octets());
+        ip.extend_from_slice(&to.octets());
+        let c = fold(sum(&ip, 0));
+        ip[10..12].copy_from_slice(&c);
+        f.extend_from_slice(&ip);
+        let mut l4 = l4.to_vec();
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&from.octets());
+        pseudo.extend_from_slice(&to.octets());
+        pseudo.extend_from_slice(&[0, proto]);
+        pseudo.extend_from_slice(&u16::try_from(l4.len()).unwrap().to_be_bytes());
+        let at = if proto == 6 { 16 } else { 6 };
+        let c = fold(sum(&l4, sum(&pseudo, 0)));
+        l4[at..at + 2].copy_from_slice(&c);
+        f.extend_from_slice(&l4);
+        f
+    }
+
+    fn frame(s: &Seg) -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(&s.from.port().to_be_bytes());
+        t.extend_from_slice(&s.to.port().to_be_bytes());
+        t.extend_from_slice(&s.seq.to_be_bytes());
+        t.extend_from_slice(&s.ack.to_be_bytes());
+        t.push(u8::try_from((20 + s.opts.len()) / 4).unwrap() << 4);
+        t.push(s.flags);
+        t.extend_from_slice(&64240u16.to_be_bytes());
+        t.extend_from_slice(&[0, 0, 0, 0]);
+        t.extend_from_slice(&s.opts);
+        t.extend_from_slice(&s.data);
+        ip_frame(
+            s.vid,
+            (s.dst_mac, s.src_mac),
+            (*s.from.ip(), *s.to.ip()),
+            (6, s.ttl),
+            &t,
+        )
+    }
+
+    fn udp_frame(vid: u16, from: SocketAddrV4, to: SocketAddrV4) -> Vec<u8> {
+        let mut u = Vec::new();
+        u.extend_from_slice(&from.port().to_be_bytes());
+        u.extend_from_slice(&to.port().to_be_bytes());
+        u.extend_from_slice(&16u16.to_be_bytes());
+        u.extend_from_slice(&[0, 0]);
+        u.extend_from_slice(b"relay v0");
+        ip_frame(vid, (S_MAC, D_MAC), (*from.ip(), *to.ip()), (17, 64), &u)
+    }
+
+    /// The segment of a tagged frame of TCP over IPv4, the MSS it offers.
+    fn parse(f: &[u8]) -> Option<(Seg, Option<u16>)> {
+        let be = |at: usize| u16::from_be_bytes([f[at], f[at + 1]]);
+        let be32 = |at: usize| u32::from_be_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]]);
+        if f.len() < 58 || be(12) != 0x8100 || be(16) != 0x0800 || f[18] != 0x45 || f[27] != 6 {
+            return None;
+        }
+        let ip = |at: usize| Ipv4Addr::new(f[at], f[at + 1], f[at + 2], f[at + 3]);
+        let t = 38;
+        let doff = usize::from(f[t + 12] >> 4) * 4;
+        let total = usize::from(be(20));
+        let opts = f[t + 20..t + doff].to_vec();
+        let mut mss = None;
+        let mut i = 0;
+        while i + 1 < opts.len() {
+            match opts[i] {
+                0 => break,
+                1 => i += 1,
+                k => {
+                    if k == 2 && i + 3 < opts.len() {
+                        mss = Some(u16::from_be_bytes([opts[i + 2], opts[i + 3]]));
+                    }
+                    i += usize::from(opts[i + 1]).max(2);
+                }
+            }
+        }
+        let mut src_mac = [0; 6];
+        src_mac.copy_from_slice(&f[6..12]);
+        let mut dst_mac = [0; 6];
+        dst_mac.copy_from_slice(&f[..6]);
+        Some((
+            Seg {
+                vid: be(14) & 0x0fff,
+                dst_mac,
+                src_mac,
+                from: SocketAddrV4::new(ip(30), be(t)),
+                to: SocketAddrV4::new(ip(34), be(t + 2)),
+                flags: f[t + 13],
+                seq: be32(t + 4),
+                ack: be32(t + 8),
+                ttl: f[26],
+                opts,
+                data: f[t + doff..(18 + total).min(f.len())].to_vec(),
+            },
+            mss,
+        ))
+    }
+
+    /// A packet socket on the interface `index` (the tags in the metadata).
+    #[allow(unsafe_code)]
+    fn socket(index: u32) -> OwnedFd {
+        // SAFETY: plain socket calls; results checked.
+        unsafe {
+            let fd = libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_RAW,
+                i32::from((libc::ETH_P_ALL as u16).to_be()),
+            );
+            assert!(fd >= 0, "socket");
+            let on: libc::c_int = 1;
+            let rc = libc::setsockopt(
+                fd,
+                libc::SOL_PACKET,
+                PACKET_AUXDATA,
+                (&raw const on).cast(),
+                4,
+            );
+            assert_eq!(rc, 0, "PACKET_AUXDATA");
+            let mut addr: libc::sockaddr_ll = std::mem::zeroed();
+            addr.sll_family = libc::AF_PACKET as u16;
+            addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+            addr.sll_ifindex = i32::try_from(index).unwrap();
+            let len = std::mem::size_of::<libc::sockaddr_ll>() as u32;
+            assert_eq!(libc::bind(fd, (&raw const addr).cast(), len), 0, "bind");
+            let tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 300_000,
+            };
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw const tv).cast(),
+                std::mem::size_of::<libc::timeval>() as u32,
+            );
+            OwnedFd::from_raw_fd(fd)
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn send(fd: &OwnedFd, frame: &[u8]) {
+        // SAFETY: `frame` lives for the call.
+        let n = unsafe { libc::send(fd.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0) };
+        assert_eq!(usize::try_from(n).ok(), Some(frame.len()), "send");
+    }
+
+    /// The incoming frames within the timeout, each with the tag in its
+    /// metadata put back in.
+    #[allow(unsafe_code)]
+    fn received(fd: &OwnedFd) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let mut buf = vec![0u8; 70_000];
+            let mut ctl = [0u64; 16];
+            // SAFETY: plain old data.
+            let mut from: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            // SAFETY: every buffer lives for the call, with its length.
+            let (n, vlan) = unsafe {
+                let mut msg: libc::msghdr = std::mem::zeroed();
+                msg.msg_name = (&raw mut from).cast();
+                msg.msg_namelen = std::mem::size_of::<libc::sockaddr_ll>() as u32;
+                msg.msg_iov = &raw mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = ctl.as_mut_ptr().cast();
+                msg.msg_controllen = std::mem::size_of_val(&ctl) as _;
+                let n = libc::recvmsg(fd.as_raw_fd(), &raw mut msg, 0);
+                let mut vlan = None;
+                let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
+                while !c.is_null() {
+                    if (*c).cmsg_level == libc::SOL_PACKET && (*c).cmsg_type == PACKET_AUXDATA {
+                        let d = libc::CMSG_DATA(c).cast::<u32>();
+                        let status = d.read_unaligned();
+                        let tci = d.add(4).cast::<u16>().read_unaligned();
+                        if status & TP_STATUS_VLAN_VALID != 0 {
+                            vlan = Some(tci);
+                        }
+                    }
+                    c = libc::CMSG_NXTHDR(&raw const msg, c);
+                }
+                (n, vlan)
+            };
+            let Ok(len) = usize::try_from(n) else { break };
+            if from.sll_pkttype == libc::PACKET_OUTGOING {
+                continue;
+            }
+            buf.truncate(len);
+            if let Some(tci) = vlan {
+                let [high, low] = tci.to_be_bytes();
+                buf.splice(12..12, [0x81, 0, high, low]);
+            }
+            out.push(buf);
+        }
+        out
+    }
+
+    /// The segments among `frames` from `from` to `to`.
+    fn segs(frames: &[Vec<u8>], from: SocketAddrV4, to: SocketAddrV4) -> Vec<(Seg, Option<u16>)> {
+        frames
+            .iter()
+            .filter_map(|f| parse(f))
+            .filter(|(s, _)| s.from == from && s.to == to)
+            .collect()
+    }
+
+    /// Waits up to 3 s for `events` on `fd`.
+    #[allow(unsafe_code)]
+    fn wait(fd: &OwnedFd, events: libc::c_short) -> bool {
+        let mut p = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: one `pollfd` that lives for the call.
+        unsafe { libc::poll(&raw mut p, 1, 3000) == 1 }
+    }
+
+    /// The next connection of `listener` (non-blocking).
+    #[allow(unsafe_code)]
+    fn accept(listener: &OwnedFd) -> Option<OwnedFd> {
+        if !wait(listener, libc::POLLIN) {
+            return None;
+        }
+        // SAFETY: an open listener; no address asked for.
+        let fd = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        // SAFETY: just accepted, owned by nobody else.
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// The local or the remote address of a TCP socket.
+    #[allow(unsafe_code)]
+    fn address(fd: &OwnedFd, peer: bool) -> SocketAddrV4 {
+        // SAFETY: plain old data; the address lives for the call, with its
+        // size.
+        unsafe {
+            let mut a: libc::sockaddr_in = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let rc = if peer {
+                libc::getpeername(fd.as_raw_fd(), (&raw mut a).cast(), &raw mut len)
+            } else {
+                libc::getsockname(fd.as_raw_fd(), (&raw mut a).cast(), &raw mut len)
+            };
+            assert_eq!(rc, 0, "the address of a socket");
+            SocketAddrV4::new(
+                Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()),
+                u16::from_be(a.sin_port),
+            )
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn read_some(fd: &OwnedFd) -> Vec<u8> {
+        assert!(wait(fd, libc::POLLIN), "nothing to read");
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` lives for the call, with its length.
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        buf[..usize::try_from(n).unwrap_or(0)].to_vec()
+    }
+
+    #[allow(unsafe_code)]
+    fn write_all(fd: &OwnedFd, data: &[u8]) {
+        // SAFETY: `data` lives for the call, with its length.
+        let n = unsafe { libc::write(fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
+        assert_eq!(usize::try_from(n).ok(), Some(data.len()), "write");
+    }
+
+    /// Connects the non-blocking socket `fd` to `to` (it goes on in the
+    /// background).
+    #[allow(unsafe_code)]
+    fn connect_start(fd: &OwnedFd, to: SocketAddrV4) {
+        let a = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: to.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(to.ip().octets()),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: the address lives for the call, with its size.
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&raw const a).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        let e = std::io::Error::last_os_error();
+        assert!(
+            rc == 0 || e.raw_os_error() == Some(libc::EINPROGRESS),
+            "connect: {e}"
+        );
+    }
+
+    #[allow(unsafe_code)]
+    fn so_error(fd: &OwnedFd) -> i32 {
+        let mut v: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the value lives for the call, with its size.
+        unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut v).cast(),
+                &raw mut len,
+            );
+        }
+        v
+    }
+
+    async fn index(net: &Netlink, name: &str) -> Option<u32> {
+        net.links()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == name)
+            .map(|l| l.index)
+    }
+
+    async fn up(net: &Netlink, index: u32) {
+        let update = LinkUpdate {
+            up: Some(true),
+            ..LinkUpdate::default()
+        };
+        net.update_link(index, &update).await.unwrap();
+    }
+
+    /// The counters now, by name.
+    fn counters(maps: &RelayMaps) -> Vec<u64> {
+        maps.counters().unwrap()
+    }
+
+    fn delta(before: &[u64], after: &[u64], c: Counter) -> u64 {
+        after[c as usize] - before[c as usize]
+    }
+
+    /// B3 and B4 pass the verifier of the running kernel in both variants
+    /// (the direct one with `CAP_PERFMON` where it needs it), with only
+    /// the capabilities of the service.
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn the_kernel_takes_the_relay_s_own_programs() {
+        if !relay_kernel() {
+            eprintln!("the relay needs 6.12 or later: the test skipped");
+            return;
+        }
+        let maps = restricted(RelayMaps::create).unwrap();
+        let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
+        for access in Access::ALL {
+            for (what, mut insns) in [
+                ("inject", inject_program(access)),
+                ("assign", assign_program(access, LISTEN_PORT)),
+            ] {
+                set_maps(
+                    &mut insns,
+                    &[
+                        (MAP_RL_INJ, maps.fds().inj.as_raw_fd()),
+                        (MAP_RL_CNT, maps.fds().cnt.as_raw_fd()),
+                    ],
+                );
+                let load = || crate::sys::bpf::load(&insns, "test_relay");
+                let got = if access == Access::Direct && !direct_without {
+                    restricted_perfmon(load)
+                } else {
+                    restricted(load)
+                };
+                if let Err(e) = got {
+                    panic!("{what} {access:?}: {e}");
+                }
+            }
+        }
+    }
+
+    /// A bridge with a trunk port (`wlrt0`, VLANs 20 and 30 tagged) and a
+    /// port as a tunnel's (`wlrx0`, the same; B1 with the hash of the flows
+    /// on its way out, B2 and an MSS clamping to 1200 on its way in), the
+    /// relay's namespace with the veth of VLAN 20 (B3, B4, the listener),
+    /// all made by the product's code with only the capabilities of the
+    /// service (the namespace before, with `CAP_SYS_ADMIN`, as the daemon
+    /// makes it). A device's SYN through the trunk port does not go into
+    /// the tunnel: the listener takes it, and the SYN-ACK goes back to the
+    /// device in VLAN 20, from the server's MAC, with the listener's MSS
+    /// (B2 skips the clamping); the SYN again gets a SYN-ACK again (no
+    /// second split); the ACK and the data of both ways go between device
+    /// and relay only. A SYN with a TTL below 32, one that asks for a Fast
+    /// Open cookie, an ACK of no flow of the relay, UDP, a SYN of a VLAN
+    /// without a veth and one while the peer is not ready all go into the
+    /// tunnel as they were. The server's side of a split (the daemon's
+    /// entries, an onward socket as the device): its SYN leaves through
+    /// the trunk port as the device's, and the server's SYN-ACK comes back
+    /// to the socket, which connects.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_SYS_ADMIN"]
+    fn a_device_s_connection_ends_in_the_relay_and_the_rest_passes() {
+        if !relay_kernel() {
+            eprintln!("the relay needs 6.12 or later: the test skipped");
+            return;
+        }
+        let ns = RelayNs::spawn().expect("the relay's namespace (CAP_SYS_ADMIN)");
+        if !ns.notes().is_empty() {
+            eprintln!("settings of the namespace not made: {:?}", ns.notes());
+        }
+        let ns = &ns;
+        restricted_async(|| async move {
+            let net = Netlink::connect().unwrap();
+            let inner = ns.netlink(tokio::runtime::Handle::current()).unwrap();
+            for name in ["wlrt0", "wlrx0", "wlrbr", "wlr0"] {
+                if let Some(i) = index(&net, name).await {
+                    let _ = net.delete_link(i).await;
+                }
+            }
+            net.create_veth("wlrt0", "wlrt1", [2, 0, 0, 0, 0x0e, 0x10])
+                .await
+                .unwrap();
+            net.create_veth("wlrx0", "wlrx1", [2, 0, 0, 0, 0x0e, 0x11])
+                .await
+                .unwrap();
+            let options = BridgeOptions {
+                vlan_filtering: true,
+                stp: false,
+                default_pvid: 0,
+                nf_call: false,
+                vlan_stats: false,
+            };
+            net.create_bridge("wlrbr", &options).await.unwrap();
+            let br = index(&net, "wlrbr").await.unwrap();
+            let [t0, t1, x0, x1] = [
+                index(&net, "wlrt0").await.unwrap(),
+                index(&net, "wlrt1").await.unwrap(),
+                index(&net, "wlrx0").await.unwrap(),
+                index(&net, "wlrx1").await.unwrap(),
+            ];
+            for port in [t0, x0] {
+                let update = LinkUpdate {
+                    master: Some(Some(br)),
+                    ..LinkUpdate::default()
+                };
+                net.update_link(port, &update).await.unwrap();
+                net.add_vlans(
+                    port,
+                    false,
+                    &[(VID, VlanFlags::TAGGED), (VID_OTHER, VlanFlags::TAGGED)],
+                )
+                .await
+                .unwrap();
+            }
+            for link in [t0, t1, x0, x1, br] {
+                up(&net, link).await;
+            }
+
+            // B1 and B2 on the tunnel's port, as the daemon puts them there.
+            net.add_clsact(x0).await.unwrap();
+            let out = HookSpec {
+                relay: Some(RelayHook::Divert(RelayDivert {
+                    net: br,
+                    peer: PEER,
+                    trunks: vec![t0],
+                    ports: None,
+                })),
+                flow_hash: true,
+                ..HookSpec::new(Direction::Egress)
+            };
+            net.set_hook(x0, &out).await.unwrap();
+            let into = HookSpec {
+                relay: Some(RelayHook::Skip),
+                mss: Some(Mss { v4: 1200, v6: 1180 }),
+                ..HookSpec::new(Direction::Ingress)
+            };
+            net.set_hook(x0, &into).await.unwrap();
+
+            // The relay's side.
+            let maps = kernel_maps().unwrap();
+            relay_net::prepare(&inner).await.unwrap();
+            let v = relay_net::add_veth(&net, &inner, ns, 0, 1500)
+                .await
+                .unwrap();
+            maps.set_veth(
+                VethKey { net: br, vlan: VID },
+                VethValue {
+                    wlr: v.wlr,
+                    rv_mac: v.rv_mac,
+                },
+            )
+            .unwrap();
+            maps.set_ready(PEER, now_ns() + 600_000_000_000).unwrap();
+            let inject = load_inject(&maps).unwrap();
+            let assign = load_assign(&maps, LISTEN_PORT).unwrap();
+            let _b3 = relay_net::attach_inject(v.wlr, inject.as_fd()).unwrap();
+            let _b4 = relay_net::attach_assign(ns, v.rv, &assign).unwrap();
+            let listener = relay_net::listen(ns, 0).unwrap();
+            let before = counters(&maps);
+
+            let dev = socket(t1);
+            let tun = socket(x1);
+            let at = |ip: Ipv4Addr, port: u16| SocketAddrV4::new(ip, port);
+            // UDP goes into the tunnel as it was (and the bridge forwards).
+            let udp = udp_frame(VID, at(DEV, 5353), at(SRV, 9));
+            let mut through = false;
+            for _ in 0..20 {
+                send(&dev, &udp);
+                if received(&tun).contains(&udp) {
+                    through = true;
+                    break;
+                }
+            }
+            assert!(through, "UDP through the bridge into the tunnel, untouched");
+
+            // A device's SYN: the relay's SYN-ACK, nothing into the tunnel.
+            let (d, s) = (at(DEV, 40000), at(SRV, 8080));
+            let syn = Seg {
+                vid: VID,
+                dst_mac: S_MAC,
+                src_mac: D_MAC,
+                from: d,
+                to: s,
+                flags: SYN_F,
+                seq: 1000,
+                ack: 0,
+                ttl: 64,
+                opts: SYN_OPTS.to_vec(),
+                data: Vec::new(),
+            };
+            send(&dev, &frame(&syn));
+            let back = received(&dev);
+            let synacks = segs(&back, s, d);
+            assert_eq!(synacks.len(), 1, "one SYN-ACK: {synacks:?}");
+            let (synack, mss) = &synacks[0];
+            assert_eq!(synack.flags, SYN_F | ACK_F);
+            assert_eq!(synack.ack, 1001);
+            assert_eq!(synack.vid, VID, "the device's VLAN");
+            assert_eq!(
+                (synack.dst_mac, synack.src_mac),
+                (D_MAC, S_MAC),
+                "to the device from the server's MAC"
+            );
+            assert_eq!(*mss, Some(1460), "the listener's MSS, not clamped");
+            let in_tunnel = received(&tun);
+            assert!(
+                segs(&in_tunnel, d, s).is_empty(),
+                "the SYN is not in the tunnel"
+            );
+            let now = counters(&maps);
+            assert_eq!(delta(&before, &now, Counter::Split), 1, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::AssignOk), 1, "{now:?}");
+            assert!(
+                maps.div_of(&DivKey {
+                    net: br,
+                    vlan: VID,
+                    flow: Flow {
+                        saddr: DEV,
+                        daddr: SRV,
+                        sport: 40000,
+                        dport: 8080
+                    }
+                })
+                .unwrap()
+                .is_some_and(|e| e.wlr == v.wlr && e.vx == x0 && e.rv_mac == v.rv_mac)
+            );
+            let reply = maps
+                .inj_of(&InjKey {
+                    wlr: v.wlr,
+                    flow: Flow {
+                        saddr: SRV,
+                        daddr: DEV,
+                        sport: 8080,
+                        dport: 40000,
+                    },
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (reply.peer, reply.vlan, reply.dst, reply.src, reply.vx),
+                (PEER, VID, D_MAC, S_MAC, x0)
+            );
+
+            // The SYN again: the SYN-ACK again, no second split.
+            send(&dev, &frame(&syn));
+            let again = segs(&received(&dev), s, d);
+            assert!(
+                again
+                    .iter()
+                    .any(|(a, _)| a.flags == SYN_F | ACK_F && a.seq == synack.seq),
+                "a SYN-ACK for the SYN again: {again:?}"
+            );
+            let now = counters(&maps);
+            assert_eq!(delta(&before, &now, Counter::Split), 1, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::SynDup), 0, "{now:?}");
+
+            // The ACK: the connection.
+            let ack = Seg {
+                flags: ACK_F,
+                seq: 1001,
+                ack: synack.seq.wrapping_add(1),
+                opts: Vec::new(),
+                ..syn.clone()
+            };
+            send(&dev, &frame(&ack));
+            let conn = accept(&listener).expect("the relay accepts the device's connection");
+            assert_eq!(address(&conn, false), s, "as the server");
+            assert_eq!(address(&conn, true), d, "from the device");
+
+            // Data both ways, none of it in the tunnel.
+            let data = Seg {
+                flags: ACK_F | PSH_F,
+                data: b"hello".to_vec(),
+                ..ack.clone()
+            };
+            send(&dev, &frame(&data));
+            assert_eq!(read_some(&conn), b"hello");
+            write_all(&conn, b"world");
+            let mut got = Vec::new();
+            let start = Instant::now();
+            while got.is_empty() && start.elapsed() < Duration::from_secs(3) {
+                got = segs(&received(&dev), s, d)
+                    .into_iter()
+                    .filter(|(a, _)| !a.data.is_empty())
+                    .collect();
+            }
+            assert_eq!(got.len(), 1, "the relay's data to the device: {got:?}");
+            assert_eq!(got[0].0.data, b"world");
+            assert_eq!(
+                (got[0].0.vid, got[0].0.dst_mac, got[0].0.src_mac),
+                (VID, D_MAC, S_MAC)
+            );
+            let in_tunnel = received(&tun);
+            assert!(
+                segs(&in_tunnel, d, s).is_empty() && segs(&in_tunnel, s, d).is_empty(),
+                "nothing of the connection in the tunnel"
+            );
+
+            // The rest passes into the tunnel as it was.
+            let other = |sport: u16, f: &dyn Fn(&mut Seg)| {
+                let mut seg = Seg {
+                    from: at(DEV, sport),
+                    ..syn.clone()
+                };
+                f(&mut seg);
+                frame(&seg)
+            };
+            let before_rest = counters(&maps);
+            let rest = [
+                ("a TTL below 32", other(40001, &|s| s.ttl = 16)),
+                (
+                    "a Fast Open cookie",
+                    other(40002, &|s| s.opts = TFO_OPTS.to_vec()),
+                ),
+                (
+                    "an ACK of no flow",
+                    other(40003, &|s| {
+                        s.flags = ACK_F;
+                        s.ack = 77;
+                        s.opts = Vec::new();
+                    }),
+                ),
+                (
+                    "a VLAN without a veth",
+                    other(40004, &|s| s.vid = VID_OTHER),
+                ),
+            ];
+            for (what, f) in &rest {
+                send(&dev, f);
+                assert!(
+                    received(&tun).contains(f),
+                    "{what}: into the tunnel as it was"
+                );
+            }
+            maps.clear_ready(PEER).unwrap();
+            let unready = other(40005, &|_| {});
+            send(&dev, &unready);
+            assert!(
+                received(&tun).contains(&unready),
+                "a SYN while the peer is not ready: into the tunnel as it was"
+            );
+            maps.set_ready(PEER, now_ns() + 600_000_000_000).unwrap();
+            let now = counters(&maps);
+            assert_eq!(delta(&before_rest, &now, Counter::NoVeth), 1, "{now:?}");
+            assert_eq!(delta(&before_rest, &now, Counter::NotReady), 1, "{now:?}");
+            assert_eq!(delta(&before_rest, &now, Counter::Split), 0, "{now:?}");
+
+            // The server's side: the daemon's entries, the onward socket.
+            let (d2, s2) = (at(DEV2, 40100), at(SRV2, 8080));
+            let t = now_ns();
+            maps.add_flow(
+                (
+                    &DivKey {
+                        net: br,
+                        vlan: VID,
+                        flow: Flow {
+                            saddr: SRV2,
+                            daddr: DEV2,
+                            sport: 8080,
+                            dport: 40100,
+                        },
+                    },
+                    &DivValue {
+                        wlr: v.wlr,
+                        rv_mac: v.rv_mac,
+                        vx: x0,
+                        t,
+                    },
+                ),
+                (
+                    &InjKey {
+                        wlr: v.wlr,
+                        flow: Flow {
+                            saddr: DEV2,
+                            daddr: SRV2,
+                            sport: 40100,
+                            dport: 8080,
+                        },
+                    },
+                    &InjValue {
+                        peer: PEER,
+                        vlan: VID,
+                        dst: S2_MAC,
+                        src: D2_MAC,
+                        vx: x0,
+                        t,
+                    },
+                ),
+            )
+            .unwrap();
+            let onward = relay_net::onward_socket(ns, 0, d2).unwrap();
+            connect_start(&onward, s2);
+            let out = segs(&received(&dev), d2, s2);
+            assert_eq!(out.len(), 1, "the onward SYN at the server: {out:?}");
+            let (osyn, _) = &out[0];
+            assert_eq!(osyn.flags, SYN_F);
+            assert_eq!(
+                (osyn.vid, osyn.dst_mac, osyn.src_mac),
+                (VID, S2_MAC, D2_MAC),
+                "in the VLAN, to the server, as the device"
+            );
+            let synack2 = Seg {
+                vid: VID,
+                dst_mac: D2_MAC,
+                src_mac: S2_MAC,
+                from: s2,
+                to: d2,
+                flags: SYN_F | ACK_F,
+                seq: 5000,
+                ack: osyn.seq.wrapping_add(1),
+                ttl: 64,
+                opts: vec![2, 4, 5, 0xb4],
+                data: Vec::new(),
+            };
+            send(&dev, &frame(&synack2));
+            assert!(wait(&onward, libc::POLLOUT), "the onward socket connects");
+            assert_eq!(so_error(&onward), 0, "the onward socket connects");
+            let acks = segs(&received(&dev), d2, s2);
+            assert!(
+                acks.iter()
+                    .any(|(a, _)| a.flags & ACK_F != 0 && a.ack == 5001),
+                "its ACK at the server: {acks:?}"
+            );
+            assert!(
+                segs(&received(&tun), s2, d2).is_empty(),
+                "the server's SYN-ACK is not in the tunnel"
+            );
+
+            let now = counters(&maps);
+            eprintln!(
+                "counters: {}",
+                Counter::ALL
+                    .iter()
+                    .map(|c| format!("{} {}", c.name(), delta(&before, &now, *c)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            assert_eq!(delta(&before, &now, Counter::InjMiss), 0, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::OtherVx), 0, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::AssignMiss), 0, "{now:?}");
+
+            drop((conn, onward, listener));
+            relay_net::remove_veth(&net, v.wlr, Some(&inner), 0).await;
+            for link in [br, t0, x0] {
+                net.delete_link(link).await.unwrap();
+            }
+        });
+    }
+}

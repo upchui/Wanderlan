@@ -161,6 +161,11 @@ pub struct HookSpec {
     /// device of the hold (incoming frames of a network's WireGuard device
     /// and of its lane devices).
     pub reseq: Option<Reseq>,
+    /// The lane relay's interception (an experiment, [`super::relay_hook`]):
+    /// first in a tunnel's program, outgoing the flows into the relay and
+    /// the devices' SYNs it splits (B1), incoming its replies past the
+    /// other blocks (B2). `None`: no code of it at all.
+    pub relay: Option<super::relay_hook::RelayHook>,
 }
 
 /// The resequencing of the striped lanes of a network
@@ -705,6 +710,7 @@ impl HookSpec {
             to_base_keep: None,
             lanes: None,
             reseq: None,
+            relay: None,
         }
     }
 
@@ -740,6 +746,7 @@ impl HookSpec {
             && self.steer.as_ref().is_none_or(|s| s.peers.is_empty())
             && self.to_base.is_none()
             && self.reseq.is_none()
+            && self.relay.is_none()
             && self
                 .lanes
                 .as_ref()
@@ -908,6 +915,9 @@ impl HookSpec {
             if let Some((first, last)) = self.to_base_keep {
                 rest.push(format!("keep={first}-{last}"));
             }
+        }
+        if let Some(relay) = &self.relay {
+            rest.push(relay.token());
         }
         if let Some(lanes) = &self.lanes {
             if !lanes.serve.is_empty() {
@@ -1154,6 +1164,9 @@ impl HookSpec {
                     "but TCP of the ports {first} to {last} (the legs of the lane relay, an experiment), which stays on the lane"
                 ));
             }
+        }
+        if let Some(relay) = &self.relay {
+            parts.push(relay.describe());
         }
         if let Some(lanes) = &self.lanes {
             for s in &lanes.serve {

@@ -40,6 +40,8 @@ pub mod pacer;
 pub mod pacer_fq;
 pub mod prio;
 pub mod rehash;
+pub mod relay_hook;
+pub mod relay_net;
 pub mod shape;
 pub mod speed;
 pub mod split;

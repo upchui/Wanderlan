@@ -4,10 +4,16 @@
 # lanes; both run the relay with one warm leg each way. Each leg is one
 # MPTCP connection with exactly one subflow per lane: the first to port
 # 51824 over wlgx, the joins of the lane client (natc1) to 51825 over wlgx1
-# and 51826 over wlgx2; site2's joins are refused at natc1. Without the
-# variable nothing of it is there, and the box with it does not relay to
-# one without. (After 10; natc1 leaves site2 again at the end. Skipped on
-# a kernel without MPTCP.)
+# and 51826 over wlgx2; site2's joins are refused at natc1. Its second
+# stage, the interception: both boxes have the relay's namespace (the
+# daemons start with every capability, as the drop-in grants
+# CAP_SYS_ADMIN), a veth per VLAN of the tunnel, and the programs of the
+# tunnel between them split into it (B1 out, B2 in), not those of site2's
+# tunnel to site1; until the next stage serves, nothing is split and the
+# devices' TCP goes through the tunnel as before. Without the variable
+# nothing of it is there, and the box with it does not relay to one
+# without. (After 10; natc1 leaves site2 again at the end. Skipped on a
+# kernel without MPTCP.)
 
 relay_peer96() { # relay_peer96 <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"
@@ -60,8 +66,8 @@ fi
 limits_natc1=$(x natc1 "ip mptcp limits show")
 limits_site2=$(x site2 "ip mptcp limits show")
 relay_env="WANDERLAN_LANE_RELAY=1 WANDERLAN_LANE_RELAY_POOL=1"
-x natc1 "$relay_env wl-daemon restart"
-x site2 "$relay_env wl-daemon restart"
+xp natc1 "$relay_env wl-daemon restart"
+xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs" x natc1 "wanderlan status --json"
 wait_for 30 "site2: the daemon runs" x site2 "wanderlan status --json"
 for s in natc1 site2; do
@@ -102,7 +108,8 @@ for s in natc1 site2; do
   check "$s: every lane table is unreachable but for the relay's peers" \
     x "$s" "for t in 1464270848 1464270849 1464270850 1464270851; do ip route show table \$t | grep -q '^unreachable 240.0.0.0/5' || exit 1; done"
 done
-check "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1420" \
+# (The relay's tick after the lanes take flows routes them: within a second.)
+wait_for 30 "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1420" \
   x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*src $n1 .*mtu 1420'"
 check "natc1: the join guard refuses site2's joins (natc1 is the lane client)" \
   x natc1 "nft list chain ip wanderlan relay-in | grep -q 'ip saddr $s2 tcp dport 51825-51827'"
@@ -113,13 +120,12 @@ want=$'51824 51825 51826 in\n51824 51825 51826 out'
 wait_eq 90 "natc1: one leg each way, each one MPTCP connection with a subflow to 51824, 51825 and 51826" \
   "$want" relay_legs96 natc1
 wait_eq 30 "site2: the same legs" "$want" relay_legs96 site2
-for box in natc1 site2; do
-  own=$n1 peer=$s2
-  [ "$box" = site2 ] && own=$s2 peer=$n1
-  # The lane client's joins go to the server's ports, the server answers
-  # from them.
+# relay_devs96 <box> <own> <peer>: the devices the subflows of lanes 1 and
+# 2 leave by, then those of the first ones (out and in). The lane client's
+# joins go to the server's ports, the server answers from them.
+relay_devs96() {
+  local box=$1 own=$2 peer=$3 dir got="" port
   if [ "$box" = natc1 ]; then dir=dport; else dir=sport; fi
-  got=""
   for port in 51825 51826; do
     if [ "$dir" = dport ]; then
       got+="$(relay_dev96 "$box" "$own" "$peer" 40000 "$port") "
@@ -127,9 +133,13 @@ for box in natc1 site2; do
       got+="$(relay_dev96 "$box" "$own" "$peer" "$port" 40000) "
     fi
   done
-  got+="$(relay_dev96 "$box" "$own" "$peer" 40000 51824) $(relay_dev96 "$box" "$own" "$peer" 51824 40000)"
-  check "$box: the subflows of lanes 1 and 2 leave by wlgx1 and wlgx2, the first ones by wlgx ($got)" \
-    test "$got" = "wlgx1 wlgx2 wlgx wlgx"
+  echo "$got$(relay_dev96 "$box" "$own" "$peer" 40000 51824) $(relay_dev96 "$box" "$own" "$peer" 51824 40000)"
+}
+for box in natc1 site2; do
+  own=$n1 peer=$s2
+  [ "$box" = site2 ] && own=$s2 peer=$n1
+  wait_eq 30 "$box: the subflows of lanes 1 and 2 leave by wlgx1 and wlgx2, the first ones by wlgx" \
+    "wlgx1 wlgx2 wlgx wlgx" relay_devs96 "$box" "$own" "$peer"
 done
 wait_for 30 "natc1: site2 is ready for the relay" \
   x natc1 "grep -q 'Lane relay: $s2 is ready' /var/log/wanderland.log"
@@ -140,6 +150,29 @@ client_vlan c-site1 20 10.20.0.1/24
 expect_ping c-site2 10.20.0.1 "VLAN 20: site2's other tunnel (to site1) carries on"
 check "site2 opened no leg to site1 (no lanes there)" \
   test "$(relay_legs96 site2 | grep -c .)" = 2
+
+begin "Lane relay: the interception (its namespace, veths and programs)"
+
+for s in natc1 site2; do
+  check "$s: the relay intercepts (its namespace, maps and programs are there)" \
+    x "$s" "grep -q 'Lane relay: intercepts the new TCP connections' /var/log/wanderland.log"
+  wait_for 30 "$s: a veth of the relay for VLAN 20" \
+    x "$s" "grep -q 'for VLAN 20 of bridge' /var/log/wanderland.log"
+  check "$s: the relay's veths (wlr*) are here, their far ends (rv*) are not" \
+    x "$s" "ip -o link show | grep -q ' wlr[0-9]*@' && ! ip -o link show | grep -q ' rv[0-9]*@'"
+done
+relay_hooked96() { # relay_hooked96 <box> <peer site> <peer's inner address>
+  x "$1" "t=\$(tun $2); wl-hooks \$t egress | grep -q ' relay=$3' && wl-hooks \$t ingress | grep -qE ' relay( |\$)'"
+}
+wait_for 30 "natc1: the programs of its tunnel to site2 split into the relay (out) and let its replies pass (in)" \
+  relay_hooked96 natc1 site2 "$s2"
+wait_for 30 "site2: those of its tunnel to natc1 too" relay_hooked96 site2 natc1 "$n1"
+check "site2: those of its tunnel to site1 (no relay there) have none of it" \
+  x site2 "t=\$(tun site1); ! wl-hooks \$t egress | grep -q relay && ! wl-hooks \$t ingress | grep -q relay"
+x c-site2 "rm -f /tmp/relay96.txt; (timeout 30 nc -l 5096 > /tmp/relay96.txt) >/dev/null 2>&1 & sleep 1"
+check "VLAN 20: a TCP connection of natc1's client to site2's goes through (nothing split yet)" \
+  x c-natc1 "echo relay96 | timeout 10 nc -N 10.20.0.2 5096"
+wait_for 10 "VLAN 20: site2's client got its data" x c-site2 "grep -q relay96 /tmp/relay96.txt"
 
 begin "Lane relay: off without the variable, nothing relayed to a box without it"
 
@@ -155,6 +188,10 @@ check "natc1: no chains of the relay" x natc1 "! nft list ruleset | grep -q 'rel
 check "natc1: no record of the relay" x natc1 "! test -e /var/lib/wanderlan/relay.json"
 check "natc1: the relay did not start" \
   test "$(relay_log96 natc1 'WANDERLAN_LANE_RELAY: an experiment')" = 1
+check "natc1: no veths of the relay" x natc1 "! ip -o link show | grep -q ' wlr[0-9]*@'"
+check "natc1: no pins of the relay's maps" x natc1 "! test -e /sys/fs/bpf/wanderlan/relay"
+check "natc1: the programs of its tunnel to site2 split nothing" \
+  x natc1 "t=\$(tun site2); ! wl-hooks \$t egress | grep -q relay && ! wl-hooks \$t ingress | grep -q relay"
 wait_eq 90 "site2: no legs to natc1 any more" "" relay_legs96 site2
 wait_for 90 "site2: natc1 does not answer its legs, nothing is relayed to it" \
   eval "[ \"\$(relay_log96 site2 'Lane relay: no leg to $n1')\" -gt \"${fails:-0}\" ]"
@@ -164,6 +201,7 @@ wait_eq 60 "site2: no MPTCP endpoints" 0 eval "x site2 'ip mptcp endpoint show |
 check "site2: the limits are back ($limits_site2)" test "$(x site2 'ip mptcp limits show')" = "$limits_site2"
 check "site2: no rules by TCP port" test "$(relay_rules96 site2)" = 0
 check "site2: no chains of the relay" x site2 "! nft list ruleset | grep -q 'relay-'"
+check "site2: no veths of the relay" x site2 "! ip -o link show | grep -q ' wlr[0-9]*@'"
 
 xq natc1 "wanderlan reset --yes"
 check "site2 removes natc1" x site2 "wanderlan site remove natc1 --confirm"

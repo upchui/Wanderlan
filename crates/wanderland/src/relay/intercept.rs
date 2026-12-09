@@ -1,0 +1,471 @@
+//! The relay's interception (its second stage,
+//! [`wanderlan_core::sys::relay_hook`]): the devices' new TCP connections
+//! through a tunnel with lanes end in the relay's network namespace
+//! ([`wanderlan_core::sys::relay_net`]) on this box.
+//!
+//! - At the start ([`Intercept::start`]): the namespace the daemon made at
+//!   its very start, the ports of [`relay::PORTS_ENV`], the maps (pinned
+//!   below `/sys/fs/bpf/wanderlan/relay/`), the programs of the veths (B3)
+//!   and of the namespace (B4). Anything missing: no interception (the
+//!   legs run all the same), with the reason in the log.
+//! - Every tick ([`Intercept::tick`]): one veth pair, B3, B4 and a listener
+//!   per network VLAN of the bridges of the tunnels with lanes (at most
+//!   [`relay::VETHS_MAX`]); the peers whose legs were ready once (and that
+//!   are still there) get B1 and B2 into the programs of their tunnels
+//!   ([`relay::set_hooked`], the reconcile puts them there); the peers the
+//!   next stage serves ([`Shared::set_serving`]) and whose legs are ready
+//!   are ready in [`relay_hook::READY_MAP`] for [`READY_FOR`] (only then
+//!   does B1 split a SYN: until the next stage serves, none is split);
+//!   entries of flows nobody holds go after [`SWEEP_AGE`]; the counters go
+//!   to the log when they changed.
+//! - At the stop ([`Intercept::stop`]): nothing split any more, the veths
+//!   and the pins gone; the cleanup after a run removes what is left
+//!   ([`cleanup`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use std::os::fd::{AsFd as _, OwnedFd};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::time::Instant;
+use tracing::{info, warn};
+use wanderlan_core::relay::{self, LISTEN_PORT, VETHS_MAX};
+use wanderlan_core::sys::netlink::Netlink;
+use wanderlan_core::sys::relay_hook::{
+    self, Counter, Flow, InjKey, RelayMaps, VethKey, VethValue, now_ns,
+};
+use wanderlan_core::sys::relay_net::{self, RelayNs};
+
+use super::NetInput;
+
+/// How long a peer stays ready for new splits after a tick saw it so (the
+/// task ticks every second; a daemon that stalls stops splitting).
+pub const READY_FOR: Duration = Duration::from_millis(2500);
+/// How often the entries of the flows are swept and the counters logged.
+const SWEEP_EVERY: Duration = Duration::from_secs(10);
+/// The age from which an entry nobody holds goes.
+const SWEEP_AGE: Duration = Duration::from_secs(30);
+/// How long a network VLAN whose veth failed waits for the next try.
+const RETRY: Duration = Duration::from_secs(60);
+
+/// A network segment of the relay: a bridge (by index) with its MTU and
+/// the network VLANs its tunnels with lanes carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub mtu: u32,
+    pub vlans: BTreeSet<u16>,
+}
+
+/// The listeners by (bridge, network VLAN), with the number of the veth.
+pub type Listeners = BTreeMap<(u32, u16), (u8, Arc<OwnedFd>)>;
+
+/// What the next stage shares with the interception.
+#[derive(Debug, Default)]
+pub struct Shared {
+    /// The peers whose splits it serves.
+    serving: Mutex<BTreeSet<Ipv4Addr>>,
+    /// The flows it holds (either way): their entries stay.
+    held: Mutex<BTreeSet<Flow>>,
+    /// The listeners by (bridge, network VLAN), with the veth's number.
+    listeners: Mutex<Listeners>,
+}
+
+#[allow(dead_code)] // (The next stage relays.)
+impl Shared {
+    /// The peers whose splits the next stage serves (B1 splits a SYN to a
+    /// peer only while it is among them and its legs are ready).
+    pub fn set_serving(&self, peers: BTreeSet<Ipv4Addr>) {
+        *self.serving.lock().unwrap_or_else(PoisonError::into_inner) = peers;
+    }
+
+    /// A flow the next stage relays (its entries stay until [`Self::release`]).
+    pub fn hold(&self, flow: Flow) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(flow);
+    }
+
+    /// The flow ended.
+    pub fn release(&self, flow: &Flow) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(flow);
+    }
+
+    /// The listeners now: (bridge, network VLAN) → (veth, listener).
+    pub fn listeners(&self) -> Listeners {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn serving(&self) -> BTreeSet<Ipv4Addr> {
+        self.serving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn held(&self, flow: &Flow) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(flow)
+    }
+}
+
+/// A veth pair of the relay with its programs and listener.
+struct VethPair {
+    veth: relay_net::Veth,
+    mtu: u32,
+    /// The TCX links of B3 and B4 (they go with the pair).
+    _links: [OwnedFd; 2],
+}
+
+/// The interception of a run.
+pub struct Intercept {
+    ns: &'static RelayNs,
+    /// The netlink connection in the namespace.
+    inner: Netlink,
+    maps: Arc<RelayMaps>,
+    inject: OwnedFd,
+    assign: OwnedFd,
+    veths: BTreeMap<(u32, u16), VethPair>,
+    /// Network VLANs without a veth: more than [`VETHS_MAX`] (told once),
+    /// or it failed (when: tried again after [`RETRY`]).
+    told: BTreeMap<(u32, u16), Option<Instant>>,
+    /// The peers with B1 (their legs were ready once).
+    hooked: BTreeSet<Ipv4Addr>,
+    shared: Arc<Shared>,
+    swept: Instant,
+    counters: Vec<u64>,
+}
+
+impl Intercept {
+    /// The interception, or why there is none (`net` the box's netlink).
+    pub async fn start(net: &Netlink) -> Result<Self, String> {
+        let ns = match relay_net::started() {
+            Some(Ok(ns)) => ns,
+            Some(Err(e)) => return Err(format!("its network namespace: {e}")),
+            None => return Err("its network namespace was not made at the start".into()),
+        };
+        for note in ns.notes() {
+            warn!("Lane relay: a setting of its namespace is not made: {note}");
+        }
+        let ports = relay::ports(std::env::var(relay::PORTS_ENV).ok().as_deref())?;
+        relay::set_ports(ports.clone());
+        let maps = relay_hook::kernel_maps().map_err(|e| format!("its maps: {e}"))?;
+        let inject = relay_hook::load_inject(&maps)
+            .map_err(|e| format!("its program of the veths: {}", e.message))?;
+        let assign = relay_hook::load_assign(&maps, LISTEN_PORT)
+            .map_err(|e| format!("its program of the namespace: {}", e.message))?;
+        let inner = ns.netlink(tokio::runtime::Handle::current())?;
+        relay_net::prepare(&inner).await?;
+        // (Veths of a run without its stop or cleanup.)
+        let left = relay_net::remove_all(net).await;
+        if left > 0 {
+            info!("Lane relay: removed {left} veths of an earlier run");
+        }
+        info!(
+            "Lane relay: intercepts the new TCP connections of the trunk ports {} where the next stage serves (listeners at port {LISTEN_PORT} in its namespace)",
+            match &ports {
+                None => "to every port".to_string(),
+                Some(p) => format!(
+                    "to ports {}",
+                    p.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
+                ),
+            }
+        );
+        Ok(Self {
+            ns,
+            inner,
+            maps,
+            inject,
+            assign,
+            veths: BTreeMap::new(),
+            told: BTreeMap::new(),
+            hooked: BTreeSet::new(),
+            shared: Arc::default(),
+            swept: Instant::now(),
+            counters: vec![0; Counter::ALL.len()],
+        })
+    }
+
+    /// What the next stage shares with it.
+    #[allow(dead_code)] // (The next stage relays.)
+    pub fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
+    /// Its namespace (the next stage's onward sockets) and maps.
+    #[allow(dead_code)] // (The next stage relays.)
+    pub fn kernel(&self) -> (&'static RelayNs, Arc<RelayMaps>) {
+        (self.ns, self.maps.clone())
+    }
+
+    /// One tick (see the module): whether the peers with B1 changed.
+    pub async fn tick(
+        &mut self,
+        net: &Netlink,
+        input: Option<&NetInput>,
+        ready: impl Fn(Ipv4Addr) -> bool,
+    ) -> bool {
+        self.veths(net, input).await;
+        let peers: BTreeSet<Ipv4Addr> = input
+            .map(|i| i.peers.iter().map(|p| p.inner).collect())
+            .unwrap_or_default();
+        self.hooked.retain(|p| peers.contains(p));
+        self.hooked
+            .extend(peers.iter().copied().filter(|p| ready(*p)));
+        if self.veths.is_empty() {
+            self.hooked.clear();
+        }
+        let changed = relay::set_hooked(Some(self.hooked.clone()));
+        if changed {
+            info!(
+                "Lane relay: the tunnels to {} split the devices' new TCP connections where the relay serves",
+                if self.hooked.is_empty() {
+                    "no peer".to_string()
+                } else {
+                    self.hooked
+                        .iter()
+                        .map(Ipv4Addr::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+        }
+        self.readiness(&ready);
+        if self.swept.elapsed() >= SWEEP_EVERY {
+            self.swept = Instant::now();
+            self.sweep();
+            self.log_counters();
+        }
+        changed
+    }
+
+    /// The veths as the segments of `input` want them.
+    async fn veths(&mut self, net: &Netlink, input: Option<&NetInput>) {
+        let want: BTreeMap<(u32, u16), u32> = input
+            .map(|i| {
+                i.segments
+                    .iter()
+                    .flat_map(|(bridge, s)| s.vlans.iter().map(move |v| ((*bridge, *v), s.mtu)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let gone: Vec<(u32, u16)> = self
+            .veths
+            .iter()
+            .filter(|(key, pair)| want.get(key) != Some(&pair.mtu))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in gone {
+            if let Some(pair) = self.veths.remove(&key) {
+                self.remove(net, key, pair).await;
+            }
+        }
+        self.told.retain(|key, failed| {
+            want.contains_key(key) && failed.is_none_or(|at| at.elapsed() < RETRY)
+        });
+        for (key, mtu) in want {
+            if self.veths.contains_key(&key) || self.told.contains_key(&key) {
+                continue;
+            }
+            let taken: BTreeSet<u8> = self.veths.values().map(|p| p.veth.k).collect();
+            let Some(k) = (0..VETHS_MAX).find(|k| !taken.contains(k)) else {
+                warn!(
+                    "Lane relay: VLAN {} of bridge #{} gets no veth (it has {VETHS_MAX} already); its connections are not split",
+                    key.1, key.0
+                );
+                self.told.insert(key, None);
+                continue;
+            };
+            match self.add(net, key, mtu, k).await {
+                Ok(pair) => {
+                    self.veths.insert(key, pair);
+                }
+                Err(e) => {
+                    warn!(
+                        "Lane relay: no veth for VLAN {} of bridge #{}: {e}; its connections are not split",
+                        key.1, key.0
+                    );
+                    self.told.insert(key, Some(Instant::now()));
+                }
+            }
+        }
+    }
+
+    /// Makes the veth pair `k` of the network VLAN `key`: B3, B4, the
+    /// listener, its entry in the map of the veths.
+    async fn add(
+        &self,
+        net: &Netlink,
+        key: (u32, u16),
+        mtu: u32,
+        k: u8,
+    ) -> Result<VethPair, String> {
+        let veth = relay_net::add_veth(net, &self.inner, self.ns, k, mtu).await?;
+        let made = (|| {
+            let b3 = relay_net::attach_inject(veth.wlr, self.inject.as_fd())?;
+            let b4 = relay_net::attach_assign(self.ns, veth.rv, &self.assign)?;
+            let listener = relay_net::listen(self.ns, k)?;
+            self.maps.set_veth(
+                VethKey {
+                    net: key.0,
+                    vlan: key.1,
+                },
+                VethValue {
+                    wlr: veth.wlr,
+                    rv_mac: veth.rv_mac,
+                },
+            )?;
+            Ok::<_, String>((b3, b4, listener))
+        })();
+        match made {
+            Ok((b3, b4, listener)) => {
+                self.shared
+                    .listeners
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key, (k, Arc::new(listener)));
+                info!(
+                    "Lane relay: {} for VLAN {} of bridge #{} (MTU {mtu})",
+                    relay::wlr_name(k),
+                    key.1,
+                    key.0
+                );
+                Ok(VethPair {
+                    veth,
+                    mtu,
+                    _links: [b3, b4],
+                })
+            }
+            Err(e) => {
+                relay_net::remove_veth(net, veth.wlr, Some(&self.inner), k).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Removes the veth pair of `key` with its entries and listener.
+    async fn remove(&self, net: &Netlink, key: (u32, u16), pair: VethPair) {
+        let _ = self.maps.remove_veth(VethKey {
+            net: key.0,
+            vlan: key.1,
+        });
+        self.shared
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        self.forget_flows(|wlr| wlr == pair.veth.wlr);
+        let (wlr, k) = (pair.veth.wlr, pair.veth.k);
+        drop(pair);
+        relay_net::remove_veth(net, wlr, Some(&self.inner), k).await;
+        info!("Lane relay: {} removed", relay::wlr_name(k));
+    }
+
+    /// Removes the entries of the flows through the veths `of`.
+    fn forget_flows(&self, of: impl Fn(u32) -> bool) {
+        for (k, v) in self.maps.flows().unwrap_or_default() {
+            if of(v.wlr) {
+                let inj = InjKey {
+                    wlr: v.wlr,
+                    flow: k.flow.reversed(),
+                };
+                self.maps.remove_flow(&k, &inj);
+            }
+        }
+        for (k, _) in self.maps.replies().unwrap_or_default() {
+            if of(k.wlr) {
+                self.maps.remove_reply(&k);
+            }
+        }
+    }
+
+    /// The peers ready for new splits: those with B1 that the next stage
+    /// serves and whose legs are ready, for [`READY_FOR`]; the others not.
+    fn readiness(&self, ready: &impl Fn(Ipv4Addr) -> bool) {
+        let serving = self.shared.serving();
+        let now: BTreeSet<Ipv4Addr> = self
+            .hooked
+            .iter()
+            .copied()
+            .filter(|p| serving.contains(p) && ready(*p))
+            .collect();
+        let until = now_ns() + u64::try_from(READY_FOR.as_nanos()).unwrap_or(u64::MAX);
+        for peer in &now {
+            if let Err(e) = self.maps.set_ready(*peer, until) {
+                warn!("Lane relay: {peer} not ready for splits: {e}");
+            }
+        }
+        for (peer, _) in self.maps.ready_peers().unwrap_or_default() {
+            if !now.contains(&peer) {
+                let _ = self.maps.clear_ready(peer);
+            }
+        }
+    }
+
+    /// The entries older than [`SWEEP_AGE`] whose flows nobody holds go.
+    fn sweep(&self) {
+        let age = u64::try_from(SWEEP_AGE.as_nanos()).unwrap_or(u64::MAX);
+        let before = now_ns().saturating_sub(age);
+        match self.maps.sweep(before, |f| self.shared.held(f)) {
+            Ok(0) => {}
+            Ok(n) => info!("Lane relay: {n} entries of flows nobody relays removed"),
+            Err(e) => warn!("Lane relay: the entries of its flows not swept: {e}"),
+        }
+    }
+
+    /// The counters, where they changed since they were logged.
+    fn log_counters(&mut self) {
+        let Ok(now) = self.maps.counters() else {
+            return;
+        };
+        if now == self.counters {
+            return;
+        }
+        let text: Vec<String> = Counter::ALL
+            .iter()
+            .zip(&now)
+            .filter(|(_, n)| **n > 0)
+            .map(|(c, n)| format!("{} {n}", c.name()))
+            .collect();
+        info!("Lane relay: interception {}", text.join(", "));
+        self.counters = now;
+    }
+
+    /// At the stop: nothing split any more, the veths, their entries and
+    /// the pins gone.
+    pub async fn stop(&mut self, net: &Netlink) {
+        relay::set_hooked(None);
+        for (peer, _) in self.maps.ready_peers().unwrap_or_default() {
+            let _ = self.maps.clear_ready(peer);
+        }
+        self.forget_flows(|_| true);
+        let veths = std::mem::take(&mut self.veths);
+        for (key, pair) in veths {
+            self.remove(net, key, pair).await;
+        }
+        relay_net::remove_all(net).await;
+        relay_hook::remove_pins(&relay_hook::pin_dir());
+    }
+}
+
+/// The cleanup after a run (also without the switch: a run that had it):
+/// the relay's veths left in the box's namespace (their alias) and the
+/// pins of its maps. (Its namespace went with the process.)
+pub async fn cleanup(net: &Netlink) {
+    let n = relay_net::remove_all(net).await;
+    if n > 0 {
+        info!("Cleanup: removed {n} veths of the lane relay");
+    }
+    if relay_hook::remove_pins(&relay_hook::pin_dir()) {
+        info!("Cleanup: removed the pins of the lane relay's maps");
+    }
+}

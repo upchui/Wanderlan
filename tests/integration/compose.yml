@@ -65,6 +65,9 @@ services:
   natc1:
     <<: *common
     hostname: natc1
+    # The lane relay (case 96) makes its network namespace: a daemon started
+    # with every capability (xp) may, the others still may not.
+    security_opt: [seccomp=unconfined]
     environment:
       ROLE: site
       TRUNK_NET: "10.200.31."
@@ -175,6 +178,8 @@ services:
   site2:
     <<: *common
     hostname: site2
+    # As natc1 (the lane relay, case 96).
+    security_opt: [seccomp=unconfined]
     environment:
       ROLE: site
       TRUNK_NET: "10.200.2."

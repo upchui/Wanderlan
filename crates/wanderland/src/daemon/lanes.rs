@@ -545,7 +545,14 @@ impl Controller {
             again = true;
         }
         if let Some(relay) = &self.relay {
-            relay.feed(&self.network, self.relay_input(spec));
+            relay.feed(&self.network, self.relay_input(spec, links));
+            // The peers whose tunnels split into the relay changed: their
+            // programs (B1, B2) follow.
+            let hooks = relay.hooks();
+            if hooks != self.relay_hooks {
+                self.relay_hooks = hooks;
+                again = true;
+            }
         }
         if again {
             self.reconcile().await;
@@ -556,8 +563,31 @@ impl Controller {
     /// experiment): its inner address, its lane devices, its tunnels with
     /// lanes (the lanes live as the steering takes them, the MTU of the
     /// leg by the path to the peer).
-    fn relay_input(&self, spec: &WgSpec) -> Option<crate::relay::NetInput> {
+    fn relay_input(&self, spec: &WgSpec, links: &[LinkState]) -> Option<crate::relay::NetInput> {
         let cfg = self.config.as_ref()?;
+        // The bridges of the tunnels with lanes, with the VLANs they carry
+        // (the interception's veths).
+        let desired = self.derived().desired;
+        let mut segments: BTreeMap<u32, crate::relay::Segment> = BTreeMap::new();
+        for t in &spec.lane_tunnels {
+            let Some(tunnel) = desired
+                .as_ref()
+                .and_then(|d| d.tunnels.iter().find(|x| x.name == t.tunnel))
+            else {
+                continue;
+            };
+            let Some(bridge) = links.iter().find(|l| l.name == tunnel.bridge) else {
+                continue;
+            };
+            segments
+                .entry(bridge.index)
+                .or_insert_with(|| crate::relay::Segment {
+                    mtu: bridge.mtu,
+                    vlans: std::collections::BTreeSet::new(),
+                })
+                .vlans
+                .extend(tunnel.vlans.keys().copied());
+        }
         let mut devices: BTreeMap<u8, String> = spec
             .lanes
             .iter()
@@ -586,6 +616,7 @@ impl Controller {
             own: spec.address,
             devices,
             peers,
+            segments,
         })
     }
 

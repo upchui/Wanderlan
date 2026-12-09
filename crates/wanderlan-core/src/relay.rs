@@ -41,6 +41,9 @@ pub const NODELAY_ENV: &str = "WANDERLAN_LANE_RELAY_NODELAY";
 pub const PIPE_ENV: &str = "WANDERLAN_LANE_RELAY_PIPE";
 /// The warm legs per peer (default [`POOL_DEFAULT`], 1 to [`POOL_MAX`]).
 pub const POOL_ENV: &str = "WANDERLAN_LANE_RELAY_POOL";
+/// The destination ports of the devices' connections the relay takes
+/// ([`ports`]): a comma list, or `all` (the default).
+pub const PORTS_ENV: &str = "WANDERLAN_LANE_RELAY_PORTS";
 
 /// The TCP ports of the leg on a box's inner address, by lane: the
 /// daemon's listener (lane 0), the path manager's endpoints (lanes 1 to
@@ -91,6 +94,75 @@ pub const POOL_MAX: usize = 8;
 /// The congestion control of the legs (set on the MPTCP socket only: the
 /// kernel syncs it to every subflow).
 pub const LEG_CC: &str = "cubic";
+
+/// The mark of the frames the relay hands back to a tunnel's ingress
+/// ([`crate::sys::relay_hook`], B3): the program there (B2) clears it and
+/// lets them pass without its other blocks. Below 2^31, apart from the
+/// breakout's marks (`0x5742…` to `0x5746…`).
+pub const RELAY_MARK: u32 = 0x5747_0052;
+/// The port of the listeners in the relay's network namespace (one per
+/// network VLAN, each bound to its veth there): a device's SYN is handed
+/// to the listener of its VLAN whatever its destination port
+/// ([`crate::sys::relay_hook`], B4).
+pub const LISTEN_PORT: u16 = 51830;
+/// The veth pairs of the relay at most (one per VLAN of the network it
+/// serves): `wlr<k>` in the box's namespace, `rv<k>` in the relay's.
+pub const VETHS_MAX: u8 = 64;
+/// The alias of the relay's veth devices (not the owner's: the reconcile
+/// leaves them alone; the cleanup removes them by it).
+pub const VETH_ALIAS: &str = "wanderlan-relay";
+/// The routing table of the relay's network namespace that makes every
+/// address local for what comes in through an `rv<k>` (`local 0.0.0.0/0
+/// dev lo`), and the priority of the rule per `rv<k>` that leads there
+/// (`RULE_PREF + k`).
+pub const NS_TABLE: u32 = 100;
+/// See [`NS_TABLE`].
+pub const NS_RULE_PREF: u32 = 100;
+/// The TTL a device's SYN needs at least to be relayed.
+pub const TTL_MIN: u8 = 32;
+
+/// The name of the relay's veth device `k` in the box's namespace.
+pub fn wlr_name(k: u8) -> String {
+    format!("wlr{k}")
+}
+
+/// The name of its peer in the relay's namespace.
+pub fn rv_name(k: u8) -> String {
+    format!("rv{k}")
+}
+
+/// The MACs of the veth pair `k` (`wlr<k>`, `rv<k>`): locally
+/// administered, never seen outside the box (B3 writes the real ones).
+pub fn veth_macs(k: u8) -> ([u8; 6], [u8; 6]) {
+    (
+        [0x02, 0x77, 0x6c, 0x72, 0x01, k],
+        [0x02, 0x77, 0x6c, 0x72, 0x02, k],
+    )
+}
+
+/// The destination ports of [`PORTS_ENV`]: `None` for all (unset, empty or
+/// `all`), else the ports listed (sorted, without duplicates); a list with
+/// anything but ports from 1 to 65535 is an error.
+pub fn ports(value: Option<&str>) -> Result<Option<Vec<u16>>, String> {
+    let v = match value.map(str::trim) {
+        None | Some("" | "all") => return Ok(None),
+        Some(v) => v,
+    };
+    let mut out = BTreeSet::new();
+    for p in v.split(',').map(str::trim) {
+        match p.parse::<u16>() {
+            Ok(n) if n > 0 => {
+                out.insert(n);
+            }
+            _ => {
+                return Err(format!(
+                    "{PORTS_ENV}={v} is neither all nor a comma list of ports"
+                ));
+            }
+        }
+    }
+    Ok(Some(out.into_iter().collect()))
+}
 
 /// The routing table of lane `lane`.
 pub const fn table(lane: u8) -> u32 {
@@ -168,6 +240,47 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// networks make their programs.
 pub fn set_on() {
     ON.store(true, Ordering::SeqCst);
+}
+
+/// The destination ports the relay takes ([`ports`], read at its start).
+static TAKEN_PORTS: std::sync::OnceLock<Option<Vec<u16>>> = std::sync::OnceLock::new();
+
+/// Called by the daemon at the relay's start: the ports it takes
+/// ([`ports`]; `None`: all).
+pub fn set_ports(ports: Option<Vec<u16>>) {
+    let _ = TAKEN_PORTS.set(ports);
+}
+
+/// The destination ports the relay takes: `None` for all.
+pub fn taken_ports() -> Option<Vec<u16>> {
+    TAKEN_PORTS.get().cloned().flatten()
+}
+
+/// The peers (inner addresses) whose tunnels' programs intercept the
+/// devices' SYNs ([`crate::sys::relay_hook`]): those that answered the
+/// relay's hello; `None` while the relay intercepts nothing (off, or no
+/// relay namespace).
+static HOOKED: std::sync::Mutex<Option<BTreeSet<Ipv4Addr>>> = std::sync::Mutex::new(None);
+
+/// Sets the peers whose tunnels intercept: whether that changed them.
+pub fn set_hooked(peers: Option<BTreeSet<Ipv4Addr>>) -> bool {
+    let mut hooked = HOOKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *hooked == peers {
+        return false;
+    }
+    *hooked = peers;
+    true
+}
+
+/// The peers whose tunnels intercept ([`set_hooked`]); `None`: none at
+/// all, the programs are those of before the relay.
+pub fn hooked() -> Option<BTreeSet<Ipv4Addr>> {
+    HOOKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// The TCP ports (first, last) that a lane device's program keeps on the
@@ -766,6 +879,30 @@ mod tests {
         assert_eq!(pool(Some("1")), Ok(1));
         assert!(pool(Some("0")).is_err());
         assert!(pool(Some("9")).is_err());
+        assert_eq!(ports(None), Ok(None));
+        assert_eq!(ports(Some(" all ")), Ok(None));
+        assert_eq!(ports(Some("")), Ok(None));
+        assert_eq!(ports(Some("443, 80,443")), Ok(Some(vec![80, 443])));
+        assert!(ports(Some("80,http")).is_err());
+        assert!(ports(Some("0")).is_err());
+        assert!(ports(Some("70000")).is_err());
+    }
+
+    #[test]
+    fn the_interception_keeps_out_of_the_way_of_the_rest() {
+        // The mark: below 2^31 (an immediate of the programs) and none of
+        // the breakout's.
+        const { assert!(RELAY_MARK < 1 << 31) };
+        assert_ne!(
+            RELAY_MARK & crate::breakout::MARK_MASK,
+            crate::breakout::MARK_BASE
+        );
+        assert_eq!((wlr_name(3), rv_name(31)), ("wlr3".into(), "rv31".into()));
+        let (wlr, rv) = veth_macs(7);
+        assert_ne!(wlr, rv);
+        assert_eq!(wlr[0] & 3, 2, "locally administered, unicast");
+        assert!(!crate::desired::is_owner_alias(Some(VETH_ALIAS)));
+        assert!(!crate::topology::is_tunnel_name(&wlr_name(0)));
     }
 
     #[test]

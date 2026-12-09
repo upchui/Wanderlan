@@ -17,6 +17,23 @@
 //!   their hello, and a pool of warm legs to every peer that answered its
 //!   own ([`relay::pool`]); a peer with one is ready ([`Relay::ready`]).
 //!
+//! The second stage, the interception ([`intercept`]): the relay's network
+//! namespace, made at the very start of the daemon (it needs
+//! `CAP_SYS_ADMIN` once), a veth pair per network VLAN into it, and the
+//! programs that split a device's new TCP connection into it (the
+//! tunnel's B1 and B2, the veths' B3 and B4,
+//! [`wanderlan_core::sys::relay_hook`]). A box runs it with a drop-in of
+//! the service (`systemctl edit wanderland`):
+//!
+//! ```text
+//! [Service]
+//! Environment=WANDERLAN_LANE_RELAY=1
+//! CapabilityBoundingSet=CAP_SYS_ADMIN
+//! AmbientCapabilities=CAP_SYS_ADMIN
+//! RestrictNamespaces=no
+//! ProtectKernelTunables=no
+//! ```
+//!
 //! One network of the box relays (the first with lanes): the path
 //! manager's endpoints are the box's, every MPTCP connection announces
 //! them. The lanes tick of that network feeds it ([`Relay::feed`]); a task
@@ -24,6 +41,7 @@
 //! ([`Relay::stop`]); the cleanup after a run does where its record is
 //! ([`cleanup`]). Unset: nothing is made, nothing is read.
 
+mod intercept;
 pub mod leg;
 mod setup;
 mod sock;
@@ -31,7 +49,7 @@ mod sock;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -41,6 +59,8 @@ use tracing::{error, info, warn};
 use wanderlan_core::lanes::Role;
 use wanderlan_core::relay::{self, Nodelay};
 use wanderlan_core::sys::netlink::Netlink;
+
+pub use intercept::Segment;
 
 /// How often the task applies what the networks fed.
 pub const TICK: Duration = Duration::from_secs(1);
@@ -64,6 +84,8 @@ pub struct NetInput {
     pub devices: BTreeMap<u8, String>,
     /// The tunnels with lanes.
     pub peers: Vec<PeerInput>,
+    /// The bridges of those tunnels (by index), for the interception.
+    pub segments: BTreeMap<u32, Segment>,
 }
 
 /// A tunnel with lanes, as the relay needs it.
@@ -165,6 +187,11 @@ struct Inner {
     setup: tokio::sync::Mutex<setup::Setup>,
     /// The stop came: the task changes nothing any more.
     stopped: AtomicBool,
+    /// The interception, where it runs ([`intercept`]).
+    intercept: tokio::sync::Mutex<Option<intercept::Intercept>>,
+    /// How often the peers with B1 changed: a network whose tunnels have
+    /// lanes reconciles when it sees a new count.
+    hooks: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -260,6 +287,26 @@ impl Relay {
             .apply(&self.inner.net, &self.inner.record, input.as_ref())
             .await;
         self.inner.legs.tick(input.as_ref(), self.inner.settings);
+        drop(setup);
+        let mut intercept = self.inner.intercept.lock().await;
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(i) = intercept.as_mut() {
+            let legs = &self.inner.legs;
+            if i.tick(&self.inner.net, input.as_ref(), |p| legs.ready(p))
+                .await
+            {
+                self.inner.hooks.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// How often the peers whose tunnels split connections into the relay
+    /// changed (B1, [`wanderlan_core::relay::hooked`]): a network that sees
+    /// a new count reconciles.
+    pub fn hooks(&self) -> u64 {
+        self.inner.hooks.load(Ordering::SeqCst)
     }
 
     /// The peer (its inner address) has a warm leg: a device's connection
@@ -283,7 +330,11 @@ impl Relay {
         let mut setup = self.inner.setup.lock().await;
         self.inner.legs.tick(None, self.inner.settings);
         setup.remove(&self.inner.net, &self.inner.record).await;
-        info!("Lane relay: stopped, its endpoints, rules, routes and guards removed");
+        drop(setup);
+        if let Some(i) = self.inner.intercept.lock().await.as_mut() {
+            i.stop(&self.inner.net).await;
+        }
+        info!("Lane relay: stopped, its endpoints, rules, routes, guards, veths and pins removed");
     }
 }
 
@@ -316,6 +367,13 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         return None;
     }
     relay::set_on();
+    let intercept = match intercept::Intercept::start(net).await {
+        Ok(i) => Some(i),
+        Err(e) => {
+            error!("{env}=1: no interception ({e}); the relay's legs run all the same");
+            None
+        }
+    };
     warn!(
         "{env}: an experiment: TCP through the tunnels with lanes may ride one MPTCP connection over all lanes (legs at port {} of the inner address, lanes at {}-{}; Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
         relay::PORT_FIRST,
@@ -339,6 +397,8 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             legs: leg::Legs::new(),
             setup: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
+            intercept: tokio::sync::Mutex::new(intercept),
+            hooks: AtomicU64::new(0),
         }),
     })
 }
@@ -399,6 +459,7 @@ pub fn spawn(relay: Relay) -> JoinHandle<()> {
 /// the relay added goes (also without the variable: a run that had it).
 pub async fn cleanup(net: &Netlink, state_dir: &Path) {
     setup::cleanup(net, &state_dir.join(RECORD)).await;
+    intercept::cleanup(net).await;
 }
 
 #[cfg(test)]
@@ -418,6 +479,7 @@ mod tests {
                     mtu: 1420,
                 })
                 .collect(),
+            segments: BTreeMap::new(),
         }
     }
 

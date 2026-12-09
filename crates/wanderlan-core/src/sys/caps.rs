@@ -36,6 +36,7 @@ use crate::api::{BpfAccess, BpfWay};
 /// The numbers of the capabilities wanderlan uses.
 pub const CAP_NET_ADMIN: u32 = 12;
 pub const CAP_NET_RAW: u32 = 13;
+pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_PERFMON: u32 = 38;
 pub const CAP_BPF: u32 = 39;
 /// The capabilities of the service.
@@ -116,6 +117,24 @@ pub fn drop_perfmon() -> Result<(), String> {
         set(s)?;
     }
     Ok(())
+}
+
+/// Drops the capabilities `caps` from the sets of this thread for good
+/// (`CAP_SYS_ADMIN` after the lane relay made its network namespace).
+pub fn drop_caps(caps: u64) -> Result<(), String> {
+    let mut s = get()?;
+    if (s.effective | s.permitted | s.inheritable) & caps != 0 {
+        s.effective &= !caps;
+        s.permitted &= !caps;
+        s.inheritable &= !caps;
+        set(s)?;
+    }
+    Ok(())
+}
+
+/// Whether this thread has the capability `cap` in its effective set.
+pub fn has(cap: u32) -> bool {
+    get().is_ok_and(|s| s.effective & 1 << cap != 0)
 }
 
 /// Runs `f` in a thread of its own whose effective and permitted sets are

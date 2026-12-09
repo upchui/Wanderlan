@@ -120,7 +120,7 @@ use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
     breakout_hook, dhcp, ecn, flowhash, frag, lanes, learn, mss, nat, neigh, pace, prio, rehash,
-    split, storm, vlan, win,
+    relay_hook, split, storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -144,6 +144,21 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     if let Some(base) = spec.to_base {
         lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
         return a;
+    }
+    // The lane relay's interception comes first (an experiment): a frame
+    // it diverts or hands back meets no other block.
+    match &spec.relay {
+        Some(relay_hook::RelayHook::Divert(d)) if spec.direction == Direction::Egress => {
+            let next = a.label();
+            relay_hook::emit_divert(&mut a, spec.access, d, next, drop);
+            a.bind(next);
+        }
+        Some(relay_hook::RelayHook::Skip) if spec.direction == Direction::Ingress => {
+            let next = a.label();
+            relay_hook::emit_skip(&mut a, next);
+            a.bind(next);
+        }
+        _ => {}
     }
     if let Some(r) = &spec.reseq {
         let next = a.label();
@@ -308,6 +323,14 @@ pub fn uses_reseq(spec: &HookSpec) -> bool {
     spec.reseq.is_some()
 }
 
+/// True if the program for `spec` uses the maps of the lane relay
+/// ([`relay_hook::kernel_maps`]): it diverts into the relay (B1; B2 needs
+/// none).
+pub fn uses_relay(spec: &HookSpec) -> bool {
+    spec.direction == Direction::Egress
+        && matches!(spec.relay, Some(relay_hook::RelayHook::Divert(_)))
+}
+
 /// One more in the counter `what` of the interface the program runs on
 /// (`__sk_buff.ifindex`: the program is the same on every interface), in
 /// the map of the counters (a placeholder, see [`load`]): one added to the
@@ -375,6 +398,8 @@ pub struct Maps<'a> {
     /// The maps of the resequencing of striped lanes
     /// ([`super::lanes::reseq`]).
     pub reseq: Option<lanes::reseq::ReseqFds<'a>>,
+    /// The maps of the lane relay ([`super::relay_hook`]).
+    pub relay: Option<relay_hook::RelayFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -478,6 +503,15 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         };
         fds.push((MAP_RESEQ, m.state.as_raw_fd()));
         fds.push((MAP_RESEQ_ST, m.stat.as_raw_fd()));
+    }
+    if uses_relay(spec) {
+        let Some(m) = maps.relay else {
+            return Err(LoadError::other(
+                "load the BPF program: it diverts into the lane relay, but has no maps for that"
+                    .into(),
+            ));
+        };
+        fds.extend(relay_hook::map_fds(m));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -1175,6 +1209,52 @@ mod tests {
             neigh: Some(Neigh { untagged_vid: None }),
             ..HookSpec::new(Direction::Ingress)
         });
+        // The lane relay's interception (an experiment): B1 first in a
+        // tunnel's outgoing program (a peer whose key is above 2^31, one
+        // trunk port or three and a list of ports, with the blocks of a
+        // tunnel), B2 first in its incoming one.
+        let divert = |peer: [u8; 4], trunks: Vec<u32>, ports: Option<Vec<u16>>| {
+            Some(relay_hook::RelayHook::Divert(relay_hook::RelayDivert {
+                net: 3,
+                peer: peer.into(),
+                trunks,
+                ports,
+            }))
+        };
+        out.push(HookSpec {
+            relay: divert([240, 1, 2, 3], vec![4], None),
+            mss: Some(MSS),
+            flow_hash: true,
+            pacer: true,
+            pacer_lanes: Some(PACER_LANES),
+            ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            relay: divert([240, 1, 2, 200], vec![4, 9, 12], Some(vec![22, 443, 8080])),
+            split: split(true),
+            mss: Some(MSS),
+            nat: Some(51822),
+            frag: Some(1446),
+            storm: Some(storm(true)),
+            prio: prio(true),
+            breakout: tunnel_out(),
+            pacer: true,
+            ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            relay: divert([240, 1, 2, 3], Vec::new(), None),
+            flow_hash: true,
+            ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            relay: Some(relay_hook::RelayHook::Skip),
+            vlan: vec![(30, TcAction::Translate(130)), (40, TcAction::Drop)],
+            mss: Some(MSS),
+            neigh: Some(Neigh { untagged_vid: None }),
+            pacer: true,
+            pacer_lanes: Some(PACER_LANES),
+            ..HookSpec::new(Direction::Ingress)
+        });
         // Those that split or drop for the VLAN rules, counting as the
         // programs of the daemon do.
         let counting: Vec<HookSpec> = out
@@ -1251,6 +1331,44 @@ mod tests {
             .filter(|i| i.code == ALU64 | MOV | K && i.regs & 0x0f == R0)
             .map(|i| i.imm)
             .collect()
+    }
+
+    /// FNV-1a over the names and the code of every program of
+    /// [`programs`] whose spec has no lane relay, with their number and
+    /// that of their instructions.
+    fn relay_off_digest() -> (u32, usize, usize) {
+        let mut h: u32 = 0x811c_9dc5;
+        let mut eat = |b: u8| {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        };
+        let all: Vec<(String, Vec<Insn>)> = programs()
+            .into_iter()
+            .filter(|(name, _)| {
+                !name
+                    .split(' ')
+                    .any(|t| t == "relay" || t.starts_with("relay="))
+            })
+            .collect();
+        let mut insns = 0;
+        for (name, code) in &all {
+            name.bytes().for_each(&mut eat);
+            eat(0);
+            for insn in code {
+                insn.bytes().into_iter().for_each(&mut eat);
+            }
+            insns += code.len();
+        }
+        (h, all.len(), insns)
+    }
+
+    /// Without the lane relay (its switch unset) every program is that of
+    /// test13 (commit d3e0d6b) byte for byte: the same names, the same
+    /// code, as a digest of them all.
+    #[test]
+    fn without_the_relay_the_programs_are_those_of_test13() {
+        // (Measured on test13 itself and on fab6711, the legs: the same.)
+        assert_eq!(relay_off_digest(), (0x08ba_7ca6, 498, 667_225));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -1639,8 +1757,11 @@ mod tests {
             let next: Vec<(usize, [Ptr; 13])> = match class {
                 // The priority of the frame, into the skb (r6, from a
                 // register: the classes in the shaper); its departure time
-                // (the pacer of the tunnels).
-                STX if dst == usize::from(R6) && [SKB_PRIORITY, SKB_TSTAMP].contains(&i.off) => {
+                // (the pacer of the tunnels); its mark and the word over
+                // IPCB's flags (the lane relay's blocks).
+                STX if dst == usize::from(R6)
+                    && [SKB_PRIORITY, SKB_TSTAMP, SKB_MARK, SKB_CB3].contains(&i.off) =>
+                {
                     vec![(at + 1, regs)]
                 }
                 ST | STX => {
@@ -1912,9 +2033,11 @@ mod tests {
     /// map lookup, update and delete, ktime, a random number, store bytes,
     /// l4 checksum, clone redirect, VLAN push and pop, redirect, csum diff,
     /// get hash, change tail, clear the hash, set hash, adjust room, l3
-    /// checksum, set the departure time, change head.
-    const READ_ONLY: [i32; 23] = [
-        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 43, 48, 50, 85, 86, 124, 192,
+    /// checksum, set the departure time, change head, the lookups of
+    /// sockets.
+    const READ_ONLY: [i32; 25] = [
+        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 43, 48, 50, 84, 85, 86, 99, 124,
+        192,
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
@@ -2229,9 +2352,20 @@ mod tests {
 
     #[test]
     fn nothing_writes_into_a_spilled_slot() {
-        // See `st8` in `frag`.
+        // See `st8` in `frag`. The lane relay's block spills scalars only
+        // (its keys and values) into its own slots, and the relay loads on
+        // 6.12 and later only (its gates), whose verifier refuses a narrow
+        // write into a spilled pointer only: the blocks after it may write
+        // into those slots there (only there).
+        let own = relay_hook::SPILLED;
         for (what, insns) in programs() {
-            let conflicts = spill_conflicts(&insns);
+            let conflicts: Vec<String> = spill_conflicts(&insns)
+                .into_iter()
+                .filter(|c| {
+                    !(what.contains(" relay=")
+                        && own.iter().any(|o| c.ends_with(&format!("({o})"))))
+                })
+                .collect();
             assert!(conflicts.is_empty(), "{what}:\n{}", conflicts.join("\n"));
         }
     }
@@ -2255,7 +2389,9 @@ mod tests {
             | L3_CSUM_REPLACE
             | L4_CSUM_REPLACE
             | CSUM_DIFF
-            | lanes::SK_LOOKUP_UDP => 5,
+            | lanes::SK_LOOKUP_UDP
+            | relay_hook::SK_LOOKUP_TCP
+            | relay_hook::SKC_LOOKUP_TCP => 5,
             other => panic!("helper {other}"),
         }
     }
@@ -2408,11 +2544,18 @@ mod tests {
                         // (The resequencing: a new window, new counters.)
                         Some(Reg::Map(MAP_RESEQ)) => (8, 16),
                         Some(Reg::Map(MAP_RESEQ_ST)) => (8, 64),
+                        // (The lane relay's.)
+                        Some(Reg::Map(MAP_RL_DIV)) => (24, 24),
+                        Some(Reg::Map(MAP_RL_INJ)) => (16, 32),
+                        Some(Reg::Map(MAP_RL_READY | MAP_RL_CNT)) => (4, 0),
+                        Some(Reg::Map(MAP_RL_VETH)) => (8, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
                         SKB_STORE_BYTES | CSUM_DIFF => vec![(3, len(4))],
-                        lanes::SK_LOOKUP_UDP => vec![(2, len(3))],
+                        lanes::SK_LOOKUP_UDP
+                        | relay_hook::SK_LOOKUP_TCP
+                        | relay_hook::SKC_LOOKUP_TCP => vec![(2, len(3))],
                         MAP_LOOKUP_ELEM | MAP_DELETE_ELEM => vec![(2, key)],
                         MAP_UPDATE_ELEM if value == 0 => vec![(2, key)],
                         MAP_UPDATE_ELEM => vec![(2, key), (3, value)],
@@ -2485,6 +2628,75 @@ mod tests {
         }
     }
 
+    /// The lane relay's own programs (B3 on its veths, B4 in its
+    /// namespace) follow the rules of the module doc too, in both variants:
+    /// whole, forward jumps only, every instruction reached, nothing read
+    /// that a way did not write, stores only onto the stack, into a value
+    /// found and into the skb's mark and `cb`, the frame read directly only
+    /// after a bounds check (the direct variant), no narrow store into a
+    /// spilled slot; they pass on or drop (or redirect).
+    #[test]
+    fn the_relay_programs_follow_the_rules() {
+        for access in Access::ALL {
+            for (what, insns) in [
+                ("inject", relay_hook::inject_program(access)),
+                (
+                    "assign",
+                    relay_hook::assign_program(access, crate::relay::LISTEN_PORT),
+                ),
+            ] {
+                let what = format!("{what} {access:?}");
+                assert_eq!(insns[0].bytes()[..2], [ALU64 | MOV | X, (R1 << 4) | R6]);
+                assert_eq!(insns.last().map(|i| i.code), Some(JMP | EXIT), "{what}");
+                let mut reached = vec![false; insns.len() + 1];
+                reached[0] = true;
+                let mut at = 0;
+                while at < insns.len() {
+                    let i = insns[at];
+                    let width = if i.code == LD | IMM | Size::DW as u8 {
+                        2
+                    } else {
+                        1
+                    };
+                    let (class, op) = (i.code & 0x07, i.code & 0xf0);
+                    if reached[at] {
+                        if class == JMP32 || (class == JMP && op != CALL && op != EXIT) {
+                            assert!(i.off >= 0, "{what}: jump back at {at}");
+                            let to = at + 1 + usize::try_from(i.off).unwrap();
+                            assert!(to < insns.len(), "{what}: jump out at {at}");
+                            reached[to] = true;
+                        }
+                        if !(class == JMP && (op == EXIT || op == JA)) {
+                            reached[at + width] = true;
+                        }
+                        if width == 2 {
+                            reached[at + 1] = true;
+                        }
+                    }
+                    at += width;
+                }
+                assert!(
+                    reached[..insns.len()].iter().all(|r| *r),
+                    "{what}: not every instruction is reached"
+                );
+                let reads = uninitialized_reads(&insns);
+                assert!(reads.is_empty(), "{what}:\n{}", reads.join("\n"));
+                let stray = stray_stores(&insns);
+                assert!(stray.is_empty(), "{what}:\n{}", stray.join("\n"));
+                let spills = spill_conflicts(&insns);
+                assert!(spills.is_empty(), "{what}:\n{}", spills.join("\n"));
+                let checks = bounds_checks(&insns).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(!checks.is_empty(), access == Access::Direct, "{what}");
+                assert!(
+                    returns(&insns)
+                        .iter()
+                        .all(|r| [TC_ACT_UNSPEC, TC_ACT_SHOT].contains(r)),
+                    "{what}"
+                );
+            }
+        }
+    }
+
     /// The tests that need a real kernel (see the tests of
     /// [`crate::sys::frag`]).
     mod in_kernel {
@@ -2511,6 +2723,7 @@ mod tests {
             pacer: [KernelMaps; 2],
             lanes: [crate::sys::lanes::LaneMaps; 2],
             reseq: [crate::sys::lanes::reseq::ReseqMaps; 2],
+            relay: [relay_hook::RelayMaps; 2],
         }
 
         impl DaemonMaps {
@@ -2553,6 +2766,7 @@ mod tests {
                     lanes: [(), ()].map(|()| crate::sys::lanes::LaneMaps::create().unwrap()),
                     reseq: [(), ()]
                         .map(|()| crate::sys::lanes::reseq::ReseqMaps::create().unwrap()),
+                    relay: [(), ()].map(|()| relay_hook::RelayMaps::create().unwrap()),
                 }
             }
 
@@ -2578,6 +2792,7 @@ mod tests {
                     pacer: spec.pacer.then(|| self.pacer[k].fds()),
                     lanes: uses_lanes(spec).then(|| self.lanes[k].fds()),
                     reseq: uses_reseq(spec).then(|| self.reseq[k].fds()),
+                    relay: uses_relay(spec).then(|| self.relay[k].fds()),
                 }
             }
         }
@@ -2596,6 +2811,10 @@ mod tests {
                 if (spec.stamp == Stamp::Helper || holds) && !helper {
                     continue;
                 }
+                // (The lane relay runs on 6.12 and later only.)
+                if spec.relay.is_some() && !relay_kernel() {
+                    continue;
+                }
                 let spec = HookSpec { access, ..spec };
                 let all = Maps {
                     learn: Some(maps.learn[0].fd()),
@@ -2606,6 +2825,7 @@ mod tests {
                     pacer: Some(maps.pacer[0].fds()),
                     lanes: Some(maps.lanes[0].fds()),
                     reseq: Some(maps.reseq[0].fds()),
+                    relay: Some(maps.relay[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -2620,6 +2840,7 @@ mod tests {
                     needs.pacer.map(|_| Maps { pacer: None, ..all }),
                     needs.lanes.map(|_| Maps { lanes: None, ..all }),
                     needs.reseq.map(|_| Maps { reseq: None, ..all }),
+                    needs.relay.map(|_| Maps { relay: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -2633,6 +2854,15 @@ mod tests {
                 }
             }
             refused
+        }
+
+        /// The running kernel is one the lane relay runs on (6.12 on).
+        fn relay_kernel() -> bool {
+            let release = release();
+            let mut v = release
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse::<u32>().ok());
+            (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (6, 12)
         }
 
         /// The release of the running kernel.
@@ -3428,6 +3658,7 @@ mod tests {
                 pacer: None,
                 lanes: None,
                 reseq: None,
+                relay: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -3457,6 +3688,7 @@ mod tests {
                 pacer: None,
                 lanes: None,
                 reseq: None,
+                relay: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

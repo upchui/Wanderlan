@@ -40,6 +40,15 @@ x() {
 # Same, but without output.
 xq() { x "$@" >/dev/null 2>&1; }
 
+# Same as x, with every capability (a daemon it starts has them too: the
+# lane relay's namespace needs CAP_SYS_ADMIN, which its drop-in grants; the
+# container's seccomp filter must let it, see natc1 and site2 in compose.yml).
+xp() {
+  local svc="$1"
+  shift
+  "${COMPOSE[@]}" exec --privileged -T "$svc" bash -c "$*"
+}
+
 # entry_of <site> <name>: the entry of site <name> in the network.toml of <site>.
 entry_of() { x "$1" "site-entry $2"; }
 

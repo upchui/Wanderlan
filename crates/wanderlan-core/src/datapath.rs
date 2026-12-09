@@ -331,6 +331,11 @@ pub fn pacer_notes(desired: &Desired, actual: &Actual) -> BTreeMap<String, Strin
 fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = specs_of(desired, actual);
     for spec in out.values_mut() {
+        // The lane relay's blocks go first where the kernel refused a
+        // program (an experiment: the tunnel runs as before without them).
+        if spec.relay.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.relay = None;
+        }
         if spec.pacer_hold.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.pacer_hold = None;
         }
@@ -348,6 +353,54 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
         }
     }
     out
+}
+
+/// The lane relay's interception (an experiment, [`Actual::relay`]): the
+/// tunnels with lanes to the peers that answered its hello split the new
+/// connections of the devices of their bridge's trunk ports (B1, outgoing)
+/// and let the relay's replies pass (B2, incoming).
+fn relay_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSpec>) {
+    use crate::sys::relay_hook::{RelayDivert, RelayHook};
+    let Some(peers) = &actual.relay else {
+        return;
+    };
+    let lane_tunnels = desired
+        .wireguard
+        .iter()
+        .flat_map(|w| w.lane_tunnels.iter())
+        .filter(|lt| peers.contains(&lt.inner));
+    for lt in lane_tunnels {
+        let Some(tunnel) = desired
+            .tunnels
+            .iter()
+            .find(|t| t.name == lt.tunnel && actual.links.contains_key(&t.name))
+        else {
+            continue;
+        };
+        let Some(net) = actual.links.get(&tunnel.bridge).map(|l| l.index) else {
+            continue;
+        };
+        let mut trunks: Vec<u32> = desired
+            .trunks
+            .iter()
+            .filter(|t| t.bridge == tunnel.bridge)
+            .filter_map(|t| actual.links.get(&t.name).map(|l| l.index))
+            .collect();
+        trunks.sort_unstable();
+        trunks.dedup();
+        let divert = RelayDivert {
+            net,
+            peer: lt.inner,
+            trunks,
+            ports: crate::relay::taken_ports(),
+        };
+        out.entry((tunnel.name.clone(), Direction::Egress))
+            .or_insert_with(|| HookSpec::new(Direction::Egress))
+            .relay = Some(RelayHook::Divert(divert));
+        out.entry((tunnel.name.clone(), Direction::Ingress))
+            .or_insert_with(|| HookSpec::new(Direction::Ingress))
+            .relay = Some(RelayHook::Skip);
+    }
 }
 
 /// The specs of [`hooks_of`] as the desired state asks for them.
@@ -424,6 +477,7 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                 .nat = Some(through_nat.port);
         }
     }
+    relay_of(desired, actual, &mut out);
     // Where the tunnel packets of the clients behind NAT come in.
     let v6 = transport_v6(desired);
     let ports = desired.learn.ports();
@@ -2013,6 +2067,78 @@ mod tests {
         assert!(pacer_notes(&d, &refused).is_empty());
         assert!(reduced_notes(&d, &refused).is_empty());
         assert_eq!(lanes_applied(&d, &refused), lanes_applied(&d, &there));
+    }
+
+    /// The lane relay's interception (an experiment): only the tunnels to
+    /// the peers with its programs ([`Actual::relay`]) get B1 on the way out
+    /// (the network: the bridge's index; its trunk ports; the ports) and
+    /// B2 on the way in, and nothing else changes; without the relay, or
+    /// with no peer, every program is as before; a program the kernel
+    /// refused with them runs without them first.
+    #[test]
+    fn the_relay_s_blocks_go_to_the_hooked_tunnels_only() {
+        use crate::identity::{SiteId, WgSecret};
+        use crate::lanes::LaneOffer;
+        use crate::sys::relay_hook::{RelayDivert, RelayHook};
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.a]\naddress = \"10.8.0.1\"\n\n[site.b]\naddress = \"10.8.0.2\"\n";
+        let Loaded::Configured(mut cfg) = load(NET, "self = \"a\"\ntrunk = \"ens19\"\n")
+            .unwrap()
+            .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("a".into(), "b".into(), true);
+        let mut runtime = crate::desired::keyed(&cfg, &Runtime::default());
+        runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+        let peer = SiteId::from("b");
+        runtime.wg_keys.insert(peer, [2; 32]);
+        runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+        runtime.lane_offers.insert(peer, LaneOffer::new(Some(2), 4));
+        runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+        let d = crate::desired::derive(&cfg, &runtime);
+        let lt = d.wireguard[0].lane_tunnels[0].clone();
+        let bridge = d.trunks[0].bridge.clone();
+        let mut there = actual(&d, &[&bridge]);
+        let base = hooks(&d, &there);
+        for relay in [None, Some(BTreeSet::new())] {
+            there.relay = relay;
+            assert_eq!(hooks(&d, &there), base);
+        }
+        there.relay = Some([lt.inner].into());
+        let with = hooks(&d, &there);
+        let out = (lt.tunnel.clone(), Direction::Egress);
+        let into = (lt.tunnel.clone(), Direction::Ingress);
+        assert_eq!(
+            with[&out].relay,
+            Some(RelayHook::Divert(RelayDivert {
+                net: there.links[&bridge].index,
+                peer: lt.inner,
+                trunks: vec![there.links["ens19"].index],
+                ports: crate::relay::taken_ports(),
+            }))
+        );
+        assert_eq!(with[&into].relay, Some(RelayHook::Skip));
+        assert_eq!(
+            with.keys().collect::<Vec<_>>(),
+            base.keys().collect::<Vec<_>>()
+        );
+        for (key, spec) in &with {
+            let without = HookSpec {
+                relay: None,
+                ..spec.clone()
+            };
+            assert_eq!(without, base[key], "{key:?}");
+        }
+        // Another peer: none.
+        there.relay = Some([std::net::Ipv4Addr::new(240, 9, 9, 9)].into());
+        assert_eq!(hooks(&d, &there), base);
+        // Refused: without them.
+        there.relay = Some([lt.inner].into());
+        there.hooks_refused = [(with[&out].hash(), "refused".into())].into();
+        let less = hooks(&d, &there);
+        assert_eq!(less[&out], base[&out]);
+        assert_eq!(less[&into], with[&into]);
     }
 
     #[test]

@@ -152,6 +152,15 @@ pub(super) const MAP_LANE_W: i32 = 17;
 /// ([`super::lanes::reseq::STAT_MAP`]).
 pub(super) const MAP_RESEQ: i32 = 18;
 pub(super) const MAP_RESEQ_ST: i32 = 19;
+/// The maps of the lane relay's interception (an experiment,
+/// [`super::relay_hook`]): the flows diverted into its namespace, those
+/// it hands back to a tunnel, the peers ready for new splits, the veth of
+/// each network VLAN, the counters of the rare ways.
+pub(super) const MAP_RL_DIV: i32 = 20;
+pub(super) const MAP_RL_INJ: i32 = 21;
+pub(super) const MAP_RL_READY: i32 = 22;
+pub(super) const MAP_RL_VETH: i32 = 23;
+pub(super) const MAP_RL_CNT: i32 = 24;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -728,7 +737,13 @@ pub(super) const PACKET_BROADCAST: i32 = 1;
 pub(super) const PACKET_MULTICAST: i32 = 2;
 /// `skb->pkt_type` of a frame for another host (to another MAC address).
 pub(super) const PACKET_OTHERHOST: i32 = 3;
+/// The mark of the frame (`skb->mark`; a program of tc may write it).
+pub(super) const SKB_MARK: i16 = 8;
 pub(super) const SKB_PROTOCOL: i16 = 16;
+/// `__sk_buff.cb[3]` (a program of tc may write it): at tc ingress it lies
+/// over `IPCB(skb)->flags`, which the socket lookups of the helpers read
+/// (`inet_sdif`) before the IP layer set them ([`super::relay_hook`]).
+pub(super) const SKB_CB3: i16 = 60;
 /// The VLAN tag in the metadata (outgoing, the bridge's): whether there is
 /// one, its TCI, its protocol (network order).
 pub(super) const SKB_VLAN_PRESENT: i16 = 20;

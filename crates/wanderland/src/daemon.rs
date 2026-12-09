@@ -754,6 +754,9 @@ struct Controller {
     /// The lane relay (an experiment), where it runs: fed with this
     /// network's tunnels with lanes ([`crate::relay::Relay::feed`]).
     relay: Option<crate::relay::Relay>,
+    /// The count of changes of the peers with the relay's programs this
+    /// network reconciled for ([`crate::relay::Relay::hooks`]).
+    relay_hooks: u64,
 }
 
 /// A network of the daemon: its controller and how to reach it.
@@ -1175,6 +1178,7 @@ impl Controller {
             pacer_fed: Vec::new(),
             fq_wishes: 0,
             relay: shared.relay.clone(),
+            relay_hooks: 0,
         };
         let interval = shared.reconcile_interval;
         let task = tokio::spawn(ctl.run(inputs, probe_events, services, interval));

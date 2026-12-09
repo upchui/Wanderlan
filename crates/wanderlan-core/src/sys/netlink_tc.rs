@@ -167,6 +167,8 @@ struct Uses {
     /// Those of the resequencing of striped lanes
     /// ([`super::lanes::reseq::kernel_maps`]).
     reseq: bool,
+    /// Those of the lane relay ([`super::relay_hook::kernel_maps`]).
+    relay: bool,
 }
 
 impl Uses {
@@ -180,13 +182,20 @@ impl Uses {
             pacer: spec.pacer,
             lanes: hookgen::uses_lanes(spec),
             reseq: hookgen::uses_reseq(spec),
+            relay: hookgen::uses_relay(spec),
         }
     }
 
     /// It uses a map whose programs a new daemon loads anew (not that of
     /// the counters: see the module doc).
     fn any(self) -> bool {
-        self.learn || self.routers6 || self.neigh || self.pacer || self.lanes || self.reseq
+        self.learn
+            || self.routers6
+            || self.neigh
+            || self.pacer
+            || self.lanes
+            || self.reseq
+            || self.relay
     }
 }
 
@@ -370,6 +379,11 @@ impl Programs {
         } else {
             None
         };
+        let relay_maps = if uses.relay {
+            Some(super::relay_hook::kernel_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -390,6 +404,7 @@ impl Programs {
                 pacer: pacer.as_ref().map(|m| m.fds()),
                 lanes: lane_maps.as_ref().map(|m| m.fds()),
                 reseq: reseq_maps.as_ref().map(|m| m.fds()),
+                relay: relay_maps.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -1695,6 +1710,7 @@ mod tests {
             pacer: true,
             lanes: true,
             reseq: true,
+            relay: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),
