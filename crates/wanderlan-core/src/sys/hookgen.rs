@@ -1364,11 +1364,15 @@ mod tests {
 
     /// Without the lane relay (its switch unset) every program is that of
     /// test13 (commit d3e0d6b) byte for byte: the same names, the same
-    /// code, as a digest of them all.
+    /// code, as a digest of them all. (A change of code outside the relay
+    /// changes it on purpose; then this is its new one: since the pacer
+    /// with lanes reads a connection's lane from the steering's pin at
+    /// every frame, [`crate::sys::pace`], 16 instructions fewer.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
-        // (Measured on test13 itself and on fab6711, the legs: the same.)
-        assert_eq!(relay_off_digest(), (0x08ba_7ca6, 498, 667_225));
+        // (Measured on test13 itself and on fab6711, the legs: the same,
+        // 0x08ba_7ca6 with 667 225 instructions.)
+        assert_eq!(relay_off_digest(), (0x5981_a2fd, 498, 667_209));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -1499,7 +1503,9 @@ mod tests {
     /// before it came, byte for byte: the same hashes, the same names. (A
     /// change of the pacer's code changes them on purpose; then these are
     /// its new ones: since commit e552940, the subflows of MPTCP that keep
-    /// the window of their receiver, [`crate::sys::pacer::ST_MPTCP`].)
+    /// the window of their receiver, [`crate::sys::pacer::ST_MPTCP`]; the
+    /// outgoing ones with lanes since they read a connection's lane from
+    /// the steering's pin at every frame.)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
@@ -1514,13 +1520,13 @@ mod tests {
                 0x2a01_7537,
                 0xefe6_bc89,
                 0xcbe8_3a1e,
-                0xda6e_9638,
+                0xf1b4_9380,
                 0xc27c_abaa,
-                0x4a83_c35c,
+                0x83ae_3ff3,
                 0x2da7_40d1,
-                0x6d4e_3c7c,
+                0x54d0_c733,
                 0x2d59_00a1,
-                0xa569_0d64,
+                0x18c0_6e5b,
             ]
         );
     }

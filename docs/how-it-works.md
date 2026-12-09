@@ -1190,9 +1190,14 @@ pacer runs a law per lane beside the tunnel's law: each lane's law for
 its own path (its window, edge, knee, probes, seed), the tunnel's law, as
 on every tunnel, for the links all lanes share (the uplinks of both
 boxes). The pacer's programs keep the lane of each connection (from the
-steering's pin; the ACKs count on the lane its data took, whatever lane
-they came back on), and a connection gets the smaller room and the slower
-pacing of its lane's window and the tunnel's. Each second the daemon
+steering's pin, read at every frame of its data: where the steering pins
+its flow anew, after the pins' LRU dropped the pin of an idle flow or
+after Linux gave a socket of the box's own a new flow hash at a
+retransmission timeout, the connection and what it has in flight move to
+the new lane with its next frame; the ACKs count on the lane its data
+took, whatever lane they came back on), and a connection gets the
+smaller room and the slower pacing of its lane's window and the
+tunnel's. Each second the daemon
 reads where the losses were: on every busy lane at once they are the
 shared links' (the tunnel's law takes them, the lanes' laws hold), on
 some lanes while the others stay within the budget they are those

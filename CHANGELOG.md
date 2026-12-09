@@ -63,7 +63,12 @@ connections the relay split.
 - The pacer runs a law per lane beside the tunnel's: each lane's path
   gets its own window, edge and knee, the tunnel's law keeps the links
   the lanes share; a connection takes the smaller room and the slower
-  pacing of the two. Losses on one lane are its path's, losses on all
+  pacing of the two. A connection counts on the lane its flow's pin
+  names at each frame: one the steering pins anew (its pin dropped by
+  the LRU after idling, or a new flow hash of a socket of the box's own
+  after a retransmission timeout) takes what it has in flight to its new
+  lane with its next frame, instead of staying in the old lane's sums
+  and under its window. Losses on one lane are its path's, losses on all
   busy lanes the shared link's; one law probes at a time. The status
   shows a line per lane.
 - A lane of the lane client that gets no handshake within 60 s while

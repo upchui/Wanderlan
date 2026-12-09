@@ -195,7 +195,6 @@ pub(super) mod ctl {
     /// L further.
     pub(in crate::sys) const LANES: i16 = 128;
     pub(in crate::sys) const LANE_SIZE: i16 = 24;
-    pub(in crate::sys) const LANE_LIVE: i16 = 224;
 }
 
 /// Where the fields of a lane's part of the control
@@ -418,23 +417,18 @@ pub(super) fn lane_point(a: &mut Asm, lanes: PacerLanes) {
 }
 
 /// With lanes, the egress block at a connection (r8): its lane from the pin
-/// of the steering (the flow hash, as the steering at `wlg<t>` reads it)
-/// where it has none yet or its lane is no longer live; where the pin
-/// moves it, what it has in flight moves with it from the old lane's sum to
-/// the new; no pin (the steering pins the flow as this frame passes it):
-/// as it was. Then [`lane_point`]. r0 to r5 and r9 used.
+/// of the steering (the flow hash, as the steering at `wlg<t>` reads it),
+/// read on every frame: the steering pins a flow anew, maybe on another
+/// lane, where its lane is no longer live, where the LRU dropped its pin,
+/// and where its hash changed (Linux gives a socket of the box's own a new
+/// one after a retransmission timeout, `net.core.txrehash`). Where the pin
+/// moves it, what it has in flight moves with it from the old lane's sum
+/// to the new; no pin (the steering pins the flow as this frame passes
+/// it): as it was. Then [`lane_point`]. Per frame one helper (the hash,
+/// which the frame keeps: [`super::flowhash`] after the pacer takes it as
+/// it is) and one lookup, as the steering pays them. r0 to r5 and r9 used.
 fn lane_of(a: &mut Asm, lanes: PacerLanes) {
-    let resolve = a.label();
     let point = a.label();
-    a.ldx(Size::B, R2, R8, conn::LANE);
-    a.jmpi(JEQ, R2, 0, resolve);
-    a.ldx(Size::DW, R3, R10, S_CTL);
-    a.ldx(Size::W, R3, R3, ctl::LANE_LIVE);
-    a.alui(ADD, R2, -1);
-    a.alu(RSH, R3, R2);
-    a.alui(AND, R3, 1);
-    a.jmpi(JNE, R3, 0, point);
-    a.bind(resolve);
     a.mov(R1, R6);
     a.call(GET_HASH_RECALC);
     let hashed = a.label();
@@ -2686,6 +2680,78 @@ mod tests {
             run.ret.max(1)
         }
 
+        /// The key of the pin of `flow` of the tunnel with `lanes`, as the
+        /// steering at `wlg<t>` writes it.
+        fn pin_key(lanes: PacerLanes, flow: Flow) -> [u8; 12] {
+            crate::sys::lanes::PinKey {
+                ifindex: lanes.base,
+                peer: lanes.peer,
+                hash: hash_of(&flow.out(&Seg::data(S0, MSS))),
+            }
+            .to_bytes()
+        }
+
+        /// The steering pins `flow` of the tunnel with `lanes` to `lane`
+        /// (in `pins`, the stripe word 0).
+        fn pin_to(pins: &crate::sys::bpf::Map, lanes: PacerLanes, flow: Flow, lane: u32) {
+            let mut value = lane.to_ne_bytes().to_vec();
+            value.extend_from_slice(&[0; 4]);
+            pins.update(&pin_key(lanes, flow), &value).unwrap();
+        }
+
+        /// With lanes: where the steering pins a flow anew on another lane
+        /// while its lane is still live (the LRU of the pins dropped its
+        /// pin, or Linux gave the box's own socket a new hash after a
+        /// retransmission timeout), the connection's next frame moves it
+        /// and what it has in flight there, and its ACKs take it off the
+        /// new lane; without a pin it stays where it was.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_flow_pinned_anew_counts_on_its_new_lane() {
+            let lanes = PacerLanes {
+                base: 77,
+                peer: Ipv4Addr::new(192, 0, 2, 2),
+                n: 3,
+            };
+            for access in Access::ALL {
+                println!("{access:?}");
+                let (rig, pins) = lane_rig(access, lanes);
+                let f = Flow::v4(40200);
+                let lane = |l: u32| rig.maps.lane_stat(IF, l).unwrap().unwrap_or_default();
+                rig.handshake(f, ISN, 0);
+                pin_to(&pins, lanes, f, 2);
+                let nxt = rig.data(f, S0, 4, MSS);
+                assert_eq!(rig.conn(f).lane, 3);
+                assert_eq!(lane(2).inflight, i64::from(4 * MSS));
+                // Pinned anew on lane 1, lane 2 still live.
+                pin_to(&pins, lanes, f, 1);
+                let nxt = rig.data(f, nxt, 1, MSS);
+                assert_eq!(rig.conn(f).lane, 2, "the pin moved it");
+                assert_eq!(lane(2).inflight, 0, "moved");
+                assert_eq!(lane(1).inflight, i64::from(5 * MSS));
+                assert_eq!(lane(2).sent, u64::from(4 * MSS));
+                assert_eq!(lane(1).sent, u64::from(MSS), "on lane 1 from then on");
+                assert_eq!(rig.stat().inflight, i64::from(5 * MSS), "the tunnel's sum");
+                // Its ACK takes it off lane 1.
+                rig.ack(f, S0 + MSS, 32768, &[]);
+                assert_eq!(lane(1).inflight, i64::from(4 * MSS));
+                assert_eq!(lane(1).delivered, u64::from(MSS));
+                assert_eq!(lane(2).delivered, 0);
+                // No pin (the steering pins the flow as the frame passes
+                // it): it stays on lane 1.
+                pins.delete(&pin_key(lanes, f)).unwrap();
+                let nxt = rig.data(f, nxt, 1, MSS);
+                assert_eq!(rig.conn(f).lane, 2, "as it was");
+                assert_eq!(lane(1).inflight, i64::from(5 * MSS));
+                // Pinned anew on lane 0.
+                pin_to(&pins, lanes, f, 0);
+                rig.data(f, nxt, 1, MSS);
+                assert_eq!(rig.conn(f).lane, 1);
+                assert_eq!(lane(1).inflight, 0);
+                assert_eq!(lane(0).inflight, i64::from(6 * MSS));
+            }
+        }
+
         /// With lanes: a connection without a pin counts on lane 0; once
         /// the steering pinned its flow, its next frame takes the lane and
         /// moves what it has in flight there; its ACKs (whatever lane they
@@ -2711,15 +2777,7 @@ mod tests {
                 assert_eq!(rig.conn(f).lane, 0, "no pin yet");
                 assert_eq!(lane(0).inflight, i64::from(4 * MSS));
                 // The steering pins the flow to lane 2.
-                let pin = |l: u32| {
-                    let mut key = Vec::new();
-                    key.extend_from_slice(&lanes.base.to_ne_bytes());
-                    key.extend_from_slice(&lanes.peer.octets());
-                    key.extend_from_slice(&hash_of(&f.out(&Seg::data(S0, MSS))).to_ne_bytes());
-                    let mut value = l.to_ne_bytes().to_vec();
-                    value.extend_from_slice(&[0; 4]);
-                    pins.update(&key, &value).unwrap();
-                };
+                let pin = |l: u32| pin_to(&pins, lanes, f, l);
                 pin(2);
                 let nxt = rig.data(f, nxt, 1, MSS);
                 assert_eq!(rig.conn(f).lane, 3);
