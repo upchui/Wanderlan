@@ -1,7 +1,8 @@
 //! The in-kernel path manager of MPTCP over generic netlink (the family
 //! `mptcp_pm`, version 1, what `ip mptcp` uses): its endpoints and its
 //! limits, of the network namespace of the daemon. Only the lane relay
-//! uses it ([`crate::relay`]), and only while its experiment is on.
+//! uses it ([`crate::relay`]), and only where it runs (not with
+//! `WANDERLAN_LANE_RELAY=0`, nor on a box its gates refuse).
 //!
 //! An endpoint is an address (with a port: a listener of the kernel for
 //! the joins to it) the path manager announces (`signal`) or opens

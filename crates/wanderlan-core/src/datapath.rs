@@ -332,7 +332,7 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     let mut out = specs_of(desired, actual);
     for spec in out.values_mut() {
         // The lane relay's blocks go first where the kernel refused a
-        // program (an experiment: the tunnel runs as before without them).
+        // program (the tunnel runs as before without them, unsplit).
         if spec.relay.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.relay = None;
         }
@@ -355,10 +355,10 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     out
 }
 
-/// The lane relay's interception (an experiment, [`Actual::relay`]): the
-/// tunnels with lanes to the peers that answered its hello split the new
-/// connections of the devices of their bridge's trunk ports (B1, outgoing)
-/// and let the relay's replies pass (B2, incoming).
+/// The lane relay's interception ([`Actual::relay`]): the tunnels with
+/// lanes to the peers that answered its hello split the new connections of
+/// the devices of their bridge's trunk ports (B1, outgoing) and let the
+/// relay's replies pass (B2, incoming).
 fn relay_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSpec>) {
     use crate::sys::relay_hook::{RelayDivert, RelayHook};
     let Some(peers) = &actual.relay else {
@@ -404,11 +404,11 @@ fn relay_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
 }
 
 /// The peers whose tunnels carry the lane relay's blocks as the kernel
-/// took them (an experiment, [`crate::relay::set_attached`]): of those
-/// with its blocks ([`Actual::relay`]), the ones whose tunnel has, both
-/// ways, the program [`hooks`] asks for in place, and that program still
-/// with the relay's block (a refused one loses it, [`hooks_of`]). `actual`
-/// is a state in which the reconcile had nothing left to do.
+/// took them ([`crate::relay::set_attached`]): of those with its blocks
+/// ([`Actual::relay`]), the ones whose tunnel has, both ways, the program
+/// [`hooks`] asks for in place, and that program still with the relay's
+/// block (a refused one loses it, [`hooks_of`]). `actual` is a state in
+/// which the reconcile had nothing left to do.
 pub fn relay_attached(desired: &Desired, actual: &Actual) -> BTreeSet<std::net::Ipv4Addr> {
     let Some(peers) = &actual.relay else {
         return BTreeSet::new();
@@ -744,7 +744,7 @@ fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
                     .entry((l.name.clone(), Direction::Ingress))
                     .or_insert_with(|| HookSpec::new(Direction::Ingress));
                 spec.to_base = Some(base.index);
-                // The subflows of the lane relay stay (an experiment).
+                // The subflows of the lane relay stay.
                 spec.to_base_keep = actual.relay_keep;
             }
         }
@@ -2108,12 +2108,12 @@ mod tests {
         assert_eq!(lanes_applied(&d, &refused), lanes_applied(&d, &there));
     }
 
-    /// The lane relay's interception (an experiment): only the tunnels to
-    /// the peers with its programs ([`Actual::relay`]) get B1 on the way out
-    /// (the network: the bridge's index; its trunk ports; the ports) and
-    /// B2 on the way in, and nothing else changes; without the relay, or
-    /// with no peer, every program is as before; a program the kernel
-    /// refused with them runs without them first.
+    /// The lane relay's interception: only the tunnels to the peers with
+    /// its programs ([`Actual::relay`]) get B1 on the way out (the network:
+    /// the bridge's index; its trunk ports; the ports) and B2 on the way
+    /// in, and nothing else changes; without the relay, or with no peer,
+    /// every program is as before; a program the kernel refused with them
+    /// runs without them first.
     #[test]
     fn the_relay_s_blocks_go_to_the_hooked_tunnels_only() {
         use crate::identity::{SiteId, WgSecret};

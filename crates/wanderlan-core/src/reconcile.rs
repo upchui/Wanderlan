@@ -96,14 +96,14 @@ pub struct Actual {
     /// on ([`crate::sys::lanes::reseq::state`]): the programs of the lanes
     /// stamp and clear ([`crate::datapath::hooks`]).
     pub lane_reseq: Option<crate::sys::hook::LaneReseq>,
-    /// The lane relay runs (an experiment, [`crate::relay::kept_ports`]):
-    /// the programs of the lane devices that hand on to the network's
-    /// device keep its subflows ([`crate::datapath::hooks`]).
+    /// The lane relay runs ([`crate::relay::kept_ports`]): the programs of
+    /// the lane devices that hand on to the network's device keep its
+    /// subflows ([`crate::datapath::hooks`]).
     pub relay_keep: Option<(u16, u16)>,
     /// The peers (inner addresses) whose tunnels intercept the devices'
-    /// connections for the lane relay (an experiment,
-    /// [`crate::relay::hooked`]): their programs carry its blocks
-    /// ([`crate::datapath::hooks`]). `None`: no program has them.
+    /// connections for the lane relay ([`crate::relay::hooked`]): their
+    /// programs carry its blocks ([`crate::datapath::hooks`]). `None`: no
+    /// program has them.
     pub relay: Option<BTreeSet<Ipv4Addr>>,
     /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
     pub shape: ShapeState,

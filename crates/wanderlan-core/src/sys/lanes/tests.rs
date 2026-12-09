@@ -345,7 +345,7 @@ fn the_programs_of_the_lanes() {
     };
     assert_eq!(base.tokens(), "base=7");
     assert_eq!(program(&base).len(), 5, "a redirect, nothing else");
-    // With the lane relay (an experiment) its subflows stay.
+    // With the lane relay its subflows stay.
     let keep = HookSpec {
         to_base_keep: Some((51824, 51827)),
         ..base.clone()
@@ -802,10 +802,10 @@ mod in_kernel {
         f
     }
 
-    /// With the lane relay (an experiment) the program of a lane device
-    /// keeps TCP from or to the relay's ports on the lane and sends
-    /// everything else to the network's device: UDP to those ports, TCP to
-    /// others, a later fragment, a header with options.
+    /// With the lane relay the program of a lane device keeps TCP from or
+    /// to the relay's ports on the lane and sends everything else to the
+    /// network's device: UDP to those ports, TCP to others, a later
+    /// fragment, a header with options.
     #[test]
     #[ignore = "needs CAP_BPF"]
     fn a_lane_device_keeps_the_relay_s_subflows() {

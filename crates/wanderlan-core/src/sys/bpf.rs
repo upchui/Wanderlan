@@ -152,10 +152,10 @@ pub(super) const MAP_LANE_W: i32 = 17;
 /// ([`super::lanes::reseq::STAT_MAP`]).
 pub(super) const MAP_RESEQ: i32 = 18;
 pub(super) const MAP_RESEQ_ST: i32 = 19;
-/// The maps of the lane relay's interception (an experiment,
-/// [`super::relay_hook`]): the flows diverted into its namespace, those
-/// it hands back to a tunnel, the peers ready for new splits, the veth of
-/// each network VLAN, the counters of the rare ways.
+/// The maps of the lane relay's interception ([`super::relay_hook`]): the
+/// flows diverted into its namespace, those it hands back to a tunnel, the
+/// peers ready for new splits, the veth of each network VLAN, the counters
+/// of the rare ways.
 pub(super) const MAP_RL_DIV: i32 = 20;
 pub(super) const MAP_RL_INJ: i32 = 21;
 pub(super) const MAP_RL_READY: i32 = 22;

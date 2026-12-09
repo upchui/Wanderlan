@@ -145,8 +145,8 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
         return a;
     }
-    // The lane relay's interception comes first (an experiment): a frame
-    // it diverts or hands back meets no other block.
+    // The lane relay's interception comes first: a frame it diverts or
+    // hands back meets no other block.
     match &spec.relay {
         Some(relay_hook::RelayHook::Divert(d)) if spec.direction == Direction::Egress => {
             let next = a.label();
@@ -1209,10 +1209,10 @@ mod tests {
             neigh: Some(Neigh { untagged_vid: None }),
             ..HookSpec::new(Direction::Ingress)
         });
-        // The lane relay's interception (an experiment): B1 first in a
-        // tunnel's outgoing program (a peer whose key is above 2^31, one
-        // trunk port or three and a list of ports, with the blocks of a
-        // tunnel), B2 first in its incoming one.
+        // The lane relay's interception: B1 first in a tunnel's outgoing
+        // program (a peer whose key is above 2^31, one trunk port or three
+        // and a list of ports, with the blocks of a tunnel), B2 first in
+        // its incoming one.
         let divert = |peer: [u8; 4], trunks: Vec<u32>, ports: Option<Vec<u16>>| {
             Some(relay_hook::RelayHook::Divert(relay_hook::RelayDivert {
                 net: 3,

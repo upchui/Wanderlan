@@ -1,8 +1,8 @@
 //! The routing of the lane relay's legs ([`crate::relay`]) with rtnetlink:
 //! its rules by TCP port and its routes in the lane tables, all of
 //! `proto` [`RT_PROTOCOL`] (88), which only the relay writes and removes
-//! (the breakout's reconcile takes 87 for its own). Only while the
-//! experiment is on, and at the cleanup after a run that had it.
+//! (the breakout's reconcile takes 87 for its own). Only where the relay
+//! runs, and at the cleanup after a run that had it.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};

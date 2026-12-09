@@ -1177,8 +1177,10 @@ pub struct PeerStatus {
     /// beyond the limits (`storm`), per VLAN with any; sorted by VLAN.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storm_drops: Vec<StormDrops>,
-    /// The lane relay of the tunnel (an experiment), where the daemon's
-    /// environment asks for it and the tunnel is encrypted.
+    /// The lane relay of the tunnel, where it is encrypted: whether it
+    /// splits the devices' TCP connections, or why not (also where the
+    /// relay does not run on this box: "this box: …"). A daemon before
+    /// the relay sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayStatus>,
 }
@@ -1569,11 +1571,11 @@ impl LaneStatus {
     }
 }
 
-/// The lane relay of an encrypted tunnel (an experiment,
-/// `WANDERLAN_LANE_RELAY=1` on both boxes, [`crate::relay`]): whether a
-/// device's TCP connection through the tunnel rides one MPTCP connection
-/// over all lanes, and what it carried. Only from a daemon whose
-/// environment asks for the relay.
+/// The lane relay of an encrypted tunnel ([`crate::relay`]: on by default
+/// where the box can run it, `WANDERLAN_LANE_RELAY=0` turns it off):
+/// whether a device's TCP connection through the tunnel rides one MPTCP
+/// connection over all lanes, and what it carried. A box where the relay
+/// does not run says why (`why`: "this box: …").
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayStatus {
     /// The relay serves the tunnel: its programs split the devices' new

@@ -801,7 +801,7 @@ async fn read_table(family: &str) -> SysResult<String> {
     .await
 }
 
-/// The chains of the lane relay (an experiment, [`crate::relay::NFT_CHAINS`])
+/// The chains of the lane relay ([`crate::relay::NFT_CHAINS`])
 /// in the table `ip wanderlan`; `None` without the table (the relay never
 /// makes it: the reconcile does, for the guards of the inner ports, and
 /// would remove a table without its own rules).

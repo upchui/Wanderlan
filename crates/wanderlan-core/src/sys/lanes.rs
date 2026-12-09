@@ -839,10 +839,10 @@ fn update_with(a: &mut Asm, map: i32, key: i16, value: i16) {
 /// between CPUs: the segments of a connection overtake each other (on a
 /// real line 20 to 110 late ones in 8 s).
 ///
-/// `keep` (the lane relay, an experiment, [`crate::relay::kept_ports`]):
-/// TCP of IPv4 without options and not a later fragment, from or to a
-/// port of this range, stays: its reverse path is this lane (the relay's
-/// rules route its ports by lane), so the lane hands it on itself.
+/// `keep` (the lane relay, [`crate::relay::kept_ports`]): TCP of IPv4
+/// without options and not a later fragment, from or to a port of this
+/// range, stays: its reverse path is this lane (the relay's rules route its
+/// ports by lane), so the lane hands it on itself.
 pub(super) fn emit_to_base(a: &mut Asm, access: Access, base: u32, keep: Option<(u16, u16)>) {
     if let Some((first, last)) = keep {
         let redirect = a.label();
