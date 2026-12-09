@@ -1500,7 +1500,12 @@ fn interface_list(
             up: l.admin_up,
             master: l.master.and_then(name_of),
             mtu: l.mtu,
-            managed: desired::is_owner_alias(l.alias.as_deref()),
+            // Its bridges, tunnels and breakouts, and the lane relay's
+            // veths wlr<k> (the way of a VLAN's devices into the relay's
+            // namespace: never a trunk; their alias is another, so that
+            // the reconcile leaves them alone).
+            managed: desired::is_owner_alias(l.alias.as_deref())
+                || l.alias.as_deref() == Some(wanderlan_core::relay::VETH_ALIAS),
             carries: carries.get(&l.index).cloned().unwrap_or_default(),
         })
         .collect()
