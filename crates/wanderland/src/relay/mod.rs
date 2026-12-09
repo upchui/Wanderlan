@@ -45,7 +45,9 @@
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
 //!
 //! Gates: x86_64, a kernel of 6.12 or later, `net.mptcp.enabled = 1`, the
-//! path manager answers with no endpoints of another, the programs load;
+//! path manager answers with no endpoints of another that announce or
+//! mesh (`signal`, `fullmesh`; NetworkManager's `subflow` ones are fine),
+//! the programs load;
 //! the peer answers the hello of a leg with OK (a box without the relay,
 //! or of an older version, never does: nothing is split toward it; one
 //! whose interception or splits do not run answers policy, one whose
@@ -58,7 +60,7 @@
 //! endpoints (the inner address at the lane ports) are announced on every
 //! MPTCP connection of the box, and its limits are raised (any other MPTCP
 //! user of the box may open more subflows); the gate refuses a box that
-//! has endpoints of its own. The relay's pipes count for root's pipe pages
+//! has endpoints of its own that announce or mesh. The relay's pipes count for root's pipe pages
 //! (at most [`splice::PIPE_BUDGET`] of them are made larger than the
 //! default). A device that floods SYNs through a ready tunnel fills the
 //! relay listener's queue of its VLAN (no SYN cookies there) for up to
@@ -101,6 +103,7 @@ use wanderlan_core::api::RelayStatus;
 use wanderlan_core::lanes::Role;
 use wanderlan_core::relay::{self, Nodelay};
 use wanderlan_core::sys::netlink::Netlink;
+use wanderlan_core::sys::netlink_mptcp::{FLAG_FULLMESH, FLAG_SIGNAL};
 
 pub use intercept::Segment;
 
@@ -657,11 +660,34 @@ async fn gates(net: &Netlink) -> Result<(), String> {
         .pm_endpoints()
         .await
         .map_err(|e| format!("the MPTCP endpoints cannot be read: {e}"))?;
-    if !endpoints.is_empty() {
+    // NetworkManager adds an endpoint that opens subflows (`subflow`) for
+    // each address by default. Such a subflow of a leg starts from that
+    // address: the lane table or the relay's guard sends it nowhere, and
+    // the peer's WireGuard takes no other source. An endpoint announced to
+    // every connection (`signal`) or meshed with every address of the peer
+    // (`fullmesh`) would add paths outside the tunnel to each leg.
+    let (blocking, other): (Vec<_>, Vec<_>) = endpoints
+        .iter()
+        .partition(|e| e.flags & (FLAG_SIGNAL | FLAG_FULLMESH) != 0);
+    if !blocking.is_empty() {
         return Err(format!(
-            "the box has MPTCP endpoints of its own ({}), which every MPTCP connection would announce",
-            endpoints.len()
+            "the box has MPTCP endpoints of its own that every MPTCP connection would announce or mesh ({})",
+            blocking
+                .iter()
+                .map(|e| e.addr.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
+    }
+    if !other.is_empty() {
+        info!(
+            "Lane relay: the box's own MPTCP endpoints ({}) only open subflows; those of the legs go nowhere",
+            other
+                .iter()
+                .map(|e| e.addr.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     Ok(())
 }
