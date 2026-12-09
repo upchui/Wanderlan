@@ -797,20 +797,24 @@ is 1.2.x.
   crawls), two warm legs per peer. Every lane table ends in
   `unreachable 240.0.0.0/5` and the relay's chains drop what of these
   ports would leave by another device.
-- **The legs keep about 10 ms of queue at the narrowest point of the
-  path**, not their whole send buffer: once a second the relay caps the
-  send buffers of a peer's busy legs at 3/2 of the rate they delivered
-  times the round trip floor of the lanes plus that queue
-  (`WANDERLAN_LANE_RELAY_QUEUE_MS`, `0` turns the cap off). A second under
-  the cap only ever raises that rate (taken from such seconds, the cap
-  lowered itself on a real line from 250 Mbit/s to 10), a probe of half
-  again the cap for a second raises the cap where it holds the rate (a
-  path whose packets wait a varying time needs more than its lowest round
-  trip), and where it still does at its highest the legs send uncapped
-  for five minutes. In an emulation (100 Mbit/s, 28 ms, four lanes) a ping
-  beside one connection through the relay took 7 ms more instead of 38,
-  at 82.9 Mbit/s instead of 87.8; on 400 Mbit/s 12 ms more instead of 39
-  at 350 instead of 352. A box near its
+- **A cap on the legs' queue, off by default.** Uncapped, the legs send
+  from their whole send buffer, and a ping beside one split waits for the
+  queue their congestion control keeps at the narrowest point of the
+  path. `WANDERLAN_LANE_RELAY_QUEUE_MS` set to a number of milliseconds
+  (`10` for about 10 ms) caps the send buffers of a peer's busy legs once
+  a second at 3/2 of the rate they delivered times the round trip floor
+  of the lanes plus that queue. A second under the cap only ever raises
+  that rate (taken from such seconds, the cap lowered itself on a real
+  line from 250 Mbit/s to 10), a probe of half again the cap for a second
+  raises the cap where it holds the rate (a path whose packets wait a
+  varying time needs more than its lowest round trip), and where it still
+  does at its highest the legs send uncapped for five minutes. In an
+  emulation (100 Mbit/s, 28 ms, four lanes) a ping beside one connection
+  through the relay took 7 ms more instead of 38, at 82.9 Mbit/s instead
+  of 87.8. On a real line (a client of 1 Gbit/s, about 30 ms idle) the
+  cap at 10 ms gave 223 to 263 Mbit/s with the ping at 42 to 49 ms,
+  against 331 to 392 Mbit/s at 56 to 63 ms uncapped: a third of the rate
+  for 15 ms, so the default is no cap. A box near its
   limit of descriptors lets new connections pass unsplit, and a failed
   accept is logged once a minute at most.
 - **Upgrade: a firewall on the box** that lets in `wlgx` by its name must

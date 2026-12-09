@@ -1594,11 +1594,14 @@ to each peer (default 2, 1 to 8).
 .TP
 .B WANDERLAN_LANE_RELAY_QUEUE_MS
 The queue in milliseconds that the lane relay's connections to a peer may
-keep at the narrowest point of the path (default 10): their send buffers
-are capped at the rate they delivered times the round trip plus that
-queue, raised where a probe finds the cap holds their rate; where it
-still does at its highest, they send uncapped for five minutes.
-\fB0\fR: no cap, they send from the buffers above.
+keep at the narrowest point of the path.
+\fB0\fR (the default): no cap, they send from the buffers above; that
+keeps the rate of one connection, and a ping beside it waits for the
+queue its congestion control keeps. A number, such as \fB10\fR: their
+send buffers are capped at the rate they delivered times the round trip
+plus that queue, raised where a probe finds the cap holds their rate;
+where it still does at its highest, they send uncapped for five minutes
+(on a real line such a cap cost a third of the rate for 15 ms).
 .SH FILES
 .\" FILES of man wanderlan.
 .TP

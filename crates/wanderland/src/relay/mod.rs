@@ -48,7 +48,7 @@
 //! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
-//! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; default 10 ms; `0`: no cap, the legs send from their buffer) |
+//! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; `0`, the default: no cap, the legs send from their buffer; `10`: about 10 ms) |
 //!
 //! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
 //! its log, at info, and in the status of every encrypted tunnel, and

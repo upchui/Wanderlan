@@ -52,8 +52,8 @@ pub const CC_ENV: &str = "WANDERLAN_LANE_RELAY_CC";
 /// ([`ports`]): a comma list, or `all` (the default).
 pub const PORTS_ENV: &str = "WANDERLAN_LANE_RELAY_PORTS";
 /// The queue the legs to a peer may keep at the bottleneck of the path, in
-/// milliseconds ([`queue_ms`], [`leg_cap`]; default [`QUEUE_DEFAULT_MS`]);
-/// `0`: no cap, every leg sends from [`leg_buffers`] (for an A/B).
+/// milliseconds ([`queue_ms`], [`leg_cap`]); `0` (the default,
+/// [`QUEUE_DEFAULT_MS`]): no cap, every leg sends from [`leg_buffers`].
 pub const QUEUE_ENV: &str = "WANDERLAN_LANE_RELAY_QUEUE_MS";
 
 /// The TCP ports of the leg on a box's inner address, by lane: the
@@ -303,10 +303,14 @@ pub fn leg_buffers() -> (u32, u32) {
         .unwrap_or((LEG_SNDBUF, LEG_RCVBUF))
 }
 
-/// The queue allowance of the legs by default ([`QUEUE_ENV`], ms), and at
-/// most.
-pub const QUEUE_DEFAULT_MS: u32 = 10;
-/// See [`QUEUE_DEFAULT_MS`].
+/// The queue allowance of the legs by default ([`QUEUE_ENV`], ms): none,
+/// the legs send from their buffers. On a real line (a client of 1 Gbit/s,
+/// about 30 ms idle) one split carried 331 to 392 Mbit/s uncapped, with a
+/// ping beside it at 56 to 63 ms, and 223 to 263 Mbit/s with a cap of
+/// 10 ms, at 42 to 49 ms: the cap cost a third of the rate for 15 ms of
+/// round trip, so it is a choice (`10` keeps about that), not the default.
+pub const QUEUE_DEFAULT_MS: u32 = 0;
+/// The queue allowance at most ([`QUEUE_ENV`], ms).
 pub const QUEUE_MAX_MS: u32 = 1000;
 /// The send buffer of a capped leg at least (as set; [`leg_cap`]).
 pub const LEG_CAP_MIN: u32 = 32 << 10;
@@ -1253,6 +1257,7 @@ mod tests {
         assert!(cc(Some("bbr; x")).is_err());
         assert!(cc(Some("a_name_too_long_x")).is_err());
         assert_eq!(queue_ms(None), Ok(QUEUE_DEFAULT_MS));
+        assert_eq!(queue_ms(Some("")), Ok(0));
         assert_eq!(queue_ms(Some(" 0 ")), Ok(0));
         assert_eq!(queue_ms(Some("15")), Ok(15));
         assert!(queue_ms(Some("1001")).is_err());
