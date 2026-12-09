@@ -33,6 +33,10 @@
 //!   ([`Splitter::prune`]), before its routes go.
 //! - The status ([`Splitter::count`]): per peer the splits that run, those
 //!   since the start and those that failed, and the bytes each way.
+//! - Descriptors: a box near its limit (6 per split) or out of them (an
+//!   accept that failed for it within [`FD_HOLD`]) is ready for no peer
+//!   ([`Splitter::short_of_fds`]): new connections pass unsplit; the log
+//!   says so once a minute at most.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -84,6 +88,15 @@ const PRUNE_WAIT: Duration = Duration::from_secs(2);
 const REFUSED_HOLD: Duration = Duration::from_secs(5);
 /// The splice workers at most (one per core below that).
 const WORKERS_MAX: usize = 8;
+/// The descriptors of a split (its two sockets, two pipes).
+const FDS_PER_SPLIT: u64 = 6;
+/// The descriptors kept free for the rest of the daemon: a box with fewer
+/// left takes no new splits.
+const FDS_SPARE: u64 = 256;
+/// How long a box whose accept ran out of descriptors takes no new splits.
+const FD_HOLD: Duration = Duration::from_secs(10);
+/// How often the log says that an accept fails (at most).
+const ACCEPT_TELL: Duration = Duration::from_secs(60);
 
 /// Which side of a split this box is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +189,12 @@ pub struct Splitter {
     refusals: Mutex<BTreeMap<Ipv4Addr, (u32, Option<Instant>)>>,
     generation: u32,
     count: AtomicU32,
+    /// The descriptors the process may open.
+    nofile: u64,
+    /// When an accept failed for lack of descriptors last; when the log
+    /// said an accept's failure last, and those since.
+    fds_out: Mutex<Option<Instant>>,
+    accept_told: Mutex<(Option<Instant>, u64)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -191,7 +210,7 @@ impl Splitter {
         settings: Settings,
     ) -> Result<Arc<Self>, String> {
         let (ns, maps) = intercept.kernel();
-        raise_nofile();
+        let nofile = raise_nofile();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<End>();
         let workers = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
@@ -221,6 +240,9 @@ impl Splitter {
             refusals: Mutex::default(),
             generation,
             count: AtomicU32::new(0),
+            nofile,
+            fds_out: Mutex::default(),
+            accept_told: Mutex::default(),
         });
         let weak = Arc::downgrade(&s);
         tokio::spawn(async move {
@@ -321,6 +343,45 @@ impl Splitter {
         .await;
     }
 
+    /// The box is near its limit of descriptors, or an accept ran out of
+    /// them lately: no peer is ready for new splits.
+    pub fn short_of_fds(&self) -> bool {
+        let used = u64::try_from(lock(&self.splits).len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(FDS_PER_SPLIT);
+        used.saturating_add(FDS_SPARE) >= self.nofile
+            || lock(&self.fds_out).is_some_and(|at| at.elapsed() < FD_HOLD)
+    }
+
+    /// An accept on the listener of VLAN `vlan` failed with `e`: said once
+    /// a minute at most (with how many failed since).
+    fn accept_failed(&self, vlan: u16, e: &std::io::Error) {
+        let out = matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+        if out {
+            *lock(&self.fds_out) = Some(Instant::now());
+        }
+        let mut told = lock(&self.accept_told);
+        if told.0.is_some_and(|at| at.elapsed() < ACCEPT_TELL) {
+            told.1 += 1;
+            return;
+        }
+        let since = std::mem::take(&mut told.1);
+        told.0 = Some(Instant::now());
+        drop(told);
+        let more = if since > 0 {
+            format!(" ({since} more since the last such line)")
+        } else {
+            String::new()
+        };
+        if out {
+            warn!(
+                "Lane relay: accept on VLAN {vlan}: {e}{more}; new connections pass unsplit until descriptors are free"
+            );
+        } else {
+            warn!("Lane relay: accept on VLAN {vlan}: {e}{more}");
+        }
+    }
+
     /// The peer refused too many splits in a row lately: it takes no new
     /// ones for now.
     pub fn tripped(&self, peer: Ipv4Addr) -> bool {
@@ -403,7 +464,7 @@ impl Splitter {
                             std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
                         ) => {}
                     Err(e) => {
-                        warn!("Lane relay: accept on VLAN {}: {e}", key.1);
+                        self.accept_failed(key.1, &e);
                         ready.clear_ready();
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         break;
@@ -901,19 +962,28 @@ fn tcp_info(conn: &std::net::TcpStream) -> Option<[u8; 104]> {
 }
 
 /// The descriptors this process may open: as many as the box lets it (6
-/// per split).
+/// per split). How many that is (unknown: unlimited).
 #[allow(unsafe_code)]
-fn raise_nofile() {
+fn raise_nofile() -> u64 {
     let mut r = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: a struct that lives for the call.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut r) } == 0 && r.rlim_cur < r.rlim_max {
-        r.rlim_cur = r.rlim_max;
-        // SAFETY: as above.
-        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const r) };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut r) } != 0 {
+        return u64::MAX;
     }
+    if r.rlim_cur < r.rlim_max {
+        let raised = libc::rlimit {
+            rlim_cur: r.rlim_max,
+            rlim_max: r.rlim_max,
+        };
+        // SAFETY: as above.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const raised) } == 0 {
+            r = raised;
+        }
+    }
+    r.rlim_cur
 }
 
 #[cfg(test)]

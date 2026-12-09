@@ -465,8 +465,12 @@ impl Relay {
             let legs = &self.inner.legs;
             let splitter = self.inner.splitter.as_ref();
             let attached = relay::attached();
+            let short = splitter.is_some_and(|s| s.short_of_fds());
             let ready = |p: Ipv4Addr| {
-                attached.contains(&p) && legs.ready(p) && splitter.is_some_and(|s| !s.tripped(p))
+                !short
+                    && attached.contains(&p)
+                    && legs.ready(p)
+                    && splitter.is_some_and(|s| !s.tripped(p))
             };
             if i.tick(&self.inner.net, input.as_ref(), |p| legs.capable(p), ready)
                 .await
