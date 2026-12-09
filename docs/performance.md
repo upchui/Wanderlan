@@ -49,10 +49,11 @@ box itself:
   inside. It is for a tunnel through NAT: all its packets have one outer
   source port, so the receiving box takes them on one receive queue and
   one core, which neither more queues nor `rps_transport` change, and the
-  unpacking stays on that core. An encrypted tunnel is one flow too:
+  unpacking stays on that core. An encrypted tunnel is one flow too, one
+  per lane where it has [lanes](how-it-works.md#wireguard-lanes):
   WireGuard sends from its port to that of the peer, and the receiving
-  box takes it in on one core. But WireGuard decrypts on every core and
-  goes on with each tunnel's packets where its receiving (NAPI) runs, one
+  box takes each in on one core. But WireGuard decrypts on every core and
+  goes on with each lane's packets where its receiving (NAPI) runs, one
   core at a time: in softirq on one of the cores that decrypt, from Linux
   6.16 on in a kernel thread. There RPS on the tunnel interfaces moves
   only the work after WireGuard. A plain direct tunnel has a source port
@@ -86,8 +87,8 @@ box itself:
   between the sites: compare with `wanderlan speedtest <site>` before and
   after; `auto` sets it back. `wanderlan perf` suggests the comparison for
   a direct tunnel that leaves by an interface without Ethernet and names
-  that interface. An encrypted tunnel is one WireGuard flow either way:
-  there the mode has no effect. See [Tunnel modes and
+  that interface. An encrypted tunnel is one WireGuard flow per lane
+  either way: there the mode has no effect. See [Tunnel modes and
   flows](how-it-works.md#tunnel-modes-and-flows).
 * **`shape`** (`off`, `auto` or a rate like `500mbit`, `1.5gbit`; default
   `off`): a shaper on every tunnel of this site, slightly below what the
@@ -372,7 +373,7 @@ handing off each segment). An `mq` with an `fq` per TX queue is not
 built, for three reasons. Bulk TCP comes as GSO frames, so the lock is
 taken once per 20 to 45 segments; by estimate the one sending core binds
 at about 4 to 6 Gbit/s of encrypted traffic in one tunnel, about what
-WireGuard carries per tunnel on a fast x86 (see below). The number of TX queues of
+WireGuard carries per peer on a fast x86 (see below). The number of TX queues of
 a device is fixed when it is made, so every existing tunnel would keep
 one until it is made anew. And lanes already move WireGuard's work to a
 worker per lane. In the bench (`scripts/bench.sh --ref . --ref .
@@ -462,12 +463,14 @@ different ones, the test says so instead of blaming the uplink.
 
 An encrypted tunnel costs CPU on both boxes: WireGuard encrypts and
 authenticates every packet (ChaCha20-Poly1305, in the kernel). It encrypts
-and decrypts on every core, but each peer, and so each tunnel, has one
-worker that sends its packets in order and one NAPI instance that takes
-them in, each on one core at a time: more flows in one tunnel do not make
-it faster (one tunnel stays at about 5 Gbit/s from 1 to 32 flows on a
-server with 32 cores, Netdev 0x18), more tunnels do. The kernel picks the
-core of each tunnel's worker by a count of the peers made on the box, not
+and decrypts on every core, but each peer, and so each tunnel or, where
+it has [lanes](how-it-works.md#wireguard-lanes), each of its lanes, has
+one worker that sends its packets in order and one NAPI instance that
+takes them in, each on one core at a time: more flows in one peer do not
+make it faster (one peer stays at about 5 Gbit/s from 1 to 32 flows on a
+server with 32 cores, Netdev 0x18), more peers do (more tunnels, or the
+lanes of a tunnel, over which its flows spread). The kernel picks the
+core of each peer's worker by a count of the peers made on the box, not
 by load, and on a CPU with performance and efficiency cores that can swing
 the rate of a tunnel. In our bench that made a tunnel from 20 % slower to
 25 % faster, but there both sites ran on one laptop and that core also
@@ -476,11 +479,12 @@ only sends the packets to the card. `wanderlan perf` counts the time of
 WireGuard's workers in the network work of the cores and says whether one
 core limits or all of them. What WireGuard in the kernel carries
 by published measurements (not ours; TCP with full frames, a path of 1500
-bytes), as a guide to what an encrypted tunnel can carry at most:
+bytes), as a guide to what an encrypted tunnel without lanes, or one
+lane of a tunnel, can carry at most:
 
 | Box | WireGuard in the kernel |
 |-----|------------------------------|
-| x86 | about 5 Gbit/s per tunnel on a server CPU of 2.4 GHz, up to about 10–12 on a fast desktop CPU; with one flow as with many |
+| x86 | about 5 Gbit/s per peer on a server CPU of 2.4 GHz, up to about 10–12 on a fast desktop CPU; with one flow as with many |
 | Raspberry Pi 5 | 2.6–3 Gbit/s |
 | Raspberry Pi 4 | 0.7–0.9 Gbit/s |
 | NanoPi R2S (RK3328) | 0.25–0.3 Gbit/s |
@@ -565,8 +569,11 @@ In a Proxmox VM most of the limits are the VM's:
 
 * **Multiqueue** = number of vCPUs on each network device (Hardware →
   Network Device → Advanced): with one queue, one vCPU takes every packet.
-  An encrypted tunnel is one UDP flow per peer and stays on one queue on
-  each side whatever Multiqueue says; Multiqueue spreads the flows of the
+  Each lane of an encrypted tunnel is one UDP flow and stays on one queue
+  on each side whatever Multiqueue says: a tunnel with one lane stays on
+  one, a tunnel with four (the default where both boxes run the lane
+  relay, see below) can spread over four where the ports of its lanes
+  hash to different queues. Multiqueue also spreads the flows of the
   trunk, the return trip and several tunnels. For the work after the
   unpacking `rps_tunnel = "auto"` measures whether RPS on the tunnel
   interfaces helps. With one queue set `rps_trunk = "on"`: off, four
@@ -603,23 +610,42 @@ In a Proxmox VM most of the limits are the VM's:
   sent). `ss -0 -p` names the holder; give the uplink of a test VM a
   static address. `wanderlan perf` names such a socket.
 
-**What lanes would and would not do.** Each encrypted tunnel is one
-WireGuard peer: one worker on one core sends its packets, from a queue of
-1024. The VXLAN tunnel inside reaches WireGuard as single segments
-(WireGuard takes no GSO for tunnels), one entry each, so the bursts of
-several flows overflow that queue: in the lab 281-415 packets per run of
-10 s at four flows, in no counter (neither `tx_dropped` nor
-`tx_errors`). Several peers per pair of sites (lanes) would add workers
-and queues. As an upper bound, plain WireGuard between the boxes
+**What lanes and the lane relay do and do not do.** Each WireGuard peer
+has one worker on one core that sends its packets, from a queue of 1024.
+The VXLAN tunnel inside reaches WireGuard as single segments (WireGuard
+takes no GSO for tunnels), one entry each, so the bursts of several flows
+overflow that queue: in the lab, with one peer per tunnel, 281-415
+packets per run of 10 s at four flows, in no counter (neither
+`tx_dropped` nor `tx_errors`). An encrypted tunnel has four [WireGuard
+lanes](how-it-works.md#wireguard-lanes) (`wlgx` and `wlgx1` to `wlgx3`)
+by default where both boxes run the lane relay, else one: each lane is a
+peer of its own, with its own worker and queue, and a UDP flow of its
+own on the wire. Each flow inside the tunnel stays in the lane it was
+pinned to: several flows spread over the lanes, one flow alone gets the
+room of one lane. The [lane relay](how-it-works.md#the-lane-relay) lifts
+that for TCP: it splits a device's IPv4 TCP connection at the two boxes
+and carries it between them as one MPTCP connection with a subflow per
+lane, so one connection uses all lanes. UDP (and so QUIC) and IPv6 are
+not split: each of their flows stays in one lane. On a real line one
+TCP connection through an encrypted tunnel with the relay carried
+281-392 Mbit/s up where ten connections outside the tunnel got 237-374,
+and about 90 Mbit/s down, from an uplink of 100 Mbit/s at the other end.
+A ping beside it rose from about 30 ms idle to 56-64 ms in the median:
+the relay's connections between the boxes (its legs) send uncapped by
+default, from a send buffer of 4 MiB into a receive buffer of 32 MiB,
+and their congestion control keeps a queue at the narrowest point of the
+path as any bulk TCP does; `WANDERLAN_LANE_RELAY_QUEUE_MS` caps it, at a
+cost in rate (the legs' cap in [The lane
+relay](how-it-works.md#the-lane-relay)). In a VM with one queue per
+network device lanes add workers, not queues: all lanes arrive on the
+one receive queue of the receiving site, which carries the return trip
+too. As an upper bound there, plain WireGuard between the boxes
 themselves (no VXLAN, no return trip, no client hop; its sender hands
 WireGuard whole TCP bundles) carried 1846 instead of 1640 Mbit/s at four
-flows with two lanes. On wanderlan's path the lab expects 0 to +13 % at
-four flows, not measured: all lanes still arrive on the one receive
-queue of the receiving site, which carries the return trip too, and with
-two plain lanes its core was already 92-94 % busy. Only Multiqueue would
-give each lane a queue of its own (the port of each lane can hash to
-another). One flow stays in one lane and gains nothing. wanderlan builds
-no lanes.
+flows with two lanes, and its receiving core was already 92-94 % busy;
+on wanderlan's path the lab expected 0 to +13 % at four flows there (not
+measured). Multiqueue gives each lane a queue of its own where the ports
+of the lanes hash to different ones.
 
 ## Hardware acceleration
 
