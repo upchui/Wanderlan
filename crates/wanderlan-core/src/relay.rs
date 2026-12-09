@@ -109,11 +109,16 @@ pub const LIMIT_ADD_ADDR_ACCEPTED: u32 = 3;
 /// 1500 such drops where the line gave 80. A sender holds at most its send
 /// buffer of data the peer has not acked at the MPTCP level, so with that
 /// a quarter of the peer's window it never comes near the window's edge;
-/// 2 MiB (4 MiB in the kernel) still carries 500 Mbit/s at 60 ms.
-pub const LEG_SNDBUF: u32 = 2 << 20;
+/// 4 MiB (8 MiB in the kernel) carries 500 Mbit/s at more than 100 ms
+/// of round trip. On a real line (a client with 1 Gbit/s, about 30 ms
+/// idle and 60-80 ms under load) one split carried about 72 % of what ten
+/// direct connections did with 2 MiB and about 93 % with 4 MiB (8 MiB
+/// gave no more); the legs' cap ([`leg_cap`]) lowers it to what the path
+/// needs, so the larger default costs no queue.
+pub const LEG_SNDBUF: u32 = 4 << 20;
 /// `SO_RCVBUF` of a leg by default ([`RCVBUF_ENV`]; the kernel doubles it,
 /// and about half of that is the window): see [`LEG_SNDBUF`].
-pub const LEG_RCVBUF: u32 = 16 << 20;
+pub const LEG_RCVBUF: u32 = 32 << 20;
 // (The default send buffer is a quarter of the receive buffer or less.)
 const _: () = assert!(LEG_SNDBUF * 4 <= LEG_RCVBUF);
 

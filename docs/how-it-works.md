@@ -1310,7 +1310,9 @@ outside WireGuard. Their join guard resets the joins of the lane server
 (with `nft_reject_ipv4`; else it drops them), so every leg has exactly
 one subflow per lane. A leg sends with BBR where the kernel has it, else
 CUBIC (set on the MPTCP socket, which gives it to every subflow), from a
-send buffer of 2 MiB into a receive buffer of 16 MiB: up to Linux 7.4 an
+send buffer of 4 MiB into a receive buffer of 32 MiB (on a real line one
+split carried about 72 % of ten direct connections with 2 MiB, about
+93 % with 4 MiB): up to Linux 7.4 an
 MPTCP sender can send past the window its peer announced, which the peer
 drops after its subflow acknowledged it (`MPTcpExtNoDSSInWindow`), and
 only the MPTCP retransmission brings it, a fragment per 200 ms; with
@@ -1336,7 +1338,7 @@ two minutes late.
 
 **The legs' cap.** The legs pass by the tunnel's pacer, and a leg's
 congestion control fills the queue at the narrowest point of the path
-as any bulk TCP does: with 2 MiB of send buffer a ping beside one split
+as any bulk TCP does: uncapped, a ping beside one split
 on a line of 100 Mbit/s took 35 to 53 ms more. An MPTCP connection keeps
 each byte it was given in its send buffer until the peer acknowledged it
 at the connection's level, so its send buffer bounds what it has on the
@@ -1351,10 +1353,10 @@ window by a short drain), and caps the send buffers of the busy legs
 together at 3/2 × rate × (floor + queue) in the kernel's measure (it
 doubles what is set), the queue `WANDERLAN_LANE_RELAY_QUEUE_MS` (default
 10 ms, a quarter of the floor at least), in equal shares, each between
-32 KiB and the 2 MiB. A gain per peer raises the cap
+32 KiB and the send buffer set (4 MiB). A gain per peer raises the cap
 where the legs keep less than that queue (never below the base), and the
 splits that begin within the same second share one cap. The cap only
-ever lowers the send buffer; the receive buffer keeps its 16 MiB. In an
+ever lowers the send buffer; the receive buffer keeps its 32 MiB. In an
 emulation (100 Mbit/s, 28 ms, four lanes) one CUBIC connection through a
 split went at 85.5 Mbit/s instead of 88 with a ping beside it at +12 ms
 instead of +35; four at 89.9 instead of 89 with +12.7 instead of +53.
@@ -1434,8 +1436,8 @@ aarch64.
 |---|---|
 | `WANDERLAN_LANE_RELAY` | unset or `1`: on where the box can; `0`: off, nothing of it is made |
 | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `bbr` where the kernel has it, else `cubic`) |
-| `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 2 MiB; keep it a quarter of the other end's receive buffer or less) |
-| `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 16 MiB) |
+| `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 4 MiB; keep it a quarter of the other end's receive buffer or less) |
+| `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 32 MiB) |
 | `WANDERLAN_LANE_RELAY_NODELAY` | which relay sockets send at once instead of with Nagle: `none` (default), `msk` (the legs), `lan` (the device's and the server's connections), `all` |
 | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |

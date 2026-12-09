@@ -42,8 +42,8 @@
 //! |---|---|
 //! | `WANDERLAN_LANE_RELAY` | unset or `1`: on where the box can; `0`: off, nothing of it is made (no maps, programs, namespace, endpoints, rules, guards), for a diagnosis |
 //! | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `bbr` where the kernel has it, else `cubic`; one the kernel does not have: the default) |
-//! | `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 2 MiB; keep it a quarter of the other end's receive buffer or less) |
-//! | `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 16 MiB) |
+//! | `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 4 MiB; keep it a quarter of the other end's receive buffer or less) |
+//! | `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 32 MiB) |
 //! | `WANDERLAN_LANE_RELAY_NODELAY` | `none` (default: Nagle on every relay socket, measured best), `msk`, `lan`, `all` |
 //! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |

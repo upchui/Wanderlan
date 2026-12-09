@@ -791,8 +791,8 @@ is 1.2.x.
   with `wanderland --cleanup`.
 - The legs go between the inner addresses inside WireGuard only: TCP
   51824 over `wlgx`, a subflow per lane at 51825 to 51827 over `wlgx1` to
-  `wlgx3`, with BBR where the kernel has it, a send buffer of 2 MiB and a
-  receive buffer of 16 MiB (up to Linux 7.4 an MPTCP sender can send
+  `wlgx3`, with BBR where the kernel has it, a send buffer of 4 MiB and a
+  receive buffer of 32 MiB (up to Linux 7.4 an MPTCP sender can send
   past its peer's window, `MPTcpExtNoDSSInWindow`, and the connection
   crawls), two warm legs per peer. Every lane table ends in
   `unreachable 240.0.0.0/5` and the relay's chains drop what of these
