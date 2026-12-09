@@ -121,6 +121,11 @@ const SEEDS_EVERY_NS: u64 = 300_000_000_000;
 /// What fq's limits grow by at least: each change is a reconcile.
 const FQ_LIMIT_STEP: u32 = 10_000;
 const FQ_FLOW_STEP: u32 = 1_000;
+/// The tunnel's window over a lane busy alone is this many segments
+/// beyond the room the lane's window leaves: the lane's binds its
+/// connections, not the tunnel's on a tie (or through the noise of the sums
+/// and their biases), whose BPF cut would hold them.
+const ALONE_SLACK: f64 = 8.0;
 /// A tunnel whose least round trip is under this (s) is one in a LAN:
 /// fq paces it only within 10 min of a loss over its budget, and its law
 /// steps aside without loss over it or a queue (DESIGN 1.7). Any other is
@@ -1249,6 +1254,9 @@ struct Tunnel {
     /// The last second its lanes lost in was a path one: its programs do
     /// not cut its probe ([`lanes::Split::cut`]).
     path_second: bool,
+    /// The lane (its place in `lanes`) busy alone over the last second
+    /// ([`lanes::Split::alone`]).
+    alone: Option<usize>,
     ticks: u64,
 }
 
@@ -1371,6 +1379,7 @@ impl Tunnel {
             coord: Coord::default(),
             hold: false,
             path_second: false,
+            alone: None,
             ticks: 0,
         }
     }
@@ -1421,6 +1430,7 @@ impl Tunnel {
             }
         }
         self.coord = Coord::default();
+        self.alone = None;
     }
 
     /// The seed for its next law: the edge its law measured, from when it
@@ -1511,7 +1521,7 @@ impl Tunnel {
         if let Some(e) = &estimates {
             let soon = self.pace_soon(e, now);
             self.decide(e, params, soon);
-            self.decide_lanes(params, e);
+            self.decide_lanes(params, e, soon);
             self.note_loss(now);
         }
         self.ticks += 1;
@@ -1601,6 +1611,7 @@ impl Tunnel {
     fn split(&mut self, e: &mut Estimates, lanes: &[Option<Estimates>], params: &Params) {
         if self.lanes.is_empty() {
             self.hold = false;
+            self.alone = None;
             return;
         }
         let ins: Vec<LaneIn> = lanes
@@ -1622,6 +1633,7 @@ impl Tunnel {
         let budget = budget_share(self.spec.budget).unwrap_or(0.01);
         let split = self.coord.split(&ins, budget, params.cut_min0);
         self.path_second = !split.cut();
+        self.alone = split.alone();
         e.l = split.tunnel.0;
         e.retrans = split.tunnel.1 + e.dsack;
         if !split.cut() {
@@ -1649,9 +1661,15 @@ impl Tunnel {
     /// the lanes: one connection on one lane would run at that part for
     /// many seconds, and the tunnel's window caps their sum anyway. A lane
     /// law never starts in STARTUP and has no cut; none while the budget is
-    /// off.
+    /// off. A lane's seed older than the law takes (`seed_age`) is none:
+    /// the law made from it started in STARTUP. And a lane's law takes a
+    /// loss while fq is on the way as the tunnel's does (`soon`,
+    /// [`TickIn::pace_soon`]): the device's slow start lost its unpaced
+    /// bursts there, which set no edge of the tunnel's law, but the lane's
+    /// edge (far below its path, and held there while the tunnel's STARTUP
+    /// went on).
     #[allow(clippy::cast_precision_loss)]
-    fn decide_lanes(&mut self, params: &Params, e: &Estimates) {
+    fn decide_lanes(&mut self, params: &Params, e: &Estimates, soon: bool) {
         let Some(budget) = budget_share(self.spec.budget) else {
             for lane in &mut self.lanes {
                 lane.seed = lane.seed();
@@ -1673,6 +1691,7 @@ impl Tunnel {
                 let seed = lane
                     .seed
                     .map(|s| (s.w_hi, (unix_now() - s.t).max(0.0)))
+                    .filter(|(_, age)| *age < params.seed_age)
                     .or(edge.map(|w| (w, 0.0)));
                 let Some((w_hi, age)) = seed.filter(|_| x.n_act > 0) else {
                     continue;
@@ -1698,6 +1717,7 @@ impl Tunnel {
             };
             law.budget = budget;
             let input = TickIn {
+                pace_soon: soon,
                 stay,
                 hold: lane.hold,
                 cut_gen: None,
@@ -1716,8 +1736,13 @@ impl Tunnel {
     /// level's probe stalls at the other's window), up to the tunnel's edge
     /// where it has one (above it a lane's probe overflows the links the
     /// lanes share, and a second there gives the lanes no loss to end it
-    /// on); the tunnel's share and
-    /// pacing what the lanes whose own window binds leave ([`fill`]).
+    /// on); for a lane busy alone whose law acts, always and above the
+    /// tunnel's edge, a few segments past the room its window leaves (its
+    /// law takes every loss, [`lanes::Split::alone`], and alone binds its
+    /// connections: the tunnel's window bound them too, at an edge that
+    /// nothing raised: one connection over a tunnel with four lanes ran at
+    /// 13-50 Mbit/s for good, in other runs at 115-150); the tunnel's share
+    /// and pacing what the lanes whose own window binds leave ([`fill`]).
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -1761,7 +1786,11 @@ impl Tunnel {
         }
         let fly = |l: &Lane| l.e.as_ref().map_or(0.0, |x| x.f);
         let edge = self.out.as_ref().and_then(|o| o.w_hi).unwrap_or(f64::MAX);
-        for lane in self.lanes.iter().filter(|l| l.probes()) {
+        for (i, lane) in self.lanes.iter().enumerate() {
+            let alone = self.alone == Some(i) && lane.out.as_ref().is_some_and(|o| o.act);
+            if !alone && !lane.probes() {
+                continue;
+            }
             let others: f64 = self
                 .lanes
                 .iter()
@@ -1769,7 +1798,12 @@ impl Tunnel {
                 .map(fly)
                 .sum();
             let w = lane.out.as_ref().map_or(0.0, |o| o.w);
-            ctl.allow = ctl.allow.max(u32_of((w + others).min(edge)));
+            let lift = if alone {
+                w + others + ALONE_SLACK * f64::from(mss)
+            } else {
+                (w + others).min(edge)
+            };
+            ctl.allow = ctl.allow.max(u32_of(lift));
         }
         let Some(e) = e else {
             return;
@@ -3477,6 +3511,84 @@ mod tests {
         maps.put_stat(IF, &sim.tick(epoch, &transfer(0)));
         core.tick(at(5), 0);
         assert!(!core.tunnels[device].hold, "the law holds its probe");
+    }
+
+    /// One connection on one lane of a tunnel (the other lane idle) is held
+    /// by its lane's law alone. A tunnel law in STARTUP whose window binds
+    /// nothing holds no lane law's probe (with one busy lane its STARTUP
+    /// never met a loss, and the lane's probe never came); the tunnel's
+    /// window over the lane busy alone leaves the lane's window room, also
+    /// above the tunnel's edge (it held the connection at that edge, and
+    /// neither law could raise it). Both held one connection at 13-50
+    /// Mbit/s on a real line.
+    #[test]
+    fn one_connection_on_a_lane_is_held_by_its_lane_s_law_alone() {
+        let device = "v1alone";
+        let lanes = vec![
+            LaneFeed {
+                lane: 0,
+                port: 0,
+                live: true,
+            },
+            LaneFeed {
+                lane: 1,
+                port: 61423,
+                live: true,
+            },
+        ];
+        let seed = |w_hi: f64| Seed {
+            w_hi,
+            bhat: w_hi / 0.02,
+            t: unix_now(),
+        };
+        // The connection on lane 1, at its lane's allowance (every ACK).
+        let busy = Traffic {
+            lim_acks: 1,
+            ..transfer(0)
+        };
+        let run = |seeds: &[(String, Seed)], ticks: u64| {
+            let maps = Arc::new(FakeMaps::default());
+            let mut core = Core::new(maps.clone(), || "cubic".to_string());
+            core.seeds.extend(seeds.iter().cloned());
+            let spec = PacerTunnel {
+                lanes: lanes.clone(),
+                ..tunnel(device, IF)
+            };
+            core.follow(&BTreeMap::from([("default".to_string(), vec![spec])]));
+            let (mut sim, mut sims) = (Sim::default(), [Sim::default(), Sim::default()]);
+            for step in 0..ticks {
+                let epoch = core.tunnels[device].epoch;
+                maps.put_stat(IF, &sim.tick(epoch, &busy));
+                maps.put_lane_stat(IF, 0, &sims[0].tick(epoch, &Traffic::default()));
+                maps.put_lane_stat(IF, 1, &sims[1].tick(epoch, &busy));
+                core.tick(at(step), 0);
+            }
+            (core, maps)
+        };
+        // No seed of the tunnel's: its law in STARTUP; lane 1 from its own,
+        // its first probe due about 10 s on.
+        let (core, _) = run(&[(format!("{device}/1@61423"), seed(50_000.0))], 150);
+        let tunnel = &core.tunnels[device];
+        assert_eq!(tunnel.out.as_ref().map(|o| o.phase), Some(Phase::Startup));
+        let probes = tunnel.lanes[1].out.as_ref().map_or(0, |o| o.probes);
+        assert!(probes > 0, "the tunnel's STARTUP held lane 1's probe");
+        // The tunnel's edge 50 KB, lane 1's 200 KB.
+        let (core, maps) = run(
+            &[
+                (device.to_string(), seed(50_000.0)),
+                (format!("{device}/1@61423"), seed(200_000.0)),
+            ],
+            20,
+        );
+        assert_eq!(core.tunnels[device].alone, Some(1));
+        let ctl = maps.ctl(IF).unwrap();
+        let lane = ctl.lanes[1].allow;
+        assert!(lane > 150_000, "lane 1's window {lane}");
+        assert!(
+            ctl.allow >= lane + 8 * MSS_DEFAULT,
+            "the tunnel's window {} holds lane 1's {lane}",
+            ctl.allow
+        );
     }
 
     fn core_of(maps: &Arc<FakeMaps>, tunnels: &[PacerTunnel]) -> Core {

@@ -40,10 +40,18 @@
 //! - **One probe at a time** ([`holds`]). A lane's probe during the
 //!   tunnel's would pass the shared edge and be misplaced, so at most one
 //!   law of a tunnel probes or tests its knee; the others hold
-//!   ([`TickIn::hold`](super::law::TickIn::hold)). With none running, the
-//!   law whose probe is due first is free (the tunnel's on a tie); while
-//!   that is far off, the laws take turns of [`TURN_TICKS`] for their knee
-//!   tests.
+//!   ([`TickIn::hold`](super::law::TickIn::hold)). A start (STARTUP,
+//!   SEEDED) counts only while its window binds the senders. With none
+//!   running, the law whose probe is due first is free (the tunnel's on a
+//!   tie); while that is far off, the laws take turns of [`TURN_TICKS`]
+//!   for their knee tests.
+//! - **A lane busy alone** ([`Split::alone`]). Its law takes every loss
+//!   over the budget, so its window alone holds its connections: the
+//!   daemon lifts the tunnel's window above the room the lane's leaves,
+//!   with no cap at the tunnel's edge. A tunnel's window that bound them
+//!   too could only stay where it was: its probes stalled at the lane's
+//!   window and met no loss, and the lane's probe could not pass the
+//!   tunnel's edge.
 //! - **The tunnel's share where lanes bind** ([`fill`]). A connection on a
 //!   narrow lane takes only what its lane gives, so the tunnel's share per
 //!   connection and its pacing are what the lane-bound connections leave,
@@ -87,12 +95,14 @@ pub enum Row {
     Path,
 }
 
-/// The losses of a tick per law: (controlled, all).
+/// The losses of a tick per law: (controlled, all), and which lanes were
+/// busy over the second.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Split {
     pub row: Row,
     pub tunnel: (u64, u64),
     pub lanes: Vec<(u64, u64)>,
+    pub busy: Vec<bool>,
 }
 
 impl Split {
@@ -102,6 +112,16 @@ impl Split {
     /// until a second is no such one).
     pub fn cut(&self) -> bool {
         self.row != Row::Path
+    }
+
+    /// The lane that was busy alone over the second: its law takes every
+    /// loss over the budget (a path row), the tunnel's none.
+    pub fn alone(&self) -> Option<usize> {
+        let mut busy = (0..self.busy.len()).filter(|&l| self.busy[l]);
+        match (busy.next(), busy.next()) {
+            (Some(l), None) => Some(l),
+            _ => None,
+        }
     }
 }
 
@@ -175,7 +195,12 @@ impl Coord {
                     .collect(),
             ),
         };
-        Split { row, tunnel, lanes }
+        Split {
+            row,
+            tunnel,
+            lanes,
+            busy: (0..n).map(|l| busy.contains(&l)).collect(),
+        }
     }
 }
 
@@ -198,14 +223,20 @@ impl Turn {
     /// law held its due probe. A law that stepped aside is never bound (it
     /// writes no window): its stale probe, the first due, held every other
     /// law's.
-    /// A seeded start runs only while its window binds: one whose senders
-    /// stay below it (the lanes' windows bind them) holds no other law.
+    /// A start (STARTUP, SEEDED) runs only while its window binds: one
+    /// whose senders stay below it (the lanes' windows bind them) holds no
+    /// other law. A tunnel law's STARTUP held every lane law for as long as
+    /// it ran, also where a lane's window held the senders below it: with
+    /// one busy lane the losses are that lane's, so the STARTUP never met
+    /// its own, and the lane's probe never came. On a real line one
+    /// connection ran at the lane's first edge for minutes (33-38 Mbit/s,
+    /// STARTUP at 4.6 MB beside it).
     pub fn of(o: &TickOut) -> Self {
         let bound = o.bound;
         Self {
             running: o.knee_test
-                || matches!(o.phase, Phase::Startup | Phase::Refill | Phase::Up)
-                || (o.phase == Phase::Seeded && bound),
+                || matches!(o.phase, Phase::Refill | Phase::Up)
+                || (matches!(o.phase, Phase::Startup | Phase::Seeded) && bound),
             t_probe: o.t_probe,
             bound,
         }
@@ -305,11 +336,15 @@ mod tests {
         assert_eq!(s.lanes, vec![(10, 10), (0, 0)]);
         assert!(!s.cut());
 
-        // One busy lane: its path.
+        // One busy lane: its path, its law alone.
         let mut c = Coord::default();
         let s = c.split(&[lane(10, 10, 500), lane(0, 0, 0)], 0.01, 3);
         assert_eq!(s.row, Row::Path);
         assert_eq!(s.lanes[0], (10, 10));
+        assert_eq!(s.alone(), Some(0));
+        let mut c = Coord::default();
+        let s = c.split(&[lane(0, 0, 500), lane(0, 0, 400)], 0.01, 3);
+        assert_eq!(s.alone(), None);
     }
 
     #[test]

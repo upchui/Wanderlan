@@ -1170,13 +1170,19 @@ reads where the losses were: on every busy lane at once they are the
 shared links' (the tunnel's law takes them, the lanes' laws hold), on
 some lanes while the others stay within the budget they are those
 lanes' paths (their laws take them alone, the tunnel's window stays).
+On a lane busy alone its law takes every loss, so the tunnel's window
+leaves that lane's window a few segments of room, also above the
+tunnel's edge: the tunnel's law could not raise an edge that held such a
+lane (its probe stalls at the lane's window and meets no loss).
 One law of a tunnel probes or tests its knee at a time: of the laws
 whose window holds their senders (as the start of a probe reads it) the
 one whose probe is due first (a law that stepped aside sets no window
-and holds none); a tunnel whose lanes are gone holds its probes for
-none. A lane's law starts from its seed (`pacer.json`, under `<interface>/<lane>@<port>`: a
-lane on another port is another path and starts anew), else from the
-tunnel's whole edge (not split by the lanes: one connection on one lane
+and holds none; a start, STARTUP or seeded, holds the others only while
+its window holds the senders); a tunnel whose lanes are gone holds its
+probes for none. A lane's law starts from its seed (`pacer.json`, under
+`<interface>/<lane>@<port>`: a lane on another port is another path and
+starts anew; one older than the oldest seed a tunnel's law takes counts
+as none), else from the tunnel's whole edge (not split by the lanes: one connection on one lane
 would run at that part for many seconds, and the tunnel's window caps
 the lanes' sum anyway). `wanderlan status` and the peer
 details show a line per lane under the pacer's.
