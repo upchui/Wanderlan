@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use wanderlan_core::relay::{LEG_BUFFER, LEG_CC, SplitOpts};
+use wanderlan_core::relay::{LEG_BUFFER, SplitOpts};
 
 use crate::sockopt::set;
 
@@ -64,15 +64,16 @@ pub fn mptcp_socket() -> io::Result<OwnedFd> {
 }
 
 /// The options of a leg's socket, set before it connects or listens (an
-/// accepted socket inherits them): the congestion control of the leg, its
+/// accepted socket inherits them): the congestion control of the leg
+/// ([`wanderlan_core::relay::leg_cc`]), its
 /// buffers ([`LEG_BUFFER`], forced past the box's limits, as root can),
 /// Nagle unless `nodelay`, the keepalive.
 pub fn leg_options(fd: &impl AsRawFd, nodelay: bool) -> io::Result<()> {
     let fd = fd.as_raw_fd();
-    let cc = LEG_CC.as_bytes();
+    let cc = wanderlan_core::relay::leg_cc();
     // (`TCP_CONGESTION` takes the name without its NUL.)
-    set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, cc)
-        .map_err(|e| io::Error::new(e.kind(), format!("congestion control {LEG_CC}: {e}")))?;
+    set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, cc.as_bytes())
+        .map_err(|e| io::Error::new(e.kind(), format!("congestion control {cc}: {e}")))?;
     let bytes = libc::c_int::try_from(LEG_BUFFER).unwrap_or(libc::c_int::MAX);
     for (force, plain) in [
         (SO_SNDBUFFORCE, libc::SO_SNDBUF),

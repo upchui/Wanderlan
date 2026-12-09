@@ -41,6 +41,9 @@ pub const NODELAY_ENV: &str = "WANDERLAN_LANE_RELAY_NODELAY";
 pub const PIPE_ENV: &str = "WANDERLAN_LANE_RELAY_PIPE";
 /// The warm legs per peer (default [`POOL_DEFAULT`], 1 to [`POOL_MAX`]).
 pub const POOL_ENV: &str = "WANDERLAN_LANE_RELAY_POOL";
+/// The congestion control of the legs (default [`LEG_CC`]; [`cc`]), for
+/// an experiment: a name the kernel knows (`bbr`, `cubic`, ...).
+pub const CC_ENV: &str = "WANDERLAN_LANE_RELAY_CC";
 /// The destination ports of the devices' connections the relay takes
 /// ([`ports`]): a comma list, or `all` (the default).
 pub const PORTS_ENV: &str = "WANDERLAN_LANE_RELAY_PORTS";
@@ -236,6 +239,39 @@ pub fn pool(value: Option<&str>) -> Result<usize, String> {
         Ok(n) if (1..=POOL_MAX).contains(&n) => Ok(n),
         _ => Err(format!("{POOL_ENV}={v} is no number from 1 to {POOL_MAX}")),
     }
+}
+
+/// The congestion control [`CC_ENV`] names (unset or empty: [`LEG_CC`]),
+/// or what is wrong with it. Whether the kernel knows it shows when a leg
+/// sets it.
+pub fn cc(value: Option<&str>) -> Result<String, String> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(LEG_CC.to_string());
+    };
+    // (The kernel's names are short: `TCP_CA_NAME_MAX` is 16 with the NUL.)
+    let name = v.len() < 16
+        && v.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if name {
+        Ok(v.to_string())
+    } else {
+        Err(format!("{CC_ENV}={v} is no name of a congestion control"))
+    }
+}
+
+/// The congestion control of the legs ([`cc`], read at the relay's start).
+static LEG_CC_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Called by the daemon at the relay's start: the congestion control of
+/// the legs ([`cc`]).
+pub fn set_leg_cc(name: String) {
+    let _ = LEG_CC_NAME.set(name);
+}
+
+/// The congestion control of the legs: as set at the start, else
+/// [`LEG_CC`].
+pub fn leg_cc() -> &'static str {
+    LEG_CC_NAME.get().map_or(LEG_CC, String::as_str)
 }
 
 /// The relay runs on this box: the programs of the lanes keep the leg's
@@ -1079,6 +1115,12 @@ mod tests {
         assert!(ports(Some("80,http")).is_err());
         assert!(ports(Some("0")).is_err());
         assert!(ports(Some("70000")).is_err());
+        assert_eq!(cc(None).as_deref(), Ok(LEG_CC));
+        assert_eq!(cc(Some(" ")).as_deref(), Ok(LEG_CC));
+        assert_eq!(cc(Some(" bbr ")).as_deref(), Ok("bbr"));
+        assert!(cc(Some("BBR")).is_err());
+        assert!(cc(Some("bbr; x")).is_err());
+        assert!(cc(Some("a_name_too_long_x")).is_err());
     }
 
     #[test]

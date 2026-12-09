@@ -42,6 +42,7 @@
 //! | Variable | Value |
 //! |---|---|
 //! | `WANDERLAN_LANE_RELAY` | `1` on; unset or `0`: nothing of it is made (no maps, programs, namespace, endpoints, rules, guards) |
+//! | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `cubic`; e.g. `bbr`) |
 //! | `WANDERLAN_LANE_RELAY_NODELAY` | `none` (default: Nagle on every relay socket, measured best), `msk`, `lan`, `all` |
 //! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
@@ -595,6 +596,14 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             return None;
         }
     };
+    match relay::cc(std::env::var(relay::CC_ENV).ok().as_deref()) {
+        Ok(cc) => relay::set_leg_cc(cc),
+        Err(e) => {
+            error!("{e}; the lane relay does not run");
+            let _ = REFUSED.set(e);
+            return None;
+        }
+    }
     let record = state_dir.join(RECORD);
     // What a run left that ended without its stop (and no cleanup ran).
     setup::cleanup(net, &record).await;
@@ -618,10 +627,11 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             .ok()
     });
     info!(
-        "{env}: an experiment: TCP through the tunnels with lanes may ride one MPTCP connection over all lanes (legs at port {} of the inner address, lanes at {}-{}; Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
+        "{env}: an experiment: TCP through the tunnels with lanes may ride one MPTCP connection over all lanes (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
         relay::PORT_FIRST,
         relay::PORTS[1],
         relay::PORT_LAST,
+        relay::leg_cc(),
         match (settings.nodelay.msk, settings.nodelay.lan) {
             (false, false) => "none",
             (true, false) => "the legs",
