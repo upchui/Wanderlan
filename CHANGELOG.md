@@ -653,9 +653,10 @@ is 1.2.x.
   lanes of the tunnel to that site, extra WireGuard devices (`wlgx1` to
   `wlgx3`, local UDP ports 51825 to 51827), each its own UDP flow on the
   path, for paths whose routers spread flows over links of their own.
-  Without the key a tunnel follows its other end; `1` is never more than
-  one. The two ends offer their counts in the probes and the tunnel gets
-  as many as both can.
+  Without the key a tunnel follows its other end, and set at neither end
+  it has four where both boxes run the lane relay (below), else one; `1`
+  is never more than one. The two ends offer their counts in the probes
+  and the tunnel gets as many as both can.
 - On the wire every lane goes to the one WireGuard port of the lane
   server, from a source port of its own (at random, kept for 24 h in
   `lanes.json`), marked in a reserved byte of the WireGuard header; the
@@ -707,6 +708,146 @@ is 1.2.x.
   agreement, why there are fewer lanes than set, and each lane.
 - A box that set `lanes` must take it back before a downgrade: older
   versions refuse a `local.toml` with it.
+
+### One TCP connection of a device uses all lanes of an encrypted tunnel: the lane relay
+
+- A flow inside a tunnel stays on its lane, so one TCP connection got
+  the room of one lane. The lane relay, on by default, splits a device's
+  TCP connection through an encrypted tunnel at the two boxes: the box on
+  the device's side answers the device's SYN itself, carries the
+  connection as one MPTCP connection (a *leg*, one subflow per lane) to
+  the box at the other end, and that box opens the connection on to the
+  server with the device's address and port. The payload stays in the
+  kernel (`splice(2)` through a pipe of 1 MiB); the daemon reads and
+  writes only a header of 96 bytes and a reply of 8. On a real line (one
+  box on 1 Gbit/s, the other with about 100 Mbit/s up and 500-600 down,
+  30 ms) one CUBIC connection of iperf3 carried 241-250 Mbit/s up
+  through the relay where it got 72-141 unsplit over four lanes (ten
+  connections outside the tunnel: 317-374), and 86-89 down where it got
+  about 50; a ping beside it had 57-73 ms in the median and 80-116 at
+  the 90th percentile (33 idle). See [How it
+  works](docs/how-it-works.md#the-lane-relay).
+- **A device sees its connection open before the server answered.** A
+  closed port, or a host that does not answer, looks open at first and
+  then the connection is reset: a closed port as soon as the other box's
+  answer is back, a host that does not answer after about 10 s (the
+  other box tries that long). ICMP of the server's side does not come
+  back. A peer that refuses three splits in a row gets none for 30 s.
+- What is split: a new IPv4 TCP connection (a SYN without data, IP
+  options or a fragment, a TTL of 32 or more, without the TCP options
+  MD5, TCP-AO, MPTCP or a Fast Open cookie) that came in at a trunk port
+  and goes to a MAC behind an encrypted tunnel with lanes, while the peer
+  is ready (it answered with OK, a warm leg is there). IPv6, UDP, the
+  box's own TCP, what goes from tunnel to tunnel and every connection of a
+  tunnel with one lane pass as before.
+- `WANDERLAN_LANE_RELAY=0` in the daemon's environment (`systemctl edit
+  wanderland`, `Environment=WANDERLAN_LANE_RELAY=0`) turns it off;
+  nothing of it is made then. `WANDERLAN_LANE_RELAY_PORTS`, `_CC`,
+  `_SNDBUF`, `_RCVBUF`, `_NODELAY`, `_PIPE` and `_POOL` change it for a
+  diagnosis (`man wanderlan`, ENVIRONMENT).
+- **Four lanes by default where both ends run the relay.** The lane
+  offer in the probes carries a relay bit: a tunnel set at neither end
+  gets as many lanes as both can (four) where both boxes run the relay
+  on it, else one, as before. A box that shapes its tunnels (`shape`)
+  sends no relay bit (the relay's connections would pass by cake). Only
+  one network of a box relays: the first by name of those with encrypted
+  tunnels.
+- **A restart or an update of the daemon resets every split
+  connection** on both boxes, an SSH session through the tunnel
+  included. Every commit is published to the APT repository, so
+  unattended upgrades do it too.
+- It runs only on x86_64 with Linux 6.12 or later, `net.mptcp.enabled =
+  1` and the kernel's MPTCP path manager (not `mptcpd`'s), without
+  MPTCP endpoints of the box's own that announce (`signal`, `fullmesh`);
+  IPv4 TCP only. Where it does not run (a Raspberry Pi, a vendor or an
+  older kernel, a container without `CAP_SYS_ADMIN`), the log says why
+  once at info (`Lane relay: off on this box: …`), the status says it at
+  every encrypted tunnel, and the tunnels set at neither end keep one
+  lane.
+- The unit grants `CAP_SYS_ADMIN` for the first moment of the start: the
+  daemon makes the relay's network namespace with it in a thread of its
+  own and then drops it for good, before it reads a file (a daemon that
+  cannot drop it does not run; `NoNewPrivileges` keeps the programs it
+  starts from getting it back). The unit also allows the namespaces
+  `net` and `mnt` and the system call `mount`, raises `LimitNOFILE` to
+  8192:524288 (6 descriptors per split), loads `nft_reject_ipv4`,
+  `inet_diag`, `tcp_diag` and `mptcp_diag`, and may write
+  `/proc/sys/net/mptcp/add_addr_timeout`. See [Design
+  decisions](docs/design-decisions.md#cap-sys-admin).
+- **It changes MPTCP for the whole box** while a network has tunnels with
+  lanes: three signal endpoints of the path manager (the box's inner
+  address at TCP 51825 to 51827), which the kernel announces on every
+  MPTCP connection of the box, those of other programs too; the limits
+  raised to 6 subflows and 3 accepted announcements (never lowered); and
+  `net.mptcp.add_addr_timeout` at 1 s instead of 120 (a kernel drops an
+  announcement that comes while it handles another,
+  `MPTcpExtAddAddrDrop`, and that lane's subflow came two minutes late).
+  Besides: rules by TCP port (priorities 1090 to 1097, `proto 88`) into
+  a routing table per lane (`0x57470000` + the lane), chains in `ip
+  wanderlan`, veths `wlr<k>` and a namespace, pins below
+  `/sys/fs/bpf/wanderlan/relay`, and `relay.json` and
+  `relay-destinations.json` in `/var/lib/wanderlan` (kept over a reset).
+  All of it goes once no network has tunnels with lanes, at the stop, and
+  with `wanderland --cleanup`.
+- The legs go between the inner addresses inside WireGuard only: TCP
+  51824 over `wlgx`, a subflow per lane at 51825 to 51827 over `wlgx1` to
+  `wlgx3`, with BBR where the kernel has it, a send buffer of 2 MiB and a
+  receive buffer of 16 MiB (up to Linux 7.4 an MPTCP sender can send
+  past its peer's window, `MPTcpExtNoDSSInWindow`, and the connection
+  crawls), two warm legs per peer. Every lane table ends in
+  `unreachable 240.0.0.0/5` and the relay's chains drop what of these
+  ports would leave by another device.
+- **Upgrade: a firewall on the box** that lets in `wlgx` by its name must
+  let in `wlg*` too (the tunnels set at neither end now get lanes 1 to 3
+  where both boxes run the relay), and one that filters by port inside
+  the tunnel must let in TCP 51824 to 51827 at the inner address: without
+  51824 nothing is split, without the others the legs run on fewer lanes.
+- `wanderlan status` has a line `lane relay:` at every encrypted tunnel
+  (`on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the
+  peer, 1.2 MB from it; 2 warm legs`, or `off (…)` with why) and a line
+  per lane with the subflows of the legs; the line `lanes:` says `lane
+  relay at both ends`, and why a tunnel has fewer than four lanes.
+  `--json`: `relay` (`RelayStatus`) at each peer, `relay`, `peer_relay`,
+  `relay_why` and `fewer` in `lanes`. The peer details of the terminal UI
+  have a row `Lane relay` below `Lanes`, and the lanes of a tunnel set at
+  neither end read `default` there, no longer "follow the other end".
+- `wanderlan kernel` has a line `Lane relay`: x86_64, Linux 6.12 or
+  later, MPTCP on with the kernel's path manager, network namespaces,
+  veth and nf_tables, and what the relay does without `inet_diag`,
+  `tcp_diag`, `mptcp_diag` (or `CONFIG_INET_DIAG_DESTROY`) and
+  `nft_reject_ipv4`. The support bundle holds `ip rule` (both families),
+  the MPTCP endpoints and limits, the relay's sockets (`ss -Mtni`) and
+  the kernel's MPTCP counters (`nstat`); [Troubleshooting](docs/troubleshooting.md#the-lane-relay)
+  says how to read them.
+
+### A network that comes back to an earlier content no longer splits the sync
+
+- After A, B, A (a site added and removed again, an option switched on
+  and off) the A at the end had the fingerprint of the A before B, and
+  the sync took the one for the other: a server took a newer network made
+  from B for one made from its own A and took it over without a merge,
+  the signed changes refused it at every site that had the removal, and
+  the network stayed split; the other way round a merge started from the
+  earlier A and brought the removed site back. A network in the ancestry
+  is now its fingerprint and the revision it came about at, so the A
+  after B is another network than the one before it; a newer network is
+  taken without a merge only where it was made from this very network,
+  and the base of a merge is the newest network both ancestries name
+  alike. A refusal for the signatures holds for the revision refused: the
+  same content at a later revision is fetched again.
+- A site keeps that ancestry over a restart (`ancestry` in the state
+  directory, with the fingerprint of the network it belongs to): after
+  an upgrade or a reboot the revisions were unknown, and the same split
+  came back.
+- A client's change is taken as it is only where the view it was made
+  from has the content of the uplink's current view, not where an older
+  view in its ancestry has it: after A, B, A at the uplink a change the
+  client made from B replaced the step back.
+- A client's change made after it undid one of its own (A, B, A at the
+  client, then more) is taken as it is where its uplink has the view it
+  undid, not merged from an older view with the same content: the merge
+  brought the undone change back, lost the newer one, and the client
+  refused its own changes until it fetched the result.
 
 ## [1.1.0] - 2026-11-30
 
