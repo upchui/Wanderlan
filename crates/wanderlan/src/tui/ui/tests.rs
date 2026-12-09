@@ -323,6 +323,20 @@ fn peer_details_name_the_wireguard_port_of_an_encrypted_tunnel() {
     });
     status.peers[4].encrypted = true;
     status.peers[4].last_reply_secs = None;
+    // Its lane relay, with the subflows of one lane.
+    status.peers[0].relay = Some(wanderlan_core::api::RelayStatus {
+        on: true,
+        ready: true,
+        active: 1,
+        splits: 7,
+        warm: 2,
+        lanes: vec![wanderlan_core::api::RelayLaneStatus {
+            lane: 1,
+            subflows: 2,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     key(&mut app, KeyCode::Enter);
     let office = render_size(&app, 130, 50);
@@ -330,6 +344,11 @@ fn peer_details_name_the_wireguard_port_of_an_encrypted_tunnel() {
         office.contains(
             "to 10.8.0.2 UDP/TCP 51821, WireGuard UDP 51823 (checked by its handshakes, not probed)"
         ),
+        "{office}"
+    );
+    assert!(
+        office.contains("│ Lane relay   on, ready; 1 split now, 7 since the start;")
+            && office.contains("│              lane 1: 2 subflows, "),
         "{office}"
     );
     for _ in 0..4 {

@@ -211,7 +211,7 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
         if old.local.lanes(site.id) != new.local.lanes(site.id) {
             out.push(match new.local.lanes(site.id) {
                 Some(n) => format!("the tunnel to {name} {n} lanes"),
-                None => format!("the lanes of the tunnel to {name} as its other end"),
+                None => format!("the tunnel to {name} default lanes"),
             });
         }
     }

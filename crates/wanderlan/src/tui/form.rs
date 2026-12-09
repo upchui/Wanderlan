@@ -2049,7 +2049,8 @@ impl Form {
         }
     }
 
-    /// The lanes field: empty or `default` follows the other end.
+    /// The lanes field: empty or `default` (as the other end sets; set at
+    /// neither end, four where both boxes run the lane relay).
     fn parse_lanes(&mut self) -> Option<Option<u8>> {
         let text = self.value("lanes");
         let text = text.trim();
@@ -2060,10 +2061,7 @@ impl Form {
         match text.parse::<u8>() {
             Ok(n) if (1..=max).contains(&n) => Some(Some(n)),
             _ => {
-                self.set_error(
-                    "lanes",
-                    format!("1 to {max} lanes, or default (follow the other end)"),
-                );
+                self.set_error("lanes", format!("1 to {max} lanes, or default"));
                 None
             }
         }

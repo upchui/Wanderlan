@@ -67,7 +67,11 @@ pub const SECTIONS: &[Section] = &[
                retransmitted segments it may have (auto: 1 %; 0.1 % to 10 %; or off: only \
                measured), which the pacer holds its TCP to; only on this box, applied at once. \
                The row Steering shows what the pacer does (its phase, the window, whether fq \
-               paces the tunnel, or why it does not steer), the row Pacer what it measures.",
+               paces the tunnel, or why it does not steer), the row Pacer what it measures. \
+               Of an encrypted tunnel, the row Lanes shows its WireGuard lanes (what both ends \
+               offer and agreed, each lane), the row Lane relay whether a device's TCP \
+               connection through it rides one MPTCP connection over all lanes (on and ready, \
+               its splits and bytes, the subflows per lane; or why not).",
     },
     Section {
         title: "2 Sites",

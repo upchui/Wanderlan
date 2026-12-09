@@ -548,9 +548,7 @@ impl Draft {
             .map(|id| {
                 let name = self.network.label(*id);
                 match self.local.lanes(*id) {
-                    None => {
-                        format!("Lanes of the tunnel to {name} follow its other end (this box)")
-                    }
+                    None => format!("Lanes of the tunnel to {name}: default (this box)"),
                     Some(n) => format!("Lanes of the tunnel to {name}: {n} (this box)"),
                 }
             });

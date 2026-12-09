@@ -561,6 +561,27 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
                 lines.push(Line::from(vec![head, Span::styled(text, theme::dim())]));
             }
         }
+        // Its lane relay: on and ready with its splits, or why not
+        // (wrapped below its label), then the subflows of its legs per
+        // lane.
+        if let Some(relay) = &peer.relay {
+            let width = usize::from(inner.width.saturating_sub(15));
+            let mut texts = format::wrap(&relay.text(), width);
+            texts.extend(
+                relay
+                    .lanes
+                    .iter()
+                    .map(wanderlan_core::api::RelayLaneStatus::text),
+            );
+            for (i, text) in texts.into_iter().enumerate() {
+                let head = if i == 0 {
+                    label("Lane relay")
+                } else {
+                    label("")
+                };
+                lines.push(Line::from(vec![head, Span::styled(text, theme::dim())]));
+            }
+        }
     }
     if let Some(note) = peer.storm_note() {
         let style = if peer.storm_drops.iter().any(|d| d.recent()) {
