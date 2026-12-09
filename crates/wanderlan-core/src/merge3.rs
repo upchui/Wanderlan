@@ -273,69 +273,161 @@ impl Known {
     }
 }
 
-/// The fingerprints a network was made from, the newest first (bounded):
+/// The networks a network was made from, the newest first (bounded):
 /// whether a network another site has already holds the changes of this
 /// one, and where both started from if not. Sent with the network (see
 /// `wanderland`'s sync), never part of its fingerprint.
+///
+/// A network is its fingerprint and the revision it came about at (made
+/// or put together, or changed on the way in): the same content comes
+/// again later (A, B, A: a site added and removed again), and the A after
+/// B is another network than the one before it. That revision stays with
+/// the network wherever it goes (a later revision of the same content
+/// keeps it), so every site names a network alike; 0 where it is not
+/// known (a network read at a start, one of an older version).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Ancestry(Vec<String>);
+pub struct Ancestry {
+    /// The revision the network with this ancestry came about at.
+    since: u64,
+    /// The networks it was made from: fingerprint and the revision each
+    /// came about at.
+    from: Vec<(String, u64)>,
+}
 
 impl Ancestry {
-    /// How many fingerprints are kept.
+    /// How many networks are kept.
     pub const KEEP: usize = 16;
 
-    /// Reads the fingerprints separated by spaces (anything else is left
-    /// out).
+    /// The ancestry of a network that came about at revision `since` from
+    /// nothing known here.
+    pub fn new(since: u64) -> Self {
+        Self {
+            since,
+            from: Vec::new(),
+        }
+    }
+
+    /// Reads the words separated by spaces: `@` with the revision of the
+    /// network itself, then its networks, each a fingerprint with `:` and
+    /// its revision (a bare fingerprint: one of an older version, its
+    /// revision is not known). Anything else is left out.
     pub fn parse(words: &str) -> Self {
-        let is_fp = |w: &&str| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit());
-        let mut out = Self(Vec::new());
-        for w in words.split_whitespace().filter(is_fp) {
-            out.push(w);
+        let is_fp = |w: &str| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut out = Self::default();
+        for w in words.split_whitespace() {
+            if let Some(since) = w.strip_prefix('@') {
+                out.since = since.parse().unwrap_or(0);
+                continue;
+            }
+            let (fp, since) = match w.split_once(':') {
+                Some((fp, n)) => (fp, n.parse().unwrap_or(0)),
+                None => (w, 0),
+            };
+            if is_fp(fp) {
+                out.push((fp, since));
+            }
         }
         out
     }
 
-    /// The fingerprints separated by spaces.
+    /// The words separated by spaces (see [`Self::parse`]).
     pub fn render(&self) -> String {
-        self.0.join(" ")
+        let since = (self.since != 0).then(|| format!("@{}", self.since));
+        let from = self.from.iter().map(|(fp, since)| match since {
+            0 => fp.clone(),
+            n => format!("{fp}:{n}"),
+        });
+        since.into_iter().chain(from).collect::<Vec<_>>().join(" ")
     }
 
-    /// True if there are none (a network of an older version).
+    /// True if it names no network (one of an older version, or read at a
+    /// start).
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.from.is_empty() && self.since == 0
     }
 
-    /// True if `fp` is one of them.
+    /// The revision the network came about at (0: not known).
+    pub fn since(&self) -> u64 {
+        self.since
+    }
+
+    /// True if a network with the content `fp` is one of them, whenever it
+    /// came about (for a view: its content is what counts).
     pub fn contains(&self, fp: &str) -> bool {
-        self.0.iter().any(|f| f == fp)
+        self.from.iter().any(|(f, _)| f == fp)
     }
 
-    /// The ancestry of a network made from the one with fingerprint `fp`
-    /// and this ancestry.
-    pub fn child(&self, fp: &str) -> Self {
-        let mut out = Self(vec![fp.to_string()]);
-        for f in &self.0 {
-            out.push(f);
+    /// True if the network `fp` that came about at `since` is one of them
+    /// (not only the same content).
+    pub fn holds(&self, fp: &str, since: u64) -> bool {
+        self.from
+            .iter()
+            .any(|e| same(e, (fp, since), &self.from, &[]))
+    }
+
+    /// The fingerprints of the networks both were made from, the newest
+    /// first (by this one's order).
+    fn shared<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a str> {
+        self.from
+            .iter()
+            .filter(|(fp, since)| {
+                other
+                    .from
+                    .iter()
+                    .any(|e| same(e, (fp, *since), &other.from, &self.from))
+            })
+            .map(|(fp, _)| fp.as_str())
+    }
+
+    /// The ancestry of a network that came about at revision `since`, made
+    /// from the one with the fingerprint `fp` and this ancestry.
+    pub fn child(&self, fp: &str, since: u64) -> Self {
+        let mut out = Self {
+            since,
+            from: vec![(fp.to_string(), self.since)],
+        };
+        for (f, s) in &self.from {
+            out.push((f, *s));
         }
         out
     }
 
-    /// The ancestry of a network put together from two: both, each with
-    /// its own.
-    pub fn joined(a: (&str, &Self), b: (&str, &Self)) -> Self {
-        let mut out = a.1.child(a.0);
-        out.push(b.0);
-        for f in &b.1.0 {
-            out.push(f);
+    /// The ancestry of a network put together at revision `since` from two:
+    /// both, each with its own.
+    pub fn joined(a: (&str, &Self), b: (&str, &Self), since: u64) -> Self {
+        let mut out = a.1.child(a.0, since);
+        out.push((b.0, b.1.since));
+        for (f, s) in &b.1.from {
+            out.push((f, *s));
         }
         out
     }
 
-    fn push(&mut self, fp: &str) {
-        if self.0.len() < Self::KEEP && !self.contains(fp) {
-            self.0.push(fp.to_string());
+    fn push(&mut self, (fp, since): (&str, u64)) {
+        if self.from.len() < Self::KEEP && !self.from.iter().any(|(f, s)| f == fp && *s == since) {
+            self.from.push((fp.to_string(), since));
         }
     }
+}
+
+/// True if the network `e` (of the list `a`) is the network `fp` that came
+/// about at `since` (of the list `b`): the same content that came about at
+/// the same revision. Where a revision is not known, the same content if
+/// neither list has it twice (else which of them it is is not known).
+fn same(
+    e: &(String, u64),
+    (fp, since): (&str, u64),
+    a: &[(String, u64)],
+    b: &[(String, u64)],
+) -> bool {
+    if e.0 != fp {
+        return false;
+    }
+    if e.1 != 0 && since != 0 {
+        return e.1 == since;
+    }
+    let once = |list: &[(String, u64)]| list.iter().filter(|(f, _)| f == fp).count() <= 1;
+    once(a) && once(b)
 }
 
 /// A view the client `client` changed from an older view than the one it
@@ -363,10 +455,11 @@ pub fn rebase_view(
             (fingerprint(&v), v)
         })
         .collect();
+    // The content the client changed (a view is its content).
     let base = ancestry
-        .0
+        .from
         .iter()
-        .find_map(|f| views.iter().find(|(vf, _)| vf == f).map(|(_, v)| v))?;
+        .find_map(|(f, _)| views.iter().find(|(vf, _)| vf == f).map(|(_, v)| v))?;
     let mut m = merge3(base, pushed, &current);
     m.network.revision = m.network.revision.max(pushed.revision);
     // Not what the client has: above its revision, else it keeps its own
@@ -412,17 +505,14 @@ pub fn on_replace_with(
     ours_wins: impl Fn(&Unit) -> bool,
 ) -> Replace {
     let ours_fp = crate::config::fingerprint(ours.0);
-    if !own || theirs.1.contains(&ours_fp) {
+    // Made from ours itself: not from an earlier network with the same
+    // content (A, B, A: theirs has the A before B, ours is the A after it).
+    if !own || theirs.1.holds(&ours_fp, ours.1.since) {
         return Replace::Take;
     }
-    // The newest network both were made from.
-    let Some(base) = theirs
-        .1
-        .0
-        .iter()
-        .filter(|f| ours.1.contains(f))
-        .find_map(|f| history.get(f))
-    else {
+    // The newest network both were made from (not one with its content
+    // that only one of them came by later).
+    let Some(base) = theirs.1.shared(ours.1).find_map(|f| history.get(f)) else {
         return Replace::Loses;
     };
     let mut m = merge3_with(base, ours.0, theirs.0, ours_wins);

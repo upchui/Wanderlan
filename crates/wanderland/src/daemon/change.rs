@@ -1063,7 +1063,8 @@ impl Controller {
                 if self.has_uplink()
                     && self.sync.pushed.as_deref() == Some(pending.fingerprint.as_str())
                 {
-                    self.sync.ancestry = self.sync.ancestry.child(&pending.fingerprint);
+                    let revision = self.confirmed.as_ref().map_or(0, |c| c.network.revision);
+                    self.sync.ancestry = self.sync.ancestry.child(&pending.fingerprint, revision);
                     self.sync.own_change_up = true;
                     self.sync.pushed = None;
                 }

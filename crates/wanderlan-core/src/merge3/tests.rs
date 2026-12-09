@@ -180,11 +180,16 @@ fn ancestry_is_bounded_and_read_back() {
     assert_eq!(a.render(), format!("{} {}", "a".repeat(64), "b".repeat(64)));
     let mut long = Ancestry::default();
     for i in 0..40u8 {
-        long = long.child(&format!("{:064x}", i));
+        long = long.child(&format!("{:064x}", i), u64::from(i) + 1);
     }
-    assert_eq!(long.render().split(' ').count(), Ancestry::KEEP);
+    assert_eq!(
+        long.render().split(' ').count(),
+        1 + Ancestry::KEEP,
+        "its own revision, then the networks"
+    );
     assert!(long.contains(&format!("{:064x}", 39)), "the newest first");
     assert!(!long.contains(&format!("{:064x}", 0)));
+    assert_eq!(Ancestry::parse(&long.render()), long);
 }
 
 #[test]
@@ -192,17 +197,17 @@ fn a_newer_network_is_merged_only_where_both_changed() {
     let base = base();
     let mut history = Known::default();
     history.remember(&fp(&base), &base);
-    let origin = Ancestry::default();
+    let origin = Ancestry::new(7);
     // Ours: b offline, made here from the base.
     let mut ours = base.clone();
     ours.revision = 8;
     ours.site_mut(real(3)).unwrap().online = false;
-    let ours_anc = origin.child(&fp(&base));
+    let ours_anc = origin.child(&fp(&base), 8);
     // Theirs: the MSS, made elsewhere from the same base.
     let mut theirs = base.clone();
     theirs.revision = 8;
     theirs.mss = Some(1300);
-    let theirs_anc = origin.child(&fp(&base));
+    let theirs_anc = origin.child(&fp(&base), 8);
     let Replace::Merged(m) = on_replace((&ours, &ours_anc), true, &history, (&theirs, &theirs_anc))
     else {
         panic!("not merged");
@@ -213,11 +218,58 @@ fn a_newer_network_is_merged_only_where_both_changed() {
     // Not a change of this site, or theirs was made from ours: taken.
     let take = |own, anc: &Ancestry| on_replace((&ours, &ours_anc), own, &history, (&theirs, anc));
     assert_eq!(take(false, &theirs_anc), Replace::Take);
-    assert_eq!(take(true, &theirs_anc.child(&fp(&ours))), Replace::Take);
+    assert_eq!(take(true, &ours_anc.child(&fp(&ours), 9)), Replace::Take);
     // Where both started is not known: ours is lost.
     assert_eq!(take(true, &Ancestry::default()), Replace::Loses);
-    let unknown = Ancestry::default().child(&"f".repeat(64));
+    let unknown = Ancestry::default().child(&"f".repeat(64), 1);
     assert_eq!(take(true, &unknown), Replace::Loses);
+}
+
+/// A, B, A: a site added here and removed again, while another site that
+/// got B changed something else. The A after B is another network than
+/// the A before it (only that one is in the other's ancestry), and where
+/// both started from is B, not that earlier A: both merges keep both
+/// changes.
+#[test]
+fn the_same_content_again_is_another_network() {
+    let a = base();
+    let mut b = a.clone();
+    b.revision = 8;
+    b.sites.push(site("dummy", 9));
+    let mut a_again = a.clone();
+    a_again.revision = 9;
+    assert_eq!(fp(&a_again), fp(&a));
+    let anc_b = Ancestry::new(7).child(&fp(&a), 8);
+    let anc_a_again = anc_b.child(&fp(&b), 9);
+    // There, made from B: the MSS.
+    let mut c = b.clone();
+    c.revision = 10;
+    c.mss = Some(1300);
+    let anc_c = anc_b.child(&fp(&b), 10);
+    let mut here = Known::default();
+    let mut there = Known::default();
+    for n in [&a, &b] {
+        here.remember(&fp(n), n);
+        there.remember(&fp(n), n);
+    }
+    there.remember(&fp(&c), &c);
+    // Here C arrives: it does not hold the removal.
+    let Replace::Merged(m) = on_replace((&a_again, &anc_a_again), true, &here, (&c, &anc_c)) else {
+        panic!("taken as if it held the removal");
+    };
+    assert!(m.network.site(real(9)).is_none(), "the removal stays");
+    assert_eq!(m.network.mss, Some(1300), "so does the MSS");
+    // There a network made here from A again arrives (hq's VLANs).
+    let mut d = a_again.clone();
+    d.revision = 11;
+    d.site_mut(real(1)).unwrap().vlans = Some(vlans("10,30"));
+    let anc_d = anc_a_again.child(&fp(&a_again), 11);
+    let Replace::Merged(m) = on_replace((&c, &anc_c), true, &there, (&d, &anc_d)) else {
+        panic!("not merged");
+    };
+    assert!(m.network.site(real(9)).is_none(), "not added again");
+    assert_eq!(m.network.mss, Some(1300));
+    assert_eq!(m.network.site(real(1)).unwrap().vlans, Some(vlans("10,30")));
 }
 
 #[test]
@@ -235,13 +287,13 @@ fn a_view_changed_from_an_older_one_keeps_the_newer_changes() {
     let mut pushed = old_view.clone();
     pushed.site_mut(real(3)).unwrap().vlans = Some(vlans("10"));
     pushed.revision = 8;
-    let anc = Ancestry::default().child(&fp(&old_view));
+    let anc = Ancestry::default().child(&fp(&old_view), 7);
     let m = rebase_view(&history, &now, real(3), &pushed, &anc).unwrap();
     assert_eq!(m.network.mss, Some(1300), "the change of hq stays");
     assert_eq!(m.network.site(real(3)).unwrap().vlans, Some(vlans("10")));
     assert_eq!(m.network.revision, 9, "above the client's: it takes it");
     // Made from the current view, or an unknown one: as it is.
-    let current = Ancestry::default().child(&fp(&crate::view::view_for(&now, real(3))));
+    let current = Ancestry::default().child(&fp(&crate::view::view_for(&now, real(3))), 8);
     assert!(rebase_view(&history, &now, real(3), &pushed, &current).is_none());
     assert!(rebase_view(&Known::default(), &now, real(3), &pushed, &anc).is_none());
 }

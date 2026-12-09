@@ -1992,14 +1992,17 @@ impl Controller {
             }
             // Changed here on the way in (an identity claimed).
             Some(l) => {
-                self.sync.ancestry = l.ancestry.child(&l.source);
+                self.sync.ancestry = l.ancestry.child(&l.source, now.revision);
                 self.sync.own_change = Some(now_fp.clone());
             }
+            // (The same content, at most another revision: the same
+            // network, which keeps the revision it came about at.)
             None if before.as_deref() == Some(now_fp.as_str()) => {}
             None => {
-                if let Some(before) = before {
-                    self.sync.ancestry = self.sync.ancestry.child(&before);
-                }
+                self.sync.ancestry = match before {
+                    Some(before) => self.sync.ancestry.child(&before, now.revision),
+                    None => Ancestry::new(now.revision),
+                };
                 self.sync.own_change = Some(now_fp.clone());
             }
         }

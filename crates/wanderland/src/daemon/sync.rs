@@ -71,28 +71,43 @@ pub(super) struct Refusal {
 /// Fingerprints of configurations that were rejected and are not fetched
 /// again for [`REJECT_TTL`]; after that they get another chance. Those that
 /// did not fit this site (`retry`) get it with the next change made here.
+/// Each up to a revision: one refused for its signatures only up to the
+/// revision it had (the same content later is another network, A, B, A,
+/// whose signatures may be newer), the others whatever the revision.
 #[derive(Debug, Default)]
-pub(super) struct Rejected(BTreeMap<String, (Instant, bool)>);
+pub(super) struct Rejected(BTreeMap<String, (Instant, bool, u64)>);
 
 impl Rejected {
     fn insert(&mut self, fingerprint: String, now: Instant, retry: bool) {
-        self.0.retain(|_, (until, _)| *until > now);
-        self.0.insert(fingerprint, (now + REJECT_TTL, retry));
+        self.insert_up_to(fingerprint, u64::MAX, now, retry);
     }
 
-    /// The fingerprints still rejected at `now`.
-    fn active(&self, now: Instant) -> BTreeSet<String> {
+    fn insert_up_to(&mut self, fingerprint: String, revision: u64, now: Instant, retry: bool) {
+        self.0.retain(|_, (until, _, _)| *until > now);
+        self.0
+            .insert(fingerprint, (now + REJECT_TTL, retry, revision));
+    }
+
+    /// The fingerprints still rejected at `now`, each up to which revision.
+    fn active(&self, now: Instant) -> BTreeMap<String, u64> {
         self.0
             .iter()
-            .filter(|(_, (until, _))| *until > now)
-            .map(|(fp, _)| fp.clone())
+            .filter(|(_, (until, _, _))| *until > now)
+            .map(|(fp, (_, _, revision))| (fp.clone(), *revision))
             .collect()
     }
 
     /// A change made here may make those fit that did not.
     pub(super) fn retry(&mut self) {
-        self.0.retain(|_, (_, retry)| !*retry);
+        self.0.retain(|_, (_, retry, _)| !*retry);
     }
+}
+
+/// True if `theirs` is one of the `rejected` (see [`Rejected::active`]).
+fn rejects(rejected: &BTreeMap<String, u64>, theirs: &Version) -> bool {
+    rejected
+        .get(&theirs.fingerprint)
+        .is_some_and(|up_to| theirs.revision <= *up_to)
 }
 
 /// What became of a network taken over from a peer.
@@ -334,7 +349,7 @@ impl Controller {
                         }
                     }
                 }
-                _ if rejected.contains(&theirs.fingerprint) => {}
+                _ if rejects(&rejected, &theirs) => {}
                 TunnelKind::Server => upstream.push((*name, theirs)),
                 // The uplink has the last word on what this site knows, after
                 // it got what this site changed (for a while: one that does
@@ -473,11 +488,9 @@ impl Controller {
         }
         // Newer versions from servers or the uplink first, then changes of
         // a client, then the question whether the uplink refused ours.
-        let chosen = sync::choose(
-            &ours,
-            upstream.iter().map(|(n, v)| (*n, v.clone())),
-            &rejected,
-        )
+        let chosen = sync::choose(&ours, upstream.iter().map(|(n, v)| (*n, v.clone())), |v| {
+            rejects(&rejected, v)
+        })
         .map(|(n, v)| (n, Some(v), FetchMode::Replace))
         .or_else(|| client_changes.map(|(n, v)| (n, Some(v), FetchMode::Merge)))
         .or_else(|| resync.map(|n| (n, None, FetchMode::Resync)))
@@ -799,11 +812,7 @@ impl Controller {
         }
         // A change rolled back or refused here is not taken over again.
         if let Some(network) = pushed
-            && self
-                .sync
-                .rejected
-                .active(now)
-                .contains(&config::fingerprint(&network))
+            && rejects(&self.sync.rejected.active(now), &Version::of(&network))
         {
             let reason = self.sync.refused.get(&peer).map_or_else(
                 || "it was rolled back or refused here".to_string(),
@@ -1264,6 +1273,7 @@ impl Controller {
                             ancestry: Ancestry::joined(
                                 (&fingerprint, &theirs),
                                 (&ours_fp, &self.sync.ancestry),
+                                m.network.revision,
                             ),
                             own: true,
                         });
@@ -1325,7 +1335,9 @@ impl Controller {
                 }
                 Err(why) => {
                     self.refused_for_signatures(fingerprint.clone());
-                    self.sync.rejected.insert(fingerprint, Instant::now(), true);
+                    self.sync
+                        .rejected
+                        .insert_up_to(fingerprint, announced, Instant::now(), true);
                     self.events.emit(
                         Level::Warn,
                         Some(&peer),
@@ -1435,7 +1447,7 @@ fn fetches(
     kind: TunnelKind,
     ours: &Version,
     theirs: &Version,
-    rejected: &BTreeSet<String>,
+    rejected: &BTreeMap<String, u64>,
     failed: Option<&SyncFailed>,
 ) -> Result<(), String> {
     let revision = theirs.revision;
@@ -1449,7 +1461,7 @@ fn fetches(
             failed.why
         ));
     }
-    if rejected.contains(&theirs.fingerprint) {
+    if rejects(rejected, theirs) {
         return Err(format!(
             "its network (revision {revision}) was rolled back or refused here"
         ));
@@ -1481,7 +1493,7 @@ fn fetches_pushed(
     ours: &Version,
     text: &str,
     announced: Option<Version>,
-    rejected: &BTreeSet<String>,
+    rejected: &BTreeMap<String, u64>,
     failed: Option<&SyncFailed>,
 ) -> Result<(), String> {
     let pushed = config::parse_network(text)
@@ -1672,13 +1684,14 @@ mod tests {
             fingerprint: fingerprint.into(),
         };
         let ours = version(5, "bb");
-        let none = BTreeSet::new();
+        let none = BTreeMap::new();
         // Newer: fetched.
         fetches(TunnelKind::Server, &ours, &version(6, "aa"), &none, None).unwrap();
         fetches(TunnelKind::Server, &ours, &version(5, "cc"), &none, None).unwrap();
         fetches(TunnelKind::Uplink, &ours, &version(6, "aa"), &none, None).unwrap();
-        // Rejected here: refused, with the reason.
-        let rejected: BTreeSet<String> = ["cc".to_string()].into();
+        // Rejected here (for its signatures, at revision 5): refused, with
+        // the reason; the same content later is another network.
+        let rejected: BTreeMap<String, u64> = [("cc".to_string(), 5)].into();
         let err = fetches(
             TunnelKind::Server,
             &ours,
@@ -1688,6 +1701,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("rolled back or refused here"), "{err}");
+        fetches(
+            TunnelKind::Server,
+            &ours,
+            &version(6, "cc"),
+            &rejected,
+            None,
+        )
+        .unwrap();
         // One that could not be applied here: tried again after a pause,
         // refused from the third failure in a row on (the failure lasts).
         let mut failed = SyncFailed {
@@ -1736,7 +1757,7 @@ mod tests {
         };
         let ours = version(5);
         assert_ne!(version(6).fingerprint, ours.fingerprint);
-        let none = BTreeSet::new();
+        let none = BTreeMap::new();
         let judged = |pushed, announced: &Version, failed: Option<&SyncFailed>| {
             fetches_pushed(
                 TunnelKind::Server,
@@ -1802,8 +1823,8 @@ mod tests {
         let start = Instant::now();
         let mut rejected = Rejected::default();
         rejected.insert("aa".into(), start, false);
-        assert!(rejected.active(start).contains("aa"));
-        assert!(rejected.active(start + REJECT_TTL / 2).contains("aa"));
+        assert!(rejected.active(start).contains_key("aa"));
+        assert!(rejected.active(start + REJECT_TTL / 2).contains_key("aa"));
         assert!(rejected.active(start + REJECT_TTL).is_empty());
         // Expired entries are dropped when the next one is added.
         rejected.insert("bb".into(), start + REJECT_TTL * 2, true);

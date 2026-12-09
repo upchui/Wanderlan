@@ -384,7 +384,9 @@ impl Controller {
             return Err(unreachable("its identity is not known yet".into()));
         };
         let ancestry = self.confirmed.as_ref().map_or_else(Ancestry::default, |c| {
-            self.sync.ancestry.child(&config::fingerprint(&c.network))
+            self.sync
+                .ancestry
+                .child(&config::fingerprint(&c.network), cfg.network.revision)
         });
         // With the signatures of the join (it waits for its confirmation).
         let mut records = self.signing.records.clone();

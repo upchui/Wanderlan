@@ -52,7 +52,7 @@ impl ViewCache {
         }
         let version = Version::of(network);
         *self = Self {
-            base: ancestry.child(&version.fingerprint),
+            base: ancestry.child(&version.fingerprint, version.revision),
             own: with_records(with_base(render_network(network), ancestry), records),
             key: Some((
                 network.clone(),
@@ -548,7 +548,7 @@ mod tests {
                 Version::of(network)
             );
             assert_eq!(cache.own, with_base(render_network(network), ancestry));
-            let base = ancestry.child(&config::fingerprint(network));
+            let base = ancestry.child(&config::fingerprint(network), network.revision);
             let gone = SiteId::provisional("gone");
             for site in network.sites.iter().map(|s| s.id).chain([gone]) {
                 let v = view::view_for(network, site);

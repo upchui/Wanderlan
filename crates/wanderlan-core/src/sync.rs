@@ -15,8 +15,6 @@
 //! without the comments the daemon writes ([`fingerprint`]): every site
 //! must compute the same one for the same network.
 
-use std::collections::BTreeSet;
-
 use crate::config::{Config, Local, Network, fingerprint, validate};
 use crate::identity::SiteId;
 
@@ -46,15 +44,15 @@ impl Version {
 }
 
 /// Picks the peer to fetch from: the newest announced version that is newer
-/// than ours and was not rejected before.
+/// than ours and was not `rejected` before.
 pub fn choose<K: Ord + Copy>(
     ours: &Version,
     announced: impl IntoIterator<Item = (K, Version)>,
-    rejected: &BTreeSet<String>,
+    rejected: impl Fn(&Version) -> bool,
 ) -> Option<(K, Version)> {
     announced
         .into_iter()
-        .filter(|(_, v)| v.is_newer_than(ours) && !rejected.contains(&v.fingerprint))
+        .filter(|(_, v)| v.is_newer_than(ours) && !rejected(v))
         .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
 }
 
@@ -298,17 +296,14 @@ server = "{a}"
     #[test]
     fn choose_skips_rejected_and_takes_the_newest() {
         let ours = v(1, "aa");
-        let rejected = BTreeSet::from(["dd".to_string()]);
+        let rejected = |v: &Version| v.fingerprint == "dd";
         let announced = vec![
             ("hub1", v(2, "bb")),
             ("hub2", v(5, "dd")),
             ("s1", v(3, "cc")),
         ];
-        assert_eq!(
-            choose(&ours, announced, &rejected),
-            Some(("s1", v(3, "cc")))
-        );
-        assert_eq!(choose(&ours, vec![("x", v(1, "aa"))], &rejected), None);
+        assert_eq!(choose(&ours, announced, rejected), Some(("s1", v(3, "cc"))));
+        assert_eq!(choose(&ours, vec![("x", v(1, "aa"))], rejected), None);
     }
 
     fn example() -> Network {
