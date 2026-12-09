@@ -98,15 +98,21 @@ impl Controller {
     }
 
     /// How many lanes this box can build for its tunnel to `peer`, where
-    /// it has the part `role`: the box's cap, one while a failure rule
-    /// pauses the lanes of the tunnel, and one at the lane server where
-    /// connection tracking takes the packets of its WireGuard port
-    /// (`skip_conntrack = "off"`): the kernel's NAT drops the socket the
-    /// lane server's program chose for a tracked packet (its check that
-    /// early demux found the right one takes the reply's port for the
-    /// socket's, and an unconnected socket has none), and UDP hands it to
-    /// lane 0.
-    pub(super) fn tunnel_lane_cap(&self, peer: SiteId, role: lanes::Role, now: Instant) -> LaneCap {
+    /// it has the part `role`: the box's cap (`cap`, [`Self::lane_cap`]),
+    /// one while a failure rule pauses the lanes of the tunnel, and one at
+    /// the lane server where connection tracking takes the packets of its
+    /// WireGuard port (`skip_conntrack = "off"`): the kernel's NAT drops
+    /// the socket the lane server's program chose for a tracked packet
+    /// (its check that early demux found the right one takes the reply's
+    /// port for the socket's, and an unconnected socket has none), and UDP
+    /// hands it to lane 0.
+    pub(super) fn tunnel_lane_cap(
+        &self,
+        peer: SiteId,
+        role: lanes::Role,
+        now: Instant,
+        cap: &LaneCap,
+    ) -> LaneCap {
         if let Some((until, why)) = self.lane_paused.get(&peer)
             && *until > now
         {
@@ -133,7 +139,30 @@ impl Controller {
                 ),
             };
         }
-        self.lane_cap()
+        cap.clone()
+    }
+
+    /// Whether this box runs the lane relay on its tunnel to `peer` (the
+    /// relay bit of its lane offer, [`LaneOffer::relay`]; set at neither
+    /// end, the tunnel has more than one lane only where both ends run
+    /// it), else why not: the relay runs on the box ([`crate::relay`]),
+    /// and the box shapes no tunnel (`shape`; the VLAN priority classes
+    /// act in the shaper only): the relay's legs would pass by the shaper.
+    pub(super) fn relay_on(&self, _peer: SiteId) -> Result<(), String> {
+        if self.relay.is_none() {
+            return Err("the lane relay does not run on this box".to_string());
+        }
+        if self
+            .config
+            .as_ref()
+            .is_some_and(|c| c.local.shape != config::Shape::Off)
+        {
+            return Err(
+                "this box shapes its tunnels (shape), and the lane relay's connections would pass by the shaper"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// What is set here for the tunnel to `peer` (`None`: nothing, follow
@@ -197,15 +226,23 @@ impl Controller {
             return BTreeMap::new();
         };
         let now = Instant::now();
-        topology::tunnels_for(&cfg.network, cfg.self_id())
+        let tunnels: Vec<_> = topology::tunnels_for(&cfg.network, cfg.self_id())
             .into_iter()
             .filter(|t| cfg.network.tunnel_encrypted(cfg.self_id(), t.peer.id))
+            .collect();
+        if tunnels.is_empty() {
+            return BTreeMap::new();
+        }
+        let cap = self.lane_cap();
+        tunnels
+            .into_iter()
             .map(|t| {
                 let role = lanes::role(t.kind, cfg.self_id(), t.peer.id);
-                let cap = self.tunnel_lane_cap(t.peer.id, role, now);
+                let cap = self.tunnel_lane_cap(t.peer.id, role, now, &cap);
                 (
                     t.peer.id,
-                    LaneOffer::new(self.lane_setting(t.peer.id), cap.n),
+                    LaneOffer::new(self.lane_setting(t.peer.id), cap.n)
+                        .with_relay(self.relay_on(t.peer.id).is_ok()),
                 )
             })
             .collect()
@@ -281,8 +318,8 @@ impl Controller {
         out
     }
 
-    /// The lanes of the tunnel to `peer` for the status, where either end
-    /// offers more than one or something is set here; `devices` as read.
+    /// The lanes of the tunnel to `peer` for the status, of every encrypted
+    /// tunnel (with one lane too: why it has no more); `devices` as read.
     pub(super) fn lanes_status(
         &self,
         peer: SiteId,
@@ -292,22 +329,17 @@ impl Controller {
         let own = self.runtime.lane_offers.get(&peer).copied()?;
         let theirs = self.runtime.peer_lanes.get(&peer).copied();
         let set = self.lane_setting(peer);
-        // Nothing set at either end (a box that sets nothing follows, and
-        // offers what it could build): no lanes to show.
-        let theirs_set = theirs.is_some_and(|t| t.n > 1 && !t.follow);
-        let own_set = own.n > 1 && !own.follow;
-        if set.is_none() && !own_set && !theirs_set && self.runtime.lanes_agreed(peer) <= 1 {
-            return None;
-        }
         let cfg = self.config.as_ref()?;
         let kind = topology::tunnels_for(&cfg.network, cfg.self_id())
             .into_iter()
             .find(|t| t.peer.id == peer)?
             .kind;
         let role = lanes::role(kind, cfg.self_id(), peer);
-        let wanted = set.unwrap_or_else(|| theirs.map_or(1, |t| t.n));
+        // What this site would offer were nothing in the way: the number
+        // set here, else the most.
+        let wanted = set.unwrap_or(lanes::LANES_MAX);
         let now = Instant::now();
-        let cap = self.tunnel_lane_cap(peer, role, now);
+        let cap = self.tunnel_lane_cap(peer, role, now, &self.lane_cap());
         let lanes = spec
             .lanes
             .iter()
@@ -351,6 +383,13 @@ impl Controller {
             set,
             peer_offer: theirs.map(|t| t.n),
             peer_follow: theirs.is_some_and(|t| t.follow),
+            relay: own.relay,
+            relay_why: if own.relay {
+                None
+            } else {
+                self.relay_on(peer).err()
+            },
+            peer_relay: theirs.is_some_and(|t| t.relay),
             agreed: self.runtime.lanes_agreed(peer),
             role: role.as_str().to_string(),
             fewer: (own.n < wanted.min(lanes::LANES_MAX))

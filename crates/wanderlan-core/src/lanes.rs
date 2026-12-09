@@ -15,9 +15,12 @@
 //! (`[tunnels."<id>"] lanes` in `local.toml`); the ends agree over their
 //! encrypted control probes, which carry an offer per tunnel
 //! ([`LaneOffer`], [`crate::mtu::wire::lane_flags`]): an end that set
-//! nothing for the tunnel follows the other, both set: the smaller,
-//! a peer that says nothing (a version before lanes): one lane
-//! ([`agreed`]). Nothing of it is synced.
+//! nothing for the tunnel follows the other, both set: the smaller, set
+//! at neither end: as many as both can where both run the lane relay on
+//! the tunnel ([`LaneOffer::relay`]; [`LANES_MAX`] where nothing keeps them
+//! from it), else one; a peer that says nothing (a version before lanes,
+//! or before the relay bit, which ignores it): one lane ([`agreed`]).
+//! Nothing of it is synced.
 //!
 //! This module holds what both ends compute alike: the offer, the
 //! agreement, the role of each end and the preshared key of each lane.
@@ -33,7 +36,7 @@ pub const LANES_MAX: u8 = 4;
 
 /// What one end of a tunnel offers: how many lanes it can and, where it
 /// set a number for the tunnel, wants; or that it set nothing and follows
-/// the other end.
+/// the other end; and whether it runs the lane relay on the tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LaneOffer {
     /// Lanes, 1 to [`LANES_MAX`]: where `follow`, what this end can; else
@@ -42,28 +45,45 @@ pub struct LaneOffer {
     /// Nothing is set here for the tunnel: this end takes the number of
     /// the other end (up to `n`).
     pub follow: bool,
+    /// This end runs the lane relay on the tunnel ([`crate::relay`]: its
+    /// devices' TCP connections ride one MPTCP connection over all
+    /// lanes). Where neither end sets a number, the tunnel has more than
+    /// one lane only where both do.
+    pub relay: bool,
 }
 
 impl LaneOffer {
-    /// One lane, following: what every box offers where nothing is set
-    /// and no lane can be built.
-    pub const ONE: Self = Self { n: 1, follow: true };
+    /// One lane, following, without the relay: what every box offers
+    /// where nothing is set and no lane can be built.
+    pub const ONE: Self = Self {
+        n: 1,
+        follow: true,
+        relay: false,
+    };
 
     /// The offer of an end whose setting for the tunnel is `set` (`None`:
-    /// nothing set) and that can build `cap` lanes. Both are clamped to 1
-    /// to [`LANES_MAX`].
+    /// nothing set) and that can build `cap` lanes, without the relay
+    /// ([`Self::with_relay`]). Both are clamped to 1 to [`LANES_MAX`].
     pub fn new(set: Option<u8>, cap: u8) -> Self {
         let cap = cap.clamp(1, LANES_MAX);
         match set {
             Some(set) => Self {
                 n: set.clamp(1, LANES_MAX).min(cap),
                 follow: false,
+                relay: false,
             },
             None => Self {
                 n: cap,
                 follow: true,
+                relay: false,
             },
         }
+    }
+
+    /// The same offer, with the lane relay on the tunnel or without.
+    #[must_use]
+    pub const fn with_relay(self, relay: bool) -> Self {
+        Self { relay, ..self }
     }
 }
 
@@ -71,11 +91,12 @@ impl LaneOffer {
 /// peer says nothing, a version before lanes, or nothing arrived yet): one
 /// unless both state an offer; where one end set a number and the other
 /// follows, the smaller of that and what the other can; both set: the
-/// smaller; both follow: one. The same at both ends (each from its own
-/// offer and the last one it heard).
+/// smaller; both follow: the smaller of what each can where both run the
+/// lane relay on the tunnel, else one. The same at both ends (each from
+/// its own offer and the last one it heard).
 pub fn agreed(own: LaneOffer, peer: Option<LaneOffer>) -> u8 {
     let Some(peer) = peer else { return 1 };
-    if own.follow && peer.follow {
+    if own.follow && peer.follow && !(own.relay && peer.relay) {
         return 1;
     }
     own.n.min(peer.n).clamp(1, LANES_MAX)
@@ -136,11 +157,24 @@ mod tests {
     use super::*;
 
     fn set(n: u8) -> LaneOffer {
-        LaneOffer { n, follow: false }
+        LaneOffer {
+            n,
+            follow: false,
+            relay: false,
+        }
     }
 
     fn follow(n: u8) -> LaneOffer {
-        LaneOffer { n, follow: true }
+        LaneOffer {
+            n,
+            follow: true,
+            relay: false,
+        }
+    }
+
+    /// The offer, with the lane relay on the tunnel.
+    fn relay(offer: LaneOffer) -> LaneOffer {
+        offer.with_relay(true)
     }
 
     #[test]
@@ -152,6 +186,9 @@ mod tests {
         assert_eq!(LaneOffer::new(Some(9), 9), set(4));
         assert_eq!(LaneOffer::new(Some(1), 4), set(1));
         assert_eq!(LaneOffer::ONE, LaneOffer::new(None, 1));
+        let with = LaneOffer::new(None, 4).with_relay(true);
+        assert!(with.relay && with.follow && with.n == 4);
+        assert_eq!(with.with_relay(false), follow(4));
     }
 
     #[test]
@@ -164,18 +201,32 @@ mod tests {
         assert_eq!(agreed(set(3), Some(follow(2))), 2);
         assert_eq!(agreed(follow(4), Some(set(2))), 2);
         assert_eq!(agreed(follow(1), Some(set(4))), 1);
-        // Both follow: one.
+        // Both follow: one, unless both run the lane relay: what both can.
         assert_eq!(agreed(follow(4), Some(follow(4))), 1);
+        assert_eq!(agreed(relay(follow(4)), Some(follow(4))), 1);
+        assert_eq!(agreed(follow(4), Some(relay(follow(4)))), 1);
+        assert_eq!(agreed(relay(follow(4)), Some(relay(follow(4)))), 4);
+        assert_eq!(agreed(relay(follow(4)), Some(relay(follow(2)))), 2);
+        assert_eq!(agreed(relay(follow(1)), Some(relay(follow(4)))), 1);
+        // A number set at one end counts as without the relay.
+        assert_eq!(agreed(relay(set(3)), Some(follow(4))), 3);
+        assert_eq!(agreed(set(3), Some(relay(follow(4)))), 3);
+        assert_eq!(agreed(relay(set(2)), Some(relay(follow(4)))), 2);
+        assert_eq!(agreed(relay(set(1)), Some(relay(set(4)))), 1);
         // A peer that says nothing: one.
         assert_eq!(agreed(set(4), None), 1);
         assert_eq!(agreed(follow(4), None), 1);
+        assert_eq!(agreed(relay(follow(4)), None), 1);
         // "1 here" holds against any number there.
         assert_eq!(agreed(set(1), Some(set(4))), 1);
     }
 
     #[test]
     fn both_ends_agree_alike_for_every_pair_of_offers() {
-        let offers: Vec<LaneOffer> = (0..=8).flat_map(|n| [set(n), follow(n)]).collect();
+        let offers: Vec<LaneOffer> = (0..=8)
+            .flat_map(|n| [set(n), follow(n)])
+            .flat_map(|o| [o, relay(o)])
+            .collect();
         for a in &offers {
             for b in &offers {
                 let ab = agreed(*a, Some(*b));

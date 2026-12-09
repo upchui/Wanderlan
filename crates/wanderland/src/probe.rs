@@ -2895,6 +2895,7 @@ mod tests {
         let offer = LaneOffer {
             n: 3,
             follow: false,
+            relay: true,
         };
         let (sa, _, _) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
             c.lanes.insert(OTHER, offer);

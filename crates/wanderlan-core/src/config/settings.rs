@@ -610,8 +610,9 @@ pub fn show_loss_budgets(network: &Network, local: &Local) -> String {
 
 /// Sets the WireGuard lanes of the tunnel of this site `me` to `site` (a
 /// name or an identity): `value` is 1 to [`crate::lanes::LANES_MAX`], or
-/// `default` (follow what the other end sets: no entry). Returns what
-/// changed, in a sentence.
+/// `default` (follow what the other end sets: no entry; set at neither
+/// end, [`crate::lanes::LANES_MAX`] where both boxes run the lane relay,
+/// else one). Returns what changed, in a sentence.
 pub fn apply_lanes(
     network: &Network,
     local: &mut Local,
@@ -646,7 +647,7 @@ pub fn apply_lanes(
     Ok(match (lanes, tunnel) {
         (None, false) => format!("The lanes of the tunnel to {label} are removed"),
         (None, true) => format!(
-            "The tunnel to {label} follows its other end again: as many WireGuard lanes as set there, one if nothing is"
+            "The tunnel to {label} follows its other end again: as many WireGuard lanes as set there; set at neither end, {max} where both boxes run the lane relay, else one"
         ),
         (Some(1), _) => {
             format!("The tunnel to {label} has one WireGuard lane, whatever its other end sets")
@@ -661,7 +662,9 @@ pub fn apply_lanes(
 }
 
 /// The WireGuard lanes of the tunnels, as shown: those set here by name,
-/// the others following their other end.
+/// the others following their other end (set at neither end:
+/// [`crate::lanes::LANES_MAX`] where both boxes run the lane relay, else
+/// one).
 pub fn show_lanes(network: &Network, local: &Local) -> String {
     let mut set: Vec<String> = local
         .lanes
@@ -669,11 +672,15 @@ pub fn show_lanes(network: &Network, local: &Local) -> String {
         .map(|(id, n)| format!("{} {n}", network.label(*id)))
         .collect();
     set.sort();
+    let neither = format!(
+        "set at neither end: {} where both boxes run the lane relay, else 1",
+        crate::lanes::LANES_MAX
+    );
     if set.is_empty() {
-        "every tunnel follows its other end  (default)".into()
+        format!("every tunnel follows its other end ({neither})  (default)")
     } else {
         format!(
-            "{} (set here); the others follow their other end",
+            "{} (set here); the others follow their other end ({neither})",
             set.join(", ")
         )
     }
@@ -1262,7 +1269,7 @@ mod tests {
         assert_eq!(local.lanes(lab), Some(3));
         assert_eq!(
             show_lanes(&network, &local),
-            "lab 3 (set here); the others follow their other end"
+            "lab 3 (set here); the others follow their other end (set at neither end: 4 where both boxes run the lane relay, else 1)"
         );
         let mut set = |site: &str, value: &str| apply_lanes(&network, &mut local, me, site, value);
         assert_eq!(
@@ -1270,11 +1277,14 @@ mod tests {
             "The tunnel to lab has one WireGuard lane, whatever its other end sets"
         );
         assert_eq!(local.lanes(lab), Some(1), "one is kept");
-        apply_lanes(&network, &mut local, me, "lab", "default").unwrap();
+        assert_eq!(
+            apply_lanes(&network, &mut local, me, "lab", "default").unwrap(),
+            "The tunnel to lab follows its other end again: as many WireGuard lanes as set there; set at neither end, 4 where both boxes run the lane relay, else one"
+        );
         assert!(local.lanes.is_empty(), "default is no entry");
         assert_eq!(
             show_lanes(&network, &local),
-            "every tunnel follows its other end  (default)"
+            "every tunnel follows its other end (set at neither end: 4 where both boxes run the lane relay, else 1)  (default)"
         );
     }
 

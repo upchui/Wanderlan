@@ -113,7 +113,12 @@ pub(crate) async fn settings(
                     .map(|peer| local.loss_budget(peer.id).label()),
                 SettingName::Lanes => network.find(site).map(|peer| {
                     local.lanes(peer.id).map_or_else(
-                        || "default (follows the other end)".to_string(),
+                        || {
+                            format!(
+                                "default (follows the other end; set at neither end: {} where both boxes run the lane relay, else 1)",
+                                wanderlan_core::lanes::LANES_MAX
+                            )
+                        },
                         |n| n.to_string(),
                     )
                 }),

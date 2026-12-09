@@ -2229,14 +2229,15 @@ fn loss_budget_field(budget: LossBudget) -> Field {
 }
 
 /// The field `lanes`: the WireGuard lanes of a tunnel of this box, as
-/// written (`default` follows the other end).
+/// written (`default` follows the other end; set at neither end, four
+/// where both boxes run the lane relay).
 fn lanes_field(lanes: Option<u8>) -> Field {
     Field::text(
         "lanes",
         "Lanes",
         "WireGuard lanes of this box's tunnel to it (each its own UDP flow on the path): 1 to 4, \
-         or default (as many as the other end sets); the tunnel gets as many as both ends can; \
-         only on this box",
+         or default (as many as the other end sets; set at neither end: four where both boxes \
+         run the lane relay, else one); the tunnel gets as many as both ends can; only on this box",
         lanes.map_or_else(|| "default".to_string(), |n| n.to_string()),
     )
 }

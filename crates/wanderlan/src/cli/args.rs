@@ -1050,8 +1050,9 @@ pub enum SettingName {
     /// The WireGuard lanes of the tunnel to a site: `<site> 2` to `4`
     /// (extra WireGuard devices of the tunnel, each its own UDP flow on
     /// the path), `<site> 1` (never more than one), `<site> default`
-    /// (follow what the other end sets). The tunnel gets as many as both
-    /// ends can (encrypted tunnels only).
+    /// (follow what the other end sets; set at neither end: four where
+    /// both boxes run the lane relay, else one). The tunnel gets as many
+    /// as both ends can (encrypted tunnels only).
     Lanes,
 }
 

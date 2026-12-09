@@ -355,8 +355,9 @@ where
 /// The flags of a request: bit 0 [`wire::FLAG_TEST_ME`], bit 1
 /// [`wire::FLAG_REACHED`], bit 2 [`wire::FLAG_NO_WIREGUARD`], bits 3-5 the
 /// number of WireGuard lanes the sender offers for the tunnel (0: it says
-/// nothing), bit 6 [`wire::FLAG_LANES_FOLLOW`], bit 7 reserved (0). Older
-/// versions test the bits they know one by one.
+/// nothing), bit 6 [`wire::FLAG_LANES_FOLLOW`], bit 7
+/// [`wire::FLAG_LANES_RELAY`]. Older versions test the bits they know one
+/// by one.
 ///
 /// A request carries the sender's identity, a nonce of its run, the ports
 /// it uses now, the public key of its WireGuard device and the version of
@@ -479,21 +480,28 @@ pub mod wire {
     /// Flag of a request with a lane offer: nothing is set at the sender for
     /// this tunnel, it follows the receiver (the number is what it can).
     pub const FLAG_LANES_FOLLOW: u8 = 0x40;
+    /// Flag of a request with a lane offer: the sender runs the lane relay
+    /// on this tunnel ([`crate::lanes::LaneOffer::relay`]). Versions before
+    /// ignore it (and agree on one lane where neither end sets a number,
+    /// as this one does with a peer that does not send it).
+    pub const FLAG_LANES_RELAY: u8 = 0x80;
 
     /// The flags of a request that carry `offer`.
     pub fn lane_flags(offer: crate::lanes::LaneOffer) -> u8 {
         let n = offer.n.clamp(1, crate::lanes::LANES_MAX);
         let follow = if offer.follow { FLAG_LANES_FOLLOW } else { 0 };
-        (n << FLAG_LANES_SHIFT) & FLAG_LANES_MASK | follow
+        let relay = if offer.relay { FLAG_LANES_RELAY } else { 0 };
+        (n << FLAG_LANES_SHIFT) & FLAG_LANES_MASK | follow | relay
     }
 
     /// The lane offer in the flags of a request; `None` where it says
-    /// nothing (whatever the follow bit says then).
+    /// nothing (whatever the follow and relay bits say then).
     pub fn lane_offer(flags: u8) -> Option<crate::lanes::LaneOffer> {
         let n = (flags & FLAG_LANES_MASK) >> FLAG_LANES_SHIFT;
         (n != 0).then(|| crate::lanes::LaneOffer {
             n: n.min(crate::lanes::LANES_MAX),
             follow: flags & FLAG_LANES_FOLLOW != 0,
+            relay: flags & FLAG_LANES_RELAY != 0,
         })
     }
 
@@ -1154,16 +1162,23 @@ mod tests {
         let all = wire::FLAG_TEST_ME | wire::FLAG_REACHED | wire::FLAG_NO_WIREGUARD;
         for n in 1..=crate::lanes::LANES_MAX {
             for follow in [false, true] {
-                let offer = LaneOffer { n, follow };
-                let flags = wire::lane_flags(offer) | all;
-                assert_eq!(wire::lane_offer(flags), Some(offer));
-                assert_eq!(flags & all, all);
-                assert_eq!(flags & 0x80, 0);
+                for relay in [false, true] {
+                    let offer = LaneOffer { n, follow, relay };
+                    let flags = wire::lane_flags(offer) | all;
+                    assert_eq!(wire::lane_offer(flags), Some(offer));
+                    assert_eq!(flags & all, all);
+                    assert_eq!(flags & wire::FLAG_LANES_RELAY != 0, relay);
+                }
             }
         }
         // Every version before lanes says nothing, with or without its
-        // other flags; the follow bit alone says nothing either.
-        for flags in [0, all, wire::FLAG_LANES_FOLLOW] {
+        // other flags; the follow and relay bits alone say nothing either.
+        for flags in [
+            0,
+            all,
+            wire::FLAG_LANES_FOLLOW,
+            wire::FLAG_LANES_FOLLOW | wire::FLAG_LANES_RELAY,
+        ] {
             assert_eq!(wire::lane_offer(flags), None);
         }
         // A later version's larger number counts as the most this one has.
@@ -1171,7 +1186,8 @@ mod tests {
             wire::lane_offer(7 << wire::FLAG_LANES_SHIFT),
             Some(LaneOffer {
                 n: crate::lanes::LANES_MAX,
-                follow: false
+                follow: false,
+                relay: false,
             })
         );
     }

@@ -1379,13 +1379,27 @@ pub struct LanesStatus {
     /// The peer follows this site.
     #[serde(default)]
     pub peer_follow: bool,
+    /// This site runs the lane relay on the tunnel: the relay bit of its
+    /// offer ([`crate::lanes::LaneOffer::relay`]). Set at neither end, the
+    /// tunnel has more than one lane only where both ends run it.
+    #[serde(default)]
+    pub relay: bool,
+    /// Why this site does not run the lane relay on the tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_why: Option<String>,
+    /// The peer runs the lane relay on the tunnel: the relay bit of its
+    /// offer (`false` too where it says nothing).
+    #[serde(default)]
+    pub peer_relay: bool,
     /// The lanes both ends agree on, lane 0 included.
     pub agreed: u8,
     /// "client" (this site chooses the ports of the lanes on the wire) or
     /// "server" (all lanes reach it on its WireGuard port).
     #[serde(default)]
     pub role: String,
-    /// Why this site offers fewer than it is set to.
+    /// Why this site offers fewer than it is set to, or than
+    /// [`crate::lanes::LANES_MAX`] where nothing is set (a lane port in
+    /// use, the kernel's programs, a pause of the lanes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fewer: Option<String>,
     /// The lanes beyond lane 0.
@@ -1444,7 +1458,9 @@ fn is_zero(n: &u32) -> bool {
 
 impl LanesStatus {
     /// One line on the agreement: "3 lanes (set here 3, the peer
-    /// follows), role client", with why fewer where so.
+    /// follows), this site the lane client", with why the tunnel has
+    /// fewer than [`crate::lanes::LANES_MAX`] where the settings in it do
+    /// not say so ([`Self::why_fewer`]).
     pub fn text(&self) -> String {
         let here = match self.set {
             Some(n) => format!("set here {n}"),
@@ -1455,16 +1471,57 @@ impl LanesStatus {
             (Some(_), true) => "the peer follows".to_string(),
             (Some(n), false) => format!("the peer {n}"),
         };
+        let relay = if self.relay && self.peer_relay {
+            ", lane relay at both ends"
+        } else {
+            ""
+        };
         let mut out = format!(
-            "{} lane{} ({here}, {there}), this site the lane {}",
+            "{} lane{} ({here}, {there}{relay}), this site the lane {}",
             self.agreed,
             if self.agreed == 1 { "" } else { "s" },
             self.role
         );
-        if let Some(why) = &self.fewer {
-            out.push_str(&format!("; offers {}: {why}", self.offer));
+        let why = self.why_fewer();
+        if !why.is_empty() {
+            out.push_str(&format!(
+                "; fewer than {}: {}",
+                crate::lanes::LANES_MAX,
+                why.join("; ")
+            ));
         }
         out
+    }
+
+    /// Why the tunnel has fewer than [`crate::lanes::LANES_MAX`] lanes,
+    /// beyond a number set at either end (which [`Self::text`] shows): what
+    /// keeps this site or the peer from more, and, set at neither end, the
+    /// lane relay missing here or at the peer.
+    pub fn why_fewer(&self) -> Vec<String> {
+        let max = crate::lanes::LANES_MAX;
+        let mut why = Vec::new();
+        if self.agreed >= max {
+            return why;
+        }
+        if let Some(fewer) = &self.fewer {
+            why.push(format!("this site offers {}: {fewer}", self.offer));
+        }
+        if let Some(n) = self.peer_offer.filter(|n| self.peer_follow && *n < max) {
+            why.push(format!("the peer offers {n}"));
+        }
+        if self.follow && self.peer_follow && self.peer_offer.is_some() {
+            if !self.relay {
+                why.push(
+                    self.relay_why
+                        .clone()
+                        .unwrap_or_else(|| "this site runs no lane relay on the tunnel".into()),
+                );
+            }
+            if !self.peer_relay {
+                why.push("the peer runs no lane relay on the tunnel".into());
+            }
+        }
+        why
     }
 }
 
@@ -3210,6 +3267,49 @@ mod tests {
         assert_eq!(
             lanes.text(),
             "3 lanes (set here 3, the peer follows), this site the lane client"
+        );
+        // Set at neither end: four with the lane relay at both ends, else
+        // one, and why.
+        let neither = LanesStatus {
+            offer: 4,
+            follow: true,
+            peer_offer: Some(4),
+            peer_follow: true,
+            relay: true,
+            peer_relay: true,
+            agreed: 4,
+            role: "server".into(),
+            ..LanesStatus::default()
+        };
+        assert_eq!(
+            neither.text(),
+            "4 lanes (not set here, the peer follows, lane relay at both ends), this site the lane server"
+        );
+        let unshaped = LanesStatus {
+            relay: false,
+            relay_why: Some("this box shapes its tunnels (shape)".into()),
+            agreed: 1,
+            ..neither.clone()
+        };
+        assert_eq!(
+            unshaped.text(),
+            "1 lane (not set here, the peer follows), this site the lane server; fewer than 4: this box shapes its tunnels (shape)"
+        );
+        let port = LanesStatus {
+            offer: 3,
+            fewer: Some("UDP 51827 is in use on this box".into()),
+            peer_offer: Some(2),
+            peer_relay: false,
+            agreed: 1,
+            ..neither
+        };
+        assert_eq!(
+            port.why_fewer(),
+            [
+                "this site offers 3: UDP 51827 is in use on this box",
+                "the peer offers 2",
+                "the peer runs no lane relay on the tunnel"
+            ]
         );
         assert_eq!(
             lanes.lanes[0].text(),

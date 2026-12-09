@@ -733,7 +733,7 @@ Where this box reaches a site instead of at its address in the network: \fB<site
 The share of retransmitted segments the tunnel to a site may have: \fB<site> 1%\fR (0.1 % to 10 %), \fB<site> auto\fR (1 %), \fB<site> off\fR (only measured). The pacer of the tunnel holds its TCP to it.
 .TP
 \fBlanes\fR
-The WireGuard lanes of the tunnel to a site: \fB<site> 2\fR to \fB4\fR (extra WireGuard devices of the tunnel, each its own UDP flow on the path), \fB<site> 1\fR (never more than one), \fB<site> default\fR (follow what the other end sets). The tunnel gets as many as both ends can (encrypted tunnels only).
+The WireGuard lanes of the tunnel to a site: \fB<site> 2\fR to \fB4\fR (extra WireGuard devices of the tunnel, each its own UDP flow on the path), \fB<site> 1\fR (never more than one), \fB<site> default\fR (follow what the other end sets; set at neither end: four where both boxes run the lane relay, else one). The tunnel gets as many as both ends can (encrypted tunnels only).
 .RE
 .TP
 \fIVALUE\fR
