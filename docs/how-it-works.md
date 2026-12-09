@@ -1320,7 +1320,15 @@ its edge. Each box keeps two warm legs to each peer, each opened with a
 hello the peer answered with OK, so a split waits for no handshake; a
 split takes one with exactly one subflow on every lane (where none has,
 the one with the most lanes, degraded, while the pool dials on), and the
-pool refills at once. While the relay runs, the path manager sends an
+pool refills at once: every leg it lacks in parallel, one more for each
+split that waits. Where no warm leg is left, the split of the lane client
+dials its own (it is that leg's active end and joins the announcements
+as they come); the split of the lane server waits for the refill, up to
+250 ms, and takes it once it has every lane, since the lane client's
+kernel may fail to join the announcements of a leg it has not accepted
+yet (`MPTcpExtMPJoinSynTxCreatSkErr`), and such a leg would ride fewer
+lanes for its life. The listener of the legs is a thread of its own
+that accepts a leg at once. While the relay runs, the path manager sends an
 announcement again after 1 s (`net.mptcp.add_addr_timeout`, 120 s by
 default): a kernel drops an announcement that comes while it still
 handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came
