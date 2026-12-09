@@ -269,6 +269,10 @@ pub const MODULES: &[(&str, &str)] = &[
     ("sch_fq", "NET_SCH_FQ"),
     ("wireguard", "WIREGUARD"),
     ("tcp_bbr", "TCP_CONG_BBR"),
+    ("nft_reject_ipv4", "NFT_REJECT_IPV4"),
+    ("inet_diag", "INET_DIAG"),
+    ("tcp_diag", "INET_TCP_DIAG"),
+    ("mptcp_diag", "INET_MPTCP_DIAG"),
 ];
 
 /// The function of the shapers (`shape`): only of use where the setting is
@@ -297,8 +301,24 @@ pub const WIREGUARD: &str = "Encrypted tunnels (WireGuard)";
 /// says it).
 pub const BBR: &str = "BBR for the TCP of the box";
 
-/// Kernel options without a module of their own that wanderlan needs.
-const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "BPF_SYSCALL"];
+/// The function of the lane relay ([`crate::relay`], [`lane_relay`]):
+/// without it the TCP through the encrypted tunnels goes unsplit, and a
+/// tunnel set at neither end has one lane; the daemon says why once in its
+/// log and at every encrypted tunnel, so it does not warn of it.
+pub const LANE_RELAY: &str = "Lane relay";
+
+/// The kernel from which on the daemon runs the lane relay (major, minor).
+pub const LANE_RELAY_KERNEL: (u32, u32) = (6, 12);
+
+/// Kernel options without a module of their own that wanderlan needs (the
+/// last three for the lane relay).
+const OPTIONS: &[&str] = &[
+    "BRIDGE_VLAN_FILTERING",
+    "BPF_SYSCALL",
+    "MPTCP",
+    "NET_NS",
+    "INET_DIAG_DESTROY",
+];
 
 /// How well a kernel serves one function of wanderlan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,6 +540,128 @@ pub fn check(root: &Path) -> Report {
     };
     report.functions = functions(&report);
     report
+        .functions
+        .push(lane_relay(&report, root, std::env::consts::ARCH));
+    report
+}
+
+/// (6, 12) of `6.12.57+deb13-amd64`.
+fn version_of(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.trim().split('.');
+    let mut number = || -> Option<u32> {
+        let part = parts.next()?;
+        let end = part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len());
+        part[..end].parse().ok()
+    };
+    Some((number()?, number()?))
+}
+
+/// The lane relay on the kernel under `root` for a daemon built for `arch`
+/// ([`LANE_RELAY`]). Its gates: x86_64, [`LANE_RELAY_KERNEL`] or later,
+/// MPTCP on (`net.mptcp.enabled`) with the kernel's path manager (not the
+/// userspace one of `mptcpd`), network namespaces, veth and nftables (and,
+/// at the start of the daemon, `CAP_SYS_ADMIN` for its namespace, which
+/// the unit grants and no file shows). Where it runs, it does without:
+/// `inet_diag` and `tcp_diag` (the subflows per lane in the status, the
+/// sockets in TIME_WAIT at the lane ports cleared after a restart, which
+/// needs `CONFIG_INET_DIAG_DESTROY` too), `mptcp_diag` (`ss -M`),
+/// `nft_reject_ipv4` (the join guard resets a join it refuses, else it
+/// drops it).
+fn lane_relay(report: &Report, root: &Path, arch: &str) -> Function {
+    let read = |path: &str| {
+        std::fs::read_to_string(root.join(path))
+            .ok()
+            .map(|t| t.trim().to_string())
+    };
+    let mut lacks: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    let mut without: Vec<String> = Vec::new();
+    if arch != "x86_64" {
+        lacks.push(format!("{arch}: it runs on x86_64 only"));
+    }
+    let (major, minor) = LANE_RELAY_KERNEL;
+    match version_of(&report.release) {
+        Some(v) if v >= LANE_RELAY_KERNEL => {}
+        Some((a, b)) => lacks.push(format!(
+            "the kernel is {a}.{b}, it needs {major}.{minor} or later"
+        )),
+        None => unknown.push(format!("a kernel of {major}.{minor} or later")),
+    }
+    if option_off(report, "MPTCP") {
+        lacks.push("MPTCP (CONFIG_MPTCP)".into());
+    } else {
+        match read("proc/sys/net/mptcp/enabled").as_deref() {
+            Some("1") => {}
+            Some(_) => lacks.push("MPTCP is off (net.mptcp.enabled = 0)".into()),
+            None => lacks.push("MPTCP (CONFIG_MPTCP; no net.mptcp.enabled)".into()),
+        }
+    }
+    let manager = read("proc/sys/net/mptcp/path_manager");
+    match (manager.as_deref(), read("proc/sys/net/mptcp/pm_type").as_deref()) {
+        (Some("kernel"), _) | (None, None | Some("0")) => {}
+        (Some(other), _) => lacks.push(format!(
+            "the MPTCP path manager is \"{other}\" (net.mptcp.path_manager), it needs the kernel's"
+        )),
+        (None, Some(_)) => lacks.push(
+            "the MPTCP path manager is the userspace one (net.mptcp.pm_type), it needs the kernel's"
+                .into(),
+        ),
+    }
+    if option_off(report, "NET_NS") {
+        lacks.push("network namespaces (CONFIG_NET_NS)".into());
+    }
+    match all(report, &["veth", "nf_tables"]) {
+        (Verdict::Missing, gone) => lacks.extend(gone),
+        (Verdict::Unknown, _) => unknown.push("veth and nf_tables".into()),
+        _ => {}
+    }
+    if let (Verdict::Missing, gone) = all(report, &["inet_diag", "tcp_diag"]) {
+        without.push(format!(
+            "without {}: no subflows per lane in the status, and after a restart a lane takes up to a minute for its subflows",
+            gone.join(" and ")
+        ));
+    } else if option_off(report, "INET_DIAG_DESTROY") {
+        without.push(
+            "without CONFIG_INET_DIAG_DESTROY: after a restart a lane takes up to a minute for its subflows"
+                .into(),
+        );
+    }
+    if all(report, &["mptcp_diag"]).0 == Verdict::Missing {
+        without.push("without mptcp_diag: `ss -M` lists no MPTCP connections".into());
+    }
+    if all(report, &["nft_reject_ipv4"]).0 == Verdict::Missing {
+        without.push(
+            "without nft_reject_ipv4: the join guard drops a join it refuses instead of resetting it"
+                .into(),
+        );
+    }
+    let does = "a device's TCP connection through an encrypted tunnel rides one MPTCP connection over all its lanes";
+    let (verdict, text) = if !lacks.is_empty() {
+        (
+            Verdict::Missing,
+            format!(
+                "{}: the TCP through the encrypted tunnels goes unsplit, and a tunnel set at neither end has one lane",
+                lacks.join("; ")
+            ),
+        )
+    } else if !unknown.is_empty() {
+        (
+            Verdict::Unknown,
+            format!("{does}, given {}", unknown.join(" and ")),
+        )
+    } else if !without.is_empty() {
+        (Verdict::Fallback, format!("{does}; {}", without.join("; ")))
+    } else {
+        (Verdict::Ok, does.to_string())
+    };
+    Function {
+        name: LANE_RELAY.into(),
+        required: false,
+        verdict,
+        text,
+    }
 }
 
 /// Where a dhcpcd for every interface (not one started for a single
@@ -1039,6 +1181,64 @@ mod tests {
         // cls_bpf unknown: unknown, not impossible.
         let bpf = function(&r, BPF);
         assert_eq!(bpf.verdict, Verdict::Unknown, "{}", bpf.text);
+    }
+
+    #[test]
+    fn the_lane_relay_needs_x86_64_a_kernel_of_6_12_and_mptcp_with_the_kernels_path_manager() {
+        let release = "6.12.57+deb13-amd64";
+        let t = Tree::new("relay", release);
+        t.write("proc/sys/net/mptcp/enabled", "1\n");
+        t.write(
+            &format!("lib/modules/{release}/modules.builtin"),
+            "kernel/drivers/net/veth.ko\n",
+        );
+        let dep = "kernel/net/netfilter/nf_tables.ko.xz:\nkernel/net/ipv4/inet_diag.ko.xz:\nkernel/net/ipv4/tcp_diag.ko.xz:\nkernel/net/mptcp/mptcp_diag.ko.xz:\n";
+        t.write(
+            &format!("lib/modules/{release}/modules.dep"),
+            &format!("{dep}kernel/net/ipv4/netfilter/nft_reject_ipv4.ko.xz:\n"),
+        );
+        let relay = |t: &Tree, arch: &str| lane_relay(&check(&t.0), &t.0, arch);
+        let f = relay(&t, "x86_64");
+        assert_eq!(f.verdict, Verdict::Ok, "{}", f.text);
+        assert!(!f.required);
+        // As `wanderlan kernel` has it.
+        assert!(check(&t.0).functions.iter().any(|f| f.name == LANE_RELAY));
+        let f = relay(&t, "aarch64");
+        assert_eq!(f.verdict, Verdict::Missing);
+        assert!(
+            f.text.starts_with("aarch64: it runs on x86_64 only"),
+            "{}",
+            f.text
+        );
+        t.write("proc/sys/net/mptcp/enabled", "0\n");
+        let f = relay(&t, "x86_64");
+        assert_eq!(f.verdict, Verdict::Missing);
+        assert!(f.text.contains("net.mptcp.enabled = 0"), "{}", f.text);
+        t.write("proc/sys/net/mptcp/enabled", "1\n");
+        t.write("proc/sys/net/mptcp/pm_type", "1\n");
+        let f = relay(&t, "x86_64");
+        assert!(f.text.contains("the userspace one"), "{}", f.text);
+        t.write("proc/sys/net/mptcp/path_manager", "kernel\n");
+        assert_eq!(relay(&t, "x86_64").verdict, Verdict::Ok);
+        // Without nft_reject_ipv4 the join guard drops what it refuses.
+        t.write(&format!("lib/modules/{release}/modules.dep"), dep);
+        let f = relay(&t, "x86_64");
+        assert_eq!(f.verdict, Verdict::Fallback, "{}", f.text);
+        assert!(f.text.contains("drops a join"), "{}", f.text);
+        // A kernel before 6.12, and one whose configuration has no MPTCP.
+        let old = Tree::new("relay-old", "6.6.51");
+        old.write("proc/sys/net/mptcp/enabled", "1\n");
+        old.write("boot/config-6.6.51", "CONFIG_MPTCP=y\n");
+        let f = relay(&old, "x86_64");
+        assert_eq!(f.verdict, Verdict::Missing);
+        assert!(
+            f.text
+                .starts_with("the kernel is 6.6, it needs 6.12 or later"),
+            "{}",
+            f.text
+        );
+        old.write("boot/config-6.6.51", "# CONFIG_MPTCP is not set\n");
+        assert!(relay(&old, "x86_64").text.contains("MPTCP (CONFIG_MPTCP)"));
     }
 
     #[test]

@@ -5398,13 +5398,15 @@ fn check_kernel(encrypted: bool) -> Vec<String> {
             // (No cake matters only with the setting shape: the status says it
             // then. Without flowtables the breakout works, its status says so;
             // without BBR the box keeps its TCP, which the status says too;
-            // no fq: nothing paces the tunnels yet.)
+            // no fq: nothing paces the tunnels yet; the lane relay says why
+            // it does not run itself, once, and at every encrypted tunnel.)
             .filter(|f| {
                 f.verdict == wanderlan_core::kernel::Verdict::Missing
                     && f.name != wanderlan_core::kernel::SHAPER
                     && f.name != wanderlan_core::kernel::FASTPATH
                     && f.name != wanderlan_core::kernel::BBR
                     && f.name != wanderlan_core::kernel::PACER
+                    && f.name != wanderlan_core::kernel::LANE_RELAY
             })
             .map(|f| format!("{}: {}", f.name, f.text))
             .collect();
