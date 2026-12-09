@@ -6,7 +6,8 @@
 # 13 characters of base32; vx-<name> towards peers of older versions), both
 # ends of the local breakouts (veth pairs wlbo<VLAN> and wlbp<VLAN>) and
 # the WireGuard devices of the encrypted tunnels (wlg and the tag; their
-# lanes add a digit, wlg<tag>1 to wlg<tag>3).
+# lanes add a digit, wlg<tag>1 to wlg<tag>3) and the lane relay's veths
+# (wlr<k>; their other ends live in the relay's own network namespace).
 # networkd applies the first .network file that matches an interface, in
 # the order of their names in all directories together: this one comes
 # before the catch-alls of images and generators (Name=*, Type=ether),
@@ -25,7 +26,7 @@
 # next (or with `networkctl reload`); until then it treats wanderlan's
 # interfaces as it did before.
 [Match]
-Name=wl-* vx-* wlbo[0-9]* wlbp[0-9]* wlg[a-z0-9] wlg[a-z0-9][1-3] v[a-z0-9][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]
+Name=wl-* vx-* wlbo[0-9]* wlbp[0-9]* wlg[a-z0-9] wlg[a-z0-9][1-3] wlr[0-9]* v[a-z0-9][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]
 
 [Link]
 Unmanaged=yes

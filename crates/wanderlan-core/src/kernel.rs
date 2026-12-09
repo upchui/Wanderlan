@@ -531,9 +531,9 @@ const DHCPCD_PIDS: &[&str] = &["run/dhcpcd/pid", "run/dhcpcd.pid"];
 /// takes them (`denyinterfaces`; the same as `packaging/networkd`): the
 /// bridges of further trunks (`wl-<trunk>`), the tunnels (`v`, the tag of
 /// the network and the start of the peer's identity; `vx-<name>` towards a
-/// peer of an older version), both ends of the breakouts and the WireGuard
+/// peer of an older version), both ends of the breakouts, the WireGuard
 /// devices of the encrypted tunnels (`wlg` and the tag, and their lanes:
-/// a digit behind it). Not the bridge
+/// a digit behind it) and the lane relay's veths (`wlr<k>`). Not the bridge
 /// of the default trunk (`br0`, or the name `bridge` in `local.toml` gives
 /// it): the box's own address may live there (its trunk port's, moved to
 /// the bridge), and dhcpcd leaves a bridge alone unless it is named in its
@@ -550,6 +550,7 @@ fn interface_globs() -> Vec<String> {
         format!("{}[0-9]*", crate::breakout::PORT_PREFIX),
         format!("{}[a-z0-9]", crate::topology::WIREGUARD_PREFIX),
         format!("{}[a-z0-9][1-3]", crate::topology::WIREGUARD_PREFIX),
+        "wlr[0-9]*".to_string(),
     ]
 }
 
@@ -568,6 +569,7 @@ fn interface_samples() -> Vec<String> {
         port,
         crate::topology::wireguard_name(crate::topology::DEFAULT_TAG),
         crate::topology::lane_name(crate::topology::DEFAULT_TAG, 1),
+        crate::relay::wlr_name(crate::relay::VETHS_MAX - 1),
     ]
 }
 
