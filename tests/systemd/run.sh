@@ -132,12 +132,17 @@ relay_ready() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] 
 # rules, routes, MPTCP endpoints, limits and resend time other than at boot,
 # its record, its veths, its pins).
 relay_left() { x "$1" wl-state | grep -E '^(relay |link wlr|pin relay|file /var/lib/wanderlan/relay)'; }
+# lanes_four <box> <peer>: its tunnel to the peer has four WireGuard lanes.
+lanes_four() {
+  [ "$(x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .wireguard.lanes.agreed // 1')" = 4 ]
+}
 # with_lanes <box> <peer>: four WireGuard lanes on its tunnel to the peer,
-# where the lane relay runs (its checks need a tunnel with lanes).
+# set at neither end, where the lane relay runs on both boxes (its checks
+# need a tunnel with lanes).
 with_lanes() {
   [ "$RELAY" = 1 ] || return 0
-  check "$1 sets four lanes for its tunnel to $2 (the lane relay splits there)" \
-    x "$1" "wanderlan settings lanes $2 4 --confirm"
+  wait_for 60 "$1 and $2 agree on four lanes, set at neither end (both run the lane relay)" \
+    lanes_four "$1" "$2"
 }
 # mode_of <box> <peer>: how its tunnel to the peer runs (nat, direct, wg).
 mode_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | if .encrypted then "wg" else .tunnel end'; }
@@ -500,9 +505,11 @@ released() { [ -n "$1" ] && ! x beta "bpftool prog show id $1" >/dev/null 2>&1; 
 check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
 # 1386: a path of 1500 less the outer headers and WireGuard's (60), rounded
 # down to a multiple of 16 (1440, what WireGuard encrypts), less the VXLAN
-# inside (54).
+# inside (54). (With the lane relay on both boxes the tunnel has four lanes,
+# set at neither end: the pacer's laws per lane, planes=4.)
 wait_for 30 "beta splits IPv4 packets larger than 1386 bytes on its tunnel to alpha (BPF loaded)" \
-  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(pace )?(nat=[0-9]+ |hash )?frag=1386( |$)'"
+  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(pace (planes=[0-9]+ )?(hold )?)?(nat=[0-9]+ |hash )?frag=1386( |$)'" ||
+  echo "  info  beta's program toward alpha: $(x beta "wl-hooks \$(tun alpha) egress" 2>&1 | head -1)"
 check "beta: on a TCX link, no filter of tc" \
   x beta "wl-hooks --attach \$(tun alpha) egress | grep -q '^tcx wl e' && [ -z \"\$(tc filter show dev \$(tun alpha) egress)\" ]"
 ids=$(split_ids)
@@ -515,7 +522,7 @@ check "beta stopped: no tunnel left, its program released" \
 nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta started again: it splits again (fragments inside)" \
-  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(pace )?(nat=[0-9]+ |hash )?frag=1386( |$)'"
+  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(pace (planes=[0-9]+ )?(hold )?)?(nat=[0-9]+ |hash )?frag=1386( |$)'"
 ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
