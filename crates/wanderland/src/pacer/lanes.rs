@@ -51,7 +51,10 @@
 //!   with no cap at the tunnel's edge. A tunnel's window that bound them
 //!   too could only stay where it was: its probes stalled at the lane's
 //!   window and met no loss, and the lane's probe could not pass the
-//!   tunnel's edge.
+//!   tunnel's edge. So the tunnel's law holds its probes and takes no turn
+//!   meanwhile, and takes the edge the lane's law measured as its own where
+//!   that is higher (the links the lanes share carried it): else a second
+//!   busy lane met the tunnel's window at its old edge.
 //! - **The tunnel's share where lanes bind** ([`fill`]). A connection on a
 //!   narrow lane takes only what its lane gives, so the tunnel's share per
 //!   connection and its pacing are what the lane-bound connections leave,

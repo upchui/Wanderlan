@@ -1615,6 +1615,14 @@ impl Tunnel {
         self.lanes.len().max(1)
     }
 
+    /// The lane busy alone over the last second ([`lanes::Split::alone`])
+    /// whose law acts: its law alone holds the lane's connections.
+    fn lone(&self) -> Option<&Lane> {
+        self.alone
+            .and_then(|i| self.lanes.get(i))
+            .filter(|l| l.out.as_ref().is_some_and(|o| o.act))
+    }
+
     /// With lanes: the tunnel's in flight in `e` the sum of its lanes'
     /// (each ACK samples its own lane's, less the lane's bias): its mean,
     /// and its peak as the sum of theirs.
@@ -1675,10 +1683,15 @@ impl Tunnel {
                 x.retrans = all + x.dsack;
             }
         }
-        let mut turns = vec![self.out.as_ref().map(Turn::of)];
+        // While its law holds a lane busy alone, the tunnel's law holds and
+        // takes no turn: its window binds nothing then (`lane_ctl` lifts it
+        // past the lane's), and its probe, which can meet no loss of its
+        // own, held the lane's first probe for a second and more.
+        let lone = self.lone().is_some();
+        let mut turns = vec![self.out.as_ref().map(Turn::of).filter(|_| !lone)];
         turns.extend(self.lanes.iter().map(|l| l.out.as_ref().map(Turn::of)));
         let held = holds(&turns, e.t, self.ticks);
-        self.hold = held[0];
+        self.hold = held[0] || lone;
         for (lane, hold) in self.lanes.iter_mut().zip(&held[1..]) {
             lane.hold = *hold;
         }
@@ -1988,12 +2001,22 @@ impl Tunnel {
             self.law = Some(Law::new(params.clone(), start, rng(self.spec.ifindex)));
         }
         let stay = self.wan(Some(e));
+        // The edge the law of a lane busy alone measured: the shared links
+        // carried it.
+        let lone = self
+            .lone()
+            .and_then(|l| l.law.as_ref())
+            .and_then(Law::seed)
+            .map(|(w_hi, _, _)| w_hi);
         let Some(law) = self.law.as_mut() else {
             return;
         };
         law.budget = budget;
         if std::mem::take(&mut self.cut_not_ours) {
             law.cut_not_ours();
+        }
+        if let Some(w) = lone {
+            law.edge_at_least(w);
         }
         let input = TickIn {
             pace_soon: soon,
@@ -3672,9 +3695,12 @@ mod tests {
 
     /// A lane's law from the tunnel's edge (no seed of its own) holds that
     /// edge as provisional: its first probe is the early one (it grew 1.5 %
-    /// per tick from a low edge, 15 s to the line).
+    /// per tick from a low edge, 15 s to the line). While its lane is busy
+    /// alone, the tunnel's law holds its probes and takes the edge the
+    /// lane's law measured as its own (it stayed at its old edge, where its
+    /// window held two busy lanes again).
     #[test]
-    fn a_lane_from_the_tunnel_s_edge_probes_early() {
+    fn a_lane_from_the_tunnel_s_edge_probes_early_and_its_edge_is_the_tunnel_s() {
         let device = "v1early";
         let maps = Arc::new(FakeMaps::default());
         let mut core = Core::new(maps.clone(), || "cubic".to_string());
@@ -3690,23 +3716,46 @@ mod tests {
         };
         core.follow(&BTreeMap::from([("default".to_string(), vec![spec])]));
         // The connection on lane 1, at its lane's allowance (every ACK), 60
-        // KB in flight.
+        // KB in flight; once its probe runs, a tick that loses 5 of 87.
         let busy = Traffic {
             lim_acks: 1,
             ..transfer(0)
         };
+        let lossy = Traffic {
+            retrans: 5,
+            retrans_ctl: 5,
+            ..busy.clone()
+        };
         let (mut sim, mut sims) = (Sim::default(), [Sim::default(), Sim::default()]);
-        let mut early = false;
+        let (mut early, mut up, mut held) = (false, 0, true);
         for step in 0..80 {
+            let traffic = if up == 3 { &lossy } else { &busy };
             let epoch = core.tunnels[device].epoch;
-            maps.put_stat(IF, &sim.tick(epoch, &busy));
+            maps.put_stat(IF, &sim.tick(epoch, traffic));
             maps.put_lane_stat(IF, 0, &sims[0].tick(epoch, &Traffic::default()));
-            maps.put_lane_stat(IF, 1, &sims[1].tick(epoch, &busy));
+            maps.put_lane_stat(IF, 1, &sims[1].tick(epoch, traffic));
             core.tick(at(step), 0);
-            let lane = core.tunnels[device].lanes[1].out.as_ref();
-            early |= lane.is_some_and(|o| o.events.iter().any(|e| e == "early probe"));
+            let tunnel = &core.tunnels[device];
+            let Some(o) = tunnel.lanes[1].out.as_ref() else {
+                continue;
+            };
+            early |= o.events.iter().any(|e| e == "early probe");
+            if tunnel.alone == Some(1) && step > 10 {
+                held &= tunnel.hold;
+            }
+            if o.phase == Phase::Up || up > 0 {
+                up += 1;
+            }
         }
         assert!(early, "lane 1's first probe was no early one");
+        assert!(up > 3, "lane 1's probe never ran");
+        let tunnel = &core.tunnels[device];
+        assert!(held, "the tunnel's law took a turn beside lane 1");
+        let lane = tunnel.lanes[1].law.as_ref().and_then(Law::seed);
+        let lane = lane.map(|(w_hi, _, _)| w_hi).unwrap_or(0.0);
+        assert!(lane > 50_000.0, "lane 1's edge {lane}");
+        let edge = tunnel.out.as_ref().and_then(|o| o.w_hi);
+        assert_eq!(edge, Some(lane), "the tunnel's edge");
     }
 
     /// A cut of the programs in a second whose losses were a lane's is not

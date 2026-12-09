@@ -1119,6 +1119,35 @@ impl Law {
         }
     }
 
+    /// The links of the tunnel carried `w` in flight within the budget (the
+    /// edge a lane's law measured while its lane was busy alone): its edge
+    /// is that at least, from a start or a cruise on (a probe that runs
+    /// finds its own). Its window bound nothing meanwhile, and its edge
+    /// stayed where it was: once a second lane got busy, the tunnel's
+    /// window held both at that stale edge, and its probes 10 s and more
+    /// apart climbed from there 1.5 % per tick.
+    pub fn edge_at_least(&mut self, w: f64) {
+        if !self.act
+            || !matches!(self.phase, Phase::Seeded | Phase::Cruise)
+            || self.w_hi.is_some_and(|hi| hi >= w)
+            || !self.above_floor(w)
+        {
+            return;
+        }
+        self.w_hi = Some(w);
+        self.w_hi_low = None;
+        self.hi_prov = false;
+        self.measured();
+        let target = if self.phase == Phase::Seeded {
+            (1.0 - self.h()) * w
+        } else {
+            self.target()
+        };
+        if target > self.w {
+            self.set_w(target);
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     fn rs(&self) -> f64 {

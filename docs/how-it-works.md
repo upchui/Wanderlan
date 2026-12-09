@@ -1189,7 +1189,11 @@ begins a new generation, which that cut caps no more).
 On a lane busy alone its law takes every loss, so the tunnel's window
 leaves that lane's window a few segments of room, also above the
 tunnel's edge: the tunnel's law could not raise an edge that held such a
-lane (its probe stalls at the lane's window and meets no loss).
+lane (its probe stalls at the lane's window and meets no loss). So the
+tunnel's law holds its probes meanwhile, and takes the edge the lane's
+law measured as its own where that is higher (the shared links carried
+it): once a second lane gets busy, the tunnel's window holds both there,
+not at the edge it had before.
 One law of a tunnel probes or tests its knee at a time: of the laws
 whose window holds their senders (as the start of a probe reads it) the
 one whose probe is due first (a law that stepped aside sets no window
