@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use wanderlan_core::relay::{LEG_BUFFER, SplitOpts};
+use wanderlan_core::relay::SplitOpts;
 
 use crate::sockopt::set;
 
@@ -88,7 +88,8 @@ pub fn probe_cc(cc: &str) -> io::Result<()> {
 /// The options of a leg's socket, set before it connects or listens (an
 /// accepted socket inherits them): the congestion control of the leg
 /// ([`wanderlan_core::relay::leg_cc`]), its
-/// buffers ([`LEG_BUFFER`], forced past the box's limits, as root can),
+/// buffers ([`wanderlan_core::relay::leg_buffers`], forced past the box's
+/// limits, as root can),
 /// Nagle unless `nodelay`, the keepalive.
 pub fn leg_options(fd: &impl AsRawFd, nodelay: bool) -> io::Result<()> {
     let fd = fd.as_raw_fd();
@@ -96,11 +97,12 @@ pub fn leg_options(fd: &impl AsRawFd, nodelay: bool) -> io::Result<()> {
     // (`TCP_CONGESTION` takes the name without its NUL.)
     set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, cc.as_bytes())
         .map_err(|e| io::Error::new(e.kind(), format!("congestion control {cc}: {e}")))?;
-    let bytes = libc::c_int::try_from(LEG_BUFFER).unwrap_or(libc::c_int::MAX);
-    for (force, plain) in [
-        (SO_SNDBUFFORCE, libc::SO_SNDBUF),
-        (SO_RCVBUFFORCE, libc::SO_RCVBUF),
+    let (send, receive) = wanderlan_core::relay::leg_buffers();
+    for (force, plain, size) in [
+        (SO_SNDBUFFORCE, libc::SO_SNDBUF, send),
+        (SO_RCVBUFFORCE, libc::SO_RCVBUF, receive),
     ] {
+        let bytes = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
         if set(fd, libc::SOL_SOCKET, force, &bytes).is_err() {
             set(fd, libc::SOL_SOCKET, plain, &bytes)?;
         }

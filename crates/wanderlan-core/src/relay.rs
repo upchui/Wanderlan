@@ -41,6 +41,10 @@ pub const NODELAY_ENV: &str = "WANDERLAN_LANE_RELAY_NODELAY";
 pub const PIPE_ENV: &str = "WANDERLAN_LANE_RELAY_PIPE";
 /// The warm legs per peer (default [`POOL_DEFAULT`], 1 to [`POOL_MAX`]).
 pub const POOL_ENV: &str = "WANDERLAN_LANE_RELAY_POOL";
+/// `SO_SNDBUF` of the legs (bytes; default [`LEG_SNDBUF`]; [`leg_buffer`]).
+pub const SNDBUF_ENV: &str = "WANDERLAN_LANE_RELAY_SNDBUF";
+/// `SO_RCVBUF` of the legs (bytes; default [`LEG_RCVBUF`]; [`leg_buffer`]).
+pub const RCVBUF_ENV: &str = "WANDERLAN_LANE_RELAY_RCVBUF";
 /// The congestion control of the legs (default [`LEG_CC`]; [`cc`]), for
 /// an experiment: a name the kernel knows (`bbr`, `cubic`, ...).
 pub const CC_ENV: &str = "WANDERLAN_LANE_RELAY_CC";
@@ -88,8 +92,31 @@ pub const LIMIT_SUBFLOWS: u32 = 6;
 /// See [`LIMIT_SUBFLOWS`]: the announcements a connection takes (the
 /// other box's three endpoints).
 pub const LIMIT_ADD_ADDR_ACCEPTED: u32 = 3;
-/// `SO_RCVBUF` and `SO_SNDBUF` of a leg (8 MiB, as measured).
-pub const LEG_BUFFER: u32 = 8 << 20;
+/// `SO_SNDBUF` of a leg by default ([`SNDBUF_ENV`]; the kernel doubles
+/// it), kept well below what the other end's [`LEG_RCVBUF`] offers. Up to
+/// 7.4 the MPTCP sender can take a window larger than the one its peer
+/// announced (a subflow's stale `snd_wnd` with a newer DATA_ACK, or one
+/// it raised itself: upstream ec7cb74c1a7e, "mptcp: do not use a raised
+/// snd_wnd for the send window", not in 6.12.y as of 2026-12). What it
+/// sends past the peer's window the peer drops after its subflow acked it
+/// (`MPTcpExtNoDSSInWindow`), and only the MPTCP retransmission brings it,
+/// one fragment per 200 ms tick: the connection crawls for seconds. With
+/// 8 MiB each way, runs on a real line went at 5 to 45 Mbit/s with 400 to
+/// 1500 such drops where the line gave 80. A sender holds at most its send
+/// buffer of data the peer has not acked at the MPTCP level, so with that
+/// a quarter of the peer's window it never comes near the window's edge;
+/// 2 MiB (4 MiB in the kernel) still carries 500 Mbit/s at 60 ms.
+pub const LEG_SNDBUF: u32 = 2 << 20;
+/// `SO_RCVBUF` of a leg by default ([`RCVBUF_ENV`]; the kernel doubles it,
+/// and about half of that is the window): see [`LEG_SNDBUF`].
+pub const LEG_RCVBUF: u32 = 16 << 20;
+// (The default send buffer is a quarter of the receive buffer or less.)
+const _: () = assert!(LEG_SNDBUF * 4 <= LEG_RCVBUF);
+
+/// The legs' buffers at least and at most (bytes, as set).
+pub const LEG_BUFFER_MIN: u32 = 64 << 10;
+/// See [`LEG_BUFFER_MIN`].
+pub const LEG_BUFFER_MAX: u32 = 256 << 20;
 /// The pipes of the relay by default (1 MiB, as measured).
 pub const PIPE_DEFAULT: usize = 1 << 20;
 /// The size of a pipe at least and at most.
@@ -228,6 +255,38 @@ pub fn pipe(value: Option<&str>) -> Result<usize, String> {
             "{PIPE_ENV}={v} is no number of bytes from {PIPE_MIN} to {PIPE_MAX}"
         )),
     }
+}
+
+/// A buffer of the legs as `env` names it (bytes; unset or empty:
+/// `default`), or what is wrong with it.
+pub fn leg_buffer(env: &str, value: Option<&str>, default: u32) -> Result<u32, String> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(default);
+    };
+    match v.parse::<u32>() {
+        Ok(n) if (LEG_BUFFER_MIN..=LEG_BUFFER_MAX).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{env}={v} is no number of bytes from {LEG_BUFFER_MIN} to {LEG_BUFFER_MAX}"
+        )),
+    }
+}
+
+/// The legs' buffers (send, receive), read at the relay's start.
+static LEG_BUFFERS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Called by the daemon at the relay's start: the legs' buffers (send,
+/// receive; [`leg_buffer`]).
+pub fn set_leg_buffers(send: u32, receive: u32) {
+    let _ = LEG_BUFFERS.set((send, receive));
+}
+
+/// The legs' buffers (send, receive): as set at the start, else
+/// [`LEG_SNDBUF`] and [`LEG_RCVBUF`].
+pub fn leg_buffers() -> (u32, u32) {
+    LEG_BUFFERS
+        .get()
+        .copied()
+        .unwrap_or((LEG_SNDBUF, LEG_RCVBUF))
 }
 
 /// The warm legs per peer ([`POOL_ENV`]; unset: [`POOL_DEFAULT`]).
@@ -769,7 +828,8 @@ pub fn connect_status(error: Option<i32>) -> (Status, u8, u8) {
 /// The sockets of a split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitSocket {
-    /// The leg (MPTCP): [`LEG_CC`] and [`LEG_BUFFER`] it has as a leg.
+    /// The leg (MPTCP): [`LEG_CC`], [`LEG_SNDBUF`] and [`LEG_RCVBUF`] it has
+    /// as a leg.
     Leg,
     /// The device's connection (A) or the server's (B), in the relay's
     /// namespace: autotuned buffers, the namespace's CUBIC.
@@ -1115,6 +1175,13 @@ mod tests {
         assert!(ports(Some("80,http")).is_err());
         assert!(ports(Some("0")).is_err());
         assert!(ports(Some("70000")).is_err());
+        assert_eq!(leg_buffer(SNDBUF_ENV, None, LEG_SNDBUF), Ok(LEG_SNDBUF));
+        assert_eq!(
+            leg_buffer(RCVBUF_ENV, Some(" 33554432 "), LEG_RCVBUF),
+            Ok(32 << 20)
+        );
+        assert!(leg_buffer(SNDBUF_ENV, Some("1m"), LEG_SNDBUF).is_err());
+        assert!(leg_buffer(SNDBUF_ENV, Some("1024"), LEG_SNDBUF).is_err());
         assert_eq!(cc(None).as_deref(), Ok(LEG_CC));
         assert_eq!(cc(Some(" ")).as_deref(), Ok(LEG_CC));
         assert_eq!(cc(Some(" bbr ")).as_deref(), Ok("bbr"));
