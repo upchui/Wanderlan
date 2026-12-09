@@ -306,12 +306,14 @@ begin "Lane relay: the status shows the splits, their bytes and the subflows per
 mib64=$((64 << 20))
 check "natc1: the relay of its tunnel to site2 is on and ready" \
   test "$(relay_st96 natc1 site2 '"\(.on) \(.ready)"')" = "true true"
-check "natc1: at least 7 splits since the start, none running, one failed at least (the closed port)" \
-  test "$(relay_st96 natc1 site2 '"\(.splits >= 7) \(.active) \(.failed >= 1)"')" = "true 0 true"
+# (A split's end and its bytes reach the status of each box a moment after
+# the transfer that ended it: waited for.)
+wait_for 10 "natc1: at least 7 splits since the start, none running, one failed at least (the closed port)" \
+  eval "test \"\$(relay_st96 natc1 site2 '\"\\(.splits >= 7) \\(.active) \\(.failed >= 1)\"')\" = 'true 0 true'"
 check "natc1: 68 MiB to site2 and 64 MiB from it through the splits" \
   test "$(relay_st96 natc1 site2 "\"\(.tx_bytes >= $mib64 + 4194304) \(.rx_bytes >= $mib64)\"")" = "true true"
-check "site2: the same splits for natc1, the bytes the other way round" \
-  test "$(relay_st96 site2 natc1 "\"\(.splits >= 7) \(.tx_bytes >= $mib64) \(.rx_bytes >= $mib64 + 4194304)\"")" = "true true true"
+wait_for 10 "site2: the same splits for natc1, the bytes the other way round" \
+  eval "test \"\$(relay_st96 site2 natc1 '\"\\(.splits >= 7) \\(.tx_bytes >= $mib64) \\(.rx_bytes >= $mib64 + 4194304)\"')\" = 'true true true'"
 for s in natc1 site2; do
   peer=site2
   [ "$s" = site2 ] && peer=natc1
