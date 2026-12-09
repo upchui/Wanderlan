@@ -49,9 +49,11 @@ const AF_INET6: u16 = 10;
 pub const FLAG_SIGNAL: u32 = 1;
 /// An endpoint the path manager opens subflows from.
 pub const FLAG_SUBFLOW: u32 = 2;
-/// An endpoint the path manager opens subflows from to every address of
-/// the other end.
-pub const FLAG_FULLMESH: u32 = 8;
+/// An endpoint whose subflows are backups.
+pub const FLAG_BACKUP: u32 = 4;
+/// An endpoint the kernel made for an address a subflow took (it opens
+/// and announces nothing).
+pub const FLAG_IMPLICIT: u32 = 16;
 
 /// An endpoint of the path manager.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

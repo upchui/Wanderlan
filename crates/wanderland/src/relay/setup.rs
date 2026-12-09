@@ -62,8 +62,9 @@ impl Record {
         match serde_json::from_str(&text) {
             Ok(r) => Some(r),
             Err(e) => {
+                // (What it named is unknown: the cleanup without a record.)
                 warn!("Lane relay: {}: {e}", path.display());
-                Some(Self::default())
+                None
             }
         }
     }
@@ -429,11 +430,11 @@ async fn restore_limits(net: &Netlink, record: &Record) -> bool {
     }
 }
 
-/// The cleanup without a record (it was lost, or never written): the
-/// rules and routes of the relay's protocol go; where there were any (a
-/// run of the relay left them), its signal endpoints (at an inner address
-/// and a lane port) and its guards too. Reads only (two dumps) where
-/// nothing is there.
+/// The cleanup without a record (it was lost, unreadable, or never
+/// written): the rules and routes of the relay's protocol go, its signal
+/// endpoints (at an inner address and a lane port: only the relay makes
+/// such), and where there was any of these (a run of the relay left
+/// them) its guards too. Reads only (three dumps) where nothing is there.
 async fn sweep(net: &Netlink) {
     let mut left = 0;
     for (_, msg) in net.relay_rules().await.unwrap_or_default() {
@@ -446,14 +447,14 @@ async fn sweep(net: &Netlink) {
             left += 1;
         }
     }
-    if left == 0 {
-        return;
-    }
     for e in net.pm_endpoints().await.unwrap_or_default() {
         let inner = matches!(e.addr, IpAddr::V4(a) if relay::in_inner_net(a));
         if inner && PORTS[1..].contains(&e.port) && net.pm_del_endpoint(e.id).await.is_ok() {
             left += 1;
         }
+    }
+    if left == 0 {
+        return;
     }
     let _ = remove_guards().await;
     info!(

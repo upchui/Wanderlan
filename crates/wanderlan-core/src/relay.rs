@@ -952,6 +952,11 @@ pub fn nft_script(own: Ipv4Addr, clients_of: &BTreeSet<Ipv4Addr>, reject: bool) 
     let [pre, out, input] = NFT_CHAINS;
     let ports = format!("{PORT_FIRST}-{PORT_LAST}");
     let lanes = format!("{}-{PORT_LAST}", PORTS[1]);
+    let verdict = if reject {
+        "reject with tcp reset"
+    } else {
+        "drop"
+    };
     let mut s = String::new();
     // (No `add table`: the reconcile makes it; where it went meanwhile the
     // script fails and is tried again, instead of a table of the relay's
@@ -981,24 +986,25 @@ pub fn nft_script(own: Ipv4Addr, clients_of: &BTreeSet<Ipv4Addr>, reject: bool) 
             "add rule {t} {out} ip saddr {own} tcp {dir} {ports} oifname != \"wlg*\" drop comment \"{NFT_COMMENT} out\""
         );
     }
-    // A subflow a foreign endpoint of the box opens toward a peer (one that
-    // only opens subflows, as NetworkManager adds) starts from another
-    // address: bound to its device it would take the default route to the
-    // LAN. Nothing to the inner net leaves outside WireGuard.
+    // A subflow a foreign endpoint of the box opens on a leg (one that only
+    // opens subflows, as NetworkManager adds) starts from another address:
+    // bound to its device it would leave by it toward the peer's inner
+    // address (the box's own inner addresses are on `lo`); unbound it goes
+    // into WireGuard, whose peer takes no other source. Refused at once
+    // (it would hold one of the leg's subflows for two minutes).
     let (inner, len) = INNER_NET;
     let _ = writeln!(
         s,
-        "add rule {t} {out} ip daddr {inner}/{len} tcp flags & (syn | ack) == syn oifname != \"wlg*\" drop comment \"{NFT_COMMENT} out\""
+        "add rule {t} {out} ip daddr {inner}/{len} tcp flags & (syn | ack) == syn oifname != \"lo\" oifname != \"wlg*\" {verdict} comment \"{NFT_COMMENT} out\""
+    );
+    let _ = writeln!(
+        s,
+        "add rule {t} {out} ip daddr {inner}/{len} ip saddr != {inner}/{len} tcp flags & (syn | ack) == syn oifname != \"lo\" {verdict} comment \"{NFT_COMMENT} out\""
     );
     if clients_of.is_empty() {
         let _ = writeln!(s, "delete chain {t} {input}");
     } else {
         let peers: Vec<String> = clients_of.iter().map(ToString::to_string).collect();
-        let verdict = if reject {
-            "reject with tcp reset"
-        } else {
-            "drop"
-        };
         let _ = writeln!(
             s,
             "add rule {t} {input} ip daddr {own} ip saddr {{ {} }} tcp dport {lanes} tcp flags & (syn | ack) == syn {verdict} comment \"{NFT_COMMENT} join\"",
@@ -1398,9 +1404,10 @@ mod tests {
         assert!(s.contains("add rule ip wanderlan relay-pre ip daddr 241.1.2.3 tcp dport 51824-51827 iifname != \"wlg*\" drop comment \"wl relay in\""));
         assert!(s.contains("add rule ip wanderlan relay-out ip saddr 241.1.2.3 tcp sport 51824-51827 oifname != \"wlg*\" drop"));
         assert!(s.contains("add rule ip wanderlan relay-out ip saddr 241.1.2.3 tcp dport 51824-51827 oifname != \"wlg*\" drop"));
-        assert!(s.contains("add rule ip wanderlan relay-out ip daddr 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"wlg*\" drop"));
+        assert!(s.contains("add rule ip wanderlan relay-out ip daddr 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"lo\" oifname != \"wlg*\" reject with tcp reset comment \"wl relay out\""));
+        assert!(s.contains("add rule ip wanderlan relay-out ip daddr 240.0.0.0/5 ip saddr != 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"lo\" reject with tcp reset comment \"wl relay out\""));
         assert!(s.contains("delete chain ip wanderlan relay-in"));
-        assert!(!s.contains("reject"));
+        assert!(!s.contains("relay join") && !s.contains("relay-in ip"));
         // Never the reconcile's own chains, nor its table.
         assert!(!s.contains(" pre ") && !s.contains(" out "));
         assert!(!s.contains("add table"));
