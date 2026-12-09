@@ -311,13 +311,15 @@ mib64=$((64 << 20))
 check "natc1: the relay of its tunnel to site2 is on and ready" \
   test "$(relay_st96 natc1 site2 '"\(.on) \(.ready)"')" = "true true"
 # (A split's end and its bytes reach the status of each box a moment after
-# the transfer that ended it: waited for.)
-wait_for 10 "natc1: at least 7 splits since the start, none running, one failed at least (the closed port)" \
-  eval "test \"\$(relay_st96 natc1 site2 '\"\\(.splits >= 7) \\(.active) \\(.failed >= 1)\"')\" = 'true 0 true'"
+# the transfer that ended it: waited for. Six splits at least, from 5195 on:
+# the first connection, to 5096, may pass unsplit, its SYN a flood to B1
+# where it comes before the mirror of the FDB has site2's client.)
+wait_for 10 "natc1: at least 6 splits since the start, none running, one failed at least (the closed port)" \
+  eval "test \"\$(relay_st96 natc1 site2 '\"\\(.splits >= 6) \\(.active) \\(.failed >= 1)\"')\" = 'true 0 true'"
 check "natc1: 68 MiB to site2 and 64 MiB from it through the splits" \
   test "$(relay_st96 natc1 site2 "\"\(.tx_bytes >= $mib64 + 4194304) \(.rx_bytes >= $mib64)\"")" = "true true"
 wait_for 10 "site2: the same splits for natc1, the bytes the other way round" \
-  eval "test \"\$(relay_st96 site2 natc1 '\"\\(.splits >= 7) \\(.tx_bytes >= $mib64) \\(.rx_bytes >= $mib64 + 4194304)\"')\" = 'true true true'"
+  eval "test \"\$(relay_st96 site2 natc1 '\"\\(.splits >= 6) \\(.tx_bytes >= $mib64) \\(.rx_bytes >= $mib64 + 4194304)\"')\" = 'true true true'"
 for s in natc1 site2; do
   peer=site2
   [ "$s" = site2 ] && peer=natc1
@@ -331,6 +333,19 @@ check "site2: the tunnel to site1 (plain VXLAN) shows no relay" \
 
 begin "Lane relay: the other way, site2's client to natc1's (site2 splits)"
 
+# relay_back96: a connection of site2's client to natc1's that site2 splits.
+# (Its first may pass unsplit, a flood to B1, where site2's mirror of the
+# FDB does not have natc1's client behind the tunnel yet: natc1's own
+# splits carried all of its client's TCP so far.)
+relay_back96() {
+  local before
+  before=$(relay_count96 site2 "Lane relay: split .* over $n1 ended")
+  x c-natc1 "(timeout 10 nc -l 5295 >/dev/null) >/dev/null 2>&1 & sleep 0.5"
+  x c-site2 "echo back | timeout 5 nc -N 10.20.0.31 5295" || return 1
+  sleep 1
+  [ "$(relay_count96 site2 "Lane relay: split .* over $n1 ended")" -gt "$before" ]
+}
+wait_for 60 "site2 splits a connection of its client to natc1's" relay_back96
 x c-site2 "head -c 16M /dev/urandom > /tmp/rup96.bin"
 x c-natc1 "head -c 16M /dev/urandom > /tmp/rdown96.bin"
 rup_sum=$(x c-site2 "sha256sum < /tmp/rup96.bin | cut -c1-64")
@@ -380,8 +395,8 @@ ld_sum=$(x c-natc1 "sha256sum < /tmp/ld96.bin | cut -c1-64")
 # (The reconcile brings a device that went down up again within a second;
 # the loop holds it down until the transfer is through.)
 x natc1 "touch /tmp/ld96.hold; (while [ -e /tmp/ld96.hold ]; do ip link set wlgx2 down; sleep 0.05; done) >/dev/null 2>&1 &"
-wait_for 60 "natc1: lane 2 held down: its table leads to site2 over wlgx1" \
-  x natc1 "ip route show table 1464270850 | grep -q '^$s2 dev wlgx1 '"
+wait_for 60 "natc1: lane 2 held down: its table leads to site2 over the next live lane, wlgx3" \
+  x natc1 "ip route show table 1464270850 | grep -q '^$s2 dev wlgx3 '"
 x c-site2 "rm -f /tmp/ld96.out; (timeout 120 nc -l 5191 > /tmp/ld96.out) >/dev/null 2>&1 & sleep 1"
 check "VLAN 20: 16 MiB from natc1's client while its lane 2 is down" \
   x c-natc1 "timeout 120 nc -N 10.20.0.2 5191 < /tmp/ld96.bin"
