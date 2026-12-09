@@ -15,7 +15,9 @@
 //! endpoints and limits, the rules by port, the lane tables (each lane's
 //! route follows the lanes that take flows: a lane that goes down rides
 //! the next live one), the guards ([`setup`]); the legs, their listener and
-//! a pool of warm legs per peer ([`leg`]); the namespace, its veths and the
+//! a pool of warm legs per peer, which a split takes only with one subflow
+//! on every lane (one that lacks a lane is closed and dialed anew)
+//! ([`leg`]); the namespace, its veths and the
 //! programs B1 to B4 ([`intercept`]); the splits ([`split`]); the subflows
 //! for the status ([`subflows`]). `wanderlan status` shows per encrypted
 //! tunnel whether the relay is on and ready, the splits now and since the
@@ -482,7 +484,8 @@ impl Relay {
         };
         let on = v.hooked.contains(&peer);
         let ready = v.ready.contains(&peer);
-        let (warm, failed) = self.inner.legs.pool_of(peer);
+        let pool = self.inner.legs.pool_of(peer);
+        let warm = pool.warm;
         let tripped = self
             .inner
             .splitter
@@ -493,10 +496,13 @@ impl Relay {
         } else if self.inner.splitter.is_none() {
             Some("this box does not split (see its log)".to_string())
         } else {
-            Some(match failed {
+            Some(match pool.failed {
                 _ if tripped => "the peer refused the last splits: none for a while".to_string(),
                 Some(f) if warm == 0 => format!("no leg to the peer: {f}"),
                 _ if warm == 0 => "no warm leg to the peer yet".to_string(),
+                _ if pool.settled == 0 => {
+                    "no warm leg to the peer with a subflow on every lane yet".to_string()
+                }
                 _ if !on => "the tunnel's programs do not split yet".to_string(),
                 _ if !relay::attached().contains(&peer) => {
                     "the tunnel's programs are not in place yet".to_string()
@@ -520,6 +526,7 @@ impl Relay {
             tx_bytes: count.out,
             rx_bytes: count.back,
             warm: u64::try_from(warm).unwrap_or(u64::MAX),
+            replaced: pool.replaced,
             lanes: v.subflows.lanes(peer, lanes),
         }
     }

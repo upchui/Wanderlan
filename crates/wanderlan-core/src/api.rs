@@ -1545,6 +1545,10 @@ pub struct RelayStatus {
     /// The warm legs to the peer now (waiting for a split).
     #[serde(default)]
     pub warm: u64,
+    /// The warm legs closed (and dialed anew) since the start because a
+    /// lane lacked its subflow a while after the hello.
+    #[serde(default)]
+    pub replaced: u64,
     /// The subflows of the relay's MPTCP connections with the peer, per
     /// lane (by the port of the lane, 0 the first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1567,7 +1571,8 @@ pub struct RelayLaneStatus {
 
 impl RelayStatus {
     /// In words: "on, ready; 1 split now, 7 since the start (1 failed);
-    /// 64.0 MB to the peer, 1.2 MB from it; 2 warm legs".
+    /// 64.0 MB to the peer, 1.2 MB from it; 2 warm legs (1 replaced: a
+    /// lane lacked its subflow)".
     pub fn text(&self) -> String {
         let mut out = match (self.on, self.ready) {
             (true, true) => "on, ready".to_string(),
@@ -1596,6 +1601,12 @@ impl RelayStatus {
             self.warm,
             if self.warm == 1 { "" } else { "s" }
         ));
+        if self.replaced > 0 {
+            out.push_str(&format!(
+                " ({} replaced: a lane lacked its subflow)",
+                self.replaced
+            ));
+        }
         out
     }
 }
@@ -3625,6 +3636,14 @@ mod tests {
         assert_eq!(
             on.text(),
             "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs"
+        );
+        let replaced = RelayStatus {
+            replaced: 1,
+            ..on.clone()
+        };
+        assert_eq!(
+            replaced.text(),
+            "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs (1 replaced: a lane lacked its subflow)"
         );
         let waiting = RelayStatus {
             on: true,

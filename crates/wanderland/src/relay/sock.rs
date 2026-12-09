@@ -12,9 +12,30 @@ use wanderlan_core::relay::{LEG_BUFFER, LEG_CC, SplitOpts};
 
 use crate::sockopt::set;
 
-/// `SOL_MPTCP`, `MPTCP_INFO`.
+/// `SOL_MPTCP`, `MPTCP_INFO`, `MPTCP_FULL_INFO`.
 const SOL_MPTCP: libc::c_int = 284;
 const MPTCP_INFO: libc::c_int = 1;
+const MPTCP_FULL_INFO: libc::c_int = 4;
+/// `struct mptcp_full_info` up to its `mptcp_info` (not asked for): the
+/// sizes of an entry of its two arrays (`tcp_info` at 4, `subflow_info` at
+/// 12, as the caller gives them and the kernel takes them), the subflows
+/// (16) and the entries room is given for (20), the arrays (24, 32).
+const FULL_INFO: usize = 40;
+/// `struct mptcp_subflow_info`: an id, then the two addresses of
+/// `struct mptcp_subflow_addrs` (each a `__kernel_sockaddr_storage` of 128
+/// bytes, aligned to 8), the local one from 8, the remote one from 136; a
+/// `sockaddr_in` has its port (network order) at 2.
+const SFINFO: usize = 264;
+const SFINFO_LOCAL_PORT: usize = 8 + 2;
+const SFINFO_REMOTE_PORT: usize = 8 + 128 + 2;
+/// The bytes of a subflow's `struct tcp_info` asked for: its first,
+/// `tcpi_state`, is what counts.
+const TCPINFO: usize = 8;
+/// The subflows of a leg listed at most (one per lane, and the joins the
+/// other end's guard refuses while they go).
+const SUBFLOWS_MAX: usize = 32;
+/// `TCP_ESTABLISHED`.
+const TCP_ESTABLISHED: u8 = 1;
 /// `SO_SNDBUFFORCE`, `SO_RCVBUFFORCE` (x86 and the generic ones).
 const SO_SNDBUFFORCE: libc::c_int = 32;
 const SO_RCVBUFFORCE: libc::c_int = 33;
@@ -224,4 +245,130 @@ pub fn info(fd: &impl AsRawFd) -> Option<(u8, u32)> {
     }
     let token = u32::from_ne_bytes([b[8], b[9], b[10], b[11]]);
     Some((b[0], token))
+}
+
+/// One subflow of a leg as the kernel lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegSubflow {
+    /// Its port at this box and at the other.
+    pub local: u16,
+    pub remote: u16,
+    /// It is established (`TCP_ESTABLISHED`): not a join still on its way
+    /// or one the other end refused.
+    pub established: bool,
+}
+
+/// The subflows of a leg now: `MPTCP_FULL_INFO` lists each with its
+/// addresses and `tcp_info` in one pass under the connection's lock (the
+/// ports and the states belong together). A leg that fell back to TCP (it
+/// answers no option of `SOL_MPTCP`) is its one connection. `None`: the
+/// kernel does not tell.
+#[allow(unsafe_code)]
+pub fn subflows(stream: &TcpStream) -> Option<Vec<LegSubflow>> {
+    let mut sfinfo = vec![0u8; SUBFLOWS_MAX * SFINFO];
+    let mut tcpinfo = vec![0u8; SUBFLOWS_MAX * TCPINFO];
+    let mut head = [0u8; FULL_INFO];
+    let put32 = |b: &mut [u8], at: usize, v: usize| {
+        b[at..at + 4].copy_from_slice(&u32::try_from(v).unwrap_or(0).to_ne_bytes());
+    };
+    put32(&mut head, 4, TCPINFO);
+    put32(&mut head, 12, SFINFO);
+    put32(&mut head, 20, SUBFLOWS_MAX);
+    head[24..32].copy_from_slice(&(sfinfo.as_mut_ptr() as u64).to_ne_bytes());
+    head[32..40].copy_from_slice(&(tcpinfo.as_mut_ptr() as u64).to_ne_bytes());
+    let mut len = libc::socklen_t::try_from(FULL_INFO).ok()?;
+    // SAFETY: the socket is open; `head` and `len` live for the call and
+    // `len` is the size of `head`; the arrays `head` points to live for the
+    // call and hold `SUBFLOWS_MAX` entries of the sizes `head` gives.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            SOL_MPTCP,
+            MPTCP_FULL_INFO,
+            head.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        // (Where it fell back, `MPTCP_INFO` is refused the same way.)
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EOPNOTSUPP) || info(stream).is_some() {
+            return None;
+        }
+        return Some(vec![LegSubflow {
+            local: stream.local_addr().ok()?.port(),
+            remote: stream.peer_addr().ok()?.port(),
+            established: true,
+        }]);
+    }
+    let u32_at =
+        |at: usize| usize::try_from(u32::from_ne_bytes(head[at..at + 4].try_into().ok()?)).ok();
+    let (tcp_size, sf_size, n) = (u32_at(4)?, u32_at(12)?, u32_at(16)?);
+    // (More than there was room for: some are not listed.)
+    if n > SUBFLOWS_MAX
+        || !(1..=TCPINFO).contains(&tcp_size)
+        || !(SFINFO_REMOTE_PORT + 2..=SFINFO).contains(&sf_size)
+    {
+        return None;
+    }
+    let port = |b: &[u8], at: usize| u16::from_be_bytes([b[at], b[at + 1]]);
+    Some(
+        (0..n)
+            .map(|i| {
+                let sf = &sfinfo[i * sf_size..];
+                LegSubflow {
+                    local: port(sf, SFINFO_LOCAL_PORT),
+                    remote: port(sf, SFINFO_REMOTE_PORT),
+                    established: tcpinfo[i * tcp_size] == TCP_ESTABLISHED,
+                }
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use super::*;
+
+    /// An MPTCP connection on the loopback lists its one subflow at both
+    /// ends, established, with the ports of the connection: the layout of
+    /// `MPTCP_FULL_INFO` as the running kernel has it. (Skipped where the
+    /// kernel has no MPTCP.)
+    #[tokio::test]
+    async fn a_connection_lists_its_one_subflow_at_both_ends() {
+        let Ok(fd) = mptcp_socket() else {
+            eprintln!("no MPTCP socket: skipped");
+            return;
+        };
+        let listener = tokio_socket(fd);
+        listener
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let listener = listener.listen(4).unwrap();
+        let at = listener.local_addr().unwrap();
+        let client = tokio_socket(mptcp_socket().unwrap())
+            .connect(at)
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let port = client.local_addr().unwrap().port();
+        assert_eq!(
+            subflows(&client),
+            Some(vec![LegSubflow {
+                local: port,
+                remote: at.port(),
+                established: true,
+            }])
+        );
+        assert_eq!(
+            subflows(&server),
+            Some(vec![LegSubflow {
+                local: at.port(),
+                remote: port,
+                established: true,
+            }])
+        );
+    }
 }
