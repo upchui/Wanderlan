@@ -153,13 +153,16 @@ impl Controller {
     /// Whether this box runs the lane relay on its tunnel to `peer` (the
     /// relay bit of its lane offer, [`LaneOffer::relay`]; set at neither
     /// end, the tunnel has more than one lane only where both ends run
-    /// it), else why not: the relay runs on the box ([`crate::relay`]),
-    /// and the box shapes no tunnel (`shape`; the VLAN priority classes
-    /// act in the shaper only): the relay's legs would pass by the shaper.
+    /// it), else why not: the relay runs on the box ([`crate::relay`]), it
+    /// serves this network (one of the box: the first by name with
+    /// encrypted tunnels, [`crate::relay::Relay::serves`]), and the box
+    /// shapes no tunnel (`shape`; the VLAN priority classes act in the
+    /// shaper only): the relay's legs would pass by the shaper.
     pub(super) fn relay_on(&self, _peer: SiteId) -> Result<(), String> {
-        if self.relay.is_none() {
+        let Some(relay) = &self.relay else {
             return Err("the lane relay does not run on this box".to_string());
-        }
+        };
+        relay.serves(&self.network)?;
         if self
             .config
             .as_ref()
@@ -591,7 +594,7 @@ impl Controller {
             self.runtime.lanes_live = live;
             again = true;
         }
-        if let Some(relay) = &self.relay {
+        if let Some(relay) = self.relay.clone() {
             relay.feed(&self.network, self.relay_input(spec, links));
             // The peers whose tunnels split into the relay changed: their
             // programs (B1, B2) follow.
@@ -600,16 +603,27 @@ impl Controller {
                 self.relay_hooks = hooks;
                 again = true;
             }
+            // The network the relay serves changed: the relay bit of the
+            // offers follows.
+            let claim = relay.claim();
+            if claim != self.relay_claim {
+                self.relay_claim = claim;
+                if self.refresh_lane_offers() {
+                    self.publish();
+                    again = true;
+                }
+            }
         }
         if again {
             self.reconcile().await;
         }
     }
 
-    /// What the lane relay needs of this network ([`crate::relay`], an
-    /// experiment): its inner address, its lane devices, its tunnels with
-    /// lanes (the lanes live as the steering takes them, the MTU of the
-    /// leg by the path to the peer).
+    /// What the lane relay needs of this network ([`crate::relay`]): its
+    /// inner address, its lane devices, its tunnels with lanes (the lanes
+    /// live as the steering takes them, the MTU of the leg by the path to
+    /// the peer; none where no tunnel has lanes yet: the network still
+    /// counts for the relay's choice of the network it serves).
     fn relay_input(&self, spec: &WgSpec, links: &[LinkState]) -> Option<crate::relay::NetInput> {
         let cfg = self.config.as_ref()?;
         // The bridges of the tunnels with lanes, with the VLANs they carry

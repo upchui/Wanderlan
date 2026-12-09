@@ -62,7 +62,9 @@
 //! blocks are not yet in its tunnel's programs busy). A box splits toward a
 //! peer only while its own blocks are in place in the kernel, it has a
 //! warm leg to the peer, and the peer did not refuse three splits in a
-//! row lately. Only one network of a box relays (the first with lanes).
+//! row lately. Only one network of a box relays: the first by name of
+//! those with encrypted tunnels; only its tunnels offer the relay bit
+//! (and so four lanes where nothing is set).
 //!
 //! Side effects on the whole box while a network has tunnels with lanes:
 //! the path manager's signal endpoints (the inner address at the lane
@@ -126,8 +128,10 @@ pub use intercept::Segment;
 /// How often the task applies what the networks fed.
 pub const TICK: Duration = Duration::from_secs(1);
 /// A network's input that is not fed again within this is gone (its
-/// tunnels went, it stopped).
-const STALE: Duration = Duration::from_secs(10);
+/// tunnels went, it stopped). A network feeds every 5 s without lanes,
+/// every second with them: a read of its links that fails now and then
+/// does not move the claim.
+const STALE: Duration = Duration::from_secs(30);
 /// The kernel version from which on the relay runs.
 const KERNEL_MIN: (u32, u32) = (6, 12);
 /// The record of what the relay added to the box (in the state
@@ -320,22 +324,16 @@ struct Inputs {
 }
 
 /// The network the relay serves among `inputs` (fed within [`STALE`] of
-/// `now`): the one it serves while it still has tunnels with lanes, else
-/// the first (by name) that has.
-fn claim(
-    inputs: &BTreeMap<String, (NetInput, Instant)>,
-    current: Option<&str>,
-    now: Instant,
-) -> Option<String> {
-    let usable = |name: &str| {
-        inputs
-            .get(name)
-            .is_some_and(|(i, at)| !i.peers.is_empty() && now.duration_since(*at) < STALE)
-    };
-    if let Some(c) = current.filter(|c| usable(c)) {
-        return Some(c.to_string());
-    }
-    inputs.keys().find(|n| usable(n)).cloned()
+/// `now`): the first by name. Every network with encrypted tunnels feeds,
+/// with lanes or not, so the choice does not hang on which tunnel got its
+/// lanes first: only the network it serves offers the relay bit
+/// ([`Relay::serves`]), and with it more than one lane where nothing is
+/// set.
+fn claim(inputs: &BTreeMap<String, (NetInput, Instant)>, now: Instant) -> Option<String> {
+    inputs
+        .iter()
+        .find(|(_, (_, at))| now.duration_since(*at) < STALE)
+        .map(|(n, _)| n.clone())
 }
 
 impl Relay {
@@ -347,7 +345,8 @@ impl Relay {
     }
 
     /// What network `network` has for the relay now (`None`: nothing, no
-    /// tunnels with lanes or no inner address).
+    /// encrypted tunnels or no inner address; its tunnels with lanes may be
+    /// none).
     pub fn feed(&self, network: &str, input: Option<NetInput>) {
         let mut inputs = self.inputs();
         match input {
@@ -362,15 +361,36 @@ impl Relay {
         }
     }
 
-    /// The network the relay serves now and its input.
+    /// Whether the relay serves `network` (`Ok`), else why not: the relay
+    /// bit of `network`'s lane offers. As the networks fed it now (its
+    /// task takes the same at its next tick): a network learns it right
+    /// after its first feed.
+    pub fn serves(&self, network: &str) -> Result<(), String> {
+        match self.claim() {
+            Some(n) if n == network => Ok(()),
+            Some(n) => Err(format!(
+                "the lane relay serves network \"{n}\" of this box, one network only"
+            )),
+            None => Err("the lane relay has not taken a network yet".to_string()),
+        }
+    }
+
+    /// The network the relay serves ([`Self::serves`]): a network's lane
+    /// offers follow it when it changes.
+    pub fn claim(&self) -> Option<String> {
+        claim(&self.inputs().by_network, Instant::now())
+    }
+
+    /// The input of the network the relay serves now, where it has tunnels
+    /// with lanes (else nothing of the relay is in the kernel).
     fn claimed(&self) -> Option<NetInput> {
         let now = Instant::now();
         let mut inputs = self.inputs();
-        let next = claim(&inputs.by_network, inputs.claim.as_deref(), now);
+        let next = claim(&inputs.by_network, now);
         if next != inputs.claim {
             match &next {
                 Some(n) => info!("Lane relay: serves network \"{n}\""),
-                None => info!("Lane relay: no network with lanes"),
+                None => info!("Lane relay: no network with encrypted tunnels"),
             }
             inputs.claim.clone_from(&next);
         }
@@ -388,7 +408,11 @@ impl Relay {
             }
         }
         let next = next?;
-        inputs.by_network.get(&next).map(|(i, _)| i.clone())
+        inputs
+            .by_network
+            .get(&next)
+            .map(|(i, _)| i.clone())
+            .filter(|i| !i.peers.is_empty())
     }
 
     /// One tick of its task: the kernel and the legs as the network it
@@ -500,7 +524,7 @@ impl Relay {
         match v.network.as_deref() {
             Some(n) if n == network => {}
             Some(n) => return off(format!("the relay serves network \"{n}\" of this box")),
-            None => return off("no tunnel of the box has lanes".into()),
+            None => return off("the relay has not taken a network yet".into()),
         }
         let Some((peer, lanes)) = inner.and_then(|p| Some((p, *v.lanes.get(&p)?))) else {
             return off("the tunnel has one lane".into());
@@ -874,22 +898,20 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_serves_one_network_and_keeps_it() {
+    fn the_relay_serves_the_first_network_by_name_with_lanes_or_not() {
         let now = Instant::now();
         let mut inputs = BTreeMap::new();
-        assert_eq!(claim(&inputs, None, now), None);
-        inputs.insert("b".to_string(), (input(1), now));
-        inputs.insert("c".to_string(), (input(0), now));
-        assert_eq!(claim(&inputs, None, now).as_deref(), Some("b"));
-        // A network that comes later and sorts first does not take it.
-        inputs.insert("a".to_string(), (input(2), now));
-        assert_eq!(claim(&inputs, Some("b"), now).as_deref(), Some("b"));
-        assert_eq!(claim(&inputs, None, now).as_deref(), Some("a"));
-        // One without tunnels with lanes, or not fed for a while, gives it up.
+        assert_eq!(claim(&inputs, now), None);
+        inputs.insert("c".to_string(), (input(2), now));
+        assert_eq!(claim(&inputs, now).as_deref(), Some("c"));
+        // One that sorts first takes it, without tunnels with lanes too
+        // (its lanes follow the relay bit, which follows the claim).
         inputs.insert("b".to_string(), (input(0), now));
-        assert_eq!(claim(&inputs, Some("b"), now).as_deref(), Some("a"));
-        let later = now + STALE;
-        assert_eq!(claim(&inputs, Some("a"), later), None);
+        assert_eq!(claim(&inputs, now).as_deref(), Some("b"));
+        // One not fed for a while gives it up.
+        inputs.insert("c".to_string(), (input(2), now + STALE));
+        assert_eq!(claim(&inputs, now + STALE).as_deref(), Some("c"));
+        assert_eq!(claim(&inputs, now + STALE + STALE), None);
     }
 
     #[test]

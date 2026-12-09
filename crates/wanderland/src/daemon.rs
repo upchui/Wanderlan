@@ -757,6 +757,9 @@ struct Controller {
     /// The count of changes of the peers with the relay's programs this
     /// network reconciled for ([`crate::relay::Relay::hooks`]).
     relay_hooks: u64,
+    /// The network the relay served at the last lanes tick
+    /// ([`crate::relay::Relay::claim`]): the offers follow a change.
+    relay_claim: Option<String>,
 }
 
 /// A network of the daemon: its controller and how to reach it.
@@ -1179,6 +1182,7 @@ impl Controller {
             fq_wishes: 0,
             relay: shared.relay.clone(),
             relay_hooks: 0,
+            relay_claim: None,
         };
         let interval = shared.reconcile_interval;
         let task = tokio::spawn(ctl.run(inputs, probe_events, services, interval));
