@@ -13,11 +13,11 @@
 //!   [`relay::VETHS_MAX`]); the peers whose legs were ready once (and that
 //!   are still there) get B1 and B2 into the programs of their tunnels
 //!   ([`relay::set_hooked`], the reconcile puts them there); the peers the
-//!   next stage serves ([`Shared::set_serving`]) and whose legs are ready
-//!   are ready in [`relay_hook::READY_MAP`] for [`READY_FOR`] (only then
-//!   does B1 split a SYN: until the next stage serves, none is split);
-//!   entries of flows nobody holds go after [`SWEEP_AGE`]; the counters go
-//!   to the log when they changed.
+//!   splits serve ([`Shared::set_serving`], [`super::split`]) and whose
+//!   legs are ready are ready in [`relay_hook::READY_MAP`] for
+//!   [`READY_FOR`] (only then does B1 split a SYN); entries of flows no
+//!   split holds go after [`SWEEP_AGE`]; the counters go to the log when
+//!   they changed.
 //! - At the stop ([`Intercept::stop`]): nothing split any more, the veths
 //!   and the pins gone; the cleanup after a run removes what is left
 //!   ([`cleanup`]).
@@ -57,50 +57,81 @@ pub struct Segment {
     pub vlans: BTreeSet<u16>,
 }
 
-/// The listeners by (bridge, network VLAN), with the number of the veth.
-pub type Listeners = BTreeMap<(u32, u16), (u8, Arc<OwnedFd>)>;
+/// The veth of a network VLAN, with its listener.
+#[derive(Debug, Clone)]
+pub struct VethInfo {
+    /// Its number (`wlr<k>`, `rv<k>`).
+    pub k: u8,
+    /// The index of `wlr<k>`.
+    pub wlr: u32,
+    /// The MAC of `rv<k>`.
+    pub rv_mac: [u8; 6],
+    /// The listener in the relay's namespace, bound to `rv<k>`.
+    pub listener: Arc<OwnedFd>,
+}
 
-/// What the next stage shares with the interception.
+/// The veths by (bridge, network VLAN).
+pub type Listeners = BTreeMap<(u32, u16), VethInfo>;
+
+/// What the splits ([`super::split`]) share with the interception.
 #[derive(Debug, Default)]
 pub struct Shared {
     /// The peers whose splits it serves.
     serving: Mutex<BTreeSet<Ipv4Addr>>,
-    /// The flows it holds (either way): their entries stay.
-    held: Mutex<BTreeSet<Flow>>,
-    /// The listeners by (bridge, network VLAN), with the veth's number.
+    /// The flows the splits hold (either way, with how many hold each):
+    /// their entries stay.
+    held: Mutex<BTreeMap<Flow, u32>>,
+    /// The veths by (bridge, network VLAN).
     listeners: Mutex<Listeners>,
 }
 
-#[allow(dead_code)] // (The next stage relays.)
 impl Shared {
-    /// The peers whose splits the next stage serves (B1 splits a SYN to a
-    /// peer only while it is among them and its legs are ready).
+    /// The peers whose splits are served (B1 splits a SYN to a peer only
+    /// while it is among them and its legs are ready).
     pub fn set_serving(&self, peers: BTreeSet<Ipv4Addr>) {
         *self.serving.lock().unwrap_or_else(PoisonError::into_inner) = peers;
     }
 
-    /// A flow the next stage relays (its entries stay until [`Self::release`]).
+    /// A flow a split relays (its entries stay until [`Self::release`]).
     pub fn hold(&self, flow: Flow) {
-        self.held
+        *self
+            .held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(flow);
+            .entry(flow)
+            .or_default() += 1;
     }
 
-    /// The flow ended.
-    pub fn release(&self, flow: &Flow) {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(flow);
+    /// A split of the flow ended: whether none holds it any more.
+    pub fn release(&self, flow: &Flow) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.get_mut(flow) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            _ => {
+                held.remove(flow);
+                true
+            }
+        }
     }
 
-    /// The listeners now: (bridge, network VLAN) → (veth, listener).
+    /// The veths now: (bridge, network VLAN) → veth and listener.
     pub fn listeners(&self) -> Listeners {
         self.listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The veth of a network VLAN of a bridge.
+    pub fn veth(&self, bridge: u32, vlan: u16) -> Option<VethInfo> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(bridge, vlan))
+            .cloned()
     }
 
     fn serving(&self) -> BTreeSet<Ipv4Addr> {
@@ -114,7 +145,7 @@ impl Shared {
         self.held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(flow)
+            .contains_key(flow)
     }
 }
 
@@ -171,7 +202,7 @@ impl Intercept {
             info!("Lane relay: removed {left} veths of an earlier run");
         }
         info!(
-            "Lane relay: intercepts the new TCP connections of the trunk ports {} where the next stage serves (listeners at port {LISTEN_PORT} in its namespace)",
+            "Lane relay: intercepts the new TCP connections of the trunk ports {} where the relay serves (listeners at port {LISTEN_PORT} in its namespace)",
             match &ports {
                 None => "to every port".to_string(),
                 Some(p) => format!(
@@ -195,14 +226,12 @@ impl Intercept {
         })
     }
 
-    /// What the next stage shares with it.
-    #[allow(dead_code)] // (The next stage relays.)
+    /// What the splits share with it.
     pub fn shared(&self) -> Arc<Shared> {
         self.shared.clone()
     }
 
-    /// Its namespace (the next stage's onward sockets) and maps.
-    #[allow(dead_code)] // (The next stage relays.)
+    /// Its namespace (the onward sockets of the splits) and maps.
     pub fn kernel(&self) -> (&'static RelayNs, Arc<RelayMaps>) {
         (self.ns, self.maps.clone())
     }
@@ -332,7 +361,15 @@ impl Intercept {
                     .listeners
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key, (k, Arc::new(listener)));
+                    .insert(
+                        key,
+                        VethInfo {
+                            k,
+                            wlr: veth.wlr,
+                            rv_mac: veth.rv_mac,
+                            listener: Arc::new(listener),
+                        },
+                    );
                 info!(
                     "Lane relay: {} for VLAN {} of bridge #{} (MTU {mtu})",
                     relay::wlr_name(k),
@@ -388,8 +425,8 @@ impl Intercept {
         }
     }
 
-    /// The peers ready for new splits: those with B1 that the next stage
-    /// serves and whose legs are ready, for [`READY_FOR`]; the others not.
+    /// The peers ready for new splits: those with B1 that the splits
+    /// serve and whose legs are ready, for [`READY_FOR`]; the others not.
     fn readiness(&self, ready: &impl Fn(Ipv4Addr) -> bool) {
         let serving = self.shared.serving();
         let now: BTreeSet<Ipv4Addr> = self

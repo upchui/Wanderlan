@@ -9,11 +9,15 @@
 # daemons start with every capability, as the drop-in grants
 # CAP_SYS_ADMIN), a veth per VLAN of the tunnel, and the programs of the
 # tunnel between them split into it (B1 out, B2 in), not those of site2's
-# tunnel to site1; until the next stage serves, nothing is split and the
-# devices' TCP goes through the tunnel as before. Without the variable
-# nothing of it is there, and the box with it does not relay to one
-# without. (After 10; natc1 leaves site2 again at the end. Skipped on a
-# kernel without MPTCP.)
+# tunnel to site1. Its third stage, the splits: a connection of natc1's
+# client to site2's ends at natc1, rides one leg to site2, which connects
+# on as the client; 64 MiB each way arrive byte-exact, a half close
+# passes, a server that speaks first is heard, a closed port resets the
+# client's connection (which natc1 had taken), and the daemons (strace)
+# touch the spliced sockets with nothing but the header and its reply.
+# Without the variable nothing of it is there, and the box with it does
+# not relay to one without. (After 10; natc1 leaves site2 again at the
+# end. Skipped on a kernel without MPTCP.)
 
 relay_peer96() { # relay_peer96 <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"
@@ -170,9 +174,119 @@ wait_for 30 "site2: those of its tunnel to natc1 too" relay_hooked96 site2 natc1
 check "site2: those of its tunnel to site1 (no relay there) have none of it" \
   x site2 "t=\$(tun site1); ! wl-hooks \$t egress | grep -q relay && ! wl-hooks \$t ingress | grep -q relay"
 x c-site2 "rm -f /tmp/relay96.txt; (timeout 30 nc -l 5096 > /tmp/relay96.txt) >/dev/null 2>&1 & sleep 1"
-check "VLAN 20: a TCP connection of natc1's client to site2's goes through (nothing split yet)" \
+check "VLAN 20: a TCP connection of natc1's client to site2's goes through" \
   x c-natc1 "echo relay96 | timeout 10 nc -N 10.20.0.2 5096"
 wait_for 10 "VLAN 20: site2's client got its data" x c-site2 "grep -q relay96 /tmp/relay96.txt"
+
+begin "Lane relay: a device's connection rides one leg, its payload spliced in the kernel"
+
+relay_count96() { # relay_count96 <box> <regex>: lines of the log that match
+  x "$1" "grep -cE -- '$2' /var/log/wanderland.log || true"
+}
+# relay_once96: a connection of natc1's client to site2's that natc1 splits
+# (its log has one more split that ended).
+relay_once96() {
+  local before
+  before=$(relay_count96 natc1 "Lane relay: split .* over $s2 ended")
+  x c-site2 "(timeout 10 nc -l 5195 >/dev/null) >/dev/null 2>&1 & sleep 0.5"
+  x c-natc1 "echo once | timeout 5 nc -N 10.20.0.2 5195" || return 1
+  sleep 1
+  [ "$(relay_count96 natc1 "Lane relay: split .* over $s2 ended")" -gt "$before" ]
+}
+for s in natc1 site2; do
+  check "$s: it splits (its splice workers run)" \
+    x "$s" "grep -q 'Lane relay: splits a device' /var/log/wanderland.log"
+done
+wait_for 60 "natc1 splits a connection of its client to site2's (ready, B1 there)" relay_once96
+check "site2 connected it on for natc1" \
+  test "$(relay_count96 site2 "Lane relay: split .*:5195 \\(VLAN 20\\) for $n1 ended")" -gt 0
+
+x c-natc1 "head -c 64M /dev/urandom > /tmp/up96.bin; head -c 4M /tmp/up96.bin > /tmp/hc96.bin"
+x c-site2 "head -c 64M /dev/urandom > /tmp/down96.bin"
+up_sum=$(x c-natc1 "sha256sum < /tmp/up96.bin | cut -c1-64")
+hc_sum=$(x c-natc1 "sha256sum < /tmp/hc96.bin | cut -c1-64")
+down_sum=$(x c-site2 "sha256sum < /tmp/down96.bin | cut -c1-64")
+# The daemons under strace (all threads) while the bytes go: what they read
+# and write, and what they splice.
+for s in natc1 site2; do
+  xp "$s" "rm -f /tmp/strace96.txt; (strace -f -qq -y -s 0 -o /tmp/strace96.txt \
+    -e trace=read,write,readv,writev,pread64,pwrite64,recvfrom,sendto,recvmsg,sendmsg,recvmmsg,sendmmsg,splice \
+    -p \$(cat /run/wanderland.pid) >/dev/null 2>&1 &); sleep 2"
+done
+lanes96() { # lanes96 <box>: the bytes sent by wlgx, wlgx1, wlgx2
+  x "$1" "for d in wlgx wlgx1 wlgx2; do cat /sys/class/net/\$d/statistics/tx_bytes; done | tr '\n' ' '"
+}
+read -r -a lanes_before <<<"$(lanes96 natc1)"
+x c-site2 "rm -f /tmp/up96.out; (timeout 300 nc -l 5196 > /tmp/up96.out) >/dev/null 2>&1 & sleep 1"
+check "VLAN 20: 64 MiB from natc1's client to site2's" \
+  x c-natc1 "timeout 300 nc -N 10.20.0.2 5196 < /tmp/up96.bin"
+wait_eq 30 "VLAN 20: they arrived byte-exact (sha256)" "$up_sum" \
+  x c-site2 "sha256sum < /tmp/up96.out | cut -c1-64"
+read -r -a lanes_after <<<"$(lanes96 natc1)"
+info "natc1 sent by wlgx, wlgx1, wlgx2 meanwhile (MiB): $(for i in 0 1 2; do
+  printf '%s ' $(((lanes_after[i] - lanes_before[i]) >> 20)); done)"
+x c-site2 "(timeout 300 nc -l -N 5197 < /tmp/down96.bin) >/dev/null 2>&1 & sleep 1"
+check "VLAN 20: 64 MiB from site2's client back to natc1's" \
+  x c-natc1 "rm -f /tmp/down96.out; timeout 300 nc 10.20.0.2 5197 < /dev/null > /tmp/down96.out"
+check "VLAN 20: they arrived byte-exact (sha256)" \
+  test "$(x c-natc1 "sha256sum < /tmp/down96.out | cut -c1-64")" = "$down_sum"
+# A half close: the server answers (the sum of what it got) after the
+# client's end of sending.
+x c-site2 "(timeout 120 busybox nc -l -p 5198 -e sha256sum) >/dev/null 2>&1 & sleep 1"
+check "VLAN 20: after its half close the client still gets the server's answer" \
+  x c-natc1 "rm -f /tmp/hc96.out; timeout 120 nc -N 10.20.0.2 5198 < /tmp/hc96.bin > /tmp/hc96.out"
+check "VLAN 20: the answer is the sum of its 4 MiB" \
+  test "$(x c-natc1 "cut -c1-64 /tmp/hc96.out")" = "$hc_sum"
+x c-site2 "(timeout 30 busybox nc -l -p 5194 -e echo relay96-banner) >/dev/null 2>&1 & sleep 1"
+check "VLAN 20: a server that speaks first is heard" \
+  eval "x c-natc1 'timeout 15 nc 10.20.0.2 5194 < /dev/null' | grep -q relay96-banner"
+out=$(x c-natc1 "timeout 15 bash -c 'exec 3<>/dev/tcp/10.20.0.2/5199 || exit 3; cat <&3'" 2>&1)
+if grep -q "reset by peer" <<<"$out"; then
+  pass "VLAN 20: a closed port: the client's connection (natc1 took it) is reset"
+else
+  fail "VLAN 20: a closed port: expected a reset of the client's connection, got: $out"
+fi
+for port in 5196 5197 5198 5194; do
+  wait_for 15 "natc1: the split to port $port ended in order" \
+    eval "[ \"\$(relay_count96 natc1 'Lane relay: split .*:$port \\(VLAN 20\\) over $s2 ended:')\" -gt 0 ]"
+done
+check "natc1: the 64 MiB to the server went through the split" \
+  test "$(relay_count96 natc1 ":5196 \\(VLAN 20\\) over $s2 ended: 64.0 MiB to the server")" -gt 0
+check "site2: and the 64 MiB to the device" \
+  test "$(relay_count96 site2 ":5197 \\(VLAN 20\\) for $n1 ended: 0 bytes to the server, 64.0 MiB to the device")" -gt 0
+wait_for 15 "natc1: the split to the closed port was refused by site2" \
+  eval "[ \"\$(relay_count96 natc1 ':5199 \\(VLAN 20\\) over $s2 refused by $s2 \\(refused\\)')\" -gt 0 ]"
+check "site2: its connect to the closed port was refused" \
+  test "$(relay_count96 site2 ":5199 \\(VLAN 20\\) for $n1: refused")" -gt 0
+# relay_strace96 <box>: of the sockets its daemon spliced, how many, how
+# many of them it read or wrote more than a header and its reply on (96 and
+# 8 bytes, a hello and a split each at most) or more than 96 bytes at once,
+# and the MiB it spliced.
+relay_strace96() {
+  xp "$1" "pkill -INT -x strace; sleep 2; awk '
+    function ret(s) { return match(s, /\\) += [0-9]+\$/) ? substr(s, RSTART + index(substr(s, RSTART), \"=\") + 1) + 0 : 0 }
+    /splice\\(|splice resumed/ {
+      s = \$0
+      while (match(s, /socket:\\[[0-9]+\\]/)) { spliced[substr(s, RSTART + 8, RLENGTH - 9)] = 1; s = substr(s, RSTART + RLENGTH) }
+      moved += ret(\$0)
+      next
+    }
+    match(\$0, /(read|write|readv|writev|pread64|pwrite64|recvfrom|sendto|recvmsg|sendmsg|recvmmsg|sendmmsg)\\([0-9]+<socket:\\[[0-9]+\\]>/) {
+      t = substr(\$0, RSTART, RLENGTH); sub(/.*socket:\\[/, \"\", t); sub(/\\]>/, \"\", t)
+      n = ret(\$0); bytes[t] += n; if (n > most[t]) most[t] = n
+    }
+    END {
+      for (t in spliced) { k++; if (bytes[t] > 208 || most[t] > 96) bad++ }
+      printf \"%d %d %d\\n\", k, bad, moved / 1048576
+    }' /tmp/strace96.txt"
+}
+for s in natc1 site2; do
+  read -r socks bad mib <<<"$(relay_strace96 "$s")"
+  info "$s: spliced $mib MiB on $socks sockets; more than header and reply on $bad"
+  check "$s: its daemon spliced the bytes (at least 128 MiB, both ways)" test "${mib:-0}" -ge 128
+  check "$s: it read and wrote no payload on the spliced sockets (only header and reply)" \
+    test "${socks:-0}" -ge 8 -a "${bad:-1}" = 0
+done
 
 begin "Lane relay: off without the variable, nothing relayed to a box without it"
 

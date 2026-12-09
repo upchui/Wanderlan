@@ -1,0 +1,755 @@
+//! The splits of the relay (its third stage): a device's TCP connection
+//! through a tunnel with lanes, taken in the relay's namespace on its box
+//! (A), rides one leg to the other box (B), which connects on to the
+//! server as the device. The payload goes through [`super::splice`] only.
+//!
+//! - **A** ([`Splitter::begin_a`]): the listener of a network VLAN accepts
+//!   the device's connection (B1 wrote its entries at the SYN and handed
+//!   it over; the device has its SYN-ACK of this box). Its local address
+//!   is the server's; the entries name the peer, the VLAN and both MACs.
+//!   A warm leg to the peer, or a new one; the split header on it; the
+//!   splicing from the device to the leg starts at once, the other way
+//!   after the reply (exactly its 8 bytes). A reply but OK, or none: the
+//!   device's connection is reset (what it sent meanwhile is dropped).
+//! - **B** ([`Splitter::begin_b`], from a leg the peer opened that brought
+//!   a split header): the peer's tunnel carries the VLAN, B1 and B2 are on
+//!   it, the VLAN has a veth; the entries of the flow (the server's frames
+//!   into the relay, the relay's to the server through the peer's tunnel
+//!   as if they came from the device); a socket in the relay's namespace
+//!   bound to the device's address and port connects to the server (3 s);
+//!   the outcome is the reply; on OK the splicing both ways. B does not
+//!   ask whether the next hop is local (v0): what the header names is
+//!   connected, a server behind another tunnel takes that tunnel unsplit.
+//! - The end: the entries of a flow stay [`LINGER`] after its end (late
+//!   segments), then go where no other split holds them and nobody wrote
+//!   them anew; the end goes to the log, one line per split.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt as _;
+use tokio::io::unix::AsyncFd;
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
+use tracing::{debug, info, warn};
+use wanderlan_core::relay::{
+    self, Header, PORT_FIRST, Reply, SplitSocket, Status, Syn, network_id, split_id, split_opts,
+};
+use wanderlan_core::sys::relay_hook::{
+    DivKey, DivValue, Flow, InjKey, InjValue, RelayMaps, now_ns,
+};
+use wanderlan_core::sys::relay_net::{self, RelayNs};
+
+use super::intercept::{Intercept, Shared};
+use super::leg::{self, Legs};
+use super::splice::{End, Engine, How, Job};
+use super::{NetInput, Settings, TunnelPorts, sock};
+
+/// How long B tries to reach the server.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(3);
+/// How long the entries of a flow stay after the end of its split.
+pub const LINGER: Duration = Duration::from_secs(60);
+/// How long a leg that answered a header with a refusal stays open (the
+/// other box closes it first).
+const REFUSED_HOLD: Duration = Duration::from_secs(5);
+/// The splice workers at most (one per core below that).
+const WORKERS_MAX: usize = 8;
+
+/// Which side of a split this box is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// A: the device's.
+    Device,
+    /// B: the server's.
+    Server,
+}
+
+/// A split while it runs: what its end needs.
+#[derive(Debug, Clone)]
+struct Ctx {
+    side: Side,
+    /// The id the log shows (A's).
+    shown: u64,
+    peer: Ipv4Addr,
+    vlan: u16,
+    device: SocketAddrV4,
+    server: SocketAddrV4,
+    /// The flow into the relay (held), its entries with their times.
+    div: (DivKey, u64),
+    inj: (InjKey, u64),
+    began: Instant,
+}
+
+impl Ctx {
+    fn flow(&self) -> Flow {
+        self.div.0.flow
+    }
+
+    /// The split as the log names it.
+    fn name(&self) -> String {
+        let (word, peer) = match self.side {
+            Side::Device => ("over", self.peer),
+            Side::Server => ("for", self.peer),
+        };
+        format!(
+            "split {:x} {} → {} (VLAN {}) {word} {peer}",
+            self.shown, self.device, self.server, self.vlan
+        )
+    }
+}
+
+/// What the splits know of the network the relay serves.
+#[derive(Debug, Default)]
+struct View {
+    own: Option<Ipv4Addr>,
+    tunnels: BTreeMap<Ipv4Addr, Option<TunnelPorts>>,
+}
+
+/// The accept of a listener.
+#[derive(Debug)]
+struct Accept {
+    listener: Arc<OwnedFd>,
+    task: JoinHandle<()>,
+}
+
+/// The splits of a run.
+#[derive(Debug)]
+pub struct Splitter {
+    ns: &'static RelayNs,
+    maps: Arc<RelayMaps>,
+    shared: Arc<Shared>,
+    legs: Arc<Legs>,
+    settings: Settings,
+    engine: Engine,
+    view: Mutex<View>,
+    splits: Mutex<HashMap<u64, Ctx>>,
+    accepts: Mutex<BTreeMap<(u32, u16), Accept>>,
+    generation: u32,
+    count: AtomicU32,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Splitter {
+    /// The splits over the interception `intercept` and the legs `legs`,
+    /// or why there are none.
+    pub fn start(
+        intercept: &Intercept,
+        legs: Arc<Legs>,
+        settings: Settings,
+    ) -> Result<Arc<Self>, String> {
+        let (ns, maps) = intercept.kernel();
+        raise_nofile();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<End>();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(WORKERS_MAX);
+        let engine = Engine::start(
+            workers,
+            settings.pipe,
+            Arc::new(move |end| {
+                let _ = tx.send(end);
+            }),
+        )
+        .map_err(|e| format!("its splice workers: {e}"))?;
+        let generation = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| (d.as_secs() & 0xffff_ffff) as u32);
+        let s = Arc::new(Self {
+            ns,
+            maps,
+            shared: intercept.shared(),
+            legs,
+            settings,
+            engine,
+            view: Mutex::default(),
+            splits: Mutex::default(),
+            accepts: Mutex::default(),
+            generation,
+            count: AtomicU32::new(0),
+        });
+        let weak = Arc::downgrade(&s);
+        tokio::spawn(async move {
+            while let Some(end) = rx.recv().await {
+                let Some(s) = weak.upgrade() else {
+                    return;
+                };
+                s.ended(end);
+            }
+        });
+        s.legs.set_splitter(Arc::downgrade(&s));
+        info!(
+            "Lane relay: splits a device's connection into one leg ({workers} splice workers, pipes of {} bytes)",
+            settings.pipe
+        );
+        Ok(s)
+    }
+
+    /// One tick of the relay: what the network is, the peers served, a
+    /// task that accepts for every listener of the interception.
+    pub fn tick(self: &Arc<Self>, input: Option<&NetInput>) {
+        {
+            let mut v = lock(&self.view);
+            v.own = input.map(|i| i.own);
+            v.tunnels = input
+                .map(|i| {
+                    i.peers
+                        .iter()
+                        .map(|p| (p.inner, p.tunnel.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.shared
+                .set_serving(v.tunnels.keys().copied().collect::<BTreeSet<_>>());
+        }
+        let listeners = self.shared.listeners();
+        let mut accepts = lock(&self.accepts);
+        accepts.retain(|key, a| {
+            let same = listeners
+                .get(key)
+                .is_some_and(|v| Arc::ptr_eq(&v.listener, &a.listener));
+            if !same {
+                a.task.abort();
+            }
+            same
+        });
+        for (key, veth) in listeners {
+            if accepts.contains_key(&key) {
+                continue;
+            }
+            match watch(veth.listener.clone()) {
+                Ok(fd) => {
+                    let task = tokio::spawn(self.clone().accept(fd, key));
+                    accepts.insert(
+                        key,
+                        Accept {
+                            listener: veth.listener,
+                            task,
+                        },
+                    );
+                }
+                Err(e) => warn!(
+                    "Lane relay: the listener of VLAN {} of bridge #{} is not watched: {e}",
+                    key.1, key.0
+                ),
+            }
+        }
+    }
+
+    /// At the stop: nothing accepted any more, every split reset.
+    pub fn stop(&self) {
+        for (_, a) in std::mem::take(&mut *lock(&self.accepts)) {
+            a.task.abort();
+        }
+        self.engine.stop();
+    }
+
+    fn next_id(&self) -> u64 {
+        split_id(
+            self.generation,
+            self.count.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
+        )
+    }
+
+    /// The listener of the network VLAN `key` (bridge, VLAN): every
+    /// connection it accepts begins a split.
+    async fn accept(self: Arc<Self>, fd: AsyncFd<Arc<OwnedFd>>, key: (u32, u16)) {
+        loop {
+            let Ok(mut ready) = fd.readable().await else {
+                return;
+            };
+            loop {
+                match accept4(fd.get_ref()) {
+                    Ok(conn) => {
+                        tokio::spawn(self.clone().begin_a(conn, key));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        ready.clear_ready();
+                        break;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    Err(e) => {
+                        warn!("Lane relay: accept on VLAN {}: {e}", key.1);
+                        ready.clear_ready();
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A: the device's connection `conn` of the network VLAN `key`.
+    async fn begin_a(self: Arc<Self>, conn: OwnedFd, (bridge, vlan): (u32, u16)) {
+        let conn = std::net::TcpStream::from(conn);
+        let (Ok(SocketAddr::V4(server)), Ok(SocketAddr::V4(device))) =
+            (conn.local_addr(), conn.peer_addr())
+        else {
+            reset(conn);
+            return;
+        };
+        let flow = Flow {
+            saddr: *device.ip(),
+            daddr: *server.ip(),
+            sport: device.port(),
+            dport: server.port(),
+        };
+        let div_key = DivKey {
+            net: bridge,
+            vlan,
+            flow,
+        };
+        let entries = self.maps.div_of(&div_key).ok().flatten().and_then(|div| {
+            let inj_key = InjKey {
+                wlr: div.wlr,
+                flow: flow.reversed(),
+            };
+            let inj = self.maps.inj_of(&inj_key).ok().flatten()?;
+            Some((div, inj_key, inj))
+        });
+        let Some((div, inj_key, inj)) = entries else {
+            debug!("Lane relay: {device} → {server} (VLAN {vlan}) came without its entries: reset");
+            reset(conn);
+            return;
+        };
+        self.shared.hold(flow);
+        let ctx = Ctx {
+            side: Side::Device,
+            shown: self.next_id(),
+            peer: inj.peer,
+            vlan,
+            device,
+            server,
+            div: (div_key, div.t),
+            inj: (inj_key, inj.t),
+            began: Instant::now(),
+        };
+        let id = ctx.shown;
+        let Some(own) = lock(&self.view).own else {
+            self.fail(&ctx, "the relay serves no network now");
+            reset(conn);
+            return;
+        };
+        if let Err(e) =
+            sock::split_options(&conn, split_opts(SplitSocket::Lan, self.settings.nodelay))
+        {
+            debug!("Lane relay: the options of {}: {e}", ctx.name());
+        }
+        let syn = tcp_info(&conn)
+            .and_then(|b| relay::syn_of_tcp_info(&b))
+            .unwrap_or(Syn {
+                flags: 0,
+                mss: 0,
+                wscale: 0,
+            });
+        let header = Header {
+            kind: relay::Kind::Split,
+            syn_flags: syn.flags,
+            split_id: id,
+            network: network_id(own, ctx.peer),
+            vlan,
+            // (B1 does not keep them: the server's box takes its own.)
+            ttl: 0,
+            device,
+            server,
+            device_mac: inj.dst,
+            next_mac: inj.src,
+            mss: syn.mss,
+            wscale: syn.wscale,
+            tos: 0,
+        };
+        // A warm leg, else a new one (the device has its SYN-ACK: it only
+        // waits for the bytes of the server).
+        let mut stream = match self.legs.take(ctx.peer) {
+            Some(l) => {
+                debug!(
+                    "Lane relay: {} takes a warm leg to {} ({:.0} s old)",
+                    ctx.name(),
+                    l.peer,
+                    l.since.elapsed().as_secs_f64()
+                );
+                l.stream
+            }
+            None => {
+                let to = SocketAddrV4::new(ctx.peer, PORT_FIRST);
+                match timeout(
+                    leg::CONNECT_WAIT,
+                    sock::connect(to, self.settings.nodelay.msk),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        self.fail(&ctx, &format!("no leg: {e}"));
+                        reset(conn);
+                        return;
+                    }
+                    Err(_) => {
+                        self.fail(&ctx, "no leg: no answer");
+                        reset(conn);
+                        return;
+                    }
+                }
+            }
+        };
+        if let Err(e) =
+            sock::split_options(&stream, split_opts(SplitSocket::Leg, self.settings.nodelay))
+        {
+            debug!("Lane relay: the options of the leg of {}: {e}", ctx.name());
+        }
+        let wrote = timeout(leg::HEADER_WAIT, stream.write_all(&header.encode())).await;
+        if !matches!(wrote, Ok(Ok(()))) {
+            self.fail(&ctx, "the leg took no header");
+            sock::reset_on_close(&stream);
+            reset(conn);
+            return;
+        }
+        let leg = match stream.into_std() {
+            Ok(s) => OwnedFd::from(s),
+            Err(e) => {
+                self.fail(&ctx, &format!("the leg: {e}"));
+                reset(conn);
+                return;
+            }
+        };
+        self.run(
+            ctx,
+            Job {
+                id,
+                lan: OwnedFd::from(conn),
+                leg,
+                reply_of: Some(id),
+            },
+        );
+    }
+
+    /// B: a split header `header` on the leg `stream` of `peer`.
+    pub async fn begin_b(self: Arc<Self>, mut stream: TcpStream, header: Header, peer: Ipv4Addr) {
+        let device = header.device;
+        let server = header.server;
+        let vlan = header.vlan;
+        let what = format!(
+            "split {:x} {device} → {server} (VLAN {vlan}) for {peer}",
+            header.split_id
+        );
+        let tunnel = lock(&self.view).tunnels.get(&peer).cloned().flatten();
+        let Some(tunnel) = tunnel.filter(|t| t.vlans.contains(&vlan)) else {
+            info!("Lane relay: {what} refused: its tunnel does not carry the VLAN here");
+            refuse(stream, Reply::new(Status::Policy, header.split_id));
+            return;
+        };
+        let veth = self.shared.veth(tunnel.bridge, vlan);
+        let hooked = relay::hooked().is_some_and(|h| h.contains(&peer));
+        let Some(veth) = veth.filter(|_| hooked) else {
+            info!(
+                "Lane relay: {what} refused: not ready for it (no veth, or the tunnel's programs are not yet there)"
+            );
+            refuse(stream, Reply::new(Status::Busy, header.split_id));
+            return;
+        };
+        // The server's frames into the relay, the relay's to the server.
+        let flow = Flow {
+            saddr: *server.ip(),
+            daddr: *device.ip(),
+            sport: server.port(),
+            dport: device.port(),
+        };
+        let div_key = DivKey {
+            net: tunnel.bridge,
+            vlan,
+            flow,
+        };
+        let inj_key = InjKey {
+            wlr: veth.wlr,
+            flow: flow.reversed(),
+        };
+        let t = now_ns();
+        let div = DivValue {
+            wlr: veth.wlr,
+            rv_mac: veth.rv_mac,
+            vx: tunnel.vx,
+            t,
+        };
+        let inj = InjValue {
+            peer,
+            vlan,
+            dst: header.next_mac,
+            src: header.device_mac,
+            vx: tunnel.vx,
+            t,
+        };
+        if let Err(e) = self.maps.add_flow((&div_key, &div), (&inj_key, &inj)) {
+            info!("Lane relay: {what} refused: its entries: {e}");
+            refuse(stream, Reply::new(Status::Busy, header.split_id));
+            return;
+        }
+        self.shared.hold(flow);
+        let ctx = Ctx {
+            side: Side::Server,
+            shown: header.split_id,
+            peer,
+            vlan,
+            device,
+            server,
+            div: (div_key, t),
+            inj: (inj_key, t),
+            began: Instant::now(),
+        };
+        let onward = match relay_net::onward_socket(self.ns, veth.k, device) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.fail(&ctx, &e);
+                refuse(stream, Reply::new(Status::Busy, header.split_id));
+                return;
+            }
+        };
+        if let Err(e) =
+            sock::split_options(&onward, split_opts(SplitSocket::Lan, self.settings.nodelay))
+        {
+            debug!("Lane relay: the options of {what}: {e}");
+        }
+        // The device's MSS toward the server (its own SYN's).
+        if header.mss >= 536
+            && let Err(e) = crate::sockopt::set_tcp_mss(&onward, header.mss)
+        {
+            debug!("Lane relay: the MSS of {what}: {e}");
+        }
+        let socket = TcpSocket::from_std_stream(std::net::TcpStream::from(onward));
+        let connected = timeout(CONNECT_WAIT, socket.connect(server.into())).await;
+        let (status, icmp_type, icmp_code) = match &connected {
+            Ok(Ok(_)) => (Status::Ok, 0, 0),
+            Ok(Err(e)) => relay::connect_status(Some(e.raw_os_error().unwrap_or(libc::EIO))),
+            Err(_) => relay::connect_status(None),
+        };
+        let Ok(Ok(conn)) = connected else {
+            self.forget(&ctx);
+            info!(
+                "Lane relay: {what}: {} ({})",
+                status.as_str(),
+                match connected {
+                    Ok(Err(e)) => e.to_string(),
+                    _ => format!("no answer within {} s", CONNECT_WAIT.as_secs()),
+                }
+            );
+            refuse(
+                stream,
+                Reply {
+                    icmp_type,
+                    icmp_code,
+                    ..Reply::new(status, header.split_id)
+                },
+            );
+            return;
+        };
+        if let Err(e) =
+            sock::split_options(&stream, split_opts(SplitSocket::Leg, self.settings.nodelay))
+        {
+            debug!("Lane relay: the options of the leg of {what}: {e}");
+        }
+        let ok = Reply::new(Status::Ok, header.split_id).encode();
+        let wrote = timeout(leg::HEADER_WAIT, stream.write_all(&ok)).await;
+        if !matches!(wrote, Ok(Ok(()))) {
+            self.fail(&ctx, "the leg took no reply");
+            sock::reset_on_close(&stream);
+            return;
+        }
+        let fds = conn
+            .into_std()
+            .and_then(|c| Ok((OwnedFd::from(c), OwnedFd::from(stream.into_std()?))));
+        let (lan, leg) = match fds {
+            Ok(f) => f,
+            Err(e) => {
+                self.fail(&ctx, &e.to_string());
+                return;
+            }
+        };
+        let id = self.next_id();
+        self.run(
+            ctx,
+            Job {
+                id,
+                lan,
+                leg,
+                reply_of: None,
+            },
+        );
+    }
+
+    /// Hands a split to the workers.
+    fn run(&self, ctx: Ctx, job: Job) {
+        let id = job.id;
+        debug!("Lane relay: {} begins", ctx.name());
+        lock(&self.splits).insert(id, ctx);
+        if let Err(job) = self.engine.add(job) {
+            if let Some(ctx) = lock(&self.splits).remove(&id) {
+                self.fail(&ctx, "no splice worker");
+            }
+            // (Closed with their SO_LINGER 0: resets.)
+            drop(job);
+        }
+    }
+
+    /// The end of a split from the workers.
+    fn ended(&self, end: End) {
+        let Some(ctx) = lock(&self.splits).remove(&end.id) else {
+            return;
+        };
+        let (up, down) = match ctx.side {
+            Side::Device => (end.out, end.back),
+            Side::Server => (end.back, end.out),
+        };
+        let how = match &end.how {
+            How::Closed => "ended".to_string(),
+            How::Refused(r) => format!("refused by {} ({})", ctx.peer, r.status.as_str()),
+            How::NoReply(why) => format!("failed ({why})"),
+            How::Reset(which, e) => {
+                format!("reset ({which}: {})", std::io::Error::from_raw_os_error(*e))
+            }
+            How::Stopped => "reset (the relay stopped)".to_string(),
+        };
+        info!(
+            "Lane relay: {} {how}: {} to the server, {} to the device, {:.1} s",
+            ctx.name(),
+            bytes(up),
+            bytes(down),
+            ctx.began.elapsed().as_secs_f64()
+        );
+        // The entries stay for late segments.
+        let (maps, shared) = (self.maps.clone(), self.shared.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(LINGER).await;
+            if shared.release(&ctx.flow()) {
+                maps.remove_flow_if(&ctx.div.0, ctx.div.1, &ctx.inj.0, ctx.inj.1);
+            }
+        });
+    }
+
+    /// A split that failed before its splicing: said, its entries gone.
+    fn fail(&self, ctx: &Ctx, why: &str) {
+        info!("Lane relay: {} failed: {why}", ctx.name());
+        self.forget(ctx);
+    }
+
+    /// The entries of a split that did not run go at once.
+    fn forget(&self, ctx: &Ctx) {
+        if self.shared.release(&ctx.flow()) {
+            self.maps
+                .remove_flow_if(&ctx.div.0, ctx.div.1, &ctx.inj.0, ctx.inj.1);
+        }
+    }
+}
+
+/// The bytes as the log says them.
+fn bytes(n: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let mib = n as f64 / f64::from(1u32 << 20);
+    if n >= 1 << 20 {
+        format!("{mib:.1} MiB")
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+/// Resets a connection (closed with `SO_LINGER` {1, 0}).
+fn reset(conn: std::net::TcpStream) {
+    sock::reset_on_close(&conn);
+    drop(conn);
+}
+
+/// Answers a header on a leg with `reply` and closes it after a while (the
+/// other box closes first, also on what it sent behind the header: this
+/// box never reads it).
+fn refuse(mut stream: TcpStream, reply: Reply) {
+    tokio::spawn(async move {
+        let _ = timeout(leg::HEADER_WAIT, stream.write_all(&reply.encode())).await;
+        let _ = stream.shutdown().await;
+        sock::reset_on_close(&stream);
+        tokio::time::sleep(REFUSED_HOLD).await;
+    });
+}
+
+/// A listener for tokio, readable.
+#[allow(unsafe_code)]
+fn watch(listener: Arc<OwnedFd>) -> std::io::Result<AsyncFd<Arc<OwnedFd>>> {
+    // SAFETY: the `Arc` keeps the descriptor open, the same, as long as the
+    // `AsyncFd` that owns it.
+    unsafe { AsyncFd::register_with_interest(listener, tokio::io::Interest::READABLE) }
+        .map_err(std::io::Error::from)
+}
+
+/// Accepts a connection of `listener` (non-blocking, close on exec).
+#[allow(unsafe_code)]
+fn accept4(listener: &OwnedFd) -> std::io::Result<OwnedFd> {
+    // SAFETY: an open listener; no address wanted.
+    let fd = unsafe {
+        libc::accept4(
+            listener.as_raw_fd(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: just accepted, owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The bytes of `TCP_INFO` of a connection.
+#[allow(unsafe_code)]
+fn tcp_info(conn: &std::net::TcpStream) -> Option<[u8; 104]> {
+    let mut b = [0u8; 104];
+    let mut len = libc::socklen_t::try_from(b.len()).ok()?;
+    // SAFETY: an open socket; `b` and `len` live for the call, `len` is the
+    // size of `b`.
+    let rc = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            b.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    (rc == 0).then_some(b)
+}
+
+/// The descriptors this process may open: as many as the box lets it (6
+/// per split).
+#[allow(unsafe_code)]
+fn raise_nofile() {
+    let mut r = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a struct that lives for the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut r) } == 0 && r.rlim_cur < r.rlim_max {
+        r.rlim_cur = r.rlim_max;
+        // SAFETY: as above.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const r) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_says_bytes_and_mib() {
+        assert_eq!(bytes(5), "5 bytes");
+        assert_eq!(bytes(64 << 20), "64.0 MiB");
+        assert_eq!(bytes(3 << 19), "1.5 MiB");
+    }
+}

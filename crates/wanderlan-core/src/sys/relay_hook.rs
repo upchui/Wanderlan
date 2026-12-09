@@ -1023,6 +1023,28 @@ impl RelayMaps {
         let _ = self.inj.delete(&inj.bytes());
     }
 
+    /// Both entries of a flow gone where they are still those written at
+    /// `div_t` and `inj_t` (a new connection of the same tuple wrote its
+    /// own meanwhile: they stay).
+    pub fn remove_flow_if(&self, div: &DivKey, div_t: u64, inj: &InjKey, inj_t: u64) {
+        if self
+            .div_of(div)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.t == div_t)
+        {
+            let _ = self.div.delete(&div.bytes());
+        }
+        if self
+            .inj_of(inj)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.t == inj_t)
+        {
+            let _ = self.inj.delete(&inj.bytes());
+        }
+    }
+
     /// The entry of the replies of a flow gone (where there is one).
     pub fn remove_reply(&self, inj: &InjKey) {
         let _ = self.inj.delete(&inj.bytes());

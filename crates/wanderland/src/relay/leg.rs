@@ -5,8 +5,9 @@
 //! - The listener at the box's inner address takes the relay's peers only
 //!   (others: a reset). The first header of a leg is a hello in the
 //!   network of the two ([`relay::network_id`]): answered with OK, the leg
-//!   then waits for a split (the next stage; until then a split is
-//!   answered with [`Status::Busy`]).
+//!   then waits for a split; or a split at once (a leg dialed for it).
+//!   A split goes to the splits ([`super::split::Splitter::begin_b`];
+//!   without them it is answered with [`Status::Busy`]).
 //! - The pool keeps [`super::Settings::pool`] warm legs to every peer,
 //!   each opened with a hello the peer answered; one that ends (the
 //!   keepalive finds a dead peer) is dialed anew. A peer that does not
@@ -17,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -30,6 +31,7 @@ use wanderlan_core::relay::{
     HEADER_LEN, Header, Kind, PORT_FIRST, REPLY_LEN, Reply, Status, network_id,
 };
 
+use super::split::Splitter;
 use super::{NetInput, Settings, sock};
 
 /// How long a header (and its reply) may take.
@@ -44,7 +46,6 @@ pub const READY_HOLD: Duration = Duration::from_secs(3);
 
 /// A warm leg: an MPTCP connection to `peer` whose hello it answered.
 #[derive(Debug)]
-#[allow(dead_code)] // (The next stage relays.)
 pub struct Leg {
     pub stream: TcpStream,
     pub peer: Ipv4Addr,
@@ -53,6 +54,7 @@ pub struct Leg {
 }
 
 /// The legs of a run.
+#[derive(Debug)]
 pub struct Legs {
     state: Arc<Mutex<State>>,
     /// Ends every task of the legs of a claim (the listener's, the dials,
@@ -74,6 +76,8 @@ struct State {
     pools: BTreeMap<Ipv4Addr, Pool>,
     /// The legs accepted from each peer that wait for a split.
     waiting: BTreeMap<Ipv4Addr, usize>,
+    /// The splits, where they run.
+    splitter: Option<Weak<Splitter>>,
 }
 
 #[derive(Debug)]
@@ -117,6 +121,11 @@ impl Legs {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// The splits that take the split headers of the legs the peers open.
+    pub fn set_splitter(&self, splitter: Weak<Splitter>) {
+        self.lock().splitter = Some(splitter);
     }
 
     /// The legs as `input` wants them (`None`: none at all).
@@ -385,8 +394,7 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
         }
     };
     if header.kind == Kind::Split {
-        // (The next stage relays: until then a split is refused.)
-        answer(&mut stream, Status::Busy, header.split_id).await;
+        split(stream, header, peer, state).await;
         return;
     }
     answer(&mut stream, Status::Ok, header.split_id).await;
@@ -402,11 +410,26 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
     }
     if r.is_ok() {
         let (status, id) = match check(&b, peer, own) {
-            Ok(h) if h.kind == Kind::Split => (Status::Busy, h.split_id),
+            Ok(h) if h.kind == Kind::Split => {
+                split(stream, h, peer, state).await;
+                return;
+            }
             Ok(h) => (Status::Version, h.split_id),
             Err(e) => e,
         };
         answer(&mut stream, status, id).await;
+    }
+}
+
+/// A split header on a leg of `peer`: to the splits, in a task of its own
+/// (a change of the claim does not cut it); without them, busy.
+async fn split(mut stream: TcpStream, header: Header, peer: Ipv4Addr, state: &Mutex<State>) {
+    let splitter = lock(state).splitter.as_ref().and_then(Weak::upgrade);
+    match splitter {
+        Some(s) => {
+            tokio::spawn(s.begin_b(stream, header, peer));
+        }
+        None => answer(&mut stream, Status::Busy, header.split_id).await,
     }
 }
 

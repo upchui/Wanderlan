@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use wanderlan_core::relay::{LEG_BUFFER, LEG_CC};
+use wanderlan_core::relay::{LEG_BUFFER, LEG_CC, SplitOpts};
 
 use crate::sockopt::set;
 
@@ -76,6 +76,38 @@ fn keepalive(fd: libc::c_int) -> io::Result<()> {
     set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &secs(interval))?;
     let count = libc::c_int::try_from(count).unwrap_or(libc::c_int::MAX);
     set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &count)
+}
+
+/// The options of a socket of a split ([`relay::split_opts`]): each is
+/// tried; the first the kernel refused is the error.
+pub fn split_options(fd: &impl AsRawFd, o: SplitOpts) -> io::Result<()> {
+    let fd = fd.as_raw_fd();
+    let secs = |s: u32| libc::c_int::try_from(s).unwrap_or(libc::c_int::MAX);
+    let (idle, interval, count) = o.keepalive;
+    let mut results = vec![
+        set(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            &libc::c_int::from(o.nodelay),
+        ),
+        set(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, &1 as &libc::c_int),
+        set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &secs(idle)),
+        set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &secs(interval)),
+        set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &secs(count)),
+    ];
+    if let Some(ms) = o.user_timeout_ms {
+        results.push(set(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            &(ms as libc::c_uint),
+        ));
+    }
+    if o.linger0 {
+        reset_on_close(&fd);
+    }
+    results.into_iter().collect()
 }
 
 /// Closes with a reset (`SO_LINGER` 0): a leg that a split gave up on, a

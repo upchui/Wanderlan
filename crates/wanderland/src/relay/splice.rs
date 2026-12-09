@@ -1,0 +1,793 @@
+//! The splice workers of the relay: a split's payload moves from socket to
+//! pipe to socket with `splice(2)` and never enters the daemon's memory
+//! (the relay's hard rule: no `read` or `write` of payload anywhere, not
+//! even as a fallback). A worker sees descriptors, byte counts and errors.
+//!
+//! - A few threads ([`Engine::start`]), each with its epoll; a split stays
+//!   on one. Its two sockets (non-blocking) are registered edge-triggered
+//!   for reading, writing and the end; every event of a split runs both of
+//!   its ways until neither moves.
+//! - One pipe per way (its size [`super::Settings::pipe`]; what it holds is
+//!   counted, not asked): `splice(src → pipe)` while the pipe has room,
+//!   `splice(pipe → dst)` while it holds bytes.
+//! - The end of a way: its source at EOF and its pipe drained, then
+//!   `shutdown(dst, SHUT_WR)` (a FIN, or the leg's `DATA_FIN`): half
+//!   closes pass. Both ways ended: an orderly close (`SO_LINGER` cleared).
+//!   An error on either socket: both closed as they are (`SO_LINGER` {1,
+//!   0} from the start: resets, a fast close of the leg).
+//! - At the device's side the leg's first 8 bytes are the other box's
+//!   reply to the split header ([`Job::reply_of`]): they are read (exactly
+//!   them) before the leg's way to the device starts; a reply but OK, the
+//!   leg's end before it or none within [`REPLY_WAIT`] ends the split (the
+//!   device's connection reset). The device's way starts at once.
+
+use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use tracing::warn;
+use wanderlan_core::relay::{REPLY_LEN, Reply};
+
+/// How long the device's side waits for the reply to a split header (the
+/// other box connects within 3 s).
+pub const REPLY_WAIT: Duration = Duration::from_secs(10);
+/// The events one `epoll_wait` takes at most.
+const EVENTS: usize = 64;
+/// The token of a worker's wake-up.
+const WAKE: u64 = u64::MAX;
+/// How long a worker waits at most (for the deadlines of the replies).
+const TICK_MS: i32 = 1000;
+
+/// The names of the sockets of a split in [`How::Reset`].
+pub const LAN: &str = "the connection in the LAN";
+pub const LEG: &str = "the leg";
+
+/// A split to splice.
+#[derive(Debug)]
+pub struct Job {
+    /// Its id ([`End::id`]).
+    pub id: u64,
+    /// The connection in the LAN: the device's (its box) or the server's
+    /// (the other box).
+    pub lan: OwnedFd,
+    /// The leg (the MPTCP connection between the boxes).
+    pub leg: OwnedFd,
+    /// At the device's side: the split id whose reply comes first on the
+    /// leg ([`REPLY_LEN`] bytes, read before the leg's way starts).
+    pub reply_of: Option<u64>,
+}
+
+/// How a split ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum How {
+    /// Both ways ended in order.
+    Closed,
+    /// The other box answered the split header with this reply (not OK).
+    Refused(Reply),
+    /// No reply: why.
+    NoReply(&'static str),
+    /// A socket failed ([`LAN`] or [`LEG`]), with its error (an errno).
+    Reset(&'static str, i32),
+    /// The relay stopped.
+    Stopped,
+}
+
+/// The end of a split: its id, the bytes from the LAN to the leg (`out`)
+/// and back, how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct End {
+    pub id: u64,
+    pub out: u64,
+    pub back: u64,
+    pub how: How,
+}
+
+/// Where the ends go (called in a worker's thread).
+pub type Ended = Arc<dyn Fn(End) + Send + Sync>;
+
+/// The workers.
+pub struct Engine {
+    workers: Vec<Worker>,
+    next: AtomicUsize,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("workers", &self.workers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+struct Worker {
+    tx: mpsc::Sender<Msg>,
+    /// Its eventfd.
+    wake: OwnedFd,
+}
+
+enum Msg {
+    Add(Job),
+    Stop,
+}
+
+impl Engine {
+    /// Starts `workers` threads (one at least) with pipes of `pipe` bytes;
+    /// the ends of the splits go to `ended`.
+    pub fn start(workers: usize, pipe: usize, ended: Ended) -> io::Result<Self> {
+        let mut out = Vec::new();
+        for i in 0..workers.max(1) {
+            let wake = eventfd()?;
+            let theirs = wake.try_clone()?;
+            let (tx, rx) = mpsc::channel();
+            let ended = ended.clone();
+            std::thread::Builder::new()
+                .name(format!("relay-splice-{i}"))
+                .spawn(move || {
+                    if let Err(e) = Loop::new(pipe, ended).and_then(|mut l| l.run(&rx, &theirs)) {
+                        warn!("Lane relay: a splice worker failed: {e}");
+                    }
+                })?;
+            out.push(Worker { tx, wake });
+        }
+        Ok(Self {
+            workers: out,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    /// Hands a split to a worker; the job back where none takes it.
+    pub fn add(&self, job: Job) -> Result<(), Box<Job>> {
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        let w = &self.workers[i];
+        if let Err(mpsc::SendError(msg)) = w.tx.send(Msg::Add(job)) {
+            return match msg {
+                Msg::Add(job) => Err(Box::new(job)),
+                Msg::Stop => Ok(()),
+            };
+        }
+        wake(&w.wake);
+        Ok(())
+    }
+
+    /// Every split reset, the workers end.
+    pub fn stop(&self) {
+        for w in &self.workers {
+            let _ = w.tx.send(Msg::Stop);
+            wake(&w.wake);
+        }
+    }
+}
+
+/// A way of a split: its pipe and what it holds.
+struct Way {
+    r: OwnedFd,
+    w: OwnedFd,
+    /// The pipe's size.
+    cap: usize,
+    /// The bytes in it.
+    fill: usize,
+    /// The source ended.
+    eof: bool,
+    /// The destination's write side is shut.
+    shut: bool,
+    /// The bytes it moved.
+    bytes: u64,
+}
+
+impl Way {
+    fn new(size: usize) -> io::Result<Self> {
+        let (r, w, cap) = pipe(size)?;
+        Ok(Self {
+            r,
+            w,
+            cap,
+            fill: 0,
+            eof: false,
+            shut: false,
+            bytes: 0,
+        })
+    }
+
+    /// Moves what it can from `src` to `dst`; an error with whether it was
+    /// `src`'s.
+    fn pump(&mut self, src: RawFd, dst: RawFd) -> Result<(), (bool, io::Error)> {
+        loop {
+            let mut moved = false;
+            if !self.eof && self.fill < self.cap {
+                match splice(src, self.w.as_raw_fd(), self.cap - self.fill) {
+                    Ok(0) => self.eof = true,
+                    Ok(n) => {
+                        self.fill += n;
+                        moved = true;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err((true, e)),
+                }
+            }
+            if self.fill > 0 {
+                match splice(self.r.as_raw_fd(), dst, self.fill) {
+                    Ok(n) => {
+                        self.fill = self.fill.saturating_sub(n);
+                        self.bytes += n as u64;
+                        moved |= n > 0;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err((false, e)),
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        if self.eof && self.fill == 0 && !self.shut {
+            // (An error shows at the next splice.)
+            shutdown_write(dst);
+            self.shut = true;
+        }
+        Ok(())
+    }
+}
+
+/// The reply a split waits for.
+struct Wait {
+    id: u64,
+    buf: [u8; REPLY_LEN],
+    got: usize,
+    until: Instant,
+}
+
+/// A split on a worker.
+struct Split {
+    id: u64,
+    epoch: u32,
+    lan: OwnedFd,
+    leg: OwnedFd,
+    /// LAN → leg.
+    out: Way,
+    /// Leg → LAN.
+    back: Way,
+    wait: Option<Wait>,
+}
+
+impl Split {
+    /// Moves what it can (`error`: an event of the LAN's socket, `Some(false)`,
+    /// or the leg's, `Some(true)`, had an error): how it ended, if it did.
+    fn step(&mut self, error: Option<bool>) -> Option<How> {
+        let (lan, leg) = (self.lan.as_raw_fd(), self.leg.as_raw_fd());
+        // (A socket whose way in already ended would show its reset only
+        // at the next write.)
+        if let Some(on_leg) = error {
+            let (fd, name) = if on_leg { (leg, LEG) } else { (lan, LAN) };
+            if let Some(e) = so_error(fd) {
+                return Some(How::Reset(name, e));
+            }
+        }
+        let errno = |e: &io::Error| e.raw_os_error().unwrap_or(libc::EIO);
+        if let Err((src, e)) = self.out.pump(lan, leg) {
+            return Some(How::Reset(if src { LAN } else { LEG }, errno(&e)));
+        }
+        if let Some(w) = &mut self.wait {
+            while w.got < REPLY_LEN {
+                // Exactly the reply's bytes: what follows is payload.
+                match recv(leg, &mut w.buf[w.got..]) {
+                    Ok(0) => return Some(How::NoReply("the leg ended before the reply")),
+                    Ok(n) => w.got += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Some(How::Reset(LEG, errno(&e))),
+                }
+            }
+            if w.got < REPLY_LEN {
+                return None;
+            }
+            let reply = Reply::decode(&w.buf);
+            if !reply.ok_for(w.id) {
+                return Some(How::Refused(reply));
+            }
+            self.wait = None;
+        }
+        if let Err((src, e)) = self.back.pump(leg, lan) {
+            return Some(How::Reset(if src { LEG } else { LAN }, errno(&e)));
+        }
+        (self.out.shut && self.back.shut).then_some(How::Closed)
+    }
+}
+
+/// A worker's loop.
+struct Loop {
+    ep: OwnedFd,
+    slots: Vec<Option<Split>>,
+    free: Vec<usize>,
+    epoch: u32,
+    pipe: usize,
+    ended: Ended,
+}
+
+/// The pipes were smaller than asked (said once).
+static SMALL_PIPES: AtomicBool = AtomicBool::new(false);
+
+impl Loop {
+    fn new(pipe: usize, ended: Ended) -> io::Result<Self> {
+        Ok(Self {
+            ep: epoll()?,
+            slots: Vec::new(),
+            free: Vec::new(),
+            epoch: 0,
+            pipe,
+            ended,
+        })
+    }
+
+    fn run(&mut self, rx: &mpsc::Receiver<Msg>, wake: &OwnedFd) -> io::Result<()> {
+        epoll_add(&self.ep, wake.as_raw_fd(), libc::EPOLLIN as u32, WAKE)?;
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; EVENTS];
+        let mut checked = Instant::now();
+        loop {
+            let n = epoll_wait(&self.ep, &mut events, TICK_MS)?;
+            for ev in &events[..n] {
+                let (token, mask) = (ev.u64, ev.events);
+                if token == WAKE {
+                    drain(wake);
+                    while let Ok(msg) = rx.try_recv() {
+                        match msg {
+                            Msg::Add(job) => self.add(job),
+                            Msg::Stop => {
+                                self.stop();
+                                return Ok(());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let slot = ((token & 0xffff_ffff) >> 1) as usize;
+                let epoch = (token >> 32) as u32;
+                let error = (mask & (libc::EPOLLERR as u32) != 0).then_some(token & 1 == 1);
+                let how = match self.slots.get_mut(slot) {
+                    Some(Some(s)) if s.epoch == epoch => s.step(error),
+                    _ => continue,
+                };
+                if let Some(how) = how {
+                    self.finish(slot, how);
+                }
+            }
+            if checked.elapsed() >= Duration::from_millis(TICK_MS.unsigned_abs().into()) {
+                checked = Instant::now();
+                self.deadlines();
+            }
+        }
+    }
+
+    fn add(&mut self, job: Job) {
+        let ways = Way::new(self.pipe).and_then(|out| Ok((out, Way::new(self.pipe)?)));
+        let (out, back) = match ways {
+            Ok(w) => w,
+            Err(e) => {
+                (self.ended)(End {
+                    id: job.id,
+                    out: 0,
+                    back: 0,
+                    how: How::Reset("a pipe", e.raw_os_error().unwrap_or(libc::EIO)),
+                });
+                return;
+            }
+        };
+        if out.cap < self.pipe && !SMALL_PIPES.swap(true, Ordering::Relaxed) {
+            warn!(
+                "Lane relay: its pipes hold {} bytes, not the {} asked for (fs.pipe-max-size, or the pipe pages of the user)",
+                out.cap, self.pipe
+            );
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
+        });
+        // The token: the epoch, the slot, the socket (1: the leg).
+        let token = u64::from(self.epoch) << 32 | (slot as u64) << 1;
+        let mask = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
+        let registered = epoll_add(&self.ep, job.lan.as_raw_fd(), mask, token)
+            .and_then(|()| epoll_add(&self.ep, job.leg.as_raw_fd(), mask, token | 1));
+        let split = Split {
+            id: job.id,
+            epoch: self.epoch,
+            lan: job.lan,
+            leg: job.leg,
+            out,
+            back,
+            wait: job.reply_of.map(|id| Wait {
+                id,
+                buf: [0; REPLY_LEN],
+                got: 0,
+                until: Instant::now() + REPLY_WAIT,
+            }),
+        };
+        self.slots[slot] = Some(split);
+        if let Err(e) = registered {
+            self.finish(
+                slot,
+                How::Reset("epoll", e.raw_os_error().unwrap_or(libc::EIO)),
+            );
+            return;
+        }
+        // (What came before the registration.)
+        let how = self.slots[slot].as_mut().and_then(|s| s.step(None));
+        if let Some(how) = how {
+            self.finish(slot, how);
+        }
+    }
+
+    /// Ends the split in `slot`: an orderly close where it ended so, else
+    /// resets (the sockets' `SO_LINGER` {1, 0}).
+    fn finish(&mut self, slot: usize, how: How) {
+        let Some(split) = self.slots.get_mut(slot).and_then(Option::take) else {
+            return;
+        };
+        self.free.push(slot);
+        if how == How::Closed {
+            for fd in [&split.lan, &split.leg] {
+                no_linger(fd.as_raw_fd());
+            }
+        }
+        let end = End {
+            id: split.id,
+            out: split.out.bytes,
+            back: split.back.bytes,
+            how,
+        };
+        // (Closed with it, which takes them off the epoll.)
+        drop(split);
+        (self.ended)(end);
+    }
+
+    /// The splits whose reply did not come in time.
+    fn deadlines(&mut self) {
+        let now = Instant::now();
+        let late: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.as_ref()
+                    .and_then(|s| s.wait.as_ref())
+                    .is_some_and(|w| w.until <= now)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for slot in late {
+            self.finish(slot, How::NoReply("no reply in time"));
+        }
+    }
+
+    /// Every split reset.
+    fn stop(&mut self) {
+        for slot in 0..self.slots.len() {
+            if self.slots[slot].is_some() {
+                self.finish(slot, How::Stopped);
+            }
+        }
+    }
+}
+
+// --- System calls ---------------------------------------------------------------
+
+fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc)
+    }
+}
+
+/// `splice(2)` of up to `len` bytes, non-blocking, no offsets.
+#[allow(unsafe_code)]
+fn splice(from: RawFd, to: RawFd, len: usize) -> io::Result<usize> {
+    // SAFETY: two open descriptors of the caller; no offsets.
+    let n = unsafe {
+        libc::splice(
+            from,
+            std::ptr::null_mut(),
+            to,
+            std::ptr::null_mut(),
+            len,
+            libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+        )
+    };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+/// `recv(2)` into `buf`, without waiting.
+#[allow(unsafe_code)]
+fn recv(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: an open socket; `buf` lives for the call, with its length.
+    let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+/// A pipe (non-blocking, close on exec) of `size` bytes where the box
+/// lets it: its ends and its size.
+#[allow(unsafe_code)]
+fn pipe(size: usize) -> io::Result<(OwnedFd, OwnedFd, usize)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: an array of two ints that lives for the call.
+    check(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) })?;
+    // SAFETY: both were just opened and are owned by nobody else.
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let want = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
+    // SAFETY: an open pipe; plain arguments.
+    let got = unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETPIPE_SZ, want) };
+    let cap = if got > 0 {
+        got
+    } else {
+        // SAFETY: as above.
+        check(unsafe { libc::fcntl(w.as_raw_fd(), libc::F_GETPIPE_SZ) })?
+    };
+    Ok((r, w, usize::try_from(cap).unwrap_or(4096)))
+}
+
+/// An eventfd (non-blocking, close on exec).
+#[allow(unsafe_code)]
+fn eventfd() -> io::Result<OwnedFd> {
+    // SAFETY: plain arguments.
+    let fd = check(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
+    // SAFETY: just opened, owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Wakes the worker of the eventfd `fd`.
+#[allow(unsafe_code)]
+fn wake(fd: &OwnedFd) {
+    let one: u64 = 1;
+    // SAFETY: an open eventfd; 8 bytes that live for the call.
+    let _ = unsafe { libc::write(fd.as_raw_fd(), (&raw const one).cast(), 8) };
+}
+
+/// Empties the eventfd `fd`.
+#[allow(unsafe_code)]
+fn drain(fd: &OwnedFd) {
+    let mut n: u64 = 0;
+    // SAFETY: an open eventfd; 8 bytes that live for the call.
+    let _ = unsafe { libc::read(fd.as_raw_fd(), (&raw mut n).cast(), 8) };
+}
+
+#[allow(unsafe_code)]
+fn epoll() -> io::Result<OwnedFd> {
+    // SAFETY: a plain argument.
+    let fd = check(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
+    // SAFETY: just opened, owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[allow(unsafe_code)]
+fn epoll_add(ep: &OwnedFd, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
+    let mut ev = libc::epoll_event { events, u64: token };
+    // SAFETY: open descriptors; the event lives for the call.
+    check(unsafe { libc::epoll_ctl(ep.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &raw mut ev) })
+        .map(|_| ())
+}
+
+#[allow(unsafe_code)]
+fn epoll_wait(ep: &OwnedFd, events: &mut [libc::epoll_event], ms: i32) -> io::Result<usize> {
+    let max = libc::c_int::try_from(events.len()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: an open epoll; the events live for the call, `max` of them.
+    let n = unsafe { libc::epoll_wait(ep.as_raw_fd(), events.as_mut_ptr(), max, ms) };
+    match usize::try_from(n) {
+        Ok(n) => Ok(n),
+        Err(_) => {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                Ok(0)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn shutdown_write(fd: RawFd) {
+    // SAFETY: an open socket.
+    let _ = unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+}
+
+/// The pending error of a socket (`SO_ERROR`), if any.
+#[allow(unsafe_code)]
+fn so_error(fd: RawFd) -> Option<i32> {
+    let mut e: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).ok()?;
+    // SAFETY: an open socket; `e` and `len` live for the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&raw mut e).cast(),
+            &raw mut len,
+        )
+    };
+    (rc == 0 && e != 0).then_some(e)
+}
+
+/// `SO_LINGER` off: the close of an ended connection waits for nothing and
+/// resets nothing.
+fn no_linger(fd: RawFd) {
+    let off = libc::linger {
+        l_onoff: 0,
+        l_linger: 0,
+    };
+    let _ = crate::sockopt::set(fd, libc::SOL_SOCKET, libc::SO_LINGER, &off);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    use wanderlan_core::relay::Status;
+
+    use super::*;
+
+    /// A connected pair of TCP sockets on the loopback.
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, _) = l.accept().unwrap();
+        (a, b)
+    }
+
+    /// The bytes of a test: a pattern of `n` bytes from `seed`.
+    fn bytes(n: usize, seed: u8) -> Vec<u8> {
+        (0..n)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 9) as u8)
+            .collect()
+    }
+
+    fn linger0(s: &TcpStream) {
+        let l = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        crate::sockopt::set(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, &l).unwrap();
+    }
+
+    /// An engine of one worker with small pipes, its ends in a channel.
+    fn engine() -> (Engine, mpsc::Receiver<End>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let e = Engine::start(
+            1,
+            64 << 10,
+            Arc::new(move |end| {
+                let _ = tx.lock().unwrap().send(end);
+            }),
+        )
+        .unwrap();
+        (e, rx)
+    }
+
+    /// A split of a "device" and a "server" (`reply_of`: the server's side
+    /// writes the reply first): the device's end, the server's end.
+    fn split(e: &Engine, id: u64, reply_of: Option<u64>) -> (TcpStream, TcpStream) {
+        let (device, lan) = pair();
+        let (leg, server) = pair();
+        for s in [&lan, &leg] {
+            s.set_nonblocking(true).unwrap();
+            linger0(s);
+        }
+        e.add(Job {
+            id,
+            lan: lan.into(),
+            leg: leg.into(),
+            reply_of,
+        })
+        .unwrap();
+        (device, server)
+    }
+
+    #[test]
+    fn both_ways_move_every_byte_and_a_half_close_passes() {
+        let (e, ended) = engine();
+        let (mut device, mut server) = split(&e, 1, None);
+        let up = bytes(3 << 20, 1);
+        let down = bytes(5 << 20, 2);
+        let (up2, down2) = (up.clone(), down.clone());
+        let mut d2 = device.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            d2.write_all(&up2).unwrap();
+            // The device is done sending; it still reads.
+            d2.shutdown(Shutdown::Write).unwrap();
+        });
+        let mut s2 = server.try_clone().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            s2.read_to_end(&mut got).unwrap();
+            got
+        });
+        // The server answers after the device's end (a half close).
+        let got_up = reader.join().unwrap();
+        writer.join().unwrap();
+        assert!(got_up == up, "the bytes to the server");
+        server.write_all(&down2).unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let mut got_down = Vec::new();
+        device.read_to_end(&mut got_down).unwrap();
+        assert!(got_down == down, "the bytes to the device");
+        let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            end,
+            End {
+                id: 1,
+                out: up.len() as u64,
+                back: down.len() as u64,
+                how: How::Closed,
+            }
+        );
+        e.stop();
+    }
+
+    #[test]
+    fn the_reply_comes_first_and_only_its_bytes_are_read() {
+        let (e, ended) = engine();
+        let (mut device, mut server) = split(&e, 2, Some(77));
+        // The device's bytes go at once, before the reply.
+        device.write_all(b"early").unwrap();
+        let mut b = [0u8; 5];
+        server.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"early");
+        // The reply and a banner in one write: the device sees the banner.
+        let mut first = Reply::new(Status::Ok, 77).encode().to_vec();
+        first.extend_from_slice(b"banner");
+        server.write_all(&first).unwrap();
+        let mut b = [0u8; 6];
+        device.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"banner");
+        drop(server);
+        device.shutdown(Shutdown::Write).unwrap();
+        let mut rest = Vec::new();
+        device.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((end.id, end.out, end.back), (2, 5, 6));
+        e.stop();
+    }
+
+    #[test]
+    fn a_refusal_resets_the_device() {
+        let (e, ended) = engine();
+        let (mut device, mut server) = split(&e, 3, Some(78));
+        let refused = Reply::new(Status::Refused, 78);
+        server.write_all(&refused.encode()).unwrap();
+        let mut b = [0u8; 16];
+        let r = device.read(&mut b);
+        assert_eq!(
+            r.map_err(|e| e.kind()),
+            Err(io::ErrorKind::ConnectionReset),
+            "the device's connection is reset"
+        );
+        let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(end.how, How::Refused(refused));
+        e.stop();
+    }
+
+    #[test]
+    fn a_reset_passes_and_a_stop_resets() {
+        let (e, ended) = engine();
+        let (device, _server) = split(&e, 4, None);
+        linger0(&device);
+        drop(device);
+        let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(end.how, How::Reset(LAN, libc::ECONNRESET));
+        let (mut device, _server) = split(&e, 5, None);
+        e.stop();
+        let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(end.how, How::Stopped);
+        let mut b = [0u8; 1];
+        assert_eq!(
+            device.read(&mut b).map_err(|e| e.kind()),
+            Err(io::ErrorKind::ConnectionReset)
+        );
+    }
+}

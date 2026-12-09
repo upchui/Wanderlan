@@ -34,6 +34,16 @@
 //! ProtectKernelTunables=no
 //! ```
 //!
+//! The third stage, the splits ([`split`]): the device's connection that
+//! the listener of its VLAN took (box A) rides a warm leg (or a new one)
+//! to the other box (B), which connects on to the server as the device;
+//! the splice workers ([`splice`]) join each connection with its leg,
+//! the payload never leaves the kernel. B's answer comes before the
+//! server's bytes; anything but OK resets the device's connection.
+//! Settings for comparisons: [`relay::NODELAY_ENV`] (Nagle on every
+//! socket by default), [`relay::PIPE_ENV`] (1 MiB), [`relay::POOL_ENV`]
+//! (2 warm legs per peer). A restart of the daemon resets the splits.
+//!
 //! One network of the box relays (the first with lanes): the path
 //! manager's endpoints are the box's, every MPTCP connection announces
 //! them. The lanes tick of that network feeds it ([`Relay::feed`]); a task
@@ -45,6 +55,8 @@ mod intercept;
 pub mod leg;
 mod setup;
 mod sock;
+mod splice;
+mod split;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -101,6 +113,18 @@ pub struct PeerInput {
     pub live: BTreeSet<u8>,
     /// The MTU of the leg's routes ([`relay::leg_mtu`]).
     pub mtu: u16,
+    /// The tunnel's ports on this box, where they are there: what the
+    /// splits of the peer need at the server's side.
+    pub tunnel: Option<TunnelPorts>,
+}
+
+/// A tunnel with lanes on this box: its bridge, its VXLAN device (by
+/// index), the network VLANs it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelPorts {
+    pub bridge: u32,
+    pub vx: u32,
+    pub vlans: BTreeSet<u16>,
 }
 
 impl NetInput {
@@ -144,7 +168,7 @@ impl NetInput {
 pub struct Settings {
     /// `TCP_NODELAY` on the legs and on the device's connections.
     pub nodelay: Nodelay,
-    /// The bytes of a splice pipe (the next stage).
+    /// The bytes of a splice pipe.
     pub pipe: usize,
     /// The warm legs to each peer.
     pub pool: usize,
@@ -182,7 +206,9 @@ struct Inner {
     /// What the networks fed last, with when.
     inputs: Mutex<Inputs>,
     /// The legs.
-    legs: leg::Legs,
+    legs: Arc<leg::Legs>,
+    /// The splits, where the interception runs.
+    splitter: Option<Arc<split::Splitter>>,
     /// What the relay put into the kernel (its task alone changes it).
     setup: tokio::sync::Mutex<setup::Setup>,
     /// The stop came: the task changes nothing any more.
@@ -300,6 +326,10 @@ impl Relay {
                 self.inner.hooks.fetch_add(1, Ordering::SeqCst);
             }
         }
+        drop(intercept);
+        if let Some(s) = &self.inner.splitter {
+            s.tick(input.as_ref());
+        }
     }
 
     /// How often the peers whose tunnels split connections into the relay
@@ -309,32 +339,24 @@ impl Relay {
         self.inner.hooks.load(Ordering::SeqCst)
     }
 
-    /// The peer (its inner address) has a warm leg: a device's connection
-    /// to it may be relayed.
-    #[allow(dead_code)] // (The next stage relays.)
-    pub fn ready(&self, peer: Ipv4Addr) -> bool {
-        self.inner.legs.ready(peer)
-    }
-
-    /// A warm leg to `peer` for a split (the pool dials another).
-    #[allow(dead_code)] // (The next stage relays.)
-    pub fn take(&self, peer: Ipv4Addr) -> Option<leg::Leg> {
-        self.inner.legs.take(peer)
-    }
-
     /// At the stop: the legs closed, what the relay added to the kernel
     /// removed, the limits back.
     pub async fn stop(&self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
         // (After a tick that runs.)
         let mut setup = self.inner.setup.lock().await;
+        if let Some(s) = &self.inner.splitter {
+            s.stop();
+        }
         self.inner.legs.tick(None, self.inner.settings);
         setup.remove(&self.inner.net, &self.inner.record).await;
         drop(setup);
         if let Some(i) = self.inner.intercept.lock().await.as_mut() {
             i.stop(&self.inner.net).await;
         }
-        info!("Lane relay: stopped, its endpoints, rules, routes, guards, veths and pins removed");
+        info!(
+            "Lane relay: stopped, its splits reset, its endpoints, rules, routes, guards, veths and pins removed"
+        );
     }
 }
 
@@ -374,6 +396,12 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             None
         }
     };
+    let legs = Arc::new(leg::Legs::new());
+    let splitter = intercept.as_ref().and_then(|i| {
+        split::Splitter::start(i, legs.clone(), settings)
+            .map_err(|e| error!("{env}=1: no splits ({e}); nothing is split"))
+            .ok()
+    });
     warn!(
         "{env}: an experiment: TCP through the tunnels with lanes may ride one MPTCP connection over all lanes (legs at port {} of the inner address, lanes at {}-{}; Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
         relay::PORT_FIRST,
@@ -382,7 +410,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         match (settings.nodelay.msk, settings.nodelay.lan) {
             (false, false) => "none",
             (true, false) => "the legs",
-            (false, true) => "the device's connections",
+            (false, true) => "the connections in the LANs",
             (true, true) => "all",
         },
         settings.pipe,
@@ -394,7 +422,8 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             settings,
             record,
             inputs: Mutex::default(),
-            legs: leg::Legs::new(),
+            legs,
+            splitter,
             setup: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
             intercept: tokio::sync::Mutex::new(intercept),
@@ -477,6 +506,7 @@ mod tests {
                     lanes: 3,
                     live: [1].into(),
                     mtu: 1420,
+                    tunnel: None,
                 })
                 .collect(),
             segments: BTreeMap::new(),

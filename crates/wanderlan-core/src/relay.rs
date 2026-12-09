@@ -601,6 +601,138 @@ impl Reply {
     }
 }
 
+// --- Splits -------------------------------------------------------------------
+//
+// A split: the box on the device's side (A) took the device's connection
+// in its relay namespace, writes a split header on a leg to the other box
+// (B), and splices the device's bytes into the leg at once; B connects on
+// to the server as the device, answers with a reply, and splices. A splices
+// the leg's bytes to the device after the reply only (it reads exactly its
+// 8 bytes); a reply but OK resets the device's connection.
+
+/// The id of a split: the generation of the daemon (its start, high 32
+/// bits) and a count of its splits (low 32 bits, which the reply returns).
+pub fn split_id(generation: u32, count: u32) -> u64 {
+    u64::from(generation) << 32 | u64::from(count)
+}
+
+/// What the device's SYN had, as its box reads it back from the socket that
+/// took it (`TCP_INFO`): the flags of a [`Header`] ([`SYN_SACK`] …), its
+/// MSS, its window scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Syn {
+    pub flags: u16,
+    pub mss: u16,
+    pub wscale: u8,
+}
+
+/// `TCPI_OPT_TIMESTAMPS`, `_SACK`, `_WSCALE`, `_ECN` of `struct tcp_info`.
+const TCPI_OPT_TIMESTAMPS: u8 = 1;
+const TCPI_OPT_SACK: u8 = 2;
+const TCPI_OPT_WSCALE: u8 = 4;
+const TCPI_OPT_ECN: u8 = 8;
+/// The bytes of the timestamps option in every segment.
+const TS_LEN: u32 = 12;
+
+/// [`Syn`] of the bytes of `TCP_INFO` (`struct tcp_info`, little endian as
+/// on x86) of an accepted connection: `tcpi_options` (byte 5), the window
+/// scale the other end announced (`tcpi_snd_wscale`, the low 4 bits of byte
+/// 6), its MSS (`tcpi_snd_mss`, bytes 16 to 19, less the timestamps where
+/// they are on: added back). `None` where the bytes are too few.
+pub fn syn_of_tcp_info(b: &[u8]) -> Option<Syn> {
+    let options = *b.get(5)?;
+    let wscale = b.get(6)? & 0x0f;
+    let mss = u32::from_le_bytes(b.get(16..20)?.try_into().ok()?);
+    let mut flags = 0;
+    for (bit, flag) in [
+        (TCPI_OPT_SACK, SYN_SACK),
+        (TCPI_OPT_TIMESTAMPS, SYN_TS),
+        (TCPI_OPT_WSCALE, SYN_WS),
+        (TCPI_OPT_ECN, SYN_ECN),
+    ] {
+        if options & bit != 0 {
+            flags |= flag;
+        }
+    }
+    let mss = if options & TCPI_OPT_TIMESTAMPS != 0 {
+        mss + TS_LEN
+    } else {
+        mss
+    };
+    Some(Syn {
+        flags,
+        mss: u16::try_from(mss).unwrap_or(u16::MAX),
+        wscale: if flags & SYN_WS != 0 { wscale } else { 0 },
+    })
+}
+
+/// The reply of B to a split whose connection to the server ended with
+/// `error` (an errno of the connect; `None`: no answer in time): the
+/// status, with the ICMP type and code it stands for where it is
+/// [`Status::Unreachable`] (the kernel says no more than the errno).
+pub fn connect_status(error: Option<i32>) -> (Status, u8, u8) {
+    match error {
+        None | Some(libc::ETIMEDOUT) => (Status::Timeout, 0, 0),
+        Some(libc::ECONNREFUSED) => (Status::Refused, 0, 0),
+        Some(libc::ENETUNREACH | libc::ENETDOWN) => (Status::Unreachable, 3, 0),
+        Some(libc::EHOSTUNREACH | libc::EHOSTDOWN) => (Status::Unreachable, 3, 1),
+        Some(libc::ENOPROTOOPT) => (Status::Unreachable, 3, 2),
+        Some(libc::EMSGSIZE) => (Status::Unreachable, 3, 4),
+        Some(libc::EACCES | libc::EPERM) => (Status::Unreachable, 3, 13),
+        Some(libc::EADDRINUSE | libc::EADDRNOTAVAIL | libc::ENOBUFS | libc::ENOMEM) => {
+            (Status::Busy, 0, 0)
+        }
+        Some(_) => (Status::Unreachable, 0, 0),
+    }
+}
+
+/// The sockets of a split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitSocket {
+    /// The leg (MPTCP): [`LEG_CC`] and [`LEG_BUFFER`] it has as a leg.
+    Leg,
+    /// The device's connection (A) or the server's (B), in the relay's
+    /// namespace: autotuned buffers, the namespace's CUBIC.
+    Lan,
+}
+
+/// The options of a socket of a split (set when the split begins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitOpts {
+    /// `TCP_NODELAY` ([`NODELAY_ENV`]); else Nagle coalesces (measured
+    /// best).
+    pub nodelay: bool,
+    /// The keepalive: idle, interval (s), count. A split lives as long as
+    /// its connection: half an hour idle before the first probe, a quarter
+    /// of an hour of silence before it ends.
+    pub keepalive: (u32, u32, u32),
+    /// `TCP_USER_TIMEOUT` (ms; the leg's MPTCP socket refuses it).
+    pub user_timeout_ms: Option<u32>,
+    /// `SO_LINGER` {1, 0}: a socket the relay closes on an error (or that
+    /// a stopped relay leaves) resets its connection (MPTCP: a fast close),
+    /// never ends it as if complete; cleared at an orderly end.
+    pub linger0: bool,
+}
+
+/// The options of `socket` with `nodelay` ([`NODELAY_ENV`]).
+pub fn split_opts(socket: SplitSocket, nodelay: Nodelay) -> SplitOpts {
+    let keepalive = (1800, 60, 15);
+    match socket {
+        SplitSocket::Leg => SplitOpts {
+            nodelay: nodelay.msk,
+            keepalive,
+            user_timeout_ms: None,
+            linger0: true,
+        },
+        SplitSocket::Lan => SplitOpts {
+            nodelay: nodelay.lan,
+            keepalive,
+            user_timeout_ms: Some(15 * 60 * 1000),
+            linger0: true,
+        },
+    }
+}
+
 // --- Routing ------------------------------------------------------------------
 
 /// A routing rule of the relay (`proto` [`RT_PROTOCOL`], TCP only).
@@ -992,6 +1124,102 @@ mod tests {
             assert_eq!(Status::of(s).byte(), s);
         }
         assert_eq!(Status::of(4), Status::NotLocal);
+    }
+
+    #[test]
+    fn a_split_id_returns_its_count_in_the_reply() {
+        let id = split_id(0x6789_abcd, 7);
+        assert_eq!(id, 0x6789_abcd_0000_0007);
+        let r = Reply::new(Status::Refused, id);
+        assert_eq!(r.id_low, 7);
+        assert!(!r.ok_for(id));
+        assert!(Reply::new(Status::Ok, id).ok_for(id));
+        assert!(!Reply::new(Status::Ok, split_id(0x6789_abcd, 8)).ok_for(id));
+    }
+
+    #[test]
+    fn the_syn_comes_back_from_tcp_info() {
+        let mut b = [0u8; 104];
+        // SACK, timestamps, window scale; the peer's scale 7 (ours 9 in
+        // the high bits); MSS 1448 (1460 less the timestamps).
+        b[5] = TCPI_OPT_SACK | TCPI_OPT_TIMESTAMPS | TCPI_OPT_WSCALE;
+        b[6] = 0x97;
+        b[16..20].copy_from_slice(&1448u32.to_le_bytes());
+        assert_eq!(
+            syn_of_tcp_info(&b),
+            Some(Syn {
+                flags: SYN_SACK | SYN_TS | SYN_WS,
+                mss: 1460,
+                wscale: 7,
+            })
+        );
+        // No options: the MSS as it is, no scale.
+        b[5] = 0;
+        b[16..20].copy_from_slice(&1460u32.to_le_bytes());
+        assert_eq!(
+            syn_of_tcp_info(&b),
+            Some(Syn {
+                flags: 0,
+                mss: 1460,
+                wscale: 0,
+            })
+        );
+        b[5] = TCPI_OPT_ECN;
+        assert_eq!(syn_of_tcp_info(&b).map(|s| s.flags), Some(SYN_ECN));
+        assert_eq!(syn_of_tcp_info(&b[..19]), None);
+    }
+
+    #[test]
+    fn the_end_of_a_connect_becomes_the_status() {
+        assert_eq!(connect_status(None), (Status::Timeout, 0, 0));
+        assert_eq!(
+            connect_status(Some(libc::ETIMEDOUT)),
+            (Status::Timeout, 0, 0)
+        );
+        assert_eq!(
+            connect_status(Some(libc::ECONNREFUSED)),
+            (Status::Refused, 0, 0)
+        );
+        assert_eq!(
+            connect_status(Some(libc::EHOSTUNREACH)),
+            (Status::Unreachable, 3, 1)
+        );
+        assert_eq!(
+            connect_status(Some(libc::ENETUNREACH)),
+            (Status::Unreachable, 3, 0)
+        );
+        assert_eq!(
+            connect_status(Some(libc::EACCES)),
+            (Status::Unreachable, 3, 13)
+        );
+        assert_eq!(connect_status(Some(libc::EADDRINUSE)), (Status::Busy, 0, 0));
+        assert_eq!(connect_status(Some(libc::EIO)), (Status::Unreachable, 0, 0));
+    }
+
+    #[test]
+    fn nagle_coalesces_on_every_split_socket_unless_the_variable_says() {
+        let none = nodelay(None).unwrap();
+        let leg = split_opts(SplitSocket::Leg, none);
+        let lan = split_opts(SplitSocket::Lan, none);
+        // The default, as measured best: Nagle everywhere.
+        assert!(!leg.nodelay && !lan.nodelay);
+        // Every socket resets on an error, keeps alive the same way.
+        assert!(leg.linger0 && lan.linger0);
+        assert_eq!(leg.keepalive, (1800, 60, 15));
+        assert_eq!(lan.keepalive, leg.keepalive);
+        // The leg's MPTCP socket refuses a user timeout.
+        assert_eq!(leg.user_timeout_ms, None);
+        assert_eq!(lan.user_timeout_ms, Some(900_000));
+        for (value, msk, lan_nd) in [
+            ("msk", true, false),
+            ("lan", false, true),
+            ("all", true, true),
+            ("none", false, false),
+        ] {
+            let n = nodelay(Some(value)).unwrap();
+            assert_eq!(split_opts(SplitSocket::Leg, n).nodelay, msk, "{value}");
+            assert_eq!(split_opts(SplitSocket::Lan, n).nodelay, lan_nd, "{value}");
+        }
     }
 
     #[test]

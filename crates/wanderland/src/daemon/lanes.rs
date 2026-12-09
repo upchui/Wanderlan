@@ -594,6 +594,17 @@ impl Controller {
             .map(|l| (l.lane, l.name.clone()))
             .collect();
         devices.insert(0, spec.name.clone());
+        // A tunnel's ports on this box (the splits of its peer need them
+        // at the server's side).
+        let ports_of = |name: &str| {
+            let tunnel = desired.as_ref()?.tunnels.iter().find(|x| x.name == name)?;
+            let index = |n: &str| links.iter().find(|l| l.name == n).map(|l| l.index);
+            Some(crate::relay::TunnelPorts {
+                bridge: index(&tunnel.bridge)?,
+                vx: index(&tunnel.name)?,
+                vlans: tunnel.vlans.keys().copied().collect(),
+            })
+        };
         let peers = spec
             .lane_tunnels
             .iter()
@@ -601,6 +612,7 @@ impl Controller {
                 let site = cfg.network.site(t.peer)?;
                 let v6 = cfg.reach(site).is_ipv6();
                 Some(crate::relay::PeerInput {
+                    tunnel: ports_of(&t.tunnel),
                     inner: t.inner,
                     role: t.role,
                     lanes: t.lanes,
