@@ -34,12 +34,12 @@
 //!   for up to [`TAKE_PATIENCE`] at one whose joins may still come
 //!   (younger than [`SETTLE`]); else a fallback (below); else the young
 //!   one ([`pick`]).
-//! - A leg that lacks a lane [`SETTLE`] after its hello mostly lacks it
-//!   for long: the lane client's kernel dropped an announcement of the
-//!   peer's (`MPTcpExtAddAddrDrop`), and its path manager joins it only
-//!   when the announcer sends it again, `net.mptcp.add_addr_timeout`
-//!   later (120 s by default); or a lane's subflow ended. The pool keeps
-//!   such legs as fallbacks where it has room ([`plan`]): the legs with
+//! - A leg that lacks a lane [`SETTLE`] after its hello lacks it for
+//!   longer: the lane client's kernel dropped an announcement of the
+//!   peer's (`MPTcpExtAddAddrDrop`) and the announcer's resends (every
+//!   [`super::setup::ADD_ADDR_TIMEOUT`] s where the relay runs, at most
+//!   three) did not come through either; or a lane's subflow ended. The
+//!   pool keeps such legs as fallbacks where it has room ([`plan`]): the legs with
 //!   every lane leave room for those with the most lanes (none twice, none
 //!   on a lane the tunnel does not have); the others are closed (a fast
 //!   close, as every leg that goes). A split takes a fallback only where
