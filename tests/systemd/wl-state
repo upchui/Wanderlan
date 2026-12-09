@@ -4,7 +4,10 @@
 # fresh start), nothing of wanderlan gives none. Its links (also of older
 # versions), every clsact qdisc and tc filter, its programs on TCX links
 # and their pins (by interface name), nftables tables, rules and routes
-# (proto 87), records of values to put back, the API socket, the daemon.
+# (proto 87, and the lane relay's proto 88), the lane relay's MPTCP
+# endpoints, and the path manager's limits and resend time of
+# announcements where they are not those of the boot (wl-node-setup wrote
+# them down), records of values to put back, the API socket, the daemon.
 #   wl-state --bpf     the BPF programs and maps this host uses ("prog <id>",
 #                      "map <id>"): attached to its interfaces (filters and
 #                      TCX links), held by its wanderland processes, and the
@@ -82,9 +85,21 @@ nft list tables 2>/dev/null | grep wanderlan | sed 's/^table /nft /'
 for family in -4 -6; do
   ip "$family" rule show 2>/dev/null | grep -w 'proto 87' | sed "s/^/rule $family /"
   ip "$family" route show table all proto 87 2>/dev/null | sed "s/^/route $family /"
+  ip "$family" rule show 2>/dev/null | grep -w 'proto 88' | sed "s/^/relay rule $family /"
+  ip "$family" route show table all proto 88 2>/dev/null | sed "s/^/relay route $family /"
 done
+# (Without the ids, which the kernel counts on.)
+ip mptcp endpoint show 2>/dev/null | sed -E 's/ id [0-9]+//; s/^/relay mptcp endpoint /'
+boot=/run/wl-boot-mptcp
+if [ -r "$boot" ]; then
+  limits=$(ip mptcp limits show 2>/dev/null)
+  [ "$limits" = "$(sed -n 1p "$boot")" ] || echo "relay mptcp limits $limits (at boot: $(sed -n 1p "$boot"))"
+  timeout=$(cat /proc/sys/net/mptcp/add_addr_timeout 2>/dev/null)
+  [ "$timeout" = "$(sed -n 2p "$boot")" ] || echo "relay mptcp add_addr_timeout $timeout (at boot: $(sed -n 2p "$boot"))"
+fi
 for file in /run/wanderlan/wanderlan.sock /run/wanderlan/tcx-names /var/lib/wanderlan/breakout-sysctl /var/lib/wanderlan/rps-before \
-  /var/lib/wanderlan/tcp-congestion-before /var/lib/wanderlan/clsact; do
+  /var/lib/wanderlan/tcp-congestion-before /var/lib/wanderlan/clsact /var/lib/wanderlan/relay.json \
+  /var/lib/wanderlan/relay-destinations.json; do
   [ ! -e "$file" ] || echo "file $file"
 done
 pgrep -x wanderland >/dev/null && echo "process wanderland"

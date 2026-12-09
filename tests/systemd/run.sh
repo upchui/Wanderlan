@@ -72,21 +72,25 @@ expect_output() { # expect_output <what> <pattern> <output>
   if grep -q -- "$2" <<<"$3"; then pass "$1"; else fail "$1: $3"; fi
 }
 
-# perfmon_out <host> <CapEff|CapPrm>: CAP_PERFMON (38) is in that set of no
-# thread of the daemon (the unit does not grant it, and the daemon drops it
-# at its start, before any thread, should an override grant it). A thread
-# that ended between the listing and the read is skipped (the daemon has
-# short-lived threads for blocking calls); at least one must be read.
-perfmon_out() {
+# cap_out <host> <CapEff|CapPrm> <bit>: the capability <bit> is in that set
+# of no thread of the daemon: CAP_PERFMON (38; the unit does not grant it,
+# and the daemon drops it at its start, before any thread, should an
+# override grant it), CAP_SYS_ADMIN (21; the unit grants it for the lane
+# relay's network namespace, and every thread drops it right after, also
+# where the relay does not run). A thread that ended between the listing
+# and the read is skipped (the daemon has short-lived threads for blocking
+# calls); at least one must be read.
+cap_out() {
   x "$1" "pid=\$(systemctl show -p MainPID --value wanderland); [ \"\$pid\" -gt 0 ] || exit 1
     n=0
     for s in /proc/\$pid/task/*/status; do
       v=\$(sed -n 's/^$2:[[:space:]]*//p' \"\$s\" 2>/dev/null) && [ -n \"\$v\" ] || continue
-      [ \$(( 0x\$v >> 38 & 1 )) = 0 ] || exit 1
+      [ \$(( 0x\$v >> $3 & 1 )) = 0 ] || exit 1
       n=\$((n + 1))
     done
     [ \$n -gt 0 ]"
 }
+sys_admin_out() { cap_out "$1" CapEff 21 && cap_out "$1" CapPrm 21; }
 declare -A RESTARTS=([alpha]=0 [beta]=0)
 healthy() {
   local s
@@ -96,7 +100,8 @@ healthy() {
       test "$(x "$s" 'systemctl show -p NRestarts --value wanderland')" = "${RESTARTS[$s]}"
     check "$s: no internal error in the journal" \
       x "$s" "! journalctl -u wanderland -b --no-pager -o cat | grep -qE 'panicked|Internal error|internal error'"
-    check "$s: CAP_PERFMON in the effective set of no thread of the daemon" perfmon_out "$s" CapEff
+    check "$s: CAP_PERFMON in the effective set of no thread of the daemon" cap_out "$s" CapEff 38
+    check "$s: CAP_SYS_ADMIN in the effective and permitted sets of no thread of the daemon" sys_admin_out "$s"
   done
 }
 
@@ -113,6 +118,27 @@ join() { # join <host> <code>
   expect_output "$1 joined alpha's network" 'is part of the network' "$out"
 }
 ping_ok() { x c-alpha "ping -c 2 -i 0.2 -W 1 10.20.0.2"; }
+# The lane relay runs where its gates let it: x86_64, a kernel of 6.12 or
+# later with MPTCP on (all containers share the host's kernel). Elsewhere
+# (a CI runner's older kernel) its checks are skipped.
+relay_kernel() {
+  x alpha 'IFS=. read -r major minor _ < /proc/sys/kernel/osrelease; minor=${minor%%[!0-9]*}
+    [ "$(uname -m)" = x86_64 ] && [ "$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)" = 1 ] \
+      && { [ "$major" -gt 6 ] || { [ "$major" = 6 ] && [ "$minor" -ge 12 ]; }; }'
+}
+# relay_ready <box> <peer>: its lane relay splits toward the peer now.
+relay_ready() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] | select(.name == $p) | .relay.ready == true' >/dev/null; }
+# relay_left <box>: what of the lane relay is on the box (wl-state: its
+# rules, routes, MPTCP endpoints, limits and resend time other than at boot,
+# its record, its veths, its pins).
+relay_left() { x "$1" wl-state | grep -E '^(relay |link wlr|pin relay|file /var/lib/wanderlan/relay)'; }
+# with_lanes <box> <peer>: four WireGuard lanes on its tunnel to the peer,
+# where the lane relay runs (its checks need a tunnel with lanes).
+with_lanes() {
+  [ "$RELAY" = 1 ] || return 0
+  check "$1 sets four lanes for its tunnel to $2 (the lane relay splits there)" \
+    x "$1" "wanderlan settings lanes $2 4 --confirm"
+}
 # mode_of <box> <peer>: how its tunnel to the peer runs (nat, direct, wg).
 mode_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | if .encrypted then "wg" else .tunnel end'; }
 # The tunnel of a client that just joined is encrypted (the default of an
@@ -195,6 +221,7 @@ for s in alpha beta; do
 done
 
 begin "Boot: the package's service starts, unconfigured"
+if relay_kernel; then RELAY=1; else RELAY=0; fi
 for s in alpha beta; do
   wait_for 90 "$s booted" x "$s" "systemctl is-system-running | grep -qE '^(running|degraded)$'"
   wait_for 30 "$s: wanderland answers" x "$s" "wanderlan status --json"
@@ -203,7 +230,17 @@ for s in alpha beta; do
   # which the daemon never has.
   check "$s: the BPF programs get at the frames directly" \
     test "$(x "$s" "wanderlan status --json | jq -r .bpf_access.way")" = direct
-  check "$s: CAP_PERFMON not even permitted to any thread of the daemon" perfmon_out "$s" CapPrm
+  check "$s: CAP_PERFMON not even permitted to any thread of the daemon" cap_out "$s" CapPrm 38
+  check "$s: CAP_SYS_ADMIN (granted for the lane relay's namespace) dropped by every thread of the daemon" \
+    sys_admin_out "$s"
+  if [ "$RELAY" = 1 ]; then
+    check "$s: the lane relay runs under the hardened unit (its namespace with its settings, its programs)" \
+      x "$s" "journalctl -u wanderland -b --no-pager -o cat | grep -q 'Lane relay: on: '"
+    check "$s: without tunnels with lanes it changed nothing of the box (no rule, route, endpoint, limit, record, pin)" \
+      eval '[ -z "$(relay_left "$s")" ]'
+  else
+    echo "  info  $s: the kernel ($(x "$s" 'uname -rm')) is below the lane relay's gates: its checks are skipped"
+  fi
   # The kernel of the tests has TCX, the host a BPF file system of its own:
   # the unit made the directory of the pins, the daemon could pin there.
   check "$s: the BPF programs hang on TCX links (pinned in /sys/fs/bpf/wanderlan)" \
@@ -260,6 +297,24 @@ check "WireGuard under the hardened unit: the device of the network, a handshake
   eval 'x alpha "ip -d link show wlgx | grep -q wireguard" && [ "$(handshake_of alpha beta)" -lt 180 ] && [ "$(handshake_of beta alpha)" -lt 180 ]'
 healthy
 
+begin "The lane relay under the hardened unit"
+if [ "$RELAY" = 1 ]; then
+  with_lanes alpha beta
+  wait_for 120 "alpha: the lane relay splits toward beta (ready)" relay_ready alpha beta
+  wait_for 60 "beta: the lane relay splits toward alpha (ready)" relay_ready beta alpha
+  out=$(relay_left alpha)
+  echo "  info  what of the lane relay is on alpha:"
+  sed 's/^/          /' <<<"$out"
+  expect_output "alpha: its signal endpoints, rules and record are there (wl-state sees them)" \
+    'relay mptcp endpoint' "$out"
+  check "alpha: its rules by port (proto 88) and its record" \
+    eval 'grep -q "^relay rule -4 " <<<"$out" && grep -q "^file /var/lib/wanderlan/relay.json$" <<<"$out"'
+  wait_for 30 "VLAN 20: the clients reach each other with the relay on" ping_ok
+else
+  echo "  info  the kernel is below the lane relay's gates: skipped"
+fi
+healthy
+
 begin "A support bundle"
 out=$(x alpha "cd /root && wanderlan support -o /root/support.tar.gz" 2>&1)
 expect_output "wanderlan support writes the archive" 'Wrote /root/support.tar.gz' "$out"
@@ -299,8 +354,14 @@ check "alpha is unconfigured" test "$(state alpha)" = unconfigured
 check "no bridge and no tunnels are left" \
   x alpha "! ip link show br0 2>/dev/null && ! ip -o link show | grep -q ' vx'"
 check "no nftables table is left" x alpha "! nft list table bridge wanderlan 2>/dev/null"
-check "the state directory exists and is empty" \
+# (The lane relay takes its record and the rest out a few seconds after its
+# last network with lanes.)
+wait_for 30 "the state directory exists and is empty" \
   x alpha "[ -d /var/lib/wanderlan ] && [ -z \"\$(ls -A /var/lib/wanderlan)\" ]"
+if [ "$RELAY" = 1 ]; then
+  expect_none "alpha: nothing of the lane relay is left (rules, routes, endpoints, limits, resend time, veths, pins)" \
+    relay_left alpha
+fi
 check "the configuration files are the package templates" \
   x alpha "grep -q 'not configured yet' /etc/wanderlan/network.toml && ! grep -q '^self' /etc/wanderlan/local.toml"
 out=$(x alpha "wanderlan reset --yes" 2>&1)

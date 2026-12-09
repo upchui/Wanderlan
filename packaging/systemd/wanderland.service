@@ -14,9 +14,14 @@ Type=simple
 # `systemctl kill`); usually nothing.
 ExecStartPre=-+/usr/bin/wanderland --cleanup
 # The kernel modules only while wanderlan runs ("+": with full rights, the
-# daemon itself may not load modules; "-": not possible in a container).
-# sch_fq for the pacing of the tunnels, which nothing uses yet.
-ExecStartPre=-+/sbin/modprobe -a bridge vxlan veth sch_ingress cls_bpf nf_tables wireguard sch_fq
+# daemon itself may not load modules; "-": not possible in a container, and
+# a module the kernel does not have, or has built in, keeps neither the
+# others nor the start from coming). sch_fq for the pacing of the tunnels,
+# which nothing uses yet. For the lane relay: nft_reject_ipv4 (its join
+# guard resets a join it refuses; it drops without), inet_diag, tcp_diag
+# and mptcp_diag (the subflows of its legs for the status, and clearing
+# the sockets in TIME_WAIT at its lane ports).
+ExecStartPre=-+/sbin/modprobe -a bridge vxlan veth sch_ingress cls_bpf nf_tables wireguard sch_fq nft_reject_ipv4 inet_diag tcp_diag mptcp_diag
 # What the kernel has, seen with full rights (the daemon sees no
 # /lib/modules): for its warnings and its status.
 ExecStartPre=-+/bin/sh -c '/usr/bin/wanderlan kernel --json > /run/wanderlan/kernel.json'
@@ -40,7 +45,9 @@ ExecStopPost=-+/usr/bin/wanderland --cleanup
 Restart=always
 RestartSec=2s
 # Many peers and clients at once: more than the default 1024 descriptors.
-LimitNOFILE=8192
+# The lane relay raises its own limit up to the hard one (6 descriptors per
+# split connection).
+LimitNOFILE=8192:524288
 TimeoutStopSec=30s
 
 # Runs as root but with CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF as its only
@@ -54,12 +61,17 @@ TimeoutStopSec=30s
 # it takes. Where the kernel takes programs that read the frames directly
 # only with it (5.15 and early 6.1), they go through helpers instead (see
 # `wanderlan status`); the daemon drops it at its start, should an
-# override grant it.
+# override grant it. CAP_SYS_ADMIN only for the first moment of the daemon:
+# the lane relay makes its network namespace with it (and, as /proc/sys is
+# read-only here, a mount namespace with a proc of its own for that
+# namespace's settings), then every thread of the daemon drops it for good,
+# before any other thread is made; a daemon that cannot drop it does not
+# run.
 User=root
 Group=wanderlan
 UMask=0007
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_SYS_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_SYS_ADMIN
 LimitMEMLOCK=16M
 NoNewPrivileges=yes
 
@@ -103,7 +115,9 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6 AF_PACKET
-RestrictNamespaces=yes
+# The lane relay's network namespace, and the mount namespace of its
+# thread (see CAP_SYS_ADMIN above).
+RestrictNamespaces=net mnt
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
@@ -111,6 +125,8 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=bpf
+# The proc of the lane relay's namespace (see CAP_SYS_ADMIN above).
+SystemCallFilter=mount
 # The pacer waits for the programs that may still read a control before
 # it writes the next one (an RCU grace period).
 SystemCallFilter=membarrier
