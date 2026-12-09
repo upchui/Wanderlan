@@ -38,8 +38,8 @@ use tracing::warn;
 use wanderlan_core::relay::{REPLY_LEN, Reply};
 
 /// How long the device's side waits for the reply to a split header (the
-/// other box connects within 3 s).
-pub const REPLY_WAIT: Duration = Duration::from_secs(10);
+/// other box tries to connect for 10 s, [`super::split::CONNECT_WAIT`]).
+pub const REPLY_WAIT: Duration = Duration::from_secs(15);
 /// The events one `epoll_wait` takes at most.
 const EVENTS: usize = 64;
 /// The token of a worker's wake-up.

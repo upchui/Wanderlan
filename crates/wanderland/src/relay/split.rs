@@ -60,8 +60,15 @@ use super::leg::{self, Legs};
 use super::splice::{Counts, End, Engine, How, Job};
 use super::{NetInput, Settings, TunnelPorts, sock};
 
-/// How long B tries to reach the server.
-pub const CONNECT_WAIT: Duration = Duration::from_secs(3);
+/// How long B tries to reach the server. The device's connection is
+/// already accepted (A answered its SYN at once), so the device does not
+/// resend its SYN: B's resends must do. Linux resends a SYN after 1, 3 and
+/// 7 s; with 3 s, one lost SYN (or a server that answers late) reset a
+/// connection the device thought open. 10 s covers three resends, as a
+/// device's own connect would wait at least as long.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(10);
+// (A waits for B's reply longer than B tries to reach the server.)
+const _: () = assert!(CONNECT_WAIT.as_secs() < super::splice::REPLY_WAIT.as_secs());
 /// How long the entries of a flow stay after the end of its split.
 pub const LINGER: Duration = Duration::from_secs(60);
 /// How long they stay after a split that failed before its splicing.
