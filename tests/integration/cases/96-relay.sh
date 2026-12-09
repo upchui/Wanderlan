@@ -490,7 +490,6 @@ relay_noleg96() { # site2's relay status toward natc1: one lane, or no leg
 }
 wait_for 90 "site2: the tunnel to natc1 has one lane, nothing is relayed to it" relay_noleg96
 wait_eq 30 "site2: the relay of its tunnel to natc1 is not ready" false relay_st96 site2 natc1 '.ready'
-splits=$(relay_st96 site2 natc1 '.splits')
 relay_plain96() { # relay_plain96 <from client> <to address> <listening client> <port>
   x "$3" "rm -f /tmp/plain96.txt; (timeout 15 nc -l $4 > /tmp/plain96.txt) >/dev/null 2>&1 & sleep 1"
   x "$1" "echo plain96 | timeout 10 nc -N $2 $4" && sleep 1 && x "$3" "grep -q plain96 /tmp/plain96.txt"
@@ -498,7 +497,11 @@ relay_plain96() { # relay_plain96 <from client> <to address> <listening client> 
 wait_for 60 "VLAN 20: TCP from site2's client to natc1's passes (the relay on at site2 only)" \
   relay_plain96 c-site2 10.20.0.31 c-natc1 5292
 wait_for 30 "VLAN 20: and from natc1's client to site2's" relay_plain96 c-natc1 10.20.0.2 c-site2 5293
-check "site2: it split none of them" test "$(relay_st96 site2 natc1 '.splits')" = "$splits"
+# (By its log, which names every split at debug: its status of the tunnel
+# reads "one lane" with no counts once its lanes to natc1 are gone, which
+# may be only now.)
+check "site2: it split none of them" \
+  test "$(relay_count96 site2 'Lane relay: .*:529[23] \(VLAN 20\)')" = 0
 x site2 "wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 60 "site2: no MPTCP endpoints" 0 eval "x site2 'ip mptcp endpoint show | grep -c . || true'"
