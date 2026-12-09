@@ -1051,11 +1051,8 @@ impl Controller {
         if config::fingerprint(&confirmed.network) != config::fingerprint(&w.base) {
             match rebase(&w.base, &w.cfg, &confirmed.network) {
                 Ok(cfg) => {
-                    let from = w
-                        .newer
-                        .map_or_else(String::new, |(p, _)| format!(" from \"{}\"", label(&w, p)));
                     self.events.info(format!(
-                        "A local change made from revision {} goes onto revision {}{from}, which came meanwhile",
+                        "A local change made from revision {} goes onto revision {}, which came meanwhile",
                         w.base.revision, confirmed.network.revision
                     ));
                     w.cfg = cfg;
@@ -1093,13 +1090,14 @@ impl Controller {
                     let _ = w.reply.send(Err(too_late(what)));
                     return;
                 }
-                let news = w.newer != Some((peer, revision));
-                if news {
+                // Said once (another peer with the same network may be
+                // waited for next, once a fetch from the first failed).
+                if w.newer.is_none() {
                     self.events.info(format!(
                         "A local change waits for the newer network configuration of \"{name}\" (revision {revision}); it goes onto it once it is here"
                     ));
-                    w.newer = Some((peer, revision));
                 }
+                let news = w.newer.replace((peer, revision)) != Some((peer, revision));
                 self.waiting_apply = Some(w);
                 // Fetched now, not with the next round.
                 if news {
