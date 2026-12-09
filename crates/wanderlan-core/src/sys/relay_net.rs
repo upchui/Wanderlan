@@ -12,7 +12,7 @@
 //! * Its settings ([`SYSCTLS`]): no forwarding, no reverse path filtering,
 //!   no SYN cookies and no TIME-WAIT, path MTU probing, CUBIC, no IPv6.
 //!   All of them, or no namespace: only those of IPv6 may be missing (a
-//!   kernel without IPv6). Where `/proc/sys` is read-only (the unit's
+//!   kernel without IPv6), and CUBIC (where the host does not allow it). Where `/proc/sys` is read-only (the unit's
 //!   `ProtectKernelTunables=yes`, a container), the thread mounts a `proc`
 //!   of its own in a mount namespace of its own.
 //! * One veth pair per network VLAN ([`add_veth`]): `wlr<k>` in the box's
@@ -70,8 +70,7 @@ pub struct RelayNs {
     jobs: Mutex<mpsc::Sender<Job>>,
     /// The namespace (`/proc/thread-self/ns/net` of the thread).
     ns: OwnedFd,
-    /// The settings that are not there (those of IPv6 on a kernel
-    /// without it).
+    /// The settings that are not made and may be missing ([`may_miss`]).
     notes: Vec<String>,
 }
 
@@ -129,8 +128,8 @@ impl RelayNs {
         self.ns.as_fd()
     }
 
-    /// The settings that are not there ([`SYSCTLS`] of IPv6 on a kernel
-    /// without it).
+    /// The settings ([`SYSCTLS`]) that are not made and may be missing
+    /// ([`may_miss`]), with why.
     pub fn notes(&self) -> &[String] {
         &self.notes
     }
@@ -211,9 +210,13 @@ fn sysctls() -> (Vec<String>, Vec<String>) {
 }
 
 /// A setting that may be missing: one of IPv6 that is not there (a kernel
-/// without IPv6, `ipv6.disable=1`: the namespace has none either).
+/// without IPv6, `ipv6.disable=1`: the namespace has none either), and
+/// the congestion control, a preference only (a namespace of its own may
+/// take only one of `tcp_allowed_congestion_control`; without it the
+/// namespace's connections take the box's default).
 fn may_miss(name: &str, e: &io::Error) -> bool {
-    name.starts_with("net/ipv6/") && e.kind() == io::ErrorKind::NotFound
+    (name.starts_with("net/ipv6/") && e.kind() == io::ErrorKind::NotFound)
+        || name == "net/ipv4/tcp_congestion_control"
 }
 
 /// A mount namespace of this thread's own, with a new `proc` on `/proc`
