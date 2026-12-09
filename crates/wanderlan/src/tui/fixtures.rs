@@ -153,6 +153,7 @@ fn peer(name: &str, address: &str) -> PeerStatus {
         encrypted: false,
         wireguard: None,
         storm_drops: Vec::new(),
+        relay: None,
         tunnel_reason: "direct: the servers reach each other".into(),
         tunnel_setting: wanderlan_core::config::TunnelPin::Auto,
         vni: Some(0x12_3456),

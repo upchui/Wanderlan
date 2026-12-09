@@ -1,29 +1,31 @@
-//! The lane relay, an experiment ([`relay::ENV`], off unless set to 1 on
-//! both boxes of a tunnel; read at the start): a device's TCP connection
-//! through a tunnel with lanes rides, between the two boxes, one MPTCP
-//! connection (a leg) with one subflow on each lane, and the kernel spreads
-//! it over the lanes. This is its first stage, the legs themselves:
-//! - the checks at the start ([`start`]): an x86_64 box, a kernel of 6.12
-//!   or later, MPTCP on (`net.mptcp.enabled`), its sockets and its path
-//!   manager there, no MPTCP endpoints of another;
-//! - what the kernel needs ([`setup`]): the path manager's signal
-//!   endpoints at the inner address and the ports of the lanes and its
-//!   limits, the rules by TCP port and the lane tables
-//!   ([`relay::rules`], [`relay::routes`]), the guards in `ip wanderlan`
-//!   ([`relay::nft_script`]): only the lane client's joins survive, one
-//!   subflow per lane;
-//! - the legs ([`leg`]): the listener at the inner address and port
-//!   [`relay::PORT_FIRST`], which takes the relay's peers only and answers
-//!   their hello, and a pool of warm legs to every peer that answered its
-//!   own ([`relay::pool`]); a peer with one is ready ([`Relay::ready`]).
+//! The lane relay, experiment v0: one TCP connection of a device through
+//! an encrypted tunnel with lanes uses all of its WireGuard lanes.
 //!
-//! The second stage, the interception ([`intercept`]): the relay's network
-//! namespace, made at the very start of the daemon (it needs
-//! `CAP_SYS_ADMIN` once), a veth pair per network VLAN into it, and the
-//! programs that split a device's new TCP connection into it (the
-//! tunnel's B1 and B2, the veths' B3 and B4,
-//! [`wanderlan_core::sys::relay_hook`]). A box runs it with a drop-in of
-//! the service (`systemctl edit wanderland`):
+//! What it does. The box on the device's side (A) ends the device's
+//! connection at once (B1 on the tunnel's VXLAN port diverts the SYN into
+//! the relay's network namespace, whose listener answers it), carries it as
+//! one MPTCP connection (a *leg*, one subflow per lane, routed by port) to
+//! the box on the server's side (B), which connects on to the server with
+//! the device's address and port. B answers A with a status before any
+//! byte of the server; anything but OK resets the device's connection.
+//! The payload stays in the kernel: socket → pipe → socket with
+//! `splice(2)` ([`splice`]), never a `read` or `write` of it.
+//!
+//! The parts: the checks and the switch ([`start`]); the path manager's
+//! endpoints and limits, the rules by port, the lane tables (each lane's
+//! route follows the lanes that take flows: a lane that goes down rides
+//! the next live one), the guards ([`setup`]); the legs, their listener and
+//! a pool of warm legs per peer ([`leg`]); the namespace, its veths and the
+//! programs B1 to B4 ([`intercept`]); the splits ([`split`]); the subflows
+//! for the status ([`subflows`]). `wanderlan status` shows per encrypted
+//! tunnel whether the relay is on and ready, the splits now and since the
+//! start, the bytes each way and the subflows per lane ([`Relay::status`]).
+//! Start and stop go to the log at info, each split at debug
+//! (`RUST_LOG=info,wanderland::relay=debug`).
+//!
+//! The environment of the daemon, on both boxes of a tunnel (a drop-in of
+//! the service, `systemctl edit wanderland`; the namespace needs
+//! `CAP_SYS_ADMIN` once at the start):
 //!
 //! ```text
 //! [Service]
@@ -34,22 +36,28 @@
 //! ProtectKernelTunables=no
 //! ```
 //!
-//! The third stage, the splits ([`split`]): the device's connection that
-//! the listener of its VLAN took (box A) rides a warm leg (or a new one)
-//! to the other box (B), which connects on to the server as the device;
-//! the splice workers ([`splice`]) join each connection with its leg,
-//! the payload never leaves the kernel. B's answer comes before the
-//! server's bytes; anything but OK resets the device's connection.
-//! Settings for comparisons: [`relay::NODELAY_ENV`] (Nagle on every
-//! socket by default), [`relay::PIPE_ENV`] (1 MiB), [`relay::POOL_ENV`]
-//! (2 warm legs per peer). A restart of the daemon resets the splits.
+//! | Variable | Value |
+//! |---|---|
+//! | `WANDERLAN_LANE_RELAY` | `1` on; unset or `0`: nothing of it is made (no maps, programs, namespace, endpoints, rules, guards) |
+//! | `WANDERLAN_LANE_RELAY_NODELAY` | `none` (default: Nagle on every relay socket, measured best), `msk`, `lan`, `all` |
+//! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
+//! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
+//! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
 //!
-//! One network of the box relays (the first with lanes): the path
-//! manager's endpoints are the box's, every MPTCP connection announces
-//! them. The lanes tick of that network feeds it ([`Relay::feed`]); a task
-//! applies it every [`TICK`]. A stop removes what the relay added
-//! ([`Relay::stop`]); the cleanup after a run does where its record is
-//! ([`cleanup`]). Unset: nothing is made, nothing is read.
+//! Gates: x86_64, a kernel of 6.12 or later, `net.mptcp.enabled = 1`, the
+//! path manager answers with no endpoints of another, the programs load;
+//! the peer answers the hello of a leg (a box without the relay, or of an
+//! older version, never does: nothing is split toward it). Only one
+//! network of a box relays (the first with lanes).
+//!
+//! Not done yet: the per-subflow pacing (`sock_ops`, the latency lever);
+//! keeping the splits over a restart of the daemon (a restart resets them;
+//! it leaves nothing of the relay behind: the stop removes everything;
+//! what a killed run left, `--cleanup` removes, which the unit runs before
+//! every start and after every stop, and so does the next start with the
+//! variable); IPv6 (the leg and the devices' side are IPv4); ICMP of a
+//! split flow (not diverted); Pi and vendor kernels (the gates switch it
+//! off there); a setting per tunnel, the terminal UI, the docs.
 
 mod intercept;
 pub mod leg;
@@ -57,17 +65,19 @@ mod setup;
 mod sock;
 mod splice;
 mod split;
+mod subflows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
+use wanderlan_core::api::RelayStatus;
 use wanderlan_core::lanes::Role;
 use wanderlan_core::relay::{self, Nodelay};
 use wanderlan_core::sys::netlink::Netlink;
@@ -218,6 +228,44 @@ struct Inner {
     /// How often the peers with B1 changed: a network whose tunnels have
     /// lanes reconciles when it sees a new count.
     hooks: AtomicU64,
+    /// What the status shows, as the last tick left it.
+    view: Mutex<View>,
+}
+
+/// What the status of the relay shows, as the last tick left it.
+#[derive(Debug, Default)]
+struct View {
+    /// The network it serves, and the lanes of each of its peers.
+    network: Option<String>,
+    lanes: BTreeMap<Ipv4Addr, u8>,
+    /// The peers whose tunnels split into it, and those ready now.
+    hooked: BTreeSet<Ipv4Addr>,
+    ready: BTreeSet<Ipv4Addr>,
+    /// The subflows of the legs.
+    subflows: subflows::Tally,
+    /// Why they are not read (logged once until they are).
+    subflows_told: Option<String>,
+}
+
+/// Why the relay the environment asks for does not run (the status says it
+/// for every encrypted tunnel).
+static REFUSED: OnceLock<String> = OnceLock::new();
+
+/// The status of the relay for a tunnel to a peer of `network` (`None`:
+/// the daemon's environment does not ask for the relay); `inner`: the
+/// peer's inner address where the tunnel has lanes.
+pub fn status(
+    relay: Option<&Relay>,
+    network: &str,
+    inner: Option<Ipv4Addr>,
+) -> Option<RelayStatus> {
+    match relay {
+        Some(r) => Some(r.status(network, inner)),
+        None => REFUSED.get().map(|why| RelayStatus {
+            why: Some(why.clone()),
+            ..RelayStatus::default()
+        }),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -318,6 +366,7 @@ impl Relay {
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
         }
+        let mut peers = (BTreeSet::new(), BTreeSet::new());
         if let Some(i) = intercept.as_mut() {
             let legs = &self.inner.legs;
             if i.tick(&self.inner.net, input.as_ref(), |p| legs.ready(p))
@@ -325,10 +374,104 @@ impl Relay {
             {
                 self.inner.hooks.fetch_add(1, Ordering::SeqCst);
             }
+            peers = i.peers();
         }
         drop(intercept);
         if let Some(s) = &self.inner.splitter {
             s.tick(input.as_ref());
+        }
+        self.observe(input.as_ref(), peers);
+    }
+
+    /// What the status shows after a tick: the network, the peers, the
+    /// subflows of the legs (a sample of the kernel's).
+    fn observe(
+        &self,
+        input: Option<&NetInput>,
+        (hooked, ready): (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>),
+    ) {
+        let sample = input.map(|i| subflows::dump(i.own));
+        let network = self.inputs().claim.clone();
+        let mut v = self.view();
+        v.network = network;
+        v.lanes = input
+            .map(|i| i.peers.iter().map(|p| (p.inner, p.lanes)).collect())
+            .unwrap_or_default();
+        v.hooked = hooked;
+        v.ready = ready;
+        match sample {
+            Some(Ok(sample)) => {
+                if v.subflows_told.take().is_some() {
+                    debug!("Lane relay: the subflows of its legs are read again");
+                }
+                v.subflows.update(&sample);
+            }
+            Some(Err(e)) => {
+                let why = e.to_string();
+                if v.subflows_told.as_ref() != Some(&why) {
+                    warn!("Lane relay: the subflows of its legs are not read: {why}");
+                    v.subflows_told = Some(why);
+                }
+            }
+            None => v.subflows.update(&[]),
+        }
+    }
+
+    fn view(&self) -> std::sync::MutexGuard<'_, View> {
+        self.inner
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The status of the relay for a tunnel to a peer of `network`
+    /// (`inner`: the peer's inner address where the tunnel has lanes).
+    pub fn status(&self, network: &str, inner: Option<Ipv4Addr>) -> RelayStatus {
+        let v = self.view();
+        let off = |why: String| RelayStatus {
+            why: Some(why),
+            ..RelayStatus::default()
+        };
+        match v.network.as_deref() {
+            Some(n) if n == network => {}
+            Some(n) => return off(format!("the relay serves network \"{n}\" of this box")),
+            None => return off("no tunnel of the box has lanes".into()),
+        }
+        let Some((peer, lanes)) = inner.and_then(|p| Some((p, *v.lanes.get(&p)?))) else {
+            return off("the tunnel has one lane".into());
+        };
+        let on = v.hooked.contains(&peer);
+        let ready = v.ready.contains(&peer);
+        let (warm, failed) = self.inner.legs.pool_of(peer);
+        let why = if ready {
+            None
+        } else if self.inner.splitter.is_none() {
+            Some("this box does not split (see its log)".to_string())
+        } else {
+            Some(match failed {
+                Some(f) => format!("no leg to the peer: {f}"),
+                None if warm == 0 => "no warm leg to the peer yet".to_string(),
+                None if !on => "the tunnel's programs do not split yet".to_string(),
+                None => "not ready yet".to_string(),
+            })
+        };
+        let count = self
+            .inner
+            .splitter
+            .as_ref()
+            .map(|s| s.count(peer))
+            .unwrap_or_default();
+        RelayStatus {
+            on,
+            ready,
+            why,
+            active: count.active,
+            splits: count.begun,
+            failed: count.failed,
+            tx_bytes: count.out,
+            rx_bytes: count.back,
+            warm: u64::try_from(warm).unwrap_or(u64::MAX),
+            lanes: v.subflows.lanes(peer, lanes),
         }
     }
 
@@ -371,6 +514,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         Ok(false) => return None,
         Err(e) => {
             error!("{e}; the lane relay does not run");
+            let _ = REFUSED.set(e);
             return None;
         }
     }
@@ -378,6 +522,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         Ok(s) => s,
         Err(e) => {
             error!("{e}; the lane relay does not run");
+            let _ = REFUSED.set(e);
             return None;
         }
     };
@@ -386,6 +531,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     setup::cleanup(net, &record).await;
     if let Err(e) = gates(net).await {
         error!("{env}=1: {e}; the lane relay does not run");
+        let _ = REFUSED.set(e);
         return None;
     }
     relay::set_on();
@@ -402,7 +548,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             .map_err(|e| error!("{env}=1: no splits ({e}); nothing is split"))
             .ok()
     });
-    warn!(
+    info!(
         "{env}: an experiment: TCP through the tunnels with lanes may ride one MPTCP connection over all lanes (legs at port {} of the inner address, lanes at {}-{}; Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
         relay::PORT_FIRST,
         relay::PORTS[1],
@@ -428,6 +574,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             stopped: AtomicBool::new(false),
             intercept: tokio::sync::Mutex::new(intercept),
             hooks: AtomicU64::new(0),
+            view: Mutex::default(),
         }),
     })
 }

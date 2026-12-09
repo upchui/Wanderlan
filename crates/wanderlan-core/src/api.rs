@@ -1175,6 +1175,10 @@ pub struct PeerStatus {
     /// beyond the limits (`storm`), per VLAN with any; sorted by VLAN.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storm_drops: Vec<StormDrops>,
+    /// The lane relay of the tunnel (an experiment), where the daemon's
+    /// environment asks for it and the tunnel is encrypted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayStatus>,
 }
 
 /// The peer of an encrypted tunnel in the WireGuard device of its network.
@@ -1503,6 +1507,111 @@ impl LaneStatus {
             out.push_str(&format!(", {} new ports", self.rerolls));
         }
         out
+    }
+}
+
+/// The lane relay of an encrypted tunnel (an experiment,
+/// `WANDERLAN_LANE_RELAY=1` on both boxes, [`crate::relay`]): whether a
+/// device's TCP connection through the tunnel rides one MPTCP connection
+/// over all lanes, and what it carried. Only from a daemon whose
+/// environment asks for the relay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayStatus {
+    /// The relay serves the tunnel: its programs split the devices' new
+    /// TCP connections into it (the peer answered a leg once).
+    pub on: bool,
+    /// The peer is ready now: a warm leg to it answered its hello, new
+    /// connections are split.
+    pub ready: bool,
+    /// Why it is off or not ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The splits that run now (of devices here and there).
+    #[serde(default)]
+    pub active: u64,
+    /// The splits since the daemon started (running and ended), and those
+    /// of them that failed (the other box refused or did not answer, no
+    /// leg): the device's connection was reset.
+    #[serde(default)]
+    pub splits: u64,
+    #[serde(default)]
+    pub failed: u64,
+    /// The bytes the splits carried from this box's LAN to the peer and
+    /// back (payload, since the daemon started).
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    /// The warm legs to the peer now (waiting for a split).
+    #[serde(default)]
+    pub warm: u64,
+    /// The subflows of the relay's MPTCP connections with the peer, per
+    /// lane (by the port of the lane, 0 the first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<RelayLaneStatus>,
+}
+
+/// The subflows of one lane of the lane relay ([`RelayStatus`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayLaneStatus {
+    pub lane: u8,
+    /// The subflows on it now (each leg has one per lane).
+    pub subflows: u64,
+    /// The bytes these subflows sent (acknowledged) and received, as
+    /// sampled every second (the splits that ended took theirs along).
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub rx_bytes: u64,
+}
+
+impl RelayStatus {
+    /// In words: "on, ready; 1 split now, 7 since the start (1 failed);
+    /// 64.0 MB to the peer, 1.2 MB from it; 2 warm legs".
+    pub fn text(&self) -> String {
+        let mut out = match (self.on, self.ready) {
+            (true, true) => "on, ready".to_string(),
+            (true, false) => "on, not ready".to_string(),
+            (false, _) => "off".to_string(),
+        };
+        if let Some(why) = &self.why {
+            out.push_str(&format!(" ({why})"));
+        }
+        if !self.on && self.splits == 0 {
+            return out;
+        }
+        out.push_str(&format!(
+            "; {} split{} now, {} since the start",
+            self.active,
+            if self.active == 1 { "" } else { "s" },
+            self.splits
+        ));
+        if self.failed > 0 {
+            out.push_str(&format!(" ({} failed)", self.failed));
+        }
+        out.push_str(&format!(
+            "; {} to the peer, {} from it; {} warm leg{}",
+            bytes_text(self.tx_bytes),
+            bytes_text(self.rx_bytes),
+            self.warm,
+            if self.warm == 1 { "" } else { "s" }
+        ));
+        out
+    }
+}
+
+impl RelayLaneStatus {
+    /// In words: "lane 1: 2 subflows, 19.0 MB out, 400.0 KB in" (of the
+    /// subflows open now).
+    pub fn text(&self) -> String {
+        format!(
+            "lane {}: {} subflow{}, {} out, {} in",
+            self.lane,
+            self.subflows,
+            if self.subflows == 1 { "" } else { "s" },
+            bytes_text(self.tx_bytes),
+            bytes_text(self.rx_bytes)
+        )
     }
 }
 
@@ -3493,5 +3602,46 @@ mod tests {
                 "\"hq\" has no WireGuard, its kernel lacks it: the encrypted tunnel stays down there (`wanderlan kernel` on \"hq\" says what is missing)"
             )
         );
+    }
+
+    #[test]
+    fn the_relay_of_a_tunnel_in_words() {
+        let off = RelayStatus {
+            why: Some("the tunnel has one lane".into()),
+            ..RelayStatus::default()
+        };
+        assert_eq!(off.text(), "off (the tunnel has one lane)");
+        let on = RelayStatus {
+            on: true,
+            ready: true,
+            active: 1,
+            splits: 7,
+            failed: 1,
+            tx_bytes: 64_000_000,
+            rx_bytes: 1_200_000,
+            warm: 2,
+            ..RelayStatus::default()
+        };
+        assert_eq!(
+            on.text(),
+            "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs"
+        );
+        let waiting = RelayStatus {
+            on: true,
+            why: Some("no warm leg".into()),
+            warm: 1,
+            ..RelayStatus::default()
+        };
+        assert_eq!(
+            waiting.text(),
+            "on, not ready (no warm leg); 0 splits now, 0 since the start; 0 B to the peer, 0 B from it; 1 warm leg"
+        );
+        let lane = RelayLaneStatus {
+            lane: 1,
+            subflows: 2,
+            tx_bytes: 19_000_000,
+            rx_bytes: 400_000,
+        };
+        assert_eq!(lane.text(), "lane 1: 2 subflows, 19.0 MB out, 400.0 KB in");
     }
 }

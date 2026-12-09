@@ -22,7 +22,9 @@
 //!   connected, a server behind another tunnel takes that tunnel unsplit.
 //! - The end: the entries of a flow stay [`LINGER`] after its end (late
 //!   segments), then go where no other split holds them and nobody wrote
-//!   them anew; the end goes to the log, one line per split.
+//!   them anew; the end goes to the log at debug, one line per split.
+//! - The status ([`Splitter::count`]): per peer the splits that run, those
+//!   since the start and those that failed, and the bytes each way.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -47,7 +49,7 @@ use wanderlan_core::sys::relay_net::{self, RelayNs};
 
 use super::intercept::{Intercept, Shared};
 use super::leg::{self, Legs};
-use super::splice::{End, Engine, How, Job};
+use super::splice::{Counts, End, Engine, How, Job};
 use super::{NetInput, Settings, TunnelPorts, sock};
 
 /// How long B tries to reach the server.
@@ -83,6 +85,8 @@ struct Ctx {
     div: (DivKey, u64),
     inj: (InjKey, u64),
     began: Instant,
+    /// What it moved so far (its worker counts).
+    counts: Arc<Counts>,
 }
 
 impl Ctx {
@@ -101,6 +105,19 @@ impl Ctx {
             self.shown, self.device, self.server, self.vlan
         )
     }
+}
+
+/// What the splits of one peer did since the start (the status).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Count {
+    /// The splits that run now.
+    pub active: u64,
+    /// Those begun since the start, and those of them that failed.
+    pub begun: u64,
+    pub failed: u64,
+    /// The bytes from this box's LAN into the legs, and back.
+    pub out: u64,
+    pub back: u64,
 }
 
 /// What the splits know of the network the relay serves.
@@ -128,6 +145,8 @@ pub struct Splitter {
     engine: Engine,
     view: Mutex<View>,
     splits: Mutex<HashMap<u64, Ctx>>,
+    /// Per peer: the splits begun and failed, the bytes of those ended.
+    counted: Mutex<BTreeMap<Ipv4Addr, Count>>,
     accepts: Mutex<BTreeMap<(u32, u16), Accept>>,
     generation: u32,
     count: AtomicU32,
@@ -171,6 +190,7 @@ impl Splitter {
             engine,
             view: Mutex::default(),
             splits: Mutex::default(),
+            counted: Mutex::default(),
             accepts: Mutex::default(),
             generation,
             count: AtomicU32::new(0),
@@ -249,6 +269,22 @@ impl Splitter {
             a.task.abort();
         }
         self.engine.stop();
+    }
+
+    /// What the splits of `peer` did: those ended and those that run.
+    pub fn count(&self, peer: Ipv4Addr) -> Count {
+        let mut c = lock(&self.counted).get(&peer).copied().unwrap_or_default();
+        for ctx in lock(&self.splits).values().filter(|c| c.peer == peer) {
+            c.active += 1;
+            c.out += ctx.counts.out.load(Ordering::Relaxed);
+            c.back += ctx.counts.back.load(Ordering::Relaxed);
+        }
+        c
+    }
+
+    /// Counts for `peer`.
+    fn counted(&self, peer: Ipv4Addr, f: impl FnOnce(&mut Count)) {
+        f(lock(&self.counted).entry(peer).or_default());
     }
 
     fn next_id(&self) -> u64 {
@@ -334,7 +370,9 @@ impl Splitter {
             div: (div_key, div.t),
             inj: (inj_key, inj.t),
             began: Instant::now(),
+            counts: Arc::default(),
         };
+        self.counted(ctx.peer, |c| c.begun += 1);
         let id = ctx.shown;
         let Some(own) = lock(&self.view).own else {
             self.fail(&ctx, "the relay serves no network now");
@@ -430,6 +468,7 @@ impl Splitter {
                 lan: OwnedFd::from(conn),
                 leg,
                 reply_of: Some(id),
+                counts: Arc::default(),
             },
         );
     }
@@ -443,18 +482,21 @@ impl Splitter {
             "split {:x} {device} → {server} (VLAN {vlan}) for {peer}",
             header.split_id
         );
+        self.counted(peer, |c| c.begun += 1);
         let tunnel = lock(&self.view).tunnels.get(&peer).cloned().flatten();
         let Some(tunnel) = tunnel.filter(|t| t.vlans.contains(&vlan)) else {
-            info!("Lane relay: {what} refused: its tunnel does not carry the VLAN here");
+            debug!("Lane relay: {what} refused: its tunnel does not carry the VLAN here");
+            self.counted(peer, |c| c.failed += 1);
             refuse(stream, Reply::new(Status::Policy, header.split_id));
             return;
         };
         let veth = self.shared.veth(tunnel.bridge, vlan);
         let hooked = relay::hooked().is_some_and(|h| h.contains(&peer));
         let Some(veth) = veth.filter(|_| hooked) else {
-            info!(
+            debug!(
                 "Lane relay: {what} refused: not ready for it (no veth, or the tunnel's programs are not yet there)"
             );
+            self.counted(peer, |c| c.failed += 1);
             refuse(stream, Reply::new(Status::Busy, header.split_id));
             return;
         };
@@ -490,7 +532,8 @@ impl Splitter {
             t,
         };
         if let Err(e) = self.maps.add_flow((&div_key, &div), (&inj_key, &inj)) {
-            info!("Lane relay: {what} refused: its entries: {e}");
+            debug!("Lane relay: {what} refused: its entries: {e}");
+            self.counted(peer, |c| c.failed += 1);
             refuse(stream, Reply::new(Status::Busy, header.split_id));
             return;
         }
@@ -505,6 +548,7 @@ impl Splitter {
             div: (div_key, t),
             inj: (inj_key, t),
             began: Instant::now(),
+            counts: Arc::default(),
         };
         let onward = match relay_net::onward_socket(self.ns, veth.k, device) {
             Ok(fd) => fd,
@@ -534,7 +578,8 @@ impl Splitter {
         };
         let Ok(Ok(conn)) = connected else {
             self.forget(&ctx);
-            info!(
+            self.counted(peer, |c| c.failed += 1);
+            debug!(
                 "Lane relay: {what}: {} ({})",
                 status.as_str(),
                 match connected {
@@ -582,13 +627,15 @@ impl Splitter {
                 lan,
                 leg,
                 reply_of: None,
+                counts: Arc::default(),
             },
         );
     }
 
     /// Hands a split to the workers.
-    fn run(&self, ctx: Ctx, job: Job) {
+    fn run(&self, ctx: Ctx, mut job: Job) {
         let id = job.id;
+        job.counts = ctx.counts.clone();
         debug!("Lane relay: {} begins", ctx.name());
         lock(&self.splits).insert(id, ctx);
         if let Err(job) = self.engine.add(job) {
@@ -618,7 +665,14 @@ impl Splitter {
             }
             How::Stopped => "reset (the relay stopped)".to_string(),
         };
-        info!(
+        self.counted(ctx.peer, |c| {
+            c.out += end.out;
+            c.back += end.back;
+            if matches!(end.how, How::Refused(_) | How::NoReply(_)) {
+                c.failed += 1;
+            }
+        });
+        debug!(
             "Lane relay: {} {how}: {} to the server, {} to the device, {:.1} s",
             ctx.name(),
             bytes(up),
@@ -637,7 +691,8 @@ impl Splitter {
 
     /// A split that failed before its splicing: said, its entries gone.
     fn fail(&self, ctx: &Ctx, why: &str) {
-        info!("Lane relay: {} failed: {why}", ctx.name());
+        debug!("Lane relay: {} failed: {why}", ctx.name());
+        self.counted(ctx.peer, |c| c.failed += 1);
         self.forget(ctx);
     }
 

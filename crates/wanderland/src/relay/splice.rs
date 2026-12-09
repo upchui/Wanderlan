@@ -23,7 +23,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,16 @@ pub struct Job {
     /// At the device's side: the split id whose reply comes first on the
     /// leg ([`REPLY_LEN`] bytes, read before the leg's way starts).
     pub reply_of: Option<u64>,
+    /// What it moved so far (the worker counts, the status reads).
+    pub counts: Arc<Counts>,
+}
+
+/// The bytes a split moved so far: from the LAN to the leg (`out`) and
+/// back. Written by its worker after each of its events (not per packet).
+#[derive(Debug, Default)]
+pub struct Counts {
+    pub out: AtomicU64,
+    pub back: AtomicU64,
 }
 
 /// How a split ended.
@@ -251,12 +261,22 @@ struct Split {
     /// Leg → LAN.
     back: Way,
     wait: Option<Wait>,
+    counts: Arc<Counts>,
 }
 
 impl Split {
     /// Moves what it can (`error`: an event of the LAN's socket, `Some(false)`,
     /// or the leg's, `Some(true)`, had an error): how it ended, if it did.
+    /// What it moved is counted ([`Counts`]).
     fn step(&mut self, error: Option<bool>) -> Option<How> {
+        let how = self.moves(error);
+        self.counts.out.store(self.out.bytes, Ordering::Relaxed);
+        self.counts.back.store(self.back.bytes, Ordering::Relaxed);
+        how
+    }
+
+    /// See [`Self::step`].
+    fn moves(&mut self, error: Option<bool>) -> Option<How> {
         let (lan, leg) = (self.lan.as_raw_fd(), self.leg.as_raw_fd());
         // (A socket whose way in already ended would show its reset only
         // at the next write.)
@@ -404,6 +424,7 @@ impl Loop {
                 got: 0,
                 until: Instant::now() + REPLY_WAIT,
             }),
+            counts: job.counts,
         };
         self.slots[slot] = Some(split);
         if let Err(e) = registered {
@@ -682,6 +703,7 @@ mod tests {
             lan: lan.into(),
             leg: leg.into(),
             reply_of,
+            counts: Arc::default(),
         })
         .unwrap();
         (device, server)

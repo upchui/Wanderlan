@@ -171,6 +171,8 @@ pub struct Intercept {
     told: BTreeMap<(u32, u16), Option<Instant>>,
     /// The peers with B1 (their legs were ready once).
     hooked: BTreeSet<Ipv4Addr>,
+    /// The peers ready for new splits at the last tick.
+    ready: BTreeSet<Ipv4Addr>,
     shared: Arc<Shared>,
     swept: Instant,
     counters: Vec<u64>,
@@ -220,10 +222,17 @@ impl Intercept {
             veths: BTreeMap::new(),
             told: BTreeMap::new(),
             hooked: BTreeSet::new(),
+            ready: BTreeSet::new(),
             shared: Arc::default(),
             swept: Instant::now(),
             counters: vec![0; Counter::ALL.len()],
         })
+    }
+
+    /// The peers whose tunnels' programs split into the relay, and those
+    /// of them ready for new splits (as the last tick left them).
+    pub fn peers(&self) -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>) {
+        (self.hooked.clone(), self.ready.clone())
     }
 
     /// What the splits share with it.
@@ -427,7 +436,7 @@ impl Intercept {
 
     /// The peers ready for new splits: those with B1 that the splits
     /// serve and whose legs are ready, for [`READY_FOR`]; the others not.
-    fn readiness(&self, ready: &impl Fn(Ipv4Addr) -> bool) {
+    fn readiness(&mut self, ready: &impl Fn(Ipv4Addr) -> bool) {
         let serving = self.shared.serving();
         let now: BTreeSet<Ipv4Addr> = self
             .hooked
@@ -446,6 +455,7 @@ impl Intercept {
                 let _ = self.maps.clear_ready(peer);
             }
         }
+        self.ready = now;
     }
 
     /// The entries older than [`SWEEP_AGE`] whose flows nobody holds go.
@@ -481,6 +491,8 @@ impl Intercept {
     /// the pins gone.
     pub async fn stop(&mut self, net: &Netlink) {
         relay::set_hooked(None);
+        self.hooked.clear();
+        self.ready.clear();
         for (peer, _) in self.maps.ready_peers().unwrap_or_default() {
             let _ = self.maps.clear_ready(peer);
         }

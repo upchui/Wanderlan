@@ -381,12 +381,23 @@ impl Controller {
                     .iter()
                     .find(|d| d.name == port)
                     .map(|d| self.pacer_status(cfg, d, &unmeasured));
+                // The lane relay (an experiment) of an encrypted tunnel,
+                // where the environment asks for it.
+                let relay = encrypted
+                    .then(|| {
+                        let inner = wg_spec
+                            .and_then(|s| s.lane_tunnels.iter().find(|l| l.peer == id))
+                            .map(|l| l.inner);
+                        crate::relay::status(self.relay.as_ref(), &self.network, inner)
+                    })
+                    .flatten();
                 PeerStatus {
                     shaper,
                     pacer,
                     storm_drops,
                     encrypted,
                     wireguard,
+                    relay,
                     name: cfg.network.label(id),
                     address: cfg.reach(t.peer).to_string(),
                     network_address: (cfg.reach(t.peer) != t.peer.address)

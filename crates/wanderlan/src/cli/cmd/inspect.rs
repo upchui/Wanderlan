@@ -317,6 +317,12 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
                 println!("    {}", lane.text());
             }
         }
+        if let Some(relay) = &p.relay {
+            println!("  lane relay (experiment): {}", relay.text());
+            for lane in &relay.lanes {
+                println!("    relay {}", lane.text());
+            }
+        }
         match p.version.as_deref() {
             Some("") => println!("  runs an older version of wanderlan (its probes do not say)"),
             Some(v) => println!("  runs wanderlan {v}"),

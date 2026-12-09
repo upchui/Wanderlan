@@ -224,6 +224,16 @@ impl Legs {
             .is_some_and(|u| u > now)
     }
 
+    /// The warm legs to `peer` now, and why the last dial failed (until
+    /// one succeeds).
+    pub fn pool_of(&self, peer: Ipv4Addr) -> (usize, Option<String>) {
+        self.lock()
+            .pools
+            .get(&peer)
+            .map(|p| (p.legs.len(), p.failed.clone()))
+            .unwrap_or_default()
+    }
+
     /// A warm leg to `peer`, out of its pool.
     pub fn take(&self, peer: Ipv4Addr) -> Option<Leg> {
         let mut s = self.lock();
