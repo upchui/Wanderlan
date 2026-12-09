@@ -729,6 +729,9 @@ struct Controller {
     /// Who waits for an optimization started by hand: for its end, or
     /// (detached) only until it measures.
     tuning_waiters: BTreeMap<SiteId, (bool, ApiReply)>,
+    /// A change made here that waits for the newer network of a peer
+    /// (see [`Self::start_apply`]).
+    waiting_apply: Option<change::WaitingApply>,
     /// What the calibrations of the peers kept here of the transport.
     kept_here: KeptHere,
     /// The shapers lifted while their tunnel is measured.
@@ -1172,6 +1175,7 @@ impl Controller {
             speedtests: Arc::default(),
             deferred_direct: BTreeMap::new(),
             tuning_waiters: BTreeMap::new(),
+            waiting_apply: None,
             kept_here: KeptHere::default(),
             lifts: crate::shaping::Lifts::default(),
             shared: BTreeMap::new(),
@@ -2857,6 +2861,11 @@ impl Controller {
                 reply,
                 ..
             } => self.start_tune(&params, reply),
+            Input::Api {
+                request: Request::Apply(params),
+                reply,
+                user,
+            } => self.start_apply(params, reply, user).await,
             Input::TuningStarted { peer } => {
                 self.tuning_running(peer, false);
                 // Asked for without waiting (the terminal UI): it runs.
@@ -3609,6 +3618,9 @@ impl Controller {
             }
         }
         self.maybe_sync();
+        // A change made here that waits for the newer network of a peer:
+        // applied once it is confirmed here, else refused in time.
+        self.retry_apply(None).await;
     }
 
     // ---- API ---------------------------------------------------------------
@@ -3619,21 +3631,6 @@ impl Controller {
             Request::Subscribe => to_value(&self.events.subscribe().0),
             Request::GetConfig => to_value(&self.config_texts()),
             Request::Validate(p) => to_value(&self.validate(&p.config, p.base_revision).await),
-            Request::Apply(params) => {
-                let cfg = self.candidate(&params.config)?;
-                let timeout = params.timeout_secs.map(Duration::from_secs);
-                let applied = self
-                    .apply(
-                        cfg,
-                        ChangeSource::Local,
-                        None,
-                        timeout,
-                        params.base_revision,
-                        false,
-                    )
-                    .await?;
-                to_value(&applied)
-            }
             Request::ApplyFiles(params) => {
                 let (network, local) = self.paths.read().map_err(api_err)?;
                 let cfg = self.candidate(&ConfigInput { network, local })?;
@@ -3761,9 +3758,11 @@ impl Controller {
                     ))),
                 }
             }
-            Request::Join(_) | Request::Speedtest(_) | Request::Perf(_) | Request::Tune(_) => {
-                Err(ApiError::new("handled separately"))
-            }
+            Request::Join(_)
+            | Request::Speedtest(_)
+            | Request::Perf(_)
+            | Request::Tune(_)
+            | Request::Apply(_) => Err(ApiError::new("handled separately")),
             Request::UpnpClose(params) => to_value(&self.upnp_close(params).await?),
             Request::Reset => to_value(&self.reset().await?),
             Request::Backup => to_value(&self.backup()?),

@@ -499,8 +499,13 @@ and tells it why. After 15 s the client takes the server's configuration
 back and shows the reason in its overview and in `wanderlan status`. A
 refused configuration is not fetched again for 10 minutes.
 
-A change that is based on an outdated revision is refused ("wait for the
-sync, reload and try again"). Changes made at two servers at the same time
+A change that is based on an outdated revision of this site is refused
+("reload it and try again"). One made while a peer has a newer network
+that this site has not fetched yet waits for it: the daemon fetches it at
+once, and once it is confirmed here the change goes onto it, part by part,
+and is applied (the command waits up to 15 s). It is refused where both
+changed the same part, or where the newer network does not come in time
+("try again in a moment"). Changes made at two servers at the same time
 (neither knew the other's yet) are put together: every network carries the
 fingerprints it was made from, so a server that gets a newer network lacking
 its own change merges both, part by part (each part is signed as a whole);

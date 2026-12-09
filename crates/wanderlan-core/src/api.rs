@@ -325,8 +325,10 @@ pub struct ApplyParams {
     /// The new configuration.
     #[serde(flatten)]
     pub config: ConfigInput,
-    /// Revision the change is based on; the daemon refuses the change if it
-    /// knows a newer revision (from this site or a peer).
+    /// Revision the change is based on; the daemon refuses the change if
+    /// this site has a newer revision. A newer network of a peer is fetched
+    /// first, and the change goes onto it (refused where both changed the
+    /// same part, or where it does not come in time).
     #[serde(default)]
     pub base_revision: Option<u64>,
     /// Confirmation timeout in seconds; defaults to `commit_timeout`.

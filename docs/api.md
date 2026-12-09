@@ -97,7 +97,7 @@ Parameters marked `?` are optional. The results are the types of
 | `subscribe` | | `[Event]`, then the events as they come (see [Events](#events)) |
 | `get_config` | | `ConfigTexts`: the running `network.toml` and `local.toml`, revision and fingerprint |
 | `validate` | `network`, `local` (the texts), `base_revision?` | `Validation`: `valid`, `diagnostics`, `diff` against what runs; nothing is applied |
-| `apply` | `network`, `local`, `base_revision?`, `timeout_secs?` | `Applied`: the seconds left to confirm, the diff, what changed on the system, the warnings. Refused where the daemon knows a revision newer than `base_revision` |
+| `apply` | `network`, `local`, `base_revision?`, `timeout_secs?` | `Applied`: the seconds left to confirm, the diff, what changed on the system, the warnings. Refused where this site has a revision newer than `base_revision`; where a peer has a newer network, the daemon fetches it first (up to 15 s) and puts the change onto it (refused where both changed the same part, or where it does not come in time) |
 | `apply_files` | `timeout_secs?` | `Applied`, for the files in `/etc/wanderlan` |
 | `confirm` | | `Confirmed`: the revision now in effect |
 | `rollback` | | `Done`: the change waiting for confirmation is undone |

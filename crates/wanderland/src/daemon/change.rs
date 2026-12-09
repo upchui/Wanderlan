@@ -1,7 +1,7 @@
 //! Changes of the configuration: checked, applied, confirmed or rolled back;
 //! and the reset of a network.
 
-use wanderlan_core::api::{Applied, ChangeKind, ConfigTexts, Confirmed, Validation};
+use wanderlan_core::api::{Applied, ApplyParams, ChangeKind, ConfigTexts, Confirmed, Validation};
 use wanderlan_core::config::{Diagnostic, unified_diff};
 use wanderlan_core::merge3;
 use wanderlan_core::policy;
@@ -15,6 +15,101 @@ const MIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a change is refused while another one waits.
 const WAITING: &str = "another change is waiting for confirmation; confirm or roll it back first";
+
+/// How long a change made here waits for the newer network of a peer (its
+/// fetch, its confirmation here) before it is refused: a fetch that hangs
+/// ends after [`sync_net::TIMEOUT`], a probe that confirms the network
+/// comes every [`probe::RTT_INTERVAL`].
+const NEWER_WAIT: Duration = Duration::from_secs(15);
+
+/// A change made here (the API's `apply`) that waits for the newer network
+/// of a peer (see [`Controller::start_apply`]).
+pub(super) struct WaitingApply {
+    /// The change, made from `base`.
+    cfg: Config,
+    /// The network it was made from.
+    base: Network,
+    /// How long it may wait for confirmation once applied.
+    timeout: Option<Duration>,
+    /// Who made it (for the history of the changes).
+    user: Option<String>,
+    /// Where the answer goes.
+    reply: ApiReply,
+    /// Until when it waits.
+    until: Instant,
+    /// The peer and the revision it waits for, once it was said.
+    newer: Option<(SiteId, u64)>,
+}
+
+/// Why a local change is outdated (see [`Controller::outdated`]).
+enum Outdated {
+    /// This site has a newer revision than the one it was made from.
+    Changed { now: u64, base: u64 },
+    /// A peer has a newer network; `failed`: why it cannot be applied here.
+    Newer {
+        peer: SiteId,
+        revision: u64,
+        failed: Option<String>,
+    },
+}
+
+impl Outdated {
+    /// In words, for a refusal (`network` names the peers).
+    fn why(&self, network: &Network) -> String {
+        match self {
+            Self::Changed { now, base } => format!(
+                "the configuration changed meanwhile (now revision {now}, your change is based on {base}); reload it and try again"
+            ),
+            Self::Newer {
+                peer,
+                revision,
+                failed: Some(why),
+            } => format!(
+                "peer \"{}\" has revision {revision}, which cannot be applied here: {why}; changes here wait until it can be (it is tried again by itself)",
+                network.label(*peer)
+            ),
+            Self::Newer {
+                peer,
+                revision,
+                failed: None,
+            } => format!(
+                "peer \"{}\" has a newer network configuration (revision {revision}); wait for the sync, reload and try again",
+                network.label(*peer)
+            ),
+        }
+    }
+}
+
+/// A change made here from `base` (`change`), onto `now`: the network this
+/// site took over from a peer since. What only one of them changed is taken
+/// over, part by part (see [`merge3`]); where both changed the same part
+/// the change is refused (it was made without knowing the other), as is a
+/// result that is not valid.
+fn rebase(base: &Network, change: &Config, now: &Network) -> Result<Config, String> {
+    let m = merge3::merge3(base, &change.network, now);
+    if !m.conflicts.is_empty() {
+        return Err(format!("both changed the same: {}", m.conflicts.join(", ")));
+    }
+    // The sites that got another identity meanwhile: the trunks of the
+    // tunnels to them follow (this site keeps its own, see `apply`).
+    let me = change.self_id();
+    let mut local = change.local.clone();
+    for (old, new) in wanderlan_core::rename::rekeys(base, &m.network) {
+        if old != me && new != me {
+            local.rekey(old, new);
+        }
+    }
+    if let Some(e) = config::validate(&m.network, Some(&local))
+        .into_iter()
+        .find(Diagnostic::is_error)
+    {
+        return Err(format!("together they are not valid: {}", e.message));
+    }
+    Ok(Config {
+        network: m.network,
+        local,
+    })
+}
 
 /// Loads both texts; returns the configuration or the diagnostics.
 fn load_texts(network: &str, local: &str) -> Result<(Loaded, Vec<Diagnostic>), Vec<Diagnostic>> {
@@ -455,6 +550,22 @@ impl Controller {
                     sync::claim_own_id(&mut cfg.network, &mut cfg.local, me);
                 }
                 warnings.extend(self.trunk_warnings(&cfg).await);
+                if let Some(base) = base_revision
+                    && let Some(Outdated::Newer {
+                        peer,
+                        revision,
+                        failed: None,
+                    }) = self.outdated(base, &cfg)
+                {
+                    warnings.push(Diagnostic::warning(
+                        ConfigFile::Network,
+                        config::FieldPath::root(),
+                        format!(
+                            "peer \"{}\" has a newer network configuration (revision {revision}): it is fetched first, and the change goes onto it",
+                            cfg.network.label(peer)
+                        ),
+                    ));
+                }
                 let refused = match bridge {
                     Err(e) => Some(e),
                     Ok(()) => self
@@ -503,7 +614,12 @@ impl Controller {
             return Err(WAITING.into());
         }
         if let Some(base) = base_revision {
-            self.check_base(base, cfg).map_err(|e| e.message)?;
+            match self.outdated(base, cfg) {
+                // Fetched first, the change goes onto it (see
+                // `start_apply`): a warning of `validate`.
+                None | Some(Outdated::Newer { failed: None, .. }) => {}
+                Some(o) => return Err(o.why(&cfg.network)),
+            }
         }
         self.refuse_local(cfg, false).await
     }
@@ -757,13 +873,24 @@ impl Controller {
 
     /// Refuses a local change that is based on an outdated revision.
     fn check_base(&self, base: u64, cfg: &Config) -> Result<(), ApiError> {
+        match self.outdated(base, cfg) {
+            None => Ok(()),
+            Some(o) => Err(ApiError::new(o.why(&cfg.network))),
+        }
+    }
+
+    /// Why a local change made from revision `base` is outdated, if it is:
+    /// this site has a newer revision, or a peer that answers has a newer
+    /// network (one this site waits for, or one that cannot be applied
+    /// here).
+    fn outdated(&self, base: u64, cfg: &Config) -> Option<Outdated> {
         if let Some(c) = &self.confirmed
             && c.network.revision > base
         {
-            return Err(ApiError::new(format!(
-                "the configuration changed meanwhile (now revision {}, your change is based on {base}); reload it and try again",
-                c.network.revision
-            )));
+            return Some(Outdated::Changed {
+                now: c.network.revision,
+                base,
+            });
         }
         // What a peer would have if it were up to date: a client of this
         // site its view, any other peer the whole of what this site knows.
@@ -802,28 +929,202 @@ impl Controller {
                         && !self.not_waited_for(*name, &theirs)
                 })
         });
-        if let Some((peer, a)) = newer {
-            // It came, but cannot be applied here: waiting would not help.
-            if let Some(failed) = self
-                .sync
-                .sync_failed
-                .get(&peer)
-                .filter(|f| f.revision == a.revision)
-            {
-                return Err(ApiError::new(format!(
-                    "peer \"{}\" has revision {}, which cannot be applied here: {}; changes here wait until it can be (it is tried again by itself)",
-                    cfg.network.label(peer),
-                    a.revision,
-                    failed.why
-                )));
-            }
-            return Err(ApiError::new(format!(
-                "peer \"{}\" has a newer network configuration (revision {}); wait for the sync, reload and try again",
-                cfg.network.label(peer),
-                a.revision
+        let (peer, a) = newer?;
+        // It came, but cannot be applied here: waiting would not help.
+        let failed = self
+            .sync
+            .sync_failed
+            .get(&peer)
+            .filter(|f| f.revision == a.revision)
+            .map(|f| f.why.clone());
+        Some(Outdated::Newer {
+            peer,
+            revision: a.revision,
+            failed,
+        })
+    }
+
+    /// A change made here (the API's `apply`): applied at once, or, while a
+    /// peer has a newer network that is on its way here (see
+    /// [`Self::outdated`]), once this site has it, onto it (see
+    /// [`Self::retry_apply`]).
+    pub(super) async fn start_apply(
+        &mut self,
+        params: ApplyParams,
+        reply: ApiReply,
+        user: Option<String>,
+    ) {
+        if self.waiting_apply.is_some() {
+            let _ = reply.send(Err(ApiError::new(
+                "another change made here waits for the newer network of a peer; try again in a moment",
             )));
+            return;
         }
-        Ok(())
+        let cfg = match self.candidate(&params.config) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let timeout = params.timeout_secs.map(Duration::from_secs);
+        // What it was made from: the network that runs, at the revision
+        // the change names. Without (no revision given, an older one):
+        // applied or refused at once, as `apply` decides.
+        let base = params
+            .base_revision
+            .and_then(|b| self.config.as_ref().filter(|c| c.network.revision == b))
+            .map(|c| c.network.clone());
+        let Some(base) = base else {
+            self.api_user = user;
+            let applied = self
+                .apply(
+                    cfg,
+                    ChangeSource::Local,
+                    None,
+                    timeout,
+                    params.base_revision,
+                    false,
+                )
+                .await;
+            self.api_user = None;
+            let _ = reply.send(applied.and_then(|a| to_value(&a)));
+            return;
+        };
+        self.waiting_apply = Some(WaitingApply {
+            cfg,
+            base,
+            timeout,
+            user,
+            reply,
+            until: Instant::now() + NEWER_WAIT,
+            newer: None,
+        });
+        self.retry_apply(None).await;
+    }
+
+    /// The change made here that waits (see [`Self::start_apply`]):
+    /// applied once no synchronised change waits for confirmation and no
+    /// peer has a newer network any more, onto the network this site has
+    /// then; refused where it cannot go onto it, once the fetch from the
+    /// peer it waits for failed (`fetch_failed`: from which peer, why) and
+    /// after [`NEWER_WAIT`].
+    pub(super) async fn retry_apply(&mut self, fetch_failed: Option<(SiteId, &str)>) {
+        let Some(mut w) = self.waiting_apply.take() else {
+            return;
+        };
+        let late = Instant::now() >= w.until;
+        let label = |w: &WaitingApply, peer: SiteId| w.cfg.network.label(peer);
+        let too_late = |what: String| {
+            ApiError::new(format!(
+                "{what} did not come within {} s; nothing was applied: try again in a moment",
+                NEWER_WAIT.as_secs()
+            ))
+        };
+        // A synchronised change waits for confirmation: it is confirmed by
+        // itself in a moment (one made here or a join wait longer).
+        match self.pending.as_ref().map(|p| &p.source) {
+            None => {}
+            Some(ChangeSource::Sync { peer }) => {
+                if late {
+                    let what = format!("the confirmation of the network from \"{peer}\"");
+                    let _ = w.reply.send(Err(too_late(what)));
+                } else {
+                    self.waiting_apply = Some(w);
+                }
+                return;
+            }
+            Some(_) => {
+                let _ = w.reply.send(Err(ApiError::new(WAITING)));
+                return;
+            }
+        }
+        let Some(confirmed) = self.confirmed.clone() else {
+            let _ = w.reply.send(Err(ApiError::new(
+                "this site is not part of a network any more; nothing was applied",
+            )));
+            return;
+        };
+        // The network changed since the change was made (a newer one of a
+        // peer came): the change goes onto it, like two changes made at
+        // the same time.
+        if config::fingerprint(&confirmed.network) != config::fingerprint(&w.base) {
+            match rebase(&w.base, &w.cfg, &confirmed.network) {
+                Ok(cfg) => {
+                    let from = w
+                        .newer
+                        .map_or_else(String::new, |(p, _)| format!(" from \"{}\"", label(&w, p)));
+                    self.events.info(format!(
+                        "A local change made from revision {} goes onto revision {}{from}, which came meanwhile",
+                        w.base.revision, confirmed.network.revision
+                    ));
+                    w.cfg = cfg;
+                    w.base = confirmed.network.clone();
+                }
+                Err(why) => {
+                    let _ = w.reply.send(Err(ApiError::new(format!(
+                        "the network changed meanwhile (now revision {}, your change is based on {}) and your change does not go onto it: {why}; nothing was applied: reload and try again",
+                        confirmed.network.revision, w.base.revision
+                    ))));
+                    return;
+                }
+            }
+        }
+        let base = confirmed.network.revision;
+        match self.outdated(base, &w.cfg) {
+            // A peer has a newer network that comes here: fetched now (the
+            // sync goes on by itself), the change waits for it.
+            Some(Outdated::Newer {
+                peer,
+                revision,
+                failed: None,
+            }) => {
+                let name = label(&w, peer);
+                if let Some((_, why)) = fetch_failed.filter(|(p, _)| *p == peer) {
+                    let _ = w.reply.send(Err(ApiError::new(format!(
+                        "peer \"{name}\" has a newer network configuration (revision {revision}), which could not be fetched: {why}; nothing was applied: try again in a moment"
+                    ))));
+                    return;
+                }
+                if late {
+                    let what = format!(
+                        "peer \"{name}\" has a newer network configuration (revision {revision}), which"
+                    );
+                    let _ = w.reply.send(Err(too_late(what)));
+                    return;
+                }
+                let news = w.newer != Some((peer, revision));
+                if news {
+                    self.events.info(format!(
+                        "A local change waits for the newer network configuration of \"{name}\" (revision {revision}); it goes onto it once it is here"
+                    ));
+                    w.newer = Some((peer, revision));
+                }
+                self.waiting_apply = Some(w);
+                // Fetched now, not with the next round.
+                if news {
+                    self.maybe_sync();
+                }
+            }
+            Some(o) => {
+                let _ = w.reply.send(Err(ApiError::new(o.why(&w.cfg.network))));
+            }
+            None => {
+                self.api_user = w.user.take();
+                let applied = self
+                    .apply(
+                        w.cfg,
+                        ChangeSource::Local,
+                        None,
+                        w.timeout,
+                        Some(base),
+                        false,
+                    )
+                    .await;
+                self.api_user = None;
+                let _ = w.reply.send(applied.and_then(|a| to_value(&a)));
+            }
+        }
     }
 
     /// Makes the pending change permanent.
@@ -1124,5 +1425,47 @@ impl Controller {
             format!("Rolled back to the previous configuration: {reason}"),
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The network of the servers a and b (and c) at `revision`, with
+    /// `b` in the table of b; as site a has it.
+    fn load(revision: u64, c: bool, b: &str) -> Config {
+        let mut network = format!(
+            "[network]\nvlans = \"10\"\nrevision = {revision}\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\n{b}"
+        );
+        if c {
+            network.push_str("\n[site.c]\naddress = \"10.0.0.3\"\n");
+        }
+        match load_texts(&network, "self = \"a\"\ntrunk = \"eth1\"\n") {
+            Ok((Loaded::Configured(cfg), _)) => cfg,
+            other => panic!("not a configuration: {other:?}"),
+        }
+    }
+
+    /// A change made here while the newer network of a peer was on its way
+    /// goes onto that network where both changed other parts, and is
+    /// refused where both changed the same part.
+    #[test]
+    fn a_change_made_from_an_older_network_goes_onto_the_newer_one() {
+        let base = load(5, true, "").network;
+        // Here: b becomes a client of a. There, meanwhile: c was removed.
+        let change = load(5, true, "server = \"a\"\n");
+        let now = load(6, false, "").network;
+        let rebased = rebase(&base, &change, &now).unwrap();
+        let a = rebased.network.by_name("a").map(|s| s.id);
+        assert_eq!(rebased.network.by_name("b").and_then(|s| s.uplink), a);
+        assert!(
+            rebased.network.by_name("c").is_none(),
+            "the removal made there stays"
+        );
+        // There b became a client of c: both changed the tunnel of b.
+        let other = load(6, true, "server = \"c\"\n").network;
+        let err = rebase(&base, &change, &other).unwrap_err();
+        assert!(err.contains("both changed the same"), "{err}");
     }
 }

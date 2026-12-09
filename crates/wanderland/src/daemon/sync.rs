@@ -689,6 +689,8 @@ impl Controller {
                     Some(&label),
                     format!("Cannot fetch the configuration from \"{label}\": {e}"),
                 );
+                // A change made here that waits for it learns why.
+                self.retry_apply(Some((peer, &e))).await;
                 return;
             }
         };
@@ -700,6 +702,9 @@ impl Controller {
         }
         self.take_over(peer, mode, text, announced.map(|(_, v)| v))
             .await;
+        // A change made here that waits for it goes on once it is
+        // confirmed; it learns at once if it could not be applied here.
+        self.retry_apply(None).await;
     }
 
     /// A client pushed its network: taken over like a fetched one (what the
