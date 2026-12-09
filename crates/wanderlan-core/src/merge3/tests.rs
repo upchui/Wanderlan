@@ -303,6 +303,28 @@ fn a_view_changed_from_an_older_one_keeps_the_newer_changes() {
     let current = Ancestry::default().child(&fp(&crate::view::view_for(&now, real(3))), 8);
     assert!(rebase_view(&history, &now, real(3), &pushed, &current).is_none());
     assert!(rebase_view(&Known::default(), &now, real(3), &pushed, &anc).is_none());
+    // A, B, A: hq took b's change of its VLANs back (b kept its ancestry:
+    // it got the same content), b changed more from that change. The view
+    // has the content again that b had before: the step back stays.
+    let mut with_vlans = now.clone();
+    with_vlans.site_mut(real(3)).unwrap().vlans = Some(vlans("10"));
+    with_vlans.revision = 9;
+    let mut back = now.clone();
+    back.revision = 10;
+    history.remember(&fp(&with_vlans), &with_vlans);
+    history.remember(&fp(&back), &back);
+    let first = crate::view::view_for(&with_vlans, real(3));
+    let mut second = first.clone();
+    second.rename_site(real(3), "b2");
+    second.revision = 10;
+    let anc = current.child(&fp(&first), 10);
+    let m = rebase_view(&history, &back, real(3), &second, &anc).expect("as if made from it");
+    assert_eq!(
+        m.network.site(real(3)).unwrap().vlans,
+        None,
+        "the step back"
+    );
+    assert_eq!(m.network.site(real(3)).unwrap().name, "b2", "b's change");
 }
 
 /// `wanderlan revert`: one change taken back, a later one kept; a unit a
