@@ -23,6 +23,11 @@ use crate::client::Client;
 /// The longest a command of the system may take.
 const RUN_LIMIT: Duration = Duration::from_secs(30);
 
+/// The TCP sockets of the lane relay's legs: their subflows from or to its
+/// ports ([`wanderlan_core::relay::PORTS`], fixed), as `ss` filters them.
+const RELAY_SOCKETS: &str =
+    "( sport >= :51824 and sport <= :51827 ) or ( dport >= :51824 and dport <= :51827 )";
+
 /// The commands of the system whose output goes into the bundle: the file,
 /// the program and its arguments.
 const COMMANDS: &[(&str, &str, &[&str])] = &[
@@ -39,6 +44,25 @@ const COMMANDS: &[(&str, &str, &[&str])] = &[
         "ip",
         &["-d", "-j", "-6", "route", "show", "table", "all"],
     ),
+    // The rules: the breakout's and the lane relay's (by port, into its
+    // lane tables, whose routes ip-route.json has).
+    ("ip-rule.json", "ip", &["-d", "-j", "rule", "show"]),
+    ("ip-rule6.json", "ip", &["-d", "-j", "-6", "rule", "show"]),
+    // The MPTCP path manager: the relay's signal endpoints and the limits
+    // it raised; the MPTCP connections (its legs, and any other's) with
+    // their subflows, and the kernel's MPTCP counters.
+    (
+        "ip-mptcp-endpoint.txt",
+        "ip",
+        &["mptcp", "endpoint", "show"],
+    ),
+    ("ip-mptcp-limits.txt", "ip", &["mptcp", "limits", "show"]),
+    (
+        "ss-mptcp.txt",
+        "ss",
+        &["-Mtni", "state", "all", RELAY_SOCKETS],
+    ),
+    ("nstat-mptcp.txt", "nstat", &["-asz", "MPTcp*"]),
     ("bridge-vlan.json", "bridge", &["-d", "-j", "vlan", "show"]),
     ("bridge-fdb.json", "bridge", &["-j", "fdb", "show"]),
     ("tc-qdisc.txt", "tc", &["-s", "qdisc", "show"]),
@@ -461,5 +485,15 @@ mod tests {
         };
         let kept = serde_json::to_string(&without_users(vec![change])).unwrap();
         assert!(!kept.contains("operator") && kept.contains("hq"), "{kept}");
+    }
+
+    /// `ss` lists the sockets of the lane relay's ports, first to last.
+    #[test]
+    fn the_relay_sockets_are_those_of_its_ports() {
+        use wanderlan_core::relay::{PORT_FIRST, PORT_LAST};
+        let first = format!(":{PORT_FIRST} ");
+        let last = format!(":{PORT_LAST} ");
+        assert_eq!(RELAY_SOCKETS.matches(&first).count(), 2, "{RELAY_SOCKETS}");
+        assert_eq!(RELAY_SOCKETS.matches(&last).count(), 2, "{RELAY_SOCKETS}");
     }
 }
