@@ -336,6 +336,21 @@ fn claim(inputs: &BTreeMap<String, (NetInput, Instant)>, now: Instant) -> Option
         .map(|(n, _)| n.clone())
 }
 
+/// Whether the relay serves `network`, one with encrypted tunnels, by
+/// `inputs` ([`claim`]), else the network it serves: one that has not fed
+/// yet counts as fed (a box with one network offers the relay bit from its
+/// first offer on, not a lanes tick later).
+fn serves(
+    inputs: &BTreeMap<String, (NetInput, Instant)>,
+    network: &str,
+    now: Instant,
+) -> Result<(), String> {
+    match claim(inputs, now) {
+        Some(n) if n.as_str() < network => Err(n),
+        _ => Ok(()),
+    }
+}
+
 impl Relay {
     fn inputs(&self) -> std::sync::MutexGuard<'_, Inputs> {
         self.inner
@@ -361,18 +376,13 @@ impl Relay {
         }
     }
 
-    /// Whether the relay serves `network` (`Ok`), else why not: the relay
-    /// bit of `network`'s lane offers. As the networks fed it now (its
-    /// task takes the same at its next tick): a network learns it right
-    /// after its first feed.
+    /// Whether the relay serves `network`, one with encrypted tunnels
+    /// (`Ok`), else why not: the relay bit of `network`'s lane offers. As
+    /// the networks fed it now (its task takes the same at its next tick).
     pub fn serves(&self, network: &str) -> Result<(), String> {
-        match self.claim() {
-            Some(n) if n == network => Ok(()),
-            Some(n) => Err(format!(
-                "the lane relay serves network \"{n}\" of this box, one network only"
-            )),
-            None => Err("the lane relay has not taken a network yet".to_string()),
-        }
+        serves(&self.inputs().by_network, network, Instant::now()).map_err(|n| {
+            format!("the lane relay serves network \"{n}\" of this box, one network only")
+        })
     }
 
     /// The network the relay serves ([`Self::serves`]): a network's lane
@@ -908,9 +918,14 @@ mod tests {
         // (its lanes follow the relay bit, which follows the claim).
         inputs.insert("b".to_string(), (input(0), now));
         assert_eq!(claim(&inputs, now).as_deref(), Some("b"));
+        assert_eq!(serves(&inputs, "b", now), Ok(()));
+        assert_eq!(serves(&inputs, "c", now), Err("b".to_string()));
+        // One that has not fed yet and sorts first counts as served.
+        assert_eq!(serves(&inputs, "a", now), Ok(()));
         // One not fed for a while gives it up.
         inputs.insert("c".to_string(), (input(2), now + STALE));
         assert_eq!(claim(&inputs, now + STALE).as_deref(), Some("c"));
+        assert_eq!(serves(&inputs, "c", now + STALE), Ok(()));
         assert_eq!(claim(&inputs, now + STALE + STALE), None);
     }
 
