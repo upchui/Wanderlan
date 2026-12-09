@@ -376,15 +376,15 @@ x c-natc1 "(timeout 30 iperf3 -s -1 -p 5290 >/dev/null 2>&1 &); sleep 1"
 x c-site2 "(timeout 30 iperf3 -c 10.20.0.31 -p 5290 -t 6 >/dev/null 2>&1 &); sleep 3"
 check "site2: splits run now" test "$(relay_st96 site2 natc1 '.active')" -ge 1
 info "site2: by lane while iperf3 runs (subflows, MiB out, MiB in): $(relay_st96 site2 natc1 '[.lanes[] | "\(.lane): \(.subflows) \(.tx_bytes / 1048576 | floor) \(.rx_bytes / 1048576 | floor)"] | join(", ")')"
-# (iperf3's data connection rides a leg site2 dials for it, the warm one
-# being taken by its control connection. That leg may lack lanes for good:
-# natc1's kernel cannot join site2's announcements that come before its
-# daemon accepted the leg (MPTcpExtMPJoinSynTxCreatSkErr), and they do not
-# come again. The lanes where that leg has its subflow have the most.)
-check "site2: subflows on every lane, and those of the lanes with the most sent at least 1 MiB of it" \
-  test "$(relay_st96 site2 natc1 '([.lanes[].subflows] | max) as $m
-    | ([.lanes[] | select(.subflows < 2)] | length) == 0
-      and ([.lanes[] | select(.subflows == $m and .tx_bytes < 1048576)] | length) == 0')" = true
+info "site2: its legs while iperf3 runs (ports of the subflows, who opened it): $(relay_legs96 site2 | paste -sd ';')"
+# (iperf3's control connection takes site2's one warm leg; its data
+# connection waits for the pool's refill, which site2 dials at once: a leg
+# site2 dials for a split and fills at once could lack lanes for good, as
+# natc1's kernel echoes site2's announcements but may fail to join them
+# (MPTcpExtMPJoinSynTxCreatSkErr), and they do not come again.)
+info "natc1: announcements of site2 its kernel could not join: $(x natc1 "nstat -az MPTcpExtMPJoinSynTxCreatSkErr | awk '/CreatSkErr/ {print \$2}'")"
+check "site2: its subflows on every lane sent at least 1 MiB of it" \
+  test "$(relay_st96 site2 natc1 '[.lanes[] | select(.subflows >= 2 and .tx_bytes >= 1048576)] | length')" = 4
 sleep 5
 wait_for 15 "site2: it split them (2 transfers, 3 iperf3 runs of 2 connections each)" \
   eval "[ \"\$(relay_st96 site2 natc1 '.splits')\" -ge $((before_a + 8)) ]"

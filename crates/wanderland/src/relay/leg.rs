@@ -34,6 +34,24 @@
 //!   for up to [`TAKE_PATIENCE`] at one whose joins may still come
 //!   (younger than [`SETTLE`]); else a fallback (below); else the young
 //!   one ([`pick`]).
+//! - A split has the pool dial what it lacks at once (the leg it takes,
+//!   or the one it finds missing), not at the next tick: every leg it
+//!   lacks in parallel, and one more for each split that waits for a leg
+//!   (a burst larger than the pool; [`dials`]). Where no leg is left, the
+//!   split of a lane client dials its own and uses it at once: this box
+//!   is the leg's active end and joins the peer's announcements as they
+//!   come. The split of a lane server waits for the pool's refill
+//!   instead, for up to [`TAKE_PATIENCE`] as for a young leg, and takes it
+//!   once it has every lane; only where no dial is under way (a failed
+//!   dial's backoff) or the refill is too late does it take a leg whose
+//!   joins may still come, or dial its own. A leg the lane server dials is
+//!   passive at the lane client, whose kernel echoes every announcement of
+//!   the peer's but may fail to join it (`MPTcpExtMPJoinSynTxCreatSkErr`:
+//!   the kernel refuses subflows of a server socket not accepted yet;
+//!   seen on legs a split dialed and filled at once); an echoed
+//!   announcement never comes again, so such a leg would ride fewer lanes
+//!   for its life. The pool's legs take their joins idle, and a split
+//!   takes them only with every lane.
 //! - A leg that lacks a lane [`SETTLE`] after its hello lacks it for
 //!   longer: the lane client's kernel dropped an announcement of the
 //!   peer's (`MPTcpExtAddAddrDrop`) and the announcer's resends (every
@@ -75,6 +93,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
+use wanderlan_core::lanes::Role;
 use wanderlan_core::relay::{
     self, HEADER_LEN, Header, Kind, PORT_FIRST, REPLY_LEN, Reply, Status, network_id,
 };
@@ -99,9 +118,10 @@ pub const NOT_YET: Duration = Duration::from_secs(1);
 /// having them then).
 pub const SETTLE: Duration = Duration::from_secs(3);
 /// How long a split looks again at a warm leg whose joins may still come
-/// where no leg has every lane, and how often.
+/// where no leg has every lane (or, at a lane server, for the pool's
+/// refill), and how often.
 pub const TAKE_PATIENCE: Duration = Duration::from_millis(250);
-const TAKE_LOOK: Duration = Duration::from_millis(25);
+const TAKE_LOOK: Duration = Duration::from_millis(10);
 /// How often a leg waiting for a split checks that this box still serves
 /// its peer.
 const SERVE_CHECK: Duration = Duration::from_secs(1);
@@ -149,6 +169,10 @@ struct State {
     replaced: BTreeMap<Ipv4Addr, u64>,
     /// The splits, where they run.
     splitter: Option<Weak<Splitter>>,
+    /// The settings of the last tick, and whether its guards were in place
+    /// (for the dials of a split's refill).
+    settings: Option<Settings>,
+    guarded: bool,
 }
 
 #[derive(Debug)]
@@ -157,6 +181,9 @@ struct Pool {
     /// The lanes of the tunnel (lane 0 included), as the last tick had
     /// them.
     lanes: u8,
+    /// This box is the peer's lane client (it joins the peer's
+    /// announcements; the peer's joins are refused here).
+    client: bool,
     /// The ticks in a row that found a leg lacking a lane (until one has
     /// every lane).
     lacking: u32,
@@ -168,6 +195,9 @@ struct Pool {
     told_degraded: bool,
     /// Dials under way.
     dialing: usize,
+    /// Splits that wait for a leg ([`Legs::take`]): the pool dials one
+    /// more for each.
+    waiting: usize,
     /// The wait after a failed dial, and when the next may start.
     backoff: Duration,
     next_dial: Instant,
@@ -184,14 +214,16 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(now: Instant, lanes: u8) -> Self {
+    fn new(now: Instant, lanes: u8, client: bool) -> Self {
         Self {
             legs: Vec::new(),
             lanes,
+            client,
             lacking: 0,
             fallbacks: Vec::new(),
             told_degraded: false,
             dialing: 0,
+            waiting: 0,
             backoff: BACKOFF_MIN,
             next_dial: now,
             replace_after: now,
@@ -234,6 +266,7 @@ impl Pool {
             young: self.legs.iter().filter(|l| !l.settled).count(),
             fallbacks: self.fallbacks.len(),
             dialing: self.dialing,
+            waiting: self.waiting,
         }
     }
 
@@ -556,12 +589,15 @@ struct Shape {
     fallbacks: usize,
     /// Its dials under way.
     dialing: usize,
+    /// The splits that wait for a leg of it.
+    waiting: usize,
 }
 
 /// Why a pool dials ([`dial_for`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dial {
-    /// It holds fewer legs than its size (splits took them).
+    /// It holds fewer legs than its size (splits took them), or splits
+    /// wait for one.
     Refill,
     /// It is full, but of fallbacks: one leg more looks for one with every
     /// lane.
@@ -569,19 +605,31 @@ enum Dial {
 }
 
 /// Whether a pool of `size` legs that holds `shape` dials now: to refill
-/// it, unless the backoff of a failed dial waits (`backoff`); else, where
-/// it is full but holds fallbacks, no dial is under way and every leg of it
-/// is judged, to probe, unless the wait after legs lacking a lane waits too
-/// (`probe_wait`).
+/// it (one leg more for each split that waits for one), unless the backoff
+/// of a failed dial waits (`backoff`); else, where it is full but holds
+/// fallbacks, no dial is under way and every leg of it is judged, to probe,
+/// unless the wait after legs lacking a lane waits too (`probe_wait`).
 fn dial_for(shape: Shape, size: usize, backoff: bool, probe_wait: bool) -> Option<Dial> {
     if backoff {
         return None;
     }
-    if shape.legs + shape.fallbacks + shape.dialing < size {
+    if shape.legs + shape.fallbacks + shape.dialing < size + shape.waiting {
         return Some(Dial::Refill);
     }
     (shape.fallbacks > 0 && shape.dialing == 0 && shape.young == 0 && !probe_wait)
         .then_some(Dial::Probe)
+}
+
+/// The dials a pool of `size` legs that holds `shape` starts now
+/// ([`dial_for`] until it wants none): every leg it lacks at once, else
+/// the one probe.
+fn dials(mut shape: Shape, size: usize, backoff: bool, probe_wait: bool) -> Vec<Dial> {
+    let mut started = Vec::new();
+    while let Some(why) = dial_for(shape, size, backoff, probe_wait) {
+        started.push(why);
+        shape.dialing += 1;
+    }
+    started
 }
 
 /// What a split takes ([`pick`]).
@@ -591,19 +639,22 @@ enum Choice {
     Leg(usize),
     /// The best fallback of the degraded pool.
     Fallback,
-    /// Nothing yet: it looks again (a leg's joins may still come).
+    /// Nothing yet: it looks again (a leg's joins may still come, or the
+    /// pool's refill).
     Wait,
     /// Nothing: the split dials a leg of its own.
     Nothing,
 }
 
 /// What a split takes among the legs found so (in the pool's order, oldest
-/// first), where the pool has a fallback (`fallback`) and the split may
-/// still wait (`patient`): the newest leg with its subflows; else, while
-/// patient, nothing yet where a leg's joins may still come; else the
-/// fallback; else the oldest leg whose joins may still come; never one
-/// that lacks a lane.
-fn pick(found: &[Joins], fallback: bool, patient: bool) -> Choice {
+/// first), where the pool has a fallback (`fallback`), it may wait for the
+/// pool's refill (`refill`: a dial is under way and this box is the lane
+/// server, the passive end of a leg it dials) and the split may still wait
+/// (`patient`): the newest leg with its subflows; else, while patient,
+/// nothing yet where a leg's joins may still come; else the fallback; else
+/// the oldest leg whose joins may still come; else, while patient, nothing
+/// yet where it may wait for the refill; never one that lacks a lane.
+fn pick(found: &[Joins], fallback: bool, refill: bool, patient: bool) -> Choice {
     if let Some(i) = found.iter().rposition(Joins::usable) {
         return Choice::Leg(i);
     }
@@ -611,6 +662,7 @@ fn pick(found: &[Joins], fallback: bool, patient: bool) -> Choice {
         Some(_) if patient => Choice::Wait,
         _ if fallback => Choice::Fallback,
         Some(i) => Choice::Leg(i),
+        None if refill && patient => Choice::Wait,
         None => Choice::Nothing,
     }
 }
@@ -689,6 +741,8 @@ impl Legs {
             s.own = own;
             self.epoch.send_modify(|e| *e += 1);
         }
+        s.settings = Some(settings);
+        s.guarded = guarded && input.is_some();
         let Some(input) = input else {
             s.allowed.clear();
             return;
@@ -732,7 +786,11 @@ impl Legs {
         } = &mut *s;
         for p in &input.peers {
             let peer = p.inner;
-            let pool = pools.entry(peer).or_insert_with(|| Pool::new(now, p.lanes));
+            let client = p.role == Role::Client;
+            let pool = pools
+                .entry(peer)
+                .or_insert_with(|| Pool::new(now, p.lanes, client));
+            pool.client = client;
             if pool.lanes != p.lanes {
                 // Another count of lanes: the legs dialed for the old one
                 // go at the check (uncounted), the count of ticks with legs
@@ -792,30 +850,44 @@ impl Legs {
                     pool.told_ready = true;
                 }
             }
-            let shape = pool.shape();
-            let wants = dial_for(
-                shape,
-                settings.pool,
-                now < pool.next_dial,
-                now < pool.replace_after,
-            );
-            if let Some(why) = wants.filter(|_| guarded) {
-                if why == Dial::Probe {
-                    debug!(
-                        "Lane relay: a leg more to {peer} looks for one with every lane ({} fallbacks)",
-                        shape.fallbacks
-                    );
-                }
-                pool.dialing += 1;
-                tokio::spawn(dial(
-                    self.state.clone(),
-                    input.own,
-                    peer,
-                    pool.lanes,
-                    settings,
-                    self.epoch.subscribe(),
-                ));
+            if guarded {
+                self.refill(pool, input.own, peer, settings, now);
             }
+        }
+    }
+
+    /// Dials what the pool of `peer` lacks now ([`dials`]), each dial in a
+    /// task of its own that puts its leg into the pool.
+    fn refill(
+        &self,
+        pool: &mut Pool,
+        own: Ipv4Addr,
+        peer: Ipv4Addr,
+        settings: Settings,
+        now: Instant,
+    ) {
+        let shape = pool.shape();
+        for why in dials(
+            shape,
+            settings.pool,
+            now < pool.next_dial,
+            now < pool.replace_after,
+        ) {
+            if why == Dial::Probe {
+                debug!(
+                    "Lane relay: a leg more to {peer} looks for one with every lane ({} fallbacks)",
+                    shape.fallbacks
+                );
+            }
+            pool.dialing += 1;
+            tokio::spawn(dial(
+                self.state.clone(),
+                own,
+                peer,
+                pool.lanes,
+                settings,
+                self.epoch.subscribe(),
+            ));
         }
     }
 
@@ -863,20 +935,35 @@ impl Legs {
     /// A warm leg to `peer`, out of its pool ([`pick`]; its subflows looked
     /// at now: one whose joins came since the tick is taken, one that lost
     /// a subflow is not; where no leg has every lane, one whose joins may
-    /// still come is looked at again for up to [`TAKE_PATIENCE`]).
+    /// still come, or at a lane server the pool's refill, is looked at
+    /// again for up to [`TAKE_PATIENCE`]). The pool dials what it lacks at
+    /// once.
     pub async fn take(&self, peer: Ipv4Addr) -> Option<Leg> {
         let start = Instant::now();
+        let mut waits = Waits {
+            legs: self,
+            peer,
+            counted: false,
+        };
         loop {
-            if let Some(taken) = self.take_now(peer, start.elapsed() < TAKE_PATIENCE) {
+            let patient = start.elapsed() < TAKE_PATIENCE;
+            if let Some(taken) = self.take_now(peer, patient, &mut waits.counted) {
                 return taken;
             }
             tokio::time::sleep(TAKE_LOOK).await;
         }
     }
 
-    /// One look of [`Legs::take`]: what it takes (`None`: it looks again).
-    fn take_now(&self, peer: Ipv4Addr, patient: bool) -> Option<Option<Leg>> {
+    /// One look of [`Legs::take`]: what it takes (`None`: it looks again);
+    /// `counted`: the split counts among the pool's waiting ones.
+    fn take_now(&self, peer: Ipv4Addr, patient: bool, counted: &mut bool) -> Option<Option<Leg>> {
         let mut s = self.lock();
+        // (As the tick would: not before the guards are in place.)
+        let dial_as = if s.guarded {
+            s.own.zip(s.settings)
+        } else {
+            None
+        };
         let Some(pool) = s.pools.get_mut(&peer) else {
             return Some(None);
         };
@@ -891,6 +978,11 @@ impl Legs {
             stays
         });
         let now = Instant::now();
+        // What the pool lacks (a split took it, it ended) is dialed now,
+        // not at the next tick.
+        if let Some((own, settings)) = dial_as {
+            self.refill(pool, own, peer, settings, now);
+        }
         let found: Vec<Joins> = pool
             .legs
             .iter()
@@ -904,20 +996,61 @@ impl Legs {
                 judge(sock::subflows(&l.stream).as_deref(), lanes, age)
             })
             .collect();
-        match pick(&found, !pool.fallbacks.is_empty(), patient) {
+        let refill = !pool.client && pool.dialing > 0;
+        let taken = match pick(&found, !pool.fallbacks.is_empty(), refill, patient) {
             Choice::Leg(i) => {
                 if completes(&found[i], pool.legs[i].settled) {
                     // (No tick saw it yet: a leg that got every lane all the
                     // same, lest a busy box count only those that lack one.)
                     pool.completed(now);
                 }
-                Some(Some(pool.legs.remove(i)))
+                pool.legs.remove(i)
             }
-            Choice::Fallback => {
-                Some((!pool.fallbacks.is_empty()).then(|| pool.fallbacks.remove(0).0))
+            Choice::Fallback if !pool.fallbacks.is_empty() => pool.fallbacks.remove(0).0,
+            Choice::Wait => {
+                // (The pool dials one more for it, at once.)
+                if !*counted {
+                    *counted = true;
+                    pool.waiting += 1;
+                    if let Some((own, settings)) = dial_as {
+                        self.refill(pool, own, peer, settings, now);
+                    }
+                }
+                return None;
             }
-            Choice::Nothing => Some(None),
-            Choice::Wait => None,
+            Choice::Fallback | Choice::Nothing => {
+                if *counted {
+                    *counted = false;
+                    pool.waiting = pool.waiting.saturating_sub(1);
+                }
+                return Some(None);
+            }
+        };
+        if *counted {
+            *counted = false;
+            pool.waiting = pool.waiting.saturating_sub(1);
+        }
+        if let Some((own, settings)) = dial_as {
+            self.refill(pool, own, peer, settings, now);
+        }
+        Some(Some(taken))
+    }
+}
+
+/// A split in [`Legs::take`]: where it counts among the waiting ones of
+/// its peer's pool, it counts no more once it ends (however it ends).
+struct Waits<'a> {
+    legs: &'a Legs,
+    peer: Ipv4Addr,
+    counted: bool,
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        if self.counted
+            && let Some(pool) = self.legs.lock().pools.get_mut(&self.peer)
+        {
+            pool.waiting = pool.waiting.saturating_sub(1);
         }
     }
 }
@@ -1500,6 +1633,7 @@ mod tests {
             young,
             fallbacks,
             dialing,
+            waiting: 0,
         };
         // A split took a fallback: refilled at once, whatever the wait
         // after legs lacking a lane; only a failed dial's backoff holds it.
@@ -1538,32 +1672,102 @@ mod tests {
         assert!(!completes(&Joins::Pending, false));
         assert!(!completes(&Joins::Unknown, false));
         let now = Instant::now();
-        let mut pool = Pool::new(now, 4);
+        let mut pool = Pool::new(now, 4, false);
         pool.lacking = 5;
         pool.replace_after = now + BACKOFF_MAX;
         pool.completed(now);
         assert_eq!((pool.lacking, pool.replace_after), (0, now));
     }
+
     #[test]
     fn a_split_takes_a_complete_leg_else_waits_for_a_young_one_else_the_fallback() {
         use Choice::{Fallback, Leg, Nothing, Wait};
         use Joins::{Complete, Lacking, Pending, Unknown};
         let lacking = || Lacking(vec![1, 0]);
-        assert_eq!(pick(&[], false, true), Nothing);
-        assert_eq!(pick(&[], true, true), Fallback);
+        assert_eq!(pick(&[], false, false, true), Nothing);
+        assert_eq!(pick(&[], true, false, true), Fallback);
         assert_eq!(
-            pick(&[Complete, Pending, Complete, lacking()], true, true),
+            pick(&[Complete, Pending, Complete, lacking()], true, false, true),
             Leg(2)
         );
-        assert_eq!(pick(&[Unknown, Pending], false, true), Leg(0));
+        assert_eq!(pick(&[Unknown, Pending], false, false, true), Leg(0));
         // A young one: looked at again while patient, then taken where
         // there is no fallback.
-        assert_eq!(pick(&[lacking(), Pending, Pending], true, true), Wait);
-        assert_eq!(pick(&[lacking(), Pending, Pending], false, true), Wait);
-        assert_eq!(pick(&[lacking(), Pending, Pending], false, false), Leg(1));
-        assert_eq!(pick(&[lacking(), Pending], true, false), Fallback);
+        assert_eq!(
+            pick(&[lacking(), Pending, Pending], true, false, true),
+            Wait
+        );
+        assert_eq!(
+            pick(&[lacking(), Pending, Pending], false, false, true),
+            Wait
+        );
+        assert_eq!(
+            pick(&[lacking(), Pending, Pending], false, false, false),
+            Leg(1)
+        );
+        assert_eq!(pick(&[lacking(), Pending], true, false, false), Fallback);
         // Never one that lacks a lane.
-        assert_eq!(pick(&[lacking(), lacking()], false, true), Nothing);
+        assert_eq!(pick(&[lacking(), lacking()], false, false, true), Nothing);
+    }
+
+    #[test]
+    fn a_lane_server_waits_for_the_refill_where_no_leg_is_left() {
+        use Choice::{Fallback, Leg, Nothing, Wait};
+        use Joins::{Complete, Lacking, Pending};
+        // A lane server whose pool dials: no leg of its own, it looks again
+        // while patient; then it dials its own after all.
+        assert_eq!(pick(&[], false, true, true), Wait);
+        assert_eq!(pick(&[], false, true, false), Nothing);
+        assert_eq!(pick(&[Lacking(vec![1, 0])], false, true, true), Wait);
+        // The refill came: taken once it has every lane.
+        assert_eq!(pick(&[Pending], false, true, true), Wait);
+        assert_eq!(pick(&[Complete], false, true, true), Leg(0));
+        // A degraded pool's fallback first (its refill would lack the same
+        // lane).
+        assert_eq!(pick(&[], true, true, true), Fallback);
+        // A lane client (or no dial under way) dials its own at once.
+        assert_eq!(pick(&[], false, false, true), Nothing);
+    }
+
+    #[test]
+    fn a_pool_dials_every_leg_it_lacks_at_once_or_the_one_probe() {
+        let shape = |legs, young, fallbacks, dialing| Shape {
+            legs,
+            young,
+            fallbacks,
+            dialing,
+            waiting: 0,
+        };
+        use Dial::{Probe, Refill};
+        // A burst took both legs (iperf3's control and data connections):
+        // both dialed now.
+        assert_eq!(
+            dials(shape(0, 0, 0, 0), 2, false, false),
+            vec![Refill, Refill]
+        );
+        assert_eq!(dials(shape(0, 0, 0, 1), 2, false, false), vec![Refill]);
+        assert_eq!(
+            dials(shape(1, 1, 0, 0), 3, false, true),
+            vec![Refill, Refill]
+        );
+        // Full: nothing; full of fallbacks: the one probe, not while one
+        // is dialed.
+        assert_eq!(dials(shape(2, 0, 0, 0), 2, false, false), vec![]);
+        assert_eq!(dials(shape(0, 0, 2, 0), 2, false, false), vec![Probe]);
+        assert_eq!(dials(shape(0, 0, 1, 0), 2, false, false), vec![Refill]);
+        // Nothing in a failed dial's backoff.
+        assert_eq!(dials(shape(0, 0, 0, 0), 2, true, false), vec![]);
+        // One more for each split that waits for a leg: the data connection
+        // of iperf3 waits for the refill of what its control connection
+        // took (a pool of one), and the pool dials a second leg for it.
+        let waiting = |dialing, waiting| Shape {
+            dialing,
+            waiting,
+            ..Shape::default()
+        };
+        assert_eq!(dials(waiting(1, 1), 1, false, false), vec![Refill]);
+        assert_eq!(dials(waiting(0, 3), 2, false, false), vec![Refill; 5]);
+        assert_eq!(dials(waiting(2, 1), 1, false, false), vec![]);
     }
 
     #[test]
