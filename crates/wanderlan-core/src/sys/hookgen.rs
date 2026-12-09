@@ -2549,6 +2549,7 @@ mod tests {
                         Some(Reg::Map(MAP_RL_INJ)) => (16, 32),
                         Some(Reg::Map(MAP_RL_READY | MAP_RL_CNT)) => (4, 0),
                         Some(Reg::Map(MAP_RL_VETH)) => (8, 0),
+                        Some(Reg::Map(MAP_RL_FDB)) => (12, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {

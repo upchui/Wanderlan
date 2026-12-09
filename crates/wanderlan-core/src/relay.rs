@@ -68,6 +68,12 @@ pub const PREF_DPORT: u32 = 1094;
 pub const RT_PROTOCOL: u8 = 88;
 /// The inner addresses of all sites ([`crate::topology::inner_address`]).
 pub const INNER_NET: (Ipv4Addr, u8) = (Ipv4Addr::new(240, 0, 0, 0), 5);
+
+/// `addr` is in [`INNER_NET`].
+pub fn in_inner_net(addr: Ipv4Addr) -> bool {
+    let (net, len) = INNER_NET;
+    u32::from(addr) >> (32 - len) == u32::from(net) >> (32 - len)
+}
 /// The MTU of a leg's route at most (its MSS 40 less): a subflow's packet
 /// fragments never, padded by WireGuard included, on a path of 1484 bytes
 /// or more.
@@ -270,6 +276,16 @@ pub fn set_hooked(peers: Option<BTreeSet<Ipv4Addr>>) -> bool {
     if *hooked == peers {
         return false;
     }
+    // (A peer that is no longer hooked is no longer attached either; the
+    // next reconcile says which still are.)
+    let mut attached = ATTACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &peers {
+        Some(p) => attached.retain(|a| p.contains(a)),
+        None => attached.clear(),
+    }
+    drop(attached);
     *hooked = peers;
     true
 }
@@ -278,6 +294,34 @@ pub fn set_hooked(peers: Option<BTreeSet<Ipv4Addr>>) -> bool {
 /// all, the programs are those of before the relay.
 pub fn hooked() -> Option<BTreeSet<Ipv4Addr>> {
     HOOKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Of the peers with the relay's blocks ([`hooked`]), those whose tunnels'
+/// programs have them in the kernel, both ways: what the daemon's
+/// reconcile found in place last ([`crate::datapath::relay_attached`]).
+/// Only they are served (a split to the server's side, a hello answered
+/// with OK) and only to them new connections are split.
+static ATTACHED: std::sync::Mutex<BTreeSet<Ipv4Addr>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Sets the peers whose tunnels have the relay's blocks in place
+/// ([`attached`]); none while nothing is hooked.
+pub fn set_attached(peers: BTreeSet<Ipv4Addr>) {
+    let peers = match hooked() {
+        Some(h) => peers.intersection(&h).copied().collect(),
+        None => BTreeSet::new(),
+    };
+    *ATTACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = peers;
+}
+
+/// The peers whose tunnels have the relay's blocks in place
+/// ([`set_attached`]).
+pub fn attached() -> BTreeSet<Ipv4Addr> {
+    ATTACHED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
@@ -909,7 +953,9 @@ pub fn nft_script(own: Ipv4Addr, clients_of: &BTreeSet<Ipv4Addr>, reject: bool) 
     let ports = format!("{PORT_FIRST}-{PORT_LAST}");
     let lanes = format!("{}-{PORT_LAST}", PORTS[1]);
     let mut s = String::new();
-    let _ = writeln!(s, "add table {t}");
+    // (No `add table`: the reconcile makes it; where it went meanwhile the
+    // script fails and is tried again, instead of a table of the relay's
+    // chains alone that the reconcile would remove.)
     let _ = writeln!(
         s,
         "add chain {t} {pre} {{ type filter hook prerouting priority -300; policy accept; }}"
@@ -1345,8 +1391,13 @@ mod tests {
         assert!(s.contains("add rule ip wanderlan relay-out ip saddr 241.1.2.3 tcp dport 51824-51827 oifname != \"wlg*\" drop"));
         assert!(s.contains("delete chain ip wanderlan relay-in"));
         assert!(!s.contains("reject"));
-        // Never the reconcile's own chains.
+        // Never the reconcile's own chains, nor its table.
         assert!(!s.contains(" pre ") && !s.contains(" out "));
+        assert!(!s.contains("add table"));
+        assert!(in_inner_net(own) && in_inner_net(Ipv4Addr::new(247, 255, 0, 1)));
+        assert!(
+            !in_inner_net(Ipv4Addr::new(248, 0, 0, 1)) && !in_inner_net(Ipv4Addr::new(10, 0, 0, 1))
+        );
         let servers: BTreeSet<Ipv4Addr> =
             [Ipv4Addr::new(242, 0, 0, 1), Ipv4Addr::new(243, 0, 0, 2)].into();
         let s = nft_script(own, &servers, true);

@@ -14,13 +14,20 @@
 //!   `shutdown(dst, SHUT_WR)` (a FIN, or the leg's `DATA_FIN`): half
 //!   closes pass. Both ways ended: an orderly close (`SO_LINGER` cleared).
 //!   An error on either socket: both closed as they are (`SO_LINGER` {1,
-//!   0} from the start: resets, a fast close of the leg).
+//!   0} from the start: resets), the leg disconnected first (the MPTCP
+//!   fast close on every kernel, [`super::sock::abort`]).
+//! - Urgent data (a device's TCP urgent pointer) cannot pass a splice: its
+//!   mark stops the way for good; the split is reset (`EOPNOTSUPP`).
+//! - The pipes of all splits hold [`PIPE_BUDGET`] at most (the pipe pages
+//!   count for the user root as a whole): beyond, a split gets pipes of
+//!   the kernel's default size.
 //! - At the device's side the leg's first 8 bytes are the other box's
 //!   reply to the split header ([`Job::reply_of`]): they are read (exactly
 //!   them) before the leg's way to the device starts; a reply but OK, the
 //!   leg's end before it or none within [`REPLY_WAIT`] ends the split (the
 //!   device's connection reset). The device's way starts at once.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -39,6 +46,10 @@ const EVENTS: usize = 64;
 const WAKE: u64 = u64::MAX;
 /// How long a worker waits at most (for the deadlines of the replies).
 const TICK_MS: i32 = 1000;
+/// The bytes of all pipes of the splits with the size asked for at most.
+pub const PIPE_BUDGET: usize = 32 << 20;
+/// The bytes of the pipes now.
+static PIPE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The names of the sockets of a split in [`How::Reset`].
 pub const LAN: &str = "the connection in the LAN";
@@ -82,6 +93,8 @@ pub enum How {
     Reset(&'static str, i32),
     /// The relay stopped.
     Stopped,
+    /// Its peer is no longer relayed with.
+    Dropped,
 }
 
 /// The end of a split: its id, the bytes from the LAN to the leg (`out`)
@@ -119,6 +132,8 @@ struct Worker {
 
 enum Msg {
     Add(Job),
+    /// The splits of these ids reset; the sender is dropped after.
+    Reset(Arc<BTreeSet<u64>>, tokio::sync::oneshot::Sender<()>),
     Stop,
 }
 
@@ -154,11 +169,26 @@ impl Engine {
         if let Err(mpsc::SendError(msg)) = w.tx.send(Msg::Add(job)) {
             return match msg {
                 Msg::Add(job) => Err(Box::new(job)),
-                Msg::Stop => Ok(()),
+                Msg::Reset(..) | Msg::Stop => Ok(()),
             };
         }
         wake(&w.wake);
         Ok(())
+    }
+
+    /// The splits of `ids` reset ([`How::Dropped`]): what to wait for
+    /// (each worker's done).
+    pub fn reset(&self, ids: &BTreeSet<u64>) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+        let ids = Arc::new(ids.clone());
+        let mut out = Vec::new();
+        for w in &self.workers {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if w.tx.send(Msg::Reset(ids.clone(), tx)).is_ok() {
+                wake(&w.wake);
+                out.push(rx);
+            }
+        }
+        out
     }
 
     /// Every split reset, the workers end.
@@ -174,8 +204,10 @@ impl Engine {
 struct Way {
     r: OwnedFd,
     w: OwnedFd,
-    /// The pipe's size.
+    /// The pipe's size (counted in [`PIPE_BYTES`] while it is there).
     cap: usize,
+    /// Its source is the connection in the LAN (where urgent data comes).
+    lan: bool,
     /// The bytes in it.
     fill: usize,
     /// The source ended.
@@ -186,13 +218,23 @@ struct Way {
     bytes: u64,
 }
 
+impl Drop for Way {
+    fn drop(&mut self) {
+        PIPE_BYTES.fetch_sub(self.cap, Ordering::Relaxed);
+    }
+}
+
 impl Way {
-    fn new(size: usize) -> io::Result<Self> {
+    /// A way with a pipe of `size` bytes (0: the kernel's default) from
+    /// the LAN (`lan`) or from the leg.
+    fn new(size: usize, lan: bool) -> io::Result<Self> {
         let (r, w, cap) = pipe(size)?;
+        PIPE_BYTES.fetch_add(cap, Ordering::Relaxed);
         Ok(Self {
             r,
             w,
             cap,
+            lan,
             fill: 0,
             eof: false,
             shut: false,
@@ -212,7 +254,13 @@ impl Way {
                         self.fill += n;
                         moved = true;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    // (Stopped at an urgent mark, the source never moves
+                    // again: the split cannot pass it.)
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if self.lan && at_mark(src) {
+                            return Err((true, io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+                        }
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err((true, e)),
                 }
@@ -329,6 +377,8 @@ struct Loop {
 
 /// The pipes were smaller than asked (said once).
 static SMALL_PIPES: AtomicBool = AtomicBool::new(false);
+/// The budget of the pipes was reached (said once).
+static OVER_BUDGET: AtomicBool = AtomicBool::new(false);
 
 impl Loop {
     fn new(pipe: usize, ended: Ended) -> io::Result<Self> {
@@ -355,6 +405,10 @@ impl Loop {
                     while let Ok(msg) = rx.try_recv() {
                         match msg {
                             Msg::Add(job) => self.add(job),
+                            Msg::Reset(ids, done) => {
+                                self.reset(&ids);
+                                drop(done);
+                            }
                             Msg::Stop => {
                                 self.stop();
                                 return Ok(());
@@ -382,7 +436,19 @@ impl Loop {
     }
 
     fn add(&mut self, job: Job) {
-        let ways = Way::new(self.pipe).and_then(|out| Ok((out, Way::new(self.pipe)?)));
+        // (Beyond the budget: pipes of the kernel's default size.)
+        let size = if PIPE_BYTES.load(Ordering::Relaxed) + 2 * self.pipe <= PIPE_BUDGET {
+            self.pipe
+        } else {
+            if !OVER_BUDGET.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "Lane relay: the pipes of its splits hold {} MiB: the next ones get the kernel's default size",
+                    PIPE_BUDGET >> 20
+                );
+            }
+            0
+        };
+        let ways = Way::new(size, true).and_then(|out| Ok((out, Way::new(size, false)?)));
         let (out, back) = match ways {
             Ok(w) => w,
             Err(e) => {
@@ -395,7 +461,7 @@ impl Loop {
                 return;
             }
         };
-        if out.cap < self.pipe && !SMALL_PIPES.swap(true, Ordering::Relaxed) {
+        if size > 0 && out.cap < size && !SMALL_PIPES.swap(true, Ordering::Relaxed) {
             warn!(
                 "Lane relay: its pipes hold {} bytes, not the {} asked for (fs.pipe-max-size, or the pipe pages of the user)",
                 out.cap, self.pipe
@@ -452,6 +518,9 @@ impl Loop {
             for fd in [&split.lan, &split.leg] {
                 no_linger(fd.as_raw_fd());
             }
+        } else {
+            // (The leg's fast close: no clean end at the other box.)
+            disconnect(split.leg.as_raw_fd());
         }
         let end = End {
             id: split.id,
@@ -480,6 +549,18 @@ impl Loop {
             .collect();
         for slot in late {
             self.finish(slot, How::NoReply("no reply in time"));
+        }
+    }
+
+    /// The splits of `ids` reset.
+    fn reset(&mut self, ids: &BTreeSet<u64>) {
+        for slot in 0..self.slots.len() {
+            if self.slots[slot]
+                .as_ref()
+                .is_some_and(|s| ids.contains(&s.id))
+            {
+                self.finish(slot, How::Dropped);
+            }
         }
     }
 
@@ -538,8 +619,12 @@ fn pipe(size: usize) -> io::Result<(OwnedFd, OwnedFd, usize)> {
     // SAFETY: both were just opened and are owned by nobody else.
     let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let want = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
-    // SAFETY: an open pipe; plain arguments.
-    let got = unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETPIPE_SZ, want) };
+    let got = if size == 0 {
+        0
+    } else {
+        // SAFETY: an open pipe; plain arguments.
+        unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETPIPE_SZ, want) }
+    };
     let cap = if got > 0 {
         got
     } else {
@@ -605,6 +690,33 @@ fn epoll_wait(ep: &OwnedFd, events: &mut [libc::epoll_event], ms: i32) -> io::Re
                 Err(e)
             }
         }
+    }
+}
+
+/// The socket's next byte is the urgent mark (`SIOCATMARK`, 0x8905).
+#[allow(unsafe_code)]
+fn at_mark(fd: RawFd) -> bool {
+    const SIOCATMARK: libc::Ioctl = 0x8905;
+    let mut at: libc::c_int = 0;
+    // SAFETY: an open socket; an int that lives for the call.
+    let rc = unsafe { libc::ioctl(fd, SIOCATMARK, &raw mut at) };
+    rc == 0 && at != 0
+}
+
+/// Disconnects a socket (`connect(AF_UNSPEC)`): a reset; of an MPTCP
+/// connection the fast close (see [`super::sock::abort`]).
+#[allow(unsafe_code)]
+fn disconnect(fd: RawFd) {
+    // SAFETY: a zeroed sockaddr of the size given, which lives for the
+    // call.
+    unsafe {
+        let mut sa: libc::sockaddr = std::mem::zeroed();
+        sa.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+        libc::connect(
+            fd,
+            &raw const sa,
+            std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
+        );
     }
 }
 
@@ -732,10 +844,16 @@ mod tests {
         let got_up = reader.join().unwrap();
         writer.join().unwrap();
         assert!(got_up == up, "the bytes to the server");
+        // (The device reads while the server writes: the queues of the
+        // sockets on the way may hold less than all of it.)
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            device.read_to_end(&mut got).unwrap();
+            got
+        });
         server.write_all(&down2).unwrap();
         server.shutdown(Shutdown::Write).unwrap();
-        let mut got_down = Vec::new();
-        device.read_to_end(&mut got_down).unwrap();
+        let got_down = reader.join().unwrap();
         assert!(got_down == down, "the bytes to the device");
         let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(
@@ -811,5 +929,54 @@ mod tests {
             device.read(&mut b).map_err(|e| e.kind()),
             Err(io::ErrorKind::ConnectionReset)
         );
+    }
+
+    /// The splits of a peer that goes are reset (both ends), the others
+    /// run on.
+    #[test]
+    fn a_reset_by_id_resets_those_splits_only() {
+        let (e, ended) = engine();
+        let (mut d6, mut s6) = split(&e, 6, None);
+        let (mut d7, mut s7) = split(&e, 7, None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for w in e.reset(&[6].into()) {
+                let _ = w.await;
+            }
+        });
+        let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((end.id, end.how), (6, How::Dropped));
+        let mut b = [0u8; 1];
+        for s in [&mut d6, &mut s6] {
+            assert_eq!(
+                s.read(&mut b).map_err(|e| e.kind()),
+                Err(io::ErrorKind::ConnectionReset)
+            );
+        }
+        d7.write_all(b"x").unwrap();
+        s7.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"x");
+        e.stop();
+    }
+
+    /// Urgent data stops a splice for good: the split is reset, it does
+    /// not hang.
+    #[test]
+    #[allow(unsafe_code)]
+    fn urgent_data_resets_the_split() {
+        let (e, ended) = engine();
+        let (mut device, mut server) = split(&e, 8, None);
+        device.write_all(b"ab").unwrap();
+        let mut b = [0u8; 2];
+        server.read_exact(&mut b).unwrap();
+        // SAFETY: an open socket; one byte that lives for the call.
+        let n = unsafe { libc::send(device.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
+        assert_eq!(n, 1);
+        device.write_all(b"cd").unwrap();
+        let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((end.id, end.how), (8, How::Reset(LAN, libc::EOPNOTSUPP)));
+        e.stop();
     }
 }

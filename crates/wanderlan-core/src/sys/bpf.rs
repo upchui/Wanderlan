@@ -161,6 +161,8 @@ pub(super) const MAP_RL_INJ: i32 = 21;
 pub(super) const MAP_RL_READY: i32 = 22;
 pub(super) const MAP_RL_VETH: i32 = 23;
 pub(super) const MAP_RL_CNT: i32 = 24;
+/// The mirror of the bridges' FDBs for B1 ([`super::relay_hook::FDB_MAP`]).
+pub(super) const MAP_RL_FDB: i32 = 25;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -893,6 +895,42 @@ impl Map {
             (key_size, value_size, max),
             None,
         )
+    }
+
+    /// Opens the hash map pinned at `path`, where its keys and values have
+    /// these sizes (another layout: an error, it is not touched).
+    pub fn pinned(
+        path: &std::path::Path,
+        key_size: usize,
+        value_size: usize,
+        max: u32,
+    ) -> Result<Self, String> {
+        let fd = super::tcx::get(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The start of `struct bpf_map_info`: type, id, key size, value
+        // size, entries.
+        let mut info = [0u8; 20];
+        let mut attr = [0u8; ATTR_SIZE];
+        put32(
+            &mut attr,
+            0,
+            u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?,
+        );
+        put32(&mut attr, 4, 20);
+        put64(&mut attr, 8, info.as_mut_ptr() as u64);
+        sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let at = |i: usize| u32::from_ne_bytes([info[i], info[i + 1], info[i + 2], info[i + 3]]);
+        let sizes = (at(8) as usize, at(12) as usize);
+        if at(0) != BPF_MAP_TYPE_HASH || sizes != (key_size, value_size) {
+            return Err(format!("{}: another kind of map", path.display()));
+        }
+        Ok(Self {
+            fd,
+            key_size,
+            value_size,
+            max: at(16).min(max),
+            cpus: None,
+        })
     }
 
     /// Creates a hash map (`BPF_MAP_TYPE_HASH`) named `name` (at most 15

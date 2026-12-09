@@ -46,9 +46,25 @@
 //!
 //! Gates: x86_64, a kernel of 6.12 or later, `net.mptcp.enabled = 1`, the
 //! path manager answers with no endpoints of another, the programs load;
-//! the peer answers the hello of a leg (a box without the relay, or of an
-//! older version, never does: nothing is split toward it). Only one
-//! network of a box relays (the first with lanes).
+//! the peer answers the hello of a leg with OK (a box without the relay,
+//! or of an older version, never does: nothing is split toward it; one
+//! whose interception or splits do not run answers policy, one whose
+//! blocks are not yet in its tunnel's programs busy). A box splits toward a
+//! peer only while its own blocks are in place in the kernel, it has a
+//! warm leg to the peer, and the peer did not refuse three splits in a
+//! row lately. Only one network of a box relays (the first with lanes).
+//!
+//! Side effects on the whole box while it runs: the path manager's signal
+//! endpoints (the inner address at the lane ports) are announced on every
+//! MPTCP connection of the box, and its limits are raised (any other MPTCP
+//! user of the box may open more subflows); the gate refuses a box that
+//! has endpoints of its own. The relay's pipes count for root's pipe pages
+//! (at most [`splice::PIPE_BUDGET`] of them are made larger than the
+//! default). A device that floods SYNs through a ready tunnel fills the
+//! relay listener's queue of its VLAN (no SYN cookies there) for up to
+//! half a minute. For a first run, `WANDERLAN_LANE_RELAY_PORTS` may name
+//! the ports of the test only (other connections, such as SSH across the
+//! tunnel, then are never split, and a restart does not cut them).
 //!
 //! Not done yet: the per-subflow pacing (`sock_ops`, the latency lever);
 //! keeping the splits over a restart of the daemon (a restart resets them;
@@ -56,8 +72,12 @@
 //! what a killed run left, `--cleanup` removes, which the unit runs before
 //! every start and after every stop, and so does the next start with the
 //! variable); IPv6 (the leg and the devices' side are IPv4); ICMP of a
-//! split flow (not diverted); Pi and vendor kernels (the gates switch it
-//! off there); a setting per tunnel, the terminal UI, the docs.
+//! split flow (not diverted: a smaller MTU on the server's side, or an
+//! unreachable server, shows only as a timeout); urgent data (a split
+//! whose device sends it is reset); a lane that goes down at one end only
+//! (the other end's subflow on it stalls until its lanes see it too, about
+//! 12 s; MPTCP sends on the others); Pi and vendor kernels (the gates
+//! switch it off there); a setting per tunnel, the terminal UI, the docs.
 
 mod intercept;
 pub mod leg;
@@ -350,17 +370,26 @@ impl Relay {
     }
 
     /// One tick of its task: the kernel and the legs as the network it
-    /// serves wants them.
+    /// serves wants them. The splits of peers that go are reset first
+    /// (before their routes); without splits no legs (a peer would split
+    /// toward a box that cannot serve it).
     async fn tick(&self) {
         let input = self.claimed();
         let mut setup = self.inner.setup.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
         }
+        if let Some(s) = &self.inner.splitter {
+            s.prune(input.as_ref()).await;
+        }
         setup
             .apply(&self.inner.net, &self.inner.record, input.as_ref())
             .await;
-        self.inner.legs.tick(input.as_ref(), self.inner.settings);
+        let legs_input = input.as_ref().filter(|_| self.inner.splitter.is_some());
+        let guarded = input.as_ref().is_some_and(|i| setup.guarded(i.own));
+        self.inner
+            .legs
+            .tick(legs_input, self.inner.settings, guarded);
         drop(setup);
         let mut intercept = self.inner.intercept.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
@@ -369,7 +398,12 @@ impl Relay {
         let mut peers = (BTreeSet::new(), BTreeSet::new());
         if let Some(i) = intercept.as_mut() {
             let legs = &self.inner.legs;
-            if i.tick(&self.inner.net, input.as_ref(), |p| legs.ready(p))
+            let splitter = self.inner.splitter.as_ref();
+            let attached = relay::attached();
+            let ready = |p: Ipv4Addr| {
+                attached.contains(&p) && legs.ready(p) && splitter.is_some_and(|s| !s.tripped(p))
+            };
+            if i.tick(&self.inner.net, input.as_ref(), |p| legs.capable(p), ready)
                 .await
             {
                 self.inner.hooks.fetch_add(1, Ordering::SeqCst);
@@ -443,16 +477,25 @@ impl Relay {
         let on = v.hooked.contains(&peer);
         let ready = v.ready.contains(&peer);
         let (warm, failed) = self.inner.legs.pool_of(peer);
+        let tripped = self
+            .inner
+            .splitter
+            .as_ref()
+            .is_some_and(|s| s.tripped(peer));
         let why = if ready {
             None
         } else if self.inner.splitter.is_none() {
             Some("this box does not split (see its log)".to_string())
         } else {
             Some(match failed {
-                Some(f) => format!("no leg to the peer: {f}"),
-                None if warm == 0 => "no warm leg to the peer yet".to_string(),
-                None if !on => "the tunnel's programs do not split yet".to_string(),
-                None => "not ready yet".to_string(),
+                _ if tripped => "the peer refused the last splits: none for a while".to_string(),
+                Some(f) if warm == 0 => format!("no leg to the peer: {f}"),
+                _ if warm == 0 => "no warm leg to the peer yet".to_string(),
+                _ if !on => "the tunnel's programs do not split yet".to_string(),
+                _ if !relay::attached().contains(&peer) => {
+                    "the tunnel's programs are not in place yet".to_string()
+                }
+                _ => "not ready yet".to_string(),
             })
         };
         let count = self
@@ -486,12 +529,16 @@ impl Relay {
     /// removed, the limits back.
     pub async fn stop(&self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
-        // (After a tick that runs.)
+        // (After a tick that runs.) Every socket of a leg reset while its
+        // routes and guards are there, then they go.
         let mut setup = self.inner.setup.lock().await;
         if let Some(s) = &self.inner.splitter {
+            s.prune(None).await;
             s.stop();
         }
-        self.inner.legs.tick(None, self.inner.settings);
+        self.inner.legs.tick(None, self.inner.settings, false);
+        // (The tasks of the accepted legs end with a reset meanwhile.)
+        tokio::time::sleep(Duration::from_millis(200)).await;
         setup.remove(&self.inner.net, &self.inner.record).await;
         drop(setup);
         if let Some(i) = self.inner.intercept.lock().await.as_mut() {

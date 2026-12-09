@@ -12,17 +12,25 @@
 //!   after the reply (exactly its 8 bytes). A reply but OK, or none: the
 //!   device's connection is reset (what it sent meanwhile is dropped).
 //! - **B** ([`Splitter::begin_b`], from a leg the peer opened that brought
-//!   a split header): the peer's tunnel carries the VLAN, B1 and B2 are on
-//!   it, the VLAN has a veth; the entries of the flow (the server's frames
-//!   into the relay, the relay's to the server through the peer's tunnel
-//!   as if they came from the device); a socket in the relay's namespace
-//!   bound to the device's address and port connects to the server (3 s);
-//!   the outcome is the reply; on OK the splicing both ways. B does not
-//!   ask whether the next hop is local (v0): what the header names is
-//!   connected, a server behind another tunnel takes that tunnel unsplit.
+//!   a split header): the peer's tunnel carries the VLAN, B1 and B2 are in
+//!   its programs in the kernel ([`relay::attached`]), the VLAN has a veth;
+//!   the entries of the flow (the server's frames into the relay, the
+//!   relay's to the server through the peer's tunnel as if they came from
+//!   the device); a socket in the relay's namespace bound to the device's
+//!   address and port connects to the server (3 s); the outcome is the
+//!   reply; on OK the splicing both ways. B does not ask whether the next
+//!   hop is local (v0): what the header names is connected, a server behind
+//!   another tunnel takes that tunnel unsplit.
 //! - The end: the entries of a flow stay [`LINGER`] after its end (late
-//!   segments), then go where no other split holds them and nobody wrote
-//!   them anew; the end goes to the log at debug, one line per split.
+//!   segments), [`FAIL_LINGER`] after a split that failed before its
+//!   splicing (the reset of its socket goes out through them), then go
+//!   where no other split holds them and nobody wrote them anew; the end
+//!   goes to the log at debug, one line per split.
+//! - A peer that refuses [`TRIP_AFTER`] splits in a row (busy, policy, no
+//!   reply: not the server's answers) takes no new splits for [`TRIP_FOR`]
+//!   ([`Splitter::tripped`]): the devices' connections pass unsplit.
+//! - A peer the relay no longer relays with: its splits are reset first
+//!   ([`Splitter::prune`]), before its routes go.
 //! - The status ([`Splitter::count`]): per peer the splits that run, those
 //!   since the start and those that failed, and the bytes each way.
 
@@ -56,6 +64,14 @@ use super::{NetInput, Settings, TunnelPorts, sock};
 pub const CONNECT_WAIT: Duration = Duration::from_secs(3);
 /// How long the entries of a flow stay after the end of its split.
 pub const LINGER: Duration = Duration::from_secs(60);
+/// How long they stay after a split that failed before its splicing.
+pub const FAIL_LINGER: Duration = Duration::from_secs(5);
+/// The refusals in a row after which a peer takes no new splits, and for
+/// how long.
+pub const TRIP_AFTER: u32 = 3;
+pub const TRIP_FOR: Duration = Duration::from_secs(30);
+/// How long a prune waits for the workers to reset the splits.
+const PRUNE_WAIT: Duration = Duration::from_secs(2);
 /// How long a leg that answered a header with a refusal stays open (the
 /// other box closes it first).
 const REFUSED_HOLD: Duration = Duration::from_secs(5);
@@ -148,6 +164,9 @@ pub struct Splitter {
     /// Per peer: the splits begun and failed, the bytes of those ended.
     counted: Mutex<BTreeMap<Ipv4Addr, Count>>,
     accepts: Mutex<BTreeMap<(u32, u16), Accept>>,
+    /// Per peer: its refusals in a row, and until when it takes no new
+    /// splits.
+    refusals: Mutex<BTreeMap<Ipv4Addr, (u32, Option<Instant>)>>,
     generation: u32,
     count: AtomicU32,
 }
@@ -192,6 +211,7 @@ impl Splitter {
             splits: Mutex::default(),
             counted: Mutex::default(),
             accepts: Mutex::default(),
+            refusals: Mutex::default(),
             generation,
             count: AtomicU32::new(0),
         });
@@ -260,6 +280,66 @@ impl Splitter {
                     key.1, key.0
                 ),
             }
+        }
+    }
+
+    /// Before anything of the peers goes (their routes, their legs): the
+    /// splits of every peer `input` no longer has (all of them without
+    /// it, or where the inner address changed) reset, waited for (at most
+    /// [`PRUNE_WAIT`]).
+    pub async fn prune(&self, input: Option<&NetInput>) {
+        let own = lock(&self.view).own;
+        let keep: BTreeSet<Ipv4Addr> = match input {
+            Some(i) if own.is_none_or(|o| o == i.own) => i.peers.iter().map(|p| p.inner).collect(),
+            _ => BTreeSet::new(),
+        };
+        let gone: BTreeSet<u64> = lock(&self.splits)
+            .iter()
+            .filter(|(_, c)| !keep.contains(&c.peer))
+            .map(|(id, _)| *id)
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        info!(
+            "Lane relay: {} splits reset (their peers are no longer relayed with)",
+            gone.len()
+        );
+        let waits = self.engine.reset(&gone);
+        let _ = timeout(PRUNE_WAIT, async {
+            for w in waits {
+                let _ = w.await;
+            }
+        })
+        .await;
+    }
+
+    /// The peer refused too many splits in a row lately: it takes no new
+    /// ones for now.
+    pub fn tripped(&self, peer: Ipv4Addr) -> bool {
+        lock(&self.refusals)
+            .get(&peer)
+            .and_then(|(_, until)| *until)
+            .is_some_and(|u| u > Instant::now())
+    }
+
+    /// A split of `peer` from this box's devices was refused by it
+    /// (`refused`) or went through.
+    fn refused(&self, peer: Ipv4Addr, refused: bool) {
+        let mut r = lock(&self.refusals);
+        let e = r.entry(peer).or_default();
+        if !refused {
+            e.0 = 0;
+            return;
+        }
+        e.0 += 1;
+        if e.0 >= TRIP_AFTER {
+            e.0 = 0;
+            e.1 = Some(Instant::now() + TRIP_FOR);
+            info!(
+                "Lane relay: {peer} refused {TRIP_AFTER} splits in a row: no new splits to it for {} s",
+                TRIP_FOR.as_secs()
+            );
         }
     }
 
@@ -375,8 +455,8 @@ impl Splitter {
         self.counted(ctx.peer, |c| c.begun += 1);
         let id = ctx.shown;
         let Some(own) = lock(&self.view).own else {
-            self.fail(&ctx, "the relay serves no network now");
             reset(conn);
+            self.fail(&ctx, "the relay serves no network now");
             return;
         };
         if let Err(e) =
@@ -429,13 +509,13 @@ impl Splitter {
                 {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
-                        self.fail(&ctx, &format!("no leg: {e}"));
                         reset(conn);
+                        self.fail(&ctx, &format!("no leg: {e}"));
                         return;
                     }
                     Err(_) => {
-                        self.fail(&ctx, "no leg: no answer");
                         reset(conn);
+                        self.fail(&ctx, "no leg: no answer");
                         return;
                     }
                 }
@@ -448,16 +528,16 @@ impl Splitter {
         }
         let wrote = timeout(leg::HEADER_WAIT, stream.write_all(&header.encode())).await;
         if !matches!(wrote, Ok(Ok(()))) {
-            self.fail(&ctx, "the leg took no header");
-            sock::reset_on_close(&stream);
+            sock::abort(&stream);
             reset(conn);
+            self.fail(&ctx, "the leg took no header");
             return;
         }
         let leg = match stream.into_std() {
             Ok(s) => OwnedFd::from(s),
             Err(e) => {
-                self.fail(&ctx, &format!("the leg: {e}"));
                 reset(conn);
+                self.fail(&ctx, &format!("the leg: {e}"));
                 return;
             }
         };
@@ -491,7 +571,9 @@ impl Splitter {
             return;
         };
         let veth = self.shared.veth(tunnel.bridge, vlan);
-        let hooked = relay::hooked().is_some_and(|h| h.contains(&peer));
+        // (B1 and B2 in the kernel on the peer's tunnel: else the server's
+        // frames would not come into the relay.)
+        let hooked = relay::attached().contains(&peer);
         let Some(veth) = veth.filter(|_| hooked) else {
             debug!(
                 "Lane relay: {what} refused: not ready for it (no veth, or the tunnel's programs are not yet there)"
@@ -577,7 +659,9 @@ impl Splitter {
             Err(_) => relay::connect_status(None),
         };
         let Ok(Ok(conn)) = connected else {
-            self.forget(&ctx);
+            // (The entries stay a while: a late SYN-ACK of the server gets
+            // the relay's reset.)
+            self.forget_after(&ctx, FAIL_LINGER);
             self.counted(peer, |c| c.failed += 1);
             debug!(
                 "Lane relay: {what}: {} ({})",
@@ -605,8 +689,10 @@ impl Splitter {
         let ok = Reply::new(Status::Ok, header.split_id).encode();
         let wrote = timeout(leg::HEADER_WAIT, stream.write_all(&ok)).await;
         if !matches!(wrote, Ok(Ok(()))) {
+            sock::abort(&stream);
+            sock::reset_on_close(&conn);
+            drop(conn);
             self.fail(&ctx, "the leg took no reply");
-            sock::reset_on_close(&stream);
             return;
         }
         let fds = conn
@@ -615,6 +701,7 @@ impl Splitter {
         let (lan, leg) = match fds {
             Ok(f) => f,
             Err(e) => {
+                // (Both sockets went with the error, closed as reset.)
                 self.fail(&ctx, &e.to_string());
                 return;
             }
@@ -656,6 +743,21 @@ impl Splitter {
             Side::Device => (end.out, end.back),
             Side::Server => (end.back, end.out),
         };
+        if ctx.side == Side::Device {
+            // (The peer's own refusals count, not the server's answers.)
+            match &end.how {
+                How::Refused(r) => self.refused(
+                    ctx.peer,
+                    !matches!(
+                        r.status,
+                        Status::Refused | Status::Unreachable | Status::Timeout
+                    ),
+                ),
+                How::NoReply(_) => self.refused(ctx.peer, true),
+                How::Closed => self.refused(ctx.peer, false),
+                How::Reset(..) | How::Stopped | How::Dropped => {}
+            }
+        }
         let how = match &end.how {
             How::Closed => "ended".to_string(),
             How::Refused(r) => format!("refused by {} ({})", ctx.peer, r.status.as_str()),
@@ -664,6 +766,7 @@ impl Splitter {
                 format!("reset ({which}: {})", std::io::Error::from_raw_os_error(*e))
             }
             How::Stopped => "reset (the relay stopped)".to_string(),
+            How::Dropped => "reset (its peer is no longer relayed with)".to_string(),
         };
         self.counted(ctx.peer, |c| {
             c.out += end.out;
@@ -680,28 +783,30 @@ impl Splitter {
             ctx.began.elapsed().as_secs_f64()
         );
         // The entries stay for late segments.
-        let (maps, shared) = (self.maps.clone(), self.shared.clone());
+        self.forget_after(&ctx, LINGER);
+    }
+
+    /// A split that failed before its splicing (its socket reset before):
+    /// said, its entries gone after [`FAIL_LINGER`] (the reset goes out
+    /// through them).
+    fn fail(&self, ctx: &Ctx, why: &str) {
+        debug!("Lane relay: {} failed: {why}", ctx.name());
+        self.counted(ctx.peer, |c| c.failed += 1);
+        if ctx.side == Side::Device {
+            self.refused(ctx.peer, true);
+        }
+        self.forget_after(ctx, FAIL_LINGER);
+    }
+
+    /// The entries of a split go after `after`.
+    fn forget_after(&self, ctx: &Ctx, after: Duration) {
+        let (maps, shared, ctx) = (self.maps.clone(), self.shared.clone(), ctx.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(LINGER).await;
+            tokio::time::sleep(after).await;
             if shared.release(&ctx.flow()) {
                 maps.remove_flow_if(&ctx.div.0, ctx.div.1, &ctx.inj.0, ctx.inj.1);
             }
         });
-    }
-
-    /// A split that failed before its splicing: said, its entries gone.
-    fn fail(&self, ctx: &Ctx, why: &str) {
-        debug!("Lane relay: {} failed: {why}", ctx.name());
-        self.counted(ctx.peer, |c| c.failed += 1);
-        self.forget(ctx);
-    }
-
-    /// The entries of a split that did not run go at once.
-    fn forget(&self, ctx: &Ctx) {
-        if self.shared.release(&ctx.flow()) {
-            self.maps
-                .remove_flow_if(&ctx.div.0, ctx.div.1, &ctx.inj.0, ctx.inj.1);
-        }
     }
 }
 
@@ -722,15 +827,15 @@ fn reset(conn: std::net::TcpStream) {
     drop(conn);
 }
 
-/// Answers a header on a leg with `reply` and closes it after a while (the
-/// other box closes first, also on what it sent behind the header: this
-/// box never reads it).
+/// Answers a header on a leg with `reply` and resets the leg after a while
+/// (the other box closes first, also on what it sent behind the header:
+/// this box never reads it).
 fn refuse(mut stream: TcpStream, reply: Reply) {
     tokio::spawn(async move {
         let _ = timeout(leg::HEADER_WAIT, stream.write_all(&reply.encode())).await;
         let _ = stream.shutdown().await;
-        sock::reset_on_close(&stream);
         tokio::time::sleep(REFUSED_HOLD).await;
+        sock::abort(&stream);
     });
 }
 

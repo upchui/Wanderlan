@@ -4,20 +4,25 @@
 //! ([`wanderlan_core::sys::relay_net`]) on this box.
 //!
 //! - At the start ([`Intercept::start`]): the namespace the daemon made at
-//!   its very start, the ports of [`relay::PORTS_ENV`], the maps (pinned
+//!   its very start, the ports of [`relay::PORTS_ENV`], the maps of a run
+//!   that ended without its stop emptied (its programs may still be on the
+//!   tunnels), the maps (pinned
 //!   below `/sys/fs/bpf/wanderlan/relay/`), the programs of the veths (B3)
 //!   and of the namespace (B4). Anything missing: no interception (the
 //!   legs run all the same), with the reason in the log.
 //! - Every tick ([`Intercept::tick`]): one veth pair, B3, B4 and a listener
 //!   per network VLAN of the bridges of the tunnels with lanes (at most
-//!   [`relay::VETHS_MAX`]); the peers whose legs were ready once (and that
-//!   are still there) get B1 and B2 into the programs of their tunnels
-//!   ([`relay::set_hooked`], the reconcile puts them there); the peers the
-//!   splits serve ([`Shared::set_serving`], [`super::split`]) and whose
-//!   legs are ready are ready in [`relay_hook::READY_MAP`] for
-//!   [`READY_FOR`] (only then does B1 split a SYN); entries of flows no
-//!   split holds go after [`SWEEP_AGE`]; the counters go to the log when
-//!   they changed.
+//!   [`relay::VETHS_MAX`]); the peers that relay (they answered a hello
+//!   with OK or busy, and are still there) get B1 and B2 into the programs
+//!   of their tunnels ([`relay::set_hooked`], the reconcile puts them
+//!   there and says where they are in place, [`relay::attached`]); the
+//!   peers the splits serve ([`Shared::set_serving`], [`super::split`])
+//!   and that are ready (blocks in place, a warm leg, no run of refusals)
+//!   are ready in [`relay_hook::READY_MAP`] for [`READY_FOR`] (only then
+//!   does B1 split a SYN); the MACs behind their tunnels (the bridges'
+//!   FDBs) are mirrored into [`relay_hook::FDB_MAP`] (B1 splits no copy of
+//!   a flood); entries of flows no split holds go after [`SWEEP_AGE`]; the
+//!   counters go to the log when they changed.
 //! - At the stop ([`Intercept::stop`]): nothing split any more, the veths
 //!   and the pins gone; the cleanup after a run removes what is left
 //!   ([`cleanup`]).
@@ -32,8 +37,9 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 use wanderlan_core::relay::{self, LISTEN_PORT, VETHS_MAX};
 use wanderlan_core::sys::netlink::Netlink;
+use wanderlan_core::sys::observe::ObserveOps as _;
 use wanderlan_core::sys::relay_hook::{
-    self, Counter, Flow, InjKey, RelayMaps, VethKey, VethValue, now_ns,
+    self, Counter, FdbKey, Flow, InjKey, RelayMaps, VethKey, VethValue, now_ns,
 };
 use wanderlan_core::sys::relay_net::{self, RelayNs};
 
@@ -48,6 +54,9 @@ const SWEEP_EVERY: Duration = Duration::from_secs(10);
 const SWEEP_AGE: Duration = Duration::from_secs(30);
 /// How long a network VLAN whose veth failed waits for the next try.
 const RETRY: Duration = Duration::from_secs(60);
+/// How long the blocks of a peer may take into the kernel before the log
+/// warns (the kernel refused them, most likely).
+const ATTACH_WARN: Duration = Duration::from_secs(30);
 
 /// A network segment of the relay: a bridge (by index) with its MTU and
 /// the network VLANs its tunnels with lanes carry.
@@ -173,6 +182,17 @@ pub struct Intercept {
     hooked: BTreeSet<Ipv4Addr>,
     /// The peers ready for new splits at the last tick.
     ready: BTreeSet<Ipv4Addr>,
+    /// The mirror of the FDBs as written ([`relay_hook::FDB_MAP`]), and
+    /// why it is not (logged once).
+    fdb: BTreeMap<FdbKey, u32>,
+    fdb_told: Option<String>,
+    /// The log said the mirror is full.
+    fdb_full: bool,
+    /// The numbers of veths taken by interfaces of someone else.
+    foreign: BTreeSet<u8>,
+    /// The peers with B1 whose blocks are not in the kernel yet: since
+    /// when, and whether the log said so.
+    pending: BTreeMap<Ipv4Addr, (Instant, bool)>,
     shared: Arc<Shared>,
     swept: Instant,
     counters: Vec<u64>,
@@ -191,6 +211,12 @@ impl Intercept {
         }
         let ports = relay::ports(std::env::var(relay::PORTS_ENV).ok().as_deref())?;
         relay::set_ports(ports.clone());
+        // (Those of a run without its stop or cleanup: its programs may
+        // still be on the tunnels until the reconcile.)
+        let left = relay_hook::clear_pinned(&relay_hook::pin_dir());
+        if left > 0 {
+            info!("Lane relay: emptied {left} entries of the maps of an earlier run");
+        }
         let maps = relay_hook::kernel_maps().map_err(|e| format!("its maps: {e}"))?;
         let inject = relay_hook::load_inject(&maps)
             .map_err(|e| format!("its program of the veths: {}", e.message))?;
@@ -223,6 +249,11 @@ impl Intercept {
             told: BTreeMap::new(),
             hooked: BTreeSet::new(),
             ready: BTreeSet::new(),
+            fdb: BTreeMap::new(),
+            fdb_told: None,
+            fdb_full: false,
+            foreign: BTreeSet::new(),
+            pending: BTreeMap::new(),
             shared: Arc::default(),
             swept: Instant::now(),
             counters: vec![0; Counter::ALL.len()],
@@ -246,10 +277,13 @@ impl Intercept {
     }
 
     /// One tick (see the module): whether the peers with B1 changed.
+    /// `capable`: the peer relays (its tunnel gets B1 and B2); `ready`: it
+    /// takes new splits now (where the splits serve it).
     pub async fn tick(
         &mut self,
         net: &Netlink,
         input: Option<&NetInput>,
+        capable: impl Fn(Ipv4Addr) -> bool,
         ready: impl Fn(Ipv4Addr) -> bool,
     ) -> bool {
         self.veths(net, input).await;
@@ -258,7 +292,7 @@ impl Intercept {
             .unwrap_or_default();
         self.hooked.retain(|p| peers.contains(p));
         self.hooked
-            .extend(peers.iter().copied().filter(|p| ready(*p)));
+            .extend(peers.iter().copied().filter(|p| capable(*p)));
         if self.veths.is_empty() {
             self.hooked.clear();
         }
@@ -277,6 +311,8 @@ impl Intercept {
                 }
             );
         }
+        self.watch_attach();
+        self.mirror(net, input).await;
         self.readiness(&ready);
         if self.swept.elapsed() >= SWEEP_EVERY {
             self.swept = Instant::now();
@@ -284,6 +320,102 @@ impl Intercept {
             self.log_counters();
         }
         changed
+    }
+
+    /// Warns (once) of a peer whose blocks are not in the kernel
+    /// [`ATTACH_WARN`] after they were asked for: nothing is split to it.
+    fn watch_attach(&mut self) {
+        let attached = relay::attached();
+        let hooked = &self.hooked;
+        self.pending
+            .retain(|p, _| hooked.contains(p) && !attached.contains(p));
+        for peer in hooked.iter().filter(|p| !attached.contains(*p)) {
+            let (since, told) = self
+                .pending
+                .entry(*peer)
+                .or_insert_with(|| (Instant::now(), false));
+            if !*told && since.elapsed() >= ATTACH_WARN {
+                *told = true;
+                warn!(
+                    "Lane relay: the programs of the tunnel to {peer} do not carry its blocks after {} s (the kernel refused them? see above): nothing is split to it, and its splits are refused here",
+                    ATTACH_WARN.as_secs()
+                );
+            }
+        }
+    }
+
+    /// The MACs behind the tunnels of the peers with B1, as the bridges'
+    /// FDBs have them, into [`relay_hook::FDB_MAP`] (only what changed).
+    async fn mirror(&mut self, net: &Netlink, input: Option<&NetInput>) {
+        // The VXLAN ports of those tunnels with their bridges.
+        let ports: BTreeMap<u32, u32> = input
+            .map(|i| {
+                i.peers
+                    .iter()
+                    .filter(|p| self.hooked.contains(&p.inner))
+                    .filter_map(|p| p.tunnel.as_ref().map(|t| (t.vx, t.bridge)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut want = BTreeMap::new();
+        if !ports.is_empty() {
+            match net.fdb().await {
+                Ok(entries) => {
+                    if self.fdb_told.take().is_some() {
+                        info!("Lane relay: the bridges' FDBs are read again");
+                    }
+                    for e in entries {
+                        let (Some(bridge), Some(vlan)) = (ports.get(&e.port), e.vlan) else {
+                            continue;
+                        };
+                        if e.bridge.is_some_and(|b| b != *bridge) {
+                            continue;
+                        }
+                        let key = FdbKey {
+                            net: *bridge,
+                            vlan,
+                            mac: e.mac,
+                        };
+                        want.insert(key, e.port);
+                    }
+                }
+                Err(e) => {
+                    // (What is mirrored stays.)
+                    let why = e.to_string();
+                    if self.fdb_told.as_ref() != Some(&why) {
+                        warn!("Lane relay: the bridges' FDBs are not read: {why}");
+                        self.fdb_told = Some(why);
+                    }
+                    return;
+                }
+            }
+        }
+        let max = usize::try_from(relay_hook::FDB_MAX).unwrap_or(usize::MAX);
+        if want.len() > max && !std::mem::replace(&mut self.fdb_full, true) {
+            warn!(
+                "Lane relay: {} MACs behind its tunnels, {max} are mirrored; SYNs to the others are not split",
+                want.len()
+            );
+        }
+        if want.len() > max {
+            want = want.into_iter().take(max).collect();
+        }
+        let gone: Vec<FdbKey> = self
+            .fdb
+            .keys()
+            .filter(|k| !want.contains_key(*k))
+            .copied()
+            .collect();
+        for k in gone {
+            if self.maps.remove_fdb(k).is_ok() {
+                self.fdb.remove(&k);
+            }
+        }
+        for (k, vx) in want {
+            if self.fdb.get(&k) != Some(&vx) && self.maps.set_fdb(k, vx).is_ok() {
+                self.fdb.insert(k, vx);
+            }
+        }
     }
 
     /// The veths as the segments of `input` want them.
@@ -315,7 +447,21 @@ impl Intercept {
                 continue;
             }
             let taken: BTreeSet<u8> = self.veths.values().map(|p| p.veth.k).collect();
-            let Some(k) = (0..VETHS_MAX).find(|k| !taken.contains(k)) else {
+            let free = (0..VETHS_MAX).find(|k| !taken.contains(k) && !self.foreign.contains(k));
+            let free = match free {
+                // (An interface of that name that is not the relay's stays,
+                // and the next number is taken.)
+                Some(k) => match relay_net::foreign_name(net, k).await {
+                    Ok(Some(name)) => {
+                        warn!("Lane relay: {name} is not its interface: it takes another number");
+                        self.foreign.insert(k);
+                        (0..VETHS_MAX).find(|k| !taken.contains(k) && !self.foreign.contains(k))
+                    }
+                    _ => Some(k),
+                },
+                None => None,
+            };
+            let Some(k) = free else {
                 warn!(
                     "Lane relay: VLAN {} of bridge #{} gets no veth (it has {VETHS_MAX} already); its connections are not split",
                     key.1, key.0
@@ -496,6 +642,9 @@ impl Intercept {
         for (peer, _) in self.maps.ready_peers().unwrap_or_default() {
             let _ = self.maps.clear_ready(peer);
         }
+        for k in std::mem::take(&mut self.fdb).into_keys() {
+            let _ = self.maps.remove_fdb(k);
+        }
         self.forget_flows(|_| true);
         let veths = std::mem::take(&mut self.veths);
         for (key, pair) in veths {
@@ -510,6 +659,11 @@ impl Intercept {
 /// the relay's veths left in the box's namespace (their alias) and the
 /// pins of its maps. (Its namespace went with the process.)
 pub async fn cleanup(net: &Netlink) {
+    // (First: the programs of that run may still be on the tunnels.)
+    let n = relay_hook::clear_pinned(&relay_hook::pin_dir());
+    if n > 0 {
+        info!("Cleanup: emptied {n} entries of the lane relay's maps");
+    }
     let n = relay_net::remove_all(net).await;
     if n > 0 {
         info!("Cleanup: removed {n} veths of the lane relay");

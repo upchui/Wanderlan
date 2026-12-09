@@ -14,7 +14,15 @@
 //!
 //! What it adds to the path manager is in the record ([`super::RECORD`])
 //! before it is added: the cleanup after a run removes it, and puts the
-//! limits back.
+//! limits back. Without a record the cleanup still removes what can only be
+//! the relay's (the rules and routes of its protocol, signal endpoints at
+//! an inner address and a lane port).
+//!
+//! Once put, the rules, the `unreachable` routes of the lane tables and
+//! the guards stay until the stop ([`Setup::remove`], after every split is
+//! reset): a leg's socket that is still there never finds the way out of
+//! anything but WireGuard. A peer that goes loses only its routes (its
+//! subflows then are unreachable), no claim at all also the endpoints.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -108,7 +116,14 @@ impl Setup {
         match &want {
             None => {
                 if self.applied.is_some() {
-                    self.withdraw(net, path).await;
+                    // (The rules, the unreachable routes and the guards
+                    // stay: see the module.)
+                    let r = self.endpoints(net, path, None).await;
+                    complete &= self.told("endpoints", r);
+                    let only_unreachable =
+                        relay::routes(Ipv4Addr::UNSPECIFIED, |_| String::new(), &[]);
+                    let r = put_routes(net, &only_unreachable).await;
+                    complete &= self.told("routes", r);
                 }
             }
             Some((own, routes, clients)) => {
@@ -126,6 +141,12 @@ impl Setup {
         }
         self.applied = want;
         self.checked = complete.then(Instant::now);
+    }
+
+    /// The guards are in place (for the address of the claim): the legs
+    /// may listen and dial.
+    pub fn guarded(&self, own: Ipv4Addr) -> bool {
+        self.nft.as_ref().is_some_and(|(a, ..)| *a == own)
     }
 
     /// Logs the failure of `what` once (and that it passed after one):
@@ -260,29 +281,39 @@ impl Setup {
         Ok(())
     }
 
-    /// Everything of the relay out of the kernel but the limits.
-    async fn withdraw(&mut self, net: &Netlink, path: &Path) {
+    /// Everything of the relay out of the kernel but the limits: whether
+    /// all of it went.
+    async fn withdraw(&mut self, net: &Netlink, path: &Path) -> bool {
         let r = self.endpoints(net, path, None).await;
-        self.told("endpoints", r);
+        let mut complete = self.told("endpoints", r);
         let r = remove_routing(net).await;
-        self.told("rules", r);
+        complete &= self.told("rules", r);
         let r = remove_guards().await;
-        self.told("guards", r);
+        complete &= self.told("guards", r);
         self.nft = None;
+        complete
     }
 
-    /// At the stop: everything of the relay out, the limits back, the
-    /// record gone.
+    /// At the stop (after every split is reset): everything of the relay
+    /// out, the limits back, the record gone where all of it went (else
+    /// the cleanup tries again).
     pub async fn remove(&mut self, net: &Netlink, path: &Path) {
         if !self.loaded {
             self.record = Record::load(path).unwrap_or_default();
             self.loaded = true;
         }
-        self.withdraw(net, path).await;
-        restore_limits(net, &self.record).await;
+        let complete = self.withdraw(net, path).await;
+        let limits = restore_limits(net, &self.record).await;
         self.applied = None;
         self.checked = None;
-        let _ = std::fs::remove_file(path);
+        if complete && limits {
+            let _ = std::fs::remove_file(path);
+        } else {
+            warn!(
+                "Lane relay: not all it added is removed; `wanderland --cleanup` tries again ({})",
+                path.display()
+            );
+        }
     }
 }
 
@@ -377,25 +408,65 @@ async fn remove_guards() -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// The limits of the record back (where they are still the relay's).
-async fn restore_limits(net: &Netlink, record: &Record) {
+/// The limits of the record back (where they are still the relay's):
+/// whether they are.
+async fn restore_limits(net: &Netlink, record: &Record) -> bool {
     let Some(before) = record.limits else {
-        return;
+        return true;
     };
     match net.pm_set_limits(before).await {
-        Ok(()) => info!(
-            "Lane relay: MPTCP limits back to subflows {}, add_addr_accepted {}",
-            before.subflows, before.add_addr_accepted
-        ),
-        Err(e) => warn!("Lane relay: {e}"),
+        Ok(()) => {
+            info!(
+                "Lane relay: MPTCP limits back to subflows {}, add_addr_accepted {}",
+                before.subflows, before.add_addr_accepted
+            );
+            true
+        }
+        Err(e) => {
+            warn!("Lane relay: {e}");
+            false
+        }
     }
 }
 
+/// The cleanup without a record (it was lost, or never written): the
+/// rules and routes of the relay's protocol go; where there were any (a
+/// run of the relay left them), its signal endpoints (at an inner address
+/// and a lane port) and its guards too. Reads only (two dumps) where
+/// nothing is there.
+async fn sweep(net: &Netlink) {
+    let mut left = 0;
+    for (_, msg) in net.relay_rules().await.unwrap_or_default() {
+        if net.del_relay_rule(msg).await.is_ok() {
+            left += 1;
+        }
+    }
+    for (_, msg) in net.relay_routes().await.unwrap_or_default() {
+        if net.del_relay_route(msg).await.is_ok() {
+            left += 1;
+        }
+    }
+    if left == 0 {
+        return;
+    }
+    for e in net.pm_endpoints().await.unwrap_or_default() {
+        let inner = matches!(e.addr, IpAddr::V4(a) if relay::in_inner_net(a));
+        if inner && PORTS[1..].contains(&e.port) && net.pm_del_endpoint(e.id).await.is_ok() {
+            left += 1;
+        }
+    }
+    let _ = remove_guards().await;
+    info!(
+        "Cleanup: removed {left} rules, routes and endpoints of the lane relay (it had no record)"
+    );
+}
+
 /// After a run (the cleanup, the start): what its record says the relay
-/// added goes, with its rules, routes and guards; nothing without a
-/// record.
+/// added goes, with its rules, routes and guards; without a record what
+/// can only be the relay's ([`sweep`]).
 pub async fn cleanup(net: &Netlink, path: &Path) {
     let Some(record) = Record::load(path) else {
+        sweep(net).await;
         return;
     };
     let mut setup = Setup {

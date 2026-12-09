@@ -98,6 +98,22 @@ fn the_blocks_and_counters_say_what_they_are() {
     }
 }
 
+/// A key of the mirror of the FDBs has the layout B1 builds: the network,
+/// the VLAN, the MAC.
+#[test]
+fn a_key_of_the_fdb_mirror_reads_back() {
+    let key = FdbKey {
+        net: 7,
+        vlan: 20,
+        mac: [2, 0, 0, 0, 0x0e, 0x10],
+    };
+    let b = key.bytes();
+    assert_eq!(&b[..4], &7u32.to_ne_bytes());
+    assert_eq!(&b[4..6], &20u16.to_ne_bytes());
+    assert_eq!(&b[6..], &key.mac);
+    assert_eq!(FdbKey::of(&b), key);
+}
+
 /// The tests that need a real kernel (see the tests of
 /// [`crate::sys::frag`]).
 mod in_kernel {
@@ -690,6 +706,17 @@ mod in_kernel {
             )
             .unwrap();
             maps.set_ready(PEER, now_ns() + 600_000_000_000).unwrap();
+            // The server's MAC behind the tunnel (the daemon's mirror of
+            // the FDB).
+            maps.set_fdb(
+                FdbKey {
+                    net: br,
+                    vlan: VID,
+                    mac: S_MAC,
+                },
+                x0,
+            )
+            .unwrap();
             let inject = load_inject(&maps).unwrap();
             let assign = load_assign(&maps, LISTEN_PORT).unwrap();
             let _b3 = relay_net::attach_inject(v.wlr, inject.as_fd()).unwrap();
@@ -863,6 +890,10 @@ mod in_kernel {
                     "a VLAN without a veth",
                     other(40004, &|s| s.vid = VID_OTHER),
                 ),
+                (
+                    "a destination MAC not behind the tunnel (a flood)",
+                    other(40006, &|s| s.dst_mac = [2, 0, 0, 0, 0x0e, 0x99]),
+                ),
             ];
             for (what, f) in &rest {
                 send(&dev, f);
@@ -882,6 +913,7 @@ mod in_kernel {
             let now = counters(&maps);
             assert_eq!(delta(&before_rest, &now, Counter::NoVeth), 1, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::NotReady), 1, "{now:?}");
+            assert_eq!(delta(&before_rest, &now, Counter::Flood), 1, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::Split), 0, "{now:?}");
 
             // The server's side: the daemon's entries, the onward socket.

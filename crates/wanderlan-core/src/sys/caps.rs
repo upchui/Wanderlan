@@ -132,6 +132,23 @@ pub fn drop_caps(caps: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the capability `cap` is in this thread's ambient set (a unit's
+/// `AmbientCapabilities=` puts it there).
+#[allow(unsafe_code)]
+pub fn ambient(cap: u32) -> bool {
+    // SAFETY: prctl with plain integer arguments.
+    let r = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_IS_SET,
+            libc::c_ulong::from(cap),
+            0,
+            0,
+        )
+    };
+    r == 1
+}
+
 /// Whether this thread has the capability `cap` in its effective set.
 pub fn has(cap: u32) -> bool {
     get().is_ok_and(|s| s.effective & 1 << cap != 0)

@@ -400,7 +400,7 @@ check "natc1: the limits as before ($limits_on)" test "$(x natc1 'ip mptcp limit
 check "natc1: 8 rules by TCP port" test "$(relay_rules96 natc1)" = 8
 check "natc1: as many veths of the relay as before ($veths)" test "$(relay_veths96 natc1)" = "$veths"
 if x natc1 "test \"\$(stat -f -c %T /sys/fs/bpf 2>/dev/null)\" = bpf_fs"; then
-  check "natc1: the pins of the 5 maps" test "$(x natc1 'ls /sys/fs/bpf/wanderlan/relay | wc -l')" = 5
+  check "natc1: the pins of the 6 maps" test "$(x natc1 'ls /sys/fs/bpf/wanderlan/relay | wc -l')" = 6
 else
   info "natc1: no bpffs in the container, the pins of the relay's maps go unchecked"
 fi

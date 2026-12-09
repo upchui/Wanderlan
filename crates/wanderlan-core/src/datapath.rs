@@ -403,6 +403,45 @@ fn relay_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
     }
 }
 
+/// The peers whose tunnels carry the lane relay's blocks as the kernel
+/// took them (an experiment, [`crate::relay::set_attached`]): of those
+/// with its blocks ([`Actual::relay`]), the ones whose tunnel has, both
+/// ways, the program [`hooks`] asks for in place, and that program still
+/// with the relay's block (a refused one loses it, [`hooks_of`]). `actual`
+/// is a state in which the reconcile had nothing left to do.
+pub fn relay_attached(desired: &Desired, actual: &Actual) -> BTreeSet<std::net::Ipv4Addr> {
+    let Some(peers) = &actual.relay else {
+        return BTreeSet::new();
+    };
+    let want = hooks(desired, actual);
+    let in_place = |name: &str, direction: Direction| {
+        let Some(spec) = want.get(&(name.to_string(), direction)) else {
+            return false;
+        };
+        let Some(link) = actual.links.get(name) else {
+            return false;
+        };
+        let have = actual.tc.get(&link.index).and_then(|t| {
+            if actual.tcx {
+                t.tcx.get(&direction)
+            } else {
+                t.hooks.get(&direction)
+            }
+        });
+        spec.relay.is_some() && have.and_then(|h| h.hash) == Some(spec.hash())
+    };
+    desired
+        .wireguard
+        .iter()
+        .flat_map(|w| w.lane_tunnels.iter())
+        .filter(|lt| peers.contains(&lt.inner))
+        .filter(|lt| {
+            in_place(&lt.tunnel, Direction::Egress) && in_place(&lt.tunnel, Direction::Ingress)
+        })
+        .map(|lt| lt.inner)
+        .collect()
+}
+
 /// The specs of [`hooks_of`] as the desired state asks for them.
 fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out: BTreeMap<(String, Direction), HookSpec> = BTreeMap::new();
@@ -2139,6 +2178,37 @@ mod tests {
         let less = hooks(&d, &there);
         assert_eq!(less[&out], base[&out]);
         assert_eq!(less[&into], with[&into]);
+
+        // Attached: where the programs in place are those with the blocks,
+        // both ways; not where the kernel refused one (its program has
+        // none), nor where one is not in place yet.
+        let place = |there: &mut Actual, specs: &BTreeMap<(String, Direction), HookSpec>| {
+            let index = there.links[&lt.tunnel].index;
+            let tc = there.tc.entry(index).or_default();
+            for key in [&out, &into] {
+                let state = crate::sys::tc::HookState {
+                    hash: Some(specs[key].hash()),
+                    name: String::new(),
+                    own: true,
+                    before: Vec::new(),
+                };
+                if there.tcx {
+                    tc.tcx.insert(key.1, state);
+                } else {
+                    tc.hooks.insert(key.1, state);
+                }
+            }
+        };
+        there.hooks_refused.clear();
+        assert!(relay_attached(&d, &there).is_empty());
+        place(&mut there, &with);
+        assert_eq!(relay_attached(&d, &there), [lt.inner].into());
+        there.relay = None;
+        assert!(relay_attached(&d, &there).is_empty());
+        there.relay = Some([lt.inner].into());
+        there.hooks_refused = [(with[&out].hash(), "refused".into())].into();
+        place(&mut there, &less);
+        assert!(relay_attached(&d, &there).is_empty());
     }
 
     #[test]

@@ -9,9 +9,10 @@
 //!   ([`DIV_MAP`]) leaves for the relay's veth of its VLAN instead (its tag
 //!   popped, the destination MAC that of the veth's far end, `rv<k>`); a
 //!   new SYN that passes the checks (a trunk port's, ports, options,
-//!   [`READY_MAP`] of the peer) writes the entry of its flow and that of
-//!   the replies ([`INJ_MAP`]) itself and goes the same way. Every other
-//!   frame passes on to the blocks after it.
+//!   [`READY_MAP`] of the peer, its destination MAC behind this tunnel in
+//!   [`FDB_MAP`]: not a copy of a flood) writes the entry of its flow and
+//!   that of the replies ([`INJ_MAP`]) itself and goes the same way. Every
+//!   other frame passes on to the blocks after it.
 //! * **B2** ([`emit_skip`]), the first of a tunnel's incoming program: a
 //!   frame the relay handed to the tunnel ([`crate::relay::RELAY_MARK`])
 //!   loses the mark and skips the other blocks (the MSS clamping, the
@@ -94,18 +95,20 @@ const S_PEER: i16 = -160;
 const S_OPT: i16 = -168;
 /// The key of [`CNT_MAP`].
 const S_CNT: i16 = -176;
+/// A key of [`FDB_MAP`] (12 bytes).
+const S_FDB: i16 = -192;
 /// A socket tuple (B4).
 const S_TUP: i16 = -56;
 /// The 8-byte slots the divert block stores whole values into (its keys,
 /// values and counter key: scalars only), for the test of spilled slots.
 #[cfg(test)]
-pub(super) const SPILLED: [i16; 16] = {
-    let mut slots = [0; 16];
+pub(super) const SPILLED: [i16; 18] = {
+    let mut slots = [0; 18];
     let mut i = 0;
-    while i < 16 {
+    while i < 18 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         {
-            slots[i] = S_CNT + 8 * i as i16;
+            slots[i] = S_FDB + 8 * i as i16;
         }
         i += 1;
     }
@@ -127,6 +130,13 @@ pub const READY_MAP: &str = "wl_rl_ready";
 pub const VETH_MAP: &str = "wl_rl_veth";
 /// The counters of the rare ways ([`Counter`]), per CPU.
 pub const CNT_MAP: &str = "wl_rl_cnt";
+/// The MACs behind the tunnels the relay splits into, as the bridges'
+/// FDBs have them ([`FdbKey`] → the index of the tunnel's VXLAN port): the
+/// daemon mirrors them every second. A SYN whose destination is not there
+/// for its tunnel is a copy of a flood (an unknown destination): no split.
+pub const FDB_MAP: &str = "wl_rl_fdb";
+/// The MACs of [`FDB_MAP`] at most.
+pub const FDB_MAX: u32 = 16_384;
 /// The flows at most (each way of a split one entry).
 pub const FLOWS_MAX: u32 = 65_536;
 /// The peers and the veths at most.
@@ -155,11 +165,14 @@ pub enum Counter {
     AssignOk = 7,
     /// A SYN without a listener: dropped.
     AssignMiss = 8,
+    /// A SYN whose destination MAC is not behind its tunnel (a copy of a
+    /// flood, or the mirror of the FDB does not have it yet): passed on.
+    Flood = 9,
 }
 
 impl Counter {
     /// All, in the order of their slots.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Split,
         Self::SynDup,
         Self::Refused,
@@ -169,6 +182,7 @@ impl Counter {
         Self::InjMiss,
         Self::AssignOk,
         Self::AssignMiss,
+        Self::Flood,
     ];
 
     /// Its name in the log.
@@ -183,6 +197,7 @@ impl Counter {
             Self::InjMiss => "inj-miss",
             Self::AssignOk => "assigned",
             Self::AssignMiss => "assign-miss",
+            Self::Flood => "flood",
         }
     }
 }
@@ -407,6 +422,35 @@ impl VethValue {
         b[..4].copy_from_slice(&self.wlr.to_ne_bytes());
         b[4..10].copy_from_slice(&self.rv_mac);
         b
+    }
+}
+
+/// A key of [`FDB_MAP`] (12 bytes): the network (its bridge's index), the
+/// network VLAN, a MAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FdbKey {
+    pub net: u32,
+    pub vlan: u16,
+    pub mac: [u8; 6],
+}
+
+impl FdbKey {
+    pub const SIZE: usize = 12;
+
+    pub fn bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[..4].copy_from_slice(&self.net.to_ne_bytes());
+        b[4..6].copy_from_slice(&self.vlan.to_ne_bytes());
+        b[6..12].copy_from_slice(&self.mac);
+        b
+    }
+
+    pub fn of(b: &[u8]) -> Self {
+        Self {
+            net: u32_at(b, 0),
+            vlan: u16_at(b, 4),
+            mac: mac_at(b, 6),
+        }
     }
 }
 
@@ -655,6 +699,32 @@ pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: La
         a.alu(OR, R2, R3);
         a.stx(Size::DW, R10, S_DV + 8, R2);
         a.stx(Size::DW, R10, S_DV + 16, R9);
+        // Its destination MAC is behind this tunnel (the FDB's mirror): a
+        // copy of a flood is no split (the copy to the local port answers).
+        let behind = a.label();
+        let flood = a.label();
+        let m = read(a, access, (0, 12), S_MAC, R7, next);
+        // (Whole slots only: the network and the VLAN of the flow's key, the
+        // MAC's first 2 bytes above them; its other 4.)
+        a.ldx(Size::DW, R2, R10, S_DK);
+        m.ldx(a, Size::H, R3, 0);
+        a.alui(LSH, R3, 48);
+        a.alu(OR, R2, R3);
+        a.stx(Size::DW, R10, S_FDB, R2);
+        m.ldx(a, Size::H, R2, 2);
+        m.ldx(a, Size::H, R3, 4);
+        a.alui(LSH, R3, 16);
+        a.alu(OR, R2, R3);
+        a.stx(Size::W, R10, S_FDB + 8, R2);
+        lookup(a, MAP_RL_FDB, S_FDB);
+        a.jmpi(JEQ, R0, 0, flood);
+        a.ldx(Size::W, R2, R0, 0);
+        a.ldx(Size::W, R3, R6, SKB_IFINDEX);
+        a.jmp(JEQ, R2, R3, behind);
+        a.bind(flood);
+        count(a, Counter::Flood);
+        a.ja(next);
+        a.bind(behind);
         // That of its replies: the veth and the tuple the other way.
         a.ldx(Size::W, R2, R10, S_DV);
         a.ldx(Size::W, R3, R10, S_DK + 12);
@@ -695,17 +765,26 @@ pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: La
         a.alu(OR, R2, R3);
         a.stx(Size::DW, R10, S_IV + 16, R2);
         a.stx(Size::DW, R10, S_IV + 24, R9);
-        // The replies' entry first (one there is overwritten: a stale one
-        // of the same tuple), then the flow's, where none is: another CPU's
-        // copy of the SYN wrote it meanwhile (that one goes, this one not).
+        // The flow's entry first, where none is (another CPU's copy of the
+        // SYN wrote it meanwhile: that one goes, this one not, and writes
+        // nothing), then that of the replies (one there is overwritten: a
+        // stale one of the same tuple); where that fails, the flow's goes
+        // again.
         let refused = a.label();
         let dup = a.label();
         let split = a.label();
-        update(a, MAP_RL_INJ, S_IK, S_IV, 0);
-        a.jmpi(JNE, R0, 0, refused);
+        let written = a.label();
         update(a, MAP_RL_DIV, S_DK, S_DV, NOEXIST);
-        a.jmpi(JEQ, R0, 0, split);
+        a.jmpi(JEQ, R0, 0, written);
         a.jmp32i(JEQ, R0, EEXIST, dup);
+        a.ja(refused);
+        a.bind(written);
+        update(a, MAP_RL_INJ, S_IK, S_IV, 0);
+        a.jmpi(JEQ, R0, 0, split);
+        a.ld_map_fd(R1, MAP_RL_DIV);
+        a.mov(R2, R10);
+        a.alui(ADD, R2, i32::from(S_DK));
+        a.call(MAP_DELETE_ELEM);
         a.bind(refused);
         count(a, Counter::Refused);
         a.ja(next);
@@ -895,6 +974,7 @@ pub struct RelayMaps {
     ready: Map,
     veth: Map,
     cnt: Map,
+    fdb: Map,
 }
 
 /// Their descriptors, for [`super::hookgen::load`].
@@ -905,6 +985,7 @@ pub struct RelayFds<'a> {
     pub ready: BorrowedFd<'a>,
     pub veth: BorrowedFd<'a>,
     pub cnt: BorrowedFd<'a>,
+    pub fdb: BorrowedFd<'a>,
 }
 
 /// The size of a u32 or u64, for the maps.
@@ -926,6 +1007,7 @@ impl RelayMaps {
                 VETHS_MAX,
             )?,
             cnt: Map::percpu_array(CNT_MAP, 8, size(Counter::ALL.len()))?,
+            fdb: Map::hash(FDB_MAP, size(FdbKey::SIZE), 4, FDB_MAX)?,
         })
     }
 
@@ -937,17 +1019,19 @@ impl RelayMaps {
             ready: self.ready.fd(),
             veth: self.veth.fd(),
             cnt: self.cnt.fd(),
+            fdb: self.fdb.fd(),
         }
     }
 
     /// The maps with their names.
-    fn named(&self) -> [(&'static str, &Map); 5] {
+    fn named(&self) -> [(&'static str, &Map); 6] {
         [
             (DIV_MAP, &self.div),
             (INJ_MAP, &self.inj),
             (READY_MAP, &self.ready),
             (VETH_MAP, &self.veth),
             (CNT_MAP, &self.cnt),
+            (FDB_MAP, &self.fdb),
         ]
     }
 
@@ -992,6 +1076,26 @@ impl RelayMaps {
     /// No veth for a network VLAN.
     pub fn remove_veth(&self, key: VethKey) -> Result<(), String> {
         self.veth.delete(&key.bytes())
+    }
+
+    /// A MAC behind the tunnel with the VXLAN port `vx`.
+    pub fn set_fdb(&self, key: FdbKey, vx: u32) -> Result<(), String> {
+        self.fdb.update(&key.bytes(), &vx.to_ne_bytes())
+    }
+
+    /// A MAC no longer behind a tunnel.
+    pub fn remove_fdb(&self, key: FdbKey) -> Result<(), String> {
+        self.fdb.delete(&key.bytes())
+    }
+
+    /// The MACs in the mirror of the FDB, with their tunnels.
+    pub fn fdb(&self) -> Result<Vec<(FdbKey, u32)>, String> {
+        Ok(self
+            .fdb
+            .lookup_batch()?
+            .into_iter()
+            .map(|(k, v)| (FdbKey::of(&k), u32_at(&v, 0)))
+            .collect())
     }
 
     /// The entry of the replies of a flow, where there is one (that B1
@@ -1122,11 +1226,38 @@ pub fn pin_dir() -> PathBuf {
     super::tcx::dir().join("relay")
 }
 
+/// Empties the maps pinned in `dir` that steer frames (those of a run
+/// that ended without its stop, whose programs may still be on the
+/// tunnels until the next reconcile): no new split, and the frames of the
+/// old splits (whose sockets went with that run) pass as they are instead
+/// of into a veth that is gone. How many entries went.
+pub fn clear_pinned(dir: &Path) -> usize {
+    let maps = [
+        (DIV_MAP, DivKey::SIZE, DivValue::SIZE, FLOWS_MAX),
+        (INJ_MAP, InjKey::SIZE, InjValue::SIZE, FLOWS_MAX),
+        (READY_MAP, 4, 8, PEERS_MAX),
+        (VETH_MAP, VethKey::SIZE, VethValue::SIZE, VETHS_MAX),
+        (FDB_MAP, FdbKey::SIZE, 4, FDB_MAX),
+    ];
+    let mut n = 0;
+    for (name, key, value, max) in maps {
+        let Ok(map) = Map::pinned(&dir.join(name), key, value, max) else {
+            continue;
+        };
+        for (k, _) in map.entries().unwrap_or_default() {
+            if map.delete(&k).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// Removes the pins of the relay's maps (the cleanup, a stop): whether
 /// there were any.
 pub fn remove_pins(dir: &Path) -> bool {
     let mut any = false;
-    for name in [DIV_MAP, INJ_MAP, READY_MAP, VETH_MAP, CNT_MAP] {
+    for name in [DIV_MAP, INJ_MAP, READY_MAP, VETH_MAP, CNT_MAP, FDB_MAP] {
         any |= std::fs::remove_file(dir.join(name)).is_ok();
     }
     let _ = std::fs::remove_dir(dir);
@@ -1163,8 +1294,9 @@ pub fn load_assign(maps: &RelayMaps, port: u16) -> Result<OwnedFd, LoadError> {
 }
 
 /// Puts the relay's maps into B1 (those of `fds`).
-pub(super) fn map_fds(fds: RelayFds<'_>) -> [(i32, i32); 5] {
+pub(super) fn map_fds(fds: RelayFds<'_>) -> [(i32, i32); 6] {
     [
+        (MAP_RL_FDB, fds.fdb.as_raw_fd()),
         (MAP_RL_DIV, fds.div.as_raw_fd()),
         (MAP_RL_INJ, fds.inj.as_raw_fd()),
         (MAP_RL_READY, fds.ready.as_raw_fd()),

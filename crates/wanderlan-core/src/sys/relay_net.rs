@@ -294,10 +294,24 @@ pub async fn prepare(inner: &Netlink) -> Result<(), String> {
         .map_err(failed("add the local route of the relay's namespace"))
 }
 
+/// The name of an interface in the box's namespace (`main`) that takes
+/// the name of the veth pair `k` but is not the relay's (its alias is not
+/// [`VETH_ALIAS`]), where there is one.
+pub async fn foreign_name(main: &Netlink, k: u8) -> Result<Option<String>, String> {
+    let names = [wlr_name(k), rv_name(k)];
+    Ok(main
+        .links()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|l| names.contains(&l.name) && l.alias.as_deref() != Some(VETH_ALIAS))
+        .map(|l| l.name))
+}
+
 /// Makes the veth pair `k` with the MTU `mtu`: `wlr<k>` here (`main`),
 /// `rv<k>` in the relay's namespace (`ns`, its netlink connection
-/// `inner`), with its rule and route there. A device of that name left
-/// over goes first.
+/// `inner`), with its rule and route there. A device of the relay of that
+/// name left over goes first; one of someone else stays (an error).
 pub async fn add_veth(
     main: &Netlink,
     inner: &Netlink,
@@ -307,11 +321,13 @@ pub async fn add_veth(
 ) -> Result<Veth, String> {
     let (wlr_n, rv_n) = (wlr_name(k), rv_name(k));
     let (wlr_mac, rv_mac) = veth_macs(k);
-    if let Some(old) = index_of(main, &wlr_n).await? {
-        main.delete_link(old).await.map_err(|e| e.to_string())?;
+    if let Some(name) = foreign_name(main, k).await? {
+        return Err(format!("{name} is there and not the relay's"));
     }
-    if let Some(old) = index_of(main, &rv_n).await? {
-        main.delete_link(old).await.map_err(|e| e.to_string())?;
+    for name in [&wlr_n, &rv_n] {
+        if let Some(old) = index_of(main, name).await? {
+            main.delete_link(old).await.map_err(|e| e.to_string())?;
+        }
     }
     main.create_veth(&wlr_n, &rv_n, wlr_mac)
         .await

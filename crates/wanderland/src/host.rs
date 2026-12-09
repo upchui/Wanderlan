@@ -570,6 +570,13 @@ impl Host {
                 .cloned();
             match result {
                 Ok((changes, actual)) => {
+                    // (The lane relay, an experiment: which tunnels have
+                    // its blocks in place; nothing without it.)
+                    if actual.relay.is_some() {
+                        wanderlan_core::relay::set_attached(
+                            wanderlan_core::datapath::relay_attached(&merged.desired, &actual),
+                        );
+                    }
                     self.applied.send_modify(|g| *g += 1);
                     if let Some(e) = own_error {
                         return Err(ReconcileError::Plan(e));

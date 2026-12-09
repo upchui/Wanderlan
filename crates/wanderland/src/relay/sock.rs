@@ -177,6 +177,27 @@ pub fn alive(fd: &impl AsRawFd) -> bool {
     n == 0
 }
 
+/// Ends a leg at once: `connect(AF_UNSPEC)` disconnects it, which sends
+/// the MPTCP fast close (a reset of every subflow) on every kernel the
+/// relay runs on (a close with `SO_LINGER` {1, 0} does so only from 6.12.88
+/// and 7.1 on, before that a leg without unread data ends with a
+/// `DATA_FIN`, which the other box takes for a clean end). Then closed
+/// with `SO_LINGER` {1, 0} as well. A plain TCP socket resets the same way.
+#[allow(unsafe_code)]
+pub fn abort(fd: &impl AsRawFd) {
+    reset_on_close(fd);
+    // SAFETY: a sockaddr of the size given that lives for the call.
+    unsafe {
+        let mut sa: libc::sockaddr = std::mem::zeroed();
+        sa.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+        libc::connect(
+            fd.as_raw_fd(),
+            &raw const sa,
+            std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
+        );
+    }
+}
+
 /// What `MPTCP_INFO` tells of a connection: its subflows beyond the first
 /// and its token; `None` where it fell back to TCP or the kernel does not
 /// tell.
