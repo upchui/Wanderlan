@@ -751,7 +751,7 @@ struct Controller {
     /// How often the pacer's wishes for fq on the tunnels of this network
     /// had changed at the last reconcile ([`wanderlan_core::sys::pacer_fq`]).
     fq_wishes: u64,
-    /// The lane relay (an experiment), where it runs: fed with this
+    /// The lane relay, where it runs: fed with this
     /// network's tunnels with lanes ([`crate::relay::Relay::feed`]).
     relay: Option<crate::relay::Relay>,
     /// The count of changes of the peers with the relay's programs this
@@ -779,7 +779,7 @@ struct Shared {
     /// What the box measures in the tunnels of every network
     /// ([`crate::pacer`]).
     pacer: crate::pacer::Pacer,
-    /// The lane relay (an experiment), where it runs.
+    /// The lane relay, where it runs.
     relay: Option<crate::relay::Relay>,
 }
 
@@ -798,7 +798,7 @@ pub async fn run(args: Args) -> Result<()> {
     // The resequencing of striped lanes (an experiment, off unless set),
     // its device the same.
     let reseq = crate::reseq::start(&sys.net).await;
-    // The lane relay (an experiment, off unless set), the same: the
+    // The lane relay (on where the box can), the same: the
     // programs of the lanes keep its subflows.
     let relay = crate::relay::start(&sys.net, &args.state_dir).await;
     let mut sigterm = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
@@ -1591,7 +1591,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
             ),
         }
     }
-    // What the lane relay added (an experiment) where its record says so:
+    // What the lane relay added where its record says so:
     // MPTCP endpoints and limits, rules and routes of its own protocol.
     if tokio::time::timeout(
         HOLD_CLEANUP_TIMEOUT,

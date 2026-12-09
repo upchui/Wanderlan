@@ -570,7 +570,7 @@ impl Host {
                 .cloned();
             match result {
                 Ok((changes, actual)) => {
-                    // (The lane relay, an experiment: which tunnels have
+                    // (The lane relay: which tunnels have
                     // its blocks in place; nothing without it.)
                     if actual.relay.is_some() {
                         wanderlan_core::relay::set_attached(

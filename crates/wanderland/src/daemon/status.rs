@@ -381,8 +381,8 @@ impl Controller {
                     .iter()
                     .find(|d| d.name == port)
                     .map(|d| self.pacer_status(cfg, d, &unmeasured));
-                // The lane relay (an experiment) of an encrypted tunnel,
-                // where the environment asks for it.
+                // The lane relay of an encrypted tunnel, or why this box
+                // runs none.
                 let relay = encrypted
                     .then(|| {
                         let inner = wg_spec
