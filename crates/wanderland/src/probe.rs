@@ -47,6 +47,18 @@
 //! A measurement asked for (`wanderlan probe`, `p` in the terminal UI, a
 //! reset) starts from scratch.
 //!
+//! A lost probe counts against its size only where the peer answers a small
+//! probe right after it (see [`Sizer::fit`]): where it stopped answering at
+//! all (its daemon starts again, as when both boxes take an update at
+//! once), the measurement is void, keeps the last result and is made again
+//! after [`MTU_RETRY`], instead of finding a path far narrower than it is.
+//! A path that takes less than this box sends (the size above the result
+//! left the box and was lost on the way) is measured again soon, then less
+//! and less often (see [`mtu_wait`]), so that a result lowered by losses
+//! that were not the path's comes back up. And the path is measured again
+//! at once where the peer becomes reachable again, or its daemon was seen
+//! to start again ([`PeerProbe::starts`]).
+//!
 //! After each measurement of a path smaller than a full frame (also one
 //! that found the path as it was), one more probe of a full frame goes out
 //! without DF: the kernel fragments it like the tunnel packets. If no
@@ -75,7 +87,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -99,8 +111,13 @@ const RTT_TIMEOUT: Duration = Duration::from_secs(1);
 const MTU_TIMEOUT: Duration = Duration::from_millis(400);
 /// Longest wait for one MTU probe (a slow, full uplink).
 const MTU_TIMEOUT_MAX: Duration = Duration::from_secs(2);
-/// When a measurement failed: try again after this long.
+/// When a measurement failed, or the peer stopped answering during it:
+/// try again after this long.
 const MTU_RETRY: Duration = Duration::from_secs(30);
+/// A path that takes less than this box sends (see [`mtu_wait`]) is
+/// measured again after this, then at twice the pause before, up to the
+/// interval of the measurements.
+const MTU_RECHECK: Duration = Duration::from_secs(30);
 /// Attempts per probe size before a size counts as too large.
 const MTU_ATTEMPTS: usize = 3;
 /// Consecutive lost probes after which a peer counts as unreachable.
@@ -379,6 +396,12 @@ pub struct PeerProbe {
     /// requests; empty: they say none, it runs a version before that).
     #[serde(skip)]
     pub version: Option<String>,
+    /// How often the peer's daemon was seen to start (a request of a new
+    /// run counted, or one that says another version): its prober measures
+    /// the path MTU again (a measurement while it restarted may have found
+    /// too little).
+    #[serde(skip)]
+    pub starts: u32,
     /// The public key of the peer's WireGuard device (in its authenticated
     /// requests).
     #[serde(skip)]
@@ -1328,6 +1351,10 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             note_request(&table, &events, peer, Some(&request));
             if seen == Some(Seen::Restarted) {
                 let _ = events.try_send(ProbeEvent::Restarted { peer });
+                if let Ok(mut t) = table.write() {
+                    let entry = t.entry(peer).or_default();
+                    entry.starts = entry.starts.wrapping_add(1);
+                }
             }
             if !passive && let Ok(mut t) = table.write() {
                 t.entry(peer).or_default().control_at = Some(from);
@@ -1494,6 +1521,7 @@ fn note_request(
             .is_ok()
     {
         entry.version = Some(version.clone());
+        entry.starts = entry.starts.wrapping_add(1);
     }
     let lanes = wire::lane_offer(request.flags);
     if entry.lanes != lanes
@@ -1731,13 +1759,16 @@ enum Outcome {
     WrongKey,
     /// No (complete) answer.
     Lost,
+    /// Not sent: larger than this box's interface towards the peer (the
+    /// kernel refuses it with DF), which says nothing about the way.
+    Refused,
 }
 
 impl Outcome {
     fn rtt(self) -> Option<Duration> {
         match self {
             Self::Answered(rtt, _) => Some(rtt),
-            Self::WrongKey | Self::Lost => None,
+            Self::WrongKey | Self::Lost | Self::Refused => None,
         }
     }
 }
@@ -1815,7 +1846,8 @@ async fn probe_seq(
         shared.socket.send_to(&packet, peer).await
     };
     match sent {
-        // EMSGSIZE: larger than the local interface MTU.
+        // Larger than the local interface MTU.
+        Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => Outcome::Refused,
         Err(_) => Outcome::Lost,
         Ok(_) => match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(answer)) if usize::from(answer.received) == packet.len() => {
@@ -1969,6 +2001,11 @@ async fn probe_peer(
     let mut last_lost: Option<bool> = None;
     // The last good measurement, and the interval it was made for.
     let mut measured_at: Option<Instant> = None;
+    // The pause before the next measurement of a path that takes less
+    // than this box sends (see `mtu_wait`).
+    let mut recheck: Option<Duration> = None;
+    // The starts of the peer's daemon seen (see `PeerProbe::starts`).
+    let mut starts = peer_starts(&table, name);
     let mut every = shared.config.borrow().mtu_interval;
     let mut generation = shared.config.borrow().generation;
     // At a client, towards its uplink: the test of the tunnel, and the own
@@ -1985,6 +2022,15 @@ async fn probe_peer(
             generation = current;
             next_mtu = Some(Instant::now());
             from_scratch = true;
+        }
+        // The peer's daemon started again: measured again at once (what
+        // was measured while it restarted may be too little), from the last
+        // result.
+        let now_starts = peer_starts(&table, name);
+        if now_starts != starts {
+            starts = now_starts;
+            next_mtu = Some(Instant::now());
+            recheck = None;
         }
         // Another interval counts from the last measurement; measured at
         // once when the measurement starts (no fixed MSS any more).
@@ -2153,6 +2199,7 @@ async fn probe_peer(
         if became_reachable {
             info!("Peer \"{}\" ({addr}) is reachable", label(&shared, name));
             next_mtu = Some(Instant::now());
+            recheck = None;
         }
         let keyed = shared.config.borrow().keys.contains_key(&name);
         if let Some(state) = identity_change(&table, name, keyed, outcome) {
@@ -2191,40 +2238,74 @@ async fn probe_peer(
             from_scratch = false;
             let above = last.map(|l| l.saturating_add(1));
             let (lo, hi) = (family.probe_min(), encap.probe_max());
-            let measured = mtu::search_from(lo, hi, last, |size| {
-                let shared = shared.clone();
+            // The peer stopped answering at all during the measurement (see
+            // `Sizer::fit`): it is void.
+            let silent = &AtomicBool::new(false);
+            // The smallest size this box did not send (above its interface).
+            let refused = &AtomicU16::new(u16::MAX);
+            let sizer = Sizer {
+                shared: &shared,
+                name,
+                target,
+                timeout,
+                flags,
+            };
+            let measured = mtu::search_from(lo, hi, last, move |size| {
                 let attempts = if Some(size) == above { 1 } else { MTU_ATTEMPTS };
                 async move {
-                    for _ in 0..attempts {
-                        let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
-                        let outcome =
-                            probe_seq(&shared, name, target, size, timeout, flags, seq, false)
-                                .await;
-                        if outcome.rtt().is_some() {
-                            return true;
+                    // Nothing more is sent once the peer went quiet.
+                    if silent.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    match sizer.fit(size, attempts, false).await {
+                        Fit::Fits => true,
+                        Fit::TooLarge => false,
+                        Fit::Refused => {
+                            refused.fetch_min(size, Ordering::Relaxed);
+                            false
+                        }
+                        Fit::Silent => {
+                            silent.store(true, Ordering::Relaxed);
+                            false
                         }
                     }
-                    false
                 }
             })
             .await;
-            // A failed measurement keeps the last good value (the MSS clamp
-            // stays) and is tried again soon.
+            let silent = silent.load(Ordering::Relaxed);
+            let measured = measured.filter(|_| !silent);
+            // The size above the result left this box and was lost on the
+            // way: the path takes less than this box sends.
+            let narrower = measured
+                .is_some_and(|p| p < hi && refused.load(Ordering::Relaxed) > p.saturating_add(1));
+            // A failed or void measurement keeps the last good value (the
+            // MSS clamp stays) and is tried again soon.
             let pmtu = measured.or(last_pmtu);
-            let wait = if measured.is_some() {
+            if measured.is_some() {
                 measured_at = Some(Instant::now());
-                interval
-            } else {
-                MTU_RETRY.min(interval)
-            };
+            }
+            let wait = mtu_wait(measured, last_pmtu, narrower, interval, &mut recheck);
             next_mtu = Instant::now().checked_add(wait);
-            if let (None, Some(last)) = (measured, last_pmtu) {
+            if silent {
+                info!(
+                    "\"{}\" stopped answering while the path MTU to it was measured: nothing concluded{}, again in {} s",
+                    label(&shared, name),
+                    last_pmtu.map_or_else(String::new, |l| format!(", keeping {l} bytes")),
+                    wait.as_secs()
+                );
+            } else if let (None, Some(last)) = (measured, last_pmtu) {
                 warn!(
                     "Path MTU to \"{}\" could not be measured again; keeping {last} bytes",
                     label(&shared, name)
                 );
+            } else if narrower {
+                debug!(
+                    "Path MTU to \"{}\" is below what this box sends; measured again in {} s",
+                    label(&shared, name),
+                    wait.as_secs()
+                );
             }
-            if let Ok(mut t) = table.write() {
+            if !silent && let Ok(mut t) = table.write() {
                 let entry = t.entry(name).or_default();
                 entry.pmtu = pmtu;
                 entry.pmtu_measured = Some(SystemTime::now());
@@ -2248,7 +2329,7 @@ async fn probe_peer(
             // one that found the path as it was (a path may begin or stop
             // losing them with its MTU the same).
             if measured.is_some() {
-                let lost = fragments_lost(&shared, name, target, encap, pmtu, timeout, flags).await;
+                let lost = fragments_lost(sizer, encap, pmtu, last_lost).await;
                 if lost != last_lost {
                     let who = label(&shared, name);
                     match lost {
@@ -2280,28 +2361,151 @@ async fn probe_peer(
 /// its tunnel packet without DF ([`mtu::Encap::probe_max`]), as often as
 /// the path MTU probes try a size. `None` where a full frame fits the
 /// path, and over IPv6 (no router fragments it; such a tunnel splits
-/// inside).
+/// inside); `last` (what was found before) where the peer stopped
+/// answering at all meanwhile.
 async fn fragments_lost(
-    shared: &Shared,
-    name: SiteId,
-    target: SocketAddr,
+    sizer: Sizer<'_>,
     encap: mtu::Encap,
     pmtu: Option<u16>,
-    timeout: Duration,
-    flags: u8,
+    last: Option<bool>,
 ) -> Option<bool> {
     let full = encap.probe_max();
     if encap.family.is_v6() || pmtu? >= full {
         return None;
     }
-    for _ in 0..MTU_ATTEMPTS {
-        let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
-        let outcome = probe_seq(shared, name, target, full, timeout, flags, seq, true).await;
-        if outcome.rtt().is_some() {
-            return Some(false);
-        }
+    match sizer.fit(full, MTU_ATTEMPTS, true).await {
+        Fit::Fits => Some(false),
+        Fit::TooLarge | Fit::Refused => Some(true),
+        Fit::Silent => last,
     }
-    Some(true)
+}
+
+/// The probes of one measurement of the path MTU to a peer (and of the
+/// test of its fragments after it).
+#[derive(Clone, Copy)]
+struct Sizer<'a> {
+    shared: &'a Shared,
+    name: SiteId,
+    target: SocketAddr,
+    timeout: Duration,
+    /// The flags of the requests (the test of a client's tunnel).
+    flags: u8,
+}
+
+/// What the probes of one size found (see [`Sizer::fit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// One was answered.
+    Fits,
+    /// None was, while the peer answered a small probe after each: the
+    /// path does not take it.
+    TooLarge,
+    /// This box does not send it: larger than its interface towards the
+    /// peer.
+    Refused,
+    /// The peer did not answer a small probe after one either: it stopped
+    /// answering at all (its daemon starts again, its line is down), which
+    /// says nothing about the size.
+    Silent,
+}
+
+impl Sizer<'_> {
+    /// Up to `attempts` probes of `size` (`fragmented`: without DF, see
+    /// [`send_fragmented`]) until one is answered. A lost one counts
+    /// against the size only where the peer answers a small probe right
+    /// after it: a peer that went quiet (a restart of its daemon while
+    /// this box measures) would make the path look narrower than it is.
+    async fn fit(self, size: u16, attempts: usize, fragmented: bool) -> Fit {
+        for _ in 0..attempts {
+            let seq = self.shared.seq.fetch_add(1, Ordering::Relaxed);
+            let outcome = probe_seq(
+                self.shared,
+                self.name,
+                self.target,
+                size,
+                self.timeout,
+                self.flags,
+                seq,
+                fragmented,
+            )
+            .await;
+            match outcome {
+                Outcome::Answered(..) => return Fit::Fits,
+                Outcome::Refused => return Fit::Refused,
+                Outcome::WrongKey | Outcome::Lost => {}
+            }
+            if !self.answers().await {
+                return Fit::Silent;
+            }
+        }
+        Fit::TooLarge
+    }
+
+    /// Whether the peer answers a small probe (one of the size of the
+    /// reachability probes), tried as often as a size.
+    async fn answers(self) -> bool {
+        for _ in 0..MTU_ATTEMPTS {
+            let seq = self.shared.seq.fetch_add(1, Ordering::Relaxed);
+            let outcome = probe_seq(
+                self.shared,
+                self.name,
+                self.target,
+                RTT_SIZE,
+                self.timeout,
+                self.flags,
+                seq,
+                false,
+            )
+            .await;
+            if outcome.rtt().is_some() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The pause before the next measurement of the path MTU after one that
+/// found `measured` (`None`: it failed, or it was void) where the one
+/// before found `last`; `narrower`: the size above the result left this
+/// box and was lost on the way (the path takes less than this box sends).
+/// A failed one is tried again after [`MTU_RETRY`]. A narrower path is
+/// measured again soon, then less and less often ([`MTU_RECHECK`], twice
+/// the pause before each time, up to `interval`; from the start again
+/// where it narrowed further), so that a result lowered by losses that
+/// were not the path's comes back up; `recheck` keeps that pause. Any
+/// other path is measured every `interval`.
+fn mtu_wait(
+    measured: Option<u16>,
+    last: Option<u16>,
+    narrower: bool,
+    interval: Duration,
+    recheck: &mut Option<Duration>,
+) -> Duration {
+    let Some(pmtu) = measured else {
+        return MTU_RETRY.min(interval);
+    };
+    if !narrower {
+        *recheck = None;
+        return interval;
+    }
+    let lowered = last.is_some_and(|l| pmtu < l);
+    let next = match *recheck {
+        Some(pause) if !lowered => pause.saturating_mul(2),
+        _ => MTU_RECHECK,
+    }
+    .min(interval);
+    *recheck = Some(next);
+    next
+}
+
+/// How often the daemon of `peer` was seen to start ([`PeerProbe::starts`]).
+fn peer_starts(table: &ProbeTable, peer: SiteId) -> u32 {
+    table
+        .read()
+        .ok()
+        .and_then(|t| t.get(&peer).map(|p| p.starts))
+        .unwrap_or(0)
 }
 
 /// What makes a prober go on before its next probe is due: other ports of
@@ -2528,7 +2732,7 @@ fn identity_change(
         (PeerIdentity::Confirmed, _) => PeerIdentity::Confirmed,
         (_, Outcome::Answered(..)) => PeerIdentity::Confirmed,
         (_, Outcome::WrongKey) => PeerIdentity::WrongKey,
-        (state, Outcome::Lost) => state,
+        (state, Outcome::Lost | Outcome::Refused) => state,
     };
     let changed = entry.identity != Some(next);
     entry.identity = Some(next);
@@ -3285,6 +3489,78 @@ mod tests {
         assert_eq!(f.check(a, 100, t3), Seen::Stale);
         assert_eq!(f.check(c, 1, t3), Seen::Restarted);
         assert_eq!(f.check(b, 4, t3 + NONCE_SWITCH), Seen::Stale);
+    }
+
+    #[test]
+    fn a_narrower_path_is_measured_again_less_and_less_often() {
+        let s = Duration::from_secs;
+        let every = s(300);
+        let mut recheck = None;
+        // At what this box sends: every interval.
+        assert_eq!(
+            mtu_wait(Some(1500), None, false, every, &mut recheck),
+            every
+        );
+        assert_eq!(recheck, None);
+        // Lowered below what this box sends: soon again, then at twice the
+        // pause each time, up to the interval.
+        let mut waits = vec![mtu_wait(Some(1223), Some(1500), true, every, &mut recheck)];
+        for _ in 0..5 {
+            waits.push(mtu_wait(Some(1223), Some(1223), true, every, &mut recheck));
+        }
+        assert_eq!(waits, [s(30), s(60), s(120), s(240), every, every]);
+        // A failed or void measurement is tried again soon and keeps the
+        // pause.
+        assert_eq!(
+            mtu_wait(None, Some(1223), true, every, &mut recheck),
+            MTU_RETRY
+        );
+        assert_eq!(recheck, Some(every));
+        // Narrower still: from the start.
+        assert_eq!(
+            mtu_wait(Some(1100), Some(1223), true, every, &mut recheck),
+            MTU_RECHECK
+        );
+        // Back at what this box sends: every interval.
+        assert_eq!(
+            mtu_wait(Some(1500), Some(1100), false, every, &mut recheck),
+            every
+        );
+        assert_eq!(recheck, None);
+        // A shorter interval bounds every pause.
+        assert_eq!(
+            mtu_wait(Some(1223), Some(1500), true, s(10), &mut recheck),
+            s(10)
+        );
+        assert_eq!(mtu_wait(None, Some(1223), true, s(10), &mut recheck), s(10));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_stopped_answering_makes_no_size_too_large() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sa, _) = service(&a, Some(b.id())).await;
+        let (sb, _) = service(&b, Some(a.id())).await;
+        let sizer = |target| Sizer {
+            shared: &sa,
+            name: OTHER,
+            target,
+            timeout: Duration::from_millis(100),
+            flags: 0,
+        };
+        let full = mtu::PROBE_MAX;
+        assert_eq!(
+            sizer(port(&sb)).fit(full, MTU_ATTEMPTS, false).await,
+            Fit::Fits
+        );
+        // Nothing answers there (its daemon starts again): no size is too
+        // large there, and what the fragments did stays as it was.
+        let quiet = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let gone = sizer(quiet.local_addr().unwrap());
+        assert_eq!(gone.fit(full, MTU_ATTEMPTS, false).await, Fit::Silent);
+        let encap = mtu::Encap::plain(mtu::Family::V4);
+        let lost = fragments_lost(gone, encap, Some(1400), Some(false)).await;
+        assert_eq!(lost, Some(false));
     }
 
     #[test]

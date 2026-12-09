@@ -529,12 +529,21 @@ edit is put onto it (if both changed the same, the edit is kept as
 ## MTU and MSS
 
 The daemon measures the path MTU to every neighbour with UDP probes that
-have the DF bit set: at start, every `mtu_probe_interval` and when a
-neighbour becomes reachable again. The first measurement is a binary
+have the DF bit set: at start, every `mtu_probe_interval`, when a
+neighbour becomes reachable again and when its daemon starts again
+(another run or version). The first measurement is a binary
 search; a later one starts at the last result: where the path is as it
 was, two probes tell (that size arrives, one byte more does not; that one
 is sent once), else the search goes on above or below it. `wanderlan
-probe` (`p` in the terminal UI) searches anew. TCP SYNs (and SYN-ACKs)
+probe` (`p` in the terminal UI) searches anew. A size counts as too large
+only where the neighbour answers a small probe after each lost probe of
+it: a measurement during which it stopped answering at all (its daemon
+restarts, as when both boxes take an update at once) is void, keeps the
+last value and is made again after 30 s. A path that takes less than the
+box sends (the size above the result left the box and was lost on the
+way) is measured again after 30 s, then at twice the pause each time up
+to `mtu_probe_interval`, so that a value lowered by losses that were not
+the path's comes back up. TCP SYNs (and SYN-ACKs)
 entering or leaving a tunnel port are clamped to
 
 `MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`
