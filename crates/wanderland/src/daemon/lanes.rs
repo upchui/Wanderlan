@@ -8,6 +8,7 @@ use tokio::time::Instant;
 
 use tracing::debug;
 use wanderlan_core::api;
+use wanderlan_core::datapath::{LanesApplied, LanesRefused};
 use wanderlan_core::desired::WgSpec;
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::lanes::{self, LaneOffer};
@@ -41,8 +42,8 @@ impl Controller {
         if let Some(why) = &self.runtime.bpf_unavailable {
             return one(why);
         }
-        if let Some(why) = &self.lanes_refused {
-            return one(why);
+        if let Some(cap) = refused_cap(self.lanes_refused.as_ref(), Instant::now()) {
+            return cap;
         }
         if let Some(dev) = &self.lane_gro_list {
             return one(&format!(
@@ -211,20 +212,22 @@ impl Controller {
     /// What a reconcile left of the lanes' programs: the marks in place
     /// (a lane peer of the lane client gets its endpoint with its mark,
     /// right after: one more reconcile), and whether the box can run lanes
-    /// at all (else it offers one).
-    pub(super) fn lanes_applied(&mut self, applied: wanderlan_core::datapath::LanesApplied) {
+    /// at all (else it offers one, [`lanes_refusal`]).
+    pub(super) fn lanes_applied(&mut self, applied: LanesApplied) {
+        let before = self.lanes_refused.as_ref().map(|(why, _)| why.clone());
+        self.lanes_refused = lanes_refusal(self.lanes_refused.take(), &applied, Instant::now());
         if applied.marked != self.runtime.lane_marked {
             self.runtime.lane_marked = applied.marked;
             self.lanes_again = true;
         }
-        if applied.refused != self.lanes_refused {
-            match &applied.refused {
+        let now = self.lanes_refused.as_ref().map(|(why, _)| why);
+        if now != before.as_ref() {
+            match now {
                 Some(why) => self.events.warn(format!(
                     "This site offers one WireGuard lane per tunnel: {why}"
                 )),
-                None => debug!("the programs of the lanes are in place again"),
+                None => debug!("this site offers its WireGuard lanes again"),
             }
-            self.lanes_refused = applied.refused;
             if self.refresh_lane_offers() {
                 self.publish();
             }
@@ -1015,6 +1018,53 @@ impl Controller {
 /// two rounds of the probes that tell the peer.
 const KEEP_AFTER_DROP: std::time::Duration = std::time::Duration::from_secs(12);
 
+/// What is left at `now` of the refusal of the lanes `held` (since when)
+/// after a reconcile that left `applied`. The box offers one lane for a
+/// refusal, so the tunnels drop their lanes and the reconciles after judge
+/// none: a refusal stands until a judgement says otherwise, else the full
+/// offer would come back at once, the next reconcile would refuse the
+/// lanes again, and they would come and go with every reconcile. The
+/// kernel's stands for as long as the daemon runs (it refuses the program
+/// as long, [`LanesRefused::Kernel`]); one for want of an uplink ends after
+/// [`FAILURE_PAUSE`], and the lanes are tried once more: an uplink may be
+/// there by then, and without lanes nothing looks for one for them.
+fn lanes_refusal(
+    held: Option<(LanesRefused, Instant)>,
+    applied: &LanesApplied,
+    now: Instant,
+) -> Option<(LanesRefused, Instant)> {
+    match held {
+        Some((LanesRefused::Kernel(why), at)) => Some((LanesRefused::Kernel(why), at)),
+        _ if applied.judged => applied.refused.clone().map(|why| (why, now)),
+        Some((LanesRefused::NoUplink, at))
+            if now.saturating_duration_since(at) >= FAILURE_PAUSE =>
+        {
+            None
+        }
+        held => held,
+    }
+}
+
+/// What a box whose lanes are refused (`refused`, since when;
+/// [`lanes_refusal`]) can build for a tunnel at `now`: one lane, and why.
+fn refused_cap(refused: Option<&(LanesRefused, Instant)>, now: Instant) -> Option<LaneCap> {
+    let (why, at) = refused?;
+    let fewer = match why {
+        LanesRefused::Kernel(_) => format!("{why}; until wanderland starts again"),
+        LanesRefused::NoUplink => format!(
+            "{why}; tried again in {} min",
+            FAILURE_PAUSE
+                .saturating_sub(now.saturating_duration_since(*at))
+                .as_secs()
+                .div_ceil(60)
+        ),
+    };
+    Some(LaneCap {
+        n: 1,
+        fewer: Some(fewer),
+    })
+}
+
 /// A port on the wire for a lane: `kept` where it is free, else one at
 /// random in 49152–65535 that is: no other lane takes it (`taken`), none
 /// of its network's own ports (`own`, bound now or not), no other network
@@ -1163,5 +1213,85 @@ mod weight_tests {
         let w = weights(&[room(0, 0, Some(40_000), Some(24.0)), room(1, 0, None, None)]);
         assert_eq!(w[0], (40_000, 5_000));
         assert_eq!(w[1], (10_000, STEP_KIB / 4));
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// What a reconcile leaves: lanes judged (refused or not), or none.
+    fn judged(refused: Option<LanesRefused>) -> LanesApplied {
+        LanesApplied {
+            judged: true,
+            refused,
+            ..LanesApplied::default()
+        }
+    }
+
+    /// The lanes the box offers with `refused` at `now` (cap 4 else).
+    fn offer(refused: Option<&(LanesRefused, Instant)>, now: Instant) -> u8 {
+        refused_cap(refused, now).map_or(lanes::LANES_MAX, |c| c.n)
+    }
+
+    /// The kernel refused the lanes' programs: the box offers one lane,
+    /// the tunnels drop their lanes, and the reconciles after judge none;
+    /// the offer stays at one (it went back to four with every such
+    /// reconcile, and the lanes came and went), for as long as the daemon
+    /// runs, whatever comes after.
+    #[test]
+    fn a_kernel_refusal_holds_the_offer_at_one_while_nothing_is_judged() {
+        let t0 = Instant::now();
+        let kernel = LanesRefused::Kernel("load the BPF program: refused".into());
+        let mut held = lanes_refusal(None, &judged(Some(kernel.clone())), t0);
+        assert_eq!(held, Some((kernel.clone(), t0)));
+        assert_eq!(offer(held.as_ref(), t0), 1);
+        for secs in [1, 30, 60, 3600, 86_400] {
+            let at = t0 + Duration::from_secs(secs);
+            held = lanes_refusal(held, &LanesApplied::default(), at);
+            assert_eq!(held, Some((kernel.clone(), t0)), "{secs} s");
+            assert_eq!(offer(held.as_ref(), at), 1, "{secs} s");
+        }
+        // A tunnel that keeps its lanes a while, whose program the kernel
+        // took: still the kernel's refusal.
+        held = lanes_refusal(held, &judged(None), t0 + Duration::from_secs(5));
+        assert_eq!(held, Some((kernel, t0)));
+    }
+
+    /// No uplink took the lanes' programs: the offer stays at one while
+    /// nothing is judged, and the lanes are tried once more after the
+    /// pause; refused again, the next try is a pause later, not at the next
+    /// reconcile. Lanes judged fine end it at once.
+    #[test]
+    fn a_refusal_for_want_of_an_uplink_is_tried_again_after_its_pause() {
+        let t0 = Instant::now();
+        let none = LanesApplied::default();
+        let mut held = lanes_refusal(None, &judged(Some(LanesRefused::NoUplink)), t0);
+        assert_eq!(offer(held.as_ref(), t0), 1);
+        let fewer = refused_cap(held.as_ref(), t0).and_then(|c| c.fewer);
+        assert_eq!(
+            fewer.as_deref(),
+            Some("no uplink of the box takes the programs of the lanes; tried again in 30 min")
+        );
+        let almost = t0 + FAILURE_PAUSE - Duration::from_secs(1);
+        for at in [t0 + Duration::from_secs(30), almost] {
+            held = lanes_refusal(held, &none, at);
+            assert_eq!(held, Some((LanesRefused::NoUplink, t0)));
+            assert_eq!(offer(held.as_ref(), at), 1);
+        }
+        let t1 = t0 + FAILURE_PAUSE;
+        held = lanes_refusal(held, &none, t1);
+        assert_eq!(held, None, "tried again");
+        assert_eq!(offer(held.as_ref(), t1), lanes::LANES_MAX);
+        // Still no uplink: one lane for another pause.
+        held = lanes_refusal(held, &judged(Some(LanesRefused::NoUplink)), t1);
+        held = lanes_refusal(held, &none, t1 + Duration::from_secs(30));
+        assert_eq!(held, Some((LanesRefused::NoUplink, t1)));
+        // An uplink while the lanes are still kept: they run.
+        held = lanes_refusal(held, &judged(None), t1 + Duration::from_secs(40));
+        assert_eq!(held, None);
+        // Nothing judged leaves no refusal where there was none.
+        assert_eq!(lanes_refusal(None, &none, t1), None);
     }
 }

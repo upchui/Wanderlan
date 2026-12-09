@@ -75,7 +75,9 @@ impl Applied {
 
 /// What of the lanes the programs carry (`all` the merged desired state,
 /// `actual` after the reconcile), for the network with the desired state
-/// `own`: its tunnels' marks and pacers.
+/// `own`: its tunnels' marks and pacers. Where it has no tunnel with lanes
+/// nothing of them is judged (`judged` false: the lanes of the other
+/// networks are theirs).
 fn lanes_applied(
     own: Option<&Desired>,
     all: &Desired,

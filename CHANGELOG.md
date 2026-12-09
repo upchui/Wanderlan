@@ -36,8 +36,13 @@ connections the relay split.
   it carries, less what it sent; a quarter of that on a path more than
   2 ms longer than the best lane's), so small flows go to a short path;
   a flow never changes its lane. A kernel that refuses the lanes'
-  programs (before 5.7) runs the tunnel on one lane, as does a box with
-  `rx-gro-list` on an interface.
+  programs (before 5.7) runs the tunnel on one lane until the daemon
+  starts again; a box with `rx-gro-list` on an interface runs one lane
+  while it is on; a box where no uplink takes them offers one lane for
+  30 minutes, then tries again. The offer holds meanwhile: it went back
+  to all lanes with the next reconcile, which refused them again, so the
+  lanes came and went every reconcile and the relay's connections were
+  reset each time.
 - What a lane decrypts goes to the tunnels inside where it comes in, as
   what `wlgx` decrypts does: the guard of the inner port lets in the lane
   devices too, each by its name, and they carry the inner address of

@@ -636,9 +636,9 @@ struct Controller {
     /// with the error: this box offers fewer lanes from then on, until its
     /// daemon starts again (see `daemon/lanes.rs`).
     lane_failure: Option<(u8, String, Instant)>,
-    /// Why the lanes cannot run on this box (`LanesApplied::refused`): it
-    /// offers one lane meanwhile.
-    lanes_refused: Option<String>,
+    /// Why the lanes cannot run on this box (`LanesApplied::refused`), since
+    /// when: it offers one lane meanwhile (how long: `daemon/lanes.rs`).
+    lanes_refused: Option<(wanderlan_core::datapath::LanesRefused, Instant)>,
     /// The marks of lanes changed in the last reconcile: one more follows.
     lanes_again: bool,
     /// At the lane server, by (peer, lane): the port the client's lane

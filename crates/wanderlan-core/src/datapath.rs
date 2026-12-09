@@ -122,17 +122,41 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
 /// for `actual` (after a reconcile: what is in place).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LanesApplied {
-    /// Why the lanes cannot run on this box: the kernel refused a program
-    /// with their blocks (it runs without them), or no uplink takes their
-    /// programs. The box then offers one lane: the other end would send
-    /// into lanes nothing here takes.
-    pub refused: Option<String>,
+    /// Whether a tunnel had lanes, so that the kernel and the uplinks
+    /// judged their programs: else [`Self::refused`] says nothing of them
+    /// (no tunnel has lanes, as where the box offers one for a refusal).
+    pub judged: bool,
+    /// Why the lanes cannot run on this box, where judged. The box then
+    /// offers one lane: the other end would send into lanes nothing here
+    /// takes.
+    pub refused: Option<LanesRefused>,
     /// At the lane client, by (peer, lane): the lanes whose mark is on the
     /// uplinks. Only these lane peers get their endpoint: a handshake
     /// before it would go out unmarked to the lane's own port.
     pub marked: BTreeSet<(crate::identity::SiteId, u8)>,
     /// The tunnels (by interface) whose pacer's programs know their lanes.
     pub pacer: BTreeSet<String>,
+}
+
+/// Why the WireGuard lanes cannot run on this box
+/// ([`LanesApplied::refused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanesRefused {
+    /// The kernel refused a program with their blocks (it runs without
+    /// them), with why: it refuses that program for as long as the daemon
+    /// runs ([`Actual::hooks_refused`]).
+    Kernel(String),
+    /// No uplink of the box takes their programs.
+    NoUplink,
+}
+
+impl std::fmt::Display for LanesRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Kernel(why) => write!(f, "the kernel refuses the programs of the lanes ({why})"),
+            Self::NoUplink => f.write_str("no uplink of the box takes the programs of the lanes"),
+        }
+    }
 }
 
 /// [`LanesApplied`] of `desired` with the system as `actual` reads it.
@@ -146,14 +170,15 @@ pub fn lanes_applied(desired: &Desired, actual: &Actual) -> LanesApplied {
     if tunnels.is_empty() {
         return out;
     }
+    out.judged = true;
     let all = hooks_of(desired, actual);
     out.refused = all
         .values()
         .filter(|s| s.steer.is_some() || s.lanes.is_some() || s.pacer_lanes.is_some())
         .find_map(|s| actual.hooks_refused.get(&s.hash()))
-        .map(|why| format!("the kernel refuses the programs of the lanes ({why})"));
+        .map(|why| LanesRefused::Kernel(why.clone()));
     if out.refused.is_none() && uplinks(desired, actual).is_empty() {
-        out.refused = Some("no uplink of the box takes the programs of the lanes".to_string());
+        out.refused = Some(LanesRefused::NoUplink);
     }
     for ((name, _), spec) in hooks(desired, actual) {
         if spec.pacer_lanes.is_some() {
@@ -2106,6 +2131,41 @@ mod tests {
         assert!(pacer_notes(&d, &refused).is_empty());
         assert!(reduced_notes(&d, &refused).is_empty());
         assert_eq!(lanes_applied(&d, &refused), lanes_applied(&d, &there));
+    }
+
+    /// The programs of the lanes are judged only where a tunnel has lanes:
+    /// without, nothing is refused, not even for want of an uplink (the
+    /// daemon keeps a refusal from before then), and the same tunnel with
+    /// lanes on the same box is refused for it.
+    #[test]
+    fn the_lanes_are_judged_only_where_a_tunnel_has_them() {
+        use crate::identity::{SiteId, WgSecret};
+        use crate::lanes::LaneOffer;
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.a]\naddress = \"10.8.0.1\"\n\n[site.b]\naddress = \"10.8.0.2\"\n";
+        let Loaded::Configured(mut cfg) = load(NET, "self = \"a\"\ntrunk = \"ens19\"\n")
+            .unwrap()
+            .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("a".into(), "b".into(), true);
+        let mut runtime = crate::desired::keyed(&cfg, &Runtime::default());
+        runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+        let peer = SiteId::from("b");
+        runtime.wg_keys.insert(peer, [2; 32]);
+        runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+        let one = crate::desired::derive(&cfg, &runtime);
+        assert!(one.wireguard[0].lane_tunnels.is_empty());
+        let there = actual(&one, &[]);
+        assert!(uplinks(&one, &there).is_empty());
+        assert_eq!(lanes_applied(&one, &there), LanesApplied::default());
+        runtime.lane_offers.insert(peer, LaneOffer::new(Some(2), 4));
+        runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+        let two = crate::desired::derive(&cfg, &runtime);
+        let applied = lanes_applied(&two, &there);
+        assert!(applied.judged);
+        assert_eq!(applied.refused, Some(LanesRefused::NoUplink));
     }
 
     /// The lane relay's interception: only the tunnels to the peers with

@@ -1136,9 +1136,13 @@ a quarter of that for a lane whose least round trip is more than 2 ms
 until then. So a small flow (DNS, a web request, SSH) goes to a lane on
 the shortest path that has room, and a lane on a longer path takes new
 flows only with four times the room. A kernel that refuses the programs
-of the lanes runs the tunnels on lane 0; an interface with `rx-gro-list`
-on keeps the box at one lane (a list of packets comes in as one, and only
-its first would be rewritten).
+of the lanes runs the tunnels on lane 0 until the daemon starts again (it
+refuses them as long); a box where no uplink takes them offers one lane
+for 30 minutes, then tries again (with one lane no tunnel has lanes left
+to judge, so the offer holds: it does not come and go with every
+reconcile); an interface with `rx-gro-list` on keeps the box at one lane
+(a list of packets comes in as one, and only its first would be
+rewritten).
 
 **Striping (an experiment).** With `WANDERLAN_LANE_STRIPE=N` in the
 daemon's environment (N from 1 to 255, e.g. `Environment=` in
