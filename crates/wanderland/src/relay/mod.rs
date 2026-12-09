@@ -118,6 +118,9 @@ const KERNEL_MIN: (u32, u32) = (6, 12);
 /// directory): what the cleanup removes after a run that ended without its
 /// stop.
 pub const RECORD: &str = "relay.json";
+/// The MACs the splits of this box went to, kept over a restart (in the
+/// state directory; [`intercept`]).
+pub const DESTINATIONS: &str = "relay-destinations.json";
 
 /// What a network gives the relay at every lanes tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -585,7 +588,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         return None;
     }
     relay::set_on();
-    let intercept = match intercept::Intercept::start(net).await {
+    let intercept = match intercept::Intercept::start(net, &state_dir.join(DESTINATIONS)).await {
         Ok(i) => Some(i),
         Err(e) => {
             error!("{env}=1: no interception ({e}); the relay's legs run all the same");
