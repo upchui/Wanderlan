@@ -28,6 +28,11 @@ sync merges from, \fBmeasured.json\fR, \fBdirect.json\fR, \fBupnp.json\fR,
 \fBpacer.json\fR, the edges of the laws of the tunnels of the box, and
 \fBnames.json\fR, the names of the devices from their DHCP requests).
 A reset removes them.
+What belongs to the box stays over a reset of the default network, among
+it \fBrelay.json\fR (what the lane relay changed on the box, which the
+cleanup takes back) and \fBrelay\-destinations.json\fR (the MACs its
+splits went to); the relay removes both once no network has tunnels with
+lanes.
 .TP
 .BI /var/lib/wanderlan/networks/ name /
 The same for a further network.
@@ -41,7 +46,8 @@ before every start).
 .TP
 .B /sys/fs/bpf/wanderlan
 The pins of the BPF programs and their TCX links (kernel 6.6 and later),
-so that they stay while the daemon restarts; the cleanup removes them.
+so that they stay while the daemon restarts, and under \fBrelay/\fR those
+of the lane relay; the cleanup removes them.
 .TP
 .B /usr/lib/systemd/system/wanderland.service
 The systemd unit of the daemon.

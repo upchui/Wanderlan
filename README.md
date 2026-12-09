@@ -134,7 +134,11 @@ works](docs/how-it-works.md).
 * The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf`,
   `nf_tables` and `wireguard`, BPF (kernel 5.15 or later; standard,
   Raspberry Pi and vendor kernels have them); IPv6 is not needed, also
-  not for encrypted tunnels. `wanderlan kernel` checks a box, also before
+  not for encrypted tunnels. The [lane
+  relay](docs/how-it-works.md#the-lane-relay), which gives one TCP
+  connection through an encrypted tunnel all its WireGuard lanes, runs on
+  amd64 with Linux 6.12 or later and MPTCP on; elsewhere the tunnels run
+  without it. `wanderlan kernel` checks a box, also before
   it is set up: [Kernel modules and
   BPF](docs/installation.md#kernel-modules-and-bpf).
 

@@ -43,6 +43,15 @@
   packets inside, IPv4 to the tunnel port + 2; `tcpdump -ni wlgx` shows
   them arrive, with lanes also `wlgx1` and so on); it must accept them (see [Firewall and port
   forwarding](installation.md#firewall-and-port-forwarding)).
+* **Some TCP connections through an encrypted tunnel hang, others pass**
+  (since an update, often): the tunnel has lanes now (four where both
+  boxes run the [lane relay](how-it-works.md#the-lane-relay)), and a
+  firewall on a box lets in `wlgx` by its name but not `wlgx1` to
+  `wlgx3`, or lets in the VXLAN port inside but not the relay's TCP
+  51824 to 51827: the flows pinned to those lanes, or the relay's
+  subflows, are dropped without a sign. Let in `wlg*` (`iifname "wlg*"
+  accept`). `wanderlan settings lanes <site> 1` on one box keeps that
+  tunnel at one lane meanwhile.
 * <a id="no-handshake"></a>**"no WireGuard handshake with "hq" 45 s
   after it was set, though its control port answers: is UDP 51823
   forwarded to it at the router in front of it, and open?"** (on the
@@ -379,9 +388,20 @@ phases, edges and probes of the law at the debug level).
 
 `wanderlan status` (a line `lanes:` at the tunnel), the row `Lanes` in the peer
 details and `lanes` in `wanderlan status --json` say what both ends
-offer, what they agreed and, in `fewer`, why the tunnel has fewer lanes
-than set here (see [WireGuard lanes](how-it-works.md#wireguard-lanes)):
+offer, what they agreed and why the tunnel has fewer than four lanes
+where the settings do not say so (`fewer than 4: …`; in `--json`,
+`fewer` is why this site offers fewer, see [WireGuard
+lanes](how-it-works.md#wireguard-lanes)):
 
+* **`this site runs no lane relay on the tunnel`** (or why: `this box:
+  …`), **`the peer runs no lane relay on the tunnel`**: set at neither
+  end, a tunnel has four lanes only where both boxes run the [lane
+  relay](how-it-works.md#the-lane-relay) on it; see [The lane
+  relay](#the-lane-relay) below. A box that shapes its tunnels (`shape`)
+  offers none, and only the first network by name of a box with
+  encrypted tunnels has it. `wanderlan settings lanes <site> <n>` sets a
+  number at either end anyway (without the relay, a flow still stays on
+  its lane).
 * **the other end offers fewer, or follows**: set `lanes` there too
   (`wanderlan settings lanes <site> <n>` on that box), or it is an older
   version, which offers none.
@@ -407,6 +427,77 @@ and every 30, until one gets through. The log says each time
 `wanderlan check` warns of lanes without a handshake and of lanes that
 are off.
 
+### The lane relay
+
+The line `lane relay:` at each encrypted tunnel in `wanderlan status`
+(the row `Lane relay` in the peer details, `relay` in `--json`) says
+whether the [lane relay](how-it-works.md#the-lane-relay) splits the
+devices' TCP connections through it:
+
+* **`on, ready; …`**: new connections are split; the splits now and
+  since the start, the bytes each way and the warm legs follow, and a
+  line per lane with the subflows of the legs (`relay lane 1: 2
+  subflows, …`): every lane should have as many as the other lanes, and
+  the lanes that carried a split bytes. `degraded: …`: no warm leg has a
+  subflow on every lane, so the splits ride the one with the most lanes
+  while the pool looks for a whole one.
+* **`off (this box: …)`**: the relay does not run on this box, with why:
+  `WANDERLAN_LANE_RELAY=0`, the architecture (x86_64 only), the kernel
+  (6.12 or later), MPTCP off (`sysctl net.mptcp.enabled`), the userspace
+  path manager of `mptcpd`, MPTCP endpoints of the box's own that do more
+  than open subflows (`ip mptcp endpoint show`), `the relay's network
+  namespace was not made` (the unit's `CAP_SYS_ADMIN` or
+  `RestrictNamespaces=net mnt` missing, a drop-in that tightens the unit,
+  a container). The log says it once at the start (`journalctl -u
+  wanderland | grep 'Lane relay'`); `wanderlan kernel` checks the kernel
+  (`Lane relay`).
+* **`off (the relay serves network "…" of this box)`**: only one network
+  of a box relays, the first by name of those with encrypted tunnels.
+* **`off (the tunnel has one lane)`**: nothing is split on a tunnel with
+  one lane; the line `lanes:` says why it has one.
+* **`on, not ready (…)`**: the relay runs at both ends but splits
+  nothing now: `no leg to the peer: …` (the peer does not answer its
+  hello: it runs no relay, an older version, or its firewall drops TCP
+  51824 inside), `no warm leg to the peer with a subflow on every lane
+  yet` or `warm legs lack a lane's subflow` (a lane's join does not come
+  through: its firewall drops TCP 51825 to 51827 on `wlg*`, or the lane
+  is down), `the peer refused the last splits: none for a while` (three
+  in a row: 30 s unsplit), `the tunnel's programs are not in place yet`.
+
+A device's connection that is reset right after it opened went to a
+closed port, or to a host that did not answer within 10 s: the relay
+answers the SYN at once and resets the connection once the other box
+knows (see [A split](how-it-works.md#the-lane-relay)). The log has each
+split at debug (`RUST_LOG=info,wanderland::relay=debug` in the daemon's
+environment, `systemctl edit wanderland`), with how it ended and its
+bytes. To compare with the relay off, set `WANDERLAN_LANE_RELAY=0` there
+on one box (both boxes then run unsplit, and set at neither end, one
+lane).
+
+On the box itself:
+
+* `ss -Mtni '( sport >= :51824 and sport <= :51827 ) or ( dport >=
+  :51824 and dport <= :51827 )'`: the legs (MPTCP) and their subflows
+  (TCP, one per lane, the lane being the relay port at either end), with
+  their round trip, window and retransmissions.
+* `ip mptcp endpoint show` (the three signal endpoints at the inner
+  address, ports 51825 to 51827), `ip mptcp limits show` (6 subflows, 3
+  accepted announcements at least), `sysctl net.mptcp.add_addr_timeout`
+  (1 while the relay runs), `ip rule show` (priorities 1090 to 1097,
+  `proto 88`) and `ip route show table all proto 88` (the lane tables).
+* `nstat -az 'MPTcp*'`, the kernel's MPTCP counters: `MPTcpExtMPJoinSynRx`
+  and `MPTcpExtMPJoinAckRx` count the joins of the lanes that came in,
+  `MPTcpExtAddAddrDrop` the announcements dropped (a lane's subflow comes
+  late; while the relay runs, the announcement comes again after a
+  second), `MPTcpExtMPJoinSynTxCreatSkErr` joins the kernel could not
+  make, `MPTcpExtNoDSSInWindow` data the sender sent past the peer's
+  window (kernels before 7.4; a leg then crawls for seconds: keep
+  `WANDERLAN_LANE_RELAY_SNDBUF` a quarter of the other end's receive
+  buffer or less), `MPTcpExtMPFastcloseTx` and `MPTcpExtMPFastcloseRx`
+  the legs reset (a split that failed, a restart).
+
+`wanderlan support` collects all of it.
+
 ## Support bundle
 
 `wanderlan support` writes `wanderlan-support-<site>-<date>.tar.gz` (`-o`
@@ -428,6 +519,12 @@ attach to a report.
   `tc-filter.txt` (on the trunks and tunnels of wanderlan): the
   interfaces, addresses, routes, VLANs, MAC addresses, qdiscs and filters
   of the box;
+* `ip-rule.json`, `ip-rule6.json`, `ip-mptcp-endpoint.txt`,
+  `ip-mptcp-limits.txt`, `ss-mptcp.txt` and `nstat-mptcp.txt`: the
+  routing rules (the breakout's, the lane relay's by port), the MPTCP
+  endpoints and limits, the lane relay's legs and subflows (`ss -Mtni` of
+  its ports 51824 to 51827 only) and the kernel's MPTCP counters (see
+  [The lane relay](#the-lane-relay));
 * `systemctl-status.txt`, `journal.txt` (the journal of the daemon of the
   last two days) and `nft-ruleset.txt`.
 

@@ -49,6 +49,12 @@ Encrypted tunnels need the module \fBwireguard\fR (not IPv6: the VXLAN
 tunnels inside WireGuard run over IPv4), UDP on the tunnel port + 1 open at
 every server, and a firewall on the box that accepts what comes in at
 \fBwlg*\fR.
+An encrypted tunnel can have up to four WireGuard \fIlanes\fR, each its
+own UDP flow on the path (\fBlanes\fR in local.toml), and the \fIlane
+relay\fR carries one TCP connection of a device over all of them as one
+MPTCP connection between the two boxes (see DAEMON): where neither end
+sets the lanes, a tunnel whose two boxes both run the relay has four,
+any other one.
 .TP
 .B Trunk and bridge
 The \fItrunk\fR is the interface of the box that carries the VLANs (tagged,

@@ -1243,7 +1243,7 @@ Which tunnel packets skip connection tracking where it is loaded: \fB"clients"\f
 Where IPv4 packets too large for the path are split: \fB"auto"\fR (by this box towards the peers whose path loses fragments, else the tunnel packets outside; in a network over IPv6 always by this box), \fB"inside"\fR (by this box towards every peer whose path is smaller than a full frame), \fB"outside"\fR. Default: \fBauto\fR.
 .TP
 \fBshape\fR = \fI"off", "auto" or a rate\fR
-A shaper (cake) on every tunnel of this site: \fB"off"\fR, \fB"auto"\fR (90 % of what was measured through each tunnel towards its peer) or a rate such as \fB"500mbit"\fR or \fB"1.5gbit"\fR. Default: \fBoff\fR.
+A shaper (cake) on every tunnel of this site: \fB"off"\fR, \fB"auto"\fR (90 % of what was measured through each tunnel towards its peer) or a rate such as \fB"500mbit"\fR or \fB"1.5gbit"\fR. A box that shapes offers no lane relay: its encrypted tunnels set at neither end have one lane. Default: \fBoff\fR.
 .TP
 \fBbreakout_fastpath\fR = \fI"on" or "off"\fR
 The fast path of the local breakouts of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s (where the kernel has flowtables). Default: \fBon\fR.
@@ -1272,7 +1272,7 @@ How the tunnel from this box to that site runs: \fB"auto"\fR direct where the ot
 The share of segments sent again that the tunnel may cost: \fB"0.1%"\fR to \fB"10%"\fR (at most two decimals), \fB"auto"\fR (1 %) or \fB"off"\fR (measure only). The pacer of the tunnel holds the TCP through it to this budget: its window stays a headroom below where more is lost, and fq paces it; the status puts the retransmissions it counts next to the budget. \fBwanderlan settings loss\-budget <site> <percent>|auto|off\fR; \fB"auto"\fR is never written. Older versions refuse a local.toml with it: set it back to auto before a downgrade. Default: \fBauto (1 %)\fR.
 .TP
 \fBlanes\fR = \fIinteger, 1 to 4\fR
-The WireGuard lanes of the tunnel to that site: extra WireGuard devices of the tunnel (\fBwlgx1\fR to \fBwlgx3\fR, local UDP ports 51825 to 51827), each its own UDP flow on the path, for paths whose routers spread flows over links of their own. The tunnel gets as many as both ends can: the smaller of two set counts, the set count where the other end sets none, one where neither sets it. \fB1\fR means never more than one, whatever the other end sets. Only an encrypted tunnel has lanes. Lanes need no port forward and no rule at the router: on the wire they go to the WireGuard port of the tunnel. A firewall on the box that lets in \fBwlgx\fR by its name must let in the lane devices too (\fBwlg*\fR). \fBwanderlan settings lanes <site> <1\-4>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBnone: as the other end\fR.
+The WireGuard lanes of the tunnel to that site: extra WireGuard devices of the tunnel (\fBwlgx1\fR to \fBwlgx3\fR, local UDP ports 51825 to 51827), each its own UDP flow on the path, for paths whose routers spread flows over links of their own; the lane relay carries one TCP connection of a device over all of them (see DAEMON). The tunnel gets as many as both ends can: the smaller of two set counts, the set count where the other end sets none; where neither sets it, 4 where both boxes run the lane relay, else one. \fB1\fR means never more than one, whatever the other end sets (and no split). Only an encrypted tunnel has lanes. Lanes need no port forward and no rule at the router: on the wire they go to the WireGuard port of the tunnel. A firewall on the box that lets in \fBwlgx\fR by its name must let in the lane devices too (\fBwlg*\fR), and inside the tunnel TCP 51824 to 51827 (the lane relay's connections). \fBwanderlan settings lanes <site> <1\-4>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBnone: as the other end; set at neither end, 4 where both boxes run the lane relay, else 1\fR.
 .TP
 \fBaddress\fR = \fIIP address\fR
 Where this box reaches that site, instead of at its address in the network: e.g. the public address of a router in front of it that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823). Probes, sync, the tunnel, WireGuard and speed tests go there, on the ports of that site. \fBwanderlan join\fR writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, another server), in the family of the network; elsewhere it is not used (a warning). Never synced. \fBwanderlan settings tunnel\-address <site> <address>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBits address in the network\fR.
@@ -1378,6 +1378,12 @@ Encrypted tunnels need the module \fBwireguard\fR (not IPv6: the VXLAN
 tunnels inside WireGuard run over IPv4), UDP on the tunnel port + 1 open at
 every server, and a firewall on the box that accepts what comes in at
 \fBwlg*\fR.
+An encrypted tunnel can have up to four WireGuard \fIlanes\fR, each its
+own UDP flow on the path (\fBlanes\fR in local.toml), and the \fIlane
+relay\fR carries one TCP connection of a device over all of them as one
+MPTCP connection between the two boxes (see DAEMON): where neither end
+sets the lanes, a tunnel whose two boxes both run the relay has four,
+any other one.
 .TP
 .B Trunk and bridge
 The \fItrunk\fR is the interface of the box that carries the VLANs (tagged,
@@ -1461,6 +1467,10 @@ It runs as the systemd service \fBwanderland\fR, which the package
 installs, enables and starts: as root, but with CAP_NET_ADMIN, CAP_NET_RAW
 and CAP_BPF as its only capabilities, the group \fBwanderlan\fR and a
 hardened sandbox.
+The unit grants CAP_SYS_ADMIN too, for the first moment of the start
+only: with it the daemon makes the network namespace of the lane relay,
+then drops it for good, before it reads a file or opens its socket (a
+daemon that cannot drop it does not run).
 Before every start and after every end of the service,
 \fBwanderland \-\-cleanup\fR removes whatever a daemon left behind: when the
 service stops, for whatever reason (a stop, an update, a crash), nothing of
@@ -1469,6 +1479,20 @@ systemd restarts it after a crash; an update restarts it too.
 Only one daemon runs at a time: started from a shell, \fBwanderland\fR only
 explains that it is the daemon, and a second one next to a running one
 stops at once.
+.PP
+The lane relay lets one TCP connection of a device through an encrypted
+tunnel use all its WireGuard lanes: the box on the device's side answers
+the device's SYN at once, carries the connection as one MPTCP connection
+over the lanes to the box at the other end, and that box opens it on to
+the server (a closed port or a host that does not answer looks open to the
+device at first and is then reset, the latter after about 10 s).
+It runs, on by default, where the box can: x86_64, a kernel of 6.12 or
+later, MPTCP on with the kernel's path manager (\fBwanderlan kernel\fR
+says), IPv4 TCP only, and only the first network by name with encrypted
+tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
+It changes the MPTCP settings of the whole box while it runs (the limits,
+three signal endpoints, \fBnet.mptcp.add_addr_timeout\fR 1 s), and a
+restart or an update of the daemon resets the connections it splits.
 .PP
 \fBsystemctl reload wanderland\fR (SIGHUP) reads the configuration files of
 every network again after they were edited by hand, and takes them as
@@ -1540,6 +1564,33 @@ it read them directly.
 .B WANDERLAN_BPF_ATTACH
 \fBcls_bpf\fR in the environment of the service: the BPF programs hang on
 filters of cls_bpf, also where the kernel has TCX links.
+.TP
+.B WANDERLAN_LANE_RELAY
+\fB0\fR in the environment of the service
+(\fBEnvironment=WANDERLAN_LANE_RELAY=0\fR): the lane relay is off and
+nothing of it is made (no namespace, endpoints, rules or programs); the
+encrypted tunnels set at neither end have one lane.
+Unset or \fB1\fR: on wherever the box can run it (see DAEMON).
+.TP
+.B WANDERLAN_LANE_RELAY_PORTS
+The destination ports the lane relay splits, a comma list (default: all).
+.TP
+.B WANDERLAN_LANE_RELAY_CC
+The congestion control of the lane relay's connections between the boxes
+(default \fBbbr\fR where the kernel has it, else \fBcubic\fR).
+.TP
+.B WANDERLAN_LANE_RELAY_SNDBUF\fR, \fBWANDERLAN_LANE_RELAY_RCVBUF
+Their send and receive buffers in bytes (default 2 MiB and 16 MiB; keep
+the send buffer a quarter of the other end's receive buffer or less).
+.TP
+.B WANDERLAN_LANE_RELAY_NODELAY
+Which relay sockets send at once instead of with Nagle: \fBnone\fR (the
+default), \fBmsk\fR (between the boxes), \fBlan\fR (to the device and the
+server), \fBall\fR.
+.TP
+.B WANDERLAN_LANE_RELAY_PIPE\fR, \fBWANDERLAN_LANE_RELAY_POOL
+The bytes of each pipe of a split (default 1 MiB); the warm connections
+to each peer (default 2, 1 to 8).
 .SH FILES
 .\" FILES of man wanderlan.
 .TP
@@ -1571,6 +1622,11 @@ sync merges from, \fBmeasured.json\fR, \fBdirect.json\fR, \fBupnp.json\fR,
 \fBpacer.json\fR, the edges of the laws of the tunnels of the box, and
 \fBnames.json\fR, the names of the devices from their DHCP requests).
 A reset removes them.
+What belongs to the box stays over a reset of the default network, among
+it \fBrelay.json\fR (what the lane relay changed on the box, which the
+cleanup takes back) and \fBrelay\-destinations.json\fR (the MACs its
+splits went to); the relay removes both once no network has tunnels with
+lanes.
 .TP
 .BI /var/lib/wanderlan/networks/ name /
 The same for a further network.
@@ -1584,7 +1640,8 @@ before every start).
 .TP
 .B /sys/fs/bpf/wanderlan
 The pins of the BPF programs and their TCX links (kernel 6.6 and later),
-so that they stay while the daemon restarts; the cleanup removes them.
+so that they stay while the daemon restarts, and under \fBrelay/\fR those
+of the lane relay; the cleanup removes them.
 .TP
 .B /usr/lib/systemd/system/wanderland.service
 The systemd unit of the daemon.

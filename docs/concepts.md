@@ -462,6 +462,7 @@ behind NAT](#clients-behind-nat)). WireGuard makes new session keys every
 | tunnel port + 1, UDP (51823) | the encrypted tunnels (WireGuard) |
 | tunnel port + 2, UDP (51824) | the VXLAN tunnels inside WireGuard: on the box only, nftables drops what comes there for the box other than out of a WireGuard device of wanderlan (what the box forwards, say for a LAN it routes, passes) |
 | tunnel port + 3 to + 5, UDP (51825 to 51827) | the WireGuard lanes of a tunnel that has them (`lanes`, see [WireGuard lanes](how-it-works.md#wireguard-lanes)): local on the box, no port forward and no firewall rule for them |
+| TCP 51824 to 51827 (fixed) at the inner address | the [lane relay](how-it-works.md#the-lane-relay)'s connections between two boxes, inside WireGuard only (51824 over `wlgx`, 51825 to 51827 over the lanes): no port forward; a firewall on the box that does not let in all of `wlg*` must let these in |
 
 An encrypted tunnel needs the module `wireguard` and nftables (the guard
 of the inner port), not IPv6: a box with IPv6 off (`ipv6.disable=1`, or
@@ -471,6 +472,23 @@ keeps its encrypted tunnels down and says why (`wanderlan status`,
 tunnel port + 1 in at every site a peer has to reach (a server), and on
 every box what comes in at `wlg*` (see
 [Installation](installation.md#firewall-and-port-forwarding)).
+
+**Lanes and the lane relay.** An encrypted tunnel is one UDP flow on the
+path; *lanes* add up to three more (extra WireGuard devices `wlgx1` to
+`wlgx3` on the same WireGuard port, see [WireGuard
+lanes](how-it-works.md#wireguard-lanes)), and a flow stays on its lane.
+The *lane relay* gives one TCP connection all of them: the box on the
+device's side answers its SYN at once and carries the connection to the
+other box as one MPTCP connection over all lanes, and that box connects
+on to the server with the device's address. It runs by default on every
+box that can (x86_64, Linux 6.12 or later, MPTCP on;
+`WANDERLAN_LANE_RELAY=0` turns it off), for the IPv4 TCP of the devices.
+Where both boxes run it, a tunnel whose lanes are set at neither end has
+four, else one. What a device sees: a closed port or a host that does
+not answer looks open at first, then the connection is reset; a restart
+or an update of either daemon resets the split connections (an SSH
+session through the tunnel, too). See [The lane
+relay](how-it-works.md#the-lane-relay).
 
 **The control traffic is always encrypted**, whatever the tunnels are:
 the probes with the probe keys of the pair, the sync, the state of a

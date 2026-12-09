@@ -434,7 +434,8 @@ default = "off"
 meaning = """
 A shaper (cake) on every tunnel of this site: `"off"`, `"auto"` (90 % of \
 what was measured through each tunnel towards its peer) or a rate such as \
-`"500mbit"` or `"1.5gbit"`."""
+`"500mbit"` or `"1.5gbit"`. A box that shapes offers no lane relay: its \
+encrypted tunnels set at neither end have one lane."""
 
 [[table.key]]
 key = "breakout_fastpath"
@@ -531,19 +532,23 @@ set it back to auto before a downgrade."""
 [[table.key]]
 key = "lanes"
 type = "integer, 1 to 4"
-default = "none: as the other end"
+default = "none: as the other end; set at neither end, 4 where both boxes run the lane relay, else 1"
 meaning = """
 The WireGuard lanes of the tunnel to that site: extra WireGuard devices \
 of the tunnel (`wlgx1` to `wlgx3`, local UDP ports 51825 to 51827), \
 each its own UDP flow on the path, for paths whose routers spread flows \
-over links of their own. The tunnel gets as many as both ends can: the \
-smaller of two set counts, the set count where the other end sets none, \
-one where neither sets it. `1` means never more than one, whatever the \
-other end sets. Only an encrypted tunnel has lanes. Lanes need no port \
-forward and no rule at the router: on the wire they go to the WireGuard \
-port of the tunnel. A firewall on the box that lets in `wlgx` by its name \
-must let in the lane devices too (`wlg*`). `wanderlan settings lanes <site> <1-4>|default`. Older \
-versions refuse a local.toml with it: take it back before a downgrade."""
+over links of their own; the lane relay carries one TCP connection of a \
+device over all of them (see DAEMON). The tunnel gets as many as both \
+ends can: the smaller of two set counts, the set count where the other \
+end sets none; where neither sets it, 4 where both boxes run the lane \
+relay, else one. `1` means never more than one, whatever the other end \
+sets (and no split). Only an encrypted tunnel has lanes. Lanes need no \
+port forward and no rule at the router: on the wire they go to the \
+WireGuard port of the tunnel. A firewall on the box that lets in `wlgx` \
+by its name must let in the lane devices too (`wlg*`), and inside the \
+tunnel TCP 51824 to 51827 (the lane relay's connections). \
+`wanderlan settings lanes <site> <1-4>|default`. Older versions refuse a \
+local.toml with it: take it back before a downgrade."""
 
 [[table.key]]
 key = "address"

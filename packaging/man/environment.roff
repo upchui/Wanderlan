@@ -17,3 +17,30 @@ it read them directly.
 .B WANDERLAN_BPF_ATTACH
 \fBcls_bpf\fR in the environment of the service: the BPF programs hang on
 filters of cls_bpf, also where the kernel has TCX links.
+.TP
+.B WANDERLAN_LANE_RELAY
+\fB0\fR in the environment of the service
+(\fBEnvironment=WANDERLAN_LANE_RELAY=0\fR): the lane relay is off and
+nothing of it is made (no namespace, endpoints, rules or programs); the
+encrypted tunnels set at neither end have one lane.
+Unset or \fB1\fR: on wherever the box can run it (see DAEMON).
+.TP
+.B WANDERLAN_LANE_RELAY_PORTS
+The destination ports the lane relay splits, a comma list (default: all).
+.TP
+.B WANDERLAN_LANE_RELAY_CC
+The congestion control of the lane relay's connections between the boxes
+(default \fBbbr\fR where the kernel has it, else \fBcubic\fR).
+.TP
+.B WANDERLAN_LANE_RELAY_SNDBUF\fR, \fBWANDERLAN_LANE_RELAY_RCVBUF
+Their send and receive buffers in bytes (default 2 MiB and 16 MiB; keep
+the send buffer a quarter of the other end's receive buffer or less).
+.TP
+.B WANDERLAN_LANE_RELAY_NODELAY
+Which relay sockets send at once instead of with Nagle: \fBnone\fR (the
+default), \fBmsk\fR (between the boxes), \fBlan\fR (to the device and the
+server), \fBall\fR.
+.TP
+.B WANDERLAN_LANE_RELAY_PIPE\fR, \fBWANDERLAN_LANE_RELAY_POOL
+The bytes of each pipe of a split (default 1 MiB); the warm connections
+to each peer (default 2, 1 to 8).

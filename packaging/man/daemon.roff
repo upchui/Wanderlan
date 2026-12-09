@@ -12,6 +12,10 @@ It runs as the systemd service \fBwanderland\fR, which the package
 installs, enables and starts: as root, but with CAP_NET_ADMIN, CAP_NET_RAW
 and CAP_BPF as its only capabilities, the group \fBwanderlan\fR and a
 hardened sandbox.
+The unit grants CAP_SYS_ADMIN too, for the first moment of the start
+only: with it the daemon makes the network namespace of the lane relay,
+then drops it for good, before it reads a file or opens its socket (a
+daemon that cannot drop it does not run).
 Before every start and after every end of the service,
 \fBwanderland \-\-cleanup\fR removes whatever a daemon left behind: when the
 service stops, for whatever reason (a stop, an update, a crash), nothing of
@@ -20,6 +24,20 @@ systemd restarts it after a crash; an update restarts it too.
 Only one daemon runs at a time: started from a shell, \fBwanderland\fR only
 explains that it is the daemon, and a second one next to a running one
 stops at once.
+.PP
+The lane relay lets one TCP connection of a device through an encrypted
+tunnel use all its WireGuard lanes: the box on the device's side answers
+the device's SYN at once, carries the connection as one MPTCP connection
+over the lanes to the box at the other end, and that box opens it on to
+the server (a closed port or a host that does not answer looks open to the
+device at first and is then reset, the latter after about 10 s).
+It runs, on by default, where the box can: x86_64, a kernel of 6.12 or
+later, MPTCP on with the kernel's path manager (\fBwanderlan kernel\fR
+says), IPv4 TCP only, and only the first network by name with encrypted
+tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
+It changes the MPTCP settings of the whole box while it runs (the limits,
+three signal endpoints, \fBnet.mptcp.add_addr_timeout\fR 1 s), and a
+restart or an update of the daemon resets the connections it splits.
 .PP
 \fBsystemctl reload wanderland\fR (SIGHUP) reads the configuration files of
 every network again after they were edited by hand, and takes them as

@@ -18,7 +18,15 @@ also the NAT modules of nftables, for the setting `shape` the module
 `sch_cake`, and for the TCP of the box itself `tcp_bbr` (setting
 `tcp_congestion`; without it the box keeps its own), which the kernel loads
 by itself. The service also loads `sch_fq`, for the pacing of the tunnels
-(without it the pacer of a tunnel sets its windows only). The
+(without it the pacer of a tunnel sets its windows only). The [lane
+relay](how-it-works.md#the-lane-relay), which carries one TCP connection
+of a device over all WireGuard lanes of an encrypted tunnel, runs on
+x86_64 with Linux 6.12 or later and MPTCP on (`net.mptcp.enabled = 1`,
+the kernel's path manager); the service loads `nft_reject_ipv4`,
+`inet_diag`, `tcp_diag` and `mptcp_diag` for it (it runs without them,
+with less in the status). Elsewhere (a Raspberry Pi, a vendor kernel, an
+older kernel) the box runs everything else as before, its TCP through
+the tunnels unsplit, and says why at every encrypted tunnel. The
 MSS clamping, the VLAN mappings, the split horizon of a site that passes
 VLANs on between servers, the broadcast DHCP replies, the splitting of
 packets where fragments are lost, the clients behind NAT and which frames
@@ -72,6 +80,7 @@ unless it has one of its own) and the two ports after the tunnel port
 | 51822 (tunnel port) | UDP | plain tunnels (VXLAN) | at every server with plain tunnels |
 | 51823 (tunnel port + 1) | UDP | encrypted tunnels (WireGuard) | at every server with encrypted tunnels (between servers at both) |
 | 51824 (tunnel port + 2) | UDP | the VXLAN tunnels inside WireGuard | nowhere: it never crosses the network, and nftables drops what comes to it from outside WireGuard |
+| 51824 to 51827 (fixed) | TCP | the [lane relay](how-it-works.md#the-lane-relay)'s connections between the inner addresses, inside WireGuard | nowhere: they never cross the network, and nftables drops what comes to them from outside WireGuard |
 
 * **A server** must be reached by its clients and the other servers: let
   these ports in (from anywhere for clients behind NAT with changing
@@ -97,7 +106,16 @@ unless it has one of its own) and the two ports after the tunnel port
   nothing. For example `iifname "wlg*" accept` in nftables, `iptables -A
   INPUT -i wlg+ -j ACCEPT`, `ufw allow in on wlg+`: by the prefix, as a
   tunnel with lanes takes in on its lane devices too (`wlgx1` to
-  `wlgx3`). A strict reverse path check of the firewall (nftables `fib
+  `wlgx3`). The [lane relay](how-it-works.md#the-lane-relay)'s
+  connections come in there too, TCP from the peer's inner address to
+  this box's at 51824 (on `wlgx`) and 51825 to 51827 (on the lanes); a
+  firewall that lets in only the VXLAN port inside must let these in as
+  well. **On an update from a version before the relay**: an encrypted
+  tunnel set at neither end has four lanes now where both boxes run the
+  relay, so a firewall that lets in `wlgx` by its name must let in `wlg*`.
+  What it drops is lost without a sign (the lanes count as up by their
+  WireGuard handshakes): a connection on a lane that is dropped hangs.
+  A strict reverse path check of the firewall (nftables `fib
   saddr . iif oif missing drop`, iptables `-m rpfilter`, NixOS
   `checkReversePath = true`) must let in `wlg*` too, or be loose: what a
   lane decrypts comes from the peer's inner address, which is routed
@@ -118,7 +136,11 @@ the version, and `wanderlan --version` also names the commit
 `sudo apt upgrade` always brings the newest one. The last 20 versions and
 every tagged release stay in the repository: `apt-cache madison wanderlan`
 lists them, `sudo apt install wanderlan=<version>` goes back. Update all
-sites to the same version. Older builds kept the shared configuration under another file
+sites to the same version. An update restarts the daemon, which resets
+every TCP connection the [lane relay](how-it-works.md#the-lane-relay)
+split (an SSH session through a tunnel, a download), on this box and on
+the other end of each; with unattended upgrades that happens whenever a
+new version comes. Older builds kept the shared configuration under another file
 name; the first start of a new build moves it to `network.toml`.
 
 **From 1.1 to 1.2, update every site of a network together.** 1.2
@@ -223,7 +245,10 @@ network: `wanderlan new` on the new box, then `wanderlan reset` and
 
 The system stays clean: when the service stops, for whatever reason (a
 stop, an update, a crash), everything wanderlan set up is removed, and a
-start builds it anew; an update restarts the service. An update or a
+start builds it anew; an update restarts the service. That includes
+what the [lane relay](how-it-works.md#the-lane-relay) changed on the box
+(the MPTCP endpoints, limits and resend time, its rules, routes and
+veths); the connections it split are reset. An update or a
 downgrade also removes what a daemon that no longer runs left behind (with
 the version installed so far, which knows all of it: a version before
 1.1.31 does not know the TCX links). `sudo apt remove
@@ -234,8 +259,8 @@ later installation; `sudo apt purge wanderlan` removes that too.
 
 NetworkManager and systemd-networkd leave the interfaces wanderlan makes
 alone: the drop-ins mark the bridges of further trunks (`wl-*`), the
-tunnels, the WireGuard devices (`wlg*`) and both ends of the breakouts
-(`wlbo*`, `wlbp*`) unmanaged, from
+tunnels, the WireGuard devices (`wlg*`), both ends of the breakouts
+(`wlbo*`, `wlbp*`) and the lane relay's veths (`wlr*`) unmanaged, from
 the next start of the manager on (no reload at installation).
 NetworkManager's patterns cannot tell the tunnels named after identities
 from other names of 15 characters, so its drop-in names only `vx-*` of

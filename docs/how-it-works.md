@@ -1036,17 +1036,26 @@ devices of the network (`wlgx1` to `wlgx3`; `wlg`, the tag of the network
 and the lane), with the key pair of `wlgx`, a preshared key of their own
 derived from that of the pair, and a local UDP port each (tunnel port + 3
 to + 5, 51825 to 51827 by default). Lane 0 is `wlgx` itself: the VXLAN
-tunnel, the probes and everything else stay there.
+tunnel, the probes and everything else stay there. A flow stays on its
+lane; the [lane relay](#the-lane-relay) carries one TCP connection over
+all of them.
 
 **Agreement.** Each end offers a count per tunnel in its probes: the
 count set in `local.toml` (`[tunnels."<identity>"] lanes`, see
 [Configuration](configuration.md)), capped by what the box can (its
-kernel, free ports), or one that follows the other end. The tunnel gets
-the smaller of two set counts, the set count where the other end follows,
-and one where both follow or the other end says nothing (an older
-version). The lane client (the client of a client tunnel; of two servers
-the one with the smaller identity) sends to its lane server; the server
-answers where the packets come from.
+kernel, free ports), or one that follows the other end; and whether it
+runs the [lane relay](#the-lane-relay) on that tunnel (the relay bit of
+its offer). The tunnel gets the smaller of two set counts, the set count
+where the other end follows; where both follow, the smaller of what each
+can where both send the relay bit (four where nothing keeps them from
+it), else one; and one where the other end says nothing (an older
+version, which also ignores the relay bit). A box sends the relay bit
+for the tunnels of the network its relay serves (the first by name of
+those with encrypted tunnels) and only where it shapes no tunnel
+(`shape`: the relay's connections would pass by cake). The lane client
+(the client of a client tunnel; of two servers the one with the smaller
+identity) sends to its lane server; the server answers where the packets
+come from.
 
 **Health.** Every 5 s the daemon reads the lane devices: a lane is
 waiting until its first handshake after its peer was put into its device
@@ -1218,6 +1227,181 @@ and the peer details say what each end offers, what they agreed, why
 there are fewer lanes than set, and each lane's state, port on the wire
 and traffic.
 
+## The lane relay
+
+A flow inside a tunnel stays on the lane it was pinned to, so one TCP
+connection gets the room of one lane, and a provider that holds each
+flow to a share holds it to one share. The **lane relay** splits a
+device's TCP connection through an encrypted tunnel at the two boxes and
+carries it between them as one MPTCP connection with one subflow per
+lane. It runs on every box that can (see *Where it runs*), without a
+setting; `WANDERLAN_LANE_RELAY=0` in the daemon's environment turns it
+off. On a real line (one box on 1 Gbit/s, the other with about
+100 Mbit/s up and 500–600 down, 30 ms) one CUBIC connection of iperf3
+through the relay carried 241–250 Mbit/s up where it got 72–141 unsplit
+over four lanes, as over one (ten connections to the other box's address
+outside the tunnel: 317–374), and 86–89 down, the other box's uplink
+(unsplit about 50); a ping beside it had 57–73 ms in the median, 80–116
+at the 90th percentile (33 idle).
+
+**What is split.** The first block of the program on the way out of the
+tunnel's VXLAN port (B1) takes a new connection of a device: a SYN alone
+(no data) of IPv4 TCP without IP options, not a fragment, with a TTL of
+32 or more, without the TCP options MD5, TCP-AO, MPTCP (the device's
+own) or a Fast Open cookie, that came in at a trunk port of the network
+and goes to a MAC the bridge has behind this tunnel (not a copy of a
+flood), while the peer is ready (below), to every port
+(`WANDERLAN_LANE_RELAY_PORTS` names some). Everything else passes as
+before: IPv6, UDP, the box's own TCP, what goes from one tunnel to
+another, connections open before the relay was ready, and every
+connection of a tunnel with one lane.
+
+**A split.** The box on the device's side (A) diverts the SYN into the
+relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
+on the box, `rv<k>` in the namespace, at most 64), where the relay's
+listener of that VLAN accepts it at once: the device gets its SYN-ACK
+from A, not from the server. A takes a warm leg to the peer (or dials
+one), writes a header of 96 bytes on it (the addresses and ports of the
+device and the server, the VLAN, the MACs, the options, MSS, window
+scale, TOS and TTL of the SYN) and passes on what the device sends at
+once. The box on the server's side (B) connects to the server from its
+namespace with the device's address and port, through the tunnel as if
+the device had sent it (a program on its `wlr<k>`, B3, gives the frames
+their MACs and VLAN and hands them to the tunnel's way in); the server's
+answers to the device go into B's relay (B1 of B's tunnel). B tries for
+10 s (a lost SYN is sent again after 1, 3 and 7 s) and answers A with a
+status of 8 bytes before any byte of the server: OK, or refused,
+unreachable, timeout, busy or policy, on which A resets the device's
+connection.
+
+So a device sees its connection open before the server answered: **a
+closed port or a host that does not answer looks open, then the
+connection is reset** (a closed port as soon as B's answer reached A, a
+host that does not answer after 10 s), and the ICMP of the server's side
+does not come back (a smaller MTU there, or an unreachable host, shows
+as a timeout). A peer that refuses three splits in a row (busy, policy,
+no reply: not the server's answers) gets no new splits for 30 s; the
+devices' connections pass unsplit meanwhile.
+
+**The payload stays in the kernel.** Each split joins its two sockets
+with `splice(2)` through a pipe (1 MiB), both ways; the daemon reads and
+writes only the header and the reply. A FIN passes as a half close; an
+error or a reset at one side resets the other (an MPTCP fast close on a
+leg). A split lives as long as its connection: half an hour idle before
+the first keepalive, a quarter of an hour of silence ends it. The
+connections of the device and of the server are the namespace's TCP
+(CUBIC, buffers autotuned); every relay socket coalesces with Nagle
+(measured best). `RUST_LOG=info,wanderland::relay=debug` logs each split
+with its bytes.
+
+**The legs.** A leg is an MPTCP connection between the inner addresses
+of the two boxes, inside WireGuard: opened to TCP 51824 over lane 0
+(`wlgx`). The MPTCP path manager of each box announces three signal
+endpoints, its inner address at TCP 51825 to 51827, and the lane
+client's kernel joins them: the subflow of lane `L` has port
+51824 + `L` at one end. Rules by TCP port (priorities 1090 to 1097,
+`proto 88`) send each port into the routing table of its lane
+(`0x57470000` + the lane), where the peer's inner address leaves by that
+lane's device; a lane that takes no flows (waiting, failed) rides the
+next live one. Every lane table ends in `unreachable 240.0.0.0/5`, and
+the relay's chains in the table `ip wanderlan` drop what of these ports
+comes in or would leave by another device: nothing of a leg leaves
+outside WireGuard. Their join guard resets the joins of the lane server
+(with `nft_reject_ipv4`; else it drops them), so every leg has exactly
+one subflow per lane. A leg sends with BBR where the kernel has it, else
+CUBIC (set on the MPTCP socket, which gives it to every subflow), from a
+send buffer of 2 MiB into a receive buffer of 16 MiB: up to Linux 7.4 an
+MPTCP sender can send past the window its peer announced, which the peer
+drops after its subflow acknowledged it (`MPTcpExtNoDSSInWindow`), and
+only the MPTCP retransmission brings it, a fragment per 200 ms; with
+8 MiB each way, runs on a real line went at 5–45 Mbit/s where the line
+gave 80. A send buffer a quarter of the peer's window never comes near
+its edge. Each box keeps two warm legs to each peer, each opened with a
+hello the peer answered with OK, so a split waits for no handshake; a
+split takes one with exactly one subflow on every lane (where none has,
+the one with the most lanes, degraded, while the pool dials on), and the
+pool refills at once. While the relay runs, the path manager sends an
+announcement again after 1 s (`net.mptcp.add_addr_timeout`, 120 s by
+default): a kernel drops an announcement that comes while it still
+handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came
+two minutes late.
+
+**When a peer is ready.** A box splits toward a peer only while the peer
+answered a hello with OK (a box without the relay, or of an older
+version, never does: nothing is split toward it), the relay's blocks are
+in the programs of the tunnel both ways, a warm leg is there, and the
+peer did not refuse three splits in a row lately. Each box splits its
+own devices' connections and serves the other's.
+
+**Where it runs.** x86_64 with Linux 6.12 or later, `net.mptcp.enabled
+= 1`, the kernel's MPTCP path manager (not the userspace one of
+`mptcpd`), no MPTCP endpoints of the box's own that do more than open
+subflows (NetworkManager's `subflow` ones are fine: the guard refuses
+them on a leg; `signal` or `fullmesh` ones keep the relay off), a
+congestion control for the legs, the relay's network namespace (it
+needs `CAP_SYS_ADMIN` at the daemon's start, see
+[Operation](#operation): not in a container without it), and its
+programs, interception and splits. `wanderlan kernel` checks what a
+kernel has for it (the line `Lane relay`). Only one network of a box
+relays: the first by name of those with encrypted tunnels. Where it does
+not run (a Raspberry Pi, a vendor kernel, an older kernel, the switch at
+`0`), the log says why once, at info, and every encrypted tunnel says it
+in its status (`lane relay: off (this box: …)`); its tunnels set at
+neither end have one lane.
+
+**What it changes on the box**, while a network has tunnels with lanes:
+the MPTCP path manager's three signal endpoints, which it announces on
+every MPTCP connection of the box, those of other programs too; its
+limits, raised to 6 subflows and 3 accepted announcements per connection
+(never lowered); `net.mptcp.add_addr_timeout` at 1 s; the rules and
+routes above; the relay's chains in `ip wanderlan`; its veths and
+namespace, and its maps pinned below `/sys/fs/bpf/wanderlan/relay`;
+`relay.json` (what it added to the path manager, for the cleanup) and
+`relay-destinations.json` (the MACs its splits went to, kept a day) in
+`/var/lib/wanderlan`. Once no network has tunnels with lanes and no leg
+is left (a reset, the last tunnel gone), all of it goes, the limits and
+the resend time back; the stop removes it all, and `wanderland
+--cleanup` what a killed run left. The relay's pipes count for root's
+pipe pages, its descriptors (6 per split) for the daemon's limit, which
+it raises up to the unit's 524288. A device that floods SYNs through a
+ready tunnel fills the relay listener's queue of its VLAN (no SYN
+cookies there) for up to half a minute.
+
+**A restart resets the splits.** The splits end with the daemon: a
+restart or an update resets every split connection on both boxes (an
+SSH session through the tunnel, a download). Every commit is published
+to the APT repository, so unattended upgrades reset them too.
+
+**Status.** `wanderlan status` has a line `lane relay:` at every
+encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);
+64.0 MB to the peer, 1.2 MB from it; 2 warm legs`, or `off (…)` with
+why) and a line per lane with the subflows of the legs (`relay lane 1: 2
+subflows, 19.0 MB out, 400.0 KB in`); the peer details of the terminal UI
+have the row `Lane relay`; `--json`: `relay` (see [API](api.md)). The
+line `lanes:` says whether both ends run the relay (`lane relay at both
+ends`), and why a tunnel has fewer than four lanes. See
+[Troubleshooting](troubleshooting.md#the-lane-relay) for how to check
+it.
+
+**Not done yet**: IPv6 (the devices' side and the legs are IPv4), ICMP of
+a split flow, urgent data (a split whose device sends it is reset),
+keeping the splits over a restart of the daemon, a setting per tunnel,
+aarch64.
+
+**The environment** of the daemon (`systemctl edit wanderland`,
+`Environment=…`) may change it, for a diagnosis:
+
+| Variable | Value |
+|---|---|
+| `WANDERLAN_LANE_RELAY` | unset or `1`: on where the box can; `0`: off, nothing of it is made |
+| `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `bbr` where the kernel has it, else `cubic`) |
+| `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 2 MiB; keep it a quarter of the other end's receive buffer or less) |
+| `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 16 MiB) |
+| `WANDERLAN_LANE_RELAY_NODELAY` | which relay sockets send at once instead of with Nagle: `none` (default), `msk` (the legs), `lan` (the device's and the server's connections), `all` |
+| `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
+| `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
+| `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
+
 ## Loops
 
 The network itself is loop-free: split horizon between the servers, a tree
@@ -1258,7 +1442,14 @@ tunnels) and `CAP_BPF` (for the BPF programs on the interfaces: MSS
 clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP
 replies, clients behind NAT) as its only capabilities (no `CAP_PERFMON`,
 see [Project decisions](design-decisions.md#cap-perfmon); `wanderlan
-status` says which way the programs took) and a hardened unit. A program is released as soon as no
+status` says which way the programs took) and a hardened unit. The unit
+also grants `CAP_SYS_ADMIN`, for the first moment of the daemon only:
+the [lane relay](#the-lane-relay) makes its network namespace with it
+(and, as `/proc/sys` is read-only under the unit, a mount namespace with
+a `proc` of its own for that namespace's settings), then every thread
+of the daemon drops it for good, before any other thread is made; a
+daemon that cannot drop it does not run (see [Project
+decisions](design-decisions.md#cap-sys-admin)). A program is released as soon as no
 interface uses it, the map of the clients with the daemon. The TCX links
 and their programs are pinned in `/sys/fs/bpf/wanderlan`, which the unit
 makes before the start and lets the daemon write (besides `/sys/devices`

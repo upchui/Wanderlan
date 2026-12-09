@@ -249,6 +249,31 @@
   such frame, against a few ns saved per frame it writes; the helper
   copies only a frame it writes. Both variants are checked on every kernel
   of `scripts/pi-kernels.sh`, with and without `CAP_PERFMON`.
+* <a id="cap-sys-admin"></a>**`CAP_SYS_ADMIN` for the first moment of the daemon only, for the
+  lane relay's namespace.** The [lane relay](how-it-works.md#the-lane-relay)
+  ends the devices' TCP connections on the box and opens the onward ones
+  with a device's address: its listeners take every destination address
+  (every address is local there), and its TCP runs without SYN cookies,
+  TIME-WAIT, forwarding and reverse path filtering, with CUBIC and
+  without IPv6. None of that may touch the box's own network, so the
+  relay has a network namespace of its own, joined to the bridges by a
+  veth pair per VLAN. Making it (`unshare(CLONE_NEWNET)`) needs
+  `CAP_SYS_ADMIN`, and under the unit's read-only `/proc/sys`
+  (`ProtectKernelTunables=yes`, which stays) its settings need a `proc`
+  of its own in a mount namespace of its own. So the unit grants
+  `CAP_SYS_ADMIN` beside `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_BPF`,
+  allows those two namespaces (`RestrictNamespaces=net mnt`) and the call
+  `mount`; the daemon makes the namespace first of all, in a thread of its
+  own, before any other thread, and then that thread and the main one
+  drop the capability for good (effective, permitted, inheritable, and so
+  ambient); every thread made afterwards has none of it. It drops it also
+  where the relay is off or cannot run, and a daemon that cannot drop it
+  does not run. `NoNewPrivileges=yes` keeps a program the daemon runs
+  (`nft`) from getting it back from the bounding set. The systemd test
+  checks the effective and permitted sets of every thread of the running
+  daemon for it, as for `CAP_PERFMON`. A unit or drop-in that does not
+  grant it (a container, `RestrictNamespaces=yes`) keeps the relay off:
+  it says why, and everything else runs as before.
 * **What needs connection tracking stays in nftables**: the IP part of a
   local breakout (marks for the way back, masquerade, the MSS towards its
   uplink, the filters of its router), UPnP/NAT-PMP (port forwardings) and
