@@ -596,7 +596,14 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             return None;
         }
     };
-    match relay::cc(std::env::var(relay::CC_ENV).ok().as_deref()) {
+    match relay::cc(std::env::var(relay::CC_ENV).ok().as_deref()).and_then(|cc| {
+        sock::probe_cc(&cc).map(|()| cc.clone()).map_err(|e| {
+            format!(
+                "{}={cc}: the kernel has no such congestion control ({e})",
+                relay::CC_ENV
+            )
+        })
+    }) {
         Ok(cc) => relay::set_leg_cc(cc),
         Err(e) => {
             error!("{e}; the lane relay does not run");

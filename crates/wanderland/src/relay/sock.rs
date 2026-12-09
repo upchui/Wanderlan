@@ -63,6 +63,28 @@ pub fn mptcp_socket() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Whether the kernel has the congestion control `cc`, set on a plain TCP
+/// socket: that loads its module where it is one, and refuses a name the
+/// kernel does not know. (A new MPTCP socket has no subflow yet: it takes
+/// any name, and its subflows get it later without loading a module, or
+/// keep the default where it is not there.)
+#[allow(unsafe_code)]
+pub fn probe_cc(cc: &str) -> io::Result<()> {
+    // SAFETY: plain arguments; the result is checked.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nobody else.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_bytes(
+        fd.as_raw_fd(),
+        libc::IPPROTO_TCP,
+        libc::TCP_CONGESTION,
+        cc.as_bytes(),
+    )
+}
+
 /// The options of a leg's socket, set before it connects or listens (an
 /// accepted socket inherits them): the congestion control of the leg
 /// ([`wanderlan_core::relay::leg_cc`]), its
@@ -332,6 +354,14 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use super::*;
+
+    /// The probe takes a congestion control every kernel has, and refuses
+    /// one no kernel has.
+    #[test]
+    fn the_probe_knows_the_kernels_congestion_controls() {
+        assert!(probe_cc("cubic").is_ok() || probe_cc("reno").is_ok());
+        assert!(probe_cc("nosuchcc").is_err());
+    }
 
     /// An MPTCP connection on the loopback lists its one subflow at both
     /// ends, established, with the ports of the connection: the layout of
