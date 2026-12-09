@@ -1967,16 +1967,23 @@ impl Tunnel {
                 return;
             }
             // With lanes and no seed of its own: the sum of the lanes' (no
-            // STARTUP over lanes that bind), where each has one.
+            // STARTUP over lanes that bind), where each has one, as old as
+            // the oldest of them (a lane's seed is kept for days: a sum of
+            // age 0 made edges of yesterday a fresh seed).
             let lanes_seed = (!self.lanes.is_empty()
                 && self.lanes.iter().all(|l| l.seed.is_some()))
             .then(|| {
                 self.lanes
                     .iter()
                     .filter_map(|l| l.seed)
-                    .map(|s| s.w_hi)
-                    .sum()
+                    .fold((0.0, 0.0_f64), |(w, age), s| {
+                        (w + s.w_hi, age.max(unix_now() - s.t))
+                    })
             });
+            let seed = self
+                .seed
+                .map(|s| (s.w_hi, (unix_now() - s.t).max(0.0)))
+                .or(lanes_seed);
             // The round trip of its probes, else the first of TCP.
             let rtt = self
                 .spec
@@ -1990,11 +1997,8 @@ impl Tunnel {
                 t0: e.t,
                 c_line_test: self.spec.line,
                 probe_rtt: rtt,
-                last_w_hi: self.seed.map(|s| s.w_hi).or(lanes_seed),
-                last_w_hi_age: self
-                    .seed
-                    .map(|s| (unix_now() - s.t).max(0.0))
-                    .or(lanes_seed.map(|_| 0.0)),
+                last_w_hi: seed.map(|(w_hi, _)| w_hi),
+                last_w_hi_age: seed.map(|(_, age)| age),
                 generation: self.gen_before.map_or(0, |g| g.wrapping_add(1)),
                 retrans_abs: e.retrans_ctl,
             };
@@ -3756,6 +3760,33 @@ mod tests {
         assert!(lane > 50_000.0, "lane 1's edge {lane}");
         let edge = tunnel.out.as_ref().and_then(|o| o.w_hi);
         assert_eq!(edge, Some(lane), "the tunnel's edge");
+    }
+
+    /// A tunnel's law without a seed of its own starts from the sum of its
+    /// lanes' seeds as old as the oldest of them: from seeds two hours old
+    /// in STARTUP (it took them for fresh, and a lane's seed is kept for
+    /// days).
+    #[test]
+    fn a_sum_of_old_lane_seeds_is_no_fresh_seed() {
+        let device = "v1oldlanes";
+        let maps = Arc::new(FakeMaps::default());
+        let mut core = Core::new(maps.clone(), || "cubic".to_string());
+        let old = Seed {
+            w_hi: 200_000.0,
+            bhat: 10_000_000.0,
+            t: unix_now() - 7200.0,
+        };
+        core.seeds.insert(format!("{device}/0"), old);
+        core.seeds.insert(format!("{device}/1@61423"), old);
+        let spec = PacerTunnel {
+            lanes: two_lanes(),
+            ..tunnel(device, IF)
+        };
+        core.follow(&BTreeMap::from([("default".to_string(), vec![spec])]));
+        let mut sim = Sim::default();
+        run(&mut core, &maps, &mut sim, &mut 0, device, 3, &transfer(0));
+        let phase = core.tunnels[device].out.as_ref().map(|o| o.phase);
+        assert_eq!(phase, Some(Phase::Startup));
     }
 
     /// A cut of the programs in a second whose losses were a lane's is not

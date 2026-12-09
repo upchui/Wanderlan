@@ -1208,6 +1208,8 @@ the lanes' sum anyway). That edge is no measurement of the lane's path:
 the law's first probe from it is the early one, as after a start that
 lost (once its senders fill the window for a second, its step doubling),
 not one that grows 1.5 % per 100 ms.
+A tunnel's law without a seed of its own starts from the sum of its
+lanes' seeds where each lane has one, as old as the oldest of them.
 `wanderlan status` and the peer
 details show a line per lane under the pacer's.
 
