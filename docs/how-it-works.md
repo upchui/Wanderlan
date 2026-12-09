@@ -1441,9 +1441,10 @@ pipe pages, its descriptors (6 per split) for the daemon's limit, which
 it raises up to the unit's 524288; within 256 of that limit, or for 10 s
 after an accept that ran out of descriptors, the box is ready for no
 peer and new connections pass unsplit (the log says so once a minute at
-most). A device that floods SYNs through a
-ready tunnel fills the relay listener's queue of its VLAN (no SYN
-cookies there) for up to half a minute.
+most); the connections already in the listener's queue are tried again
+every 100 ms and taken once descriptors are free. A device that floods
+SYNs through a ready tunnel fills the relay listener's queue of its VLAN
+(no SYN cookies there) for up to half a minute.
 
 **A restart resets the splits.** The splits end with the daemon: a
 restart or an update resets every split connection on both boxes (an

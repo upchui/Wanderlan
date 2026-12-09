@@ -100,6 +100,9 @@ const FDS_SPARE: u64 = 256;
 const FD_HOLD: Duration = Duration::from_secs(10);
 /// How often the log says that an accept fails (at most).
 const ACCEPT_TELL: Duration = Duration::from_secs(60);
+/// How long an accept that failed (no descriptors, no memory) waits before
+/// it tries the same queue again.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// Which side of a split this box is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,33 +471,19 @@ impl Splitter {
     /// The listener of the network VLAN `key` (bridge, VLAN): every
     /// connection it accepts begins a split.
     async fn accept(self: Arc<Self>, fd: AsyncFd<Arc<OwnedFd>>, key: (u32, u16)) {
-        loop {
-            let Ok(mut ready) = fd.readable().await else {
-                return;
-            };
-            loop {
-                match accept4(fd.get_ref()) {
-                    Ok(conn) => {
-                        tokio::spawn(self.clone().begin_a(conn, key));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        ready.clear_ready();
-                        break;
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
-                        ) => {}
-                    Err(e) => {
-                        self.accept_failed(key.1, &e);
-                        ready.clear_ready();
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        break;
-                    }
-                }
-            }
-        }
+        let e = accept_all(
+            &fd,
+            accept4,
+            |conn| {
+                tokio::spawn(self.clone().begin_a(conn, key));
+            },
+            |e| self.accept_failed(key.1, e),
+        )
+        .await;
+        warn!(
+            "Lane relay: the listener of VLAN {} of bridge #{} accepts no more: {e}",
+            key.1, key.0
+        );
     }
 
     /// A: the device's connection `conn` of the network VLAN `key`.
@@ -947,6 +936,56 @@ fn watch(listener: Arc<OwnedFd>) -> std::io::Result<AsyncFd<Arc<OwnedFd>>> {
         .map_err(std::io::Error::from)
 }
 
+/// Takes every connection of the listener `fd` with `take` and hands it to
+/// `conn`, until the listener accepts no more (that error is the result).
+///
+/// The listener is watched edge-triggered: only a queue that `take` found
+/// empty clears its readiness. Another failure (`failed`: EMFILE, ENFILE,
+/// ENOBUFS, ENOMEM, EPERM) comes before the kernel dequeues a connection,
+/// so the queue still holds it, answered with this box's SYN-ACK, and no
+/// new edge comes for it: the same queue is tried again after
+/// [`ACCEPT_RETRY`], until descriptors or memory are free.
+async fn accept_all(
+    fd: &AsyncFd<Arc<OwnedFd>>,
+    mut take: impl FnMut(&OwnedFd) -> std::io::Result<OwnedFd>,
+    mut conn: impl FnMut(OwnedFd),
+    mut failed: impl FnMut(&std::io::Error),
+) -> std::io::Error {
+    loop {
+        let mut ready = match fd.readable().await {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        loop {
+            match take(fd.get_ref()) {
+                Ok(c) => conn(c),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    ready.clear_ready();
+                    break;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                // (No listener any more: no retry helps.)
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)
+                    ) =>
+                {
+                    return e;
+                }
+                Err(e) => {
+                    failed(&e);
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                }
+            }
+        }
+    }
+}
+
 /// Accepts a connection of `listener` (non-blocking, close on exec).
 #[allow(unsafe_code)]
 fn accept4(listener: &OwnedFd) -> std::io::Result<OwnedFd> {
@@ -1019,5 +1058,77 @@ mod tests {
         assert_eq!(bytes(5), "5 bytes");
         assert_eq!(bytes(64 << 20), "64.0 MiB");
         assert_eq!(bytes(3 << 19), "1.5 MiB");
+    }
+
+    /// Accepts that fail for lack of descriptors leave the connections in
+    /// the queue: they are taken once descriptors are free, without a new
+    /// connection to wake the listener.
+    #[tokio::test]
+    async fn the_queue_is_taken_after_accepts_that_failed() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let at = l.local_addr().unwrap();
+        let _a = std::net::TcpStream::connect(at).unwrap();
+        let _b = std::net::TcpStream::connect(at).unwrap();
+        let fd = watch(Arc::new(OwnedFd::from(l))).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let failures = Arc::new(AtomicU32::new(0));
+        let f = failures.clone();
+        let task = tokio::spawn(async move {
+            accept_all(
+                &fd,
+                |l| {
+                    if f.load(Ordering::Relaxed) < 3 {
+                        Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+                    } else {
+                        accept4(l)
+                    }
+                },
+                |c| {
+                    let _ = tx.send(c);
+                },
+                |_| {
+                    f.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .await
+        });
+        for _ in 0..2 {
+            let taken = timeout(Duration::from_secs(5), rx.recv()).await;
+            assert!(
+                matches!(taken, Ok(Some(_))),
+                "a queued connection stayed in the queue"
+            );
+        }
+        assert_eq!(failures.load(Ordering::Relaxed), 3);
+        task.abort();
+    }
+
+    /// A socket that does not listen ends the accepts (no retries).
+    #[tokio::test]
+    #[allow(unsafe_code)]
+    async fn a_socket_that_does_not_listen_ends_the_accepts() {
+        // SAFETY: no pointers; the descriptor is checked and owned below.
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_INET,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(raw >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: just opened, owned by nobody else.
+        let fd = watch(Arc::new(unsafe { OwnedFd::from_raw_fd(raw) })).unwrap();
+        let failed = AtomicU32::new(0);
+        let e = timeout(
+            Duration::from_secs(5),
+            accept_all(&fd, accept4, drop, |_| {
+                failed.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .await
+        .expect("the accepts went on");
+        assert_eq!(e.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(failed.load(Ordering::Relaxed), 0);
     }
 }

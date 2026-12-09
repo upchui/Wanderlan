@@ -183,8 +183,9 @@ connections the relay split.
   cap at 10 ms gave 223 to 263 Mbit/s with the ping at 42 to 49 ms,
   against 331 to 392 Mbit/s at 56 to 63 ms uncapped: a third of the rate
   for 15 ms, so the default is no cap. A box near its
-  limit of descriptors lets new connections pass unsplit, and a failed
-  accept is logged once a minute at most.
+  limit of descriptors lets new connections pass unsplit, takes those
+  already in the queue once descriptors are free (it tries every 100 ms),
+  and logs a failed accept once a minute at most.
 - **Upgrade: a firewall on the box** that lets in `wlgx` by its name must
   let in `wlg*` too (the tunnels set at neither end now get lanes 1 to 3
   where both boxes run the relay), and one that filters by port inside
