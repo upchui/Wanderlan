@@ -5,7 +5,8 @@
 //!   of announcements lowered to [`ADD_ADDR_TIMEOUT`], and its signal
 //!   endpoints at the inner address and the ports of lanes 1 to 3 (the
 //!   kernel listens there for joins and announces them on every MPTCP
-//!   connection);
+//!   connection; before one is added, the sockets in TIME_WAIT there are
+//!   cleared, which would keep the kernel from listening);
 //! - the rules by TCP port and the routes of the lane tables (`proto`
 //!   [`relay::RT_PROTOCOL`]);
 //! - its chains in the table `ip wanderlan` where that is there (the
@@ -40,7 +41,7 @@ use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::netlink_mptcp::{FLAG_SIGNAL, PmLimits};
 use wanderlan_core::sys::{NetOps as _, nft_ip};
 
-use super::NetInput;
+use super::{NetInput, subflows};
 
 /// How often the kernel is compared with what the relay wants while that
 /// does not change.
@@ -118,6 +119,9 @@ pub struct Setup {
     drop_joins: bool,
     /// Failures by what failed, as logged (once until they change).
     told: BTreeMap<&'static str, String>,
+    /// That the sockets in TIME_WAIT at the lane ports could not be
+    /// cleared was logged (once a run).
+    told_time_wait: bool,
 }
 
 impl Setup {
@@ -273,16 +277,50 @@ impl Setup {
             }
             self.record.save(path);
         }
-        for (addr, port) in want.difference(&present) {
-            if self.record.endpoints.insert((*addr, *port)) {
+        let missing: Vec<_> = want.difference(&present).copied().collect();
+        if let (Some(own), false) = (own, missing.is_empty()) {
+            self.clear_time_wait(own);
+        }
+        // (Each one is tried; the first failure is told.)
+        let mut failed = None;
+        for (addr, port) in missing {
+            if self.record.endpoints.insert((addr, port)) {
                 self.record.save(path);
             }
-            net.pm_add_endpoint(IpAddr::V4(*addr), *port, FLAG_SIGNAL)
+            match net
+                .pm_add_endpoint(IpAddr::V4(addr), port, FLAG_SIGNAL)
                 .await
-                .map_err(|e| e.to_string())?;
-            info!("Lane relay: MPTCP signal endpoint {addr} port {port}");
+            {
+                Ok(()) => info!("Lane relay: MPTCP signal endpoint {addr} port {port}"),
+                Err(e) => {
+                    failed.get_or_insert(e.to_string());
+                }
+            }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Clears the sockets in TIME_WAIT at `own` and the ports of lanes 1
+    /// to 3 before their signal endpoints are added: the kernel's listener
+    /// there binds without `SO_REUSEADDR`, and those of the closed
+    /// subflows of a run before would keep it out (`EADDRINUSE`) for up to
+    /// a minute after a restart. Where the kernel cannot, that is told
+    /// once; the endpoints then come at a check after that minute.
+    fn clear_time_wait(&mut self, own: Ipv4Addr) {
+        match subflows::clear_time_wait(own) {
+            Ok(0) => {}
+            Ok(n) => info!(
+                "Lane relay: {n} sockets in TIME_WAIT at the lane ports cleared, so the kernel can listen there again"
+            ),
+            Err(e) => {
+                if !self.told_time_wait {
+                    self.told_time_wait = true;
+                    warn!(
+                        "Lane relay: the sockets in TIME_WAIT at the lane ports cannot be cleared ({e}): after a restart, a signal endpoint may come up to a minute late"
+                    );
+                }
+            }
+        }
     }
 
     /// The guards in `ip wanderlan` for `own`, rejecting the joins of

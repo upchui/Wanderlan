@@ -6,7 +6,14 @@
 //! subflows each lane of each peer has now and what those sent and
 //! received (a split of a fraction of a second may end between two
 //! samples: the bytes of the splits are the splice workers' count). Read
-//! only for the status: nothing here touches a socket.
+//! only for the status.
+//!
+//! One thing here does touch sockets: [`clear_time_wait`] destroys
+//! (`SOCK_DESTROY`) the sockets in TIME_WAIT whose local end is the inner
+//! address and the port of lane 1 to 3. The kernel's listener of a signal
+//! endpoint binds without `SO_REUSEADDR`: after a restart, the closed
+//! subflows of the run before would keep it from listening there for up
+//! to a minute.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -14,16 +21,18 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
 use wanderlan_core::api::RelayLaneStatus;
-use wanderlan_core::relay::{self, PORT_FIRST, PORT_LAST};
+use wanderlan_core::relay::{self, PORT_FIRST, PORT_LAST, PORTS};
 
-/// `NETLINK_SOCK_DIAG`, `SOCK_DIAG_BY_FAMILY`.
+/// `NETLINK_SOCK_DIAG`, `SOCK_DIAG_BY_FAMILY`, `SOCK_DESTROY`.
 const NETLINK_SOCK_DIAG: libc::c_int = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
+const SOCK_DESTROY: u16 = 21;
 /// `NLMSG_ERROR`, `NLMSG_DONE`.
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
-/// `NLM_F_REQUEST | NLM_F_DUMP`.
+/// `NLM_F_REQUEST | NLM_F_DUMP`, `NLM_F_REQUEST | NLM_F_ACK`.
 const DUMP: u16 = 0x0001 | 0x0300;
+const ACKED: u16 = 0x0001 | 0x0004;
 /// `INET_DIAG_REQ_BYTECODE` (request), `INET_DIAG_INFO` (answer).
 const REQ_BYTECODE: u16 = 1;
 const INFO: u16 = 2;
@@ -33,8 +42,9 @@ const BC_S_GE: u8 = 2;
 const BC_S_LE: u8 = 3;
 const BC_D_GE: u8 = 4;
 const BC_D_LE: u8 = 5;
-/// `TCP_ESTABLISHED`.
+/// `TCP_ESTABLISHED`, `TCP_TIME_WAIT`.
 const ESTABLISHED: u32 = 1;
+const TIME_WAIT: u32 = 6;
 /// The size of `struct inet_diag_msg`.
 const DIAG_MSG: usize = 72;
 /// `tcpi_bytes_acked` and `tcpi_bytes_received` in `struct tcp_info`.
@@ -52,18 +62,25 @@ pub struct Subflow {
     pub received: u64,
 }
 
+/// An operation of the bytecode: its code, where to jump when true and
+/// when false (from it; jumping to the end takes the socket, past it
+/// drops it).
+fn op(code: u8, yes: u8, no: u16) -> Vec<u8> {
+    let mut b = vec![code, yes];
+    b.extend_from_slice(&no.to_ne_bytes());
+    b
+}
+
+/// The port of a comparison (the operation after it).
+fn port(p: u16) -> Vec<u8> {
+    op(0, 0, p)
+}
+
 /// The bytecode that keeps the sockets with a port of the leg at either
 /// end (`sport` in [`PORT_FIRST`]..=[`PORT_LAST`] or `dport` so), as `ss`
-/// compiles such a filter: each comparison is an operation (code, jump
-/// when true, jump when false) with the port in a second; jumping to the
-/// end takes the socket, past it drops it.
+/// compiles such a filter: each comparison is an operation with the port
+/// in a second.
 fn bytecode() -> Vec<u8> {
-    let op = |code: u8, yes: u8, no: u16| {
-        let mut b = vec![code, yes];
-        b.extend_from_slice(&no.to_ne_bytes());
-        b
-    };
-    let port = |p: u16| op(0, 0, p);
     [
         op(BC_S_GE, 8, 20),
         port(PORT_FIRST),
@@ -79,30 +96,87 @@ fn bytecode() -> Vec<u8> {
     .concat()
 }
 
-/// The dump request (sequence number `seq`): the established TCP sockets
-/// of IPv4 with a port of the leg, with their `tcp_info`.
-pub fn request(seq: u32) -> Vec<u8> {
-    let code = bytecode();
-    let attr_len = 4 + code.len();
+/// The bytecode that keeps the sockets with the local port of lane 1 to 3
+/// (`sport` in `PORTS[1]`..=[`PORT_LAST`]): those of the signal endpoints.
+fn lane_ports() -> Vec<u8> {
+    [
+        op(BC_S_GE, 8, 20),
+        port(PORTS[1]),
+        op(BC_S_LE, 8, 12),
+        port(PORT_LAST),
+    ]
+    .concat()
+}
+
+/// A request of `kind` (sequence number `seq`, `flags`) for the TCP
+/// sockets of IPv4 in `states` (a mask), with the extensions `ext` in the
+/// answer: the socket `id` (`struct inet_diag_sockid`; zero: any),
+/// filtered by the bytecode `code` (empty: none).
+fn diag_request(
+    seq: u32,
+    (kind, flags): (u16, u16),
+    ext: u8,
+    states: u32,
+    id: &[u8; 48],
+    code: &[u8],
+) -> Vec<u8> {
+    let attr_len = if code.is_empty() { 0 } else { 4 + code.len() };
     let len = 16 + 56 + attr_len;
     let mut b = Vec::with_capacity(len);
     b.extend_from_slice(&u32::try_from(len).unwrap_or(0).to_ne_bytes());
-    b.extend_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
-    b.extend_from_slice(&DUMP.to_ne_bytes());
+    b.extend_from_slice(&kind.to_ne_bytes());
+    b.extend_from_slice(&flags.to_ne_bytes());
     b.extend_from_slice(&seq.to_ne_bytes());
     b.extend_from_slice(&0u32.to_ne_bytes());
-    // struct inet_diag_req_v2: family, protocol, the extensions (bit
-    // INET_DIAG_INFO - 1), pad, the states, the socket id (any).
+    // struct inet_diag_req_v2: family, protocol, the extensions, pad, the
+    // states, the socket id.
     b.push(u8::try_from(libc::AF_INET).unwrap_or(2));
     b.push(u8::try_from(libc::IPPROTO_TCP).unwrap_or(6));
-    b.push(1 << (INFO - 1));
+    b.push(ext);
     b.push(0);
-    b.extend_from_slice(&(1u32 << ESTABLISHED).to_ne_bytes());
-    b.extend_from_slice(&[0u8; 48]);
-    b.extend_from_slice(&u16::try_from(attr_len).unwrap_or(0).to_ne_bytes());
-    b.extend_from_slice(&REQ_BYTECODE.to_ne_bytes());
-    b.extend_from_slice(&code);
+    b.extend_from_slice(&states.to_ne_bytes());
+    b.extend_from_slice(id);
+    if !code.is_empty() {
+        b.extend_from_slice(&u16::try_from(attr_len).unwrap_or(0).to_ne_bytes());
+        b.extend_from_slice(&REQ_BYTECODE.to_ne_bytes());
+        b.extend_from_slice(code);
+    }
     b
+}
+
+/// The dump request (sequence number `seq`): the established TCP sockets
+/// of IPv4 with a port of the leg, with their `tcp_info` (bit
+/// `INET_DIAG_INFO - 1` of the extensions).
+pub fn request(seq: u32) -> Vec<u8> {
+    diag_request(
+        seq,
+        (SOCK_DIAG_BY_FAMILY, DUMP),
+        1 << (INFO - 1),
+        1 << ESTABLISHED,
+        &[0; 48],
+        &bytecode(),
+    )
+}
+
+/// The dump request (sequence number `seq`) for the TCP sockets of IPv4
+/// in TIME_WAIT with the local port of lane 1 to 3.
+fn time_wait_request(seq: u32) -> Vec<u8> {
+    diag_request(
+        seq,
+        (SOCK_DIAG_BY_FAMILY, DUMP),
+        0,
+        1 << TIME_WAIT,
+        &[0; 48],
+        &lane_ports(),
+    )
+}
+
+/// The request (sequence number `seq`, acknowledged) that destroys the
+/// socket in TIME_WAIT `id` as dumped (`struct inet_diag_sockid`: ports,
+/// addresses, interface and its cookie, so that no other socket that took
+/// its addresses since goes).
+fn destroy_request(seq: u32, id: &[u8; 48]) -> Vec<u8> {
+    diag_request(seq, (SOCK_DESTROY, ACKED), 0, 1 << TIME_WAIT, id, &[])
 }
 
 /// What a part of the answer said.
@@ -128,9 +202,24 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_ne_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
-/// The subflows of `own` in a part of the answer (`buf`, as received),
-/// into `out`.
-pub fn parse(buf: &[u8], own: Ipv4Addr, out: &mut Vec<Subflow>) -> Part {
+/// The id (`struct inet_diag_sockid`) of the socket of one `struct
+/// inet_diag_msg`, where it is in TIME_WAIT with its local end at `own`
+/// and the port of lane 1 to 3 (the kernel's filter again: never another).
+fn time_waiting(msg: &[u8], own: Ipv4Addr) -> Option<[u8; 48]> {
+    if msg.len() < DIAG_MSG
+        || i32::from(msg[0]) != libc::AF_INET
+        || u32::from(msg[1]) != TIME_WAIT
+        || Ipv4Addr::new(msg[8], msg[9], msg[10], msg[11]) != own
+        || !PORTS[1..].contains(&u16::from_be_bytes([msg[4], msg[5]]))
+    {
+        return None;
+    }
+    msg[4..52].try_into().ok()
+}
+
+/// A part of an answer (`buf`, as received): each `struct inet_diag_msg`
+/// (with its attributes) to `each`.
+fn walk(buf: &[u8], mut each: impl FnMut(&[u8])) -> Part {
     let mut at = 0;
     while at + 16 <= buf.len() {
         let Some(len) = u32_at(buf, at).and_then(|l| usize::try_from(l).ok()) else {
@@ -147,11 +236,7 @@ pub fn parse(buf: &[u8], own: Ipv4Addr, out: &mut Vec<Subflow>) -> Part {
                 let e = u32_at(msg, 0).map_or(0, |e| e.cast_signed());
                 return if e == 0 { Part::Done } else { Part::Error(-e) };
             }
-            SOCK_DIAG_BY_FAMILY => {
-                if let Some(s) = subflow(msg, own) {
-                    out.push(s);
-                }
-            }
+            SOCK_DIAG_BY_FAMILY => each(msg),
             _ => {}
         }
         at += len.next_multiple_of(4);
@@ -196,63 +281,136 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
     Some(s)
 }
 
-/// The subflows of the box's inner address `own` now (a dump of the
-/// kernel's TCP sockets in this namespace, filtered by the kernel).
-#[allow(unsafe_code)]
-pub fn dump(own: Ipv4Addr) -> io::Result<Vec<Subflow>> {
-    // SAFETY: plain arguments; the result is checked.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-            NETLINK_SOCK_DIAG,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
+/// A socket of `NETLINK_SOCK_DIAG`, with a buffer for the answers.
+struct Diag {
+    fd: OwnedFd,
+    buf: Vec<u8>,
+}
+
+impl Diag {
+    #[allow(unsafe_code)]
+    fn open() -> io::Result<Self> {
+        // SAFETY: plain arguments; the result is checked.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                NETLINK_SOCK_DIAG,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: just opened, owned by nobody else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // (The kernel answers at once; never wait long.)
+        let wait = libc::timeval {
+            tv_sec: 1,
+            tv_usec: 0,
+        };
+        crate::sockopt::set(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, &wait)?;
+        Ok(Self {
+            fd,
+            buf: vec![0u8; 64 << 10],
+        })
     }
-    // SAFETY: just opened, owned by nobody else.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // (A dump answers at once; never wait long.)
-    let wait = libc::timeval {
-        tv_sec: 1,
-        tv_usec: 0,
-    };
-    crate::sockopt::set(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, &wait)?;
-    let req = request(1);
-    // SAFETY: an all-zero `sockaddr_nl` is valid; the kernel is pid 0.
-    let mut to: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    to.nl_family = u16::try_from(libc::AF_NETLINK).unwrap_or(16);
-    // SAFETY: an open socket; the request and the address live for the
-    // call, with their lengths.
-    let sent = unsafe {
-        libc::sendto(
-            fd.as_raw_fd(),
-            req.as_ptr().cast(),
-            req.len(),
-            0,
-            (&raw const to).cast(),
-            libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_nl>()).unwrap_or(12),
-        )
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
+
+    /// Sends `req` to the kernel.
+    #[allow(unsafe_code)]
+    fn send(&self, req: &[u8]) -> io::Result<()> {
+        // SAFETY: an all-zero `sockaddr_nl` is valid; the kernel is pid 0.
+        let mut to: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        to.nl_family = u16::try_from(libc::AF_NETLINK).unwrap_or(16);
+        // SAFETY: an open socket; the request and the address live for the
+        // call, with their lengths.
+        let sent = unsafe {
+            libc::sendto(
+                self.fd.as_raw_fd(),
+                req.as_ptr().cast(),
+                req.len(),
+                0,
+                (&raw const to).cast(),
+                libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_nl>()).unwrap_or(12),
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; 64 << 10];
-    loop {
-        // SAFETY: an open socket; `buf` lives for the call, with its length.
-        let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+
+    /// The next part of the answer, each `struct inet_diag_msg` of it to
+    /// `each`.
+    #[allow(unsafe_code)]
+    fn receive(&mut self, each: impl FnMut(&[u8])) -> io::Result<Part> {
+        // SAFETY: an open socket; the buffer lives for the call, with its
+        // length.
+        let n = unsafe {
+            libc::recv(
+                self.fd.as_raw_fd(),
+                self.buf.as_mut_ptr().cast(),
+                self.buf.len(),
+                0,
+            )
+        };
         let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
         if n == 0 {
-            return Ok(out);
+            return Ok(Part::Done);
         }
-        match parse(&buf[..n], own, &mut out) {
-            Part::More => {}
-            Part::Done => return Ok(out),
+        Ok(walk(&self.buf[..n], each))
+    }
+
+    /// Sends the dump request `req`; each `struct inet_diag_msg` of the
+    /// answer to `each`.
+    fn dump(&mut self, req: &[u8], mut each: impl FnMut(&[u8])) -> io::Result<()> {
+        self.send(req)?;
+        loop {
+            match self.receive(&mut each)? {
+                Part::More => {}
+                Part::Done => return Ok(()),
+                Part::Error(e) => return Err(io::Error::from_raw_os_error(e)),
+            }
+        }
+    }
+}
+
+/// The subflows of the box's inner address `own` now (a dump of the
+/// kernel's TCP sockets in this namespace, filtered by the kernel).
+pub fn dump(own: Ipv4Addr) -> io::Result<Vec<Subflow>> {
+    let mut out = Vec::new();
+    Diag::open()?.dump(&request(1), |msg| out.extend(subflow(msg, own)))?;
+    Ok(out)
+}
+
+/// The ids of the sockets in TIME_WAIT at `own` and the port of lane 1 to
+/// 3 now.
+fn time_wait_dump(diag: &mut Diag, own: Ipv4Addr) -> io::Result<Vec<[u8; 48]>> {
+    let mut out = Vec::new();
+    diag.dump(&time_wait_request(1), |msg| {
+        out.extend(time_waiting(msg, own));
+    })?;
+    Ok(out)
+}
+
+/// Destroys the sockets in TIME_WAIT whose local end is `own` and the
+/// port of lane 1 to 3: how many went (one whose time ran out meanwhile
+/// does not count). An error where the kernel cannot (`EPERM` without
+/// `CAP_NET_ADMIN`; `EOPNOTSUPP` without `CONFIG_INET_DIAG_DESTROY`, or
+/// where it destroys no socket in TIME_WAIT): those then go when their
+/// time runs out, within a minute.
+pub fn clear_time_wait(own: Ipv4Addr) -> io::Result<usize> {
+    let mut diag = Diag::open()?;
+    let mut cleared = 0;
+    for (seq, id) in (2..).zip(time_wait_dump(&mut diag, own)?) {
+        diag.send(&destroy_request(seq, &id))?;
+        match diag.receive(|_| {})? {
+            Part::Done => cleared += 1,
+            // (Gone by itself.)
+            Part::Error(libc::ENOENT) | Part::More => {}
             Part::Error(e) => return Err(io::Error::from_raw_os_error(e)),
         }
     }
+    Ok(cleared)
 }
 
 /// The subflows of each peer and lane at the last sample.
@@ -336,11 +494,24 @@ mod tests {
         assert_eq!(u32_at(&req, 8), Some(7));
     }
 
+    /// The subflows of `own` in a part of the answer, into `out`.
+    fn parse(buf: &[u8], own: Ipv4Addr, out: &mut Vec<Subflow>) -> Part {
+        walk(buf, |msg| out.extend(subflow(msg, own)))
+    }
+
     /// An answer of one `inet_diag_msg` with its `tcp_info`.
     fn answer(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16) -> Vec<u8> {
+        answer_in(ESTABLISHED, src, dst, sport, dport)
+    }
+
+    /// An answer of one `inet_diag_msg` in `state` with its `tcp_info`.
+    fn answer_in(state: u32, src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16) -> Vec<u8> {
         let mut m = vec![0u8; DIAG_MSG];
         m[0] = 2;
-        m[1] = 1;
+        m[1] = u8::try_from(state).unwrap();
+        // (The interface and the cookie.)
+        m[40..44].copy_from_slice(&3u32.to_ne_bytes());
+        m[44..52].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_ne_bytes());
         m[4..6].copy_from_slice(&sport.to_be_bytes());
         m[6..8].copy_from_slice(&dport.to_be_bytes());
         m[8..12].copy_from_slice(&src);
@@ -430,6 +601,141 @@ mod tests {
         let acked: u64 = mine.iter().map(|s| s.acked).sum();
         let received: u64 = mine.iter().map(|s| s.received).sum();
         assert!(acked >= 5000 && received >= 5000, "{mine:?}");
+    }
+
+    #[test]
+    fn the_time_wait_filter_takes_only_the_local_ports_of_lanes_1_to_3() {
+        let code = lane_ports();
+        assert_eq!(code.len(), 16);
+        assert!(takes(&code, 51825, 40000));
+        assert!(takes(&code, 51827, 40000));
+        assert!(!takes(&code, 51824, 40000));
+        assert!(!takes(&code, 51828, 40000));
+        assert!(!takes(&code, 40000, 51825));
+        let req = time_wait_request(1);
+        assert_eq!(req.len(), 16 + 56 + 20);
+        assert_eq!(u16_at(&req, 4), Some(SOCK_DIAG_BY_FAMILY));
+        assert_eq!(u16_at(&req, 6), Some(DUMP));
+        // (No extensions; the states: TIME_WAIT only.)
+        assert_eq!(req[18], 0);
+        assert_eq!(u32_at(&req, 20), Some(1 << 6));
+        assert_eq!(u16_at(&req, 72), Some(20));
+        assert_eq!(u16_at(&req, 74), Some(REQ_BYTECODE));
+        assert_eq!(&req[76..], &code[..]);
+    }
+
+    /// The ids of the sockets `clear_time_wait` destroys in an answer.
+    fn to_clear(buf: &[u8], own: Ipv4Addr) -> Vec<[u8; 48]> {
+        let mut out = Vec::new();
+        assert_eq!(walk(buf, |m| out.extend(time_waiting(m, own))), Part::More);
+        out
+    }
+
+    #[test]
+    fn only_a_socket_in_time_wait_at_the_inner_address_and_a_lane_port_is_cleared() {
+        let own = Ipv4Addr::new(240, 0, 0, 1);
+        let (o, p) = ([240, 0, 0, 1], [240, 0, 0, 2]);
+        assert_eq!(
+            to_clear(&answer_in(TIME_WAIT, o, p, 51825, 40000), own).len(),
+            1
+        );
+        assert_eq!(
+            to_clear(&answer_in(TIME_WAIT, o, p, 51827, 40000), own).len(),
+            1
+        );
+        // (Established; another address of the box; lane 0's port; the
+        // lane port at the other end; no lane port.)
+        assert!(to_clear(&answer_in(ESTABLISHED, o, p, 51825, 40000), own).is_empty());
+        assert!(to_clear(&answer_in(TIME_WAIT, [10, 0, 0, 1], p, 51825, 40000), own).is_empty());
+        assert!(to_clear(&answer_in(TIME_WAIT, o, p, 51824, 40000), own).is_empty());
+        assert!(to_clear(&answer_in(TIME_WAIT, o, p, 40000, 51826), own).is_empty());
+        assert!(to_clear(&answer_in(TIME_WAIT, o, p, 51828, 40000), own).is_empty());
+    }
+
+    #[test]
+    fn the_destroy_request_names_the_dumped_socket_with_its_cookie() {
+        let own = Ipv4Addr::new(240, 0, 0, 1);
+        let b = answer_in(TIME_WAIT, [240, 0, 0, 1], [240, 0, 0, 2], 51826, 40001);
+        let [id] = to_clear(&b, own)[..] else {
+            panic!("one socket");
+        };
+        let req = destroy_request(9, &id);
+        assert_eq!(req.len(), 16 + 56);
+        assert_eq!(u32_at(&req, 0), Some(72));
+        assert_eq!(u16_at(&req, 4), Some(21));
+        // NLM_F_REQUEST | NLM_F_ACK.
+        assert_eq!(u16_at(&req, 6), Some(0x0005));
+        assert_eq!(u32_at(&req, 8), Some(9));
+        assert_eq!(&req[16..20], &[2, 6, 0, 0]);
+        assert_eq!(u32_at(&req, 20), Some(1 << 6));
+        // The socket id as the dump gave it: ports (network order),
+        // addresses, interface, cookie.
+        let msg = &b[16..];
+        assert_eq!(&req[24..72], &msg[4..52]);
+        assert_eq!(&req[24..28], &[0xca, 0x72, 0x9c, 0x41]);
+        assert_eq!(&req[28..32], &[240, 0, 0, 1]);
+        assert_eq!(&req[44..48], &[240, 0, 0, 2]);
+        assert_eq!(u32_at(&req, 60), Some(3));
+        assert_eq!(u64_at(&req, 64), Some(0x0123_4567_89ab_cdef));
+    }
+
+    /// A socket of the running kernel in TIME_WAIT at lane 3's port on the
+    /// loopback (the end that closed first, and then got the other's
+    /// close): the dump finds it, and where the kernel lets this process
+    /// destroy it (`CAP_NET_ADMIN`), a socket without `SO_REUSEADDR` that
+    /// could not bind there before binds there after. (Skipped where the
+    /// port is taken.)
+    #[test]
+    fn a_socket_in_time_wait_at_a_lane_port_is_found_and_cleared() {
+        use std::io::Read as _;
+        let own = Ipv4Addr::LOCALHOST;
+        let at = std::net::SocketAddr::from((own, relay::PORTS[3]));
+        let Ok(l) = std::net::TcpListener::bind(at) else {
+            eprintln!("port {} taken: skipped", relay::PORTS[3]);
+            return;
+        };
+        let mut a = std::net::TcpStream::connect(at).unwrap();
+        let (mut b, _) = l.accept().unwrap();
+        drop(l);
+        b.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(a.read(&mut [0u8; 1]).unwrap(), 0);
+        drop(a);
+        assert_eq!(b.read(&mut [0u8; 1]).unwrap(), 0);
+        drop(b);
+        let bind = || {
+            let s = tokio::net::TcpSocket::new_v4().unwrap();
+            s.bind(at).map(|()| s)
+        };
+        let mut diag = match Diag::open() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("no sock_diag ({e}): skipped");
+                return;
+            }
+        };
+        // (Those of the other tests at lane 2's port may show too.)
+        let mut at_lane_3 = || {
+            time_wait_dump(&mut diag, own)
+                .unwrap()
+                .iter()
+                .filter(|id| id[0..2] == relay::PORTS[3].to_be_bytes())
+                .count()
+        };
+        assert!(at_lane_3() >= 1);
+        assert_eq!(
+            bind().err().and_then(|e| e.raw_os_error()),
+            Some(libc::EADDRINUSE)
+        );
+        match clear_time_wait(own) {
+            Ok(n) => assert!(n >= 1),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) => {
+                eprintln!("cannot destroy ({e}): the rest skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        }
+        assert_eq!(at_lane_3(), 0);
+        bind().unwrap();
     }
 
     #[test]
