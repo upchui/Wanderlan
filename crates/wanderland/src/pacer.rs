@@ -1689,7 +1689,10 @@ impl Tunnel {
     /// else from the tunnel's whole edge (none before the tunnel's law has
     /// one: the tunnel's window alone holds them). Not the edge split by
     /// the lanes: one connection on one lane would run at that part for
-    /// many seconds, and the tunnel's window caps their sum anyway. A lane
+    /// many seconds, and the tunnel's window caps their sum anyway. That
+    /// edge is no measurement of the lane's path: a law from it holds it as
+    /// provisional, as STARTUP's, and its first probe is the early one
+    /// ([`Law::provisional`]). A lane
     /// law never starts in STARTUP and has no cut; none while the budget is
     /// off. A lane's seed older than the law takes (`seed_age`) is none:
     /// the law made from it started in STARTUP. And a lane's law takes a
@@ -1718,12 +1721,12 @@ impl Tunnel {
                 continue;
             };
             if lane.law.is_none() {
-                let seed = lane
+                let own = lane
                     .seed
                     .map(|s| (s.w_hi, (unix_now() - s.t).max(0.0)))
-                    .filter(|(_, age)| *age < params.seed_age)
-                    .or(edge.map(|w| (w, 0.0)));
-                let Some((w_hi, age)) = seed.filter(|_| x.n_act > 0) else {
+                    .filter(|(_, age)| *age < params.seed_age);
+                let Some((w_hi, age)) = own.or(edge.map(|w| (w, 0.0))).filter(|_| x.n_act > 0)
+                else {
                     continue;
                 };
                 let start = Start {
@@ -1740,7 +1743,11 @@ impl Tunnel {
                     retrans_abs: x.retrans_ctl,
                 };
                 let rng = rng(ifindex ^ (u32::from(lane.feed.lane) << 24));
-                lane.law = Some(Law::new(params.clone(), start, rng));
+                let mut law = Law::new(params.clone(), start, rng);
+                if own.is_none() {
+                    law.provisional();
+                }
+                lane.law = Some(law);
             }
             let Some(law) = lane.law.as_mut() else {
                 continue;
@@ -3645,6 +3652,61 @@ mod tests {
             "the tunnel's window {} holds lane 1's {lane}",
             ctl.allow
         );
+    }
+
+    /// Lanes 0 and 1 (on UDP 61423 on the wire), both live.
+    fn two_lanes() -> Vec<LaneFeed> {
+        vec![
+            LaneFeed {
+                lane: 0,
+                port: 0,
+                live: true,
+            },
+            LaneFeed {
+                lane: 1,
+                port: 61423,
+                live: true,
+            },
+        ]
+    }
+
+    /// A lane's law from the tunnel's edge (no seed of its own) holds that
+    /// edge as provisional: its first probe is the early one (it grew 1.5 %
+    /// per tick from a low edge, 15 s to the line).
+    #[test]
+    fn a_lane_from_the_tunnel_s_edge_probes_early() {
+        let device = "v1early";
+        let maps = Arc::new(FakeMaps::default());
+        let mut core = Core::new(maps.clone(), || "cubic".to_string());
+        let seed = Seed {
+            w_hi: 50_000.0,
+            bhat: 2_500_000.0,
+            t: unix_now(),
+        };
+        core.seeds.insert(device.to_string(), seed);
+        let spec = PacerTunnel {
+            lanes: two_lanes(),
+            ..tunnel(device, IF)
+        };
+        core.follow(&BTreeMap::from([("default".to_string(), vec![spec])]));
+        // The connection on lane 1, at its lane's allowance (every ACK), 60
+        // KB in flight.
+        let busy = Traffic {
+            lim_acks: 1,
+            ..transfer(0)
+        };
+        let (mut sim, mut sims) = (Sim::default(), [Sim::default(), Sim::default()]);
+        let mut early = false;
+        for step in 0..80 {
+            let epoch = core.tunnels[device].epoch;
+            maps.put_stat(IF, &sim.tick(epoch, &busy));
+            maps.put_lane_stat(IF, 0, &sims[0].tick(epoch, &Traffic::default()));
+            maps.put_lane_stat(IF, 1, &sims[1].tick(epoch, &busy));
+            core.tick(at(step), 0);
+            let lane = core.tunnels[device].lanes[1].out.as_ref();
+            early |= lane.is_some_and(|o| o.events.iter().any(|e| e == "early probe"));
+        }
+        assert!(early, "lane 1's first probe was no early one");
     }
 
     /// A cut of the programs in a second whose losses were a lane's is not

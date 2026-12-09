@@ -1200,7 +1200,11 @@ probes for none. A lane's law starts from its seed (`pacer.json`, under
 starts anew; one older than the oldest seed a tunnel's law takes counts
 as none), else from the tunnel's whole edge (not split by the lanes: one connection on one lane
 would run at that part for many seconds, and the tunnel's window caps
-the lanes' sum anyway). `wanderlan status` and the peer
+the lanes' sum anyway). That edge is no measurement of the lane's path:
+the law's first probe from it is the early one, as after a start that
+lost (once its senders fill the window for a second, its step doubling),
+not one that grows 1.5 % per 100 ms.
+`wanderlan status` and the peer
 details show a line per lane under the pacer's.
 
 `wanderlan status` (and `--json`: `lanes` in `wireguard`)

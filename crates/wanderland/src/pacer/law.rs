@@ -1106,6 +1106,19 @@ impl Law {
         self.set_gen();
     }
 
+    /// The seed it starts from is no edge of its own path, as STARTUP's is
+    /// none (a lane's law from the tunnel's edge): provisional, and its
+    /// first probe is the early one (`early_due`, `fast_step`). A lane law
+    /// from a low edge of the tunnel's grew 1.5 % per tick in its first
+    /// probe: one connection over four lanes took 15 s to the line, and
+    /// ran at 72 Mbit/s for a 20 s run on a line that carried 141.
+    pub fn provisional(&mut self) {
+        if self.phase == Phase::Seeded && self.w_hi.is_some() {
+            self.hi_prov = true;
+            self.fast_due = true;
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     fn rs(&self) -> f64 {
