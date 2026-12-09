@@ -24,26 +24,39 @@
 //!   nothing is relayed to it. A peer with a warm leg that has its
 //!   subflows is ready for [`READY_HOLD`].
 //! - A warm leg has its subflows where it has exactly one established
-//!   subflow on every lane of the tunnel (lane `L`: port
-//!   [`relay::PORTS`]`[L]` at either end, the peer's where this box is the
-//!   lane client, its own where it is the lane server), as `MPTCP_FULL_INFO`
-//!   lists them on the leg's own socket ([`sock::subflows`]), looked at
-//!   every tick and again when a split takes one ([`judge`]). A split
-//!   takes such a leg, else one whose joins may still come (younger than
-//!   [`SETTLE`]), never one that lacks a lane after that. One that lacks a
-//!   lane [`SETTLE`] after its hello is closed (a fast close, as every leg
-//!   that goes) and dialed anew: the kernel dropped an announcement of the
-//!   peer's (`MPTcpExtAddAddrDrop`) and its path manager never joins it
-//!   later, or a lane's subflow ended. The first such leg is replaced at
-//!   once, more in a row after [`BACKOFF_MIN`] up to [`BACKOFF_MAX`]
-//!   ([`replace_wait`]); the status counts them. Where the kernel does not
-//!   list the subflows, a leg counts as having them after [`SETTLE`].
-//!   Only the legs this box dialed are judged: they are the only ones it
-//!   takes (those the peer dialed wait for the peer's splits; the peer
-//!   judges them).
+//!   subflow on every lane of the tunnel and none on a lane port beyond
+//!   them (whose route ends in `unreachable`: it would stall), lane `L`
+//!   being port [`relay::PORTS`]`[L]` at either end (the peer's where this
+//!   box is the lane client, its own where it is the lane server), as
+//!   `MPTCP_FULL_INFO` lists them on the leg's own socket
+//!   ([`sock::subflows`]), looked at every tick and again when a split
+//!   takes one ([`judge`]). A split takes such a leg; else it looks again
+//!   for up to [`TAKE_PATIENCE`] at one whose joins may still come
+//!   (younger than [`SETTLE`]); else the fallback below; else the young
+//!   one ([`pick`]).
+//! - A leg that lacks a lane [`SETTLE`] after its hello mostly lacks it
+//!   for long: the lane client's kernel dropped an announcement of the
+//!   peer's (`MPTcpExtAddAddrDrop`), and its path manager joins it only
+//!   when the announcer sends it again, `net.mptcp.add_addr_timeout`
+//!   later (120 s by default); or a lane's subflow ended. Such a leg is
+//!   closed (a fast close, as every leg that goes) and dialed anew: at
+//!   once after the first tick that found one, after [`BACKOFF_MIN`] up to
+//!   [`BACKOFF_MAX`] after more in a row ([`replace_wait`]). From the
+//!   [`LACKING_TOLD`]th tick in a row on, the pool is degraded: it keeps
+//!   the leg that has the most lanes (and none twice) as its fallback,
+//!   which splits take only where no leg has every lane and which keeps
+//!   the peer ready, and dials on at the backoff; the first leg with every
+//!   lane (the fallback too, once its join came) ends it ([`plan`]). A leg
+//!   dialed for another count of lanes goes at once, uncounted. The status
+//!   counts the legs closed so, the ticks in a row, the next dial, and a
+//!   degraded pool's missing lanes. Where the kernel does not list the
+//!   subflows, a leg counts as having them after [`SETTLE`]. Only the legs
+//!   this box dialed are judged: they are the only ones it takes (those the
+//!   peer dialed wait for the peer's splits; the peer judges them).
 //! - Nothing listens or dials before the guards are in place
 //!   ([`super::setup`]).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,12 +89,17 @@ pub const READY_HOLD: Duration = Duration::from_secs(3);
 pub const NOT_YET: Duration = Duration::from_secs(1);
 /// How long after its hello a warm leg may take for its joins (they come
 /// within a round trip or two): one that lacks a lane then is closed and
-/// dialed anew (where the kernel does not list its subflows, it counts as
-/// having them then).
+/// dialed anew, or kept as the fallback of a degraded pool (where the
+/// kernel does not list its subflows, it counts as having them then).
 pub const SETTLE: Duration = Duration::from_secs(3);
-/// Legs lacking a lane in a row from which on the log says it at info
-/// (once until a leg has every lane).
+/// The ticks in a row that found a leg lacking a lane from which on the
+/// pool is degraded: it keeps the best such leg as its fallback (and the
+/// log says so at info, once until a leg has every lane).
 const LACKING_TOLD: u32 = 3;
+/// How long a split looks again at a warm leg whose joins may still come
+/// where no leg has every lane, and how often.
+pub const TAKE_PATIENCE: Duration = Duration::from_millis(250);
+const TAKE_LOOK: Duration = Duration::from_millis(25);
 /// How often a leg waiting for a split checks that this box still serves
 /// its peer.
 const SERVE_CHECK: Duration = Duration::from_secs(1);
@@ -96,6 +114,9 @@ pub struct Leg {
     /// It had its subflows at the last tick ([`Joins::Complete`], or
     /// [`Joins::Unknown`]).
     pub settled: bool,
+    /// The lanes of the tunnel when it was dialed (its routes and joins
+    /// are theirs).
+    lanes: u8,
 }
 
 /// The legs of a run.
@@ -134,14 +155,21 @@ struct Pool {
     /// The lanes of the tunnel (lane 0 included), as the last tick had
     /// them.
     lanes: u8,
-    /// Legs that lacked a lane in a row (until one has every lane), and
-    /// whether the log said so.
+    /// The ticks in a row that found a leg lacking a lane (until one has
+    /// every lane), and whether the log said the pool is degraded.
     lacking: u32,
     told_lacking: bool,
+    /// The fallback of a degraded pool: the leg that lacks the fewest
+    /// lanes, with its subflows per lane ([`plan`]). Not one of `legs`.
+    fallback: Option<(Leg, Vec<usize>)>,
     /// Dials under way.
     dialing: usize,
+    /// The wait after a failed dial, and when the next may start.
     backoff: Duration,
     next_dial: Instant,
+    /// When the next may start after legs that lacked a lane
+    /// ([`replace_wait`]; a dial that succeeds does not end it).
+    replace_after: Instant,
     ready_until: Option<Instant>,
     /// The last failure (logged once until a dial succeeds).
     failed: Option<String>,
@@ -158,9 +186,11 @@ impl Pool {
             lanes,
             lacking: 0,
             told_lacking: false,
+            fallback: None,
             dialing: 0,
             backoff: BACKOFF_MIN,
             next_dial: now,
+            replace_after: now,
             ready_until: None,
             failed: None,
             told_ready: false,
@@ -168,52 +198,136 @@ impl Pool {
         }
     }
 
-    /// A look at the subflows of the warm legs to `peer` ([`judge`]): one
-    /// that lacks a lane goes (a fast close; the pool dials anew after
-    /// [`replace_wait`]), the others are settled where a split may take
-    /// them. How many went.
+    /// Every leg of the pool closed, its fallback too.
+    fn abort_all(&self) {
+        for l in self
+            .legs
+            .iter()
+            .chain(self.fallback.as_ref().map(|(l, _)| l))
+        {
+            sock::abort(&l.stream);
+        }
+    }
+
+    /// A split may take a leg (one with its subflows, or the fallback).
+    fn usable(&self) -> bool {
+        self.fallback.is_some() || self.legs.iter().any(|l| l.settled)
+    }
+
+    /// Degraded: splits take only the fallback, which lacks these lanes.
+    fn degraded(&self) -> Option<String> {
+        if self.legs.iter().any(|l| l.settled) {
+            return None;
+        }
+        self.fallback.as_ref().map(|(_, c)| lacks(c, self.lanes))
+    }
+
+    /// A look at the subflows of the warm legs to `peer` and of the
+    /// fallback ([`judge`]), and what becomes of each ([`plan`]). How many
+    /// went because they lacked a lane.
     fn check(&mut self, peer: Ipv4Addr, now: Instant) -> u32 {
         let lanes = self.lanes;
-        let mut gone = 0;
-        self.legs.retain_mut(|l| {
-            let age = now.saturating_duration_since(l.since);
-            let found = judge(sock::subflows(&l.stream).as_deref(), lanes, age);
-            let Joins::Lacking(counts) = &found else {
-                if found == Joins::Complete && !l.settled {
-                    if self.told_lacking {
-                        info!("Lane relay: a warm leg to {peer} has one subflow on every lane again");
-                    }
-                    self.lacking = 0;
-                    self.told_lacking = false;
-                }
-                l.settled = found.usable();
-                return true;
-            };
-            sock::abort(&l.stream);
-            gone += 1;
-            self.lacking = self.lacking.saturating_add(1);
-            let wait = replace_wait(self.lacking);
-            self.next_dial = self.next_dial.max(now + wait);
-            let anew = if wait.is_zero() {
-                "dialed anew".to_string()
-            } else {
-                format!("dialed anew in {} s", wait.as_secs())
-            };
-            debug!(
-                "Lane relay: a warm leg to {peer} does not have one subflow on every lane {:.1} s after its hello ({}): closed, {anew}",
-                age.as_secs_f64(),
-                lacks(counts)
+        // (Those that ended go first; the fallback, where it stands, last.)
+        let mut legs = std::mem::take(&mut self.legs);
+        legs.retain(|l| sock::alive(&l.stream));
+        let fallback = self
+            .fallback
+            .take()
+            .map(|(l, _)| l)
+            .filter(|l| sock::alive(&l.stream));
+        let had_fallback = fallback.is_some();
+        legs.extend(fallback);
+        let last = legs.len().saturating_sub(1);
+        let seen: Vec<Seen> = legs
+            .iter()
+            .enumerate()
+            .map(|(i, l)| Seen {
+                lanes: l.lanes,
+                found: judge(
+                    sock::subflows(&l.stream).as_deref(),
+                    lanes,
+                    now.saturating_duration_since(l.since),
+                ),
+                settled: l.settled,
+                fallback: had_fallback && i == last,
+            })
+            .collect();
+        let plan = plan(&seen, lanes, self.lacking);
+        if plan.completed {
+            // (The wait was for legs lacking a lane.)
+            self.replace_after = now;
+        }
+        if plan.counted {
+            self.replace_after = self.replace_after.max(now + replace_wait(plan.lacking));
+        }
+        let wait = self.replace_after.saturating_duration_since(now);
+        let anew = if wait.is_zero() {
+            "dialed anew".to_string()
+        } else {
+            format!("dialed anew in {} s", wait.as_secs())
+        };
+        if plan.completed && self.told_lacking {
+            info!(
+                "Lane relay: a warm leg to {peer} has one subflow on every lane again: the pool is degraded no more"
             );
-            if self.lacking >= LACKING_TOLD && !self.told_lacking {
-                info!(
-                    "Lane relay: the warm legs to {peer} come without one subflow on every lane ({}, {} in a row): each is closed and {anew}",
-                    lacks(counts),
-                    self.lacking
-                );
-                self.told_lacking = true;
+            self.told_lacking = false;
+        }
+        let mut gone = 0;
+        for ((mut l, s), fate) in legs.into_iter().zip(seen).zip(&plan.fates) {
+            let age = now.saturating_duration_since(l.since).as_secs_f64();
+            let counts = match s.found {
+                Joins::Lacking(c) => c,
+                _ => Vec::new(),
+            };
+            match fate {
+                Fate::Stays { settled } => {
+                    l.settled = *settled;
+                    self.legs.push(l);
+                }
+                Fate::Fallback => {
+                    if !s.fallback {
+                        debug!(
+                            "Lane relay: a warm leg to {peer} does not have one subflow on every lane {age:.1} s after its hello ({}): the fallback of the splits until one has",
+                            lacks(&counts, lanes)
+                        );
+                    }
+                    self.fallback = Some((l, counts));
+                }
+                Fate::Lacks => {
+                    sock::abort(&l.stream);
+                    gone += 1;
+                    debug!(
+                        "Lane relay: a warm leg to {peer} does not have one subflow on every lane {age:.1} s after its hello ({}): closed, {anew}",
+                        lacks(&counts, lanes)
+                    );
+                }
+                Fate::Stale => {
+                    sock::abort(&l.stream);
+                    debug!(
+                        "Lane relay: a warm leg to {peer} was dialed for {} lanes, the tunnel has {lanes} now: closed",
+                        l.lanes
+                    );
+                }
+                Fate::Spare => {
+                    sock::abort(&l.stream);
+                    debug!(
+                        "Lane relay: the fallback leg to {peer} is closed: a leg has every lane again"
+                    );
+                }
             }
-            false
-        });
+        }
+        self.lacking = plan.lacking;
+        if plan.counted && plan.lacking >= LACKING_TOLD && !self.told_lacking {
+            info!(
+                "Lane relay: the warm legs to {peer} keep coming without one subflow on every lane ({} ticks in a row): degraded, splits take {} until a leg has every lane; {anew}",
+                plan.lacking,
+                self.fallback.as_ref().map_or_else(
+                    || "dialed legs of their own (none fit)".to_string(),
+                    |(_, c)| format!("the leg with the most lanes ({})", lacks(c, lanes))
+                ),
+            );
+            self.told_lacking = true;
+        }
         gone
     }
 }
@@ -231,12 +345,14 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// What a look at a warm leg's subflows finds ([`judge`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Joins {
-    /// Exactly one established subflow on every lane: a split takes it.
+    /// Exactly one established subflow on every lane, none beyond: a split
+    /// takes it.
     Complete,
     /// Not yet, and younger than [`SETTLE`]: its joins may still come.
     Pending,
-    /// [`SETTLE`] after its hello a lane has no subflow, or more than one:
-    /// the established subflows per lane (0 first). It goes.
+    /// [`SETTLE`] after its hello a lane has no subflow or more than one,
+    /// or a lane port beyond the tunnel's lanes has one: the established
+    /// subflows per lane port ([`per_lane`]).
     Lacking(Vec<usize>),
     /// The kernel does not list its subflows, and it stands for
     /// [`SETTLE`]: a split takes it all the same.
@@ -250,12 +366,17 @@ impl Joins {
     }
 }
 
-/// The established subflows of each lane `0..lanes` (those the leg has
-/// ports for, [`relay::PORTS`]) among `subflows`: lane `L`'s is the one
-/// with port `PORTS[L]` at either end (the peer's, where this box joined
-/// it; this box's, where the peer did).
-fn per_lane(subflows: &[sock::LegSubflow], lanes: u8) -> Vec<usize> {
-    let mut counts = vec![0; usize::from(lanes).clamp(1, relay::PORTS.len())];
+/// The lanes of a tunnel of `lanes` lanes the legs have ports for.
+fn lane_count(lanes: u8) -> usize {
+    usize::from(lanes).clamp(1, relay::PORTS.len())
+}
+
+/// The established subflows on each port of [`relay::PORTS`] (lane 0
+/// first) among `subflows`: lane `L`'s is the one with port `PORTS[L]` at
+/// either end (the peer's, where this box joined it; this box's, where the
+/// peer did).
+fn per_lane(subflows: &[sock::LegSubflow]) -> Vec<usize> {
+    let mut counts = vec![0; relay::PORTS.len()];
     for s in subflows.iter().filter(|s| s.established) {
         let lane = relay::lane_of_port(s.remote).or_else(|| relay::lane_of_port(s.local));
         if let Some(n) = lane.and_then(|l| counts.get_mut(usize::from(l))) {
@@ -263,6 +384,18 @@ fn per_lane(subflows: &[sock::LegSubflow], lanes: u8) -> Vec<usize> {
         }
     }
     counts
+}
+
+/// A leg with `counts` subflows per lane port has exactly one on each lane
+/// of a tunnel of `lanes` lanes and none beyond them (where the route of a
+/// lane port ends in `unreachable` after the tunnel lost lanes, its subflow
+/// would stall).
+fn complete(counts: &[usize], lanes: u8) -> bool {
+    let have = lane_count(lanes);
+    counts
+        .iter()
+        .enumerate()
+        .all(|(lane, n)| *n == usize::from(lane < have))
 }
 
 /// What a warm leg `age` after its hello is, with `subflows` as the kernel
@@ -276,8 +409,8 @@ fn judge(subflows: Option<&[sock::LegSubflow]>, lanes: u8, age: Duration) -> Joi
             Joins::Unknown
         };
     };
-    let counts = per_lane(subflows, lanes);
-    if counts.iter().all(|n| *n == 1) {
+    let counts = per_lane(subflows);
+    if complete(&counts, lanes) {
         Joins::Complete
     } else if young {
         Joins::Pending
@@ -286,20 +419,151 @@ fn judge(subflows: Option<&[sock::LegSubflow]>, lanes: u8, age: Duration) -> Joi
     }
 }
 
-/// The leg a split takes among those found so (in the pool's order,
-/// oldest first): the newest that has its subflows, else the oldest whose
-/// joins may still come; never one that lacks a lane.
-fn pick(found: &[Joins]) -> Option<usize> {
-    found
-        .iter()
-        .rposition(Joins::usable)
-        .or_else(|| found.iter().position(|j| *j == Joins::Pending))
+/// The lanes of a tunnel of `lanes` lanes that a leg lacking some has
+/// (`counts` per lane port), where it may be the fallback: none twice and
+/// none beyond the tunnel's lanes (`None` else, or where it has none).
+fn covered(counts: &[usize], lanes: u8) -> Option<usize> {
+    let (within, beyond) = counts.split_at(lane_count(lanes).min(counts.len()));
+    if within.iter().any(|n| *n > 1) || beyond.iter().any(|n| *n > 0) {
+        return None;
+    }
+    let n = within.iter().filter(|n| **n == 1).count();
+    (n > 0).then_some(n)
 }
 
-/// How long the pool waits before it dials anew after the `lacking`-th leg
-/// in a row that lacked a lane: not at all after the first (an
-/// announcement the kernel dropped), then [`BACKOFF_MIN`] doubling up to
-/// [`BACKOFF_MAX`] (something keeps a lane from its subflow).
+/// A warm leg as a tick finds it ([`plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    /// The lanes of the tunnel when it was dialed.
+    lanes: u8,
+    found: Joins,
+    /// It had its subflows at the tick before.
+    settled: bool,
+    /// It is the pool's fallback.
+    fallback: bool,
+}
+
+/// What becomes of a warm leg at a tick ([`plan`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// It stays in the pool; a split may take it now (`settled`) or not
+    /// yet.
+    Stays { settled: bool },
+    /// It is (or stays) the fallback of the degraded pool.
+    Fallback,
+    /// It lacks a lane: closed and replaced (counted).
+    Lacks,
+    /// It was dialed for another count of lanes: closed, uncounted.
+    Stale,
+    /// A fallback the pool needs no more: closed, uncounted.
+    Spare,
+}
+
+/// What a tick does with the warm legs of a pool ([`plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Plan {
+    /// The fate of each leg seen, in their order.
+    fates: Vec<Fate>,
+    /// The ticks in a row that found a leg lacking a lane, now.
+    lacking: u32,
+    /// This tick found one (the wait before the next dial grows).
+    counted: bool,
+    /// A leg got every lane (the count starts anew).
+    completed: bool,
+}
+
+/// What a tick does with the warm legs `seen` of a pool (its fallback
+/// among them) of a tunnel of `lanes` lanes, after `lacking` ticks in a
+/// row that found one lacking a lane:
+/// - one dialed for another count of lanes goes, uncounted;
+/// - one with its subflows, or whose joins may still come, stays; one that
+///   got every lane (newly, or the fallback) starts the count anew;
+/// - the tick raises the count by one where legs other than the fallback
+///   lack a lane, however many;
+/// - those that lack a lane go, but from [`LACKING_TOLD`] ticks in a row
+///   on the pool is degraded and the one with the most lanes ([`covered`];
+///   the fallback there was, where none has more; else the oldest) is its
+///   fallback; a fallback the pool needs no more goes, uncounted.
+fn plan(seen: &[Seen], lanes: u8, lacking: u32) -> Plan {
+    let current = |s: &Seen| s.lanes == lanes;
+    let completed = seen
+        .iter()
+        .any(|s| current(s) && s.found == Joins::Complete && (!s.settled || s.fallback));
+    let counted = seen
+        .iter()
+        .any(|s| current(s) && !s.fallback && matches!(s.found, Joins::Lacking(_)));
+    let mut now = if completed { 0 } else { lacking };
+    if counted {
+        now = now.saturating_add(1);
+    }
+    let degraded = now >= LACKING_TOLD;
+    let best = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| degraded && current(s))
+        .filter_map(|(i, s)| match &s.found {
+            Joins::Lacking(c) => covered(c, lanes).map(|n| ((n, s.fallback, Reverse(i)), i)),
+            _ => None,
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, i)| i);
+    let fates = seen
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match &s.found {
+            _ if !current(s) => Fate::Stale,
+            Joins::Lacking(_) if Some(i) == best => Fate::Fallback,
+            Joins::Lacking(_) if s.fallback && !degraded => Fate::Spare,
+            Joins::Lacking(_) => Fate::Lacks,
+            found => Fate::Stays {
+                settled: found.usable(),
+            },
+        })
+        .collect();
+    Plan {
+        fates,
+        lacking: now,
+        counted,
+        completed,
+    }
+}
+
+/// What a split takes ([`pick`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// The leg at this place of the pool.
+    Leg(usize),
+    /// The fallback of the degraded pool.
+    Fallback,
+    /// Nothing yet: it looks again (a leg's joins may still come).
+    Wait,
+    /// Nothing: the split dials a leg of its own.
+    Nothing,
+}
+
+/// What a split takes among the legs found so (in the pool's order, oldest
+/// first), where the pool has a fallback (`fallback`) and the split may
+/// still wait (`patient`): the newest leg with its subflows; else, while
+/// patient, nothing yet where a leg's joins may still come; else the
+/// fallback; else the oldest leg whose joins may still come; never one
+/// that lacks a lane.
+fn pick(found: &[Joins], fallback: bool, patient: bool) -> Choice {
+    if let Some(i) = found.iter().rposition(Joins::usable) {
+        return Choice::Leg(i);
+    }
+    match found.iter().position(|j| *j == Joins::Pending) {
+        Some(_) if patient => Choice::Wait,
+        _ if fallback => Choice::Fallback,
+        Some(i) => Choice::Leg(i),
+        None => Choice::Nothing,
+    }
+}
+
+/// How long the pool waits before it dials anew after the `lacking`-th
+/// tick in a row that found a leg lacking a lane: not at all after the
+/// first (an announcement the kernel dropped), then [`BACKOFF_MIN`]
+/// doubling up to [`BACKOFF_MAX`] (something keeps a lane from its
+/// subflow).
 fn replace_wait(lacking: u32) -> Duration {
     match lacking {
         0 | 1 => Duration::ZERO,
@@ -309,14 +573,25 @@ fn replace_wait(lacking: u32) -> Duration {
     }
 }
 
-/// What a leg lacks, in words ("no subflow on lane 1, 2 on lane 3").
-fn lacks(counts: &[usize]) -> String {
+/// What a leg with `counts` subflows per lane port lacks in a tunnel of
+/// `lanes` lanes, in words ("lane 1 has no subflow, lane 2 has 2
+/// subflows").
+fn lacks(counts: &[usize], lanes: u8) -> String {
+    let have = lane_count(lanes);
     let parts: Vec<String> = (0u8..)
         .zip(counts)
-        .filter(|(_, n)| **n != 1)
-        .map(|(lane, n)| match n {
-            0 => format!("no subflow on lane {lane}"),
-            n => format!("{n} on lane {lane}"),
+        .filter_map(|(lane, n)| {
+            let within = usize::from(lane) < have;
+            match *n {
+                1 if within => None,
+                0 if within => Some(format!("lane {lane} has no subflow")),
+                0 => None,
+                n if within => Some(format!("lane {lane} has {n} subflows")),
+                n => Some(format!(
+                    "lane {lane} has {n} subflow{} though the tunnel has {have} lanes",
+                    if n == 1 { "" } else { "s" }
+                )),
+            }
         })
         .collect();
     parts.join(", ")
@@ -351,9 +626,7 @@ impl Legs {
                 l.abort();
             }
             for pool in std::mem::take(&mut s.pools).into_values() {
-                for l in &pool.legs {
-                    sock::abort(&l.stream);
-                }
+                pool.abort_all();
             }
             s.waiting.clear();
             s.listener_told = None;
@@ -394,9 +667,7 @@ impl Legs {
         s.pools.retain(|peer, pool| {
             let stays = allowed.contains(peer);
             if !stays {
-                for l in &pool.legs {
-                    sock::abort(&l.stream);
-                }
+                pool.abort_all();
             }
             stays
         });
@@ -406,13 +677,20 @@ impl Legs {
         for p in &input.peers {
             let peer = p.inner;
             let pool = pools.entry(peer).or_insert_with(|| Pool::new(now, p.lanes));
-            pool.lanes = p.lanes;
-            pool.legs.retain(|l| sock::alive(&l.stream));
+            if pool.lanes != p.lanes {
+                // Another count of lanes: the legs dialed for the old one
+                // go at the check (uncounted), the count of those lacking a
+                // lane starts anew, no wait.
+                pool.lanes = p.lanes;
+                pool.lacking = 0;
+                pool.told_lacking = false;
+                pool.replace_after = now;
+            }
             let lacking = pool.check(peer, now);
             if lacking > 0 {
                 *replaced.entry(peer).or_default() += u64::from(lacking);
             }
-            if !pool.legs.iter().any(|l| l.settled) {
+            if !pool.usable() {
                 if pool.told_ready && pool.ready_until.is_none_or(|u| u <= now) {
                     info!("Lane relay: {peer} is not ready (no warm leg with its subflows)");
                     pool.told_ready = false;
@@ -424,26 +702,37 @@ impl Legs {
                         .legs
                         .iter()
                         .find(|l| l.settled)
+                        .or(pool.fallback.as_ref().map(|(l, _)| l))
                         .and_then(|l| sock::info(&l.stream));
                     info!(
-                        "Lane relay: {peer} is ready ({} warm legs{})",
-                        pool.legs.len(),
+                        "Lane relay: {peer} is ready ({} warm legs{}){}",
+                        pool.legs.len() + usize::from(pool.fallback.is_some()),
                         subflows
                             .map(|(n, token)| format!(
                                 ", one with {} subflows, token {token:08x}",
                                 n + 1
                             ))
+                            .unwrap_or_default(),
+                        pool.degraded()
+                            .map(|d| format!(", degraded: {d}"))
                             .unwrap_or_default()
                     );
                     pool.told_ready = true;
                 }
             }
-            if guarded && pool.legs.len() + pool.dialing < settings.pool && now >= pool.next_dial {
+            // (The fallback is not one of the pool's legs: the pool dials
+            // on for one with every lane.)
+            if guarded
+                && pool.legs.len() + pool.dialing < settings.pool
+                && now >= pool.next_dial
+                && now >= pool.replace_after
+            {
                 pool.dialing += 1;
                 tokio::spawn(dial(
                     self.state.clone(),
                     input.own,
                     peer,
+                    pool.lanes,
                     settings,
                     self.epoch.subscribe(),
                 ));
@@ -457,8 +746,8 @@ impl Legs {
         self.lock().pools.get(&peer).is_some_and(|p| p.capable)
     }
 
-    /// The peer has a warm leg with its subflows (seen within
-    /// [`READY_HOLD`]).
+    /// The peer has a warm leg with its subflows, or the fallback of a
+    /// degraded pool (seen within [`READY_HOLD`]).
     pub fn ready(&self, peer: Ipv4Addr) -> bool {
         let now = Instant::now();
         self.lock()
@@ -471,63 +760,112 @@ impl Legs {
     /// The pool of `peer` for the status.
     pub fn pool_of(&self, peer: Ipv4Addr) -> PoolView {
         let s = self.lock();
+        let now = Instant::now();
         let mut view = s
             .pools
             .get(&peer)
-            .map(|p| PoolView {
-                warm: p.legs.len(),
-                settled: p.legs.iter().filter(|l| l.settled).count(),
-                failed: p.failed.clone(),
-                replaced: 0,
+            .map(|p| {
+                let next = p.next_dial.max(p.replace_after);
+                PoolView {
+                    warm: p.legs.len() + usize::from(p.fallback.is_some()),
+                    settled: p.legs.iter().filter(|l| l.settled).count(),
+                    failed: p.failed.clone(),
+                    replaced: 0,
+                    lacking: p.lacking,
+                    next_dial: (next > now).then(|| next - now),
+                    degraded: p.degraded(),
+                }
             })
             .unwrap_or_default();
         view.replaced = s.replaced.get(&peer).copied().unwrap_or_default();
         view
     }
 
-    /// A warm leg to `peer`, out of its pool ([`pick`], its subflows
-    /// looked at now: one whose joins came since the tick is taken, one
-    /// that lost a subflow is not).
-    pub fn take(&self, peer: Ipv4Addr) -> Option<Leg> {
+    /// A warm leg to `peer`, out of its pool ([`pick`]; its subflows looked
+    /// at now: one whose joins came since the tick is taken, one that lost
+    /// a subflow is not; where no leg has every lane, one whose joins may
+    /// still come is looked at again for up to [`TAKE_PATIENCE`]).
+    pub async fn take(&self, peer: Ipv4Addr) -> Option<Leg> {
+        let start = Instant::now();
+        loop {
+            if let Some(taken) = self.take_now(peer, start.elapsed() < TAKE_PATIENCE) {
+                return taken;
+            }
+            tokio::time::sleep(TAKE_LOOK).await;
+        }
+    }
+
+    /// One look of [`Legs::take`]: what it takes (`None`: it looks again).
+    fn take_now(&self, peer: Ipv4Addr, patient: bool) -> Option<Option<Leg>> {
         let mut s = self.lock();
-        let pool = s.pools.get_mut(&peer)?;
+        let Some(pool) = s.pools.get_mut(&peer) else {
+            return Some(None);
+        };
+        let lanes = pool.lanes;
         pool.legs.retain(|l| sock::alive(&l.stream));
+        if pool
+            .fallback
+            .as_ref()
+            .is_some_and(|(l, _)| l.lanes != lanes || !sock::alive(&l.stream))
+        {
+            // (The tick closes one of another count of lanes.)
+            if let Some((l, _)) = pool.fallback.take() {
+                sock::abort(&l.stream);
+            }
+        }
         let now = Instant::now();
         let found: Vec<Joins> = pool
             .legs
             .iter()
             .map(|l| {
+                if l.lanes != lanes {
+                    // (Dialed for another count of lanes: never taken, the
+                    // tick closes it.)
+                    return Joins::Lacking(Vec::new());
+                }
                 let age = now.saturating_duration_since(l.since);
-                judge(sock::subflows(&l.stream).as_deref(), pool.lanes, age)
+                judge(sock::subflows(&l.stream).as_deref(), lanes, age)
             })
             .collect();
-        Some(pool.legs.remove(pick(&found)?))
+        match pick(&found, pool.fallback.is_some(), patient) {
+            Choice::Leg(i) => Some(Some(pool.legs.remove(i))),
+            Choice::Fallback => Some(pool.fallback.take().map(|(l, _)| l)),
+            Choice::Nothing => Some(None),
+            Choice::Wait => None,
+        }
     }
 }
 
 /// The pool of a peer as the status shows it ([`Legs::pool_of`]).
 #[derive(Debug, Default)]
 pub struct PoolView {
-    /// The warm legs now, and those of them that had their subflows at the
-    /// last tick.
+    /// The warm legs now (the fallback included), and those of them that
+    /// had every lane at the last tick.
     pub warm: usize,
     pub settled: usize,
     /// Why the last dial failed (until one succeeds).
     pub failed: Option<String>,
     /// The warm legs closed since the start because they lacked a lane.
     pub replaced: u64,
+    /// The ticks in a row that found a leg lacking a lane.
+    pub lacking: u32,
+    /// How long until the pool may dial again, where it waits.
+    pub next_dial: Option<Duration>,
+    /// Degraded: splits take the fallback, which lacks these lanes.
+    pub degraded: Option<String>,
 }
 
 fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Dials a warm leg to `peer` and puts it into its pool (where the claim
-/// is still the same).
+/// Dials a warm leg to `peer` (whose tunnel has `lanes` lanes now) and
+/// puts it into its pool (where the claim is still the same).
 async fn dial(
     state: Arc<Mutex<State>>,
     own: Ipv4Addr,
     peer: Ipv4Addr,
+    lanes: u8,
     settings: Settings,
     mut epoch: watch::Receiver<u64>,
 ) {
@@ -559,6 +897,7 @@ async fn dial(
                 peer,
                 since: now,
                 settled: false,
+                lanes,
             });
             pool.capable = true;
             pool.backoff = BACKOFF_MIN;
@@ -851,22 +1190,21 @@ mod tests {
             sf(p2, 50002, true),
         ];
         assert_eq!(judge(Some(&server[..]), 3, SETTLE), Joins::Complete);
-        // Only the lanes the tunnel has count: a subflow on another (or on
-        // no port of the leg) is not looked at.
-        let more = [
+        // A subflow on no port of the leg is not looked at; more lanes than
+        // ports count as the ports.
+        let other = [
             sf(40000, p0, true),
             sf(40001, p1, true),
-            sf(40003, p3, true),
             sf(40005, 443, true),
         ];
-        assert_eq!(judge(Some(&more[..]), 2, SETTLE), Joins::Complete);
-        assert_eq!(per_lane(&more, 4), vec![1, 1, 0, 1]);
-        assert_eq!(per_lane(&more, 9), vec![1, 1, 0, 1]);
-        assert_eq!(per_lane(&more, 0), vec![1]);
+        assert_eq!(judge(Some(&other[..]), 2, SETTLE), Joins::Complete);
+        assert_eq!(per_lane(&other), vec![1, 1, 0, 0]);
+        assert_eq!(judge(Some(&client[..4]), 9, SETTLE), Joins::Complete);
+        assert!(complete(&[1, 0, 0, 0], 0));
     }
 
     #[test]
-    fn a_leg_that_lacks_a_lane_after_settle_goes() {
+    fn a_leg_that_lacks_a_lane_after_settle_does_not_have_its_subflows() {
         let [p0, p1, p2, p3] = relay::PORTS;
         // An announcement the kernel dropped: no join to lane 1's port.
         let dropped = [
@@ -879,6 +1217,7 @@ mod tests {
             judge(Some(&dropped[..]), 4, SETTLE),
             Joins::Lacking(vec![1, 0, 1, 1])
         );
+        assert_eq!(lacks(&[1, 0, 1, 1], 4), "lane 1 has no subflow");
         // A join still on its way, or refused: not established.
         let joining = [
             sf(40000, p0, true),
@@ -888,7 +1227,7 @@ mod tests {
         assert_eq!(judge(Some(&joining[..]), 3, SETTLE / 3), Joins::Pending);
         assert_eq!(
             judge(Some(&joining[..]), 3, SETTLE),
-            Joins::Lacking(vec![1, 0, 1])
+            Joins::Lacking(vec![1, 0, 1, 0])
         );
         // Two on a lane: not one per lane either.
         let twice = [
@@ -898,13 +1237,27 @@ mod tests {
         ];
         assert_eq!(
             judge(Some(&twice[..]), 2, SETTLE),
-            Joins::Lacking(vec![1, 2])
+            Joins::Lacking(vec![1, 2, 0, 0])
         );
-        assert_eq!(lacks(&[1, 0, 1, 2]), "no subflow on lane 1, 2 on lane 3");
+        // The tunnel lost a lane: the subflow on its port leads to
+        // `unreachable` and would stall.
+        let beyond = [
+            sf(40000, p0, true),
+            sf(40001, p1, true),
+            sf(40003, p3, true),
+        ];
+        assert_eq!(
+            judge(Some(&beyond[..]), 2, SETTLE),
+            Joins::Lacking(vec![1, 1, 0, 1])
+        );
+        assert_eq!(
+            lacks(&[1, 0, 2, 1], 3),
+            "lane 1 has no subflow, lane 2 has 2 subflows, lane 3 has 1 subflow though the tunnel has 3 lanes"
+        );
         // A leg that fell back to TCP: its one connection, on lane 0.
         assert_eq!(
             judge(Some(&[sf(40000, p0, true)][..]), 2, SETTLE),
-            Joins::Lacking(vec![1, 0])
+            Joins::Lacking(vec![1, 0, 0, 0])
         );
         // The kernel does not list them: a split takes it after SETTLE.
         assert_eq!(judge(None, 4, SETTLE / 2), Joins::Pending);
@@ -912,14 +1265,162 @@ mod tests {
     }
 
     #[test]
-    fn a_split_takes_a_complete_leg_else_a_young_one_never_one_that_lacks_a_lane() {
+    fn the_fallback_has_the_most_lanes_and_none_twice() {
+        assert_eq!(covered(&[1, 0, 1, 1], 4), Some(3));
+        assert_eq!(covered(&[1, 0, 1, 0], 3), Some(2));
+        assert_eq!(covered(&[1, 2, 1, 0], 3), None);
+        assert_eq!(covered(&[1, 1, 0, 1], 3), None);
+        assert_eq!(covered(&[0, 0, 0, 0], 4), None);
+    }
+
+    /// A leg of a tunnel of `lanes` lanes, as a tick finds it.
+    fn seen(lanes: u8, found: Joins, settled: bool, fallback: bool) -> Seen {
+        Seen {
+            lanes,
+            found,
+            settled,
+            fallback,
+        }
+    }
+
+    #[test]
+    fn legs_lacking_a_lane_go_until_the_pool_is_degraded() {
+        use Fate::{Fallback, Lacks, Spare, Stale, Stays};
+        let lack1 = || Joins::Lacking(vec![1, 0, 1, 1]);
+        let lack12 = || Joins::Lacking(vec![1, 0, 0, 1]);
+        // The first tick that finds two: both go, the count rises once.
+        let p = plan(
+            &[
+                seen(4, lack1(), false, false),
+                seen(4, lack1(), false, false),
+            ],
+            4,
+            0,
+        );
+        assert_eq!(p.fates, vec![Lacks, Lacks]);
+        assert_eq!((p.lacking, p.counted, p.completed), (1, true, false));
+        // One with every lane at the same tick: the count starts anew
+        // first.
+        let p = plan(
+            &[
+                seen(4, Joins::Complete, false, false),
+                seen(4, lack1(), false, false),
+            ],
+            4,
+            5,
+        );
+        assert_eq!(p.fates, vec![Stays { settled: true }, Lacks]);
+        assert_eq!((p.lacking, p.completed), (1, true));
+        // One that had them already does not start it anew; a young one
+        // stays, unsettled.
+        let p = plan(
+            &[
+                seen(4, Joins::Complete, true, false),
+                seen(4, Joins::Pending, false, false),
+            ],
+            4,
+            2,
+        );
+        assert_eq!(
+            p.fates,
+            vec![Stays { settled: true }, Stays { settled: false }]
+        );
+        assert_eq!((p.lacking, p.counted, p.completed), (2, false, false));
+        // The third tick in a row: degraded, the one with the most lanes is
+        // the fallback, the other goes.
+        let p = plan(
+            &[
+                seen(4, lack12(), false, false),
+                seen(4, lack1(), false, false),
+            ],
+            4,
+            2,
+        );
+        assert_eq!(p.fates, vec![Lacks, Fallback]);
+        assert_eq!(p.lacking, 3);
+        // The fallback stays where none has more lanes; one with more
+        // takes its place.
+        let p = plan(
+            &[
+                seen(4, lack1(), false, false),
+                seen(4, lack1(), false, true),
+            ],
+            4,
+            3,
+        );
+        assert_eq!(p.fates, vec![Lacks, Fallback]);
+        assert_eq!(p.lacking, 4);
+        let p = plan(
+            &[
+                seen(4, lack1(), false, false),
+                seen(4, lack12(), false, true),
+            ],
+            4,
+            4,
+        );
+        assert_eq!(p.fates, vec![Fallback, Lacks]);
+        // A tick that finds only the fallback lacking does not count.
+        let p = plan(&[seen(4, lack1(), false, true)], 4, 6);
+        assert_eq!(p.fates, vec![Fallback]);
+        assert_eq!((p.lacking, p.counted), (6, false));
+        // The fallback got its join (the announcer sent it again): it is a
+        // leg like the others, the pool is degraded no more.
+        let p = plan(&[seen(4, Joins::Complete, false, true)], 4, 6);
+        assert_eq!(p.fates, vec![Stays { settled: true }]);
+        assert_eq!((p.lacking, p.completed), (0, true));
+        // A leg got every lane: the fallback goes, uncounted.
+        let p = plan(
+            &[
+                seen(4, Joins::Complete, false, false),
+                seen(4, lack1(), false, true),
+            ],
+            4,
+            6,
+        );
+        assert_eq!(p.fates, vec![Stays { settled: true }, Spare]);
+        assert_eq!((p.lacking, p.counted), (0, false));
+        // None fit to be the fallback (a lane twice): all go.
+        let p = plan(
+            &[seen(4, Joins::Lacking(vec![1, 2, 1, 0]), false, false)],
+            4,
+            5,
+        );
+        assert_eq!(p.fates, vec![Lacks]);
+        // Legs (the fallback too) dialed for another count of lanes go
+        // uncounted, whatever they have.
+        let p = plan(
+            &[
+                seen(4, Joins::Complete, true, false),
+                seen(4, lack1(), false, true),
+                seen(3, Joins::Lacking(vec![1, 0, 1, 0]), false, false),
+            ],
+            3,
+            0,
+        );
+        assert_eq!(p.fates, vec![Stale, Stale, Lacks]);
+        assert_eq!((p.lacking, p.counted, p.completed), (1, true, false));
+    }
+
+    #[test]
+    fn a_split_takes_a_complete_leg_else_waits_for_a_young_one_else_the_fallback() {
+        use Choice::{Fallback, Leg, Nothing, Wait};
         use Joins::{Complete, Lacking, Pending, Unknown};
         let lacking = || Lacking(vec![1, 0]);
-        assert_eq!(pick(&[]), None);
-        assert_eq!(pick(&[Complete, Pending, Complete, lacking()]), Some(2));
-        assert_eq!(pick(&[Unknown, Pending]), Some(0));
-        assert_eq!(pick(&[lacking(), Pending, Pending]), Some(1));
-        assert_eq!(pick(&[lacking(), lacking()]), None);
+        assert_eq!(pick(&[], false, true), Nothing);
+        assert_eq!(pick(&[], true, true), Fallback);
+        assert_eq!(
+            pick(&[Complete, Pending, Complete, lacking()], true, true),
+            Leg(2)
+        );
+        assert_eq!(pick(&[Unknown, Pending], false, true), Leg(0));
+        // A young one: looked at again while patient, then taken where
+        // there is no fallback.
+        assert_eq!(pick(&[lacking(), Pending, Pending], true, true), Wait);
+        assert_eq!(pick(&[lacking(), Pending, Pending], false, true), Wait);
+        assert_eq!(pick(&[lacking(), Pending, Pending], false, false), Leg(1));
+        assert_eq!(pick(&[lacking(), Pending], true, false), Fallback);
+        // Never one that lacks a lane.
+        assert_eq!(pick(&[lacking(), lacking()], false, true), Nothing);
     }
 
     #[test]

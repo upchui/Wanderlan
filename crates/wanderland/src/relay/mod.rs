@@ -16,7 +16,8 @@
 //! route follows the lanes that take flows: a lane that goes down rides
 //! the next live one), the guards ([`setup`]); the legs, their listener and
 //! a pool of warm legs per peer, which a split takes only with one subflow
-//! on every lane (one that lacks a lane is closed and dialed anew)
+//! on every lane (one that lacks a lane is closed and dialed anew; where
+//! they keep lacking one, the one with the most lanes serves, degraded)
 //! ([`leg`]); the namespace, its veths and the
 //! programs B1 to B4 ([`intercept`]); the splits ([`split`]); the subflows
 //! for the status ([`subflows`]). `wanderlan status` shows per encrypted
@@ -491,16 +492,24 @@ impl Relay {
             .splitter
             .as_ref()
             .is_some_and(|s| s.tripped(peer));
+        let degraded = pool.degraded.is_some();
         let why = if ready {
-            None
+            pool.degraded.map(|d| format!("degraded: {d}"))
         } else if self.inner.splitter.is_none() {
             Some("this box does not split (see its log)".to_string())
         } else {
             Some(match pool.failed {
                 _ if tripped => "the peer refused the last splits: none for a while".to_string(),
                 Some(f) if warm == 0 => format!("no leg to the peer: {f}"),
+                _ if pool.lacking > 0 && !degraded => format!(
+                    "warm legs lack a lane's subflow ({} in a row){}",
+                    pool.lacking,
+                    pool.next_dial
+                        .map(|d| format!(", next in {} s", d.as_millis().div_ceil(1000)))
+                        .unwrap_or_default()
+                ),
                 _ if warm == 0 => "no warm leg to the peer yet".to_string(),
-                _ if pool.settled == 0 => {
+                _ if pool.settled == 0 && !degraded => {
                     "no warm leg to the peer with a subflow on every lane yet".to_string()
                 }
                 _ if !on => "the tunnel's programs do not split yet".to_string(),

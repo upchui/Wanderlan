@@ -496,7 +496,7 @@ impl Splitter {
         };
         // A warm leg, else a new one (the device has its SYN-ACK: it only
         // waits for the bytes of the server).
-        let mut stream = match self.legs.take(ctx.peer) {
+        let mut stream = match self.legs.take(ctx.peer).await {
             Some(l) => {
                 debug!(
                     "Lane relay: {} takes a warm leg to {} ({:.0} s old)",
