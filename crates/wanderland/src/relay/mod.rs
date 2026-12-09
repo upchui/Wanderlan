@@ -16,8 +16,8 @@
 //! route follows the lanes that take flows: a lane that goes down rides
 //! the next live one), the guards ([`setup`]); the legs, their listener and
 //! a pool of warm legs per peer, which a split takes only with one subflow
-//! on every lane (one that lacks a lane is closed and dialed anew; where
-//! they keep lacking one, the one with the most lanes serves, degraded)
+//! on every lane (where none has, those with the most lanes serve,
+//! degraded, while the pool looks for one)
 //! ([`leg`]); the namespace, its veths and the
 //! programs B1 to B4 ([`intercept`]); the splits ([`split`]); the subflows
 //! for the status ([`subflows`]). `wanderlan status` shows per encrypted
@@ -502,7 +502,7 @@ impl Relay {
             Some(match pool.failed {
                 _ if tripped => "the peer refused the last splits: none for a while".to_string(),
                 Some(f) if warm == 0 => format!("no leg to the peer: {f}"),
-                _ if pool.lacking > 0 && !degraded => format!(
+                _ if pool.lacking > 0 && pool.settled == 0 && !degraded => format!(
                     "warm legs lack a lane's subflow ({} in a row){}",
                     pool.lacking,
                     pool.next_dial
