@@ -443,7 +443,7 @@ fn same(
 /// current view (the network it was made from has its content: not one
 /// before that, A, B, A, where the current view went back to an older
 /// content meanwhile), or from one not in `history` (the networks
-/// confirmed here).
+/// confirmed here), or where the newest view both had is the current one.
 pub fn rebase_view(
     history: &Known,
     full: &Network,
@@ -458,18 +458,29 @@ pub fn rebase_view(
     if ancestry.is_empty() || made_from_current || fingerprint(pushed) == current_fp {
         return None;
     }
-    let views: Vec<(String, Network)> = history
+    let views: Vec<(String, u64, Network)> = history
         .iter()
         .map(|n| {
             let v = crate::view::view_for(n, client);
-            (fingerprint(&v), v)
+            (fingerprint(&v), n.revision, v)
         })
         .collect();
-    // The content the client changed (a view is its content).
-    let base = ancestry
-        .from
-        .iter()
-        .find_map(|(f, _)| views.iter().find(|(vf, _)| vf == f).map(|(_, v)| v))?;
+    // The content the client changed (a view is its content): the newest
+    // network of its ancestry that was a view here. One the client made
+    // itself came about at a revision no network here with that view
+    // reached (a network here keeps the last revision it had): where the
+    // client went back to the content of an older view (A, B, A: a change
+    // undone), that A is not the older view, the newest both had is B.
+    // (Revision 0: not known, the content alone.)
+    let base = ancestry.from.iter().find_map(|(f, since)| {
+        views
+            .iter()
+            .find(|(vf, revision, _)| vf == f && revision >= since)
+            .map(|(_, _, v)| v)
+    })?;
+    if fingerprint(base) == current_fp {
+        return None;
+    }
     let mut m = merge3(base, pushed, &current);
     m.network.revision = m.network.revision.max(pushed.revision);
     // Not what the client has: above its revision, else it keeps its own

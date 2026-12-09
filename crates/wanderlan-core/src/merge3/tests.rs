@@ -327,6 +327,38 @@ fn a_view_changed_from_an_older_one_keeps_the_newer_changes() {
     assert_eq!(m.network.site(real(3)).unwrap().name, "b2", "b's change");
 }
 
+/// A, B, A at the client: b changed its VLANs (B, which hq took), undid
+/// that (A again, the content of hq's older view) and changed more, before
+/// hq got the undo. Made from B, which hq has: taken as it is, the undo
+/// kept (from the older view A as the base, hq's B came back).
+#[test]
+fn a_view_the_client_went_back_to_is_not_the_older_one() {
+    let mut full = base();
+    full.site_mut(real(3)).unwrap().uplink = Some(real(1));
+    let mut history = Known::default();
+    history.remember(&fp(&full), &full);
+    let a = crate::view::view_for(&full, real(3));
+    // b's change B (revision 8), taken at hq.
+    let mut with_vlans = full.clone();
+    with_vlans.site_mut(real(3)).unwrap().vlans = Some(vlans("10"));
+    with_vlans.revision = 8;
+    history.remember(&fp(&with_vlans), &with_vlans);
+    let b = crate::view::view_for(&with_vlans, real(3));
+    // At b: A (7), B (8), A again (9), then the rename (10).
+    let anc_b = Ancestry::new(7).child(&fp(&a), 8);
+    let anc_undo = anc_b.child(&fp(&b), 9);
+    let mut renamed = a.clone();
+    renamed.rename_site(real(3), "b2");
+    renamed.revision = 10;
+    let anc = anc_undo.child(&fp(&a), 10);
+    assert!(
+        rebase_view(&history, &with_vlans, real(3), &renamed, &anc).is_none(),
+        "made from B, the view hq has: as it is"
+    );
+    // Where hq does not have B yet, A is the newest both had.
+    assert!(rebase_view(&history, &full, real(3), &renamed, &anc).is_none());
+}
+
 /// `wanderlan revert`: one change taken back, a later one kept; a unit a
 /// later change changed again refuses it (`--to` takes the whole network
 /// back: the sites added since go, those removed since come back).
