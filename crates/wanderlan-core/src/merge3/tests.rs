@@ -229,9 +229,16 @@ fn a_newer_network_is_merged_only_where_both_changed() {
 /// got B changed something else. The A after B is another network than
 /// the A before it (only that one is in the other's ancestry), and where
 /// both started from is B, not that earlier A: both merges keep both
-/// changes.
+/// changes. Also where the revision of the first A is not known (an
+/// ancestry not kept): ours has its content twice then.
 #[test]
 fn the_same_content_again_is_another_network() {
+    for anc_a in [Ancestry::new(7), Ancestry::default()] {
+        a_b_a(&anc_a);
+    }
+}
+
+fn a_b_a(anc_a: &Ancestry) {
     let a = base();
     let mut b = a.clone();
     b.revision = 8;
@@ -239,7 +246,7 @@ fn the_same_content_again_is_another_network() {
     let mut a_again = a.clone();
     a_again.revision = 9;
     assert_eq!(fp(&a_again), fp(&a));
-    let anc_b = Ancestry::new(7).child(&fp(&a), 8);
+    let anc_b = anc_a.child(&fp(&a), 8);
     let anc_a_again = anc_b.child(&fp(&b), 9);
     // There, made from B: the MSS.
     let mut c = b.clone();

@@ -696,6 +696,8 @@ impl Controller {
                 cfg.network.revision
             );
         }
+        // (Every way to a confirmed network comes here.)
+        self.keep_ancestry();
     }
 
     /// Why the new site of a join (`pending`, not rolled back yet) did not
@@ -1065,6 +1067,7 @@ impl Controller {
                 {
                     let revision = self.confirmed.as_ref().map_or(0, |c| c.network.revision);
                     self.sync.ancestry = self.sync.ancestry.child(&pending.fingerprint, revision);
+                    self.keep_ancestry();
                     self.sync.own_change_up = true;
                     self.sync.pushed = None;
                 }

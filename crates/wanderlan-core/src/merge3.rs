@@ -283,8 +283,9 @@ impl Known {
 /// again later (A, B, A: a site added and removed again), and the A after
 /// B is another network than the one before it. That revision stays with
 /// the network wherever it goes (a later revision of the same content
-/// keeps it), so every site names a network alike; 0 where it is not
-/// known (a network read at a start, one of an older version).
+/// keeps it, a site keeps it over a restart), so every site names a
+/// network alike; 0 where it is not known (one of an older version, or
+/// whose ancestry was not kept).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ancestry {
     /// The revision the network with this ancestry came about at.
@@ -340,8 +341,8 @@ impl Ancestry {
         since.into_iter().chain(from).collect::<Vec<_>>().join(" ")
     }
 
-    /// True if it names no network (one of an older version, or read at a
-    /// start).
+    /// True if it names no network (one of an older version, or one whose
+    /// ancestry was not kept).
     pub fn is_empty(&self) -> bool {
         self.from.is_empty() && self.since == 0
     }
@@ -357,12 +358,18 @@ impl Ancestry {
         self.from.iter().any(|(f, _)| f == fp)
     }
 
-    /// True if the network `fp` that came about at `since` is one of them
-    /// (not only the same content).
-    pub fn holds(&self, fp: &str, since: u64) -> bool {
+    /// True if the network `fp` with the ancestry `ours` is one of them (not
+    /// only the same content). Where a revision is not known, that content
+    /// counts only where it is neither twice in this ancestry nor in `ours`
+    /// (A, B, A: an A of no known revision may be the A before B, and ours
+    /// the A after it).
+    pub fn holds(&self, fp: &str, ours: &Self) -> bool {
+        let lineage: Vec<(String, u64)> = std::iter::once((fp.to_string(), ours.since))
+            .chain(ours.from.iter().cloned())
+            .collect();
         self.from
             .iter()
-            .any(|e| same(e, (fp, since), &self.from, &[]))
+            .any(|e| same(e, (fp, ours.since), &self.from, &lineage))
     }
 
     /// The fingerprints of the networks both were made from, the newest
@@ -507,7 +514,7 @@ pub fn on_replace_with(
     let ours_fp = crate::config::fingerprint(ours.0);
     // Made from ours itself: not from an earlier network with the same
     // content (A, B, A: theirs has the A before B, ours is the A after it).
-    if !own || theirs.1.holds(&ours_fp, ours.1.since) {
+    if !own || theirs.1.holds(&ours_fp, ours.1) {
         return Replace::Take;
     }
     // The newest network both were made from (not one with its content

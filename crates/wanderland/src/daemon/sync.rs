@@ -174,6 +174,8 @@ pub(super) struct SyncState {
     pub(super) known: merge3::Known,
     /// What the confirmed network was made from.
     pub(super) ancestry: Ancestry,
+    /// The text of it last kept in the state directory.
+    pub(super) ancestry_kept: Option<String>,
     /// The fingerprint of the confirmed network if it holds a change made
     /// here (or put together here) that others may not have.
     pub(super) own_change: Option<String>,
@@ -223,6 +225,7 @@ impl SyncState {
             push_taken: None,
             known: merge3::Known::default(),
             ancestry: Ancestry::default(),
+            ancestry_kept: None,
             own_change: None,
             next_lineage: None,
             silent_clients: BTreeMap::new(),

@@ -631,6 +631,12 @@ impl Paths {
         self.state_dir.join("signatures")
     }
 
+    /// What the confirmed network was made from (its ancestry for the
+    /// sync), kept for the next start.
+    pub fn ancestry(&self) -> PathBuf {
+        self.state_dir.join("ancestry")
+    }
+
     /// The private key of this box (its identity).
     pub fn identity(&self) -> PathBuf {
         self.state_dir.join("identity")

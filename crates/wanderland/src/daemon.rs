@@ -1842,6 +1842,11 @@ impl Controller {
             }
         }
         if let Some(cfg) = &cfg {
+            // What the network in effect last was made from: the revisions
+            // its networks came about at (A, B, A) outlast a start.
+            self.sync.ancestry = saved.as_ref().map_or_else(Ancestry::default, |s| {
+                self.kept_ancestry(&config::fingerprint(s))
+            });
             self.files_lineage(saved.as_ref(), &cfg.network, edit);
         }
         self.confirmed = cfg.clone();
@@ -1930,6 +1935,41 @@ impl Controller {
             self.sync.own_change = None;
             self.sync.known.remember(&config::fingerprint(now), now);
         }
+    }
+
+    /// Keeps what the confirmed network was made from in the state
+    /// directory, with its fingerprint, for the next start: without it the
+    /// networks it names lose the revisions they came about at, and a
+    /// network that came back to an earlier content (A, B, A) may be taken
+    /// for the earlier one.
+    pub(super) fn keep_ancestry(&mut self) {
+        let Some(cfg) = &self.confirmed else {
+            return;
+        };
+        let text = format!(
+            "{} {}\n",
+            config::fingerprint(&cfg.network),
+            self.sync.ancestry.render()
+        );
+        if self.sync.ancestry_kept.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        match crate::files::write_atomic(&self.paths.ancestry(), &text) {
+            Ok(()) => self.sync.ancestry_kept = Some(text),
+            Err(e) => warn!("{e:#}"),
+        }
+    }
+
+    /// What the confirmed network with the fingerprint `fp` was made from,
+    /// as [`Self::keep_ancestry`] kept it (nothing known where it kept
+    /// another network's).
+    fn kept_ancestry(&self, fp: &str) -> Ancestry {
+        let text = crate::files::read_optional(&self.paths.ancestry()).unwrap_or_default();
+        let mut words = text.split_whitespace();
+        if words.next() != Some(fp) {
+            return Ancestry::default();
+        }
+        Ancestry::parse(&words.collect::<Vec<_>>().join(" "))
     }
 
     /// The identity of this box: the one in the state directory, created
