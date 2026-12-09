@@ -74,21 +74,21 @@ fn main() -> ExitCode {
         eprintln!("{TERMINAL_HINT}");
         return ExitCode::from(2);
     }
-    // The network namespace of the lane relay (an experiment, only with its
-    // switch; wanderlan_core::sys::relay_net): first of all, in a thread of
-    // its own, with CAP_SYS_ADMIN (its drop-in grants it), which this
-    // thread then drops for good (it would count as CAP_PERFMON below):
-    // also where the drop-in is left but the switch is not on. A daemon
-    // that cannot drop it does not run. Without the switch and the drop-in
-    // nothing happens here.
-    let relay =
+    // The network namespace of the lane relay (wanderlan_core::sys::relay_net)
+    // where it may run (its switch is not 0, the box passes relay::can_try):
+    // first of all, in a thread of its own, with CAP_SYS_ADMIN (the unit
+    // grants it for this), which that thread and then this one drop for
+    // good (it would count as CAP_PERFMON below), also where no namespace
+    // is made. A daemon that cannot drop it does not run. Where it cannot
+    // be made (no CAP_SYS_ADMIN, a container), the relay says why at its
+    // start and does not run.
+    let relay_on =
         wanderlan_core::relay::switch(std::env::var(wanderlan_core::relay::ENV).ok().as_deref())
             == Ok(true);
-    if relay && !args.cleanup {
+    if relay_on && !args.cleanup && relay::can_try().is_ok() {
         let _ = wanderlan_core::sys::relay_net::start();
     }
     if !args.cleanup
-        && (relay || caps::ambient(caps::CAP_SYS_ADMIN))
         && let Err(e) = caps::drop_caps(1 << caps::CAP_SYS_ADMIN)
     {
         eprintln!("wanderland: CAP_SYS_ADMIN not dropped: {e}");

@@ -1,4 +1,4 @@
-//! The lane relay's network namespace (an experiment, [`crate::relay`]):
+//! The lane relay's network namespace ([`crate::relay`]):
 //! where the devices' connections end on this box (and the box's own to a
 //! server begin, for the other box's splits), apart from everything else
 //! of the box.
@@ -11,6 +11,10 @@
 //!   ([`RelayNs::run`]) belong to it wherever they are used.
 //! * Its settings ([`SYSCTLS`]): no forwarding, no reverse path filtering,
 //!   no SYN cookies and no TIME-WAIT, path MTU probing, CUBIC, no IPv6.
+//!   All of them, or no namespace: only those of IPv6 may be missing (a
+//!   kernel without IPv6). Where `/proc/sys` is read-only (the unit's
+//!   `ProtectKernelTunables=yes`, a container), the thread mounts a `proc`
+//!   of its own in a mount namespace of its own.
 //! * One veth pair per network VLAN ([`add_veth`]): `wlr<k>` in the box's
 //!   namespace (no bridge port, no address; B3 on its ingress, the
 //!   [`crate::relay::VETH_ALIAS`]), `rv<k>` in the relay's (no ARP, the
@@ -66,7 +70,8 @@ pub struct RelayNs {
     jobs: Mutex<mpsc::Sender<Job>>,
     /// The namespace (`/proc/thread-self/ns/net` of the thread).
     ns: OwnedFd,
-    /// The settings that could not be made, with why.
+    /// The settings that are not there (those of IPv6 on a kernel
+    /// without it).
     notes: Vec<String>,
 }
 
@@ -89,7 +94,9 @@ impl RelayNs {
                     }
                 }
             })
-            .map_err(|e| format!("start the thread of the relay's namespace: {e}"))?;
+            .map_err(|e| {
+                format!("the thread of the relay's network namespace cannot start: {e}")
+            })?;
         let (ns, notes) = made
             .recv()
             .map_err(|_| "the thread of the relay's namespace ended".to_string())??;
@@ -122,7 +129,8 @@ impl RelayNs {
         self.ns.as_fd()
     }
 
-    /// The settings that could not be made ([`SYSCTLS`]), with why.
+    /// The settings that are not there ([`SYSCTLS`] of IPv6 on a kernel
+    /// without it).
     pub fn notes(&self) -> &[String] {
         &self.notes
     }
@@ -137,22 +145,31 @@ impl RelayNs {
 }
 
 /// In the thread: the namespace made and opened, its settings, the
-/// capabilities dropped.
+/// capabilities dropped (also where it fails: the thread then ends).
 #[allow(unsafe_code)]
 fn enter() -> Result<(OwnedFd, Vec<String>), String> {
-    // SAFETY: a plain system call; it changes this thread only.
-    if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
-        return Err(format!(
-            "make the relay's network namespace: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let ns: OwnedFd = std::fs::File::open("/proc/thread-self/ns/net")
-        .map_err(|e| format!("open the relay's network namespace: {e}"))?
-        .into();
-    let notes = sysctls();
+    let made = (|| {
+        // SAFETY: a plain system call; it changes this thread only.
+        if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+            return Err(format!(
+                "the relay's network namespace cannot be made: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let ns: OwnedFd = std::fs::File::open("/proc/thread-self/ns/net")
+            .map_err(|e| format!("the relay's network namespace cannot be opened: {e}"))?
+            .into();
+        let (missing, failed) = sysctls();
+        if !failed.is_empty() {
+            return Err(format!(
+                "the relay's network namespace cannot have its settings: {}",
+                failed.join(", ")
+            ));
+        }
+        Ok((ns, missing))
+    })();
     caps::drop_caps(1 << caps::CAP_SYS_ADMIN | 1 << caps::CAP_PERFMON)?;
-    Ok((ns, notes))
+    made
 }
 
 /// Writes [`SYSCTLS`] below `root`: those that failed, with why.
@@ -168,10 +185,11 @@ fn write_sysctls(root: &Path) -> Vec<(String, io::Error)> {
 }
 
 /// The settings of the namespace, in its thread: through `/proc/sys`, or
-/// where that is read-only (a container) through a `proc` of the thread's
-/// own (a mount namespace of its own; `CAP_SYS_ADMIN`). What could not be
-/// set, with why.
-fn sysctls() -> Vec<String> {
+/// where that is read-only (the unit's `ProtectKernelTunables=yes`, a
+/// container) through a `proc` of the thread's own (a mount namespace of
+/// its own; `CAP_SYS_ADMIN`). Those that are not there and may be missing
+/// ([`may_miss`]), and those that failed, each with why.
+fn sysctls() -> (Vec<String>, Vec<String>) {
     let mut failed = write_sysctls(Path::new("/proc/sys"));
     let read_only = failed
         .iter()
@@ -182,10 +200,20 @@ fn sysctls() -> Vec<String> {
             Err(e) => failed.push(("(a proc of its own)".into(), e)),
         }
     }
-    failed
-        .into_iter()
-        .map(|(name, e)| format!("{name}: {e}"))
-        .collect()
+    let (missing, failed): (Vec<_>, Vec<_>) =
+        failed.into_iter().partition(|(name, e)| may_miss(name, e));
+    let said = |v: Vec<(String, io::Error)>| -> Vec<String> {
+        v.into_iter()
+            .map(|(name, e)| format!("{name}: {e}"))
+            .collect()
+    };
+    (said(missing), said(failed))
+}
+
+/// A setting that may be missing: one of IPv6 that is not there (a kernel
+/// without IPv6, `ipv6.disable=1`: the namespace has none either).
+fn may_miss(name: &str, e: &io::Error) -> bool {
+    name.starts_with("net/ipv6/") && e.kind() == io::ErrorKind::NotFound
 }
 
 /// A mount namespace of this thread's own, with a new `proc` on `/proc`

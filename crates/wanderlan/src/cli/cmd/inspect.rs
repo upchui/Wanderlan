@@ -318,7 +318,7 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             }
         }
         if let Some(relay) = &p.relay {
-            println!("  lane relay (experiment): {}", relay.text());
+            println!("  lane relay: {}", relay.text());
             for lane in &relay.lanes {
                 println!("    relay {}", lane.text());
             }

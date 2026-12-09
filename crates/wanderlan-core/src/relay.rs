@@ -1,7 +1,7 @@
-//! The lane relay, an experiment (v0, [`ENV`] in the daemon's environment
-//! on both boxes; off unless set, and then nothing of it is made): one TCP
-//! connection of a device through an encrypted tunnel uses all WireGuard
-//! lanes ([`crate::lanes`]). The box on the device's side ends the
+//! The lane relay (on by default on every box that can run it; [`ENV`]
+//! `=0` in the daemon's environment turns it off, and then nothing of it
+//! is made): one TCP connection of a device through an encrypted tunnel
+//! uses all WireGuard lanes ([`crate::lanes`]). The box on the device's side ends the
 //! device's connection and carries it as one MPTCP connection (the *leg*,
 //! one subflow per lane) to the box on the other side, which opens the
 //! connection on to the server. The payload stays in the kernel: the relay
@@ -10,7 +10,7 @@
 //!
 //! This module holds what is pure: the ports, tables and rule priorities of
 //! the leg, its routes and rules, the guards of nftables, the header that
-//! opens a leg and its reply, and the settings of the experiment.
+//! opens a leg and its reply, and the settings of the relay.
 //!
 //! The leg (between the inner addresses `I` of two boxes, IPv4):
 //!
@@ -30,8 +30,8 @@ use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The switch of the experiment: `1` on (both boxes need it), unset, empty
-/// or `0` off.
+/// The switch of the relay: unset, empty or `1` on (a tunnel is split only
+/// where both boxes run it), `0` off (a switch for a diagnosis).
 pub const ENV: &str = "WANDERLAN_LANE_RELAY";
 /// Which relay sockets send at once (`TCP_NODELAY`) instead of coalescing
 /// with Nagle: `none` (the default, measured best), `msk` (the legs),
@@ -45,8 +45,8 @@ pub const POOL_ENV: &str = "WANDERLAN_LANE_RELAY_POOL";
 pub const SNDBUF_ENV: &str = "WANDERLAN_LANE_RELAY_SNDBUF";
 /// `SO_RCVBUF` of the legs (bytes; default [`LEG_RCVBUF`]; [`leg_buffer`]).
 pub const RCVBUF_ENV: &str = "WANDERLAN_LANE_RELAY_RCVBUF";
-/// The congestion control of the legs (default [`LEG_CC`]; [`cc`]), for
-/// an experiment: a name the kernel knows (`bbr`, `cubic`, ...).
+/// The congestion control of the legs (default: the first of [`LEG_CC`]
+/// the kernel has; [`cc`]): a name the kernel knows (`bbr`, `cubic`, ...).
 pub const CC_ENV: &str = "WANDERLAN_LANE_RELAY_CC";
 /// The destination ports of the devices' connections the relay takes
 /// ([`ports`]): a comma list, or `all` (the default).
@@ -127,9 +127,14 @@ pub const PIPE_MAX: usize = 64 << 20;
 pub const POOL_DEFAULT: usize = 2;
 /// See [`POOL_DEFAULT`].
 pub const POOL_MAX: usize = 8;
-/// The congestion control of the legs (set on the MPTCP socket only: the
-/// kernel syncs it to every subflow).
-pub const LEG_CC: &str = "cubic";
+/// The congestion controls of the legs by default, the first the kernel
+/// has (set on the MPTCP socket only: the kernel syncs it to every
+/// subflow): BBR where the kernel has it, else CUBIC, which every kernel
+/// has.
+pub const LEG_CC: [&str; 2] = ["bbr", "cubic"];
+/// The congestion control of the legs where none was chosen at the start
+/// (the last of [`LEG_CC`]).
+pub const LEG_CC_FALLBACK: &str = LEG_CC[1];
 
 /// The mark of the frames the relay hands back to a tunnel's ingress
 /// ([`crate::sys::relay_hook`], B3): the program there (B2) clears it and
@@ -213,12 +218,12 @@ pub fn lane_of_port(port: u16) -> Option<u8> {
         .and_then(|l| u8::try_from(l).ok())
 }
 
-/// The experiment is on for `value` of [`ENV`]: `1`; unset, empty or `0`:
+/// The relay is on for `value` of [`ENV`]: unset, empty or `1`; `0`:
 /// off; anything else is an error (and off).
 pub fn switch(value: Option<&str>) -> Result<bool, String> {
     match value.map(str::trim) {
-        None | Some("" | "0") => Ok(false),
-        Some("1") => Ok(true),
+        None | Some("" | "1") => Ok(true),
+        Some("0") => Ok(false),
         Some(v) => Err(format!("{ENV}={v} is neither 1 nor 0")),
     }
 }
@@ -300,19 +305,19 @@ pub fn pool(value: Option<&str>) -> Result<usize, String> {
     }
 }
 
-/// The congestion control [`CC_ENV`] names (unset or empty: [`LEG_CC`]),
-/// or what is wrong with it. Whether the kernel knows it shows when a leg
-/// sets it.
-pub fn cc(value: Option<&str>) -> Result<String, String> {
+/// The congestion control [`CC_ENV`] names (unset or empty: `None`, the
+/// first of [`LEG_CC`] the kernel has), or what is wrong with it. Whether
+/// the kernel has it the daemon tries at the relay's start.
+pub fn cc(value: Option<&str>) -> Result<Option<String>, String> {
     let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(LEG_CC.to_string());
+        return Ok(None);
     };
     // (The kernel's names are short: `TCP_CA_NAME_MAX` is 16 with the NUL.)
     let name = v.len() < 16
         && v.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     if name {
-        Ok(v.to_string())
+        Ok(Some(v.to_string()))
     } else {
         Err(format!("{CC_ENV}={v} is no name of a congestion control"))
     }
@@ -328,9 +333,9 @@ pub fn set_leg_cc(name: String) {
 }
 
 /// The congestion control of the legs: as set at the start, else
-/// [`LEG_CC`].
+/// [`LEG_CC_FALLBACK`].
 pub fn leg_cc() -> &'static str {
-    LEG_CC_NAME.get().map_or(LEG_CC, String::as_str)
+    LEG_CC_NAME.get().map_or(LEG_CC_FALLBACK, String::as_str)
 }
 
 /// The relay runs on this box: the programs of the lanes keep the leg's
@@ -1125,12 +1130,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_1_and_nothing_else() {
-        assert_eq!(switch(None), Ok(false));
-        assert_eq!(switch(Some("")), Ok(false));
-        assert_eq!(switch(Some("0")), Ok(false));
+    fn the_relay_is_on_unless_its_switch_is_0() {
+        assert_eq!(switch(None), Ok(true));
+        assert_eq!(switch(Some("")), Ok(true));
         assert_eq!(switch(Some("1")), Ok(true));
         assert_eq!(switch(Some(" 1 ")), Ok(true));
+        assert_eq!(switch(Some("0")), Ok(false));
+        assert_eq!(switch(Some(" 0 ")), Ok(false));
         assert!(switch(Some("yes")).is_err());
     }
 
@@ -1182,9 +1188,9 @@ mod tests {
         );
         assert!(leg_buffer(SNDBUF_ENV, Some("1m"), LEG_SNDBUF).is_err());
         assert!(leg_buffer(SNDBUF_ENV, Some("1024"), LEG_SNDBUF).is_err());
-        assert_eq!(cc(None).as_deref(), Ok(LEG_CC));
-        assert_eq!(cc(Some(" ")).as_deref(), Ok(LEG_CC));
-        assert_eq!(cc(Some(" bbr ")).as_deref(), Ok("bbr"));
+        assert_eq!(cc(None), Ok(None));
+        assert_eq!(cc(Some(" ")), Ok(None));
+        assert_eq!(cc(Some(" cubic ")), Ok(Some("cubic".to_string())));
         assert!(cc(Some("BBR")).is_err());
         assert!(cc(Some("bbr; x")).is_err());
         assert!(cc(Some("a_name_too_long_x")).is_err());

@@ -1,5 +1,5 @@
-//! The lane relay's interception at layer 2 (an experiment,
-//! [`crate::relay`]; v0: IPv4, x86 kernels from 6.12 on): a device's TCP
+//! The lane relay's interception at layer 2 ([`crate::relay`]; v0: IPv4,
+//! x86 kernels from 6.12 on): a device's TCP
 //! connection through a tunnel with lanes ends in the relay's network
 //! namespace on its box, and the relay's replies go back to the device as
 //! if they came out of the tunnel. Four blocks:
@@ -26,7 +26,8 @@
 //!   `bpf_sk_assign`).
 //!
 //! The maps are the daemon's ([`kernel_maps`]), pinned below
-//! `/sys/fs/bpf/wanderlan/relay/` ([`pin_dir`]). No value is written per
+//! `/sys/fs/bpf/wanderlan/relay/` ([`pin_dir`]) while a network of it has
+//! tunnels with lanes. No value is written per
 //! packet: B1 writes two entries per new split, the counters
 //! ([`CNT_MAP`], per CPU) count only the rare ways.
 
@@ -1205,19 +1206,14 @@ impl RelayMaps {
     }
 }
 
-/// The relay's maps of this process, made (and pinned, [`pin_dir`]) at the
-/// first call; the error where that failed (making; a pin that failed is
-/// only said).
+/// The relay's maps of this process, made at the first call; the error
+/// where that failed. The daemon pins them ([`RelayMaps::pin`], [`pin_dir`])
+/// while a network has tunnels with lanes, and removes the pins when none
+/// has.
 pub fn kernel_maps() -> Result<Arc<RelayMaps>, String> {
     static MAPS: OnceLock<Result<Arc<RelayMaps>, String>> = OnceLock::new();
-    MAPS.get_or_init(|| {
-        let maps = RelayMaps::create()?;
-        if let Err(e) = maps.pin(&pin_dir()) {
-            tracing::warn!("Lane relay: its maps are not pinned: {e}");
-        }
-        Ok(Arc::new(maps))
-    })
-    .clone()
+    MAPS.get_or_init(|| Ok(Arc::new(RelayMaps::create()?)))
+        .clone()
 }
 
 /// Where the relay's maps are pinned: `relay` below the directory of the

@@ -1,5 +1,6 @@
-//! The lane relay, experiment v0: one TCP connection of a device through
-//! an encrypted tunnel with lanes uses all of its WireGuard lanes.
+//! The lane relay: one TCP connection of a device through an encrypted
+//! tunnel with lanes uses all of its WireGuard lanes. It runs on every box
+//! that can (the gates below), without a setting.
 //!
 //! What it does. The box on the device's side (A) ends the device's
 //! connection at once (B1 on the tunnel's VXLAN port diverts the SYN into
@@ -26,23 +27,18 @@
 //! Start and stop go to the log at info, each split at debug
 //! (`RUST_LOG=info,wanderland::relay=debug`).
 //!
-//! The environment of the daemon, on both boxes of a tunnel (a drop-in of
-//! the service, `systemctl edit wanderland`; the namespace needs
-//! `CAP_SYS_ADMIN` once at the start):
-//!
-//! ```text
-//! [Service]
-//! Environment=WANDERLAN_LANE_RELAY=1
-//! CapabilityBoundingSet=CAP_SYS_ADMIN
-//! AmbientCapabilities=CAP_SYS_ADMIN
-//! RestrictNamespaces=no
-//! ProtectKernelTunables=no
-//! ```
+//! The unit of the package grants `CAP_SYS_ADMIN` for the daemon's start
+//! (the namespace needs it once; the daemon drops it for good right
+//! after, every thread of it) and lets it make a network and a mount
+//! namespace (`RestrictNamespaces=net mnt`, `SystemCallFilter=mount`: a
+//! `proc` of its own for the namespace's settings under
+//! `ProtectKernelTunables=yes`). The environment of the daemon (a drop-in
+//! of the service, `systemctl edit wanderland`) may change it:
 //!
 //! | Variable | Value |
 //! |---|---|
-//! | `WANDERLAN_LANE_RELAY` | `1` on; unset or `0`: nothing of it is made (no maps, programs, namespace, endpoints, rules, guards) |
-//! | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `cubic`; e.g. `bbr`) |
+//! | `WANDERLAN_LANE_RELAY` | unset or `1`: on where the box can; `0`: off, nothing of it is made (no maps, programs, namespace, endpoints, rules, guards), for a diagnosis |
+//! | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `bbr` where the kernel has it, else `cubic`; one the kernel does not have: the default) |
 //! | `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 2 MiB; keep it a quarter of the other end's receive buffer or less) |
 //! | `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 16 MiB) |
 //! | `WANDERLAN_LANE_RELAY_NODELAY` | `none` (default: Nagle on every relay socket, measured best), `msk`, `lan`, `all` |
@@ -50,10 +46,16 @@
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
 //!
-//! Gates: x86_64, a kernel of 6.12 or later, `net.mptcp.enabled = 1`, the
-//! path manager answers with no endpoints of another that do more than
+//! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
+//! its log, at info, and in the status of every encrypted tunnel, and
+//! changes nothing): x86_64, a kernel of 6.12 or later,
+//! `net.mptcp.enabled = 1`, the in-kernel path manager (not the userspace
+//! one of `mptcpd`), the namespace with all its settings (it needs
+//! `CAP_SYS_ADMIN` at the start: not in a container without it), the path
+//! manager answers with no endpoints of another that do more than
 //! open subflows (NetworkManager's `subflow` ones are fine, `signal`,
-//! `fullmesh` and newer flags are not), the programs load;
+//! `fullmesh` and newer flags are not), the programs load, the
+//! interception and the splits start;
 //! the peer answers the hello of a leg with OK (a box without the relay,
 //! or of an older version, never does: nothing is split toward it; one
 //! whose interception or splits do not run answers policy, one whose
@@ -62,26 +64,33 @@
 //! warm leg to the peer, and the peer did not refuse three splits in a
 //! row lately. Only one network of a box relays (the first with lanes).
 //!
-//! Side effects on the whole box while it runs: the path manager's signal
-//! endpoints (the inner address at the lane ports) are announced on every
-//! MPTCP connection of the box, and its limits are raised (any other MPTCP
-//! user of the box may open more subflows); the gate refuses a box that
-//! has endpoints of its own that do more than open subflows. The relay's pipes count for root's pipe pages
-//! (at most [`splice::PIPE_BUDGET`] of them are made larger than the
-//! default). A device that floods SYNs through a ready tunnel fills the
-//! relay listener's queue of its VLAN (no SYN cookies there) for up to
-//! half a minute. For a first run, `WANDERLAN_LANE_RELAY_PORTS` may name
-//! the ports of the test only (other connections, such as SSH across the
-//! tunnel, then are never split, and a restart does not cut them).
+//! Side effects on the whole box while a network has tunnels with lanes:
+//! the path manager's signal endpoints (the inner address at the lane
+//! ports) are announced on every MPTCP connection of the box, its limits
+//! are raised (any other MPTCP user of the box may open more subflows) and
+//! its resend time of announcements is a second; the gate refuses a box
+//! that has endpoints of its own that do more than open subflows. Once no
+//! network has tunnels with lanes and no leg is left (a reset, the last
+//! tunnel gone), all of it goes again, the limits and the resend time
+//! back ([`setup::Setup::settle`]). The relay's pipes count for root's
+//! pipe pages (at most [`splice::PIPE_BUDGET`] of them are made larger
+//! than the default). A device that floods SYNs through a ready tunnel
+//! fills the relay listener's queue of its VLAN (no SYN cookies there) for
+//! up to half a minute. Every TCP port is split, SSH too, unless
+//! `WANDERLAN_LANE_RELAY_PORTS` names some.
+//!
+//! A restart or an update of the daemon resets every split connection (an
+//! SSH session across the tunnel, a download) on both boxes: the splits
+//! end with the process. It leaves nothing of the relay behind: the stop
+//! removes everything; what a killed run left, `--cleanup` removes, which
+//! the unit runs before every start and after every stop, and so does the
+//! next start.
 //!
 //! Not done yet: the per-subflow pacing (`sock_ops`, the latency lever);
-//! keeping the splits over a restart of the daemon (a restart resets them;
-//! it leaves nothing of the relay behind: the stop removes everything;
-//! what a killed run left, `--cleanup` removes, which the unit runs before
-//! every start and after every stop, and so does the next start with the
-//! variable); IPv6 (the leg and the devices' side are IPv4); ICMP of a
-//! split flow (not diverted: a smaller MTU on the server's side, or an
-//! unreachable server, shows only as a timeout); urgent data (a split
+//! keeping the splits over a restart of the daemon; IPv6 (the leg and the
+//! devices' side are IPv4); ICMP of a split flow (not diverted: a smaller
+//! MTU on the server's side, or an unreachable server, shows only as a
+//! timeout); urgent data (a split
 //! whose device sends it is reset); a lane that goes down at one end only
 //! (the other end's subflow on it stalls until its lanes see it too, about
 //! 12 s; MPTCP sends on the others); Pi and vendor kernels (the gates
@@ -104,12 +113,13 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use wanderlan_core::api::RelayStatus;
 use wanderlan_core::lanes::Role;
 use wanderlan_core::relay::{self, Nodelay};
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::netlink_mptcp::{FLAG_BACKUP, FLAG_IMPLICIT, FLAG_SUBFLOW};
+use wanderlan_core::sys::relay_net;
 
 pub use intercept::Segment;
 
@@ -279,13 +289,13 @@ struct View {
     subflows_told: Option<String>,
 }
 
-/// Why the relay the environment asks for does not run (the status says it
-/// for every encrypted tunnel).
+/// Why the relay does not run on this box (the status says it for every
+/// encrypted tunnel).
 static REFUSED: OnceLock<String> = OnceLock::new();
 
 /// The status of the relay for a tunnel to a peer of `network` (`None`:
-/// the daemon's environment does not ask for the relay); `inner`: the
-/// peer's inner address where the tunnel has lanes.
+/// none, as in a test without a start); `inner`: the peer's inner address
+/// where the tunnel has lanes.
 pub fn status(
     relay: Option<&Relay>,
     network: &str,
@@ -384,7 +394,9 @@ impl Relay {
     /// One tick of its task: the kernel and the legs as the network it
     /// serves wants them. The splits of peers that go are reset first
     /// (before their routes); without splits no legs (a peer would split
-    /// toward a box that cannot serve it).
+    /// toward a box that cannot serve it). Without a network for a while
+    /// and without legs, nothing of it stays in the kernel
+    /// ([`setup::Setup::settle`], [`intercept::Intercept::withdraw`]).
     async fn tick(&self) {
         let input = self.claimed();
         let mut setup = self.inner.setup.lock().await;
@@ -402,6 +414,10 @@ impl Relay {
         self.inner
             .legs
             .tick(legs_input, self.inner.settings, guarded);
+        let withdrawn = input.is_none()
+            && setup
+                .settle(&self.inner.net, &self.inner.record, subflows::legs_left)
+                .await;
         drop(setup);
         let mut intercept = self.inner.intercept.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
@@ -409,6 +425,9 @@ impl Relay {
         }
         let mut peers = (BTreeSet::new(), BTreeSet::new());
         if let Some(i) = intercept.as_mut() {
+            if withdrawn {
+                i.withdraw();
+            }
             let legs = &self.inner.legs;
             let splitter = self.inner.splitter.as_ref();
             let attached = relay::attached();
@@ -564,7 +583,7 @@ impl Relay {
         self.inner.legs.tick(None, self.inner.settings, false);
         // (The tasks of the accepted legs end with a reset meanwhile.)
         tokio::time::sleep(Duration::from_millis(200)).await;
-        setup.remove(&self.inner.net, &self.inner.record).await;
+        let _ = setup.remove(&self.inner.net, &self.inner.record).await;
         drop(setup);
         if let Some(i) = self.inner.intercept.lock().await.as_mut() {
             i.stop(&self.inner.net).await;
@@ -575,43 +594,45 @@ impl Relay {
     }
 }
 
+/// The relay does not run on this box: why, in the log (once; at info for
+/// what the box lacks, a warning for a `value` of the environment that is
+/// wrong) and in the status of every encrypted tunnel ("this box: …").
+fn refuse(why: String, value: bool) -> Option<Relay> {
+    if value {
+        warn!("Lane relay: off on this box: {why}");
+    } else {
+        info!("Lane relay: off on this box: {why}");
+    }
+    let _ = REFUSED.set(format!("this box: {why}"));
+    None
+}
+
 /// At the start of the daemon (before the networks make their programs):
-/// the relay where [`relay::ENV`] asks for it and the box can; else an
-/// error in the log and nothing. Unset: nothing at all.
+/// the relay where the box can run it and [`relay::ENV`] is not `0`; else
+/// why not in the log (once) and nothing. A box that will refuse touches
+/// nothing: the namespace it could not make, and what it can tell without
+/// one, come first.
 pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
-    let value = std::env::var(relay::ENV).ok();
-    let env = relay::ENV;
-    match relay::switch(value.as_deref()) {
+    match relay::switch(std::env::var(relay::ENV).ok().as_deref()) {
         Ok(true) => {}
-        Ok(false) => return None,
-        Err(e) => {
-            error!("{e}; the lane relay does not run");
-            let _ = REFUSED.set(e);
-            return None;
-        }
+        Ok(false) => return refuse(format!("{}=0", relay::ENV), false),
+        Err(e) => return refuse(e, true),
+    }
+    if let Err(e) = can_try() {
+        return refuse(e, false);
+    }
+    match relay_net::started() {
+        Some(Ok(_)) => {}
+        Some(Err(e)) => return refuse(e.clone(), false),
+        None => return refuse("the relay's network namespace was not made".into(), false),
     }
     let settings = match Settings::from_env() {
         Ok(s) => s,
-        Err(e) => {
-            error!("{e}; the lane relay does not run");
-            let _ = REFUSED.set(e);
-            return None;
-        }
+        Err(e) => return refuse(e, true),
     };
-    match relay::cc(std::env::var(relay::CC_ENV).ok().as_deref()).and_then(|cc| {
-        sock::probe_cc(&cc).map(|()| cc.clone()).map_err(|e| {
-            format!(
-                "{}={cc}: the kernel has no such congestion control ({e})",
-                relay::CC_ENV
-            )
-        })
-    }) {
+    match leg_cc(std::env::var(relay::CC_ENV).ok().as_deref()) {
         Ok(cc) => relay::set_leg_cc(cc),
-        Err(e) => {
-            error!("{e}; the lane relay does not run");
-            let _ = REFUSED.set(e);
-            return None;
-        }
+        Err(e) => return refuse(e, false),
     }
     let buffers = relay::leg_buffer(
         relay::SNDBUF_ENV,
@@ -628,36 +649,32 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     });
     match buffers {
         Ok((send, receive)) => relay::set_leg_buffers(send, receive),
-        Err(e) => {
-            error!("{e}; the lane relay does not run");
-            let _ = REFUSED.set(e);
-            return None;
-        }
+        Err(e) => return refuse(e, true),
     }
     let record = state_dir.join(RECORD);
     // What a run left that ended without its stop (and no cleanup ran).
     setup::cleanup(net, &record).await;
     if let Err(e) = gates(net).await {
-        error!("{env}=1: {e}; the lane relay does not run");
-        let _ = REFUSED.set(e);
-        return None;
+        return refuse(e, false);
     }
-    relay::set_on();
     let intercept = match intercept::Intercept::start(net, &state_dir.join(DESTINATIONS)).await {
-        Ok(i) => Some(i),
+        Ok(i) => i,
         Err(e) => {
-            error!("{env}=1: no interception ({e}); the relay's legs run all the same");
-            None
+            cleanup(net, state_dir).await;
+            return refuse(format!("no interception: {e}"), false);
         }
     };
     let legs = Arc::new(leg::Legs::new());
-    let splitter = intercept.as_ref().and_then(|i| {
-        split::Splitter::start(i, legs.clone(), settings)
-            .map_err(|e| error!("{env}=1: no splits ({e}); nothing is split"))
-            .ok()
-    });
+    let splitter = match split::Splitter::start(&intercept, legs.clone(), settings) {
+        Ok(s) => s,
+        Err(e) => {
+            cleanup(net, state_dir).await;
+            return refuse(format!("no splits: {e}"), false);
+        }
+    };
+    relay::set_on();
     info!(
-        "{env}: an experiment: TCP through the tunnels with lanes may ride one MPTCP connection over all lanes (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
+        "Lane relay: on: TCP through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
         relay::PORT_FIRST,
         relay::PORTS[1],
         relay::PORT_LAST,
@@ -680,21 +697,60 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             record,
             inputs: Mutex::default(),
             legs,
-            splitter,
+            splitter: Some(splitter),
             setup: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
-            intercept: tokio::sync::Mutex::new(intercept),
+            intercept: tokio::sync::Mutex::new(Some(intercept)),
             hooks: AtomicU64::new(0),
             view: Mutex::default(),
         }),
     })
 }
 
-/// What the box lacks for the relay, if anything.
-async fn gates(net: &Netlink) -> Result<(), String> {
+/// The congestion control of the legs: the one [`relay::CC_ENV`] names
+/// where the kernel has it, else the first of [`relay::LEG_CC`] it has
+/// (a name that is wrong, or one the kernel lacks, warns). An error where
+/// it has none of them.
+fn leg_cc(value: Option<&str>) -> Result<String, String> {
+    let named = relay::cc(value).unwrap_or_else(|e| {
+        warn!("Lane relay: {e}; its legs take the default");
+        None
+    });
+    if let Some(cc) = named {
+        match sock::probe_cc(&cc) {
+            Ok(()) => return Ok(cc),
+            Err(e) => warn!(
+                "Lane relay: {}={cc}: the kernel has no such congestion control ({e}); its legs take the default",
+                relay::CC_ENV
+            ),
+        }
+    }
+    relay::LEG_CC
+        .iter()
+        .find(|cc| sock::probe_cc(cc).is_ok())
+        .map(|cc| (*cc).to_string())
+        .ok_or_else(|| {
+            format!(
+                "the kernel has none of the congestion controls {} for the relay's legs",
+                relay::LEG_CC.join(", ")
+            )
+        })
+}
+
+/// Where the kernel says which MPTCP path manager runs: its name (6.15
+/// on), its type before (0 the kernel's, 1 the userspace one of
+/// `mptcpd`). Neither there: the kernel's.
+const PATH_MANAGER: &str = "/proc/sys/net/mptcp/path_manager";
+const PM_TYPE: &str = "/proc/sys/net/mptcp/pm_type";
+
+/// What the box lacks for the relay that shows before anything is made
+/// (the daemon asks before it makes the relay's namespace): x86_64, a
+/// kernel of [`KERNEL_MIN`] or later, MPTCP on, the kernel's path manager
+/// (the relay's signal endpoints are its; the userspace one ignores them).
+pub fn can_try() -> Result<(), String> {
     if !cfg!(target_arch = "x86_64") {
         return Err(format!(
-            "this box is {}, the relay runs on x86_64 only",
+            "{}, the relay runs on x86_64 only",
             std::env::consts::ARCH
         ));
     }
@@ -713,6 +769,27 @@ async fn gates(net: &Netlink) -> Result<(), String> {
     if enabled.trim() != "1" {
         return Err("MPTCP is off (net.mptcp.enabled = 0)".into());
     }
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    path_manager(read(PATH_MANAGER).as_deref(), read(PM_TYPE).as_deref())
+}
+
+/// Whether the path manager that `path_manager` and `pm_type` (the files,
+/// where they are there) name is the kernel's.
+fn path_manager(name: Option<&str>, kind: Option<&str>) -> Result<(), String> {
+    match (name.map(str::trim), kind.map(str::trim)) {
+        (Some("kernel"), _) | (None, None | Some("0")) => Ok(()),
+        (Some(other), _) => Err(format!(
+            "the MPTCP path manager is \"{other}\" (net.mptcp.path_manager), the relay needs the kernel's"
+        )),
+        (None, Some(other)) => Err(format!(
+            "the MPTCP path manager is the userspace one (net.mptcp.pm_type = {other}), the relay needs the kernel's"
+        )),
+    }
+}
+
+/// What the box lacks for the relay, if anything.
+async fn gates(net: &Netlink) -> Result<(), String> {
+    can_try()?;
     sock::mptcp_socket().map_err(|e| format!("no MPTCP socket: {e}"))?;
     net.pm_limits()
         .await
@@ -734,7 +811,7 @@ async fn gates(net: &Netlink) -> Result<(), String> {
         .partition(|e| e.flags & !(FLAG_SUBFLOW | FLAG_BACKUP | FLAG_IMPLICIT) != 0);
     if !blocking.is_empty() {
         return Err(format!(
-            "the box has MPTCP endpoints of its own that do more than open subflows ({})",
+            "MPTCP endpoints of its own do more than open subflows ({})",
             blocking
                 .iter()
                 .map(|e| e.addr.to_string())
@@ -813,6 +890,18 @@ mod tests {
         assert_eq!(claim(&inputs, Some("b"), now).as_deref(), Some("a"));
         let later = now + STALE;
         assert_eq!(claim(&inputs, Some("a"), later), None);
+    }
+
+    #[test]
+    fn the_relay_runs_with_the_kernels_path_manager_only() {
+        assert!(path_manager(None, None).is_ok());
+        assert!(path_manager(None, Some("0\n")).is_ok());
+        assert!(path_manager(Some("kernel\n"), Some("0\n")).is_ok());
+        let e = path_manager(None, Some("1\n")).unwrap_err();
+        assert!(e.contains("userspace"), "{e}");
+        assert!(path_manager(Some("userspace\n"), Some("1\n")).is_err());
+        // (A newer kernel's name for its own is not the kernel's either.)
+        assert!(path_manager(Some("bpf"), None).is_err());
     }
 
     #[test]

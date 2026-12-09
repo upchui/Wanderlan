@@ -382,6 +382,33 @@ pub fn dump(own: Ipv4Addr) -> io::Result<Vec<Subflow>> {
     Ok(out)
 }
 
+/// The TCP states of a socket that may still send: all but `TCP_CLOSE`
+/// (7), `TCP_LISTEN` (10) and TIME_WAIT (which only answers what comes in).
+const SENDING: u32 = 0xfff & !(1 << TIME_WAIT | 1 << 7 | 1 << 10);
+
+/// The sockets of legs at the box's inner address `own` that may still
+/// send (the subflows of legs that are not closed yet): how many. While
+/// there are any, the relay's rules and the lane tables' `unreachable`
+/// routes stay ([`super::setup::Setup::settle`]).
+pub fn legs_left(own: Ipv4Addr) -> io::Result<usize> {
+    let req = diag_request(
+        1,
+        (SOCK_DIAG_BY_FAMILY, DUMP),
+        0,
+        SENDING,
+        &[0; 48],
+        &bytecode(),
+    );
+    let mut n = 0;
+    Diag::open()?.dump(&req, |msg| {
+        let ours = msg.len() >= DIAG_MSG
+            && i32::from(msg[0]) == libc::AF_INET
+            && Ipv4Addr::new(msg[8], msg[9], msg[10], msg[11]) == own;
+        n += usize::from(ours);
+    })?;
+    Ok(n)
+}
+
 /// The ids of the sockets in TIME_WAIT at `own` and the port of lane 1 to
 /// 3 now.
 fn time_wait_dump(diag: &mut Diag, own: Ipv4Addr) -> io::Result<Vec<[u8; 48]>> {

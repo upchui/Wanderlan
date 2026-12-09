@@ -6,10 +6,9 @@
 //! - At the start ([`Intercept::start`]): the namespace the daemon made at
 //!   its very start, the ports of [`relay::PORTS_ENV`], the maps of a run
 //!   that ended without its stop emptied (its programs may still be on the
-//!   tunnels), the maps (pinned
-//!   below `/sys/fs/bpf/wanderlan/relay/`), the programs of the veths (B3)
-//!   and of the namespace (B4). Anything missing: no interception (the
-//!   legs run all the same), with the reason in the log.
+//!   tunnels) and their pins removed, the maps, the programs of the veths
+//!   (B3) and of the namespace (B4). Anything missing: no relay, with the
+//!   reason in the log.
 //! - Every tick ([`Intercept::tick`]): one veth pair, B3, B4 and a listener
 //!   per network VLAN of the bridges of the tunnels with lanes (at most
 //!   [`relay::VETHS_MAX`]); the peers that relay (they answered a hello
@@ -23,7 +22,11 @@
 //!   FDBs, and for [`REMEMBER`] the destinations of splits the bridge
 //!   forgot that no other port has: [`behind`]) are mirrored into
 //!   [`relay_hook::FDB_MAP`] (B1 splits no copy of a flood); entries of flows no split holds go after [`SWEEP_AGE`]; the
-//!   counters go to the log when they changed.
+//!   counters go to the log when they changed. While a network has
+//!   tunnels with lanes, the maps are pinned below
+//!   `/sys/fs/bpf/wanderlan/relay/` (the cleanup after a killed run empties
+//!   them there); once none has, the pins and the file of the MACs splits
+//!   went to go ([`Intercept::withdraw`]).
 //! - At the stop ([`Intercept::stop`]): nothing split any more, the veths
 //!   and the pins gone; the cleanup after a run removes what is left
 //!   ([`cleanup`]).
@@ -236,6 +239,10 @@ pub struct Intercept {
     shared: Arc<Shared>,
     swept: Instant,
     counters: Vec<u64>,
+    /// The maps are pinned ([`relay_hook::pin_dir`]), and why they are not
+    /// (logged once).
+    pinned: bool,
+    pin_told: Option<String>,
 }
 
 impl Intercept {
@@ -248,7 +255,7 @@ impl Intercept {
             None => return Err("its network namespace was not made at the start".into()),
         };
         for note in ns.notes() {
-            warn!("Lane relay: a setting of its namespace is not made: {note}");
+            info!("Lane relay: a setting of its namespace is not there: {note}");
         }
         let ports = relay::ports(std::env::var(relay::PORTS_ENV).ok().as_deref())?;
         relay::set_ports(ports.clone());
@@ -258,6 +265,7 @@ impl Intercept {
         if left > 0 {
             info!("Lane relay: emptied {left} entries of the maps of an earlier run");
         }
+        relay_hook::remove_pins(&relay_hook::pin_dir());
         let maps = relay_hook::kernel_maps().map_err(|e| format!("its maps: {e}"))?;
         let inject = relay_hook::load_inject(&maps)
             .map_err(|e| format!("its program of the veths: {}", e.message))?;
@@ -303,7 +311,46 @@ impl Intercept {
             shared: Arc::default(),
             swept: Instant::now(),
             counters: vec![0; Counter::ALL.len()],
+            pinned: false,
+            pin_told: None,
         })
+    }
+
+    /// The maps pinned ([`relay_hook::pin_dir`]) while the relay has a
+    /// network: what a killed run left, the cleanup empties there.
+    fn pin(&mut self) {
+        if self.pinned {
+            return;
+        }
+        match self.maps.pin(&relay_hook::pin_dir()) {
+            Ok(()) => {
+                self.pinned = true;
+                self.pin_told = None;
+            }
+            Err(e) => {
+                if self.pin_told.as_ref() != Some(&e) {
+                    warn!("Lane relay: its maps are not pinned: {e}");
+                    self.pin_told = Some(e);
+                }
+            }
+        }
+    }
+
+    /// No network has tunnels with lanes any more, and no leg is left (a
+    /// reset, the last tunnel gone): the pins and the file of the MACs the
+    /// splits went to go, and what of them it holds.
+    pub fn withdraw(&mut self) {
+        if std::mem::take(&mut self.pinned) {
+            relay_hook::remove_pins(&relay_hook::pin_dir());
+        }
+        self.seen.clear();
+        self.restored.clear();
+        self.saved.clear();
+        match std::fs::remove_file(&self.seen_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("Lane relay: {}: {e}", self.seen_path.display()),
+        }
     }
 
     /// The peers whose tunnels' programs split into the relay, and those
@@ -332,6 +379,9 @@ impl Intercept {
         capable: impl Fn(Ipv4Addr) -> bool,
         ready: impl Fn(Ipv4Addr) -> bool,
     ) -> bool {
+        if input.is_some() {
+            self.pin();
+        }
         self.veths(net, input).await;
         let peers: BTreeSet<Ipv4Addr> = input
             .map(|i| i.peers.iter().map(|p| p.inner).collect())

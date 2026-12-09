@@ -40,13 +40,17 @@ const TAG_FILE: &str = "tag";
 /// What a reset of the default network keeps in its state directory: it
 /// belongs to the box (the other networks, the sysctls a breakout changed,
 /// the RPS values and the TCP congestion control before wanderlan, the
-/// clsact qdiscs wanderlan added).
+/// clsact qdiscs wanderlan added, the lane relay's record of what it
+/// changed and the MACs its splits went to; the relay removes those two
+/// itself once no network has tunnels with lanes).
 const BOX_STATE: &[&str] = &[
     NETWORKS_DIR,
     "breakout-sysctl",
     "rps-before",
     "tcp-congestion-before",
     "clsact",
+    crate::relay::RECORD,
+    crate::relay::DESTINATIONS,
 ];
 /// What a reset of another network keeps: its tag.
 const NETWORK_STATE: &[&str] = &[TAG_FILE];

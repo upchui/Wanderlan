@@ -21,10 +21,14 @@
 //! an inner address and a lane port).
 //!
 //! Once put, the rules, the `unreachable` routes of the lane tables and
-//! the guards stay until the stop ([`Setup::remove`], after every split is
-//! reset): a leg's socket that is still there never finds the way out of
-//! anything but WireGuard. A peer that goes loses only its routes (its
-//! subflows then are unreachable), no claim at all also the endpoints.
+//! the guards stay while a leg's socket may still send ([`Setup::settle`])
+//! or until the stop ([`Setup::remove`], after every split is reset): a
+//! leg's socket that is still there never finds the way out of anything
+//! but WireGuard. A peer that goes loses only its routes (its subflows
+//! then are unreachable), no claim at all also the endpoints; once no
+//! claim came for [`WITHDRAW_AFTER`] and no leg's socket is left (a reset,
+//! the last tunnel with lanes gone), everything goes as at the stop, the
+//! limits and the resend time back, the record removed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -46,6 +50,14 @@ use super::{NetInput, subflows};
 /// How often the kernel is compared with what the relay wants while that
 /// does not change.
 pub const CHECK_EVERY: Duration = Duration::from_secs(10);
+/// How long the relay waits without a claim before it takes everything
+/// out ([`Setup::settle`]; a tunnel that has its lanes again within this
+/// finds all in place), and at most for the sockets of legs that may still
+/// send (where they cannot be counted, this long).
+pub const WITHDRAW_AFTER: Duration = Duration::from_secs(5);
+const WITHDRAW_MAX: Duration = Duration::from_secs(30);
+/// After a withdrawal that left something, the next try.
+const WITHDRAW_RETRY: Duration = Duration::from_secs(60);
 
 /// The path manager's resend time of an announcement (ADD_ADDR) that was
 /// not echoed, in seconds, while the relay runs (the kernel's default is
@@ -122,6 +134,14 @@ pub struct Setup {
     /// That the sockets in TIME_WAIT at the lane ports could not be
     /// cleared was logged (once a run).
     told_time_wait: bool,
+    /// Something of the relay may be in the kernel or the record: a claim
+    /// came since the start or the last withdrawal ([`Setup::settle`]).
+    put: bool,
+    /// The address of the last claim, and since when there is none.
+    last_own: Option<Ipv4Addr>,
+    idle_since: Option<Instant>,
+    /// The next try of a withdrawal that left something.
+    retry_at: Option<Instant>,
 }
 
 impl Setup {
@@ -133,6 +153,19 @@ impl Setup {
             self.loaded = true;
         }
         let want = input.map(|i| (i.own, i.routes(), i.clients_of()));
+        match &want {
+            Some((own, ..)) => {
+                self.put = true;
+                self.last_own = Some(*own);
+                self.idle_since = None;
+                self.retry_at = None;
+            }
+            None => {
+                if self.put && self.idle_since.is_none() {
+                    self.idle_since = Some(Instant::now());
+                }
+            }
+        }
         let due = want != self.applied || self.checked.is_none_or(|at| at.elapsed() >= CHECK_EVERY);
         if !due {
             return;
@@ -375,10 +408,57 @@ impl Setup {
         complete
     }
 
+    /// Without a claim (after [`Setup::apply`] with none, the splits reset
+    /// and the legs closed): once there was none for [`WITHDRAW_AFTER`]
+    /// and `left` (the sockets of legs at the address of the last claim
+    /// that may still send; an error: unknown) says none is left, or after
+    /// [`WITHDRAW_MAX`] at most, everything of the relay out as at the stop
+    /// ([`Setup::remove`]; where something stays, again after
+    /// [`WITHDRAW_RETRY`]): whether that was tried now.
+    pub async fn settle(
+        &mut self,
+        net: &Netlink,
+        path: &Path,
+        left: impl FnOnce(Ipv4Addr) -> std::io::Result<usize>,
+    ) -> bool {
+        let Some(since) = self.idle_since.filter(|_| self.put) else {
+            return false;
+        };
+        let idle = since.elapsed();
+        if idle < WITHDRAW_AFTER || self.retry_at.is_some_and(|at| at > Instant::now()) {
+            return false;
+        }
+        let sending = self.last_own.map_or(Ok(0), left);
+        match sending {
+            Ok(0) => {}
+            Ok(n) if idle < WITHDRAW_MAX => {
+                debug!("Lane relay: {n} sockets of its legs may still send; its rules stay");
+                return false;
+            }
+            Err(_) if idle < WITHDRAW_MAX => return false,
+            Ok(n) => warn!(
+                "Lane relay: {n} sockets of its legs are still there {} s after the last network with lanes; its rules go all the same",
+                WITHDRAW_MAX.as_secs()
+            ),
+            Err(e) => debug!("Lane relay: the sockets of its legs cannot be counted: {e}"),
+        }
+        if self.remove(net, path).await {
+            info!(
+                "Lane relay: no network has tunnels with lanes: its endpoints, rules, routes and guards are removed, the MPTCP limits and add_addr_timeout back"
+            );
+            self.put = false;
+            self.idle_since = None;
+            self.retry_at = None;
+        } else {
+            self.retry_at = Some(Instant::now() + WITHDRAW_RETRY);
+        }
+        true
+    }
+
     /// At the stop (after every split is reset): everything of the relay
     /// out, the limits back, the record gone where all of it went (else
-    /// the cleanup tries again).
-    pub async fn remove(&mut self, net: &Netlink, path: &Path) {
+    /// the cleanup tries again): whether all of it went.
+    pub async fn remove(&mut self, net: &Netlink, path: &Path) -> bool {
         if !self.loaded {
             self.record = Record::load(path).unwrap_or_default();
             self.loaded = true;
@@ -390,11 +470,14 @@ impl Setup {
         self.checked = None;
         if complete && limits && resends {
             let _ = std::fs::remove_file(path);
+            self.record = Record::default();
+            true
         } else {
             warn!(
                 "Lane relay: not all it added is removed; `wanderland --cleanup` tries again ({})",
                 path.display()
             );
+            false
         }
     }
 }
@@ -592,8 +675,9 @@ pub async fn cleanup(net: &Netlink, path: &Path) {
         loaded: true,
         ..Setup::default()
     };
-    setup.remove(net, path).await;
-    info!("Cleanup: what the lane relay added is removed");
+    if setup.remove(net, path).await {
+        info!("Cleanup: what the lane relay added is removed");
+    }
 }
 
 #[cfg(test)]

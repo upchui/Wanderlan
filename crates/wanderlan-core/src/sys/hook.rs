@@ -148,7 +148,7 @@ pub struct HookSpec {
     pub to_base: Option<u32>,
     /// With [`Self::to_base`]: TCP of IPv4 from or to a port of this range
     /// (first, last) stays on the lane it came in on, the subflows of the
-    /// lane relay's legs (an experiment, [`crate::relay::kept_ports`]):
+    /// lane relay's legs ([`crate::relay::kept_ports`]):
     /// their reverse path is their lane. `None`: everything goes.
     pub to_base_keep: Option<(u16, u16)>,
     /// The lanes on an uplink: marked, unmarked, muxed and unmuxed
@@ -161,7 +161,7 @@ pub struct HookSpec {
     /// device of the hold (incoming frames of a network's WireGuard device
     /// and of its lane devices).
     pub reseq: Option<Reseq>,
-    /// The lane relay's interception (an experiment, [`super::relay_hook`]):
+    /// The lane relay's interception ([`super::relay_hook`]):
     /// first in a tunnel's program, outgoing the flows into the relay and
     /// the devices' SYNs it splits (B1), incoming its replies past the
     /// other blocks (B2). `None`: no code of it at all.
@@ -1161,7 +1161,7 @@ impl HookSpec {
             );
             if let Some((first, last)) = self.to_base_keep {
                 parts.push(format!(
-                    "but TCP of the ports {first} to {last} (the legs of the lane relay, an experiment), which stays on the lane"
+                    "but TCP of the ports {first} to {last} (the legs of the lane relay), which stays on the lane"
                 ));
             }
         }
