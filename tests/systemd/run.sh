@@ -302,13 +302,14 @@ if [ "$RELAY" = 1 ]; then
   with_lanes alpha beta
   wait_for 120 "alpha: the lane relay splits toward beta (ready)" relay_ready alpha beta
   wait_for 60 "beta: the lane relay splits toward alpha (ready)" relay_ready beta alpha
-  out=$(relay_left alpha)
-  echo "  info  what of the lane relay is on alpha:"
-  sed 's/^/          /' <<<"$out"
+  # (Not "out": check has a local of that name, which eval would read.)
+  relay_out=$(relay_left alpha)
+  echo "  info  what of the lane relay is on alpha (and $(grep -c '^link wlr' <<<"$relay_out") veths wlr<k>):"
+  grep -v '^link wlr' <<<"$relay_out" | sed 's/^/          /'
   expect_output "alpha: its signal endpoints, rules and record are there (wl-state sees them)" \
-    'relay mptcp endpoint' "$out"
+    'relay mptcp endpoint' "$relay_out"
   check "alpha: its rules by port (proto 88) and its record" \
-    eval 'grep -q "^relay rule -4 " <<<"$out" && grep -q "^file /var/lib/wanderlan/relay.json$" <<<"$out"'
+    eval 'grep -q "^relay rule -4 " <<<"$relay_out" && grep -q "^file /var/lib/wanderlan/relay.json$" <<<"$relay_out"'
   wait_for 30 "VLAN 20: the clients reach each other with the relay on" ping_ok
 else
   echo "  info  the kernel is below the lane relay's gates: skipped"
