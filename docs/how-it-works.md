@@ -1347,21 +1347,52 @@ join later too; `SO_MAX_PACING_RATE` is refused on it, and
 `TCP_NOTSENT_LOWAT` bounds only what is not sent yet). Once a second the
 relay takes per peer the rate its busy legs delivered while they were
 the limit (the most of the last 10 s; a new transfer starts from the
-most of the last 10 minutes) and the round trip floor of the lanes (the
-lowest of each lane's subflows over 150 to 300 s, checked once in that
-window by a short drain), and caps the send buffers of the busy legs
-together at 3/2 × rate × (floor + queue) in the kernel's measure (it
-doubles what is set), the queue `WANDERLAN_LANE_RELAY_QUEUE_MS` (default
-10 ms, a quarter of the floor at least), in equal shares, each between
-32 KiB and the send buffer set (4 MiB). A gain per peer raises the cap
-where the legs keep less than that queue (never below the base), and the
-splits that begin within the same second share one cap. The cap only
-ever lowers the send buffer; the receive buffer keeps its 32 MiB. In an
-emulation (100 Mbit/s, 28 ms, four lanes) one CUBIC connection through a
-split went at 85.5 Mbit/s instead of 88 with a ping beside it at +12 ms
-instead of +35; four at 89.9 instead of 89 with +12.7 instead of +53.
-The first transfer to a peer without a rate of the last 10 minutes runs
-uncapped for its first second.
+most of the last 10 minutes, one without that runs uncapped for its
+first two seconds) and the round trip floor of the lanes (the lowest of
+each lane's subflows over 150 to 300 s, checked once in that window by a
+short drain), and caps the send buffers of the busy legs together at
+3/2 × gain × rate × (floor + queue) in the kernel's measure (it doubles
+what is set), the queue `WANDERLAN_LANE_RELAY_QUEUE_MS` (default 10 ms, a
+quarter of the floor at least), in equal shares, each between 32 KiB and
+the send buffer set (4 MiB). A second under the cap only ever raises the
+rate: what the legs deliver there is what the cap let through, and a
+rate taken from it lowered the cap, which lowered the rate (on a real
+line from 250 Mbit/s to 10). Their congestion control does not know the
+path's rate under the cap either: Linux 6.12 marks a rate sample
+application-limited only for what `sendmsg` wrote on that socket, never
+on an MPTCP subflow, so BBR's bandwidth of a starved subflow falls with
+the cap. The gain (6/5 a step, at most 3.6) follows probes and the
+queue. A probe gives the legs half again their cap for one second, after
+3 seconds under the cap, then after twice as many up to 24, and only
+where the cap costs: the median of the seconds under it since the probe
+before is 5 % below the rate. Where the probe delivers 15 % more than
+that median, the cap was the limit: the gain rises at once by that much
+(up to the rate) and stays there while the path keeps its rate. Else the
+path is the limit, and the rate is what the probe delivered. That is what
+raises the cap where the floor is far below a ping's round trip (packets
+that wait a varying time: a cable modem's grants; a real line had a floor
+of 16 ms and pings of 28 to 33). The queue the legs keep (their
+subflows' smoothed round trips over the floor) raises the gain a step
+after three seconds in a row below the queue and lowers it a step a
+second above twice the queue, not below what the probes found. Where the
+cap at its highest gain still holds the rate, the legs to that peer send
+uncapped for five minutes. The splits that begin within the same second
+share one cap. The cap only ever lowers the send buffer; the receive
+buffer keeps its 32 MiB. In an emulation (four lanes of their own limits
+and a shared FIFO of 80 ms, one CUBIC connection through a split for
+20 s with a ping every 50 ms beside it):
+
+| line | uncapped | the cap before | this cap |
+|---|---|---|---|
+| 100 Mbit/s, 28 ms, up | 87.8 Mbit/s, +38.5 ms | 85.4, +15.5 | 82.9, +7.1 |
+| 100 Mbit/s, 16 ms + 0 to 40 ms varying, up | 87.7, +35.0 | 57.0, +0.8 | 73.6, +6.5 |
+| 100 Mbit/s, 28 ms, down | 88.9, +38.5 | 86.7, +14.8 | 80.9, +5.7 |
+| 100 Mbit/s, 16 ms + 0 to 40 ms varying, down | 88.9, +36.2 | 55.8, +1.2 | 75.6, +5.0 |
+| 400 Mbit/s, 30 ms, up | 352.2, +39.0 | 348.1, +13.8 | 350.4, +12.2 |
+| 400 Mbit/s, 30 ms, down | 351.1, +39.4 | 353.1, +11.7 | 346.6, +9.7 |
+
+(Mbit/s from the third second on, the ping's median above an idle one;
+one run each, which differ from run to run by about 5 %.)
 
 **When a peer is ready.** A box splits toward a peer only while the peer
 answered a hello with OK (a box without the relay, or of an older

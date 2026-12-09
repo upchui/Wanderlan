@@ -49,4 +49,6 @@ to each peer (default 2, 1 to 8).
 The queue in milliseconds that the lane relay's connections to a peer may
 keep at the narrowest point of the path (default 10): their send buffers
 are capped at the rate they delivered times the round trip plus that
-queue. \fB0\fR: no cap, they send from the buffers above.
+queue, raised where a probe finds the cap holds their rate; where it
+still does at its highest, they send uncapped for five minutes.
+\fB0\fR: no cap, they send from the buffers above.
