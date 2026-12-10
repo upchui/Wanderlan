@@ -251,6 +251,61 @@ check "Docker's DOCKER-USER still has the two rules of wanderlan, once each" \
   x site3 "[ \"\$(iptables -S DOCKER-USER | grep -c wanderlan)\" = 2 ]"
 x router "ip route del 5.11.0.10/32" || true
 
+begin "Local breakout: the firewall of the server site decides for it too"
+
+# The gateway of VLAN 44 (c-site2) stands in for a pfSense: its rules come
+# before the TTL (prerouting), and a test of TTL 1 they pass ends there
+# (time exceeded); it forwards nothing still. TCP 8081 is rejected, 8082
+# dropped without a word.
+x c-site2 "ip route replace 203.0.113.0/24 via 10.44.0.254 dev trunk0.44
+           nft -f - <<'NFT'
+table ip pf {
+  chain pre {
+    type filter hook prerouting priority 0; policy accept;
+    tcp dport 8081 reject with tcp reset
+    tcp dport 8082 drop
+  }
+  chain fwd {
+    type filter hook forward priority 0; policy drop;
+  }
+}
+NFT"
+# The internet takes TCP 8080 to 8082 and UDP 8084 and notes what comes.
+# talk <port> <seconds>: c-site3 sends a line, another after <seconds>.
+x router "for p in 8080 8081 8082; do (timeout 120 nc -lk \$p >/tmp/got\$p.txt) >/dev/null 2>&1 & done
+          (timeout 120 nc -lu 8084 >/tmp/got8084.txt) >/dev/null 2>&1 & sleep 1"
+talk() { x c-site3 "{ echo one; sleep $2; echo two; } | timeout $(($2 + 4)) nc -N 203.0.113.1 $1" >/dev/null 2>&1 || true; }
+got() { x router "grep -q $2 /tmp/got$1.txt"; }
+check "the breakout check for VLAN 44 of site3" \
+  x site3 "wanderlan breakout site3 44 on --check firewall --confirm"
+wait_eq 30 "site3 checks the new connections of VLAN 44" "firewall" \
+  jqs site3 '.breakout[0].check.mode'
+check "site3 reports them to itself from wlbo44 only" \
+  x site3 "nft list table inet wanderlan-fwcheck | grep -q wlbo44"
+expect_ping c-site3 203.0.113.1 "a ping the firewall passes still goes out"
+talk 8080 1
+check "TCP 8080 passes the firewall: the connection stays" got 8080 two
+talk 8081 1
+check "TCP 8081 is rejected by the firewall: the connection is cut within 1 s" eval '! got 8081 two'
+check "a second connection to TCP 8081 is refused at once" \
+  x c-site3 "out=\$(timeout 3 nc -zv -w 2 203.0.113.1 8081 2>&1); grep -qi refused <<<\"\$out\""
+talk 8082 3
+check "TCP 8082 is dropped by the firewall: it runs until the wait is over, then is cut" \
+  eval 'got 8082 one && ! got 8082 two'
+before=$(jqs site3 '.breakout[0].check.checked')
+x c-site3 "for i in 1 2 3 4 5 6 7 8 9 10; do echo u\$i; sleep 0.2; done | timeout 5 nc -u -w 1 203.0.113.1 8084" >/dev/null 2>&1 || true
+after=$(jqs site3 '.breakout[0].check | "\(.checked) \(.cut)"')
+check "a UDP stream is checked once and passes (checked $before, then $after)" \
+  eval 'got 8084 u10 && [ "${after% *}" = $((before + 1)) ] && [ "${after#* }" -ge 2 ]'
+check "the breakout check off" x site3 "wanderlan breakout site3 44 on --check off --confirm"
+wait_for 30 "site3 checks nothing any more" x site3 "! nft list table inet wanderlan-fwcheck 2>/dev/null"
+# (The listener of 8081 still waits for the end of the connection cut.)
+x router "pkill -f 'nc -lk 8081'; (timeout 60 nc -lk 8081 >/tmp/got8081.txt) >/dev/null 2>&1 & sleep 1"
+talk 8081 1
+check "without the check TCP 8081 is not cut" got 8081 two
+x router "pkill -f 'nc -lk 808'; pkill -f 'nc -lu 8084'" || true
+x c-site2 "nft delete table ip pf; ip route del 203.0.113.0/24" || true
+
 begin "Local breakout: exceptions and a second uplink"
 
 check "an exception goes through the tunnel" \

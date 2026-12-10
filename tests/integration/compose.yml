@@ -199,8 +199,11 @@ services:
       ROLE: client
       TRUNK_NET: "10.200.2."
     # The gateway of VLAN 44: a router for IPv6 (its neighbour
-    # advertisements carry the router flag), it routes nowhere though.
+    # advertisements carry the router flag), it routes nowhere though (it
+    # has no route out). IPv4 forwarding on for the breakout check, as a
+    # firewall: a test of TTL 1 it passes ends there (time exceeded).
     sysctls:
+      net.ipv4.ip_forward: "1"
       net.ipv6.conf.all.disable_ipv6: "0"
       net.ipv6.conf.default.disable_ipv6: "0"
       net.ipv6.conf.all.forwarding: "1"

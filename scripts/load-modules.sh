@@ -18,6 +18,10 @@ NAT_MODULES+=(nf_flow_table nf_flow_table_inet nft_flow_offload nf_conntrack_net
 # (it drops without), and ss's view of the MPTCP connections and their
 # subflows.
 NAT_MODULES+=(nft_reject nft_reject_ipv4 inet_diag tcp_diag mptcp_diag)
+# For the breakout check (case 95): its table reports new connections by
+# NFLOG and cuts refused ones with a reset (inet), the gateway rejects
+# as a firewall (ipv4).
+NAT_MODULES+=(nft_log nfnetlink_log nft_reject_inet nf_reject_ipv6)
 
 modprobe_host() { # modprobe_host <modprobe arguments...>
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
