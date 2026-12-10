@@ -8,7 +8,8 @@
 //!   ([`super::hookgen::assemble`]): a frame of a flow the relay has
 //!   ([`DIV_MAP`]) leaves for the relay's veth of its VLAN instead (its tag
 //!   popped, the destination MAC that of the veth's far end, `rv<k>`); a
-//!   new SYN that passes the checks (a trunk port's, ports, options,
+//!   new SYN that passes the checks (a trunk port's, not a test of the
+//!   breakout check, [`crate::fwcheck::PROBE_MARK`], ports, options,
 //!   [`READY_MAP`] of the peer, its destination MAC behind this tunnel in
 //!   [`FDB_MAP`]: not a copy of a flood) writes the entry of its flow and
 //!   that of the replies ([`INJ_MAP`]) itself and goes the same way. Every
@@ -38,6 +39,9 @@ use std::sync::{Arc, OnceLock};
 
 use super::bpf::*;
 use super::lanes::{SK_ASSIGN, SK_RELEASE};
+
+/// The mark of the tests of the breakout check, as B1 compares it.
+const PROBE_MARK: i32 = crate::fwcheck::PROBE_MARK as i32;
 use crate::relay::{RELAY_MARK, TTL_MIN};
 
 /// `bpf_sk_lookup_tcp`, `bpf_skc_lookup_tcp` (5.2 on).
@@ -618,6 +622,9 @@ pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: La
         h.ldx(a, Size::B, R2, O_FLAGS);
         a.alui(AND, R2, FLAGS);
         a.jmpi(JNE, R2, SYN, next);
+        // (A test of the breakout check goes to the server as it is.)
+        a.ldx(Size::W, R2, R6, SKB_MARK);
+        a.jmpi(JEQ, R2, PROBE_MARK, next);
         h.ldx(a, Size::B, R2, O_TTL);
         a.jmpi(JLT, R2, i32::from(TTL_MIN), next);
         a.ldx(Size::W, R2, R6, SKB_INGRESS_IFINDEX);

@@ -98,6 +98,49 @@ fn the_blocks_and_counters_say_what_they_are() {
     }
 }
 
+/// B1 leaves a SYN marked as a test of the breakout check alone: the mark
+/// is compared right after the flags, and the frame goes on after the
+/// block.
+#[test]
+fn a_test_of_the_breakout_check_is_never_split() {
+    let d = RelayDivert {
+        net: 3,
+        peer: Ipv4Addr::new(10, 97, 0, 2),
+        trunks: vec![4],
+        ports: None,
+    };
+    for access in Access::ALL {
+        let mut a = Asm::default();
+        let next = a.label();
+        let drop = a.label();
+        emit_divert(&mut a, access, &d, next, drop);
+        a.bind(next);
+        a.movi(R0, 42);
+        a.exit();
+        a.bind(drop);
+        a.movi(R0, 2);
+        a.exit();
+        let insns = a.finish();
+        let at = insns
+            .windows(2)
+            .position(|w| {
+                w[0].code == LDX | MEM | Size::W as u8
+                    && w[0].regs == R6 << 4 | R2
+                    && w[0].off == SKB_MARK
+                    && w[1].code == JMP | JEQ | K
+                    && w[1].regs & 0x0f == R2
+                    && w[1].imm == PROBE_MARK
+            })
+            .expect("B1 compares the mark");
+        let to = at + 2 + usize::try_from(insns[at + 1].off).unwrap();
+        assert_eq!(
+            (insns[to].code, insns[to].imm),
+            (ALU64 | MOV | K, 42),
+            "{access:?}: on after the block"
+        );
+    }
+}
+
 /// A key of the mirror of the FDBs has the layout B1 builds: the network,
 /// the VLAN, the MAC.
 #[test]
