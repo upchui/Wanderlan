@@ -1490,9 +1490,10 @@ published to the APT repository, so unattended upgrades reset them too.
 
 **Status.** `wanderlan status` has a line `lane relay:` at every
 encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);
-64.0 MB to the peer, 1.2 MB from it; 2 warm legs; legs capped at
-302.2 KB (100.0 Mbit/s, round trip floor 30.3 ms)`, or `off (…)` with
-why) and a line per lane with the subflows of the legs (`relay lane 2: 2
+64.0 MB to the peer, 1.2 MB from it; 2 warm legs; latency first (10 ms
+of queue, set here); legs capped at 302.2 KB (100.0 Mbit/s, round trip
+floor 30.3 ms)`, where nothing caps them `…; throughput first (legs not
+capped)`, or `off (…)` with why) and a line per lane with the subflows of the legs (`relay lane 2: 2
 subflows, 19.0 MB out, 400.0 KB in`); the peer details of the terminal UI
 have the row `Lane relay` and the subflows of each lane in the column
 `RELAY` of the table of the lanes; `--json`: `relay` (see [API](api.md)). The
@@ -1503,7 +1504,9 @@ it.
 
 **Not done yet**: IPv6 (the devices' side and the legs are IPv4), ICMP of
 a split flow, urgent data (a split whose device sends it is reset),
-keeping the splits over a restart of the daemon, a setting per tunnel.
+keeping the splits over a restart of the daemon, the congestion control
+and the buffers of the legs per tunnel (the variables below are per box;
+only the queue has a setting per tunnel, `relay_queue`).
 
 **The environment** of the daemon (`systemctl edit wanderland`,
 `Environment=…`) may change it, for a diagnosis:

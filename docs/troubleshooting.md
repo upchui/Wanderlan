@@ -437,7 +437,12 @@ whether the [lane relay](how-it-works.md#the-lane-relay) splits the
 devices' TCP connections through it:
 
 * **`on, ready; …`**: new connections are split; the splits now and
-  since the start, the bytes each way and the warm legs follow, and a
+  since the start, the bytes each way and the warm legs follow, then
+  whether the legs to the peer go for rate or for round trip
+  (`throughput first (legs not capped)`, or `latency first (10 ms of
+  queue, set here)` and their cap: the tunnel's `relay_queue`, else the
+  box's `WANDERLAN_LANE_RELAY_QUEUE_MS`; a ping beside a transfer that
+  waits long wants latency first at both ends), and a
   line per lane with the subflows of the legs (`relay lane 2: 2
   subflows, …`; in the terminal UI the column `RELAY` of the table of the
   lanes): every lane should have as many as the other lanes, and
