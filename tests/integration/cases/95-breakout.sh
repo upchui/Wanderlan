@@ -265,7 +265,7 @@ table ip pf {
     tcp dport 8081 reject with tcp reset
     tcp dport 8082 drop
   }
-  chain fwd {
+  chain forward {
     type filter hook forward priority 0; policy drop;
   }
 }
