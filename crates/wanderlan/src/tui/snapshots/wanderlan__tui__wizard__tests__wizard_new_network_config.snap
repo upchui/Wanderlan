@@ -15,8 +15,9 @@ expression: render_network(&network)
 # encrypted = true: the tunnel of a client to its server runs through WireGuard;
 # encrypted_tunnels = ["<other server>"]: so do these tunnels of a server.
 # breakout = { <VLAN> = { uplink = <interface>, except = [<networks>], upnp = true,
-# natpmp = false } }:
-# at a client, the public destinations of the VLAN leave through its own uplink.
+# natpmp = false, check = "firewall" } }:
+# at a client, the public destinations of the VLAN leave through its own uplink
+# (check: the firewall of the server site decides on them too).
 # forward = [{ vlan = <VLAN>, proto = "tcp", port = 443, to = "<device>[:<port>]" }]:
 # at a client, ports of its own uplink lead to devices of its VLANs.
 # By hand a site may be named by its name instead (`server = "hq"`, a new
