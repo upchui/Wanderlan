@@ -58,3 +58,8 @@ wait_for 30 "site2 isolates its tunnels again, without split= in their programs"
   eval 'tunnels_isolated site2 on && tunnels_split site2 off'
 wait_for 30 "site3's tunnel to site4 carries VLANs 10-50 again" \
   eval '[ "$(vlan_summary site3 "$(tunnel_of site3 site4)")" = "10-50" ]'
+# At every site: a daemon still taking it back when the next case kills it
+# leaves that to the one started after it.
+for s in site1 site2 site3 site4 site5; do
+  wait_for 30 "$s: every tunnel carries VLANs 10-50 again" tunnels_carry "$s" 10-50
+done

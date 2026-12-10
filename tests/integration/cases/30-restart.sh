@@ -13,6 +13,12 @@ expect_ping c-site5 10.20.0.11 "VLAN 20: site5 reaches site3 again"
 
 begin "Daemon crash: the restarted daemon adopts the existing interfaces"
 
+# Settled before the crash: a daemon killed while it applies a change leaves
+# that change to the new one (the network of the case before, taken back a
+# second earlier, made the new one add a VLAN to three tunnels).
+wait_for 30 "site4: every tunnel carries VLANs 10-50" tunnels_carry site4 10-50
+wait_eq 30 "site4 has the network of site1" "$(jqs site1 .fingerprint)" jqs site4 .fingerprint
+wait_eq 30 "site4 has no change waiting" null jqs site4 .pending
 x site4 'kill -9 "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid'
 check "site4's interfaces survive the crash" x site4 "[ -n \"\$(tun site1)\" ]"
 mark=$(daemon_log_lines site4)

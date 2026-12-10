@@ -284,6 +284,15 @@ vlan_summary() {
     | join(",")'
 }
 
+# tunnels_carry <site> <summary>: every tunnel of the site carries the VLANs
+# (in the form of vlan_summary).
+tunnels_carry() {
+  local p
+  for p in $(x "$1" "br-ports br0 tunnels"); do
+    [ "$(vlan_summary "$1" "$(tunnel_of "$1" "$p")")" = "$2" ] || return 1
+  done
+}
+
 # expect_vlans <svc> <dev|to:site> <summary>; `to:site2` is the tunnel to
 # site2.
 expect_vlans() {
