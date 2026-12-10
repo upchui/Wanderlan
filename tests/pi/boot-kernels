@@ -40,8 +40,12 @@ OLD_POOL=https://archive.raspberrypi.org/debian/pool/main/r/raspberrypi-firmware
 DEBIAN=https://deb.debian.org/debian
 DEBIAN_SECURITY=https://deb.debian.org/debian-security
 UBUNTU=https://ports.ubuntu.com/ubuntu-ports
-MODULES=(veth sch_ingress cls_bpf 8021q bridge vxlan tun wireguard sch_fq sch_cake)
-TIMEOUT=${PI_KERNEL_TIMEOUT:-600}
+# (inet_diag, tcp_diag, mptcp_diag: the lane relay's subflows and its
+# sockets in TIME_WAIT; ifb: the device of the hold.)
+MODULES=(veth sch_ingress cls_bpf 8021q bridge vxlan tun wireguard sch_fq sch_cake
+  inet_diag tcp_diag mptcp_diag ifb)
+# (All of the tests take some 9 minutes in the emulation of 6.12 on.)
+TIMEOUT=${PI_KERNEL_TIMEOUT:-1200}
 CMDLINE=${PI_KERNEL_CMDLINE:-}
 FILTER=${PI_KERNEL_FILTER:-::in_kernel::}
 WORK=$(mktemp -d)
@@ -232,6 +236,10 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 # (For the pins of the TCX links; older kernels refuse TCX anyway.)
 mount -t bpf bpf /sys/fs/bpf 2>/dev/null || echo "no BPF file system"
+# lo up, as on any running box (a test of the relay's routes has it stand
+# in for a lane device, and a route through a device that is down is
+# refused: ENETDOWN).
+ip link set lo up
 # Each with its parameters of the command line (<module>.<parameter>=…, as
 # modprobe passes them: ipv6.disable=1 where IPv6 is a module).
 for m in $(cat /modules/order); do

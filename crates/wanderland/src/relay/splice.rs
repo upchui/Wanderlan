@@ -1122,7 +1122,8 @@ mod tests {
         // SAFETY: an open socket; one byte that lives for the call.
         let n = unsafe { libc::send(device.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
         assert_eq!(n, 1);
-        device.write_all(b"cd").unwrap();
+        // (More after the mark; the reset may come first, the write fail.)
+        let _ = device.write_all(b"cd");
         let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!((end.id, end.how), (8, How::Reset(LAN, libc::EOPNOTSUPP)));
         e.stop();
