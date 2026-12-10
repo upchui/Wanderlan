@@ -433,3 +433,18 @@
   cannot break out stays on the tunnel. Only a client breaks out (towards
   its server); a server has the gateways itself. The manager of a site
   decides about it, like about its VLANs.
+* **The breakout check tests through the client's own tunnel.** The
+  client sends the test packet of a device into its tunnel itself, as a
+  frame of that device, instead of asking the server to test: the server
+  needs no change, no new message and no version of its own, it works with
+  plain and encrypted tunnels alike, and the firewall sees exactly what it
+  would see from the device (its MAC, address, VLAN and gateway). The
+  default way is TTL 1 (`firewall`): the test ends at the gateway, the
+  destination never sees it, and pf (pfSense, OPNsense), the firewall
+  behind most such networks, filters before it answers "time exceeded";
+  `behind` and `destination` are there for the firewalls that answer
+  first. It is optimistic: a connection passes at once and is cut on a
+  refusal, so the devices never wait for a test (a round trip through the
+  tunnel, or `check_wait` with a silent Block rule), at the price that a
+  short request can get through before the verdict; a verdict then holds
+  for new connections (`check_remember`).

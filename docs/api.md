@@ -161,6 +161,29 @@ An example request of each:
 {"id":31,"method":"restore","params":{"identity":"…","network":"[network]\nrevision = 3\n","local":"","trunk":"ens19"}}
 ```
 
+## Breakout check
+
+Each breakout of `status` (`breakout`) with the [breakout
+check](local-breakout.md#breakout-check) on has `check`
+(`BreakoutCheckStatus`), and so has each one a client reports to its
+server (`client_breakouts[].breakouts[]`; missing: the check is off, or the
+daemon is older): `mode` (`firewall`, `behind`, `destination`), `silent`
+(`block`, `allow`), `remember_secs`, `wait_ms`, `paused` (why new
+connections pass untested now; missing: the check runs), the counters since
+the start `checked`, `passed`, `refused`, `unanswered` (of those tested:
+without an answer), `unchecked` (passed without a test) and `cut`, and
+`recent`, the last connections it cut, the newest first (at most 8): `at`
+(seconds since the epoch), `device` (its address), `proto` (`tcp`, `udp`,
+`icmp`, `icmpv6`), `destination` (`203.0.113.5:25`, `[2001:db8::5]:25`)
+and `answer` (`tcp reset`, `icmp unreachable <type>/<code>`, `no answer`).
+The connections cut lately:
+
+```sh
+echo '{"id":1,"method":"status"}' \
+  | socat - UNIX-CONNECT:/run/wanderlan/wanderlan.sock \
+  | jq '.result.breakout[] | select(.check) | {vid, recent: .check.recent}'
+```
+
 ## Examples with socat
 
 One request, the answer pretty-printed (as a member of the group

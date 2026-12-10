@@ -182,3 +182,112 @@ A breakout bypasses the firewall of the network, so it is part of the
 client's tunnel: **who changes the tunnel decides** ("Changes", see [Who may change
 what](concepts.md#who-may-change-what);
 Breakout (`4`), or `wanderlan breakout`).
+
+## Breakout check
+
+A breakout bypasses the gateway of the network at the server site and its
+firewall (pfSense, OPNsense, …): what its rules forbid a device, the device
+still reaches through the client's own uplink. The **breakout check** lets
+that firewall decide on the connections of the breakout too, with nothing
+changed at the server:
+
+* every new connection that leaves through the breakout passes at once:
+  the device waits for nothing;
+* in the same moment the client sends a test packet of the same device
+  (its MAC and address) to the same destination (protocol and port)
+  into its tunnel to the server, to the MAC of the device's gateway
+  (learned from the device's own frames), without payload. At the server
+  site it is a frame of that device like any other: the firewall decides
+  on it as it would for the device;
+* the answer comes back through the tunnel, and the client catches it
+  before the device sees it;
+* where the firewall refuses, the client cuts the connection: its next
+  packet gets a TCP reset (TCP) or an ICMP "administratively prohibited"
+  (UDP, ICMP), and new connections of the same device to the same
+  destination and port are refused at once for `check_remember` seconds.
+  A connection that passed spares its successors the test just as long.
+
+One test per connection (a TCP connection, a UDP stream, an ICMP echo
+identifier), never per packet; a running connection is never tested again.
+Only what really leaves through the local breakout is checked: nothing of
+the tunnels, of other sites or of the box itself, and nothing at a server
+(it has no breakout).
+
+The keys sit in the entry of the VLAN in `breakout`, e.g.
+`breakout = { 20 = { check = "firewall" } }`; in the terminal UI the form of
+the breakout (Breakout `4`, "Breakout check" and below it); on the command
+line `wanderlan breakout <site> <vlan> on --check firewall` (`--check-silent`,
+`--check-remember`, `--check-wait`; what is not given stays):
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `check` | `"off"` | Where the test packet ends: `"firewall"` (TTL 1), `"behind"` (TTL 2), `"destination"`, or `"off"`; `"on"` is `"firewall"`. See below. |
+| `check_silent` | `"block"` | What a test without an answer within `check_wait` means: `"block"` refused (a Block rule of pfSense drops silently), `"allow"` passed (only an answer that refuses cuts). |
+| `check_remember` | `60` | Seconds a verdict holds for new connections of the same device, protocol, destination and port (1 to 86400). |
+| `check_wait` | `1000` | Milliseconds a test waits for an answer (100 to 10000). |
+
+Which way:
+
+* **`firewall`** (TTL 1): the test ends at the gateway itself. A firewall
+  that filters before it looks at the TTL, pf and so **pfSense and
+  OPNsense**, answers "time exceeded" only for what its rules let through
+  and refuses the rest as its rules say. **Right only for pfSense/OPNsense**:
+  a Linux firewall (nftables, iptables, firewalld, OpenWrt) answers "time
+  exceeded" before its rules, so every test would pass; there use `behind`
+  or `destination`.
+* **`behind`** (TTL 2): the test ends at the router behind the firewall;
+  right with any firewall. But routers limit these answers (Linux: about one
+  a second per address, after a burst of 6), so of many new connections at
+  once some get no answer and are judged as `check_silent` says.
+* **`destination`**: a real attempt at the destination (a SYN, an echo
+  request, an empty UDP datagram), closed again with a reset; the
+  destination sees it. An empty UDP datagram often gets no answer: then
+  `check_silent` decides.
+
+How an answer is judged:
+
+| Answer to the test | Verdict |
+|--------------------|---------|
+| ICMP time exceeded that quotes the test | passed: the firewall let it through |
+| TCP reset | refused; with `destination` only where its TTL is exactly 64, 128 or 255 (not routed: from the firewall itself), else it is the closed port of the destination: passed |
+| ICMP unreachable "administratively prohibited", or any unreachable from the firewall | refused (port unreachable from the destination itself: passed) |
+| SYN-ACK, echo reply, a UDP answer | passed |
+| none within `check_wait` | as `check_silent` says |
+
+**Switch the firewall's Block rules to Reject.** In the words of pfSense:
+"with reject, a packet (TCP RST or ICMP port unreachable for UDP) is
+returned to the sender, whereas with block the packet is dropped silently".
+With Reject wanderlan sees a refusal at once and unambiguously; with Block
+the test waits `check_wait` for nothing, and no answer can also be a lost
+packet or a router that limits its answers. `wanderlan breakout` and the
+Breakout view give this advice where tests got no answer.
+
+Limits:
+
+* The connection runs until the verdict: about one round trip through the
+  tunnel with a Reject rule, up to `check_wait` with a silent Block rule.
+  So a short request can get through before the cut; later ones to the
+  same destination are refused at once while the verdict holds.
+* Only rules that decide on the first packet apply: source, destination,
+  port, protocol, aliases, schedules. Not an IDS or IPS (Suricata, Snort),
+  content filters or limiters: what looks at what a connection carries
+  never sees the test.
+* A cut connection notices at its next packet; one on the fast path up
+  to about a second later.
+* The check pauses, and new connections pass untested (the status says
+  why), while the tunnel to the server is down, while the gateway MAC of a
+  device is not learned yet, where the box lacks a kernel module
+  (`nft_log` or `nfnetlink_log`, `nft_reject_inet`, `nf_reject_ipv6`), and
+  while too many tests run at once (4096 waiting, 500 a second).
+* Other protocols than TCP, UDP and ICMP pass untested.
+* No change at the server site is needed, but all sites must be updated
+  before a network uses these keys: older sites do not read a network with
+  them (as with `natpmp = false`).
+
+What it does: `wanderlan breakout` (and `wanderlan status`) show per
+breakout with the check its setting, why it pauses, the counters (tested,
+passed, refused, without an answer, untested, cut) and the last
+connections it cut (device, protocol, destination, the answer); a server
+shows what its clients report. In Breakout (`4`) the column `CHECK` and the
+lines below the table show the same; `--json`: `check` of each breakout
+(see [API](api.md#breakout-check)).

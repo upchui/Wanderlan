@@ -227,6 +227,28 @@ What it does is constants in
   `/proc/sys/net/ipv4/tcp_congestion_control`, see below), the rest of
   `/proc/sys` stays read-only. All of it runs in the kernel; only the
   breakout traffic is connection-tracked;
+* with a [breakout check](local-breakout.md#breakout-check) on a VLAN of
+  a breakout: the nftables table `inet wanderlan-fwcheck` (its own, so the
+  verdicts in its sets stay when the table of the breakouts is written
+  anew) reports the first packet of each new connection that leaves through
+  the router of such a VLAN to the daemon (NFLOG group `0x5748`, only the
+  headers), unless a verdict for the same device, protocol, destination and
+  port holds (its sets `allow` and `block`, for `check_remember`). The
+  daemon builds the test: a frame of the device (its MAC and address) to
+  the destination, to the MAC of its gateway (which the program of the
+  trunk port writes into the map `wl_bo_gw` where it sends a frame of such
+  a VLAN to the router), tagged with the VLAN, with the TTL of the way,
+  without payload, and sends it into the tunnel to the server (marked
+  `0x57480001`: the lane relay leaves it alone). The egress programs of the
+  trunk ports catch the answer before it reaches the device (the map
+  `wl_fwprobe` holds the tests waiting, `wl_fwpend` says whether any wait,
+  so a frame costs one lookup otherwise). A refused destination goes into
+  `block` and the connection's tracking entry is deleted (from the
+  flowtable of the fast path too): its next packet meets the reject rule,
+  as does every new one while the verdict holds. The maps are the
+  daemon's, not pinned; the check needs `nft_log` (or `nfnetlink_log`),
+  `nft_reject_inet` and `nf_reject_ipv6` and pauses without them. Nothing
+  changes at the server;
 * where connection tracking is loaded and tunnel packets skip it
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`

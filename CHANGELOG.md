@@ -398,6 +398,31 @@ connections the relay split.
   tunnel does not need, the rule for the box's own firewall (`wlg*`), and
   every other site in short. A client opens nothing.
 
+### The firewall of the server site decides on the connections of a breakout too: the breakout check
+
+- `check = "firewall"`, `"behind"` or `"destination"` in the entry of a
+  VLAN of `breakout` (since 1.3.2; `wanderlan breakout <site> <vlan> on
+  --check firewall`, or "Breakout check" in the form of the breakout in
+  the terminal UI): every new connection of the breakout passes at once,
+  the client sends a test packet of the same device to the same
+  destination, without payload, into its tunnel to the gateway of the
+  device, and cuts the connection (TCP reset, ICMP administratively
+  prohibited at its next packet) where the firewall there refuses it; new
+  connections of the device to that destination are then refused at once
+  for `check_remember` seconds (default 60). One test per connection,
+  never per packet; nothing changes at the server. `firewall` (TTL 1) is
+  right only for pfSense and OPNsense, which filter before they look at
+  the TTL; for a Linux firewall use `behind` (TTL 2) or `destination`.
+  `check_silent` (`block`, the default, or `allow`) says what a test
+  without an answer within `check_wait` (default 1000 ms) means.
+- `wanderlan breakout`, `wanderlan status` and the Breakout view (column
+  `CHECK`, the lines below the table) show the setting, why the check
+  pauses (the tunnel down, a module missing, too many tests at once), the
+  counters and the last connections it cut, and where tests got no answer
+  the advice to switch the firewall's Block rules to Reject; `--json` and
+  the API: `check` of each breakout. Older sites do not read a network
+  with these keys: update all sites first.
+
 ### A push to main is one version, not every commit
 
 - A push to `main` that CI publishes is one version, however many
