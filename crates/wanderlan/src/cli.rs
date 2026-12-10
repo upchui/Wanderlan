@@ -228,11 +228,12 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             except,
             upnp,
             natpmp,
+            check,
             json,
             change,
         }) => {
             breakout(
-                &socket, site, vlans, state, uplink, except, upnp, natpmp, json, change,
+                &socket, site, vlans, state, uplink, except, upnp, natpmp, check, json, change,
             )
             .await
         }

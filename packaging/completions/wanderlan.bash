@@ -575,7 +575,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__breakout)
-            opts="-h --uplink --except --upnp --natpmp --json --confirm --dry-run --timeout --socket --net --help on off"
+            opts="-h --uplink --except --upnp --natpmp --check --check-silent --check-remember --check-wait --json --confirm --dry-run --timeout --socket --net --help on off"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -595,6 +595,22 @@ _wanderlan() {
                     ;;
                 --natpmp)
                     COMPREPLY=($(compgen -W "on off" -- "${cur}"))
+                    return 0
+                    ;;
+                --check)
+                    COMPREPLY=($(compgen -W "firewall behind destination off" -- "${cur}"))
+                    return 0
+                    ;;
+                --check-silent)
+                    COMPREPLY=($(compgen -W "block allow" -- "${cur}"))
+                    return 0
+                    ;;
+                --check-remember)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --check-wait)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 --timeout)

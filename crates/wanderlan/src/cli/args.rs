@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use wanderlan_core::api::{self, SiteRules};
+use wanderlan_core::config::BreakoutCheck;
 
 /// Environment variable that chooses the network ([`Args::net`]).
 const NET_ENV: &str = "WANDERLAN_NET";
@@ -356,10 +357,15 @@ pub enum Command {
         /// open a port to another).
         #[arg(long, value_parser = ["on", "off"])]
         natpmp: Option<String>,
+        #[command(flatten)]
+        check: CheckArgs,
         /// Print the breakouts of this site as JSON (without arguments).
         #[arg(
             long,
-            conflicts_with_all = ["site", "uplink", "except", "upnp", "natpmp", "confirm", "dry_run", "timeout"]
+            conflicts_with_all = [
+                "site", "uplink", "except", "upnp", "natpmp", "check", "check_silent",
+                "check_remember", "check_wait", "confirm", "dry_run", "timeout"
+            ]
         )]
         json: bool,
         #[command(flatten)]
@@ -667,6 +673,58 @@ pub struct ChangeArgs {
     /// Time to confirm, e.g. 60s (default: the commit timeout).
     #[arg(long, value_parser = humantime::parse_duration, conflicts_with = "confirm")]
     pub timeout: Option<Duration>,
+}
+
+/// The breakout check of `wanderlan breakout`: each one left out stays as
+/// it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct CheckArgs {
+    /// The breakout check: every new connection of the breakout passes at
+    /// once, a test packet of the same device to the same destination goes
+    /// through the tunnel and the firewall of the server site, and what
+    /// that firewall refuses is cut. Where the test ends: "firewall" (TTL
+    /// 1, at the gateway; only for pfSense and OPNsense, whose rules come
+    /// before the TTL), "behind" (TTL 2, at the router behind it; any
+    /// firewall), "destination" (a real attempt, the destination sees it)
+    /// or "off" (the default).
+    ///
+    /// Set the firewall's Block rules to Reject: then it answers what it
+    /// refuses, and wanderlan sees a refusal at once and unambiguously.
+    #[arg(long, value_parser = ["firewall", "behind", "destination", "off"])]
+    pub check: Option<String>,
+    /// What a test without an answer means: "block" (refused, as a Block
+    /// rule drops silently; the default) or "allow" (only an answer that
+    /// refuses cuts).
+    #[arg(long, value_parser = ["block", "allow"])]
+    pub check_silent: Option<String>,
+    /// How long a verdict holds for new connections of the same device to
+    /// the same destination and port, 1 to 86400 seconds (default 60).
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u32).range(wide(BreakoutCheck::REMEMBER_RANGE))
+    )]
+    pub check_remember: Option<u32>,
+    /// How long a test waits for an answer, 100 to 10000 milliseconds
+    /// (default 1000).
+    #[arg(
+        long,
+        value_name = "MS",
+        value_parser = clap::value_parser!(u32).range(wide(BreakoutCheck::WAIT_RANGE))
+    )]
+    pub check_wait: Option<u32>,
+}
+
+impl CheckArgs {
+    /// None of them is given.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A range of the configuration as clap's ranged parsers take it.
+fn wide(range: std::ops::RangeInclusive<u32>) -> std::ops::RangeInclusive<i64> {
+    i64::from(*range.start())..=i64::from(*range.end())
 }
 
 /// What `wanderlan forward` does.
@@ -1180,6 +1238,18 @@ mod tests {
             Some(Command::Breakout { json: true, .. })
         ));
         assert!(matches!(
+            parse(&[
+                "breakout", "office", "20", "on", "--check", "behind", "--check-silent", "allow",
+                "--check-remember", "300", "--check-wait", "2000"
+            ]),
+            Some(Command::Breakout { check, .. }) if check == CheckArgs {
+                check: Some("behind".into()),
+                check_silent: Some("allow".into()),
+                check_remember: Some(300),
+                check_wait: Some(2000),
+            }
+        ));
+        assert!(matches!(
             parse(&["encrypt", "natc1", "site3", "on", "--confirm"]),
             Some(Command::Encrypt { words, all: false, change: ChangeArgs { confirm: true, .. } })
                 if words == ["natc1", "site3", "on"]
@@ -1202,6 +1272,11 @@ mod tests {
             // --json only shows; it changes nothing.
             &["breakout", "--json", "--upnp", "on"],
             &["breakout", "--json", "--confirm"],
+            &["breakout", "--json", "--check", "firewall"],
+            &["breakout", "office", "20", "on", "--check", "ttl"],
+            &["breakout", "office", "20", "on", "--check-silent", "drop"],
+            &["breakout", "office", "20", "on", "--check-remember", "0"],
+            &["breakout", "office", "20", "on", "--check-wait", "99"],
             &["settings", "--json", "--dry-run"],
             &["encrypt"],
             &["encrypt", "a", "b", "c", "on"],

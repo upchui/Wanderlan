@@ -214,6 +214,14 @@ complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l upnp -d
 off\t''"
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l natpmp -d 'With UPnP: NAT-PMP too ("on", the default) or UPnP alone ("off"; NAT-PMP takes the sender address on trust, UDP: one device can open a port to another)' -r -f -a "on\t''
 off\t''"
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check -d 'The breakout check: every new connection of the breakout passes at once, a test packet of the same device to the same destination goes through the tunnel and the firewall of the server site, and what that firewall refuses is cut. Where the test ends: "firewall" (TTL 1, at the gateway; only for pfSense and OPNsense, whose rules come before the TTL), "behind" (TTL 2, at the router behind it; any firewall), "destination" (a real attempt, the destination sees it) or "off" (the default)' -r -f -a "firewall\t''
+behind\t''
+destination\t''
+off\t''"
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check-silent -d 'What a test without an answer means: "block" (refused, as a Block rule drops silently; the default) or "allow" (only an answer that refuses cuts)' -r -f -a "block\t''
+allow\t''"
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check-remember -d 'How long a verdict holds for new connections of the same device to the same destination and port, 1 to 86400 seconds (default 60)' -r
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check-wait -d 'How long a test waits for an answer, 100 to 10000 milliseconds (default 1000)' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l timeout -d 'Time to confirm, e.g. 60s (default: the commit timeout)' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l socket -d 'Socket of the daemon' -r -F
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l net -d 'The network of this box to work on (`wanderlan networks` lists them); without it the default network' -r

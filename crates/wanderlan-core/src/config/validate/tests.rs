@@ -2096,6 +2096,79 @@ breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = "ens20", exce
 }
 
 #[test]
+fn the_breakout_check_is_read_written_and_checked() {
+    use crate::config::{BreakoutCheck, CheckMode, CheckSilent};
+    let text = r#"
+[network]
+vlans = "native,10-20"
+
+[site.alex]
+address = "10.13.0.103"
+
+[site.site2]
+address = "10.13.0.104"
+server = "alex"
+breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent = "allow", check_remember = 300, check_wait = 2000 } }
+"#;
+    let network = parse_network(text).unwrap().network.unwrap();
+    let site2 = network.by_name("site2").unwrap();
+    // "on" is the default way; what is left out, the default.
+    assert_eq!(
+        site2.breakout[&10].check,
+        BreakoutCheck {
+            mode: CheckMode::Firewall,
+            ..BreakoutCheck::default()
+        }
+    );
+    assert_eq!(
+        site2.breakout[&20].check,
+        BreakoutCheck {
+            mode: CheckMode::Destination,
+            silent: CheckSilent::Allow,
+            remember_secs: 300,
+            wait_ms: 2000,
+        }
+    );
+    // Written back only where it differs from the default, and read back
+    // the same.
+    let rendered = render_network(&network);
+    assert!(
+        rendered.contains("10 = { check = \"firewall\" }, 20 = { check = \"destination\", check_silent = \"allow\", check_remember = 300, check_wait = 2000 }"),
+        "{rendered}"
+    );
+    assert_eq!(
+        parse_network(&rendered).unwrap().network.unwrap().sites,
+        network.sites
+    );
+    let local = "self = \"site2\"\ntrunk = \"ens19\"\n";
+    for (from, to, message) in [
+        (
+            "check = \"on\"",
+            "check = \"ttl\"",
+            "breakout 10: check \"ttl\" is none of firewall, behind, destination, off",
+        ),
+        (
+            "check_silent = \"allow\"",
+            "check_silent = \"drop\"",
+            "breakout 20: check_silent \"drop\" is neither block nor allow",
+        ),
+        (
+            "check_remember = 300",
+            "check_remember = 0",
+            "breakout 20: check_remember 0 is not between 1 and 86400 seconds",
+        ),
+        (
+            "check_wait = 2000",
+            "check_wait = 20000",
+            "breakout 20: check_wait 20000 is not between 100 and 10000 milliseconds",
+        ),
+    ] {
+        let err = single_error(&text.replace(from, to), local);
+        assert!(err.message.contains(message), "{err}");
+    }
+}
+
+#[test]
 fn port_forwards_are_read_written_and_checked() {
     let text = r#"
 [network]

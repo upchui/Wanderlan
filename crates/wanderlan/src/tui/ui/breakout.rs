@@ -7,7 +7,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 use wanderlan_core::api::{BreakoutFamily, BreakoutStatus, ClientBreakouts, ReportedBreakout};
-use wanderlan_core::config::FieldPath;
+use wanderlan_core::config::{CheckMode, FieldPath};
 use wanderlan_core::identity::SiteId;
 
 use super::{diagnostic_line, list, not_configured, severity_style, titled};
@@ -19,10 +19,17 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         not_configured(frame, area);
         return;
     };
+    // With a breakout check somewhere, room for its lines below.
+    let checks = draft
+        .network
+        .sites
+        .iter()
+        .any(|s| s.breakout.values().any(|b| b.check.on()));
+    let detail_height: u16 = if checks { 7 } else { 3 };
     let [uplinks, table_rect, detail] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(4),
-        Constraint::Length(3),
+        Constraint::Length(detail_height),
     ])
     .areas(area);
     draw_uplinks(frame, app, uplinks);
@@ -50,6 +57,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         "IPV6",
         "EXC",
         "UPNP",
+        "CHECK",
         "OUT/BACK",
     ])
     .style(theme::header());
@@ -160,6 +168,21 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 reported.iter().collect()
             };
+            // The breakout check: its way, or that it pauses.
+            let check = match entry.map(|b| b.check).filter(|c| c.on()) {
+                None => Span::styled("-", theme::dim()),
+                Some(_)
+                    if states
+                        .iter()
+                        .any(|s| s.check.as_ref().is_some_and(|c| c.paused.is_some())) =>
+                {
+                    Span::styled("paused", theme::warn())
+                }
+                Some(c) => Span::raw(match c.mode {
+                    CheckMode::Destination => "dest.",
+                    other => other.as_str(),
+                }),
+            };
             let (v4, v6, traffic) = match states.first() {
                 Some(b) => (
                     family(&b.ipv4),
@@ -213,6 +236,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     except.to_string()
                 }),
                 Cell::from(upnp),
+                Cell::from(check),
                 Cell::from(traffic),
             ])
             .style(severity_style(
@@ -225,10 +249,11 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(1),
         Constraint::Length(u16::try_from(first_width).unwrap_or(30)),
         Constraint::Length(9),
-        Constraint::Length(12),
-        Constraint::Length(12),
+        Constraint::Length(10),
+        Constraint::Length(10),
         Constraint::Length(3),
         Constraint::Length(4),
+        Constraint::Length(8),
         Constraint::Min(8),
     ];
     let title = match app.breakouts_tunnel() {
@@ -326,8 +351,13 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         if let Some(why) = states.iter().find_map(|b| b.blocked.clone()) {
             lines.push(Line::styled(format!(" {why}"), theme::bad()));
         }
-        // What does not work first, then its UPnP, then how it leaves.
+        // What does not work first, then its UPnP, its breakout check, how
+        // it leaves.
         let mut info = Vec::new();
+        let mut checked = Vec::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         for b in states {
             // Several segments: each named by its bridge.
             let at = if several {
@@ -380,7 +410,62 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     theme::dim(),
                 ));
             }
+            // The breakout check: why it pauses, what it did, the advice
+            // to reject, the connections it cut lately.
+            if let Some(c) = &b.check {
+                if let Some(why) = &c.paused {
+                    checked.push(Line::styled(
+                        format!(
+                            "{at} Breakout check paused: {why} (new connections pass untested)"
+                        ),
+                        theme::warn(),
+                    ));
+                }
+                checked.push(Line::styled(
+                    format!("{at} {}", format::check_counters(c)),
+                    theme::dim(),
+                ));
+                if c.unanswered > 0 {
+                    checked.push(Line::styled(
+                        format!("{at} {}", format::CHECK_REJECT_TIP),
+                        theme::warn(),
+                    ));
+                }
+                for f in c.recent.iter().take(2) {
+                    checked.push(Line::styled(
+                        format!("{at} {}", format::check_cut(f, now)),
+                        theme::dim(),
+                    ));
+                }
+            }
         }
+        // The breakout check as set (in the draft) first; which firewalls
+        // its way suits, last.
+        if let Some(c) = network
+            .site(*site)
+            .and_then(|s| s.breakout.get(vid))
+            .map(|b| b.check)
+            .filter(|c| c.on())
+        {
+            let setting = format::check_setting(
+                c.mode.as_str(),
+                c.silent.as_str(),
+                c.remember_secs,
+                c.wait_ms,
+            );
+            checked.insert(
+                0,
+                Line::styled(format!(" Breakout check {setting}"), theme::dim()),
+            );
+            if c.mode == CheckMode::Firewall {
+                checked.push(Line::styled(
+                    format!(" {}", format::CHECK_MODE_HINT),
+                    theme::dim(),
+                ));
+            }
+        }
+        // The check before how the families leave (the table shows that).
+        lines.extend(checked);
         lines.extend(info);
     }
     if lines.is_empty() {
@@ -389,7 +474,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             theme::dim(),
         ));
     }
-    lines.truncate(3);
+    lines.truncate(usize::from(detail_height));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), detail);
 }
 

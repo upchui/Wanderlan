@@ -13,9 +13,9 @@ use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
-    Changes, Diagnostic, FieldPath, Forward, ForwardProto, LocalVid, LossBudget, Network,
-    PortRange, RelayQueue, Severity, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet,
-    site_name_error,
+    BreakoutCheck, Changes, CheckMode, CheckSilent, Diagnostic, FieldPath, Forward, ForwardProto,
+    LocalVid, LossBudget, Network, PortRange, RelayQueue, Severity, Site, TunnelPin, VID_MAX,
+    VID_MIN, VlanMap, VlanSet, site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
@@ -556,6 +556,7 @@ impl Form {
         } else {
             "off"
         };
+        let check = entry.map(|b| b.check).unwrap_or_default();
         let title = match &existing {
             Some((s, v)) => format!("Breakout of VLAN {v} at {}", network.label(*s)),
             None => "New local breakout".to_string(),
@@ -602,6 +603,38 @@ impl Form {
                 NATPMP_HINT,
                 vec!["on".into(), "off".into()],
                 natpmp,
+            ),
+            Field::choice(
+                "check",
+                "Breakout check",
+                CHECK_HINT,
+                CheckMode::ALL
+                    .iter()
+                    .map(|m| m.as_str().to_string())
+                    .collect(),
+                check.mode.as_str(),
+            ),
+            Field::choice(
+                "check_silent",
+                "No answer",
+                CHECK_SILENT_HINT,
+                vec![
+                    CheckSilent::Block.as_str().into(),
+                    CheckSilent::Allow.as_str().into(),
+                ],
+                check.silent.as_str(),
+            ),
+            Field::text(
+                "check_remember",
+                "Verdict holds (s)",
+                CHECK_REMEMBER_HINT,
+                check.remember_secs.to_string(),
+            ),
+            Field::text(
+                "check_wait",
+                "Answer wait (ms)",
+                CHECK_WAIT_HINT,
+                check.wait_ms.to_string(),
             ),
         ];
         Self::new(FormKind::Breakout(existing), title, fields, draft)
@@ -1084,7 +1117,7 @@ impl Form {
     }
 
     /// Fields that depend on another one: NAT-PMP of a breakout only with
-    /// UPnP on.
+    /// UPnP on, the settings of its breakout check only with the check on.
     fn update_enabled(&mut self) {
         if matches!(self.kind, FormKind::Forward(_)) {
             // A range keeps its numbers.
@@ -1109,6 +1142,22 @@ impl Form {
                     "only with UPnP on"
                 }
                 .into();
+            }
+            let check = self.value("check") != CheckMode::Off.as_str();
+            for (key, hint) in [
+                ("check_silent", CHECK_SILENT_HINT),
+                ("check_remember", CHECK_REMEMBER_HINT),
+                ("check_wait", CHECK_WAIT_HINT),
+            ] {
+                if let Some(field) = self.field_mut(key) {
+                    field.enabled = check;
+                    field.hint = if check {
+                        hint
+                    } else {
+                        "only with the breakout check on"
+                    }
+                    .into();
+                }
             }
         }
     }
@@ -1698,7 +1747,9 @@ impl Form {
                         return None;
                     }
                 };
+                let check = self.parse_check();
                 let vid = vid?;
+                let check = check?;
                 if let Some((old_site, old_vid)) = &old
                     && let Some(entry) = candidate.network.site_mut(*old_site)
                 {
@@ -1725,7 +1776,7 @@ impl Form {
                         except,
                         upnp,
                         natpmp,
-                        check: wanderlan_core::config::BreakoutCheck::default(),
+                        check,
                     },
                 );
             }
@@ -1827,6 +1878,44 @@ impl Form {
             enabled: self.value("enabled") != "off",
             ..Forward::new(vlan, proto, ports, to)
         })
+    }
+
+    /// The breakout check of a breakout form. Its settings are kept while
+    /// the check is off (as written); one that is not a number then falls
+    /// back to its default.
+    fn parse_check(&mut self) -> Option<BreakoutCheck> {
+        let mut check = BreakoutCheck {
+            mode: CheckMode::parse(&self.value("check")).unwrap_or_default(),
+            silent: CheckSilent::parse(&self.value("check_silent")).unwrap_or_default(),
+            ..BreakoutCheck::default()
+        };
+        let on = check.on();
+        let mut number = |key: &str, range: std::ops::RangeInclusive<u32>, unit: &str| {
+            let text = self.value(key);
+            match text
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|v| range.contains(v))
+            {
+                Some(v) => Ok(Some(v)),
+                None if !on => Ok(None),
+                None => {
+                    let msg = format!("{} to {} {unit}", range.start(), range.end());
+                    self.set_error(key, msg);
+                    Err(())
+                }
+            }
+        };
+        let remember = number("check_remember", BreakoutCheck::REMEMBER_RANGE, "seconds");
+        let wait = number("check_wait", BreakoutCheck::WAIT_RANGE, "milliseconds");
+        if let Some(v) = remember.ok()? {
+            check.remember_secs = v;
+        }
+        if let Some(v) = wait.ok()? {
+            check.wait_ms = v;
+        }
+        Some(check)
     }
 
     /// The site chosen in a breakout form ("marcel (client)" → marcel).
@@ -2311,6 +2400,30 @@ const REFLECTION_HINT: &str = "on: the devices of the VLAN reach it by the publi
 /// The uplink of a forward.
 const FORWARD_UPLINK_HINT: &str = "empty: that of the VLAN (its breakout's, else the default \
     route); Enter: choose from the interfaces";
+
+/// What the breakout check does, and which way suits which firewall.
+const CHECK_HINT: &str = "every new connection of the VLAN that breaks out passes at once; \
+    a test packet of the same device to the same destination goes through the tunnel and \
+    the firewall of the server site, and what that firewall refuses is cut.\n\
+    firewall: the test ends at the gateway (TTL 1); right only for pfSense/OPNsense, \
+    for Linux firewalls use behind or destination\n\
+    behind: it ends at the router behind the gateway (TTL 2); any firewall, but routers \
+    limit these answers\n\
+    destination: a real attempt, closed again; the destination sees it\n\
+    Set the firewall's Block rules to Reject: wanderlan then sees a refusal at once and \
+    unambiguously (Block drops silently)";
+
+/// What a test of the breakout check without an answer means.
+const CHECK_SILENT_HINT: &str = "a test without an answer within the wait: block = refused \
+    (a Block rule drops silently), allow = passed (only an answer that refuses cuts)";
+
+/// How long a verdict of the breakout check holds.
+const CHECK_REMEMBER_HINT: &str = "seconds a verdict holds for new connections of the same \
+    device to the same destination and port (1 to 86400; default 60)";
+
+/// How long a test of the breakout check waits.
+const CHECK_WAIT_HINT: &str = "milliseconds a test waits for an answer (100 to 10000; \
+    default 1000)";
 
 /// What NAT-PMP of a breakout does.
 const NATPMP_HINT: &str = "on: devices may also ask by NAT-PMP (Apple devices, many torrent \

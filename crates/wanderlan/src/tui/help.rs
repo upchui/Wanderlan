@@ -172,6 +172,10 @@ pub const SECTIONS: &[Section] = &[
                 "NAT-PMP (form)",
                 "off: UPnP alone (NAT-PMP trusts the sender address)",
             ),
+            (
+                "Breakout check",
+                "form: the server site's firewall decides on connections",
+            ),
             ("p", "the ports opened here (d closes one, D a device's)"),
             ("f", "one tunnel after the other, then all again"),
             ("/", "search (tunnel, VLAN, uplink, exceptions)"),
@@ -184,7 +188,17 @@ pub const SECTIONS: &[Section] = &[
                devices of the VLAN (game consoles, NAS, torrent clients) open ports on the \
                uplink themselves and are reached there from the internet, for at most 7 \
                days; p lists and closes them. NAT-PMP is a second way to ask, by UDP: one \
-               device can give another one's address.",
+               device can give another one's address. A breakout bypasses the firewall of \
+               the server site; with the breakout check (column CHECK) each new connection \
+               still passes at once, but the client sends a test packet of the same device \
+               to the same destination through the tunnel, and cuts the connection when \
+               that firewall refuses it; the verdict holds for new connections as long as \
+               set (\"Verdict holds\"). firewall (TTL 1) is right only for pfSense/OPNsense; \
+               for Linux firewalls use behind or destination. Switch the Block rules of the \
+               firewall to Reject: then it answers what it refuses, and wanderlan sees a \
+               refusal at once and unambiguously (Block drops silently, no answer counts \
+               as \"No answer\" says). Below the table: the counters, why the check \
+               pauses, the connections it cut lately.",
     },
     Section {
         title: "5 NAT",

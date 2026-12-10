@@ -1,0 +1,28 @@
+---
+source: crates/wanderlan/src/tui/ui/tests.rs
+expression: render(&app)
+---
+"                                                                                "
+"┌ ┌ Breakout of VLAN 20 at hq ───────────────────────────────────────────────┐ ┐"
+"│ │                  away for 10 minutes, or after 7 days at most.           ║ │"
+"│ │                  off: nothing from outside gets in (going out works)     ║ │"
+"└ │ NAT-PMP          -                                                       ║ ┘"
+"┌ │                  only with UPnP on                                       ║ ┐"
+"│ │ Breakout check   < behind >  4 choices                                   ║ │"
+"│ │                  every new connection of the VLAN that breaks out passes ║ │"
+"│ │                  at once; a test packet of the same device to the same   ║ │"
+"│ │                  destination goes through the tunnel and the firewall of █ │"
+"│ │                  the server site, and what that firewall refuses is cut. █ │"
+"│ │                  firewall: the test ends at the gateway (TTL 1); right   █ │"
+"│ │                  only for pfSense/OPNsense, for Linux firewalls use      █ │"
+"│ │                  behind or destination                                   █ │"
+"└ │                  behind: it ends at the router behind the gateway (TTL   █ ┘"
+"  │                  2); any firewall, but routers limit these answers       █  "
+"  │                  destination: a real attempt, closed again; the          █  "
+"  │                  destination sees it                                     ║  "
+"  │                  Set the firewall's Block rules to Reject: wanderlan     ║  "
+"  │                  then sees a refusal at once and unambiguously (Block    ║  "
+"  │                  drops silently)                                         ║  "
+"  └──────────────────────────────────────────────────────────────────────────┘  "
+"                                                                                "
+" Tab next field  Left/Right choose  Enter save to draft  Esc cancel             "

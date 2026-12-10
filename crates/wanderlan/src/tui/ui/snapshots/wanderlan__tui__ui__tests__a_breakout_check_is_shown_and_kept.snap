@@ -1,0 +1,28 @@
+---
+source: crates/wanderlan/src/tui/ui/tests.rs
+expression: render(&app)
+---
+" 1 Overview 2 Sites 3 VLANs 4 Breakout 5 NAT 6 MACs 7 Log 8 Settings 9 Setup    "
+"┌ Uplinks of this box ─────────────────────────────────────────────────────────┐"
+"│ ens18 (default route)  192.168.1.50, 2001:db8:51::2                          │"
+"│ ens20  192.0.2.2                                                             │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+"┌ Local breakout: 3 VLAN(s) ───────────────────────────────────────────────────┐"
+"│  TUNNEL / VLAN UPLINK    IPV4       IPV6       EXC UPNP CHECK    OUT/BACK    │"
+"│  office → hq   2 VLANs                                                       │"
+"│    10          auto      out ens18  out ens18      -    -        12.4M/98.0M │"
+"│    20          ens20     out ens20  tunnel     1   -    behind   0/0         │"
+"│  hq → shop     1 VLAN                                                        │"
+"│    30          auto      out ens18  tunnel         -    -        in place    │"
+"│                                                                              │"
+"│                                                                              │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+" IPv6 goes through the tunnel: ens20 has no global IPv6 address                 "
+" Breakout check behind: no answer in 2000 ms passes, verdicts hold 300 s        "
+" 40 tested (35 passed, 3 refused, 2 without an answer), 1 untested, 3 cut       "
+" Tip: switch the Block rules to Reject: refusals show at once and unambiguously "
+" cut 2m ago: 10.20.0.5 → tcp 203.0.113.5:25 (tcp reset)                         "
+" IPv4: public destinations leave out of ens20 via 192.0.2.1, masqueraded        "
+" Through the tunnel also: 203.0.113.0/24                                        "
+"                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
+" n new  Enter edit  d remove  p ports  f tunnel  / search  ? more  q quit       "

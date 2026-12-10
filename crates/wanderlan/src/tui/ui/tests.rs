@@ -1591,6 +1591,74 @@ fn breakout_form() {
     insta::assert_snapshot!(render(&app));
 }
 
+/// A breakout check shows in its column and below the table, and the form
+/// that edits its breakout keeps it.
+#[test]
+fn a_breakout_check_is_shown_and_kept() {
+    use wanderlan_core::api::{BreakoutCheckStatus, CheckedFlow};
+    use wanderlan_core::config::{BreakoutCheck, CheckMode, CheckSilent};
+    let mut app = with_breakouts();
+    let hq = id("hq");
+    let check = BreakoutCheck {
+        mode: CheckMode::Behind,
+        silent: CheckSilent::Allow,
+        remember_secs: 300,
+        wait_ms: 2000,
+    };
+    let mut texts = fixtures::config_texts();
+    let mut network = app.draft.as_ref().unwrap().network.clone();
+    if let Some(site) = network.site_mut(hq) {
+        site.breakout.entry(20).or_default().check = check;
+    }
+    texts.network = render_network(&network);
+    reply(&mut app, Request::GetConfig, Reply::Config(texts));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Some(status) = app.status.as_mut() {
+        status.breakout[1].check = Some(BreakoutCheckStatus {
+            mode: "behind".into(),
+            silent: "allow".into(),
+            remember_secs: 300,
+            wait_ms: 2000,
+            paused: None,
+            checked: 40,
+            passed: 35,
+            refused: 3,
+            unanswered: 2,
+            unchecked: 1,
+            cut: 3,
+            recent: vec![CheckedFlow {
+                at: now - 120,
+                device: "10.20.0.5".into(),
+                proto: "tcp".into(),
+                destination: "203.0.113.5:25".into(),
+                answer: "tcp reset".into(),
+            }],
+        });
+    }
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
+    key(&mut app, KeyCode::Down);
+    insta::assert_snapshot!(render(&app));
+    // Edited and saved as it is: the check stays.
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::Form(_))), "{:?}", app.modal);
+    // Site, VLAN, uplink, except, UPnP (NAT-PMP only with UPnP on), then
+    // the check.
+    for _ in 0..5 {
+        key(&mut app, KeyCode::Tab);
+    }
+    insta::assert_snapshot!(render(&app));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none(), "{:?}", app.modal);
+    let kept = app
+        .draft
+        .as_ref()
+        .and_then(|d| d.network.site(hq))
+        .map(|s| s.breakout[&20].check);
+    assert_eq!(kept, Some(check));
+}
+
 /// Enter on the uplink of a breakout lists the interfaces of this box (not
 /// its trunk port); the one chosen goes into the form, Esc changes nothing.
 #[test]

@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use wanderlan_core::api::{self, Request, Status};
 use wanderlan_core::config;
 
-use crate::cli::args::{ChangeArgs, UpnpAction};
+use crate::cli::args::{ChangeArgs, CheckArgs, UpnpAction};
 use crate::cli::connect;
 use crate::cli::edit::{Edit, edit_network};
 use crate::report::format_rate;
@@ -25,6 +25,7 @@ pub(crate) async fn breakout(
     except: Option<String>,
     upnp: Option<String>,
     natpmp: Option<String>,
+    check: CheckArgs,
     json: bool,
     change: ChangeArgs,
 ) -> Result<ExitCode> {
@@ -33,12 +34,27 @@ pub(crate) async fn breakout(
         && except.is_none()
         && upnp.is_none()
         && natpmp.is_none()
+        && check.is_empty()
         && change == ChangeArgs::default()
     {
         return show_breakout(socket, json).await;
     }
     let upnp = upnp.map(|u| u == "on");
     let natpmp = natpmp.map(|u| u == "on");
+    let mode = check
+        .check
+        .as_deref()
+        .map(|m| config::CheckMode::parse(m).ok_or_else(|| anyhow!("--check {m}: unknown")))
+        .transpose()?;
+    let silent = check
+        .check_silent
+        .as_deref()
+        .map(|s| {
+            config::CheckSilent::parse(s).ok_or_else(|| anyhow!("--check-silent {s}: unknown"))
+        })
+        .transpose()?;
+    // The settings of the check given, not whether it runs.
+    let tuned = silent.is_some() || check.check_remember.is_some() || check.check_wait.is_some();
     // Half a command does not fall back to showing them.
     let (Some(site), Some(vlans), Some(state)) = (site, vlans, state) else {
         bail!("give the site, the VLANs and on or off, e.g. `wanderlan breakout office 10,20 on`");
@@ -83,6 +99,18 @@ pub(crate) async fn breakout(
             if let Some(natpmp) = natpmp {
                 b.natpmp = natpmp;
             }
+            if let Some(mode) = mode {
+                b.check.mode = mode;
+            }
+            if let Some(silent) = silent {
+                b.check.silent = silent;
+            }
+            if let Some(secs) = check.check_remember {
+                b.check.remember_secs = secs;
+            }
+            if let Some(ms) = check.check_wait {
+                b.check.wait_ms = ms;
+            }
         }
         if entry.breakout == before {
             return Ok(Edit::Nothing(format!(
@@ -94,13 +122,42 @@ pub(crate) async fn breakout(
             format!("{} has no local breakout", entry.name)
         } else {
             let list: config::VlanSet = entry.breakout.keys().copied().collect();
+            let checks = checks_said(&entry.breakout, &vlans, tuned);
             format!(
-                "{} breaks out VLANs {list} to the internet through its own uplink",
+                "{} breaks out VLANs {list} to the internet through its own uplink{checks}",
                 entry.name
             )
         }))
     })
     .await
+}
+
+/// What `wanderlan breakout` says of the breakout checks of a site after a
+/// change: the VLANs whose new connections it tests, and those of `vlans`
+/// where it stays off though its settings were given (`tuned`).
+fn checks_said(breakouts: &config::Breakouts, vlans: &config::VlanSet, tuned: bool) -> String {
+    let checked: config::VlanSet = breakouts
+        .iter()
+        .filter(|(_, b)| b.check.on())
+        .map(|(vid, _)| *vid)
+        .collect();
+    let mut said = if checked.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; the breakout check tests the new connections of VLANs {checked} against the firewall of its server"
+        )
+    };
+    let idle: config::VlanSet = vlans
+        .iter()
+        .filter(|vid| breakouts.get(vid).is_some_and(|b| !b.check.on()))
+        .collect();
+    if tuned && !idle.is_empty() {
+        said.push_str(&format!(
+            " (the breakout check of VLANs {idle} is off: --check firewall, behind or destination turns it on)"
+        ));
+    }
+    said
 }
 
 /// `wanderlan upnp`.
@@ -252,13 +309,28 @@ pub(crate) fn print_breakouts(st: &Status) {
             println!("    fast path: {fastpath}");
         }
         if let Some(upnp) = &b.upnp {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            for line in crate::tui::format::upnp_lines(upnp, now) {
+            for line in crate::tui::format::upnp_lines(upnp, now()) {
                 println!("    {line}");
             }
         }
+        print_check(b.check.as_ref(), "    ");
+    }
+}
+
+/// Seconds since the epoch.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The breakout check of a breakout, where it is on: its setting, why it
+/// pauses, its counters, the connections it cut lately, and where tests got
+/// no answer the advice to reject.
+fn print_check(check: Option<&api::BreakoutCheckStatus>, indent: &str) {
+    let Some(check) = check else { return };
+    for line in crate::tui::format::check_lines(check, now()) {
+        println!("{indent}{line}");
     }
 }
 
@@ -295,6 +367,7 @@ fn print_client_breakouts(st: &Status) {
             if let Some(why) = &b.blocked {
                 println!("      WARNING: {why}");
             }
+            print_check(b.check.as_ref(), "      ");
         }
     }
 }

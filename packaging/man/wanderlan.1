@@ -449,7 +449,7 @@ VLANs, e.g. 50,60\-70, or "none".
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan breakout"
 .SY "wanderlan breakout"
-[\fISITE\fR] [\fIVLANS\fR] [\fBon\fR|\fBoff\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-except\fR\ \fIEXCEPT\fR] [\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-json\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+[\fISITE\fR] [\fIVLANS\fR] [\fBon\fR|\fBoff\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-except\fR\ \fIEXCEPT\fR] [\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-check\fR\ \fICHECK\fR] [\fB\-\-check\-silent\fR\ \fBblock\fR|\fBallow\fR] [\fB\-\-check\-remember\fR\ \fISECONDS\fR] [\fB\-\-check\-wait\fR\ \fIMS\fR] [\fB\-\-json\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
 The local internet breakout of VLANs of a client: their public IPv4 and IPv6 destinations leave through that site's own uplink (masqueraded) instead of the tunnel to its server; private destinations and the exceptions still go through the tunnel. "off": all through the tunnel again. A server breaks out nothing (the gateways are there). Without arguments: the breakouts of this site.
@@ -476,6 +476,21 @@ Whether the devices of the VLANs may open ports on the uplink themselves, so the
 .TP
 \fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR
 With UPnP: NAT\-PMP too ("on", the default) or UPnP alone ("off"; NAT\-PMP takes the sender address on trust, UDP: one device can open a port to another).
+.TP
+\fB\-\-check\fR\ \fICHECK\fR
+The breakout check: every new connection of the breakout passes at once, a test packet of the same device to the same destination goes through the tunnel and the firewall of the server site, and what that firewall refuses is cut. Where the test ends: "firewall" (TTL 1, at the gateway; only for pfSense and OPNsense, whose rules come before the TTL), "behind" (TTL 2, at the router behind it; any firewall), "destination" (a real attempt, the destination sees it) or "off" (the default).
+.IP
+Set the firewall's Block rules to Reject: then it answers what it refuses, and wanderlan sees a refusal at once and unambiguously.
+One of \fBfirewall\fR, \fBbehind\fR, \fBdestination\fR, \fBoff\fR.
+.TP
+\fB\-\-check\-silent\fR\ \fBblock\fR|\fBallow\fR
+What a test without an answer means: "block" (refused, as a Block rule drops silently; the default) or "allow" (only an answer that refuses cuts).
+.TP
+\fB\-\-check\-remember\fR\ \fISECONDS\fR
+How long a verdict holds for new connections of the same device to the same destination and port, 1 to 86400 seconds (default 60).
+.TP
+\fB\-\-check\-wait\fR\ \fIMS\fR
+How long a test waits for an answer, 100 to 10000 milliseconds (default 1000).
 .TP
 \fB\-\-json\fR
 Print the breakouts of this site as JSON (without arguments).
@@ -1177,6 +1192,18 @@ The devices of the VLAN may open ports on the uplink themselves (UPnP and NAT\-P
 .TP
 \fBnatpmp\fR = \fIboolean\fR
 With \fBupnp\fR: NAT\-PMP too, or UPnP alone (\fBfalse\fR; NAT\-PMP takes the sender address on trust, so one device can open a port to another). Default: \fBtrue\fR.
+.TP
+\fBcheck\fR = \fI"firewall", "behind", "destination" or "off"\fR
+The breakout check: every new connection of the breakout passes at once, a test packet of the same device to the same destination goes through the tunnel and the firewall of the server site, and what that firewall refuses is cut. Where the test ends: \fB"firewall"\fR (TTL 1, at the gateway; right only for pfSense and OPNsense, which filter before they look at the TTL), \fB"behind"\fR (TTL 2, at the router behind it; any firewall), \fB"destination"\fR (a real attempt without payload, closed again; the destination sees it), \fB"off"\fR; \fB"on"\fR is \fB"firewall"\fR. Set the Block rules of the firewall to Reject, so a refusal is seen at once. Older sites do not read a network with it: update all sites first. Default: \fB"off"\fR.
+.TP
+\fBcheck_silent\fR = \fI"block" or "allow"\fR
+What a test of the breakout check without an answer within \fBcheck_wait\fR means: \fB"block"\fR refused (a Block rule drops silently), \fB"allow"\fR passed (only an answer that refuses cuts). Default: \fB"block"\fR.
+.TP
+\fBcheck_remember\fR = \fIinteger, 1 to 86400 (seconds)\fR
+How long a verdict of the breakout check holds for new connections of the same device, protocol, destination and port. Default: \fB60\fR.
+.TP
+\fBcheck_wait\fR = \fIinteger, 100 to 10000 (milliseconds)\fR
+How long a test of the breakout check waits for an answer. Default: \fB1000\fR.
 .SS "network.toml: forward = [ { \[u2026] } ]"
 A port forward of a client: a port of its uplink leads to a device of one of its VLANs, as a router at home does it (also without a local breakout), e.g. \fB{ name = "camera", vlan = 30, proto = "tcp", port = 443, to = "10.30.0.5:8443" }\fR.
 .TP

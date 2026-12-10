@@ -254,6 +254,45 @@ meaning = """
 With `upnp`: NAT-PMP too, or UPnP alone (`false`; NAT-PMP takes the sender \
 address on trust, so one device can open a port to another)."""
 
+[[table.key]]
+key = "check"
+type = "\"firewall\", \"behind\", \"destination\" or \"off\""
+default = "\"off\""
+meaning = """
+The breakout check: every new connection of the breakout passes at once, a \
+test packet of the same device to the same destination goes through the \
+tunnel and the firewall of the server site, and what that firewall refuses \
+is cut. Where the test ends: `"firewall"` (TTL 1, at the gateway; right \
+only for pfSense and OPNsense, which filter before they look at the TTL), \
+`"behind"` (TTL 2, at the router behind it; any firewall), \
+`"destination"` (a real attempt without payload, closed again; the \
+destination sees it), `"off"`; `"on"` is `"firewall"`. Set the Block rules \
+of the firewall to Reject, so a refusal is seen at once. Older sites do \
+not read a network with it: update all sites first."""
+
+[[table.key]]
+key = "check_silent"
+type = "\"block\" or \"allow\""
+default = "\"block\""
+meaning = """
+What a test of the breakout check without an answer within `check_wait` \
+means: `"block"` refused (a Block rule drops silently), `"allow"` passed \
+(only an answer that refuses cuts)."""
+
+[[table.key]]
+key = "check_remember"
+type = "integer, 1 to 86400 (seconds)"
+default = "60"
+meaning = """
+How long a verdict of the breakout check holds for new connections of the \
+same device, protocol, destination and port."""
+
+[[table.key]]
+key = "check_wait"
+type = "integer, 100 to 10000 (milliseconds)"
+default = "1000"
+meaning = "How long a test of the breakout check waits for an answer."
+
 [[table]]
 file = "network.toml"
 path = "site.forward"

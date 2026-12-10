@@ -211,6 +211,75 @@ pub fn routers6(routers: &[wanderlan_core::api::Router6]) -> String {
     format!("IPv6 routers: {}", list.join(", "))
 }
 
+/// Why the firewall of the server site should reject rather than block,
+/// for the breakout check.
+pub const CHECK_REJECT_HINT: &str = "Set the firewall's Block rules to Reject: \
+    Reject answers what it refuses (TCP reset, ICMP unreachable), so wanderlan sees a \
+    refusal at once and unambiguously; Block drops silently, and no answer can also be \
+    a lost packet or a router that limits its answers";
+
+/// [`CHECK_REJECT_HINT`] in one line.
+pub const CHECK_REJECT_TIP: &str =
+    "Tip: switch the Block rules to Reject: refusals show at once and unambiguously";
+
+/// Which way of the breakout check suits which firewall.
+pub const CHECK_MODE_HINT: &str = "firewall (TTL 1) is right only for pfSense/OPNsense; for Linux firewalls use behind or destination";
+
+/// The breakout check as set: `firewall: no answer in 1000 ms is refused,
+/// verdicts hold 60 s`.
+pub fn check_setting(mode: &str, silent: &str, remember_secs: u32, wait_ms: u32) -> String {
+    if mode == "off" {
+        return "off".into();
+    }
+    let silent = if silent == "allow" {
+        "passes"
+    } else {
+        "is refused"
+    };
+    format!("{mode}: no answer in {wait_ms} ms {silent}, verdicts hold {remember_secs} s")
+}
+
+/// The counters of a breakout check: `40 tested (35 passed, 3 refused, 2
+/// without an answer), 1 untested, 3 cut`.
+pub fn check_counters(c: &wanderlan_core::api::BreakoutCheckStatus) -> String {
+    format!(
+        "{} tested ({} passed, {} refused, {} without an answer), {} untested, {} cut",
+        c.checked, c.passed, c.refused, c.unanswered, c.unchecked, c.cut
+    )
+}
+
+/// A connection the breakout check cut (`now`: seconds since the epoch):
+/// `cut 2m ago: 10.20.0.5 → tcp 203.0.113.5:25 (tcp reset)`.
+pub fn check_cut(f: &wanderlan_core::api::CheckedFlow, now: u64) -> String {
+    format!(
+        "cut {} ago: {} → {} {} ({})",
+        age(now.saturating_sub(f.at)),
+        f.device,
+        f.proto,
+        f.destination,
+        f.answer
+    )
+}
+
+/// The breakout check of a breakout as lines (`now`: seconds since the
+/// epoch): the setting, why it pauses, the counters, the connections it
+/// cut lately, and where tests got no answer, the advice to reject.
+pub fn check_lines(c: &wanderlan_core::api::BreakoutCheckStatus, now: u64) -> Vec<String> {
+    let mut out = vec![format!(
+        "breakout check {}",
+        check_setting(&c.mode, &c.silent, c.remember_secs, c.wait_ms)
+    )];
+    if let Some(why) = &c.paused {
+        out.push(format!("  paused: {why} (new connections pass untested)"));
+    }
+    out.push(format!("  {}", check_counters(c)));
+    out.extend(c.recent.iter().map(|f| format!("  {}", check_cut(f, now))));
+    if c.unanswered > 0 {
+        out.push(format!("  {CHECK_REJECT_HINT}"));
+    }
+    out
+}
+
 /// A VLAN ID as written: `native` for the untagged traffic, else the
 /// number.
 pub fn vlan_id(vid: u16) -> String {
