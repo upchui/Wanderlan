@@ -44,8 +44,10 @@ UBUNTU=https://ports.ubuntu.com/ubuntu-ports
 # sockets in TIME_WAIT; ifb: the device of the hold.)
 MODULES=(veth sch_ingress cls_bpf 8021q bridge vxlan tun wireguard sch_fq sch_cake
   inet_diag tcp_diag mptcp_diag ifb)
-# (All of the tests take some 9 minutes in the emulation of 6.12 on.)
-TIMEOUT=${PI_KERNEL_TIMEOUT:-1200}
+# (All of the tests took 30 minutes in the emulation of Ubuntu's 6.8; the
+# two that load every program of hookgen.rs and the two of the
+# resequencing alone 13 minutes on 6.18 and 20 on 6.6.)
+TIMEOUT=${PI_KERNEL_TIMEOUT:-3000}
 CMDLINE=${PI_KERNEL_CMDLINE:-}
 FILTER=${PI_KERNEL_FILTER:-::in_kernel::}
 WORK=$(mktemp -d)
