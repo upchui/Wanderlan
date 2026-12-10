@@ -2,10 +2,10 @@ name: Publish
 
 # Every push to main whose CI run is green goes into the APT repository on
 # GitHub Pages (suite stable) with the version CI built, e.g. 1.3.2 (the
-# package is named like the version); then its head commit is tagged
-# apt/<version>, which scripts/version.sh counts on from (the commits after
-# it are the next version), and the installation from the repository is
-# tested. A push is one version, however many commits it brings.
+# package is named like the version). Its head commit is tagged
+# apt/<version> first, which scripts/version.sh counts on from (the commits
+# after it are the next version); then the installation from the
+# repository is tested. A push is one version, however many commits it brings.
 # Nothing to do by hand: pushing to main is enough.
 on:
   workflow_run:
@@ -61,27 +61,23 @@ jobs:
           echo "deb_version=$deb_version" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "### wanderlan $deb_version ($commit)" >> "$GITHUB_STEP_SUMMARY"
-      # Two pushes close together can have the same version: CI counts it
-      # when its run starts, and the second came while the first was being
-      # published (its tag not set yet). The second is refused here; the
-      # next push gets the next number. The same commit again (this
-      # workflow run again) passes.
-      - name: The version is no other commit's
+      # The number first: a push that came while the one before was being
+      # published counted the same one (CI counts it when its run starts),
+      # and it is refused here before anything is published; the next push
+      # gets the next number. The same commit again (this workflow run
+      # again) passes. A number tagged whose publication then fails is a
+      # gap: the next push counts on from it, a run again publishes it.
+      - name: Tag the commit apt/${{ steps.v.outputs.deb_version }}
         env:
           DEB_VERSION: ${{ steps.v.outputs.deb_version }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: scripts/apt-tag.sh check "$DEB_VERSION" "$HEAD_SHA"
+        run: scripts/apt-tag.sh push "$DEB_VERSION" "$HEAD_SHA"
       - uses: ./.github/actions/apt-publish
         with:
           dist: dist
           message: "APT repository: wanderlan ${{ steps.v.outputs.deb_version }} (${{ steps.v.outputs.commit }})"
           signing-key: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.APT_GPG_PASSPHRASE }}
-      - name: Tag the published commit apt/${{ steps.v.outputs.deb_version }}
-        env:
-          DEB_VERSION: ${{ steps.v.outputs.deb_version }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: scripts/apt-tag.sh push "$DEB_VERSION" "$HEAD_SHA"
 
   verify:
     name: verify

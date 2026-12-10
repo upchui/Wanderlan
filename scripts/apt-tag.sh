@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The tag apt/<version> of a published push (publish.yml): its head commit
-# is the version the APT repository has under that number, and
-# scripts/version.sh counts on from it.
+# The tag apt/<version> of a push to main (publish.yml sets it before it
+# publishes): its head commit is the version the APT repository gets under
+# that number, and scripts/version.sh counts on from it.
 #   check <version> <commit>  fails where origin has apt/<version> on
 #       another commit: two pushes close together whose CI runs counted the
 #       same number (the later one started while the earlier one was being
@@ -67,5 +67,5 @@ for attempt in 1 2 3; do
   sleep $((attempt * 5))
   there=$(at_origin)
 done
-echo "::error::could not push the tag apt/$version; run the publication again: it keeps the published packages and sets the tag" >&2
+echo "::error::could not push the tag apt/$version; nothing was published. Run the publication again (it needs contents: write and no rule that protects the tags apt/*)" >&2
 exit 1

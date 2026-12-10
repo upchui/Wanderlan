@@ -7,9 +7,9 @@ clippy, tests, packages for amd64 and arm64 with a smoke test, integration
 tests, systemd test) is published by `publish.yml`:
 
 * as one version, however many commits the push brings
-  (`scripts/version.sh`). Once the packages are in the repository,
-  `publish.yml` tags the head commit of the push `apt/<version>`, and the
-  commits after it share the next number until a push of them is
+  (`scripts/version.sh`). Before it publishes the packages, `publish.yml`
+  tags the head commit of the push `apt/<version>`, and the commits after
+  it share the next number until a push of them is
   published: after `apt/1.3.4` every commit is 1.3.5, and the next push is
   published as 1.3.5. Major and minor come from `Cargo.toml`; where no
   commit of that major.minor is tagged yet, the version is the one in
@@ -34,17 +34,21 @@ push that comes while the one before is being published (its CI is
 through, its tag not set yet) counts the same number: `publish.yml`
 refuses it (`apt/<version>` is on another commit) and publishes nothing,
 and the next push to `main` gets the next number and brings its commits
-along. Never move or delete a tag `apt/*`: every later version counts on
-from it.
+along. A number whose tag is set but whose publication then fails is a
+gap; running the publication again publishes it. Where the tag cannot be
+pushed (a rule that protects tags), nothing is published. Never move or
+delete a tag `apt/*`: every later version counts on from it.
 
 The systemd test updates from the previous version and downgrades back to
 it. CI builds the commit `main` pointed to before the push (on a pull
 request its base); where that is not lower than the version under test
 (its publication still under way or refused, a new branch, a run by hand),
-the newest published commit with a lower version (`scripts/previous.sh`).
-Locally `scripts/systemd-test.sh` takes the newest published commit before
-the checked-out one, else `origin/main`, else a fixed old commit; `PREV_REF`
-names another.
+the newest published commit with a lower version, else the commit before,
+else `origin/main`, else the last commit of the major.minor before, which
+needs no tag (`scripts/previous.sh`). Locally `scripts/systemd-test.sh`
+takes the newest published commit before the checked-out one, else
+`origin/main`, else the last commit of the major.minor before, else a
+fixed old commit; `PREV_REF` names another.
 
 A tag `v<version>` on a published commit, the one tagged `apt/<version>`
 (e.g. `v1.3.4` beside `apt/1.3.4`), additionally makes `release.yml`

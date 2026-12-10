@@ -352,8 +352,8 @@ connections the relay split.
 
 - A push to `main` that CI publishes is one version, however many
   commits it brings: `publish.yml` tags its head commit `apt/<version>`
-  once the packages are in the APT repository, and the commits after it
-  share the next number until a push of them is published
+  before it puts the packages into the APT repository, and the commits
+  after it share the next number until a push of them is published
   (`scripts/version.sh`). Major and minor come from `Cargo.toml`; the
   first push with 1.3.0 there is 1.3.0, the next 1.3.1. `wanderlan
   --version` and the status still name the commit beside the number.

@@ -7,14 +7,14 @@
 #   PREV_REF  the commit of the previous version; built from `git archive`,
 #             the working tree stays as it is. Default: the newest published
 #             commit before this one with a lower version (tag apt/*, see
-#             scripts/version.sh), else origin/main, else 358b5a2
-#             (scripts/previous.sh)
+#             scripts/version.sh), else origin/main, else the last commit
+#             of the major.minor before, else 358b5a2 (scripts/previous.sh)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(scripts/version.sh)
 commit=$(scripts/version.sh --commit)
 if [ -z "${PREV_REF:-}" ]; then
-  PREV_REF=$(scripts/previous.sh "$version" published origin/main 358b5a2)
+  PREV_REF=$(scripts/previous.sh "$version" published origin/main line-before 358b5a2)
 fi
 prev_version=$(scripts/version.sh --ref "$PREV_REF")
 prev_commit=$(scripts/version.sh --ref "$PREV_REF" --commit)

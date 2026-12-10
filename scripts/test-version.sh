@@ -147,6 +147,12 @@ previous() { scripts/previous.sh "$@" 2>/dev/null; }
 [ "$(previous 1.1.6 no-such-commit HEAD~1)" = "$(git rev-parse HEAD~1)" ] || fail "previous: an unknown commit is skipped"
 [ "$(previous 1.0.11 published)" = "$(git rev-parse apt/1.0.10)" ] || fail "previous: published, by number"
 ! previous 0.2.0 published "$first" >/dev/null || fail "previous: nothing lower"
+# line-before: the last commit of the line before, with no tag needed (the
+# first pushes of 1.1 before one of them is published).
+[ "$(previous 1.1.6 line-before)" = "$(git rev-parse apt/1.0.12)" ] || fail "previous: line-before"
+[ "$(previous 1.1.0 HEAD HEAD~1 line-before)" = "$(git rev-parse apt/1.0.12)" ] \
+  || fail "previous: line-before where no candidate before it is lower"
+
 
 # apt-tag.sh against a bare origin: a number is published once.
 git init -q --bare "$work/origin.git"

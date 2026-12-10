@@ -113,7 +113,8 @@ jobs:
   # unless that publication is still under way or was refused), on a pull
   # request its base; where that is not lower than this run's version (or
   # there is none: a new branch, a run by hand), the newest published
-  # commit (tag apt/*) with a lower one, else the commit before, else main
+  # commit (tag apt/*) with a lower one, else the commit before, else main,
+  # else the last commit of the major.minor before, which needs no tag
   # (scripts/previous.sh).
   previous:
     name: previous version (update and downgrade)
@@ -135,7 +136,7 @@ jobs:
             git fetch --quiet --no-tags origin "$BEFORE" \
               || echo "::warning::cannot fetch $BEFORE, the commit before this push"
           fi
-          ref=$(scripts/previous.sh "$VERSION" "$BEFORE" published HEAD~1 origin/main)
+          ref=$(scripts/previous.sh "$VERSION" "$BEFORE" published HEAD~1 origin/main line-before)
           version=$(scripts/version.sh --ref "$ref")
           commit=$(scripts/version.sh --ref "$ref" --commit)
           mkdir -p "$RUNNER_TEMP/previous"
