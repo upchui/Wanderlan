@@ -18,19 +18,35 @@ check "the network travels with the signatures (site1 has the one of site3's por
 
 begin "Signatures: a server with a manipulated network text is refused"
 
+# servers86: the network of each server, "<site> <fingerprint> <pending>".
+servers86() {
+  local s
+  for s in site1 site2 site3 site4; do
+    echo "$s $(jqs "$s" '"\(.fingerprint) \(.pending)"')"
+  done
+}
+# agree86: "one network" where the servers have one, nothing pending at
+# any of them; else what each has.
+agree86() {
+  local out
+  out=$(servers86)
+  if [ "$(awk '{print $2, $3}' <<<"$out" | sort -u)" = "$(awk 'NR == 1 {print $2, "null"}' <<<"$out")" ]; then
+    echo "one network"
+  else
+    tr '\n' ';' <<<"$out"
+  fi
+}
+
 # (Read before: `jqs` in a pipe would eat the lines of the next command.)
 id5=$(jqs site5 .site_id)
 # Every server has the same network first: the manipulated one must be
 # newer than what each of them has. Confirmed too: the status shows a
 # change while it waits, the files only once it is confirmed, and those of
 # site3 are copied below (an older network there, in which site4 was not
-# yet a server, would not answer site4's probes).
-wait_eq 60 "site1 has no change waiting" null jqs site1 .pending
+# yet a server, would not answer site4's probes). The last change of the
+# case before was site2's: site1 may still be on its way to it.
+wait_eq 120 "site1 to site4 have one network, confirmed" "one network" agree86
 fp=$(jqs site1 .fingerprint)
-for s in site2 site3 site4; do
-  wait_eq 60 "$s has the network of site1, confirmed" "$fp null" \
-    jqs "$s" '"\(.fingerprint) \(.pending)"'
-done
 rev3=$(jqs site3 .revision)
 # A key no box holds (the bytes 1 to 32).
 fake="AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="

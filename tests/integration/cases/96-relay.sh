@@ -89,8 +89,12 @@ xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs" x natc1 "wanderlan status --json"
 wait_for 30 "site2: the daemon runs" x site2 "wanderlan status --json"
 for s in natc1 site2; do
-  check "$s: the relay is on without a variable (it passed its checks)" \
-    x "$s" "grep -q 'Lane relay: on: ' /var/log/wanderland.log"
+  if x "$s" "grep -q 'Lane relay: on: ' /var/log/wanderland.log"; then
+    pass "$s: the relay is on without a variable (it passed its checks)"
+  else
+    # (The last start's reason: the log keeps those of the starts before.)
+    fail "$s: the relay is on without a variable (it passed its checks): $(x "$s" "grep -o 'Lane relay: off.*' /var/log/wanderland.log | tail -n 1 | grep . || echo 'the log says neither on nor off'")"
+  fi
 done
 xq natc1 "wanderlan reset --yes"
 known=$(jqs site2 '[.sites[] | select(.name == "natc1")] | length')
@@ -470,7 +474,7 @@ wait_for 60 "natc1: its tunnel to site2 is up again" x natc1 "test -n \"\$(tun s
 check "natc1: the relay did not start" \
   test "$(relay_log96 natc1 'Lane relay: on: ')" = "$started"
 check "natc1: its log says why (no namespace)" \
-  x natc1 "grep -q \"Lane relay: off on this box: the relay's network namespace cannot be made\" /var/log/wanderland.log"
+  x natc1 "grep 'Lane relay: o[nf]' /var/log/wanderland.log | tail -n 1 | grep -q \"Lane relay: off on this box: the relay's network namespace cannot be made\""
 check "natc1: its status says it, with why, in the tunnel to site2" \
   test "$(relay_st96 natc1 site2 '"\(.on) \(.why | contains("namespace"))"')" = "false true"
 wait_eq 60 "natc1 and site2 agree on one lane (natc1 runs no relay)" 1 \

@@ -66,8 +66,11 @@ services:
     <<: *common
     hostname: natc1
     # The lane relay (case 96) makes its network namespace: a daemon started
-    # with every capability (xp) may, the others still may not.
-    security_opt: [seccomp=unconfined]
+    # with every capability (xp) may, the others still may not. Its thread
+    # mounts a proc of its own there (/proc/sys is read-only here), which
+    # Docker's AppArmor profile forbids (docker exec --privileged keeps it,
+    # where the host has AppArmor, as GitHub's Ubuntu runners).
+    security_opt: [seccomp=unconfined, apparmor=unconfined]
     environment:
       ROLE: site
       TRUNK_NET: "10.200.31."
@@ -179,7 +182,7 @@ services:
     <<: *common
     hostname: site2
     # As natc1 (the lane relay, case 96).
-    security_opt: [seccomp=unconfined]
+    security_opt: [seccomp=unconfined, apparmor=unconfined]
     environment:
       ROLE: site
       TRUNK_NET: "10.200.2."

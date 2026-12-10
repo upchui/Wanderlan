@@ -42,7 +42,8 @@ xq() { x "$@" >/dev/null 2>&1; }
 
 # Same as x, with every capability (a daemon it starts has them too: the
 # lane relay's namespace needs CAP_SYS_ADMIN, which the unit grants; the
-# container's seccomp filter must let it, see natc1 and site2 in compose.yml).
+# container's seccomp filter and AppArmor profile must let it, see natc1 and
+# site2 in compose.yml).
 xp() {
   local svc="$1"
   shift
