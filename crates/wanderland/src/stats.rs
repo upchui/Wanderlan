@@ -126,16 +126,54 @@ fn vlan_rates(
         .collect()
 }
 
-/// Starts the sampler.
+/// What the lane relay moved for each tunnel as sampled last: per device,
+/// out and back (bytes since the start).
+type RelaySample = BTreeMap<String, (u64, u64)>;
+
+/// Adds what the lane relay moved for each tunnel between two samples
+/// `secs` apart to the rates of its device (receive: what came back from
+/// the peer, transmit: what went out to it): a connection the relay
+/// splits does not pass the device's counters (those of the bridge per
+/// VLAN count it: no addition there). A tunnel the sample before lacks
+/// adds nothing yet (its bytes since the start are no rate).
+fn add_relay(
+    rates: &mut BTreeMap<String, (u64, u64)>,
+    before: &RelaySample,
+    now: &RelaySample,
+    secs: f64,
+) {
+    for (key, (out, back)) in now {
+        let Some((out_before, back_before)) = before.get(key) else {
+            continue;
+        };
+        let e = rates.entry(key.clone()).or_default();
+        e.0 = e.0.saturating_add(rate(*back, *back_before, secs));
+        e.1 = e.1.saturating_add(rate(*out, *out_before, secs));
+    }
+}
+
+/// The relay's bytes per device.
+fn relay_sample(tunnels: &[crate::relay::TunnelBytes]) -> RelaySample {
+    tunnels
+        .iter()
+        .map(|t| (t.device.clone(), (t.out, t.back)))
+        .collect()
+}
+
+/// Starts the sampler. `relay` tells what the lane relay moved for each
+/// tunnel ([`crate::relay::Relay::tunnel_bytes`]): the traffic of a
+/// tunnel counts it beside that of its device.
 pub fn spawn(
     sys: LinuxSystem,
     rates: Rates,
     vlans: VlanRates,
     history: crate::history::SharedHistory,
+    relay: impl Fn() -> Vec<crate::relay::TunnelBytes> + Send + 'static,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut last: BTreeMap<String, (Instant, u64, u64)> = BTreeMap::new();
         let mut last_vlans: Option<(Instant, VlanSample)> = None;
+        let mut last_relay: Option<(Instant, RelaySample)> = None;
         let mut ticker = tokio::time::interval(INTERVAL);
         // After a stall, no burst of ticks with tiny intervals (noisy rates).
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -158,6 +196,12 @@ pub fn spawn(
                 next.insert(name, (now, rx_bytes, tx_bytes));
             }
             last = next;
+            let relayed = relay_sample(&relay());
+            if let Some((then, before)) = &last_relay {
+                let secs = now.duration_since(*then).as_secs_f64();
+                add_relay(&mut out, before, &relayed, secs);
+            }
+            last_relay = Some((now, relayed));
             if let Ok(mut h) = history.write() {
                 h.record(crate::history::now_ms(), &out);
             }
@@ -223,6 +267,26 @@ vx-buero: 98765432 70000 0 3 0 0 0 12 4321 50 0 0 0 0 0 0
                 ("vx-buero".to_string(), 98_765_432, 4321),
             ]
         );
+    }
+
+    #[test]
+    fn what_the_relay_moved_counts_to_the_tunnel() {
+        let tunnel = |out, back| crate::relay::TunnelBytes {
+            device: "vx-office".into(),
+            out,
+            back,
+        };
+        let before = relay_sample(&[tunnel(1_000, 500)]);
+        let now = relay_sample(&[tunnel(251_000, 125_500)]);
+        // The device itself carried 1 Mbit/s each way meanwhile.
+        let mut rates = BTreeMap::from([("vx-office".to_string(), (1_000_000, 1_000_000))]);
+        add_relay(&mut rates, &before, &now, 2.0);
+        assert_eq!(rates["vx-office"], (1_500_000, 2_000_000));
+        // A tunnel new to the relay (or back): its bytes since the start
+        // are no rate.
+        let mut rates = BTreeMap::new();
+        add_relay(&mut rates, &BTreeMap::new(), &now, 2.0);
+        assert!(rates.is_empty());
     }
 
     #[test]

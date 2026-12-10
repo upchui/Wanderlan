@@ -12,12 +12,8 @@ use wanderlan_core::api::{PeerStatus, Status};
 const MIN_GAP: Duration = Duration::from_millis(500);
 
 /// The bytes received and sent of each lane of one peer (lane 0 the
-/// network's own device), as one status had them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Sample {
-    at: Option<Instant>,
-    bytes: BTreeMap<u8, (u64, u64)>,
-}
+/// network's own device), each with when it was read.
+type Sample = BTreeMap<u8, (Instant, u64, u64)>;
 
 /// The rates of the lanes of every peer, by the statuses so far.
 #[derive(Debug, Clone, Default)]
@@ -59,8 +55,14 @@ fn rate(new: u64, old: u64, secs: f64) -> Option<u64> {
 }
 
 impl LaneRates {
-    /// Takes the counters of `status`, read at `at`: the rates since the
-    /// status before, where that was at least [`MIN_GAP`] earlier.
+    /// Takes the counters of `status`, read at `at`: the rate of each lane
+    /// since it was read before, where that was at least [`MIN_GAP`]
+    /// earlier. A lane that reads 0 where it had more was not read this
+    /// time (the daemon says 0 where it cannot read a device or peer): its
+    /// reading before stays, and it has no rate now (taken as it is, the
+    /// next reading would be all its bytes in one go). One whose counters
+    /// went back otherwise is built anew: no rate, its reading counts from
+    /// now on.
     pub fn update(&mut self, status: &Status, at: Instant) {
         let mut seen = Vec::new();
         for peer in &status.peers {
@@ -70,28 +72,38 @@ impl LaneRates {
             }
             seen.push(peer.name.clone());
             let before = self.samples.entry(peer.name.clone()).or_default();
-            let gap = before.at.map(|t| at.saturating_duration_since(t));
-            if gap.is_some_and(|g| g < MIN_GAP) {
-                continue;
-            }
-            if let Some(gap) = gap {
+            let mut next = Sample::new();
+            for (lane, (rx, tx)) in bytes {
+                let key = (peer.name.clone(), lane);
+                let Some(&(then, old_rx, old_tx)) = before.get(&lane) else {
+                    next.insert(lane, (at, rx, tx));
+                    continue;
+                };
+                let gap = at.saturating_duration_since(then);
+                if gap < MIN_GAP {
+                    next.insert(lane, (then, old_rx, old_tx));
+                    continue;
+                }
+                if (rx, tx) == (0, 0) && (old_rx, old_tx) != (0, 0) {
+                    self.rates.remove(&key);
+                    next.insert(lane, (then, old_rx, old_tx));
+                    continue;
+                }
                 let secs = gap.as_secs_f64();
-                self.rates.retain(|(name, _), _| *name != peer.name);
-                for (lane, (rx, tx)) in &bytes {
-                    let Some((old_rx, old_tx)) = before.bytes.get(lane) else {
-                        continue;
-                    };
-                    if let (Some(rx), Some(tx)) =
-                        (rate(*rx, *old_rx, secs), rate(*tx, *old_tx, secs))
-                    {
-                        self.rates.insert((peer.name.clone(), *lane), (rx, tx));
+                match (rate(rx, old_rx, secs), rate(tx, old_tx, secs)) {
+                    (Some(r), Some(t)) => {
+                        self.rates.insert(key, (r, t));
+                    }
+                    _ => {
+                        self.rates.remove(&key);
                     }
                 }
+                next.insert(lane, (at, rx, tx));
             }
-            *before = Sample {
-                at: Some(at),
-                bytes,
-            };
+            // Lanes gone.
+            self.rates
+                .retain(|(name, lane), _| *name != peer.name || next.contains_key(lane));
+            *before = next;
         }
         // Peers gone, or without lanes now.
         self.samples.retain(|name, _| seen.contains(name));
@@ -151,16 +163,33 @@ mod tests {
             t0 + Duration::from_millis(1100),
         );
         assert_eq!(rates.get(&office, 0), Some((1_000_000, 2_000_000)));
-        // A lane built anew (its counters start again): no rate for it,
-        // the other lanes go on.
+        // A lane built anew (its counters start again, below where they
+        // were): no rate for it, the other lanes go on.
         rates.update(
-            &status((1000 + 250_000, 2000 + 250_000), (0, 0)),
+            &status((1000 + 250_000, 2000 + 250_000), (100, 0)),
             t0 + Duration::from_secs(2),
         );
         assert_eq!(rates.get(&office, 0), Some((1_000_000, 0)));
         assert_eq!(rates.get(&office, 1), None);
+        // A lane not read once (0): no rate then, nor a burst after (its
+        // bytes over the two seconds since it was read).
+        rates.update(
+            &status((1000 + 375_000, 2000 + 250_000), (12_500, 0)),
+            t0 + Duration::from_secs(3),
+        );
+        rates.update(
+            &status((1000 + 500_000, 2000 + 250_000), (0, 0)),
+            t0 + Duration::from_secs(4),
+        );
+        assert_eq!(rates.get(&office, 1), None);
+        assert_eq!(rates.get(&office, 0), Some((1_000_000, 0)));
+        rates.update(
+            &status((1000 + 625_000, 2000 + 250_000), (37_500, 0)),
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(rates.get(&office, 1), Some((100_000, 0)));
         // Without lanes, nothing of the peer is kept.
-        rates.update(&crate::tui::fixtures::status(), t0 + Duration::from_secs(3));
+        rates.update(&crate::tui::fixtures::status(), t0 + Duration::from_secs(6));
         assert_eq!(rates.get(&office, 0), None);
     }
 }

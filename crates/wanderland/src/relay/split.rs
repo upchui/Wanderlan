@@ -162,6 +162,13 @@ pub struct Count {
     pub back: u64,
 }
 
+/// What the splits of each peer did since the start, beyond those that
+/// run.
+#[derive(Debug, Default)]
+struct Counted {
+    peers: BTreeMap<Ipv4Addr, Count>,
+}
+
 /// What the splits know of the network the relay serves.
 #[derive(Debug, Default)]
 struct View {
@@ -188,7 +195,9 @@ pub struct Splitter {
     view: Mutex<View>,
     splits: Mutex<HashMap<u64, Ctx>>,
     /// Per peer: the splits begun and failed, the bytes of those ended.
-    counted: Mutex<BTreeMap<Ipv4Addr, Count>>,
+    /// Locked before [`Self::splits`] where both are (an ended split
+    /// moves its bytes from the one to the other at once).
+    counted: Mutex<Counted>,
     accepts: Mutex<BTreeMap<(u32, u16), Accept>>,
     /// Per peer: its refusals in a row, and until when it takes no new
     /// splits.
@@ -445,9 +454,12 @@ impl Splitter {
         self.engine.stop();
     }
 
-    /// What the splits of `peer` did: those ended and those that run.
+    /// What the splits of `peer` did: those ended and those that run. (A
+    /// split that ends moves its bytes under the same locks: they never
+    /// drop out of the sum in between, nor count twice.)
     pub fn count(&self, peer: Ipv4Addr) -> Count {
-        let mut c = lock(&self.counted).get(&peer).copied().unwrap_or_default();
+        let counted = lock(&self.counted);
+        let mut c = counted.peers.get(&peer).copied().unwrap_or_default();
         for ctx in lock(&self.splits).values().filter(|c| c.peer == peer) {
             c.active += 1;
             c.out += ctx.counts.out.load(Ordering::Relaxed);
@@ -458,7 +470,7 @@ impl Splitter {
 
     /// Counts for `peer`.
     fn counted(&self, peer: Ipv4Addr, f: impl FnOnce(&mut Count)) {
-        f(lock(&self.counted).entry(peer).or_default());
+        f(lock(&self.counted).peers.entry(peer).or_default());
     }
 
     fn next_id(&self) -> u64 {
@@ -814,7 +826,10 @@ impl Splitter {
         debug!("Lane relay: {} begins", ctx.name());
         lock(&self.splits).insert(id, ctx);
         if let Err(job) = self.engine.add(job) {
-            if let Some(ctx) = lock(&self.splits).remove(&id) {
+            // (Not under the lock of the splits: the failure is counted,
+            // whose lock comes first.)
+            let ctx = lock(&self.splits).remove(&id);
+            if let Some(ctx) = ctx {
                 self.fail(&ctx, "no splice worker");
             }
             // (Closed with their SO_LINGER 0: resets.)
@@ -824,8 +839,16 @@ impl Splitter {
 
     /// The end of a split from the workers.
     fn ended(&self, end: End) {
-        let Some(ctx) = lock(&self.splits).remove(&end.id) else {
-            return;
+        // Its bytes go over to those ended at once (see `count`).
+        let ctx = {
+            let mut counted = lock(&self.counted);
+            let Some(ctx) = lock(&self.splits).remove(&end.id) else {
+                return;
+            };
+            let c = counted.peers.entry(ctx.peer).or_default();
+            c.out += end.out;
+            c.back += end.back;
+            ctx
         };
         let (up, down) = match ctx.side {
             Side::Device => (end.out, end.back),
@@ -856,13 +879,9 @@ impl Splitter {
             How::Stopped => "reset (the relay stopped)".to_string(),
             How::Dropped => "reset (its peer is no longer relayed with)".to_string(),
         };
-        self.counted(ctx.peer, |c| {
-            c.out += end.out;
-            c.back += end.back;
-            if matches!(end.how, How::Refused(_) | How::NoReply(_)) {
-                c.failed += 1;
-            }
-        });
+        if matches!(end.how, How::Refused(_) | How::NoReply(_)) {
+            self.counted(ctx.peer, |c| c.failed += 1);
+        }
         debug!(
             "Lane relay: {} {how}: {} to the server, {} to the device, {:.1} s",
             ctx.name(),

@@ -1308,6 +1308,18 @@ connections of the device and of the server are the namespace's TCP
 (measured best). `RUST_LOG=info,wanderland::relay=debug` logs each split
 with its bytes.
 
+**Its traffic counts to the tunnel.** What a split carries passes the
+tunnel's VXLAN device by, so its counters miss it; every 2 s the daemon
+adds what the splits of each tunnel moved since (their payload, both
+ways) to the rate of the tunnel: the rates of the status, the graphs
+and LOAD of the terminal UI and the history count it (not the TCP and
+IP headers of a split, a few per cent). The byte and packet counts of
+the tunnel stay the device's own; the relay's bytes are in its status
+(`lane relay: …`) and beside them in the peer details of the terminal
+UI. The rates per VLAN need no addition: a split's frames
+pass the bridge, whose counters per VLAN of the tunnel's port count
+them.
+
 **The legs.** A leg is an MPTCP connection between the inner addresses
 of the two boxes, inside WireGuard: opened to TCP 51824 over lane 1
 (`wlgx`). The MPTCP path manager of each box announces three signal

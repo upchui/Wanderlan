@@ -108,7 +108,7 @@ fn with<T>(f: impl FnOnce(&mut Record) -> T) -> T {
 
 /// The name of interface `index`, where there is one.
 #[allow(unsafe_code)]
-fn name_of(index: u32) -> Option<String> {
+pub fn name_of(index: u32) -> Option<String> {
     let mut buf = [0u8; libc::IF_NAMESIZE];
     // SAFETY: a buffer of IF_NAMESIZE bytes, as the call needs; it writes a
     // NUL-terminated name into it or returns NULL.

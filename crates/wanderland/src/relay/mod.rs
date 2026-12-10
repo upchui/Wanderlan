@@ -181,6 +181,17 @@ pub struct PeerInput {
     pub tunnel: Option<TunnelPorts>,
 }
 
+/// What the splits of one tunnel moved since the start
+/// ([`Relay::tunnel_bytes`]): from this box's LAN to the peer (`out`) and
+/// back (TCP payload).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelBytes {
+    /// The tunnel's VXLAN device.
+    pub device: String,
+    pub out: u64,
+    pub back: u64,
+}
+
 /// A tunnel with lanes on this box: its bridge, its VXLAN device (by
 /// index), the network VLANs it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,6 +558,42 @@ impl Relay {
             .view
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The bytes the splits of each tunnel of the network it serves moved
+    /// since the start, by the name of the tunnel's VXLAN device: a split
+    /// connection does not pass the device's own counters, so the traffic
+    /// of the tunnel counts them beside the device's ([`crate::stats`]).
+    /// (The bridge's counters per VLAN of the device's port see them: the
+    /// frames pass the bridge on their way to and from the port.)
+    pub fn tunnel_bytes(&self) -> Vec<TunnelBytes> {
+        let Some(splitter) = &self.inner.splitter else {
+            return Vec::new();
+        };
+        let peers: Vec<(Ipv4Addr, u32)> = {
+            let inputs = self.inputs();
+            let Some((input, _)) = inputs.claim.as_ref().and_then(|n| inputs.by_network.get(n))
+            else {
+                return Vec::new();
+            };
+            input
+                .peers
+                .iter()
+                .filter_map(|p| Some((p.inner, p.tunnel.as_ref()?.vx)))
+                .collect()
+        };
+        peers
+            .into_iter()
+            .filter_map(|(inner, vx)| {
+                let name = wanderlan_core::sys::clsact::name_of(vx)?;
+                let count = splitter.count(inner);
+                Some(TunnelBytes {
+                    device: name,
+                    out: count.out,
+                    back: count.back,
+                })
+            })
+            .collect()
     }
 
     /// The status of the relay for a tunnel to a peer of `network`

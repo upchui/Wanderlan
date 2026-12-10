@@ -330,6 +330,8 @@ fn peer_details_name_the_wireguard_port_of_an_encrypted_tunnel() {
         active: 1,
         splits: 7,
         warm: 2,
+        tx_bytes: 3_000_000,
+        rx_bytes: 250_000_000,
         lanes: vec![wanderlan_core::api::RelayLaneStatus {
             lane: 1,
             subflows: 2,
@@ -340,17 +342,26 @@ fn peer_details_name_the_wireguard_port_of_an_encrypted_tunnel() {
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     key(&mut app, KeyCode::Enter);
     // Between two servers both ends listen: their control and WireGuard
-    // ports, marked where the probes and the handshakes checked them, and
-    // what the tunnel does not need.
+    // ports, marked where the probes checked them (with one lane, a
+    // handshake tells nothing of one end's WireGuard port), and what the
+    // tunnel does not need.
     let office = render_size(&app, 130, 50);
     for line in [
         "│ Probes       to 10.8.0.2 UDP/TCP 51821 ",
-        "│ Open ports   at hq, this site: UDP+TCP 51821  UDP 51823 ✓ WireGuard   (a router in front forwards them, same numbers)",
-        "│              at office: UDP+TCP 51821 ✓  UDP 51823 ✓ WireGuard ",
-        "│              not needed: UDP 51822 (plain tunnels only), the ports after WireGuard's (on the boxes only)",
-        "│              the firewall of each box must let in what comes out of wlg* (nftables: iifname \"wlg*\" accept)",
+        "│ Open ports   at hq, this site: UDP+TCP 51821  UDP 51823 WireGuard   (a router in front forwards them, same numbers) ",
+        "│              at office: UDP+TCP 51821 ✓  UDP 51823 WireGuard ",
+        "│              not needed: UDP 51822 (plain tunnels only), 51824-51827 (inside the boxes) ",
+        "│              each box's firewall lets in what comes from wlg* (nftables: iifname \"wlg*\" accept) ",
         "│ Encryption   encrypted (WireGuard), handshake 12 s ago, endpoint 10.8.0.2:51823",
         "│ Lane relay   on, ready; 1 split now, 7 since the start;",
+    ] {
+        assert!(office.contains(line), "{line}\n{office}");
+    }
+    // Its rates count what the relay carried past the tunnel's device,
+    // whose counts it has beside them.
+    for line in [
+        ", and 250.0 MB by the lane relay",
+        ", and 3.0 MB by the lane relay",
     ] {
         assert!(office.contains(line), "{line}\n{office}");
     }
@@ -460,6 +471,11 @@ fn peer_details_show_the_lanes_in_a_table() {
     key(&mut app, KeyCode::Enter);
     let wide = render_size(&app, 160, 50);
     for line in [
+        // Between servers the lanes beyond 1 reach the lane server (office)
+        // at its WireGuard port: their handshakes check it; nothing tells
+        // of the lane client's.
+        "│ Open ports   at hq, this site: UDP+TCP 51821  UDP 51823 WireGuard, lane 1 ",
+        "│              at office: UDP+TCP 51821 ✓  UDP 51823 ✓ WireGuard, all 4 lanes ",
         "│ Encryption   encrypted (WireGuard, 3 of 4 lanes up)",
         "│ Lanes        4 lanes (not set here, the peer follows, lane relay at both ends), this site the lane client",
         "│              1    up    ",

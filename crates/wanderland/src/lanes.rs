@@ -117,11 +117,11 @@ impl Failure {
     pub fn reason(self) -> String {
         match self {
             Self::NoHandshake => format!(
-                "no lane got a WireGuard handshake within {} s while lane 0 runs (the path or the other end drops or changes the marked packets)",
+                "no lane got a WireGuard handshake within {} s while lane 1 runs (the path or the other end drops or changes the marked packets)",
                 FIRST_HANDSHAKE.as_secs()
             ),
             Self::Lane0Roams => format!(
-                "lane 0 moved {ROAMS} times within {} s (the path changes the reserved bytes of WireGuard's packets)",
+                "lane 1 moved {ROAMS} times within {} s (the path changes the reserved bytes of WireGuard's packets)",
                 ROAM_WINDOW.as_secs()
             ),
         }
@@ -155,7 +155,7 @@ impl LaneFailed {
             String::new()
         };
         format!(
-            "no WireGuard handshake within {} while lane 0 and another lane run{times}: it takes another port on the wire and waits {} there; the other lanes carry on",
+            "no WireGuard handshake within {} while lane 1 and another lane run{times}: it takes another port on the wire and waits {} there; the other lanes carry on",
             duration_text(self.waited),
             duration_text(self.retry)
         )

@@ -31,6 +31,22 @@ fn counters(t: &Traffic, rx: bool) -> String {
     )
 }
 
+/// What the lane relay carried from the peer (`rx`) or to it beside the
+/// tunnel's device (whose counts miss it; the rate counts it).
+fn relayed(peer: &PeerStatus, rx: bool) -> Span<'static> {
+    let bytes = peer
+        .relay
+        .as_ref()
+        .map_or(0, |r| if rx { r.rx_bytes } else { r.tx_bytes });
+    if bytes == 0 {
+        return Span::raw("");
+    }
+    Span::styled(
+        format!(", and {} by the lane relay", format::bytes(bytes)),
+        theme::dim(),
+    )
+}
+
 /// The round trip now and over the last probes (about 5 minutes), with
 /// the share of lost probes.
 fn rtt_line(peer: &PeerStatus) -> Line<'static> {
@@ -213,14 +229,19 @@ fn mark(m: Option<Mark>) -> Span<'static> {
 /// front with the same numbers: at the ends that listen (the server of a
 /// client tunnel, both ends between servers; a client only sends), the
 /// control port (UDP and TCP) and the WireGuard port of an encrypted
-/// tunnel (all its lanes arrive there on the wire), or the tunnel port of
-/// a plain one. Marked where known: ✓ the control port where the probes
-/// are answered (this site's own where a client of it comes to it), the
-/// WireGuard port where it shook hands; ✗ where not. An encrypted tunnel
-/// needs neither the tunnel port nor the ports after the WireGuard port
-/// (on the boxes only), but the firewall of each box must let in what
-/// comes out of WireGuard.
-fn ports_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
+/// tunnel, or the tunnel port of a plain one. The lanes beyond lane 1
+/// arrive on the wire at the WireGuard port of the lane server, so that
+/// end says "all lanes". Marked where known: ✓ the control port where the
+/// probes are answered (this site's own where a client of it comes to it);
+/// the WireGuard port of a client tunnel's server where it shook hands,
+/// with the lanes beyond 1 too where there are some; between servers, the
+/// lane server's where those lanes shook hands (lane 1 shakes hands where
+/// either end is reached, which says nothing of one end's port; with one
+/// lane, either is enough); ✗ where not, `…` while it waits. An encrypted
+/// tunnel needs neither the tunnel port nor the ports after the WireGuard
+/// port (on the boxes only), but the firewall of each box must let in what
+/// comes out of WireGuard. The long lines are wrapped to `width`.
+fn ports_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'static>> {
     let Some(running) = app.running.as_ref() else {
         return Vec::new();
     };
@@ -231,20 +252,35 @@ fn ports_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
         return Vec::new();
     };
     let listeners = network.wireguard_listeners(me, site.id);
+    let both = listeners.len() > 1;
     let wg = peer.wireguard.as_ref();
-    let lanes = wg
-        .and_then(|w| w.lanes.as_ref())
-        .map_or(1, |l| l.agreed.max(1));
-    let wg_mark = if peer.wireguard_problem().is_some() {
+    let problem = peer.wireguard_problem().is_some();
+    let lanes = wg.and_then(|w| w.lanes.as_ref()).filter(|l| l.agreed > 1);
+    // Lane 1's handshakes, and those of the lanes beyond it.
+    let wg_mark = if problem {
         Mark::Bad
     } else if wg.is_some_and(|w| w.handshake_secs.is_some() && !w.stuck()) {
         Mark::Ok
     } else {
         Mark::Waiting
     };
+    let lanes_mark = lanes.map(|l| {
+        if problem {
+            Mark::Bad
+        } else if l.lanes.iter().any(|x| {
+            (x.state == "up" && x.handshake_secs.is_some())
+                // A lane counts as failed only after another one beyond
+                // lane 1 shook hands at the lane server's port since.
+                || x.failed > 0
+        }) {
+            Mark::Ok
+        } else {
+            Mark::Waiting
+        }
+    });
     let reached = if peer.reachable { Mark::Ok } else { Mark::Bad };
-    let mut texts: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut forward_said = false;
+    let wide = |spans: &[Span<'static>]| spans.iter().map(Span::width).sum::<usize>();
+    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
     for end in [me, site.id] {
         let here = end == me;
         let name = if here {
@@ -260,7 +296,7 @@ fn ports_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
                     network.tunnel_port_of(end)
                 ));
             }
-            texts.push(vec![Span::styled(text, theme::dim())]);
+            lines.push(vec![Span::styled(text, theme::dim())]);
             continue;
         }
         let head = format!("at {name}: ");
@@ -268,46 +304,80 @@ fn ports_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
         // where the peer is its client (it probes only where the probes of
         // its clients come from).
         let control_mark = (!here || site.uplink == Some(me)).then_some(reached);
-        let mut spans = vec![
-            Span::raw(head),
+        let control = vec![
+            Span::raw(head.clone()),
             Span::styled(
                 format!("UDP+TCP {}", network.control_port_of(end)),
                 theme::bold(),
             ),
             mark(control_mark),
         ];
-        if peer.encrypted {
+        let data = if peer.encrypted {
             // (The port the handshakes go to as the status has it: the
             // peer's, or this site's own where it waits.)
             let port = match wg {
                 Some(w) if w.port != 0 && w.waits == here => w.port,
                 _ => wireguard_port_for(network.tunnel_port_of(end)),
             };
-            spans.push(Span::styled(format!("  UDP {port}"), theme::bold()));
-            spans.push(mark(Some(wg_mark)));
-            spans.push(Span::styled(
-                if lanes > 1 {
-                    format!(" WireGuard, all {lanes} lanes")
-                } else {
-                    " WireGuard".to_string()
-                },
-                theme::dim(),
-            ));
+            let lane_server = lanes.map(|l| (l.role == "server") == here);
+            let (note, m) = match (lane_server, lanes_mark) {
+                (Some(true), Some(lanes_mark)) => (
+                    format!(" WireGuard, all {} lanes", lanes.map_or(1, |l| l.agreed)),
+                    if both {
+                        lanes_mark
+                    } else {
+                        // (A client tunnel: lane 1 checks it too.)
+                        match (wg_mark, lanes_mark) {
+                            (Mark::Bad, _) | (_, Mark::Bad) => Mark::Bad,
+                            (Mark::Ok, Mark::Ok) => Mark::Ok,
+                            _ => Mark::Waiting,
+                        }
+                    },
+                ),
+                (Some(false), _) => (
+                    " WireGuard, lane 1".to_string(),
+                    if problem { Mark::Bad } else { Mark::Waiting },
+                ),
+                _ => (" WireGuard".to_string(), wg_mark),
+            };
+            // Between servers lane 1 shakes hands where either end is
+            // reached: that tells nothing of one end's port; the lanes
+            // beyond it tell of the lane server's. The server of a client
+            // tunnel: lane 1 tells of its port too.
+            let told = lane_server == Some(true) || (lane_server.is_none() && !both);
+            let m = (told || m == Mark::Bad).then_some(m);
+            vec![
+                Span::styled(format!("  UDP {port}"), theme::bold()),
+                mark(m),
+                Span::styled(note, theme::dim()),
+            ]
         } else {
-            spans.push(Span::styled(
-                format!("  UDP {}", network.tunnel_port_of(end)),
-                theme::bold(),
-            ));
-            spans.push(Span::styled(" tunnel", theme::dim()));
+            vec![
+                Span::styled(
+                    format!("  UDP {}", network.tunnel_port_of(end)),
+                    theme::bold(),
+                ),
+                Span::styled(" tunnel", theme::dim()),
+            ]
+        };
+        // Both on one line where they fit, else the data port below.
+        if wide(&control) + wide(&data) <= width {
+            lines.push(control.into_iter().chain(data).collect());
+        } else {
+            lines.push(control);
+            let mut below = vec![Span::raw(" ".repeat(head.width().saturating_sub(2)))];
+            below.extend(data);
+            lines.push(below);
         }
-        if !forward_said {
-            spans.push(Span::styled(
-                "   (a router in front forwards them, same numbers)",
-                theme::dim(),
-            ));
-            forward_said = true;
+    }
+    // A router in front: on the first line where it fits, else below.
+    let mut notes = Vec::new();
+    let forward = "   (a router in front forwards them, same numbers)";
+    match lines.first_mut() {
+        Some(first) if wide(first) + forward.width() <= width => {
+            first.push(Span::styled(forward, theme::dim()));
         }
-        texts.push(spans);
+        _ => notes.push("a router in front forwards them with the same numbers".to_string()),
     }
     if peer.encrypted {
         let mut plain: Vec<u16> = listeners
@@ -315,20 +385,37 @@ fn ports_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
             .map(|s| network.tunnel_port_of(*s))
             .collect();
         plain.dedup();
+        // (The inner VXLAN port, the tunnel port + 2, and those of the
+        // lanes' devices beyond lane 1, + 3 to + 1 + the most lanes.)
+        let inside: Vec<String> = plain
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}-{}",
+                    t.saturating_add(2),
+                    t.saturating_add(1 + u16::from(wanderlan_core::lanes::LANES_MAX))
+                )
+            })
+            .collect();
         let plain: Vec<String> = plain.iter().map(ToString::to_string).collect();
-        texts.push(vec![Span::styled(
-            format!(
-                "not needed: UDP {} (plain tunnels only), the ports after WireGuard's (on the boxes only)",
-                plain.join(" and ")
-            ),
-            theme::dim(),
-        )]);
-        texts.push(vec![Span::styled(
-            "the firewall of each box must let in what comes out of wlg* (nftables: iifname \"wlg*\" accept)",
-            theme::dim(),
-        )]);
+        notes.push(format!(
+            "not needed: UDP {} (plain tunnels only), {} (inside the boxes)",
+            plain.join(" and "),
+            inside.join(" and ")
+        ));
+        notes.push(
+            "each box's firewall lets in what comes from wlg* (nftables: iifname \"wlg*\" accept)"
+                .to_string(),
+        );
     }
-    texts
+    for note in notes {
+        lines.extend(
+            format::wrap(&note, width)
+                .into_iter()
+                .map(|l| vec![Span::styled(l, theme::dim())]),
+        );
+    }
+    lines
         .into_iter()
         .enumerate()
         .map(|(i, spans)| {
@@ -580,7 +667,7 @@ fn encryption_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'sta
 
 /// A column of the table of the lanes: its head, its cells, and when it
 /// goes where the table is too wide (`None`: never; the higher, the
-/// earlier).
+/// earlier; the columns of one rank go together).
 struct Column {
     head: &'static str,
     cells: Vec<(String, Style)>,
@@ -835,17 +922,11 @@ fn lane_table(
         if total <= width {
             break;
         }
-        // The column to go: the one dropped first, the first of equals.
-        let Some((_, i)) = columns
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| c.drop.map(|d| (d, std::cmp::Reverse(i))))
-            .max()
-            .map(|(d, std::cmp::Reverse(i))| (d, i))
-        else {
+        // The columns to go: those dropped first, together (both totals).
+        let Some(first) = columns.iter().filter_map(|c| c.drop).max() else {
             break;
         };
-        columns.remove(i);
+        columns.retain(|c| c.drop != Some(first));
     }
     let heads: Vec<&str> = columns.iter().map(|c| c.head).collect();
     let texts: Vec<Vec<String>> = (0..rows.len())
@@ -937,7 +1018,11 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
         rtt_line(peer),
     ];
     lines.extend(probes_lines(app, peer));
-    lines.extend(ports_lines(app, peer));
+    lines.extend(ports_lines(
+        app,
+        peer,
+        usize::from(inner.width.saturating_sub(15)),
+    ));
     lines.extend([
         identity_line(peer, app.status.as_ref().map_or("", |s| s.version.as_str())),
         vxlan_line(peer),
@@ -974,11 +1059,13 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             label("Received"),
             Span::styled(format!("{}bit/s", format::rate(peer.rx_bps)), theme::rx()),
             Span::raw(format!(" now, {}", counters(&peer.traffic, true))),
+            relayed(peer, true),
         ]),
         Line::from(vec![
             label("Sent"),
             Span::styled(format!("{}bit/s", format::rate(peer.tx_bps)), theme::tx()),
             Span::raw(format!(" now, {}", counters(&peer.traffic, false))),
+            relayed(peer, false),
         ]),
     ]);
     if let Some(reason) = &peer.down_reason {

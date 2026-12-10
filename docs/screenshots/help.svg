@@ -60,13 +60,13 @@
 <text x="33.6" y="471.8" textLength="604.8">(auto: 1 %; 0.1 % to 10 %; or off: only measured), which the pacer holds</text>
 <text x="33.6" y="488.8" textLength="596.4">its TCP to; only on this box, applied at once. The rows Open ports show</text>
 <text x="33.6" y="505.8" textLength="621.6">which ports the tunnel needs open, or forwarded with the same numbers by a</text>
-<text x="33.6" y="522.8" textLength="596.4">router in front, at the ends that listen (a client needs none): ✓ where</text>
-<text x="33.6" y="539.8" textLength="588">the probes are answered or WireGuard shook hands, ✗ where not. The row</text>
-<text x="33.6" y="556.8" textLength="596.4">Pacer shows what the pacer measures, the row Steering what it does (its</text>
-<text x="33.6" y="573.8" textLength="621.6">phase, the window, whether fq paces the tunnel, or why it does not steer).</text>
-<text x="33.6" y="590.8" textLength="621.6">Of an encrypted tunnel, the row Lanes shows its WireGuard lanes (what both</text>
-<text x="33.6" y="607.8" textLength="588">ends offer and agreed) and a table with a row per lane, counted from 1</text>
-<text x="33.6" y="624.8" textLength="604.8">(its state, its traffic now, its way on the wire: every lane reaches the</text>
+<text x="33.6" y="522.8" textLength="604.8">router in front, at the ends that listen (a client needs none; all lanes</text>
+<text x="33.6" y="539.8" textLength="562.8">arrive at the lane server's WireGuard port): ✓ where the probes are</text>
+<text x="33.6" y="556.8" textLength="604.8">answered or WireGuard shook hands, ✗ where not. The rates count what the</text>
+<text x="33.6" y="573.8" textLength="604.8">lane relay carries. The row Pacer shows what the pacer measures, the row</text>
+<text x="33.6" y="590.8" textLength="621.6">Steering what it does (its phase, the window, whether fq paces the tunnel,</text>
+<text x="33.6" y="607.8" textLength="621.6">or why it does not steer). Of an encrypted tunnel, the row Lanes shows its</text>
+<text x="33.6" y="624.8" textLength="604.8">WireGuard lanes (what both ends offer and agreed) and a table with a row</text>
 <text x="571.2" y="658.8" fill="#e06c75" textLength="210">1 blocked, 1 down (see 1)</text>
 <text x="798" y="658.8" fill="#81848a" textLength="142.8">draft: no changes</text>
 <text x="957.6" y="658.8" fill="#98c379" textLength="42">hq r7</text>

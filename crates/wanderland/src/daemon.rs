@@ -821,6 +821,15 @@ pub async fn run(args: Args) -> Result<()> {
             rates.clone(),
             vlan_rates.clone(),
             history.clone(),
+            {
+                let relay = relay.clone();
+                move || {
+                    relay
+                        .as_ref()
+                        .map(crate::relay::Relay::tunnel_bytes)
+                        .unwrap_or_default()
+                }
+            },
         ),
     )];
     // Without the netlink connection nothing works any more: its end ends

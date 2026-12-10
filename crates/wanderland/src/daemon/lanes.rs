@@ -145,7 +145,7 @@ impl Controller {
             return LaneCap {
                 n: 1,
                 fewer: Some(
-                    "skip_conntrack is off and this site is the lane server: the kernel's NAT would hand the lanes' packets to lane 0"
+                    "skip_conntrack is off and this site is the lane server: the kernel's NAT would hand the lanes' packets to lane 1"
                         .to_string(),
                 ),
             };
