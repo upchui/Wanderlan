@@ -330,7 +330,10 @@ mod tests {
     fn a_configuration_names_its_group_once() {
         let m = config_message(0x5748, &attr(NFULA_CFG_CMD, &[NFULNL_CFG_CMD_BIND]));
         // The length the header gives is the message's.
-        assert_eq!(u32::from_ne_bytes([m[0], m[1], m[2], m[3]]) as usize, m.len());
+        assert_eq!(
+            u32::from_ne_bytes([m[0], m[1], m[2], m[3]]) as usize,
+            m.len()
+        );
         // nfgenmsg: AF_UNSPEC, version 0, the group (big endian), then the
         // command.
         assert_eq!(&m[16..20], &[0, 0, 0x57, 0x48]);
