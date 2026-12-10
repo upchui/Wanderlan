@@ -636,8 +636,8 @@ legs) keep about 10 ms of queue at the narrowest point of the path
 (latency first; the legs' cap in [The lane
 relay](how-it-works.md#the-lane-relay)). Uncapped they send from a send
 buffer of 4 MiB into a receive buffer of 32 MiB, and their congestion
-control keeps a queue there as any bulk TCP does: 281-392 Mbit/s on that
-line, the ping at 56-64 ms. `relay_queue = "off"` of the tunnel in
+control keeps a queue there as any bulk TCP does: 331-392 Mbit/s on that
+line, the ping at 56-63 ms. `relay_queue = "off"` of the tunnel in
 `local.toml` (`wanderlan settings relay-queue <site> off`, `l` in the
 peer details of the terminal UI; at both ends for both ways) gives a
 tunnel that rate (throughput first). In a VM with one queue per

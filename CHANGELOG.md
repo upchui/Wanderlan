@@ -103,7 +103,8 @@ connections the relay split.
   through the relay where it got 72-141 unsplit over four lanes (ten
   connections outside the tunnel: 317-374), and 86-89 down where it got
   about 50; a ping beside it had 57-73 ms in the median and 80-116 at
-  the 90th percentile (33 idle). See [How it
+  the 90th percentile (33 idle), with the legs uncapped (the cap below
+  keeps the round trip shorter by default). See [How it
   works](docs/how-it-works.md#the-lane-relay).
 - **A device sees its connection open before the server answered.** A
   closed port, or a host that does not answer, looks open at first and
@@ -220,10 +221,10 @@ connections the relay split.
   holds at once, for the splits that run too. `wanderlan status` says at
   `lane relay:` which holds and where it comes from (`latency first (10
   ms of queue, the default)`, `throughput first (legs not capped, set
-  here)`, `… the box's default` for the variable; `--json`: `queue_ms`,
-  `queue_set` and `queue_env` in `relay`). Older versions refuse a
-  `local.toml` with `relay_queue`: set
-  it back to `auto` before a downgrade.
+  here)`, `… set by WANDERLAN_LANE_RELAY_QUEUE_MS` for the variable;
+  `--json`: `queue_ms`, `queue_set` and `queue_env` in `relay`). Older
+  versions refuse a `local.toml` with `relay_queue`: set it back to
+  `auto` before a downgrade.
 - **Upgrade: a firewall on the box** that lets in `wlgx` by its name must
   let in `wlg*` too (the tunnels set at neither end now get lanes 1 to 3
   where both boxes run the relay), and one that filters by port inside

@@ -1362,7 +1362,7 @@ impl std::str::FromStr for LossBudget {
 /// trip both ways needs it at both ends. A cap of about 10 ms (the
 /// default, [`crate::relay::QUEUE_DEFAULT_MS`]) keeps a ping beside it
 /// short at a cost in rate; no cap gives one connection the most rate (on a
-/// real line a third more for 15 ms more round trip).
+/// real line half as much again, for about 15 ms more round trip).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RelayQueue {
     /// The default (never written): the box's

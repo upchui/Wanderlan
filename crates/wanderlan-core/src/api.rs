@@ -1627,9 +1627,9 @@ pub struct RelayStatus {
     /// `queue_ms` is the tunnel's own (`relay_queue` in `local.toml`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_set: bool,
-    /// `queue_ms` is the box's default, which its
-    /// `WANDERLAN_LANE_RELAY_QUEUE_MS` sets (the tunnel sets none). Neither
-    /// this nor `queue_set`: the default of 10 ms
+    /// `queue_ms` comes from the box's `WANDERLAN_LANE_RELAY_QUEUE_MS`
+    /// ([`crate::relay::QUEUE_ENV`]; the tunnel sets none). Neither this
+    /// nor `queue_set`: the default of 10 ms
     /// ([`crate::relay::QUEUE_DEFAULT_MS`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_env: bool,
@@ -1701,9 +1701,9 @@ impl RelayStatus {
         }
         if let Some(queue) = self.queue_ms {
             let by = match (self.queue_set, self.queue_env) {
-                (true, _) => "set here",
-                (false, true) => "the box's default",
-                (false, false) => "the default",
+                (true, _) => "set here".to_string(),
+                (false, true) => format!("set by {}", crate::relay::QUEUE_ENV),
+                (false, false) => "the default".to_string(),
             };
             out.push_str(&match queue {
                 0 => format!("; throughput first (legs not capped, {by})"),
@@ -3866,9 +3866,9 @@ mod tests {
             ..on.clone()
         };
         assert!(
-            boxwide
-                .text()
-                .ends_with("; latency first (20 ms of queue, the box's default)"),
+            boxwide.text().ends_with(
+                "; latency first (20 ms of queue, set by WANDERLAN_LANE_RELAY_QUEUE_MS)"
+            ),
             "{}",
             boxwide.text()
         );
@@ -3878,9 +3878,9 @@ mod tests {
             ..on.clone()
         };
         assert!(
-            uncapped
-                .text()
-                .ends_with("; throughput first (legs not capped, the box's default)"),
+            uncapped.text().ends_with(
+                "; throughput first (legs not capped, set by WANDERLAN_LANE_RELAY_QUEUE_MS)"
+            ),
             "{}",
             uncapped.text()
         );

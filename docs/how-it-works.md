@@ -1256,7 +1256,8 @@ through the relay carried 241–250 Mbit/s up where it got 72–141 unsplit
 over four lanes, as over one (ten connections to the other box's address
 outside the tunnel: 317–374), and 86–89 down, the other box's uplink
 (unsplit about 50); a ping beside it had 57–73 ms in the median, 80–116
-at the 90th percentile (33 idle).
+at the 90th percentile (33 idle), with the legs uncapped (by default they
+keep about 10 ms of queue for a shorter round trip: see *The legs' cap*).
 
 **What is split.** The first block of the program on the way out of the
 tunnel's VXLAN port (B1) takes a new connection of a device: a SYN alone
@@ -1496,8 +1497,9 @@ encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);
 of queue, set here); legs capped at 302.2 KB (100.0 Mbit/s, round trip
 floor 30.3 ms)`; where nothing sets the queue `…; latency first (10 ms
 of queue, the default)`, where `WANDERLAN_LANE_RELAY_QUEUE_MS` sets it
-`(…, the box's default)`, where the tunnel's `relay_queue` is `off` `…;
-throughput first (legs not capped, set here)`; or `off (…)` with why)
+`(…, set by WANDERLAN_LANE_RELAY_QUEUE_MS)`, where the tunnel's
+`relay_queue` is `off` `…; throughput first (legs not capped, set
+here)`; or `off (…)` with why)
 and a line per lane with the subflows of the legs (`relay lane 2: 2
 subflows, 19.0 MB out, 400.0 KB in`); the peer details of the terminal UI
 have the row `Lane relay` and the subflows of each lane in the column

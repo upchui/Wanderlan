@@ -441,10 +441,11 @@ devices' TCP connections through it:
   whether the legs to the peer go for rate or for round trip and where
   that comes from (`latency first (10 ms of queue, the default)` and
   their cap, `throughput first (legs not capped, set here)` where the
-  tunnel's `relay_queue` is `off`, `… the box's default` where
-  `WANDERLAN_LANE_RELAY_QUEUE_MS` sets it; a ping beside a transfer that
-  waits long wants latency first at both ends, a transfer that should
-  get the most rate `relay_queue = "off"` at both ends), and a
+  tunnel's `relay_queue` is `off`,
+  `… set by WANDERLAN_LANE_RELAY_QUEUE_MS` where that variable sets it;
+  a ping beside a transfer that waits long wants latency first at both
+  ends, a transfer that should get the most rate `relay_queue = "off"`
+  at both ends), and a
   line per lane with the subflows of the legs (`relay lane 2: 2
   subflows, …`; in the terminal UI the column `RELAY` of the table of the
   lanes): every lane should have as many as the other lanes, and
