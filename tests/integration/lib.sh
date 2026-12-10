@@ -30,11 +30,30 @@ fail() {
   fi
 }
 
-# Runs a shell command in a container.
+# read_to_end: copies stdin to stdout and, where stdout is a pipe that its
+# reader closed, reads the rest of stdin into nothing, so the writer never
+# meets the closed pipe. (Into a file it is a plain cat: an error there,
+# a full disk, still shows.)
+read_to_end() (
+  trap '' PIPE
+  if [ -p /dev/stdout ]; then
+    cat 2>/dev/null
+    cat >/dev/null
+  else
+    exec cat
+  fi
+)
+
+# Runs a shell command in a container; its status is the command's. Its
+# output is read to the end even where the reader stops at what it looks
+# for (grep -q, head): the Docker CLI would die of the closed pipe ("write
+# /dev/stdout: broken pipe", status 1), and with the pipefail of run.sh a
+# check whose grep found its line would fail (a negated one pass).
 x() {
   local svc="$1"
   shift
-  "${COMPOSE[@]}" exec -T "$svc" bash -c "$*"
+  "${COMPOSE[@]}" exec -T "$svc" bash -c "$*" | read_to_end
+  return "${PIPESTATUS[0]}"
 }
 
 # Same, but without output.
@@ -47,7 +66,8 @@ xq() { x "$@" >/dev/null 2>&1; }
 xp() {
   local svc="$1"
   shift
-  "${COMPOSE[@]}" exec --privileged -T "$svc" bash -c "$*"
+  "${COMPOSE[@]}" exec --privileged -T "$svc" bash -c "$*" | read_to_end
+  return "${PIPESTATUS[0]}"
 }
 
 # entry_of <site> <name>: the entry of site <name> in the network.toml of <site>.

@@ -18,7 +18,25 @@
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 COMPOSE=(docker compose -f "$here/compose.yml")
-x() { local s="$1"; shift; "${COMPOSE[@]}" exec -T "$s" bash -c "$*"; }
+# x <service> <command>: runs it in the container; its status is the
+# command's. The output is read to the end even where the reader stops
+# early (awk's exit, grep -q): the Docker CLI would die of the closed pipe
+# and, with pipefail, turn the status of the pipeline into its own.
+read_to_end() (
+  trap '' PIPE
+  if [ -p /dev/stdout ]; then
+    cat 2>/dev/null
+    cat >/dev/null
+  else
+    exec cat
+  fi
+)
+x() {
+  local s="$1"
+  shift
+  "${COMPOSE[@]}" exec -T "$s" bash -c "$*" | read_to_end
+  return "${PIPESTATUS[0]}"
+}
 if [ ! -f "${PREV_DEB:-}" ]; then
   echo "PREV_DEB must name the .deb of the previous version (scripts/systemd-test.sh builds it)" >&2
   exit 2
