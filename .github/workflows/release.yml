@@ -1,10 +1,10 @@
 name: Release
 
-# Optional: a tag v<version> (the version of the tagged commit, see
-# scripts/version.sh) creates a GitHub release
-# with binaries, packages and SHA256SUMS, and puts <version>-1 into the APT
-# repository, where tagged versions are kept forever. Builds and tests run
-# through the same build.yml as CI.
+# Optional: a tag v<version> on a published commit, the one publish.yml
+# tagged apt/<version> (e.g. v1.3.4 beside apt/1.3.4), creates a GitHub
+# release with binaries, packages and SHA256SUMS, and puts <version> into
+# the APT repository, where tagged versions are kept forever. Builds and
+# tests run through the same build.yml as CI.
 on:
   push:
     tags: ["v*"]
@@ -27,13 +27,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0   # scripts/version.sh counts commits
+          fetch-depth: 0   # the history and the tags apt/* (scripts/version.sh)
       - id: v
-        name: Tag must match the version of the commit
+        name: Tag must name a published commit and its version
+        # The commits between two pushes share the number of the next one:
+        # only the commit published under it (tag apt/<version>) is that
+        # version in the APT repository.
         run: |
           version=$(scripts/version.sh)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the version of this commit, $version (scripts/version.sh)"
+            echo "::error::tag $GITHUB_REF_NAME does not match the version of this commit, $version (scripts/version.sh); tag the commit publish.yml tagged apt/${GITHUB_REF_NAME#v}"
+            exit 1
+          fi
+          if ! git tag --points-at HEAD | grep -qxF "apt/$version"; then
+            echo "::error::this commit is not published as $version (no tag apt/$version on it): tag the commit publish.yml tagged apt/$version, or run this workflow again once publish.yml has published this one"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"

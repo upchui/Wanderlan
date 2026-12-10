@@ -68,7 +68,7 @@ What that means:
 | [Terminal UI](docs/terminal-ui.md) and [CLI](docs/cli.md) | Keyboard first, over SSH, with live graphs; the same changes on the command line, `--json` for the status and the measurements. |
 | [BPF datapath](docs/design-decisions.md#bpf-datapath) | One small program per interface and direction, assembled by wanderlan itself: the same on every kernel from 5.15 on, Raspberry Pi and vendor kernels too. |
 | [Nothing left behind](docs/installation.md#stopping-updating-and-removing) | When the service stops, for whatever reason, everything it set up is removed. |
-| [Every green commit in APT](docs/releases.md) | Each commit on `main` that passes all tests is published as a version of its own. |
+| [Every green push in APT](docs/releases.md) | Each push to `main` that passes all tests is published as a version of its own. |
 
 ## How it works
 
@@ -274,7 +274,7 @@ towards the VPN (VPN addresses `10.8.0.1` at `hq` and `10.8.0.2` at
 | [Troubleshooting](docs/troubleshooting.md) | Messages and symptoms, and what to do about them. |
 | [Project decisions](docs/design-decisions.md) | Why wanderlan is built the way it is. |
 | [Development](docs/development.md) | Building and testing in Docker, benchmarks, the crates. |
-| [Releases](docs/releases.md) | How every green commit reaches the APT repository; tagged releases. |
+| [Releases](docs/releases.md) | How every green push reaches the APT repository; tagged releases. |
 
 ## Development
 

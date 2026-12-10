@@ -4,13 +4,18 @@
 # systemd unit through the steps users take (tests/systemd/run.sh), an
 # update from the previous version and a downgrade back included.
 # Arguments are passed to docker build.
-#   PREV_REF  the commit of the previous version (default 358b5a2); built
-#             from `git archive`, the working tree stays as it is
+#   PREV_REF  the commit of the previous version; built from `git archive`,
+#             the working tree stays as it is. Default: the newest published
+#             commit before this one with a lower version (tag apt/*, see
+#             scripts/version.sh), else origin/main, else 358b5a2
+#             (scripts/previous.sh)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-PREV_REF="${PREV_REF:-358b5a2}"
 version=$(scripts/version.sh)
 commit=$(scripts/version.sh --commit)
+if [ -z "${PREV_REF:-}" ]; then
+  PREV_REF=$(scripts/previous.sh "$version" published origin/main 358b5a2)
+fi
 prev_version=$(scripts/version.sh --ref "$PREV_REF")
 prev_commit=$(scripts/version.sh --ref "$PREV_REF" --commit)
 if [ "$version" = "$prev_version" ]; then

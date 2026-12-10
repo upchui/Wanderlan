@@ -5,7 +5,8 @@ name: CI
 # arm64 with a smoke test, the integration tests and wanderland under
 # systemd with the hardened unit. Pushes to other branches start nothing:
 # with a pull request open they started a second, equal run.
-# A green run on main is published to the APT repository by publish.yml.
+# A green run on main is published to the APT repository by publish.yml:
+# a push is one version (scripts/version.sh), however many commits it brings.
 on:
   push:
     branches: [main]
@@ -33,11 +34,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0   # scripts/version.sh counts commits
+          fetch-depth: 0   # the history and the tags apt/* (scripts/version.sh)
       - id: v
         name: Version of this build
-        # The Cargo.toml version with its last number raised by the commits
-        # since it was set: every commit on main has a higher one.
+        # One above the newest published version before this commit (tag
+        # apt/<version>, set by publish.yml), or that of Cargo.toml where its
+        # major.minor has none yet: all commits of a push share it.
         run: |
           version=$(scripts/version.sh)
           commit="${GITHUB_SHA::7}"
@@ -106,23 +108,41 @@ jobs:
         run: tests/integration/run.sh
 
   # The .deb of the previous version for the update and the downgrade of the
-  # systemd test: the commit before this one, as scripts/systemd-test.sh
-  # builds it; at the same time as build.
+  # systemd test: what was published before this run, at the same time as
+  # build. On a push the commit main pointed to before it (published last,
+  # unless that publication is still under way or was refused), on a pull
+  # request its base; where that is not lower than this run's version (or
+  # there is none: a new branch, a run by hand), the newest published
+  # commit (tag apt/*) with a lower one, else the commit before, else main
+  # (scripts/previous.sh).
   previous:
     name: previous version (update and downgrade)
+    needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0   # its version is counted from the history
+          fetch-depth: 0   # its version comes from the history and the tags apt/*
       - id: v
-        name: Sources and version of the commit before
+        name: Sources and version of the previous version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BEFORE: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha }}
         run: |
-          ref=HEAD~1
+          # After a force push the commit before is in no branch any more:
+          # fetched by its hash where GitHub still has it.
+          if [ -n "${BEFORE//0/}" ] && ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git fetch --quiet --no-tags origin "$BEFORE" \
+              || echo "::warning::cannot fetch $BEFORE, the commit before this push"
+          fi
+          ref=$(scripts/previous.sh "$VERSION" "$BEFORE" published HEAD~1 origin/main)
+          version=$(scripts/version.sh --ref "$ref")
+          commit=$(scripts/version.sh --ref "$ref" --commit)
           mkdir -p "$RUNNER_TEMP/previous"
           git archive "$ref" | tar -x -C "$RUNNER_TEMP/previous"
-          echo "version=$(scripts/version.sh --ref "$ref")" >> "$GITHUB_OUTPUT"
-          echo "commit=$(scripts/version.sh --ref "$ref" --commit)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "### previous version $version ($commit), update to $VERSION and downgrade back" >> "$GITHUB_STEP_SUMMARY"
       - uses: docker/setup-buildx-action@v4
       - name: Build its .deb
         uses: docker/build-push-action@v7

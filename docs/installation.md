@@ -129,11 +129,11 @@ unless it has one of its own) and the two ports after the tunnel port
 
 ## Versions and updates
 
-Every commit on `main` that passes all tests is published with a version of
-its own: 1.1.0, 1.1.1, 1.1.2 and so on; the package is named exactly like
-the version, and `wanderlan --version` also names the commit
-(`wanderlan 1.1.2 (c463aa1)`), so
-`sudo apt upgrade` always brings the newest one. The last 20 versions and
+Every push to `main` that passes all tests is published with a version of
+its own: 1.3.0, 1.3.1, 1.3.2 and so on (one version per push, however many
+commits it brings); the package is named exactly like the version, and
+`wanderlan --version` also names the commit (`wanderlan 1.3.2 (c463aa1)`),
+so `sudo apt upgrade` always brings the newest one. The last 20 versions and
 every tagged release stay in the repository: `apt-cache madison wanderlan`
 lists them, `sudo apt install wanderlan=<version>` goes back. Update all
 sites to the same version. An update restarts the daemon, which resets

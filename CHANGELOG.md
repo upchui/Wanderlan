@@ -122,7 +122,7 @@ connections the relay split.
   tunnels.
 - **A restart or an update of the daemon resets every split
   connection** on both boxes, an SSH session through the tunnel
-  included. Every commit is published to the APT repository, so
+  included. Every push to `main` is published to the APT repository, so
   unattended upgrades do it too.
 - It runs only on x86_64 with Linux 6.12 or later, `net.mptcp.enabled =
   1` and the kernel's MPTCP path manager (not `mptcpd`'s), without
@@ -347,6 +347,26 @@ connections the relay split.
   undid, not merged from an older view with the same content: the merge
   brought the undone change back, lost the newer one, and the client
   refused its own changes until it fetched the result.
+
+### A push to main is one version, not every commit
+
+- A push to `main` that CI publishes is one version, however many
+  commits it brings: `publish.yml` tags its head commit `apt/<version>`
+  once the packages are in the APT repository, and the commits after it
+  share the next number until a push of them is published
+  (`scripts/version.sh`). Major and minor come from `Cargo.toml`; the
+  first push with 1.3.0 there is 1.3.0, the next 1.3.1. `wanderlan
+  --version` and the status still name the commit beside the number.
+- A push that comes while the one before is being published counts the
+  same number; `publish.yml` refuses it (the tag is on another commit)
+  and publishes nothing, and the next push gets the next number.
+- CI's systemd test updates from what `main` was before the push (the
+  version published last) and downgrades back to it, not from the commit
+  before; `scripts/systemd-test.sh` takes the newest published commit
+  before the checked-out one (`scripts/previous.sh`).
+- A release tag `v<version>` goes on the published commit, the one tagged
+  `apt/<version>`; `release.yml` refuses it on any other.
+- See [Releases](docs/releases.md).
 
 ## [1.2.0] - 2026-12-05
 

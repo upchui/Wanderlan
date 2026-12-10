@@ -13,7 +13,7 @@
 # <pages>/apt/pool/main/w/wanderlan/*.deb. Older packages stay in the pool,
 # so `apt install wanderlan=<version>` can downgrade.
 #
-# Retention: every commit on main is a version of its own (1.0.7, named
+# Retention: every push to main is a version of its own (1.3.7, named
 # exactly like the version, see scripts/version.sh); per architecture only
 # the newest KEEP of them (default 20) stay. Tagged releases, listed in
 # KEEP_FOREVER ("0.1.0 1.0.7"; a Debian revision like the old 0.1.0-1 is

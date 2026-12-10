@@ -41,9 +41,9 @@ pub const BRIDGE_NAME: &str = "br0";
 
 /// Version of the wanderlan workspace, shared by all binaries.
 ///
-/// Builds set `WANDERLAN_VERSION` to the version of the commit, e.g.
-/// `1.0.2` (`scripts/version.sh`); otherwise it is the version from
-/// `Cargo.toml`.
+/// Builds set `WANDERLAN_VERSION` to the version of the build, e.g.
+/// `1.3.2` (`scripts/version.sh`: the commits of a push to main share it);
+/// otherwise it is the version from `Cargo.toml`.
 pub const VERSION: &str = match option_env!("WANDERLAN_VERSION") {
     Some(v) if !v.is_empty() => v,
     _ => env!("CARGO_PKG_VERSION"),

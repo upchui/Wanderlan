@@ -1447,8 +1447,8 @@ cookies there) for up to half a minute.
 
 **A restart resets the splits.** The splits end with the daemon: a
 restart or an update resets every split connection on both boxes (an
-SSH session through the tunnel, a download). Every commit is published
-to the APT repository, so unattended upgrades reset them too.
+SSH session through the tunnel, a download). Every push to `main` is
+published to the APT repository, so unattended upgrades reset them too.
 
 **Status.** `wanderlan status` has a line `lane relay:` at every
 encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);

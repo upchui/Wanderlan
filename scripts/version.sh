@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
-# Prints the version of the checked-out commit: the version in Cargo.toml
-# (in [workspace.package]) with its last number raised by the commits since
-# the commit that set it. The commit that sets "1.0.0" is 1.0.0, the next
-# commit 1.0.1, and so on; setting "1.1.0" starts over at 1.1.0. Other
-# changes to Cargo.toml, other lines `version = …` too (a table
-# [workspace.dependencies.x]), count like any commit: the version never
-# goes back. Without git, or in a shallow clone, it prints the version of
-# Cargo.toml as it is (with a warning).
+# Prints the version of the checked-out commit. A push to main that CI
+# publishes is one version, however many commits it brings: publish.yml
+# tags its head commit apt/<version> (scripts/apt-tag.sh), and the commits
+# after it share the next number until a push of them is published.
+# Major and minor are those of the version in Cargo.toml (in
+# [workspace.package]); its last number is where the line starts,
+# normally 0:
+# - a commit tagged apt/<major>.<minor>.<p> is that version;
+# - else, where commits before it are tagged apt/<major>.<minor>.<p>, it is
+#   <major>.<minor>.<p + 1> of the highest p (never below Cargo.toml's);
+# - else it is the version of Cargo.toml itself: after setting "1.3.0"
+#   there, the next push is 1.3.0, the one after it 1.3.1.
+# Tags of another major.minor, and tags with anything but a number after
+# apt/<major>.<minor>., do not count. The tags must be in the checkout (a
+# clone fetches them, as does actions/checkout with fetch-depth: 0).
+# Without git, or in a shallow clone, it prints the version of Cargo.toml
+# as it is (with a warning).
 # With --commit it prints the short commit instead (7 characters, with
 # "-modified" if tracked files have changes), or nothing without git.
 # With --ref the version (or commit) of another commit, from git alone: the
@@ -66,18 +75,33 @@ if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
   echo "$base"
   exit 0
 fi
-ref="${ref:-HEAD}"
-# The commit that set the version: from the newest commit to Cargo.toml
-# back, the last one that still has it.
-since=""
-while read -r c; do
-  [ "$(git show "$c:Cargo.toml" 2>/dev/null | wsver)" = "$base" ] || break
-  since=$c
-done < <(git log --format=%H "$ref" -- Cargo.toml)
-if [ -z "$since" ]; then
-  echo "$base"
-  exit 0
+if ! [[ $base =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+  echo "error: the version in Cargo.toml, $base, is not <major>.<minor>.<patch>" >&2
+  exit 1
 fi
-count=$(git rev-list --count "$since..$ref")
-IFS=. read -r major minor patch <<<"$base"
-echo "$major.$minor.$((patch + count))"
+line="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+start=$((10#${BASH_REMATCH[3]}))
+ref=$(git rev-parse --verify "${ref:-HEAD}^{commit}")
+# The tags apt/<line>.<p> on the commit and on the commits before it (an
+# annotated tag by the commit it tags).
+own=-1
+highest=-1
+while read -r name object tagged; do
+  p=${name#"apt/$line."}
+  # Only a plain number: no other line (apt/1.30.4 is not apt/1.3.*), no
+  # leading zero, no suffix, nothing an arithmetic expansion would run.
+  [ "$p" != "$name" ] && [[ $p =~ ^(0|[1-9][0-9]{0,8})$ ]] || continue
+  if [ "${tagged:-$object}" = "$ref" ]; then
+    [ "$p" -le "$own" ] || own=$p
+  else
+    [ "$p" -le "$highest" ] || highest=$p
+  fi
+done < <(git for-each-ref --merged "$ref" \
+  --format='%(refname:lstrip=2) %(objectname) %(*objectname)' refs/tags/apt/)
+if [ "$own" -ge 0 ]; then
+  echo "$line.$own"
+elif [ "$highest" -ge "$start" ]; then
+  echo "$line.$((highest + 1))"
+else
+  echo "$line.$start"
+fi

@@ -6,11 +6,17 @@ Publishing is automatic: every push to `main` whose CI run is green (fmt,
 clippy, tests, packages for amd64 and arm64 with a smoke test, integration
 tests, systemd test) is published by `publish.yml`:
 
-* as the version of the commit (`scripts/version.sh`): the version in
-  `Cargo.toml` with its last number raised by the commits since that line
-  last changed, so the commit that sets 1.1.0 is 1.1.0 and the next one
-  1.1.1; the package version is the same, `--version`, the job names, the
-  summaries and the release title add the commit;
+* as one version, however many commits the push brings
+  (`scripts/version.sh`). Once the packages are in the repository,
+  `publish.yml` tags the head commit of the push `apt/<version>`, and the
+  commits after it share the next number until a push of them is
+  published: after `apt/1.3.4` every commit is 1.3.5, and the next push is
+  published as 1.3.5. Major and minor come from `Cargo.toml`; where no
+  commit of that major.minor is tagged yet, the version is the one in
+  `Cargo.toml` itself, so the first push after setting 1.4.0 there is
+  1.4.0, the next 1.4.1. The package version is the same; `--version`, the
+  job names, the summaries and the release title add the commit, which
+  tells apart the commits that share a number;
 * into the signed repository on the branch `gh-pages` (one commit without
   history), suite `stable`; the newest 20 versions per architecture stay,
   tagged releases forever; apt fetches the indices by their hash
@@ -22,11 +28,30 @@ tests, systemd test) is published by `publish.yml`:
   on Debian 13, Debian 12 and Ubuntu 24.04, also exactly this version and a
   downgrade, and runs two hosts with an invitation.
 
-A tag `v<version>` on a commit, with that commit's version (e.g. `v1.0.7`),
-additionally makes `release.yml` create a GitHub release with binaries,
-packages and `SHA256SUMS` and keeps the package `<version>` in the
-repository forever. To start a new version line, set e.g. `1.1.0` in
-`Cargo.toml`: that commit is 1.1.0, the next 1.1.1.
+CI counts the version when its run starts. A push during the CI run of
+the one before cancels that run, so only the newer one is published. A
+push that comes while the one before is being published (its CI is
+through, its tag not set yet) counts the same number: `publish.yml`
+refuses it (`apt/<version>` is on another commit) and publishes nothing,
+and the next push to `main` gets the next number and brings its commits
+along. Never move or delete a tag `apt/*`: every later version counts on
+from it.
+
+The systemd test updates from the previous version and downgrades back to
+it. CI builds the commit `main` pointed to before the push (on a pull
+request its base); where that is not lower than the version under test
+(its publication still under way or refused, a new branch, a run by hand),
+the newest published commit with a lower version (`scripts/previous.sh`).
+Locally `scripts/systemd-test.sh` takes the newest published commit before
+the checked-out one, else `origin/main`, else a fixed old commit; `PREV_REF`
+names another.
+
+A tag `v<version>` on a published commit, the one tagged `apt/<version>`
+(e.g. `v1.3.4` beside `apt/1.3.4`), additionally makes `release.yml`
+create a GitHub release with binaries, packages and `SHA256SUMS` and keeps
+the package `<version>` in the repository forever; on any other commit it
+fails. To start a new version line, set e.g. `1.4.0` in `Cargo.toml`: the
+next push is 1.4.0, the one after it 1.4.1.
 
 One-time setup (done for this repository):
 
@@ -40,4 +65,6 @@ One-time setup (done for this repository):
 
 Locally: `scripts/build.sh` (with `WANDERLAN_VERSION=…` for a specific
 version), `scripts/smoke-test.sh dist <package version>`,
-`scripts/test-apt-repo.sh` (the repository script with a throwaway key).
+`scripts/test-apt-repo.sh` (the repository script with a throwaway key),
+`scripts/test-version.sh` (the numbering, the previous version and the tag
+`apt/<version>` in throwaway repositories).
