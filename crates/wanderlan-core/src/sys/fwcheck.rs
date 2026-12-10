@@ -101,11 +101,7 @@ impl Nflog {
 
     /// Sends a configuration of `group` and waits for its acknowledgement.
     fn config(&mut self, group: u16, attrs: &[u8]) -> io::Result<()> {
-        let mut m = header(NFULNL_MSG_CONFIG, NLM_F_REQUEST | NLM_F_ACK, attrs.len());
-        m.extend_from_slice(&[0, 0]);
-        m.extend_from_slice(&group.to_be_bytes());
-        m.extend_from_slice(attrs);
-        send(&self.fd, &m)?;
+        send(&self.fd, &config_message(group, attrs))?;
         loop {
             let n = self.recv()?;
             let mut got = &self.buf[..n];
@@ -200,6 +196,14 @@ pub fn parse_packets(mut got: &[u8]) -> Vec<Logged> {
         got = &got[len.next_multiple_of(4).min(got.len())..];
     }
     out
+}
+
+/// A configuration of `group`: the group is the resource of its nfgenmsg.
+fn config_message(group: u16, attrs: &[u8]) -> Vec<u8> {
+    let mut m = header(NFULNL_MSG_CONFIG, NLM_F_REQUEST | NLM_F_ACK, attrs.len());
+    m.extend_from_slice(&group.to_be_bytes());
+    m.extend_from_slice(attrs);
+    m
 }
 
 fn header(kind: u16, flags: u16, body: usize) -> Vec<u8> {
@@ -321,6 +325,17 @@ pub fn error(what: &str, e: &io::Error) -> SysError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configuration_names_its_group_once() {
+        let m = config_message(0x5748, &attr(NFULA_CFG_CMD, &[NFULNL_CFG_CMD_BIND]));
+        // The length the header gives is the message's.
+        assert_eq!(u32::from_ne_bytes([m[0], m[1], m[2], m[3]]) as usize, m.len());
+        // nfgenmsg: AF_UNSPEC, version 0, the group (big endian), then the
+        // command.
+        assert_eq!(&m[16..20], &[0, 0, 0x57, 0x48]);
+        assert_eq!(&m[20..25], &[5, 0, 1, 0, 1]);
+    }
 
     #[test]
     fn a_reported_packet_has_its_router_mac_and_packet() {
