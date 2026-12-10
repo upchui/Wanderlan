@@ -34,6 +34,14 @@ use crate::topology::TunnelKind;
 /// The most lanes of a tunnel (lane 0 included).
 pub const LANES_MAX: u8 = 4;
 
+/// Lane `lane` as people count it, in the texts of the status, the log
+/// and the terminal UI: from 1, lane 1 the network's own device
+/// (`wlg<tag>`), lanes 2 to 4 the devices `wlg<tag>1` to `wlg<tag>3`. The
+/// code and the JSON of the status count from 0.
+pub const fn number(lane: u8) -> u16 {
+    lane as u16 + 1
+}
+
 /// What one end of a tunnel offers: how many lanes it can and, where it
 /// set a number for the tunnel, wants; or that it set nothing and follows
 /// the other end; and whether it runs the lane relay on the tunnel.

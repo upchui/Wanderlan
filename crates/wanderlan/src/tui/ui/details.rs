@@ -6,6 +6,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, Wrap};
+use unicode_width::UnicodeWidthStr as _;
 use wanderlan_core::api::{PeerStatus, Traffic};
 use wanderlan_core::config::{LocalVid, wireguard_port_for};
 use wanderlan_core::{policy, topology};
@@ -123,12 +124,11 @@ fn peer_vlans(frame: &mut Frame, app: &App, peer: &str, vlan: Option<u16>, area:
     );
 }
 
-/// Where the peer is probed (its own ports), where its tunnel goes and,
-/// without answers, the ports to check on a line of their own: those of
-/// the peer, or this site's own for a client of this site, which comes to
-/// them. Only the control port is probed: an encrypted tunnel goes to a
-/// WireGuard port, which its handshakes check, that of the peer, or this
-/// site's own where it waits for a client.
+/// Where the peer is probed (its address and control port) and, without
+/// answers, what to check on a line of its own: the ports of the peer, or
+/// this site's own for a client of this site, which comes to them (an
+/// encrypted tunnel goes to a WireGuard port, which its handshakes check:
+/// that of the peer, or this site's own where it waits for a client).
 fn probes_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
     let network = app.running.as_ref().and_then(|r| r.network.as_ref());
     let me = app.running.as_ref().and_then(|r| r.local.self_id);
@@ -152,25 +152,17 @@ fn probes_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
             |wg| (wg.waits, wg.port),
         )
     });
-    let (tunnel, check) = match wireguard {
-        None if client => (
-            format!(", tunnel UDP {tunnel}"),
-            format!("that this site lets UDP/TCP {own_control} and UDP {own_tunnel} in"),
-        ),
-        None => (
-            format!(", tunnel UDP {tunnel}"),
-            format!("that its firewall lets UDP/TCP {control} and UDP {tunnel} in"),
-        ),
-        Some((false, port)) => (
-            format!(", WireGuard UDP {port} (checked by its handshakes, not probed)"),
-            format!("that its firewall lets UDP/TCP {control} and UDP {port} in"),
-        ),
-        Some((true, port)) => (
-            format!(
-                "; its WireGuard comes to UDP {port} here (checked by its handshakes, not probed)"
-            ),
-            format!("that this site lets UDP/TCP {own_control} and UDP {port} in"),
-        ),
+    let check = match wireguard {
+        None if client => {
+            format!("that this site lets UDP/TCP {own_control} and UDP {own_tunnel} in")
+        }
+        None => format!("that its firewall lets UDP/TCP {control} and UDP {tunnel} in"),
+        Some((false, port)) => {
+            format!("that its firewall lets UDP/TCP {control} and UDP {port} in")
+        }
+        Some((true, port)) => {
+            format!("that this site lets UDP/TCP {own_control} and UDP {port} in")
+        }
     };
     // (Where this box reaches it, if `local.toml` sets that apart.)
     let set_here = peer
@@ -181,10 +173,7 @@ fn probes_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
         });
     let mut lines = vec![Line::from(vec![
         label("Probes"),
-        Span::raw(format!(
-            "to {}{set_here} UDP/TCP {control}{tunnel}",
-            peer.address
-        )),
+        Span::raw(format!("to {}{set_here} UDP/TCP {control}", peer.address)),
     ])];
     if !peer.reachable {
         let since = peer.last_reply_secs.map_or_else(
@@ -200,6 +189,158 @@ fn probes_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
         ]));
     }
     lines
+}
+
+/// Whether a port is known to get through: the probes are answered (the
+/// control port), WireGuard shook hands (its port).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Ok,
+    Bad,
+    Waiting,
+}
+
+fn mark(m: Option<Mark>) -> Span<'static> {
+    match m {
+        Some(Mark::Ok) => Span::styled(" ✓", theme::ok()),
+        Some(Mark::Bad) => Span::styled(" ✗", theme::bad()),
+        Some(Mark::Waiting) => Span::styled(" …", theme::dim()),
+        None => Span::raw(""),
+    }
+}
+
+/// The ports the tunnel to `peer` needs open, or forwarded by a router in
+/// front with the same numbers: at the ends that listen (the server of a
+/// client tunnel, both ends between servers; a client only sends), the
+/// control port (UDP and TCP) and the WireGuard port of an encrypted
+/// tunnel (all its lanes arrive there on the wire), or the tunnel port of
+/// a plain one. Marked where known: ✓ the control port where the probes
+/// are answered (this site's own where a client of it comes to it), the
+/// WireGuard port where it shook hands; ✗ where not. An encrypted tunnel
+/// needs neither the tunnel port nor the ports after the WireGuard port
+/// (on the boxes only), but the firewall of each box must let in what
+/// comes out of WireGuard.
+fn ports_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
+    let Some(running) = app.running.as_ref() else {
+        return Vec::new();
+    };
+    let (Some(network), Some(me)) = (running.network.as_ref(), running.local.self_id) else {
+        return Vec::new();
+    };
+    let Ok(site) = network.find(&peer.name) else {
+        return Vec::new();
+    };
+    let listeners = network.wireguard_listeners(me, site.id);
+    let wg = peer.wireguard.as_ref();
+    let lanes = wg
+        .and_then(|w| w.lanes.as_ref())
+        .map_or(1, |l| l.agreed.max(1));
+    let wg_mark = if peer.wireguard_problem().is_some() {
+        Mark::Bad
+    } else if wg.is_some_and(|w| w.handshake_secs.is_some() && !w.stuck()) {
+        Mark::Ok
+    } else {
+        Mark::Waiting
+    };
+    let reached = if peer.reachable { Mark::Ok } else { Mark::Bad };
+    let mut texts: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut forward_said = false;
+    for end in [me, site.id] {
+        let here = end == me;
+        let name = if here {
+            format!("{}, this site", network.label(me))
+        } else {
+            network.label(end)
+        };
+        if !listeners.contains(&end) {
+            let mut text = format!("at {name}: nothing (a client only sends)");
+            if !peer.encrypted {
+                text.push_str(&format!(
+                    " (UDP {} open there makes the tunnel direct)",
+                    network.tunnel_port_of(end)
+                ));
+            }
+            texts.push(vec![Span::styled(text, theme::dim())]);
+            continue;
+        }
+        let head = format!("at {name}: ");
+        // The probes check the peer's control port, and this site's own
+        // where the peer is its client (it probes only where the probes of
+        // its clients come from).
+        let control_mark = (!here || site.uplink == Some(me)).then_some(reached);
+        let mut spans = vec![
+            Span::raw(head),
+            Span::styled(
+                format!("UDP+TCP {}", network.control_port_of(end)),
+                theme::bold(),
+            ),
+            mark(control_mark),
+        ];
+        if peer.encrypted {
+            // (The port the handshakes go to as the status has it: the
+            // peer's, or this site's own where it waits.)
+            let port = match wg {
+                Some(w) if w.port != 0 && w.waits == here => w.port,
+                _ => wireguard_port_for(network.tunnel_port_of(end)),
+            };
+            spans.push(Span::styled(format!("  UDP {port}"), theme::bold()));
+            spans.push(mark(Some(wg_mark)));
+            spans.push(Span::styled(
+                if lanes > 1 {
+                    format!(" WireGuard, all {lanes} lanes")
+                } else {
+                    " WireGuard".to_string()
+                },
+                theme::dim(),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("  UDP {}", network.tunnel_port_of(end)),
+                theme::bold(),
+            ));
+            spans.push(Span::styled(" tunnel", theme::dim()));
+        }
+        if !forward_said {
+            spans.push(Span::styled(
+                "   (a router in front forwards them, same numbers)",
+                theme::dim(),
+            ));
+            forward_said = true;
+        }
+        texts.push(spans);
+    }
+    if peer.encrypted {
+        let mut plain: Vec<u16> = listeners
+            .iter()
+            .map(|s| network.tunnel_port_of(*s))
+            .collect();
+        plain.dedup();
+        let plain: Vec<String> = plain.iter().map(ToString::to_string).collect();
+        texts.push(vec![Span::styled(
+            format!(
+                "not needed: UDP {} (plain tunnels only), the ports after WireGuard's (on the boxes only)",
+                plain.join(" and ")
+            ),
+            theme::dim(),
+        )]);
+        texts.push(vec![Span::styled(
+            "the firewall of each box must let in what comes out of wlg* (nftables: iifname \"wlg*\" accept)",
+            theme::dim(),
+        )]);
+    }
+    texts
+        .into_iter()
+        .enumerate()
+        .map(|(i, spans)| {
+            let mut line = vec![if i == 0 {
+                label("Open ports")
+            } else {
+                label("")
+            }];
+            line.extend(spans);
+            Line::from(line)
+        })
+        .collect()
 }
 
 /// The optimization of the tunnel (RPS measured with the peer, setting
@@ -382,6 +523,366 @@ fn mode_line(peer: &PeerStatus) -> Line<'static> {
     }
 }
 
+/// `text` below `head`, wrapped to `width`.
+fn labelled(head: &str, text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    format::wrap(text, width)
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let head = if i == 0 { label(head) } else { label("") };
+            Line::from(vec![head, Span::styled(t, style)])
+        })
+        .collect()
+}
+
+/// The encryption of the tunnel, its WireGuard lanes and its lane relay:
+/// with more than one lane, the agreement and a table of the lanes
+/// ([`lane_table`]), else the handshake on the line `Encryption`.
+fn encryption_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'static>> {
+    let Some(text) = peer.encryption_text() else {
+        return Vec::new();
+    };
+    // (What to open, in the overview and the status line.)
+    let stuck = peer.wireguard_problem().is_some();
+    let style = if stuck { theme::warn() } else { theme::dim() };
+    let wg = peer.wireguard.as_ref();
+    let lanes = wg
+        .and_then(|w| w.lanes.as_ref())
+        .filter(|l| l.agreed > 1 || !l.lanes.is_empty());
+    let mut lines = Vec::new();
+    match (wg, lanes) {
+        (Some(wg), Some(lanes)) => {
+            // The handshake and endpoint of lane 1 are in its row.
+            lines.extend(labelled(
+                "Encryption",
+                &format!("encrypted ({})", wg.label()),
+                width,
+                style,
+            ));
+            lines.extend(labelled("Lanes", &lanes.text(), width, theme::dim()));
+            lines.extend(lane_table(app, peer, wg, lanes, width));
+        }
+        _ => {
+            lines.extend(labelled("Encryption", &text, width, style));
+            // One lane: why not more.
+            if let Some(lanes) = wg.and_then(|w| w.lanes.as_ref()) {
+                lines.extend(labelled("Lanes", &lanes.text(), width, theme::dim()));
+            }
+        }
+    }
+    // Its lane relay: on and ready with its splits, or why not (its
+    // subflows per lane are in the table).
+    if let Some(relay) = &peer.relay {
+        lines.extend(labelled("Lane relay", &relay.text(), width, theme::dim()));
+    }
+    lines
+}
+
+/// A column of the table of the lanes: its head, its cells, and when it
+/// goes where the table is too wide (`None`: never; the higher, the
+/// earlier).
+struct Column {
+    head: &'static str,
+    cells: Vec<(String, Style)>,
+    drop: Option<u8>,
+}
+
+/// The narrowest the last column of the table (the law) gets before
+/// others go.
+const LAW_MIN: usize = 12;
+
+/// The lanes of an encrypted tunnel as a table, a row per lane (counted
+/// from 1, lane 1 the network's own WireGuard device): its state, its
+/// traffic now ([`crate::tui::lanes`]), its way on the wire (all lanes
+/// arrive at the lane server's WireGuard port: the ports of the lane
+/// devices are on the boxes only), its last handshake, its traffic since
+/// it was set up, the subflows of the lane relay on it and the law of the
+/// pacer for it. Where `width` is too narrow, the totals go first, then
+/// the subflows, the handshake and the way on the wire; the law is cut.
+fn lane_table(
+    app: &App,
+    peer: &PeerStatus,
+    wg: &wanderlan_core::api::WgPeerStatus,
+    lanes: &wanderlan_core::api::LanesStatus,
+    width: usize,
+) -> Vec<Line<'static>> {
+    use wanderlan_core::lanes::number;
+    let network = app.running.as_ref().and_then(|r| r.network.as_ref());
+    let me = app.running.as_ref().and_then(|r| r.local.self_id);
+    let site = network.and_then(|n| n.find(&peer.name).ok());
+    let wg_port_of = |id: Option<wanderlan_core::identity::SiteId>| {
+        network
+            .zip(id)
+            .map(|(n, id)| wireguard_port_for(n.tunnel_port_of(id)))
+    };
+    // This box's WireGuard port and the peer's (as the status has it where
+    // it can: the port the handshakes go to).
+    let own_port = if wg.waits && wg.port != 0 {
+        Some(wg.port)
+    } else {
+        wg_port_of(me)
+    };
+    let peer_port = if !wg.waits && wg.port != 0 {
+        Some(wg.port)
+    } else {
+        wg_port_of(site.map(|s| s.id))
+    };
+    let here =
+        |port: Option<u16>| port.map_or_else(|| "here".to_string(), |p| format!("here :{p}"));
+    let peer_ip = wg
+        .endpoint
+        .as_deref()
+        .and_then(|e| e.parse::<std::net::SocketAddr>().ok())
+        .map(|a| a.ip())
+        .or_else(|| peer.address.parse().ok());
+    let server = lanes.role == "server";
+    let relay = peer.relay.as_ref().filter(|r| !r.lanes.is_empty());
+    let laws = peer
+        .pacer
+        .as_ref()
+        .map(|p| &p.lanes)
+        .filter(|l| !l.is_empty());
+    let state_style = |state: &str, odd: bool| match state {
+        "up" if !odd => theme::ok(),
+        _ => theme::warn(),
+    };
+    // (lane, state, style, wire, handshake, rx, tx)
+    let mut rows = vec![{
+        let state = if wg.handshake_secs.is_none() {
+            "waiting"
+        } else if wg.stuck() {
+            "stalled"
+        } else {
+            "up"
+        };
+        let wire = format!(
+            "{} ↔ {}",
+            here(own_port),
+            wg.endpoint.as_deref().unwrap_or("-")
+        );
+        (
+            0u8,
+            state.to_string(),
+            state_style(state, false),
+            wire,
+            wg.handshake_secs,
+            wg.rx_bytes,
+            wg.tx_bytes,
+        )
+    }];
+    for l in &lanes.lanes {
+        let mut state = l.state.clone();
+        if l.weak {
+            state.push_str(", weak");
+        }
+        if l.failed > 0 {
+            state.push_str(&format!(", failed {}×", l.failed));
+        }
+        let mut wire = if server {
+            format!(
+                "{} ↔ {}",
+                here(own_port),
+                l.endpoint.as_deref().unwrap_or("-")
+            )
+        } else {
+            let there = match (peer_ip, peer_port) {
+                (Some(ip), Some(port)) => std::net::SocketAddr::new(ip, port).to_string(),
+                (Some(ip), None) => ip.to_string(),
+                _ => "-".to_string(),
+            };
+            format!("{} ↔ {there}", here(l.wire_port))
+        };
+        if l.rerolls > 0 {
+            wire.push_str(&format!(" ({} new ports)", l.rerolls));
+        }
+        let style = state_style(&l.state, l.weak || l.failed > 0);
+        rows.push((
+            l.lane,
+            state,
+            style,
+            wire,
+            l.handshake_secs,
+            l.rx_bytes,
+            l.tx_bytes,
+        ));
+    }
+    let plain = |t: String| (t, Style::new());
+    let rates: Vec<Option<(u64, u64)>> = rows
+        .iter()
+        .map(|r| app.lane_rates.get(&peer.name, r.0))
+        .collect();
+    let mut columns = vec![
+        Column {
+            head: "LANE",
+            cells: rows
+                .iter()
+                .map(|r| plain(number(r.0).to_string()))
+                .collect(),
+            drop: None,
+        },
+        Column {
+            head: "STATE",
+            cells: rows.iter().map(|r| (r.1.clone(), r.2)).collect(),
+            drop: None,
+        },
+        Column {
+            head: "IN b/s",
+            cells: rates
+                .iter()
+                .map(|r| {
+                    r.map_or_else(
+                        || ("-".into(), theme::dim()),
+                        |(rx, _)| (format::rate(rx), theme::rx()),
+                    )
+                })
+                .collect(),
+            drop: None,
+        },
+        Column {
+            head: "OUT b/s",
+            cells: rates
+                .iter()
+                .map(|r| {
+                    r.map_or_else(
+                        || ("-".into(), theme::dim()),
+                        |(_, tx)| (format::rate(tx), theme::tx()),
+                    )
+                })
+                .collect(),
+            drop: None,
+        },
+        Column {
+            head: "ON THE WIRE",
+            cells: rows.iter().map(|r| plain(r.3.clone())).collect(),
+            drop: Some(1),
+        },
+        Column {
+            head: "HANDSHAKE",
+            cells: rows
+                .iter()
+                .map(|r| plain(r.4.map_or_else(|| "-".into(), |s| format!("{s} s ago"))))
+                .collect(),
+            drop: Some(2),
+        },
+        Column {
+            head: "IN",
+            cells: rows.iter().map(|r| plain(format::bytes(r.5))).collect(),
+            drop: Some(4),
+        },
+        Column {
+            head: "OUT",
+            cells: rows.iter().map(|r| plain(format::bytes(r.6))).collect(),
+            drop: Some(4),
+        },
+    ];
+    if let Some(relay) = relay {
+        columns.push(Column {
+            head: "RELAY",
+            cells: rows
+                .iter()
+                .map(|r| {
+                    plain(relay.lanes.iter().find(|x| x.lane == r.0).map_or_else(
+                        || "-".into(),
+                        |x| {
+                            format!(
+                                "{} subflow{}",
+                                x.subflows,
+                                if x.subflows == 1 { "" } else { "s" }
+                            )
+                        },
+                    ))
+                })
+                .collect(),
+            drop: Some(3),
+        });
+    }
+    if let Some(laws) = laws {
+        columns.push(Column {
+            head: "LAW",
+            cells: rows
+                .iter()
+                .map(|r| {
+                    plain(
+                        laws.iter()
+                            .find(|x| x.lane == r.0)
+                            .map_or_else(|| "-".into(), wanderlan_core::api::PacerLaneStatus::law),
+                    )
+                })
+                .collect(),
+            drop: None,
+        });
+    }
+    let has_law = laws.is_some();
+    // The widest a column is; the law counts with its least.
+    let natural = |c: &Column, last: bool| {
+        let w = c
+            .cells
+            .iter()
+            .map(|(t, _)| t.width())
+            .chain(std::iter::once(c.head.width()))
+            .max()
+            .unwrap_or_default();
+        if last && has_law { w.min(LAW_MIN) } else { w }
+    };
+    loop {
+        let n = columns.len();
+        let total: usize = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| natural(c, i + 1 == n))
+            .sum::<usize>()
+            + n.saturating_sub(1);
+        if total <= width {
+            break;
+        }
+        // The column to go: the one dropped first, the first of equals.
+        let Some((_, i)) = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.drop.map(|d| (d, std::cmp::Reverse(i))))
+            .max()
+            .map(|(d, std::cmp::Reverse(i))| (d, i))
+        else {
+            break;
+        };
+        columns.remove(i);
+    }
+    let heads: Vec<&str> = columns.iter().map(|c| c.head).collect();
+    let texts: Vec<Vec<String>> = (0..rows.len())
+        .map(|r| columns.iter().map(|c| c.cells[r].0.clone()).collect())
+        .collect();
+    let widths = list::fit_widths(
+        u16::try_from(width).unwrap_or(u16::MAX),
+        &heads,
+        &texts,
+        &[],
+        columns.len().saturating_sub(1),
+    );
+    let line = |cells: Vec<(String, Style)>| {
+        let mut spans = vec![label("")];
+        let last = cells.len().saturating_sub(1);
+        for (i, ((text, style), w)) in cells.into_iter().zip(&widths).enumerate() {
+            let text = if i == last {
+                list::fit(&text, *w)
+            } else {
+                format!("{} ", list::pad(&text, *w))
+            };
+            spans.push(Span::styled(text, style));
+        }
+        Line::from(spans)
+    };
+    let mut out = vec![line(
+        heads
+            .iter()
+            .map(|h| ((*h).to_string(), theme::header()))
+            .collect(),
+    )];
+    for r in 0..rows.len() {
+        out.push(line(columns.iter().map(|c| c.cells[r].clone()).collect()));
+    }
+    out
+}
+
 pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: Rect) {
     frame.render_widget(Clear, area);
     let Some(peer) = app
@@ -436,6 +937,7 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
         rtt_line(peer),
     ];
     lines.extend(probes_lines(app, peer));
+    lines.extend(ports_lines(app, peer));
     lines.extend([
         identity_line(peer, app.status.as_ref().map_or("", |s| s.version.as_str())),
         vxlan_line(peer),
@@ -513,74 +1015,20 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             Span::styled(shaper.text(), style),
         ]));
     }
-    if let Some(steering) = peer.pacer.as_ref().and_then(|p| p.steering_text()) {
-        // What the pacer does: one line (cut where it is too long).
-        lines.push(Line::from(vec![
-            label("Steering"),
-            Span::styled(steering, theme::dim()),
-        ]));
-        // The laws of its lanes, one line each.
-        for lane in peer.pacer.iter().flat_map(|p| &p.lanes) {
-            lines.push(Line::from(vec![
-                label(""),
-                Span::styled(lane.text(), theme::dim()),
-            ]));
-        }
-    }
+    // (Long lines: wrapped below their label.)
+    let width = usize::from(inner.width.saturating_sub(15));
+    lines.extend(encryption_lines(app, peer, width));
     if let Some(pacer) = &peer.pacer {
-        // (A long line: wrapped below its label.)
         let style = if pacer.note.is_some() {
             theme::warn()
         } else {
             theme::dim()
         };
-        let width = usize::from(inner.width.saturating_sub(15));
-        for (i, text) in format::wrap(&pacer.text(), width).into_iter().enumerate() {
-            let head = if i == 0 { label("Pacer") } else { label("") };
-            lines.push(Line::from(vec![head, Span::styled(text, style)]));
-        }
-    }
-    if let Some(text) = peer.encryption_text() {
-        // (What to open, in the overview and the status line.)
-        let stuck = peer.wireguard_problem().is_some();
-        lines.push(Line::from(vec![
-            label("Encryption"),
-            Span::styled(text, if stuck { theme::warn() } else { theme::dim() }),
-        ]));
-        // Its WireGuard lanes: the agreement, then a line per lane.
-        if let Some(lanes) = peer.wireguard.as_ref().and_then(|w| w.lanes.as_ref()) {
-            let mut texts = vec![lanes.text()];
-            texts.extend(
-                lanes
-                    .lanes
-                    .iter()
-                    .map(wanderlan_core::api::LaneStatus::text),
-            );
-            for (i, text) in texts.into_iter().enumerate() {
-                let head = if i == 0 { label("Lanes") } else { label("") };
-                lines.push(Line::from(vec![head, Span::styled(text, theme::dim())]));
-            }
-        }
-        // Its lane relay: on and ready with its splits, or why not
-        // (wrapped below its label), then the subflows of its legs per
-        // lane.
-        if let Some(relay) = &peer.relay {
-            let width = usize::from(inner.width.saturating_sub(15));
-            let mut texts = format::wrap(&relay.text(), width);
-            texts.extend(
-                relay
-                    .lanes
-                    .iter()
-                    .map(wanderlan_core::api::RelayLaneStatus::text),
-            );
-            for (i, text) in texts.into_iter().enumerate() {
-                let head = if i == 0 {
-                    label("Lane relay")
-                } else {
-                    label("")
-                };
-                lines.push(Line::from(vec![head, Span::styled(text, theme::dim())]));
-            }
+        lines.extend(labelled("Pacer", &pacer.text(), width, style));
+        // What it does, for the tunnel (the laws of its lanes are in the
+        // table of the lanes).
+        if let Some(steering) = pacer.steering_text() {
+            lines.extend(labelled("Steering", &steering, width, theme::dim()));
         }
     }
     if let Some(note) = peer.storm_note() {

@@ -1414,6 +1414,8 @@ pub struct LanesStatus {
 /// One WireGuard lane (1 on) of an encrypted tunnel.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneStatus {
+    /// The lane, from 0 as in the code (the texts count from 1,
+    /// [`crate::lanes::number`]).
     pub lane: u8,
     /// "waiting" (no handshake since it was put into its device), "up"
     /// (takes new flows), "stalled".
@@ -1533,7 +1535,7 @@ impl LaneStatus {
     /// In words: "lane 2: up, handshake 40 s ago, 1.2 GB in, 0.9 GB out,
     /// UDP 51826 (61423 on the wire)".
     pub fn text(&self) -> String {
-        let mut out = format!("lane {}: {}", self.lane, self.state);
+        let mut out = format!("lane {}: {}", crate::lanes::number(self.lane), self.state);
         if self.weak {
             out.push_str(" (weak)");
         }
@@ -1632,6 +1634,7 @@ pub struct RelayStatus {
 /// The subflows of one lane of the lane relay ([`RelayStatus`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayLaneStatus {
+    /// The lane, from 0 (the texts count from 1).
     pub lane: u8,
     /// The subflows on it now (each leg has one per lane).
     pub subflows: u64,
@@ -1697,12 +1700,12 @@ impl RelayStatus {
 }
 
 impl RelayLaneStatus {
-    /// In words: "lane 1: 2 subflows, 19.0 MB out, 400.0 KB in" (of the
+    /// In words: "lane 2: 2 subflows, 19.0 MB out, 400.0 KB in" (of the
     /// subflows open now).
     pub fn text(&self) -> String {
         format!(
             "lane {}: {} subflow{}, {} out, {} in",
-            self.lane,
+            crate::lanes::number(self.lane),
             self.subflows,
             if self.subflows == 1 { "" } else { "s" },
             bytes_text(self.tx_bytes),
@@ -1907,7 +1910,8 @@ pub struct PacerStatus {
 /// tunnel's law is for the links all lanes share.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PacerLaneStatus {
-    /// The lane (0: the network's own WireGuard device).
+    /// The lane, from 0: the network's own WireGuard device (the texts
+    /// count from 1).
     pub lane: u8,
     /// Its UDP port on the wire at the lane client (`None`: lane 0, or the
     /// lane server).
@@ -1940,12 +1944,19 @@ impl PacerLaneStatus {
     /// "lane 2 (UDP 61423): cruise, window 412 KB, edge 431 KB, 288mbit,
     /// loss 0.3 %, RTT 24.1 ms".
     pub fn text(&self) -> String {
-        let mut out = format!("lane {}", self.lane);
+        let mut out = format!("lane {}", crate::lanes::number(self.lane));
         if let Some(port) = self.port {
             out.push_str(&format!(" (UDP {port})"));
         }
         out.push_str(": ");
-        out.push_str(self.phase.as_deref().unwrap_or("no law yet"));
+        out.push_str(&self.law());
+        out
+    }
+
+    /// Its law in words: "cruise, window 412 KB, edge 431 KB, 288mbit,
+    /// loss 0.3 %, RTT 24.1 ms", or "no law yet".
+    pub fn law(&self) -> String {
+        let mut out = self.phase.clone().unwrap_or_else(|| "no law yet".into());
         if let Some(w) = self.window_bytes {
             out.push_str(&format!(", window {}", bytes_text(w)));
         }
@@ -3341,7 +3352,7 @@ mod tests {
         );
         assert_eq!(
             lanes.lanes[0].text(),
-            "lane 1: up, handshake 40 s ago, 1.2 GB in, 900.0 MB out, UDP 51825 (61001 on the wire)"
+            "lane 2: up, handshake 40 s ago, 1.2 GB in, 900.0 MB out, UDP 51825 (61001 on the wire)"
         );
         // A lane that failed alone says so, and when it takes another port.
         let failed = LaneStatus {
@@ -3354,7 +3365,7 @@ mod tests {
         };
         assert_eq!(
             failed.text(),
-            "lane 2: waiting (no handshake in time 2 times in a row: on a new port, another in 4 min without one), 0 B in, 1.5 KB out, UDP 51826 (61002 on the wire)"
+            "lane 3: waiting (no handshake in time 2 times in a row: on a new port, another in 4 min without one), 0 B in, 1.5 KB out, UDP 51826 (61002 on the wire)"
         );
         // Without lanes nothing of them is in the JSON (older clients and
         // daemons read the rest as before).
@@ -3802,6 +3813,6 @@ mod tests {
             tx_bytes: 19_000_000,
             rx_bytes: 400_000,
         };
-        assert_eq!(lane.text(), "lane 1: 2 subflows, 19.0 MB out, 400.0 KB in");
+        assert_eq!(lane.text(), "lane 2: 2 subflows, 19.0 MB out, 400.0 KB in");
     }
 }

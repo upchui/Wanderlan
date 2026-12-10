@@ -339,31 +339,141 @@ fn peer_details_name_the_wireguard_port_of_an_encrypted_tunnel() {
     });
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     key(&mut app, KeyCode::Enter);
+    // Between two servers both ends listen: their control and WireGuard
+    // ports, marked where the probes and the handshakes checked them, and
+    // what the tunnel does not need.
     let office = render_size(&app, 130, 50);
-    assert!(
-        office.contains(
-            "to 10.8.0.2 UDP/TCP 51821, WireGuard UDP 51823 (checked by its handshakes, not probed)"
-        ),
-        "{office}"
-    );
-    assert!(
-        office.contains("│ Lane relay   on, ready; 1 split now, 7 since the start;")
-            && office.contains("│              lane 1: 2 subflows, "),
-        "{office}"
-    );
+    for line in [
+        "│ Probes       to 10.8.0.2 UDP/TCP 51821 ",
+        "│ Open ports   at hq, this site: UDP+TCP 51821  UDP 51823 ✓ WireGuard   (a router in front forwards them, same numbers)",
+        "│              at office: UDP+TCP 51821 ✓  UDP 51823 ✓ WireGuard ",
+        "│              not needed: UDP 51822 (plain tunnels only), the ports after WireGuard's (on the boxes only)",
+        "│              the firewall of each box must let in what comes out of wlg* (nftables: iifname \"wlg*\" accept)",
+        "│ Encryption   encrypted (WireGuard), handshake 12 s ago, endpoint 10.8.0.2:51823",
+        "│ Lane relay   on, ready; 1 split now, 7 since the start;",
+    ] {
+        assert!(office.contains(line), "{line}\n{office}");
+    }
     for _ in 0..4 {
         key(&mut app, KeyCode::Right);
     }
-    // What to check on a line of its own, so that its ports are in view.
+    // A client of this site: its ports here, what to check on a line of
+    // its own, so that they are in view.
     let shop = render_size(&app, 130, 50);
-    assert!(
-        shop.contains(
-            "│ Probes       to 10.8.0.16 UDP/TCP 51821; its WireGuard comes to UDP 51823 here (checked by its handshakes, not probed)"
-        ) && shop.contains(
-            "│              never answered: check the route to it and that this site lets UDP/TCP 51821 and UDP 51823 in (log: 5, p)"
-        ),
-        "{shop}"
+    for line in [
+        "│ Probes       to 10.8.0.16 UDP/TCP 51821 ",
+        "│              never answered: check the route to it and that this site lets UDP/TCP 51821 and UDP 51823 in (log: 5, p)",
+        "│ Open ports   at hq, this site: UDP+TCP 51821 ✗  UDP 51823 … WireGuard ",
+        "│              at shop: nothing (a client only sends) ",
+    ] {
+        assert!(shop.contains(line), "{line}\n{shop}");
+    }
+}
+
+/// An encrypted tunnel with four lanes: a row per lane, counted from 1,
+/// with its traffic now, its way on the wire (every lane to the lane
+/// server's WireGuard port), the relay's subflows on it and its law.
+#[test]
+fn peer_details_show_the_lanes_in_a_table() {
+    use std::time::{Duration, Instant};
+    use wanderlan_core::api::{
+        LaneStatus, LanesStatus, PacerLaneStatus, RelayLaneStatus, RelayStatus, WgPeerStatus,
+    };
+    let mut app = connected();
+    let status = |grown: u64| {
+        let mut status = fixtures::status();
+        let office = &mut status.peers[0];
+        office.encrypted = true;
+        office.wireguard = Some(WgPeerStatus {
+            handshake_secs: Some(12),
+            set_secs: Some(600),
+            endpoint: Some("10.8.0.2:51823".into()),
+            port: 51823,
+            rx_bytes: 1_000_000 + grown,
+            tx_bytes: 40_000_000 + 30 * grown,
+            lanes: Some(LanesStatus {
+                offer: 4,
+                follow: true,
+                peer_offer: Some(4),
+                peer_follow: true,
+                relay: true,
+                peer_relay: true,
+                agreed: 4,
+                role: "client".into(),
+                lanes: (1..4)
+                    .map(|lane| LaneStatus {
+                        lane,
+                        state: if lane == 3 { "waiting" } else { "up" }.into(),
+                        port: 51824 + u16::from(lane),
+                        wire_port: Some(61000 + u16::from(lane)),
+                        handshake_secs: (lane != 3).then_some(20 + u64::from(lane)),
+                        rx_bytes: 900_000 + grown,
+                        tx_bytes: 38_000_000 + 25 * grown,
+                        failed: u32::from(lane == 3),
+                        ..LaneStatus::default()
+                    })
+                    .collect(),
+                ..LanesStatus::default()
+            }),
+            ..WgPeerStatus::default()
+        });
+        office.relay = Some(RelayStatus {
+            on: true,
+            ready: true,
+            active: 1,
+            splits: 3,
+            warm: 2,
+            lanes: (0..4)
+                .map(|lane| RelayLaneStatus {
+                    lane,
+                    subflows: if lane == 3 { 0 } else { 2 },
+                    ..RelayLaneStatus::default()
+                })
+                .collect(),
+            ..RelayStatus::default()
+        });
+        if let Some(pacer) = office.pacer.as_mut() {
+            pacer.lanes = (0..4)
+                .map(|lane| PacerLaneStatus {
+                    lane,
+                    phase: (lane != 3).then(|| "cruise".into()),
+                    window_bytes: (lane != 3).then_some(412_000),
+                    loss_permille: Some(3.0),
+                    rtt_min_ms: (lane != 3).then_some(24.1),
+                    ..PacerLaneStatus::default()
+                })
+                .collect();
+        }
+        status
+    };
+    reply(
+        &mut app,
+        Request::Status,
+        Reply::Status(Box::new(status(0))),
     );
+    // Two statuses a second apart: the rates of the lanes.
+    app.lane_rates = crate::tui::lanes::LaneRates::default();
+    let t0 = Instant::now();
+    app.lane_rates.update(&status(0), t0);
+    app.lane_rates
+        .update(&status(125_000), t0 + Duration::from_secs(1));
+    key(&mut app, KeyCode::Enter);
+    let wide = render_size(&app, 160, 50);
+    for line in [
+        "│ Encryption   encrypted (WireGuard, 3 of 4 lanes up)",
+        "│ Lanes        4 lanes (not set here, the peer follows, lane relay at both ends), this site the lane client",
+        "│              1    up    ",
+        "here :51823 ↔ 10.8.0.2:51823",
+        "│              2    up    ",
+        "here :61001 ↔ 10.8.0.2:51823",
+        "│              4    waiting, failed 1×",
+        "│ Lane relay   on, ready; 1 split now, 3 since the start;",
+    ] {
+        assert!(wide.contains(line), "{line}\n{wide}");
+    }
+    insta::assert_snapshot!("peer_details_lanes_wide", wide);
+    // Narrower: the totals, the subflows and the handshake go first.
+    insta::assert_snapshot!("peer_details_lanes_narrow", render_size(&app, 100, 40));
 }
 
 #[test]

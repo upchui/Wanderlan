@@ -197,14 +197,14 @@ pub fn problems(status: &Status) -> Vec<Problem> {
         ));
     }
     // WireGuard lanes that never shook hands, or a tunnel whose lanes are
-    // off for a while: the tunnel runs on lane 0 (and its other lanes).
+    // off for a while: the tunnel runs on lane 1 (and its other lanes).
     let lanes: Vec<String> = status
         .peers
         .iter()
         .filter_map(|p| {
             let l = p.wireguard.as_ref()?.lanes.as_ref()?;
             // Those set long enough ago (an older daemon says nothing of
-            // a lane's own: then that of lane 0).
+            // a lane's own: then that of lane 1).
             let wg_set = p.wireguard.as_ref()?.set_secs;
             let waiting: Vec<String> = l
                 .lanes
@@ -215,7 +215,7 @@ pub fn problems(status: &Status) -> Vec<Problem> {
                         .or(wg_set)
                         .is_some_and(|s| s >= WgPeerStatus::SILENT_SECS)
                 })
-                .map(|x| x.lane.to_string())
+                .map(|x| wanderlan_core::lanes::number(x.lane).to_string())
                 .collect();
             let paused = l.fewer.as_deref().filter(|f| f.starts_with("lanes off"));
             match (waiting.is_empty(), paused) {

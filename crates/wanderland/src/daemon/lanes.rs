@@ -73,7 +73,8 @@ impl Controller {
         for lane in 1..lanes::LANES_MAX {
             let fewer = match config::lane_port_for(tunnel, lane) {
                 None => Some(format!(
-                    "the tunnel port {tunnel} leaves no port for lane {lane}"
+                    "the tunnel port {tunnel} leaves no port for lane {}",
+                    lanes::number(lane)
                 )),
                 Some(port) if port == control => {
                     Some(format!("UDP {port} is the control port of this site"))
@@ -95,7 +96,8 @@ impl Controller {
             Some((lane, why, at)) if *lane < cap.n && at.elapsed() < FAILURE_PAUSE => LaneCap {
                 n: *lane,
                 fewer: Some(format!(
-                    "lane {lane} failed: {why}; tried again in {} min",
+                    "lane {} failed: {why}; tried again in {} min",
+                    lanes::number(*lane),
                     FAILURE_PAUSE
                         .saturating_sub(at.elapsed())
                         .as_secs()
@@ -197,7 +199,8 @@ impl Controller {
             return;
         }
         self.events.warn(format!(
-            "WireGuard lane {lane} of network \"{}\" failed, this site offers {} lane{} for {} min: {why}",
+            "WireGuard lane {} of network \"{}\" failed, this site offers {} lane{} for {} min: {why}",
+            lanes::number(*lane),
             self.network,
             lane,
             if *lane == 1 { "" } else { "s" },
@@ -578,7 +581,7 @@ impl Controller {
         for f in tick.lanes_failed {
             self.events.warn(format!(
                 "WireGuard lane {} to \"{}\": {}",
-                f.lane,
+                lanes::number(f.lane),
                 self.peer_label(f.peer),
                 f.reason()
             ));
@@ -758,7 +761,8 @@ impl Controller {
                     continue;
                 };
                 debug!(
-                    "WireGuard lane {lane} to \"{}\" takes port {port} on the wire",
+                    "WireGuard lane {} to \"{}\" takes port {port} on the wire",
+                    lanes::number(lane),
                     self.peer_label(t.peer)
                 );
                 self.runtime.lane_ports.insert((t.peer, lane), port);
@@ -853,7 +857,8 @@ impl Controller {
             return false;
         };
         debug!(
-            "WireGuard lane {lane} to \"{}\" takes port {port} on the wire",
+            "WireGuard lane {} to \"{}\" takes port {port} on the wire",
+            lanes::number(lane),
             self.peer_label(peer)
         );
         if let Some(old) = self.runtime.lane_ports.insert((peer, lane), port) {

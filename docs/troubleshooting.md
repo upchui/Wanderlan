@@ -410,9 +410,9 @@ lanes](how-it-works.md#wireguard-lanes)):
 * **`UDP … belongs to network …`**, **`the tunnel port … leaves no port
   for lane …`**, **`lane … failed: …`**: the local port of a lane (tunnel port + 3 to + 5) is taken by
   something else, or its device could not be made; the lanes from there
-  on are left out, lane 0 runs.
+  on are left out, lane 1 runs.
 * **`lanes off for … min more: …`**: no handshake on any lane within
-  60 s while lane 0 ran, or lane 0 moved three times within a minute: the
+  60 s while lane 1 ran, or lane 1 moved three times within a minute: the
   path drops or changes the packets of the lanes. They are tried again
   after 30 minutes; `wanderlan settings lanes <site> 1` keeps that tunnel
   at one.
@@ -438,8 +438,9 @@ devices' TCP connections through it:
 
 * **`on, ready; …`**: new connections are split; the splits now and
   since the start, the bytes each way and the warm legs follow, and a
-  line per lane with the subflows of the legs (`relay lane 1: 2
-  subflows, …`): every lane should have as many as the other lanes, and
+  line per lane with the subflows of the legs (`relay lane 2: 2
+  subflows, …`; in the terminal UI the column `RELAY` of the table of the
+  lanes): every lane should have as many as the other lanes, and
   the lanes that carried a split bytes. `degraded: …`: no warm leg has a
   subflow on every lane, so the splits ride the one with the most lanes
   while the pool looks for a whole one.

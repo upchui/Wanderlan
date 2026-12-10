@@ -958,7 +958,8 @@ congestion control: the window of the tunnel does not bound it.
 `wanderlan status` says at each tunnel what the pacer does, in a line
 `steering:` (`--json`: `steering`, `paced`, `why_not`, `phase`,
 `window_bytes`, `edge_bytes` and `competition` in `pacer`), the peer
-details of the terminal UI in the row `Steering`: the phase (`startup`;
+details of the terminal UI in the row `Steering` (the law of each lane:
+in the column `LAW` of the table of the lanes): the phase (`startup`;
 `seeded`, the first probe from a seed; `refill` and `up` while it probes;
 `down` after a probe; `cruise`), the window and the edge, the class, the
 competition mode, and `paced` or `window only: …` with why fq does not
@@ -1035,10 +1036,14 @@ of them. **Lanes** give a tunnel up to three more flows: extra WireGuard
 devices of the network (`wlgx1` to `wlgx3`; `wlg`, the tag of the network
 and the lane), with the key pair of `wlgx`, a preshared key of their own
 derived from that of the pair, and a local UDP port each (tunnel port + 3
-to + 5, 51825 to 51827 by default). Lane 0 is `wlgx` itself: the VXLAN
-tunnel, the probes and everything else stay there. A flow stays on its
-lane; the [lane relay](#the-lane-relay) carries one TCP connection over
-all of them.
+to + 5, 51825 to 51827 by default; on the box only: on the wire every
+lane arrives at the lane server's WireGuard port, see below, so nothing
+beyond that port is opened or forwarded for them). The status, the log
+and the terminal UI count the lanes from 1: lane 1 is `wlgx` itself (the
+VXLAN tunnel, the probes and everything else stay there), lanes 2 to 4
+are `wlgx1` to `wlgx3` (the JSON of the status counts from 0). A flow
+stays on its lane; the [lane relay](#the-lane-relay) carries one TCP
+connection over all of them.
 
 **Agreement.** Each end offers a count per tunnel in its probes: the
 count set in `local.toml` (`[tunnels."<identity>"] lanes`, see
@@ -1064,25 +1069,25 @@ gives it once the lane's mark is in place, keeps its session, and the
 handshake of that session counts), up while it shakes hands and what it
 sends comes back, stalled when it sends more than 512 bytes beyond what
 it gets for 15 s, has no handshake for 240 s, or its device is gone. A
-lane of a client that gets no handshake within 60 s while lane 0 runs and
+lane of a client that gets no handshake within 60 s while lane 1 runs and
 another lane of the tunnel shook hands fails alone: the path and the
 other end take the lanes, so what fails is this lane's 5-tuple. It takes
 another port on the wire at once and waits there, out of the steering,
 for 2 minutes, then 4, 8, 16 and every 30, a new port each time, until it
 shakes hands (`wanderlan status` says so at the lane); the other lanes
 carry on, and the two ends keep their agreement (it counts the lanes from
-lane 0 on, so one less would take the lanes above it along; the lane
+lane 1 on, so one less would take the lanes above it along; the lane
 server learns the new port from the lane's next packet, and what it sent
 to the old one meanwhile still reaches the lane for a minute). The 60 s
 count from when the lane's peer was put into its device, or from when
 the daemon first saw the lane where that is later. Where no lane
-of a client's tunnel gets a handshake within 60 s while lane 0 runs (the
+of a client's tunnel gets a handshake within 60 s while lane 1 runs (the
 path or the other end drops or changes their packets, whatever their
-ports), or lane 0 of a server moves three times within a minute (the
+ports), or lane 1 of a server moves three times within a minute (the
 path changes the packets of the lanes so that the server takes them for
-lane 0), the lanes of that tunnel are off for 30 minutes (after no
+lane 1), the lanes of that tunnel are off for 30 minutes (after no
 handshake, with new ports then). A lane that cannot be built (its port
-taken) is left out; lane 0 never waits for one.
+taken) is left out; lane 1 never waits for one.
 
 **On the wire.** Every lane reaches the lane server on its one WireGuard
 port: the uplinks of the lane client give a lane's packets a source port
@@ -1101,7 +1106,7 @@ where it runs one lane), and for its lanes' ports where it is the lane
 server of every tunnel with lanes: for a tracked packet the kernel's NAT
 drops the socket the program chose (it checks that early demux found the
 right one by the port of the connection, which an unconnected socket has
-not), and UDP would hand the packet to lane 0. As at a server with
+not), and UDP would hand the packet to lane 1. As at a server with
 clients, a firewall on the box then lets the WireGuard port in by the port,
 not by the state of a connection.
 
@@ -1136,7 +1141,7 @@ a quarter of that for a lane whose least round trip is more than 2 ms
 until then. So a small flow (DNS, a web request, SSH) goes to a lane on
 the shortest path that has room, and a lane on a longer path takes new
 flows only with four times the room. A kernel that refuses the programs
-of the lanes runs the tunnels on lane 0 until the daemon starts again (it
+of the lanes runs the tunnels on lane 1 until the daemon starts again (it
 refuses them as long); a box where no uplink takes them offers one lane
 for 30 minutes, then tries again (with one lane no tunnel has lanes left
 to judge, so the offer holds: it does not come and go with every
@@ -1304,13 +1309,13 @@ connections of the device and of the server are the namespace's TCP
 with its bytes.
 
 **The legs.** A leg is an MPTCP connection between the inner addresses
-of the two boxes, inside WireGuard: opened to TCP 51824 over lane 0
+of the two boxes, inside WireGuard: opened to TCP 51824 over lane 1
 (`wlgx`). The MPTCP path manager of each box announces three signal
 endpoints, its inner address at TCP 51825 to 51827, and the lane
-client's kernel joins them: the subflow of lane `L` has port
-51824 + `L` at one end. Rules by TCP port (priorities 1090 to 1097,
+client's kernel joins them: the subflow of lane `n` has port
+51823 + `n` at one end. Rules by TCP port (priorities 1090 to 1097,
 `proto 88`) send each port into the routing table of its lane
-(`0x57470000` + the lane), where the peer's inner address leaves by that
+(`0x57470000` + `n` − 1), where the peer's inner address leaves by that
 lane's device; a lane that takes no flows (waiting, failed) rides the
 next live one. Every lane table ends in `unreachable 240.0.0.0/5`, and
 the relay's chains in the table `ip wanderlan` drop what of these ports
@@ -1464,9 +1469,10 @@ published to the APT repository, so unattended upgrades reset them too.
 encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);
 64.0 MB to the peer, 1.2 MB from it; 2 warm legs; legs capped at
 302.2 KB (100.0 Mbit/s, round trip floor 30.3 ms)`, or `off (…)` with
-why) and a line per lane with the subflows of the legs (`relay lane 1: 2
+why) and a line per lane with the subflows of the legs (`relay lane 2: 2
 subflows, 19.0 MB out, 400.0 KB in`); the peer details of the terminal UI
-have the row `Lane relay`; `--json`: `relay` (see [API](api.md)). The
+have the row `Lane relay` and the subflows of each lane in the column
+`RELAY` of the table of the lanes; `--json`: `relay` (see [API](api.md)). The
 line `lanes:` says whether both ends run the relay (`lane relay at both
 ends`), and why a tunnel has fewer than four lanes. See
 [Troubleshooting](troubleshooting.md#the-lane-relay) for how to check

@@ -17,6 +17,7 @@ pub(crate) mod format;
 mod help;
 mod history;
 mod input;
+mod lanes;
 mod localtime;
 mod log;
 pub(crate) mod macs;

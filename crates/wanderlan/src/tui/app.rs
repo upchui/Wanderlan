@@ -158,6 +158,8 @@ pub struct App {
     pub measurement: Option<Measurement>,
     /// The traffic and round trips the daemon recorded (the graphs).
     pub recorded: HistoryStore,
+    /// The traffic of each WireGuard lane now, from the statuses.
+    pub lane_rates: crate::tui::lanes::LaneRates,
     /// The time range of the graphs (z).
     pub graph_range: Range,
     /// The traffic per VLAN and port, as read last for the window that is
@@ -261,6 +263,7 @@ impl App {
             setting_pending: None,
             measurement: None,
             recorded: HistoryStore::default(),
+            lane_rates: crate::tui::lanes::LaneRates::default(),
             graph_range: Range::default(),
             vlan_traffic: None,
             vlan_traffic_for: None,

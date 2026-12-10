@@ -14,7 +14,6 @@
 <g id="b0a"><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/></g>
 <g id="b0b"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/></g>
 <g id="b0e"><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/></g>
-<g id="b0f"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/></g>
 <g id="b11"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/></g>
 <g id="b12"><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/></g>
 <g id="b13"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/></g>
@@ -29,14 +28,11 @@
 <g id="b31"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/></g>
 <g id="b32"><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/></g>
 <g id="b34"><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/></g>
-<g id="b38"><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/></g>
-<g id="b39"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/></g>
 <g id="b3b"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/></g>
 <g id="b3f"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/></g>
 <g id="b40"><circle cx="2.1" cy="14.88" r="1.45"/></g>
 <g id="b44"><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/></g>
-<g id="b46"><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/></g>
-<g id="b47"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/></g>
+<g id="b4f"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/></g>
 <g id="b5c"><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/></g>
 <g id="b5f"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/></g>
 <g id="b70"><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/></g>
@@ -46,25 +42,25 @@
 <g id="b86"><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="ba0"><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="ba3"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
-<g id="bb8"><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="bbb"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="bbf"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="bc0"><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="bc4"><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
+<g id="bc7"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
+<g id="be0"><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="be4"><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
-<g id="be6"><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
-<g id="bf0"><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
+<g id="be7"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="bf4"><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="bf6"><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="bf7"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
+<g id="bf8"><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="bfc"><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
-<g id="bfe"><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 <g id="bff"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 </defs>
 <g transform="translate(14 44)">
 <path fill="#56b6c2" d="M92.4 0h100.8v17h-100.8zM0 663h75.6v17h-75.6zM117.6 663h58.8v17h-58.8zM260.4 663h100.8v17h-100.8zM453.6 663h25.2v17h-25.2zM554.4 663h25.2v17h-25.2zM655.2 663h25.2v17h-25.2zM730.8 663h42v17h-42z"/>
-<path fill="#d4d7dd" d="M604.8 340h218.4v17h-218.4z"/>
-<path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 25.5H8.4M596.4 25.5H835.8M12.6 314.5H16.8M478.8 314.5H592.2M600.6 314.5H604.8M772.8 314.5H827.4M71.4 484.5H588M12.6 518.5H592.2M12.6 535.5H16.8M562.8 535.5H592.2M12.6 620.5H592.2M600.6 620.5H827.4M4.2 637.5H835.8M4.2 25.5V637.5M12.6 314.5V518.5M12.6 535.5V620.5M54.6 544V612M71.4 323V484.5M592.2 314.5V518.5M592.2 535.5V620.5M600.6 314.5V620.5M827.4 314.5V620.5M835.8 25.5V637.5"/>
+<path fill="#d4d7dd" d="M604.8 374h218.4v17h-218.4z"/>
+<path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 25.5H8.4M596.4 25.5H835.8M12.6 348.5H16.8M478.8 348.5H592.2M600.6 348.5H604.8M772.8 348.5H827.4M71.4 484.5H588M12.6 518.5H592.2M12.6 535.5H16.8M562.8 535.5H592.2M12.6 620.5H592.2M600.6 620.5H827.4M4.2 637.5H835.8M4.2 25.5V637.5M12.6 348.5V518.5M12.6 535.5V620.5M54.6 544V612M71.4 357V484.5M592.2 348.5V518.5M592.2 535.5V620.5M600.6 348.5V620.5M827.4 348.5V620.5M835.8 25.5V637.5"/>
 <g fill="#56b6c2">
 <use href="#ba0" x="201.6" y="544"/>
 <use href="#b40" x="210" y="544"/>
@@ -141,93 +137,25 @@
 <use href="#ba3" x="579.6" y="561"/>
 </g>
 <g fill="#98c379">
-<use href="#b80" x="252" y="323"/>
-<use href="#b40" x="260.4" y="323"/>
-<use href="#b40" x="268.8" y="323"/>
-<use href="#bf0" x="218.4" y="340"/>
-<use href="#be4" x="226.8" y="340"/>
-<use href="#bf4" x="235.2" y="340"/>
-<use href="#bff" x="243.6" y="340"/>
-<use href="#bff" x="252" y="340"/>
-<use href="#bff" x="260.4" y="340"/>
-<use href="#bff" x="268.8" y="340"/>
-<use href="#b46" x="277.2" y="340"/>
-<use href="#bf4" x="512.4" y="340"/>
-<use href="#bf6" x="520.8" y="340"/>
-<use href="#bff" x="529.2" y="340"/>
-<use href="#bff" x="537.6" y="340"/>
-<use href="#bff" x="546" y="340"/>
-<use href="#bf7" x="554.4" y="340"/>
-<use href="#bff" x="562.8" y="340"/>
-<use href="#bff" x="218.4" y="357"/>
-<use href="#bff" x="226.8" y="357"/>
-<use href="#bff" x="235.2" y="357"/>
-<use href="#bff" x="243.6" y="357"/>
-<use href="#bff" x="252" y="357"/>
-<use href="#bff" x="260.4" y="357"/>
-<use href="#bff" x="268.8" y="357"/>
-<use href="#bf7" x="277.2" y="357"/>
-<use href="#bb8" x="504" y="357"/>
-<use href="#bff" x="512.4" y="357"/>
-<use href="#bff" x="520.8" y="357"/>
-<use href="#bff" x="529.2" y="357"/>
-<use href="#bff" x="537.6" y="357"/>
-<use href="#bff" x="546" y="357"/>
-<use href="#bff" x="554.4" y="357"/>
-<use href="#bff" x="562.8" y="357"/>
-<use href="#b47" x="571.2" y="357"/>
-<use href="#bf6" x="75.6" y="374"/>
-<use href="#bf7" x="84" y="374"/>
-<use href="#bff" x="92.4" y="374"/>
-<use href="#bff" x="100.8" y="374"/>
-<use href="#bff" x="109.2" y="374"/>
-<use href="#bfe" x="117.6" y="374"/>
-<use href="#bf6" x="126" y="374"/>
-<use href="#be6" x="134.4" y="374"/>
-<use href="#bf6" x="142.8" y="374"/>
-<use href="#bf6" x="151.2" y="374"/>
-<use href="#bf4" x="159.6" y="374"/>
-<use href="#bf6" x="168" y="374"/>
-<use href="#bf6" x="176.4" y="374"/>
-<use href="#bf6" x="184.8" y="374"/>
-<use href="#be4" x="193.2" y="374"/>
-<use href="#bc4" x="201.6" y="374"/>
-<use href="#bf0" x="210" y="374"/>
-<use href="#bff" x="218.4" y="374"/>
-<use href="#bff" x="226.8" y="374"/>
+<use href="#bc0" x="243.6" y="357"/>
+<use href="#be0" x="252" y="357"/>
+<use href="#bc0" x="260.4" y="357"/>
+<use href="#bc4" x="268.8" y="357"/>
+<use href="#b40" x="520.8" y="357"/>
+<use href="#bc0" x="529.2" y="357"/>
+<use href="#bc0" x="537.6" y="357"/>
+<use href="#bc0" x="546" y="357"/>
+<use href="#b40" x="554.4" y="357"/>
+<use href="#bc0" x="562.8" y="357"/>
+<use href="#bfc" x="218.4" y="374"/>
+<use href="#bf7" x="226.8" y="374"/>
 <use href="#bff" x="235.2" y="374"/>
 <use href="#bff" x="243.6" y="374"/>
 <use href="#bff" x="252" y="374"/>
 <use href="#bff" x="260.4" y="374"/>
 <use href="#bff" x="268.8" y="374"/>
-<use href="#bff" x="277.2" y="374"/>
-<use href="#bc4" x="285.6" y="374"/>
-<use href="#bc0" x="294" y="374"/>
-<use href="#bc4" x="302.4" y="374"/>
-<use href="#bc0" x="310.8" y="374"/>
-<use href="#bc0" x="319.2" y="374"/>
-<use href="#bc0" x="327.6" y="374"/>
-<use href="#bc0" x="336" y="374"/>
-<use href="#bc0" x="344.4" y="374"/>
-<use href="#bc0" x="352.8" y="374"/>
-<use href="#bc0" x="361.2" y="374"/>
-<use href="#be4" x="369.6" y="374"/>
-<use href="#be4" x="378" y="374"/>
-<use href="#be4" x="386.4" y="374"/>
-<use href="#be4" x="394.8" y="374"/>
-<use href="#be4" x="403.2" y="374"/>
-<use href="#be4" x="411.6" y="374"/>
-<use href="#be4" x="420" y="374"/>
-<use href="#be4" x="428.4" y="374"/>
-<use href="#be4" x="436.8" y="374"/>
-<use href="#be4" x="445.2" y="374"/>
-<use href="#be4" x="453.6" y="374"/>
-<use href="#be4" x="462" y="374"/>
-<use href="#be4" x="470.4" y="374"/>
-<use href="#bc4" x="478.8" y="374"/>
-<use href="#bc0" x="487.2" y="374"/>
-<use href="#bc0" x="495.6" y="374"/>
-<use href="#bfc" x="504" y="374"/>
+<use href="#bc7" x="277.2" y="374"/>
+<use href="#ba0" x="504" y="374"/>
 <use href="#bff" x="512.4" y="374"/>
 <use href="#bff" x="520.8" y="374"/>
 <use href="#bff" x="529.2" y="374"/>
@@ -235,176 +163,183 @@
 <use href="#bff" x="546" y="374"/>
 <use href="#bff" x="554.4" y="374"/>
 <use href="#bff" x="562.8" y="374"/>
-<use href="#bf7" x="571.2" y="374"/>
-<use href="#bf6" x="579.6" y="374"/>
-</g>
-<g fill="#c678dd">
+<use href="#b44" x="571.2" y="374"/>
 <use href="#be4" x="75.6" y="391"/>
 <use href="#be4" x="84" y="391"/>
-<use href="#be4" x="92.4" y="391"/>
-<use href="#be4" x="100.8" y="391"/>
-<use href="#be4" x="109.2" y="391"/>
-<use href="#be4" x="117.6" y="391"/>
+<use href="#bf6" x="92.4" y="391"/>
+<use href="#bf6" x="100.8" y="391"/>
+<use href="#bf6" x="109.2" y="391"/>
+<use href="#bf4" x="117.6" y="391"/>
 <use href="#be4" x="126" y="391"/>
 <use href="#be4" x="134.4" y="391"/>
 <use href="#be4" x="142.8" y="391"/>
 <use href="#be4" x="151.2" y="391"/>
-<use href="#be4" x="159.6" y="391"/>
+<use href="#be0" x="159.6" y="391"/>
 <use href="#be4" x="168" y="391"/>
 <use href="#be4" x="176.4" y="391"/>
 <use href="#be4" x="184.8" y="391"/>
 <use href="#be4" x="193.2" y="391"/>
-<use href="#be4" x="201.6" y="391"/>
-<use href="#be4" x="210" y="391"/>
-<use href="#be4" x="218.4" y="391"/>
-<use href="#be4" x="226.8" y="391"/>
-<use href="#be4" x="235.2" y="391"/>
-<use href="#be4" x="243.6" y="391"/>
-<use href="#be4" x="252" y="391"/>
-<use href="#be4" x="260.4" y="391"/>
-<use href="#be4" x="268.8" y="391"/>
-<use href="#be4" x="277.2" y="391"/>
-<use href="#be4" x="285.6" y="391"/>
-<use href="#be4" x="294" y="391"/>
-<use href="#be4" x="302.4" y="391"/>
-<use href="#be4" x="310.8" y="391"/>
-<use href="#be4" x="319.2" y="391"/>
-<use href="#be4" x="327.6" y="391"/>
-<use href="#be4" x="336" y="391"/>
-<use href="#be4" x="344.4" y="391"/>
-<use href="#be4" x="352.8" y="391"/>
-<use href="#be4" x="361.2" y="391"/>
-<use href="#be4" x="369.6" y="391"/>
-<use href="#be4" x="378" y="391"/>
-<use href="#be4" x="386.4" y="391"/>
-<use href="#be4" x="394.8" y="391"/>
-<use href="#be4" x="403.2" y="391"/>
-<use href="#be4" x="411.6" y="391"/>
-<use href="#be4" x="420" y="391"/>
-<use href="#be4" x="428.4" y="391"/>
-<use href="#be4" x="436.8" y="391"/>
-<use href="#be4" x="445.2" y="391"/>
-<use href="#be4" x="453.6" y="391"/>
-<use href="#be4" x="462" y="391"/>
-<use href="#be4" x="470.4" y="391"/>
-<use href="#be4" x="478.8" y="391"/>
-<use href="#be4" x="487.2" y="391"/>
-<use href="#be4" x="495.6" y="391"/>
-<use href="#be4" x="504" y="391"/>
-<use href="#be4" x="512.4" y="391"/>
-<use href="#be4" x="520.8" y="391"/>
-<use href="#be4" x="529.2" y="391"/>
-<use href="#be4" x="537.6" y="391"/>
-<use href="#be4" x="546" y="391"/>
-<use href="#be4" x="554.4" y="391"/>
-<use href="#be4" x="562.8" y="391"/>
-<use href="#be4" x="571.2" y="391"/>
+<use href="#bc0" x="201.6" y="391"/>
+<use href="#ba0" x="210" y="391"/>
+<use href="#bff" x="218.4" y="391"/>
+<use href="#bff" x="226.8" y="391"/>
+<use href="#bff" x="235.2" y="391"/>
+<use href="#bff" x="243.6" y="391"/>
+<use href="#bff" x="252" y="391"/>
+<use href="#bff" x="260.4" y="391"/>
+<use href="#bff" x="268.8" y="391"/>
+<use href="#bff" x="277.2" y="391"/>
+<use href="#bc0" x="285.6" y="391"/>
+<use href="#bc0" x="294" y="391"/>
+<use href="#bc0" x="302.4" y="391"/>
+<use href="#bc0" x="310.8" y="391"/>
+<use href="#bc0" x="319.2" y="391"/>
+<use href="#bc0" x="327.6" y="391"/>
+<use href="#bc0" x="336" y="391"/>
+<use href="#bc0" x="344.4" y="391"/>
+<use href="#bc0" x="352.8" y="391"/>
+<use href="#bc0" x="361.2" y="391"/>
+<use href="#bc0" x="369.6" y="391"/>
+<use href="#bc0" x="378" y="391"/>
+<use href="#bc0" x="386.4" y="391"/>
+<use href="#bc0" x="394.8" y="391"/>
+<use href="#bc0" x="403.2" y="391"/>
+<use href="#bc0" x="411.6" y="391"/>
+<use href="#bc0" x="420" y="391"/>
+<use href="#bc0" x="428.4" y="391"/>
+<use href="#bc0" x="436.8" y="391"/>
+<use href="#bc0" x="445.2" y="391"/>
+<use href="#bc0" x="453.6" y="391"/>
+<use href="#bc0" x="462" y="391"/>
+<use href="#bc0" x="470.4" y="391"/>
+<use href="#bc0" x="478.8" y="391"/>
+<use href="#b80" x="487.2" y="391"/>
+<use href="#b40" x="495.6" y="391"/>
+<use href="#bf8" x="504" y="391"/>
+<use href="#bff" x="512.4" y="391"/>
+<use href="#bff" x="520.8" y="391"/>
+<use href="#bff" x="529.2" y="391"/>
+<use href="#bff" x="537.6" y="391"/>
+<use href="#bff" x="546" y="391"/>
+<use href="#bff" x="554.4" y="391"/>
+<use href="#bff" x="562.8" y="391"/>
+<use href="#be7" x="571.2" y="391"/>
 <use href="#be4" x="579.6" y="391"/>
-<use href="#bff" x="75.6" y="408"/>
-<use href="#bff" x="84" y="408"/>
-<use href="#bff" x="92.4" y="408"/>
-<use href="#bff" x="100.8" y="408"/>
-<use href="#bff" x="109.2" y="408"/>
-<use href="#bff" x="117.6" y="408"/>
-<use href="#bff" x="126" y="408"/>
-<use href="#bff" x="134.4" y="408"/>
-<use href="#bff" x="142.8" y="408"/>
-<use href="#bff" x="151.2" y="408"/>
-<use href="#bff" x="159.6" y="408"/>
-<use href="#bff" x="168" y="408"/>
-<use href="#bff" x="176.4" y="408"/>
-<use href="#bff" x="184.8" y="408"/>
-<use href="#bff" x="193.2" y="408"/>
-<use href="#bff" x="201.6" y="408"/>
-<use href="#bff" x="210" y="408"/>
-<use href="#bff" x="218.4" y="408"/>
-<use href="#bff" x="226.8" y="408"/>
-<use href="#bff" x="235.2" y="408"/>
-<use href="#bff" x="243.6" y="408"/>
-<use href="#bff" x="252" y="408"/>
-<use href="#bff" x="260.4" y="408"/>
-<use href="#bff" x="268.8" y="408"/>
-<use href="#bff" x="277.2" y="408"/>
-<use href="#bff" x="285.6" y="408"/>
-<use href="#bff" x="294" y="408"/>
-<use href="#bff" x="302.4" y="408"/>
-<use href="#bff" x="310.8" y="408"/>
-<use href="#bff" x="319.2" y="408"/>
-<use href="#bff" x="327.6" y="408"/>
-<use href="#bff" x="336" y="408"/>
-<use href="#bff" x="344.4" y="408"/>
-<use href="#bff" x="352.8" y="408"/>
-<use href="#bff" x="361.2" y="408"/>
-<use href="#bff" x="369.6" y="408"/>
-<use href="#bff" x="378" y="408"/>
-<use href="#bff" x="386.4" y="408"/>
-<use href="#bff" x="394.8" y="408"/>
-<use href="#bff" x="403.2" y="408"/>
-<use href="#bff" x="411.6" y="408"/>
-<use href="#bff" x="420" y="408"/>
-<use href="#bff" x="428.4" y="408"/>
-<use href="#bff" x="436.8" y="408"/>
-<use href="#bff" x="445.2" y="408"/>
-<use href="#bff" x="453.6" y="408"/>
-<use href="#bff" x="462" y="408"/>
-<use href="#bff" x="470.4" y="408"/>
-<use href="#bff" x="478.8" y="408"/>
-<use href="#b7f" x="487.2" y="408"/>
-<use href="#b3f" x="495.6" y="408"/>
-<use href="#bff" x="504" y="408"/>
-<use href="#bff" x="512.4" y="408"/>
-<use href="#bff" x="520.8" y="408"/>
-<use href="#bff" x="529.2" y="408"/>
-<use href="#bff" x="537.6" y="408"/>
-<use href="#bff" x="546" y="408"/>
-<use href="#bff" x="554.4" y="408"/>
-<use href="#bff" x="562.8" y="408"/>
-<use href="#bff" x="571.2" y="408"/>
-<use href="#bff" x="579.6" y="408"/>
-<use href="#b39" x="75.6" y="425"/>
-<use href="#bbb" x="84" y="425"/>
+</g>
+<g fill="#c678dd">
+<use href="#be4" x="75.6" y="408"/>
+<use href="#be4" x="84" y="408"/>
+<use href="#be4" x="92.4" y="408"/>
+<use href="#be4" x="100.8" y="408"/>
+<use href="#be4" x="109.2" y="408"/>
+<use href="#be4" x="117.6" y="408"/>
+<use href="#be4" x="126" y="408"/>
+<use href="#be4" x="134.4" y="408"/>
+<use href="#be4" x="142.8" y="408"/>
+<use href="#be4" x="151.2" y="408"/>
+<use href="#be4" x="159.6" y="408"/>
+<use href="#be4" x="168" y="408"/>
+<use href="#be4" x="176.4" y="408"/>
+<use href="#be4" x="184.8" y="408"/>
+<use href="#be4" x="193.2" y="408"/>
+<use href="#be4" x="201.6" y="408"/>
+<use href="#be4" x="210" y="408"/>
+<use href="#be4" x="218.4" y="408"/>
+<use href="#be4" x="226.8" y="408"/>
+<use href="#be4" x="235.2" y="408"/>
+<use href="#be4" x="243.6" y="408"/>
+<use href="#be4" x="252" y="408"/>
+<use href="#be4" x="260.4" y="408"/>
+<use href="#be4" x="268.8" y="408"/>
+<use href="#be4" x="277.2" y="408"/>
+<use href="#be4" x="285.6" y="408"/>
+<use href="#be4" x="294" y="408"/>
+<use href="#be4" x="302.4" y="408"/>
+<use href="#be4" x="310.8" y="408"/>
+<use href="#be4" x="319.2" y="408"/>
+<use href="#be4" x="327.6" y="408"/>
+<use href="#be4" x="336" y="408"/>
+<use href="#be4" x="344.4" y="408"/>
+<use href="#be4" x="352.8" y="408"/>
+<use href="#be4" x="361.2" y="408"/>
+<use href="#be4" x="369.6" y="408"/>
+<use href="#be4" x="378" y="408"/>
+<use href="#be4" x="386.4" y="408"/>
+<use href="#be4" x="394.8" y="408"/>
+<use href="#be4" x="403.2" y="408"/>
+<use href="#be4" x="411.6" y="408"/>
+<use href="#be4" x="420" y="408"/>
+<use href="#be4" x="428.4" y="408"/>
+<use href="#be4" x="436.8" y="408"/>
+<use href="#be4" x="445.2" y="408"/>
+<use href="#be4" x="453.6" y="408"/>
+<use href="#be4" x="462" y="408"/>
+<use href="#be4" x="470.4" y="408"/>
+<use href="#be4" x="478.8" y="408"/>
+<use href="#be4" x="487.2" y="408"/>
+<use href="#be4" x="495.6" y="408"/>
+<use href="#be4" x="504" y="408"/>
+<use href="#be4" x="512.4" y="408"/>
+<use href="#be4" x="520.8" y="408"/>
+<use href="#be4" x="529.2" y="408"/>
+<use href="#be4" x="537.6" y="408"/>
+<use href="#be4" x="546" y="408"/>
+<use href="#be4" x="554.4" y="408"/>
+<use href="#be4" x="562.8" y="408"/>
+<use href="#be4" x="571.2" y="408"/>
+<use href="#be4" x="579.6" y="408"/>
+<use href="#bff" x="75.6" y="425"/>
+<use href="#bff" x="84" y="425"/>
 <use href="#bff" x="92.4" y="425"/>
 <use href="#bff" x="100.8" y="425"/>
 <use href="#bff" x="109.2" y="425"/>
 <use href="#bff" x="117.6" y="425"/>
 <use href="#bff" x="126" y="425"/>
-<use href="#b3f" x="134.4" y="425"/>
-<use href="#b1b" x="142.8" y="425"/>
-<use href="#b1b" x="151.2" y="425"/>
-<use href="#b5f" x="159.6" y="425"/>
-<use href="#b3f" x="168" y="425"/>
-<use href="#b1b" x="176.4" y="425"/>
-<use href="#b3b" x="184.8" y="425"/>
-<use href="#b0f" x="193.2" y="425"/>
-<use href="#b09" x="201.6" y="425"/>
-<use href="#b09" x="210" y="425"/>
-<use href="#b3b" x="218.4" y="425"/>
-<use href="#b3f" x="226.8" y="425"/>
+<use href="#bff" x="134.4" y="425"/>
+<use href="#bff" x="142.8" y="425"/>
+<use href="#bff" x="151.2" y="425"/>
+<use href="#bff" x="159.6" y="425"/>
+<use href="#bff" x="168" y="425"/>
+<use href="#bff" x="176.4" y="425"/>
+<use href="#bff" x="184.8" y="425"/>
+<use href="#bff" x="193.2" y="425"/>
+<use href="#bbf" x="201.6" y="425"/>
+<use href="#b3f" x="210" y="425"/>
+<use href="#bff" x="218.4" y="425"/>
+<use href="#bff" x="226.8" y="425"/>
 <use href="#bff" x="235.2" y="425"/>
 <use href="#bff" x="243.6" y="425"/>
 <use href="#bff" x="252" y="425"/>
 <use href="#bff" x="260.4" y="425"/>
 <use href="#bff" x="268.8" y="425"/>
-<use href="#b7f" x="277.2" y="425"/>
-<use href="#b0b" x="285.6" y="425"/>
-<use href="#b08" x="294" y="425"/>
-<use href="#b01" x="310.8" y="425"/>
-<use href="#b08" x="352.8" y="425"/>
-<use href="#b09" x="361.2" y="425"/>
-<use href="#b09" x="369.6" y="425"/>
-<use href="#b0b" x="378" y="425"/>
-<use href="#b09" x="386.4" y="425"/>
-<use href="#b09" x="394.8" y="425"/>
-<use href="#b09" x="403.2" y="425"/>
-<use href="#b08" x="411.6" y="425"/>
-<use href="#b09" x="420" y="425"/>
-<use href="#b09" x="428.4" y="425"/>
-<use href="#b1b" x="436.8" y="425"/>
-<use href="#b19" x="445.2" y="425"/>
-<use href="#b19" x="453.6" y="425"/>
-<use href="#b09" x="462" y="425"/>
-<use href="#b0b" x="470.4" y="425"/>
-<use href="#b38" x="504" y="425"/>
+<use href="#bff" x="277.2" y="425"/>
+<use href="#bff" x="285.6" y="425"/>
+<use href="#b3f" x="294" y="425"/>
+<use href="#b3f" x="302.4" y="425"/>
+<use href="#b3f" x="310.8" y="425"/>
+<use href="#b3f" x="319.2" y="425"/>
+<use href="#b3f" x="327.6" y="425"/>
+<use href="#b1f" x="336" y="425"/>
+<use href="#b3f" x="344.4" y="425"/>
+<use href="#bbf" x="352.8" y="425"/>
+<use href="#bff" x="361.2" y="425"/>
+<use href="#bbf" x="369.6" y="425"/>
+<use href="#bff" x="378" y="425"/>
+<use href="#bbf" x="386.4" y="425"/>
+<use href="#b3f" x="394.8" y="425"/>
+<use href="#b3f" x="403.2" y="425"/>
+<use href="#b3f" x="411.6" y="425"/>
+<use href="#b3f" x="420" y="425"/>
+<use href="#b3f" x="428.4" y="425"/>
+<use href="#bff" x="436.8" y="425"/>
+<use href="#bbf" x="445.2" y="425"/>
+<use href="#bff" x="453.6" y="425"/>
+<use href="#bbf" x="462" y="425"/>
+<use href="#b7f" x="470.4" y="425"/>
+<use href="#b3f" x="478.8" y="425"/>
+<use href="#b1f" x="487.2" y="425"/>
+<use href="#b1b" x="495.6" y="425"/>
+<use href="#bbb" x="504" y="425"/>
 <use href="#bff" x="512.4" y="425"/>
 <use href="#bff" x="520.8" y="425"/>
 <use href="#bff" x="529.2" y="425"/>
@@ -414,24 +349,39 @@
 <use href="#bff" x="562.8" y="425"/>
 <use href="#bff" x="571.2" y="425"/>
 <use href="#bff" x="579.6" y="425"/>
-<use href="#b19" x="92.4" y="442"/>
-<use href="#b1b" x="100.8" y="442"/>
-<use href="#b0f" x="109.2" y="442"/>
-<use href="#b03" x="117.6" y="442"/>
-<use href="#b3b" x="243.6" y="442"/>
-<use href="#b1f" x="252" y="442"/>
-<use href="#bbf" x="260.4" y="442"/>
-<use href="#b0b" x="268.8" y="442"/>
-<use href="#b03" x="277.2" y="442"/>
-<use href="#b08" x="512.4" y="442"/>
-<use href="#b0b" x="520.8" y="442"/>
-<use href="#b3b" x="529.2" y="442"/>
-<use href="#b1b" x="537.6" y="442"/>
-<use href="#b3b" x="546" y="442"/>
-<use href="#b3b" x="554.4" y="442"/>
-<use href="#b3f" x="562.8" y="442"/>
-<use href="#b03" x="571.2" y="442"/>
-<use href="#b08" x="579.6" y="442"/>
+<use href="#b08" x="75.6" y="442"/>
+<use href="#b19" x="84" y="442"/>
+<use href="#b3b" x="92.4" y="442"/>
+<use href="#b3f" x="100.8" y="442"/>
+<use href="#b5f" x="109.2" y="442"/>
+<use href="#b1f" x="117.6" y="442"/>
+<use href="#b1b" x="126" y="442"/>
+<use href="#b09" x="134.4" y="442"/>
+<use href="#b01" x="142.8" y="442"/>
+<use href="#b09" x="159.6" y="442"/>
+<use href="#b09" x="168" y="442"/>
+<use href="#b09" x="184.8" y="442"/>
+<use href="#b01" x="193.2" y="442"/>
+<use href="#b09" x="218.4" y="442"/>
+<use href="#b09" x="226.8" y="442"/>
+<use href="#b1b" x="235.2" y="442"/>
+<use href="#bbf" x="243.6" y="442"/>
+<use href="#bff" x="252" y="442"/>
+<use href="#bff" x="260.4" y="442"/>
+<use href="#b7f" x="268.8" y="442"/>
+<use href="#b4f" x="277.2" y="442"/>
+<use href="#b08" x="504" y="442"/>
+<use href="#b1b" x="512.4" y="442"/>
+<use href="#b3f" x="520.8" y="442"/>
+<use href="#bbf" x="529.2" y="442"/>
+<use href="#b3f" x="537.6" y="442"/>
+<use href="#bbf" x="546" y="442"/>
+<use href="#bff" x="554.4" y="442"/>
+<use href="#bff" x="562.8" y="442"/>
+<use href="#b1f" x="571.2" y="442"/>
+<use href="#b3b" x="579.6" y="442"/>
+<use href="#b08" x="260.4" y="459"/>
+<use href="#b01" x="562.8" y="459"/>
 </g>
 <g fill="#e06c75">
 <use href="#b80" x="210" y="595"/>
@@ -459,64 +409,75 @@
 <text x="176.4" y="63.8" textLength="327.6">min 11ms avg 13ms max 17ms jitter 1.2ms</text>
 <text x="520.8" y="63.8" fill="#81848a" textLength="117.6">lost 0 % of 60</text>
 <text x="16.8" y="80.8" fill="#81848a" textLength="50.4">Probes</text>
-<text x="126" y="80.8" textLength="361.2">to 10.8.0.2 UDP/TCP 51821, tunnel UDP 51822</text>
-<text x="16.8" y="97.8" fill="#81848a" textLength="67.2">Identity</text>
-<text x="126" y="97.8" textLength="67.2">offAb3dE</text>
-<text x="218.4" y="97.8" fill="#98c379" textLength="75.6">confirmed</text>
-<text x="319.2" y="97.8" fill="#81848a" textLength="58.8">version</text>
-<text x="386.4" y="97.8" textLength="42">0.1.0</text>
-<text x="16.8" y="114.8" fill="#81848a" textLength="42">VXLAN</text>
-<text x="126" y="114.8" fill="#98c379" textLength="50.4">direct</text>
-<text x="184.8" y="114.8" textLength="252">(the servers reach each other)</text>
-<text x="462" y="114.8" fill="#81848a" textLength="92.4">VNI 1193046</text>
-<text x="16.8" y="131.8" fill="#81848a" textLength="33.6">Mode</text>
-<text x="126" y="131.8" textLength="33.6">auto</text>
-<text x="184.8" y="131.8" fill="#81848a" textLength="336">(direct where reached; n pins it to NAT)</text>
-<text x="16.8" y="148.8" fill="#81848a" textLength="67.2">Path MTU</text>
-<text x="126" y="148.8" textLength="33.6">1420</text>
-<text x="184.8" y="148.8" textLength="100.8">TCP MSS 1326</text>
-<text x="310.8" y="148.8" textLength="142.8">MACs behind it 12</text>
-<text x="16.8" y="165.8" fill="#81848a" textLength="50.4">Tuning</text>
-<text x="126" y="165.8" textLength="226.8">RPS transport off (setting)</text>
-<text x="378" y="165.8" fill="#81848a" textLength="420">(Settings 8: auto measures it; t: the peer's side)</text>
-<text x="16.8" y="182.8" fill="#81848a" textLength="42">VLANs</text>
-<text x="126" y="182.8" textLength="42">10-50</text>
-<text x="193.2" y="182.8" fill="#81848a" textLength="42">trunk</text>
-<text x="243.6" y="182.8" textLength="42">ens19</text>
-<text x="16.8" y="199.8" fill="#81848a" textLength="67.2">Received</text>
-<text x="126" y="199.8" fill="#98c379" textLength="75.6">2.4Mbit/s</text>
-<text x="210" y="199.8" textLength="352.8">now, 1.2 GB in 1000000 pkts, 0 err, 0 drop</text>
-<text x="16.8" y="216.8" fill="#81848a" textLength="33.6">Sent</text>
-<text x="126" y="216.8" fill="#c678dd" textLength="92.4">597.1kbit/s</text>
-<text x="226.8" y="216.8" textLength="361.2">now, 345.7 MB in 400000 pkts, 0 err, 0 drop</text>
-<text x="16.8" y="233.8" fill="#81848a" textLength="67.2">Steering</text>
-<text x="126" y="233.8" fill="#81848a" textLength="478.8">cruise, window 61.8 KB (edge 66.4 KB), class cubic, paced</text>
-<text x="16.8" y="250.8" fill="#81848a" textLength="42">Pacer</text>
-<text x="126" y="250.8" fill="#81848a" textLength="680.4">measuring: 498kbit (best 5.18mbit), RTT 12.6 ms (min 11.3 ms), 812 B in flight, 3</text>
-<text x="126" y="267.8" fill="#81848a" textLength="697.2">connections (1 of this box); retransmitted 0.04 % over 60 s, 0.02 % since the start</text>
-<text x="126" y="284.8" fill="#81848a" textLength="470.4">(budget 0.5 %); 2 first sightings, 1 D-SACK; 4 % not TCP</text>
-<text x="25.2" y="318.8" fill="#56b6c2" font-weight="bold" textLength="58.8">Traffic</text>
-<text x="100.8" y="318.8" fill="#98c379" textLength="16.8">in</text>
-<text x="126" y="318.8" fill="#98c379" font-weight="bold" textLength="84">2.4 Mbit/s</text>
-<text x="235.2" y="318.8" fill="#c678dd" textLength="25.2">out</text>
-<text x="268.8" y="318.8" fill="#c678dd" font-weight="bold" textLength="100.8">597.1 kbit/s</text>
-<text x="386.4" y="318.8" fill="#81848a" textLength="84">10 min (z)</text>
-<text x="613.2" y="318.8" fill="#56b6c2" font-weight="bold" textLength="42">VLANs</text>
-<text x="672" y="318.8" fill="#56b6c2" font-weight="bold" textLength="92.4">Enter: open</text>
-<text x="25.2" y="335.8" fill="#98c379" textLength="42">10.0M</text>
-<text x="604.8" y="335.8" fill="#56b6c2" font-weight="bold" textLength="33.6">VLAN</text>
-<text x="655.2" y="335.8" fill="#56b6c2" font-weight="bold" textLength="50.4">IN b/s</text>
-<text x="730.8" y="335.8" fill="#56b6c2" font-weight="bold" textLength="58.8">OUT b/s</text>
-<text x="604.8" y="352.8" fill="#1b1e24" textLength="16.8">10</text>
-<text x="655.2" y="352.8" fill="#1b1e24" textLength="50.4">291.2k</text>
-<text x="730.8" y="352.8" fill="#1b1e24" textLength="42">71.7k</text>
-<text x="604.8" y="369.8" textLength="16.8">20</text>
-<text x="655.2" y="369.8" textLength="33.6">2.1M</text>
-<text x="730.8" y="369.8" textLength="50.4">507.6k</text>
-<text x="604.8" y="386.8" textLength="16.8">30</text>
-<text x="655.2" y="386.8" textLength="42">72.8k</text>
-<text x="730.8" y="386.8" textLength="42">17.9k</text>
-<text x="16.8" y="403.8" fill="#81848a">0</text>
+<text x="126" y="80.8" textLength="210">to 10.8.0.2 UDP/TCP 51821</text>
+<text x="16.8" y="97.8" fill="#81848a" textLength="84">Open ports</text>
+<text x="126" y="97.8" textLength="142.8">at hq, this site:</text>
+<text x="277.2" y="97.8" font-weight="bold" textLength="109.2">UDP+TCP 51821</text>
+<text x="403.2" y="97.8" font-weight="bold" textLength="75.6">UDP 51822</text>
+<text x="487.2" y="97.8" fill="#81848a" textLength="50.4">tunnel</text>
+<text x="562.8" y="97.8" fill="#81848a" textLength="268.8">(a router in front forwards them</text>
+<text x="126" y="114.8" textLength="84">at office:</text>
+<text x="218.4" y="114.8" font-weight="bold" textLength="109.2">UDP+TCP 51821</text>
+<text x="336" y="114.8" fill="#98c379">✓</text>
+<text x="361.2" y="114.8" font-weight="bold" textLength="75.6">UDP 51822</text>
+<text x="445.2" y="114.8" fill="#81848a" textLength="50.4">tunnel</text>
+<text x="16.8" y="131.8" fill="#81848a" textLength="67.2">Identity</text>
+<text x="126" y="131.8" textLength="67.2">offAb3dE</text>
+<text x="218.4" y="131.8" fill="#98c379" textLength="75.6">confirmed</text>
+<text x="319.2" y="131.8" fill="#81848a" textLength="58.8">version</text>
+<text x="386.4" y="131.8" textLength="42">0.1.0</text>
+<text x="16.8" y="148.8" fill="#81848a" textLength="42">VXLAN</text>
+<text x="126" y="148.8" fill="#98c379" textLength="50.4">direct</text>
+<text x="184.8" y="148.8" textLength="252">(the servers reach each other)</text>
+<text x="462" y="148.8" fill="#81848a" textLength="92.4">VNI 1193046</text>
+<text x="16.8" y="165.8" fill="#81848a" textLength="33.6">Mode</text>
+<text x="126" y="165.8" textLength="33.6">auto</text>
+<text x="184.8" y="165.8" fill="#81848a" textLength="336">(direct where reached; n pins it to NAT)</text>
+<text x="16.8" y="182.8" fill="#81848a" textLength="67.2">Path MTU</text>
+<text x="126" y="182.8" textLength="33.6">1420</text>
+<text x="184.8" y="182.8" textLength="100.8">TCP MSS 1326</text>
+<text x="310.8" y="182.8" textLength="142.8">MACs behind it 12</text>
+<text x="16.8" y="199.8" fill="#81848a" textLength="50.4">Tuning</text>
+<text x="126" y="199.8" textLength="226.8">RPS transport off (setting)</text>
+<text x="378" y="199.8" fill="#81848a" textLength="420">(Settings 8: auto measures it; t: the peer's side)</text>
+<text x="16.8" y="216.8" fill="#81848a" textLength="42">VLANs</text>
+<text x="126" y="216.8" textLength="42">10-50</text>
+<text x="193.2" y="216.8" fill="#81848a" textLength="42">trunk</text>
+<text x="243.6" y="216.8" textLength="42">ens19</text>
+<text x="16.8" y="233.8" fill="#81848a" textLength="67.2">Received</text>
+<text x="126" y="233.8" fill="#98c379" textLength="75.6">2.4Mbit/s</text>
+<text x="210" y="233.8" textLength="352.8">now, 1.2 GB in 1000000 pkts, 0 err, 0 drop</text>
+<text x="16.8" y="250.8" fill="#81848a" textLength="33.6">Sent</text>
+<text x="126" y="250.8" fill="#c678dd" textLength="92.4">597.1kbit/s</text>
+<text x="226.8" y="250.8" textLength="361.2">now, 345.7 MB in 400000 pkts, 0 err, 0 drop</text>
+<text x="16.8" y="267.8" fill="#81848a" textLength="42">Pacer</text>
+<text x="126" y="267.8" fill="#81848a" textLength="680.4">measuring: 498kbit (best 5.18mbit), RTT 12.6 ms (min 11.3 ms), 812 B in flight, 3</text>
+<text x="126" y="284.8" fill="#81848a" textLength="697.2">connections (1 of this box); retransmitted 0.04 % over 60 s, 0.02 % since the start</text>
+<text x="126" y="301.8" fill="#81848a" textLength="470.4">(budget 0.5 %); 2 first sightings, 1 D-SACK; 4 % not TCP</text>
+<text x="16.8" y="318.8" fill="#81848a" textLength="67.2">Steering</text>
+<text x="126" y="318.8" fill="#81848a" textLength="478.8">cruise, window 61.8 KB (edge 66.4 KB), class cubic, paced</text>
+<text x="25.2" y="352.8" fill="#56b6c2" font-weight="bold" textLength="58.8">Traffic</text>
+<text x="100.8" y="352.8" fill="#98c379" textLength="16.8">in</text>
+<text x="126" y="352.8" fill="#98c379" font-weight="bold" textLength="84">2.4 Mbit/s</text>
+<text x="235.2" y="352.8" fill="#c678dd" textLength="25.2">out</text>
+<text x="268.8" y="352.8" fill="#c678dd" font-weight="bold" textLength="100.8">597.1 kbit/s</text>
+<text x="386.4" y="352.8" fill="#81848a" textLength="84">10 min (z)</text>
+<text x="613.2" y="352.8" fill="#56b6c2" font-weight="bold" textLength="42">VLANs</text>
+<text x="672" y="352.8" fill="#56b6c2" font-weight="bold" textLength="92.4">Enter: open</text>
+<text x="25.2" y="369.8" fill="#98c379" textLength="42">10.0M</text>
+<text x="604.8" y="369.8" fill="#56b6c2" font-weight="bold" textLength="33.6">VLAN</text>
+<text x="655.2" y="369.8" fill="#56b6c2" font-weight="bold" textLength="50.4">IN b/s</text>
+<text x="730.8" y="369.8" fill="#56b6c2" font-weight="bold" textLength="58.8">OUT b/s</text>
+<text x="604.8" y="386.8" fill="#1b1e24" textLength="16.8">10</text>
+<text x="655.2" y="386.8" fill="#1b1e24" textLength="50.4">291.2k</text>
+<text x="730.8" y="386.8" fill="#1b1e24" textLength="42">71.7k</text>
+<text x="604.8" y="403.8" textLength="16.8">20</text>
+<text x="655.2" y="403.8" textLength="33.6">2.1M</text>
+<text x="730.8" y="403.8" textLength="50.4">507.6k</text>
+<text x="16.8" y="420.8" fill="#81848a">0</text>
+<text x="604.8" y="420.8" textLength="16.8">30</text>
+<text x="655.2" y="420.8" textLength="42">72.8k</text>
+<text x="730.8" y="420.8" textLength="42">17.9k</text>
 <text x="33.6" y="471.8" fill="#c678dd" textLength="33.6">1.0M</text>
 <text x="42" y="505.8" fill="#81848a" textLength="33.6">-10m</text>
 <text x="319.2" y="505.8" fill="#81848a" textLength="25.2">-5m</text>

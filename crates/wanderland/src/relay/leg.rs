@@ -685,14 +685,15 @@ fn replace_wait(lacking: u32) -> Duration {
 }
 
 /// What a leg with `counts` subflows per lane port lacks in a tunnel of
-/// `lanes` lanes, in words ("lane 1 has no subflow, lane 2 has 2
-/// subflows").
+/// `lanes` lanes, in words, the lanes counted from 1 ("lane 2 has no
+/// subflow, lane 3 has 2 subflows").
 fn lacks(counts: &[usize], lanes: u8) -> String {
     let have = lane_count(lanes);
     let parts: Vec<String> = (0u8..)
         .zip(counts)
         .filter_map(|(lane, n)| {
             let within = usize::from(lane) < have;
+            let lane = wanderlan_core::lanes::number(lane);
             match *n {
                 1 if within => None,
                 0 if within => Some(format!("lane {lane} has no subflow")),
@@ -1464,7 +1465,7 @@ mod tests {
             judge(Some(&dropped[..]), 4, SETTLE),
             Joins::Lacking(vec![1, 0, 1, 1])
         );
-        assert_eq!(lacks(&[1, 0, 1, 1], 4), "lane 1 has no subflow");
+        assert_eq!(lacks(&[1, 0, 1, 1], 4), "lane 2 has no subflow");
         // A join still on its way, or refused: not established.
         let joining = [
             sf(40000, p0, true),
@@ -1499,7 +1500,7 @@ mod tests {
         );
         assert_eq!(
             lacks(&[1, 0, 2, 1], 3),
-            "lane 1 has no subflow, lane 2 has 2 subflows, lane 3 has 1 subflow though the tunnel has 3 lanes"
+            "lane 2 has no subflow, lane 3 has 2 subflows, lane 4 has 1 subflow though the tunnel has 3 lanes"
         );
         // A leg that fell back to TCP: its one connection, on lane 0.
         assert_eq!(

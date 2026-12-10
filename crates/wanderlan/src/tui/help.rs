@@ -66,12 +66,18 @@ pub const SECTIONS: &[Section] = &[
                once, c keeps it. b there sets the loss budget of the tunnel: the share of \
                retransmitted segments it may have (auto: 1 %; 0.1 % to 10 %; or off: only \
                measured), which the pacer holds its TCP to; only on this box, applied at once. \
-               The row Steering shows what the pacer does (its phase, the window, whether fq \
-               paces the tunnel, or why it does not steer), the row Pacer what it measures. \
-               Of an encrypted tunnel, the row Lanes shows its WireGuard lanes (what both ends \
-               offer and agreed, each lane), the row Lane relay whether a device's TCP \
-               connection through it rides one MPTCP connection over all lanes (on and ready, \
-               its splits and bytes, the subflows per lane; or why not).",
+               The rows Open ports show which ports the tunnel needs open, or forwarded \
+               with the same numbers by a router in front, at the ends that listen (a \
+               client needs none): ✓ where the probes are answered or WireGuard shook \
+               hands, ✗ where not. The row Pacer shows what the pacer measures, the row \
+               Steering what it does (its phase, the window, whether fq paces the tunnel, or \
+               why it does not steer). Of an encrypted tunnel, the row Lanes shows its \
+               WireGuard lanes (what both ends offer and agreed) and a table with a row per \
+               lane, counted from 1 (its state, its traffic now, its way on the wire: every \
+               lane reaches the lane server at its WireGuard port; its handshake, its bytes, \
+               the subflows of the lane relay on it, its law); the row Lane relay whether a \
+               device's TCP connection through it rides one MPTCP connection over all lanes \
+               (on and ready, its splits and bytes; or why not).",
     },
     Section {
         title: "2 Sites",

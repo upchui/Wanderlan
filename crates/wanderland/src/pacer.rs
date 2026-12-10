@@ -2281,7 +2281,7 @@ impl Tunnel {
             {
                 debug!(
                     "pacer {device} lane {}: {} ({})",
-                    lane.feed.lane,
+                    wanderlan_core::lanes::number(lane.feed.lane),
                     o.events.join(", "),
                     law_state(o, x.t)
                 );
@@ -2339,7 +2339,7 @@ impl Tunnel {
                 let (o, x) = (l.out.as_ref()?, l.e.as_ref()?);
                 Some(format!(
                     "; lane {} {} at {:.0} B (edge {}), {:.2} Mbit/s, peak {:.0} B{}",
-                    l.feed.lane,
+                    wanderlan_core::lanes::number(l.feed.lane),
                     o.phase.name(),
                     o.w,
                     o.w_hi
@@ -3527,7 +3527,8 @@ mod tests {
         let status = &core.status()[device];
         assert_eq!(status.lanes.len(), 2);
         assert_eq!(status.lanes[1].port, Some(61423));
-        assert!(status.lanes[1].text().starts_with("lane 1 (UDP 61423): "));
+        // (Counted from 1 in its text.)
+        assert!(status.lanes[1].text().starts_with("lane 2 (UDP 61423): "));
         core.save_seeds(None);
         assert!(core.seeds.contains_key(&format!("{device}/1@61423")));
         // Lane 1 on another port: no seed of the old one.

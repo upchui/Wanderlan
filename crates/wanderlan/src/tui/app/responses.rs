@@ -376,6 +376,7 @@ impl App {
         // rows come or go above it.
         let item = self.overview_item();
         let count = status.peers.len() + status.sites.len();
+        self.lane_rates.update(&status, std::time::Instant::now());
         self.status = Some(status);
         let found = item.and_then(|(peer, name)| {
             let status = self.status.as_ref()?;
