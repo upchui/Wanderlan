@@ -558,8 +558,13 @@ fn version_of(release: &str) -> Option<(u32, u32)> {
     Some((number()?, number()?))
 }
 
+/// The architectures the lane relay runs on.
+const RELAY_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
+
 /// The lane relay on the kernel under `root` for a daemon built for `arch`
-/// ([`LANE_RELAY`]). Its gates: x86_64, [`LANE_RELAY_KERNEL`] or later,
+/// ([`LANE_RELAY`]). Its gates: x86_64 or aarch64 (the architectures
+/// wanderlan is built for and its programs were checked on),
+/// [`LANE_RELAY_KERNEL`] or later,
 /// MPTCP on (`net.mptcp.enabled`) with the kernel's path manager (not the
 /// userspace one of `mptcpd`), network namespaces, veth and nftables (and,
 /// at the start of the daemon, `CAP_SYS_ADMIN` for its namespace, which
@@ -578,8 +583,8 @@ fn lane_relay(report: &Report, root: &Path, arch: &str) -> Function {
     let mut lacks: Vec<String> = Vec::new();
     let mut unknown: Vec<String> = Vec::new();
     let mut without: Vec<String> = Vec::new();
-    if arch != "x86_64" {
-        lacks.push(format!("{arch}: it runs on x86_64 only"));
+    if !RELAY_ARCHES.contains(&arch) {
+        lacks.push(format!("{arch}: it runs on x86_64 and aarch64 only"));
     }
     let (major, minor) = LANE_RELAY_KERNEL;
     match version_of(&report.release) {
@@ -1184,7 +1189,8 @@ mod tests {
     }
 
     #[test]
-    fn the_lane_relay_needs_x86_64_a_kernel_of_6_12_and_mptcp_with_the_kernels_path_manager() {
+    fn the_lane_relay_needs_x86_64_or_aarch64_a_kernel_of_6_12_and_mptcp_with_the_kernels_path_manager()
+     {
         let release = "6.12.57+deb13-amd64";
         let t = Tree::new("relay", release);
         t.write("proc/sys/net/mptcp/enabled", "1\n");
@@ -1203,10 +1209,13 @@ mod tests {
         assert!(!f.required);
         // As `wanderlan kernel` has it.
         assert!(check(&t.0).functions.iter().any(|f| f.name == LANE_RELAY));
-        let f = relay(&t, "aarch64");
+        // A Raspberry Pi with a 64-bit kernel, as well.
+        assert_eq!(relay(&t, "aarch64").verdict, Verdict::Ok);
+        let f = relay(&t, "riscv64");
         assert_eq!(f.verdict, Verdict::Missing);
         assert!(
-            f.text.starts_with("aarch64: it runs on x86_64 only"),
+            f.text
+                .starts_with("riscv64: it runs on x86_64 and aarch64 only"),
             "{}",
             f.text
         );

@@ -1,5 +1,5 @@
 //! The lane relay's interception at layer 2 ([`crate::relay`]; v0: IPv4,
-//! x86 kernels from 6.12 on): a device's TCP
+//! x86_64 and aarch64 kernels from 6.12 on): a device's TCP
 //! connection through a tunnel with lanes ends in the relay's network
 //! namespace on its box, and the relay's replies go back to the device as
 //! if they came out of the tunnel. Four blocks:

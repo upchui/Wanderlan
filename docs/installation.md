@@ -21,11 +21,15 @@ by itself. The service also loads `sch_fq`, for the pacing of the tunnels
 (without it the pacer of a tunnel sets its windows only). The [lane
 relay](how-it-works.md#the-lane-relay), which carries one TCP connection
 of a device over all WireGuard lanes of an encrypted tunnel, runs on
-x86_64 with Linux 6.12 or later and MPTCP on (`net.mptcp.enabled = 1`,
-the kernel's path manager); the service loads `nft_reject_ipv4`,
+x86_64 and aarch64 (a Raspberry Pi with the 64-bit Raspberry Pi OS, too)
+with Linux 6.12 or later and MPTCP on (`net.mptcp.enabled = 1`, the
+kernel's path manager); the service loads `nft_reject_ipv4`,
 `inet_diag`, `tcp_diag` and `mptcp_diag` for it (it runs without them,
-with less in the status). Elsewhere (a Raspberry Pi, a vendor kernel, an
-older kernel) the box runs everything else as before, its TCP through
+with less in the status; without `inet_diag` and `tcp_diag`, or without
+`CONFIG_INET_DIAG_DESTROY`, which the kernels of Raspberry Pi OS do not
+set, a lane takes up to a minute for its subflows after a restart of the
+daemon). Elsewhere (an older kernel, a vendor kernel
+without MPTCP) the box runs everything else as before, its TCP through
 the tunnels unsplit, and says why at every encrypted tunnel. The
 MSS clamping, the VLAN mappings, the split horizon of a site that passes
 VLANs on between servers, the broadcast DHCP replies, the splitting of

@@ -1486,7 +1486,7 @@ the device's SYN at once, carries the connection as one MPTCP connection
 over the lanes to the box at the other end, and that box opens it on to
 the server (a closed port or a host that does not answer looks open to the
 device at first and is then reset, the latter after about 10 s).
-It runs, on by default, where the box can: x86_64, a kernel of 6.12 or
+It runs, on by default, where the box can: x86_64 or aarch64, a kernel of 6.12 or
 later, MPTCP on with the kernel's path manager (\fBwanderlan kernel\fR
 says), IPv4 TCP only, and only the first network by name with encrypted
 tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.

@@ -52,7 +52,7 @@
 //!
 //! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
 //! its log, at info, and in the status of every encrypted tunnel, and
-//! changes nothing): x86_64, a kernel of 6.12 or later,
+//! changes nothing): x86_64 or aarch64, a kernel of 6.12 or later,
 //! `net.mptcp.enabled = 1`, the in-kernel path manager (not the userspace
 //! one of `mptcpd`), the namespace with all its settings (it needs
 //! `CAP_SYS_ADMIN` at the start: not in a container without it), the path
@@ -859,13 +859,14 @@ const PATH_MANAGER: &str = "/proc/sys/net/mptcp/path_manager";
 const PM_TYPE: &str = "/proc/sys/net/mptcp/pm_type";
 
 /// What the box lacks for the relay that shows before anything is made
-/// (the daemon asks before it makes the relay's namespace): x86_64, a
-/// kernel of [`KERNEL_MIN`] or later, MPTCP on, the kernel's path manager
-/// (the relay's signal endpoints are its; the userspace one ignores them).
+/// (the daemon asks before it makes the relay's namespace): x86_64 or
+/// aarch64, a kernel of [`KERNEL_MIN`] or later, MPTCP on, the kernel's
+/// path manager (the relay's signal endpoints are its; the userspace one
+/// ignores them).
 pub fn can_try() -> Result<(), String> {
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return Err(format!(
-            "{}, the relay runs on x86_64 only",
+            "{}, the relay runs on x86_64 and aarch64 only",
             std::env::consts::ARCH
         ));
     }

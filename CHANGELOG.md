@@ -134,14 +134,21 @@ connections the relay split.
   connection** on both boxes, an SSH session through the tunnel
   included. Every push to `main` is published to the APT repository, so
   unattended upgrades do it too.
-- It runs only on x86_64 with Linux 6.12 or later, `net.mptcp.enabled =
-  1` and the kernel's MPTCP path manager (not `mptcpd`'s), without
-  MPTCP endpoints of the box's own that announce (`signal`, `fullmesh`);
-  IPv4 TCP only. Where it does not run (a Raspberry Pi, a vendor or an
-  older kernel, a container without `CAP_SYS_ADMIN`), the log says why
-  once at info (`Lane relay: off on this box: …`), the status says it at
-  every encrypted tunnel, and the tunnels set at neither end keep one
-  lane.
+- It runs only on x86_64 and aarch64 with Linux 6.12 or later,
+  `net.mptcp.enabled = 1` and the kernel's MPTCP path manager (not
+  `mptcpd`'s), without MPTCP endpoints of the box's own that announce
+  (`signal`, `fullmesh`); IPv4 TCP only. Where it does not run (another
+  architecture, a vendor kernel without MPTCP, an older kernel, a
+  container without `CAP_SYS_ADMIN`), the log says why once at info
+  (`Lane relay: off on this box: …`), the status says it at every
+  encrypted tunnel, and the tunnels set at neither end keep one lane.
+- **On arm64 too** (since 1.3.1): a Raspberry Pi with the 64-bit
+  Raspberry Pi OS (its kernels 6.12 and 6.18, also the Pi 5's with 16 KiB
+  pages) runs the relay as an x86_64 box does, and its tunnels set at
+  neither end get four lanes where the other end runs it too. Those
+  kernels lack `CONFIG_INET_DIAG_DESTROY`: after a restart of the daemon
+  a lane takes up to a minute for its subflows (`wanderlan kernel` says
+  so).
 - The unit grants `CAP_SYS_ADMIN` for the first moment of the start: the
   daemon makes the relay's network namespace with it in a thread of its
   own and then drops it for good, before it reads a file (a daemon that
@@ -212,7 +219,7 @@ connections the relay split.
   `relay_why` and `fewer` in `lanes`. The peer details of the terminal UI
   have a row `Lane relay` below `Lanes`, and the lanes of a tunnel set at
   neither end read `default` there, no longer "follow the other end".
-- `wanderlan kernel` has a line `Lane relay`: x86_64, Linux 6.12 or
+- `wanderlan kernel` has a line `Lane relay`: x86_64 or aarch64, Linux 6.12 or
   later, MPTCP on with the kernel's path manager, network namespaces,
   veth and nf_tables, and what the relay does without `inet_diag`,
   `tcp_diag`, `mptcp_diag` (or `CONFIG_INET_DIAG_DESTROY`) and

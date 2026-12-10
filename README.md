@@ -137,7 +137,8 @@ works](docs/how-it-works.md).
   not for encrypted tunnels. The [lane
   relay](docs/how-it-works.md#the-lane-relay), which gives one TCP
   connection through an encrypted tunnel all its WireGuard lanes, runs on
-  amd64 with Linux 6.12 or later and MPTCP on; elsewhere the tunnels run
+  amd64 and arm64 (a Raspberry Pi with the 64-bit Raspberry Pi OS too)
+  with Linux 6.12 or later and MPTCP on; elsewhere the tunnels run
   without it. `wanderlan kernel` checks a box, also before
   it is set up: [Kernel modules and
   BPF](docs/installation.md#kernel-modules-and-bpf).

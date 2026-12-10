@@ -1434,7 +1434,7 @@ in the programs of the tunnel both ways, a warm leg is there, and the
 peer did not refuse three splits in a row lately. Each box splits its
 own devices' connections and serves the other's.
 
-**Where it runs.** x86_64 with Linux 6.12 or later, `net.mptcp.enabled
+**Where it runs.** x86_64 or aarch64 with Linux 6.12 or later, `net.mptcp.enabled
 = 1`, the kernel's MPTCP path manager (not the userspace one of
 `mptcpd`), no MPTCP endpoints of the box's own that do more than open
 subflows (NetworkManager's `subflow` ones are fine: the guard refuses
@@ -1444,9 +1444,13 @@ needs `CAP_SYS_ADMIN` at the daemon's start, see
 [Operation](#operation): not in a container without it), and its
 programs, interception and splits. `wanderlan kernel` checks what a
 kernel has for it (the line `Lane relay`). Only one network of a box
-relays: the first by name of those with encrypted tunnels. Where it does
-not run (a Raspberry Pi, a vendor kernel, an older kernel, the switch at
-`0`), the log says why once, at info, and every encrypted tunnel says it
+relays: the first by name of those with encrypted tunnels. Without
+`CONFIG_INET_DIAG_DESTROY` (not set in the kernels of Raspberry Pi OS)
+or without `inet_diag` and `tcp_diag` it runs, but the sockets in
+TIME_WAIT at the lane ports stay after a restart of the daemon, and a
+lane takes up to a minute for its subflows. Where it does not run
+(another architecture, a vendor kernel without MPTCP, an older kernel,
+the switch at `0`), the log says why once, at info, and every encrypted tunnel says it
 in its status (`lane relay: off (this box: …)`); its tunnels set at
 neither end have one lane.
 
@@ -1492,8 +1496,7 @@ it.
 
 **Not done yet**: IPv6 (the devices' side and the legs are IPv4), ICMP of
 a split flow, urgent data (a split whose device sends it is reset),
-keeping the splits over a restart of the daemon, a setting per tunnel,
-aarch64.
+keeping the splits over a restart of the daemon, a setting per tunnel.
 
 **The environment** of the daemon (`systemctl edit wanderland`,
 `Environment=…`) may change it, for a diagnosis:

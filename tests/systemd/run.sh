@@ -136,12 +136,13 @@ join() { # join <host> <code>
   expect_output "$1 joined alpha's network" 'is part of the network' "$out"
 }
 ping_ok() { x c-alpha "ping -c 2 -i 0.2 -W 1 10.20.0.2"; }
-# The lane relay runs where its gates let it: x86_64, a kernel of 6.12 or
+# The lane relay runs where its gates let it: x86_64 or aarch64, a kernel of 6.12 or
 # later with MPTCP on (all containers share the host's kernel). Elsewhere
 # (a CI runner's older kernel) its checks are skipped.
 relay_kernel() {
   x alpha 'IFS=. read -r major minor _ < /proc/sys/kernel/osrelease; minor=${minor%%[!0-9]*}
-    [ "$(uname -m)" = x86_64 ] && [ "$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)" = 1 ] \
+    case "$(uname -m)" in x86_64 | aarch64) ;; *) false ;; esac &&
+      [ "$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)" = 1 ] \
       && { [ "$major" -gt 6 ] || { [ "$major" = 6 ] && [ "$minor" -ge 12 ]; }; }'
 }
 # relay_ready <box> <peer>: its lane relay splits toward the peer now.

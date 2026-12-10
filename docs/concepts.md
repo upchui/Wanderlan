@@ -481,7 +481,7 @@ The *lane relay* gives one TCP connection all of them: the box on the
 device's side answers its SYN at once and carries the connection to the
 other box as one MPTCP connection over all lanes, and that box connects
 on to the server with the device's address. It runs by default on every
-box that can (x86_64, Linux 6.12 or later, MPTCP on;
+box that can (x86_64 or aarch64, Linux 6.12 or later, MPTCP on;
 `WANDERLAN_LANE_RELAY=0` turns it off), for the IPv4 TCP of the devices.
 Where both boxes run it, a tunnel whose lanes are set at neither end has
 four, else one. What a device sees: a closed port or a host that does

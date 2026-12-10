@@ -24,7 +24,7 @@
 # says why, nothing of it is there, the tunnel has one lane, the box with
 # the relay does not relay to it, and TCP passes both ways unsplit. (After
 # 10; natc1 leaves site2 again at the end. Skipped below the relay's
-# kernel gates: x86_64, 6.12 or later, MPTCP on.)
+# kernel gates: x86_64 or aarch64, 6.12 or later, MPTCP on.)
 
 relay_peer96() { # relay_peer96 <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"
@@ -75,9 +75,9 @@ begin "Lane relay: one MPTCP connection per leg, one subflow per lane"
 
 # (The containers share the host's kernel.)
 if ! x site2 'v=$(uname -r); maj=${v%%.*}; min=${v#*.}; min=${min%%[!0-9]*}
-  [ "$(uname -m)" = x86_64 ] && { [ "$maj" -gt 6 ] || { [ "$maj" = 6 ] && [ "${min:-0}" -ge 12 ]; }; } &&
+  case "$(uname -m)" in x86_64 | aarch64) ;; *) false ;; esac && { [ "$maj" -gt 6 ] || { [ "$maj" = 6 ] && [ "${min:-0}" -ge 12 ]; }; } &&
   [ "$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)" = 1 ]'; then
-  info "this kernel ($(x site2 'uname -rm')) is below the lane relay's gates (x86_64, 6.12, MPTCP on): it is not checked"
+  info "this kernel ($(x site2 'uname -rm')) is below the lane relay's gates (x86_64 or aarch64, 6.12, MPTCP on): it is not checked"
   return 0
 fi
 limits_natc1=$(x natc1 "ip mptcp limits show")
