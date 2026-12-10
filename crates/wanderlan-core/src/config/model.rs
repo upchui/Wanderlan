@@ -1131,6 +1131,10 @@ pub struct Breakout {
     /// With `upnp`, NAT-PMP too (the default). NAT-PMP trusts the source
     /// address of its requests (UDP): off, only UPnP (over TCP) is left.
     pub natpmp: bool,
+    /// The breakout check: whether the firewall of the server site would
+    /// let each new connection of the breakout out (see
+    /// [`crate::fwcheck`]). Off by default.
+    pub check: BreakoutCheck,
 }
 
 impl Default for Breakout {
@@ -1140,6 +1144,144 @@ impl Default for Breakout {
             except: BTreeSet::new(),
             upnp: false,
             natpmp: true,
+            check: BreakoutCheck::default(),
+        }
+    }
+}
+
+/// The breakout check of one VLAN (`check`, `check_silent`,
+/// `check_remember`, `check_wait` in its entry of `breakout`): every new
+/// connection that leaves through the breakout passes at once; the client
+/// sends a test packet of the same device to the same destination into its
+/// tunnel, through the gateway of the VLAN at the server site, and cuts the
+/// connection when that firewall refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BreakoutCheck {
+    /// Where the test packet ends; `Off`: no check.
+    pub mode: CheckMode,
+    /// What no answer within `wait_ms` means.
+    pub silent: CheckSilent,
+    /// How long a verdict holds for new connections of the same device to
+    /// the same destination (seconds).
+    pub remember_secs: u32,
+    /// How long a test waits for an answer (milliseconds).
+    pub wait_ms: u32,
+}
+
+impl BreakoutCheck {
+    /// The default of `check_remember`.
+    pub const REMEMBER_SECS: u32 = 60;
+    /// The default of `check_wait`.
+    pub const WAIT_MS: u32 = 1000;
+    /// The range of `check_remember`.
+    pub const REMEMBER_RANGE: std::ops::RangeInclusive<u32> = 1..=86_400;
+    /// The range of `check_wait`.
+    pub const WAIT_RANGE: std::ops::RangeInclusive<u32> = 100..=10_000;
+
+    /// The check runs.
+    pub const fn on(&self) -> bool {
+        !matches!(self.mode, CheckMode::Off)
+    }
+
+    /// Every value is the default one (written as nothing).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for BreakoutCheck {
+    fn default() -> Self {
+        Self {
+            mode: CheckMode::Off,
+            silent: CheckSilent::Block,
+            remember_secs: Self::REMEMBER_SECS,
+            wait_ms: Self::WAIT_MS,
+        }
+    }
+}
+
+/// Where the test packet of the breakout check ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CheckMode {
+    /// No check.
+    #[default]
+    Off,
+    /// At the gateway itself (TTL 1): a firewall that filters before it
+    /// looks at the TTL (pf: pfSense, OPNsense) answers "time exceeded"
+    /// only for what its rules let through. Wrong for a Linux firewall,
+    /// which answers before its rules.
+    Firewall,
+    /// At the router behind the gateway (TTL 2): any firewall; routers
+    /// limit these answers (about one a second per address on Linux).
+    Behind,
+    /// At the destination: a real attempt (SYN, echo request, empty
+    /// datagram), closed again; the destination sees it.
+    Destination,
+}
+
+impl CheckMode {
+    /// All of them, as the configuration writes them.
+    pub const ALL: [Self; 4] = [Self::Off, Self::Firewall, Self::Behind, Self::Destination];
+
+    /// The word in the configuration.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Firewall => "firewall",
+            Self::Behind => "behind",
+            Self::Destination => "destination",
+        }
+    }
+
+    /// From the word in the configuration (`on`: the default way).
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim() {
+            "off" => Some(Self::Off),
+            "on" | "firewall" => Some(Self::Firewall),
+            "behind" => Some(Self::Behind),
+            "destination" => Some(Self::Destination),
+            _ => None,
+        }
+    }
+
+    /// The TTL (IPv4) or hop limit (IPv6) of the test packet; `None`: off.
+    pub const fn ttl(self) -> Option<u8> {
+        match self {
+            Self::Off => None,
+            Self::Firewall => Some(1),
+            Self::Behind => Some(2),
+            Self::Destination => Some(64),
+        }
+    }
+}
+
+/// What the breakout check makes of a test that got no answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CheckSilent {
+    /// Refused: a firewall rule that drops without an answer ("block" in
+    /// pfSense) works this way.
+    #[default]
+    Block,
+    /// Let through: only an answer that refuses ("reject": TCP RST, ICMP
+    /// unreachable) cuts.
+    Allow,
+}
+
+impl CheckSilent {
+    /// The word in the configuration.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Allow => "allow",
+        }
+    }
+
+    /// From the word in the configuration.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim() {
+            "block" => Some(Self::Block),
+            "allow" => Some(Self::Allow),
+            _ => None,
         }
     }
 }

@@ -246,18 +246,31 @@ fn quoted(text: &str) -> String {
     out
 }
 
+/// The breakouts, each with every field. The breakout check follows only
+/// where it is not the default one, so what versions without it signed
+/// stays the same.
 fn breakouts(breakout: &Breakouts) -> String {
     let parts: Vec<String> = breakout
         .iter()
         .map(|(vid, b)| {
             let except: Vec<String> = b.except.iter().map(ToString::to_string).collect();
-            format!(
+            let mut part = format!(
                 "{vid}:{}:{}:{}:{}",
                 b.uplink.as_deref().map_or_else(|| "-".to_string(), quoted),
                 except.join(","),
                 u8::from(b.upnp),
                 u8::from(b.natpmp)
-            )
+            );
+            if !b.check.is_default() {
+                part.push_str(&format!(
+                    ":check={},{},{},{}",
+                    b.check.mode.as_str(),
+                    b.check.silent.as_str(),
+                    b.check.remember_secs,
+                    b.check.wait_ms
+                ));
+            }
+            part
         })
         .collect();
     parts.join(";")

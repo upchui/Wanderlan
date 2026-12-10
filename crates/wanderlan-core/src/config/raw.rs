@@ -31,10 +31,11 @@ use serde_spanned::Spanned;
 
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::model::{
-    Breakout, Breakouts, Changes, ConntrackSkip, DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT,
-    DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward, ForwardProto, Fragments, Local, LocalVid,
-    LossBudget, Network, PortRange, Priority, RelayQueue, RpsMode, STORM_MAX, Shape, Site,
-    SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans, VlanMap, site_pair,
+    Breakout, BreakoutCheck, Breakouts, Changes, CheckMode, CheckSilent, ConntrackSkip,
+    DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT, DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward,
+    ForwardProto, Fragments, Local, LocalVid, LossBudget, Network, PortRange, Priority, RelayQueue,
+    RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
+    VlanMap, site_pair,
 };
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
@@ -118,7 +119,10 @@ struct RawMap {
 }
 
 /// One VLAN of `breakout = { <VLAN> = { uplink = "ens20", except = [..],
-/// upnp = true, natpmp = false } }` (`natpmp`: on unless `false`).
+/// upnp = true, natpmp = false, check = "firewall", check_silent = "allow",
+/// check_remember = 300, check_wait = 2000 } }` (`natpmp`: on unless
+/// `false`; the check: off unless `check` is set, see
+/// [`super::BreakoutCheck`]).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBreakout {
@@ -127,6 +131,10 @@ struct RawBreakout {
     #[serde(default)]
     upnp: bool,
     natpmp: Option<bool>,
+    check: Option<Spanned<String>>,
+    check_silent: Option<Spanned<String>>,
+    check_remember: Option<Spanned<i64>>,
+    check_wait: Option<Spanned<i64>>,
 }
 
 /// One port forward of `forward = [{ vlan = 20, proto = "tcp", port = 443,
@@ -1412,6 +1420,16 @@ fn lower_breakout(
                 }
             }
         }
+        let check = lower_check(
+            lw,
+            i,
+            label,
+            vid,
+            entry.check,
+            entry.check_silent,
+            entry.check_remember,
+            entry.check_wait,
+        );
         breakouts.insert(
             vid,
             Breakout {
@@ -1419,10 +1437,91 @@ fn lower_breakout(
                 except,
                 upnp: entry.upnp,
                 natpmp: entry.natpmp.unwrap_or(true),
+                check,
             },
         );
     }
     breakouts
+}
+
+/// `check`, `check_silent`, `check_remember` and `check_wait` of one VLAN
+/// of `breakout` (each left out: its default).
+#[allow(clippy::too_many_arguments)]
+fn lower_check(
+    lw: &mut Lowering,
+    i: usize,
+    label: &str,
+    vid: u16,
+    mode: Option<Spanned<String>>,
+    silent: Option<Spanned<String>>,
+    remember: Option<Spanned<i64>>,
+    wait: Option<Spanned<i64>>,
+) -> BreakoutCheck {
+    let mut check = BreakoutCheck::default();
+    let field = |name: &str| FieldPath::site_field(i, &format!("breakout.{vid}.{name}"));
+    if let Some(text) = lw.take(&field("check"), mode) {
+        match CheckMode::parse(&text) {
+            Some(m) => check.mode = m,
+            None => lw.error(
+                field("check"),
+                format!(
+                    "{label}: breakout {vid}: check \"{text}\" is none of firewall, behind, destination, off"
+                ),
+            ),
+        }
+    }
+    if let Some(text) = lw.take(&field("check_silent"), silent) {
+        match CheckSilent::parse(&text) {
+            Some(s) => check.silent = s,
+            None => lw.error(
+                field("check_silent"),
+                format!(
+                    "{label}: breakout {vid}: check_silent \"{text}\" is neither block nor allow"
+                ),
+            ),
+        }
+    }
+    let number = |lw: &mut Lowering,
+                  name: &str,
+                  raw: Option<Spanned<i64>>,
+                  range: std::ops::RangeInclusive<u32>,
+                  unit: &str|
+     -> Option<u32> {
+        let value = lw.take(&field(name), raw)?;
+        match u32::try_from(value).ok().filter(|v| range.contains(v)) {
+            Some(v) => Some(v),
+            None => {
+                lw.error(
+                    field(name),
+                    format!(
+                        "{label}: breakout {vid}: {name} {value} is not between {} and {} {unit}",
+                        range.start(),
+                        range.end()
+                    ),
+                );
+                None
+            }
+        }
+    };
+    if let Some(v) = number(
+        lw,
+        "check_remember",
+        remember,
+        BreakoutCheck::REMEMBER_RANGE,
+        "seconds",
+    ) {
+        check.remember_secs = v;
+    }
+    if let Some(v) = number(
+        lw,
+        "check_wait",
+        wait,
+        BreakoutCheck::WAIT_RANGE,
+        "milliseconds",
+    ) {
+        check.wait_ms = v;
+    }
+    check
 }
 
 /// `forward = [{ vlan = 20, proto = "tcp", port = 443, to = "10.20.0.5" }]`.

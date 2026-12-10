@@ -13,6 +13,7 @@ pub mod datapath;
 pub mod desired;
 pub mod forward;
 pub mod forwarding;
+pub mod fwcheck;
 pub mod identity;
 pub mod join;
 pub mod kernel;

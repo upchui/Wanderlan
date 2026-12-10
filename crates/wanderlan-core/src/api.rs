@@ -2837,6 +2837,69 @@ pub struct BreakoutStatus {
     /// (the setting, the kernel); `None` from an older daemon.
     #[serde(default)]
     pub fastpath: Option<String>,
+    /// Its breakout check, where it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<BreakoutCheckStatus>,
+}
+
+/// The breakout check of one VLAN (see `wanderlan_core::fwcheck`): whether
+/// the firewall of the server site would let the new connections of the
+/// breakout out, tested through the tunnel; what it refuses is cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakoutCheckStatus {
+    /// Where the test packet ends: "firewall" (TTL 1), "behind" (TTL 2) or
+    /// "destination".
+    pub mode: String,
+    /// What no answer means: "block" or "allow".
+    pub silent: String,
+    /// How long a verdict holds for new connections (seconds).
+    pub remember_secs: u32,
+    /// How long a test waits for an answer (milliseconds).
+    pub wait_ms: u32,
+    /// Why new connections pass without a test right now (the tunnel to
+    /// the server is down, the box lacks a kernel module, ...); `None`:
+    /// the check runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
+    /// Connections tested.
+    pub checked: u64,
+    /// Of them let through by the firewall.
+    pub passed: u64,
+    /// Refused by an answer (TCP reset, ICMP unreachable).
+    pub refused: u64,
+    /// Without an answer (refused or passed as `silent` says).
+    pub unanswered: u64,
+    /// Connections that passed without a test (too many at once, a
+    /// protocol other than TCP, UDP and ICMP, the check paused).
+    pub unchecked: u64,
+    /// Connections cut.
+    pub cut: u64,
+    /// The last connections it cut, the newest first (at most
+    /// [`BreakoutCheckStatus::RECENT`]).
+    #[serde(default)]
+    pub recent: Vec<CheckedFlow>,
+}
+
+impl BreakoutCheckStatus {
+    /// The most connections in `recent`.
+    pub const RECENT: usize = 8;
+}
+
+/// A connection the breakout check cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckedFlow {
+    /// When (seconds since the epoch).
+    pub at: u64,
+    /// The device (its IP address).
+    pub device: String,
+    /// "tcp", "udp", "icmp" or "icmpv6".
+    pub proto: String,
+    /// The destination: address, and port for TCP and UDP
+    /// (`203.0.113.5:25`, `[2001:db8::5]:25`).
+    pub destination: String,
+    /// What the firewall answered: "tcp reset", "icmp unreachable
+    /// <type>/<code>", "no answer".
+    pub answer: String,
 }
 
 /// One local breakout of a client as the client reports it to its server
@@ -2860,6 +2923,9 @@ pub struct ReportedBreakout {
     /// ([`BreakoutStatus::blocked`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
+    /// Its breakout check ([`BreakoutStatus::check`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<BreakoutCheckStatus>,
 }
 
 impl ReportedBreakout {
@@ -2873,6 +2939,7 @@ impl ReportedBreakout {
             ipv6: b.ipv6.clone(),
             ready: b.ready,
             blocked: b.blocked.clone(),
+            check: b.check.clone(),
         }
     }
 }

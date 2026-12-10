@@ -309,6 +309,7 @@ fn breakout_line(breakouts: &Breakouts) -> Option<String> {
             if !b.natpmp {
                 fields.push("natpmp = false".into());
             }
+            fields.extend(check_fields(&b.check));
             if fields.is_empty() {
                 format!("{vid} = {{}}")
             } else {
@@ -317,6 +318,26 @@ fn breakout_line(breakouts: &Breakouts) -> Option<String> {
         })
         .collect();
     Some(format!("breakout = {{ {} }}\n", entries.join(", ")))
+}
+
+/// The breakout check of one VLAN of `breakout`: only what differs from the
+/// default (all of it off: nothing).
+fn check_fields(check: &super::BreakoutCheck) -> Vec<String> {
+    let default = super::BreakoutCheck::default();
+    let mut fields = Vec::new();
+    if check.mode != default.mode {
+        fields.push(format!("check = {}", quote(check.mode.as_str())));
+    }
+    if check.silent != default.silent {
+        fields.push(format!("check_silent = {}", quote(check.silent.as_str())));
+    }
+    if check.remember_secs != default.remember_secs {
+        fields.push(format!("check_remember = {}", check.remember_secs));
+    }
+    if check.wait_ms != default.wait_ms {
+        fields.push(format!("check_wait = {}", check.wait_ms));
+    }
+    fields
 }
 
 /// `forward = [ .. ]`, one forward per line (a TOML array may span lines,

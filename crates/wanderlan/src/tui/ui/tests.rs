@@ -1263,6 +1263,7 @@ pub(super) fn with_breakouts() -> App {
             .collect(),
         upnp: false,
         natpmp: true,
+        check: wanderlan_core::config::BreakoutCheck::default(),
     };
     // Only clients break out: hq is a client of office here (and the
     // server of shop).
@@ -1307,6 +1308,7 @@ pub(super) fn with_breakouts() -> App {
                 age_secs: 310,
             }],
             fastpath: Some("on".into()),
+            check: None,
         },
         BreakoutStatus {
             vid: 20,
@@ -1330,6 +1332,7 @@ pub(super) fn with_breakouts() -> App {
             upnp: None,
             routers6: Vec::new(),
             fastpath: Some("on".into()),
+            check: None,
         },
     ];
     // shop, a client of hq, reports its breakout.
@@ -1350,6 +1353,7 @@ pub(super) fn with_breakouts() -> App {
             blocked: Some(
                 "table ip filter chain FORWARD drops forwarded packets (its policy): it must accept those of wlbo30".into(),
             ),
+            check: None,
         }],
     }];
     status.uplinks = vec![
