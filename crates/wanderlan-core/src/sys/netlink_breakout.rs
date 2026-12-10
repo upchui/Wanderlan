@@ -620,6 +620,18 @@ async fn fastpath_devices(nft: Option<&String>) -> SysResult<BTreeSet<String>> {
     parse_flowtable(&json)
 }
 
+/// The maps of the breakout check, made by the first program with the
+/// check ([`super::fwcheck_hook::check_maps`]); an error naming `map`
+/// before.
+fn check_maps(map: &str) -> SysResult<std::sync::Arc<super::fwcheck_hook::CheckMaps>> {
+    super::fwcheck_hook::made_check_maps().ok_or_else(|| {
+        SysError::new(
+            format!("use the BPF map {map}"),
+            "no program of the breakout check is loaded",
+        )
+    })
+}
+
 impl BreakoutOps for LinuxSystem {
     async fn uplinks(&self) -> SysResult<Uplinks> {
         self.net.uplinks().await
@@ -813,6 +825,63 @@ impl BreakoutOps for LinuxSystem {
 
     async fn routers6(&self) -> SysResult<Vec<Router6>> {
         self.net.routers6()
+    }
+
+    fn check_gateway(&self, key: &crate::fwcheck::GwKey) -> SysResult<Option<[u8; 6]>> {
+        let Some(maps) = super::fwcheck_hook::made_check_maps() else {
+            return Ok(None);
+        };
+        maps.gateway(key)
+            .map_err(|e| SysError::new(format!("read the BPF map {}", crate::fwcheck::GW_MAP), e))
+    }
+
+    fn check_probe_add(&self, key: &crate::fwcheck::ProbeKey) -> SysResult<()> {
+        check_maps(crate::fwcheck::PROBE_MAP)?
+            .add_probe(key)
+            .map_err(|e| {
+                SysError::new(
+                    format!("add to the BPF map {}", crate::fwcheck::PROBE_MAP),
+                    e,
+                )
+            })
+    }
+
+    fn check_probe_answer(
+        &self,
+        key: &crate::fwcheck::ProbeKey,
+    ) -> SysResult<Option<crate::fwcheck::ProbeAnswer>> {
+        let Some(maps) = super::fwcheck_hook::made_check_maps() else {
+            return Ok(None);
+        };
+        maps.answer(key).map_err(|e| {
+            SysError::new(format!("read the BPF map {}", crate::fwcheck::PROBE_MAP), e)
+        })
+    }
+
+    fn check_probe_remove(&self, key: &crate::fwcheck::ProbeKey) -> SysResult<()> {
+        let Some(maps) = super::fwcheck_hook::made_check_maps() else {
+            return Ok(());
+        };
+        maps.remove_probe(key).map_err(|e| {
+            SysError::new(
+                format!("delete from the BPF map {}", crate::fwcheck::PROBE_MAP),
+                e,
+            )
+        })
+    }
+
+    fn check_pending(&self, count: u32) -> SysResult<()> {
+        if count == 0 && super::fwcheck_hook::made_check_maps().is_none() {
+            return Ok(());
+        }
+        check_maps(crate::fwcheck::PENDING_MAP)?
+            .set_pending(count)
+            .map_err(|e| {
+                SysError::new(
+                    format!("write the BPF map {}", crate::fwcheck::PENDING_MAP),
+                    e,
+                )
+            })
     }
 
     async fn delete_docker_accept(&self) {

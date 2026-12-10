@@ -390,6 +390,12 @@ pub struct BreakoutHook {
     pub port_filter: Vec<(u32, bool)>,
     /// Egress of a breakout port: what may reach its router.
     pub to_port: Option<ToPort>,
+    /// Egress of a trunk port of a segment with the breakout check
+    /// ([`crate::fwcheck`]), forwarded frames: the answers to the tests
+    /// that come in through these interfaces (indexes: the tunnels of the
+    /// segment, the way the tests went) are caught and dropped
+    /// ([`super::fwcheck_hook::emit_catch`]). Empty: no code for it.
+    pub catch: Vec<u32>,
 }
 
 /// A VLAN of a local breakout: its ID in the bridge and its number
@@ -424,6 +430,11 @@ pub struct Divert {
     /// answers of the devices of its port forwards, where it stands in for
     /// the sender.
     pub router_addr: bool,
+    /// The breakout check is on ([`crate::fwcheck`]): a frame that goes to
+    /// the router leaves the gateway it was sent to (its destination MAC)
+    /// in [`crate::fwcheck::GW_MAP`], by its source MAC
+    /// ([`super::fwcheck_hook::learn_gateway`]). Off: no code for it.
+    pub check: bool,
 }
 
 /// What may reach the router of a breakout port (the chain `to_port`).
@@ -818,6 +829,18 @@ impl HookSpec {
             let ids: Vec<String> = bo.learn6.iter().map(|v| v.vid.to_string()).collect();
             rest.push(format!("gw6={}", ids.join(",")));
         }
+        if bo.divert.iter().any(|d| d.check) {
+            let ids: Vec<String> = bo
+                .divert
+                .iter()
+                .filter(|d| d.check)
+                .map(|d| d.vlan.vid.to_string())
+                .collect();
+            rest.push(format!("bocheck={}", ids.join(",")));
+        }
+        if !bo.catch.is_empty() {
+            rest.push("bocatch".into());
+        }
         if !bo.router_macs.is_empty()
             || !bo.from_ports.is_empty()
             || !bo.ssdp_from_trunks.is_empty()
@@ -1023,6 +1046,24 @@ impl HookSpec {
         for v in &self.breakout.learn6 {
             parts.push(format!("the IPv6 routers of VLAN {} are learned", v.vid));
         }
+        for d in self.breakout.divert.iter().filter(|d| d.check) {
+            parts.push(format!(
+                "the gateways of the devices of VLAN {} are learned for the breakout check",
+                d.vlan.vid
+            ));
+        }
+        if !self.breakout.catch.is_empty() {
+            let from: Vec<String> = self
+                .breakout
+                .catch
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            parts.push(format!(
+                "the answers to the tests of the breakout check from interface {} are caught",
+                from.join(", ")
+            ));
+        }
         if self.breakout.router_macs.len()
             + self.breakout.from_ports.len()
             + self.breakout.ssdp_from_trunks.len()
@@ -1209,7 +1250,8 @@ pub struct HookName {
     pub nat: Option<u16>,
     /// The token `learn=`: learning where the clients behind NAT are.
     pub learn: bool,
-    /// The tokens `bo=`, `gw6=`, `bodrop`: parts of a local breakout.
+    /// The tokens `bo=`, `gw6=`, `bodrop`, `bocheck=`, `bocatch`: parts of
+    /// a local breakout.
     pub breakout: bool,
     /// The token `frag=`.
     pub frag: Option<u16>,
@@ -1262,7 +1304,12 @@ pub fn parse_name(name: &str) -> Option<HookName> {
             out.nat = port.parse().ok();
         } else if word.starts_with("learn=") {
             out.learn = true;
-        } else if word.starts_with("bo=") || word.starts_with("gw6=") || word == "bodrop" {
+        } else if word.starts_with("bo=")
+            || word.starts_with("gw6=")
+            || word.starts_with("bocheck=")
+            || word == "bodrop"
+            || word == "bocatch"
+        {
             out.breakout = true;
         } else if let Some(limit) = word.strip_prefix("frag=") {
             out.frag = limit.parse().ok();

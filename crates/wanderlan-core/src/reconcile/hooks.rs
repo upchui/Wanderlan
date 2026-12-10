@@ -172,7 +172,8 @@ pub(super) fn hook_changes(
                         || uses_routers6(&spec.breakout)
                         || spec.neigh.is_some()
                         || spec.storm.is_some()
-                        || spec.pacer;
+                        || spec.pacer
+                        || crate::sys::fwcheck_hook::uses_maps(&spec.breakout);
                     let rebind = maps && !have.is_some_and(|h| h.own);
                     let set = (!same || rebind).then(|| Change::SetHook {
                         dev: dev(),

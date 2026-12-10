@@ -163,6 +163,13 @@ pub(super) const MAP_RL_VETH: i32 = 23;
 pub(super) const MAP_RL_CNT: i32 = 24;
 /// The mirror of the bridges' FDBs for B1 ([`super::relay_hook::FDB_MAP`]).
 pub(super) const MAP_RL_FDB: i32 = 25;
+/// The maps of the breakout check ([`super::fwcheck_hook`]): the gateways
+/// of the devices ([`crate::fwcheck::GW_MAP`]), the tests waiting for an
+/// answer ([`crate::fwcheck::PROBE_MAP`]) and how many wait
+/// ([`crate::fwcheck::PENDING_MAP`]).
+pub(super) const MAP_FW_GW: i32 = 26;
+pub(super) const MAP_FW_PROBE: i32 = 27;
+pub(super) const MAP_FW_PEND: i32 = 28;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]

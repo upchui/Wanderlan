@@ -119,8 +119,8 @@ use super::hook::{Count, HookSpec};
 use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, dhcp, ecn, flowhash, frag, lanes, learn, mss, nat, neigh, pace, prio, rehash,
-    relay_hook, split, storm, vlan, win,
+    breakout_hook, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, mss, nat, neigh, pace,
+    prio, rehash, relay_hook, split, storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -400,6 +400,8 @@ pub struct Maps<'a> {
     pub reseq: Option<lanes::reseq::ReseqFds<'a>>,
     /// The maps of the lane relay ([`super::relay_hook`]).
     pub relay: Option<relay_hook::RelayFds<'a>>,
+    /// The maps of the breakout check ([`super::fwcheck_hook`]).
+    pub check: Option<fwcheck_hook::CheckFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -419,10 +421,12 @@ pub struct NeighMaps<'a> {
 /// IPv6 routers where it learns them or diverts IPv6 to them
 /// ([`breakout_hook::uses_routers6`]), that of the counters where it counts
 /// ([`counts`]), those of the devices where it learns them, those of the
-/// pacer where it paces. The error says why not, also where the program is
-/// too large for the jumps of BPF: refused then, as one the verifier finds too
-/// complex ([`LoadError::too_large`]), so that its helper variant (smaller)
-/// is tried, and the reduced spec of a tunnel after that.
+/// pacer where it paces, those of the breakout check where it learns
+/// gateways or catches answers ([`fwcheck_hook::uses_maps`]). The error
+/// says why not, also where the program is too large for the jumps of BPF:
+/// refused then, as one the verifier finds too complex
+/// ([`LoadError::too_large`]), so that its helper variant (smaller) is
+/// tried, and the reduced spec of a tunnel after that.
 pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
     let mut insns = assemble(spec)
         .try_finish()
@@ -512,6 +516,15 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
             ));
         };
         fds.extend(relay_hook::map_fds(m));
+    }
+    if fwcheck_hook::uses_maps(&spec.breakout) {
+        let Some(m) = maps.check else {
+            return Err(LoadError::other(
+                "load the BPF program: it learns gateways or catches answers for the breakout check, but has no maps for that"
+                    .into(),
+            ));
+        };
+        fds.extend(fwcheck_hook::map_fds(m));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -623,6 +636,7 @@ mod tests {
             upnp,
             natpmp: upnp,
             router_addr: false,
+            check: false,
         };
         let no_natpmp = Divert {
             natpmp: false,
@@ -1073,6 +1087,52 @@ mod tests {
                 ..HookSpec::new(Direction::Egress)
             });
         }
+        // The breakout check: the gateways learned on a trunk port (every
+        // VLAN but 40: IPv4 and IPv6, with UPnP, IPv4 only, IPv6 only),
+        // with its devices; the answers caught on the way out of one (from
+        // one tunnel, from three; alone, with the drops of the breakouts and
+        // what else a trunk port has, with the blocks of a tunnel after it).
+        let mut checked = trunk_in(2);
+        for d in &mut checked.divert {
+            d.check = d.vlan.vid != 40;
+        }
+        out.push(HookSpec {
+            vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
+            breakout: checked,
+            neigh: Some(Neigh {
+                untagged_vid: Some(30),
+            }),
+            ..HookSpec::new(Direction::Ingress)
+        });
+        out.push(HookSpec {
+            breakout: BreakoutHook {
+                catch: vec![40],
+                ..BreakoutHook::default()
+            },
+            ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            vlan: vec![(30, TcAction::Translate(130))],
+            dhcp: dhcp(),
+            breakout: BreakoutHook {
+                catch: vec![40, 41, 45],
+                ..trunk_out(6)
+            },
+            ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            split: split(false),
+            dhcp: dhcp(),
+            mss: Some(MSS),
+            frag: Some(1446),
+            storm: Some(storm(false)),
+            prio: prio(false),
+            breakout: BreakoutHook {
+                catch: vec![40],
+                ..trunk_out(2)
+            },
+            ..HookSpec::new(Direction::Egress)
+        });
         // Every block (also those of other interfaces and directions).
         let mut every = trunk_in(16);
         let BreakoutHook {
@@ -1334,8 +1394,8 @@ mod tests {
     }
 
     /// FNV-1a over the names and the code of every program of
-    /// [`programs`] whose spec has no lane relay, with their number and
-    /// that of their instructions.
+    /// [`programs`] whose spec has no lane relay and no breakout check,
+    /// with their number and that of their instructions.
     fn relay_off_digest() -> (u32, usize, usize) {
         let mut h: u32 = 0x811c_9dc5;
         let mut eat = |b: u8| {
@@ -1345,9 +1405,12 @@ mod tests {
         let all: Vec<(String, Vec<Insn>)> = programs()
             .into_iter()
             .filter(|(name, _)| {
-                !name
-                    .split(' ')
-                    .any(|t| t == "relay" || t.starts_with("relay="))
+                !name.split(' ').any(|t| {
+                    t == "relay"
+                        || t.starts_with("relay=")
+                        || t == "bocatch"
+                        || t.starts_with("bocheck=")
+                })
             })
             .collect();
         let mut insns = 0;
@@ -1923,6 +1986,7 @@ mod tests {
                     upnp: true,
                     natpmp: true,
                     router_addr: false,
+                    check: false,
                 })
                 .collect();
             HookSpec {
@@ -2556,6 +2620,16 @@ mod tests {
                         Some(Reg::Map(MAP_RL_READY | MAP_RL_CNT)) => (4, 0),
                         Some(Reg::Map(MAP_RL_VETH)) => (8, 0),
                         Some(Reg::Map(MAP_RL_FDB)) => (12, 0),
+                        // (The breakout check's: the tests' values are
+                        // the daemon's, the programs write into them.)
+                        Some(Reg::Map(MAP_FW_GW)) => (
+                            i64::from(crate::fwcheck::GW_KEY_SIZE),
+                            i64::from(crate::fwcheck::GW_VALUE_SIZE),
+                        ),
+                        Some(Reg::Map(MAP_FW_PROBE)) => {
+                            (i64::from(crate::fwcheck::PROBE_KEY_SIZE), 0)
+                        }
+                        Some(Reg::Map(MAP_FW_PEND)) => (4, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
@@ -2731,6 +2805,7 @@ mod tests {
             lanes: [crate::sys::lanes::LaneMaps; 2],
             reseq: [crate::sys::lanes::reseq::ReseqMaps; 2],
             relay: [relay_hook::RelayMaps; 2],
+            check: [fwcheck_hook::CheckMaps; 2],
         }
 
         impl DaemonMaps {
@@ -2774,6 +2849,7 @@ mod tests {
                     reseq: [(), ()]
                         .map(|()| crate::sys::lanes::reseq::ReseqMaps::create().unwrap()),
                     relay: [(), ()].map(|()| relay_hook::RelayMaps::create().unwrap()),
+                    check: [(), ()].map(|()| fwcheck_hook::CheckMaps::create().unwrap()),
                 }
             }
 
@@ -2800,6 +2876,7 @@ mod tests {
                     lanes: uses_lanes(spec).then(|| self.lanes[k].fds()),
                     reseq: uses_reseq(spec).then(|| self.reseq[k].fds()),
                     relay: uses_relay(spec).then(|| self.relay[k].fds()),
+                    check: fwcheck_hook::uses_maps(&spec.breakout).then(|| self.check[k].fds()),
                 }
             }
         }
@@ -2833,6 +2910,7 @@ mod tests {
                     lanes: Some(maps.lanes[0].fds()),
                     reseq: Some(maps.reseq[0].fds()),
                     relay: Some(maps.relay[0].fds()),
+                    check: Some(maps.check[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -2848,6 +2926,7 @@ mod tests {
                     needs.lanes.map(|_| Maps { lanes: None, ..all }),
                     needs.reseq.map(|_| Maps { reseq: None, ..all }),
                     needs.relay.map(|_| Maps { relay: None, ..all }),
+                    needs.check.map(|_| Maps { check: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -3666,6 +3745,7 @@ mod tests {
                 lanes: None,
                 reseq: None,
                 relay: None,
+                check: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -3696,6 +3776,7 @@ mod tests {
                 lanes: None,
                 reseq: None,
                 relay: None,
+                check: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

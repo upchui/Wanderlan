@@ -112,6 +112,8 @@ pub struct FakeState {
     pub uplinks: super::breakout::Uplinks,
     /// The IPv6 routers the programs learned.
     pub routers6: Vec<super::breakout::Router6>,
+    /// The maps of the breakout check.
+    pub check: FakeCheck,
     /// What the programs of this daemon counted, by index and what (those
     /// of interfaces without a program of it go with the next tc state).
     pub counts: BTreeMap<(u32, Count), u64>,
@@ -137,6 +139,22 @@ pub struct FakeState {
 #[derive(Debug, Default, Clone)]
 pub struct FakeNet {
     state: std::sync::Arc<Mutex<FakeState>>,
+}
+
+/// The maps of the breakout check in the fake kernel ([`crate::fwcheck`]):
+/// there from the start (the real ones come with the first program with
+/// the check).
+#[derive(Debug, Default, Clone)]
+pub struct FakeCheck {
+    /// The gateways the programs learned ([`FakeNet::learn_gateway`]).
+    pub gateways: std::collections::HashMap<crate::fwcheck::GwKey, [u8; 6]>,
+    /// The tests that wait, with the first answer caught
+    /// ([`FakeNet::catch_answer`]; `None`: none yet).
+    pub probes: BTreeMap<crate::fwcheck::ProbeKey, Option<crate::fwcheck::ProbeAnswer>>,
+    /// How many tests wait, as the daemon said it.
+    pub pending: u32,
+    /// The map of the tests is full: adding one fails.
+    pub full: bool,
 }
 
 fn err(op: &str, msg: &str) -> SysError {
@@ -190,6 +208,33 @@ impl FakeNet {
     /// Sets what [`ObserveOps::vlan_stats`] reports.
     pub fn set_vlan_counters(&self, counters: Vec<VlanCounters>) {
         self.lock().vlan_counters = counters;
+    }
+
+    /// The programs learned `gateway` for the device of `key` (a frame of
+    /// it went to the router of a breakout with the check).
+    pub fn learn_gateway(&self, key: crate::fwcheck::GwKey, gateway: [u8; 6]) {
+        self.lock().check.gateways.insert(key, gateway);
+    }
+
+    /// An answer to the test of `key` came (as the programs catch it):
+    /// whether the test waited for one (the first answer stays, a later
+    /// one is dropped all the same).
+    pub fn catch_answer(
+        &self,
+        key: &crate::fwcheck::ProbeKey,
+        answer: crate::fwcheck::ProbeAnswer,
+    ) -> bool {
+        let mut s = self.lock();
+        let Some(slot) = s.check.probes.get_mut(key) else {
+            return false;
+        };
+        slot.get_or_insert(answer);
+        true
+    }
+
+    /// The maps of the breakout check as they are.
+    pub fn check(&self) -> FakeCheck {
+        self.lock().check.clone()
     }
 
     /// Routes packets to `dst` over the link `interface`.
@@ -1774,6 +1819,39 @@ impl super::breakout::BreakoutOps for FakeNet {
 
     async fn routers6(&self) -> SysResult<Vec<super::breakout::Router6>> {
         Ok(self.lock().routers6.clone())
+    }
+
+    fn check_gateway(&self, key: &crate::fwcheck::GwKey) -> SysResult<Option<[u8; 6]>> {
+        Ok(self.lock().check.gateways.get(key).copied())
+    }
+
+    fn check_probe_add(&self, key: &crate::fwcheck::ProbeKey) -> SysResult<()> {
+        let mut s = self.lock();
+        if s.check.full && !s.check.probes.contains_key(key) {
+            return Err(err(
+                &format!("add to the BPF map {}", crate::fwcheck::PROBE_MAP),
+                "no space left",
+            ));
+        }
+        s.check.probes.insert(*key, None);
+        Ok(())
+    }
+
+    fn check_probe_answer(
+        &self,
+        key: &crate::fwcheck::ProbeKey,
+    ) -> SysResult<Option<crate::fwcheck::ProbeAnswer>> {
+        Ok(self.lock().check.probes.get(key).copied().flatten())
+    }
+
+    fn check_probe_remove(&self, key: &crate::fwcheck::ProbeKey) -> SysResult<()> {
+        self.lock().check.probes.remove(key);
+        Ok(())
+    }
+
+    fn check_pending(&self, count: u32) -> SysResult<()> {
+        self.lock().check.pending = count;
+        Ok(())
     }
 
     async fn delete_docker_accept(&self) {

@@ -953,7 +953,12 @@ struct Port<'a> {
 /// * a VLAN with UPnP of its own: the SSDP of the gateway of the network
 ///   does not reach its devices, nor theirs it, and that of its router
 ///   passes, for the routable breakouts (as the table of 1.1.x had all of
-///   it for the breakouts in place).
+///   it for the breakouts in place);
+/// * the breakout check ([`crate::fwcheck`]): the gateways of the devices
+///   are learned where their frames go to a router (in the diverts of the
+///   VLANs with the check), the answers to its tests caught on the way out
+///   of the trunk ports of a segment with a routable breakout with it,
+///   from the tunnels of the segment.
 pub fn breakout_of(
     desired: &Desired,
     actual: &Actual,
@@ -1064,6 +1069,7 @@ pub fn breakout_of(
                     upnp: upnp(s),
                     natpmp: s.natpmp_on(),
                     router_addr: s.takes_router_address(),
+                    check: s.check.on(),
                 }
             })
             .collect();
@@ -1096,6 +1102,18 @@ pub fn breakout_of(
             egress.inner = sorted(trunk_set.iter().chain(&port_set).copied().collect());
         }
         egress.ssdp_replies = ssdp_replies;
+        // The breakout check of a VLAN of the segment: its tests go out
+        // through the tunnels of the segment, their answers come back
+        // through them.
+        if routable.iter().any(|s| s.bridge == bridge && s.check.on()) {
+            egress.catch = sorted(
+                tunnels
+                    .iter()
+                    .filter(|t| t.bridge == bridge)
+                    .filter_map(|t| index(&t.name))
+                    .collect(),
+            );
+        }
     }
     for tunnel in &tunnels {
         let learn6 = learn6(&tunnel.bridge);

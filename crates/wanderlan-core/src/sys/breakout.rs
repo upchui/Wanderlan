@@ -1816,6 +1816,37 @@ pub trait BreakoutOps: Send + Sync {
     /// ([`super::hook::ROUTERS6_MAP`]) that still count (seen first within
     /// [`super::hook::ROUTERS6_TIMEOUT_SECS`]).
     fn routers6(&self) -> impl Future<Output = SysResult<Vec<Router6>>> + Send;
+
+    /// The gateway the device of `key` sent its last frame to the router
+    /// of a breakout through (its destination MAC before the rewrite), as
+    /// the programs of the trunk ports learned it in a VLAN with the check
+    /// ([`crate::fwcheck::GW_MAP`]). `None`: none seen (also before a
+    /// program with the check made the map; an old entry may have gone
+    /// for a new one).
+    fn check_gateway(&self, key: &crate::fwcheck::GwKey) -> SysResult<Option<[u8; 6]>>;
+
+    /// A test of the breakout check waits for its answer: its entry in
+    /// [`crate::fwcheck::PROBE_MAP`] (all zero; one there starts anew),
+    /// before the test goes out. An error where the map is full or not
+    /// there yet (no program with the check loaded).
+    fn check_probe_add(&self, key: &crate::fwcheck::ProbeKey) -> SysResult<()>;
+
+    /// The first answer the programs caught to the test of `key`; `None`:
+    /// none yet (or no such test, or no map). The entry stays
+    /// ([`Self::check_probe_remove`]).
+    fn check_probe_answer(
+        &self,
+        key: &crate::fwcheck::ProbeKey,
+    ) -> SysResult<Option<crate::fwcheck::ProbeAnswer>>;
+
+    /// The test of `key` waits no more: its entry goes (none there: no
+    /// error). Its answers coming later reach the device.
+    fn check_probe_remove(&self, key: &crate::fwcheck::ProbeKey) -> SysResult<()>;
+
+    /// How many tests wait ([`crate::fwcheck::PENDING_MAP`]): while 0, the
+    /// programs look up no frame in [`crate::fwcheck::PROBE_MAP`]. Without
+    /// the map 0 is no error, any other count is.
+    fn check_pending(&self, count: u32) -> SysResult<()>;
 }
 
 /// An IPv6 router learned in the VLAN of a breakout: IPv6 to it breaks out.

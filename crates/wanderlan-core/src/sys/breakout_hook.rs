@@ -140,8 +140,10 @@
 use std::collections::BTreeMap;
 
 use super::bpf::*;
+use super::fwcheck_hook;
 use super::hook::{BreakoutHook, Divert, ROUTERS6_TIMEOUT_SECS, ToPort};
 use crate::breakout::ROUTER_ADDRESS;
+use crate::fwcheck::{FAMILY_V4, FAMILY_V6};
 use crate::upnp::{IGD_PORT, NATPMP_PORT, SSDP_PORT};
 
 /// The IPv4 header without options, the IPv6 header.
@@ -841,6 +843,9 @@ fn divert6(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
             a.call(KTIME_GET_NS);
             a.alu(SUB, R0, R9);
             a.jmp64(JGE, R0, TIMEOUT_NS, R4, skip);
+            if d.check {
+                fwcheck_hook::learn_gateway(a, h, d.vlan.id, FAMILY_V6);
+            }
             rewrite(a, d.mac, next);
             a.bind(skip);
         }
@@ -860,6 +865,10 @@ fn divert4(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
             let skip = a.label();
             let to_router = a.label();
             let gateway = a.label();
+            // (The breakout itself, where the check learns the gateway; not
+            // what goes to the router for UPnP or its address.)
+            let learns = d.check && d.keep4.is_some();
+            let leaves_network = if learns { a.label() } else { to_router };
             // The destination address outside the ranges kept.
             if let Some(keep) = &d.keep4 {
                 h.ldx(a, Size::W, R2, 30);
@@ -867,7 +876,7 @@ fn divert4(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
                 let keep = merged(keep.clone(), |v: u32| v.checked_add(1));
                 let leaves: Vec<(u32, u32, Label)> =
                     keep.iter().map(|&(f, t)| (f, t, gateway)).collect();
-                a.tree32(R2, &leaves, to_router);
+                a.tree32(R2, &leaves, leaves_network);
             }
             // Its own gateway: TCP to the router address port 2869 (UPnP),
             // UDP to port 5351 (NAT-PMP). First what that needs of the
@@ -931,6 +940,10 @@ fn divert4(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
                 // (Only here: the verifier takes no instruction that is
                 // never reached.)
                 a.ja(skip);
+            }
+            if learns {
+                a.bind(leaves_network);
+                fwcheck_hook::learn_gateway(a, h, d.vlan.id, FAMILY_V4);
             }
             a.bind(to_router);
             rewrite(a, d.mac, next);
@@ -999,8 +1012,28 @@ struct Out<'b> {
 }
 
 /// The outgoing part of the breakouts of `bo` (what the forward hook
-/// dropped), r6 the skb: a frame it drops goes to `drop`, every other one
-/// on to `next` (as it was). Nothing is left in the registers.
+/// dropped; after it the catcher of the breakout check,
+/// [`fwcheck_hook::emit_catch`]), r6 the skb: a frame it drops goes to
+/// `drop`, every other one on to `next` (as it was). Nothing is left in the
+/// registers.
+pub(super) fn emit_egress(
+    a: &mut Asm,
+    access: Access,
+    bo: &BreakoutHook,
+    next: Label,
+    drop: Label,
+) {
+    if bo.catch.is_empty() {
+        drops(a, access, bo, next, drop);
+        return;
+    }
+    let passed = a.label();
+    drops(a, access, bo, passed, drop);
+    a.bind(passed);
+    fwcheck_hook::emit_catch(a, &bo.catch, next, drop);
+}
+
+/// The drops of [`emit_egress`].
 ///
 /// Without `CAP_PERFMON` the verifier of kernels up to 6.12 also follows
 /// a branch the other way than a constant decides it (as a speculative
@@ -1009,13 +1042,7 @@ struct Out<'b> {
 /// what reads the headers comes after their load only, once per family
 /// (IPv4, IPv6, neither: the destination MAC alone), and [`load_ip`] writes
 /// all its bytes on every way.
-pub(super) fn emit_egress(
-    a: &mut Asm,
-    access: Access,
-    bo: &BreakoutHook,
-    next: Label,
-    drop: Label,
-) {
+fn drops(a: &mut Asm, access: Access, bo: &BreakoutHook, next: Label, drop: Label) {
     let from_ports = ifindexes(&bo.from_ports);
     let mut ssdp_in: BTreeMap<i32, Vec<(i32, i32)>> = BTreeMap::new();
     for &(trunk, vid) in &bo.ssdp_from_trunks {
@@ -1264,8 +1291,13 @@ fn from_port(a: &mut Asm, h: Bytes, family: Option<bool>, upnp: bool, drop: Labe
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::net::IpAddr;
 
     use super::*;
+    use crate::fwcheck::{
+        AnswerKind, GW_KEY_SIZE, GW_VALUE_SIZE, GwKey, PROBE_KEY_SIZE, PROBE_VALUE_SIZE,
+        ProbeAnswer, ProbeKey, gw_of,
+    };
     use crate::sys::hook::{BreakoutVlan, HookSpec, ToPort};
     use crate::sys::hookgen;
     use crate::sys::tc::Direction;
@@ -1421,6 +1453,7 @@ mod tests {
                     upnp: true,
                     natpmp: true,
                     router_addr: false,
+                    check: false,
                 }],
                 ..BreakoutHook::default()
             },
@@ -1483,6 +1516,333 @@ mod tests {
         }
     }
 
+    /// The incoming frames of the trunk port with the breakout check on in
+    /// VLAN 30.
+    fn trunk_in_checked() -> HookSpec {
+        let mut spec = trunk_in();
+        spec.breakout.divert[0].check = true;
+        spec
+    }
+
+    /// The tunnel of the segment the tests go through.
+    const TUNNEL: u32 = 40;
+
+    /// The outgoing frames of the trunk port with the breakout check: the
+    /// answers from [`TUNNEL`] caught.
+    fn trunk_out_checked() -> HookSpec {
+        let mut spec = trunk_out();
+        spec.breakout.catch = vec![TUNNEL];
+        spec
+    }
+
+    /// The device's addresses, a router on the way, IPv4 and IPv6.
+    const DEVICE4: [u8; 4] = [10, 30, 0, 2];
+    const HOP4: [u8; 4] = [198, 51, 100, 1];
+    const DEVICE6: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    const HOP6: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    /// An IPv4 packet with the header `options`.
+    fn ip4(src: [u8; 4], dst: [u8; 4], ttl: u8, proto: u8, options: &[u8], data: &[u8]) -> Vec<u8> {
+        let header = 20 + options.len();
+        let mut p = vec![0x40 | u8::try_from(header / 4).unwrap(), 0];
+        p.extend_from_slice(&u16::try_from(header + data.len()).unwrap().to_be_bytes());
+        p.extend_from_slice(&[0, 1, 0x40, 0, ttl, proto, 0, 0]);
+        p.extend_from_slice(&src);
+        p.extend_from_slice(&dst);
+        p.extend_from_slice(options);
+        p.extend_from_slice(data);
+        p
+    }
+
+    /// An IPv6 packet without extension headers.
+    fn ip6(src: [u8; 16], dst: [u8; 16], hops: u8, next: u8, data: &[u8]) -> Vec<u8> {
+        let mut p = vec![0x60, 0, 0, 0];
+        p.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+        p.extend_from_slice(&[next, hops]);
+        p.extend_from_slice(&src);
+        p.extend_from_slice(&dst);
+        p.extend_from_slice(data);
+        p
+    }
+
+    /// An ICMP message: its type, code, the 4 bytes after the checksum
+    /// (an echo's identifier and sequence), what it carries.
+    fn icmp(kind: u8, code: u8, word: [u8; 4], data: &[u8]) -> Vec<u8> {
+        [&[kind, code, 0, 0][..], &word, data].concat()
+    }
+
+    /// A TCP header with `flags`.
+    fn tcp_flags(sport: u16, dport: u16, flags: u8) -> Vec<u8> {
+        let mut t = tcp(sport, dport);
+        t[13] = flags;
+        t
+    }
+
+    /// An IP packet to the device, as the gateway sends it.
+    fn to_device(packet: &[u8]) -> Vec<u8> {
+        let ethertype = if packet[0] >> 4 == 6 { 0x86dd } else { 0x0800 };
+        [eth(DEVICE, GATEWAY, ethertype), packet.to_vec()].concat()
+    }
+
+    /// The key of the device's test (from `device_port` to `remote_port`
+    /// of the public address).
+    fn probe(family: u8, proto: u8, device_port: u16, remote_port: u16) -> ProbeKey {
+        let (device, remote) = if family == FAMILY_V4 {
+            (DEVICE4.into(), PUBLIC4.into())
+        } else {
+            (DEVICE6.into(), PUBLIC6.into())
+        };
+        ProbeKey {
+            family,
+            proto,
+            device_port,
+            remote_port,
+            device,
+            remote,
+        }
+    }
+
+    /// An answer as the program writes it, `at` 1 (the time aside).
+    fn answer(
+        kind: AnswerKind,
+        icmp_type: u8,
+        icmp_code: u8,
+        ttl: u8,
+        from: IpAddr,
+    ) -> ProbeAnswer {
+        ProbeAnswer {
+            at: 1,
+            kind,
+            icmp_type,
+            icmp_code,
+            ttl,
+            from,
+        }
+    }
+
+    /// Answers to tests of the device as the tunnel brings them back: what
+    /// they are, the frame, the key of their test, what the program writes.
+    fn answers() -> Vec<(&'static str, Vec<u8>, ProbeKey, ProbeAnswer)> {
+        use crate::fwcheck::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
+        let syn4 = &tcp_flags(40000, 443, 0x02)[..8];
+        let syn6 = syn4;
+        let quoted4 =
+            |proto, options: &[u8], l4: &[u8]| ip4(DEVICE4, PUBLIC4, 1, proto, options, l4);
+        let quoted6 = |next, l4: &[u8]| ip6(DEVICE6, PUBLIC6, 1, next, l4);
+        let echo = |kind, id: u16| {
+            icmp(
+                kind,
+                0,
+                [id.to_be_bytes()[0], id.to_be_bytes()[1], 0, 1],
+                &[],
+            )
+        };
+        let (hop4, public4, hop6, public6) = (
+            IpAddr::from(HOP4),
+            IpAddr::from(PUBLIC4),
+            IpAddr::from(HOP6),
+            IpAddr::from(PUBLIC6),
+        );
+        let tcp4 = probe(FAMILY_V4, PROTO_TCP, 40000, 443);
+        let udp4 = probe(FAMILY_V4, PROTO_UDP, 5000, 53);
+        let ping4 = probe(FAMILY_V4, PROTO_ICMP, 0x1234, 0);
+        let tcp6 = probe(FAMILY_V6, PROTO_TCP, 40000, 443);
+        let udp6 = probe(FAMILY_V6, PROTO_UDP, 5000, 53);
+        let ping6 = probe(FAMILY_V6, PROTO_ICMPV6, 0x5678, 0);
+        vec![
+            (
+                "IPv4: time exceeded, TCP quoted",
+                to_device(&ip4(
+                    HOP4,
+                    DEVICE4,
+                    62,
+                    1,
+                    &[],
+                    &icmp(11, 0, [0; 4], &quoted4(6, &[], syn4)),
+                )),
+                tcp4,
+                answer(AnswerKind::TimeExceeded, 11, 0, 62, hop4),
+            ),
+            (
+                "IPv4: unreachable, UDP quoted with IP options",
+                to_device(&ip4(
+                    PUBLIC4,
+                    DEVICE4,
+                    60,
+                    1,
+                    &[],
+                    &icmp(
+                        3,
+                        3,
+                        [0; 4],
+                        &quoted4(17, &[1, 1, 1, 1], &udp(5000, 53)[..8]),
+                    ),
+                )),
+                udp4,
+                answer(AnswerKind::Unreachable, 3, 3, 60, public4),
+            ),
+            (
+                "IPv4: time exceeded, an echo quoted",
+                to_device(&ip4(
+                    HOP4,
+                    DEVICE4,
+                    62,
+                    1,
+                    &[],
+                    &icmp(11, 0, [0; 4], &quoted4(1, &[], &echo(8, 0x1234))),
+                )),
+                ping4,
+                answer(AnswerKind::TimeExceeded, 11, 0, 62, hop4),
+            ),
+            (
+                "IPv4: TCP reset",
+                to_device(&ip4(
+                    PUBLIC4,
+                    DEVICE4,
+                    57,
+                    6,
+                    &[],
+                    &tcp_flags(443, 40000, 0x14),
+                )),
+                tcp4,
+                answer(AnswerKind::TcpReset, 0, 0, 57, public4),
+            ),
+            (
+                "IPv4: SYN-ACK",
+                to_device(&ip4(
+                    PUBLIC4,
+                    DEVICE4,
+                    57,
+                    6,
+                    &[],
+                    &tcp_flags(443, 40000, 0x12),
+                )),
+                tcp4,
+                answer(AnswerKind::SynAck, 0, 0, 57, public4),
+            ),
+            (
+                "IPv4: another TCP segment",
+                to_device(&ip4(
+                    PUBLIC4,
+                    DEVICE4,
+                    57,
+                    6,
+                    &[],
+                    &tcp_flags(443, 40000, 0x10),
+                )),
+                tcp4,
+                answer(AnswerKind::Other, 0, 0, 57, public4),
+            ),
+            (
+                "IPv4: UDP",
+                to_device(&ip4(PUBLIC4, DEVICE4, 57, 17, &[], &udp(53, 5000))),
+                udp4,
+                answer(AnswerKind::Udp, 0, 0, 57, public4),
+            ),
+            (
+                "IPv4: echo reply",
+                to_device(&ip4(PUBLIC4, DEVICE4, 57, 1, &[], &echo(0, 0x1234))),
+                ping4,
+                answer(AnswerKind::EchoReply, 0, 0, 57, public4),
+            ),
+            (
+                "IPv6: time exceeded, TCP quoted",
+                to_device(&ip6(
+                    HOP6,
+                    DEVICE6,
+                    61,
+                    58,
+                    &icmp(3, 0, [0; 4], &quoted6(6, syn6)),
+                )),
+                tcp6,
+                answer(AnswerKind::TimeExceeded, 3, 0, 61, hop6),
+            ),
+            (
+                "IPv6: unreachable, UDP quoted",
+                to_device(&ip6(
+                    PUBLIC6,
+                    DEVICE6,
+                    55,
+                    58,
+                    &icmp(1, 4, [0; 4], &quoted6(17, &udp(5000, 53)[..8])),
+                )),
+                udp6,
+                answer(AnswerKind::Unreachable, 1, 4, 55, public6),
+            ),
+            (
+                "IPv6: packet too big",
+                to_device(&ip6(
+                    HOP6,
+                    DEVICE6,
+                    61,
+                    58,
+                    &icmp(2, 0, [0, 0, 5, 0], &quoted6(6, syn6)),
+                )),
+                tcp6,
+                answer(AnswerKind::Other, 2, 0, 61, hop6),
+            ),
+            (
+                "IPv6: time exceeded, an echo quoted",
+                to_device(&ip6(
+                    HOP6,
+                    DEVICE6,
+                    61,
+                    58,
+                    &icmp(3, 0, [0; 4], &quoted6(58, &echo(128, 0x5678))),
+                )),
+                ping6,
+                answer(AnswerKind::TimeExceeded, 3, 0, 61, hop6),
+            ),
+            (
+                "IPv6: TCP reset",
+                to_device(&ip6(PUBLIC6, DEVICE6, 55, 6, &tcp_flags(443, 40000, 0x04))),
+                tcp6,
+                answer(AnswerKind::TcpReset, 0, 0, 55, public6),
+            ),
+            (
+                "IPv6: UDP",
+                to_device(&ip6(PUBLIC6, DEVICE6, 55, 17, &udp(53, 5000))),
+                udp6,
+                answer(AnswerKind::Udp, 0, 0, 55, public6),
+            ),
+            (
+                "IPv6: echo reply",
+                to_device(&ip6(PUBLIC6, DEVICE6, 55, 58, &echo(129, 0x5678))),
+                ping6,
+                answer(AnswerKind::EchoReply, 129, 0, 55, public6),
+            ),
+        ]
+    }
+
+    /// The maps of the breakout check with `pending` tests waiting and
+    /// those of `probes` in it, no answer yet.
+    fn check_maps(pending: u32, probes: &[ProbeKey]) -> Others {
+        let mut maps =
+            BTreeMap::from([((MAP_FW_PEND, vec![0; 4]), pending.to_ne_bytes().to_vec())]);
+        for p in probes {
+            maps.insert(
+                (MAP_FW_PROBE, p.to_bytes().to_vec()),
+                vec![0; usize::try_from(PROBE_VALUE_SIZE).unwrap()],
+            );
+        }
+        maps
+    }
+
+    /// The answer to the test of `key` in `maps`.
+    fn caught(maps: &Others, key: &ProbeKey) -> Option<ProbeAnswer> {
+        ProbeAnswer::from_bytes(&maps[&(MAP_FW_PROBE, key.to_bytes().to_vec())])
+    }
+
+    /// The gateway of the device in the map, of the family.
+    fn gateway_of(maps: &Others, family: u8) -> Option<[u8; 6]> {
+        let key = GwKey {
+            id: ID,
+            family,
+            device: DEVICE,
+        };
+        gw_of(maps.get(&(MAP_FW_GW, key.to_bytes().to_vec()))?)
+    }
+
     /// A frame as a program sees it: the interface it came in on, the tag
     /// in its metadata (protocol, TCI), the frame.
     #[derive(Debug, Clone)]
@@ -1493,28 +1853,61 @@ mod tests {
     }
 
     /// What a run of [`run`] took and left: instructions, loads of the
-    /// frame, the return value, the frame.
+    /// frame, the return value, the frame, updates of the maps of the
+    /// breakout check.
     #[derive(Debug)]
     struct Ran {
         insns: usize,
         loads: usize,
         ret: i32,
         frame: Vec<u8>,
+        updates: usize,
+    }
+
+    /// The maps of the breakout check in a run of [`run_maps`]: the value
+    /// by placeholder and key.
+    type Others = BTreeMap<(i32, Vec<u8>), Vec<u8>>;
+
+    /// The sizes of a key and a value of a map of the breakout check.
+    fn sizes(map: i32) -> (usize, usize) {
+        let size = |v: u32| usize::try_from(v).unwrap();
+        match map {
+            MAP_FW_GW => (size(GW_KEY_SIZE), size(GW_VALUE_SIZE)),
+            MAP_FW_PROBE => (size(PROBE_KEY_SIZE), size(PROBE_VALUE_SIZE)),
+            MAP_FW_PEND => (4, 4),
+            other => panic!("map {other}"),
+        }
     }
 
     /// Runs the program `insns` on `skb` at the time `now`, the map of the
     /// routers `routers` (`skb->pkt_type` as `eth_type_trans` sets it).
     fn run(insns: &[Insn], skb: &Skb, routers: &mut BTreeMap<u64, u64>, now: u64) -> Ran {
+        run_maps(insns, skb, routers, &mut Others::new(), now)
+    }
+
+    /// [`run`] with the maps of the breakout check `others` (an entry of
+    /// its array of the tests waiting there, or none: no map).
+    fn run_maps(
+        insns: &[Insn],
+        skb: &Skb,
+        routers: &mut BTreeMap<u64, u64>,
+        others: &mut Others,
+        now: u64,
+    ) -> Ran {
         const CTX: u64 = 1 << 40;
         const STACK: u64 = 3 << 40;
         const VALUE: u64 = 5 << 40;
         const MAP: u64 = 7 << 40;
+        const OTHER: u64 = 9 << 40;
         let mut frame = skb.frame.clone();
         let mut stack = [0u8; 512];
         let mut r = [0u64; 11];
         r[1] = CTX;
         r[10] = STACK;
         let mut found = 0u64;
+        // (The values of the others found, by their place after OTHER.)
+        let mut handed: Vec<(i32, Vec<u8>)> = Vec::new();
+        let mut updates = 0;
         let (mut pc, mut n, mut loads) = (0usize, 0usize, 0usize);
         let bytes = |code: u8| match code & 0x18 {
             0x10 => 1,
@@ -1540,8 +1933,12 @@ mod tests {
                     let high = u64::from(insns[pc].imm as u32);
                     pc += 1;
                     r[dst] = if src == usize::from(PSEUDO_MAP_FD) {
-                        assert_eq!(i.imm, MAP_ROUTERS6);
-                        MAP
+                        assert!(
+                            [MAP_ROUTERS6, MAP_FW_GW, MAP_FW_PROBE, MAP_FW_PEND].contains(&i.imm),
+                            "map {}",
+                            i.imm
+                        );
+                        MAP + u64::try_from(i.imm - MAP_ROUTERS6).unwrap()
                     } else {
                         u64::from(i.imm as u32) | high << 32
                     };
@@ -1574,6 +1971,14 @@ mod tests {
                         read(&stack, a, bytes(i.code))
                     } else if a == VALUE {
                         routers[&found]
+                    } else if a >= OTHER {
+                        let (slot, off) = ((a - OTHER) / 4096, (a - OTHER) % 4096);
+                        let value = &others[&handed[usize::try_from(slot).unwrap()]];
+                        let off = usize::try_from(off).unwrap();
+                        let mut v = [0u8; 8];
+                        let len = bytes(i.code);
+                        v[..len].copy_from_slice(&value[off..off + len]);
+                        u64::from_le_bytes(v)
                     } else {
                         assert_eq!(r[src], CTX, "only the skb, the stack, the map read");
                         let (proto, tci) = skb.tag.unwrap_or_default();
@@ -1599,12 +2004,21 @@ mod tests {
                 }
                 class @ (ST | STX) => {
                     let a = at(r[dst]);
+                    let v = if class == ST { imm } else { r[src] };
+                    let len = bytes(i.code);
+                    if a >= OTHER {
+                        let (slot, off) = ((a - OTHER) / 4096, (a - OTHER) % 4096);
+                        let value = others
+                            .get_mut(&handed[usize::try_from(slot).unwrap()])
+                            .unwrap();
+                        let off = usize::try_from(off).unwrap();
+                        value[off..off + len].copy_from_slice(&v.to_le_bytes()[..len]);
+                        continue;
+                    }
                     assert!(
                         (STACK - 512..STACK).contains(&a),
                         "a store not to the stack"
                     );
-                    let v = if class == ST { imm } else { r[src] };
-                    let len = bytes(i.code);
                     stack[on_stack(a)..on_stack(a) + len].copy_from_slice(&v.to_le_bytes()[..len]);
                 }
                 class @ (JMP | JMP32) => {
@@ -1637,8 +2051,7 @@ mod tests {
                                     r[0] = 0;
                                 }
                                 KTIME_GET_NS => r[0] = now,
-                                MAP_LOOKUP_ELEM => {
-                                    assert_eq!(r[1], MAP);
+                                MAP_LOOKUP_ELEM if r[1] == MAP => {
                                     found = read(&stack, r[2], 8);
                                     r[0] = if routers.contains_key(&found) {
                                         VALUE
@@ -1646,9 +2059,30 @@ mod tests {
                                         0
                                     };
                                 }
-                                MAP_UPDATE_ELEM => {
-                                    assert_eq!((r[1], r[4]), (MAP, 0));
+                                MAP_UPDATE_ELEM if r[1] == MAP => {
+                                    assert_eq!(r[4], 0);
                                     routers.insert(read(&stack, r[2], 8), read(&stack, r[3], 8));
+                                    r[0] = 0;
+                                }
+                                MAP_LOOKUP_ELEM => {
+                                    let map = MAP_ROUTERS6 + i32::try_from(r[1] - MAP).unwrap();
+                                    let (k, _) = sizes(map);
+                                    let key = stack[on_stack(r[2])..on_stack(r[2]) + k].to_vec();
+                                    r[0] = if others.contains_key(&(map, key.clone())) {
+                                        handed.push((map, key));
+                                        OTHER + 4096 * u64::try_from(handed.len() - 1).unwrap()
+                                    } else {
+                                        0
+                                    };
+                                }
+                                MAP_UPDATE_ELEM => {
+                                    assert_eq!(r[4], 0);
+                                    let map = MAP_ROUTERS6 + i32::try_from(r[1] - MAP).unwrap();
+                                    let (k, v) = sizes(map);
+                                    let key = stack[on_stack(r[2])..on_stack(r[2]) + k].to_vec();
+                                    let value = stack[on_stack(r[3])..on_stack(r[3]) + v].to_vec();
+                                    others.insert((map, key), value);
+                                    updates += 1;
                                     r[0] = 0;
                                 }
                                 other => panic!("helper {other} at {}", pc - 1),
@@ -1662,6 +2096,7 @@ mod tests {
                                 loads,
                                 ret: r[0] as i32,
                                 frame,
+                                updates,
                             };
                         }
                         JA => true,
@@ -1688,19 +2123,29 @@ mod tests {
     /// breakout a few instructions from the metadata; one of a VLAN of a
     /// breakout one load of its headers, a forwarded one (where router MACs
     /// are dropped) one of its destination MAC; IPv6 to a public address
-    /// the lookup of its router; nothing a second load on the way.
+    /// the lookup of its router; nothing a second load on the way. The
+    /// breakout check: a frame to the router one lookup of its gateway more
+    /// (18 instructions; and an update where it is new); out of a trunk
+    /// port, a frame from elsewhere than the tunnel 2 instructions more, one
+    /// from the tunnel while no test waits one lookup of the array (12),
+    /// while one waits a load of its headers (up to three tries: the
+    /// longest first, a frame shorter than 70 bytes more) and one lookup of
+    /// the tests.
     #[test]
     fn what_frames_cost() {
         let now = 1 << 40;
         let mut routers = BTreeMap::from([(key(ID, ROUTER6), now - 1)]);
         let q = |vid: u16| Some((0x8100, vid));
+        // (No test waits; the gateway is learned in the first case that
+        // goes to the router with the check.)
+        let mut maps = check_maps(0, &[]);
         let mut cost = |spec: &HookSpec, came_in_on, tag, frame: &[u8]| {
             let skb = Skb {
                 came_in_on,
                 tag,
                 frame: frame.to_vec(),
             };
-            let ran = run(&hookgen::program(spec), &skb, &mut routers, now);
+            let ran = run_maps(&hookgen::program(spec), &skb, &mut routers, &mut maps, now);
             (ran.ret, ran.insns - 3, ran.loads)
         };
         let (pass, shot) = (TC_ACT_UNSPEC, TC_ACT_SHOT);
@@ -1727,6 +2172,7 @@ mod tests {
             trunk_out(),
             port_out(),
         );
+        let (checked_in, checked_out) = (trunk_in_checked(), trunk_out_checked());
         let ra = ra(ROUTER6, &[]);
         let cases = [
             ("trunk in, ARP", &trunk_in, 0, None, &arp, pass, 4, 0),
@@ -1850,6 +2296,67 @@ mod tests {
                 1,
             ),
             ("from elsewhere", &port_out, 9, None, &public, shot, 4, 0),
+            (
+                "the check: IPv4 to the router, a new gateway",
+                &checked_in,
+                0,
+                None,
+                &public,
+                pass,
+                66,
+                1,
+            ),
+            (
+                "a known gateway",
+                &checked_in,
+                0,
+                None,
+                &public,
+                pass,
+                60,
+                1,
+            ),
+            (
+                "IPv6 to the router, a new gateway",
+                &checked_in,
+                0,
+                q(30),
+                &public6,
+                pass,
+                104,
+                1,
+            ),
+            (
+                "IPv6, a known gateway",
+                &checked_in,
+                0,
+                q(30),
+                &public6,
+                pass,
+                98,
+                1,
+            ),
+            (
+                "trunk out with the check, forwarded",
+                &checked_out,
+                9,
+                q(40),
+                &public,
+                pass,
+                31,
+                1,
+            ),
+            ("of the box", &checked_out, 0, q(40), &public, pass, 4, 0),
+            (
+                "from the tunnel, no test waits",
+                &checked_out,
+                TUNNEL,
+                q(40),
+                &public,
+                pass,
+                41,
+                1,
+            ),
         ];
         let mut wrong = Vec::new();
         for (what, spec, came_in_on, tag, frame, ret, insns, loads) in cases {
@@ -1858,7 +2365,170 @@ mod tests {
                 wrong.push(format!("{what}: {got:?}, not {:?}", (ret, insns, loads)));
             }
         }
+        // A test waits: a frame from the tunnel that answers none, one that
+        // does (the first of `answers`).
+        let (_, answer, key, _) = answers().swap_remove(0);
+        let mut maps = check_maps(1, &[key]);
+        for (what, frame, ret, insns, loads) in [
+            ("a test waits, a short frame", &public, pass, 153, 4),
+            ("its answer", &answer, shot, 178, 3),
+        ] {
+            let skb = Skb {
+                came_in_on: TUNNEL,
+                tag: q(30),
+                frame: frame.clone(),
+            };
+            let ran = run_maps(
+                &hookgen::program(&checked_out),
+                &skb,
+                &mut routers,
+                &mut maps,
+                now,
+            );
+            let got = (ran.ret, ran.insns - 3, ran.loads);
+            if got != (ret, insns, loads) {
+                wrong.push(format!("{what}: {got:?}, not {:?}", (ret, insns, loads)));
+            }
+        }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The breakout check learns the gateway of a device where its frames
+    /// go to the router for the breakout (not for UPnP, not kept in the
+    /// network), per family: once, and anew where it changed. Without the
+    /// check there is no code for it.
+    #[test]
+    fn the_check_learns_the_gateway_once_and_anew() {
+        let now = 1 << 40;
+        let mut routers = BTreeMap::from([(key(ID, ROUTER6), now - 1)]);
+        let mut maps = check_maps(0, &[]);
+        let insns = hookgen::program(&trunk_in_checked());
+        let mut send = |frame: &[u8], maps: &mut Others| {
+            let skb = Skb {
+                came_in_on: 0,
+                tag: None,
+                frame: frame.to_vec(),
+            };
+            let ran = run_maps(&insns, &skb, &mut routers, maps, now);
+            assert_eq!(ran.ret, TC_ACT_UNSPEC);
+            (ran.frame[..6].try_into().unwrap(), ran.updates)
+        };
+        let private = v4(GATEWAY, [10, 1, 2, 3], 17, &[], 0, &udp(5000, 53));
+        assert_eq!(send(&private, &mut maps), (GATEWAY, 0), "kept");
+        let upnp = v4(GATEWAY, [192, 0, 0, 8], 6, &[], 0, &tcp(5000, 2869));
+        assert_eq!(send(&upnp, &mut maps), (ROUTER, 0), "UPnP");
+        assert_eq!(gateway_of(&maps, FAMILY_V4), None);
+        let public = v4(GATEWAY, PUBLIC4, 17, &[], 0, &udp(5000, 53));
+        assert_eq!(send(&public, &mut maps), (ROUTER, 1), "the first");
+        assert_eq!(gateway_of(&maps, FAMILY_V4), Some(GATEWAY));
+        assert_eq!(send(&public, &mut maps), (ROUTER, 0), "known");
+        let other = [2, 0, 0, 0, 0x9a, 2];
+        let mut moved = public.clone();
+        moved[..6].copy_from_slice(&other);
+        assert_eq!(send(&moved, &mut maps), (ROUTER, 1), "another gateway");
+        assert_eq!(gateway_of(&maps, FAMILY_V4), Some(other));
+        assert_eq!(gateway_of(&maps, FAMILY_V6), None);
+        let public6 = v6(ROUTER6, DEVICE, PUBLIC6, &[], 6, &tcp(5000, 443));
+        assert_eq!(send(&public6, &mut maps), (ROUTER, 1), "IPv6");
+        assert_eq!(send(&public6, &mut maps), (ROUTER, 0), "IPv6, known");
+        assert_eq!(gateway_of(&maps, FAMILY_V6), Some(ROUTER6));
+        assert_eq!(gateway_of(&maps, FAMILY_V4), Some(other));
+
+        let uses = |spec: &HookSpec, map: i32| {
+            hookgen::program(spec)
+                .iter()
+                .any(|i| i.code == LD | IMM | Size::DW as u8 && i.imm == map)
+        };
+        assert!(uses(&trunk_in_checked(), MAP_FW_GW));
+        assert!(!uses(&trunk_in(), MAP_FW_GW), "no check, no code");
+        assert!(!uses(&trunk_out(), MAP_FW_PEND), "no check, no code");
+        assert!(uses(&trunk_out_checked(), MAP_FW_PEND));
+    }
+
+    /// Each answer to a test of the breakout check that comes back through
+    /// the tunnel is caught: the first written into the test's entry, it
+    /// and every one after it dropped. A frame that answers no test passes
+    /// as it was: another test's, one from another port (the router's: the
+    /// real connection's), while no test waits, of the box itself.
+    #[test]
+    fn the_catcher_catches_the_answers_and_drops_them() {
+        let now = 1 << 40;
+        let mut routers = BTreeMap::new();
+        let insns = hookgen::program(&trunk_out_checked());
+        let mut send = |frame: &[u8], came_in_on, maps: &mut Others, at| {
+            let skb = Skb {
+                came_in_on,
+                tag: Some((0x8100, 30)),
+                frame: frame.to_vec(),
+            };
+            let ran = run_maps(&insns, &skb, &mut routers, maps, at);
+            assert_eq!(ran.frame, frame, "as it was");
+            ran
+        };
+        for (what, frame, key, want) in answers() {
+            let mut maps = check_maps(1, &[key]);
+            let ran = send(&frame, TUNNEL, &mut maps, now);
+            assert_eq!(ran.ret, TC_ACT_SHOT, "{what}");
+            let want = ProbeAnswer { at: now, ..want };
+            assert_eq!(caught(&maps, &key), Some(want), "{what}");
+            let ran = send(&frame, TUNNEL, &mut maps, now + 1000);
+            assert_eq!(ran.ret, TC_ACT_SHOT, "{what}: again");
+            assert_eq!(caught(&maps, &key), Some(want), "{what}: the first stays");
+
+            // Another test's, from the router's port, while none waits.
+            let mut other = key;
+            other.device_port ^= 1;
+            let mut maps = check_maps(1, &[other]);
+            let ran = send(&frame, TUNNEL, &mut maps, now);
+            assert_eq!(ran.ret, TC_ACT_UNSPEC, "{what}: another test");
+            assert_eq!(caught(&maps, &other), None, "{what}: another test");
+            let mut maps = check_maps(1, &[key]);
+            for came_in_on in [21, 0] {
+                let ran = send(&frame, came_in_on, &mut maps, now);
+                assert_eq!(ran.ret, TC_ACT_UNSPEC, "{what}: from {came_in_on}");
+            }
+            let mut maps = check_maps(0, &[key]);
+            assert_eq!(send(&frame, TUNNEL, &mut maps, now).ret, TC_ACT_UNSPEC);
+            assert_eq!(caught(&maps, &key), None, "{what}: none waits");
+        }
+        // What the catcher does not read: IPv4 with options, a later
+        // fragment, an ICMP error that quotes no IP header, ARP.
+        let (_, rst, key, _) = answers().swap_remove(3);
+        let options = to_device(&ip4(
+            PUBLIC4,
+            DEVICE4,
+            57,
+            6,
+            &[1, 1, 1, 1],
+            &tcp_flags(443, 40000, 0x14),
+        ));
+        let mut later = rst.clone();
+        later[ETH as usize + 6] = 0x20;
+        later[ETH as usize + 7] = 1;
+        let mut bad = to_device(&ip4(
+            HOP4,
+            DEVICE4,
+            62,
+            1,
+            &[],
+            &icmp(11, 0, [0; 4], &[0; 28]),
+        ));
+        bad[ETH as usize + 28] = 0x65;
+        let arp = [eth(DEVICE, GATEWAY, 0x0806), vec![0; 28]].concat();
+        for (what, frame) in [
+            ("options", options),
+            ("later", later),
+            ("bad", bad),
+            ("ARP", arp),
+        ] {
+            let mut maps = check_maps(1, &[key]);
+            assert_eq!(
+                send(&frame, TUNNEL, &mut maps, now).ret,
+                TC_ACT_UNSPEC,
+                "{what}"
+            );
+            assert_eq!(caught(&maps, &key), None, "{what}");
+        }
     }
 
     /// IPv6 to the /48 of its source (another VLAN of the network, the
@@ -2002,6 +2672,109 @@ mod tests {
             set_maps(&mut insns, &[(MAP_ROUTERS6, routers.fd().as_raw_fd())]);
             restricted(|| crate::sys::bpf::load(&insns, "test_breakout"))
                 .unwrap_or_else(|e| panic!("{}: {e}", spec.name()))
+        }
+
+        /// The program for `spec` with the map `routers` and those of the
+        /// breakout check `check`, untagged; with only the capabilities of
+        /// the service (and `CAP_PERFMON` for the direct variant: see
+        /// [`crate::sys::bpf::restricted_perfmon`]).
+        fn load_checked(
+            spec: &HookSpec,
+            routers: &Map,
+            check: &crate::sys::fwcheck_hook::CheckMaps,
+        ) -> OwnedFd {
+            let mut insns = hookgen::program(spec);
+            let mut fds = vec![(MAP_ROUTERS6, routers.fd().as_raw_fd())];
+            fds.extend(crate::sys::fwcheck_hook::map_fds(check.fds()));
+            set_maps(&mut insns, &fds);
+            let load = || crate::sys::bpf::load(&insns, "test_fwcheck");
+            match spec.access {
+                Access::Helper => restricted(load),
+                Access::Direct => crate::sys::bpf::restricted_perfmon(load),
+            }
+            .unwrap_or_else(|e| panic!("{}: {e}", spec.name()))
+        }
+
+        /// The breakout check in the kernel (`BPF_PROG_TEST_RUN`, both
+        /// variants): a frame of the device to the router leaves its gateway
+        /// in the map, per family; each answer of [`answers`] from the
+        /// tunnel (the interface a frame came in on: kernels from 6.1) is
+        /// written into the entry of its test and dropped, also again; it
+        /// passes as it was once the test is gone, while no test waits, and
+        /// from another port.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_check_learns_gateways_and_catches_answers() {
+            let map = routers();
+            set(&map, ROUTER6, now());
+            let check = restricted(crate::sys::fwcheck_hook::CheckMaps::create).unwrap();
+            let gateway = |family| {
+                check
+                    .gateway(&GwKey {
+                        id: ID,
+                        family,
+                        device: DEVICE,
+                    })
+                    .unwrap()
+            };
+            let public = v4(GATEWAY, PUBLIC4, 17, &[], 0, &udp(5000, 53));
+            let public6 = v6(ROUTER6, DEVICE, PUBLIC6, &[], 6, &tcp(5000, 443));
+            let other = [2, 0, 0, 0, 0x9a, 2];
+            for access in Access::ALL {
+                let spec = HookSpec {
+                    access,
+                    ..trunk_in_checked()
+                };
+                let prog = load_checked(&spec, &map, &check);
+                let mut moved = public.clone();
+                moved[..6].copy_from_slice(&other);
+                for (frame, family, learned) in [
+                    (&public, FAMILY_V4, GATEWAY),
+                    (&moved, FAMILY_V4, other),
+                    (&public6, FAMILY_V6, ROUTER6),
+                ] {
+                    let (ret, out) = test_run_from(&prog, frame, 0).unwrap();
+                    assert_eq!((ret, &out[..6]), (PASS, &ROUTER[..]), "{access:?}");
+                    assert_eq!(out[6..], frame[6..], "{access:?}");
+                    assert_eq!(gateway(family), Some(learned), "{access:?}");
+                }
+            }
+
+            let start = now();
+            for access in Access::ALL {
+                let spec = HookSpec {
+                    access,
+                    ..trunk_out_checked()
+                };
+                let prog = load_checked(&spec, &map, &check);
+                // (Before 6.1 a test run takes no interface: nothing to see.)
+                if let Err(e) = test_run_from(&prog, &public, TUNNEL) {
+                    assert!(e.contains("os error 22"), "{e}");
+                    eprintln!("no interface in test runs on this kernel: the catcher skipped");
+                    return;
+                }
+                for (what, frame, key, want) in answers() {
+                    check.set_pending(1).unwrap();
+                    check.add_probe(&key).unwrap();
+                    assert_eq!(check.answer(&key).unwrap(), None, "{what}");
+                    let run = || test_run_from(&prog, &frame, TUNNEL).unwrap();
+                    assert_eq!(run(), (SHOT, frame.clone()), "{what}");
+                    let got = check.answer(&key).unwrap().expect(what);
+                    assert!((start..=now()).contains(&got.at), "{what}: {got:?}");
+                    assert_eq!(ProbeAnswer { at: 1, ..got }, want, "{what}");
+                    assert_eq!(run(), (SHOT, frame.clone()), "{what}: again");
+                    assert_eq!(check.answer(&key).unwrap(), Some(got), "{what}: the first");
+                    let from = |came_in_on| test_run_from(&prog, &frame, came_in_on).unwrap();
+                    assert_eq!(from(21), (PASS, frame.clone()), "{what}: from the router");
+                    check.set_pending(0).unwrap();
+                    check.add_probe(&key).unwrap();
+                    assert_eq!(run(), (PASS, frame.clone()), "{what}: none waits");
+                    check.set_pending(1).unwrap();
+                    check.remove_probe(&key).unwrap();
+                    assert_eq!(run(), (PASS, frame.clone()), "{what}: gone");
+                    assert_eq!(check.answer(&key).unwrap(), None, "{what}");
+                }
+            }
         }
 
         /// The time as `bpf_ktime_get_ns` says it.
@@ -2653,6 +3426,7 @@ mod tests {
                         upnp: false,
                         natpmp: false,
                         router_addr: false,
+                        check: false,
                     };
                     let into_trunk = BreakoutHook {
                         divert: vec![divert],

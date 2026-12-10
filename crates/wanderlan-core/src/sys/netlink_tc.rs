@@ -169,6 +169,8 @@ struct Uses {
     reseq: bool,
     /// Those of the lane relay ([`super::relay_hook::kernel_maps`]).
     relay: bool,
+    /// Those of the breakout check ([`super::fwcheck_hook::check_maps`]).
+    check: bool,
 }
 
 impl Uses {
@@ -183,6 +185,7 @@ impl Uses {
             lanes: hookgen::uses_lanes(spec),
             reseq: hookgen::uses_reseq(spec),
             relay: hookgen::uses_relay(spec),
+            check: super::fwcheck_hook::uses_maps(&spec.breakout),
         }
     }
 
@@ -196,6 +199,7 @@ impl Uses {
             || self.lanes
             || self.reseq
             || self.relay
+            || self.check
     }
 }
 
@@ -384,6 +388,11 @@ impl Programs {
         } else {
             None
         };
+        let check_maps = if uses.check {
+            Some(super::fwcheck_hook::check_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -405,6 +414,7 @@ impl Programs {
                 lanes: lane_maps.as_ref().map(|m| m.fds()),
                 reseq: reseq_maps.as_ref().map(|m| m.fds()),
                 relay: relay_maps.as_ref().map(|m| m.fds()),
+                check: check_maps.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -1711,6 +1721,7 @@ mod tests {
             lanes: true,
             reseq: true,
             relay: true,
+            check: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),
