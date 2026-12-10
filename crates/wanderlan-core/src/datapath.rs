@@ -1942,6 +1942,44 @@ mod tests {
         );
     }
 
+    /// The breakout check of VLAN 30: its divert learns the gateways, the
+    /// trunk port catches the answers from the tunnel; nothing of it
+    /// without the check (above) or while the breakout is not in place.
+    #[test]
+    fn the_breakout_check_learns_gateways_and_catches_answers_on_the_trunk_port() {
+        let (mut d, there) = breakouts();
+        d.breakout[1].check.mode = crate::config::CheckMode::Behind;
+        let tunnel = there.links[&d.tunnels[0].name].index;
+        let part = |d: &Desired, there: &Actual, direction| {
+            hooks(d, there)[&("ens19".to_string(), direction)]
+                .breakout
+                .clone()
+        };
+        let checked: Vec<(u16, bool)> = part(&d, &there, Direction::Ingress)
+            .divert
+            .iter()
+            .map(|d| (d.vlan.vid, d.check))
+            .collect();
+        assert_eq!(checked, [(20, false), (30, true)]);
+        assert_eq!(part(&d, &there, Direction::Egress).catch, [tunnel]);
+        let h = hooks(&d, &there);
+        assert!(
+            h[&(d.tunnels[0].name.clone(), Direction::Egress)]
+                .breakout
+                .catch
+                .is_empty()
+        );
+        // VLAN 30 not in place: nothing to catch.
+        let mut half30 = there.clone();
+        let rule = crate::sys::breakout::wanted(&d.breakout[1..2])
+            .rules
+            .into_iter()
+            .next()
+            .unwrap();
+        half30.breakout.rules.remove(&rule);
+        assert!(part(&d, &half30, Direction::Egress).catch.is_empty());
+    }
+
     #[test]
     fn frames_go_to_a_router_only_while_it_can_route_them() {
         let (d, there) = breakouts();
