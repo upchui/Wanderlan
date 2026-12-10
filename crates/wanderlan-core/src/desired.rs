@@ -1440,6 +1440,7 @@ fn breakouts(
                 public: b.is_some(),
                 forwards,
                 next_hops,
+                check: b.map(|b| b.check).unwrap_or_default(),
             });
         }
     }

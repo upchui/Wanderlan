@@ -1155,7 +1155,7 @@ impl Default for Breakout {
 /// sends a test packet of the same device to the same destination into its
 /// tunnel, through the gateway of the VLAN at the server site, and cuts the
 /// connection when that firewall refuses it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BreakoutCheck {
     /// Where the test packet ends; `Off`: no check.
     pub mode: CheckMode,

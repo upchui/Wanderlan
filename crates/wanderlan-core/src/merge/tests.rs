@@ -157,6 +157,7 @@ fn breakout(bridge: &str, vid: u16) -> crate::sys::breakout::BreakoutSpec {
         public: true,
         forwards: Vec::new(),
         next_hops: Vec::new(),
+        check: crate::config::BreakoutCheck::default(),
     }
 }
 

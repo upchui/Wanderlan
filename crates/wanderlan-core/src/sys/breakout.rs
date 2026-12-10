@@ -167,6 +167,9 @@ pub struct BreakoutSpec {
     /// uplink). The fast path sends to the MAC address, past routing: the
     /// table names them, so that a new one writes it anew.
     pub next_hops: Vec<String>,
+    /// Its breakout check (see [`crate::fwcheck`]); off where `public` is
+    /// not.
+    pub check: crate::config::BreakoutCheck,
 }
 
 impl BreakoutSpec {
@@ -2093,6 +2096,7 @@ mod tests {
             public: true,
             forwards: Vec::new(),
             next_hops: vec!["ens18 192.0.2.1 52:54:00:00:00:01".into()],
+            check: crate::config::BreakoutCheck::default(),
         }
     }
 
