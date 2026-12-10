@@ -1366,13 +1366,19 @@ two minutes late.
 congestion control fills the queue at the narrowest point of the path
 as any bulk TCP does: uncapped, a ping beside one split
 on a line of 100 Mbit/s took 35 to 53 ms more. A cap can hold that
-queue small, but it is off by default (`WANDERLAN_LANE_RELAY_QUEUE_MS`
-unset or `0`): on a real line (a client of 1 Gbit/s, about 30 ms idle)
-one split carried 331 to 392 Mbit/s uncapped with a ping beside it at 56
-to 63 ms, and 223 to 263 Mbit/s with the cap at 10 ms, the ping at 42 to
-49 ms. The cap took a third of the rate for 15 ms of round trip; a box
-that would rather keep its round trip sets the variable (`10` for about
-10 ms of queue). Then: An MPTCP connection keeps
+queue small, but it is off by default: on a real line (a client of
+1 Gbit/s, about 30 ms idle) one split carried 331 to 392 Mbit/s uncapped
+with a ping beside it at 56 to 63 ms, and 223 to 263 Mbit/s with the cap
+at 10 ms, the ping at 42 to 49 ms. The cap took a third of the rate for
+15 ms of round trip, so it is a choice per tunnel: `relay_queue` of the
+tunnel in `local.toml` (`wanderlan settings relay-queue <site>
+10ms|off|auto`, `l` in the peer details of the terminal UI; see
+[Configuration](configuration.md)) sets `"off"` (no cap, throughput
+first) or a queue such as `"10ms"` (latency first); `"auto"`, the
+default, takes the box's `WANDERLAN_LANE_RELAY_QUEUE_MS` (unset or `0`:
+no cap). It caps what a box sends on the tunnel's legs, its upload: a
+short round trip both ways needs it at both ends. A change holds from
+the relay's next second on, for the splits that run too. Then: An MPTCP connection keeps
 each byte it was given in its send buffer until the peer acknowledged it
 at the connection's level, so its send buffer bounds what it has on the
 way (`SO_SNDBUF` on the MPTCP socket reaches every subflow, those that
@@ -1385,8 +1391,9 @@ first two seconds) and the round trip floor of the lanes (the lowest of
 each lane's subflows over 150 to 300 s, checked once in that window by a
 short drain), and caps the send buffers of the busy legs together at
 3/2 × gain × rate × (floor + queue) in the kernel's measure (it doubles
-what is set), the queue `WANDERLAN_LANE_RELAY_QUEUE_MS` (the milliseconds
-set, a quarter of the floor at least), in equal shares, each between 32 KiB and
+what is set), the queue the tunnel's `relay_queue` sets, else
+`WANDERLAN_LANE_RELAY_QUEUE_MS` (the milliseconds set, a quarter of the
+floor at least), in equal shares, each between 32 KiB and
 the send buffer set (4 MiB). A second under the cap only ever raises the
 rate: what the legs deliver there is what the cap let through, and a
 rate taken from it lowered the cap, which lowered the rate (on a real
@@ -1511,7 +1518,7 @@ keeping the splits over a restart of the daemon, a setting per tunnel.
 | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
-| `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default `0`: no cap, the legs send from their buffers; `10` keeps about 10 ms) |
+| `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default `0`: no cap, the legs send from their buffers; `10` keeps about 10 ms), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
 
 ## Loops
 

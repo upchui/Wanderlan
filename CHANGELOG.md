@@ -203,6 +203,21 @@ connections the relay split.
   limit of descriptors lets new connections pass unsplit, takes those
   already in the queue once descriptors are free (it tries every 100 ms),
   and logs a failed accept once a minute at most.
+- **Throughput or latency first, per tunnel** (since 1.3.2):
+  `[tunnels."<identity>"] relay_queue` in `local.toml`, `wanderlan
+  settings relay-queue <site> <ms>|off|auto`, `l` in the peer details of
+  the terminal UI (auto, off, 10 ms in turn), or "Relay queue" in the
+  form of the site and under `b`: `"off"` the legs to that site send
+  uncapped (the most rate), `"10ms"` (1 to 1000 ms) they keep about that
+  much queue (a short round trip beside a transfer, at a cost in rate),
+  `"auto"` (the default, never written) the box's
+  `WANDERLAN_LANE_RELAY_QUEUE_MS`, else no cap. It caps what the box
+  sends, so set it at both ends for both ways; a change holds at once,
+  for the splits that run too. `wanderlan status` says at `lane relay:`
+  which holds (`throughput first (legs not capped)`, `latency first (10
+  ms of queue, set here)`; `--json`: `queue_ms` and `queue_set` in
+  `relay`). Older versions refuse a `local.toml` with `relay_queue`: set
+  it back to `auto` before a downgrade.
 - **Upgrade: a firewall on the box** that lets in `wlgx` by its name must
   let in `wlg*` too (the tunnels set at neither end now get lanes 1 to 3
   where both boxes run the relay), and one that filters by port inside

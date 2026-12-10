@@ -51,4 +51,4 @@ expression: wide
 "│└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘└──────────────────────────┘│"
 "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
 "                                                                                                   1 blocked, 1 lanes, 1 down (see 1)  draft: no changes  hq r7 "
-" Up/Down VLAN  Enter open VLAN  Left/Right other peer  t optimize  n NAT/auto  b loss budget  z range  Esc close                                                "
+" Up/Down VLAN  Enter open VLAN  Left/Right other peer  t optimize  n NAT/auto  b loss budget  z range  l relay queue  Esc close                                 "

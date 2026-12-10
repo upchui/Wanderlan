@@ -7,8 +7,9 @@
 
 use wanderlan_core::api::ConfigTexts;
 use wanderlan_core::config::{
-    Diagnostic, FieldPath, Local, LocalVid, LossBudget, Network, Severity, Site, TunnelPin,
-    TunnelVlans, VlanSet, parse_local, parse_network, render_local, render_network, validate,
+    Diagnostic, FieldPath, Local, LocalVid, LossBudget, Network, RelayQueue, Severity, Site,
+    TunnelPin, TunnelVlans, VlanSet, parse_local, parse_network, render_local, render_network,
+    validate,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::topology;
@@ -213,6 +214,7 @@ impl Draft {
             local_setting!(tunnel_trunks);
             local_setting!(tunnel_modes);
             local_setting!(loss_budgets);
+            local_setting!(relay_queues);
             local_setting!(lanes);
             local_setting!(tunnel_addresses);
             local_setting!(commit_timeout);
@@ -420,6 +422,13 @@ impl Draft {
                     .into_iter()
                     .filter(|k| l.loss_budget(**k) != self.local.loss_budget(**k))
                     .count()
+                + l.relay_queues
+                    .keys()
+                    .chain(self.local.relay_queues.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|k| l.relay_queue(**k) != self.local.relay_queue(**k))
+                    .count()
                 + l.lanes
                     .keys()
                     .chain(self.local.lanes.keys())
@@ -489,10 +498,10 @@ impl Draft {
     }
 
     /// The tunnels of this box the draft sets to `nat` or back to `auto`,
-    /// to another loss budget, or to another address this box reaches the
-    /// site at, against `running`, in words ("Tunnel to lab through NAT
-    /// (this box)", "Loss budget of the tunnel to lab: 1 % (this box)",
-    /// "Reach lab at 203.0.113.20 (this box)"), by name.
+    /// to another loss budget, relay queue or lanes, or to another address
+    /// this box reaches the site at, against `running`, in words ("Tunnel
+    /// to lab through NAT (this box)", "Loss budget of the tunnel to lab:
+    /// 1 % (this box)", "Reach lab at 203.0.113.20 (this box)"), by name.
     pub fn tunnel_changes(&self, running: Option<&Running>) -> Vec<String> {
         let Some(before) = running.map(|r| &r.local) else {
             return Vec::new();
@@ -538,6 +547,27 @@ impl Draft {
                     ),
                 }
             });
+        let queues = before
+            .relay_queues
+            .keys()
+            .chain(self.local.relay_queues.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| before.relay_queue(**id) != self.local.relay_queue(**id))
+            .map(|id| {
+                let name = self.network.label(*id);
+                match self.local.relay_queue(*id) {
+                    RelayQueue::Auto => {
+                        format!("Relay queue of the tunnel to {name} auto again (this box)")
+                    }
+                    RelayQueue::Off => format!(
+                        "Relay queue of the tunnel to {name}: off, throughput first (this box)"
+                    ),
+                    RelayQueue::Ms(n) => format!(
+                        "Relay queue of the tunnel to {name}: {n} ms, latency first (this box)"
+                    ),
+                }
+            });
         let lanes = before
             .lanes
             .keys()
@@ -566,7 +596,12 @@ impl Draft {
                     None => format!("Reach {name} at its address again (this box)"),
                 }
             });
-        let mut changes: Vec<String> = modes.chain(budgets).chain(lanes).chain(addresses).collect();
+        let mut changes: Vec<String> = modes
+            .chain(budgets)
+            .chain(queues)
+            .chain(lanes)
+            .chain(addresses)
+            .collect();
         changes.sort();
         changes
     }
@@ -750,6 +785,11 @@ mod tests {
                 "Loss budget of the tunnel to office: 1 % (this box)"
             ]
         );
+        // The relay queue of a tunnel.
+        draft.local.set_relay_queue(id("lab"), RelayQueue::Ms(10));
+        assert!(draft.tunnel_changes(Some(&running)).contains(
+            &"Relay queue of the tunnel to lab: 10 ms, latency first (this box)".to_string()
+        ));
     }
 
     #[test]

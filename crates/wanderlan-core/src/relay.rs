@@ -54,6 +54,8 @@ pub const PORTS_ENV: &str = "WANDERLAN_LANE_RELAY_PORTS";
 /// The queue the legs to a peer may keep at the bottleneck of the path, in
 /// milliseconds ([`queue_ms`], [`leg_cap`]); `0` (the default,
 /// [`QUEUE_DEFAULT_MS`]): no cap, every leg sends from [`leg_buffers`].
+/// The box's default: a tunnel's `relay_queue` in `local.toml`
+/// ([`crate::config::RelayQueue`]) wins over it.
 pub const QUEUE_ENV: &str = "WANDERLAN_LANE_RELAY_QUEUE_MS";
 
 /// The TCP ports of the leg on a box's inner address, by lane: the

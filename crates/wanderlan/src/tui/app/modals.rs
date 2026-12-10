@@ -250,6 +250,10 @@ impl App {
             KeyCode::Char('b') => self
                 .loss_budget_form(&name)
                 .or(Some(Modal::Peer { name, vlan })),
+            KeyCode::Char('l') => {
+                self.cycle_relay_queue(&name, fx);
+                Some(Modal::Peer { name, vlan })
+            }
             KeyCode::Enter => match vids.get(at) {
                 Some(&vid) => {
                     self.request_vlan_traffic(fx);
@@ -302,6 +306,27 @@ impl App {
             TunnelPin::Nat
         };
         new.local.set_tunnel_pin(peer, pin);
+        new.revalidate();
+        self.apply_setting(&new, fx);
+    }
+
+    /// The relay queue of the tunnel to the peer `name` the next of auto,
+    /// off (throughput first) and 10 ms (latency first): a setting of this
+    /// host (local.toml), applied at once like the others (`c` keeps it).
+    fn cycle_relay_queue(&mut self, name: &str, fx: &mut Vec<Effect>) {
+        let Some(mut new) = self.running.as_ref().and_then(Draft::from_running) else {
+            self.not_configured();
+            return;
+        };
+        let peer = match new.network.find(name) {
+            Ok(site) => site.id,
+            Err(e) => {
+                self.say(MessageKind::Error, e);
+                return;
+            }
+        };
+        let queue = new.local.relay_queue(peer).next();
+        new.local.set_relay_queue(peer, queue);
         new.revalidate();
         self.apply_setting(&new, fx);
     }

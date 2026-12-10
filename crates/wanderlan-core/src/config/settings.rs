@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use super::{
     ConntrackSkip, Fastpath, Fragments, Local, LossBudget, MSS_MAX, MSS_MIN, Network, Priority,
-    RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN, address_error,
-    family_name,
+    RelayQueue, RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN,
+    address_error, family_name,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -601,6 +601,67 @@ pub fn show_loss_budgets(network: &Network, local: &Local) -> String {
         .collect();
     set.sort();
     let auto = LossBudget::Auto.label();
+    if set.is_empty() {
+        format!("{auto} for every tunnel  (default)")
+    } else {
+        format!("{} (set here); the others {auto}", set.join(", "))
+    }
+}
+
+/// Sets the queue of the lane relay's legs of the tunnel of this site `me`
+/// to `site` (a name or an identity): `value` is `off` (no cap, throughput
+/// first), milliseconds from 1 to [`crate::relay::QUEUE_MAX_MS`] (`10ms`,
+/// `10`: latency first), or `auto` or `default` (the box's
+/// [`crate::relay::QUEUE_ENV`], else no cap). Returns what changed, in a
+/// sentence.
+pub fn apply_relay_queue(
+    network: &Network,
+    local: &mut Local,
+    me: SiteId,
+    site: &str,
+    value: &str,
+) -> Result<String, String> {
+    let queue = match value.trim() {
+        "default" | "" => RelayQueue::Auto,
+        other => other.parse::<RelayQueue>()?,
+    };
+    let peer = network.find(site)?.id;
+    let label = network.label(peer);
+    let tunnel = topology::tunnels_for(network, me)
+        .iter()
+        .any(|t| t.peer.id == peer);
+    // `auto` still removes the entry of a tunnel that is gone.
+    if !tunnel && !(queue == RelayQueue::Auto && local.relay_queues.contains_key(&peer)) {
+        return Err(format!(
+            "this site has no tunnel to \"{label}\"; a relay queue is only for the tunnel to a peer"
+        ));
+    }
+    local.set_relay_queue(peer, queue);
+    Ok(match (queue, tunnel) {
+        (RelayQueue::Auto, false) => format!("The relay queue of the tunnel to {label} is removed"),
+        (RelayQueue::Auto, true) => format!(
+            "The relay queue of the tunnel to {label} is the box's default again ({}, else no cap)",
+            crate::relay::QUEUE_ENV
+        ),
+        (RelayQueue::Off, _) => format!(
+            "The relay queue of the tunnel to {label} is off: the lane relay sends to it uncapped (throughput first)"
+        ),
+        (RelayQueue::Ms(n), _) => format!(
+            "The relay queue of the tunnel to {label} is {n} ms: the lane relay keeps about that much queue on the path to it (latency first, at a cost in rate); it caps what this box sends, so set it at {label} too for both ways"
+        ),
+    })
+}
+
+/// The relay queues of the tunnels, as shown: those set here by name, the
+/// others `auto`.
+pub fn show_relay_queues(network: &Network, local: &Local) -> String {
+    let mut set: Vec<String> = local
+        .relay_queues
+        .iter()
+        .map(|(id, q)| format!("{} {q}", network.label(*id)))
+        .collect();
+    set.sort();
+    let auto = RelayQueue::Auto.label();
     if set.is_empty() {
         format!("{auto} for every tunnel  (default)")
     } else {
@@ -1240,6 +1301,66 @@ mod tests {
         assert_eq!(
             show_loss_budgets(&network, &local),
             "auto (1 %) for every tunnel  (default)"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_gets_a_relay_queue_and_back() {
+        let (mut network, mut local, me) = config();
+        network.sites.push(Site {
+            uplink: Some(me),
+            ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
+        });
+        let lab = network.sites[1].id;
+        // Milliseconds with or without the unit; 0 is no cap.
+        for (text, want) in [
+            ("10ms", RelayQueue::Ms(10)),
+            ("25 ms", RelayQueue::Ms(25)),
+            ("1000", RelayQueue::Ms(1000)),
+            ("0", RelayQueue::Off),
+            ("0ms", RelayQueue::Off),
+            ("off", RelayQueue::Off),
+            ("auto", RelayQueue::Auto),
+        ] {
+            assert_eq!(text.parse::<RelayQueue>(), Ok(want), "{text}");
+        }
+        assert_eq!(RelayQueue::Ms(10).to_string(), "10ms");
+        assert_eq!(RelayQueue::Ms(10).label(), "10 ms (latency first)");
+        assert_eq!(RelayQueue::Off.label(), "off (throughput first)");
+        // The key in the peer details: auto, off, 10 ms, auto.
+        assert_eq!(RelayQueue::Auto.next().next().next(), RelayQueue::Auto);
+        assert_eq!(RelayQueue::Off.next(), RelayQueue::Ms(10));
+        for (text, says) in [
+            ("1001ms", "a relay queue is 1 to 1000 ms"),
+            ("10s", "is no relay queue"),
+            ("-1", "is no relay queue"),
+            ("ms", "is no relay queue"),
+        ] {
+            let e = text.parse::<RelayQueue>().unwrap_err();
+            assert!(e.contains(says), "{text}: {e}");
+        }
+        let mut set =
+            |site: &str, value: &str| apply_relay_queue(&network, &mut local, me, site, value);
+        assert!(set("lab", "10ms").unwrap().starts_with(
+            "The relay queue of the tunnel to lab is 10 ms: the lane relay keeps about that much queue"
+        ));
+        assert!(set("heim", "10ms").unwrap_err().contains("no tunnel to"));
+        assert_eq!(local.relay_queue(lab), RelayQueue::Ms(10));
+        assert_eq!(
+            show_relay_queues(&network, &local),
+            "lab 10ms (set here); the others auto (box default)"
+        );
+        let mut set =
+            |site: &str, value: &str| apply_relay_queue(&network, &mut local, me, site, value);
+        assert_eq!(
+            set("lab", "off").unwrap(),
+            "The relay queue of the tunnel to lab is off: the lane relay sends to it uncapped (throughput first)"
+        );
+        set("lab", "default").unwrap();
+        assert!(local.relay_queues.is_empty(), "auto is no entry");
+        assert_eq!(
+            show_relay_queues(&network, &local),
+            "auto (box default) for every tunnel  (default)"
         );
     }
 

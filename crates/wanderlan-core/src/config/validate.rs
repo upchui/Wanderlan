@@ -1191,6 +1191,12 @@ impl Validator {
                     .keys()
                     .map(|id| (id, "loss_budget", "loss budget")),
             )
+            .chain(
+                local
+                    .relay_queues
+                    .keys()
+                    .map(|id| (id, "relay_queue", "relay queue")),
+            )
             .chain(local.lanes.keys().map(|id| (id, "lanes", "lanes setting")));
         for (id, key, what) in per_tunnel {
             let is_peer = me.is_some_and(|me| {

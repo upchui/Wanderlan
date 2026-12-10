@@ -208,6 +208,10 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
             let budget = new.local.loss_budget(site.id).label();
             out.push(format!("the loss budget of the tunnel to {name} {budget}"));
         }
+        if old.local.relay_queue(site.id) != new.local.relay_queue(site.id) {
+            let queue = new.local.relay_queue(site.id).label();
+            out.push(format!("the relay queue of the tunnel to {name} {queue}"));
+        }
         if old.local.lanes(site.id) != new.local.lanes(site.id) {
             out.push(match new.local.lanes(site.id) {
                 Some(n) => format!("the tunnel to {name} {n} lanes"),

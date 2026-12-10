@@ -296,6 +296,17 @@ impl Splitter {
             self.shared
                 .set_serving(v.tunnels.keys().copied().collect::<BTreeSet<_>>());
         }
+        // The queues the tunnels set for their legs (the others the box's).
+        lock(&self.caps).set_queues(
+            input
+                .map(|i| {
+                    i.peers
+                        .iter()
+                        .filter_map(|p| Some((p.inner, p.queue_ms?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        );
         let listeners = self.shared.listeners();
         let mut accepts = lock(&self.accepts);
         accepts.retain(|key, a| {
@@ -376,6 +387,12 @@ impl Splitter {
     /// What the status shows of the caps of the legs to `peer`.
     pub fn caps(&self, peer: Ipv4Addr) -> Option<cap::View> {
         lock(&self.caps).view(peer, std::time::Instant::now())
+    }
+
+    /// The queue allowance of the legs to `peer` (ms; 0: no cap), and
+    /// whether its tunnel set it.
+    pub fn queue(&self, peer: Ipv4Addr) -> (u32, bool) {
+        lock(&self.caps).queue(peer)
     }
 
     /// The box is near its limit of descriptors, or an accept ran out of

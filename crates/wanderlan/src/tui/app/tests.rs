@@ -345,7 +345,7 @@ fn b_in_the_peer_details_sets_its_loss_budget_at_once() {
     app.update(key(KeyCode::Enter));
     app.update(ch('b'));
     assert!(
-        matches!(&app.modal, Some(Modal::Form(f)) if f.title == "Loss budget and lanes of the tunnel to office")
+        matches!(&app.modal, Some(Modal::Form(f)) if f.title == "Loss budget, relay queue and lanes of the tunnel to office")
     );
     app.update(Msg::Key(KeyEvent::new(
         KeyCode::Char('u'),
@@ -369,6 +369,33 @@ fn b_in_the_peer_details_sets_its_loss_budget_at_once() {
         apply.config.local
     );
     // A setting of this host: not in the draft, back to the peer.
+    assert!(!app.draft_dirty());
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "office"));
+    assert_eq!(app.busy, Some(Busy::Applying));
+}
+
+#[test]
+fn l_in_the_peer_details_switches_its_relay_queue_at_once() {
+    let mut app = connected();
+    app.update(key(KeyCode::Enter));
+    // auto, then off (throughput first).
+    let fx = app.update(ch('l'));
+    let apply = requests(&fx)
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Apply(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("apply request");
+    assert!(
+        apply.config.local.contains(&format!(
+            "[tunnels.\"{}\"]\nrelay_queue = \"off\"\n",
+            id("office")
+        )),
+        "{}",
+        apply.config.local
+    );
+    // A setting of this host: not in the draft, the window stays.
     assert!(!app.draft_dirty());
     assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "office"));
     assert_eq!(app.busy, Some(Busy::Applying));
@@ -1107,7 +1134,13 @@ fn a_restricted_site_changes_no_vlans() {
                 .collect();
             assert_eq!(
                 enabled,
-                ["tunnel_mode", "loss_budget", "lanes", "tunnel_address"]
+                [
+                    "tunnel_mode",
+                    "loss_budget",
+                    "relay_queue",
+                    "lanes",
+                    "tunnel_address"
+                ]
             );
             assert_eq!(form.fields[form.focus].key, "tunnel_mode");
         }

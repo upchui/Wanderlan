@@ -69,7 +69,12 @@ pub const SECTIONS: &[Section] = &[
                is reached, else through NAT), or back to auto; only on this box, applied at \
                once, c keeps it. b there sets the loss budget of the tunnel: the share of \
                retransmitted segments it may have (auto: 1 %; 0.1 % to 10 %; or off: only \
-               measured), which the pacer holds its TCP to; only on this box, applied at once. \
+               measured), which the pacer holds its TCP to (its form has the relay queue and \
+               the lanes too); only on this box, applied at once. l there switches the \
+               relay queue of the tunnel: auto (the box's default, no cap unless set in the \
+               daemon's environment), off (the lane relay sends uncapped: throughput first) \
+               or 10 ms (a short queue on the path: latency first, at a cost in rate); it \
+               caps what this box sends, so set it at both ends for both ways. \
                The rows Open ports show which ports the tunnel needs open, or forwarded \
                with the same numbers by a router in front, at the ends that listen (a \
                client needs none; all lanes arrive at the lane server's WireGuard port): ✓ \
@@ -477,6 +482,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("n", "NAT/auto"),
                 ("b", "loss budget"),
                 ("z", "range"),
+                ("l", "relay queue"),
                 ("Esc", "close"),
             ],
             Modal::Vlan { back, .. } => vec![

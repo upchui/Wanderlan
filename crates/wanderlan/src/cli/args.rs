@@ -446,6 +446,7 @@ pub enum Command {
     /// `wanderlan settings tunnel-mode hq nat`,
     /// `wanderlan settings tunnel-address hq 203.0.113.20`,
     /// `wanderlan settings loss-budget hq 1%`,
+    /// `wanderlan settings relay-queue hq 10ms`,
     /// `wanderlan settings lanes hq 3`,
     /// `wanderlan settings storm-vlan 20 5000`,
     /// `wanderlan settings priority 20 voice`.
@@ -453,11 +454,13 @@ pub enum Command {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
         /// Its value, or "default" (the network's). For tunnel-mode,
-        /// tunnel-address, loss-budget and lanes: the site at the other end
-        /// of the tunnel; for storm-vlan and priority: the VLAN.
+        /// tunnel-address, loss-budget, relay-queue and lanes: the site at
+        /// the other end of the tunnel; for storm-vlan and priority: the
+        /// VLAN.
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
         /// or default; for loss-budget: a share such as 1%, auto or off;
+        /// for relay-queue: off, milliseconds such as 10ms, or auto;
         /// for lanes: 1 to 4 or default;
         /// for storm-vlan: frames/s, off or default; for priority: voice,
         /// video, bulk or default (without it: shown).
@@ -1047,6 +1050,13 @@ pub enum SettingName {
     /// `<site> 1%` (0.1 % to 10 %), `<site> auto` (1 %), `<site> off`
     /// (only measured). The pacer of the tunnel holds its TCP to it.
     LossBudget,
+    /// The queue the lane relay's connections to a site may keep at the
+    /// narrowest point of the path, a trade of rate for round trip:
+    /// `<site> off` (no cap: throughput first), `<site> 10ms` (1 to 1000
+    /// ms: latency first, at a cost in rate), `<site> auto` (the box's
+    /// default: `WANDERLAN_LANE_RELAY_QUEUE_MS`, else no cap). It caps what
+    /// this box sends; set it at both ends for both ways.
+    RelayQueue,
     /// The WireGuard lanes of the tunnel to a site: `<site> 2` to `4`
     /// (extra WireGuard devices of the tunnel, each its own UDP flow on
     /// the path), `<site> 1` (never more than one), `<site> default`

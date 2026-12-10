@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
-    RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
+    RelayQueue, RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
 use crate::identity::SiteId;
 
@@ -469,6 +469,13 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 .filter(|(_, b)| **b != LossBudget::Auto)
                 .map(|(s, _)| s),
         )
+        .chain(
+            local
+                .relay_queues
+                .iter()
+                .filter(|(_, q)| **q != RelayQueue::Auto)
+                .map(|(s, _)| s),
+        )
         .chain(local.lanes.keys())
         .copied()
         .collect();
@@ -476,6 +483,7 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         let trunk = local.tunnel_trunks.get(&site);
         let mode = local.tunnel_pin(site);
         let budget = local.loss_budget(site);
+        let queue = local.relay_queue(site);
         let lanes = local.lanes(site);
         let address = local.tunnel_address(site);
         let label = comment(&name(site));
@@ -510,6 +518,21 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 );
             }
         }
+        match queue {
+            RelayQueue::Auto => {}
+            RelayQueue::Off => {
+                let _ = writeln!(
+                    out,
+                    "# The lane relay sends to \"{label}\" uncapped (throughput first)."
+                );
+            }
+            RelayQueue::Ms(_) => {
+                let _ = writeln!(
+                    out,
+                    "# The lane relay keeps its queue toward \"{label}\" short (latency first)."
+                );
+            }
+        }
         if let Some(n) = lanes {
             let _ = writeln!(
                 out,
@@ -533,6 +556,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         }
         if budget != LossBudget::Auto {
             let _ = writeln!(out, "loss_budget = \"{budget}\"");
+        }
+        if queue != RelayQueue::Auto {
+            let _ = writeln!(out, "relay_queue = \"{queue}\"");
         }
         if let Some(n) = lanes {
             let _ = writeln!(out, "lanes = {n}");

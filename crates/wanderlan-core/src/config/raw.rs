@@ -33,8 +33,8 @@ use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::model::{
     Breakout, Breakouts, Changes, ConntrackSkip, DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT,
     DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward, ForwardProto, Fragments, Local, LocalVid,
-    LossBudget, Network, PortRange, Priority, RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm,
-    TcpCongestion, TunnelPin, TunnelVlans, VlanMap, site_pair,
+    LossBudget, Network, PortRange, Priority, RelayQueue, RpsMode, STORM_MAX, Shape, Site,
+    SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans, VlanMap, site_pair,
 };
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
@@ -276,6 +276,7 @@ struct RawLocalTunnel {
     trunk: Option<Spanned<RawPorts>>,
     mode: Option<Spanned<String>>,
     loss_budget: Option<Spanned<String>>,
+    relay_queue: Option<Spanned<String>>,
     lanes: Option<Spanned<i64>>,
     address: Option<Spanned<String>>,
 }
@@ -1718,6 +1719,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let mut tunnel_trunks = std::collections::BTreeMap::new();
     let mut tunnel_modes = std::collections::BTreeMap::new();
     let mut loss_budgets = std::collections::BTreeMap::new();
+    let mut relay_queues = std::collections::BTreeMap::new();
     let mut lanes = std::collections::BTreeMap::new();
     let mut tunnel_addresses = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
@@ -1726,14 +1728,16 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             &tunnel.trunk,
             &tunnel.mode,
             &tunnel.loss_budget,
+            &tunnel.relay_queue,
             &tunnel.lanes,
             &tunnel.address,
         ) {
             (Some(_), ..) => "trunk",
             (None, Some(_), ..) => "mode",
             (None, None, Some(_), ..) => "loss_budget",
-            (None, None, None, Some(_), _) => "lanes",
-            (None, None, None, None, Some(_)) => "address",
+            (None, None, None, Some(_), ..) => "relay_queue",
+            (None, None, None, None, Some(_), _) => "lanes",
+            (None, None, None, None, None, Some(_)) => "address",
             _ => "trunk",
         };
         let r = Ref {
@@ -1789,6 +1793,22 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                 Err(e) => lw.error(
                     path,
                     format!("the loss budget of the tunnel to \"{name}\": {e}"),
+                ),
+            }
+        }
+        // The queue of its relay legs: `auto` (the default) is no entry.
+        let path = FieldPath::local(&format!("tunnels.{id}.relay_queue"));
+        if let Some(text) = lw.take(&path, tunnel.relay_queue) {
+            match text.parse::<RelayQueue>() {
+                Ok(RelayQueue::Auto) => {}
+                Ok(queue) => {
+                    if relay_queues.insert(id, queue).is_some() {
+                        twice(&mut lw, path);
+                    }
+                }
+                Err(e) => lw.error(
+                    path,
+                    format!("the relay queue of the tunnel to \"{name}\": {e}"),
                 ),
             }
         }
@@ -1934,6 +1954,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         tunnel_trunks,
         tunnel_modes,
         loss_budgets,
+        relay_queues,
         lanes,
         tunnel_addresses,
         commit_timeout,

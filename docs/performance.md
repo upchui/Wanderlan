@@ -634,9 +634,12 @@ A ping beside it rose from about 30 ms idle to 56-64 ms in the median:
 the relay's connections between the boxes (its legs) send uncapped by
 default, from a send buffer of 4 MiB into a receive buffer of 32 MiB,
 and their congestion control keeps a queue at the narrowest point of the
-path as any bulk TCP does; `WANDERLAN_LANE_RELAY_QUEUE_MS` caps it, at a
-cost in rate (the legs' cap in [The lane
-relay](how-it-works.md#the-lane-relay)). In a VM with one queue per
+path as any bulk TCP does; `relay_queue = "10ms"` of the tunnel in
+`local.toml` (`wanderlan settings relay-queue <site> 10ms`, `l` in the
+peer details of the terminal UI; at both ends for both ways) caps it at
+about 10 ms, at a cost in rate: 223-263 Mbit/s with the ping at 42-49 ms
+on that line (the legs' cap in [The lane
+relay](how-it-works.md#the-lane-relay)); `off` keeps the most rate. In a VM with one queue per
 network device lanes add workers, not queues: all lanes arrive on the
 one receive queue of the receiving site, which carries the return trip
 too. As an upper bound there, plain WireGuard between the boxes

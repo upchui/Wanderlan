@@ -42,7 +42,9 @@
 //!   ([`super::subflows::floors`]) over the last 150 to 300 s, the highest
 //!   of the lanes that have subflows.
 //! - the cap: about B̂ × (R + q) on the way together ([`relay::leg_cap`];
-//!   q of [`relay::QUEUE_ENV`], a quarter of R at least), in equal shares
+//!   q of the tunnel's `relay_queue` where it has one ([`Caps::set_queues`]),
+//!   else of [`relay::QUEUE_ENV`]; a quarter of R at least; a peer whose q
+//!   is 0 is never capped and keeps no state here), in equal shares
 //!   to its busy legs (backlogged [`BUSY_MIN`] of the last tick); one that
 //!   is not busy gets the share it would have as one more, and so do the
 //!   splits that began since the tick, all of them together ([`Caps::start`]:
@@ -170,6 +172,12 @@ fn steps_for(from: u64, to: u64) -> u8 {
         .unwrap_or(GAIN_STEPS + 1)
 }
 
+/// The queue allowance of `peer` (ms; 0: no cap): its own of `queues`,
+/// else the box's `default`.
+fn queue_of(queues: &BTreeMap<Ipv4Addr, u32>, default: u32, peer: Ipv4Addr) -> u32 {
+    queues.get(&peer).copied().unwrap_or(default)
+}
+
 /// The median of what `rtts` (lane, µs) are above their lane's floor (µs).
 fn queue(floor: &Floor, rtts: &[(u8, u32)]) -> Option<u32> {
     let mut over: Vec<u32> = rtts
@@ -194,8 +202,10 @@ pub struct View {
 /// The caps of a run.
 #[derive(Debug)]
 pub struct Caps {
-    /// q (ms; 0: no caps).
+    /// q of the box (ms; 0: no cap): that of a peer without one of its own.
     queue_ms: u32,
+    /// The peers' own q (ms; 0: no cap), by their tunnels' `relay_queue`.
+    queues: BTreeMap<Ipv4Addr, u32>,
     /// The legs' buffer as set: the most a cap gives.
     max: u32,
     peers: BTreeMap<Ipv4Addr, Peer>,
@@ -468,10 +478,47 @@ impl Caps {
     pub fn new(queue_ms: u32, max: u32) -> Self {
         Self {
             queue_ms,
+            queues: BTreeMap::new(),
             max,
             peers: BTreeMap::new(),
             seen: HashMap::new(),
         }
+    }
+
+    /// The peers' own queue allowances (ms; 0: no cap), from their
+    /// tunnels' `relay_queue`; the others take the box's. A change holds
+    /// from the next tick on (a peer that is no longer capped gets its
+    /// legs' buffers back there).
+    pub fn set_queues(&mut self, queues: BTreeMap<Ipv4Addr, u32>) {
+        if queues == self.queues {
+            return;
+        }
+        let peers: BTreeSet<Ipv4Addr> = queues.keys().chain(self.queues.keys()).copied().collect();
+        for peer in peers {
+            let (was, now) = (
+                queue_of(&self.queues, self.queue_ms, peer),
+                queue_of(&queues, self.queue_ms, peer),
+            );
+            if was != now {
+                info!(
+                    "Lane relay: the legs to {peer}: {}",
+                    match now {
+                        0 => "no cap (throughput first)".to_string(),
+                        q => format!("capped at about {q} ms of queue (latency first)"),
+                    }
+                );
+            }
+        }
+        self.queues = queues;
+    }
+
+    /// The queue allowance of the legs to `peer` (ms; 0: no cap), and
+    /// whether it is the peer's own.
+    pub fn queue(&self, peer: Ipv4Addr) -> (u32, bool) {
+        (
+            queue_of(&self.queues, self.queue_ms, peer),
+            self.queues.contains_key(&peer),
+        )
     }
 
     /// One tick: the round trip floors of the subflows now (per peer and
@@ -484,18 +531,19 @@ impl Caps {
         rtts: &Rtts,
         legs: &[Leg],
     ) {
-        if self.queue_ms == 0 {
-            return;
-        }
+        let (queues, default) = (&self.queues, self.queue_ms);
+        let capped = |peer: &Ipv4Addr| queue_of(queues, default, *peer) > 0;
         let mut samples: BTreeMap<Ipv4Addr, BTreeMap<u8, u32>> = BTreeMap::new();
-        for ((peer, lane), us) in floors {
+        for ((peer, lane), us) in floors.iter().filter(|((peer, _), _)| capped(peer)) {
             samples.entry(*peer).or_default().insert(*lane, *us);
         }
         for (peer, s) in &samples {
             self.peers.entry(*peer).or_default().floor.see(now, s);
         }
         // The backlog of each split since the last tick (a new one: since
-        // its start), per peer: the bytes, the longest, the busy legs.
+        // its start), per capped peer: the bytes, the longest, the busy
+        // legs. (Seen of every split: one whose peer is capped later counts
+        // from then.)
         let busy_ns = u64::try_from(BUSY_MIN.as_nanos()).unwrap_or(u64::MAX);
         let mut seen = HashMap::with_capacity(legs.len());
         let mut per: BTreeMap<Ipv4Addr, (u64, u64, usize)> = BTreeMap::new();
@@ -505,6 +553,9 @@ impl Caps {
             let bytes = counts.backlog_bytes.load(Ordering::Relaxed);
             let (ns0, bytes0) = self.seen.get(id).copied().unwrap_or_default();
             seen.insert(*id, (ns, bytes));
+            if !capped(peer) {
+                continue;
+            }
             let dns = ns.saturating_sub(ns0);
             let e = per.entry(*peer).or_default();
             e.0 += bytes.saturating_sub(bytes0);
@@ -521,8 +572,12 @@ impl Caps {
             }
             p.busy = *n;
         }
-        let (queue_ms, max) = (self.queue_ms, self.max);
+        let max = self.max;
         self.peers.retain(|peer, p| {
+            let queue_ms = queue_of(queues, default, *peer);
+            if queue_ms == 0 {
+                return false;
+            }
             p.fresh.clear();
             if !per.contains_key(peer) {
                 p.busy = 0;
@@ -638,10 +693,11 @@ impl Caps {
 
     /// The cap of a leg to `peer` (as set; 0: none), `busy` or not.
     fn cap(&self, peer: Ipv4Addr, busy: bool, now: Instant) -> u32 {
+        let queue_ms = self.queue(peer).0;
         let Some(p) = self
             .peers
             .get(&peer)
-            .filter(|p| self.queue_ms > 0 && p.capped && !p.aside(now))
+            .filter(|p| queue_ms > 0 && p.capped && !p.aside(now))
         else {
             return 0;
         };
@@ -655,16 +711,16 @@ impl Caps {
         } else if p.probing {
             let (up, down) = PROBE_GAIN;
             let rate = rate.saturating_mul(up) / down;
-            relay::leg_cap(rate, rtt, self.queue_ms, legs, self.max)
+            relay::leg_cap(rate, rtt, queue_ms, legs, self.max)
         } else {
-            relay::leg_cap(rate, rtt, self.queue_ms, legs, self.max)
+            relay::leg_cap(rate, rtt, queue_ms, legs, self.max)
         }
     }
 
     /// A new split to `peer` (its `counts`): its cap, and that of the
     /// others that began since the last tick, as shares of one more each.
     pub fn start(&mut self, peer: Ipv4Addr, counts: &Arc<Counts>, now: Instant) {
-        let (queue_ms, max) = (self.queue_ms, self.max);
+        let (queue_ms, max) = (self.queue(peer).0, self.max);
         let Some(p) = self
             .peers
             .get_mut(&peer)
@@ -687,16 +743,17 @@ impl Caps {
 
     /// What the status shows of the caps of `peer`: where they hold.
     pub fn view(&self, peer: Ipv4Addr, now: Instant) -> Option<View> {
+        let queue_ms = self.queue(peer).0;
         let p = self
             .peers
             .get(&peer)
-            .filter(|p| self.queue_ms > 0 && p.capped && !p.aside(now))?;
+            .filter(|p| queue_ms > 0 && p.capped && !p.aside(now))?;
         let (rate, rtt_us) = p.rate(now).zip(p.floor.rtt())?;
         Some(View {
             cap: u64::from(relay::leg_cap(
                 gained(rate, p.steps),
                 rtt_us,
-                self.queue_ms,
+                queue_ms,
                 1,
                 u32::MAX,
             )),
@@ -1235,5 +1292,54 @@ mod tests {
         caps.tick(t0 + FLOOR_HALF, &floors(40_000), &Rtts::new(), &[]);
         caps.tick(t0 + FLOOR_HALF * 2, &floors(40_000), &Rtts::new(), &[]);
         assert_eq!(caps.peers[&PEER].floor.rtt(), Some(40_300));
+    }
+
+    #[test]
+    fn a_tunnels_own_queue_wins_over_the_boxs_and_holds_from_the_next_tick() {
+        // The box caps nothing; the tunnel to PEER asks for 10 ms.
+        let mut caps = Caps::new(0, relay::LEG_SNDBUF);
+        let other = Ipv4Addr::new(240, 0, 0, 3);
+        caps.set_queues([(PEER, 10)].into());
+        assert_eq!(caps.queue(PEER), (10, true));
+        assert_eq!(caps.queue(other), (0, false));
+        let t0 = Instant::now();
+        let a = leg(1);
+        let b: Leg = (2, other, Arc::new(Counts::default()));
+        let mut both = floors(30_000);
+        both.extend((0..4).map(|l| ((other, l), 30_000)));
+        let mut t = t0;
+        for _ in 0..3 {
+            backlog(&a, 1000, 12_500_000);
+            backlog(&b, 1000, 12_500_000);
+            t += Duration::from_secs(1);
+            caps.tick(t, &both, &Rtts::new(), &[a.clone(), b.clone()]);
+        }
+        let one = relay::leg_cap(12_500_000, 30_300, 10, 1, relay::LEG_SNDBUF);
+        assert_eq!((cap(&a), cap(&b)), (one, 0));
+        assert!(
+            !caps.peers.contains_key(&other),
+            "an uncapped peer keeps no state"
+        );
+        // Off for that tunnel too, live: its legs get their buffers back at
+        // the next tick, its state goes.
+        caps.set_queues([(PEER, 0)].into());
+        assert_eq!(caps.queue(PEER), (0, true));
+        backlog(&a, 1000, 12_500_000);
+        caps.tick(
+            t + Duration::from_secs(1),
+            &both,
+            &Rtts::new(),
+            std::slice::from_ref(&a),
+        );
+        assert_eq!(cap(&a), 0);
+        assert!(caps.peers.is_empty());
+        assert_eq!(caps.view(PEER, t + Duration::from_secs(1)), None);
+        // A box with 10 ms whose tunnel says off: not capped.
+        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+        caps.set_queues([(PEER, 0)].into());
+        assert_eq!(
+            (caps.queue(PEER), caps.queue(other)),
+            ((0, true), (10, false))
+        );
     }
 }

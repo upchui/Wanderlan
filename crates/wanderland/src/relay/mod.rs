@@ -25,8 +25,9 @@
 //! bottleneck of the path ([`cap`]); the subflows for the status and the
 //! caps' round trip floors ([`subflows`]). `wanderlan status` shows per
 //! encrypted tunnel whether the relay is on and ready, the splits now and
-//! since the start, the bytes each way, the legs' cap, rate and round trip
-//! floor, and the subflows per lane ([`Relay::status`]).
+//! since the start, the bytes each way, the legs' queue (throughput or
+//! latency first, the tunnel's `relay_queue` or the box's), their cap, rate
+//! and round trip floor, and the subflows per lane ([`Relay::status`]).
 //! Start and stop go to the log at info, each split at debug
 //! (`RUST_LOG=info,wanderland::relay=debug`).
 //!
@@ -48,7 +49,7 @@
 //! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
-//! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; `0`, the default: no cap, the legs send from their buffer; `10`: about 10 ms) |
+//! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; `0`, the default: no cap, the legs send from their buffer; `10`: about 10 ms); a tunnel's `relay_queue` in `local.toml` wins over it ([`PeerInput::queue_ms`]) |
 //!
 //! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
 //! its log, at info, and in the status of every encrypted tunnel, and
@@ -179,6 +180,10 @@ pub struct PeerInput {
     /// The tunnel's ports on this box, where they are there: what the
     /// splits of the peer need at the server's side.
     pub tunnel: Option<TunnelPorts>,
+    /// The queue allowance of the legs to the peer that its tunnel sets
+    /// (`relay_queue` in `local.toml`; ms, 0: no cap); `None`: the box's
+    /// ([`Settings::queue_ms`]).
+    pub queue_ms: Option<u32>,
 }
 
 /// What the splits of one tunnel moved since the start
@@ -246,7 +251,8 @@ pub struct Settings {
     pub pipe: usize,
     /// The warm legs to each peer.
     pub pool: usize,
-    /// The queue allowance of the legs' send caps (ms; 0: none).
+    /// The queue allowance of the legs' send caps (ms; 0: none): the
+    /// box's, for the peers whose tunnels set none ([`PeerInput::queue_ms`]).
     pub queue_ms: u32,
 }
 
@@ -655,6 +661,7 @@ impl Relay {
             .map(|s| s.count(peer))
             .unwrap_or_default();
         let caps = self.inner.splitter.as_ref().and_then(|s| s.caps(peer));
+        let queue = self.inner.splitter.as_ref().map(|s| s.queue(peer));
         RelayStatus {
             on,
             ready,
@@ -669,6 +676,8 @@ impl Relay {
             cap_bytes: caps.map(|c| c.cap),
             rate_bps: caps.map(|c| c.rate.saturating_mul(8)),
             rtt_floor_us: caps.map(|c| u64::from(c.rtt_us)),
+            queue_ms: queue.map(|(ms, _)| ms),
+            queue_set: queue.is_some_and(|(_, set)| set),
             lanes: v.subflows.lanes(peer, lanes),
         }
     }
@@ -793,8 +802,10 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         relay::leg_buffers().0,
         relay::leg_buffers().1,
         match settings.queue_ms {
-            0 => "send buffers not capped".to_string(),
-            q => format!("send buffers capped at rate × round trip floor + {q} ms"),
+            0 => "send buffers not capped where a tunnel sets no relay queue".to_string(),
+            q => format!(
+                "send buffers capped at rate × round trip floor + {q} ms where a tunnel sets no relay queue"
+            ),
         },
         match (settings.nodelay.msk, settings.nodelay.lan) {
             (false, false) => "none",
@@ -983,6 +994,7 @@ mod tests {
                     live: [1].into(),
                     mtu: 1420,
                     tunnel: None,
+                    queue_ms: None,
                 })
                 .collect(),
             segments: BTreeMap::new(),

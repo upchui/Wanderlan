@@ -956,6 +956,60 @@ fn a_tunnel_has_a_loss_budget_of_its_own() {
 }
 
 #[test]
+fn a_tunnel_has_a_relay_queue_of_its_own() {
+    use crate::config::RelayQueue;
+    let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nrelay_queue = \"10 ms\"\n\n[tunnels.buero]\nloss_budget = \"off\"\nrelay_queue = \"0\"\n\n[tunnels.haus3]\nrelay_queue = \"auto\"\n";
+    let outcome = load(EXAMPLE_NETWORK, local).expect("valid");
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(cfg.local.relay_queue("heim".into()), RelayQueue::Ms(10));
+    assert_eq!(cfg.local.relay_queue("buero".into()), RelayQueue::Off);
+    assert_eq!(cfg.local.relay_queue("haus3".into()), RelayQueue::Auto);
+    // The canonical form: `auto` is never written, `0` is `off`.
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    let heim = crate::identity::SiteId::provisional("heim");
+    assert!(
+        rendered.contains(&format!(
+            "# The lane relay keeps its queue toward \"heim\" short (latency first).\n[tunnels.\"{heim}\"]\nrelay_queue = \"10ms\"\n"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("loss_budget = \"off\"\nrelay_queue = \"off\"\n")
+            && !rendered.contains("auto"),
+        "{rendered}"
+    );
+    let again = load(EXAMPLE_NETWORK, &rendered).expect("valid");
+    let Loaded::Configured(again) = again.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(again.local, cfg.local);
+    // Out of range: an error at its line that says the range.
+    let wrong = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nrelay_queue = \"2000ms\"\n";
+    let err = single_error(EXAMPLE_NETWORK, wrong);
+    assert_eq!((err.file, err.line), (ConfigFile::Local, Some(5)));
+    assert!(
+        err.message
+            .starts_with("the relay queue of the tunnel to \"heim\": ")
+            && err.message.contains("1 to 1000 ms"),
+        "{err}"
+    );
+    // A site that is no peer: a warning.
+    let nowhere =
+        "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.nowhere]\nrelay_queue = \"off\"\n";
+    let outcome = load(EXAMPLE_NETWORK, nowhere).expect("only a warning");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("this relay queue is not used")),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
 fn a_tunnel_has_wireguard_lanes_of_its_own() {
     let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nlanes = 3\n\n[tunnels.buero]\nloss_budget = \"off\"\nlanes = 1\n";
     let outcome = load(EXAMPLE_NETWORK, local).expect("valid");

@@ -688,6 +688,9 @@ impl Controller {
                         self.runtime.pmtu.get(&t.peer).copied(),
                         v6,
                     ),
+                    // (Read anew at every lanes tick: a change of
+                    // local.toml holds without a restart.)
+                    queue_ms: cfg.local.relay_queue(t.peer).ms(),
                 })
             })
             .collect();

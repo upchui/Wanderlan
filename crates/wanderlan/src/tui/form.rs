@@ -14,7 +14,8 @@ use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
     Changes, Diagnostic, FieldPath, Forward, ForwardProto, LocalVid, LossBudget, Network,
-    PortRange, Severity, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
+    PortRange, RelayQueue, Severity, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet,
+    site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
@@ -52,8 +53,8 @@ pub enum FormKind {
     /// A port forward of a site (as it was: site and forward); `None` adds
     /// one.
     Forward(Option<(SiteId, Forward)>),
-    /// The loss budget and the lanes of the tunnel of this box to a site
-    /// (local.toml).
+    /// The loss budget, the relay queue and the lanes of the tunnel of
+    /// this box to a site (local.toml).
     LossBudget(SiteId),
 }
 
@@ -315,6 +316,7 @@ impl Form {
                 draft.local.tunnel_pin(site.id).as_str(),
             ));
             fields.push(loss_budget_field(draft.local.loss_budget(site.id)));
+            fields.push(relay_queue_field(draft.local.relay_queue(site.id)));
             fields.push(lanes_field(draft.local.lanes(site.id)));
         }
         // Where this box reaches it (local.toml): only for a site this box
@@ -793,17 +795,19 @@ impl Form {
         )
     }
 
-    /// Form for the loss budget and the lanes of the tunnel of this box to
-    /// `site` (local.toml): `b` in the details of a peer.
+    /// Form for the loss budget, the relay queue and the lanes of the
+    /// tunnel of this box to `site` (local.toml): `b` in the details of a
+    /// peer.
     pub fn loss_budget(draft: &Draft, site: SiteId) -> Self {
         let fields = vec![
             loss_budget_field(draft.local.loss_budget(site)),
+            relay_queue_field(draft.local.relay_queue(site)),
             lanes_field(draft.local.lanes(site)),
         ];
         Self::new(
             FormKind::LossBudget(site),
             format!(
-                "Loss budget and lanes of the tunnel to {}",
+                "Loss budget, relay queue and lanes of the tunnel to {}",
                 draft.network.label(site)
             ),
             fields,
@@ -1265,6 +1269,9 @@ impl Form {
             FormKind::Site(Some(id)) | FormKind::LossBudget(id) if key == "loss_budget" => {
                 FieldPath::local(&format!("tunnels.{id}.loss_budget"))
             }
+            FormKind::Site(Some(id)) | FormKind::LossBudget(id) if key == "relay_queue" => {
+                FieldPath::local(&format!("tunnels.{id}.relay_queue"))
+            }
             FormKind::Site(Some(id)) | FormKind::LossBudget(id) if key == "lanes" => {
                 FieldPath::local(&format!("tunnels.{id}.lanes"))
             }
@@ -1373,6 +1380,11 @@ impl Form {
                 } else {
                     None
                 };
+                let queue = if self.field("relay_queue").is_some_and(|f| f.touched) {
+                    Some(self.parse_relay_queue()?)
+                } else {
+                    None
+                };
                 let lanes = if self.field("lanes").is_some_and(|f| f.touched) {
                     Some(self.parse_lanes()?)
                 } else {
@@ -1398,6 +1410,9 @@ impl Form {
                 }
                 if let (Some(id), Some(budget)) = (id, budget) {
                     candidate.local.set_loss_budget(id, budget);
+                }
+                if let (Some(id), Some(queue)) = (id, queue) {
+                    candidate.local.set_relay_queue(id, queue);
                 }
                 if let (Some(id), Some(lanes)) = (id, lanes) {
                     candidate.local.set_lanes(id, lanes);
@@ -1637,8 +1652,10 @@ impl Form {
                     return self.gone(&format!("Site {}", draft.network.label(id)));
                 }
                 let budget = self.parse_loss_budget()?;
+                let queue = self.parse_relay_queue()?;
                 let lanes = self.parse_lanes()?;
                 candidate.local.set_loss_budget(id, budget);
+                candidate.local.set_relay_queue(id, queue);
                 candidate.local.set_lanes(id, lanes);
             }
             FormKind::Breakout(old) => {
@@ -2049,6 +2066,22 @@ impl Form {
         }
     }
 
+    /// The relay queue field: empty or `default` is `auto`.
+    fn parse_relay_queue(&mut self) -> Option<RelayQueue> {
+        let text = self.value("relay_queue");
+        match text.trim() {
+            "" | "default" => return Some(RelayQueue::Auto),
+            _ => {}
+        }
+        match text.parse() {
+            Ok(queue) => Some(queue),
+            Err(e) => {
+                self.set_error("relay_queue", e);
+                None
+            }
+        }
+    }
+
     /// The lanes field: empty or `default` (as the other end sets; set at
     /// neither end, four where both boxes run the lane relay).
     fn parse_lanes(&mut self) -> Option<Option<u8>> {
@@ -2223,6 +2256,20 @@ fn loss_budget_field(budget: LossBudget) -> Field {
         "the share of retransmitted segments this box's tunnel to it may have: auto (1 %), \
          0.1% to 10%, or off (only measured); only on this box",
         budget.to_string(),
+    )
+}
+
+/// The field `relay_queue`: the queue of the lane relay's legs of a tunnel
+/// of this box, as written (`auto`, `off`, `10ms`).
+fn relay_queue_field(queue: RelayQueue) -> Field {
+    Field::text(
+        "relay_queue",
+        "Relay queue",
+        "the queue the lane relay may keep on the path to it, rate against round trip: off \
+         (no cap, throughput first), 1ms to 1000ms such as 10ms (latency first, at a cost in \
+         rate), or auto (the box's default: no cap unless the daemon's environment sets one); \
+         it caps what this box sends, set it at both ends for both ways; only on this box",
+        queue.to_string(),
     )
 }
 
@@ -2409,8 +2456,11 @@ mod tests {
         let d = draft();
         let at = |d: &Draft, name: &str| d.network.sites.iter().position(|s| s.name == name);
         let mut form = Form::site(&d, at(&d, "lab"));
-        let keys: Vec<&str> = form.fields.iter().rev().take(3).map(|f| f.key).collect();
-        assert_eq!(keys, ["tunnel_address", "lanes", "loss_budget"]);
+        let keys: Vec<&str> = form.fields.iter().rev().take(4).map(|f| f.key).collect();
+        assert_eq!(
+            keys,
+            ["tunnel_address", "lanes", "relay_queue", "loss_budget"]
+        );
         assert_eq!(form.value("tunnel_mode"), "auto");
         form.focus_on("tunnel_mode");
         press(&mut form, &d, KeyCode::Right);
@@ -2499,7 +2549,10 @@ mod tests {
         );
         assert_eq!(candidate.network_text(), d.network_text(), "only this box");
         let mut form = Form::loss_budget(&candidate, id("lab"));
-        assert_eq!(form.title, "Loss budget and lanes of the tunnel to lab");
+        assert_eq!(
+            form.title,
+            "Loss budget, relay queue and lanes of the tunnel to lab"
+        );
         assert_eq!(form.value("loss_budget"), "1.5%");
         form.handle_key(&ctrl_u);
         let back = form.submit(&candidate).unwrap();
@@ -2533,6 +2586,26 @@ mod tests {
         type_text(&mut form, &candidate, "default");
         let back = form.submit(&three).unwrap();
         assert!(back.local.lanes.is_empty());
+        // The relay queue beside them: off, 10 ms, auto again; out of range
+        // an error on the field.
+        let mut form = Form::loss_budget(&candidate, id("lab"));
+        assert_eq!(form.value("relay_queue"), "auto");
+        form.focus_on("relay_queue");
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &candidate, "10ms");
+        let ten = form.submit(&candidate).unwrap();
+        assert_eq!(ten.local.relay_queue(id("lab")), RelayQueue::Ms(10));
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &candidate, "2000");
+        assert!(form.submit(&candidate).is_none(), "above 1000 ms");
+        let error = form.field("relay_queue").and_then(|f| f.error.clone());
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains("1 to 1000 ms")),
+            "{error:?}"
+        );
+        form.handle_key(&ctrl_u);
+        let back = form.submit(&ten).unwrap();
+        assert!(back.local.relay_queues.is_empty(), "auto is no entry");
     }
 
     #[test]

@@ -82,6 +82,9 @@ pub(crate) async fn settings(
                 None if *name == SettingName::LossBudget => {
                     settings::show_loss_budgets(&network, &local)
                 }
+                None if *name == SettingName::RelayQueue => {
+                    settings::show_relay_queues(&network, &local)
+                }
                 None if *name == SettingName::Lanes => settings::show_lanes(&network, &local),
                 None => settings::show_tunnel_modes(&network, &local),
             };
@@ -98,8 +101,9 @@ pub(crate) async fn settings(
     };
     let Some(setting) = setting_of(name) else {
         // tunnel-mode <site> <nat|auto>, tunnel-address <site>
-        // <address|default>, loss-budget <site> <percent|auto|off>, lanes
-        // <site> <1-4|default>: a setting of one tunnel.
+        // <address|default>, loss-budget <site> <percent|auto|off>,
+        // relay-queue <site> <ms|off|auto>, lanes <site> <1-4|default>: a
+        // setting of one tunnel.
         let site = value.context("give the site at the other end of the tunnel")?;
         let Some(mode) = mode else {
             // The mode, the budget, or the address in use and where it
@@ -111,6 +115,9 @@ pub(crate) async fn settings(
                 SettingName::LossBudget => network
                     .find(site)
                     .map(|peer| local.loss_budget(peer.id).label()),
+                SettingName::RelayQueue => network
+                    .find(site)
+                    .map(|peer| local.relay_queue(peer.id).label()),
                 SettingName::Lanes => network.find(site).map(|peer| {
                     local.lanes(peer.id).map_or_else(
                         || {
@@ -136,6 +143,9 @@ pub(crate) async fn settings(
             }
             SettingName::LossBudget => {
                 settings::apply_loss_budget(&network, &mut local, me, site, mode)
+            }
+            SettingName::RelayQueue => {
+                settings::apply_relay_queue(&network, &mut local, me, site, mode)
             }
             SettingName::Lanes => settings::apply_lanes(&network, &mut local, me, site, mode),
             _ => settings::apply_tunnel_mode(&network, &mut local, me, site, mode),
@@ -208,7 +218,8 @@ pub(crate) async fn settings(
 }
 
 /// The setting a name of the command line stands for (`None`: the mode,
-/// the address or the loss budget of a tunnel, which name the tunnel too).
+/// the address, the loss budget, the relay queue or the lanes of a tunnel,
+/// which name the tunnel too).
 fn setting_of(name: SettingName) -> Option<Setting> {
     Some(match name {
         SettingName::CommitTimeout => Setting::CommitTimeout,
@@ -231,6 +242,7 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::TunnelMode
         | SettingName::TunnelAddress
         | SettingName::LossBudget
+        | SettingName::RelayQueue
         | SettingName::Lanes => {
             return None;
         }

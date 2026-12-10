@@ -1615,9 +1615,19 @@ pub struct RelayStatus {
     /// The send buffers of this box's legs to the peer together (bytes as
     /// set; the kernel holds twice that): their rate times the round trip
     /// floor plus the queue allowance, where a recent transfer measured
-    /// the rate (`WANDERLAN_LANE_RELAY_QUEUE_MS`); none: not capped.
+    /// the rate (`queue_ms`); none: not capped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_bytes: Option<u64>,
+    /// The queue allowance of this box's legs to the peer (ms): 0 no cap,
+    /// throughput first; else about that much queue at the narrowest point
+    /// of the path, latency first. None from a daemon before 1.3.2, or
+    /// where this box does not split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_ms: Option<u32>,
+    /// `queue_ms` is the tunnel's own (`relay_queue` in `local.toml`), not
+    /// the box's default (`WANDERLAN_LANE_RELAY_QUEUE_MS`, else no cap).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_set: bool,
     /// The rate the legs delivered toward the peer where they were the
     /// limit (the most of the last 10 s), and the round trip floor of the
     /// lanes, both where the cap holds.
@@ -1683,6 +1693,17 @@ impl RelayStatus {
                 " ({} replaced: a lane lacked its subflow)",
                 self.replaced
             ));
+        }
+        if let Some(queue) = self.queue_ms {
+            let by = match (self.queue_set, queue) {
+                (true, _) => ", set here",
+                (false, 0) => "",
+                (false, _) => ", the box's default",
+            };
+            out.push_str(&match queue {
+                0 => format!("; throughput first (legs not capped{by})"),
+                q => format!("; latency first ({q} ms of queue{by})"),
+            });
         }
         if let (Some(cap), Some(rate), Some(rtt)) =
             (self.cap_bytes, self.rate_bps, self.rtt_floor_us)
@@ -3797,6 +3818,44 @@ mod tests {
             "{}",
             capped.text()
         );
+        // Throughput or latency first, and where that comes from.
+        let latency = RelayStatus {
+            queue_ms: Some(10),
+            queue_set: true,
+            ..capped.clone()
+        };
+        assert!(
+            latency.text().ends_with(
+                "; 2 warm legs; latency first (10 ms of queue, set here); legs capped at 302.2 KB (100.0 Mbit/s, round trip floor 30.3 ms)"
+            ),
+            "{}",
+            latency.text()
+        );
+        let throughput = RelayStatus {
+            queue_ms: Some(0),
+            ..on.clone()
+        };
+        assert!(
+            throughput
+                .text()
+                .ends_with("; 2 warm legs; throughput first (legs not capped)"),
+            "{}",
+            throughput.text()
+        );
+        let boxwide = RelayStatus {
+            queue_ms: Some(20),
+            ..on.clone()
+        };
+        assert!(
+            boxwide
+                .text()
+                .ends_with("; latency first (20 ms of queue, the box's default)"),
+            "{}",
+            boxwide.text()
+        );
+        // An older daemon's JSON has neither.
+        let old: RelayStatus = serde_json::from_str(r#"{"on":true,"ready":true}"#).unwrap();
+        assert_eq!((old.queue_ms, old.queue_set), (None, false));
         let waiting = RelayStatus {
             on: true,
             why: Some("no warm leg".into()),

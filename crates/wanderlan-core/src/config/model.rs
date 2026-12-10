@@ -1355,6 +1355,102 @@ impl std::str::FromStr for LossBudget {
     }
 }
 
+/// The queue the lane relay's connections from this box to a peer (its
+/// legs) may keep at the narrowest point of the path (`[tunnels."<id>"]
+/// relay_queue` in `local.toml`; [`crate::relay::leg_cap`]): it caps what
+/// this box sends on that tunnel's splits, its upload, so a short round
+/// trip both ways needs it at both ends. No cap gives one connection the
+/// most rate; a cap of about 10 ms keeps a ping beside it short at a cost
+/// in rate (on a real line a third of the rate for 15 ms).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RelayQueue {
+    /// The default (never written): the box's
+    /// [`crate::relay::QUEUE_ENV`], else no cap.
+    #[default]
+    Auto,
+    /// No cap: the legs send from their buffers (throughput first).
+    Off,
+    /// About that many milliseconds, 1 to [`crate::relay::QUEUE_MAX_MS`]
+    /// (latency first).
+    Ms(u32),
+}
+
+impl RelayQueue {
+    /// The queue for latency first that the docs suggest (and the key in
+    /// the peer details sets).
+    pub const LATENCY_MS: u32 = 10;
+
+    /// The queue allowance of the tunnel (ms; 0: no cap); `None`: the
+    /// box's.
+    pub fn ms(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Off => Some(0),
+            Self::Ms(n) => Some(n),
+        }
+    }
+
+    /// For displays: `auto (box default)`, `off (throughput first)`,
+    /// `10 ms (latency first)`.
+    pub fn label(self) -> String {
+        match self {
+            Self::Auto => "auto (box default)".into(),
+            Self::Off => "off (throughput first)".into(),
+            Self::Ms(n) => format!("{n} ms (latency first)"),
+        }
+    }
+
+    /// The next of `auto`, `off` and [`Self::LATENCY_MS`] (another queue:
+    /// `auto`).
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Off,
+            Self::Off => Self::Ms(Self::LATENCY_MS),
+            Self::Ms(_) => Self::Auto,
+        }
+    }
+}
+
+impl fmt::Display for RelayQueue {
+    /// Its value as written: `auto`, `off`, `10ms`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Off => f.write_str("off"),
+            Self::Ms(n) => write!(f, "{n}ms"),
+        }
+    }
+}
+
+impl std::str::FromStr for RelayQueue {
+    type Err = String;
+
+    /// `auto`, `off`, or milliseconds with or without `ms`: `10ms`,
+    /// `10 ms`, `10` (`0` is `off`).
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        match text {
+            "auto" => return Ok(Self::Auto),
+            "off" => return Ok(Self::Off),
+            _ => {}
+        }
+        let max = crate::relay::QUEUE_MAX_MS;
+        let number = text.strip_suffix("ms").unwrap_or(text).trim_end();
+        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!(
+                "\"{text}\" is no relay queue: \"off\" (no cap, throughput first), 1 to {max} ms such as \"10ms\" (latency first), or \"auto\" (the box's default)"
+            ));
+        }
+        match number.parse::<u32>() {
+            Ok(0) => Ok(Self::Off),
+            Ok(n) if n <= max => Ok(Self::Ms(n)),
+            _ => Err(format!(
+                "\"{text}\": a relay queue is 1 to {max} ms (or off, or auto)"
+            )),
+        }
+    }
+}
+
 /// The local side of a VLAN mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LocalVid {
@@ -1452,6 +1548,10 @@ pub struct Local {
     /// every other tunnel has [`LossBudget::Auto`], which is never kept
     /// here.
     pub loss_budgets: BTreeMap<SiteId, LossBudget>,
+    /// The queue of the lane relay's legs of single tunnels (peer site →
+    /// its setting here); every other tunnel has [`RelayQueue::Auto`],
+    /// which is never kept here.
+    pub relay_queues: BTreeMap<SiteId, RelayQueue>,
     /// The WireGuard lanes of single tunnels (peer site → 1 to
     /// [`crate::lanes::LANES_MAX`]), as set here; every other tunnel
     /// follows what its other end sets (no entry). `1` is kept: it means
@@ -1591,6 +1691,22 @@ impl Local {
         }
     }
 
+    /// The queue of the lane relay's legs of the tunnel to `peer`, as set
+    /// here.
+    pub fn relay_queue(&self, peer: SiteId) -> RelayQueue {
+        self.relay_queues.get(&peer).copied().unwrap_or_default()
+    }
+
+    /// Sets the queue of the lane relay's legs of the tunnel to `peer`
+    /// (`auto` is no entry).
+    pub fn set_relay_queue(&mut self, peer: SiteId, queue: RelayQueue) {
+        if queue == RelayQueue::Auto {
+            self.relay_queues.remove(&peer);
+        } else {
+            self.relay_queues.insert(peer, queue);
+        }
+    }
+
     /// The WireGuard lanes of the tunnel to `peer`, as set here (`None`:
     /// it follows the other end).
     pub fn lanes(&self, peer: SiteId) -> Option<u8> {
@@ -1633,8 +1749,8 @@ impl Local {
     }
 
     /// Follows a site that got another identity ([`Network::rekey`]): this
-    /// site itself, or the trunk, the mode, the loss budget, the lanes and
-    /// the address of the tunnel to it.
+    /// site itself, or the trunk, the mode, the loss budget, the relay
+    /// queue, the lanes and the address of the tunnel to it.
     pub fn rekey(&mut self, old: SiteId, new: SiteId) {
         if self.self_id == Some(old) {
             self.self_id = Some(new);
@@ -1647,6 +1763,9 @@ impl Local {
         }
         if let Some(budget) = self.loss_budgets.remove(&old) {
             self.loss_budgets.insert(new, budget);
+        }
+        if let Some(queue) = self.relay_queues.remove(&old) {
+            self.relay_queues.insert(new, queue);
         }
         if let Some(lanes) = self.lanes.remove(&old) {
             self.lanes.insert(new, lanes);
