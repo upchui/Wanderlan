@@ -1015,7 +1015,8 @@ mod tests {
 
         /// The receive of stamped frames in test runs (the source 8.0.0.1
         /// makes a test run's Ethernet type IPv4): the stamp cleared; the
-        /// first one sets the offset and waits `D`, one 3 ms behind it
+        /// first one (after a run that warms the program up) sets the
+        /// offset and waits `D`, one 3 ms behind it
         /// waits `D` less 3 ms (its time the stamp plus the offset plus
         /// `D`, exactly), each with 14 zero bytes in front, redirected; one
         /// 20 ms behind is late, on at once; one earlier than the offset is
@@ -1043,19 +1044,36 @@ mod tests {
                         w.cur
                     }
                 };
+                // The longest a run took from its stamp to its end (ns).
+                let longest = std::cell::Cell::new(0u64);
                 // One frame stamped `behind` ticks ago (wrapping): what
                 // the program returned, the frame, its time, and the
                 // ticks before and after.
                 let run = |behind: u32, port: u16| {
-                    let now = tick(monotonic_ns());
-                    let stamp = now.wrapping_sub(behind);
+                    let now_ns = monotonic_ns();
+                    let stamp = tick(now_ns).wrapping_sub(behind);
                     let f = frame(src, dst, port, stamped(PLAIN, stamp).unwrap(), 1, 1200);
                     let before = monotonic_ns();
                     let (run, ctx) = test_run_skb(&prog, &f, &[0u8; SKB_SIZE], 1).unwrap();
                     let after = monotonic_ns();
+                    longest.set(longest.get().max(after - now_ns));
                     let at = u64::from_ne_bytes(ctx[152..160].try_into().unwrap());
                     (run.ret, run.out, stamp, at, (before, after), f)
                 };
+                // A run first that is then forgotten (its window and
+                // counters deleted): the first run of a program takes
+                // longer than the next ones, in an emulated kernel (QEMU:
+                // it translates the program's code then) by ms, and the
+                // first frame's time from its stamp to the program is the
+                // offset the others wait by (on 6.1 in QEMU it was more
+                // than the 3 ms the second frame is behind).
+                run(0, PORT);
+                restricted(|| {
+                    maps.state.delete(&key(7, src))?;
+                    maps.stat.delete(&key(7, src))
+                })
+                .unwrap();
+                longest.set(0);
                 let cleared = |f: &[u8]| {
                     let mut f = f.to_vec();
                     f[28..36].copy_from_slice(&PLAIN);
@@ -1090,12 +1108,25 @@ mod tests {
                     stamp.wrapping_add(off).wrapping_add(d_t),
                     "{access:?}"
                 );
+                // As a time of CLOCK_MONOTONIC: D less 3 ms from now, give
+                // or take how much longer or shorter this run took from its
+                // stamp to the program than the first (its d the offset):
+                // at most the longer of the two, `longest` (on the host
+                // µs; in an emulated kernel, QEMU, tenths of a ms). (The
+                // exact check is the one in ticks above; a hold of D, of
+                // none or of far longer is ms off here all the same: the
+                // runs must be shorter than the 3 ms between D and D less
+                // 3 ms.)
+                let slack = longest.get() + 100_000;
+                let three = u64::from((3 * MS) << TICK_SHIFT);
+                assert!(slack < three, "{access:?}: runs of {slack} ns");
                 let wait = at.saturating_sub(after)..at.saturating_sub(before) + 1;
-                let want = u64::from(DELAY_NS) - u64::from((3 * MS) << TICK_SHIFT);
+                let want = u64::from(DELAY_NS) - three;
                 assert!(
-                    wait.start <= want + 100_000 && wait.end + 100_000 >= want,
-                    "{access:?}: a wait of {wait:?} ns, about {want}"
+                    wait.start <= want + slack && wait.end + slack >= want,
+                    "{access:?}: a wait of {wait:?} ns, about {want} (give or take {slack})"
                 );
+                println!("{access:?}: a wait of {wait:?} ns, about {want} (give or take {slack})");
                 // 20 ms behind: late, cleared, on at once, no time.
                 let (ret, out, _, at, _, f) = run(20 * MS, PORT);
                 assert_eq!((ret, at), (UNSPEC, 0), "{access:?}");
@@ -1109,13 +1140,18 @@ mod tests {
                 );
                 let (ret, out, _, at, _, f) = run(0, PORT + 1);
                 assert_eq!((ret, out, at), (UNSPEC, f, 0), "{access:?}");
-                // Earlier than the offset: its new earliest, a wait of D.
-                let (ret, out, stamp, at, (before, _), f) = run(0u32.wrapping_sub(MS), PORT);
+                // Earlier than the offset: its new earliest (its d, between
+                // the ticks before and after its run, as the first's), a
+                // wait of D.
+                let (ret, out, stamp, at, (before, after), f) = run(0u32.wrapping_sub(MS), PORT);
                 assert_eq!(ret, REDIRECT_ACT, "{access:?}");
                 held(&out, &f);
                 let off = offset();
                 assert_eq!(off, tick(before).wrapping_sub(stamp).max(off), "{access:?}");
-                assert!(earlier(off, 0u32.wrapping_sub(MS / 2)), "{access:?}: {off}");
+                assert!(
+                    !earlier(tick(after), stamp.wrapping_add(off)),
+                    "{access:?}: {off}"
+                );
                 assert_eq!(
                     tick(at),
                     stamp.wrapping_add(off).wrapping_add(d_t),
@@ -1170,11 +1206,15 @@ mod tests {
                 assert_eq!(w.prev, off, "{access:?}: the earlier half");
                 assert_eq!(offset(), off, "{access:?}");
                 assert_eq!(st.hold_max, u64::from(d_t), "{access:?}: {st:?}");
-                // (The 3 ms of the second up to the ticks of the runs.)
+                // (The 3 ms of the second and the 20 ms of the late one up
+                // to the ticks of the runs: how much longer or shorter each
+                // took from its stamp to the program than the first, as
+                // above.)
+                let runs = 200 + (longest.get() >> TICK_SHIFT);
                 let want = u64::from(3 * d_t - 3 * MS);
-                assert!(st.hold_ticks.abs_diff(want) < 200, "{access:?}: {st:?}");
+                assert!(st.hold_ticks.abs_diff(want) < runs, "{access:?}: {st:?}");
                 assert!(
-                    st.lag_max.abs_diff(u64::from(20 * MS)) < 200,
+                    st.lag_max.abs_diff(u64::from(20 * MS)) < runs,
                     "{access:?}: {st:?}"
                 );
 
@@ -1355,6 +1395,14 @@ mod tests {
             assert_eq!(came.len(), 1, "the first stamped frame");
             assert_eq!((came[0].1, came[0].2), (PLAIN, 101));
 
+            // The stamps of these from one tick: taken frame by frame, they
+            // would be as far apart as building the frames takes, in an
+            // emulated kernel (QEMU) more than the 1 ms between them, and
+            // their order (which the hold follows) another than the ids'.
+            // Those held count from it, those at once from the sending.
+            let stamped_at = Instant::now();
+            let now = tick(monotonic_ns());
+            let stamp = |behind: u32| stamped(PLAIN, now.wrapping_sub(behind)).unwrap();
             let sent = [
                 f(stamp(MS), 2),
                 f(PLAIN, 10),
@@ -1378,6 +1426,7 @@ mod tests {
                 assert_eq!(*h, PLAIN, "{id}: the stamp cleared");
             }
             let ms = |at: Instant| at.duration_since(sending).as_secs_f64() * 1e3;
+            let held_ms = |at: Instant| at.duration_since(stamped_at).as_secs_f64() * 1e3;
             let d = f64::from(DELAY_NS) / 1e6;
             for c in &came[..2] {
                 assert!(ms(c.0) < 5.0, "{}: at once, {:.2} ms", c.2, ms(c.0));
@@ -1385,10 +1434,10 @@ mod tests {
             for c in &came[2..] {
                 let want = d - 3.0 + f64::from(c.2);
                 assert!(
-                    (want - 1.0..want + 15.0).contains(&ms(c.0)),
+                    (want - 1.0..want + 15.0).contains(&held_ms(c.0)),
                     "{}: after {:.2} ms, about {want} ms",
                     c.2,
-                    ms(c.0)
+                    held_ms(c.0)
                 );
             }
             let stats = kernel_maps().unwrap().stats().unwrap();
@@ -1403,12 +1452,12 @@ mod tests {
                 "{st:?}"
             );
             println!(
-                "at once {:.2} and {:.2} ms; held {} ms (D {d} ms less 3, 2, 1, 0 ms); {st:?}",
+                "at once {:.2} and {:.2} ms; held {} ms after the stamps' tick (D {d} ms less 3, 2, 1, 0 ms); {st:?}",
                 ms(came[0].0),
                 ms(came[1].0),
                 came[2..]
                     .iter()
-                    .map(|c| format!("{:.2}", ms(c.0)))
+                    .map(|c| format!("{:.2}", held_ms(c.0)))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
