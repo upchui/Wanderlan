@@ -333,6 +333,518 @@ pub const fn unspecified(family: u8) -> IpAddr {
     }
 }
 
+/// A new connection of a breakout as its first packet shows it (what NFLOG
+/// reported): the test copies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Flow {
+    /// The test as it leaves, and the key of its answer.
+    pub key: ProbeKey,
+    /// The sequence number of an ICMP echo request (0 for TCP and UDP).
+    pub seq: u16,
+}
+
+impl Flow {
+    /// What a verdict holds for: the device, the protocol, the destination
+    /// and its port (ICMP: the device and the destination).
+    pub fn verdict_key(&self) -> VerdictKey {
+        let k = &self.key;
+        VerdictKey {
+            device: k.device,
+            proto: k.proto,
+            remote: k.remote,
+            port: if is_icmp(k.proto) { 0 } else { k.remote_port },
+        }
+    }
+}
+
+/// What a verdict holds for: new connections of `device` with `proto` to
+/// `remote` and `port` (0 for ICMP) get it without a test while it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VerdictKey {
+    pub device: IpAddr,
+    pub proto: u8,
+    pub remote: IpAddr,
+    pub port: u16,
+}
+
+impl VerdictKey {
+    /// The element of the sets of the table: `<device> . <proto> . <remote>
+    /// . <port>` (TCP, UDP), `<device> . <remote>` (ICMP).
+    pub fn element(&self) -> String {
+        if is_icmp(self.proto) {
+            format!("{} . {}", self.device, self.remote)
+        } else {
+            format!(
+                "{} . {} . {} . {}",
+                self.device,
+                proto_name(self.proto),
+                self.remote,
+                self.port
+            )
+        }
+    }
+
+    /// The set of the table for a verdict: `allow4`, `block6i`, ...
+    pub fn set(&self, allow: bool) -> String {
+        format!(
+            "{}{}{}",
+            if allow { "allow" } else { "block" },
+            if self.device.is_ipv4() { 4 } else { 6 },
+            if is_icmp(self.proto) { "i" } else { "" }
+        )
+    }
+
+    /// As a status shows it: `203.0.113.5:25`, `[2001:db8::5]:25`, an
+    /// address alone for ICMP.
+    pub fn destination(&self) -> String {
+        if is_icmp(self.proto) {
+            self.remote.to_string()
+        } else {
+            std::net::SocketAddr::new(self.remote, self.port).to_string()
+        }
+    }
+}
+
+/// True for ICMP and ICMPv6.
+pub const fn is_icmp(proto: u8) -> bool {
+    proto == PROTO_ICMP || proto == PROTO_ICMPV6
+}
+
+/// The name of a protocol in nftables and in the status.
+pub fn proto_name(proto: u8) -> &'static str {
+    match proto {
+        PROTO_TCP => "tcp",
+        PROTO_UDP => "udp",
+        PROTO_ICMP => "icmp",
+        PROTO_ICMPV6 => "icmpv6",
+        _ => "other",
+    }
+}
+
+/// Why a new connection gets no test (it passes as it is).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Untestable {
+    /// Neither TCP, UDP nor an ICMP echo request.
+    Protocol,
+    /// A later fragment, or a packet too short to read.
+    Packet,
+}
+
+/// The new connection that `packet` (an IPv4 or IPv6 packet from its
+/// header on, as NFLOG copies it) opens.
+pub fn parse_flow(packet: &[u8]) -> Result<Flow, Untestable> {
+    let (family, proto, src, dst, l4) = match packet.first().map(|b| b >> 4) {
+        Some(4) => {
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl {
+                return Err(Untestable::Packet);
+            }
+            // A later fragment has no transport header.
+            if u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff != 0 {
+                return Err(Untestable::Packet);
+            }
+            let src = Ipv4Addr::from(
+                <[u8; 4]>::try_from(&packet[12..16]).map_err(|_| Untestable::Packet)?,
+            );
+            let dst = Ipv4Addr::from(
+                <[u8; 4]>::try_from(&packet[16..20]).map_err(|_| Untestable::Packet)?,
+            );
+            (
+                FAMILY_V4,
+                packet[9],
+                IpAddr::V4(src),
+                IpAddr::V4(dst),
+                &packet[ihl..],
+            )
+        }
+        Some(6) => {
+            if packet.len() < 40 {
+                return Err(Untestable::Packet);
+            }
+            let src = Ipv6Addr::from(
+                <[u8; 16]>::try_from(&packet[8..24]).map_err(|_| Untestable::Packet)?,
+            );
+            let dst = Ipv6Addr::from(
+                <[u8; 16]>::try_from(&packet[24..40]).map_err(|_| Untestable::Packet)?,
+            );
+            // Extension headers: not tested (a new connection hardly has
+            // them; it passes).
+            (
+                FAMILY_V6,
+                packet[6],
+                IpAddr::V6(src),
+                IpAddr::V6(dst),
+                &packet[40..],
+            )
+        }
+        _ => return Err(Untestable::Packet),
+    };
+    let key = |device_port, remote_port| ProbeKey {
+        family,
+        proto,
+        device_port,
+        remote_port,
+        device: src,
+        remote: dst,
+    };
+    match proto {
+        PROTO_TCP | PROTO_UDP => {
+            let ports = l4.get(0..4).ok_or(Untestable::Packet)?;
+            Ok(Flow {
+                key: key(
+                    u16::from_be_bytes([ports[0], ports[1]]),
+                    u16::from_be_bytes([ports[2], ports[3]]),
+                ),
+                seq: 0,
+            })
+        }
+        PROTO_ICMP | PROTO_ICMPV6 => {
+            let icmp = l4.get(0..8).ok_or(Untestable::Packet)?;
+            let echo = if proto == PROTO_ICMP { 8 } else { 128 };
+            if icmp[0] != echo {
+                return Err(Untestable::Protocol);
+            }
+            Ok(Flow {
+                key: key(u16::from_be_bytes([icmp[4], icmp[5]]), 0),
+                seq: u16::from_be_bytes([icmp[6], icmp[7]]),
+            })
+        }
+        _ => Err(Untestable::Protocol),
+    }
+}
+
+/// The test of `flow` as a frame for the tunnel: from the device
+/// (`device_mac`) to its gateway (`gateway`), tagged with VLAN `vid` (the
+/// tunnel carries every VLAN tagged), the IP header with `ttl`, no payload:
+/// a TCP SYN with sequence number `isn`, an empty UDP datagram, an ICMP echo
+/// request with the identifier and sequence number of the device's.
+pub fn probe_frame(
+    flow: &Flow,
+    device_mac: [u8; 6],
+    gateway: [u8; 6],
+    vid: u16,
+    ttl: u8,
+    isn: u32,
+) -> Vec<u8> {
+    let k = &flow.key;
+    let l4 = match k.proto {
+        PROTO_TCP => tcp_segment(k.device_port, k.remote_port, isn, 0, TCP_SYN),
+        PROTO_UDP => {
+            let mut u = Vec::with_capacity(8);
+            u.extend_from_slice(&k.device_port.to_be_bytes());
+            u.extend_from_slice(&k.remote_port.to_be_bytes());
+            u.extend_from_slice(&8u16.to_be_bytes());
+            u.extend_from_slice(&[0, 0]);
+            u
+        }
+        _ => {
+            let mut i = vec![if k.proto == PROTO_ICMP { 8 } else { 128 }, 0, 0, 0];
+            i.extend_from_slice(&k.device_port.to_be_bytes());
+            i.extend_from_slice(&flow.seq.to_be_bytes());
+            i
+        }
+    };
+    frame(k, device_mac, gateway, vid, ttl, l4)
+}
+
+/// After a test in `destination` mode: a TCP reset that closes what the SYN
+/// `isn` opened at the destination and in the state table of the firewall.
+pub fn reset_frame(
+    flow: &Flow,
+    device_mac: [u8; 6],
+    gateway: [u8; 6],
+    vid: u16,
+    isn: u32,
+) -> Vec<u8> {
+    let k = &flow.key;
+    let l4 = tcp_segment(
+        k.device_port,
+        k.remote_port,
+        isn.wrapping_add(1),
+        0,
+        TCP_RST,
+    );
+    frame(k, device_mac, gateway, vid, 64, l4)
+}
+
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+
+/// A TCP header without options (`flags`, a window of 64240).
+fn tcp_segment(sport: u16, dport: u16, seq: u32, ack: u32, flags: u8) -> Vec<u8> {
+    let mut t = Vec::with_capacity(20);
+    t.extend_from_slice(&sport.to_be_bytes());
+    t.extend_from_slice(&dport.to_be_bytes());
+    t.extend_from_slice(&seq.to_be_bytes());
+    t.extend_from_slice(&ack.to_be_bytes());
+    t.push(5 << 4);
+    t.push(flags);
+    t.extend_from_slice(&64240u16.to_be_bytes());
+    t.extend_from_slice(&[0, 0, 0, 0]);
+    t
+}
+
+/// The frame of a test: Ethernet with a tag, IP, `l4` with its checksum
+/// filled in.
+fn frame(
+    k: &ProbeKey,
+    device_mac: [u8; 6],
+    gateway: [u8; 6],
+    vid: u16,
+    ttl: u8,
+    mut l4: Vec<u8>,
+) -> Vec<u8> {
+    let mut f = Vec::with_capacity(18 + 40 + l4.len());
+    f.extend_from_slice(&gateway);
+    f.extend_from_slice(&device_mac);
+    f.extend_from_slice(&0x8100u16.to_be_bytes());
+    f.extend_from_slice(&(vid & 0x0fff).to_be_bytes());
+    let len = u16::try_from(l4.len()).unwrap_or(u16::MAX);
+    // Where the checksum of the transport header is.
+    let at = match k.proto {
+        PROTO_TCP => 16,
+        PROTO_UDP => 6,
+        _ => 2,
+    };
+    match (k.device, k.remote) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            f.extend_from_slice(&0x0800u16.to_be_bytes());
+            let mut ip = [0u8; 20];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(20 + len).to_be_bytes());
+            // Don't fragment.
+            ip[6] = 0x40;
+            ip[8] = ttl;
+            ip[9] = k.proto;
+            ip[12..16].copy_from_slice(&src.octets());
+            ip[16..20].copy_from_slice(&dst.octets());
+            let sum = checksum(&[&ip]);
+            ip[10..12].copy_from_slice(&sum.to_be_bytes());
+            if k.proto != PROTO_ICMP {
+                let mut pseudo = Vec::with_capacity(12);
+                pseudo.extend_from_slice(&src.octets());
+                pseudo.extend_from_slice(&dst.octets());
+                pseudo.extend_from_slice(&[0, k.proto]);
+                pseudo.extend_from_slice(&len.to_be_bytes());
+                let sum = transport(checksum(&[&pseudo, &l4]), k.proto);
+                l4[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+            } else {
+                let sum = checksum(&[&l4]);
+                l4[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+            }
+            f.extend_from_slice(&ip);
+        }
+        (src, dst) => {
+            let src = mapped(src);
+            let dst = mapped(dst);
+            f.extend_from_slice(&0x86ddu16.to_be_bytes());
+            let mut ip = [0u8; 40];
+            ip[0] = 0x60;
+            ip[4..6].copy_from_slice(&len.to_be_bytes());
+            ip[6] = k.proto;
+            ip[7] = ttl;
+            ip[8..24].copy_from_slice(&src.octets());
+            ip[24..40].copy_from_slice(&dst.octets());
+            let mut pseudo = Vec::with_capacity(40);
+            pseudo.extend_from_slice(&src.octets());
+            pseudo.extend_from_slice(&dst.octets());
+            pseudo.extend_from_slice(&u32::from(len).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, k.proto]);
+            let sum = transport(checksum(&[&pseudo, &l4]), k.proto);
+            l4[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+            f.extend_from_slice(&ip);
+        }
+    }
+    f.extend_from_slice(&l4);
+    f
+}
+
+/// The Internet checksum over the parts, in order.
+fn checksum(parts: &[&[u8]]) -> u16 {
+    let mut sum = 0u32;
+    let mut odd: Option<u8> = None;
+    for part in parts {
+        for &b in *part {
+            match odd.take() {
+                Some(hi) => sum += u32::from(u16::from_be_bytes([hi, b])),
+                None => odd = Some(b),
+            }
+        }
+    }
+    if let Some(hi) = odd {
+        sum += u32::from(u16::from_be_bytes([hi, 0]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// A UDP checksum of 0 is sent as 0xffff (0 means none).
+fn transport(sum: u16, proto: u8) -> u16 {
+    if proto == PROTO_UDP && sum == 0 {
+        0xffff
+    } else {
+        sum
+    }
+}
+
+/// What a test found out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// The firewall lets the connection out.
+    Passed,
+    /// It refused it: what it answered ("tcp reset", "icmp unreachable
+    /// 3/13", ...).
+    Refused(String),
+    /// No answer within `check_wait`: `check_silent` decides.
+    Unanswered,
+}
+
+/// The verdict of the answer to a test of `key`, sent in `mode`.
+///
+/// * time exceeded: the test got past the firewall (it ran out at the
+///   gateway after its rules: pf filters before it looks at the TTL; or
+///   behind it);
+/// * a TCP reset: where the test could not reach the destination (`firewall`,
+///   `behind`) the firewall sent it ("reject"); in `destination` mode the
+///   destination's closed port, unless the reset was not routed (a TTL of
+///   64, 128 or 255 as sent: the firewall on the segment itself);
+/// * ICMP unreachable: refused where the test could not reach the
+///   destination; in `destination` mode only administratively prohibited
+///   (IPv4 codes 9, 10, 13; ICMPv6 codes 1, 5, 6) or from the firewall
+///   itself (not routed); a port unreachable from the destination itself
+///   passed;
+/// * SYN-ACK, echo reply, UDP: the destination answered: passed;
+/// * anything else that quotes the test: it got somewhere: passed.
+pub fn verdict(mode: crate::config::CheckMode, key: &ProbeKey, answer: &ProbeAnswer) -> Verdict {
+    use crate::config::CheckMode;
+    let near = !matches!(mode, CheckMode::Destination);
+    let unrouted = matches!(answer.ttl, 64 | 128 | 255);
+    match answer.kind {
+        AnswerKind::TimeExceeded => Verdict::Passed,
+        AnswerKind::TcpReset if near || unrouted => Verdict::Refused("tcp reset".into()),
+        AnswerKind::Unreachable => {
+            let (name, prohibited) = if key.family == FAMILY_V4 {
+                ("icmp", matches!(answer.icmp_code, 9 | 10 | 13))
+            } else {
+                ("icmpv6", matches!(answer.icmp_code, 1 | 5 | 6))
+            };
+            let refused = near || prohibited || (answer.from != key.remote && unrouted);
+            if refused {
+                Verdict::Refused(format!(
+                    "{name} unreachable {}/{}",
+                    answer.icmp_type, answer.icmp_code
+                ))
+            } else {
+                Verdict::Passed
+            }
+        }
+        _ => Verdict::Passed,
+    }
+}
+
+/// The table of the check for the routers of the breakouts with it
+/// (`checked`: the router, how long a verdict holds in seconds): the sets
+/// of the verdicts, a block in them refuses (and renews itself), a new
+/// connection without a verdict is reported to the daemon. Applied with
+/// `nft -f`: written anew as a whole (the sets come empty).
+pub fn nft_script(checked: &[(String, u32)]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = writeln!(s, "table inet {TABLE}");
+    let _ = writeln!(s, "delete table inet {TABLE}");
+    let _ = writeln!(s, "table inet {TABLE} {{");
+    let names: Vec<String> = checked.iter().map(|(r, _)| format!("\"{r}\"")).collect();
+    let _ = writeln!(
+        s,
+        "  set checked {{ type ifname; elements = {{ {} }} }}",
+        names.join(", ")
+    );
+    for v in ["4", "6"] {
+        let addr = if v == "4" { "ipv4_addr" } else { "ipv6_addr" };
+        for (verdict, flags) in [("allow", "timeout"), ("block", "dynamic, timeout")] {
+            let _ = writeln!(
+                s,
+                "  set {verdict}{v} {{ type {addr} . inet_proto . {addr} . inet_service; flags {flags}; }}"
+            );
+            let _ = writeln!(
+                s,
+                "  set {verdict}{v}i {{ type {addr} . {addr}; flags {flags}; }}"
+            );
+        }
+    }
+    let _ = writeln!(s, "  chain forward {{");
+    let _ = writeln!(
+        s,
+        "    type filter hook forward priority filter - 5; policy accept;"
+    );
+    let _ = writeln!(s, "    iifname != @checked accept");
+    let ports = "meta l4proto . {d} daddr . th dport";
+    for (router, remember) in checked {
+        for (v, ip, icmp) in [("4", "ip", "icmp"), ("6", "ip6", "icmpv6")] {
+            let tuple = format!("{ip} saddr . {}", ports.replace("{d}", ip));
+            let pair = format!("{ip} saddr . {ip} daddr");
+            let _ = writeln!(
+                s,
+                "    iifname \"{router}\" meta l4proto {{ tcp, udp }} {tuple} @block{v} update @block{v} {{ {tuple} timeout {remember}s }} goto cut"
+            );
+            let _ = writeln!(
+                s,
+                "    iifname \"{router}\" meta l4proto {icmp} {pair} @block{v}i update @block{v}i {{ {pair} timeout {remember}s }} goto cut"
+            );
+        }
+    }
+    let _ = writeln!(s, "    ct state != new accept");
+    for (v, ip, icmp) in [("4", "ip", "icmp"), ("6", "ip6", "icmpv6")] {
+        let tuple = format!("{ip} saddr . {}", ports.replace("{d}", ip));
+        let _ = writeln!(
+            s,
+            "    meta l4proto {{ tcp, udp }} {tuple} @allow{v} accept"
+        );
+        let _ = writeln!(
+            s,
+            "    {icmp} type echo-request {ip} saddr . {ip} daddr @allow{v}i accept"
+        );
+        let _ = writeln!(
+            s,
+            "    meta nfproto {} meta l4proto {{ tcp, udp }} log group {NFLOG_GROUP} snaplen {NFLOG_SNAPLEN}",
+            if v == "4" { "ipv4" } else { "ipv6" }
+        );
+        let _ = writeln!(
+            s,
+            "    {icmp} type echo-request log group {NFLOG_GROUP} snaplen {NFLOG_SNAPLEN}"
+        );
+    }
+    let _ = writeln!(s, "  }}");
+    let _ = writeln!(s, "  chain cut {{");
+    let _ = writeln!(s, "    meta l4proto tcp reject with tcp reset");
+    let _ = writeln!(s, "    reject with icmpx admin-prohibited");
+    let _ = writeln!(s, "  }}");
+    let _ = writeln!(s, "}}");
+    s
+}
+
+/// Removes the table (also when there is none).
+pub fn delete_script() -> String {
+    format!("table inet {TABLE}\ndelete table inet {TABLE}\n")
+}
+
+/// Puts verdicts into the sets: `(key, allow, seconds)`.
+pub fn verdict_script(verdicts: &[(VerdictKey, bool, u32)]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for (key, allow, secs) in verdicts {
+        let _ = writeln!(
+            s,
+            "add element inet {TABLE} {} {{ {} timeout {secs}s }}",
+            key.set(*allow),
+            key.element()
+        );
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +889,175 @@ mod tests {
         };
         assert_eq!(ProbeAnswer::from_bytes(&answer.to_bytes()), Some(answer));
         assert_eq!(ProbeAnswer::from_bytes(&[0; 32]), None);
+    }
+
+    fn flow4(proto: u8) -> Flow {
+        Flow {
+            key: ProbeKey {
+                family: FAMILY_V4,
+                proto,
+                device_port: if proto == PROTO_ICMP { 77 } else { 40000 },
+                remote_port: if proto == PROTO_ICMP { 0 } else { 25 },
+                device: "10.44.0.3".parse().unwrap(),
+                remote: "203.0.113.1".parse().unwrap(),
+            },
+            seq: if proto == PROTO_ICMP { 3 } else { 0 },
+        }
+    }
+
+    #[test]
+    fn a_test_is_the_first_packet_again_without_payload() {
+        let dev = [2, 0, 0, 0, 0, 3];
+        let gw = [2, 0, 0, 0, 0, 1];
+        // TCP: tagged, TTL 1, a SYN, checksums that verify.
+        let f = probe_frame(&flow4(PROTO_TCP), dev, gw, 44, 1, 0x1234_5678);
+        assert_eq!(&f[0..12], &[2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 3]);
+        assert_eq!(&f[12..18], &[0x81, 0x00, 0, 44, 0x08, 0x00]);
+        let ip = &f[18..38];
+        assert_eq!(ip[8], 1);
+        assert_eq!(checksum(&[ip]), 0);
+        let tcp = &f[38..];
+        assert_eq!(tcp.len(), 20);
+        assert_eq!(tcp[13], TCP_SYN);
+        let mut pseudo = ip[12..20].to_vec();
+        pseudo.extend_from_slice(&[0, 6, 0, 20]);
+        assert_eq!(checksum(&[&pseudo, tcp]), 0);
+        // The parsed first packet of the device gives the same flow.
+        assert_eq!(parse_flow(&f[18..]), Ok(flow4(PROTO_TCP)));
+        // ICMP: identifier and sequence of the device's echo.
+        let f = probe_frame(&flow4(PROTO_ICMP), dev, gw, 44, 2, 0);
+        assert_eq!(f[18 + 8], 2);
+        assert_eq!(&f[38..46], &{
+            let mut e = [8, 0, 0, 0, 0, 77, 0, 3];
+            let sum = checksum(&[&e]);
+            e[2..4].copy_from_slice(&sum.to_be_bytes());
+            e
+        });
+        // IPv6 UDP: hop limit, checksum over the pseudo header.
+        let mut flow = flow4(PROTO_UDP);
+        flow.key.family = FAMILY_V6;
+        flow.key.device = "2001:db8:44::3".parse().unwrap();
+        flow.key.remote = "2001:db8:ffff::1".parse().unwrap();
+        let f = probe_frame(&flow, dev, gw, 44, 1, 0);
+        assert_eq!(&f[16..18], &[0x86, 0xdd]);
+        let ip = &f[18..58];
+        assert_eq!(ip[7], 1);
+        let udp = &f[58..];
+        let mut pseudo = ip[8..40].to_vec();
+        pseudo.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 17]);
+        assert_eq!(checksum(&[&pseudo, udp]), 0);
+        assert_eq!(parse_flow(&f[18..]), Ok(flow));
+    }
+
+    #[test]
+    fn verdicts_follow_where_the_test_ends() {
+        use crate::config::CheckMode::{Destination, Firewall};
+        let key = flow4(PROTO_TCP).key;
+        let answer = |kind, icmp_type, icmp_code, ttl, from: &str| ProbeAnswer {
+            at: 1,
+            kind,
+            icmp_type,
+            icmp_code,
+            ttl,
+            from: from.parse().unwrap(),
+        };
+        let fw = "10.44.0.1";
+        let dst = "203.0.113.1";
+        assert_eq!(
+            verdict(
+                Firewall,
+                &key,
+                &answer(AnswerKind::TimeExceeded, 11, 0, 64, fw)
+            ),
+            Verdict::Passed
+        );
+        assert_eq!(
+            verdict(Firewall, &key, &answer(AnswerKind::TcpReset, 0, 0, 64, dst)),
+            Verdict::Refused("tcp reset".into())
+        );
+        // At the destination: a routed reset is its closed port.
+        assert_eq!(
+            verdict(
+                Destination,
+                &key,
+                &answer(AnswerKind::TcpReset, 0, 0, 51, dst)
+            ),
+            Verdict::Passed
+        );
+        assert_eq!(
+            verdict(
+                Destination,
+                &key,
+                &answer(AnswerKind::TcpReset, 0, 0, 64, dst)
+            ),
+            Verdict::Refused("tcp reset".into())
+        );
+        assert_eq!(
+            verdict(
+                Destination,
+                &key,
+                &answer(AnswerKind::Unreachable, 3, 3, 52, dst)
+            ),
+            Verdict::Passed
+        );
+        assert_eq!(
+            verdict(
+                Destination,
+                &key,
+                &answer(AnswerKind::Unreachable, 3, 3, 64, fw)
+            ),
+            Verdict::Refused("icmp unreachable 3/3".into())
+        );
+        assert_eq!(
+            verdict(
+                Destination,
+                &key,
+                &answer(AnswerKind::Unreachable, 3, 13, 50, "198.51.100.1")
+            ),
+            Verdict::Refused("icmp unreachable 3/13".into())
+        );
+        assert_eq!(
+            verdict(
+                Firewall,
+                &key,
+                &answer(AnswerKind::Unreachable, 3, 3, 64, fw)
+            ),
+            Verdict::Refused("icmp unreachable 3/3".into())
+        );
+        assert_eq!(
+            verdict(
+                Destination,
+                &key,
+                &answer(AnswerKind::SynAck, 0, 0, 50, dst)
+            ),
+            Verdict::Passed
+        );
+    }
+
+    #[test]
+    fn the_table_reports_new_connections_and_cuts_blocked_ones() {
+        let script = nft_script(&[("wlbo44".into(), 60)]);
+        for needle in [
+            "table inet wanderlan-fwcheck {",
+            "set checked { type ifname; elements = { \"wlbo44\" } }",
+            "set block4 { type ipv4_addr . inet_proto . ipv4_addr . inet_service; flags dynamic, timeout; }",
+            "type filter hook forward priority filter - 5; policy accept;",
+            "iifname != @checked accept",
+            "iifname \"wlbo44\" meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @block4 update @block4 { ip saddr . meta l4proto . ip daddr . th dport timeout 60s } goto cut",
+            "ct state != new accept",
+            "meta nfproto ipv4 meta l4proto { tcp, udp } log group 22344 snaplen 128",
+            "icmpv6 type echo-request log group 22344 snaplen 128",
+            "meta l4proto tcp reject with tcp reset",
+        ] {
+            assert!(script.contains(needle), "{needle}\n{script}");
+        }
+        let key = flow4(PROTO_TCP).verdict_key();
+        assert_eq!(
+            verdict_script(&[(key, false, 60)]),
+            "add element inet wanderlan-fwcheck block4 { 10.44.0.3 . tcp . 203.0.113.1 . 25 timeout 60s }\n"
+        );
+        let key = flow4(PROTO_ICMP).verdict_key();
+        assert_eq!(key.set(true), "allow4i");
+        assert_eq!(key.element(), "10.44.0.3 . 203.0.113.1");
     }
 }
