@@ -2,14 +2,360 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.0] - 2026-12-10
+
+One TCP connection through an encrypted tunnel uses all four WireGuard
+lanes: the lane relay splits it at the box and carries it to the box at
+the other end as one MPTCP connection, with a subflow per lane. A tunnel
+gets four lanes by default where both ends run 1.3. A box with 1.2.127
+still keeps its tunnel and the sync with a box with 1.3 (on one lane,
+nothing split), but update every site of a network together to get the
+lanes and the relay. A restart or an update of wanderland resets the TCP
+connections the relay split.
+
+### A tunnel can be given WireGuard lanes
+
+- `[tunnels."<identity>"] lanes = 1` to `4` in `local.toml`, `wanderlan
+  settings lanes <site> <n>|default`, or "Lanes" in the form of the site
+  and under `b` in the peer details of the terminal UI: the WireGuard
+  lanes of the tunnel to that site, extra WireGuard devices (`wlgx1` to
+  `wlgx3`, local UDP ports 51825 to 51827), each its own UDP flow on the
+  path, for paths whose routers spread flows over links of their own.
+  Without the key a tunnel follows its other end, and set at neither end
+  it has four where both boxes run the lane relay (below), else one; `1`
+  is never more than one. The two ends offer their counts in the probes
+  and the tunnel gets as many as both can.
+- On the wire every lane goes to the one WireGuard port of the lane
+  server, from a source port of its own (at random, kept for 24 h in
+  `lanes.json`), marked in a reserved byte of the WireGuard header; the
+  server's uplinks hand it to its lane's device. No port forward and no
+  rule at the router for the lanes; a firewall on the box lets in the
+  lane devices as it does `wlgx` (`wlg*`).
+- New flows inside the tunnel are pinned to a lane that is up, the one
+  with the most room near the least round trip (what its pacer law says
+  it carries, less what it sent; a quarter of that on a path more than
+  2 ms longer than the best lane's), so small flows go to a short path;
+  a flow never changes its lane. A kernel that refuses the lanes'
+  programs (before 5.7) runs the tunnel on one lane, as does a box with
+  `rx-gro-list` on an interface.
+- What a lane decrypts goes to the tunnels inside where it comes in, as
+  what `wlgx` decrypts does: the guard of the inner port lets in the lane
+  devices too, each by its name, and they carry the inner address of
+  `wlgx`, so loose reverse path filtering lets it in. Only under strict
+  reverse path filtering (`rp_filter` 1) it goes through `wlgx` (a
+  redirect, which lets segments of a connection overtake each other more
+  often: on a real line 20 to 110 late ones in 8 s). A strict reverse
+  path check of the firewall itself (nftables `fib saddr . iif oif`,
+  iptables `-m rpfilter`) must exempt `wlg*` or be loose.
+- The lane server skips connection tracking for its WireGuard port also
+  where `skip_conntrack = "clients"` would not (a server whose peers are
+  servers), and for its lanes' ports where it is the lane server of every
+  tunnel with lanes: for a tracked packet the kernel's NAT drops the
+  socket the lane server's program chose, and the lane's handshakes went
+  to lane 0. A firewall on such a box lets the WireGuard port in by the
+  port, as at a server with clients. With `skip_conntrack = "off"` it
+  offers one lane, and says why.
+- The pacer runs a law per lane beside the tunnel's: each lane's path
+  gets its own window, edge and knee, the tunnel's law keeps the links
+  the lanes share; a connection takes the smaller room and the slower
+  pacing of the two. Losses on one lane are its path's, losses on all
+  busy lanes the shared link's; one law probes at a time. The status
+  shows a line per lane.
+- A lane of the lane client that gets no handshake within 60 s while
+  another lane of its tunnel does fails alone: it takes another port on
+  the wire and waits there, out of the steering (2 minutes, then 4, 8, 16
+  and every 30, a new port each time; what the lane server still sends
+  to the old port reaches the lane for a minute), and the other lanes
+  carry on. Only where no lane shakes hands are the tunnel's lanes off
+  for 30 minutes. A lane whose peer the lane server shook hands with
+  before the client gave it its endpoint counts that handshake (the
+  change keeps the session), as does one during the rest of the
+  reconcile that put the peer there.
+- `wanderlan status` (and `--json`: `lanes` in `wireguard`) and the
+  peer details show the offer, what the peer offers, the
+  agreement, why there are fewer lanes than set, and each lane.
+- A box that set `lanes` must take it back before a downgrade: older
+  versions refuse a `local.toml` with it.
+
+### One TCP connection of a device uses all lanes of an encrypted tunnel: the lane relay
+
+- A flow inside a tunnel stays on its lane, so one TCP connection got
+  the room of one lane. The lane relay, on by default, splits a device's
+  TCP connection through an encrypted tunnel at the two boxes: the box on
+  the device's side answers the device's SYN itself, carries the
+  connection as one MPTCP connection (a *leg*, one subflow per lane) to
+  the box at the other end, and that box opens the connection on to the
+  server with the device's address and port. The payload stays in the
+  kernel (`splice(2)` through a pipe of 1 MiB); the daemon reads and
+  writes only a header of 96 bytes and a reply of 8. On a real line (one
+  box on 1 Gbit/s, the other with about 100 Mbit/s up and 500-600 down,
+  30 ms) one CUBIC connection of iperf3 carried 241-250 Mbit/s up
+  through the relay where it got 72-141 unsplit over four lanes (ten
+  connections outside the tunnel: 317-374), and 86-89 down where it got
+  about 50; a ping beside it had 57-73 ms in the median and 80-116 at
+  the 90th percentile (33 idle). See [How it
+  works](docs/how-it-works.md#the-lane-relay).
+- **A device sees its connection open before the server answered.** A
+  closed port, or a host that does not answer, looks open at first and
+  then the connection is reset: a closed port as soon as the other box's
+  answer is back, a host that does not answer after about 10 s (the
+  other box tries that long). ICMP of the server's side does not come
+  back. A peer that refuses three splits in a row gets none for 30 s.
+- What is split: a new IPv4 TCP connection (a SYN without data, IP
+  options or a fragment, a TTL of 32 or more, without the TCP options
+  MD5, TCP-AO, MPTCP or a Fast Open cookie) that came in at a trunk port
+  and goes to a MAC behind an encrypted tunnel with lanes, while the peer
+  is ready (it answered with OK, a warm leg is there). IPv6, UDP, the
+  box's own TCP, what goes from tunnel to tunnel and every connection of a
+  tunnel with one lane pass as before.
+- `WANDERLAN_LANE_RELAY=0` in the daemon's environment (`systemctl edit
+  wanderland`, `Environment=WANDERLAN_LANE_RELAY=0`) turns it off;
+  nothing of it is made then. `WANDERLAN_LANE_RELAY_PORTS`, `_CC`,
+  `_SNDBUF`, `_RCVBUF`, `_NODELAY`, `_PIPE`, `_POOL` and `_QUEUE_MS`
+  change it for a diagnosis (`man wanderlan`, ENVIRONMENT).
+- **Four lanes by default where both ends run the relay.** The lane
+  offer in the probes carries a relay bit: a tunnel set at neither end
+  gets as many lanes as both can (four) where both boxes run the relay
+  on it, else one, as before. A box that shapes its tunnels (`shape`)
+  sends no relay bit (the relay's connections would pass by cake). Only
+  one network of a box relays: the first by name of those with encrypted
+  tunnels.
+- **A restart or an update of the daemon resets every split
+  connection** on both boxes, an SSH session through the tunnel
+  included. Every commit is published to the APT repository, so
+  unattended upgrades do it too.
+- It runs only on x86_64 with Linux 6.12 or later, `net.mptcp.enabled =
+  1` and the kernel's MPTCP path manager (not `mptcpd`'s), without
+  MPTCP endpoints of the box's own that announce (`signal`, `fullmesh`);
+  IPv4 TCP only. Where it does not run (a Raspberry Pi, a vendor or an
+  older kernel, a container without `CAP_SYS_ADMIN`), the log says why
+  once at info (`Lane relay: off on this box: …`), the status says it at
+  every encrypted tunnel, and the tunnels set at neither end keep one
+  lane.
+- The unit grants `CAP_SYS_ADMIN` for the first moment of the start: the
+  daemon makes the relay's network namespace with it in a thread of its
+  own and then drops it for good, before it reads a file (a daemon that
+  cannot drop it does not run; `NoNewPrivileges` keeps the programs it
+  starts from getting it back). The unit also allows the namespaces
+  `net` and `mnt` and the system call `mount`, raises `LimitNOFILE` to
+  8192:524288 (6 descriptors per split), loads `nft_reject_ipv4`,
+  `inet_diag`, `tcp_diag` and `mptcp_diag`, and may write
+  `/proc/sys/net/mptcp/add_addr_timeout`. See [Design
+  decisions](docs/design-decisions.md#cap-sys-admin).
+- **It changes MPTCP for the whole box** while a network has tunnels with
+  lanes: three signal endpoints of the path manager (the box's inner
+  address at TCP 51825 to 51827), which the kernel announces on every
+  MPTCP connection of the box, those of other programs too; the limits
+  raised to 6 subflows and 3 accepted announcements (never lowered); and
+  `net.mptcp.add_addr_timeout` at 1 s instead of 120 (a kernel drops an
+  announcement that comes while it handles another,
+  `MPTcpExtAddAddrDrop`, and that lane's subflow came two minutes late).
+  Besides: rules by TCP port (priorities 1090 to 1097, `proto 88`) into
+  a routing table per lane (`0x57470000` + the lane), chains in `ip
+  wanderlan`, veths `wlr<k>` and a namespace, pins below
+  `/sys/fs/bpf/wanderlan/relay`, and `relay.json` and
+  `relay-destinations.json` in `/var/lib/wanderlan` (kept over a reset).
+  All of it goes once no network has tunnels with lanes, at the stop, and
+  with `wanderland --cleanup`.
+- The legs go between the inner addresses inside WireGuard only: TCP
+  51824 over `wlgx`, a subflow per lane at 51825 to 51827 over `wlgx1` to
+  `wlgx3`, with BBR where the kernel has it, a send buffer of 4 MiB and a
+  receive buffer of 32 MiB (up to Linux 7.4 an MPTCP sender can send
+  past its peer's window, `MPTcpExtNoDSSInWindow`, and the connection
+  crawls), two warm legs per peer. Every lane table ends in
+  `unreachable 240.0.0.0/5` and the relay's chains drop what of these
+  ports would leave by another device.
+- **A cap on the legs' queue, off by default.** Uncapped, the legs send
+  from their whole send buffer, and a ping beside one split waits for the
+  queue their congestion control keeps at the narrowest point of the
+  path. `WANDERLAN_LANE_RELAY_QUEUE_MS` set to a number of milliseconds
+  (`10` for about 10 ms) caps the send buffers of a peer's busy legs once
+  a second at 3/2 of the rate they delivered times the round trip floor
+  of the lanes plus that queue. A second under the cap only ever raises
+  that rate (taken from such seconds, the cap lowered itself on a real
+  line from 250 Mbit/s to 10), a probe of half again the cap for a second
+  raises the cap where it holds the rate (a path whose packets wait a
+  varying time needs more than its lowest round trip), and where it still
+  does at its highest the legs send uncapped for five minutes. In an
+  emulation (100 Mbit/s, 28 ms, four lanes) a ping beside one connection
+  through the relay took 7 ms more instead of 38, at 82.9 Mbit/s instead
+  of 87.8. On a real line (a client of 1 Gbit/s, about 30 ms idle) the
+  cap at 10 ms gave 223 to 263 Mbit/s with the ping at 42 to 49 ms,
+  against 331 to 392 Mbit/s at 56 to 63 ms uncapped: a third of the rate
+  for 15 ms, so the default is no cap. A box near its
+  limit of descriptors lets new connections pass unsplit, and a failed
+  accept is logged once a minute at most.
+- **Upgrade: a firewall on the box** that lets in `wlgx` by its name must
+  let in `wlg*` too (the tunnels set at neither end now get lanes 1 to 3
+  where both boxes run the relay), and one that filters by port inside
+  the tunnel must let in TCP 51824 to 51827 at the inner address: without
+  51824 nothing is split, without the others the legs run on fewer lanes.
+- `wanderlan status` has a line `lane relay:` at every encrypted tunnel
+  (`on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the
+  peer, 1.2 MB from it; 2 warm legs`, with the legs' cap where one holds,
+  or `off (…)` with why) and a line
+  per lane with the subflows of the legs; the line `lanes:` says `lane
+  relay at both ends`, and why a tunnel has fewer than four lanes.
+  `--json`: `relay` (`RelayStatus`, with `cap_bytes`, `rate_bps` and
+  `rtt_floor_us` where the cap holds) at each peer, `relay`, `peer_relay`,
+  `relay_why` and `fewer` in `lanes`. The peer details of the terminal UI
+  have a row `Lane relay` below `Lanes`, and the lanes of a tunnel set at
+  neither end read `default` there, no longer "follow the other end".
+- `wanderlan kernel` has a line `Lane relay`: x86_64, Linux 6.12 or
+  later, MPTCP on with the kernel's path manager, network namespaces,
+  veth and nf_tables, and what the relay does without `inet_diag`,
+  `tcp_diag`, `mptcp_diag` (or `CONFIG_INET_DIAG_DESTROY`) and
+  `nft_reject_ipv4`. The support bundle holds `ip rule` (both families),
+  the MPTCP endpoints and limits, the relay's sockets (`ss -Mtni`) and
+  the kernel's MPTCP counters (`nstat`); [Troubleshooting](docs/troubleshooting.md#the-lane-relay)
+  says how to read them.
+
+### The pacer's law keeps a device's CUBIC below its losses, and a handful of segments moves nothing
+
+- The law starts from the last edge of the tunnel only where a law
+  measured it less than an hour ago (kept in `pacer.json` in the state
+  directory over a restart, with the time it was measured: each save had
+  stamped it anew, and no edge aged out; one of 4 segments or less, or
+  measured while the tunnel delivered less than a segment per 100 ms, is
+  none).
+- Where devices with CUBIC send, a second of the cruise in which
+  connections near their share of the window lose more than the budget
+  brings the window to just below where they lost (at most to 0.7 × it
+  per second, never below the last second's rate × the round trip) until
+  the next probe: a device's CUBIC that overflowed a smaller queue below
+  the window lost 2.4 % of a download on a WAN tunnel. And where the
+  window holds them for 10 s without a loss over the budget, the next
+  probe comes then, not at the doubled interval up to a minute away: a
+  start from an edge below the line held a download there for 12.7 s.
+- A handful of segments moves nothing: a loss counts as more than the
+  budget only where the segments it is a share of hold three of the
+  budget at least (those of the last second: 300 at 1 %), and the loss of
+  a single 100 ms is three segments at least; an edge, a lower bound, the
+  end of a start and a return from stepping aside need more than
+  4 segments in flight. A near-idle tunnel (keepalives, a connection that
+  retries into a dead host) got the edge 0.98 × 4 segments from one
+  segment sent again, kept it as its seed, and a tunnel in a LAN that had
+  stepped aside acted again at that window and capped the next transfer.
+- A subflow of MPTCP keeps the window its receiver sent: that window is
+  the MPTCP connection's, shared by all its subflows (RFC 8684), and the
+  share of one connection as the window of each subflow held a whole
+  MPTCP connection to about that share (a TCP connection relayed into 4
+  subflows got 21–34 Mbit/s where TCP alone got 115–150). The programs
+  tell one by an option of MPTCP in both halves of its handshake; it
+  still counts in the tunnel's in flight and its segments leave paced.
+- An experiment, off unless set: with
+  `WANDERLAN_ACK_HOLD=<target ms>,<window ms>` in the environment of the
+  daemon (kernel 6.5 on), the ACKs of a TCP connection out of a tunnel
+  are held through the daemon's ifb `wlhold` with fq to the time the data
+  they ack passed the box plus the target, for the first `window` ms of
+  the connection, so that a sender's slow start sees an even round trip
+  (see How it works). Data of the other side, a retransmission and a
+  segment late at the box end it; data never waits behind a held ACK,
+  nor does anything after data of the other side (its FIN too).
+  `wanderland --cleanup` removes an ifb named `wlhold`, so none stays
+  after a crash. Unset, the programs stay as they were, byte for byte.
+
+### The pacer's programs scale with the cores and never read a control half written
+
+- Every core that sent or received through a tunnel added to the same
+  counters (about ten atomic adds per frame on the same cache lines): on
+  8 cores at once a frame cost 5–8 times what it cost on one. The
+  counters are now one copy per core (the daemon adds them up), and the
+  cores share only the data in flight (one add per frame with new data
+  and per ACK of it) and the retransmissions since the generation: from
+  1 to 8 cores 1.0–1.1 times the cost of one, at 30–40 ns more for a
+  frame on one core (two lookups more).
+- The control of every tunnel was one entry of one map, and a program
+  could read the control of one tunnel while the daemon wrote that of
+  another into the same memory (the kernel reuses the element of an
+  update). Each tunnel's control is now a map of its own, and the daemon
+  waits after its writes of a tick until no program reads what it
+  replaced (`membarrier`; the service allows that system call).
+
+### The pacer runs a tunnel at its knee: the full rate, no standing queue
+
+- On lines with a deep FIFO (a cable modem's upload) the law cruised just
+  below the loss edge, the BDP plus the whole FIFO: on a real line of
+  100 Mbit/s and 18 ms, 50–69 ms of round trip under load, and the knee
+  test never held (it needed three passes 3 s apart, each judged on one
+  tick of a line that grants in bursts, and one fail blocked every later
+  test for a minute and more). The test now aims its step by the share of
+  the round trip that is queue, judges the mean rate of three ticks after
+  its first round trip against the five before, sets the knee after one
+  pass whose round trip fell with the queue, descends a step per second
+  from the new round trip, and a fail keeps later tests only above its
+  own window. In the law's model of that line: 19.8 ms (median; 95 % of
+  ticks under 21.1) instead of 55 ms, at the full rate.
+
+### The packets of a connection leave a tunnel from one source port
+
+- The program on the way out of every tunnel gives each frame the hash of
+  its flow (`hash` in its name in `wanderlan status`), before the kernel
+  puts the frame's VLAN tag into it. A VXLAN interface cannot send a tag
+  beside the frame, and once the kernel moved it in, the hash it computed
+  for the source port was one of the packet's length and TOS, not of its
+  flow: a connection's packets left from as many ports as it had sizes of
+  GSO packets (on a real line seven in 6 s), and all connections of the
+  box sent their packets of one size from the same port. Where the port
+  picks the path (the receive queue of the other box, a router's ECMP), a
+  connection's packets could take several and come in out of order. A
+  tunnel through NAT was not affected: its program set the hash already.
+
+### A path MTU measured while the peer stopped answering is void
+
+- After both boxes of a tunnel restarted at once (an update), one
+  measured the path to the other as 1223 bytes instead of 1500 (TCP MSS
+  1058) and kept it: the probes that went out while the peer's daemon
+  restarted were lost, and each lost size counted as too large. A lost
+  probe now counts against its size only where the peer answers a small
+  probe right after it; where it does not, the measurement is void, keeps
+  the last value (the MSS clamp stays) and is made again after 30 s. A
+  size the kernel refuses to send (above the interface towards the peer)
+  is no loss.
+- A path narrower than the box sends (a size above it left the box and
+  was lost on the way) is measured again after 30 s, then at twice the
+  pause each time up to `mtu_probe_interval`; a result at the interface
+  is measured every interval as before. The path is measured again at
+  once where the peer's daemon started again or the peer became reachable
+  again.
+
+### A network that comes back to an earlier content no longer splits the sync
+
+- After A, B, A (a site added and removed again, an option switched on
+  and off) the A at the end had the fingerprint of the A before B, and
+  the sync took the one for the other: a server took a newer network made
+  from B for one made from its own A and took it over without a merge,
+  the signed changes refused it at every site that had the removal, and
+  the network stayed split; the other way round a merge started from the
+  earlier A and brought the removed site back. A network in the ancestry
+  is now its fingerprint and the revision it came about at, so the A
+  after B is another network than the one before it; a newer network is
+  taken without a merge only where it was made from this very network,
+  and the base of a merge is the newest network both ancestries name
+  alike. A refusal for the signatures holds for the revision refused: the
+  same content at a later revision is fetched again.
+- A site keeps that ancestry over a restart (`ancestry` in the state
+  directory, with the fingerprint of the network it belongs to): after
+  an upgrade or a reboot the revisions were unknown, and the same split
+  came back.
+- A client's change is taken as it is only where the view it was made
+  from has the content of the uplink's current view, not where an older
+  view in its ancestry has it: after A, B, A at the uplink a change the
+  client made from B replaced the step back.
+- A client's change made after it undid one of its own (A, B, A at the
+  client, then more) is taken as it is where its uplink has the view it
+  undid, not merged from an older view with the same content: the merge
+  brought the undone change back, lost the newer one, and the client
+  refused its own changes until it fetched the result.
+
 ## [1.2.0] - 2026-12-05
 
 Over the internet without a VPN: the data of a tunnel goes through
 WireGuard in the kernel (new tunnels by default), the control traffic
 between the sites is always encrypted, and a join builds an encrypted
 connection from the invitation code first. Update every site of a network
-together: 1.2 talks to older versions no more. Every commit from here on
-is 1.2.x.
+together: 1.2 talks to older versions no more. Every commit on main
+after it was a version of its own, up to 1.2.127.
 
 ### Tunnels can be encrypted with WireGuard, each on its own
 
@@ -507,11 +853,8 @@ is 1.2.x.
   losses of its start had held it at about a quarter of the line until
   the old class's probe).
   The law starts with the first connection, from the last edge of the
-  tunnel where a law measured it less than an hour ago (kept in
-  `pacer.json` in the state directory over a restart, with the time it
-  was measured: each save had stamped it anew, and no edge aged out; one
-  of 4 segments or less, or measured while the tunnel delivered less than
-  a segment per 100 ms, is none), else from the last speed test with
+  tunnel where that is under an hour old (kept in `pacer.json` in the
+  state directory over a restart), else from the last speed test with
   the peer, else from 32 segments, doubled every round trip; where that
   loses, the edge is at least half the peak in flight of the tick that
   lost, and where only the box's own BBR sends half what was in flight at
@@ -528,25 +871,7 @@ is 1.2.x.
   where most ACKs come from connections at the edge it sets: at a small
   window ACKs that cover several segments (a receiver's GRO, a line that
   delivers in slots) kept the in flight measured at them below the test,
-  and no probe grew it. Where devices with CUBIC send, a second of the
-  cruise in which connections near their share of the window lose more
-  than the budget brings the window to just below where they lost (at
-  most to 0.7 × it per second, never below the last second's rate × the
-  round trip) until the next probe: a device's CUBIC that overflowed a
-  smaller queue below the window lost 2.4 % of a download on a WAN
-  tunnel. And where the window holds them for 10 s without a loss over
-  the budget, the next probe comes then, not at the doubled interval up
-  to a minute away: a start from an edge below the line held a download
-  there for 12.7 s.
-- A handful of segments moves nothing: a loss counts as more than the
-  budget only where the segments it is a share of hold three of the
-  budget at least (those of the last second: 300 at 1 %), and the loss of
-  a single 100 ms is three segments at least; an edge, a lower bound, the
-  end of a start and a return from stepping aside need more than
-  4 segments in flight. A near-idle tunnel (keepalives, a connection that
-  retries into a dead host) got the edge 0.98 × 4 segments from one
-  segment sent again, kept it as its seed, and a tunnel in a LAN that had
-  stepped aside acted again at that window and capped the next transfer.
+  and no probe grew it.
 - The loss budget steers: `auto` (1 %), `"0.1%"` to `"10%"`, or `off`:
   the tunnel is only measured. A tunnel in a LAN (the least round trip
   of its probes and its TCP under 2 ms) without loss over its budget and
@@ -580,296 +905,6 @@ is 1.2.x.
   until nothing waits in fq with a departure time (at most 1 s, the
   horizon of fq). The lease of 3 s stays: a daemon that hangs leaves no
   tunnel steered for longer.
-- A subflow of MPTCP keeps the window its receiver sent: that window is
-  the MPTCP connection's, shared by all its subflows (RFC 8684), and the
-  share of one connection as the window of each subflow held a whole
-  MPTCP connection to about that share (a TCP connection relayed into 4
-  subflows got 21–34 Mbit/s where TCP alone got 115–150). The programs
-  tell one by an option of MPTCP in both halves of its handshake; it
-  still counts in the tunnel's in flight and its segments leave paced.
-- An experiment, off unless set: with
-  `WANDERLAN_ACK_HOLD=<target ms>,<window ms>` in the environment of the
-  daemon (kernel 6.5 on), the ACKs of a TCP connection out of a tunnel
-  are held through the daemon's ifb `wlhold` with fq to the time the data
-  they ack passed the box plus the target, for the first `window` ms of
-  the connection, so that a sender's slow start sees an even round trip
-  (see How it works). Data of the other side, a retransmission and a
-  segment late at the box end it; data never waits behind a held ACK,
-  nor does anything after data of the other side (its FIN too).
-  `wanderland --cleanup` removes an ifb named `wlhold`, so none stays
-  after a crash. Unset, the programs stay as they were, byte for byte.
-
-### The packets of a connection leave a tunnel from one source port
-
-- The program on the way out of every tunnel gives each frame the hash of
-  its flow (`hash` in its name in `wanderlan status`), before the kernel
-  puts the frame's VLAN tag into it. A VXLAN interface cannot send a tag
-  beside the frame, and once the kernel moved it in, the hash it computed
-  for the source port was one of the packet's length and TOS, not of its
-  flow: a connection's packets left from as many ports as it had sizes of
-  GSO packets (on a real line seven in 6 s), and all connections of the
-  box sent their packets of one size from the same port. Where the port
-  picks the path (the receive queue of the other box, a router's ECMP), a
-  connection's packets could take several and come in out of order. A
-  tunnel through NAT was not affected: its program set the hash already.
-
-### The pacer's programs scale with the cores and never read a control half written
-
-- Every core that sent or received through a tunnel added to the same
-  counters (about ten atomic adds per frame on the same cache lines): on
-  8 cores at once a frame cost 5–8 times what it cost on one. The
-  counters are now one copy per core (the daemon adds them up), and the
-  cores share only the data in flight (one add per frame with new data
-  and per ACK of it) and the retransmissions since the generation: from
-  1 to 8 cores 1.0–1.1 times the cost of one, at 30–40 ns more for a
-  frame on one core (two lookups more).
-- The control of every tunnel was one entry of one map, and a program
-  could read the control of one tunnel while the daemon wrote that of
-  another into the same memory (the kernel reuses the element of an
-  update). Each tunnel's control is now a map of its own, and the daemon
-  waits after its writes of a tick until no program reads what it
-  replaced (`membarrier`; the service allows that system call).
-
-### The pacer runs a tunnel at its knee: the full rate, no standing queue
-
-- On lines with a deep FIFO (a cable modem's upload) the law cruised just
-  below the loss edge, the BDP plus the whole FIFO: on a real line of
-  100 Mbit/s and 18 ms, 50–69 ms of round trip under load, and the knee
-  test never held (it needed three passes 3 s apart, each judged on one
-  tick of a line that grants in bursts, and one fail blocked every later
-  test for a minute and more). The test now aims its step by the share of
-  the round trip that is queue, judges the mean rate of three ticks after
-  its first round trip against the five before, sets the knee after one
-  pass whose round trip fell with the queue, descends a step per second
-  from the new round trip, and a fail keeps later tests only above its
-  own window. In the law's model of that line: 19.8 ms (median; 95 % of
-  ticks under 21.1) instead of 55 ms, at the full rate.
-
-### A tunnel can be given WireGuard lanes
-
-- `[tunnels."<identity>"] lanes = 1` to `4` in `local.toml`, `wanderlan
-  settings lanes <site> <n>|default`, or "Lanes" in the form of the site
-  and under `b` in the peer details of the terminal UI: the WireGuard
-  lanes of the tunnel to that site, extra WireGuard devices (`wlgx1` to
-  `wlgx3`, local UDP ports 51825 to 51827), each its own UDP flow on the
-  path, for paths whose routers spread flows over links of their own.
-  Without the key a tunnel follows its other end, and set at neither end
-  it has four where both boxes run the lane relay (below), else one; `1`
-  is never more than one. The two ends offer their counts in the probes
-  and the tunnel gets as many as both can.
-- On the wire every lane goes to the one WireGuard port of the lane
-  server, from a source port of its own (at random, kept for 24 h in
-  `lanes.json`), marked in a reserved byte of the WireGuard header; the
-  server's uplinks hand it to its lane's device. No port forward and no
-  rule at the router for the lanes; a firewall on the box lets in the
-  lane devices as it does `wlgx` (`wlg*`).
-- New flows inside the tunnel are pinned to a lane that is up, the one
-  with the most room near the least round trip (what its pacer law says
-  it carries, less what it sent; a quarter of that on a path more than
-  2 ms longer than the best lane's), so small flows go to a short path;
-  a flow never changes its lane. A kernel that refuses the lanes'
-  programs (before 5.7) runs the tunnel on one lane, as does a box with
-  `rx-gro-list` on an interface.
-- What a lane decrypts goes to the tunnels inside where it comes in, as
-  what `wlgx` decrypts does: the guard of the inner port lets in the lane
-  devices too, each by its name, and they carry the inner address of
-  `wlgx`, so loose reverse path filtering lets it in. Only under strict
-  reverse path filtering (`rp_filter` 1) it goes through `wlgx` (a
-  redirect, which lets segments of a connection overtake each other more
-  often: on a real line 20 to 110 late ones in 8 s). A strict reverse
-  path check of the firewall itself (nftables `fib saddr . iif oif`,
-  iptables `-m rpfilter`) must exempt `wlg*` or be loose.
-- The lane server skips connection tracking for its WireGuard port also
-  where `skip_conntrack = "clients"` would not (a server whose peers are
-  servers), and for its lanes' ports where it is the lane server of every
-  tunnel with lanes: for a tracked packet the kernel's NAT drops the
-  socket the lane server's program chose, and the lane's handshakes went
-  to lane 0. A firewall on such a box lets the WireGuard port in by the
-  port, as at a server with clients. With `skip_conntrack = "off"` it
-  offers one lane, and says why.
-- The pacer runs a law per lane beside the tunnel's: each lane's path
-  gets its own window, edge and knee, the tunnel's law keeps the links
-  the lanes share; a connection takes the smaller room and the slower
-  pacing of the two. Losses on one lane are its path's, losses on all
-  busy lanes the shared link's; one law probes at a time. The status
-  shows a line per lane.
-- A lane of the lane client that gets no handshake within 60 s while
-  another lane of its tunnel does fails alone: it takes another port on
-  the wire and waits there, out of the steering (2 minutes, then 4, 8, 16
-  and every 30, a new port each time; what the lane server still sends
-  to the old port reaches the lane for a minute), and the other lanes
-  carry on. Only where no lane shakes hands are the tunnel's lanes off
-  for 30 minutes. A lane whose peer the lane server shook hands with
-  before the client gave it its endpoint counts that handshake (the
-  change keeps the session), as does one during the rest of the
-  reconcile that put the peer there.
-- `wanderlan status` (and `--json`: `lanes` in `wireguard`) and the
-  peer details show the offer, what the peer offers, the
-  agreement, why there are fewer lanes than set, and each lane.
-- A box that set `lanes` must take it back before a downgrade: older
-  versions refuse a `local.toml` with it.
-
-### One TCP connection of a device uses all lanes of an encrypted tunnel: the lane relay
-
-- A flow inside a tunnel stays on its lane, so one TCP connection got
-  the room of one lane. The lane relay, on by default, splits a device's
-  TCP connection through an encrypted tunnel at the two boxes: the box on
-  the device's side answers the device's SYN itself, carries the
-  connection as one MPTCP connection (a *leg*, one subflow per lane) to
-  the box at the other end, and that box opens the connection on to the
-  server with the device's address and port. The payload stays in the
-  kernel (`splice(2)` through a pipe of 1 MiB); the daemon reads and
-  writes only a header of 96 bytes and a reply of 8. On a real line (one
-  box on 1 Gbit/s, the other with about 100 Mbit/s up and 500-600 down,
-  30 ms) one CUBIC connection of iperf3 carried 241-250 Mbit/s up
-  through the relay where it got 72-141 unsplit over four lanes (ten
-  connections outside the tunnel: 317-374), and 86-89 down where it got
-  about 50; a ping beside it had 57-73 ms in the median and 80-116 at
-  the 90th percentile (33 idle). See [How it
-  works](docs/how-it-works.md#the-lane-relay).
-- **A device sees its connection open before the server answered.** A
-  closed port, or a host that does not answer, looks open at first and
-  then the connection is reset: a closed port as soon as the other box's
-  answer is back, a host that does not answer after about 10 s (the
-  other box tries that long). ICMP of the server's side does not come
-  back. A peer that refuses three splits in a row gets none for 30 s.
-- What is split: a new IPv4 TCP connection (a SYN without data, IP
-  options or a fragment, a TTL of 32 or more, without the TCP options
-  MD5, TCP-AO, MPTCP or a Fast Open cookie) that came in at a trunk port
-  and goes to a MAC behind an encrypted tunnel with lanes, while the peer
-  is ready (it answered with OK, a warm leg is there). IPv6, UDP, the
-  box's own TCP, what goes from tunnel to tunnel and every connection of a
-  tunnel with one lane pass as before.
-- `WANDERLAN_LANE_RELAY=0` in the daemon's environment (`systemctl edit
-  wanderland`, `Environment=WANDERLAN_LANE_RELAY=0`) turns it off;
-  nothing of it is made then. `WANDERLAN_LANE_RELAY_PORTS`, `_CC`,
-  `_SNDBUF`, `_RCVBUF`, `_NODELAY`, `_PIPE`, `_POOL` and `_QUEUE_MS`
-  change it for a diagnosis (`man wanderlan`, ENVIRONMENT).
-- **Four lanes by default where both ends run the relay.** The lane
-  offer in the probes carries a relay bit: a tunnel set at neither end
-  gets as many lanes as both can (four) where both boxes run the relay
-  on it, else one, as before. A box that shapes its tunnels (`shape`)
-  sends no relay bit (the relay's connections would pass by cake). Only
-  one network of a box relays: the first by name of those with encrypted
-  tunnels.
-- **A restart or an update of the daemon resets every split
-  connection** on both boxes, an SSH session through the tunnel
-  included. Every commit is published to the APT repository, so
-  unattended upgrades do it too.
-- It runs only on x86_64 with Linux 6.12 or later, `net.mptcp.enabled =
-  1` and the kernel's MPTCP path manager (not `mptcpd`'s), without
-  MPTCP endpoints of the box's own that announce (`signal`, `fullmesh`);
-  IPv4 TCP only. Where it does not run (a Raspberry Pi, a vendor or an
-  older kernel, a container without `CAP_SYS_ADMIN`), the log says why
-  once at info (`Lane relay: off on this box: …`), the status says it at
-  every encrypted tunnel, and the tunnels set at neither end keep one
-  lane.
-- The unit grants `CAP_SYS_ADMIN` for the first moment of the start: the
-  daemon makes the relay's network namespace with it in a thread of its
-  own and then drops it for good, before it reads a file (a daemon that
-  cannot drop it does not run; `NoNewPrivileges` keeps the programs it
-  starts from getting it back). The unit also allows the namespaces
-  `net` and `mnt` and the system call `mount`, raises `LimitNOFILE` to
-  8192:524288 (6 descriptors per split), loads `nft_reject_ipv4`,
-  `inet_diag`, `tcp_diag` and `mptcp_diag`, and may write
-  `/proc/sys/net/mptcp/add_addr_timeout`. See [Design
-  decisions](docs/design-decisions.md#cap-sys-admin).
-- **It changes MPTCP for the whole box** while a network has tunnels with
-  lanes: three signal endpoints of the path manager (the box's inner
-  address at TCP 51825 to 51827), which the kernel announces on every
-  MPTCP connection of the box, those of other programs too; the limits
-  raised to 6 subflows and 3 accepted announcements (never lowered); and
-  `net.mptcp.add_addr_timeout` at 1 s instead of 120 (a kernel drops an
-  announcement that comes while it handles another,
-  `MPTcpExtAddAddrDrop`, and that lane's subflow came two minutes late).
-  Besides: rules by TCP port (priorities 1090 to 1097, `proto 88`) into
-  a routing table per lane (`0x57470000` + the lane), chains in `ip
-  wanderlan`, veths `wlr<k>` and a namespace, pins below
-  `/sys/fs/bpf/wanderlan/relay`, and `relay.json` and
-  `relay-destinations.json` in `/var/lib/wanderlan` (kept over a reset).
-  All of it goes once no network has tunnels with lanes, at the stop, and
-  with `wanderland --cleanup`.
-- The legs go between the inner addresses inside WireGuard only: TCP
-  51824 over `wlgx`, a subflow per lane at 51825 to 51827 over `wlgx1` to
-  `wlgx3`, with BBR where the kernel has it, a send buffer of 4 MiB and a
-  receive buffer of 32 MiB (up to Linux 7.4 an MPTCP sender can send
-  past its peer's window, `MPTcpExtNoDSSInWindow`, and the connection
-  crawls), two warm legs per peer. Every lane table ends in
-  `unreachable 240.0.0.0/5` and the relay's chains drop what of these
-  ports would leave by another device.
-- **A cap on the legs' queue, off by default.** Uncapped, the legs send
-  from their whole send buffer, and a ping beside one split waits for the
-  queue their congestion control keeps at the narrowest point of the
-  path. `WANDERLAN_LANE_RELAY_QUEUE_MS` set to a number of milliseconds
-  (`10` for about 10 ms) caps the send buffers of a peer's busy legs once
-  a second at 3/2 of the rate they delivered times the round trip floor
-  of the lanes plus that queue. A second under the cap only ever raises
-  that rate (taken from such seconds, the cap lowered itself on a real
-  line from 250 Mbit/s to 10), a probe of half again the cap for a second
-  raises the cap where it holds the rate (a path whose packets wait a
-  varying time needs more than its lowest round trip), and where it still
-  does at its highest the legs send uncapped for five minutes. In an
-  emulation (100 Mbit/s, 28 ms, four lanes) a ping beside one connection
-  through the relay took 7 ms more instead of 38, at 82.9 Mbit/s instead
-  of 87.8. On a real line (a client of 1 Gbit/s, about 30 ms idle) the
-  cap at 10 ms gave 223 to 263 Mbit/s with the ping at 42 to 49 ms,
-  against 331 to 392 Mbit/s at 56 to 63 ms uncapped: a third of the rate
-  for 15 ms, so the default is no cap. A box near its
-  limit of descriptors lets new connections pass unsplit, and a failed
-  accept is logged once a minute at most.
-- **Upgrade: a firewall on the box** that lets in `wlgx` by its name must
-  let in `wlg*` too (the tunnels set at neither end now get lanes 1 to 3
-  where both boxes run the relay), and one that filters by port inside
-  the tunnel must let in TCP 51824 to 51827 at the inner address: without
-  51824 nothing is split, without the others the legs run on fewer lanes.
-- `wanderlan status` has a line `lane relay:` at every encrypted tunnel
-  (`on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the
-  peer, 1.2 MB from it; 2 warm legs`, with the legs' cap where one holds,
-  or `off (…)` with why) and a line
-  per lane with the subflows of the legs; the line `lanes:` says `lane
-  relay at both ends`, and why a tunnel has fewer than four lanes.
-  `--json`: `relay` (`RelayStatus`, with `cap_bytes`, `rate_bps` and
-  `rtt_floor_us` where the cap holds) at each peer, `relay`, `peer_relay`,
-  `relay_why` and `fewer` in `lanes`. The peer details of the terminal UI
-  have a row `Lane relay` below `Lanes`, and the lanes of a tunnel set at
-  neither end read `default` there, no longer "follow the other end".
-- `wanderlan kernel` has a line `Lane relay`: x86_64, Linux 6.12 or
-  later, MPTCP on with the kernel's path manager, network namespaces,
-  veth and nf_tables, and what the relay does without `inet_diag`,
-  `tcp_diag`, `mptcp_diag` (or `CONFIG_INET_DIAG_DESTROY`) and
-  `nft_reject_ipv4`. The support bundle holds `ip rule` (both families),
-  the MPTCP endpoints and limits, the relay's sockets (`ss -Mtni`) and
-  the kernel's MPTCP counters (`nstat`); [Troubleshooting](docs/troubleshooting.md#the-lane-relay)
-  says how to read them.
-
-### A network that comes back to an earlier content no longer splits the sync
-
-- After A, B, A (a site added and removed again, an option switched on
-  and off) the A at the end had the fingerprint of the A before B, and
-  the sync took the one for the other: a server took a newer network made
-  from B for one made from its own A and took it over without a merge,
-  the signed changes refused it at every site that had the removal, and
-  the network stayed split; the other way round a merge started from the
-  earlier A and brought the removed site back. A network in the ancestry
-  is now its fingerprint and the revision it came about at, so the A
-  after B is another network than the one before it; a newer network is
-  taken without a merge only where it was made from this very network,
-  and the base of a merge is the newest network both ancestries name
-  alike. A refusal for the signatures holds for the revision refused: the
-  same content at a later revision is fetched again.
-- A site keeps that ancestry over a restart (`ancestry` in the state
-  directory, with the fingerprint of the network it belongs to): after
-  an upgrade or a reboot the revisions were unknown, and the same split
-  came back.
-- A client's change is taken as it is only where the view it was made
-  from has the content of the uplink's current view, not where an older
-  view in its ancestry has it: after A, B, A at the uplink a change the
-  client made from B replaced the step back.
-- A client's change made after it undid one of its own (A, B, A at the
-  client, then more) is taken as it is where its uplink has the view it
-  undid, not merged from an older view with the same content: the merge
-  brought the undone change back, lost the newer one, and the client
-  refused its own changes until it fetched the result.
 
 ## [1.1.0] - 2026-11-30
 

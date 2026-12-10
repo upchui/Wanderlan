@@ -159,9 +159,11 @@
   runs another version of wanderlan, as its probes say ("an older
   version": its probes say none). The release counts, not the commit:
   `1.1.42 (c463aa1)` and `1.1.42 (0f3e5d1)` are the same version. Sites of
-  one release line (1.2.x) work together all the same, 1.1 and 1.2 do not
-  (see above); update every site to the same version. `wanderlan join`
-  says the same of the site that let it join.
+  one release line (1.3.x) work together all the same; a site of 1.2.127
+  keeps its tunnel and the sync with one of 1.3, but on one lane and with
+  nothing split by the lane relay; 1.1 and 1.2 do not work together (see
+  above). Update every site to the same version. `wanderlan join` says the
+  same of the site that let it join.
 * **"waiting for client … to connect"** on a server (a plain tunnel; an
   encrypted one waits for its [handshake](#no-handshake)): no keepalive of the
   client arrived yet; UDP to the tunnel port (51822) must pass from the
