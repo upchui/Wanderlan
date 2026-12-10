@@ -1396,24 +1396,23 @@ mod tests {
             let came = arrive(&sock, 1);
             assert_eq!(came.len(), 1, "the first stamped frame");
             assert_eq!((came[0].1, came[0].2), (PLAIN, 101));
-            // The path (ms): the tunnel's offset, the time that frame took
-            // from its stamp through the tunnel to the receive (one clock):
-            // on the host µs, in an emulated kernel (QEMU) ms, and more
-            // after the tests before this one.
-            let path = {
-                let w = kernel_maps().unwrap().window(b, ia).unwrap();
-                let w = w.expect("the window of the tunnel");
-                let off = if earlier(w.prev, w.cur) {
-                    w.prev
-                } else {
-                    w.cur
-                };
-                if earlier(off, 0) {
-                    0.0
-                } else {
-                    f64::from(off) * f64::from(1u32 << TICK_SHIFT) / 1e6
-                }
-            };
+            // The path (ms): the longest of three unstamped frames (which
+            // the program lets pass untouched) from their sending through
+            // the tunnel to the socket, timed here: on the host µs, in an
+            // emulated kernel (QEMU) ms, and more after the tests before
+            // this one. (Not the tunnel's offset: that is the program's,
+            // under test, and a d too large would widen the bounds below
+            // by as much for each frame.)
+            let path = (102..105)
+                .map(|id| {
+                    let sent = Instant::now();
+                    send(&out, &f(PLAIN, id));
+                    let came = arrive(&sock, 1);
+                    assert_eq!(came.len(), 1, "the unstamped frame {id}");
+                    assert_eq!((came[0].1, came[0].2), (PLAIN, id));
+                    came[0].0.duration_since(sent).as_secs_f64() * 1e3
+                })
+                .fold(0.0, f64::max);
 
             // The stamps of these from one tick: taken frame by frame, they
             // would be as far apart as building the frames takes, in an
