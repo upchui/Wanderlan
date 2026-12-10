@@ -383,7 +383,7 @@ connections the relay split.
 
 ### The terminal UI shows what the firewalls must let in
 
-- `F`, from every view (since 1.3.1): the ports this box listens at, by
+- `F`, from every view (since 1.3.2): the ports this box listens at, by
   what they carry (control UDP and TCP 51821, the WireGuard 51823 of the
   encrypted tunnels with all their lanes, the VXLAN 51822 of the plain
   ones), each with the peers that come to it and `✓` where their probes
