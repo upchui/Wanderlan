@@ -270,10 +270,11 @@ table ip pf {
   }
 }
 NFT"
-# The internet takes TCP 8080 to 8082 and UDP 8084 and notes what comes.
+# The internet takes TCP 8080 to 8082 and UDP 8084 and notes what comes
+# (UDP at 203.0.113.1: nc answers from the address it is bound to).
 # talk <port> <seconds>: c-site3 sends a line, another after <seconds>.
 x router "for p in 8080 8081 8082; do (timeout 120 nc -lk \$p >/tmp/got\$p.txt) >/dev/null 2>&1 & done
-          (timeout 120 nc -lu 8084 >/tmp/got8084.txt) >/dev/null 2>&1 & sleep 1"
+          (timeout 120 nc -lu 203.0.113.1 8084 >/tmp/got8084.txt) >/dev/null 2>&1 & sleep 1"
 talk() { x c-site3 "{ echo one; sleep $2; echo two; } | timeout $(($2 + 4)) nc -N 203.0.113.1 $1" >/dev/null 2>&1 || true; }
 got() { x router "grep -q $2 /tmp/got$1.txt"; }
 check "the breakout check for VLAN 44 of site3" \
@@ -300,10 +301,10 @@ check "a UDP stream is checked once and passes (checked $before, then $after)" \
 check "the breakout check off" x site3 "wanderlan breakout site3 44 on --check off --confirm"
 wait_for 30 "site3 checks nothing any more" x site3 "! nft list table inet wanderlan-fwcheck 2>/dev/null"
 # (The listener of 8081 still waits for the end of the connection cut.)
-x router "pkill -f 'nc -lk 8081'; (timeout 60 nc -lk 8081 >/tmp/got8081.txt) >/dev/null 2>&1 & sleep 1"
+x router "pkill -x nc; (timeout 60 nc -lk 8081 >/tmp/got8081.txt) >/dev/null 2>&1 & sleep 1"
 talk 8081 1
 check "without the check TCP 8081 is not cut" got 8081 two
-x router "pkill -f 'nc -lk 808'; pkill -f 'nc -lu 8084'" || true
+x router "pkill -x nc" || true
 x c-site2 "nft delete table ip pf; ip route del 203.0.113.0/24" || true
 
 begin "Local breakout: exceptions and a second uplink"
