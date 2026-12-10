@@ -1113,10 +1113,12 @@ mod tests {
                 // stamp to the program than the first (its d the offset):
                 // at most the longer of the two, `longest` (on the host
                 // µs; in an emulated kernel, QEMU, tenths of a ms). (The
-                // exact check is the one in ticks above; a hold of D, of
-                // none or of far longer is ms off here all the same: the
-                // runs must be shorter than the 3 ms between D and D less
-                // 3 ms.)
+                // exact check of the hold is the one in ticks above, which
+                // alone tells a hold of D from one of D less 3 ms; this one
+                // checks the clock. With runs under the 3 ms between the
+                // two a hold of none or of far longer is ms off here all
+                // the same; one of D only with runs under half of them, but
+                // a run in an emulated kernel may take that long.)
                 let slack = longest.get() + 100_000;
                 let three = u64::from((3 * MS) << TICK_SHIFT);
                 assert!(slack < three, "{access:?}: runs of {slack} ns");
