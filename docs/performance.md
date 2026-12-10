@@ -628,18 +628,19 @@ and carries it between them as one MPTCP connection with a subflow per
 lane, so one connection uses all lanes. UDP (and so QUIC) and IPv6 are
 not split: each of their flows stays in one lane. On a real line one
 TCP connection through an encrypted tunnel with the relay carried
-281-392 Mbit/s up where ten connections outside the tunnel got 237-374,
-and about 90 Mbit/s down, from an uplink of 100 Mbit/s at the other end.
-A ping beside it rose from about 30 ms idle to 56-64 ms in the median:
-the relay's connections between the boxes (its legs) send uncapped by
-default, from a send buffer of 4 MiB into a receive buffer of 32 MiB,
-and their congestion control keeps a queue at the narrowest point of the
-path as any bulk TCP does; `relay_queue = "10ms"` of the tunnel in
-`local.toml` (`wanderlan settings relay-queue <site> 10ms`, `l` in the
-peer details of the terminal UI; at both ends for both ways) caps it at
-about 10 ms, at a cost in rate: 223-263 Mbit/s with the ping at 42-49 ms
-on that line (the legs' cap in [The lane
-relay](how-it-works.md#the-lane-relay)); `off` keeps the most rate. In a VM with one queue per
+223-263 Mbit/s up by default, a ping beside it at 42-49 ms in the median
+(about 30 ms idle), where ten connections outside the tunnel got
+237-374, and about 90 Mbit/s down, from an uplink of 100 Mbit/s at the
+other end. By default the relay's connections between the boxes (its
+legs) keep about 10 ms of queue at the narrowest point of the path
+(latency first; the legs' cap in [The lane
+relay](how-it-works.md#the-lane-relay)). Uncapped they send from a send
+buffer of 4 MiB into a receive buffer of 32 MiB, and their congestion
+control keeps a queue there as any bulk TCP does: 281-392 Mbit/s on that
+line, the ping at 56-64 ms. `relay_queue = "off"` of the tunnel in
+`local.toml` (`wanderlan settings relay-queue <site> off`, `l` in the
+peer details of the terminal UI; at both ends for both ways) gives a
+tunnel that rate (throughput first). In a VM with one queue per
 network device lanes add workers, not queues: all lanes arrive on the
 one receive queue of the receiving site, which carries the return trip
 too. As an upper bound there, plain WireGuard between the boxes

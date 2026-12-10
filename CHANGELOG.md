@@ -182,13 +182,14 @@ connections the relay split.
   crawls), two warm legs per peer. Every lane table ends in
   `unreachable 240.0.0.0/5` and the relay's chains drop what of these
   ports would leave by another device.
-- **A cap on the legs' queue, off by default.** Uncapped, the legs send
-  from their whole send buffer, and a ping beside one split waits for the
-  queue their congestion control keeps at the narrowest point of the
-  path. `WANDERLAN_LANE_RELAY_QUEUE_MS` set to a number of milliseconds
-  (`10` for about 10 ms) caps the send buffers of a peer's busy legs once
-  a second at 3/2 of the rate they delivered times the round trip floor
-  of the lanes plus that queue. A second under the cap only ever raises
+- **The legs keep about 10 ms of queue at the narrowest point of the
+  path by default** (since 1.3.2; 1.3.0 and 1.3.1 sent uncapped by
+  default). Uncapped, the legs send from their whole send buffer, and a
+  ping beside one split waits for the queue their congestion control
+  keeps there. The cap (`WANDERLAN_LANE_RELAY_QUEUE_MS`, default 10 ms;
+  `0` no cap) limits the send buffers of a peer's busy legs once a
+  second to 3/2 of the rate they delivered times the round trip floor of
+  the lanes plus that queue. A second under the cap only ever raises
   that rate (taken from such seconds, the cap lowered itself on a real
   line from 250 Mbit/s to 10), a probe of half again the cap for a second
   raises the cap where it holds the rate (a path whose packets wait a
@@ -199,7 +200,10 @@ connections the relay split.
   of 87.8. On a real line (a client of 1 Gbit/s, about 30 ms idle) the
   cap at 10 ms gave 223 to 263 Mbit/s with the ping at 42 to 49 ms,
   against 331 to 392 Mbit/s at 56 to 63 ms uncapped: a third of the rate
-  for 15 ms, so the default is no cap. A box near its
+  for 15 ms of round trip. The default keeps the round trip (latency
+  first); a box that wants the rate of 1.3.1 back sets `relay_queue =
+  "off"` for its tunnels (below) or `WANDERLAN_LANE_RELAY_QUEUE_MS=0` for
+  all of them. A box near its
   limit of descriptors lets new connections pass unsplit, takes those
   already in the queue once descriptors are free (it tries every 100 ms),
   and logs a failed accept once a minute at most.
@@ -211,12 +215,14 @@ connections the relay split.
   uncapped (the most rate), `"10ms"` (1 to 1000 ms) they keep about that
   much queue (a short round trip beside a transfer, at a cost in rate),
   `"auto"` (the default, never written) the box's
-  `WANDERLAN_LANE_RELAY_QUEUE_MS`, else no cap. It caps what the box
-  sends, so set it at both ends for both ways; a change holds at once,
-  for the splits that run too. `wanderlan status` says at `lane relay:`
-  which holds (`throughput first (legs not capped)`, `latency first (10
-  ms of queue, set here)`; `--json`: `queue_ms` and `queue_set` in
-  `relay`). Older versions refuse a `local.toml` with `relay_queue`: set
+  `WANDERLAN_LANE_RELAY_QUEUE_MS`, else 10 ms: capped by default. It
+  caps what the box sends, so set it at both ends for both ways; a change
+  holds at once, for the splits that run too. `wanderlan status` says at
+  `lane relay:` which holds and where it comes from (`latency first (10
+  ms of queue, the default)`, `throughput first (legs not capped, set
+  here)`, `… the box's default` for the variable; `--json`: `queue_ms`,
+  `queue_set` and `queue_env` in `relay`). Older versions refuse a
+  `local.toml` with `relay_queue`: set
   it back to `auto` before a downgrade.
 - **Upgrade: a firewall on the box** that lets in `wlgx` by its name must
   let in `wlg*` too (the tunnels set at neither end now get lanes 1 to 3

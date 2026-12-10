@@ -612,8 +612,8 @@ pub fn show_loss_budgets(network: &Network, local: &Local) -> String {
 /// to `site` (a name or an identity): `value` is `off` (no cap, throughput
 /// first), milliseconds from 1 to [`crate::relay::QUEUE_MAX_MS`] (`10ms`,
 /// `10`: latency first), or `auto` or `default` (the box's
-/// [`crate::relay::QUEUE_ENV`], else no cap). Returns what changed, in a
-/// sentence.
+/// [`crate::relay::QUEUE_ENV`], else [`crate::relay::QUEUE_DEFAULT_MS`]).
+/// Returns what changed, in a sentence.
 pub fn apply_relay_queue(
     network: &Network,
     local: &mut Local,
@@ -640,8 +640,9 @@ pub fn apply_relay_queue(
     Ok(match (queue, tunnel) {
         (RelayQueue::Auto, false) => format!("The relay queue of the tunnel to {label} is removed"),
         (RelayQueue::Auto, true) => format!(
-            "The relay queue of the tunnel to {label} is the box's default again ({}, else no cap)",
-            crate::relay::QUEUE_ENV
+            "The relay queue of the tunnel to {label} is the box's default again ({}, else {} ms: latency first)",
+            crate::relay::QUEUE_ENV,
+            crate::relay::QUEUE_DEFAULT_MS
         ),
         (RelayQueue::Off, _) => format!(
             "The relay queue of the tunnel to {label} is off: the lane relay sends to it uncapped (throughput first)"
@@ -1348,7 +1349,7 @@ mod tests {
         assert_eq!(local.relay_queue(lab), RelayQueue::Ms(10));
         assert_eq!(
             show_relay_queues(&network, &local),
-            "lab 10ms (set here); the others auto (box default)"
+            "lab 10ms (set here); the others auto (box default, else 10 ms)"
         );
         let mut set =
             |site: &str, value: &str| apply_relay_queue(&network, &mut local, me, site, value);
@@ -1356,11 +1357,14 @@ mod tests {
             set("lab", "off").unwrap(),
             "The relay queue of the tunnel to lab is off: the lane relay sends to it uncapped (throughput first)"
         );
-        set("lab", "default").unwrap();
+        assert_eq!(
+            set("lab", "default").unwrap(),
+            "The relay queue of the tunnel to lab is the box's default again (WANDERLAN_LANE_RELAY_QUEUE_MS, else 10 ms: latency first)"
+        );
         assert!(local.relay_queues.is_empty(), "auto is no entry");
         assert_eq!(
             show_relay_queues(&network, &local),
-            "auto (box default) for every tunnel  (default)"
+            "auto (box default, else 10 ms) for every tunnel  (default)"
         );
     }
 

@@ -532,17 +532,17 @@ set it back to auto before a downgrade."""
 [[table.key]]
 key = "relay_queue"
 type = "\"auto\", \"off\" or milliseconds such as \"10ms\""
-default = "auto (WANDERLAN_LANE_RELAY_QUEUE_MS, else no cap)"
+default = "auto (WANDERLAN_LANE_RELAY_QUEUE_MS, else 10 ms)"
 meaning = """
 The queue the lane relay's connections from this box to that site may \
 keep at the narrowest point of the path, rate against round trip: \
-`"off"` (also `"0"`) no cap, the most rate for one connection \
-(throughput first); `"10ms"` (`"1ms"` to `"1000ms"`, also `"10"`) about \
-that much queue, a shorter round trip beside a transfer at a cost in \
-rate (latency first; on a real line 10 ms cost a third of the rate for \
-15 ms); `"auto"` the box's `WANDERLAN_LANE_RELAY_QUEUE_MS` (see \
-ENVIRONMENT), else no cap. It caps what this box sends, its upload on \
-the tunnel: set it at both ends for both ways. A change holds at once. \
+`"10ms"` (`"1ms"` to `"1000ms"`, also `"10"`) about that much queue, a \
+shorter round trip beside a transfer at a cost in rate (latency first; \
+on a real line 10 ms cost a third of the rate for 15 ms); `"off"` (also \
+`"0"`) no cap, the most rate for one connection (throughput first); \
+`"auto"` the box's `WANDERLAN_LANE_RELAY_QUEUE_MS` (see ENVIRONMENT), \
+else 10 ms. It caps what this box sends, its upload on the tunnel: set \
+it at both ends for both ways. A change holds at once. \
 `wanderlan settings relay-queue <site> <ms>|off|auto`; `"auto"` is never \
 written. Older versions refuse a local.toml with it: set it back to auto \
 before a downgrade."""

@@ -1365,20 +1365,22 @@ two minutes late.
 **The legs' cap.** The legs pass by the tunnel's pacer, and a leg's
 congestion control fills the queue at the narrowest point of the path
 as any bulk TCP does: uncapped, a ping beside one split
-on a line of 100 Mbit/s took 35 to 53 ms more. A cap can hold that
-queue small, but it is off by default: on a real line (a client of
-1 Gbit/s, about 30 ms idle) one split carried 331 to 392 Mbit/s uncapped
-with a ping beside it at 56 to 63 ms, and 223 to 263 Mbit/s with the cap
-at 10 ms, the ping at 42 to 49 ms. The cap took a third of the rate for
-15 ms of round trip, so it is a choice per tunnel: `relay_queue` of the
+on a line of 100 Mbit/s took 35 to 53 ms more. So by default the relay
+caps their queue at about 10 ms (latency first): on a real line (a
+client of 1 Gbit/s, about 30 ms idle) one split carried 223 to 263
+Mbit/s with the cap at 10 ms, a ping beside it at 42 to 49 ms, and 331
+to 392 Mbit/s uncapped, the ping at 56 to 63 ms. The cap keeps the round
+trip of what else crosses the line short and costs a third of one
+connection's rate, so it is a choice per tunnel: `relay_queue` of the
 tunnel in `local.toml` (`wanderlan settings relay-queue <site>
 10ms|off|auto`, `l` in the peer details of the terminal UI; see
 [Configuration](configuration.md)) sets `"off"` (no cap, throughput
 first) or a queue such as `"10ms"` (latency first); `"auto"`, the
-default, takes the box's `WANDERLAN_LANE_RELAY_QUEUE_MS` (unset or `0`:
-no cap). It caps what a box sends on the tunnel's legs, its upload: a
-short round trip both ways needs it at both ends. A change holds from
-the relay's next second on, for the splits that run too. Then: An MPTCP connection keeps
+default, takes the box's `WANDERLAN_LANE_RELAY_QUEUE_MS` (unset: 10 ms;
+`0`: no cap). It caps what a box sends on the tunnel's legs, its upload:
+a tunnel that wants the rate of one connection both ways sets `"off"` at
+both ends. A change holds from the relay's next second on, for the
+splits that run too. How the cap works: an MPTCP connection keeps
 each byte it was given in its send buffer until the peer acknowledged it
 at the connection's level, so its send buffer bounds what it has on the
 way (`SO_SNDBUF` on the MPTCP socket reaches every subflow, those that
@@ -1392,8 +1394,8 @@ each lane's subflows over 150 to 300 s, checked once in that window by a
 short drain), and caps the send buffers of the busy legs together at
 3/2 × gain × rate × (floor + queue) in the kernel's measure (it doubles
 what is set), the queue the tunnel's `relay_queue` sets, else
-`WANDERLAN_LANE_RELAY_QUEUE_MS` (the milliseconds set, a quarter of the
-floor at least), in equal shares, each between 32 KiB and
+`WANDERLAN_LANE_RELAY_QUEUE_MS`, else 10 ms (a quarter of the floor at
+least), in equal shares, each between 32 KiB and
 the send buffer set (4 MiB). A second under the cap only ever raises the
 rate: what the legs deliver there is what the cap let through, and a
 rate taken from it lowered the cap, which lowered the rate (on a real
@@ -1492,8 +1494,11 @@ published to the APT repository, so unattended upgrades reset them too.
 encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);
 64.0 MB to the peer, 1.2 MB from it; 2 warm legs; latency first (10 ms
 of queue, set here); legs capped at 302.2 KB (100.0 Mbit/s, round trip
-floor 30.3 ms)`, where nothing caps them `…; throughput first (legs not
-capped)`, or `off (…)` with why) and a line per lane with the subflows of the legs (`relay lane 2: 2
+floor 30.3 ms)`; where nothing sets the queue `…; latency first (10 ms
+of queue, the default)`, where `WANDERLAN_LANE_RELAY_QUEUE_MS` sets it
+`(…, the box's default)`, where the tunnel's `relay_queue` is `off` `…;
+throughput first (legs not capped, set here)`; or `off (…)` with why)
+and a line per lane with the subflows of the legs (`relay lane 2: 2
 subflows, 19.0 MB out, 400.0 KB in`); the peer details of the terminal UI
 have the row `Lane relay` and the subflows of each lane in the column
 `RELAY` of the table of the lanes; `--json`: `relay` (see [API](api.md)). The
@@ -1521,7 +1526,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
-| `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default `0`: no cap, the legs send from their buffers; `10` keeps about 10 ms), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
+| `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10: latency first; `0`: no cap, the legs send from their buffers, throughput first), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
 
 ## Loops
 

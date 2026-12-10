@@ -1359,13 +1359,15 @@ impl std::str::FromStr for LossBudget {
 /// legs) may keep at the narrowest point of the path (`[tunnels."<id>"]
 /// relay_queue` in `local.toml`; [`crate::relay::leg_cap`]): it caps what
 /// this box sends on that tunnel's splits, its upload, so a short round
-/// trip both ways needs it at both ends. No cap gives one connection the
-/// most rate; a cap of about 10 ms keeps a ping beside it short at a cost
-/// in rate (on a real line a third of the rate for 15 ms).
+/// trip both ways needs it at both ends. A cap of about 10 ms (the
+/// default, [`crate::relay::QUEUE_DEFAULT_MS`]) keeps a ping beside it
+/// short at a cost in rate; no cap gives one connection the most rate (on a
+/// real line a third more for 15 ms more round trip).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RelayQueue {
     /// The default (never written): the box's
-    /// [`crate::relay::QUEUE_ENV`], else no cap.
+    /// [`crate::relay::QUEUE_ENV`], else
+    /// [`crate::relay::QUEUE_DEFAULT_MS`] (latency first).
     #[default]
     Auto,
     /// No cap: the legs send from their buffers (throughput first).
@@ -1390,11 +1392,14 @@ impl RelayQueue {
         }
     }
 
-    /// For displays: `auto (box default)`, `off (throughput first)`,
-    /// `10 ms (latency first)`.
+    /// For displays: `auto (box default, else 10 ms)`, `off (throughput
+    /// first)`, `10 ms (latency first)`.
     pub fn label(self) -> String {
         match self {
-            Self::Auto => "auto (box default)".into(),
+            Self::Auto => format!(
+                "auto (box default, else {} ms)",
+                crate::relay::QUEUE_DEFAULT_MS
+            ),
             Self::Off => "off (throughput first)".into(),
             Self::Ms(n) => format!("{n} ms (latency first)"),
         }
@@ -1434,11 +1439,11 @@ impl std::str::FromStr for RelayQueue {
             "off" => return Ok(Self::Off),
             _ => {}
         }
-        let max = crate::relay::QUEUE_MAX_MS;
+        let (max, default) = (crate::relay::QUEUE_MAX_MS, crate::relay::QUEUE_DEFAULT_MS);
         let number = text.strip_suffix("ms").unwrap_or(text).trim_end();
         if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
             return Err(format!(
-                "\"{text}\" is no relay queue: \"off\" (no cap, throughput first), 1 to {max} ms such as \"10ms\" (latency first), or \"auto\" (the box's default)"
+                "\"{text}\" is no relay queue: \"off\" (no cap, throughput first), 1 to {max} ms such as \"10ms\" (latency first), or \"auto\" (the box's default, else {default} ms)"
             ));
         }
         match number.parse::<u32>() {

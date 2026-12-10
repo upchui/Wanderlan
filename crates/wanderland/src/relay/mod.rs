@@ -26,8 +26,9 @@
 //! caps' round trip floors ([`subflows`]). `wanderlan status` shows per
 //! encrypted tunnel whether the relay is on and ready, the splits now and
 //! since the start, the bytes each way, the legs' queue (throughput or
-//! latency first, the tunnel's `relay_queue` or the box's), their cap, rate
-//! and round trip floor, and the subflows per lane ([`Relay::status`]).
+//! latency first; the tunnel's `relay_queue`, the box's or the default),
+//! their cap, rate and round trip floor, and the subflows per lane
+//! ([`Relay::status`]).
 //! Start and stop go to the log at info, each split at debug
 //! (`RUST_LOG=info,wanderland::relay=debug`).
 //!
@@ -49,7 +50,7 @@
 //! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
-//! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; `0`, the default: no cap, the legs send from their buffer; `10`: about 10 ms); a tunnel's `relay_queue` in `local.toml` wins over it ([`PeerInput::queue_ms`]) |
+//! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; default 10 ms, latency first; `0`: no cap, the legs send from their buffer, throughput first); a tunnel's `relay_queue` in `local.toml` wins over it ([`PeerInput::queue_ms`]) |
 //!
 //! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
 //! its log, at info, and in the status of every encrypted tunnel, and
@@ -252,27 +253,38 @@ pub struct Settings {
     /// The warm legs to each peer.
     pub pool: usize,
     /// The queue allowance of the legs' send caps (ms; 0: none): the
-    /// box's, for the peers whose tunnels set none ([`PeerInput::queue_ms`]).
+    /// box's, for the peers whose tunnels set none ([`PeerInput::queue_ms`]);
+    /// [`relay::QUEUE_DEFAULT_MS`] where the environment sets none.
     pub queue_ms: u32,
+    /// `queue_ms` is what the environment set ([`relay::QUEUE_ENV`]), not
+    /// the default.
+    pub queue_env: bool,
 }
 
 impl Settings {
     /// The settings of the environment, or what is wrong with them.
     fn from_env() -> Result<Self, String> {
-        let var = |name: &str| std::env::var(name).ok();
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// The settings of the variables `var` gives, or what is wrong with
+    /// them.
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let nodelay = relay::nodelay(var(relay::NODELAY_ENV).as_deref())
             .map_err(|e| format!("{}: {e}", relay::NODELAY_ENV))?;
         let pipe = relay::pipe(var(relay::PIPE_ENV).as_deref())
             .map_err(|e| format!("{}: {e}", relay::PIPE_ENV))?;
         let pool = relay::pool(var(relay::POOL_ENV).as_deref())
             .map_err(|e| format!("{}: {e}", relay::POOL_ENV))?;
-        let queue_ms = relay::queue_ms(var(relay::QUEUE_ENV).as_deref())
-            .map_err(|e| format!("{}: {e}", relay::QUEUE_ENV))?;
+        let queue = var(relay::QUEUE_ENV);
+        let queue_ms =
+            relay::queue_ms(queue.as_deref()).map_err(|e| format!("{}: {e}", relay::QUEUE_ENV))?;
         Ok(Self {
             nodelay,
             pipe,
             pool,
             queue_ms,
+            queue_env: queue.is_some_and(|q| !q.trim().is_empty()),
         })
     }
 }
@@ -678,6 +690,7 @@ impl Relay {
             rtt_floor_us: caps.map(|c| u64::from(c.rtt_us)),
             queue_ms: queue.map(|(ms, _)| ms),
             queue_set: queue.is_some_and(|(_, set)| set),
+            queue_env: queue.is_some_and(|(_, set)| !set) && self.inner.settings.queue_env,
             lanes: v.subflows.lanes(peer, lanes),
         }
     }

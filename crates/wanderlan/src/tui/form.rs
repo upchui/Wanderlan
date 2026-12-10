@@ -2265,10 +2265,11 @@ fn relay_queue_field(queue: RelayQueue) -> Field {
     Field::text(
         "relay_queue",
         "Relay queue",
-        "the queue the lane relay may keep on the path to it, rate against round trip: off \
-         (no cap, throughput first), 1ms to 1000ms such as 10ms (latency first, at a cost in \
-         rate), or auto (the box's default: no cap unless the daemon's environment sets one); \
-         it caps what this box sends, set it at both ends for both ways; only on this box",
+        "the queue the lane relay may keep on the path to it, rate against round trip: 1ms \
+         to 1000ms such as 10ms (latency first, at a cost in rate), off (no cap, throughput \
+         first), or auto (the box's default: 10 ms unless the daemon's environment sets \
+         another); it caps what this box sends, set it at both ends for both ways; only on \
+         this box",
         queue.to_string(),
     )
 }

@@ -1620,14 +1620,19 @@ pub struct RelayStatus {
     pub cap_bytes: Option<u64>,
     /// The queue allowance of this box's legs to the peer (ms): 0 no cap,
     /// throughput first; else about that much queue at the narrowest point
-    /// of the path, latency first. None from a daemon before 1.3.2, or
-    /// where this box does not split.
+    /// of the path, latency first (10 by default). None from a daemon
+    /// before 1.3.2, or where this box does not split.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_ms: Option<u32>,
-    /// `queue_ms` is the tunnel's own (`relay_queue` in `local.toml`), not
-    /// the box's default (`WANDERLAN_LANE_RELAY_QUEUE_MS`, else no cap).
+    /// `queue_ms` is the tunnel's own (`relay_queue` in `local.toml`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_set: bool,
+    /// `queue_ms` is the box's default, which its
+    /// `WANDERLAN_LANE_RELAY_QUEUE_MS` sets (the tunnel sets none). Neither
+    /// this nor `queue_set`: the default of 10 ms
+    /// ([`crate::relay::QUEUE_DEFAULT_MS`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_env: bool,
     /// The rate the legs delivered toward the peer where they were the
     /// limit (the most of the last 10 s), and the round trip floor of the
     /// lanes, both where the cap holds.
@@ -1695,14 +1700,14 @@ impl RelayStatus {
             ));
         }
         if let Some(queue) = self.queue_ms {
-            let by = match (self.queue_set, queue) {
-                (true, _) => ", set here",
-                (false, 0) => "",
-                (false, _) => ", the box's default",
+            let by = match (self.queue_set, self.queue_env) {
+                (true, _) => "set here",
+                (false, true) => "the box's default",
+                (false, false) => "the default",
             };
             out.push_str(&match queue {
-                0 => format!("; throughput first (legs not capped{by})"),
-                q => format!("; latency first ({q} ms of queue{by})"),
+                0 => format!("; throughput first (legs not capped, {by})"),
+                q => format!("; latency first ({q} ms of queue, {by})"),
             });
         }
         if let (Some(cap), Some(rate), Some(rtt)) =
@@ -3833,17 +3838,31 @@ mod tests {
         );
         let throughput = RelayStatus {
             queue_ms: Some(0),
+            queue_set: true,
             ..on.clone()
         };
         assert!(
             throughput
                 .text()
-                .ends_with("; 2 warm legs; throughput first (legs not capped)"),
+                .ends_with("; 2 warm legs; throughput first (legs not capped, set here)"),
             "{}",
             throughput.text()
         );
+        // Nothing set: the default caps.
+        let default = RelayStatus {
+            queue_ms: Some(10),
+            ..on.clone()
+        };
+        assert!(
+            default
+                .text()
+                .ends_with("; 2 warm legs; latency first (10 ms of queue, the default)"),
+            "{}",
+            default.text()
+        );
         let boxwide = RelayStatus {
             queue_ms: Some(20),
+            queue_env: true,
             ..on.clone()
         };
         assert!(
@@ -3853,9 +3872,30 @@ mod tests {
             "{}",
             boxwide.text()
         );
-        // An older daemon's JSON has neither.
+        let uncapped = RelayStatus {
+            queue_ms: Some(0),
+            queue_env: true,
+            ..on.clone()
+        };
+        assert!(
+            uncapped
+                .text()
+                .ends_with("; throughput first (legs not capped, the box's default)"),
+            "{}",
+            uncapped.text()
+        );
+        // The JSON names where the queue comes from only where it is not
+        // the default.
+        let json = serde_json::to_value(&default).unwrap();
+        assert_eq!(json["queue_ms"], 10);
+        assert!(json.get("queue_set").is_none() && json.get("queue_env").is_none());
+        assert_eq!(serde_json::to_value(&boxwide).unwrap()["queue_env"], true);
+        // An older daemon's JSON has none of them.
         let old: RelayStatus = serde_json::from_str(r#"{"on":true,"ready":true}"#).unwrap();
-        assert_eq!((old.queue_ms, old.queue_set), (None, false));
+        assert_eq!(
+            (old.queue_ms, old.queue_set, old.queue_env),
+            (None, false, false)
+        );
         let waiting = RelayStatus {
             on: true,
             why: Some("no warm leg".into()),

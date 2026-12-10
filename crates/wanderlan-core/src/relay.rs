@@ -52,9 +52,9 @@ pub const CC_ENV: &str = "WANDERLAN_LANE_RELAY_CC";
 /// ([`ports`]): a comma list, or `all` (the default).
 pub const PORTS_ENV: &str = "WANDERLAN_LANE_RELAY_PORTS";
 /// The queue the legs to a peer may keep at the bottleneck of the path, in
-/// milliseconds ([`queue_ms`], [`leg_cap`]); `0` (the default,
-/// [`QUEUE_DEFAULT_MS`]): no cap, every leg sends from [`leg_buffers`].
-/// The box's default: a tunnel's `relay_queue` in `local.toml`
+/// milliseconds ([`queue_ms`], [`leg_cap`]; unset: [`QUEUE_DEFAULT_MS`]);
+/// `0`: no cap, every leg sends from [`leg_buffers`]. The box's default:
+/// a tunnel's `relay_queue` in `local.toml`
 /// ([`crate::config::RelayQueue`]) wins over it.
 pub const QUEUE_ENV: &str = "WANDERLAN_LANE_RELAY_QUEUE_MS";
 
@@ -305,13 +305,15 @@ pub fn leg_buffers() -> (u32, u32) {
         .unwrap_or((LEG_SNDBUF, LEG_RCVBUF))
 }
 
-/// The queue allowance of the legs by default ([`QUEUE_ENV`], ms): none,
-/// the legs send from their buffers. On a real line (a client of 1 Gbit/s,
-/// about 30 ms idle) one split carried 331 to 392 Mbit/s uncapped, with a
-/// ping beside it at 56 to 63 ms, and 223 to 263 Mbit/s with a cap of
-/// 10 ms, at 42 to 49 ms: the cap cost a third of the rate for 15 ms of
-/// round trip, so it is a choice (`10` keeps about that), not the default.
-pub const QUEUE_DEFAULT_MS: u32 = 0;
+/// The queue allowance of the legs by default (where neither the tunnel's
+/// `relay_queue` nor [`QUEUE_ENV`] sets one, ms): latency first, the legs
+/// keep the round trip of what else crosses the path short. On a real
+/// line (a client of 1 Gbit/s, about 30 ms idle) one split carried 223 to
+/// 263 Mbit/s with this cap, a ping beside it at 42 to 49 ms, and 331 to
+/// 392 Mbit/s uncapped, the ping at 56 to 63 ms: a tunnel that wants the
+/// rate of one connection more than that round trip sets
+/// `relay_queue = "off"` (the box: [`QUEUE_ENV`] `0`).
+pub const QUEUE_DEFAULT_MS: u32 = 10;
 /// The queue allowance at most ([`QUEUE_ENV`], ms).
 pub const QUEUE_MAX_MS: u32 = 1000;
 /// The send buffer of a capped leg at least (as set; [`leg_cap`]).
@@ -1259,7 +1261,8 @@ mod tests {
         assert!(cc(Some("bbr; x")).is_err());
         assert!(cc(Some("a_name_too_long_x")).is_err());
         assert_eq!(queue_ms(None), Ok(QUEUE_DEFAULT_MS));
-        assert_eq!(queue_ms(Some("")), Ok(0));
+        assert_eq!(QUEUE_DEFAULT_MS, 10, "latency first by default");
+        assert_eq!(queue_ms(Some("")), Ok(QUEUE_DEFAULT_MS));
         assert_eq!(queue_ms(Some(" 0 ")), Ok(0));
         assert_eq!(queue_ms(Some("15")), Ok(15));
         assert!(queue_ms(Some("1001")).is_err());

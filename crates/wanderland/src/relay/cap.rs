@@ -43,8 +43,9 @@
 //!   of the lanes that have subflows.
 //! - the cap: about B̂ × (R + q) on the way together ([`relay::leg_cap`];
 //!   q of the tunnel's `relay_queue` where it has one ([`Caps::set_queues`]),
-//!   else of [`relay::QUEUE_ENV`]; a quarter of R at least; a peer whose q
-//!   is 0 is never capped and keeps no state here), in equal shares
+//!   else of [`relay::QUEUE_ENV`], else [`relay::QUEUE_DEFAULT_MS`]; a
+//!   quarter of R at least; a peer whose q is 0 is never capped and keeps
+//!   no state here), in equal shares
 //!   to its busy legs (backlogged [`BUSY_MIN`] of the last tick); one that
 //!   is not busy gets the share it would have as one more, and so do the
 //!   splits that began since the tick, all of them together ([`Caps::start`]:
@@ -766,6 +767,7 @@ impl Caps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wanderlan_core::identity::SiteId;
 
     const PEER: Ipv4Addr = Ipv4Addr::new(240, 0, 0, 2);
 
@@ -1296,7 +1298,8 @@ mod tests {
 
     #[test]
     fn a_tunnels_own_queue_wins_over_the_boxs_and_holds_from_the_next_tick() {
-        // The box caps nothing; the tunnel to PEER asks for 10 ms.
+        // The box caps nothing (its variable says 0); the tunnel to PEER
+        // asks for 10 ms.
         let mut caps = Caps::new(0, relay::LEG_SNDBUF);
         let other = Ipv4Addr::new(240, 0, 0, 3);
         caps.set_queues([(PEER, 10)].into());
@@ -1340,6 +1343,49 @@ mod tests {
         assert_eq!(
             (caps.queue(PEER), caps.queue(other)),
             ((0, true), (10, false))
+        );
+    }
+
+    #[test]
+    fn a_tunnel_that_sets_nothing_on_a_box_without_the_variable_is_capped_at_10_ms() {
+        // The daemon's settings where its environment sets no queue (or an
+        // empty one), and what the network feeds of a tunnel whose
+        // local.toml sets no relay_queue (daemon::lanes, split.rs).
+        let settings = super::super::Settings::from_vars(|_| None).unwrap();
+        assert_eq!((settings.queue_ms, settings.queue_env), (10, false));
+        let empty = super::super::Settings::from_vars(|name| {
+            (name == relay::QUEUE_ENV).then(|| " ".to_string())
+        })
+        .unwrap();
+        assert_eq!((empty.queue_ms, empty.queue_env), (10, false));
+        let local = wanderlan_core::config::Local::default();
+        let own = local.relay_queue(SiteId::provisional("lab")).ms();
+        assert_eq!(own, None, "auto: the box's");
+        let mut caps = Caps::new(settings.queue_ms, relay::LEG_SNDBUF);
+        caps.set_queues(own.map(|q| (PEER, q)).into_iter().collect());
+        assert_eq!(caps.queue(PEER), (10, false));
+        // A transfer gets the cap of 10 ms of queue from its second busy
+        // tick on.
+        let t0 = Instant::now();
+        let a = leg(1);
+        let mut t = t0;
+        for _ in 0..2 {
+            backlog(&a, 1000, 12_500_000);
+            t += Duration::from_secs(1);
+            caps.tick(t, &floors(30_000), &Rtts::new(), std::slice::from_ref(&a));
+        }
+        let one = relay::leg_cap(12_500_000, 30_300, 10, 1, relay::LEG_SNDBUF);
+        assert_eq!(cap(&a), one);
+        assert!(one < relay::LEG_SNDBUF, "{one}");
+        // The variable at 0: no cap where a tunnel sets none.
+        let off = super::super::Settings::from_vars(|name| {
+            (name == relay::QUEUE_ENV).then(|| "0".to_string())
+        })
+        .unwrap();
+        assert_eq!((off.queue_ms, off.queue_env), (0, true));
+        assert_eq!(
+            Caps::new(off.queue_ms, relay::LEG_SNDBUF).queue(PEER),
+            (0, false)
         );
     }
 }
