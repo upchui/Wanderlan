@@ -270,6 +270,10 @@ pub const MODULES: &[(&str, &str)] = &[
     ("wireguard", "WIREGUARD"),
     ("tcp_bbr", "TCP_CONG_BBR"),
     ("nft_reject_ipv4", "NFT_REJECT_IPV4"),
+    ("nft_reject_inet", "NFT_REJECT_INET"),
+    ("nft_log", "NFT_LOG"),
+    ("nfnetlink_log", "NETFILTER_NETLINK_LOG"),
+    ("nf_conntrack_netlink", "NF_CT_NETLINK"),
     ("inet_diag", "INET_DIAG"),
     ("tcp_diag", "INET_TCP_DIAG"),
     ("mptcp_diag", "INET_MPTCP_DIAG"),
@@ -278,6 +282,10 @@ pub const MODULES: &[(&str, &str)] = &[
 /// The function of the shapers (`shape`): only of use where the setting is
 /// on, so the daemon names it missing only then.
 pub const SHAPER: &str = "Shaper of the tunnels";
+
+/// The function of the breakout check (`check` of a breakout): only of use
+/// where a breakout has it.
+pub const CHECK: &str = "Breakout check";
 
 /// The function of the pacing of the tunnels (fq as their root qdisc,
 /// which the pacer of a tunnel asks for while its law acts, in a LAN
@@ -988,6 +996,38 @@ fn functions(report: &Report) -> Vec<Function> {
             _ => (
                 verdict,
                 "a flowtable for the established connections of the breakout".into(),
+            ),
+        },
+    ));
+
+    // The breakout check (`check` of a breakout, see `crate::fwcheck`): its
+    // table reports new connections to NFLOG (`log group`), refuses with a
+    // TCP reset or ICMP (`reject`), and a refused connection goes from
+    // connection tracking (ctnetlink).
+    let (verdict, gone) = all(
+        report,
+        &[
+            "nft_log",
+            "nfnetlink_log",
+            "nft_reject_inet",
+            "nf_conntrack_netlink",
+        ],
+    );
+    out.push(function(
+        CHECK,
+        false,
+        match verdict {
+            Verdict::Missing => (
+                verdict,
+                format!(
+                    "{}: the connections of a breakout with check pass untested",
+                    missing(&gone)
+                ),
+            ),
+            _ => (
+                verdict,
+                "new connections of a breakout tested against the firewall of the server site"
+                    .into(),
             ),
         },
     ));

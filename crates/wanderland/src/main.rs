@@ -17,6 +17,7 @@ mod events;
 mod fdb_guard;
 mod files;
 mod former;
+mod fwcheck;
 mod history;
 mod host;
 mod invites;

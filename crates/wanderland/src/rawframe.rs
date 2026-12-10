@@ -90,6 +90,50 @@ pub fn send(ifname: &str, frame: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Sends `frame` (a complete Ethernet frame) out of the interface `ifname`
+/// with the packet mark `mark` (`SO_MARK`, needs `CAP_NET_ADMIN`): the
+/// programs on the interface see it in `skb->mark` (a test of the breakout
+/// check, which the divert of the lane relay leaves alone).
+#[allow(unsafe_code)]
+pub fn send_marked(ifname: &str, frame: &[u8], mark: u32) -> io::Result<()> {
+    let index = index_of(ifname)?;
+    let socket = packet_socket()?;
+    // SAFETY: a u32 for SO_MARK, alive for the call, with its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&raw const mark).cast::<libc::c_void>(),
+            libc::socklen_t::try_from(std::mem::size_of::<u32>()).map_err(invalid)?,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut addr = link_addr(index, 0);
+    addr.sll_halen = 6;
+    addr.sll_addr[..6].copy_from_slice(frame.get(..6).unwrap_or(&[0; 6]));
+    let len = addr_len()?;
+    // SAFETY: the buffer and the address live for the duration of the call;
+    // the lengths are their exact sizes.
+    let sent = unsafe {
+        libc::sendto(
+            socket.as_raw_fd(),
+            frame.as_ptr().cast::<libc::c_void>(),
+            frame.len(),
+            0,
+            (&raw const addr).cast::<libc::sockaddr>(),
+            len,
+        )
+    };
+    if sent < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// `setsockopt(2)` option of a packet socket: no copies of the frames this
 /// box sends (`linux/if_packet.h`).
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;

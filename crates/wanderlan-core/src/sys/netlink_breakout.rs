@@ -794,6 +794,15 @@ impl BreakoutOps for LinuxSystem {
         {
             errors.push(e.to_string());
         }
+        // The table of the breakout check (also when there is none).
+        if let Err(e) = apply_script(
+            "delete the nftables table of the breakout check",
+            &crate::fwcheck::delete_script(),
+        )
+        .await
+        {
+            errors.push(e.to_string());
+        }
         cut_closed(&[], &Uplinks::default()).await;
         let ours = match self.net.link_flags().await {
             Ok(names) => self.net.ours(&names).await,
@@ -948,6 +957,14 @@ fn uplink_of_address(uplinks: &Uplinks) -> BTreeMap<IpAddr, Option<String>> {
     out
 }
 
+/// Deletes the connections of the breakout check (see
+/// [`super::fwcheck::cut`]).
+pub(super) fn delete_check_conns(
+    conns: &[super::fwcheck::Conn],
+) -> (usize, Option<std::io::Error>) {
+    ct::delete_conns(conns)
+}
+
 /// Connection tracking over netlink (ctnetlink, `NETLINK_NETFILTER`): the
 /// connections of the port forwards and mappings, read by their marks, and
 /// deleted one by one.
@@ -985,6 +1002,12 @@ mod ct {
     const CTA_PROTO_NUM: u16 = 1;
     const CTA_PROTO_SRC_PORT: u16 = 2;
     const CTA_PROTO_DST_PORT: u16 = 3;
+    const CTA_PROTO_ICMP_ID: u16 = 4;
+    const CTA_PROTO_ICMP_TYPE: u16 = 5;
+    const CTA_PROTO_ICMP_CODE: u16 = 6;
+    const CTA_PROTO_ICMPV6_ID: u16 = 7;
+    const CTA_PROTO_ICMPV6_TYPE: u16 = 8;
+    const CTA_PROTO_ICMPV6_CODE: u16 = 9;
     /// How long an answer may take.
     const TIMEOUT_SECS: libc::time_t = 5;
 
@@ -1036,6 +1059,81 @@ mod ct {
             send(
                 &fd,
                 &message(CT_DELETE, NLM_F_REQUEST | NLM_F_ACK, f.family, &attrs),
+            )?;
+            receive(&fd, |_, _| {})
+        })
+    }
+
+    /// Deletes the connections of the breakout check by their original
+    /// tuples ([`super::super::fwcheck::Conn`]), one after the other over
+    /// one socket: how many went (one gone meanwhile too), and the first
+    /// error of the others.
+    pub(super) fn delete_conns(
+        conns: &[super::super::fwcheck::Conn],
+    ) -> (usize, Option<io::Error>) {
+        if conns.is_empty() {
+            return (0, None);
+        }
+        let fd = match socket() {
+            Ok(fd) => fd,
+            Err(e) => return (0, Some(e)),
+        };
+        each(conns, |c| {
+            let (family, ip) = match (c.src, c.dst) {
+                (IpAddr::V4(s), IpAddr::V4(d)) => (
+                    libc::AF_INET as u8,
+                    [
+                        attr(CTA_IP_V4_SRC, &s.octets()),
+                        attr(CTA_IP_V4_DST, &d.octets()),
+                    ]
+                    .concat(),
+                ),
+                (s, d) => {
+                    let v6 = |a: IpAddr| match a {
+                        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                        IpAddr::V6(v6) => v6,
+                    };
+                    (
+                        libc::AF_INET6 as u8,
+                        [
+                            attr(CTA_IP_V6_SRC, &v6(s).octets()),
+                            attr(CTA_IP_V6_DST, &v6(d).octets()),
+                        ]
+                        .concat(),
+                    )
+                }
+            };
+            let proto = match c.proto {
+                1 => [
+                    attr(CTA_PROTO_NUM, &[1]),
+                    attr(CTA_PROTO_ICMP_ID, &c.sport.to_be_bytes()),
+                    attr(CTA_PROTO_ICMP_TYPE, &[8]),
+                    attr(CTA_PROTO_ICMP_CODE, &[0]),
+                ]
+                .concat(),
+                58 => [
+                    attr(CTA_PROTO_NUM, &[58]),
+                    attr(CTA_PROTO_ICMPV6_ID, &c.sport.to_be_bytes()),
+                    attr(CTA_PROTO_ICMPV6_TYPE, &[128]),
+                    attr(CTA_PROTO_ICMPV6_CODE, &[0]),
+                ]
+                .concat(),
+                p => [
+                    attr(CTA_PROTO_NUM, &[p]),
+                    attr(CTA_PROTO_SRC_PORT, &c.sport.to_be_bytes()),
+                    attr(CTA_PROTO_DST_PORT, &c.dport.to_be_bytes()),
+                ]
+                .concat(),
+            };
+            let tuple = [
+                attr(CTA_TUPLE_IP | NLA_F_NESTED, &ip),
+                attr(CTA_TUPLE_PROTO | NLA_F_NESTED, &proto),
+            ]
+            .concat();
+            let attrs = attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &tuple);
+            send(
+                &fd,
+                &message(CT_DELETE, NLM_F_REQUEST | NLM_F_ACK, family, &attrs),
             )?;
             receive(&fd, |_, _| {})
         })

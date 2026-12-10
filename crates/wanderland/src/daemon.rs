@@ -680,6 +680,8 @@ struct Controller {
     switch_check: watch::Sender<shared_switch::Targets>,
     /// The breakouts the UPnP gateway answers.
     upnp: watch::Sender<crate::upnp::Targets>,
+    /// The breakouts with the breakout check.
+    fwcheck: watch::Sender<crate::fwcheck::Targets>,
     /// The state of their gateways, by router end.
     upnp_status: BTreeMap<String, api::UpnpStatus>,
     /// Ports to close by hand, to the gateways.
@@ -1039,6 +1041,7 @@ impl Controller {
         let (keepalive_tx, keepalive_rx) = watch::channel(keepalive::Keepalives::default());
         let (switch_tx, switch_rx) = watch::channel(shared_switch::Targets::default());
         let (upnp_tx, upnp_rx) = watch::channel(crate::upnp::Targets::default());
+        let (fwcheck_tx, fwcheck_rx) = watch::channel(crate::fwcheck::Targets::default());
         let (upnp_closes, upnp_closes_rx) = mpsc::channel(8);
         let services = Services(vec![
             (
@@ -1063,6 +1066,10 @@ impl Controller {
             (
                 "UPnP",
                 crate::upnp::spawn(upnp_rx, inputs_tx.clone(), upnp_closes_rx),
+            ),
+            (
+                "breakout check",
+                crate::fwcheck::spawn(fwcheck_rx, shared.sys.clone()),
             ),
         ]);
         let invites = Invites::load(paths.invites());
@@ -1166,6 +1173,7 @@ impl Controller {
             keepalive: keepalive_tx,
             switch_check: switch_tx,
             upnp: upnp_tx,
+            fwcheck: fwcheck_tx,
             upnp_status: BTreeMap::new(),
             upnp_closes,
             upnp_saved,
@@ -4065,6 +4073,7 @@ impl Controller {
         self.update_port_map().await;
         self.update_switch_check(&desired);
         self.update_upnp(&desired);
+        self.update_fwcheck(&desired);
         // RPS as the settings say: the transport interfaces, the trunk
         // ports and the tunnel interfaces (see `tuning`).
         let mut rps: BTreeMap<String, config::RpsMode> = desired
@@ -4194,6 +4203,37 @@ impl Controller {
                 .collect()
         };
         self.pacer.feed(&self.network, tunnels);
+    }
+
+    /// The breakouts with the breakout check whose router end is in place,
+    /// for its service ([`crate::fwcheck`]), each with the tunnel its tests
+    /// go into.
+    fn update_fwcheck(&mut self, desired: &desired::Desired) {
+        let list: Vec<crate::fwcheck::Target> = desired
+            .breakout
+            .iter()
+            .filter(|b| b.public && b.check.on() && self.bridges.contains(&b.bridge))
+            .map(|b| crate::fwcheck::Target {
+                id: b.id,
+                vid: b.vid,
+                router: b.router.clone(),
+                // The tunnel of the segment to the server that carries the
+                // VLAN (a client has only that one in it).
+                tunnel: desired
+                    .tunnels
+                    .iter()
+                    .find(|t| t.bridge == b.bridge && t.enabled && t.vlans.contains_key(&b.vid))
+                    .map(|t| t.name.clone()),
+                check: b.check,
+            })
+            .collect();
+        self.fwcheck.send_if_modified(|t| {
+            let changed = t.list != list;
+            if changed {
+                t.list = list;
+            }
+            changed
+        });
     }
 
     /// The breakouts with UPnP whose router end is in place, for the gateway

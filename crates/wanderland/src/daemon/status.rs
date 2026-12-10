@@ -949,7 +949,7 @@ impl Controller {
                         b.fastpath,
                         cfg.local.breakout_fastpath,
                     )),
-                    check: None,
+                    check: crate::fwcheck::status(&b.router),
                 }
             })
             .collect()
