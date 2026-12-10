@@ -2881,24 +2881,15 @@ mod tests {
             }
         }
 
-        /// Loads every spec of [`specs`] in the variant `access` with each of
+        /// Loads every spec of [`specs`] the daemon would load here
+        /// ([`loads_here`]) in the variant `access` with each of
         /// the maps of a daemon: why the kernel refused those it refused.
         /// Without a map it needs, none loads.
         fn load_all(access: Access) -> Vec<String> {
             let maps = DaemonMaps::new();
             let mut refused = Vec::new();
             let helper = crate::sys::bpf::probe_tstamp().is_ok();
-            for spec in specs() {
-                // (The hold of the resequencing sets the time with the
-                // helper too.)
-                let holds = spec.reseq.as_ref().is_some_and(|r| r.hold.is_some());
-                if (spec.stamp == Stamp::Helper || holds) && !helper {
-                    continue;
-                }
-                // (The lane relay runs on 6.12 and later only.)
-                if spec.relay.is_some() && !relay_kernel() {
-                    continue;
-                }
+            for spec in specs().into_iter().filter(|s| loads_here(s, helper)) {
                 let spec = HookSpec { access, ..spec };
                 let all = Maps {
                     learn: Some(maps.learn[0].fd()),
@@ -2942,13 +2933,32 @@ mod tests {
             refused
         }
 
-        /// The running kernel is one the lane relay runs on (6.12 on).
+        /// Whether the daemon would load `spec` on the running kernel, as
+        /// it decides there (every test that loads the programs of
+        /// [`specs`] skips the others): one that sets departure times
+        /// through `bpf_skb_set_tstamp` (5.18 on) only where its probe
+        /// found the helper (`helper`: [`Stamp::decided`]; the holds of the
+        /// ACKs and of the resequencing only with it, wanderland's
+        /// `ack_hold::start` and `reseq::start`), and the lane relay's
+        /// interception only where the relay runs (wanderland's
+        /// `relay::can_try`, [`crate::kernel::LANE_RELAY_KERNEL`]: on 6.6
+        /// the verifier gives up on some of its programs at a million
+        /// instructions).
+        fn loads_here(spec: &HookSpec, helper: bool) -> bool {
+            let holds =
+                spec.pacer_hold.is_some() || spec.reseq.as_ref().is_some_and(|r| r.hold.is_some());
+            (helper || (spec.stamp != Stamp::Helper && !holds))
+                && (spec.relay.is_none() || relay_kernel())
+        }
+
+        /// The running kernel is one the lane relay runs on
+        /// ([`crate::kernel::LANE_RELAY_KERNEL`] on).
         fn relay_kernel() -> bool {
             let release = release();
             let mut v = release
                 .split(|c: char| !c.is_ascii_digit())
                 .filter_map(|n| n.parse::<u32>().ok());
-            (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (6, 12)
+            (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= crate::kernel::LANE_RELAY_KERNEL
         }
 
         /// The release of the running kernel.
@@ -2958,7 +2968,8 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        /// The verifier of the running kernel takes every program, also
+        /// The verifier of the running kernel takes every program the
+        /// daemon would load here ([`loads_here`]), also
         /// blocks together that no interface has yet (VLAN rules and
         /// splitting), in both variants: the helper one with only the
         /// capabilities of the service (its rules are stricter than for
@@ -2978,12 +2989,10 @@ mod tests {
             let probe = restricted(crate::sys::bpf::probe_direct);
             let without = restricted(|| load_all(Access::Direct));
             let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
+            // (Those that load here: on 6.1 and 5.15 not the lane relay's.)
             let reads: usize = specs()
                 .into_iter()
-                .filter(|spec| {
-                    let holds = spec.reseq.as_ref().is_some_and(|r| r.hold.is_some());
-                    (spec.stamp != Stamp::Helper && !holds) || helper
-                })
+                .filter(|spec| loads_here(spec, helper))
                 .map(|spec| {
                     program(&HookSpec {
                         access: Access::Direct,
@@ -3276,7 +3285,8 @@ mod tests {
             Some(right)
         }
 
-        /// Both variants of every program give the same verdict and the same
+        /// Both variants of every program the daemon would load on this
+        /// kernel ([`loads_here`]) give the same verdict and the same
         /// frame for every frame of [`frames`], as forwarded from a trunk
         /// port, from a port of a breakout and from the box itself (where
         /// the kernel takes an interface for a test run, 6.1 on). The direct
@@ -3290,11 +3300,12 @@ mod tests {
         #[ignore = "needs CAP_BPF and CAP_PERFMON"]
         fn both_variants_give_the_same_verdict_and_frame() {
             let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
+            let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
             let maps = restricted(DaemonMaps::new);
             let frames = frames();
             let mut differ = Vec::new();
             let mut runs = 0;
-            for spec in specs() {
+            for spec in specs().into_iter().filter(|s| loads_here(s, helper)) {
                 let loaded: Vec<OwnedFd> = Access::ALL
                     .iter()
                     .map(|&access| {
