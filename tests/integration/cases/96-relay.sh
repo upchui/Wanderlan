@@ -260,7 +260,7 @@ check "VLAN 20: the answer is the sum of its 4 MiB" \
   test "$(x c-natc1 "cut -c1-64 /tmp/hc96.out")" = "$hc_sum"
 x c-site2 "(timeout 30 busybox nc -l -p 5194 -e echo relay96-banner) >/dev/null 2>&1 & sleep 1"
 check "VLAN 20: a server that speaks first is heard" \
-  eval "x c-natc1 'timeout 15 nc 10.20.0.2 5194 < /dev/null' | grep -q relay96-banner"
+  x c-natc1 "timeout 15 nc 10.20.0.2 5194 < /dev/null | grep -q relay96-banner"
 out=$(x c-natc1 "timeout 15 bash -c 'exec 3<>/dev/tcp/10.20.0.2/5199 || exit 3; cat <&3'" 2>&1)
 if grep -q "reset by peer" <<<"$out"; then
   pass "VLAN 20: a closed port: the client's connection (natc1 took it) is reset"
@@ -330,8 +330,11 @@ for s in natc1 site2; do
   check "$s: every lane has subflows of the warm legs (one per leg)" \
     test "$(relay_st96 "$s" "$peer" '[.lanes[] | select(.subflows >= 1)] | length')" = 4
 done
+# (The grep runs in the box: on this side, with pipefail, a grep -q that
+# stops at its match would fail the check where docker compose exec still
+# writes the rest of the status and dies of the closed pipe.)
 check "wanderlan status says it in the lines of the tunnel" \
-  eval "x natc1 'wanderlan status' | grep -q 'lane relay: on, ready; 0 splits now'"
+  x natc1 "wanderlan status | grep -q 'lane relay: on, ready; 0 splits now'"
 check "site2: the tunnel to site1 (plain VXLAN) shows no relay" \
   test "$(relay_st96 site2 site1 '.')" = null
 
