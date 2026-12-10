@@ -381,6 +381,55 @@ fn peer_details_name_the_wireguard_port_of_an_encrypted_tunnel() {
     }
 }
 
+/// The firewall window (F, from any view): the ports of this box by what
+/// they carry, with the peers that come to them and what shows they get
+/// through, what is not needed, and every other site in short.
+#[test]
+fn the_firewall_window_lists_what_this_box_and_every_site_must_let_in() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    // office (a server): encrypted, its handshake came; shop (a client of
+    // hq, never answered): encrypted too.
+    status.peers[0].encrypted = true;
+    status.peers[0].wireguard = Some(wanderlan_core::api::WgPeerStatus {
+        handshake_secs: Some(12),
+        set_secs: Some(600),
+        endpoint: Some("10.8.0.2:51823".into()),
+        port: 51823,
+        ..Default::default()
+    });
+    status.peers[4].encrypted = true;
+    status.peers[4].last_reply_secs = None;
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    key(&mut app, KeyCode::Char('3'));
+    key(&mut app, KeyCode::Char('F'));
+    let screen = render_size(&app, 120, 50);
+    for line in [
+        "Firewall: what to let in",
+        "│ This box: hq (server) ",
+        "│ Let these in, or forward them with the same numbers on a router in front: ",
+        // Between servers this box cannot tell its own end; a client of
+        // it can: shop never answered.
+        "│   UDP+TCP 51821   control: probes, sync, joins (always encrypted) ",
+        "│                   for cabin, home, lab, office, shop (offline) ✗ ",
+        "│   UDP 51823       WireGuard of the encrypted tunnels, all their lanes ",
+        "│                   for office, shop (offline) … ",
+        "│   UDP 51822       VXLAN of the plain tunnels ",
+        "│                   for cabin, home, lab ",
+        "Not needed: UDP and TCP 51824-51827 (inside the box:",
+        "│   nftables  iifname \"wlg*\" accept ",
+        "│ The other sites (their firewall or router; ✓ checked from here) ",
+        // office's other tunnels are plain.
+        "UDP+TCP 51821 ✓   UDP 51823 WireGuard   UDP 51822 VXLAN ",
+        "│   shop (client of hq, offline)  nothing: a client only connects out ",
+    ] {
+        assert!(screen.contains(line), "{line}\n{screen}");
+    }
+    // Esc closes it.
+    key(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+}
+
 /// An encrypted tunnel with four lanes: a row per lane, counted from 1,
 /// with its traffic now, its way on the wire (every lane to the lane
 /// server's WireGuard port), the relay's subflows on it and its law.

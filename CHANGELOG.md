@@ -366,6 +366,16 @@ connections the relay split.
   brought the undone change back, lost the newer one, and the client
   refused its own changes until it fetched the result.
 
+### The terminal UI shows what the firewalls must let in
+
+- `F`, from every view (since 1.3.1): the ports this box listens at, by
+  what they carry (control UDP and TCP 51821, the WireGuard 51823 of the
+  encrypted tunnels with all their lanes, the VXLAN 51822 of the plain
+  ones), each with the peers that come to it and `✓` where their probes
+  were answered or WireGuard shook hands. Below that, what an encrypted
+  tunnel does not need, the rule for the box's own firewall (`wlg*`), and
+  every other site in short. A client opens nothing.
+
 ### A push to main is one version, not every commit
 
 - A push to `main` that CI publishes is one version, however many

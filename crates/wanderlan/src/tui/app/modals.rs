@@ -174,6 +174,22 @@ impl App {
                 }),
                 _ => Some(Modal::Messages { scroll }),
             },
+            Modal::Firewall { scroll } => {
+                // The wrapped lines, as drawn last.
+                let max = self.scrolls.firewall_max.get();
+                let scroll = match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'F') => return None,
+                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1),
+                    KeyCode::PageUp => scroll.saturating_sub(10),
+                    KeyCode::PageDown => scroll.saturating_add(10),
+                    KeyCode::Home => 0,
+                    KeyCode::End => max,
+                    _ => scroll,
+                }
+                .min(max);
+                Some(Modal::Firewall { scroll })
+            }
             Modal::Peer { name, vlan } => self.on_peer_key(name, vlan, key, fx),
             Modal::Vlan { vid, back } => self.on_vlan_key(vid, back, key, fx),
             Modal::Site { name, scroll } => self.on_site_key(name, scroll, key),

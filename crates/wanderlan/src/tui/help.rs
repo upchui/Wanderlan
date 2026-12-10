@@ -31,6 +31,10 @@ pub const SECTIONS: &[Section] = &[
             ("r", "roll a pending change back now (asks first)"),
             ("?", "this help"),
             ("M", "the last messages of the status line"),
+            (
+                "F",
+                "the firewall: what this box and every site must let in",
+            ),
             ("B", "the networks of this box: switch to another"),
             ("q", "quit (asks if the draft has unapplied changes)"),
             ("Ctrl-C", "quit immediately"),
@@ -442,7 +446,10 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 vec![("y/Enter", "yes"), ("n/Esc", "no")]
             }
             Modal::Ask(_) => vec![("y", "yes"), ("n/Enter/Esc", "no")],
-            Modal::Messages { .. } | Modal::Measurement { .. } | Modal::Change { .. } => {
+            Modal::Messages { .. }
+            | Modal::Firewall { .. }
+            | Modal::Measurement { .. }
+            | Modal::Change { .. } => {
                 vec![("Up/Down", "scroll"), ("Esc", "close")]
             }
             Modal::Uplinks(_) => vec![("Up/Down", "choose"), ("Enter", "take it"), ("Esc", "back")],

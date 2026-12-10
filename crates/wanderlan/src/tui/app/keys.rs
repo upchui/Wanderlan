@@ -84,6 +84,7 @@ impl App {
                 });
             }
             KeyCode::Char('M') => self.modal = Some(Modal::Messages { scroll: 0 }),
+            KeyCode::Char('F') => self.modal = Some(Modal::Firewall { scroll: 0 }),
             KeyCode::Char('B') => {
                 fx.push(Effect::Request(Request::Networks));
                 let current = self.network_name();

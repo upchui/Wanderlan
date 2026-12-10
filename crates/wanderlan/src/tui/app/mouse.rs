@@ -117,6 +117,7 @@ impl App {
                         Some(
                             Modal::Help { .. }
                                 | Modal::Messages { .. }
+                                | Modal::Firewall { .. }
                                 | Modal::Measurement { .. }
                                 | Modal::Change { .. }
                                 | Modal::Review(_)

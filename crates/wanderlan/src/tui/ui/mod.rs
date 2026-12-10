@@ -6,6 +6,7 @@
 
 mod breakout;
 mod details;
+mod firewall;
 mod graph;
 pub mod list;
 mod log;
@@ -85,6 +86,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             Modal::Ask(a) => popup::ask(frame, a, body),
             Modal::Help { scroll } => popup::help(frame, app, *scroll, body),
             Modal::Messages { scroll } => popup::messages(frame, app, *scroll, body),
+            Modal::Firewall { scroll } => firewall::draw(frame, app, *scroll, body),
             Modal::Invites { selected } => details::invites(frame, app, *selected, body),
             Modal::Peer { name, vlan } => details::peer(frame, app, name, *vlan, body),
             Modal::Vlan { vid, back } => vlan::draw(frame, app, *vid, back.as_deref(), body),

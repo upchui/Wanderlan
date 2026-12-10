@@ -74,3 +74,23 @@ names problems of this site (an error, blocked ports, refused changes,
 tunnels that are down). When the daemon is not reachable (`no daemon` in the
 status line), the TUI shows the state of the service and its last log lines
 and keeps trying.
+
+## Firewall
+
+`F`, from every view, shows what the firewalls must let in. First this box:
+each port it listens at, by what it carries (`UDP+TCP 51821` control,
+`UDP 51823` WireGuard of the encrypted tunnels with all their lanes,
+`UDP 51822` VXLAN of the plain tunnels), each with the peers that come to it
+there. A peer is marked `✓` where something came through (its probes are
+answered, WireGuard shook hands), `✗` where nothing did, and `…` while it
+waits. A peer without a mark is one this box cannot check: between two
+servers the peer's own probes check this end. A client opens nothing (it
+only connects out). A router in front forwards the same numbers. Below that
+come what an encrypted tunnel does not need (the tunnel port, and the ports
+inside the box that never go on the wire) and the rule that lets in what
+comes out of WireGuard on the box's own firewall (`iifname "wlg*" accept`).
+Then every other site in short, with the ports its firewall or router lets
+in, marked where its tunnel to this box tells. Up/Down and PgUp/PgDn
+scroll, Esc closes. The same per tunnel: "Open ports" in the peer details
+(Overview, Enter); the table is under [Firewall and port
+forwarding](installation.md#firewall-and-port-forwarding).

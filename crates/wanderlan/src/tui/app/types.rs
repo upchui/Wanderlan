@@ -351,6 +351,11 @@ pub enum Modal {
         /// First visible line.
         scroll: u16,
     },
+    /// What the firewalls must let in: this box, then every other site.
+    Firewall {
+        /// First visible line.
+        scroll: u16,
+    },
     /// Everything about one site: role, VLANs, tunnels, mappings, rights.
     Site {
         /// The site.
@@ -587,6 +592,8 @@ pub struct Scrolls {
     pub measure_max: std::cell::Cell<u16>,
     /// Largest scroll offset of the site details at their last size.
     pub site_max: std::cell::Cell<u16>,
+    /// Largest scroll offset of the firewall window at its last size.
+    pub firewall_max: std::cell::Cell<u16>,
     /// Keys of the help bar as drawn: first and last column, label.
     pub bar: std::cell::RefCell<Vec<(u16, u16, &'static str)>>,
     /// Screen row of the help bar.
