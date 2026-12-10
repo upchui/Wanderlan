@@ -1394,6 +1394,24 @@ mod tests {
             let came = arrive(&sock, 1);
             assert_eq!(came.len(), 1, "the first stamped frame");
             assert_eq!((came[0].1, came[0].2), (PLAIN, 101));
+            // The path (ms): the tunnel's offset, the time that frame took
+            // from its stamp through the tunnel to the receive (one clock):
+            // on the host µs, in an emulated kernel (QEMU) ms, and more
+            // after the tests before this one.
+            let path = {
+                let w = kernel_maps().unwrap().window(b, ia).unwrap();
+                let w = w.expect("the window of the tunnel");
+                let off = if earlier(w.prev, w.cur) {
+                    w.prev
+                } else {
+                    w.cur
+                };
+                if earlier(off, 0) {
+                    0.0
+                } else {
+                    f64::from(off) * f64::from(1u32 << TICK_SHIFT) / 1e6
+                }
+            };
 
             // The stamps of these from one tick: taken frame by frame, they
             // would be as far apart as building the frames takes, in an
@@ -1428,14 +1446,23 @@ mod tests {
             let ms = |at: Instant| at.duration_since(sending).as_secs_f64() * 1e3;
             let held_ms = |at: Instant| at.duration_since(stamped_at).as_secs_f64() * 1e3;
             let d = f64::from(DELAY_NS) / 1e6;
+            // Each frame of the burst may have had the path's time before
+            // it: so much later the frames may come (where the path is slow:
+            // that none waited in the hold the order and the counters tell).
+            let queue = path * sent.len() as f64;
             for c in &came[..2] {
-                assert!(ms(c.0) < 5.0, "{}: at once, {:.2} ms", c.2, ms(c.0));
+                assert!(
+                    ms(c.0) < 5.0 + queue,
+                    "{}: at once, {:.2} ms (the path {path:.2} ms)",
+                    c.2,
+                    ms(c.0)
+                );
             }
             for c in &came[2..] {
                 let want = d - 3.0 + f64::from(c.2);
                 assert!(
-                    (want - 1.0..want + 15.0).contains(&held_ms(c.0)),
-                    "{}: after {:.2} ms, about {want} ms",
+                    (want - 1.0..want + 15.0 + queue).contains(&held_ms(c.0)),
+                    "{}: after {:.2} ms, about {want} ms (the path {path:.2} ms)",
                     c.2,
                     held_ms(c.0)
                 );
@@ -1452,7 +1479,7 @@ mod tests {
                 "{st:?}"
             );
             println!(
-                "at once {:.2} and {:.2} ms; held {} ms after the stamps' tick (D {d} ms less 3, 2, 1, 0 ms); {st:?}",
+                "the path {path:.2} ms; at once {:.2} and {:.2} ms; held {} ms after the stamps' tick (D {d} ms less 3, 2, 1, 0 ms); {st:?}",
                 ms(came[0].0),
                 ms(came[1].0),
                 came[2..]
