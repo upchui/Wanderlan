@@ -623,17 +623,23 @@ listed() {
   local kernel kind id
   kernel=$(x "$1" "wl-state --kernel")
   while read -r kind id; do
-    [ "$kind" != prog ] || grep -q "^prog $id wl_" <<<"$kernel" || return 1
+    if [ "$kind" = prog ] && ! grep -q "^prog $id wl_" <<<"$kernel"; then
+      echo "prog $id is not wanderlan's: $(x "$1" "bpftool prog show id $id" 2>&1 | head -n 1)"
+      return 1
+    fi
   done <<<"$2"
 }
-# settled <host>: wl-state once it holds still (two samples 2 s apart agree).
+# settled <host> [--bpf]: wl-state (or its BPF programs and maps) once it
+# holds still (two samples 2 s apart agree). A version may still make its
+# tunnel or its programs anew after its start, and a program it replaced
+# between two reads is in no list of the kernel.
 settled() {
   local a b
-  b=$(x "$1" wl-state)
+  b=$(x "$1" "wl-state ${2:-}")
   for _ in $(seq 1 15); do
     a=$b
     sleep 2
-    b=$(x "$1" wl-state)
+    b=$(x "$1" "wl-state ${2:-}")
     [ "$a" != "$b" ] || break
   done
   printf '%s\n' "$b"
@@ -668,7 +674,7 @@ after_change() {
   check "beta: none of the $(grep -c . <<<"$before") BPF programs and maps of the version before is left" \
     gone beta "$before"
   expect_none "beta: at most one tc filter or TCX program per interface and direction (nothing twice)" doubled beta
-  now=$(x beta "wl-state --bpf")
+  now=$(settled beta --bpf)
   check "beta uses BPF programs ($(grep -c '^prog' <<<"$now")), the kernel lists them as wanderlan's" \
     eval 'grep -q "^prog" <<<"$now" && listed beta "$now"'
   expect_none "no BPF program or map of wanderlan that neither host uses" bpf_orphans beta alpha beta
@@ -721,7 +727,7 @@ done
 wait_for 60 "VLAN 20 works with $prev_ver at both ends" ping_ok
 wait_for 60 "beta ($prev_ver): the mapping on trunk0 both ways, the split on its tunnel, the breakout" features
 works "with $prev_ver"
-before=$(x beta "wl-state --bpf")
+before=$(settled beta --bpf)
 check "beta ($prev_ver) uses BPF programs ($(grep -c '^prog' <<<"$before")), the kernel lists them as wanderlan's" \
   eval 'grep -q "^prog" <<<"$before" && listed beta "$before"'
 
