@@ -1170,10 +1170,13 @@ mod tests {
                 );
                 // After a pause (the window started three halves ago, its
                 // halves the offset and 2 ms after it): the offset of before
-                // stays, the frame (no lag) its new half's earliest.
+                // stays, the frame (no lag) its new half's earliest. (Its
+                // start wrapping: a kernel booted for the tests, in QEMU,
+                // may not have run three halves yet; the program takes
+                // the time since the start wrapping as well.)
                 let off = offset();
                 let w = Window {
-                    start_ns: monotonic_ns() - 3 * (1u64 << HALF_SHIFT),
+                    start_ns: monotonic_ns().wrapping_sub(3 * (1u64 << HALF_SHIFT)),
                     cur: off.wrapping_add(2 * MS),
                     prev: off,
                 };
@@ -1197,7 +1200,7 @@ mod tests {
                 );
                 // The same pause where the later half had the earlier d.
                 let w = Window {
-                    start_ns: monotonic_ns() - 3 * (1u64 << HALF_SHIFT),
+                    start_ns: monotonic_ns().wrapping_sub(3 * (1u64 << HALF_SHIFT)),
                     cur: off,
                     prev: off.wrapping_add(2 * MS),
                 };
