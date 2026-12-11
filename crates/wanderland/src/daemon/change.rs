@@ -1901,6 +1901,43 @@ mod tests {
         assert!(site.ctl.switch_check.borrow().list.is_empty());
     }
 
+    /// The sites a change of this site added, however many: its uplink may
+    /// set them all back (without tombstones) where it refuses the change.
+    /// Those that a later change removed again are no longer kept.
+    #[tokio::test]
+    async fn a_site_keeps_all_that_its_change_added() {
+        use wanderlan_core::signed::Unit;
+        let mut site = TestBox::new("added", &load(5, false, ""), ChangeSource::Local);
+        let old = site.ctl.confirmed.clone().unwrap();
+        let mut new = old.clone();
+        new.network.revision = 6;
+        for n in 1..=300u32 {
+            let address = Ipv4Addr::from_bits(0x0a01_0000 + n);
+            new.network.sites.push(Site::new(&format!("s{n}"), address));
+        }
+        let added = |site: &TestBox| {
+            let units = site.ctl.signing.added.iter();
+            units.filter(|u| matches!(u, Unit::Site(_))).count()
+        };
+        site.ctl.confirmed = Some(new.clone());
+        site.ctl
+            .settle_signing(Some(&old.network), true, true, None);
+        assert_eq!(added(&site), 300);
+        // A tunnel limit more, and 100 of the sites removed again.
+        let mut later = new.clone();
+        later.network.revision = 7;
+        later.network.sites.truncate(202);
+        let (a, b) = (later.network.sites[0].id, later.network.sites[1].id);
+        later
+            .network
+            .set_tunnel_limit(a, b, Some("10".parse().unwrap()));
+        site.ctl.confirmed = Some(later.clone());
+        site.ctl
+            .settle_signing(Some(&new.network), true, true, None);
+        assert_eq!(added(&site), 200);
+        assert_eq!(site.ctl.signing.added.len(), 201);
+    }
+
     /// Why a network is refused for its signatures, or a change here for
     /// those this site may not make, fits into a line of the log, however
     /// many parts it is about.

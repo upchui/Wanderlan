@@ -155,7 +155,8 @@ pub(super) struct Signing {
     named_again: BTreeSet<SiteId>,
 }
 
-/// Units kept in [`Signing::added`] at most.
+/// Units in [`Signing::added`] above which those the network no longer has
+/// go (the others are at most as many as it has parts).
 const ADDED_MAX: usize = 256;
 /// Units kept in [`Signing::changed`] at most (a site that no other server
 /// gives a network gathers them).
@@ -704,8 +705,13 @@ impl Controller {
         // signs without).
         let renamed = self.name_signatures(network);
         self.signing.records.settle(network);
+        // Only what the network has can be set back: the rest goes (but
+        // not all of it, else the uplink could not refuse a change that
+        // added that many).
         if self.signing.added.len() > ADDED_MAX {
-            self.signing.added.clear();
+            self.signing
+                .added
+                .retain(|u| signed::content(network, u).is_some());
         }
         if self.signing.changed.len() > CHANGED_MAX {
             self.signing.changed.clear();
