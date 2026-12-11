@@ -77,7 +77,6 @@ fn rtt_line(peer: &PeerStatus) -> Line<'static> {
     ])
 }
 
-/// Traffic graph and everything known about one peer.
 /// The VLANs on the tunnel to `peer` with their live traffic; `vlan` is
 /// the chosen one (`None`: the first).
 fn peer_vlans(frame: &mut Frame, app: &App, peer: &str, vlan: Option<u16>, area: Rect) {
@@ -990,6 +989,7 @@ fn lane_table(
     out
 }
 
+/// Traffic graph and everything known about one peer.
 pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, scroll: u16, area: Rect) {
     frame.render_widget(Clear, area);
     let Some(peer) = app
@@ -1427,8 +1427,7 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
     );
 }
 
-/// The open invitations with their rules.
-/// The networks of the box, to switch to another (`N`).
+/// The networks of the box, to switch to another (`B`).
 pub fn networks(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
     let rows = app.networks.len().max(1);
     let height = u16::try_from(rows + 5).unwrap_or(u16::MAX);
@@ -1471,6 +1470,7 @@ pub fn networks(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
     );
 }
 
+/// The open invitations with their rules.
 pub fn invites(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
     let rows = app.invitations.len().max(1);
     // The selected invitation in full below the list (a row is cut at 80
