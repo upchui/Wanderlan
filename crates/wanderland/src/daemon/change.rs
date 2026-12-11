@@ -742,13 +742,15 @@ impl Controller {
         let changes = match self.reconcile_once().await {
             Ok(c) => c,
             Err(e) => {
-                self.set_config(previous);
-                self.reconcile().await;
-                if files.is_some() {
-                    let _ = self.paths.restore_confirmed();
-                }
+                let first = previous.is_none();
+                let now = match (first, self.take_back(previous, files.is_some()).await) {
+                    (false, Ok(())) => "the previous state was restored".to_string(),
+                    (false, Err(why)) => format!("restoring the previous state failed too: {why}"),
+                    (true, Ok(())) => "what it had built was removed again".to_string(),
+                    (true, Err(why)) => format!("removing what it had built failed too: {why}"),
+                };
                 return Err(ApiError::new(format!(
-                    "cannot apply the configuration: {e}; the previous state was restored"
+                    "cannot apply the configuration: {e}; {now}"
                 )));
             }
         };
@@ -1437,10 +1439,33 @@ impl Controller {
             }
             ChangeSource::Local => None,
         };
-        let had_previous = pending.previous.is_some();
-        self.set_config(pending.previous);
+        // (What fails of it is in the log.)
+        let _ = self
+            .take_back(pending.previous, pending.files.is_some())
+            .await;
+        self.events.emit(
+            Level::Warn,
+            peer.as_deref(),
+            format!("Rolled back to the previous configuration: {reason}"),
+        );
+        Ok(())
+    }
+
+    /// Takes back a change that was applied, or that could not be: the
+    /// configuration `previous` is in effect again (`None`, the change was
+    /// the first one: what it built is removed), and with `files` (the
+    /// change came from the configuration files) so are the confirmed
+    /// files. The error (in the log too): why the box is not as it was.
+    async fn take_back(&mut self, previous: Option<Config>, files: bool) -> Result<(), String> {
+        let had_previous = previous.is_some();
+        self.set_config(previous);
+        let mut back = Ok(());
         if had_previous {
+            self.last_error = None;
             self.reconcile().await;
+            if let Some(e) = &self.last_error {
+                back = Err(e.clone());
+            }
         } else {
             // Nothing before: what this network built goes, not what the
             // other networks of the box have.
@@ -1448,9 +1473,13 @@ impl Controller {
             self.conflicts.clear();
             if let Err(e) = self.host.reset(&self.network, |c| log_change!("{c}")).await {
                 self.events.error(format!("cleanup failed: {e}"));
+                back = Err(e.to_string());
             }
+            // What else a site that is not configured does without (the TCP
+            // congestion control of the box, its UPnP gateways).
+            self.reconcile().await;
         }
-        if pending.files.is_some() {
+        if files {
             match self.paths.restore_confirmed() {
                 Ok(_) => self.events.info(
                     "The confirmed configuration files were restored; the rejected ones are kept as *.rejected",
@@ -1463,12 +1492,7 @@ impl Controller {
                 self.events.error(format!("{e:#}"));
             }
         }
-        self.events.emit(
-            Level::Warn,
-            peer.as_deref(),
-            format!("Rolled back to the previous configuration: {reason}"),
-        );
-        Ok(())
+        back
     }
 }
 

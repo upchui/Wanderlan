@@ -673,7 +673,7 @@ impl Host {
     }
 
     /// Removes everything of network `network` (a reset, or a first
-    /// configuration rolled back): with other networks configured, only
+    /// configuration taken back): with other networks configured, only
     /// what is its own (also before every network has said what it wants:
     /// what a network not heard yet had is built again when it does); as
     /// the only one, everything. Decided and done in one go.

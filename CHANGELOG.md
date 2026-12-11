@@ -136,6 +136,17 @@ could crash the daemon (networks with very many sites).
   without that at once. A change at a trunk port with VLAN mappings was
   rolled back for it. No kernel is known that does this.
 
+### The first configuration
+
+- A first configuration that could not be applied (the setup, a join,
+  `wanderlan apply`), as where the kernel or nftables refused a part of it,
+  stayed half built: the bridge, the trunk port in it and the tunnels were
+  up, while the answer said that the previous state was restored and the
+  status that the site is not configured. What it built is removed now, and
+  what other networks of the box have stays. The answer says so, and where
+  that failed (or the restoring of the state before a later change) it says
+  why.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.
