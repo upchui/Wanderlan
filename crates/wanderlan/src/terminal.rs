@@ -4,29 +4,54 @@
 //! a text came from ([`wanderlan_core::text`]: the status, the log and the
 //! configuration hold what other sites sent). The terminal UI draws with
 //! ratatui, which leaves control characters out.
+//!
+//! A reader that goes before the end (`wanderlan history | head`) ends the
+//! program, as it ends every other one.
+
+use std::io::{ErrorKind, Write as _, stderr, stdout};
+
+/// How the shell sees a program that a pipe without a reader ends (SIGPIPE,
+/// which Rust programs ignore).
+const PIPE_CLOSED: i32 = 128 + 13;
+
+/// Prints `text` as it is.
+pub fn out(text: &str) {
+    if let Err(e) = stdout().write_all(text.as_bytes()) {
+        if e.kind() == ErrorKind::BrokenPipe {
+            std::process::exit(PIPE_CLOSED);
+        }
+        err(&format!("wanderlan: cannot print: {e}\n"));
+        std::process::exit(1);
+    }
+}
+
+/// Prints `text` as it is to the standard error, if anybody reads that.
+pub fn err(text: &str) {
+    let _ = stderr().write_all(text.as_bytes());
+}
 
 macro_rules! print {
     ($($arg:tt)*) => {
-        ::std::print!("{}", ::wanderlan_core::text::lines(&::std::format!($($arg)*)))
+        $crate::terminal::out(&::wanderlan_core::text::lines(&::std::format!($($arg)*)))
     };
 }
 
 macro_rules! println {
-    () => { ::std::println!() };
+    () => { $crate::terminal::out("\n") };
     ($($arg:tt)*) => {
-        ::std::println!("{}", ::wanderlan_core::text::lines(&::std::format!($($arg)*)))
+        $crate::terminal::out(&(::wanderlan_core::text::lines(&::std::format!($($arg)*)) + "\n"))
     };
 }
 
 macro_rules! eprint {
     ($($arg:tt)*) => {
-        ::std::eprint!("{}", ::wanderlan_core::text::lines(&::std::format!($($arg)*)))
+        $crate::terminal::err(&::wanderlan_core::text::lines(&::std::format!($($arg)*)))
     };
 }
 
 macro_rules! eprintln {
-    () => { ::std::eprintln!() };
+    () => { $crate::terminal::err("\n") };
     ($($arg:tt)*) => {
-        ::std::eprintln!("{}", ::wanderlan_core::text::lines(&::std::format!($($arg)*)))
+        $crate::terminal::err(&(::wanderlan_core::text::lines(&::std::format!($($arg)*)) + "\n"))
     };
 }

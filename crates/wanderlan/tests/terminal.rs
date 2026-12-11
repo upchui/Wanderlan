@@ -8,7 +8,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 use wanderlan_core::api::{BreakoutCheckStatus, BreakoutFamily, CheckedFlow, ReportedBreakout};
@@ -109,9 +109,10 @@ fn answer(method: &str) -> (&'static str, Value) {
     ("result", result)
 }
 
-/// A daemon that answers every request like this; its socket.
-fn daemon() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wanderlan-terminal-{}", std::process::id()));
+/// A daemon (of the test `name`) that answers every request like this; its
+/// socket.
+fn daemon(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("wanderlan-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let socket = dir.join("api.sock");
     let _ = std::fs::remove_file(&socket);
@@ -143,7 +144,7 @@ fn wanderlan(socket: &Path, args: &[&str]) -> Output {
 
 #[test]
 fn no_text_of_another_site_moves_the_cursor_or_hides() {
-    let socket = daemon();
+    let socket = daemon("terminal");
     let commands: [&[&str]; 8] = [
         &["status"],
         &["status", "--json"],
@@ -185,5 +186,59 @@ fn no_text_of_another_site_moves_the_cursor_or_hides() {
         String::from_utf8(out.stdout).ok().as_deref(),
         network.as_str()
     );
+    let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+}
+
+/// A reader that goes before the end (`| head`) ends the command, as it
+/// ends any other.
+#[test]
+fn a_reader_that_goes_ends_the_command_without_a_panic() {
+    let socket = daemon("pipe");
+    let gone = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let commands: [Vec<&str>; 8] = [
+        "--help",
+        "apply --help",
+        "status",
+        "status --json",
+        "log",
+        "history",
+        "history 3",
+        "export",
+    ]
+    .map(|c| c.split(' ').collect());
+    for args in &commands {
+        let run = |stderr: Stdio| {
+            Command::new(env!("CARGO_BIN_EXE_wanderlan"))
+                .arg("--socket")
+                .arg(&socket)
+                .args(args)
+                .stdout(gone())
+                .stderr(stderr)
+                .output()
+                .unwrap()
+        };
+        let out = run(Stdio::piped());
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(!said.contains("panicked"), "{args:?}: {said}");
+        // (What the shell says of a program that SIGPIPE ends; clap says
+        // that all is well.)
+        let ended = if args.contains(&"--help") { 0 } else { 141 };
+        assert_eq!(out.status.code(), Some(ended), "{args:?}: {said}");
+        // With `2>&1` as well.
+        assert_eq!(run(gone().into()).status.code(), Some(ended), "{args:?}");
+    }
+    // An error that nobody reads is one all the same.
+    let failed = Command::new(env!("CARGO_BIN_EXE_wanderlan"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("probe")
+        .stderr(gone())
+        .status()
+        .unwrap();
+    assert_eq!(failed.code(), Some(1));
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }

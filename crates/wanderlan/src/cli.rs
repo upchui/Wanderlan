@@ -149,7 +149,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             if std::io::stdout().is_terminal() {
                 print!("{}", cfg.network);
             } else {
-                std::print!("{}", cfg.network);
+                crate::terminal::out(&cfg.network);
             }
             Ok(ExitCode::SUCCESS)
         }
