@@ -711,6 +711,28 @@ impl FakeState {
         self.links.values().any(|l| l.name == name)
     }
 
+    /// The UDP port the tunnel interface `index` has (or takes when it
+    /// comes up).
+    fn udp_port(&self, index: u32) -> Option<u16> {
+        match self.links.get(&index)?.kind {
+            LinkKind::Vxlan(params) => Some(params.port),
+            _ => Some(self.wireguard.get(&index)?.0.listen_port).filter(|p| *p != 0),
+        }
+    }
+
+    /// The interface other than `index` that is up and has UDP `port` (the
+    /// VXLAN interfaces of one port share it).
+    fn udp_holder(&self, port: u16, index: u32) -> Option<&LinkState> {
+        let vxlan = |l: &LinkState| matches!(l.kind, LinkKind::Vxlan(_));
+        let own = self.links.get(&index).is_some_and(vxlan);
+        self.links.values().find(|l| {
+            l.index != index
+                && l.admin_up
+                && self.udp_port(l.index) == Some(port)
+                && !(own && vxlan(l))
+        })
+    }
+
     fn detach(&mut self, index: u32) {
         if let Some(link) = self.links.get_mut(&index) {
             link.master = None;
@@ -1001,6 +1023,14 @@ impl NetOps for FakeNet {
                 }
             }
         }
+        // Like the kernel: the UDP socket of a tunnel opens when it comes
+        // up.
+        if update.up == Some(true)
+            && let Some(port) = s.udp_port(index)
+            && s.udp_holder(port, index).is_some()
+        {
+            return Err(err("update link", "Address in use"));
+        }
         let link = s
             .links
             .get_mut(&index)
@@ -1138,9 +1168,18 @@ impl NetOps for FakeNet {
     ) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("set_wireguard {name} port {port}"));
-        if s.udp_taken.contains(&port) {
+        // Like the kernel: a device that is up keeps the port it has where
+        // another has the new one; one that is down takes it once it is up.
+        let up = s.links.get(&index).is_some_and(|l| l.admin_up);
+        if s.udp_taken.contains(&port) || (up && s.udp_holder(port, index).is_some()) {
             return Err(err("set wireguard", "Address in use"));
         }
+        // (0: a port of the kernel's choice.)
+        let port = if port == 0 {
+            40000 + u16::try_from(index).unwrap_or_default()
+        } else {
+            port
+        };
         let Some((device, key)) = s.wireguard.get_mut(&index) else {
             return Err(err("set wireguard", "Operation not supported"));
         };

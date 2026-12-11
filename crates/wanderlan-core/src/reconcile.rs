@@ -341,7 +341,8 @@ pub enum Change {
         alias: String,
         mtu: u32,
     },
-    /// Set the private key and the port of a WireGuard device.
+    /// Set the private key and the port of a WireGuard device (port 0: one
+    /// of the kernel's choice, for a moment, see [`ports_in_order`]).
     SetWireguard {
         name: String,
         private_key: WgSecret,
@@ -558,6 +559,10 @@ impl fmt::Display for Change {
                     .collect();
                 write!(f, "WireGuard peers {}", parts.join(", "))
             }
+            Self::SetWireguard { name, port: 0, .. } => write!(
+                f,
+                "Taking WireGuard device {name} off its UDP port for a moment (another one gets that port)"
+            ),
             Self::SetWireguard { name, port, .. } => {
                 write!(
                     f,
@@ -1454,7 +1459,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     let mut out = deletes;
     // The WireGuard devices, their peers and routes before the tunnels in
     // them (the tunnels of peers that go went above).
-    out.extend(wg_changes);
+    out.extend(ports_in_order(wg_changes, actual, &deleted));
     out.extend(tunnel_changes);
     out.extend(bridge_changes);
     out.extend(creates);
@@ -1780,6 +1785,69 @@ fn wireguard_with_lanes(
     out.extend(post);
     out.extend(lane_ups);
     Ok(out)
+}
+
+/// The changes of the WireGuard devices (`changes`) with the ports first, in
+/// an order the kernel takes: a device gets its port only once the one that
+/// has it (of any network of the box) left it. Where they wait for each
+/// other all around, one steps aside to a port of the kernel's choice for
+/// the others. The devices this plan deletes (`deleted`) went before.
+fn ports_in_order(
+    changes: Vec<Change>,
+    actual: &Actual,
+    deleted: &BTreeSet<String>,
+) -> Vec<Change> {
+    let (mut moves, rest): (Vec<Change>, Vec<Change>) = changes
+        .into_iter()
+        .partition(|c| matches!(c, Change::SetWireguard { .. }));
+    let parts = |c: &Change| match c {
+        Change::SetWireguard { name, port, .. } => (name.clone(), *port),
+        _ => Default::default(),
+    };
+    // The port each device has (one that is down has none).
+    let mut held: BTreeMap<String, u16> = actual
+        .wireguard
+        .iter()
+        .filter(|(name, _)| !deleted.contains(*name))
+        .filter(|(name, _)| actual.links.get(*name).is_some_and(|l| l.admin_up))
+        .map(|(name, device)| (name.clone(), device.listen_port))
+        .collect();
+    let mut out = Vec::new();
+    while !moves.is_empty() {
+        let holder = |c: &Change| {
+            let (name, port) = parts(c);
+            held.iter()
+                .find(|(dev, has)| **dev != name && **has == port)
+                .map(|(dev, _)| dev.clone())
+        };
+        if let Some(at) = moves.iter().position(|c| holder(c).is_none()) {
+            let change = moves.remove(at);
+            let (name, port) = parts(&change);
+            held.insert(name, port);
+            out.push(change);
+            continue;
+        }
+        // One that others wait for, and that waits itself.
+        let holders: BTreeSet<String> = moves.iter().filter_map(holder).collect();
+        let Some(aside) = moves.iter().find_map(|c| match c {
+            Change::SetWireguard {
+                name, private_key, ..
+            } if holders.contains(name) => Some(Change::SetWireguard {
+                name: name.clone(),
+                private_key: private_key.clone(),
+                port: 0,
+            }),
+            _ => None,
+        }) else {
+            // Held by a device that keeps its port: the kernel refuses it.
+            out.append(&mut moves);
+            break;
+        };
+        held.remove(&parts(&aside).0);
+        out.push(aside);
+    }
+    out.extend(rest);
+    out
 }
 
 /// The lanes (tag of the network, lane) a change concerns where it fails:

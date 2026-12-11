@@ -54,6 +54,12 @@ could crash the daemon (networks with very many sites).
   below the old one (51821 to 51818). Its tunnels need the old port
   then, which the daemon kept open: the change was rolled back every
   time. Four to six below, a lane of the tunnels stayed out.
+- A site whose encrypted tunnels have lanes can move its control port up
+  by up to four (51818 to 51821). Its WireGuard device asked for a port
+  that one of its lanes still had: the change was rolled back every time.
+  Up by one, the site lost its lanes. Where a tunnel of the site had the
+  new control port, the site also answers there at once after the move,
+  and no longer only after up to ten seconds.
 
 ### Networks with very many sites
 

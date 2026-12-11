@@ -274,7 +274,7 @@ begin "Encryption: site3 moves its control port, its tunnels need the old one"
 # place for the tunnel, and the change was rolled back.) natc1 and natc2,
 # never contacted first, hear the new ports from the old one before.
 check "the router forwards the ports site3 moves to as well" \
-  x router "nft add rule ip fwd94 pre ip daddr 198.51.100.3 tcp dport 51817-51818 dnat to 10.100.11.10 &&
+  x router "nft add rule ip fwd94 pre ip daddr 198.51.100.3 tcp dport 51817-51820 dnat to 10.100.11.10 &&
             nft add rule ip fwd94 pre ip daddr 198.51.100.3 udp dport 51817-51820 dnat to 10.100.11.10"
 moved94() { # moved94 <control port>: both boxes reach site3 at the ports that go with it
   local c want
@@ -288,7 +288,7 @@ moved94() { # moved94 <control port>: both boxes reach site3 at the ports that g
     wait_for 30 "VLAN 20: $c reaches site3's client" ping_once "c-$c" 10.20.0.11
   done
 }
-control94() { # control94 <control port>: site3 moves there from 51821, and both boxes follow
+control94() { # control94 <control port>: site3 moves there, and both boxes follow
   check "site3 moves its control port to $1" \
     x site3 "wanderlan settings control-port $1 --confirm"
   check "site3's daemon listens there, and no more at 51821" \
@@ -304,7 +304,14 @@ control94 51817
 wait_eq 120 "natc1's lanes shook hands again" "up up" lanes94 natc1 site3
 check "site3 has the old control port for a lane" \
   test "$(enc_peer site3 natc1 '[.wireguard.lanes.lanes[]?.port] | join(" ")')" = "51821 51822"
-default94
+# Up again by three: WireGuard takes the port of the second lane, which has
+# it until then. (Asked for it first, the kernel refused it, and the change
+# was rolled back.) No third move with lanes within a minute: lane 1 would
+# count as one the path moves, and the lanes would stay off.
+control94 51820
+wait_eq 120 "natc1's lanes shook hands again, three ports up" "up up" lanes94 natc1 site3
+check "site3's lanes have the ports that go with it" \
+  test "$(enc_peer site3 natc1 '[.wireguard.lanes.lanes[]?.port] | join(" ")')" = "51824 51825"
 if out=$(x natc1 "wanderlan settings lanes site3 default --confirm" 2>&1); then
   pass "natc1 goes back to one lane"
 else
@@ -312,6 +319,9 @@ else
 fi
 wait_eq 60 "natc1 and site3 are back on one lane" 1 enc_peer natc1 site3 '.wireguard.lanes.agreed // 1'
 wait_for 30 "VLAN 20: natc1 reaches site3's client on one lane" ping_once c-natc1 10.20.0.11
+# (Up by one: each device takes the port of the next, the lanes too, which
+# stay a while.)
+default94
 control94 51818
 check "site3 has the old control port for the VXLAN inside WireGuard" \
   x site3 "ip -d link show \$(tun natc1) | grep -q 'dstport 51821 '"

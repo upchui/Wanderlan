@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 use super::*;
@@ -2496,6 +2496,128 @@ fn encrypted(network: &str) -> Desired {
         .wg_psks
         .insert("buero".into(), WgSecret::from_bytes([3; 32]));
     derive(&cfg, &runtime)
+}
+
+/// heim at `control`, its tunnel to its client nat1 encrypted, with `lanes`
+/// lanes.
+fn at_port(control: u16, lanes: u8) -> Desired {
+    use crate::lanes::LaneOffer;
+    let network = format!(
+        "[network]\nvlans = \"10-50\"\n\n[site.heim]\naddress = \"10.8.0.1\"\ncontrol_port = {control}\n\n[site.nat1]\naddress = \"10.8.0.30\"\nserver = \"heim\"\n"
+    );
+    let mut cfg = config_from(&network, "heim");
+    cfg.network
+        .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
+    let mut runtime = Runtime {
+        wg_private: Some(WgSecret::from_bytes([1; 32])),
+        ..Runtime::default()
+    };
+    runtime.wg_keys.insert("nat1".into(), [2; 32]);
+    runtime
+        .wg_psks
+        .insert("nat1".into(), WgSecret::from_bytes([3; 32]));
+    runtime
+        .lane_offers
+        .insert("nat1".into(), LaneOffer::new(Some(lanes), 4));
+    runtime
+        .peer_lanes
+        .insert("nat1".into(), LaneOffer::new(None, 4));
+    derive(&cfg, &runtime)
+}
+
+/// The UDP port of each device of the tunnels of a site (by name), all of
+/// them up.
+fn udp_ports(net: &FakeNet) -> BTreeMap<String, u16> {
+    let state = net.state();
+    state
+        .links
+        .iter()
+        .filter_map(|(index, link)| {
+            let port = match (&link.kind, state.wireguard.get(index)) {
+                (LinkKind::Vxlan(params), _) => params.port,
+                (_, Some((device, _))) => device.listen_port,
+                _ => return None,
+            };
+            assert!(link.admin_up, "{} is down", link.name);
+            Some((link.name.clone(), port))
+        })
+        .collect()
+}
+
+/// A site moves its control port, and its tunnel, WireGuard, lane and inner
+/// VXLAN ports go along: up or down, near or far, also where each takes the
+/// port of the next one. (The network's WireGuard device got its port
+/// before the lanes left theirs: the kernel refused it.)
+#[tokio::test]
+async fn the_ports_of_a_site_move_whatever_its_devices_take_from_each_other() {
+    for lanes in 1..=4u8 {
+        for to in (51811..=51831u16).filter(|to| *to != 51821) {
+            let what = format!("{lanes} lanes, from 51821 to {to}");
+            let net = fresh();
+            run(&net, &at_port(51821, lanes)).await;
+            let before = net.link("wlgx").unwrap().index;
+            for control in [to, 51821] {
+                let d = at_port(control, lanes);
+                let changes = reconcile(&net, &d, |_| {}).await;
+                assert!(changes.is_ok(), "{what}: {changes:?}");
+                let mut want: BTreeMap<String, u16> = (1..lanes)
+                    .map(|lane| (format!("wlgx{lane}"), control + 3 + u16::from(lane)))
+                    .collect();
+                want.insert("wlgx".into(), control + 2);
+                want.insert("vx-nat1".into(), control + 3);
+                assert_eq!(udp_ports(&net), want, "{what}");
+                assert!(run(&net, &d).await.is_empty(), "{what}");
+            }
+            // The device stayed, with its sessions.
+            assert_eq!(net.link("wlgx").unwrap().index, before);
+        }
+    }
+}
+
+/// Devices that take the ports of each other all around (two networks of a
+/// box that swap theirs): one steps aside for a moment.
+#[tokio::test]
+async fn devices_swap_their_ports_in_a_ring() {
+    let net = fresh();
+    let mut d = at_port(51821, 4);
+    run(&net, &d).await;
+    // wlgx → wlgx1 → wlgx2 → wlgx, and wlgx3 as it is.
+    let spec = &mut d.wireguard[0];
+    let base = spec.listen_port;
+    spec.listen_port = spec.lanes[0].listen_port;
+    spec.lanes[0].listen_port = spec.lanes[1].listen_port;
+    spec.lanes[1].listen_port = base;
+    let changes = run(&net, &d).await;
+    let ports: Vec<(&str, u16)> = changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::SetWireguard { name, port, .. } => Some((name.as_str(), *port)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ports,
+        [
+            ("wlgx", 0),
+            ("wlgx2", 51823),
+            ("wlgx1", 51826),
+            ("wlgx", 51825)
+        ]
+    );
+    let have = udp_ports(&net);
+    let at = |name: &str| have[name];
+    assert_eq!(
+        (at("wlgx"), at("wlgx1"), at("wlgx2"), at("wlgx3")),
+        (51825, 51826, 51823, 51827)
+    );
+    assert!(run(&net, &d).await.is_empty());
+
+    // A port another program has stays taken: that is an error, and no
+    // device waits for it.
+    net.take_udp_port(52000);
+    d.wireguard[0].listen_port = 52000;
+    assert!(reconcile(&net, &d, |_| {}).await.is_err());
+    assert_eq!(udp_ports(&net)["wlgx"], 51825);
 }
 
 /// A server whose packets come from another port than its own (a NAT in

@@ -794,6 +794,11 @@ pub fn spawn(
 /// How often the probe tasks are checked.
 const SUPERVISE: Duration = Duration::from_secs(10);
 
+/// How soon the probes try again to listen where their port is in use: the
+/// tunnels of this site may have it for a moment still, after a change of
+/// its ports.
+const BIND_RETRY: Duration = Duration::from_secs(1);
+
 async fn run(
     mut config: watch::Receiver<ProbeConfig>,
     table: ProbeTable,
@@ -816,6 +821,8 @@ async fn run(
     let former_seq = Arc::new(AtomicU32::new(FORMER_SEQ));
     // Which requests of each peer count, also after another socket here.
     let fresh: Arc<Mutex<HashMap<SiteId, Fresh>>> = Arc::default();
+    // Why they cannot listen now, as it was logged.
+    let mut refused: Option<String> = None;
     loop {
         let current = config.borrow_and_update().clone();
         retire_formers(&mut formers, &current).await;
@@ -828,14 +835,19 @@ async fn run(
         let socket = match bind_socket(bind).await {
             Ok(s) => Arc::new(s),
             Err(e) => {
-                warn!("Cannot listen for control probes on {bind}: {e:#}; retrying in 10s");
+                let why = format!("Cannot listen for control probes on {bind}: {e:#}");
+                if refused.as_ref() != Some(&why) {
+                    warn!("{why}; trying again every second");
+                    refused = Some(why);
+                }
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    _ = tokio::time::sleep(BIND_RETRY) => {}
                     r = config.changed() => if r.is_err() { break },
                 }
                 continue;
             }
         };
+        refused = None;
         info!("Listening for control probes on {bind} (UDP)");
         let (nonce, seq, began) = match own.take() {
             Some(run) if run.1.load(Ordering::Relaxed) < SEQ_RENEW => run,
@@ -3254,6 +3266,34 @@ mod tests {
             }
         }
         assert_eq!(told, Some(old), "told from where the client still sends to");
+        service.abort();
+    }
+
+    /// A new control port one of the site's own tunnels has until it moves
+    /// as well: the probes listen there as soon as it is free. (They tried
+    /// again only after ten seconds.)
+    #[tokio::test]
+    async fn a_control_port_in_use_for_a_moment_is_taken_once_it_is_free() {
+        let tunnel = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bind = tunnel.local_addr().unwrap();
+        let config = ProbeConfig {
+            bind: Some(bind),
+            ..ProbeConfig::default()
+        };
+        let (_tx, rx) = watch::channel(config);
+        let (events, _events) = mpsc::channel(16);
+        let (_asker, asks) = asker();
+        let service = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        let taken = || std::net::UdpSocket::bind(bind).is_err();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(tunnel);
+        for _ in 0..60 {
+            if taken() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(taken(), "nothing listens there");
         service.abort();
     }
 
