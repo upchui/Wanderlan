@@ -273,6 +273,15 @@ impl Reader {
     }
 }
 
+impl Drop for Reader {
+    /// Also where its task was aborted (a service that did not end in time
+    /// after its network went): the thread ends within [`NFLOG_WAIT`] and
+    /// frees the NFLOG group.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 struct Check {
     sys: LinuxSystem,
     probes: ProbeTable,
@@ -974,6 +983,28 @@ fn index_of(name: &str) -> std::io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reader that is dropped, not stopped (its task was aborted: a
+    /// service that did not end in time), ends its thread all the same: it
+    /// would hold the NFLOG group, which the check of another network
+    /// cannot bind then.
+    #[test]
+    fn a_dropped_reader_ends_its_thread() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let (ended, end) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = ended.send(());
+        });
+        drop(Reader {
+            stop,
+            thread: Some(thread),
+        });
+        assert!(end.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
 
     #[test]
     fn no_answer_counts_as_refused_only_where_the_server_answers() {
