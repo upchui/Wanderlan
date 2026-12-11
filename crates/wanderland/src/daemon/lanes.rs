@@ -179,6 +179,15 @@ impl Controller {
         Ok(())
     }
 
+    /// Whether the lane relay runs on the tunnel to `peer`, else why not:
+    /// both ends run it there ([`relayed`]).
+    fn relayed(&self, peer: SiteId) -> Result<(), String> {
+        relayed(
+            self.relay_on(peer),
+            self.runtime.peer_lanes.get(&peer).copied(),
+        )
+    }
+
     /// What is set here for the tunnel to `peer` (`None`: nothing, follow
     /// the other end).
     pub(super) fn lane_setting(&self, peer: SiteId) -> Option<u8> {
@@ -626,17 +635,30 @@ impl Controller {
     }
 
     /// What the lane relay needs of this network ([`crate::relay`]): its
-    /// inner address, its lane devices, its tunnels with lanes (the lanes
-    /// live as the steering takes them, the MTU of the leg by the path to
-    /// the peer; none where no tunnel has lanes yet: the network still
-    /// counts for the relay's choice of the network it serves).
+    /// inner address, its lane devices, its tunnels with lanes that both
+    /// ends relay on (the lanes live as the steering takes them, the MTU of
+    /// the leg by the path to the peer; none where no tunnel has lanes yet:
+    /// the network still counts for the relay's choice of the network it
+    /// serves), and why those with lanes that do not.
     fn relay_input(&self, spec: &WgSpec, links: &[LinkState]) -> Option<crate::relay::NetInput> {
         let cfg = self.config.as_ref()?;
-        // The bridges of the tunnels with lanes, with the VLANs they carry
-        // (the interception's veths).
         let desired = self.derived().desired;
-        let mut segments: BTreeMap<u32, crate::relay::Segment> = BTreeMap::new();
+        // The tunnels with lanes that relay: a number set at an end gives a
+        // tunnel its lanes without the relay too.
+        let mut relaying = Vec::new();
+        let mut unrelayed = BTreeMap::new();
         for t in &spec.lane_tunnels {
+            match self.relayed(t.peer) {
+                Ok(()) => relaying.push(t),
+                Err(why) => {
+                    unrelayed.insert(t.inner, why);
+                }
+            }
+        }
+        // The bridges of those, with the VLANs they carry (the
+        // interception's veths).
+        let mut segments: BTreeMap<u32, crate::relay::Segment> = BTreeMap::new();
+        for t in &relaying {
             let Some(tunnel) = desired
                 .as_ref()
                 .and_then(|d| d.tunnels.iter().find(|x| x.name == t.tunnel))
@@ -672,9 +694,8 @@ impl Controller {
                 vlans: tunnel.vlans.keys().copied().collect(),
             })
         };
-        let peers = spec
-            .lane_tunnels
-            .iter()
+        let peers = relaying
+            .into_iter()
             .filter_map(|t| {
                 let site = cfg.network.site(t.peer)?;
                 let v6 = cfg.reach(site).is_ipv6();
@@ -699,6 +720,7 @@ impl Controller {
             devices,
             peers,
             segments,
+            unrelayed,
         })
     }
 
@@ -1017,6 +1039,18 @@ impl Controller {
     }
 }
 
+/// Whether the lane relay runs on a tunnel: this box runs it there (`own`,
+/// [`Controller::relay_on`]) and so does the peer (the relay bit of its
+/// last offer `peer`); else why not.
+fn relayed(own: Result<(), String>, peer: Option<LaneOffer>) -> Result<(), String> {
+    own?;
+    if peer.is_some_and(|o| o.relay) {
+        Ok(())
+    } else {
+        Err("the peer runs no lane relay on the tunnel".to_string())
+    }
+}
+
 /// How long a tunnel keeps the devices of lanes it no longer agrees on:
 /// two rounds of the probes that tell the peer.
 const KEEP_AFTER_DROP: std::time::Duration = std::time::Duration::from_secs(12);
@@ -1182,6 +1216,26 @@ fn weights(lanes: &[LaneRoom]) -> Vec<(u32, u32)> {
 /// KiB/s (about 128 Mbit/s): a lane that sends that much more than
 /// another gets one new flow less.
 const STEP_KIB: u32 = 16 << 10;
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    /// A tunnel with lanes set at an end relays only where both ends run
+    /// the relay on it: not from or to a box that shapes its tunnels, whose
+    /// offer has no relay bit, however many lanes they agree on.
+    #[test]
+    fn a_tunnel_relays_only_where_both_ends_run_the_relay_on_it() {
+        let with = |relay| LaneOffer::new(Some(4), lanes::LANES_MAX).with_relay(relay);
+        let shaped = || Err("this box shapes its tunnels".to_string());
+        assert_eq!(lanes::agreed(with(false), Some(with(true))), 4);
+        assert_eq!(relayed(Ok(()), Some(with(true))), Ok(()));
+        assert_eq!(relayed(shaped(), Some(with(true))), shaped());
+        let peer = Err("the peer runs no lane relay on the tunnel".to_string());
+        assert_eq!(relayed(Ok(()), Some(with(false))), peer);
+        assert_eq!(relayed(Ok(()), None), peer);
+    }
+}
 
 #[cfg(test)]
 mod weight_tests {

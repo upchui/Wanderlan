@@ -474,7 +474,8 @@ meaning = """
 A shaper (cake) on every tunnel of this site: `"off"`, `"auto"` (90 % of \
 what was measured through each tunnel towards its peer) or a rate such as \
 `"500mbit"` or `"1.5gbit"`. A box that shapes offers no lane relay: its \
-encrypted tunnels set at neither end have one lane."""
+encrypted tunnels set at neither end have one lane, and those with `lanes` \
+set split no connection."""
 
 [[table.key]]
 key = "breakout_fastpath"

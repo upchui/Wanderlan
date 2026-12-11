@@ -1292,7 +1292,8 @@ flood), while the peer is ready (below), to every port
 (`WANDERLAN_LANE_RELAY_PORTS` names some). Everything else passes as
 before: IPv6, UDP, the box's own TCP, what goes from one tunnel to
 another, connections open before the relay was ready, and every
-connection of a tunnel with one lane.
+connection of a tunnel with one lane or of one where an end sends no
+relay bit (such as a box with `shape`), whatever lanes are set there.
 
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
@@ -1460,9 +1461,12 @@ and a shared FIFO of 80 ms, one CUBIC connection through a split for
 (Mbit/s from the third second on, the ping's median above an idle one;
 one run each, which differ from run to run by about 5 %.)
 
-**When a peer is ready.** A box splits toward a peer only while the peer
-answered a hello with OK (a box without the relay, or of an older
-version, never does: nothing is split toward it), the relay's blocks are
+**When a peer is ready.** A tunnel relays only where both ends send the
+relay bit for it (see [WireGuard lanes](#wireguard-lanes)), also where
+`lanes` is set; where one end stops sending it (`shape` is set there),
+both ends reset the tunnel's splits, and its new connections pass
+unsplit. A box splits toward a peer only while the peer
+answered a hello with OK, the relay's blocks are
 in the programs of the tunnel both ways, a warm leg is there, and the
 peer did not refuse three splits in a row lately. Each box splits its
 own devices' connections and serves the other's.

@@ -466,9 +466,13 @@ devices' TCP connections through it:
   of a box relays, the first by name of those with encrypted tunnels.
 * **`off (the tunnel has one lane)`**: nothing is split on a tunnel with
   one lane; the line `lanes:` says why it has one.
+* **`off (this box shapes its tunnels …)`**, **`off (the peer runs no
+  lane relay on the tunnel)`**: the tunnel has lanes because `lanes` is
+  set, but nothing is split on it: `shape` is set here, or the other box
+  does not run the relay on the tunnel (its own status says why).
 * **`on, not ready (…)`**: the relay runs at both ends but splits
   nothing now: `no leg to the peer: …` (the peer does not answer its
-  hello: it runs no relay, an older version, or its firewall drops TCP
+  hello: its relay is not up yet, or its firewall drops TCP
   51824 inside), `no warm leg to the peer with a subflow on every lane
   yet` or `warm legs lack a lane's subflow` (a lane's join does not come
   through: its firewall drops TCP 51825 to 51827 on `wlg*`, or the lane

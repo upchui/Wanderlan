@@ -159,10 +159,13 @@ pub struct NetInput {
     /// The devices of the lanes: 0 the network's WireGuard device, 1 on
     /// its lane devices.
     pub devices: BTreeMap<u8, String>,
-    /// The tunnels with lanes.
+    /// The tunnels with lanes that relay (both ends run the relay there).
     pub peers: Vec<PeerInput>,
     /// The bridges of those tunnels (by index), for the interception.
     pub segments: BTreeMap<u32, Segment>,
+    /// The tunnels with lanes that do not (by the inner address of the
+    /// peer), and why: lanes set at an end stay without the relay.
+    pub unrelayed: BTreeMap<Ipv4Addr, String>,
 }
 
 /// A tunnel with lanes, as the relay needs it.
@@ -433,7 +436,7 @@ impl Relay {
     }
 
     /// The input of the network the relay serves now, where it has tunnels
-    /// with lanes (else nothing of the relay is in the kernel).
+    /// that relay (else nothing of the relay is in the kernel).
     fn claimed(&self) -> Option<NetInput> {
         let now = Instant::now();
         let mut inputs = self.inputs();
@@ -448,7 +451,9 @@ impl Relay {
         let others: Vec<String> = inputs
             .by_network
             .iter()
-            .filter(|(n, (i, _))| Some(*n) != next.as_ref() && !i.peers.is_empty())
+            .filter(|(n, (i, _))| {
+                Some(*n) != next.as_ref() && !(i.peers.is_empty() && i.unrelayed.is_empty())
+            })
             .map(|(n, _)| n.clone())
             .collect();
         for n in others {
@@ -617,6 +622,12 @@ impl Relay {
     /// The status of the relay for a tunnel to a peer of `network`
     /// (`inner`: the peer's inner address where the tunnel has lanes).
     pub fn status(&self, network: &str, inner: Option<Ipv4Addr>) -> RelayStatus {
+        // (A tunnel with lanes that does not relay: why.)
+        let unrelayed = inner.and_then(|p| {
+            let inputs = self.inputs();
+            let (input, _) = inputs.by_network.get(network)?;
+            input.unrelayed.get(&p).cloned()
+        });
         let v = self.view();
         let off = |why: String| RelayStatus {
             why: Some(why),
@@ -628,7 +639,7 @@ impl Relay {
             None => return off("the relay has not taken a network yet".into()),
         }
         let Some((peer, lanes)) = inner.and_then(|p| Some((p, *v.lanes.get(&p)?))) else {
-            return off("the tunnel has one lane".into());
+            return off(unrelayed.unwrap_or_else(|| "the tunnel has one lane".into()));
         };
         let on = v.hooked.contains(&peer);
         let ready = v.ready.contains(&peer);
@@ -1011,6 +1022,7 @@ mod tests {
                 })
                 .collect(),
             segments: BTreeMap::new(),
+            unrelayed: BTreeMap::new(),
         }
     }
 

@@ -1273,7 +1273,7 @@ Which tunnel packets skip connection tracking where it is loaded: \fB"clients"\f
 Where IPv4 packets too large for the path are split: \fB"auto"\fR (by this box towards the peers whose path loses fragments, else the tunnel packets outside; in a network over IPv6 always by this box), \fB"inside"\fR (by this box towards every peer whose path is smaller than a full frame), \fB"outside"\fR. Default: \fBauto\fR.
 .TP
 \fBshape\fR = \fI"off", "auto" or a rate\fR
-A shaper (cake) on every tunnel of this site: \fB"off"\fR, \fB"auto"\fR (90 % of what was measured through each tunnel towards its peer) or a rate such as \fB"500mbit"\fR or \fB"1.5gbit"\fR. A box that shapes offers no lane relay: its encrypted tunnels set at neither end have one lane. Default: \fBoff\fR.
+A shaper (cake) on every tunnel of this site: \fB"off"\fR, \fB"auto"\fR (90 % of what was measured through each tunnel towards its peer) or a rate such as \fB"500mbit"\fR or \fB"1.5gbit"\fR. A box that shapes offers no lane relay: its encrypted tunnels set at neither end have one lane, and those with \fBlanes\fR set split no connection. Default: \fBoff\fR.
 .TP
 \fBbreakout_fastpath\fR = \fI"on" or "off"\fR
 The fast path of the local breakouts of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s (where the kernel has flowtables). Default: \fBon\fR.
