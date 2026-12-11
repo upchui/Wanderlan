@@ -2,6 +2,102 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.6] - 2026-12-11
+
+Hardenings from a security audit, and fixes.
+
+### UPnP and NAT-PMP at a breakout
+
+- NAT-PMP is off where UPnP is switched on from now on, in the terminal UI
+  or with `wanderlan breakout … --upnp on`: both write `natpmp = false`,
+  unless NAT-PMP is asked for (field "NAT-PMP", `--natpmp on`). It takes
+  the sender of a request on trust, so a device of the VLAN can open a
+  port to another one. Breakouts that have UPnP keep what they have: a
+  `network.toml` without `natpmp` still means on, at every version;
+  `wanderlan breakout <site> <vlan> on --natpmp off` switches it off. A
+  site of a 1.1 from before 30 November 2026 does not read a network with
+  `natpmp = false`; no site of 1.2 or later exchanges the network with it
+  anyway, and the status names it: update it first.
+- A device sees only the ports it opened itself. Every device of the VLAN
+  could list those of all others, with their addresses and what they
+  called them. One that wants a port another device has still learns that
+  it is taken, and takes the next one.
+- No port is opened to an address that is the box's own or that no device
+  can have (loopback, link-local, multicast), which a forged NAT-PMP
+  request could ask for.
+- Where two breakouts with UPnP come to share an uplink (`auto` follows
+  the default route, or somebody changes it) and a device of each had
+  opened the same port, one of them keeps it: the one whose uplink stays.
+  The other loses it, the log says so, and its device can open another.
+  Neither got its connections, and none could renew the port.
+- A router in front that stops answering holds the UPnP gateway of a
+  breakout for a few seconds only, not for as long for each port. A port
+  that closes meanwhile is closed there once it answers again, and not at
+  another router in front that was found since. One search for the router
+  in front looks at four of the addresses it names at most.
+
+### Encrypted tunnels
+
+- A site whose encrypted tunnels have lanes can move its control port up
+  by up to four (51818 to 51821). Its WireGuard device asked for a port
+  that one of its lanes still had: the change was rolled back every time.
+  Up by one, the site lost its lanes. Where a tunnel of the site had the
+  new control port, the site also answers there at once after the move,
+  and no longer only after up to ten seconds.
+
+### Sync and changes
+
+- A site that crashed while it wrote a change made there (or took an edit
+  of its files) could take it for one of another site at the next start:
+  parts of it had no valid signature, a client did not send it to its
+  server, and a newer network replaced it without a word.
+- A change made at a server no longer vanishes without a word where a
+  newer network only says that it was made from it: as long as no other
+  site has the change, both are put together, or the change is kept in
+  `network.toml.lost-<revision>`, with a warning.
+- Where the files of a change cannot be written when it is confirmed (the
+  disk is full, for example), an edit by hand of `network.toml` or
+  `local.toml` stays there for the next try, and is kept as `*.rejected`
+  when the change is rolled back: it was lost, while the log said that it
+  is kept. And the invitation of a site that joins can be used again after
+  that, as the log said: it was used up.
+
+### Secrets
+
+- `wanderlan support` takes out of its archive what looks like a key, an
+  invitation code or a passphrase, and names the parts it was in.
+- The keys of a tunnel are wiped from memory in full when it goes.
+
+### The terminal UI
+
+- The window of a neighbour that does not answer names the key of the log
+  (`7`): it named `5`, which is the NAT view.
+
+### Several networks on a box
+
+- A stop or a restart of the daemon during `wanderlan networks remove`
+  begins at once. It waited for that network, for minutes where its site
+  was busy, until systemd killed the daemon: the ports that devices had
+  opened (UPnP) stayed open at the router in front.
+
+### Kernels
+
+- A kernel that refuses a program of wanderlan only for the learning of
+  the devices (their IP addresses and names in the MAC table) gets it
+  without that at once. A change at a trunk port with VLAN mappings was
+  rolled back for it. No kernel is known that does this.
+
+### The first configuration
+
+- A first configuration that could not be applied (the setup, a join,
+  `wanderlan apply`), as where the kernel or nftables refused a part of it,
+  stayed half built: the bridge, the trunk port in it and the tunnels were
+  up, while the answer said that the previous state was restored and the
+  status that the site is not configured. What it built is removed now, and
+  what other networks of the box have stays. The answer says so, and where
+  that failed (or the restoring of the state before a later change) it says
+  why.
+
 ## [1.3.5] - 2026-12-11
 
 Security fixes: for breakouts with `upnp = true` behind a router of their
@@ -31,16 +127,6 @@ could crash the daemon (networks with very many sites).
   breakouts and port forwards could be without rules, or a rule of one
   without its drop. A name that is only in the configuration did nothing,
   wherever it came from: an uplink gets its rules once the box has it.
-- Where two breakouts with UPnP come to share an uplink (`auto` follows
-  the default route, or somebody changes it) and a device of each had
-  opened the same port, one of them keeps it: the one whose uplink stays.
-  The other loses it, the log says so, and its device can open another.
-  Neither got its connections, and none could renew the port.
-- A router in front that stops answering holds the UPnP gateway of a
-  breakout for a few seconds only, not for as long for each port. A port
-  that closes meanwhile is closed there once it answers again, and not at
-  another router in front that was found since. One search for the router
-  in front looks at four of the addresses it names at most.
 
 ### What other sites write to the terminal
 
@@ -64,12 +150,6 @@ could crash the daemon (networks with very many sites).
   below the old one (51821 to 51818). Its tunnels need the old port
   then, which the daemon kept open: the change was rolled back every
   time. Four to six below, a lane of the tunnels stayed out.
-- A site whose encrypted tunnels have lanes can move its control port up
-  by up to four (51818 to 51821). Its WireGuard device asked for a port
-  that one of its lanes still had: the change was rolled back every time.
-  Up by one, the site lost its lanes. Where a tunnel of the site had the
-  new control port, the site also answers there at once after the move,
-  and no longer only after up to ten seconds.
 
 ### Networks with very many sites
 
@@ -94,16 +174,6 @@ could crash the daemon (networks with very many sites).
   as where it came from. The start writes the rest now, with the
   signatures that came with it. An edit of the files by hand still counts,
   also one made while the daemon does not run.
-- Where the files of a change cannot be written when it is confirmed (the
-  disk is full, for example), an edit by hand of `network.toml` or
-  `local.toml` stays there for the next try, and is kept as `*.rejected`
-  when the change is rolled back: it was lost, while the log said that it
-  is kept. And the invitation of a site that joins can be used again after
-  that, as the log said: it was used up.
-- The other way round, a site that crashed while it wrote a change made
-  there (or took an edit of its files) could take it for one of another
-  site at the next start: it had no valid signature, a client did not
-  send it to its server, and a newer network replaced it without a word.
 
 ### The terminal UI
 
@@ -112,8 +182,6 @@ could crash the daemon (networks with very many sites).
   limit of it no longer stays in the draft, where it kept everything else
   from being applied. Those of a site whose box was reset and joined
   again go on with it.
-- The window of a neighbour that does not answer names the key of the log
-  (`7`): it named `5`, which is the NAT view.
 
 ### The log
 
@@ -121,31 +189,6 @@ could crash the daemon (networks with very many sites).
   interface, a route or a program, has a mark now: `journalctl -u wanderland
   F_CHANGE=true` lists what wanderlan changed and nothing else. The text of
   the lines is the same.
-
-### Several networks on a box
-
-- A stop or a restart of the daemon during `wanderlan networks remove`
-  begins at once. It waited for that network, for minutes where its site
-  was busy, until systemd killed the daemon: the ports that devices had
-  opened (UPnP) stayed open at the router in front.
-
-### Kernels
-
-- A kernel that refuses a program of wanderlan only for the learning of
-  the devices (their IP addresses and names in the MAC table) gets it
-  without that at once. A change at a trunk port with VLAN mappings was
-  rolled back for it. No kernel is known that does this.
-
-### The first configuration
-
-- A first configuration that could not be applied (the setup, a join,
-  `wanderlan apply`), as where the kernel or nftables refused a part of it,
-  stayed half built: the bridge, the trunk port in it and the tunnels were
-  up, while the answer said that the previous state was restored and the
-  status that the site is not configured. What it built is removed now, and
-  what other networks of the box have stays. The answer says so, and where
-  that failed (or the restoring of the state before a later change) it says
-  why.
 
 ## [1.3.4] - 2026-12-11
 
