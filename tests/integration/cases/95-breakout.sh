@@ -241,6 +241,16 @@ wait_for 30 "site3 forwards 18090 to 10.44.0.33, for 7 days at most" \
   x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'tcp dport 18090 dnat ip to 10.44.0.33:8090' && wanderlan upnp | grep 'TCP 18090' | grep -q 'days'"
 check "and no 18091" \
   x site3 "! wanderlan upnp | grep -q 18091 && ! nft list table inet wanderlan-upnp | grep -q 18091"
+# Every device sees its own ports only: 10.44.0.3 has none yet, finds
+# 18090 taken (718) and takes another one. (The list ends with 713: any
+# other error is one that upnpc tells.)
+check "upnpc on 10.44.0.3 lists no port of 10.44.0.33, to the end of the list" \
+  x c-site3 "out=\$(upnpc -m trunk0.44 -l 2>&1); grep -q 'exPort->inAddr' <<<\"\$out\" && ! grep -Eq '18090|returned [0-9]' <<<\"\$out\""
+check "18090 is taken for 10.44.0.3" \
+  x c-site3 "upnpc -m trunk0.44 -a 10.44.0.3 8092 18090 TCP 2>&1 | grep -q 'failed with code 718'"
+check "10.44.0.3 takes 18092 instead, and upnpc lists that" \
+  x c-site3 "upnpc -m trunk0.44 -a 10.44.0.3 8092 18092 TCP 2>&1 | grep -qi 'is redirected' && upnpc -m trunk0.44 -l 2>&1 | grep -q '18092->10.44.0.3:8092'"
+check "c-site3 closes it again" x c-site3 "upnpc -m trunk0.44 -d 18092 TCP >/dev/null 2>&1"
 x c-site3 "ip addr del 10.44.0.33/24 dev trunk0.44"
 wait_for 90 "10.44.0.33 no longer answers: its port goes" \
   x site3 "! nft list table inet wanderlan-upnp 2>/dev/null | grep -q 'dport 18090'"

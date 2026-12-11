@@ -135,6 +135,8 @@ box the gateway of that VLAN for it:
   (those of its networks, and what listens on it), at most 16 per device
   and 64 per breakout; leases as asked, UPnP at most 7 days (one asked for
   without end too, as UPnP IGD 2 says), NAT-PMP at most a day;
+* a device that lists the ports sees its own; one that asks for a port of
+  another device learns that it is taken, not whose it is;
 * behind a router of its own (a private address on the uplink) it asks that
   router for the same ports by UPnP (again a few minutes after it
   restarted and lost them); where it offers none, the ports are open only

@@ -110,8 +110,8 @@ pub struct PortMapping {
 /// result code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapError {
-    /// For another device than the one asking, or a port below
-    /// [`MIN_PORT`] / of the box.
+    /// For another device than the one asking (also what it asks about:
+    /// the port of another one), or a port below [`MIN_PORT`] / of the box.
     NotAuthorized,
     /// The port is taken (by another device, or the box).
     Conflict,
@@ -899,14 +899,26 @@ pub fn handle(
                 .table
                 .get(proto, external)
                 .ok_or(MapError::NoSuchEntry)?;
+            // The port of another device: not whose it is, but that it is
+            // taken (a client that looks for a free one takes another).
+            if m.client != ctx.requester {
+                return Err(MapError::NotAuthorized);
+            }
             Ok(entry(m, ctx.now))
         }
         "GetGenericPortMappingEntry" => {
             let index: usize = arg("NewPortMappingIndex")
                 .parse()
                 .map_err(|_| MapError::InvalidArgs)?;
-            // UPnP says 713 (SpecifiedArrayIndexInvalid) at the end.
-            let m = ctx.table.mappings.get(index).ok_or(MapError::NoSuchEntry)?;
+            // The ports of the device that asks, one by one; UPnP says 713
+            // (SpecifiedArrayIndexInvalid) at the end.
+            let m = ctx
+                .table
+                .mappings
+                .iter()
+                .filter(|m| m.client == ctx.requester)
+                .nth(index)
+                .ok_or(MapError::NoSuchEntry)?;
             let mut out = vec![
                 ("NewRemoteHost", String::new()),
                 ("NewExternalPort", m.external.to_string()),
@@ -1284,6 +1296,63 @@ mod tests {
         assert_eq!(handle(&delete, &mut theirs), Err(MapError::NotAuthorized));
         handle(&delete, &mut ctx(&mut table, &reserved)).unwrap();
         assert!(table.mappings.is_empty());
+    }
+
+    #[test]
+    fn a_device_sees_only_its_own_ports() {
+        let reserved = BTreeSet::new();
+        let mut table = Table::default();
+        // What `requester` gets for a call, or the UPnP error.
+        let mut ask = |requester, call: &SoapCall| {
+            let mut ctx = ctx(&mut table, &reserved);
+            ctx.requester = requester;
+            handle(call, &mut ctx).map_err(|e| fault_of(call, e).0)
+        };
+        let nth = |index: usize| SoapCall {
+            action: "GetGenericPortMappingEntry".into(),
+            args: BTreeMap::from([("NewPortMappingIndex".into(), index.to_string())]),
+        };
+        let of = |external: u16| SoapCall {
+            action: "GetSpecificPortMappingEntry".into(),
+            args: BTreeMap::from([
+                ("NewExternalPort".into(), external.to_string()),
+                ("NewProtocol".into(), "TCP".into()),
+            ]),
+        };
+        for (device, port) in [
+            (OTHER, "18080"),
+            (DEVICE, "18081"),
+            (OTHER, "18082"),
+            (DEVICE, "18083"),
+        ] {
+            ask(device, &add(port, "")).unwrap();
+        }
+        // A list, until the fault at its end.
+        for (device, ports) in [(DEVICE, [18081, 18083]), (OTHER, [18080, 18082])] {
+            for (i, port) in ports.into_iter().enumerate() {
+                let entry = ask(device, &nth(i)).unwrap();
+                assert!(
+                    entry.contains(&("NewExternalPort", port.to_string())),
+                    "{entry:?}"
+                );
+                assert!(
+                    entry.contains(&("NewInternalClient", device.to_string())),
+                    "{entry:?}"
+                );
+            }
+            assert_eq!(ask(device, &nth(ports.len())), Err(713));
+        }
+        // One without ports: an empty list.
+        assert_eq!(ask(Ipv4Addr::new(10, 30, 0, 15), &nth(0)), Err(713));
+        // A port: its own; none (714); one of another device, which is
+        // taken (606: whose and for what it does not say).
+        assert!(ask(DEVICE, &of(18081)).is_ok());
+        assert_eq!(ask(DEVICE, &of(18084)), Err(714));
+        assert_eq!(ask(DEVICE, &of(18080)), Err(606));
+        // It wants that one all the same: a conflict, and the next is its.
+        assert_eq!(ask(DEVICE, &add("18080", "")), Err(718));
+        assert_eq!(ask(DEVICE, &add("18084", "")), Ok(Vec::new()));
+        assert!(ask(DEVICE, &of(18084)).is_ok());
     }
 
     #[test]
