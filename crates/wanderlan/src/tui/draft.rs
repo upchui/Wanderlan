@@ -138,16 +138,24 @@ impl Draft {
             self.rebase(running);
             return Rebased::default();
         };
-        // A site with another identity now (it got its own, or its box was
-        // reset and joined again) is not a removed one: its edits follow it.
+        // A site with another identity now (it got its own, its box was
+        // reset and joined again, or it has none yet and goes by its name,
+        // which is another one now) is not a removed one: its edits follow
+        // it.
         for (old, new) in rename::rekeys(&base, &now) {
-            if base.site(old).map(|s| &s.name) == now.site(new).map(|s| &s.name) {
-                base.rekey(old, new);
-                self.network.rekey(old, new);
-                self.local.rekey(old, new);
-                if let Some(local) = &mut self.base_local {
-                    local.rekey(old, new);
+            let renamed = now
+                .site(new)
+                .map(|s| s.name.clone())
+                .filter(|name| base.site(old).is_some_and(|s| s.name != *name));
+            for network in [&mut base, &mut self.network] {
+                if let (Some(name), Some(site)) = (&renamed, network.site_mut(old)) {
+                    site.name.clone_from(name);
                 }
+                network.rekey(old, new);
+            }
+            self.local.rekey(old, new);
+            if let Some(local) = &mut self.base_local {
+                local.rekey(old, new);
             }
         }
         let mine = &self.network;
@@ -1119,6 +1127,41 @@ mod tests {
         assert_eq!(draft.network.site(new).unwrap().vlans, twenty);
         assert_eq!(draft.network.tunnel_limit(id("lab"), new), twenty.as_ref());
         assert!(draft.network.site(id("home")).is_none());
+    }
+
+    #[test]
+    fn the_edits_of_a_site_without_an_identity_follow_it_to_its_new_name() {
+        let running = Running::parse(&fixtures::config_texts()).unwrap();
+        let mut newer = running.clone();
+        newer.revision = 8;
+        newer
+            .network
+            .as_mut()
+            .unwrap()
+            .rename_site(id("home"), "heim");
+        let twenty = Some(VlanSet::from_range(20, 20));
+        // With an edit of it, and with only another one.
+        for edited in [true, false] {
+            let mut draft = Draft::from_running(&running).unwrap();
+            draft.network.mss = Some(1300);
+            if edited {
+                draft.network.site_mut(id("home")).unwrap().vlans = twenty.clone();
+                draft
+                    .network
+                    .set_tunnel_limit(id("lab"), id("home"), twenty.clone());
+            }
+            assert_eq!(draft.rebase_onto(&newer), Rebased::default());
+            assert_eq!(draft.errors(), 0, "{:?}", draft.diagnostics);
+            assert!(draft.network.site(id("home")).is_none());
+            let heim = draft.network.site(id("heim")).unwrap();
+            assert_eq!(heim.name, "heim");
+            if edited {
+                assert_eq!(heim.vlans, twenty);
+                let limit = draft.network.tunnel_limit(id("lab"), id("heim"));
+                assert_eq!(limit, twenty.as_ref());
+            }
+            assert_eq!(draft.network.mss, Some(1300));
+        }
     }
 
     #[test]
