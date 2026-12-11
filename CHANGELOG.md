@@ -2,6 +2,18 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.4] - 2026-12-11
+
+A security fix for breakouts with `upnp = true`.
+
+- A web page opened on a device of the VLAN could open ports of the uplink
+  to that device, through the UPnP gateway of the breakout. The gateway now
+  refuses a control request without a `SOAPAction` header, one with an
+  `Origin`, and one whose `Host` is not its own address (192.0.0.8): what
+  a browser sends for a page has at least one of these, what a UPnP client
+  sends has none. `wanderlan upnp` lists the ports that are open now,
+  `wanderlan upnp close` closes one.
+
 ## [1.3.3] - 2026-12-11
 
 Fixes of what a review of the whole program found. Nothing changes in the

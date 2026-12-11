@@ -148,6 +148,12 @@ other, switch NAT-PMP off and keep UPnP: `natpmp = false` (field "NAT-PMP",
 or `wanderlan breakout <site> <vlan> on --natpmp off`); on by default. Older
 sites do not read a network with `natpmp = false`: update all sites first.
 
+A web page that a device opens in its browser opens no port. The gateway
+takes a UPnP control request only with the `SOAPAction` header that UPnP
+asks for (a browser does not send it for a page without asking the gateway
+first), without an `Origin` (which browsers add), and only to 192.0.0.8
+(not to a name of the page that leads there).
+
 Only IPv4 (IGD 1 and NAT-PMP have no IPv6 port mappings). Breakout (`4`)
 shows the number of open ports (`UPNP`); `p` opens the ports of the
 selected VLAN: each port, its device (address, MAC, whether it is there),

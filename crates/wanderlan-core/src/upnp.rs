@@ -663,29 +663,30 @@ pub fn cif_handle(action: &str) -> Option<Vec<(&'static str, String)>> {
     )
 }
 
-/// The action of a control request from its `SOAPAction` header, or else
-/// the first element of the body that is one of `names`.
-pub fn soap_action(soap_action: Option<&str>, body: &str, names: &[&str]) -> Option<String> {
-    soap_action
-        .and_then(|h| {
-            h.trim()
-                .trim_matches('"')
-                .rsplit('#')
-                .next()
-                .map(str::to_string)
-        })
-        .filter(|a| !a.is_empty())
-        .or_else(|| {
-            names
-                .iter()
-                .find(|name| element(body, name).is_some())
-                .map(|name| (*name).to_string())
-        })
+/// The action a control request names in its `SOAPAction` header
+/// (`"urn:…:WANIPConnection:1#AddPortMapping"`), which every UPnP client
+/// sends; `None` without one. Never from the body: a browser sends any body
+/// here for a web page, but such a header only where the gateway lets it
+/// (CORS), and this one never does.
+pub fn soap_action(header: Option<&str>) -> Option<&str> {
+    header?
+        .trim()
+        .trim_matches('"')
+        .rsplit('#')
+        .next()
+        .filter(|action| !action.is_empty())
 }
 
-/// The names of the actions of `WANCommonInterfaceConfig`.
-pub fn cif_actions() -> Vec<&'static str> {
-    CIF_ACTIONS.iter().map(|(name, _)| *name).collect()
+/// True for a control request that may come from a web page in the browser
+/// of a device, not from a program on it: one with an `Origin`, which
+/// browsers add and UPnP clients do not know, or with a `Host` that is not
+/// this gateway (a name of the page that leads here: DNS rebinding).
+/// Without a `Host` it is from no browser (these always send one), so that
+/// a simple client may leave it out.
+pub fn from_web_page(origin: Option<&str>, host: Option<&str>) -> bool {
+    let address = crate::breakout::ROUTER_ADDRESS.to_string();
+    let here = |host: &str| host == address || host == format!("{address}:{IGD_PORT}");
+    origin.is_some() || host.is_some_and(|host| !here(host))
 }
 
 // ----- SOAP ------------------------------------------------------------------
@@ -748,17 +749,19 @@ fn element(xml: &str, name: &str) -> Option<String> {
     None
 }
 
-/// The call in a control request: the action from the `SOAPAction` header
-/// (`"urn:…:WANIPConnection:1#AddPortMapping"`) or else from the body.
+/// The call in a control request: the action from its `SOAPAction` header
+/// (see [`soap_action`]), the arguments from the body.
 pub fn parse_soap(soap_action_header: Option<&str>, body: &str) -> Option<SoapCall> {
-    let names: Vec<&str> = ACTIONS.iter().map(|(name, _, _)| *name).collect();
-    let action = soap_action(soap_action_header, body, &names)?;
+    let action = soap_action(soap_action_header)?;
     let (_, ins, _) = ACTIONS.iter().find(|(name, _, _)| *name == action)?;
     let args = ins
         .iter()
         .filter_map(|a| element(body, a).map(|v| ((*a).to_string(), v)))
         .collect();
-    Some(SoapCall { action, args })
+    Some(SoapCall {
+        action: action.to_string(),
+        args,
+    })
 }
 
 /// The answer to `action` with its values.

@@ -1093,19 +1093,23 @@ async fn serve_one(
         )
     };
     let path = request.path.split('?').next().unwrap_or_default();
+    let header = |name: &str| request.headers.get(name).map(String::as_str);
     let response = match (request.method.as_str(), path) {
         ("GET", "/rootDesc.xml") => xml("200 OK", upnp::root_description(base)),
         ("GET", "/WANIPCn.xml") => xml("200 OK", upnp::service_description()),
         ("GET", "/WANCfg.xml") => xml("200 OK", upnp::cif_description()),
-        ("POST", "/ctl/CmnIfCfg") => {
-            let names = upnp::cif_actions();
-            let action = upnp::soap_action(
-                request.headers.get("soapaction").map(String::as_str),
-                &request.body,
-                &names,
+        // A web page in the browser of a device is not the device: it may
+        // open no port.
+        ("POST", "/ctl/CmnIfCfg" | "/ctl/IPConn")
+            if upnp::from_web_page(header("origin"), header("host")) =>
+        {
+            debug!(
+                "UPnP: refused a control request of {requester}: from a web page (an Origin or another Host)"
             );
-            match action
-                .as_deref()
+            "HTTP/1.1 403 Forbidden\r\nCONTENT-LENGTH: 0\r\nCONNECTION: close\r\n\r\n".to_string()
+        }
+        ("POST", "/ctl/CmnIfCfg") => {
+            match upnp::soap_action(header("soapaction"))
                 .and_then(|a| upnp::cif_handle(a).map(|v| (a, v)))
             {
                 Some((action, values)) => {
@@ -1117,28 +1121,22 @@ async fn serve_one(
                 ),
             }
         }
-        ("POST", "/ctl/IPConn") => {
-            let call = upnp::parse_soap(
-                request.headers.get("soapaction").map(String::as_str),
-                &request.body,
-            );
-            match call {
-                None => xml(
-                    "500 Internal Server Error",
-                    upnp::soap_fault(401, "Invalid Action"),
+        ("POST", "/ctl/IPConn") => match upnp::parse_soap(header("soapaction"), &request.body) {
+            None => xml(
+                "500 Internal Server Error",
+                upnp::soap_fault(401, "Invalid Action"),
+            ),
+            Some(call) => match shared.with_table(requester, |ctx| upnp::handle(&call, ctx)) {
+                Ok(values) => xml(
+                    "200 OK",
+                    upnp::soap_response(upnp::WANIP, &call.action, &values),
                 ),
-                Some(call) => match shared.with_table(requester, |ctx| upnp::handle(&call, ctx)) {
-                    Ok(values) => xml(
-                        "200 OK",
-                        upnp::soap_response(upnp::WANIP, &call.action, &values),
-                    ),
-                    Err(e) => {
-                        let (code, text) = upnp::fault_of(&call, e);
-                        xml("500 Internal Server Error", upnp::soap_fault(code, text))
-                    }
-                },
-            }
-        }
+                Err(e) => {
+                    let (code, text) = upnp::fault_of(&call, e);
+                    xml("500 Internal Server Error", upnp::soap_fault(code, text))
+                }
+            },
+        },
         // Events are not sent; a subscription is taken all the same.
         ("SUBSCRIBE", "/evt/IPConn" | "/evt/CmnIfCfg") => format!(
             "HTTP/1.1 200 OK\r\nSID: uuid:{base}-sub\r\nTIMEOUT: Second-1800\r\nCONTENT-LENGTH: 0\r\nSERVER: {}\r\nCONNECTION: close\r\n\r\n",
@@ -1679,6 +1677,101 @@ mod tests {
             *lock(&front),
             (["18080", "18081"].map(String::from).into(), 4)
         );
+    }
+
+    /// What a gateway without open ports answers to one request of
+    /// 10.44.0.3 with these lines before the body, and the ports open
+    /// after it.
+    async fn asked(head: &[&str], body: &str) -> (String, Vec<u16>) {
+        let shared = Shared {
+            router: "wlbo44".into(),
+            base: upnp::uuid_base(b"test"),
+            state: Arc::default(),
+            claims: Arc::default(),
+            changed: mpsc::channel(1).0,
+            started: Instant::now(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut device = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let request = format!(
+            "{}\r\nContent-Length: {}\r\n\r\n{body}",
+            head.join("\r\n"),
+            body.len()
+        );
+        device.write_all(request.as_bytes()).await.unwrap();
+        serve_one(stream, Ipv4Addr::new(10, 44, 0, 3), &shared)
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        device.read_to_string(&mut answer).await.unwrap();
+        let s = lock(&shared.state);
+        let open = s.table.mappings.iter().map(|m| m.external).collect();
+        (answer, open)
+    }
+
+    #[tokio::test]
+    async fn a_web_page_opens_no_port() {
+        const ADD: &str = "<u:AddPortMapping><NewExternalPort>18080</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>8080</NewInternalPort></u:AddPortMapping>";
+        const POST: &str = "POST /ctl/IPConn HTTP/1.1";
+        const HOST: &str = "Host: 192.0.0.8:2869";
+        const ACTION: &str =
+            "SOAPAction: \"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"";
+        // A program on the device: it gets its port. (Without a Host it is
+        // no browser.)
+        for head in [
+            &[POST, HOST, ACTION][..],
+            &[POST, "HOST: 192.0.0.8", ACTION],
+            &[POST, ACTION],
+        ] {
+            let (answer, open) = asked(head, ADD).await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            assert!(answer.contains("<u:AddPortMappingResponse"), "{answer}");
+            assert_eq!(open, [18080], "{head:?}");
+        }
+        // A page in its browser: none. What a browser sends without asking
+        // first (no SOAPAction), what comes from a page (Origin), and what a
+        // page sends to a name of its own that leads here (Host).
+        for head in [
+            &[POST, HOST][..],
+            &[POST, HOST, "SOAPAction:"],
+            &[POST, HOST, "SOAPAction: \"\""],
+            &[POST, HOST, "SOAPAction: \"urn:x#\""],
+            &[POST, HOST, ACTION, "Origin: http://page.example"],
+            &[POST, HOST, ACTION, "Origin: http://192.0.0.8:2869"],
+            &[POST, HOST, ACTION, "Origin: null"],
+            &[POST, "Host: page.example:2869", ACTION],
+            &[POST, "Host: 192.0.0.8.page.example", ACTION],
+            &[POST, "Host: 192.0.0.8:80", ACTION],
+            &[POST, "Host:", ACTION],
+        ] {
+            let (answer, open) = asked(head, ADD).await;
+            assert_eq!(open, [0u16; 0], "{head:?}");
+            assert!(!answer.starts_with("HTTP/1.1 200"), "{head:?}: {answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_other_service_takes_no_web_page_either() {
+        const GET: &str = "<u:GetCommonLinkProperties></u:GetCommonLinkProperties>";
+        const POST: &str = "POST /ctl/CmnIfCfg HTTP/1.1";
+        const HOST: &str = "Host: 192.0.0.8:2869";
+        const ACTION: &str = "SOAPAction: \"urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1#GetCommonLinkProperties\"";
+        let (answer, _) = asked(&[POST, HOST, ACTION], GET).await;
+        assert!(answer.contains("<NewPhysicalLinkStatus>Up<"), "{answer}");
+        for head in [
+            &[POST, HOST][..],
+            &[POST, HOST, ACTION, "Origin: http://page.example"],
+            &[POST, "Host: page.example:2869", ACTION],
+        ] {
+            let (answer, _) = asked(head, GET).await;
+            assert!(!answer.starts_with("HTTP/1.1 200"), "{head:?}: {answer}");
+        }
+        // The descriptions are for anyone.
+        let (answer, _) = asked(&["GET /rootDesc.xml HTTP/1.1", "Host: page.example"], "").await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
     }
 
     #[test]

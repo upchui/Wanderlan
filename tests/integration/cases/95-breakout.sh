@@ -219,12 +219,28 @@ wait_for 30 "closed by hand: the forwarding of UDP 8081 is gone" \
 # for TCP 18090 without end (7 days), then goes.
 x c-site3 "ip addr add 10.44.0.33/24 dev trunk0.44"
 body='<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:AddPortMapping xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewRemoteHost></NewRemoteHost><NewExternalPort>18090</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>8090</NewInternalPort><NewInternalClient>10.44.0.33</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>gone</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>'
-printf 'POST /ctl/IPConn HTTP/1.1\r\nHOST: 192.0.0.8:2869\r\nCONTENT-TYPE: text/xml; charset="utf-8"\r\nSOAPACTION: "urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping"\r\nCONTENT-LENGTH: %d\r\nCONNECTION: close\r\n\r\n%s' \
-  "${#body}" "$body" | put c-site3 /tmp/add.http
+control() { # control <header lines> <body>: a control request
+  printf 'POST /ctl/IPConn HTTP/1.1\r\n%bCONTENT-TYPE: text/xml; charset="utf-8"\r\nCONTENT-LENGTH: %d\r\nCONNECTION: close\r\n\r\n%s' \
+    "$1" "${#2}" "$2"
+}
+host='HOST: 192.0.0.8:2869\r\n'
+action='SOAPACTION: "urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping"\r\n'
+# A web page in the browser of a device opens no port (TCP 18091).
+refused() { # refused <what> <header lines>
+  control "$2" "${body/18090/18091}" | put c-site3 /tmp/page.http
+  check "a port is refused to a request $1" \
+    x c-site3 "timeout 10 nc -N -s 10.44.0.33 192.0.0.8 2869 < /tmp/page.http | head -n 1 | grep -Eq 'HTTP/1.1 (403|500) '"
+}
+refused "without SOAPAction" "$host"
+refused "with an Origin" "$host${action}ORIGIN: http://page.example\r\n"
+refused "to another Host" "HOST: page.example:2869\r\n$action"
+control "$host$action" "$body" | put c-site3 /tmp/add.http
 check "10.44.0.33 opens TCP 18090 without end" \
   x c-site3 "timeout 10 nc -N -s 10.44.0.33 192.0.0.8 2869 < /tmp/add.http | grep -q '200 OK'"
 wait_for 30 "site3 forwards 18090 to 10.44.0.33, for 7 days at most" \
   x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'tcp dport 18090 dnat ip to 10.44.0.33:8090' && wanderlan upnp | grep 'TCP 18090' | grep -q 'days'"
+check "and no 18091" \
+  x site3 "! wanderlan upnp | grep -q 18091 && ! nft list table inet wanderlan-upnp | grep -q 18091"
 x c-site3 "ip addr del 10.44.0.33/24 dev trunk0.44"
 wait_for 90 "10.44.0.33 no longer answers: its port goes" \
   x site3 "! nft list table inet wanderlan-upnp 2>/dev/null | grep -q 'dport 18090'"
