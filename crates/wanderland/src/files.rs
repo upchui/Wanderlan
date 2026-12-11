@@ -742,7 +742,8 @@ impl Paths {
     /// Reads the identity of this box, if it has one.
     pub fn load_identity(&self) -> Result<Option<Identity>> {
         let path = self.identity();
-        let text = read_optional(&path)?;
+        // (The private key: wiped once it is read.)
+        let text = zeroize::Zeroizing::new(read_optional(&path)?);
         if text.trim().is_empty() {
             return Ok(None);
         }

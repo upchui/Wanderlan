@@ -241,9 +241,13 @@ impl Identity {
             .ok_or(IdError)
     }
 
-    /// The private key as text (one line), for the identity file.
-    pub fn secret_text(&self) -> String {
-        let mut text = base64_encode(self.secret.as_bytes());
+    /// The private key as text (one line), for the identity file: wiped
+    /// when it is dropped.
+    pub fn secret_text(&self) -> Zeroizing<String> {
+        let line = Zeroizing::new(base64_encode(self.secret.as_bytes()));
+        // (Room for the end of the line: no copy is left behind.)
+        let mut text = Zeroizing::new(String::with_capacity(line.len() + 1));
+        text.push_str(&line);
         text.push('\n');
         text
     }
@@ -817,6 +821,24 @@ mod tests {
         assert!(secret > 24, "{secret}");
         // (The allocator takes 16 of its bytes.)
         assert!(left < 8, "{left} of {secret} bytes are still there");
+    }
+
+    /// Nor does the text of the private key, as the identity file holds it.
+    #[test]
+    fn a_dropped_key_text_leaves_nothing_in_memory() {
+        use std::os::unix::fs::FileExt as _;
+        let text = identity(1).secret_text();
+        let at = text.as_ptr().addr() as u64;
+        let memory = std::fs::File::open("/proc/self/mem").unwrap();
+        let mut before = [0u8; KEY_TEXT_LEN + 1];
+        let mut after = before;
+        memory.read_exact_at(&mut before, at).unwrap();
+        assert_eq!(&before[..], text.as_bytes());
+        drop(text);
+        memory.read_exact_at(&mut after, at).unwrap();
+        let left = before.iter().zip(&after).filter(|(b, a)| a == b).count();
+        // (The allocator takes 16 of its bytes.)
+        assert!(left < 8, "{left} of {} bytes are still there", before.len());
     }
 
     #[test]

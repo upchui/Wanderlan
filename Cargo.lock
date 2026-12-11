@@ -2777,6 +2777,7 @@ dependencies = [
  "tracing-journald",
  "tracing-subscriber",
  "wanderlan-core",
+ "zeroize",
 ]
 
 [[package]]
