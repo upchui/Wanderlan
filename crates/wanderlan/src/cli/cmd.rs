@@ -11,6 +11,7 @@ pub(super) mod join;
 pub(super) mod log;
 pub(super) mod measure;
 pub(super) mod networks;
+mod redact;
 pub(super) mod settings;
 pub(super) mod sites;
 pub(super) mod support;

@@ -355,6 +355,8 @@ fi
 healthy
 
 begin "A support bundle"
+# (An open invitation, whose code would let a box join.)
+code=$(invite_code alpha)
 out=$(x alpha "cd /root && wanderlan support -o /root/support.tar.gz" 2>&1)
 expect_output "wanderlan support writes the archive" 'Wrote /root/support.tar.gz' "$out"
 check "it holds status.json, the journal and the nftables rules (as root)" \
@@ -362,6 +364,11 @@ check "it holds status.json, the journal and the nftables rules (as root)" \
 check "it is readable by its owner only" x alpha "[ \"\$(stat -c %a /root/support.tar.gz)\" = 600 ]"
 check "it holds no key of the box" \
   x alpha "mkdir /root/support && tar -xzf /root/support.tar.gz -C /root/support && ! grep -rqF \"\$(cat /var/lib/wanderlan/identity)\" /root/support"
+check "nor the code of the open invitation ($code)" \
+  x alpha "[ -n '$code' ] && ! grep -rqiE '$code|${code/-/}' /root/support"
+check "nothing that looked like a secret had to be taken out of it" \
+  x alpha "! grep -rqF '(removed: a secret?)' /root/support"
+x alpha "wanderlan invite delete $code"
 x alpha "rm -rf /root/support /root/support.list /root/support.tar.gz"
 healthy
 

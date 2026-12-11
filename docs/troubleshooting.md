@@ -550,7 +550,9 @@ A member of the group `wanderlan` gets most of it; the journal and the
 nftables rules need root (`sudo wanderlan support`). The bundle holds the
 addresses and names of the network, its sites and the devices in its
 VLANs (their MAC addresses), but no keys: no identity, no invitation
-codes, no backups.
+codes, no backups. What looks like one of these or a passphrase all the
+same, in the journal for example, is taken out (`(removed: a secret?)`), and
+the command names the parts it was in.
 
 ## Monitoring
 
