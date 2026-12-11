@@ -2,6 +2,112 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.3] - 2026-12-11
+
+Fixes of what a review of the whole program found. Nothing changes in the
+configuration or between the sites.
+
+### The breakout check
+
+- An outage of the tunnel or of the server no longer cuts connections of a
+  breakout: no answer to a test counts as refused only where the server
+  answers the control probes in that moment (with `check_silent = "block"`,
+  the default). Else the connection passes untested, and the status says
+  "the server does not answer".
+- What keeps sending to a refused destination is tested again once in
+  `check_remember`, and gets out where the firewall lets it out now. It
+  renewed its own block with every packet, and stayed blocked for good.
+- A UDP stream that sent more than about 200 packets a second and got no
+  answer kept the check from reading the answers to its tests, and took
+  memory with every packet.
+- The check's nftables table is written again within half a minute where
+  another program took it away (`nft flush ruleset`), and so is what
+  failed at the start (a kernel module that came later).
+- Where several networks run on a box, only the one whose breakout runs
+  there has the check.
+
+### Sync and changes
+
+- A change made while other sites were out of reach is no longer lost when
+  the daemon restarts: a server merges it, a client sends it before it
+  fetches. A change the server of a client does not take within 15 s is
+  kept in `network.toml.lost-<revision>` where the newer network lacks it.
+  Edits by hand count too.
+- Where two servers change the same part at the same time, the log names
+  what was replaced, and a change lost as a whole is kept in
+  `network.toml.lost-<revision>`. A site removed on one server while
+  another changed it no longer makes the servers refuse each other's
+  network: the newer signature decides.
+- The configuration files edited again while `wanderlan apply` waits for
+  its confirmation no longer lose that edit: it goes onto the change after
+  a reload, else it is kept as `*.edited`.
+- A client that sends a network with thousands of sites in one chain no
+  longer holds its server up.
+- `wanderlan check` (WARNING) and the status line of the terminal UI ("1
+  not applied") say where a neighbour's configuration cannot be applied
+  here.
+
+### Encrypted tunnels
+
+- An encrypted tunnel whose server's packets come from another address or
+  port than the configured one (a NAT in front of it) no longer has its
+  endpoint set back by every reconcile. Under traffic that never settled,
+  and no change could be applied. The endpoint stays while the WireGuard
+  session lives, and goes back to the configured one after three minutes
+  without a handshake.
+- A change that puts the control port of a site with encrypted tunnels on
+  one of the two ports after its tunnel port is refused: WireGuard and the
+  VXLAN inside it use these. A network that has it already loads with a
+  warning.
+
+### Lanes, the lane relay and the pacer
+
+- A box with `shape` no longer sends split TCP past its shaper where
+  `lanes` is set by hand: a tunnel is split only where both ends run the
+  lane relay on it, and `wanderlan status` says why not. Setting `shape`
+  resets the split connections of the box's tunnels.
+- A split connection is no longer reset because a device or a server read
+  nothing for 15 minutes (a paused download) or missed a single keepalive
+  after half an hour idle (a sleeping laptop).
+- After a restart of one box, a device that connects again from the same
+  port waits seconds instead of up to a minute.
+- A change of the bridge's MTU no longer leaves split connections hanging.
+- With more than 64 VLANs, one the lane relay had no veth left for gets one
+  as soon as another goes, not only after a restart of the daemon.
+- MPTCP limits set by hand while the daemon runs are kept when it stops.
+- A lane that carried nothing for 10 s counted as unknown and far, so new
+  flows joined the busy lane while the others were idle. It keeps the
+  round trip and the edge measured on it.
+- A tunnel with little traffic, or one that never loses a packet, made
+  wanderland take up to 20 MB more memory every day: the pacer keeps the
+  ticks of a probe for a minute, and an old peak no longer counts as the
+  edge of the line.
+- A speed test or calibration whose other end went away during the upload
+  blocked every other one for about 15 minutes; the upload gives up 10 s
+  after its time.
+
+### UPnP and NAT-PMP at a breakout
+
+- After a restart of the router in front, the ports of the devices are
+  opened there again within a few minutes, not after up to half an hour.
+- A gateway that did not stop in time no longer blocks its ports for the
+  other breakouts on that uplink until the daemon restarts.
+
+### The terminal UI
+
+- Switching the encryption of a tunnel between two servers (`w`, `W` or its
+  form) is a change of the draft again: `a` said that the draft had no
+  changes. And the draft keeps it when a change from another site arrives
+  meanwhile; it was lost, so a tunnel could come up in the clear.
+- The reason why a form was refused shows in full, also on an 80×24
+  terminal.
+- The details of a peer scroll with PgUp and PgDn where the terminal is too
+  small, and why a tunnel is down or a change was refused comes first.
+  (PgUp and PgDn no longer page its VLAN list; Up, Down, Home, End and the
+  mouse wheel do.)
+- The last lines of long texts in the overview and in the help, speed test,
+  site and firewall windows are no longer cut off.
+
 ## [1.3.0] - 2026-12-10
 
 One TCP connection through an encrypted tunnel uses all four WireGuard
