@@ -276,23 +276,35 @@ impl Graph {
     }
 
     /// The first two sites (by identity) that do not reach each other, and
-    /// how many such pairs there are.
+    /// how many such pairs there are, of those the tunnels connect.
     fn apart(&self) -> Option<(SiteId, SiteId, usize)> {
-        let others = self.sites.len().checked_sub(1)?;
+        // The part of the graph of each site (a limit can cut it in two),
+        // and how many sites each has.
+        let mut part_of = vec![0; self.sites.len()];
+        let mut sizes: Vec<usize> = Vec::new();
+        for (node, block) in &self.order {
+            if block.is_none() {
+                sizes.push(0);
+            }
+            if let Some(size) = sizes.last_mut() {
+                *size += 1;
+                part_of[*node] = sizes.len() - 1;
+            }
+        }
         let reach = self.reach();
-        let pairs = reach
-            .iter()
-            .map(|r| others.saturating_sub(*r))
-            .sum::<usize>()
-            / 2;
-        let start = (0..self.sites.len())
-            .filter(|node| reach[*node] < others)
+        let missed = |node: usize| sizes[part_of[node]].saturating_sub(1 + reach[node]);
+        let nodes = 0..self.sites.len();
+        let pairs = nodes.clone().map(missed).sum::<usize>() / 2;
+        let start = nodes
+            .filter(|node| missed(*node) > 0)
             .min_by_key(|node| self.sites[*node])?;
         let other = self
             .reached_from(start)
             .into_iter()
+            .zip(&part_of)
             .zip(&self.sites)
-            .filter_map(|(reached, site)| (!reached).then_some(*site))
+            .filter(|((reached, part), _)| !reached && **part == part_of[start])
+            .map(|(_, site)| *site)
             .min()?;
         Some((self.sites[start], other, pairs))
     }
@@ -367,7 +379,8 @@ pub fn forwarding(network: &Network, me: SiteId) -> Forwarding {
 
 /// Sites that take part in the same VLANs but do not reach each other,
 /// because the tunnels carrying them form a ring without every direct
-/// tunnel: (VLANs, the two sites, how many such pairs there are).
+/// tunnel: (VLANs, the two sites, how many such pairs there are). Not
+/// those where a limit cuts off the only way: it is meant to.
 pub fn unreachable(network: &Network) -> Vec<(VlanSet, SiteId, SiteId, usize)> {
     let edges = edges(network);
     classes(&edges)
@@ -522,6 +535,38 @@ mod tests {
         assert_eq!((*a, *b), (id("a"), id("c")));
         // a – c and b – d, and the client e (behind a) does not reach c.
         assert_eq!(*count, 3);
+    }
+
+    /// Where a limit cuts off the only way of a VLAN there is no ring: that
+    /// is what the limit is for.
+    #[test]
+    fn a_way_cut_off_is_no_ring() {
+        // The clients e and f of a and b: VLAN 15 is in both halves.
+        let mut network = network();
+        network.sites.retain(|s| s.name != "c" && s.name != "d");
+        network.sites.push(site("f", 6, Some("b")));
+        without(&mut network, "a", "b", 15);
+        assert_eq!(unreachable(&network), []);
+        // A ring in one half: what it keeps apart, no more.
+        network
+            .sites
+            .extend(["c", "d", "g"].map(|name| site(name, 9, None)));
+        for x in ["c", "d", "g"] {
+            without(&mut network, "a", x, 15);
+        }
+        for (x, y) in [("b", "d"), ("c", "g")] {
+            without(&mut network, x, y, 15);
+        }
+        let gaps = unreachable(&network);
+        let [(vlans, x, y, pairs)] = &gaps[..] else {
+            panic!("{gaps:?}")
+        };
+        assert_eq!(*vlans, VlanSet::from_range(15, 15));
+        let mut ring: Vec<SiteId> = ["b", "c", "d", "f", "g"].map(id).into();
+        ring.sort();
+        assert!(ring.contains(x) && ring.contains(y), "{x} and {y}");
+        // b – d, c – g, and f (behind b) – d.
+        assert_eq!(*pairs, 3);
     }
 
     #[test]

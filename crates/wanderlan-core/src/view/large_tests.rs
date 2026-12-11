@@ -109,12 +109,8 @@ fn a_long_chain_of_sites_does_not_overflow_the_stack() {
             let network = chain(10_000);
             let order = topology::tree_order(&network);
             assert_eq!(order.last(), Some(&(10_001, 10_001)), "the last, deepest");
-            // The VLANs the first tunnel of the chain leaves out.
-            let apart: Vec<usize> = forwarding::unreachable(&network)
-                .into_iter()
-                .map(|(_, _, _, pairs)| pairs)
-                .collect();
-            assert_eq!(apart, [2 * 10_000]);
+            // (Its first tunnel leaves VLANs out: cut off, no ring.)
+            assert_eq!(forwarding::unreachable(&network), []);
             forwarding::forwarding(&network, id("hq"));
             assert_eq!(topology::below(&network, id("hq")).len(), 10_001);
             assert!(!crate::config::has_errors(&validate(&network, None)));
