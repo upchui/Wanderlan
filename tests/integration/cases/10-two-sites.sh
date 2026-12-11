@@ -11,8 +11,11 @@ done
 
 # The tunnels are named by the identity of the peer (vx and 13 characters
 # of it); their alias "wanderlan <site>" tells the site (`tun`).
-wait_for 30 "the tunnel to site2 is up on site1" x site1 "ip -d link show \$(tun site2) | grep -q 'state UNKNOWN\|state UP'"
-wait_for 30 "the tunnel to site1 is up on site2" x site2 "ip -d link show \$(tun site1) | grep -q 'state UNKNOWN\|state UP'"
+# (`dev ""` is an error: without it, ip lists every interface where there
+# is no tunnel yet. A site takes the claims of the others when it asks for
+# their network, every 10 s, or 30 s after that failed.)
+wait_for 60 "the tunnel to site2 is up on site1" x site1 "ip -d link show dev \"\$(tun site2)\" | grep -q 'state UNKNOWN\|state UP'"
+wait_for 60 "the tunnel to site1 is up on site2" x site2 "ip -d link show dev \"\$(tun site1)\" | grep -q 'state UNKNOWN\|state UP'"
 # Until site2 has claimed its identity (at its first start) it is known by
 # its name, its tunnel too (vx-site2).
 wait_for 60 "its name comes from the identity of site2" \
