@@ -94,7 +94,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 use wanderlan_core::identity::{Identity, PairKeys, PeerIdentity, SiteId};
 use wanderlan_core::lanes::LaneOffer;
@@ -730,14 +730,69 @@ fn label(shared: &Shared, peer: SiteId) -> String {
     shared.config.borrow().name_of(peer)
 }
 
-/// Starts the probe service. It follows changes of the configuration.
+/// Asks whether a peer answers right now ([`Asker::ask`]).
+#[derive(Debug, Clone)]
+pub struct Asker(mpsc::Sender<Ask>);
+
+/// The questions of an [`Asker`], for the probe service.
+#[derive(Debug)]
+pub struct Asks(mpsc::Receiver<Ask>);
+
+#[derive(Debug)]
+struct Ask {
+    peer: SiteId,
+    answer: oneshot::Sender<Option<Duration>>,
+}
+
+/// How often a peer that is asked gets a probe until it answers.
+const ASK_PROBES: u32 = 2;
+
+/// An [`Asker`] and what the probe service takes its questions from.
+pub fn asker() -> (Asker, Asks) {
+    let (tx, rx) = mpsc::channel(16);
+    (Asker(tx), Asks(rx))
+}
+
+impl Asker {
+    /// Probes `peer` now, apart from its prober (a loss here counts for
+    /// nothing there): the round trip; `None`: no answer within a few
+    /// seconds, or it is not probed.
+    pub async fn ask(&self, peer: SiteId) -> Option<Duration> {
+        let (answer, rx) = oneshot::channel();
+        self.0.try_send(Ask { peer, answer }).ok()?;
+        // (The service may wait for its port.)
+        let most = RTT_TIMEOUT * (ASK_PROBES + 1);
+        tokio::time::timeout(most, rx).await.ok()?.ok()?
+    }
+}
+
+/// Answers one question.
+async fn answer_ask(shared: Arc<Shared>, ask: Ask) {
+    let to = shared.config.borrow().peers.get(&ask.peer).copied();
+    let mut rtt = None;
+    if let Some(to) = to {
+        for _ in 0..ASK_PROBES {
+            rtt = probe_once(&shared, ask.peer, to, RTT_SIZE, RTT_TIMEOUT)
+                .await
+                .rtt();
+            if rtt.is_some() {
+                break;
+            }
+        }
+    }
+    let _ = ask.answer.send(rtt);
+}
+
+/// Starts the probe service. It follows changes of the configuration and
+/// answers `asks`.
 pub fn spawn(
     config: watch::Receiver<ProbeConfig>,
     table: ProbeTable,
     events: mpsc::Sender<ProbeEvent>,
     history: crate::history::SharedHistory,
+    asks: Asks,
 ) -> JoinHandle<()> {
-    tokio::spawn(run(config, table, events, history))
+    tokio::spawn(run(config, table, events, history, asks))
 }
 
 /// How often the probe tasks are checked.
@@ -748,6 +803,7 @@ async fn run(
     table: ProbeTable,
     events: mpsc::Sender<ProbeEvent>,
     history: crate::history::SharedHistory,
+    mut asks: Asks,
 ) {
     // The sockets of former control ports, answering on.
     let mut formers = Formers::default();
@@ -828,6 +884,7 @@ async fn run(
         });
         let receiver = tokio::spawn(receive(shared.clone(), table.clone(), events.clone()));
         let mut prober: BTreeMap<SiteId, (Target, JoinHandle<()>)> = BTreeMap::new();
+        let mut asked: JoinSet<()> = JoinSet::new();
         let mut gone = false;
         loop {
             let current = config.borrow_and_update().clone();
@@ -847,6 +904,10 @@ async fn run(
                         gone = true;
                     }
                 }
+                Some(ask) = asks.0.recv() => {
+                    while asked.try_join_next().is_some() {}
+                    asked.spawn(answer_ask(shared.clone(), ask));
+                }
                 () = tokio::time::sleep(SUPERVISE) => {}
             }
             // Sequence numbers running out: a new run, before the peers
@@ -863,6 +924,7 @@ async fn run(
             task.abort();
             let _ = task.await;
         }
+        asked.shutdown().await;
         let socket = shared.socket.clone();
         drop(shared);
         // Without a listening address (reset, unconfigured) or with a new

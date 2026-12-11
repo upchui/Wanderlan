@@ -179,6 +179,16 @@ impl Merged {
             .get(network)
             .is_some_and(|l| l.iter().any(|x| matches!(x, Lost::Ports { .. })))
     }
+
+    /// True if the local breakouts of `network` run on the box (those of
+    /// one network do).
+    pub fn has_breakouts(&self, network: &str) -> bool {
+        self.has_ports(network)
+            && !self
+                .lost
+                .get(network)
+                .is_some_and(|l| l.iter().any(|x| matches!(x, Lost::Breakout { .. })))
+    }
 }
 
 /// Puts the desired states of the networks together, the first one wins

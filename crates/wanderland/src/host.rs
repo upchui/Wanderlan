@@ -41,6 +41,9 @@ pub struct Applied {
     /// The network has its ports (else another network of the box has one
     /// of them, and it got nothing: its sockets stay closed).
     pub ports: bool,
+    /// The local breakouts of the network run (else those of another
+    /// network of the box do).
+    pub breakouts: bool,
     /// Nothing was done: the box waits for another network.
     pub waiting: bool,
     /// The links as the reconcile saw them last, with nothing left to do
@@ -64,6 +67,7 @@ impl Applied {
             bridges: Vec::new(),
             conflicts: Vec::new(),
             ports: true,
+            breakouts: false,
             waiting: true,
             links: None,
             shape: None,
@@ -602,6 +606,7 @@ impl Host {
                         },
                         conflicts: merged.conflicts.get(network).cloned().unwrap_or_default(),
                         ports: merged.has_ports(network),
+                        breakouts: merged.has_breakouts(network),
                         waiting: false,
                         lanes_failed: lanes_of_network(own, &actual.lanes_failed),
                         lanes: lanes_applied(own, &merged.desired, &actual),

@@ -447,4 +447,7 @@
   refusal, so the devices never wait for a test (a round trip through the
   tunnel, or `check_wait` with a silent Block rule), at the price that a
   short request can get through before the verdict; a verdict then holds
-  for new connections (`check_remember`).
+  for new connections (`check_remember`). No answer says as little about
+  the firewall as about the path, so it refuses only while the server
+  answers the control probes: an outage of the tunnel must not cut what
+  has nothing to do with it.

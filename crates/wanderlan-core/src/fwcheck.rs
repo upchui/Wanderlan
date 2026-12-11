@@ -33,7 +33,11 @@
 //!    tracking entry goes (also out of the flow table of the fast path):
 //!    its next packet gets a TCP reset or ICMP admin-prohibited, and so does
 //!    every new one to the same destination while the verdict holds (each
-//!    packet renews it).
+//!    packet renews it);
+//! 5. what keeps sending to a blocked destination stays blocked that way,
+//!    so once in each `check_remember` one of its packets is reported too
+//!    ([`AGAIN`]) and tested again: the block goes where the firewall lets
+//!    it out now.
 //!
 //! One test per connection (connection tracking entry), never per packet:
 //! a TCP connection, a UDP stream (as long as packets keep coming within
@@ -53,6 +57,10 @@ pub const NFLOG_GROUP: u16 = 0x5748;
 /// How many bytes of a reported packet NFLOG copies: the IPv4 or IPv6
 /// header with the transport header behind it.
 pub const NFLOG_SNAPLEN: u32 = 128;
+
+/// The prefix of a report of a packet to a blocked destination (the sets
+/// `asked…` of the table: one per destination in each `check_remember`).
+pub const AGAIN: &str = "again";
 
 /// The nftables table of the check (family `inet`): its own, so the
 /// elements the daemon puts into its sets stay when the table of the
@@ -384,11 +392,11 @@ impl VerdictKey {
         }
     }
 
-    /// The set of the table for a verdict: `allow4`, `block6i`, ...
-    pub fn set(&self, allow: bool) -> String {
+    /// The set `kind` ("allow", "block", "asked") of the table for this
+    /// key: `allow4`, `block6i`, ...
+    pub fn set(&self, kind: &str) -> String {
         format!(
-            "{}{}{}",
-            if allow { "allow" } else { "block" },
+            "{kind}{}{}",
             if self.device.is_ipv4() { 4 } else { 6 },
             if is_icmp(self.proto) { "i" } else { "" }
         )
@@ -746,7 +754,8 @@ pub fn verdict(mode: crate::config::CheckMode, key: &ProbeKey, answer: &ProbeAns
 
 /// The table of the check for the routers of the breakouts with it
 /// (`checked`: the router, how long a verdict holds in seconds): the sets
-/// of the verdicts, a block in them refuses (and renews itself), a new
+/// of the verdicts, a block in them refuses (and renews itself; one of its
+/// packets in each `check_remember` is reported with [`AGAIN`]), a new
 /// connection without a verdict is reported to the daemon. Applied with
 /// `nft -f`: written anew as a whole (the sets come empty).
 pub fn nft_script(checked: &[(String, u32)]) -> String {
@@ -763,7 +772,11 @@ pub fn nft_script(checked: &[(String, u32)]) -> String {
     );
     for v in ["4", "6"] {
         let addr = if v == "4" { "ipv4_addr" } else { "ipv6_addr" };
-        for (verdict, flags) in [("allow", "timeout"), ("block", "dynamic, timeout")] {
+        for (verdict, flags) in [
+            ("allow", "timeout"),
+            ("block", "dynamic, timeout"),
+            ("asked", "dynamic, timeout"),
+        ] {
             let _ = writeln!(
                 s,
                 "  set {verdict}{v} {{ type {addr} . inet_proto . {addr} . inet_service; flags {flags}; }}"
@@ -785,6 +798,12 @@ pub fn nft_script(checked: &[(String, u32)]) -> String {
         for (v, ip, icmp) in [("4", "ip", "icmp"), ("6", "ip6", "icmpv6")] {
             let tuple = format!("{ip} saddr . {}", ports.replace("{d}", ip));
             let pair = format!("{ip} saddr . {ip} daddr");
+            for (proto, key, i) in [("{ tcp, udp }", &tuple, ""), (icmp, &pair, "i")] {
+                let _ = writeln!(
+                    s,
+                    "    iifname \"{router}\" meta l4proto {proto} {key} @block{v}{i} {key} != @asked{v}{i} add @asked{v}{i} {{ {key} timeout {remember}s }} log prefix \"{AGAIN}\" group {NFLOG_GROUP} snaplen {NFLOG_SNAPLEN}"
+                );
+            }
             let _ = writeln!(
                 s,
                 "    iifname \"{router}\" meta l4proto {{ tcp, udp }} {tuple} @block{v} update @block{v} {{ {tuple} timeout {remember}s }} goto cut"
@@ -830,17 +849,50 @@ pub fn delete_script() -> String {
     format!("table inet {TABLE}\ndelete table inet {TABLE}\n")
 }
 
-/// Puts verdicts into the sets: `(key, allow, seconds)`.
-pub fn verdict_script(verdicts: &[(VerdictKey, bool, u32)]) -> String {
+/// What to put into the sets for a verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Put {
+    /// The firewall lets it out.
+    Allow,
+    /// It refuses it.
+    Block,
+    /// It lets out again what it refused before: the block goes.
+    Release,
+}
+
+/// Puts verdicts into the sets: `(key, what, seconds)`.
+pub fn verdict_script(verdicts: &[(VerdictKey, Put, u32)]) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
-    for (key, allow, secs) in verdicts {
-        let _ = writeln!(
-            s,
-            "add element inet {TABLE} {} {{ {} timeout {secs}s }}",
-            key.set(*allow),
-            key.element()
-        );
+    for (key, put, secs) in verdicts {
+        let mut add = |kind: &str| {
+            let _ = writeln!(
+                s,
+                "add element inet {TABLE} {} {{ {} timeout {secs}s }}",
+                key.set(kind),
+                key.element()
+            );
+        };
+        match put {
+            Put::Allow => add("allow"),
+            // (Reported again at the earliest when it would have ended.)
+            Put::Block => {
+                add("block");
+                add("asked");
+            }
+            // (Added first, as deleting one that ran out meanwhile would
+            // be an error.)
+            Put::Release => {
+                add("block");
+                add("allow");
+                let _ = writeln!(
+                    s,
+                    "delete element inet {TABLE} {} {{ {} }}",
+                    key.set("block"),
+                    key.element()
+                );
+            }
+        }
     }
     s
 }
@@ -1044,6 +1096,8 @@ mod tests {
             "type filter hook forward priority filter - 5; policy accept;",
             "iifname != @checked accept",
             "iifname \"wlbo44\" meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @block4 update @block4 { ip saddr . meta l4proto . ip daddr . th dport timeout 60s } goto cut",
+            "set asked6i { type ipv6_addr . ipv6_addr; flags dynamic, timeout; }",
+            "iifname \"wlbo44\" meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @block4 ip saddr . meta l4proto . ip daddr . th dport != @asked4 add @asked4 { ip saddr . meta l4proto . ip daddr . th dport timeout 60s } log prefix \"again\" group 22344 snaplen 128\n",
             "ct state != new accept",
             "meta nfproto ipv4 meta l4proto { tcp, udp } log group 22344 snaplen 128",
             "icmpv6 type echo-request log group 22344 snaplen 128",
@@ -1053,11 +1107,20 @@ mod tests {
         }
         let key = flow4(PROTO_TCP).verdict_key();
         assert_eq!(
-            verdict_script(&[(key, false, 60)]),
-            "add element inet wanderlan-fwcheck block4 { 10.44.0.3 . tcp . 203.0.113.1 . 25 timeout 60s }\n"
+            verdict_script(&[(key, Put::Block, 60)]),
+            "add element inet wanderlan-fwcheck block4 { 10.44.0.3 . tcp . 203.0.113.1 . 25 timeout 60s }\n\
+             add element inet wanderlan-fwcheck asked4 { 10.44.0.3 . tcp . 203.0.113.1 . 25 timeout 60s }\n"
+        );
+        // A report of a blocked one comes before what refuses it.
+        assert!(script.find("log prefix") < script.find("goto cut"));
+        assert_eq!(
+            verdict_script(&[(key, Put::Release, 60)]),
+            "add element inet wanderlan-fwcheck block4 { 10.44.0.3 . tcp . 203.0.113.1 . 25 timeout 60s }\n\
+             add element inet wanderlan-fwcheck allow4 { 10.44.0.3 . tcp . 203.0.113.1 . 25 timeout 60s }\n\
+             delete element inet wanderlan-fwcheck block4 { 10.44.0.3 . tcp . 203.0.113.1 . 25 }\n"
         );
         let key = flow4(PROTO_ICMP).verdict_key();
-        assert_eq!(key.set(true), "allow4i");
+        assert_eq!(key.set("allow"), "allow4i");
         assert_eq!(key.element(), "10.44.0.3 . 203.0.113.1");
     }
 }

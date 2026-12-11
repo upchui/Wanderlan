@@ -245,7 +245,12 @@ What it does is constants in
   so a frame costs one lookup otherwise). A refused destination goes into
   `block` and the connection's tracking entry is deleted (from the
   flowtable of the fast path too): its next packet meets the reject rule,
-  as does every new one while the verdict holds. The maps are the
+  as does every new one while the verdict holds. Each of them renews the
+  block; so one in each `check_remember` (the sets `asked`) is reported
+  too, and tested, and the block goes where the firewall lets it out now.
+  Before no answer counts as a refusal, the daemon asks the server over the
+  control port whether it is there. A table that is gone (a `nft flush
+  ruleset`) is written again within half a minute. The maps are the
   daemon's, not pinned; the check needs `nft_log` (or `nfnetlink_log`),
   `nft_reject_inet` and `nf_reject_ipv6` and pauses without them. Nothing
   changes at the server;

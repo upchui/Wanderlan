@@ -298,6 +298,37 @@ x c-site3 "for i in 1 2 3 4 5 6 7 8 9 10; do echo u\$i; sleep 0.2; done | timeou
 after=$(jqs site3 '.breakout[0].check | "\(.checked) \(.cut)"')
 check "a UDP stream is checked once and passes (checked $before, then $after)" \
   eval 'got 8084 u10 && [ "${after% *}" = $((before + 1)) ] && [ "${after#* }" -ge 2 ]'
+# No answer to a test means nothing while the server is gone (here: nothing
+# of it arrives for a while).
+check "a verdict holds for 3 s only" x site3 "wanderlan breakout site3 44 on --check-remember 3 --confirm"
+wait_eq 30 "site3 keeps verdicts for 3 s" "3" jqs site3 '.breakout[0].check.remember_secs'
+twos() { x router "grep -ac two /tmp/got8080.txt"; }
+before=$(twos)
+x site3 "nft 'table inet outage { chain in { type filter hook input priority -300; ip saddr ${ADDR[site2]} drop; }; }'"
+talk 8080 4
+x site3 "nft delete table inet outage"
+after=$(twos)
+check "the tunnel to the server gone for a moment cuts no connection ($before, then $after)" \
+  test "$after" = $((before + 1))
+# What keeps sending to a blocked destination renews the block with every
+# packet: it is tested again meanwhile, and the block goes once the firewall
+# lets it out.
+x router "nft 'add rule inet bo in udp dport 8085 counter comment \"late\"'"
+x c-site2 "nft add rule ip pf pre udp dport 8085 drop"
+x c-site3 "(for i in \$(seq 150); do echo late >/dev/udp/203.0.113.1/8085; sleep 0.3; done) >/dev/null 2>&1 &"
+wait_eq 15 "UDP 8085 is dropped by the firewall: it is blocked" "203.0.113.1:8085" \
+  jqs site3 '.breakout[0].check.recent[0].destination'
+sleep 1
+before=$(seen late)
+sleep 8
+after=$(seen late)
+check "it stays blocked while it keeps sending ($before, then $after)" test "$after" = "$before"
+x c-site2 "nft flush chain ip pf pre"
+later() { [ "$(seen late)" -gt "$after" ]; }
+wait_for 10 "the firewall lets it out now: the block goes though it keeps sending" later
+# The rules of someone else written anew take the table away.
+x site3 "nft delete table inet wanderlan-fwcheck"
+wait_for 45 "the table of the check comes back" x site3 "nft list table inet wanderlan-fwcheck"
 check "the breakout check off" x site3 "wanderlan breakout site3 44 on --check off --confirm"
 wait_for 30 "site3 checks nothing any more" x site3 "! nft list table inet wanderlan-fwcheck 2>/dev/null"
 # (The listener of 8081 still waits for the end of the connection cut.)

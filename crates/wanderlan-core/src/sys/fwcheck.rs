@@ -30,17 +30,20 @@ const NFULNL_COPY_PACKET: u8 = 2;
 const NFULA_IFINDEX_INDEV: u16 = 4;
 const NFULA_HWADDR: u16 = 8;
 const NFULA_PAYLOAD: u16 = 9;
+const NFULA_PREFIX: u16 = 10;
 /// The receive buffer of the socket: room for a burst of new connections.
 const RCVBUF: libc::c_int = 1 << 20;
 
 /// A packet NFLOG reported: the interface it came in on, its source MAC
 /// address (where the kernel had one) and the packet from its IP header on
-/// (at most [`crate::fwcheck::NFLOG_SNAPLEN`] bytes).
+/// (at most [`crate::fwcheck::NFLOG_SNAPLEN`] bytes); `again`: to a
+/// destination that is blocked ([`crate::fwcheck::AGAIN`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Logged {
     pub indev: u32,
     pub hwaddr: Option<[u8; 6]>,
     pub packet: Vec<u8>,
+    pub again: bool,
 }
 
 /// The socket bound to the NFLOG group of the check. Closing it frees the
@@ -190,6 +193,10 @@ pub fn parse_packets(mut got: &[u8]) -> Vec<Logged> {
                         (len == 6).then(|| v.get(4..10)?.try_into().ok()).flatten()
                     }),
                     packet: packet.to_vec(),
+                    // (The kernel sends it with the NUL at its end.)
+                    again: find(NFULA_PREFIX).is_some_and(|p| {
+                        p.strip_suffix(&[0]).unwrap_or(p) == crate::fwcheck::AGAIN.as_bytes()
+                    }),
                 });
             }
         }
@@ -308,6 +315,26 @@ pub async fn apply_verdicts(script: &str) -> SysResult<()> {
     super::nft_ip::apply_script("put verdicts of the breakout check", script).await
 }
 
+/// True while the table of the check is there (a `nft flush ruleset` of
+/// someone else takes it away).
+pub async fn table_there() -> SysResult<bool> {
+    parse_table(&super::nft_ip::list_tables().await?)
+}
+
+/// [`table_there`], from the output of `nft -j list tables`.
+fn parse_table(json: &str) -> SysResult<bool> {
+    let value = super::nft::read_json("list nftables tables", json)?;
+    let tables = value.get("nftables").and_then(|n| n.as_array());
+    Ok(tables
+        .into_iter()
+        .flatten()
+        .filter_map(|object| object.get("table"))
+        .any(|t| {
+            let is = |what: &str, value: &str| t.get(what).and_then(|v| v.as_str()) == Some(value);
+            is("family", "inet") && is("name", crate::fwcheck::TABLE)
+        }))
+}
+
 /// Removes the table of the check (also when there is none).
 pub async fn delete_table() -> SysResult<()> {
     super::nft_ip::apply_script(
@@ -351,16 +378,40 @@ mod tests {
             attr(NFULA_PAYLOAD, &packet),
         ]
         .concat();
-        let mut m = header(NFULNL_MSG_PACKET, 0, body.len());
-        m.extend_from_slice(&[0, 0]);
-        m.extend_from_slice(&body);
+        let message = |body: &[u8]| {
+            let mut m = header(NFULNL_MSG_PACKET, 0, body.len());
+            m.extend_from_slice(&[0, 0]);
+            m.extend_from_slice(body);
+            m
+        };
+        let logged = Logged {
+            indev: 7,
+            hwaddr: Some([2, 0, 0, 0, 0, 3]),
+            packet: packet.to_vec(),
+            again: false,
+        };
+        assert_eq!(parse_packets(&message(&body)), vec![logged.clone()]);
+        // One to a blocked destination has the prefix.
+        let body = [body, attr(NFULA_PREFIX, b"again\0")].concat();
         assert_eq!(
-            parse_packets(&m),
+            parse_packets(&message(&body)),
             vec![Logged {
-                indev: 7,
-                hwaddr: Some([2, 0, 0, 0, 0, 3]),
-                packet: packet.to_vec(),
+                again: true,
+                ..logged
             }]
         );
+    }
+
+    #[test]
+    fn the_table_is_found_among_the_others() {
+        let list = |name: &str| {
+            format!(
+                r#"{{"nftables": [{{"metainfo": {{"json_schema_version": 1}}}},
+                {{"table": {{"family": "inet", "name": "{name}", "handle": 4}}}}]}}"#
+            )
+        };
+        assert!(parse_table(&list("wanderlan-fwcheck")).unwrap());
+        assert!(!parse_table(&list("wanderlan-breakout")).unwrap());
+        assert!(parse_table("").is_err());
     }
 }

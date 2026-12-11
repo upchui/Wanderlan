@@ -1043,6 +1043,7 @@ impl Controller {
         let (upnp_tx, upnp_rx) = watch::channel(crate::upnp::Targets::default());
         let (fwcheck_tx, fwcheck_rx) = watch::channel(crate::fwcheck::Targets::default());
         let (upnp_closes, upnp_closes_rx) = mpsc::channel(8);
+        let (asker, asks) = probe::asker();
         let services = Services(vec![
             (
                 "probes",
@@ -1051,6 +1052,7 @@ impl Controller {
                     probes.clone(),
                     probe_event_tx,
                     shared.history.clone(),
+                    asks,
                 ),
             ),
             ("sync", sync_net::spawn(offer_rx, inputs_tx.clone())),
@@ -1069,7 +1071,7 @@ impl Controller {
             ),
             (
                 "breakout check",
-                crate::fwcheck::spawn(fwcheck_rx, shared.sys.clone()),
+                crate::fwcheck::spawn(fwcheck_rx, shared.sys.clone(), probes.clone(), asker),
             ),
         ]);
         let invites = Invites::load(paths.invites());
@@ -4073,7 +4075,7 @@ impl Controller {
         self.update_port_map().await;
         self.update_switch_check(&desired);
         self.update_upnp(&desired);
-        self.update_fwcheck(&desired);
+        self.update_fwcheck(&desired, applied.breakouts);
         // RPS as the settings say: the transport interfaces, the trunk
         // ports and the tunnel interfaces (see `tuning`).
         let mut rps: BTreeMap<String, config::RpsMode> = desired
@@ -4207,23 +4209,27 @@ impl Controller {
 
     /// The breakouts with the breakout check whose router end is in place,
     /// for its service ([`crate::fwcheck`]), each with the tunnel its tests
-    /// go into.
-    fn update_fwcheck(&mut self, desired: &desired::Desired) {
+    /// go into. `here`: the breakouts of this network run on the box (the
+    /// table of the check is that of the network whose do).
+    fn update_fwcheck(&mut self, desired: &desired::Desired, here: bool) {
         let list: Vec<crate::fwcheck::Target> = desired
             .breakout
             .iter()
-            .filter(|b| b.public && b.check.on() && self.bridges.contains(&b.bridge))
+            .filter(|b| here && b.public && b.check.on() && self.bridges.contains(&b.bridge))
             .map(|b| crate::fwcheck::Target {
                 id: b.id,
                 vid: b.vid,
                 router: b.router.clone(),
                 // The tunnel of the segment to the server that carries the
                 // VLAN (a client has only that one in it).
-                tunnel: desired
+                way: desired
                     .tunnels
                     .iter()
                     .find(|t| t.bridge == b.bridge && t.enabled && t.vlans.contains_key(&b.vid))
-                    .map(|t| t.name.clone()),
+                    .map(|t| crate::fwcheck::Way {
+                        tunnel: t.name.clone(),
+                        server: t.peer,
+                    }),
                 check: b.check,
             })
             .collect();

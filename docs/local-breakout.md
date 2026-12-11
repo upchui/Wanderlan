@@ -206,6 +206,9 @@ changed at the server:
   (UDP, ICMP), and new connections of the same device to the same
   destination and port are refused at once for `check_remember` seconds.
   A connection that passed spares its successors the test just as long.
+  What keeps sending to a refused destination stays refused, and is tested
+  again once in that time: where the firewall lets it out now, the block
+  goes.
 
 One test per connection (a TCP connection, a UDP stream, an ICMP echo
 identifier), never per packet; a running connection is never tested again.
@@ -222,7 +225,7 @@ line `wanderlan breakout <site> <vlan> on --check firewall` (`--check-silent`,
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `check` | `"off"` | Where the test packet ends: `"firewall"` (TTL 1), `"behind"` (TTL 2), `"destination"`, or `"off"`; `"on"` is `"firewall"`. See below. |
-| `check_silent` | `"block"` | What a test without an answer within `check_wait` means: `"block"` refused (a Block rule of pfSense drops silently), `"allow"` passed (only an answer that refuses cuts). |
+| `check_silent` | `"block"` | What a test without an answer within `check_wait` means: `"block"` refused (a Block rule of pfSense drops silently), `"allow"` passed (only an answer that refuses cuts). Either way only while the server answers: see below. |
 | `check_remember` | `60` | Seconds a verdict holds for new connections of the same device, protocol, destination and port (1 to 86400). |
 | `check_wait` | `1000` | Milliseconds a test waits for an answer (100 to 10000). |
 
@@ -252,7 +255,7 @@ How an answer is judged:
 | TCP reset | refused; with `destination` only where its TTL is exactly 64, 128 or 255 (not routed: from the firewall itself), else it is the closed port of the destination: passed |
 | ICMP unreachable "administratively prohibited", or any unreachable from the firewall | refused (port unreachable from the destination itself: passed) |
 | SYN-ACK, echo reply, a UDP answer | passed |
-| none within `check_wait` | as `check_silent` says |
+| none within `check_wait` | as `check_silent` says; with `"block"` the test goes out once more and the server is asked over the control connection whether it is there: where it does not answer either, the test says nothing and the connection passes |
 
 **Switch the firewall's Block rules to Reject.** In the words of pfSense:
 "with reject, a packet (TCP RST or ICMP port unreachable for UDP) is
@@ -275,10 +278,15 @@ Limits:
 * A cut connection notices at its next packet; one on the fast path up
   to about a second later.
 * The check pauses, and new connections pass untested (the status says
-  why), while the tunnel to the server is down, while the gateway MAC of a
-  device is not learned yet, where the box lacks a kernel module
-  (`nft_log` or `nfnetlink_log`, `nft_reject_inet`, `nf_reject_ipv6`), and
-  while too many tests run at once (4096 waiting, 500 a second).
+  why), while the tunnel to the server is down or the server does not
+  answer, and where the box lacks a kernel module (`nft_log` or
+  `nfnetlink_log`, `nft_reject_inet`, `nf_reject_ipv6`). They also pass
+  untested (counted as that) while the gateway MAC of their device is not
+  learned yet, and while too many tests run at once (4096 waiting, 500 a
+  second).
+* That the server answers is all the client can ask: where the server is
+  there but the firewall behind it is down (it restarts), a test without
+  an answer counts as `check_silent` says.
 * Other protocols than TCP, UDP and ICMP pass untested.
 * No change at the server site is needed, but all sites must be updated
   before a network uses these keys: older sites do not read a network with
