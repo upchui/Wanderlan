@@ -560,7 +560,11 @@ impl App {
         } else if let Some(draft) = &mut self.draft {
             // Changed elsewhere while edited here: the edits move onto it,
             // so the review shows only them and the apply fits.
-            let Rebased { both, removed } = draft.rebase_onto(&running);
+            let Rebased {
+                both,
+                removed,
+                moved,
+            } = draft.rebase_onto(&running);
             // (First: the status line shows the begin of a long message.)
             let mut text = match removed.as_slice() {
                 [] => String::new(),
@@ -572,6 +576,15 @@ impl App {
                     sites.join(", ")
                 ),
             };
+            match moved.as_slice() {
+                [] => {}
+                [site] => {
+                    let _ = write!(text, "{site} is a client of this site now. ");
+                }
+                sites => {
+                    let _ = write!(text, "{} are clients of this site now. ", sites.join(", "));
+                }
+            }
             let _ = write!(
                 text,
                 "The configuration changed (revision {}) while you edited; your draft now builds on it",

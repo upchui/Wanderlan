@@ -655,6 +655,20 @@ fn edits_of_a_site_removed_elsewhere_go_and_the_message_says_so() {
         assert_eq!(draft.errors(), 0, "{what}: {:?}", draft.diagnostics);
         assert_eq!(draft.network.mss, Some(1300), "{what}");
     }
+    // A new site plugged into it has another server now.
+    let mut app = connected();
+    let draft = app.draft.as_mut().unwrap();
+    draft.network.sites.push(wanderlan_core::config::Site {
+        uplink: Some(id("home")),
+        ..wanderlan_core::config::Site::new("new", std::net::Ipv4Addr::new(10, 8, 0, 20))
+    });
+    app.update(without("home"));
+    assert_eq!(
+        app.message.as_ref().map(|m| m.text.as_str()),
+        Some(
+            "Site home was removed elsewhere: your edits of it are gone. new is a client of this site now. The configuration changed (revision 8) while you edited; your draft now builds on it."
+        )
+    );
     // One without an edit here is only part of what changed.
     let mut app = connected();
     home(app.draft.as_mut().unwrap());

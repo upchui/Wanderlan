@@ -99,6 +99,9 @@ pub struct Rebased {
     /// The sites removed elsewhere that the draft had edits of: those
     /// edits are gone.
     pub removed: Vec<String>,
+    /// The new sites of the draft whose server was removed elsewhere: now
+    /// clients of this site, as a new site is where none is chosen.
+    pub moved: Vec<String>,
 }
 
 impl Draft {
@@ -160,6 +163,7 @@ impl Draft {
         }
         let mine = &self.network;
         let mut both = Vec::new();
+        let mut moved = Vec::new();
         let gone = |id: SiteId| base.site(id).is_some() && now.site(id).is_none();
         let removed = base
             .sites
@@ -229,7 +233,15 @@ impl Draft {
             .collect();
         for site in &mine.sites {
             if base.site(site.id).is_none() && merged.site(site.id).is_none() {
-                merged.sites.push(site.clone());
+                let mut site = site.clone();
+                // Its server was removed elsewhere: plugged in here, as a
+                // new site is where none is chosen.
+                let me = self.local.self_id.filter(|me| now.site(*me).is_some());
+                if site.uplink.is_some_and(gone) && me.is_some() {
+                    site.uplink = me;
+                    moved.push(site.name.clone());
+                }
+                merged.sites.push(site);
             }
         }
         merged
@@ -310,7 +322,11 @@ impl Draft {
             };
         }
         self.rebase(running);
-        Rebased { both, removed }
+        Rebased {
+            both,
+            removed,
+            moved,
+        }
     }
 
     /// Validates the draft again after a change.
@@ -1051,8 +1067,8 @@ mod tests {
             (draft, rebased)
         };
         let removed = |names: &[&str]| Rebased {
-            both: Vec::new(),
             removed: names.iter().map(ToString::to_string).collect(),
+            ..Rebased::default()
         };
         let twenty = || Some(VlanSet::from_range(20, 20));
 
@@ -1088,6 +1104,43 @@ mod tests {
             n.remove_sites(&[id("home")]);
         });
         assert_eq!(rebased, Rebased::default());
+    }
+
+    #[test]
+    fn a_new_site_whose_server_is_removed_elsewhere_is_a_client_of_this_one() {
+        let running = Running::parse(&fixtures::config_texts()).unwrap();
+        let rebased = |server: &str, gone: &str| {
+            let mut draft = Draft::from_running(&running).unwrap();
+            let site =
+                wanderlan_core::config::Site::new("new", std::net::Ipv4Addr::new(10, 8, 0, 20));
+            draft.network.sites.push(wanderlan_core::config::Site {
+                changes: wanderlan_core::config::Changes::Server,
+                uplink: Some(id(server)),
+                encrypted: true,
+                ..site
+            });
+            draft.revalidate();
+            assert_eq!(draft.errors(), 0, "{:?}", draft.diagnostics);
+            let mut newer = running.clone();
+            newer.revision = 8;
+            newer.network.as_mut().unwrap().remove_sites(&[id(gone)]);
+            let rebased = draft.rebase_onto(&newer);
+            assert_eq!(draft.errors(), 0, "{:?}", draft.diagnostics);
+            let new = draft.network.site(id("new")).unwrap();
+            assert!(new.encrypted);
+            (new.uplink, rebased)
+        };
+        // As a new site is where none is chosen (this one: hq).
+        let moved = Rebased {
+            removed: vec!["home".into()],
+            moved: vec!["new".into()],
+            ..Rebased::default()
+        };
+        assert_eq!(rebased("home", "home"), (Some(id("hq")), moved));
+        assert_eq!(
+            rebased("lab", "home"),
+            (Some(id("lab")), Rebased::default())
+        );
     }
 
     #[test]
