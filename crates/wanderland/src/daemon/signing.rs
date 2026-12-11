@@ -49,6 +49,8 @@ const BEFORE: &str = "before ";
 const REFUSED: usize = 64;
 /// Problems kept for the status.
 const PROBLEMS: usize = 5;
+/// Parts of the network a message names at most.
+const PARTS: usize = 5;
 /// Networks whose problems were told, at most (then told again).
 const TOLD: usize = 64;
 /// How long until a peer that gave the network no name is asked again, and
@@ -538,7 +540,7 @@ impl Controller {
         let what: Vec<String> = may_not.iter().map(|u| u.describe(old)).collect();
         Some(format!(
             "this network takes only signed changes, and this site may not sign {}",
-            what.join(", ")
+            some_of(&what, ", ")
         ))
     }
 
@@ -902,7 +904,7 @@ impl Controller {
                 BTreeSet::new()
             };
         if !found.problems.is_empty() {
-            let why = found.problems.join("; ");
+            let why = some_of(&found.problems, "; ");
             if self.signing.enforced {
                 return Err(format!("{why} (this network takes only signed changes)"));
             }
@@ -1031,6 +1033,17 @@ impl Controller {
             problems: self.signing.problems.iter().cloned().collect(),
         })
     }
+}
+
+/// The first few of `parts`, and how many more there are: in a large
+/// network there may be thousands.
+fn some_of(parts: &[String], separator: &str) -> String {
+    let more = parts.len().saturating_sub(PARTS);
+    let mut text = parts[..parts.len() - more].join(separator);
+    if more > 0 {
+        text.push_str(&format!("{separator}and {more} more"));
+    }
+    text
 }
 
 /// Fresh random bytes for a signature (logged where there are none).

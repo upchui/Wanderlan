@@ -1553,6 +1553,11 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
+    use wanderlan_core::config::Site;
+    use wanderlan_core::signed::{Records, Takeback};
+
     use super::*;
 
     /// The network of the servers a and b (and c) at `revision`, with
@@ -1889,6 +1894,45 @@ mod tests {
         assert!(crate::tuning::wanted(&site.ctl.network).is_empty());
         assert!(site.ctl.tunnel_peers.is_empty());
         assert!(site.ctl.switch_check.borrow().list.is_empty());
+    }
+
+    /// Why a network is refused for its signatures, or a change here for
+    /// those this site may not make, fits into a line of the log, however
+    /// many parts it is about.
+    #[tokio::test]
+    async fn a_refusal_for_signatures_names_only_some_of_the_parts() {
+        let mut site = TestBox::new("parts", &load(5, true, ""), ChangeSource::Local);
+        let old = site.ctl.confirmed.clone().unwrap().network;
+        let mut new = old.clone();
+        new.revision = 6;
+        for n in 1..=200u32 {
+            let address = Ipv4Addr::from_bits(0x0a01_0000 + n);
+            new.sites.push(Site::new(&format!("s{n}"), address));
+        }
+        let key = wanderlan_core::identity::Identity::from_secret([1; 32]);
+        site.ctl.identity = Some(Arc::new(key));
+        site.ctl.signing.enforced = true;
+        let refused = site
+            .ctl
+            .check_signed(
+                old.sites[1].id,
+                &new,
+                &Records::default(),
+                Takeback::None,
+                false,
+            )
+            .unwrap_err();
+        // (Five of each site.)
+        assert!(
+            refused.ends_with(
+                " without a signature; and 995 more (this network takes only signed changes)"
+            ),
+            "{refused}"
+        );
+        assert!(refused.len() < 1000, "{refused}");
+        let refused = site.ctl.unsignable(&old, &new, &[]).unwrap();
+        assert!(refused.ends_with(", and 995 more"), "{refused}");
+        assert!(refused.len() < 1000, "{refused}");
     }
 
     /// A change made here while the newer network of a peer was on its way
