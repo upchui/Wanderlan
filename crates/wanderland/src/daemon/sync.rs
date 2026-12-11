@@ -11,8 +11,12 @@ use wanderlan_core::sync;
 
 use super::*;
 
-/// Wait time after a failed fetch before trying the same peer again.
+/// Wait time after a failed fetch before trying the same peer again, at most.
 const FETCH_BACKOFF: Duration = Duration::from_secs(30);
+/// The same after the first failure: a peer that moves its control port, or
+/// starts again, is there a moment later. It doubles with each failure in a
+/// row, up to [`FETCH_BACKOFF`].
+const FETCH_RETRY: Duration = Duration::from_secs(2);
 /// The longest pause before a configuration that could not be applied
 /// here is tried again (the pause doubles from [`FETCH_BACKOFF`]).
 const FETCH_BACKOFF_MAX: Duration = Duration::from_secs(600);
@@ -160,6 +164,9 @@ pub(super) struct SyncState {
     /// rename yet wins, like for every change of this site).
     pub(super) renamed_from: Option<String>,
     pub(super) fetch_backoff: BTreeMap<SiteId, Instant>,
+    /// The peers the last fetch from failed (no answer, not what came), and
+    /// how often in a row.
+    fetch_failures: BTreeMap<SiteId, u32>,
     /// The configurations of peers that could not be applied here (until one
     /// can, or they have another).
     pub(super) sync_failed: BTreeMap<SiteId, SyncFailed>,
@@ -253,6 +260,25 @@ impl SyncState {
         }
     }
 
+    /// A fetch from `peer` failed: it waits a moment, and longer with each
+    /// one in a row.
+    fn fetch_failed(&mut self, peer: SiteId) {
+        let failures = self.fetch_failures.entry(peer).or_default();
+        let pause = FETCH_RETRY
+            .saturating_mul(1 << (*failures).min(5))
+            .min(FETCH_BACKOFF);
+        *failures = failures.saturating_add(1);
+        self.fetch_backoff.insert(peer, Instant::now() + pause);
+    }
+
+    /// `peer` uses another control port now: a fetch that failed at the one
+    /// before says nothing about this one.
+    pub(super) fn peer_moved(&mut self, peer: SiteId) {
+        if self.fetch_failures.remove(&peer).is_some() {
+            self.fetch_backoff.remove(&peer);
+        }
+    }
+
     /// Nothing known yet (the start, a reset): a push may go at once (`now`).
     pub(super) fn new(now: Instant) -> Self {
         Self {
@@ -264,6 +290,7 @@ impl SyncState {
             expected: BTreeMap::new(),
             renamed_from: None,
             fetch_backoff: BTreeMap::new(),
+            fetch_failures: BTreeMap::new(),
             sync_failed: BTreeMap::new(),
             grace: BTreeMap::new(),
             grace_keys: BTreeMap::new(),
@@ -833,7 +860,10 @@ impl Controller {
         self.fetching = false;
         let announced = self.sync.fetch_announced.take();
         let text = match result {
-            Ok(t) => t,
+            Ok(t) => {
+                self.sync.fetch_failures.remove(&peer);
+                t
+            }
             // (Asked again after a while, see `names_from`.)
             Err(e) if mode == FetchMode::Names => {
                 debug!(
@@ -844,9 +874,7 @@ impl Controller {
                 return;
             }
             Err(e) => {
-                self.sync
-                    .fetch_backoff
-                    .insert(peer, Instant::now() + FETCH_BACKOFF);
+                self.sync.fetch_failed(peer);
                 let label = self.peer_label(peer);
                 let e = self.with_version(peer, e);
                 self.events.emit(

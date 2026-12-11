@@ -810,6 +810,33 @@ mod tests {
         assert!(!this.paths.server_ports().exists());
     }
 
+    /// A fetch that failed is tried again soon, less and less often where
+    /// the server stays away, and at once where it uses another port; what
+    /// could not be applied here waits as long as before.
+    #[tokio::test]
+    async fn a_failed_fetch_is_tried_again_soon() {
+        let this = TestBox::new("fetch");
+        let mut ctl = this.start(&this.config(51821, true));
+        let mut pauses = Vec::new();
+        for _ in 0..7 {
+            let refused = Err("Connection refused".to_string());
+            ctl.fetched(this.b, FetchMode::Replace, refused).await;
+            let pause = ctl.sync.fetch_backoff[&this.b] - Instant::now();
+            pauses.push(pause.as_secs_f64().round());
+        }
+        assert_eq!(pauses, [2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]);
+        let ports = |control| wire::Ports {
+            control,
+            tunnel: control + 1,
+        };
+        ctl.peer_ports(this.b, ports(51841)).await;
+        assert!(!ctl.sync.fetch_backoff.contains_key(&this.b));
+        let later = Instant::now() + Duration::from_secs(60);
+        ctl.sync.fetch_backoff.insert(this.b, later);
+        ctl.peer_ports(this.b, ports(51861)).await;
+        assert_eq!(ctl.sync.fetch_backoff.get(&this.b), Some(&later));
+    }
+
     #[test]
     fn the_views_kept_are_those_made_anew() {
         let text = "[network]\nvlans = \"10\"\nrevision = 3\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nserver = \"a\"\n\n[site.c]\naddress = \"10.0.0.3\"\nserver = \"b\"\n\n[site.d]\naddress = \"10.0.0.4\"\nserver = \"a\"\n";

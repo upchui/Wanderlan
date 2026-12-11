@@ -1547,8 +1547,9 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             debug!("cannot answer probe from {from}: {e}");
         }
         if fresh {
-            note_announce(&table, &events, peer, request.announce);
+            // (The ports first: the network is fetched there.)
             note_request(&table, &events, peer, Some(&request));
+            note_announce(&table, &events, peer, request.announce);
             if seen == Some(Seen::Restarted) {
                 let _ = events.try_send(ProbeEvent::Restarted { peer });
                 if let Ok(mut t) = table.write() {
@@ -3409,6 +3410,39 @@ mod tests {
         assert_eq!(found.expect("not found"), (server.id(), ports));
         here.abort();
         there.abort();
+    }
+
+    /// A request that brings a newer network and other ports, as that of a
+    /// server that has moved: the ports are heard first, so that the network
+    /// is fetched there.
+    #[tokio::test]
+    async fn the_ports_of_a_request_are_heard_before_its_network() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let moved = wire::Ports {
+            control: 51818,
+            tunnel: 51819,
+        };
+        let (sa, ..) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+            c.ports = Some(moved);
+            c.announce.revision = 7;
+        })
+        .await
+        .unwrap();
+        let (sb, _, mut heard) = announcing(&b, a.id(), 2).await;
+        let wait = Duration::from_millis(500);
+        let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, wait).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        let mut order = Vec::new();
+        while order.len() < 2 {
+            let event = tokio::time::timeout(wait, heard.recv()).await;
+            match event.expect("not heard").expect("the probes ended") {
+                ProbeEvent::Ports { ports, .. } => order.push(("ports", u64::from(ports.control))),
+                ProbeEvent::Announce { announce, .. } => order.push(("network", announce.revision)),
+                _ => {}
+            }
+        }
+        assert_eq!(order, [("ports", 51818), ("network", 7)]);
     }
 
     #[test]

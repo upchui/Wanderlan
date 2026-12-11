@@ -3497,6 +3497,9 @@ impl Controller {
         if before == now {
             return;
         }
+        if before.0 != now.0 {
+            self.sync.peer_moved(peer);
+        }
         let label = self.peer_label(peer);
         if now != listed {
             self.events.emit(
