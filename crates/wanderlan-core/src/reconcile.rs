@@ -41,6 +41,10 @@ pub const MAX_ROUNDS: usize = 8;
 /// before (the clients and servers here all have a keepalive, or their peer
 /// has).
 const WG_SESSION: Duration = Duration::from_secs(180);
+/// How long the packets a WireGuard peer sent before it moved may still
+/// come after it said that it moves: it says so at once, its device moves
+/// with the change of its system a moment later.
+pub const WG_MOVING: Duration = Duration::from_secs(3);
 
 /// A snapshot of the parts of the system wanderlan looks at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1913,18 +1917,24 @@ fn peer_holds(have: &WgPeerState, want: &WgPeerSet) -> bool {
 /// session lives ([`WG_SESSION`]: a handshake since, or it was set since
 /// and moved all the same); of a dead one no packet comes from there any
 /// more. A wanted endpoint that is another one than it was set to never
-/// holds.
+/// holds, and one it was drawn back from to where it was set to before is
+/// set once more ([`WG_MOVING`] later): what drew it back were the last
+/// packets of the peer from there, where nothing is any more.
 fn endpoint_holds(have: &WgPeerState, want: SocketAddr) -> bool {
     if have.endpoint == Some(want) {
         return true;
     }
-    let Some((set, at)) = have.endpoint_set.filter(|_| have.endpoint.is_some()) else {
+    let Some(set) = have.endpoint_set.filter(|_| have.endpoint.is_some()) else {
         return false;
     };
+    let age = set.since.elapsed();
+    if have.endpoint == set.before && age >= WG_MOVING {
+        return false;
+    }
     // (The kernel's wall clock: one stepped back puts the handshake ahead,
     // which counts as just now.)
     let handshake = have.handshake.map(|t| t.elapsed().unwrap_or_default());
-    set == want && (at.elapsed() < WG_SESSION || handshake.is_some_and(|age| age < WG_SESSION))
+    set.at == want && (age < WG_SESSION || handshake.is_some_and(|age| age < WG_SESSION))
 }
 
 struct PortWanted<'a> {

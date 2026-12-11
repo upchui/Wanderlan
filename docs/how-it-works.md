@@ -57,7 +57,10 @@ once more before every start in case that could not run):
   server whose packets come from elsewhere (a NAT in front of it that
   gives them another source port): the endpoint is left there while the
   session lives, and set again at once where another one is wanted, or
-  once there was no handshake for three minutes. A peer whose probes say
+  once there was no handshake for three minutes. (A server that moves its
+  ports says so a moment before it moves: what it still sent from the old
+  one draws the endpoint back there. So it is set once more three seconds
+  later, where it is the one it was before.) A peer whose probes say
   it restarted is set anew at once (no wait for the next handshake). A device
   of the run before is taken over as it is, its sessions kept. A rule in
   the chain `pre` of the nftables table `ip wanderlan` drops UDP to the

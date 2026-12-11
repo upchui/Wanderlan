@@ -7,7 +7,7 @@ use crate::desired::{BRIDGE_OPTIONS, Runtime};
 use crate::sys::fake::FakeNet;
 use crate::sys::hook::{Count, DhcpFrom, HookName, HookSpec, Mss, SplitFrom};
 use crate::sys::tc::{Direction, IfTc, SwitchFilter, TcAction, TcRule};
-use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
+use crate::sys::{BridgeOptions, EndpointSet, LinkKind, LinkState, NetOps, VlanFlags};
 
 const NETWORK: &str = include_str!("../config/testdata/network-v1.toml");
 
@@ -2682,7 +2682,11 @@ async fn a_peer_that_roams_stays_where_it_is_while_its_session_lives() {
     // Set long ago, the session renewed since.
     net.change_wg_peer(&BUERO, |p| {
         p.handshake = Some(SystemTime::now());
-        p.endpoint_set = Some((own, Instant::now().checked_sub(long).unwrap()));
+        p.endpoint_set = Some(EndpointSet {
+            at: own,
+            since: Instant::now().checked_sub(long).unwrap(),
+            before: None,
+        });
     });
     assert!(run(&net, &d).await.is_empty());
     assert_eq!(endpoint(), Some(roamed));
@@ -2721,6 +2725,52 @@ async fn a_peer_that_roams_stays_where_it_is_while_its_session_lives() {
     net.change_wg_peer(&BUERO, |p| p.endpoint = None);
     assert_eq!(run(&net, &moved).await.len(), 1);
     assert_eq!(endpoint(), Some("10.8.0.22:51823".parse().unwrap()));
+}
+
+/// A server that moves says so a moment before its WireGuard device does:
+/// a packet it still sends from the old place draws the peer back there,
+/// where nothing is a moment later. It is set once more then; a peer whose
+/// packets come from there for good stays.
+#[tokio::test]
+async fn a_peer_drawn_back_to_where_it_was_is_set_once_more() {
+    let old: SocketAddr = "10.8.0.2:51823".parse().unwrap();
+    let new: SocketAddr = "10.8.0.22:51823".parse().unwrap();
+    let net = fresh();
+    let endpoint = || {
+        let devices = net.state().wireguard;
+        let (device, _) = devices.values().next().unwrap();
+        device.peer(&BUERO).unwrap().endpoint
+    };
+    run(&net, &encrypted(NETWORK)).await;
+    assert_eq!(endpoint(), Some(old));
+    let moved = encrypted(&NETWORK.replacen("10.8.0.2", "10.8.0.22", 1));
+    net.wg_roam(BUERO, Some(old));
+    run(&net, &moved).await;
+    // The server still sends from there.
+    assert!(run(&net, &moved).await.is_empty());
+    assert_eq!(endpoint(), Some(old));
+    let later = || {
+        net.change_wg_peer(&BUERO, |p| {
+            let set = p.endpoint_set.as_mut().unwrap();
+            set.since = set.since.checked_sub(WG_MOVING).unwrap();
+        });
+    };
+    later();
+    // It moved.
+    net.wg_roam(BUERO, None);
+    let changes = run(&net, &moved).await;
+    assert!(
+        matches!(changes.as_slice(), [Change::SetWgPeers { upsert, .. }] if upsert.len() == 1),
+        "{changes:#?}"
+    );
+    assert_eq!(endpoint(), Some(new));
+
+    // Its packets come from there all the same (a NAT in front of it):
+    // left so, under traffic the kernel would move it with every packet.
+    net.wg_roam(BUERO, Some(old));
+    later();
+    assert!(run(&net, &moved).await.is_empty());
+    assert_eq!(endpoint(), Some(old));
 }
 
 /// heim with haus3 as its client behind NAT (`runtime`), and a box whose

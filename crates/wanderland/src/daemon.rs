@@ -636,6 +636,9 @@ struct Controller {
     /// answers the probes, its tunnel is up, both run the same network and
     /// no change waits here (as [`Self::watch_wireguard`] saw it last).
     wg_ready: BTreeMap<SiteId, Instant>,
+    /// When to look whether the peers that use other ports now are where
+    /// they said ([`reconcile::WG_MOVING`]).
+    moved_at: Option<Instant>,
     /// What the log said of the WireGuard of the encrypted peers.
     wg_watch: crate::wg_watch::WgWatch,
     /// When to look at WireGuard next.
@@ -1257,6 +1260,7 @@ impl Controller {
             endpoint_seen: BTreeMap::new(),
             wg_set: BTreeMap::new(),
             wg_ready: BTreeMap::new(),
+            moved_at: None,
             wg_watch: crate::wg_watch::WgWatch::default(),
             wg_watch_next: Instant::now(),
             lane_failure: None,
@@ -3495,6 +3499,7 @@ impl Controller {
         self.retest_moved(&old_tunnel_ports);
         self.publish();
         self.reconcile().await;
+        self.moved_at = Some(Instant::now() + reconcile::WG_MOVING);
     }
 
     /// A direct peer says in its probes which version of wanderlan it runs:
@@ -3716,6 +3721,12 @@ impl Controller {
         // more.
         self.refeed_pacer();
         if wanderlan_core::sys::pacer_fq::generation(&self.network) != self.fq_wishes {
+            self.reconcile().await;
+        }
+        // A peer uses other ports since a moment: its last packets from the
+        // old ones may have drawn WireGuard back there.
+        if self.moved_at.is_some_and(|at| at <= Instant::now()) {
+            self.moved_at = None;
             self.reconcile().await;
         }
         // A peer that stopped measuring (gone, restarted).

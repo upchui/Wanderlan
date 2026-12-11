@@ -155,6 +155,28 @@ pub type TunnelRemotes = BTreeMap<u32, Vec<(IpAddr, Option<u16>)>>;
 /// A public key of WireGuard (X25519).
 pub type WgKey = [u8; crate::identity::KEY_LEN];
 
+/// Where a WireGuard peer was set to send to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointSet {
+    pub at: SocketAddr,
+    /// When.
+    pub since: std::time::Instant,
+    /// Where it was set to before, where that was elsewhere.
+    pub before: Option<SocketAddr>,
+}
+
+impl EndpointSet {
+    /// A peer that was set to `last` is set to `at`, at `since`.
+    #[must_use]
+    pub fn next(last: Option<&Self>, at: SocketAddr, since: std::time::Instant) -> Self {
+        Self {
+            at,
+            since,
+            before: last.map(|l| l.at).filter(|l| *l != at),
+        }
+    }
+}
+
 /// A peer of a WireGuard device as the kernel has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgPeerState {
@@ -168,7 +190,7 @@ pub struct WgPeerState {
     /// Where this process set it to send to last, and when (`None`: not
     /// yet, or the endpoint was left as it was). It sends elsewhere where
     /// its packets come from there since.
-    pub endpoint_set: Option<(SocketAddr, std::time::Instant)>,
+    pub endpoint_set: Option<EndpointSet>,
     /// The interval of its persistent keepalive in seconds (0: none).
     pub keepalive: u16,
     /// The inner addresses it takes and sends to (address, prefix length).

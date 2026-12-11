@@ -57,6 +57,10 @@ Hardenings from a security audit, and fixes.
   control port finds it as well where the tunnels of the server need the
   old port, so that nothing answers there any more, and where the server
   was updated or started again meanwhile.
+- The encrypted tunnel of a client is up again a few seconds after its
+  server moved its control port or took that back, also where devices talk
+  through it all the while: what the server sent from its old port in the
+  last moment drew the client back there, for up to three minutes.
 
 ### Sync and changes
 

@@ -12,7 +12,7 @@
 //! the kernel gives back is not kept.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,7 +33,7 @@ use rtnetlink::{LinkWireguard, RouteMessageBuilder};
 use zeroize::Zeroize as _;
 
 use super::netlink::Netlink;
-use super::{SysError, SysResult, WgDevice, WgKey, WgPeerSet, WgPeerState};
+use super::{EndpointSet, SysError, SysResult, WgDevice, WgKey, WgPeerSet, WgPeerState};
 use crate::identity::WgSecret;
 
 /// Peers per message that sets them: a message stays far below what a
@@ -60,7 +60,7 @@ const EOPNOTSUPP: i32 = 95;
 /// Where the peers of the devices were set to send to, and when, by the
 /// device (index) and the key of the peer
 /// ([`WgPeerState::endpoint_set`]).
-pub(super) type SetEndpoints = BTreeMap<(u32, WgKey), (SocketAddr, Instant)>;
+pub(super) type SetEndpoints = BTreeMap<(u32, WgKey), EndpointSet>;
 
 /// The peers `upsert` of the device `index` were set at `at`, those of
 /// `remove` removed before.
@@ -75,9 +75,13 @@ fn note_endpoints(
         set.remove(&(index, *key));
     }
     for peer in upsert {
+        let key = (index, peer.public_key);
         match peer.endpoint {
-            Some(endpoint) => set.insert((index, peer.public_key), (endpoint, at)),
-            None => set.remove(&(index, peer.public_key)),
+            Some(endpoint) => {
+                let next = EndpointSet::next(set.get(&key), endpoint, at);
+                set.insert(key, next)
+            }
+            None => set.remove(&key),
         };
     }
 }
@@ -643,7 +647,7 @@ mod tests {
         let mut told = |known: &mut SetEndpoints, index| {
             tell_endpoints(known, index, &mut device);
             let of = |key: u8| device.peer(&[key; 32]).unwrap().endpoint_set;
-            [of(1), of(2)].map(|e| e.map(|(e, _)| e.to_string()))
+            [of(1), of(2)].map(|e| e.map(|e| e.at.to_string()))
         };
         let (one, two) = ("192.0.2.1:51823", "[2001:db8::2]:51823");
         note_endpoints(
@@ -663,6 +667,13 @@ mod tests {
         assert_eq!(told(&mut known, 4), [Some(two.into()), None]);
         note_endpoints(&mut known, 4, &[], &[[1; 32]], at);
         assert!(known.is_empty());
+        // Set elsewhere it tells where it was set to before, set there
+        // again no more.
+        for (to, before) in [(one, None), (two, Some(one)), (two, None)] {
+            note_endpoints(&mut known, 4, &[set(1, Some(to))], &[], at);
+            let known = known[&(4, [1; 32])];
+            assert_eq!(known.before.map(|e| e.to_string()).as_deref(), before);
+        }
     }
 
     mod in_kernel {
@@ -732,7 +743,7 @@ mod tests {
                 let peer = device.peer(&set.public_key).unwrap();
                 assert_eq!(peer.psk, set.psk);
                 assert_eq!(peer.endpoint, set.endpoint);
-                assert_eq!(peer.endpoint_set.map(|(e, _)| e), set.endpoint);
+                assert_eq!(peer.endpoint_set.map(|e| e.at), set.endpoint);
                 assert_eq!(peer.keepalive, 25);
                 assert_eq!(peer.allowed, vec![(IpAddr::V4(other), 32)]);
                 assert!(device.addresses.contains(&me), "{:?}", device.addresses);

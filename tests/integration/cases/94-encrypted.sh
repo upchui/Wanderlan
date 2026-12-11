@@ -331,7 +331,10 @@ begin "Encryption: the boxes behind the NAT find site3 again after a move they d
 
 # site3's daemon dies before the change of its control port is confirmed:
 # it starts again with the old one, and nothing at the new one, which the
-# boxes were told, could tell them.
+# boxes were told, could tell them. Frames go to them all the while: they
+# hear of the new ports a moment before site3's WireGuard takes its own, and
+# what it still sends from the old one draws theirs back there.
+x c-site3 "(timeout 90 ping -i 0.02 10.20.0.31 >/dev/null 2>&1) & (timeout 90 ping -i 0.02 10.20.0.32 >/dev/null 2>&1) & sleep 2"
 check "site3 moves its control port to 51818, not confirmed yet" \
   x site3 "wanderlan settings control-port 51818"
 for c in natc1 natc2; do
