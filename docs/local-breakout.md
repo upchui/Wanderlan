@@ -136,8 +136,9 @@ box the gateway of that VLAN for it:
   and 64 per breakout; leases as asked, UPnP at most 7 days (one asked for
   without end too, as UPnP IGD 2 says), NAT-PMP at most a day;
 * behind a router of its own (a private address on the uplink) it asks that
-  router for the same ports by UPnP; where it offers none, the ports are
-  open only up to it, and the status says so.
+  router for the same ports by UPnP (again a few minutes after it
+  restarted and lost them); where it offers none, the ports are open only
+  up to it, and the status says so.
 
 NAT-PMP takes the sender address of a request on trust (UDP, as RFC 6886
 and every NAT-PMP gateway do): a device of the VLAN can open a port to

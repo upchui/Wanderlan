@@ -1176,8 +1176,9 @@ async fn serve_natpmp(socket: UdpSocket, shared: Shared) {
 
 // ----- The way outward -------------------------------------------------------
 
-/// The arguments of `DeletePortMapping` for `key`.
-fn delete_args(key: (Proto, u16)) -> [(&'static str, String); 3] {
+/// The arguments of `DeletePortMapping` and `GetSpecificPortMappingEntry`
+/// for `key`.
+fn entry_args(key: (Proto, u16)) -> [(&'static str, String); 3] {
     [
         ("NewRemoteHost", String::new()),
         ("NewExternalPort", key.1.to_string()),
@@ -1202,7 +1203,7 @@ async fn outward(target: &Target, state: &Mutex<State>) {
     };
     if let Some((front, ports)) = old {
         for key in ports.keys() {
-            let _ = call_front(&front, "DeletePortMapping", &delete_args(*key)).await;
+            let _ = call_front(&front, "DeletePortMapping", &entry_args(*key)).await;
         }
         lock(state).refused.clear();
     }
@@ -1223,14 +1224,16 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         return;
     }
     // Behind a router of its own: its UPnP, found once (and again every 5
-    // minutes while there is none, or it stopped answering).
+    // minutes while there is none, or it stopped answering; the time here is
+    // below that, as it counts from the end of the last try).
     let (front, searched) = {
         let s = lock(state);
         (s.front.clone(), s.no_front_since)
     };
+    let mut lost = front.is_none();
     let front = match front {
         Some(f) => Some(f),
-        None if searched.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) => None,
+        None if searched.is_some_and(|t| t.elapsed() < Duration::from_secs(240)) => None,
         None => {
             let found = find_front(&target.uplink).await;
             lock(state).no_front_since = found.is_none().then(Instant::now);
@@ -1268,19 +1271,32 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         let s = lock(state);
         (s.table.mappings.clone(), s.at_front.clone())
     };
+    // A router in front that restarted has none of the ports any more: one
+    // that was found anew, or one that no longer knows the first of them
+    // (714: no such entry). It gets them all again.
+    let first = at_front.iter().find(|(key, (_, to))| {
+        *to == address && wanted.iter().any(|m| (m.proto, m.external) == **key)
+    });
+    if !lost && let Some((key, _)) = first {
+        lost = call_front(&front, "GetSpecificPortMappingEntry", &entry_args(*key))
+            .await
+            .is_err_and(|e| e.contains("714"));
+    }
     let mut done = BTreeMap::new();
     let mut refused = BTreeMap::new();
     for m in &wanted {
         let key = (m.proto, m.external);
         match at_front.get(&key) {
             // Renewed every half hour (asked for an hour).
-            Some((at, to)) if *to == address && at.elapsed() < Duration::from_secs(1800) => {
+            Some((at, to))
+                if !lost && *to == address && at.elapsed() < Duration::from_secs(1800) =>
+            {
                 done.insert(key, (*at, *to));
                 continue;
             }
             // Asked for another address of the uplink: that one goes first.
             Some((_, to)) if *to != address => {
-                let _ = call_front(&front, "DeletePortMapping", &delete_args(key)).await;
+                let _ = call_front(&front, "DeletePortMapping", &entry_args(key)).await;
             }
             _ => {}
         }
@@ -1321,7 +1337,7 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         .keys()
         .filter(|k| !wanted.iter().any(|m| (m.proto, m.external) == **k))
     {
-        let _ = call_front(&front, "DeletePortMapping", &delete_args(*key)).await;
+        let _ = call_front(&front, "DeletePortMapping", &entry_args(*key)).await;
     }
     let mut s = lock(state);
     s.external = external.or(Some(address));
@@ -1498,6 +1514,21 @@ fn dechunk(body: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn target() -> Target {
+        Target {
+            id: 44,
+            vid: 44,
+            router: "wlbo44".into(),
+            mark: 0,
+            uplink: "eth0".into(),
+            address: None,
+            reserved: BTreeSet::new(),
+            seed: String::new(),
+            natpmp: false,
+            restore: None,
+        }
+    }
+
     #[test]
     fn a_device_that_is_gone_or_replaced_loses_its_ports() {
         let (mine, other) = ([0xaa; 6], [0xbb; 6]);
@@ -1540,15 +1571,7 @@ mod tests {
         };
         let far = now() + 3600;
         let target = Target {
-            id: 44,
-            vid: 44,
-            router: "wlbo44".into(),
-            mark: 0,
-            uplink: "eth0".into(),
-            address: None,
             reserved: BTreeSet::from([51820]),
-            seed: String::new(),
-            natpmp: false,
             restore: Some(Saved {
                 id: 44,
                 mappings: vec![
@@ -1559,6 +1582,7 @@ mod tests {
                 ],
                 macs: BTreeMap::from([(Ipv4Addr::new(10, 44, 0, 3), "aa:bb:cc:dd:ee:ff".into())]),
             }),
+            ..target()
         };
         let state = Mutex::new(State {
             reserved: target.reserved.clone(),
@@ -1573,6 +1597,83 @@ mod tests {
         assert_eq!(
             s.devices[&Ipv4Addr::new(10, 44, 0, 3)].mac,
             Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_router_in_front_that_restarted_gets_the_ports_again() {
+        // The router in front: the ports it has, and how often it was asked
+        // for one.
+        let front = Arc::new(Mutex::new((BTreeSet::<String>::new(), 0)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = format!("http://{}/ctl", listener.local_addr().unwrap());
+        let router = front.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"</s:Envelope>\r\n") {
+                    if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let port = upnp::value(&request, "NewExternalPort").unwrap_or_default();
+                let (status, body) = {
+                    let mut it = lock(&router);
+                    if request.contains("#AddPortMapping\"") {
+                        it.0.insert(port);
+                        it.1 += 1;
+                        ("200 OK", "")
+                    } else if request.contains("#GetSpecificPortMappingEntry\"")
+                        && !it.0.contains(&port)
+                    {
+                        ("500 Internal Server Error", "<errorCode>714</errorCode>")
+                    } else {
+                        (
+                            "200 OK",
+                            "<NewExternalIPAddress>203.0.113.9</NewExternalIPAddress>",
+                        )
+                    }
+                };
+                let answer = format!("HTTP/1.1 {status}\r\n\r\n{body}");
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let target = Target {
+            address: Some(Ipv4Addr::new(192, 168, 1, 2)),
+            ..target()
+        };
+        let mapping = |external| PortMapping {
+            proto: Proto::Udp,
+            external,
+            client: Ipv4Addr::new(10, 44, 0, 3),
+            port: external,
+            description: String::new(),
+            expires: None,
+            via: Via::Upnp,
+        };
+        let state = Mutex::new(State {
+            uplink: "eth0".into(),
+            front: Some(Front {
+                service: "urn:schemas-upnp-org:service:WANIPConnection:1".into(),
+                control,
+            }),
+            front_uplink: "eth0".into(),
+            ..State::default()
+        });
+        lock(&state).table.mappings = vec![mapping(18080), mapping(18081)];
+        outward(&target, &state).await;
+        assert_eq!(lock(&state).external, Some(Ipv4Addr::new(203, 0, 113, 9)));
+        assert_eq!(lock(&front).1, 2);
+        // It has them: nothing to ask for.
+        outward(&target, &state).await;
+        assert_eq!(lock(&front).1, 2);
+        // It restarted between two looks at it.
+        lock(&front).0.clear();
+        outward(&target, &state).await;
+        assert_eq!(
+            *lock(&front),
+            (["18080", "18081"].map(String::from).into(), 4)
         );
     }
 
