@@ -242,3 +242,25 @@ fn a_reader_that_goes_ends_the_command_without_a_panic() {
     assert_eq!(failed.code(), Some(1));
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }
+
+/// Why the daemon refuses something is said once, also that it cannot be
+/// reached.
+#[test]
+fn an_error_is_said_once() {
+    let socket = daemon("once");
+    let said = |socket: &Path| {
+        let out = wanderlan(socket, &["probe"]);
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let refused = said(&socket);
+    assert!(refused.starts_with("wanderlan: "), "{refused}");
+    assert_eq!(refused.matches(FINE).count(), 1, "{refused}");
+    // A socket nobody listens on.
+    let nobody = socket.with_file_name("nobody.sock");
+    drop(UnixListener::bind(&nobody).unwrap());
+    let refused = said(&nobody);
+    let (_, why) = refused.split_once(": cannot connect to ").unwrap();
+    assert_eq!(why.matches("(os error").count(), 1, "{refused}");
+    let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+}

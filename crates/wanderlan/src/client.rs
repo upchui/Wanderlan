@@ -35,19 +35,20 @@ pub enum ClientError {
     },
     /// The socket exists but nobody listens.
     #[error(
-        "cannot connect to {path}: {source}; is the daemon running? `systemctl status wanderland`, `journalctl -u wanderland`"
+        "cannot connect to {path}: {error}; is the daemon running? `systemctl status wanderland`, `journalctl -u wanderland`"
     )]
     Connect {
         /// Socket path.
         path: PathBuf,
-        /// Cause.
-        source: std::io::Error,
+        /// Cause (in the text: no `source` of the error, which would say it
+        /// again).
+        error: std::io::Error,
     },
     /// The connection broke.
     #[error("the connection to the daemon was closed")]
     Closed,
     /// The daemon answered with an error.
-    #[error("{0}")]
+    #[error(transparent)]
     Api(#[from] ApiError),
     /// Unexpected data.
     #[error("unexpected answer from the daemon: {0}")]
@@ -85,7 +86,7 @@ impl Client {
                     }
                     _ => ClientError::Connect {
                         path: path.into(),
-                        source: e,
+                        error: e,
                     },
                 });
             }
