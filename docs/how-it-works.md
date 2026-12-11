@@ -1327,7 +1327,9 @@ with `splice(2)` through a pipe (1 MiB), both ways; the daemon reads and
 writes only the header and the reply. A FIN passes as a half close; an
 error or a reset at one side resets the other (an MPTCP fast close on a
 leg). A split lives as long as its connection: half an hour idle before
-the first keepalive, a quarter of an hour of silence ends it. The
+the first keepalive, a quarter of an hour of silence ends it (a device or
+server that answers but reads nothing, such as a paused download, keeps
+it). The
 connections of the device and of the server are the namespace's TCP
 (CUBIC, buffers autotuned); every relay socket coalesces with Nagle
 (measured best). `RUST_LOG=info,wanderland::relay=debug` logs each split

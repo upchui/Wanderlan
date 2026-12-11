@@ -915,10 +915,10 @@ pub struct SplitOpts {
     pub nodelay: bool,
     /// The keepalive: idle, interval (s), count. A split lives as long as
     /// its connection: half an hour idle before the first probe, a quarter
-    /// of an hour of silence before it ends.
+    /// of an hour of silence before it ends. (No `TCP_USER_TIMEOUT`: with
+    /// one the first probe without an answer ends the connection, and so
+    /// does an end that answers but reads nothing for that long.)
     pub keepalive: (u32, u32, u32),
-    /// `TCP_USER_TIMEOUT` (ms; the leg's MPTCP socket refuses it).
-    pub user_timeout_ms: Option<u32>,
     /// `SO_LINGER` {1, 0}: a socket the relay closes on an error (or that
     /// a stopped relay leaves) resets its connection (MPTCP: a fast close),
     /// never ends it as if complete; cleared at an orderly end.
@@ -927,20 +927,13 @@ pub struct SplitOpts {
 
 /// The options of `socket` with `nodelay` ([`NODELAY_ENV`]).
 pub fn split_opts(socket: SplitSocket, nodelay: Nodelay) -> SplitOpts {
-    let keepalive = (1800, 60, 15);
-    match socket {
-        SplitSocket::Leg => SplitOpts {
-            nodelay: nodelay.msk,
-            keepalive,
-            user_timeout_ms: None,
-            linger0: true,
+    SplitOpts {
+        nodelay: match socket {
+            SplitSocket::Leg => nodelay.msk,
+            SplitSocket::Lan => nodelay.lan,
         },
-        SplitSocket::Lan => SplitOpts {
-            nodelay: nodelay.lan,
-            keepalive,
-            user_timeout_ms: Some(15 * 60 * 1000),
-            linger0: true,
-        },
+        keepalive: (1800, 60, 15),
+        linger0: true,
     }
 }
 
@@ -1476,9 +1469,6 @@ mod tests {
         assert!(leg.linger0 && lan.linger0);
         assert_eq!(leg.keepalive, (1800, 60, 15));
         assert_eq!(lan.keepalive, leg.keepalive);
-        // The leg's MPTCP socket refuses a user timeout.
-        assert_eq!(leg.user_timeout_ms, None);
-        assert_eq!(lan.user_timeout_ms, Some(900_000));
         for (value, msk, lan_nd) in [
             ("msk", true, false),
             ("lan", false, true),

@@ -147,7 +147,7 @@ pub fn split_options(fd: &impl AsRawFd, o: SplitOpts) -> io::Result<()> {
     let fd = fd.as_raw_fd();
     let secs = |s: u32| libc::c_int::try_from(s).unwrap_or(libc::c_int::MAX);
     let (idle, interval, count) = o.keepalive;
-    let mut results = vec![
+    let results = [
         set(
             fd,
             libc::IPPROTO_TCP,
@@ -159,14 +159,6 @@ pub fn split_options(fd: &impl AsRawFd, o: SplitOpts) -> io::Result<()> {
         set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &secs(interval)),
         set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &secs(count)),
     ];
-    if let Some(ms) = o.user_timeout_ms {
-        results.push(set(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_USER_TIMEOUT,
-            &(ms as libc::c_uint),
-        ));
-    }
     if o.linger0 {
         reset_on_close(&fd);
     }
