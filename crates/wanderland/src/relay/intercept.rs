@@ -208,8 +208,9 @@ pub struct Intercept {
     inject: OwnedFd,
     assign: OwnedFd,
     veths: BTreeMap<(u32, u16), VethPair>,
-    /// Network VLANs without a veth: more than [`VETHS_MAX`] (told once),
-    /// or it failed (when: tried again after [`RETRY`]).
+    /// Network VLANs without a veth: more than [`VETHS_MAX`] (told once,
+    /// tried again when a veth goes), or it failed (when: tried again
+    /// after [`RETRY`]).
     told: BTreeMap<(u32, u16), Option<Instant>>,
     /// The peers with B1 (their legs were ready once).
     hooked: BTreeSet<Ipv4Addr>,
@@ -540,14 +541,12 @@ impl Intercept {
             .filter(|(key, pair)| want.get(key) != Some(&pair.mtu))
             .map(|(key, _)| *key)
             .collect();
+        still_told(&mut self.told, &want, !gone.is_empty());
         for key in gone {
             if let Some(pair) = self.veths.remove(&key) {
                 self.remove(net, key, pair).await;
             }
         }
-        self.told.retain(|key, failed| {
-            want.contains_key(key) && failed.is_none_or(|at| at.elapsed() < RETRY)
-        });
         for (key, mtu) in want {
             if self.veths.contains_key(&key) || self.told.contains_key(&key) {
                 continue;
@@ -759,6 +758,19 @@ impl Intercept {
         relay_net::remove_all(net).await;
         relay_hook::remove_pins(&relay_hook::pin_dir());
     }
+}
+
+/// The network VLANs of `told` that go on without a veth: those of `want`
+/// whose veth failed less than [`RETRY`] ago, and those that found no
+/// number free until one goes free (`freed`).
+fn still_told(
+    told: &mut BTreeMap<(u32, u16), Option<Instant>>,
+    want: &BTreeMap<(u32, u16), u32>,
+    freed: bool,
+) {
+    told.retain(|key, failed| {
+        want.contains_key(key) && failed.map_or(!freed, |at| at.elapsed() < RETRY)
+    });
 }
 
 /// The cleanup after a run (also without the switch: a run that had it):
@@ -1003,6 +1015,23 @@ mod tests {
             vlan,
             mac: [2, 0, 0, 0, 0, mac],
         }
+    }
+
+    #[test]
+    fn a_vlan_beyond_the_most_veths_waits_until_a_veth_goes() {
+        let failed = Some(Instant::now());
+        let told: BTreeMap<_, _> = [((10, 70), None), ((10, 71), failed)].into();
+        let want: BTreeMap<_, _> = [((10, 70), 1500), ((10, 71), 1500)].into();
+        let mut now = told.clone();
+        still_told(&mut now, &want, false);
+        assert_eq!(now, told);
+        // A veth went: the VLAN that found none takes its number, one
+        // that failed waits on.
+        still_told(&mut now, &want, true);
+        assert_eq!(now, [((10, 71), failed)].into());
+        // One the tunnels carry no more is forgotten.
+        still_told(&mut now, &BTreeMap::new(), false);
+        assert!(now.is_empty());
     }
 
     #[test]
