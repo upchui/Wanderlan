@@ -2,6 +2,40 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.10] - 2026-12-11
+
+Fixes for very large networks, for the command line and for UPnP at a
+breakout.
+
+### UPnP and NAT-PMP at a breakout
+
+- Where the uplink of a breakout, or its gateway, changes, the router in
+  front there is asked for the ports at once. Where the one before offered
+  no UPnP, that took four to five minutes.
+- Where several breakouts share an uplink, a device of one can open a port
+  with UDP that a device of another has with TCP, and the other way round.
+
+### Networks with very many sites
+
+- Where the network takes only signed changes (stage 2), the other sites
+  refused a change that removes more than 256 sites at once, and stayed
+  with the network before it.
+- A network of more than 1 MiB with its signatures, which no other site
+  takes over, is told of: a change that makes it that long warns, and the
+  log says so where it is made and at the sites that cannot fetch it. Only
+  these said something, "no valid length".
+- Why a network is refused for its signatures fits into a line of the log:
+  it names the first five parts, not all of them.
+
+### The command line
+
+- The warning that tunnels form a ring comes only where they do. It also
+  came where the limit of a tunnel cuts off the only way of a VLAN, which
+  is what a limit is for.
+- `wanderlan history | head`, and any other command whose reader goes before
+  the end, ends without a panic.
+- Why the daemon refuses something is said once, no longer twice.
+
 ## [1.3.9] - 2026-12-11
 
 Fixes for what a rollback or a reset leaves, for the lanes of encrypted
