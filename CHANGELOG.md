@@ -100,6 +100,13 @@ could crash the daemon (networks with very many sites).
   F_CHANGE=true` lists what wanderlan changed and nothing else. The text of
   the lines is the same.
 
+### Several networks on a box
+
+- A stop or a restart of the daemon during `wanderlan networks remove`
+  begins at once. It waited for that network, for minutes where its site
+  was busy, until systemd killed the daemon: the ports that devices had
+  opened (UPnP) stayed open at the router in front.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.

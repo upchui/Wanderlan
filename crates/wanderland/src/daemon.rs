@@ -18,13 +18,13 @@ mod sync;
 mod taken;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::future::Future as _;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -914,34 +914,23 @@ pub async fn run(args: Args) -> Result<()> {
         api_server::spawn(args.socket.clone(), registry.clone()).context("cannot start the API")?,
     ));
 
-    let failure = loop {
+    let stop = async {
         tokio::select! {
-            _ = sighup.recv() => {
-                info!("SIGHUP: reloading the configuration files");
-                for network in &networks {
-                    let _ = network.inputs.send(Input::Reload).await;
-                }
-            }
-            (name, why) = first_finished(&mut tasks) => {
-                break Some(format!("the {name} service stopped ({why})"));
-            }
-            (name, why) = first_stopped(&mut networks) => {
-                break Some(format!("network \"{name}\" stopped ({why})"));
-            }
-            Some(request) = control.recv() => match request {
-                Control::Add { name, reply } => {
-                    let result = add_network(&layout, &shared, &registry, &mut networks, &name).await;
-                    let _ = reply.send(result);
-                }
-                Control::Remove { name, reply } => {
-                    let result = remove_network(&layout, &shared, &registry, &mut networks, &name).await;
-                    let _ = reply.send(result);
-                }
-            },
-            _ = sigterm.recv() => break None,
-            _ = sigint.recv() => break None,
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
         }
     };
+    let failure = serve(
+        stop,
+        &mut sighup,
+        &mut control,
+        &mut tasks,
+        &mut networks,
+        &layout,
+        &shared,
+        &registry,
+    )
+    .await;
 
     // The whole stop stays below systemd's TimeoutStopSec: the teardown
     // gets what is left (see `STOP_LIMIT`), the end of the runtime the rest
@@ -966,8 +955,8 @@ pub async fn run(args: Args) -> Result<()> {
     for network in &networks {
         network.task.abort();
     }
-    for network in networks {
-        stopped(&network.name, network.task, aborted, STOP_ABORTED).await;
+    for network in &mut networks {
+        stopped(&network.name, &mut network.task, aborted, STOP_ABORTED).await;
     }
     // The legs of the lane relay close, what it added goes (its rules and
     // routes are none of the teardown's).
@@ -1028,6 +1017,56 @@ pub async fn run(args: Args) -> Result<()> {
     let _ = std::fs::remove_file(&args.socket);
     info!("Stopped ({} changes undone)", removed.len());
     Ok(())
+}
+
+/// The main loop of the daemon, until `stop` (`None`) or until it cannot go
+/// on (why). The stop begins at once, whatever the loop waits for then (the
+/// controller of a network, the lock of the host): the loop ends where it
+/// waits, at any of its awaits.
+#[allow(clippy::too_many_arguments)]
+async fn serve(
+    stop: impl Future<Output = ()>,
+    sighup: &mut Signal,
+    control: &mut mpsc::Receiver<Control>,
+    tasks: &mut [(&'static str, JoinHandle<()>)],
+    networks: &mut Vec<NetworkHandle>,
+    layout: &Layout,
+    shared: &Shared,
+    registry: &Registry,
+) -> Option<String> {
+    let work = async {
+        loop {
+            tokio::select! {
+                _ = sighup.recv() => {
+                    info!("SIGHUP: reloading the configuration files");
+                    for network in &*networks {
+                        let _ = network.inputs.send(Input::Reload).await;
+                    }
+                }
+                (name, why) = first_finished(tasks) => {
+                    break format!("the {name} service stopped ({why})");
+                }
+                (name, why) = first_stopped(networks) => {
+                    break format!("network \"{name}\" stopped ({why})");
+                }
+                Some(request) = control.recv() => match request {
+                    Control::Add { name, reply } => {
+                        let result = add_network(layout, shared, registry, networks, &name).await;
+                        let _ = reply.send(result);
+                    }
+                    Control::Remove { name, reply } => {
+                        let result = remove_network(layout, shared, registry, networks, &name).await;
+                        let _ = reply.send(result);
+                    }
+                },
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stop => None,
+        why = work => Some(why),
+    }
 }
 
 impl Controller {
@@ -1341,7 +1380,9 @@ async fn add_network(
     })
 }
 
-/// Resets network `name`, stops its controller and removes its files.
+/// Resets network `name`, stops its controller and removes its files. Cut
+/// off by the stop of the daemon, it is there with no configuration after
+/// the next start, or not yet reset.
 async fn remove_network(
     layout: &Layout,
     shared: &Shared,
@@ -1366,18 +1407,20 @@ async fn remove_network(
     if asked.await.is_err() {
         return Err(ApiError::new(format!("network \"{name}\" does not answer")));
     }
-    // (The reset is bounded by the host; the main loop must not hang here.)
+    // (Bounded: the main loop does nothing else meanwhile but stop.)
     let value = tokio::time::timeout(RESET_WAIT, answer)
         .await
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| ApiError::new(format!("network \"{name}\" does not answer")))??;
     let mut report: ResetReport = serde_json::from_value(value).map_err(api_err)?;
-    let handle = networks.remove(at);
     // Its services end with it (see `Services`); it is gone before its
-    // files are.
+    // files are. It stays in the list until then: a stop of the daemon
+    // meanwhile waits for it as for the others.
+    let handle = &mut networks[at];
     handle.task.abort();
-    stopped(name, handle.task, Instant::now(), STOP_WAIT).await;
+    stopped(name, &mut handle.task, Instant::now(), STOP_WAIT).await;
+    networks.remove(at);
     registry.remove(name);
     shared.pacer.feed(name, Vec::new());
     if let Some(r) = &shared.relay {
@@ -1463,7 +1506,12 @@ async fn keep_files(inputs: impl Iterator<Item = mpsc::Sender<Input>>, by: Insta
 /// it must not change the box or write files after what follows. One that
 /// ended already is not waited for (its end may have been taken by
 /// [`first_stopped`]).
-async fn stopped(name: &str, task: JoinHandle<anyhow::Error>, aborted: Instant, wait: Duration) {
+async fn stopped(
+    name: &str,
+    task: &mut JoinHandle<anyhow::Error>,
+    aborted: Instant,
+    wait: Duration,
+) {
     if !task.is_finished() && tokio::time::timeout_at(aborted + wait, task).await.is_err() {
         warn!(
             "Network \"{name}\" did not stop within {:.1} s",
@@ -5710,11 +5758,11 @@ mod tests {
     async fn the_networks_that_do_not_stop_share_one_deadline() {
         let start = Instant::now();
         for name in ["a", "b", "c", "d"] {
-            let task = tokio::spawn(async {
+            let mut task = tokio::spawn(async {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 anyhow::anyhow!("never")
             });
-            stopped(name, task, start, Duration::from_millis(200)).await;
+            stopped(name, &mut task, start, Duration::from_millis(200)).await;
         }
         assert!(start.elapsed() < Duration::from_millis(600));
     }
@@ -5742,6 +5790,98 @@ mod tests {
             "the second network was waited for"
         );
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The daemon stops while the main loop removes the network "lab",
+    /// whose controller answers the reset or not, and has not ended yet.
+    async fn stopped_in_a_removal(answers: bool) {
+        let sys = LinuxSystem::connect().unwrap();
+        let shared = Shared {
+            host: Host::new(sys.clone(), vec!["lab".into()]),
+            sys,
+            rates: Rates::default(),
+            vlan_rates: VlanRates::default(),
+            history: SharedHistory::default(),
+            reconcile_interval: 30,
+            pacer: crate::pacer::spawn(Err("a test".into()), None),
+            relay: None,
+        };
+        let layout = Layout {
+            config_dir: "/nonexistent/wl".into(),
+            state_dir: "/nonexistent/wl".into(),
+        };
+        let (inputs, mut asked) = mpsc::channel::<Input>(1);
+        tokio::spawn(async move {
+            while let Some(input) = asked.recv().await {
+                match input {
+                    Input::Api { reply, .. } if answers => {
+                        let _ = reply.send(to_value(&ResetReport::default()));
+                    }
+                    input => {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        drop(input);
+                    }
+                }
+            }
+        });
+        // (Cannot be aborted: in the middle of something long.)
+        let (end, busy) = std::sync::mpsc::channel::<()>();
+        let (begins, begun) = oneshot::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            let _ = begins.send(());
+            let _ = busy.recv();
+            anyhow::anyhow!("ended")
+        });
+        begun.await.unwrap();
+        let mut networks = vec![NetworkHandle {
+            name: "lab".into(),
+            inputs: inputs.clone(),
+            route: Route {
+                name: "lab".into(),
+                tag: '2',
+                inputs,
+                events: EventLog::new(),
+                site: Arc::default(),
+            },
+            task,
+        }];
+        let (control_tx, mut control) = mpsc::channel(8);
+        let registry = Registry::new(Vec::new(), control_tx.clone());
+        let (reply, answer) = oneshot::channel();
+        let name = "lab".to_string();
+        control_tx
+            .send(Control::Remove { name, reply })
+            .await
+            .unwrap();
+        let mut sighup = signal(SignalKind::hangup()).unwrap();
+        let start = Instant::now();
+        let end_of_loop = serve(
+            tokio::time::sleep(Duration::from_millis(200)),
+            &mut sighup,
+            &mut control,
+            &mut [],
+            &mut networks,
+            &layout,
+            &shared,
+            &registry,
+        );
+        let end_of_loop = tokio::time::timeout(Duration::from_secs(2), end_of_loop).await;
+        let took = start.elapsed();
+        assert_eq!(end_of_loop, Ok(None), "answers: {answers}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        // (The API: "the daemon is shutting down".)
+        assert!(answer.await.is_err());
+        // The stop waits for its controller.
+        assert_eq!(networks.len(), 1, "answers: {answers}");
+        assert!(!networks[0].task.is_finished());
+        drop(end);
+    }
+
+    #[tokio::test]
+    async fn the_stop_does_not_wait_for_the_removal_of_a_network() {
+        for answers in [false, true] {
+            stopped_in_a_removal(answers).await;
+        }
     }
 
     #[test]
