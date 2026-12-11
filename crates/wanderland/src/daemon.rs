@@ -1928,10 +1928,13 @@ impl Controller {
         let mut taken = None;
         if self.paths.marker_exists() {
             match self.paths.restore_confirmed() {
-                Ok(true) => self.events.warn(
+                Ok(back) if back.confirmed => self.events.warn(
                     "An unconfirmed change of the configuration files was pending when wanderland stopped; the confirmed files were restored",
                 ),
-                Ok(false) => self.paths.clear_marker(),
+                Ok(back) if back.rejected => self.events.warn(
+                    "An unconfirmed first configuration was pending when wanderland stopped; its files are kept as *.rejected, and this site is unconfigured again",
+                ),
+                Ok(_) => {}
                 Err(e) => self.events.error(format!("{e:#}")),
             }
             // A first configuration has no confirmed files: its files went

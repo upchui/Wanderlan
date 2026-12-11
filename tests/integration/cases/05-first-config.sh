@@ -2,8 +2,8 @@
 # A first configuration that cannot be applied (the setup, the files, a
 # network besides another one, a join): what it built goes again, what the
 # other networks of the box have stays, and the answer says so; and a later
-# change that cannot be applied. Leaves site1 and site2 as they were, not
-# configured.
+# change that cannot be applied. And one with a breakout check that is rolled
+# back. Leaves site1, site2 and site3 as they were, not configured.
 #
 # It fails because of nft: one before the real one in the path that does not
 # write the guard of the encrypted tunnels. The reconcile goes on with the
@@ -98,6 +98,56 @@ not_applied "the configuration" "$(x site1 "$first" 2>&1)" "removing what it had
 check "the log says it too" x site1 "wanderlan log | grep -q 'cleanup failed: .*refused by the test'"
 nft_works site1
 check "what it built is gone all the same" bare site1
+
+begin "First configuration: one with a breakout check that is rolled back, or reset"
+
+# Of site3, a client of site1, which does not run.
+first_breakout() {
+  local id1="YeWr6CBY3LsKwD4DLOsL/LX5AT0Fc0ICaFOYuETS1DQ="
+  printf '[network]\nrevision = 1\nvlans = "44"\ncommit_timeout = "60s"\n'
+  printf '\n[site."%s"]\nname = "site1"\naddress = "%s"\n' "$id1" "${ADDR[site1]}"
+  printf '\n[site.site3]\naddress = "%s"\nserver = "%s"\n' "${ADDR[site3]}" "$id1"
+  printf 'breakout = { 44 = { check = "firewall" } }\n'
+}
+
+# checked: site3 applies it from its files, and has the table of the check.
+checked() {
+  configure site3 "$RUN_DIR/network-breakout.toml"
+  check "site3 applies a first configuration with the check" x site3 "wanderlan apply"
+  wait_for 20 "the check has its table" x site3 "nft list table inet wanderlan-fwcheck"
+  mark=$(daemon_log_lines site3)
+}
+
+# unchecked <after what>: the check ended, else it would miss its table
+# within 30 s and write it again.
+unchecked() {
+  wait_for 10 "the check ended with $1" \
+    eval 'daemon_log_plain site3 "$mark" | grep "Breakout check off" >/dev/null'
+  check "its table is gone" x site3 "! nft list table inet wanderlan-fwcheck 2>/dev/null"
+}
+
+first_breakout >"$RUN_DIR/network-breakout.toml"
+x site3 "wl-daemon start"
+wait_for 30 "site3 runs, not configured" \
+  x site3 "wanderlan status --json | jq -e '.state == \"unconfigured\"'"
+checked
+check "site3 rolls it back" x site3 "wanderlan rollback"
+unchecked "the rollback"
+unbuilt site3 "the configuration"
+out=$(daemon_log_plain site3 "$mark")
+if grep -q 'The first configuration was rolled back, this site is unconfigured again: rolled back on request' <<<"$out" &&
+  grep -q 'The files of the first configuration are kept as \*.rejected' <<<"$out" &&
+  ! grep -qE 'previous configuration|confirmed configuration files' <<<"$out"; then
+  pass "the log says that there was none before"
+else
+  fail "unexpected log after the rollback: $out"
+fi
+checked
+check "site3 confirms it" x site3 "wanderlan confirm"
+check "site3 is reset" x site3 "wanderlan reset --yes"
+unchecked "the reset"
+x site3 "wl-daemon stop"
+check "site3: nothing is left" bare site3
 
 begin "First configuration: that of another network takes nothing from the first one"
 

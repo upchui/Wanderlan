@@ -70,6 +70,16 @@ pub struct Paths {
     keep: &'static [&'static str],
 }
 
+/// What [`Paths::restore_confirmed`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PutBack {
+    /// A confirmed configuration, which the files hold again. Without one
+    /// they were those of a first configuration.
+    pub confirmed: bool,
+    /// Files that were rejected: they are kept as `*.rejected`.
+    pub rejected: bool,
+}
+
 /// A network found in the state directory.
 struct Found {
     name: String,
@@ -569,12 +579,12 @@ impl Paths {
 
     /// Restores the confirmed files after a rejected file change. The
     /// rejected files are kept as `*.rejected`.
-    pub fn restore_confirmed(&self) -> Result<bool> {
+    pub fn restore_confirmed(&self) -> Result<PutBack> {
         let dir = self.confirmed_copy()?;
+        let mut rejected = false;
         if !dir.join("network.toml").exists() {
             // Nothing confirmed yet (a first configuration from files): the
             // rejected files are set aside, the site is unconfigured again.
-            let mut moved = false;
             for name in ["network.toml", "local.toml"] {
                 let current = self.config_dir.join(name);
                 if current.exists() {
@@ -582,11 +592,14 @@ impl Paths {
                     std::fs::rename(&current, &aside).with_context(|| {
                         format!("cannot move {} to {}", current.display(), aside.display())
                     })?;
-                    moved = true;
+                    rejected = true;
                 }
             }
             self.clear_marker();
-            return Ok(moved);
+            return Ok(PutBack {
+                confirmed: false,
+                rejected,
+            });
         }
         for name in ["network.toml", "local.toml"] {
             let current = self.config_dir.join(name);
@@ -595,10 +608,14 @@ impl Paths {
             if now != saved {
                 write_config(&self.config_dir.join(format!("{name}.rejected")), &now)?;
                 write_config(&current, &saved)?;
+                rejected = true;
             }
         }
         self.clear_marker();
-        Ok(true)
+        Ok(PutBack {
+            confirmed: true,
+            rejected,
+        })
     }
 
     /// Puts the confirmed copy back if the files are not `valid` (network,
@@ -621,7 +638,8 @@ impl Paths {
         if !valid(&saved.0, &saved.1) {
             return Ok(false);
         }
-        self.restore_confirmed()
+        self.restore_confirmed()?;
+        Ok(true)
     }
 
     /// Keeps edits of the files that were not applied (they differ from the
@@ -1279,7 +1297,7 @@ mod tests {
         std::fs::write(paths.network(), "bad").unwrap();
         paths.set_marker().unwrap();
         assert!(paths.marker_exists());
-        assert!(paths.restore_confirmed().unwrap());
+        assert!(paths.restore_confirmed().unwrap().rejected);
         assert_eq!(std::fs::read_to_string(paths.network()).unwrap(), "good");
         assert_eq!(
             std::fs::read_to_string(paths.config_dir.join("network.toml.rejected")).unwrap(),

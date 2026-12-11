@@ -1450,15 +1450,18 @@ impl Controller {
             }
             ChangeSource::Local => None,
         };
+        let text = if pending.previous.is_some() {
+            format!("Rolled back to the previous configuration: {reason}")
+        } else {
+            format!(
+                "The first configuration was rolled back, this site is unconfigured again: {reason}"
+            )
+        };
         // (What fails of it is in the log.)
         let _ = self
             .take_back(pending.previous, pending.files.is_some())
             .await;
-        self.events.emit(
-            Level::Warn,
-            peer.as_deref(),
-            format!("Rolled back to the previous configuration: {reason}"),
-        );
+        self.events.emit(Level::Warn, peer.as_deref(), text);
         Ok(())
     }
 
@@ -1495,9 +1498,13 @@ impl Controller {
         }
         if files {
             match self.paths.restore_confirmed() {
-                Ok(_) => self.events.info(
+                Ok(back) if back.confirmed => self.events.info(
                     "The confirmed configuration files were restored; the rejected ones are kept as *.rejected",
                 ),
+                Ok(back) if back.rejected => self
+                    .events
+                    .info("The files of the first configuration are kept as *.rejected"),
+                Ok(_) => {}
                 Err(e) => self.events.error(format!("{e:#}")),
             }
             // A first configuration has no confirmed files: its files went
@@ -1593,6 +1600,13 @@ mod tests {
             site
         }
 
+        /// The lines of the log so far.
+        fn said(&self) -> String {
+            let (events, _) = self.ctl.events.subscribe();
+            let lines: Vec<String> = events.into_iter().map(|e| e.message).collect();
+            lines.join("\n")
+        }
+
         /// The change is confirmed while `local.toml` and the invitations
         /// cannot be written (`network.toml` can, before them).
         fn confirm_in_part(&mut self) {
@@ -1625,7 +1639,7 @@ mod tests {
         site.confirm_in_part();
         assert_eq!(paths.read().unwrap(), edit);
         // (As a rollback does.)
-        assert!(paths.restore_confirmed().unwrap());
+        assert!(paths.restore_confirmed().unwrap().rejected);
         assert_eq!(paths.read().unwrap(), before);
         let rejected = std::fs::read_to_string(site.dir.join("etc/network.toml.rejected"));
         assert_eq!(rejected.ok(), Some(edit.0.clone()), "kept aside");
@@ -1663,6 +1677,34 @@ mod tests {
         site.ctl.confirm(true).unwrap();
         assert!(!site.ctl.invites.is_reserved(&code));
         assert!(!open(&site.ctl), "it is used up");
+    }
+
+    /// A first configuration taken back: the log speaks of no previous or
+    /// confirmed one, after a rollback as after a start.
+    #[tokio::test]
+    async fn the_log_says_that_a_first_configuration_was_rolled_back() {
+        let new = load(1, true, "");
+        for start in [false, true] {
+            let mut site = TestBox::first("first", &new);
+            let paths = site.ctl.paths.clone();
+            paths.write_files(&new).unwrap();
+            paths.set_marker().unwrap();
+            if start {
+                site.ctl.startup();
+            } else {
+                site.ctl.pending.as_mut().unwrap().files = Some(paths.read().unwrap());
+                site.ctl.rollback("a test").await.unwrap();
+            }
+            let said = site.said();
+            assert!(!said.contains("previous configuration"), "{said}");
+            assert!(!said.contains("confirmed files"), "{said}");
+            assert!(!said.contains("confirmed configuration"), "{said}");
+            assert!(said.contains("first configuration"), "{said}");
+            assert!(said.contains("*.rejected"), "{said}");
+            let aside = site.dir.join("etc/network.toml.rejected");
+            let aside = std::fs::read_to_string(aside).unwrap();
+            assert_eq!(aside, render_network(&new.network));
+        }
     }
 
     /// The breakout check learns that a site is not configured any more,
