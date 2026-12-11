@@ -81,6 +81,29 @@ impl Config {
         self.network.tunnel_port_of(self.self_id())
     }
 
+    /// The ports this site needs on its box now: nothing else of it stays
+    /// there. Its control port, its tunnel port and the one above (a tunnel
+    /// through NAT has it in the range of its source ports), and for its
+    /// encrypted tunnels those of WireGuard, of the VXLAN inside it and of
+    /// the lanes one of them may have here.
+    pub fn ports_needed(&self) -> Vec<u16> {
+        let me = self.self_id();
+        let lanes = crate::topology::tunnels_for(&self.network, me)
+            .iter()
+            .map(|t| t.peer.id)
+            .filter(|peer| self.network.tunnel_encrypted(me, *peer))
+            .map(|peer| self.local.lanes(peer).unwrap_or(crate::lanes::LANES_MAX))
+            .max();
+        ports_for(self.control_port(), self.tunnel_port())
+            .filter(|(what, _)| match what {
+                PortUse::Control | PortUse::Tunnel | PortUse::Wireguard => true,
+                PortUse::Inner => lanes.is_some(),
+                PortUse::Lane(lane) => lanes.is_some_and(|n| *lane < n),
+            })
+            .map(|(_, port)| port)
+            .collect()
+    }
+
     /// Name of the main trunk port.
     pub fn trunk(&self) -> &str {
         self.local.main_trunk().unwrap_or_default()
@@ -248,5 +271,47 @@ pub fn check(network_text: &str, local_text: Option<&str>) -> Vec<Diagnostic> {
                 }
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a site needs its ports for: with encrypted tunnels also the
+    /// VXLAN inside WireGuard and the lanes these may have, else not (a
+    /// former control port goes on answering there).
+    #[test]
+    fn a_site_needs_the_ports_of_its_tunnels() {
+        let load = |network: &str, local: &str| {
+            let network = format!(
+                "[network]\nvlans = \"10\"\n\n[site.a]\naddress = \"10.0.0.1\"\ncontrol_port = 51818\n\n[site.b]\naddress = \"10.0.0.2\"\n{network}"
+            );
+            let local = format!("self = \"a\"\ntrunk = \"eth1\"\n{local}");
+            match load(&network, &local).map(|o| o.loaded) {
+                Ok(Loaded::Configured(cfg)) => cfg,
+                other => panic!("not a configuration: {other:?}"),
+            }
+        };
+        let encrypted = "encrypted_tunnels = [\"a\"]\n";
+        let client = "server = \"a\"\nencrypted = true\n";
+        let elsewhere = "\n[site.c]\naddress = \"10.0.0.3\"\nencrypted_tunnels = [\"b\"]\n";
+        let two_lanes = "\n[tunnels.b]\nlanes = 2\n";
+        // Its tunnel port is 51819, WireGuard's 51820, the one inside it
+        // 51821, those of its lanes 51822 to 51824.
+        for (network, local, last) in [
+            ("", "", 51820),
+            (encrypted, "", 51824),
+            (client, "", 51824),
+            (encrypted, two_lanes, 51822),
+            (elsewhere, "", 51820),
+        ] {
+            let needed: Vec<u16> = (51818..=last).collect();
+            assert_eq!(
+                load(network, local).ports_needed(),
+                needed,
+                "{network}{local}"
+            );
+        }
     }
 }

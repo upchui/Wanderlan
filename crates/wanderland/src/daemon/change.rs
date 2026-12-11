@@ -117,17 +117,12 @@ fn load_texts(network: &str, local: &str) -> Result<(Loaded, Vec<Diagnostic>), V
 }
 
 /// The ports a site with these takes that no other network of the box may
-/// have: its control port, its tunnel port, the one above it (its
-/// WireGuard device; also the end of the range of source ports a tunnel
-/// through NAT sends from) and the one above that (the VXLAN tunnels inside
-/// WireGuard). The networks of a box are 10 ports apart.
-fn own_ports(control: u16, tunnel: u16) -> [u16; 4] {
-    [
-        control,
-        tunnel,
-        config::wireguard_port_for(tunnel),
-        config::inner_port_for(tunnel),
-    ]
+/// have: all of them ([`config::ports_for`]) but those of its WireGuard
+/// lanes, which yield. The networks of a box are 10 ports apart.
+fn own_ports(control: u16, tunnel: u16) -> impl Iterator<Item = u16> {
+    config::ports_for(control, tunnel)
+        .filter(|(what, _)| !matches!(what, config::PortUse::Lane(_)))
+        .map(|(_, port)| port)
 }
 
 /// A control port that the encrypted tunnels of its site use
@@ -168,9 +163,8 @@ impl Controller {
     /// says of the change, `None` where the ports stay.
     fn free_ports(&self, cfg: &mut Config) -> Option<String> {
         let taken = self.host.ports_of_others(&self.network);
-        let uses = |control: u16, tunnel: u16| {
-            own_ports(control, tunnel).iter().any(|p| taken.contains(p))
-        };
+        let uses =
+            |control: u16, tunnel: u16| own_ports(control, tunnel).any(|p| taken.contains(&p));
         let me = cfg.self_id();
         let control = cfg.network.control_port_of(me);
         if !uses(control, cfg.network.tunnel_port_of(me)) {
@@ -200,7 +194,6 @@ impl Controller {
             cfg.network.control_port_of(me),
             cfg.network.tunnel_port_of(me),
         )
-        .into_iter()
         .find_map(|p| Some((p, taken.get(&p)?.clone())))
     }
 

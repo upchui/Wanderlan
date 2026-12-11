@@ -809,19 +809,15 @@ impl Controller {
         chosen
     }
 
-    /// The ports of this network on the box, bound now or not: its control
-    /// port, its tunnel port and the four after it (WireGuard, the VXLAN
-    /// inside it, the lanes 1 to 3), and those its last reconcile took. No
-    /// lane takes one on the wire: the programs of the uplinks would take
+    /// The ports of this network on the box, bound now or not: every one of
+    /// this site ([`config::ports_for`]), and those its last reconcile took.
+    /// No lane takes one on the wire: the programs of the uplinks would take
     /// what comes back to it for the lane's.
     fn own_ports(&self) -> Vec<u16> {
         let mut ports: Vec<u16> = self.host.own_ports(&self.network).into_iter().collect();
         if let Some(cfg) = &self.config {
-            let tunnel = cfg.tunnel_port();
-            ports.push(cfg.control_port());
-            ports.extend(
-                (0..=2 + u16::from(lanes::LANES_MAX - 1)).filter_map(|i| tunnel.checked_add(i)),
-            );
+            let every = config::ports_for(cfg.control_port(), cfg.tunnel_port());
+            ports.extend(every.map(|(_, port)| port));
         }
         ports
     }

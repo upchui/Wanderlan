@@ -436,7 +436,9 @@ its control traffic in the clear …"). A request counts only if it is
 newer than every one of the same run of the peer before it (nonce and
 sequence number), so a copy sent again changes nothing; after a change of
 the control port the old socket answers on and sends the peer a request
-with the new ports.
+with the new ports, until every neighbour uses them. Where the site needs
+the old port for its tunnels now, it tells the clients the new ports from
+there and closes it at once.
 
 ## Synchronisation
 

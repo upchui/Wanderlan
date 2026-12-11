@@ -1111,6 +1111,37 @@ pub const fn lane_port_for(tunnel: u16, lane: u8) -> Option<u16> {
     tunnel.checked_add(2 + lane as u16)
 }
 
+/// What a site has a port for ([`ports_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortUse {
+    /// Its daemon: the control port.
+    Control,
+    /// Its tunnels: the tunnel port.
+    Tunnel,
+    /// Its WireGuard device ([`wireguard_port_for`]).
+    Wireguard,
+    /// The VXLAN tunnels inside WireGuard ([`inner_port_for`]).
+    Inner,
+    /// The device of this WireGuard lane, 1 or more ([`lane_port_for`]).
+    Lane(u8),
+}
+
+/// Every port of a site with the control port `control` and the tunnel port
+/// `tunnel`, and what for, taken now or not: what lists the ports of a site
+/// picks them from here.
+pub fn ports_for(control: u16, tunnel: u16) -> impl Iterator<Item = (PortUse, u16)> {
+    let lanes = (1..crate::lanes::LANES_MAX)
+        .filter_map(move |lane| Some((PortUse::Lane(lane), lane_port_for(tunnel, lane)?)));
+    [
+        (PortUse::Control, control),
+        (PortUse::Tunnel, tunnel),
+        (PortUse::Wireguard, wireguard_port_for(tunnel)),
+        (PortUse::Inner, inner_port_for(tunnel)),
+    ]
+    .into_iter()
+    .chain(lanes)
+}
+
 /// The VLANs of a site with a local breakout, by VLAN ID in the network.
 pub type Breakouts = BTreeMap<u16, Breakout>;
 

@@ -403,13 +403,20 @@ impl Controller {
     }
 
     /// Notes the address given to the probes and the sync: after another
-    /// control port the old one answers on (see [`Self::retire_former_binds`]).
+    /// control port the old one answers on (see [`Self::retire_former_binds`]),
+    /// but not where this site needs that port itself
+    /// ([`Config::ports_needed`]).
     fn follow_bind(&mut self, bind: Option<SocketAddr>) {
         let Some(new) = bind else {
             self.former_binds.clear();
             self.last_bind = None;
             return;
         };
+        let needed = self
+            .config
+            .as_ref()
+            .map(Config::ports_needed)
+            .unwrap_or_default();
         if let Some(old) = self.last_bind
             && old.port() != new.port()
         {
@@ -418,19 +425,21 @@ impl Controller {
             if self.former_binds.len() > MAX_FORMER {
                 self.former_binds.remove(0);
             }
+            let rest = if needed.contains(&old.port()) {
+                "closes at once (this site needs it itself)"
+            } else {
+                "answers until every peer uses the new one"
+            };
             self.events.info(format!(
-                "The control port of this site is {} now; the old one ({}) answers until every peer uses the new one",
+                "The control port of this site is {} now; the old one ({}) {rest}",
                 new.port(),
                 old.port()
             ));
         }
-        // Never on a port this site takes now: its control port, its tunnel
-        // port and the one above (an address change keeps the port).
-        let tunnel = self.config.as_ref().map(Config::tunnel_port);
-        let taken = |port: u16| {
-            port == new.port() || tunnel.is_some_and(|t| port == t || port == t.saturating_add(1))
-        };
-        self.former_binds.retain(|(a, _)| !taken(a.port()));
+        // Never on a port this site needs now (an address change keeps the
+        // port): its tunnels do not come up where the daemon listens.
+        self.former_binds
+            .retain(|(a, _)| !needed.contains(&a.port()));
         self.last_bind = Some(new);
     }
 

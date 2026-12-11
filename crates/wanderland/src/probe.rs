@@ -74,7 +74,9 @@
 //! have the network with it. After a change of the control port the old
 //! socket keeps answering (see [`ProbeConfig::former`]), so that a peer that
 //! still sends there (a client behind NAT, which is never contacted first)
-//! learns the new ports; a hello there gets its answer too.
+//! learns the new ports; a hello there gets its answer too. An old port this
+//! site needs itself closes at once: the clients it knows hear the new ports
+//! from there a last time.
 //!
 //! What a request says counts only if it is newer than every request of the
 //! peer before it (see [`Fresh`]): a copy of an old one, sent again by
@@ -283,14 +285,8 @@ impl ProbeConfig {
     fn own_ports(&self) -> Vec<u16> {
         let mut ports: Vec<u16> = self.bind.map(|b| b.port()).into_iter().collect();
         if let Some(own) = self.ports {
-            ports.push(own.tunnel);
-            ports.push(wanderlan_core::config::wireguard_port_for(own.tunnel));
-            ports.push(wanderlan_core::config::inner_port_for(own.tunnel));
-            // Those of the devices of WireGuard lanes, built or not.
-            ports.extend(
-                (1..wanderlan_core::lanes::LANES_MAX)
-                    .filter_map(|l| wanderlan_core::config::lane_port_for(own.tunnel, l)),
-            );
+            let every = wanderlan_core::config::ports_for(own.control, own.tunnel);
+            ports.extend(every.map(|(_, port)| port));
         }
         ports.extend(self.former.iter().map(SocketAddr::port));
         ports.extend(self.other_ports.iter().copied());
@@ -925,6 +921,12 @@ async fn run(
             let _ = task.await;
         }
         asked.shutdown().await;
+        let next = config.borrow().clone();
+        let moved = next.bind.is_some_and(|b| b.port() != bind.port());
+        let former = moved && next.former.contains(&bind);
+        if moved && !former {
+            tell_clients(&shared, &next).await;
+        }
         let socket = shared.socket.clone();
         drop(shared);
         // Without a listening address (reset, unconfigured) or with a new
@@ -937,8 +939,7 @@ async fn run(
         }
         // Another control port: the old one answers on (without a gap)
         // while the daemon keeps it, a peer may still probe there.
-        let next = config.borrow().clone();
-        if next.former.contains(&bind) && next.bind.is_some_and(|b| b.port() != bind.port()) {
+        if former {
             info!(
                 "Still answering at the former control port {bind} until every peer uses the new one"
             );
@@ -954,6 +955,44 @@ async fn run(
         }
     }
     // (The sockets of the former control ports close with `formers`.)
+}
+
+/// How often a client hears the new ports from a control port that closes:
+/// a packet may get lost, and nothing sends it again.
+const LAST_WORDS: usize = 3;
+
+/// The last of a control port that closes at once (this site needs it
+/// itself, [`wanderlan_core::config::Config::ports_needed`]): the clients
+/// hear the ports in effect (`config`) from there. They are never contacted
+/// first, what they send there gets no answer from now on, and they would
+/// not find this site again.
+async fn tell_clients(shared: &Shared, config: &ProbeConfig) {
+    let Some(me) = &config.me else { return };
+    let clients: Vec<(SiteId, SocketAddr)> = shared
+        .endpoints
+        .lock()
+        .map(|e| e.iter().map(|(client, at)| (*client, *at)).collect())
+        .unwrap_or_default();
+    for (client, at) in clients {
+        let Some(keys) = config.keys.get(&client) else {
+            continue;
+        };
+        for _ in 0..LAST_WORDS {
+            let ask = own_request(
+                shared.seq.fetch_add(1, Ordering::Relaxed),
+                config.own_flags(client),
+                config.announce_of(client),
+                &me.0,
+                shared.nonce,
+                config.ports,
+            );
+            if let Some(packet) = request_packet(&ask, RTT_SIZE, &keys.keys)
+                && let Err(e) = shared.socket.send_to(&packet, at).await
+            {
+                debug!("cannot tell {at} the new ports: {e}");
+            }
+        }
+    }
 }
 
 /// Closes the former sockets the configuration no longer keeps, and one at
@@ -3123,6 +3162,99 @@ mod tests {
 
     fn port(shared: &Shared) -> SocketAddr {
         shared.socket.local_addr().unwrap()
+    }
+
+    /// A control port that closes at once (its site needs the port itself)
+    /// tells the clients the new ports a last time: they are never contacted
+    /// first, and nothing they send to the old port is answered any more.
+    #[tokio::test]
+    async fn a_control_port_that_closes_at_once_tells_the_clients_the_new_ports() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Identity::from_secret([2; 32]);
+        let keys = b.pair(&a.id()).unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // (Two that differ: bound both at once.)
+        let free = [(); 2].map(|()| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let [old, new] = free.map(|socket| socket.local_addr().unwrap());
+        let ports = |control: SocketAddr| wire::Ports {
+            control: control.port(),
+            tunnel: 4789,
+        };
+        let mut config = ProbeConfig {
+            bind: Some(old),
+            ports: Some(ports(old)),
+            peers: [(OTHER, SocketAddr::from(([192, 0, 2, 1], 0)))].into(),
+            passive: [OTHER].into(),
+            me: Some(Me(a.clone())),
+            keys: [(OTHER, keys_to(&a, b.id()))].into(),
+            ..ProbeConfig::default()
+        };
+        let (tx, rx) = watch::channel(config.clone());
+        let (events, _events) = mpsc::channel(16);
+        let (_asker, asks) = asker();
+        let service = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        // The next request of the site to the client, and where from.
+        let mut buf = vec![0u8; 2048];
+        let mut asked = async |wait: Duration| {
+            let (n, from) = tokio::time::timeout(wait, async {
+                loop {
+                    let (n, from) = client.recv_from(&mut buf).await.unwrap();
+                    if let Some(wire::Probe::Request(_)) = wire::decode(&buf[..n]) {
+                        break (n, from);
+                    }
+                }
+            })
+            .await
+            .ok()?;
+            Some((wire::open_request(&buf[..n], &keys).unwrap(), from))
+        };
+        // The client asks, and answers the challenge it gets for that.
+        let hello = own_request(
+            1,
+            0,
+            wire::Announce::default(),
+            &b,
+            [7; wire::NONCE_LEN],
+            None,
+        );
+        let hello = request_packet(&hello, RTT_SIZE, &keys).unwrap();
+        let mut challenge = None;
+        for _ in 0..50 {
+            // (Nothing listens there yet.)
+            let _ = client.send_to(&hello, old).await;
+            challenge = asked(Duration::from_millis(100)).await;
+            if challenge.is_some() {
+                break;
+            }
+        }
+        let (request, from) = challenge.expect("no challenge");
+        assert_eq!(from, old);
+        let reply = reply_packet(
+            request.seq,
+            request.len,
+            &request.nonce,
+            0,
+            &wire::Announce::default(),
+            &b.id(),
+            &keys,
+        );
+        client.send_to(&reply.unwrap(), old).await.unwrap();
+        // It is probed at once now, and is slow to answer that: its prober
+        // waits for the answer when the port changes.
+        let (_, from) = asked(Duration::from_secs(5)).await.expect("not probed");
+        assert_eq!(from, old);
+        config.bind = Some(new);
+        config.ports = Some(ports(new));
+        tx.send_replace(config);
+        let mut told = None;
+        while let Some((request, from)) = asked(Duration::from_secs(1)).await {
+            if request.ports == Some(ports(new)) {
+                told = Some(from);
+                break;
+            }
+        }
+        assert_eq!(told, Some(old), "told from where the client still sends to");
+        service.abort();
     }
 
     /// A box without WireGuard says so in its requests, and its peer notes
