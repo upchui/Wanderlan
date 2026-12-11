@@ -63,9 +63,19 @@ read_to_end() (
 x() {
   local svc="$1"
   shift
-  "${COMPOSE[@]}" exec -T "$svc" bash -c "$*" | read_to_end
+  "${COMPOSE[@]}" exec -T "$svc" bash -c "$NOT_FOUND$*" | read_to_end
   return "${PIPESTATUS[0]}"
 }
+
+# Before each command of x: a command in it that is not there goes into a
+# file of the container (a check does not show what it writes to stderr, and
+# a negated one would pass), which run.sh reads at the end (not_found).
+NOT_FOUND='command_not_found_handle() {
+  echo "$1: command not found" | tee -a /run/wl-not-found >&2
+  return 127
+}
+'
+not_found() { x "$1" "! test -s /run/wl-not-found || sort -u /run/wl-not-found"; }
 
 # Same, but without output.
 xq() { x "$@" >/dev/null 2>&1; }
@@ -77,7 +87,7 @@ xq() { x "$@" >/dev/null 2>&1; }
 xp() {
   local svc="$1"
   shift
-  "${COMPOSE[@]}" exec --privileged -T "$svc" bash -c "$*" | read_to_end
+  "${COMPOSE[@]}" exec --privileged -T "$svc" bash -c "$NOT_FOUND$*" | read_to_end
   return "${PIPESTATUS[0]}"
 }
 

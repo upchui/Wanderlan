@@ -70,6 +70,13 @@ for file in "${cases[@]}"; do
   source "$file"
 done
 
+begin "The commands given to the containers are there"
+
+for svc in $SERVICES; do
+  missing=$(not_found "$svc")
+  [ -z "$missing" ] || fail "$svc: ${missing//$'\n'/, }"
+done
+
 echo
 # (The file has those of a pipe or a subshell too, FAILURES does not.)
 if ((FAILURES > 0)) || [ -s "$RUN_DIR/failures" ]; then
