@@ -43,7 +43,7 @@ use wanderlan_core::relay::{
 };
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::netlink_mptcp::{FLAG_SIGNAL, PmLimits};
-use wanderlan_core::sys::{NetOps as _, nft_ip};
+use wanderlan_core::sys::{NetOps as _, SysError, nft_ip};
 
 use super::{NetInput, subflows};
 
@@ -235,10 +235,7 @@ impl Setup {
     /// before in the record first).
     async fn limits(&mut self, net: &Netlink, path: &Path) -> Result<(), String> {
         let now = net.pm_limits().await.map_err(|e| e.to_string())?;
-        let want = PmLimits {
-            add_addr_accepted: now.add_addr_accepted.max(LIMIT_ADD_ADDR_ACCEPTED),
-            subflows: now.subflows.max(LIMIT_SUBFLOWS),
-        };
+        let want = raised(now);
         if want == now {
             return Ok(());
         }
@@ -573,20 +570,50 @@ async fn remove_guards() -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// The limits of the record back (where they are still the relay's):
-/// whether they are.
+/// The path manager's limits `before` as the relay raises them.
+fn raised(before: PmLimits) -> PmLimits {
+    PmLimits {
+        add_addr_accepted: before.add_addr_accepted.max(LIMIT_ADD_ADDR_ACCEPTED),
+        subflows: before.subflows.max(LIMIT_SUBFLOWS),
+    }
+}
+
+/// The limits to put back where they are `now` and were `before`: each one
+/// before where it is still the relay's, one set since as it is.
+fn limits_back(before: PmLimits, now: PmLimits) -> PmLimits {
+    let ours = raised(before);
+    let back = |now, ours, before| if now == ours { before } else { now };
+    PmLimits {
+        add_addr_accepted: back(
+            now.add_addr_accepted,
+            ours.add_addr_accepted,
+            before.add_addr_accepted,
+        ),
+        subflows: back(now.subflows, ours.subflows, before.subflows),
+    }
+}
+
+/// The limits of the record back, each where it is still the relay's (one
+/// set since stays): whether nothing of them is left.
 async fn restore_limits(net: &Netlink, record: &Record) -> bool {
     let Some(before) = record.limits else {
         return true;
     };
-    match net.pm_set_limits(before).await {
-        Ok(()) => {
+    let r = async {
+        let now = net.pm_limits().await?;
+        let back = limits_back(before, now);
+        if back != now {
+            net.pm_set_limits(back).await?;
             info!(
                 "Lane relay: MPTCP limits back to subflows {}, add_addr_accepted {}",
-                before.subflows, before.add_addr_accepted
+                back.subflows, back.add_addr_accepted
             );
-            true
         }
+        Ok::<_, SysError>(())
+    }
+    .await;
+    match r {
+        Ok(()) => true,
         Err(e) => {
             warn!("Lane relay: {e}");
             false
@@ -683,6 +710,26 @@ pub async fn cleanup(net: &Netlink, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_limits_go_back_but_those_set_since() {
+        let limits = |add_addr_accepted, subflows| PmLimits {
+            add_addr_accepted,
+            subflows,
+        };
+        let before = limits(0, 2);
+        let ours = raised(before);
+        assert_eq!(ours, limits(LIMIT_ADD_ADDR_ACCEPTED, LIMIT_SUBFLOWS));
+        assert_eq!(limits_back(before, ours), before);
+        // One set by hand since stays, the other goes back.
+        assert_eq!(limits_back(before, limits(8, LIMIT_SUBFLOWS)), limits(8, 2));
+        assert_eq!(limits_back(before, limits(8, 8)), limits(8, 8));
+        // As after a boot: nothing to put back.
+        assert_eq!(limits_back(before, before), before);
+        // One that was high enough was never the relay's.
+        let high = limits(8, 2);
+        assert_eq!(limits_back(high, raised(high)), high);
+    }
 
     #[test]
     fn the_record_reads_back() {
