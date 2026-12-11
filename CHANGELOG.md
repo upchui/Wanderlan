@@ -2,6 +2,32 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.13] - 2026-12-12
+
+Fixes for UPnP at a breakout, for signed networks and for the log.
+
+### UPnP and NAT-PMP at a breakout
+
+- Where breakouts of two networks of a box share an uplink, a port there
+  goes to one device only. Each network gave out its ports on its own, and
+  two devices could get the same port, of which one got nothing through it.
+- A gateway that cannot listen yet (its interface is not up) closes ports
+  by hand at once, and lets those go whose time is up or whose device is
+  gone. They stayed until it could listen, and closing one by hand ended
+  in a timeout.
+
+### Signed networks and the log
+
+- A client whose change added more than 256 sites or tunnel limits at once
+  takes its uplink's network again where the uplink refuses the change. It
+  had forgotten what it added: where the network takes only signed changes
+  it refused the uplink's network for the removals, else it warned of them.
+- A client whose network is longer than its uplink takes says so once, and
+  tries again every minute. It tried every five seconds, each time with a
+  warning.
+- Where both sides changed the same parts of the network, the message names
+  five of them and how many more, not all of them in one line.
+
 ## [1.3.12] - 2026-12-11
 
 Fixes for clients behind NAT.
