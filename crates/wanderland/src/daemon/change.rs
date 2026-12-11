@@ -1204,13 +1204,19 @@ impl Controller {
         if edited && carried.is_none() {
             self.keep_edits();
         }
-        if let Err(e) = self.paths.write_confirmed(&cfg) {
+        // A crash while it is written: what came from a peer does not count
+        // as a change of this site then.
+        let written = self
+            .note_taken(&cfg, &pending)
+            .and_then(|()| self.paths.write_confirmed(&cfg));
+        if let Err(e) = written {
             // /etc does not run ahead of what is in effect (written in part).
             if let Some(previous) = &self.confirmed
                 && let Err(again) = self.paths.write_confirmed(previous)
             {
                 self.events.error(format!("{again:#}"));
             }
+            self.paths.clear_taken();
             self.pending = Some(pending);
             return Err(ApiError::new(format!(
                 "cannot write the configuration files: {e:#}"
@@ -1269,6 +1275,7 @@ impl Controller {
                 pending.records.clone(),
             );
         });
+        self.paths.clear_taken();
         let Some(cfg) = self.confirmed.clone() else {
             return Err(ApiError::new("there is no configuration"));
         };

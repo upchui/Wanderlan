@@ -73,6 +73,10 @@ expect_used = "deny"
 dbg_macro = "deny"
 todo = "deny"
 
+# The tests check many signatures: unoptimized, each takes milliseconds.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

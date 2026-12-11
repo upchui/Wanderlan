@@ -559,7 +559,11 @@ applies and the change made here is kept in `network.toml.lost-<revision>`
 with a warning. A client sends its change to its server before it fetches a
 newer network (one the server does not take within 15 s is kept the same
 way if that network lacks it), and a change made on an older view is put
-onto the current one. A restart of the daemon changes none of this.
+onto the current one. A restart of the daemon changes none of this, nor
+does a crash while it writes a network of another site to its files: it
+noted that network and what came with it in its state directory
+(`taken.json`) before, the next start writes the rest, and the change
+stays one of the site it came from.
 
 `systemctl reload wanderland` (SIGHUP) takes the files as confirmed, without
 a countdown and rollback. A file edited by hand with the revision it had gets

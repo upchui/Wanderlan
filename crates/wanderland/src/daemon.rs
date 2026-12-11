@@ -15,6 +15,7 @@ mod report;
 mod signing;
 mod status;
 mod sync;
+mod taken;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future as _;
@@ -1031,6 +1032,36 @@ pub async fn run(args: Args) -> Result<()> {
 impl Controller {
     /// Starts the controller of network `name` and its services.
     fn spawn(name: String, tag: char, paths: Paths, shared: &Shared) -> NetworkHandle {
+        let (ctl, inputs, probe_events, services) = Self::new(name.clone(), tag, paths, shared);
+        let route = Route {
+            name: name.clone(),
+            tag,
+            inputs: ctl.inputs.clone(),
+            events: ctl.events.clone(),
+            site: ctl.site_name.clone(),
+        };
+        let interval = shared.reconcile_interval;
+        NetworkHandle {
+            inputs: route.inputs.clone(),
+            route,
+            name,
+            task: tokio::spawn(ctl.run(inputs, probe_events, services, interval)),
+        }
+    }
+
+    /// The controller of network `name`, not started yet, what it reads
+    /// its inputs and its probes from, and its services (started).
+    fn new(
+        name: String,
+        tag: char,
+        paths: Paths,
+        shared: &Shared,
+    ) -> (
+        Self,
+        mpsc::Receiver<Input>,
+        mpsc::Receiver<ProbeEvent>,
+        Services,
+    ) {
         let events = EventLog::new();
         let site_name: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let (inputs_tx, inputs) = mpsc::channel::<Input>(256);
@@ -1088,9 +1119,9 @@ impl Controller {
         let ctl = Controller {
             sys: shared.sys.clone(),
             host: shared.host.clone(),
-            network: name.clone(),
+            network: name,
             tag,
-            site_name: site_name.clone(),
+            site_name,
             bridges: Vec::new(),
             conflicts: Vec::new(),
             waiting: false,
@@ -1098,7 +1129,7 @@ impl Controller {
             direct_before: Some(crate::direct::load(&paths.direct())),
             direct_kept: crate::direct::Direct::default(),
             paths,
-            events: events.clone(),
+            events,
             confirmed: None,
             config: None,
             pending: None,
@@ -1121,7 +1152,7 @@ impl Controller {
             client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
             storm: crate::storm::StormWatch::default(),
-            inputs: inputs_tx.clone(),
+            inputs: inputs_tx,
             sync: SyncState::new(Instant::now()),
             signing: Signing::default(),
             revisions,
@@ -1208,20 +1239,7 @@ impl Controller {
             relay_hooks: 0,
             relay_claim: None,
         };
-        let interval = shared.reconcile_interval;
-        let task = tokio::spawn(ctl.run(inputs, probe_events, services, interval));
-        NetworkHandle {
-            route: Route {
-                name: name.clone(),
-                tag,
-                inputs: inputs_tx.clone(),
-                events,
-                site: site_name,
-            },
-            name,
-            inputs: inputs_tx,
-            task,
-        }
+        (ctl, inputs, probe_events, services)
     }
 
     /// The controller's loop; ends only when one of its services stopped
@@ -1811,7 +1829,8 @@ fn to_value<T: serde::Serialize>(v: &T) -> Result<serde_json::Value, ApiError> {
 impl Controller {
     /// Loads the configuration at startup. A file change that was pending
     /// when the daemon stopped is rolled back first, as are files that do
-    /// not load while the confirmed copy does.
+    /// not load while the confirmed copy does. A network of the sync that was
+    /// being written then is written to the end.
     fn startup(&mut self) {
         match self.paths.migrate() {
             Ok(moved) => moved.into_iter().for_each(|m| self.events.info(m)),
@@ -1821,6 +1840,7 @@ impl Controller {
         if let Err(e) = self.paths.ensure_files() {
             self.events.error(format!("{e:#}"));
         }
+        let mut taken = None;
         if self.paths.marker_exists() {
             match self.paths.restore_confirmed() {
                 Ok(true) => self.events.warn(
@@ -1835,6 +1855,7 @@ impl Controller {
                 self.events.error(format!("{e:#}"));
             }
         } else {
+            taken = self.finish_taken();
             self.fall_back_to_confirmed();
         }
         match self.paths.load_identity() {
@@ -1844,7 +1865,10 @@ impl Controller {
         self.load_signing();
         // Files edited without the `id` lines keep the identities of what
         // was in effect last (its copy in the state directory).
-        let saved = self.paths.confirmed_network();
+        let saved = match &taken {
+            Some(taken) => taken.network(),
+            None => self.paths.confirmed_network(),
+        };
         let mut cfg = self.load_files_with(saved.as_ref());
         let mut edit = false;
         if let Some(cfg) = &mut cfg {
@@ -1886,13 +1910,22 @@ impl Controller {
         }
         self.confirmed = cfg.clone();
         // (The same revision as kept last: nothing new.)
+        if let Some(taken) = &taken {
+            self.note_taken_revision(taken);
+        }
         self.note_revision(Some(Origin::new(api::ChangeKind::Files)));
         // An edit by hand is a change of this site: signed as such. The
         // same file may be at other sites already: they get the signatures
         // with the next revision.
+        let (previous, incoming) = match &taken {
+            Some(taken) if !edit => (self.taken_from(taken), taken.incoming()),
+            Some(taken) => (saved, taken.incoming()),
+            None => (saved.filter(|_| edit), None),
+        };
         self.switch_signed(cfg, |c| {
-            c.settle_signing(saved.as_ref().filter(|_| edit), edit, false, None);
+            c.settle_signing(previous.as_ref(), edit, false, incoming);
         });
+        self.paths.clear_taken();
         self.claim_identity();
     }
 
@@ -2058,30 +2091,37 @@ impl Controller {
         now: &Network,
         lineage: Option<Lineage>,
     ) {
+        (self.sync.ancestry, self.sync.own_change) = self.lineage_of(before, now, lineage);
+        self.sync.known.remember(&config::fingerprint(now), now);
+    }
+
+    /// What `now` is made from, and its fingerprint if it holds a change
+    /// made here (see [`Self::follow_lineage_from`]).
+    fn lineage_of(
+        &self,
+        before: Option<String>,
+        now: &Network,
+        lineage: Option<Lineage>,
+    ) -> (Ancestry, Option<String>) {
         let now_fp = config::fingerprint(now);
         match lineage {
             // Taken over as it came.
-            Some(l) if l.source == now_fp => {
-                self.sync.ancestry = l.ancestry;
-                self.sync.own_change = l.own.then(|| now_fp.clone());
-            }
+            Some(l) if l.source == now_fp => (l.ancestry, l.own.then_some(now_fp)),
             // Changed here on the way in (an identity claimed).
-            Some(l) => {
-                self.sync.ancestry = l.ancestry.child(&l.source, now.revision);
-                self.sync.own_change = Some(now_fp.clone());
-            }
+            Some(l) => (l.ancestry.child(&l.source, now.revision), Some(now_fp)),
             // (The same content, at most another revision: the same
             // network, which keeps the revision it came about at.)
-            None if before.as_deref() == Some(now_fp.as_str()) => {}
+            None if before.as_deref() == Some(now_fp.as_str()) => {
+                (self.sync.ancestry.clone(), self.sync.own_change.clone())
+            }
             None => {
-                self.sync.ancestry = match before {
+                let ancestry = match before {
                     Some(before) => self.sync.ancestry.child(&before, now.revision),
                     None => Ancestry::new(now.revision),
                 };
-                self.sync.own_change = Some(now_fp.clone());
+                (ancestry, Some(now_fp))
             }
         }
-        self.sync.known.remember(&now_fp, now);
     }
 
     /// Writes the identity of this box into its entry of the confirmed

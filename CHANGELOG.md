@@ -69,6 +69,16 @@ could crash the daemon (networks with very many sites).
   larger is refused too. A site whose own network is larger already starts
   and goes on with it.
 
+### Sync and changes
+
+- A site that crashed (or lost its power) while it wrote a change of
+  another site to its files no longer takes it for one of its own at the
+  next start. It signed the parts of it that it may sign, the others were
+  left without a valid signature, and `wanderlan history` named the files
+  as where it came from. The start writes the rest now, with the
+  signatures that came with it. An edit of the files by hand still counts,
+  also one made while the daemon does not run.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.

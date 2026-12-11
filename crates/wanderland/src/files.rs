@@ -520,11 +520,27 @@ impl Paths {
     /// Copies the current files into the state directory as the confirmed
     /// version (used at startup and after confirming).
     pub fn save_copy(&self) -> Result<()> {
+        let (network, local) = self.read()?;
+        self.write_copy(&network, &local)
+    }
+
+    fn write_copy(&self, network: &str, local: &str) -> Result<()> {
         let dir = self.confirmed_copy()?;
         create_dir(&dir)?;
-        let (network, local) = self.read()?;
-        write_atomic(&dir.join("network.toml"), &network)?;
-        write_atomic(&dir.join("local.toml"), &local)
+        write_atomic(&dir.join("network.toml"), network)?;
+        write_atomic(&dir.join("local.toml"), local)
+    }
+
+    /// Finishes a [`Self::write_confirmed`] that was cut off after
+    /// `network.toml`: `local.toml` where it still is the one before (not
+    /// edited since), and the copy. `network.toml` stays as it is: the one
+    /// written, or an edit of it.
+    pub fn finish_confirmed(&self, network: &str, local: &str) -> Result<()> {
+        let before = read_optional(&self.confirmed_copy()?.join("local.toml"))?;
+        if before != local && read_optional(&self.local())? == before {
+            write_config(&self.local(), local)?;
+        }
+        self.write_copy(network, local)
     }
 
     /// Restores the confirmed files after a rejected file change. The
@@ -618,6 +634,19 @@ impl Paths {
     /// True if the files contain an unconfirmed change.
     pub fn marker_exists(&self) -> bool {
         self.marker().exists()
+    }
+
+    /// The network taken over by the sync that is being written (see
+    /// `crate::daemon`, `taken`).
+    pub fn taken(&self) -> PathBuf {
+        self.state_dir.join("taken.json")
+    }
+
+    /// Removes it: all of it is written.
+    pub fn clear_taken(&self) {
+        #[cfg(test)]
+        cut::write();
+        let _ = std::fs::remove_file(self.taken());
     }
 
     /// Open invitations of this site.
@@ -1001,6 +1030,8 @@ pub fn write_private(path: &Path, content: &str) -> Result<()> {
 }
 
 fn write_file(path: &Path, content: &str, mode: Option<u32>) -> Result<()> {
+    #[cfg(test)]
+    cut::write();
     let dir = path.parent().unwrap_or(Path::new("."));
     create_dir(dir)?;
     let name = path
@@ -1035,6 +1066,33 @@ fn write_file(path: &Path, content: &str, mode: Option<u32>) -> Result<()> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// Where a test lets the daemon die while it writes its files.
+#[cfg(test)]
+pub(crate) mod cut {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// The daemon dies (this thread panics) once it wrote `n` files more;
+    /// `None`: it does not.
+    pub(crate) fn after(n: Option<usize>) {
+        LEFT.set(n);
+    }
+
+    /// A file is written (or removed) now.
+    pub(super) fn write() {
+        match LEFT.get() {
+            Some(0) => {
+                LEFT.set(None);
+                panic!("cut off here");
+            }
+            left => LEFT.set(left.map(|n| n - 1)),
+        }
+    }
 }
 
 #[cfg(test)]

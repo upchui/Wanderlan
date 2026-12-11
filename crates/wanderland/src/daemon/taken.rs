@@ -1,0 +1,490 @@
+//! A network taken over by the sync, while it is written as the confirmed
+//! one.
+//!
+//! That takes several files, one after the other: `network.toml` and
+//! `local.toml`, their copy in the state directory, what the network was
+//! made from, the history, the signatures. A start after a crash in between
+//! would find files newer than the copy, as after an edit by hand
+//! ([`Controller::edited_by_hand`]): it would take the change of another
+//! site for one of this site, and sign it. So the network is noted in the
+//! state directory before, with all that came with it, and the start writes
+//! what is missing ([`Controller::finish_taken`]).
+
+use serde::{Deserialize, Serialize};
+use wanderlan_core::signed::{Records, Unit};
+
+use super::*;
+
+/// The network being written, as noted.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Taken {
+    /// The fingerprint of the network confirmed before it.
+    before: Option<String>,
+    /// `network.toml` and `local.toml` with it.
+    network: String,
+    local: String,
+    /// What it was made from, and whether it holds a change of this site
+    /// (the line of a [`Kept`]).
+    kept: String,
+    /// The peer it came through.
+    via: String,
+    /// The signatures that came with it.
+    signatures: Option<Signatures>,
+}
+
+/// An [`Incoming`], as noted.
+#[derive(Debug, Serialize, Deserialize)]
+struct Signatures {
+    records: String,
+    checked: Option<Vec<String>>,
+    upstream: bool,
+    added: Vec<String>,
+}
+
+impl Taken {
+    /// The network.
+    pub(super) fn network(&self) -> Option<Network> {
+        config::parse_network(&self.network).ok()?.network
+    }
+
+    /// The signatures that came with it.
+    pub(super) fn incoming(&self) -> Option<Incoming> {
+        let units = |of: &[String]| of.iter().filter_map(|u| Unit::parse(u)).collect();
+        self.signatures.as_ref().map(|s| Incoming {
+            records: Records::parse(&s.records),
+            checked: s.checked.as_deref().map(units),
+            upstream: s.upstream,
+            added: units(&s.added),
+        })
+    }
+}
+
+impl Controller {
+    /// Notes the network of `cfg`, of the change `pending`, before it is
+    /// written. Only one that came by sync: any other change is one of this
+    /// site, as an edit by hand is.
+    pub(super) fn note_taken(&self, cfg: &Config, pending: &Pending) -> Result<()> {
+        let ChangeSource::Sync { peer } = &pending.source else {
+            return Ok(());
+        };
+        let before = self
+            .confirmed
+            .as_ref()
+            .map(|c| config::fingerprint(&c.network));
+        let (ancestry, own) =
+            self.lineage_of(before.clone(), &cfg.network, pending.lineage.clone());
+        let fp = config::fingerprint(&cfg.network);
+        let kept = Kept {
+            ancestry,
+            own: own.as_ref() == Some(&fp),
+            unsent: self.sync.own_change_up || !self.sync.relayed.is_empty(),
+        };
+        let texts = |of: &BTreeSet<Unit>| of.iter().map(ToString::to_string).collect();
+        let taken = Taken {
+            before,
+            network: render_network(&cfg.network),
+            local: render_local(&cfg.local, Some(&cfg.network)),
+            kept: kept.render(&fp),
+            via: peer.clone(),
+            signatures: pending.records.as_ref().map(|i| Signatures {
+                records: i.records.render(""),
+                checked: i.checked.as_ref().map(texts),
+                upstream: i.upstream,
+                added: texts(&i.added),
+            }),
+        };
+        crate::files::write_atomic(&self.paths.taken(), &serde_json::to_string(&taken)?)
+    }
+
+    /// At a start: the network of the sync that was being written when the
+    /// daemon stopped, where the files hold it already, and it is written to
+    /// the end. Where they do not, nothing of it is in effect: the sync
+    /// brings it again.
+    ///
+    /// An edit by hand since then stays in the files. It was made from that
+    /// network if it has its revision (or a higher one): only what differs
+    /// from it is a change of this site. One with a lower revision was made
+    /// from the network before.
+    pub(super) fn finish_taken(&self) -> Option<Taken> {
+        let text = crate::files::read_optional(&self.paths.taken()).ok()?;
+        let taken: Taken = serde_json::from_str(&text).ok()?;
+        let network = taken.network()?;
+        let fp = config::fingerprint(&network);
+        let copy = self.paths.confirmed_network();
+        let copy_fp = copy.as_ref().map(config::fingerprint);
+        let copied = copy_fp.as_deref() == Some(fp.as_str());
+        if !copied {
+            // Noted long ago: another network was confirmed since.
+            if copy_fp != taken.before {
+                return None;
+            }
+            let (files, _) = self.paths.read().ok()?;
+            let files = config::parse_network(&files).ok()?.network?;
+            let edit_of_it = files.revision >= network.revision
+                && copy.is_none_or(|c| c.revision < network.revision);
+            if config::fingerprint(&files) != fp && !edit_of_it {
+                return None;
+            }
+        }
+        if let Err(e) = self.write_taken(&taken, &fp, copied) {
+            self.events.error(format!("{e:#}"));
+        }
+        self.events.info(format!(
+            "wanderland stopped while it wrote revision {} from \"{}\"; it is written now",
+            network.revision, taken.via
+        ));
+        Some(taken)
+    }
+
+    /// Writes what is missing of `taken` (a network with the fingerprint
+    /// `fp`; `copied`: the copy in the state directory holds it).
+    fn write_taken(&self, taken: &Taken, fp: &str, copied: bool) -> Result<()> {
+        let kept = crate::files::read_optional(&self.paths.ancestry())?;
+        if kept.split_whitespace().next() != Some(fp) {
+            crate::files::write_atomic(&self.paths.ancestry(), &taken.kept)?;
+        }
+        if copied {
+            return Ok(());
+        }
+        self.paths.finish_confirmed(&taken.network, &taken.local)
+    }
+
+    /// Keeps the network `taken` in the history of the revisions, as it
+    /// came.
+    pub(super) fn note_taken_revision(&mut self, taken: &Taken) {
+        let Some(network) = taken.network() else {
+            return;
+        };
+        let origin = Origin {
+            via: Some(taken.via.clone()),
+            ..Origin::new(api::ChangeKind::Sync)
+        };
+        let records = taken.incoming().map(|i| i.records).unwrap_or_default();
+        if let Err(e) = self
+            .revisions
+            .note(&network, &records, Some(origin), history::now_ms())
+        {
+            warn!(
+                "cannot keep revision {} in the history of the changes: {e:#}",
+                network.revision
+            );
+        }
+    }
+
+    /// The network confirmed before `taken`, from the history.
+    pub(super) fn taken_from(&self, taken: &Taken) -> Option<Network> {
+        let before = taken.before.as_deref()?;
+        self.revisions
+            .networks(Known::KEEP)
+            .into_iter()
+            .rfind(|n| config::fingerprint(n) == before)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use wanderlan_core::signed::{self, Record};
+    use wanderlan_core::xeddsa::RANDOM_LEN;
+
+    use super::*;
+    use crate::files::cut;
+
+    /// The box of site a, with the network of the servers a and b at
+    /// revision 5 confirmed.
+    struct TestBox {
+        dir: std::path::PathBuf,
+        paths: Paths,
+        shared: Shared,
+        a: SiteId,
+        b: Identity,
+    }
+
+    impl Drop for TestBox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl TestBox {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("wl-taken-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let paths = Paths::new(dir.join("etc"), dir.join("state"));
+            let sys = LinuxSystem::connect().unwrap();
+            let shared = Shared {
+                host: Host::new(sys.clone(), vec![api::DEFAULT_NETWORK.into()]),
+                sys,
+                rates: Rates::default(),
+                vlan_rates: VlanRates::default(),
+                history: SharedHistory::default(),
+                reconcile_interval: 30,
+                pacer: crate::pacer::spawn(Err("a test".into()), None),
+                relay: None,
+            };
+            let a = paths.create_identity().unwrap().id();
+            let b = Identity::from_secret([2; 32]);
+            let this = Self {
+                dir,
+                paths,
+                shared,
+                a,
+                b,
+            };
+            this.paths.write_files(&this.config(5, false)).unwrap();
+            this.start();
+            this
+        }
+
+        /// The network at `revision`, with the site c of b (and another
+        /// trunk of site a) or without.
+        fn config(&self, revision: u64, c: bool) -> Config {
+            let (a, b) = (self.a, self.b.id());
+            let mut network = format!(
+                "[network]\nvlans = \"10\"\nrevision = {revision}\n\n[site.a]\nid = \"{a}\"\naddress = \"192.0.2.1\"\n\n[site.b]\nid = \"{b}\"\naddress = \"192.0.2.2\"\n"
+            );
+            if c {
+                let c = Identity::from_secret([3; 32]).id();
+                network.push_str(&format!(
+                    "\n[site.c]\nid = \"{c}\"\naddress = \"192.0.2.3\"\n"
+                ));
+            }
+            let local = format!("self = \"a\"\ntrunk = \"eth{}\"\n", if c { 2 } else { 1 });
+            match config::load(&network, &local).map(|o| o.loaded) {
+                Ok(Loaded::Configured(cfg)) => cfg,
+                other => panic!("not a configuration: {other:?}"),
+            }
+        }
+
+        /// The daemon starts.
+        fn start(&self) -> Controller {
+            let (mut ctl, ..) = Controller::new(
+                api::DEFAULT_NETWORK.into(),
+                topology::DEFAULT_TAG,
+                self.paths.clone(),
+                &self.shared,
+            );
+            ctl.startup();
+            ctl
+        }
+
+        /// The daemon runs, confirms the network with c, signed by b, that
+        /// the sync brought (`own`: put together with a change of a the
+        /// others do not have), and dies once it wrote `files` of its
+        /// files. True if it did not get to the end.
+        fn dies(&self, files: usize, own: bool) -> bool {
+            let mut ctl = self.start();
+            if own {
+                ctl.sync.own_change_up = true;
+                ctl.keep_ancestry();
+            }
+            let (old, new) = (self.config(5, false), self.config(6, true));
+            let mut records = Records::default();
+            for unit in signed::changes(&old.network, &new.network, &[]) {
+                let random = [7; RANDOM_LEN];
+                records.insert(Record::sign(&self.b, unit, 6, &new.network, &random));
+            }
+            let checked = records.iter().map(|r| r.unit).collect();
+            let fingerprint = config::fingerprint(&new.network);
+            ctl.pending = Some(Pending {
+                previous: ctl.config.clone(),
+                deadline: Instant::now(),
+                applied_at: std::time::Instant::now(),
+                source: ChangeSource::Sync { peer: "b".into() },
+                peer: Some(self.b.id()),
+                files: None,
+                lineage: Some(Lineage {
+                    source: fingerprint.clone(),
+                    ancestry: Ancestry::new(5).child(&config::fingerprint(&old.network), 6),
+                    own,
+                }),
+                fingerprint,
+                announced: None,
+                graced: Vec::new(),
+                records: Some(Incoming {
+                    records,
+                    checked: Some(checked),
+                    upstream: true,
+                    added: BTreeSet::new(),
+                }),
+                user: None,
+                join: None,
+            });
+            ctl.set_config(Some(new));
+            cut::after(Some(files));
+            let end = catch_unwind(AssertUnwindSafe(|| ctl.confirm(false).unwrap()));
+            cut::after(None);
+            end.is_err()
+        }
+
+        /// `network.toml`.
+        fn text(&self) -> String {
+            std::fs::read_to_string(self.paths.network()).unwrap()
+        }
+
+        /// The units of c are signed by b, none by a.
+        fn assert_signed_by_b(&self, ctl: &Controller, step: usize) {
+            let (old, new) = (self.config(5, false), self.config(6, true));
+            let now = &ctl.confirmed.as_ref().unwrap().network;
+            for unit in signed::changes(&old.network, &new.network, &[]) {
+                let record = ctl.signing.records.valid(now, &unit);
+                assert_eq!(
+                    record.map(|r| r.signer),
+                    Some(self.b.id()),
+                    "{unit} in step {step}"
+                );
+            }
+        }
+    }
+
+    /// Runs `check` with the box after a crash at each step of the writing
+    /// of a network of the sync, and whether `network.toml` held it
+    /// already; last after no crash.
+    fn at_each_step(name: &str, own: bool, check: impl Fn(&TestBox, usize, bool)) {
+        for step in 0.. {
+            let site = TestBox::new(name);
+            let died = site.dies(step, own);
+            let new = site.text().contains("revision = 6");
+            check(&site, step, new);
+            if !died {
+                assert!(new);
+                // (The note, the files, the copies, the ancestry and the
+                // history, the signatures.)
+                assert!(step >= 9, "cut off at {step} steps only");
+                return;
+            }
+        }
+    }
+
+    /// The network with c is in effect with all that belongs to it.
+    fn assert_taken(site: &TestBox, ctl: &Controller, step: usize) {
+        let new = site.config(6, true);
+        assert_eq!(ctl.confirmed.as_ref(), Some(&new), "step {step}");
+        assert_eq!(site.paths.confirmed_network(), Some(new.network));
+        site.assert_signed_by_b(ctl, step);
+        let last = ctl.revisions.list().into_iter().max_by_key(|e| e.revision);
+        let last = last.unwrap();
+        assert_eq!(
+            (last.revision, last.source, last.via, last.signers),
+            (
+                6,
+                api::ChangeKind::Sync,
+                Some("b".into()),
+                vec!["b".to_string()]
+            ),
+            "step {step}"
+        );
+        assert!(!site.paths.taken().exists());
+    }
+
+    #[tokio::test]
+    async fn a_network_of_the_sync_is_no_change_of_this_site_after_a_crash() {
+        at_each_step("sync", false, |site, step, new| {
+            // (And after another start.)
+            for start in 0..2 {
+                let ctl = site.start();
+                assert!(!ctl.sync.own_change_up, "step {step}, start {start}");
+                assert_eq!(ctl.sync.own_change, None, "step {step}, start {start}");
+                if new {
+                    assert_taken(site, &ctl, step);
+                    let before = config::fingerprint(&site.config(5, false).network);
+                    assert!(ctl.sync.ancestry.contains(&before), "step {step}");
+                } else {
+                    // The sync brings it again.
+                    assert_eq!(ctl.confirmed, Some(site.config(5, false)), "step {step}");
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_start_that_is_cut_off_goes_on_with_the_next() {
+        for start in 0.. {
+            let site = TestBox::new("start");
+            // Only `network.toml` is written.
+            assert!(site.dies(2, false));
+            cut::after(Some(start));
+            let end = catch_unwind(AssertUnwindSafe(|| drop(site.start())));
+            cut::after(None);
+            let ctl = site.start();
+            assert!(!ctl.sync.own_change_up, "start {start}");
+            assert_taken(&site, &ctl, start);
+            if end.is_ok() {
+                assert!(start >= 7, "cut off at {start} steps only");
+                return;
+            }
+        }
+    }
+
+    /// What was put together with a change of this site goes on counting
+    /// as one that others do not have.
+    #[tokio::test]
+    async fn a_change_of_this_site_in_it_is_not_lost_in_a_crash() {
+        at_each_step("own", true, |site, step, new| {
+            let ctl = site.start();
+            assert!(ctl.sync.own_change_up, "step {step}");
+            if new {
+                assert_taken(site, &ctl, step);
+                let fp = config::fingerprint(&site.config(6, true).network);
+                assert_eq!(ctl.sync.own_change, Some(fp), "step {step}");
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn an_edit_by_hand_after_the_crash_is_a_change_of_this_site() {
+        at_each_step("edit", false, |site, step, new| {
+            let edit = site.text().replace("vlans = \"10\"", "vlans = \"10-11\"");
+            std::fs::write(site.paths.network(), edit).unwrap();
+            let ctl = site.start();
+            let now = ctl.confirmed.as_ref().unwrap().network.clone();
+            assert_eq!(now.vlans.to_string(), "10-11", "step {step}");
+            assert_eq!(now.sites.len(), if new { 3 } else { 2 }, "step {step}");
+            // Newer than what it was made from, which others have.
+            assert_eq!(now.revision, if new { 7 } else { 6 }, "step {step}");
+            assert!(ctl.sync.own_change_up, "step {step}");
+            let fp = config::fingerprint(&now);
+            assert_eq!(ctl.sync.own_change, Some(fp), "step {step}");
+            // Only the edit: c is still of b.
+            let signed = ctl.signing.records.valid(&now, &Unit::Network);
+            assert_eq!(signed.map(|r| r.signer), Some(site.a), "step {step}");
+            if new {
+                site.assert_signed_by_b(&ctl, step);
+            }
+            let last = ctl.revisions.list();
+            let last = last.iter().max_by_key(|e| e.revision).unwrap();
+            assert_eq!(last.source, api::ChangeKind::Files, "step {step}");
+        });
+    }
+
+    /// An old `network.toml` put back (a backup) stays what it is at any
+    /// start: the sync replaces it.
+    #[tokio::test]
+    async fn an_old_file_put_back_after_the_crash_is_no_edit() {
+        at_each_step("backup", false, |site, step, _| {
+            site.paths.write_files(&site.config(5, false)).unwrap();
+            let ctl = site.start();
+            assert_eq!(ctl.confirmed, Some(site.config(5, false)), "step {step}");
+            assert!(!ctl.sync.own_change_up, "step {step}");
+            assert_eq!(ctl.sync.own_change, None, "step {step}");
+        });
+    }
+
+    /// A note that was left behind says nothing about another network that
+    /// was confirmed since.
+    #[tokio::test]
+    async fn an_old_note_changes_nothing() {
+        let site = TestBox::new("old");
+        assert!(site.dies(1, false));
+        let note = std::fs::read_to_string(site.paths.taken()).unwrap();
+        assert!(!site.dies(99, false));
+        // Site c is gone again.
+        site.paths.write_files(&site.config(7, false)).unwrap();
+        site.start();
+        std::fs::write(site.paths.taken(), note).unwrap();
+        let ctl = site.start();
+        assert_eq!(ctl.confirmed, Some(site.config(7, false)));
+        assert!(!site.paths.taken().exists());
+    }
+}
