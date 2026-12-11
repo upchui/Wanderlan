@@ -17,7 +17,7 @@
 //! Servers must reach each other in the transport network; a client only
 //! needs to reach its uplink.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 use sha2::{Digest as _, Sha256};
@@ -275,13 +275,26 @@ pub fn edges(network: &Network) -> BTreeSet<(SiteId, SiteId, bool)> {
     out
 }
 
+/// The uplink of each site (of a site that is there twice, the first). A
+/// client may send a network of thousands of sites in one chain: where they
+/// hang is looked up here, not in the list of the sites.
+fn uplinks(network: &Network) -> BTreeMap<SiteId, Option<SiteId>> {
+    let mut out = BTreeMap::new();
+    for site in &network.sites {
+        out.entry(site.id).or_insert(site.uplink);
+    }
+    out
+}
+
 /// The chain from `site` up to its server: the site, its uplink, the uplink
 /// of that, ... Stops at a loop or an unknown site (invalid configurations).
 fn ancestors(network: &Network, site: SiteId) -> Vec<SiteId> {
+    let uplinks = uplinks(network);
     let mut chain = vec![site];
+    let mut seen = BTreeSet::from([site]);
     let mut current = site;
-    while let Some(up) = network.site(current).and_then(|s| s.uplink) {
-        if chain.contains(&up) || network.site(up).is_none() {
+    while let Some(up) = uplinks.get(&current).copied().flatten() {
+        if !uplinks.contains_key(&up) || !seen.insert(up) {
             break;
         }
         chain.push(up);
@@ -299,11 +312,30 @@ pub fn is_below(network: &Network, site: SiteId, root: SiteId) -> bool {
 /// The sites below `root`: its clients, their clients, ... in the order of
 /// the network.
 pub fn below(network: &Network, root: SiteId) -> Vec<SiteId> {
+    let uplinks = uplinks(network);
+    if !uplinks.contains_key(&root) {
+        return Vec::new();
+    }
+    let mut clients: BTreeMap<SiteId, Vec<SiteId>> = BTreeMap::new();
+    for (site, uplink) in &uplinks {
+        if let Some(up) = uplink {
+            clients.entry(*up).or_default().push(*site);
+        }
+    }
+    let mut found = BTreeSet::new();
+    let mut next = vec![root];
+    while let Some(at) = next.pop() {
+        for site in clients.get(&at).into_iter().flatten() {
+            if *site != root && found.insert(*site) {
+                next.push(*site);
+            }
+        }
+    }
     network
         .sites
         .iter()
         .map(|s| s.id)
-        .filter(|s| is_below(network, *s, root))
+        .filter(|s| found.contains(s))
         .collect()
 }
 
@@ -475,6 +507,34 @@ mod tests {
         Site {
             uplink: Some(id(uplink)),
             ..site(name, last)
+        }
+    }
+
+    /// The sites below one are those whose chain of servers leads there,
+    /// also in a network that is not valid: a loop, a server that is not
+    /// there, a site twice (the first counts).
+    #[test]
+    fn the_sites_below_one_are_those_whose_chain_leads_there() {
+        let mut network = Network::new(VlanSet::default());
+        network.sites = vec![
+            client("c", 3, "b"),
+            site("hq", 1),
+            client("b", 2, "hq"),
+            client("loop1", 4, "loop2"),
+            client("loop2", 5, "loop1"),
+            client("lost", 6, "nowhere"),
+            client("b", 7, "lost"),
+        ];
+        assert_eq!(below(&network, id("hq")), [id("c"), id("b"), id("b")]);
+        assert_eq!(below(&network, id("loop1")), [id("loop2")]);
+        for root in network.sites.iter().map(|s| s.id).chain([id("nowhere")]) {
+            let chains: Vec<SiteId> = network
+                .sites
+                .iter()
+                .map(|s| s.id)
+                .filter(|s| is_below(&network, *s, root))
+                .collect();
+            assert_eq!(below(&network, root), chains);
         }
     }
 

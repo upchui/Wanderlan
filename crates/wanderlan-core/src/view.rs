@@ -38,10 +38,11 @@ pub fn view_for(network: &Network, site: SiteId) -> Network {
     let Some(uplink) = me.uplink else {
         return network.clone();
     };
+    let below: BTreeSet<SiteId> = topology::below(network, site).into_iter().collect();
     let sites: Vec<Site> = network
         .sites
         .iter()
-        .filter(|s| s.id == site || s.id == uplink || topology::is_below(network, s.id, site))
+        .filter(|s| s.id == site || s.id == uplink || below.contains(&s.id))
         .map(|s| {
             let mut s = s.clone();
             if s.id == uplink {
@@ -177,9 +178,14 @@ fn merge_named(full: &Network, view: &Network, from: SiteId) -> Result<Network, 
         ));
     }
     // `from` and the sites below it, each in the network it belongs to.
-    let owned_in = |n: &Network, s: &Site| s.id == from || topology::is_below(n, s.id, from);
-    let owned_view = |s: &Site| owned_in(view, s);
-    let owned_full = |s: &Site| owned_in(full, s);
+    let below = |n: &Network| {
+        topology::below(n, from)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    };
+    let (below_view, below_full) = (below(view), below(full));
+    let owned_view = |s: &Site| s.id == from || below_view.contains(&s.id);
+    let owned_full = |s: &Site| s.id == from || below_full.contains(&s.id);
     let expected = view_for(full, from);
     for site in &view.sites {
         if owned_view(site) {
