@@ -130,6 +130,21 @@ fn own_ports(control: u16, tunnel: u16) -> [u16; 4] {
     ]
 }
 
+/// A control port that the encrypted tunnels of its site use
+/// ([`config::control_port_clash`]), made by a change here from `confirmed`:
+/// one that is there already is none of the change. A first configuration
+/// only answers for this site (the rest is the network it joined).
+fn new_port_clash(confirmed: Option<&Config>, cfg: &Config) -> Option<String> {
+    cfg.network
+        .sites
+        .iter()
+        .filter(|s| match confirmed {
+            Some(c) => config::control_port_clash(&c.network, s.id).is_none(),
+            None => s.id == cfg.self_id(),
+        })
+        .find_map(|s| config::control_port_clash(&cfg.network, s.id))
+}
+
 fn invalid(diagnostics: Vec<Diagnostic>) -> ApiError {
     let errors = diagnostics.iter().filter(|d| d.is_error()).count();
     ApiError {
@@ -211,6 +226,9 @@ impl Controller {
                 self.events.info(note);
             }
             cfg.network.revision = config::next_revision(cfg.network.revision);
+        }
+        if let Some(why) = new_port_clash(self.confirmed.as_ref(), cfg) {
+            return Err(why);
         }
         // What another network of the box has stays its own: a change here
         // does not take it (a synced one is applied, and the status tells
@@ -1472,5 +1490,28 @@ mod tests {
         let other = load(6, true, "server = \"c\"\n").network;
         let err = rebase(&base, &change, &other).unwrap_err();
         assert!(err.contains("both changed the same"), "{err}");
+    }
+
+    /// A change here does not give a site with encrypted tunnels a control
+    /// port these use, nor such a site encrypted tunnels; what the network
+    /// has already stays.
+    #[test]
+    fn a_change_does_not_put_the_control_port_where_the_encrypted_tunnels_are() {
+        // The WireGuard port of b is 51823, the one inside it 51824.
+        let plain = load(5, true, "control_port = 51823\ntunnel_port = 51822\n");
+        let fine = load(5, true, "encrypted_tunnels = [\"a\"]\n");
+        let clash = load(
+            6,
+            true,
+            "control_port = 51824\ntunnel_port = 51822\nencrypted_tunnels = [\"a\"]\n",
+        );
+        assert_eq!(new_port_clash(Some(&fine), &plain), None);
+        for before in [&plain, &fine] {
+            let why = new_port_clash(Some(before), &clash).unwrap();
+            assert!(why.contains("\"b\": its control port 51824"), "{why}");
+        }
+        assert_eq!(new_port_clash(Some(&clash), &clash), None);
+        // The first configuration of site a, which joined it.
+        assert_eq!(new_port_clash(None, &clash), None);
     }
 }

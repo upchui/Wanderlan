@@ -1643,6 +1643,25 @@ fn encrypted_tunnels_are_read_written_and_checked() {
             .contains("\"heim\": its tunnel port 65534 leaves no room"),
         "{err}"
     );
+    // The control port apart from them: a warning, and only where the site
+    // has encrypted tunnels.
+    for (ports, clash) in [
+        ("control_port = 51823\ntunnel_port = 51822\n", true),
+        ("control_port = 51824\ntunnel_port = 51822\n", true),
+        ("control_port = 51825\ntunnel_port = 51822\n", false),
+        // The tunnel port of the last control ports is the one before.
+        ("control_port = 65534\n", true),
+    ] {
+        let ports = format!("[site.heim]\naddress = \"10.8.0.1\"\n{ports}");
+        for (text, clash) in [(text.as_str(), clash), (EXAMPLE_NETWORK_2, false)] {
+            let text = edit(text, "[site.heim]\naddress = \"10.8.0.1\"\n", &ports);
+            let warnings = load(&text, LOCAL).expect("valid").warnings;
+            let warned = warnings
+                .iter()
+                .any(|w| w.message.contains("\"heim\": its control port"));
+            assert_eq!(warned, clash, "{ports}{warnings:?}");
+        }
+    }
 }
 
 #[test]

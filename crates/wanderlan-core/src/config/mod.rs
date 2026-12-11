@@ -21,7 +21,7 @@ pub use raw::{
 pub use render::{fingerprint, local_fingerprint, render_local, render_network, unified_diff};
 pub use validate::{
     COMMIT_TIMEOUT_RANGE, IFNAME_MAX, MSS_MAX, MSS_MIN, PROBE_INTERVAL_MIN, address_error,
-    bridge_name_error, family_name, ifname_error, site_name_error, validate,
+    bridge_name_error, control_port_clash, family_name, ifname_error, site_name_error, validate,
 };
 pub use vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet, VlanSetError};
 

@@ -43,6 +43,33 @@ pub fn validate(network: &Network, local: Option<&Local>) -> Vec<Diagnostic> {
     v.diags
 }
 
+/// Whether `site` has a tunnel that is encrypted.
+fn has_encrypted(network: &Network, site: SiteId) -> bool {
+    crate::topology::tunnels_for(network, site)
+        .iter()
+        .any(|t| network.tunnel_encrypted(site, t.peer.id))
+}
+
+/// Why the control port of `site` is none it can have: its encrypted
+/// tunnels use that port (WireGuard, which cannot listen where the daemon
+/// does, or the VXLAN inside it, where the box drops what comes from
+/// outside). `None` without encrypted tunnels.
+pub fn control_port_clash(network: &Network, site: SiteId) -> Option<String> {
+    let control = network.control_port_of(site);
+    let tunnel = network.tunnel_port_of(site);
+    if control != super::model::wireguard_port_for(tunnel)
+        && control != super::model::inner_port_for(tunnel)
+    {
+        return None;
+    }
+    has_encrypted(network, site).then(|| {
+        format!(
+            "site \"{}\": its control port {control} must not be one of the two ports after its tunnel port {tunnel}, which its encrypted tunnels use (WireGuard and the VXLAN inside it); give it another control port or tunnel port",
+            network.label(site)
+        )
+    })
+}
+
 /// Checks whether a string is a valid site name.
 pub fn site_name_error(name: &str) -> Option<String> {
     if name.is_empty() {
@@ -788,12 +815,7 @@ impl Validator {
                 );
             }
             let tunnel = network.tunnel_port_of(site.id);
-            let encrypted = || {
-                crate::topology::tunnels_for(network, site.id)
-                    .iter()
-                    .any(|t| network.tunnel_encrypted(site.id, t.peer.id))
-            };
-            if tunnel > u16::MAX - 2 && encrypted() {
+            if tunnel > u16::MAX - 2 && has_encrypted(network, site.id) {
                 self.error(
                     FieldPath::site_field(i, "tunnel_port"),
                     format!(
@@ -801,6 +823,11 @@ impl Validator {
                         u16::MAX - 2
                     ),
                 );
+            } else if let Some(why) = control_port_clash(network, site.id) {
+                // No error: a network that another site (of an older
+                // version) made stays readable here. A change made here is
+                // refused for it.
+                self.warning(FieldPath::site_field(i, "control_port"), why);
             }
         }
     }
