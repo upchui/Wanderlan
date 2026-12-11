@@ -36,6 +36,10 @@ made for. And fixes for what a rollback or a reset leaves.
   is unconfigured again.
 - The log names files kept as `*.rejected` after a rollback only where
   there are some.
+- Where `local.toml` of a first configuration could not be copied to
+  `/var/lib/wanderlan` when it was confirmed (the disk was full, for
+  example), the rollback of a later edit of the files left it empty, and
+  the site came up unconfigured after the next restart. It is restored now.
 
 ## [1.3.7] - 2026-12-11
 

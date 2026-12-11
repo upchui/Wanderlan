@@ -1506,6 +1506,13 @@ impl Controller {
     /// templates where there is none); those rejected are set aside (none,
     /// where they hold it already: edited back by hand).
     fn files_back(&self) {
+        // Its copy may be missing in part: it could not be written when it
+        // was confirmed.
+        if let Some(cfg) = &self.confirmed
+            && let Err(e) = self.paths.copy_confirmed(cfg)
+        {
+            self.events.error(format!("{e:#}"));
+        }
         match self.paths.restore_confirmed() {
             Ok(back) if !back.rejected => {}
             Ok(back) if back.confirmed => self.events.info(
@@ -1728,6 +1735,36 @@ mod tests {
         site.ctl.files_back();
         assert!(site.said().contains("*.rejected"), "{}", site.said());
         assert!(site.dir.join("etc/network.toml.rejected").exists());
+    }
+
+    /// A first configuration of which only `network.toml` could be copied
+    /// when it was confirmed: an edit that is taken back later leaves the
+    /// site what it needs, `local.toml` too, also at a start.
+    #[tokio::test]
+    async fn a_configuration_copied_in_part_is_not_restored_in_part() {
+        let mut site = TestBox::first("in-part", &load(1, true, ""));
+        let paths = site.ctl.paths.clone();
+        let copy = site.dir.join("state/confirmed");
+        // (Where the copy of local.toml is written first.)
+        let in_the_way = copy.join(".local.toml.tmp");
+        std::fs::create_dir_all(&in_the_way).unwrap();
+        site.ctl.confirm(true).unwrap();
+        std::fs::remove_dir(in_the_way).unwrap();
+        assert!(copy.join("network.toml").exists());
+        assert!(!copy.join("local.toml").exists());
+        let confirmed = paths.read().unwrap();
+        let edit = confirmed.1.replace("eth1", "eth2");
+        assert_ne!(edit, confirmed.1);
+        std::fs::write(paths.local(), &edit).unwrap();
+        site.ctl.files_back();
+        assert_eq!(paths.read().unwrap(), confirmed);
+        // The daemon died while the edit waited: what was confirmed is
+        // nowhere, and the site does not start without a configuration.
+        std::fs::remove_file(copy.join("local.toml")).unwrap();
+        std::fs::write(paths.local(), &edit).unwrap();
+        paths.set_marker().unwrap();
+        site.ctl.startup();
+        assert!(site.ctl.confirmed.is_some(), "{}", site.said());
     }
 
     /// The breakout check learns that a site is not configured any more,

@@ -603,7 +603,13 @@ impl Paths {
         }
         for name in ["network.toml", "local.toml"] {
             let current = self.config_dir.join(name);
-            let saved = read_optional(&dir.join(name))?;
+            let copy = dir.join(name);
+            // One that could not be copied when it was confirmed: the file
+            // stays. Without it the site would be unconfigured.
+            if !copy.exists() {
+                continue;
+            }
+            let saved = read_optional(&copy)?;
             let now = read_optional(&current)?;
             if now != saved {
                 write_config(&self.config_dir.join(format!("{name}.rejected")), &now)?;
