@@ -867,6 +867,13 @@ async fn gateway(
                     tokio::select! {
                         _ = stop.changed() => break 'sockets,
                         _ = down.changed() => break 'sockets,
+                        r = config.changed() => {
+                            if r.is_err() {
+                                break 'sockets;
+                            }
+                            target = config.borrow_and_update().clone();
+                            follow(&target, &state, &claims);
+                        }
                         () = tokio::time::sleep(Duration::from_secs(10)) => {}
                     }
                 }
@@ -2401,5 +2408,67 @@ mod tests {
         assert_eq!(reserved, BTreeSet::from([22, 18080, 51821]));
         // Its own ports are its own.
         assert!(!reserved_for(&claims, &state, "wlbo10", &BTreeSet::new()).contains(&18080));
+    }
+
+    /// What the gateways report until one of them has `told`: the ports of
+    /// each now, by router end.
+    async fn reported(
+        inputs: &mut mpsc::Receiver<Input>,
+        told: impl Fn(&BTreeMap<String, Vec<u16>>) -> bool,
+    ) -> BTreeMap<String, Vec<u16>> {
+        let mut ports = BTreeMap::new();
+        let all = async {
+            while !told(&ports)
+                && let Some(input) = inputs.recv().await
+            {
+                if let Input::Upnp {
+                    router, mappings, ..
+                } = input
+                {
+                    let of_it = mappings.iter().map(|m| m.external).collect();
+                    ports.insert(router, of_it);
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), all).await;
+        ports
+    }
+
+    /// The breakout 44, whose router end is not there (so its gateway
+    /// cannot listen), with these ports before.
+    fn no_router_end(ports: &[u16]) -> Target {
+        let (_, state) = behind(ROUTER, ports);
+        Target {
+            restore: Some(Saved {
+                id: 44,
+                mappings: lock(&state).table.mappings.clone(),
+                ..Saved::default()
+            }),
+            ..target()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_cannot_listen_follows_its_configuration() {
+        let target = no_router_end(&[18080, 18081]);
+        let (config, config_rx) = watch::channel(target.clone());
+        let (stop, stop_rx) = watch::channel(false);
+        let (_closes, closes_rx) = mpsc::channel(1);
+        let (inputs_tx, mut inputs) = mpsc::channel(8);
+        let claims = Claims::default();
+        let task = tokio::spawn(gateway(
+            config_rx, stop_rx, closes_rx, inputs_tx, claims, None,
+        ));
+        let ports = reported(&mut inputs, |p| !p.is_empty()).await;
+        assert_eq!(ports["wlbo44"], [18080, 18081]);
+        // A port forward takes one of them.
+        config.send_replace(Target {
+            reserved: BTreeSet::from([18081]),
+            ..target
+        });
+        let ports = reported(&mut inputs, |p| !p.is_empty()).await;
+        assert_eq!(ports.get("wlbo44"), Some(&vec![18080]));
+        stop.send_replace(true);
+        task.await.unwrap();
     }
 }
