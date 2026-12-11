@@ -3,7 +3,9 @@
 //! peer that has not followed a change of the port yet still finds the site
 //! there. Each serves while the configuration keeps its address.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::path::Path;
 
 use tokio::task::JoinHandle;
 
@@ -16,6 +18,11 @@ impl Formers {
     /// Serves on at `addr` with `task`.
     pub fn push(&mut self, addr: SocketAddr, task: JoinHandle<()>) {
         self.0.push((addr, task));
+    }
+
+    /// Whether one serves at `addr`.
+    pub fn serves(&self, addr: SocketAddr) -> bool {
+        self.0.iter().any(|(at, _)| *at == addr)
     }
 
     /// Ends the tasks whose address `keep` does not keep, each before this
@@ -44,6 +51,28 @@ impl Drop for Formers {
             task.abort();
         }
     }
+}
+
+/// The former control ports a peer may still look for this site at, kept
+/// for the next start: a client that is off while the port changes, and
+/// while this daemon starts again (an update), finds the site there all the
+/// same. None where there is no file or it cannot be read.
+pub fn load(path: &Path) -> BTreeSet<u16> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Keeps them in `path` (removes the file where there are none).
+pub fn save(path: &Path, ports: &BTreeSet<u16>) -> anyhow::Result<()> {
+    if ports.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    crate::files::write_atomic(path, &serde_json::to_string(ports)?)
 }
 
 #[cfg(test)]

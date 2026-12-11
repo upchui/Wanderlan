@@ -45,6 +45,19 @@ Hardenings from a security audit, and fixes.
   new control port, the site also answers there at once after the move,
   and no longer only after up to ten seconds.
 
+### Clients behind NAT
+
+- A client behind NAT finds its server again where that took back a change
+  of its control port (the change was not confirmed, or the server went
+  down before it was). The client had heard of the new port at once, and
+  asked there only: its tunnel stayed down until the server moved there
+  again or the client was started anew. While its server does not answer,
+  a client now also asks at the port of its own configuration.
+- A client that was off, or without internet, while its server moved its
+  control port finds it as well where the tunnels of the server need the
+  old port, so that nothing answers there any more, and where the server
+  was updated or started again meanwhile.
+
 ### Sync and changes
 
 - A site that crashed while it wrote a change made there (or took an edit

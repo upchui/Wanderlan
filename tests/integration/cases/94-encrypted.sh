@@ -327,6 +327,44 @@ check "site3 has the old control port for the VXLAN inside WireGuard" \
   x site3 "ip -d link show \$(tun natc1) | grep -q 'dstport 51821 '"
 default94
 
+begin "Encryption: the boxes behind the NAT find site3 again after a move they did not hear of"
+
+# site3's daemon dies before the change of its control port is confirmed:
+# it starts again with the old one, and nothing at the new one, which the
+# boxes were told, could tell them.
+check "site3 moves its control port to 51818, not confirmed yet" \
+  x site3 "wanderlan settings control-port 51818"
+for c in natc1 natc2; do
+  wait_for 30 "$c: site3 is at control port 51818 now" \
+    eval "enc_peer $c site3 .wireguard.endpoint | grep -q ':51820\$'"
+done
+x site3 'kill -9 "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid'
+check "site3's daemon starts again" x site3 "wl-daemon start"
+wait_for 30 "site3's daemon is back at 51821" \
+  x site3 "ss -Hlun | grep -q '10\.100\.11\.10:51821 '"
+moved94 51821
+
+# natc1 is off while site3 moves: to where its tunnels need the old control
+# port, so nothing answers there any more.
+check "natc1's daemon stops" x natc1 "wl-daemon stop"
+check "site3 moves its control port to 51818" x site3 "wanderlan settings control-port 51818 --confirm"
+check "natc1's daemon starts again" x natc1 "wl-daemon start"
+moved94 51818
+
+# And back, to where the old one is free: site3 answers there as long as
+# natc1 is off, over a start of its own daemon too.
+check "natc1's daemon stops" x natc1 "wl-daemon stop"
+check "site3 takes the default ports again" x site3 "wanderlan settings control-port default --confirm"
+wait_eq 30 "natc2 sends to site3's WireGuard port at 51823" "10.100.11.10:51823" \
+  enc_peer natc2 site3 .wireguard.endpoint
+check "site3's daemon starts anew" x site3 "wl-daemon restart"
+wait_for 30 "site3's daemon answers at both ports" \
+  x site3 "ss -Hlun | grep -q '10\.100\.11\.10:51821 ' && ss -Hlun | grep -q '10\.100\.11\.10:51818 '"
+check "natc1's daemon starts again" x natc1 "wl-daemon start"
+moved94 51821
+wait_for 60 "site3's daemon closes the old port once every box has followed" \
+  x site3 "! ss -Hlun | grep -q '10\.100\.11\.10:51818 '"
+
 begin "Encryption: plain VXLAN from outside does not get to the inner port"
 
 # The router sends VXLAN to site3 as natc1 would inside WireGuard, but in

@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::config::{
     Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT,
-    SHAPE_MIN, Shape, TunnelMode,
+    SHAPE_MIN, Shape, TunnelMode, control_ports_needing,
 };
 use crate::forwarding;
 use crate::identity::{KEY_LEN, PeerIdentity, SiteId, WgSecret};
@@ -583,6 +583,23 @@ impl Runtime {
         self.peer_ports
             .get(&peer)
             .map_or_else(|| network.control_port_of(peer), |p| p.0)
+    }
+
+    /// The other control ports where `peer`, the server of this site, may be
+    /// while it does not answer at [`Self::control_port_of`]: it never
+    /// contacts a client first, so a client that did not hear of a move
+    /// looks for it. The one of its entry (it took back a change of its
+    /// ports that it had told this site), and those from which a site needs
+    /// the port this site knows for its tunnels (moved there, it closed that
+    /// one at once).
+    pub fn control_ports_elsewhere(&self, network: &Network, peer: SiteId) -> BTreeSet<u16> {
+        let at = self.control_port_of(network, peer);
+        let listed = network.control_port_of(peer);
+        [at, listed]
+            .into_iter()
+            .flat_map(|port| std::iter::once(port).chain(control_ports_needing(port)))
+            .filter(|port| *port != at)
+            .collect()
     }
 
     /// The tunnel port of `peer`: the one it uses now, else its entry.
@@ -2080,6 +2097,39 @@ mod tests {
         let d = derive(&cfg, &runtime);
         let other = d.tunnels.iter().find(|t| t.peer_name == "haus3").unwrap();
         assert_eq!(other.remote.map(|r| r.port()), Some(53001));
+    }
+
+    /// Where a client looks for a silent server: at the ports of its entry
+    /// where it told other ones last, and where a site is that needs the
+    /// port it was at for its tunnels.
+    #[test]
+    fn a_silent_server_is_looked_for_where_it_may_be() {
+        let mut cfg = config("heim");
+        let buero = cfg.network.named("buero").next().unwrap().id;
+        let elsewhere = |cfg: &Config, told: Option<(u16, u16)>| {
+            let mut runtime = Runtime::default();
+            runtime.peer_ports.extend(told.map(|ports| (buero, ports)));
+            runtime
+                .control_ports_elsewhere(&cfg.network, buero)
+                .into_iter()
+                .collect::<Vec<u16>>()
+        };
+        assert_eq!(
+            elsewhere(&cfg, None),
+            [51815, 51816, 51817, 51818, 51819, 51820]
+        );
+        assert_eq!(
+            elsewhere(&cfg, Some((52821, 52822))),
+            [
+                51815, 51816, 51817, 51818, 51819, 51820, 51821, 52815, 52816, 52817, 52818, 52819,
+                52820
+            ]
+        );
+        // Never where it is asked already.
+        let near = elsewhere(&cfg, Some((51818, 51819)));
+        assert!(near.contains(&51821) && !near.contains(&51818), "{near:?}");
+        cfg.network.site_mut(buero).unwrap().ports.control = Some(53821);
+        assert_eq!(elsewhere(&cfg, None).last(), Some(&53820));
     }
 
     #[test]

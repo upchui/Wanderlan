@@ -436,9 +436,17 @@ its control traffic in the clear …"). A request counts only if it is
 newer than every one of the same run of the peer before it (nonce and
 sequence number), so a copy sent again changes nothing; after a change of
 the control port the old socket answers on and sends the peer a request
-with the new ports, until every neighbour uses them. Where the site needs
-the old port for its tunnels now, it tells the clients the new ports from
-there and closes it at once.
+with the new ports, until every neighbour uses them (over a restart of
+the daemon too: a neighbour that is off finds the site there when it comes
+back). Where the site needs the old port for its tunnels now, it tells the
+clients the new ports from there and closes it at once. A server never
+contacts a client first, so a client looks for a server that did not
+answer two probes in a row: it also asks (with every probe for a minute,
+then with every sixth) at the control port of the server's entry in its
+own network, where a server is that took a change back, and at the ports
+(up to six below) from which a site needs the one it was at for its
+tunnels, where a server is that moved while the client was off. Where the
+server is, it answers with a request of its own, with the ports it uses.
 
 ## Synchronisation
 

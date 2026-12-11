@@ -212,17 +212,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("wl-taken-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let paths = Paths::new(dir.join("etc"), dir.join("state"));
-            let sys = LinuxSystem::connect().unwrap();
-            let shared = Shared {
-                host: Host::new(sys.clone(), vec![api::DEFAULT_NETWORK.into()]),
-                sys,
-                rates: Rates::default(),
-                vlan_rates: VlanRates::default(),
-                history: SharedHistory::default(),
-                reconcile_interval: 30,
-                pacer: crate::pacer::spawn(Err("a test".into()), None),
-                relay: None,
-            };
+            let shared = Shared::for_tests();
             let a = paths.create_identity().unwrap().id();
             let b = Identity::from_secret([2; 32]);
             let this = Self {

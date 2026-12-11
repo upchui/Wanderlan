@@ -1142,6 +1142,19 @@ pub fn ports_for(control: u16, tunnel: u16) -> impl Iterator<Item = (PortUse, u1
     .chain(lanes)
 }
 
+/// The control ports whose site needs `port` for something else of its own,
+/// with the tunnel port that goes with each: a site that moved its control
+/// port from `port` to one of them no longer listens at `port`.
+pub fn control_ports_needing(port: u16) -> impl Iterator<Item = u16> {
+    // Its ports go up from its control port, one per use (but for the last
+    // control ports of all).
+    let span = u16::from(crate::lanes::LANES_MAX) + 3;
+    (port.saturating_sub(span).max(1)..=port.saturating_add(span)).filter(move |control| {
+        *control != port
+            && ports_for(*control, tunnel_port_for(*control)).any(|(_, needed)| needed == port)
+    })
+}
+
 /// The VLANs of a site with a local breakout, by VLAN ID in the network.
 pub type Breakouts = BTreeMap<u16, Breakout>;
 
@@ -2115,6 +2128,17 @@ mod tests {
             .find(|n| id(n) == site)
             .unwrap_or("?")
             .to_string()
+    }
+
+    #[test]
+    fn a_site_needs_the_ports_above_its_control_port() {
+        let needing = |port| control_ports_needing(port).collect::<Vec<u16>>();
+        assert_eq!(needing(51821), [51815, 51816, 51817, 51818, 51819, 51820]);
+        // (At the ends of the range: no port 0, and the last control ports
+        // of all have the tunnel port below them.)
+        assert_eq!(needing(2), [1]);
+        assert!(needing(1).is_empty());
+        assert_eq!(needing(65533).last(), Some(&65534));
     }
 
     #[test]

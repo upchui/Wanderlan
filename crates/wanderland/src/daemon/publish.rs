@@ -260,6 +260,17 @@ impl Controller {
                 })
                 .collect()
         });
+        // A client looks for its server elsewhere where that is silent.
+        let elsewhere = self
+            .config
+            .as_ref()
+            .and_then(|cfg| {
+                let server = cfg.self_site()?.uplink?;
+                let ports = self.runtime.control_ports_elsewhere(&cfg.network, server);
+                Some((server, ports))
+            })
+            .into_iter()
+            .collect();
         self.probe_config.send_replace(ProbeConfig {
             other_ports: self.host.ports_of_others(&self.network),
             bind,
@@ -271,6 +282,7 @@ impl Controller {
             }),
             peers: probe_peers,
             homes: homes.clone(),
+            elsewhere,
             responders: responders.clone(),
             generation: self.generation,
             mtu_interval,
@@ -436,11 +448,35 @@ impl Controller {
                 old.port()
             ));
         }
+        // Those of the run before this one: a client that was off all along
+        // looks for this site there.
+        if let Some(before) = self.former_before.take() {
+            let at = |port| (SocketAddr::new(new.ip(), port), Instant::now());
+            self.former_binds.extend(before.iter().copied().map(at));
+            self.former_kept = before;
+        }
         // Never on a port this site needs now (an address change keeps the
         // port): its tunnels do not come up where the daemon listens.
         self.former_binds
             .retain(|(a, _)| !needed.contains(&a.port()));
         self.last_bind = Some(new);
+        self.keep_former();
+    }
+
+    /// Keeps the former control ports for the next start.
+    fn keep_former(&mut self) {
+        let now: BTreeSet<u16> = self.former_binds.iter().map(|(a, _)| a.port()).collect();
+        if now == self.former_kept {
+            return;
+        }
+        let path = self.paths.former();
+        match crate::former::save(&path, &now) {
+            Ok(()) => self.former_kept = now,
+            Err(e) => self.error_once(format!(
+                "Cannot keep the former control ports for the next start in {}: {e:#}",
+                path.display()
+            )),
+        }
     }
 
     /// The direct peers this site knows only by their name, with what each
@@ -523,6 +559,133 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The files of a site a with a neighbour b, and its daemon.
+    struct TestBox {
+        dir: std::path::PathBuf,
+        paths: Paths,
+        shared: Shared,
+        a: SiteId,
+        b: SiteId,
+    }
+
+    impl Drop for TestBox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl TestBox {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("wl-publish-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let paths = Paths::new(dir.join("etc"), dir.join("state"));
+            Self {
+                dir,
+                shared: Shared::for_tests(),
+                a: paths.create_identity().unwrap().id(),
+                b: Identity::from_secret([2; 32]).id(),
+                paths,
+            }
+        }
+
+        /// The configuration with a's control port at `port`, a server, or
+        /// (`client`) a client of b.
+        fn config(&self, port: u16, client: bool) -> Config {
+            let (a, b) = (self.a, self.b);
+            let server = if client {
+                format!("server = \"{b}\"\n")
+            } else {
+                String::new()
+            };
+            let network = format!(
+                "[network]\nvlans = \"10\"\nrevision = 5\n\n[site.a]\nid = \"{a}\"\naddress = \"192.0.2.1\"\ncontrol_port = {port}\n{server}\n[site.b]\nid = \"{b}\"\naddress = \"192.0.2.2\"\n"
+            );
+            match config::load(&network, "self = \"a\"\ntrunk = \"eth1\"\n").map(|o| o.loaded) {
+                Ok(Loaded::Configured(cfg)) => cfg,
+                other => panic!("not a configuration: {other:?}"),
+            }
+        }
+
+        /// The daemon starts with `cfg`.
+        fn start(&self, cfg: &Config) -> Controller {
+            self.paths.write_files(cfg).unwrap();
+            let (mut ctl, ..) = Controller::new(
+                api::DEFAULT_NETWORK.into(),
+                topology::DEFAULT_TAG,
+                self.paths.clone(),
+                &self.shared,
+            );
+            ctl.startup();
+            ctl
+        }
+    }
+
+    /// The former control ports of the probes.
+    fn former(ctl: &Controller) -> Vec<u16> {
+        let config = ctl.probe_config.borrow();
+        config.former.iter().map(SocketAddr::port).collect()
+    }
+
+    /// The old control port answers until every neighbour uses the new one,
+    /// over a start of the daemon too: a client that is off meanwhile finds
+    /// the site there.
+    #[tokio::test]
+    async fn a_former_control_port_answers_over_a_start() {
+        let this = TestBox::new("former");
+        let mut ctl = this.start(&this.config(51821, false));
+        assert!(former(&ctl).is_empty());
+        ctl.set_config(Some(this.config(51841, false)));
+        assert_eq!(former(&ctl), [51821]);
+        drop(ctl);
+        let mut ctl = this.start(&this.config(51841, false));
+        assert_eq!(former(&ctl), [51821]);
+
+        // b has followed: it closes, and the next start leaves it so.
+        ctl.probes
+            .write()
+            .unwrap()
+            .entry(this.b)
+            .or_default()
+            .requested_at = Some(std::time::Instant::now());
+        ctl.retire_former_binds();
+        assert!(former(&ctl).is_empty());
+        drop(ctl);
+        let mut ctl = this.start(&this.config(51841, false));
+        assert!(former(&ctl).is_empty());
+
+        // A port the site needs now is never kept (moved back before the
+        // start, or near it).
+        ctl.set_config(Some(this.config(51821, false)));
+        assert_eq!(former(&ctl), [51841]);
+        drop(ctl);
+        for port in [51841, 51840] {
+            let ctl = this.start(&this.config(port, false));
+            assert!(former(&ctl).is_empty(), "{port}");
+            drop(ctl);
+            crate::former::save(&this.paths.former(), &[51841].into()).unwrap();
+        }
+    }
+
+    /// A client asks its silent server at the other ports where it may be:
+    /// those of its entry too, once it said it uses others. No other site
+    /// does.
+    #[tokio::test]
+    async fn a_client_knows_where_else_its_server_may_be() {
+        let this = TestBox::new("elsewhere");
+        let ctl = this.start(&this.config(51821, false));
+        assert!(ctl.probe_config.borrow().elsewhere.is_empty());
+        drop(ctl);
+        let mut ctl = this.start(&this.config(51821, true));
+        let elsewhere = |ctl: &Controller| ctl.probe_config.borrow().elsewhere.clone();
+        let near = elsewhere(&ctl);
+        assert!(near[&this.b].contains(&51818), "{near:?}");
+        assert!(!near[&this.b].contains(&51821), "{near:?}");
+        ctl.runtime.peer_ports.insert(this.b, (52821, 52822));
+        ctl.publish();
+        assert!(elsewhere(&ctl)[&this.b].contains(&51821));
+    }
 
     #[test]
     fn the_views_kept_are_those_made_anew() {

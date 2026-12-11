@@ -754,6 +754,11 @@ struct Controller {
     former_binds: Vec<(SocketAddr, Instant)>,
     /// The address the probes and the sync were given last.
     last_bind: Option<SocketAddr>,
+    /// The former control ports kept by the run before this one, until the
+    /// probes first get an address (see [`crate::former`]).
+    former_before: Option<BTreeSet<u16>>,
+    /// Those kept for the next start.
+    former_kept: BTreeSet<u16>,
     /// What the box measures in its tunnels: fed with those of this
     /// network.
     pacer: crate::pacer::Pacer,
@@ -797,6 +802,24 @@ struct Shared {
     pacer: crate::pacer::Pacer,
     /// The lane relay, where it runs.
     relay: Option<crate::relay::Relay>,
+}
+
+#[cfg(test)]
+impl Shared {
+    /// A box for the tests, with the default network.
+    fn for_tests() -> Self {
+        let sys = LinuxSystem::connect().unwrap();
+        Self {
+            host: Host::new(sys.clone(), vec![api::DEFAULT_NETWORK.into()]),
+            sys,
+            rates: Rates::default(),
+            vlan_rates: VlanRates::default(),
+            history: SharedHistory::default(),
+            reconcile_interval: 30,
+            pacer: crate::pacer::spawn(Err("a test".into()), None),
+            relay: None,
+        }
+    }
 }
 
 /// Runs the daemon until SIGTERM or SIGINT.
@@ -1173,6 +1196,8 @@ impl Controller {
             has_ports: true,
             direct_before: Some(crate::direct::load(&paths.direct())),
             direct_kept: crate::direct::Direct::default(),
+            former_before: Some(crate::former::load(&paths.former())),
+            former_kept: BTreeSet::new(),
             paths,
             events,
             confirmed: None,

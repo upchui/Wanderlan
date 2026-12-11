@@ -282,6 +282,7 @@ impl Controller {
         self.endpoint_seen.clear();
         // Nothing that ran before the start applies any more.
         self.direct_before = None;
+        self.former_before = None;
         if let Ok(mut fdb) = self.fdb_cache.lock() {
             *fdb = None;
         }

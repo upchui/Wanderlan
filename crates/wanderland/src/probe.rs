@@ -76,7 +76,9 @@
 //! still sends there (a client behind NAT, which is never contacted first)
 //! learns the new ports; a hello there gets its answer too. An old port this
 //! site needs itself closes at once: the clients it knows hear the new ports
-//! from there a last time.
+//! from there a last time. A client whose server is silent also asks it at
+//! the other ports where it may be (see [`ProbeConfig::elsewhere`]): it took
+//! a change back that it had told, or moved while the client was off.
 //!
 //! What a request says counts only if it is newer than every request of the
 //! peer before it (see [`Fresh`]): a copy of an old one, sent again by
@@ -200,8 +202,9 @@ impl Eq for Me {}
 pub struct ProbeConfig {
     /// Local address and port to bind.
     pub bind: Option<SocketAddr>,
-    /// Former addresses of this daemon (another control port before): they
-    /// keep answering until every peer probes the new one.
+    /// Former addresses of this site (another control port before, in this
+    /// run of the daemon or an earlier one): they keep answering until
+    /// every peer probes the new one.
     pub former: Vec<SocketAddr>,
     /// This site's ports, in every request. The kernel takes the tunnel
     /// port (and the one above, the source of a tunnel through NAT) when a
@@ -237,6 +240,10 @@ pub struct ProbeConfig {
     /// key, maybe behind NAT): probed only where their authenticated probes
     /// come from, once that place answered a challenge.
     pub passive: BTreeSet<SiteId>,
+    /// Further control ports where a peer may be, asked while it does not
+    /// answer at its own: the server of a client
+    /// ([`wanderlan_core::desired::Runtime::control_ports_elsewhere`]).
+    pub elsewhere: BTreeMap<SiteId, BTreeSet<u16>>,
     /// The VNIs and tunnel ports of the passive peers: where their test
     /// frames go.
     pub tests: BTreeMap<SiteId, (u32, u16)>,
@@ -903,6 +910,7 @@ async fn run(
                 break;
             }
             retire_formers(&mut formers, &current).await;
+            reopen_formers(&mut formers, &current, &config, &nonce_now, &former_seq).await;
             sync_probers(&mut prober, &current, &shared, &table, &events);
             // Every few seconds also without a change: a task that ended is
             // started again (the receiver with a new socket).
@@ -979,30 +987,109 @@ const LAST_WORDS: usize = 3;
 /// first, what they send there gets no answer from now on, and they would
 /// not find this site again.
 async fn tell_clients(shared: &Shared, config: &ProbeConfig) {
-    let Some(me) = &config.me else { return };
     let clients: Vec<(SiteId, SocketAddr)> = shared
         .endpoints
         .lock()
         .map(|e| e.iter().map(|(client, at)| (*client, *at)).collect())
         .unwrap_or_default();
     for (client, at) in clients {
-        let Some(keys) = config.keys.get(&client) else {
-            continue;
-        };
         for _ in 0..LAST_WORDS {
-            let ask = own_request(
-                shared.seq.fetch_add(1, Ordering::Relaxed),
-                config.own_flags(client),
-                config.announce_of(client),
-                &me.0,
-                shared.nonce,
-                config.ports,
-            );
-            if let Some(packet) = request_packet(&ask, RTT_SIZE, &keys.keys)
-                && let Err(e) = shared.socket.send_to(&packet, at).await
-            {
-                debug!("cannot tell {at} the new ports: {e}");
+            send_request(shared, config, client, at, 0).await;
+        }
+    }
+}
+
+/// Sends `peer` a request with what `config` says, and `flags`, to `at`.
+/// Nothing waits for the answer.
+async fn send_request(
+    shared: &Shared,
+    config: &ProbeConfig,
+    peer: SiteId,
+    at: SocketAddr,
+    flags: u8,
+) {
+    let (Some(me), Some(keys)) = (&config.me, config.keys.get(&peer)) else {
+        return;
+    };
+    let ask = own_request(
+        shared.seq.fetch_add(1, Ordering::Relaxed),
+        flags | config.own_flags(peer),
+        config.announce_of(peer),
+        &me.0,
+        shared.nonce,
+        config.ports,
+    );
+    if let Some(packet) = request_packet(&ask, RTT_SIZE, &keys.keys)
+        && let Err(e) = shared.socket.send_to(&packet, at).await
+    {
+        debug!("cannot send a request to {at}: {e}");
+    }
+}
+
+/// Lost probes in a row after which a client also asks its server at the
+/// other ports where it may be ([`ProbeConfig::elsewhere`]): one alone may
+/// be a lost packet.
+const ELSEWHERE_AFTER: u32 = 2;
+/// Up to this many it asks there with every probe (a minute), then with
+/// one in [`ELSEWHERE_STEP`]: a server that is off may stay so for long.
+const ELSEWHERE_OFTEN: u32 = 12;
+/// See [`ELSEWHERE_OFTEN`].
+const ELSEWHERE_STEP: u32 = 6;
+
+/// Whether a client asks its server elsewhere too after `lost` lost probes
+/// in a row.
+fn asks_elsewhere(lost: u32) -> bool {
+    lost >= ELSEWHERE_AFTER && (lost <= ELSEWHERE_OFTEN || lost.is_multiple_of(ELSEWHERE_STEP))
+}
+
+/// Asks `peer` (the server of this site) at the other ports of `ip` where
+/// it may be. What it answers there counts for nothing, but where it is, a
+/// request of a client brings one of its own, with the ports it uses now
+/// (see [`receive`], [`answer_former`]): this site follows them.
+async fn ask_elsewhere(shared: &Shared, peer: SiteId, ip: IpAddr, flags: u8) {
+    let config = {
+        let config = shared.config.borrow();
+        if !config.elsewhere.contains_key(&peer) {
+            return;
+        }
+        config.clone()
+    };
+    for port in config.elsewhere.get(&peer).into_iter().flatten() {
+        send_request(shared, &config, peer, SocketAddr::new(ip, *port), flags).await;
+    }
+}
+
+/// Answers on at the former control ports this site had before this daemon
+/// started: a client that was off finds it there. (Those of this run never
+/// closed.)
+async fn reopen_formers(
+    formers: &mut Formers,
+    current: &ProbeConfig,
+    config: &watch::Receiver<ProbeConfig>,
+    nonce: &watch::Sender<wire::Nonce>,
+    seq: &Arc<AtomicU32>,
+) {
+    let port = current.bind.map(|b| b.port());
+    for addr in current.former.iter().copied() {
+        if formers.serves(addr) || Some(addr.port()) == port {
+            continue;
+        }
+        match bind_socket(addr).await {
+            Ok(socket) => {
+                info!(
+                    "Answering at the former control port {addr} again until every peer uses the new one"
+                );
+                formers.push(
+                    addr,
+                    tokio::spawn(answer_former(
+                        Arc::new(socket),
+                        config.clone(),
+                        nonce.subscribe(),
+                        seq.clone(),
+                    )),
+                );
             }
+            Err(e) => debug!("cannot answer at the former control port {addr}: {e:#}"),
         }
     }
 }
@@ -2290,6 +2377,9 @@ async fn probe_peer(
         let flags = test.as_ref().map_or(0, UplinkTest::flags);
         let rtt = outcome.rtt();
         lost_in_row = if rtt.is_some() { 0 } else { lost_in_row + 1 };
+        if asks_elsewhere(lost_in_row) {
+            ask_elsewhere(&shared, name, target.ip(), flags).await;
+        }
         // A client that does not answer at its last mapping any more is
         // probed again only once it came back (a new verified request).
         if passive && lost_in_row >= LOST_LIMIT {
@@ -3266,6 +3356,131 @@ mod tests {
             }
         }
         assert_eq!(told, Some(old), "told from where the client still sends to");
+        service.abort();
+    }
+
+    /// A client that does not hear its server any more at the control port
+    /// it was told last (the server took the change back before it listened
+    /// there, or moved while the client was off) asks it elsewhere, and
+    /// follows it to the ports it uses there.
+    #[tokio::test]
+    async fn a_client_finds_a_server_that_moved_back() {
+        let server = Arc::new(Identity::from_secret([1; 32]));
+        let client = Arc::new(Identity::from_secret([2; 32]));
+        let free = [(); 3].map(|()| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let [at, told, own] = free.map(|socket| socket.local_addr().unwrap());
+        let ports = wire::Ports {
+            control: at.port(),
+            tunnel: 4789,
+        };
+        let (_tx, rx) = watch::channel(ProbeConfig {
+            bind: Some(at),
+            ports: Some(ports),
+            peers: [(client.id(), SocketAddr::from(([192, 0, 2, 1], 0)))].into(),
+            passive: [client.id()].into(),
+            me: Some(Me(server.clone())),
+            keys: [(client.id(), keys_to(&server, client.id()))].into(),
+            ..ProbeConfig::default()
+        });
+        let (events, _events) = mpsc::channel(16);
+        let (_asker, asks) = asker();
+        let there = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        let (_tx2, rx) = watch::channel(ProbeConfig {
+            bind: Some(own),
+            peers: [(server.id(), told)].into(),
+            elsewhere: [(server.id(), [at.port()].into())].into(),
+            me: Some(Me(client.clone())),
+            keys: [(server.id(), keys_to(&client, server.id()))].into(),
+            ..ProbeConfig::default()
+        });
+        let (events, mut heard) = mpsc::channel(16);
+        let (_asker2, asks) = asker();
+        let here = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        let found = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match heard.recv().await {
+                    Some(ProbeEvent::Ports { peer, ports }) => break (peer, ports),
+                    Some(_) => {}
+                    None => panic!("the probes ended"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(found.expect("not found"), (server.id(), ports));
+        here.abort();
+        there.abort();
+    }
+
+    #[test]
+    fn a_client_asks_elsewhere_often_at_first() {
+        let asked: Vec<u32> = (0..=30).filter(|lost| asks_elsewhere(*lost)).collect();
+        assert_eq!(asked, [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 18, 24, 30]);
+    }
+
+    /// The former control port of a run before this one (the server of a
+    /// client that is off started again): it answers there, and sends the
+    /// client the ports in effect.
+    #[tokio::test]
+    async fn a_former_control_port_answers_again_after_a_start() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Identity::from_secret([2; 32]);
+        let keys = b.pair(&a.id()).unwrap();
+        let free = [(); 2].map(|()| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let [bind, former] = free.map(|socket| socket.local_addr().unwrap());
+        let ports = wire::Ports {
+            control: bind.port(),
+            tunnel: 4789,
+        };
+        let mut config = ProbeConfig {
+            bind: Some(bind),
+            former: vec![former],
+            ports: Some(ports),
+            peers: [(OTHER, SocketAddr::from(([192, 0, 2, 1], 0)))].into(),
+            passive: [OTHER].into(),
+            me: Some(Me(a.clone())),
+            keys: [(OTHER, keys_to(&a, b.id()))].into(),
+            ..ProbeConfig::default()
+        };
+        let (tx, rx) = watch::channel(config.clone());
+        let (events, _events) = mpsc::channel(16);
+        let (_asker, asks) = asker();
+        let service = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let none = wire::Announce::default();
+        let ask = own_request(1, 0, none, &b, [7; wire::NONCE_LEN], None);
+        let ask = request_packet(&ask, RTT_SIZE, &keys).unwrap();
+        let mut buf = vec![0u8; 2048];
+        let mut told = None;
+        for _ in 0..50 {
+            // (Nothing listens there yet.)
+            let _ = client.send_to(&ask, former).await;
+            let wait = Duration::from_millis(100);
+            while let Ok(Ok((n, from))) =
+                tokio::time::timeout(wait, client.recv_from(&mut buf)).await
+            {
+                assert_eq!(from, former);
+                if let Some(wire::Probe::Request(_)) = wire::decode(&buf[..n]) {
+                    told = wire::open_request(&buf[..n], &keys).unwrap().ports;
+                }
+            }
+            if told.is_some() {
+                break;
+            }
+        }
+        assert_eq!(told, Some(ports));
+        // Every peer has moved: it closes.
+        config.former.clear();
+        tx.send_replace(config);
+        let closed = async || {
+            for _ in 0..50 {
+                if std::net::UdpSocket::bind(former).is_ok() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        assert!(closed().await);
         service.abort();
     }
 
