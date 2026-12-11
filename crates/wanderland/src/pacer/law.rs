@@ -111,6 +111,10 @@ use super::estimate::Class;
 /// A GSO/GRO unit fq releases whole (bytes).
 const GSO_MAX: f64 = 65536.0;
 const INF: f64 = f64::INFINITY;
+/// How long the law keeps the ticks of a probe (s): a probe that grows W is
+/// over sooner, while STARTUP and a seed last until the first loss, on a
+/// tunnel that carries little for weeks.
+const PTICKS_KEEP: f64 = 60.0;
 
 /// The constants of the law (those of `law3.Params`).
 #[derive(Debug, Clone, PartialEq)]
@@ -742,8 +746,9 @@ pub struct Law {
     lost: bool,
     bg_blocks: VecDeque<(f64, f64, f64)>,
     bg_cur: [f64; 2],
-    /// (t, L, F_pk) of the ticks since the last change of the generation.
-    pticks: Vec<(f64, u64, f64)>,
+    /// (t, L, F_pk) of the ticks since the last change of the generation,
+    /// the last [`PTICKS_KEEP`] of them.
+    pticks: VecDeque<(f64, u64, f64)>,
     /// UP: its rates, the window and the rate when it began, the most in
     /// flight, its retransmissions (all, less D-SACKs) and segments.
     up_r: Vec<f64>,
@@ -994,7 +999,7 @@ impl Law {
             lost: false,
             bg_blocks: VecDeque::new(),
             bg_cur: [0.0; 2],
-            pticks: Vec::new(),
+            pticks: VecDeque::new(),
             up_r: Vec::new(),
             up_w0: 0.0,
             up_r0: 0.0,
@@ -1782,7 +1787,7 @@ impl Law {
     /// that tick (before the probe's first: the in flight it began from).
     /// Infinite where no run holds them.
     fn episode_f(&self) -> f64 {
-        let Some(&(t_end, _, _)) = self.pticks.last() else {
+        let Some(&(t_end, _, _)) = self.pticks.back() else {
             return INF;
         };
         let mut acc = 0.0;
@@ -2232,7 +2237,14 @@ impl Law {
         // The phases.
         let phase = self.phase;
         if phase.probes() {
-            self.pticks.push((t, l, f_pk));
+            self.pticks.push_back((t, l, f_pk));
+            while self
+                .pticks
+                .front()
+                .is_some_and(|(at, _, _)| *at <= t - PTICKS_KEEP)
+            {
+                self.pticks.pop_front();
+            }
         }
         match phase {
             Phase::Measure => {}

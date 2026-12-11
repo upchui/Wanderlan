@@ -1812,6 +1812,55 @@ fn a_near_idle_tunnel_sets_no_edge_from_what_it_sends_again() {
     assert_eq!(law.seed(), None);
 }
 
+/// A STARTUP without a loss has no end: for 10 min of it the law keeps the
+/// ticks of the last minute alone, and the edge of the loss that ends it is
+/// half the highest in flight of the box's bbr in that minute, not of the
+/// transfer before (at 5 x as much in flight).
+#[test]
+fn a_startup_without_an_end_keeps_the_ticks_of_its_last_minute() {
+    let start = Start {
+        mss: MSS,
+        budget: 0.01,
+        probe_rtt: Some(0.027),
+        ..Start::default()
+    };
+    let mut law = Law::new(Params::default(), start, Rng::new(1));
+    let tick = |k: u32, f: f64, lost: u64| TickIn {
+        t: f64::from(k) / 10.0,
+        dt: 0.1,
+        delivered: 1000.0 * MSS,
+        inflight: f,
+        inflight_pk: f,
+        inflight_now: f,
+        rtt_sum: 0.027,
+        rtt_cnt: 1,
+        rtt_min: 0.027,
+        sent_segs: 1000,
+        retrans_ctl: lost,
+        retrans_all: lost,
+        n_bulk: 1,
+        free: true,
+        stay: true,
+        ..TickIn::default()
+    };
+    for k in 1..=10 {
+        law.tick(&tick(k, 500.0 * MSS, 0));
+    }
+    for k in 11..=6000 {
+        let o = law.tick(&tick(k, 100.0 * MSS, 0));
+        assert_eq!(o.phase, Phase::Startup, "{:?}", o.events);
+    }
+    assert!(
+        (599..=601).contains(&law.pticks.len()),
+        "{}",
+        law.pticks.len()
+    );
+    let o = law.tick(&tick(6001, 100.0 * MSS, 50));
+    assert_eq!(o.phase, Phase::Down, "{:?}", o.events);
+    let w_hi = o.w_hi.expect("an edge");
+    assert!((40.0 * MSS..=50.0 * MSS).contains(&w_hi), "{w_hi}");
+}
+
 /// The box's own bbr found the edge of the line, its transfer ended, and
 /// the tunnel (in no LAN) carries what a near-idle box sends for 10 min:
 /// the edge and the window stay, and no probe starts. law3's loss over the
