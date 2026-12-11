@@ -117,8 +117,9 @@ impl Draft {
 
     /// Moves the edits of the draft onto `running`, which changed while the
     /// draft was edited (a sync, another session): per network setting,
-    /// site, mapping and tunnel limit, what the draft changed wins, the rest
-    /// is what runs now. Returns what both changed (the draft's edit wins).
+    /// site, mapping, tunnel limit and encrypted pair of servers, what the
+    /// draft changed wins, the rest is what runs now. Returns what both
+    /// changed (the draft's edit wins).
     pub fn rebase_onto(&mut self, running: &Running) -> Vec<String> {
         let (Some(base), Some(now)) = (self.base.as_deref().cloned(), running.network.clone())
         else {
@@ -127,23 +128,34 @@ impl Draft {
         };
         let mine = &self.network;
         let mut both = Vec::new();
-        let mut merged = now.clone();
         macro_rules! setting {
             ($field:ident, $label:expr) => {
-                if mine.$field != base.$field {
+                if mine.$field == base.$field {
+                    now.$field.clone()
+                } else {
                     if now.$field != base.$field && now.$field != mine.$field {
                         both.push($label.to_string());
                     }
-                    merged.$field = mine.$field.clone();
+                    mine.$field.clone()
                 }
             };
         }
-        setting!(vlans, "the VLANs of the network");
-        setting!(control_port, "the control port");
-        setting!(tunnel_port, "the tunnel port");
-        setting!(mtu_probe_interval, "the path MTU check");
-        setting!(commit_timeout, "the commit timeout");
-        setting!(mss, "the TCP MSS");
+        // (Every field by its name: a new one does not build until it is
+        // merged.)
+        let mut merged = Network {
+            revision: now.revision,
+            vlans: setting!(vlans, "the VLANs of the network"),
+            control_port: setting!(control_port, "the control port"),
+            tunnel_port: setting!(tunnel_port, "the tunnel port"),
+            mtu_probe_interval: setting!(mtu_probe_interval, "the path MTU check"),
+            commit_timeout: setting!(commit_timeout, "the commit timeout"),
+            mss: setting!(mss, "the TCP MSS"),
+            // Merged below, entry by entry.
+            sites: now.sites.clone(),
+            maps: now.maps.clone(),
+            tunnels: now.tunnels.clone(),
+            encrypted: now.encrypted.clone(),
+        };
         merged.sites = now
             .sites
             .iter()
@@ -196,42 +208,57 @@ impl Draft {
                 merged.set_tunnel_limit(a, b, Some(t.vlans.clone()));
             }
         }
-        merged.revision = now.revision;
+        merged
+            .encrypted
+            .retain(|p| !(base.encrypted.contains(p) && !mine.encrypted.contains(p)));
+        for pair in &mine.encrypted {
+            // (Not of a site removed elsewhere.)
+            if !base.encrypted.contains(pair)
+                && !merged.encrypted.contains(pair)
+                && pair.iter().all(|id| merged.site(*id).is_some())
+            {
+                merged.encrypted.push(*pair);
+            }
+        }
         self.network = merged;
         // local.toml the same way, setting by setting.
         if let Some(base_local) = self.base_local.as_deref().cloned() {
             let mine = self.local.clone();
-            let mut local = running.local.clone();
             macro_rules! local_setting {
                 ($field:ident) => {
-                    if mine.$field != base_local.$field {
-                        local.$field = mine.$field.clone();
+                    if mine.$field == base_local.$field {
+                        running.local.$field.clone()
+                    } else {
+                        mine.$field.clone()
                     }
                 };
             }
-            local_setting!(self_id);
-            local_setting!(trunk);
-            local_setting!(tunnel_trunks);
-            local_setting!(tunnel_modes);
-            local_setting!(loss_budgets);
-            local_setting!(relay_queues);
-            local_setting!(lanes);
-            local_setting!(tunnel_addresses);
-            local_setting!(commit_timeout);
-            local_setting!(mtu_probe_interval);
-            local_setting!(mss);
-            local_setting!(rps_transport);
-            local_setting!(rps_trunk);
-            local_setting!(rps_tunnel);
-            local_setting!(skip_conntrack);
-            local_setting!(fragments);
-            local_setting!(shape);
-            local_setting!(breakout_fastpath);
-            local_setting!(tcp_congestion);
-            local_setting!(storm);
-            local_setting!(storm_vlans);
-            local_setting!(priority);
-            self.local = local;
+            self.local = Local {
+                // (Applied at once, never kept in the draft.)
+                bridge: running.local.bridge.clone(),
+                self_id: local_setting!(self_id),
+                trunk: local_setting!(trunk),
+                tunnel_trunks: local_setting!(tunnel_trunks),
+                tunnel_modes: local_setting!(tunnel_modes),
+                loss_budgets: local_setting!(loss_budgets),
+                relay_queues: local_setting!(relay_queues),
+                lanes: local_setting!(lanes),
+                tunnel_addresses: local_setting!(tunnel_addresses),
+                commit_timeout: local_setting!(commit_timeout),
+                mtu_probe_interval: local_setting!(mtu_probe_interval),
+                mss: local_setting!(mss),
+                rps_transport: local_setting!(rps_transport),
+                rps_trunk: local_setting!(rps_trunk),
+                rps_tunnel: local_setting!(rps_tunnel),
+                skip_conntrack: local_setting!(skip_conntrack),
+                fragments: local_setting!(fragments),
+                shape: local_setting!(shape),
+                breakout_fastpath: local_setting!(breakout_fastpath),
+                tcp_congestion: local_setting!(tcp_congestion),
+                storm: local_setting!(storm),
+                storm_vlans: local_setting!(storm_vlans),
+                priority: local_setting!(priority),
+            };
         }
         self.rebase(running);
         both
@@ -875,6 +902,48 @@ mod tests {
             draft.local.commit_timeout,
             Some(std::time::Duration::from_secs(120))
         );
+    }
+
+    #[test]
+    fn the_encrypted_pairs_of_a_draft_move_onto_what_runs_now() {
+        let mut running = Running::parse(&fixtures::config_texts()).unwrap();
+        let encrypt = |n: &mut Network, a: &str, b: &str, on: bool| {
+            n.set_tunnel_encrypted(id(a), id(b), on);
+        };
+        let net = running.network.as_mut().unwrap();
+        encrypt(net, "hq", "office", true);
+        encrypt(net, "hq", "lab", true);
+        encrypt(net, "hq", "cabin", true);
+        // Here: hq - home on, hq - office off, cabin removed.
+        let mut draft = Draft::from_running(&running).unwrap();
+        encrypt(&mut draft.network, "hq", "home", true);
+        encrypt(&mut draft.network, "hq", "office", false);
+        draft.network.remove_sites(&[id("cabin")]);
+        // Elsewhere: office - home on.
+        let mut newer = running.clone();
+        newer.revision = 8;
+        encrypt(newer.network.as_mut().unwrap(), "office", "home", true);
+        draft.rebase_onto(&newer);
+        let n = &draft.network;
+        let on = |a: &str, b: &str| n.tunnel_encrypted(id(a), id(b));
+        assert!(on("hq", "home"), "switched on here");
+        assert!(!on("hq", "office"), "switched off here");
+        assert!(on("hq", "lab"), "as it runs");
+        assert!(on("office", "home"), "switched on elsewhere");
+        assert_eq!(n.encrypted.len(), 3, "none of the removed cabin");
+        assert_eq!(draft.errors(), 0, "{:?}", draft.diagnostics);
+
+        // A pair of a site that is removed elsewhere goes with it.
+        let mut draft = Draft::from_running(&running).unwrap();
+        encrypt(&mut draft.network, "hq", "home", true);
+        let mut newer = running.clone();
+        newer.revision = 8;
+        newer.network.as_mut().unwrap().remove_sites(&[id("home")]);
+        draft.rebase_onto(&newer);
+        assert!(same_network(
+            &draft.network,
+            newer.network.as_ref().unwrap()
+        ));
     }
 
     #[test]
