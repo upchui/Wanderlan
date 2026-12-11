@@ -58,8 +58,9 @@ check "site2 knows site5 by its new identity" \
   test "$(jqs site2 '.sites[] | select(.name == "site5") | .id')" = "${new_id:0:8}"
 wait_for 30 "site5 is a client of site2: its only tunnel leads there" \
   x site5 "[ \"\$(br-ports br0 tunnels)\" = site2 ]"
-check "site1 and site3 have no tunnel to site5" \
-  x site1 "[ -z \"\$(tun site5)\" ]" && x site3 "[ -z \"\$(tun site5)\" ]"
+for s in site1 site3; do
+  check "$s has no tunnel to site5" x "$s" "[ -z \"\$(tun site5)\" ]"
+done
 check "the client port at site2 is not isolated, the server ports are" \
   x site2 "bridge -d link show dev \$(tun site5) | grep -q 'isolated off' && bridge -d link show dev \$(tun site1) | grep -q 'isolated on'"
 check "site5 got the rules of the invitation (untagged is VLAN 20)" \
