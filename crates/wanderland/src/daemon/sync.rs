@@ -194,6 +194,10 @@ pub(super) struct SyncState {
     /// The fingerprint of the confirmed network if it holds a change made
     /// here (or put together here) that others may not have.
     pub(super) own_change: Option<String>,
+    /// Another site got that network (see [`Controller::peer_has`]), or
+    /// whether one did is not known (a start after a version that did not
+    /// keep it): only then a newer network may be made from it.
+    pub(super) own_shared: bool,
     /// Where the next change applied comes from (set by a takeover).
     pub(super) next_lineage: Option<Lineage>,
     /// Clients with a key that announce another network than their view and
@@ -219,6 +223,34 @@ pub(super) struct SyncState {
 }
 
 impl SyncState {
+    /// The confirmed network is the one with the fingerprint `fp` now:
+    /// whether it holds a change made here (or put together here) that
+    /// others may not have.
+    pub(super) fn set_own(&mut self, fp: &str, own: Own) {
+        self.own_change = (own != Own::Nothing).then(|| fp.to_string());
+        self.own_shared = own == Own::Shared;
+    }
+
+    /// Another site has the network with the fingerprint `fp`: true if that
+    /// is news of the change made here.
+    fn shared(&mut self, fp: &str) -> bool {
+        let news = !self.own_shared && self.own_change.as_deref() == Some(fp);
+        self.own_shared |= news;
+        news
+    }
+
+    /// Whether the confirmed network, with the fingerprint `fp`, holds a
+    /// change made here that others may not have.
+    pub(super) fn own(&self, fp: &str) -> Own {
+        if self.own_change.as_deref() != Some(fp) {
+            Own::Nothing
+        } else if self.own_shared {
+            Own::Shared
+        } else {
+            Own::Unshared
+        }
+    }
+
     /// Nothing known yet (the start, a reset): a push may go at once (`now`).
     pub(super) fn new(now: Instant) -> Self {
         Self {
@@ -242,6 +274,7 @@ impl SyncState {
             ancestry: Ancestry::default(),
             ancestry_kept: None,
             own_change: None,
+            own_shared: false,
             next_lineage: None,
             silent_clients: BTreeMap::new(),
             push_retry_at: now,
@@ -260,9 +293,9 @@ impl SyncState {
 pub(super) struct Kept {
     /// What it was made from.
     pub(super) ancestry: Ancestry,
-    /// It holds a change made here that others may not have
-    /// ([`SyncState::own_change`]).
-    pub(super) own: bool,
+    /// Whether it holds a change made here that others may not have
+    /// ([`SyncState::own`]).
+    pub(super) own: Own,
     /// It holds a change the uplink has not taken over yet
     /// ([`SyncState::own_change_up`], [`SyncState::relayed`]).
     pub(super) unsent: bool,
@@ -270,6 +303,9 @@ pub(super) struct Kept {
 
 impl Kept {
     const OWN: &str = "own";
+    /// Kept rather than that another site has it: an older version kept
+    /// neither, and what it kept is not known then.
+    const UNSHARED: &str = "unshared";
     const UNSENT: &str = "unsent";
 
     /// The line for the network with the fingerprint `fp`: the words after
@@ -279,7 +315,8 @@ impl Kept {
         let words = [
             (true, fp),
             (!ancestry.is_empty(), ancestry.as_str()),
-            (self.own, Self::OWN),
+            (self.own != Own::Nothing, Self::OWN),
+            (self.own == Own::Unshared, Self::UNSHARED),
             (self.unsent, Self::UNSENT),
         ];
         let words: Vec<&str> = words.iter().filter(|w| w.0).map(|w| w.1).collect();
@@ -296,17 +333,63 @@ impl Kept {
         let words: Vec<&str> = words.collect();
         Self {
             ancestry: Ancestry::parse(&words.join(" ")),
-            own: words.contains(&Self::OWN),
+            own: match (words.contains(&Self::OWN), words.contains(&Self::UNSHARED)) {
+                (false, _) => Own::Nothing,
+                (true, true) => Own::Unshared,
+                (true, false) => Own::Shared,
+            },
             unsent: words.contains(&Self::UNSENT),
         }
     }
 }
 
 impl Controller {
+    /// A peer has the network with the fingerprint `fp` (it announces it, or
+    /// fetches it from here): where that holds a change made here, the
+    /// change is not only here any more, and a newer network may be made
+    /// from it (see [`Own`]). Kept for the next start.
+    pub(super) fn peer_has(&mut self, fp: &str) {
+        if self.sync.shared(fp) {
+            self.keep_ancestry();
+        }
+    }
+
+    /// A peer fetches the network `text` from here (a client its view,
+    /// which is another network).
+    pub(super) fn fetched_from_here(&mut self, text: &str) {
+        // Read only where it tells something.
+        if self.sync.own_shared || self.sync.own_change.is_none() {
+            return;
+        }
+        if let Some(network) = config::parse_network(text).ok().and_then(|p| p.network) {
+            self.peer_has(&config::fingerprint(&network));
+        }
+    }
+
+    /// Notes whether a peer announces the change made here.
+    fn note_announced(&mut self) {
+        if self.sync.own_shared || self.sync.own_change.is_none() {
+            return;
+        }
+        let announced: Vec<String> = self.probes.read().map_or_else(
+            |_| Vec::new(),
+            |t| {
+                t.values()
+                    .filter_map(|p| p.announce)
+                    .map(|a| fingerprint_hex(&a.fingerprint))
+                    .collect()
+            },
+        );
+        for fp in announced {
+            self.peer_has(&fp);
+        }
+    }
+
     /// Fetches a newer network from a peer, if one announces it: from a server
     /// or the uplink (replacing the own network), otherwise the changes of a
     /// client (merged into the own network).
     pub(super) fn maybe_sync(&mut self) {
+        self.note_announced();
         if self.pending.is_some() || self.fetching || self.reload_wanted {
             return;
         }
@@ -1099,8 +1182,8 @@ impl Controller {
         if self.has_uplink() {
             return Ok(None);
         }
-        let own =
-            self.sync.own_change.as_deref() == Some(config::fingerprint(&ours.network).as_str());
+        let ours_fp = config::fingerprint(&ours.network);
+        let own = self.sync.own(&ours_fp);
         // Where both changed a unit, the newer signature wins.
         let ours_wins = |unit: &wanderlan_core::signed::Unit| {
             self.signing
@@ -1118,6 +1201,9 @@ impl Controller {
             merge3::Replace::Take => Ok(None),
             merge3::Replace::Loses => Err(if ancestry.is_empty() {
                 "it does not tell what it was made from".to_string()
+            } else if ancestry.holds(&ours_fp, &self.sync.ancestry) {
+                "it says it was made from this change, which no other site got from here"
+                    .to_string()
             } else {
                 "where both started from is not known here (any more)".to_string()
             }),
@@ -1747,7 +1833,13 @@ mod tests {
     #[test]
     fn what_is_kept_of_the_sync_is_read_back() {
         let (fp, other) = ("ab".repeat(32), "cd".repeat(32));
-        for (own, unsent) in [(false, false), (true, false), (true, true)] {
+        for (own, unsent) in [
+            (Own::Nothing, false),
+            (Own::Shared, false),
+            (Own::Unshared, false),
+            (Own::Shared, true),
+            (Own::Unshared, true),
+        ] {
             for ancestry in [Ancestry::default(), Ancestry::new(3).child(&other, 4)] {
                 let kept = Kept {
                     ancestry,
@@ -1762,7 +1854,37 @@ mod tests {
         // As an older version kept it.
         let older = Kept::parse(&format!("{fp} @4 {other}:3\n"), &fp);
         assert_eq!(older.ancestry, Ancestry::new(3).child(&other, 4));
-        assert!(!older.own && !older.unsent);
+        assert_eq!((older.own, older.unsent), (Own::Nothing, false));
+        // Nor whether another site had it: not known, so not that none has.
+        let older = Kept::parse(&format!("{fp} @4 {other}:3 own unsent\n"), &fp);
+        assert_eq!((older.own, older.unsent), (Own::Shared, true));
+    }
+
+    /// A change made here is only here until a peer has exactly the network
+    /// that holds it; the next one is so anew.
+    #[test]
+    fn a_change_made_here_is_unshared_until_a_peer_has_it() {
+        let (fp, other) = ("ab".repeat(32), "cd".repeat(32));
+        let mut sync = SyncState::new(Instant::now());
+        assert_eq!(sync.own(&fp), Own::Nothing);
+        sync.set_own(&fp, Own::Unshared);
+        assert_eq!(sync.own(&fp), Own::Unshared);
+        assert_eq!(sync.own(&other), Own::Nothing);
+        // The network before it, or the view of a client.
+        assert!(!sync.shared(&other));
+        assert_eq!(sync.own(&fp), Own::Unshared);
+        assert!(sync.shared(&fp));
+        assert!(!sync.shared(&fp), "said once");
+        assert_eq!(sync.own(&fp), Own::Shared);
+        // Another change, also one back to the same content.
+        sync.set_own(&other, Own::Unshared);
+        assert_eq!(sync.own(&other), Own::Unshared);
+        sync.set_own(&fp, Own::Unshared);
+        assert_eq!(sync.own(&fp), Own::Unshared);
+        // Another site's network.
+        sync.set_own(&other, Own::Nothing);
+        assert!(!sync.shared(&fp));
+        assert_eq!(sync.own(&fp), Own::Nothing);
     }
 
     #[test]

@@ -782,6 +782,9 @@ where
     // pushes may be a client of this site in a network this site does not
     // have yet: the controller knows whether it fetches that one.
     let reply: String = if body.is_empty() {
+        // (A controller that is busy does not hold the answer up.)
+        let text = keyed.view.clone();
+        let _ = inputs.try_send(Input::SyncServed { text });
         keyed.view.to_string()
     } else {
         let text = String::from_utf8(body).context("the pushed network is not text")?;
@@ -1389,11 +1392,19 @@ mod tests {
         // as when it fetches the network of that server).
         let (inputs, mut rx) = mpsc::channel(1);
         let (pushed_tx, mut pushed) = mpsc::unbounded_channel();
+        // It hears what is fetched from here.
+        let (served_tx, mut served) = mpsc::unbounded_channel();
         let controller = tokio::spawn(async move {
             while let Some(input) = rx.recv().await {
-                if let Input::SyncPush { peer, reply, .. } = input {
-                    let _ = pushed_tx.send(peer);
-                    let _ = reply.send(PushAnswer::Busy);
+                match input {
+                    Input::SyncPush { peer, reply, .. } => {
+                        let _ = pushed_tx.send(peer);
+                        let _ = reply.send(PushAnswer::Busy);
+                    }
+                    Input::SyncServed { text } => {
+                        let _ = served_tx.send(text);
+                    }
+                    _ => {}
                 }
             }
         });
@@ -1408,6 +1419,7 @@ mod tests {
             fetch_sync(addr, None, &a, b.id(), &ab).await.unwrap(),
             "the network\n"
         );
+        assert_eq!(served.recv().await.as_deref(), Some("the network\n"));
         // Another box answers at b's address.
         let err = fetch_sync(addr, None, &a, c.id(), &a.pair(&c.id()).unwrap())
             .await
@@ -1437,6 +1449,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
+        // None of these got the network.
+        assert!(served.try_recv().is_err());
         // a does not know b's identity yet (its file names b by its name):
         // it takes the one b gives; b still knows only a.
         assert_eq!(

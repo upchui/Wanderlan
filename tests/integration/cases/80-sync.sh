@@ -166,10 +166,40 @@ check "and those of site4" x site1 "wanderlan site vlans site4 default --confirm
 wait_for 90 "site3 has the VLANs of the network for site4 again" eval '! entry_of site3 site4 | grep -q "^vlans ="'
 wait_eq 90 "site5 is back at VLANs 10-50" "10-19,20:pu,21-50" vlan_summary site5 trunk0
 
+begin "Sync: a change another server took over and built on is replaced without a word"
+
+# All have the last changes of site1 (else a change elsewhere is made at the
+# same time as one of them and put together: another revision).
+fp=$(jqs site1 .fingerprint)
+for s in site2 site3 site4 site5; do
+  wait_eq 60 "$s has the network of site1" "$fp" jqs "$s" .fingerprint
+done
+check "site1 sets the VLANs of the network" x site1 "wanderlan vlans 10-53 --confirm"
+fp=$(jqs site1 .fingerprint)
+for s in site2 site3 site4 site5; do
+  wait_eq 60 "$s has the network of site1" "$fp" jqs "$s" .fingerprint
+done
+shared() {
+  x "$1" "grep -q ' own' /var/lib/wanderlan/ancestry && ! grep -q ' unshared' /var/lib/wanderlan/ancestry"
+}
+wait_for 10 "site1 knows that others have its change" shared site1
+mark=$(daemon_log_lines site1)
+# (Files written by hand at several sites may have left one before.)
+kept_aside() { x site1 "ls /etc/wanderlan/network.toml.lost-* 2>/dev/null || true"; }
+aside=$(kept_aside)
+x site1 "wl-daemon restart"
+wait_for 60 "site1 has its peers again after a restart" \
+  x site1 "wanderlan status --json | jq -e '[.peers[].in_sync] | all'"
+check "and still knows it" shared site1
+check "site3 takes the change of site1 back" x site3 "wanderlan vlans 10-50 --confirm"
+wait_for 90 "site1 has the VLANs of site3" x site1 "grep -q '^vlans = \"10-50\"' /etc/wanderlan/network.toml"
+check "site1 kept nothing aside and put nothing together" \
+  eval '[ "$(kept_aside)" = "$aside" ] && ! daemon_log_since site1 "$mark" | grep -Eq "at the same time|replaces a change made here"'
+wait_eq 90 "site5 is back at VLANs 10-50" "10-19,20:pu,21-50" vlan_summary site5 trunk0
+
 begin "Sync: a server made a client while it was away fetches its view"
 
-# All have the last changes of site1 (else the change of site2 is made at
-# the same time as one of them and put together: another revision).
+# (As above.)
 fp=$(jqs site1 .fingerprint)
 for s in site2 site3 site4 site5; do
   wait_eq 60 "$s has the network of site1" "$fp" jqs "$s" .fingerprint

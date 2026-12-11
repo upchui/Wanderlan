@@ -216,8 +216,12 @@ fn a_newer_network_is_merged_only_where_both_changed() {
     theirs.revision = 8;
     theirs.mss = Some(1300);
     let theirs_anc = origin.child(&fp(&base), 8);
-    let Replace::Merged(m) = on_replace((&ours, &ours_anc), true, &history, (&theirs, &theirs_anc))
-    else {
+    let Replace::Merged(m) = on_replace(
+        (&ours, &ours_anc),
+        Own::Shared,
+        &history,
+        (&theirs, &theirs_anc),
+    ) else {
         panic!("not merged");
     };
     assert_eq!(m.network.revision, 9, "above both");
@@ -225,23 +229,78 @@ fn a_newer_network_is_merged_only_where_both_changed() {
     assert!(!m.network.site(real(3)).unwrap().online);
     // Not a change of this site, or theirs was made from ours: taken.
     let take = |own, anc: &Ancestry| on_replace((&ours, &ours_anc), own, &history, (&theirs, anc));
-    assert_eq!(take(false, &theirs_anc), Replace::Take);
-    assert_eq!(take(true, &ours_anc.child(&fp(&ours), 9)), Replace::Take);
+    assert_eq!(take(Own::Nothing, &theirs_anc), Replace::Take);
+    assert_eq!(
+        take(Own::Shared, &ours_anc.child(&fp(&ours), 9)),
+        Replace::Take
+    );
     // Where both started is not known: ours is lost.
-    assert_eq!(take(true, &Ancestry::default()), Replace::Loses);
+    assert_eq!(take(Own::Shared, &Ancestry::default()), Replace::Loses);
     let unknown = Ancestry::default().child(&"f".repeat(64), 1);
-    assert_eq!(take(true, &unknown), Replace::Loses);
+    assert_eq!(take(Own::Shared, &unknown), Replace::Loses);
     // Both changed the same and nothing else of ours is left: not taken
     // as if it held ours.
     let mut same = ours.clone();
     same.site_mut(real(3)).unwrap().online = true;
     same.site_mut(real(3)).unwrap().vlans = Some(vlans("10"));
-    let Replace::Conflicts(what) =
-        on_replace((&ours, &ours_anc), true, &history, (&same, &theirs_anc))
-    else {
+    let Replace::Conflicts(what) = on_replace(
+        (&ours, &ours_anc),
+        Own::Shared,
+        &history,
+        (&same, &theirs_anc),
+    ) else {
         panic!("the conflict is not told");
     };
     assert_eq!(what.len(), 1, "{what:?}");
+}
+
+/// A change made here that no other site has: a newer network that says it
+/// was made from it (the line of its ancestry proves nothing) is treated
+/// like any made meanwhile, and no change is lost unsaid.
+#[test]
+fn a_change_nobody_has_is_not_held_by_a_network_that_says_so() {
+    let base = base();
+    let mut history = Known::default();
+    history.remember(&fp(&base), &base);
+    let origin = Ancestry::new(7);
+    // Ours: b offline, made here from the base.
+    let mut ours = base.clone();
+    ours.revision = 8;
+    ours.site_mut(real(3)).unwrap().online = false;
+    let ours_anc = origin.child(&fp(&base), 8);
+    // Theirs lacks that, and says that it was made from ours.
+    let mut theirs = base.clone();
+    theirs.revision = 9;
+    theirs.mss = Some(1300);
+    let claim = ours_anc.child(&fp(&ours), 9);
+    let arrives = |own, theirs: &Network, anc: &Ancestry| {
+        on_replace((&ours, &ours_anc), own, &history, (theirs, anc))
+    };
+    // Another site got ours: theirs may well have taken it back.
+    assert_eq!(arrives(Own::Shared, &theirs, &claim), Replace::Take);
+    // None did: both changes.
+    let Replace::Merged(m) = arrives(Own::Unshared, &theirs, &claim) else {
+        panic!("the change made here is lost");
+    };
+    assert!(!m.network.site(real(3)).unwrap().online);
+    assert_eq!(m.network.mss, Some(1300));
+    // Nothing else named in common: lost, which the site is told.
+    let bare = Ancestry::parse(&format!("@9 {}:8", fp(&ours)));
+    assert!(bare.holds(&fp(&ours), &ours_anc));
+    assert_eq!(arrives(Own::Shared, &theirs, &bare), Replace::Take);
+    assert_eq!(arrives(Own::Unshared, &theirs, &bare), Replace::Loses);
+    // Theirs changed the same: told too.
+    let mut same = theirs.clone();
+    same.site_mut(real(3)).unwrap().vlans = Some(vlans("10"));
+    assert!(matches!(
+        arrives(Own::Unshared, &same, &claim),
+        Replace::Conflicts(_)
+    ));
+    // Theirs holds the change after all: nothing is lost, nothing said.
+    let mut holds = ours.clone();
+    holds.revision = 9;
+    holds.mss = Some(1300);
+    assert_eq!(arrives(Own::Unshared, &holds, &claim), Replace::Take);
 }
 
 /// A, B, A: a site added here and removed again, while another site that
@@ -280,7 +339,8 @@ fn a_b_a(anc_a: &Ancestry) {
     }
     there.remember(&fp(&c), &c);
     // Here C arrives: it does not hold the removal.
-    let Replace::Merged(m) = on_replace((&a_again, &anc_a_again), true, &here, (&c, &anc_c)) else {
+    let Replace::Merged(m) = on_replace((&a_again, &anc_a_again), Own::Shared, &here, (&c, &anc_c))
+    else {
         panic!("taken as if it held the removal");
     };
     assert!(m.network.site(real(9)).is_none(), "the removal stays");
@@ -290,7 +350,7 @@ fn a_b_a(anc_a: &Ancestry) {
     d.revision = 11;
     d.site_mut(real(1)).unwrap().vlans = Some(vlans("10,30"));
     let anc_d = anc_a_again.child(&fp(&a_again), 11);
-    let Replace::Merged(m) = on_replace((&c, &anc_c), true, &there, (&d, &anc_d)) else {
+    let Replace::Merged(m) = on_replace((&c, &anc_c), Own::Shared, &there, (&d, &anc_d)) else {
         panic!("not merged");
     };
     assert!(m.network.site(real(9)).is_none(), "not added again");

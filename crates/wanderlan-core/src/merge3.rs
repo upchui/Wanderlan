@@ -522,12 +522,27 @@ pub enum Replace {
     Loses,
 }
 
+/// Whether the confirmed network holds a change made at this site that
+/// others may not have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Own {
+    /// None: what another site has is taken.
+    #[default]
+    Nothing,
+    /// One that no other site has, as far as this one knows: no newer
+    /// network was made from it, whatever the ancestry of one says (it is
+    /// the word of the site it comes from).
+    Unshared,
+    /// One another site got (or where that is not known).
+    Shared,
+}
+
 /// Decides how `theirs` (with its ancestry) replaces `ours`: `own` tells
 /// whether ours holds a change made at this site that may not have reached
 /// others; `history` holds the networks confirmed here, the bases.
 pub fn on_replace(
     ours: (&Network, &Ancestry),
-    own: bool,
+    own: Own,
     history: &Known,
     theirs: (&Network, &Ancestry),
 ) -> Replace {
@@ -538,7 +553,7 @@ pub fn on_replace(
 /// ours is kept (see [`merge3_with`]).
 pub fn on_replace_with(
     ours: (&Network, &Ancestry),
-    own: bool,
+    own: Own,
     history: &Known,
     theirs: (&Network, &Ancestry),
     ours_wins: impl Fn(&Unit) -> bool,
@@ -546,7 +561,8 @@ pub fn on_replace_with(
     let ours_fp = crate::config::fingerprint(ours.0);
     // Made from ours itself: not from an earlier network with the same
     // content (A, B, A: theirs has the A before B, ours is the A after it).
-    if !own || theirs.1.holds(&ours_fp, ours.1) {
+    let from_ours = || own == Own::Shared && theirs.1.holds(&ours_fp, ours.1);
+    if own == Own::Nothing || from_ours() {
         return Replace::Take;
     }
     // The newest network both were made from (not one with its content

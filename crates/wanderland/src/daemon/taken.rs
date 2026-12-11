@@ -76,7 +76,7 @@ impl Controller {
         let fp = config::fingerprint(&cfg.network);
         let kept = Kept {
             ancestry,
-            own: own.as_ref() == Some(&fp),
+            own,
             unsent: self.sync.own_change_up || !self.sync.relayed.is_empty(),
         };
         let texts = |of: &BTreeSet<Unit>| of.iter().map(ToString::to_string).collect();
@@ -286,36 +286,40 @@ mod tests {
                 records.insert(Record::sign(&self.b, unit, 6, &new.network, &random));
             }
             let checked = records.iter().map(|r| r.unit).collect();
-            let fingerprint = config::fingerprint(&new.network);
-            ctl.pending = Some(Pending {
-                previous: ctl.config.clone(),
-                deadline: Instant::now(),
-                applied_at: std::time::Instant::now(),
+            let pending = Pending {
                 source: ChangeSource::Sync { peer: "b".into() },
                 peer: Some(self.b.id()),
-                files: None,
                 lineage: Some(Lineage {
-                    source: fingerprint.clone(),
+                    source: config::fingerprint(&new.network),
                     ancestry: Ancestry::new(5).child(&config::fingerprint(&old.network), 6),
                     own,
                 }),
-                fingerprint,
-                announced: None,
-                graced: Vec::new(),
                 records: Some(Incoming {
                     records,
                     checked: Some(checked),
                     upstream: true,
                     added: BTreeSet::new(),
                 }),
-                user: None,
-                join: None,
-            });
-            ctl.set_config(Some(new));
-            cut::after(Some(files));
-            let end = catch_unwind(AssertUnwindSafe(|| ctl.confirm(false).unwrap()));
-            cut::after(None);
-            end.is_err()
+                ..pending_here(&ctl, &new)
+            };
+            confirm_dies(&mut ctl, new, pending, files)
+        }
+
+        /// The daemon runs, confirms `now`, changed at this site, and dies
+        /// once it wrote `files` of its files. True if it did not get to
+        /// the end.
+        fn dies_here(&self, now: Config, files: usize) -> bool {
+            let mut ctl = self.start();
+            let pending = pending_here(&ctl, &now);
+            confirm_dies(&mut ctl, now, pending, files)
+        }
+
+        /// The daemon starts, finds that a peer has the network in effect,
+        /// and stops.
+        fn peer_has_it(&self) {
+            let mut ctl = self.start();
+            let fp = config::fingerprint(&ctl.confirmed.as_ref().unwrap().network);
+            ctl.peer_has(&fp);
         }
 
         /// `network.toml`.
@@ -336,6 +340,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A change to `now` at this site, not confirmed yet.
+    fn pending_here(ctl: &Controller, now: &Config) -> Pending {
+        Pending {
+            previous: ctl.config.clone(),
+            deadline: Instant::now(),
+            applied_at: std::time::Instant::now(),
+            source: ChangeSource::Local,
+            peer: None,
+            files: None,
+            lineage: None,
+            fingerprint: config::fingerprint(&now.network),
+            announced: None,
+            graced: Vec::new(),
+            records: None,
+            user: None,
+            join: None,
+        }
+    }
+
+    /// `ctl` confirms `now`, the change `pending`, and dies once it wrote
+    /// `files` of its files. True if it did not get to the end.
+    fn confirm_dies(ctl: &mut Controller, now: Config, pending: Pending, files: usize) -> bool {
+        ctl.pending = Some(pending);
+        ctl.set_config(Some(now));
+        cut::after(Some(files));
+        let end = catch_unwind(AssertUnwindSafe(|| ctl.confirm(false).unwrap()));
+        cut::after(None);
+        end.is_err()
+    }
+
+    /// Whether the network in effect holds a change of this site, and
+    /// whether others have it.
+    fn own(ctl: &Controller) -> Own {
+        let now = &ctl.confirmed.as_ref().unwrap().network;
+        ctl.sync.own(&config::fingerprint(now))
     }
 
     /// Runs `check` with the box after a crash at each step of the writing
@@ -385,7 +426,7 @@ mod tests {
             for start in 0..2 {
                 let ctl = site.start();
                 assert!(!ctl.sync.own_change_up, "step {step}, start {start}");
-                assert_eq!(ctl.sync.own_change, None, "step {step}, start {start}");
+                assert_eq!(own(&ctl), Own::Nothing, "step {step}, start {start}");
                 if new {
                     assert_taken(site, &ctl, step);
                     let before = config::fingerprint(&site.config(5, false).network);
@@ -422,12 +463,18 @@ mod tests {
     #[tokio::test]
     async fn a_change_of_this_site_in_it_is_not_lost_in_a_crash() {
         at_each_step("own", true, |site, step, new| {
-            let ctl = site.start();
-            assert!(ctl.sync.own_change_up, "step {step}");
+            // (And after another start.)
+            for start in 0..2 {
+                let ctl = site.start();
+                assert!(ctl.sync.own_change_up, "step {step}, start {start}");
+                if new {
+                    assert_taken(site, &ctl, step);
+                    assert_eq!(own(&ctl), Own::Unshared, "step {step}, start {start}");
+                }
+            }
             if new {
-                assert_taken(site, &ctl, step);
-                let fp = config::fingerprint(&site.config(6, true).network);
-                assert_eq!(ctl.sync.own_change, Some(fp), "step {step}");
+                site.peer_has_it();
+                assert_eq!(own(&site.start()), Own::Shared, "step {step}");
             }
         });
     }
@@ -444,8 +491,7 @@ mod tests {
             // Newer than what it was made from, which others have.
             assert_eq!(now.revision, if new { 7 } else { 6 }, "step {step}");
             assert!(ctl.sync.own_change_up, "step {step}");
-            let fp = config::fingerprint(&now);
-            assert_eq!(ctl.sync.own_change, Some(fp), "step {step}");
+            assert_eq!(own(&ctl), Own::Unshared, "step {step}");
             // Only the edit: c is still of b.
             let signed = ctl.signing.records.valid(&now, &Unit::Network);
             assert_eq!(signed.map(|r| r.signer), Some(site.a), "step {step}");
@@ -467,8 +513,48 @@ mod tests {
             let ctl = site.start();
             assert_eq!(ctl.confirmed, Some(site.config(5, false)), "step {step}");
             assert!(!ctl.sync.own_change_up, "step {step}");
-            assert_eq!(ctl.sync.own_change, None, "step {step}");
+            assert_eq!(own(&ctl), Own::Nothing, "step {step}");
         });
+    }
+
+    /// What others have of this site (or not yet) stays so in a crash while
+    /// another change is written: one of its own settings (the same network
+    /// goes on), or one that the sync brings.
+    #[tokio::test]
+    async fn what_others_have_of_this_site_stays_so_in_a_crash() {
+        for (shared, is) in [(false, Own::Unshared), (true, Own::Shared)] {
+            for sync in [false, true] {
+                for step in 0.. {
+                    let site = TestBox::new("shared");
+                    let (mut settings, new) = (site.config(5, false), site.config(6, true));
+                    settings.network.vlans = "10-12".parse().unwrap();
+                    assert!(!site.dies_here(settings.clone(), 99));
+                    if shared {
+                        site.peer_has_it();
+                    }
+                    assert_eq!(own(&site.start()), is);
+                    let died = if sync {
+                        site.dies(step, false)
+                    } else {
+                        settings.network.revision = 6;
+                        settings.local = new.local;
+                        site.dies_here(settings, step)
+                    };
+                    let taken = sync && site.text().contains("\"10\"");
+                    for start in 0..2 {
+                        assert_eq!(
+                            own(&site.start()),
+                            if taken { Own::Nothing } else { is },
+                            "sync {sync}, step {step}, start {start}"
+                        );
+                    }
+                    if !died {
+                        assert_eq!(taken, sync);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// A note that was left behind says nothing about another network that

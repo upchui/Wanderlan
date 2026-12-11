@@ -40,7 +40,7 @@ use wanderlan_core::desired::{self, Runtime};
 use wanderlan_core::identity::{Identity, Keyring, PeerIdentity, SiteId, WgSecret};
 use wanderlan_core::join::{JoinReply, JoinRequest};
 use wanderlan_core::loopguard::format_mac;
-use wanderlan_core::merge3::{Ancestry, Known};
+use wanderlan_core::merge3::{Ancestry, Known, Own};
 use wanderlan_core::mtu::wire;
 use wanderlan_core::reconcile::{self, Change};
 use wanderlan_core::sync::Version;
@@ -218,6 +218,11 @@ pub enum Input {
     JoinFailed {
         /// Source address of the connection.
         from: IpAddr,
+    },
+    /// A peer fetches the network of this site.
+    SyncServed {
+        /// What it gets.
+        text: Arc<str>,
     },
     /// A client pushed its network (it is never fetched from: it may be
     /// behind NAT).
@@ -1952,7 +1957,7 @@ impl Controller {
                 let fp = config::fingerprint(saved);
                 let kept = self.kept_ancestry(&fp);
                 self.sync.ancestry = kept.ancestry;
-                self.sync.own_change = kept.own.then_some(fp);
+                self.sync.set_own(&fp, kept.own);
                 self.sync.own_change_up = kept.unsent;
             }
             self.files_lineage(saved.as_ref(), &cfg.network, edit);
@@ -2049,10 +2054,11 @@ impl Controller {
             self.follow_lineage_from(before, now, None);
             self.sync.own_change_up = true;
         } else if before.as_deref() != Some(config::fingerprint(now).as_str()) {
+            let fp = config::fingerprint(now);
             self.sync.ancestry = Ancestry::default();
-            self.sync.own_change = None;
+            self.sync.set_own(&fp, Own::Nothing);
             self.sync.own_change_up = false;
-            self.sync.known.remember(&config::fingerprint(now), now);
+            self.sync.known.remember(&fp, now);
         }
     }
 
@@ -2069,7 +2075,7 @@ impl Controller {
         let fp = config::fingerprint(&cfg.network);
         let text = Kept {
             ancestry: self.sync.ancestry.clone(),
-            own: self.sync.own_change.as_ref() == Some(&fp),
+            own: self.sync.own(&fp),
             unsent: self.sync.own_change_up || !self.sync.relayed.is_empty(),
         }
         .render(&fp);
@@ -2140,35 +2146,42 @@ impl Controller {
         now: &Network,
         lineage: Option<Lineage>,
     ) {
-        (self.sync.ancestry, self.sync.own_change) = self.lineage_of(before, now, lineage);
-        self.sync.known.remember(&config::fingerprint(now), now);
+        let (ancestry, own) = self.lineage_of(before, now, lineage);
+        let fp = config::fingerprint(now);
+        self.sync.ancestry = ancestry;
+        self.sync.set_own(&fp, own);
+        self.sync.known.remember(&fp, now);
     }
 
-    /// What `now` is made from, and its fingerprint if it holds a change
-    /// made here (see [`Self::follow_lineage_from`]).
+    /// What `now` is made from, and whether it holds a change made here
+    /// (see [`Self::follow_lineage_from`]): one made just now no other site
+    /// has.
     fn lineage_of(
         &self,
         before: Option<String>,
         now: &Network,
         lineage: Option<Lineage>,
-    ) -> (Ancestry, Option<String>) {
+    ) -> (Ancestry, Own) {
         let now_fp = config::fingerprint(now);
         match lineage {
             // Taken over as it came.
-            Some(l) if l.source == now_fp => (l.ancestry, l.own.then_some(now_fp)),
+            Some(l) if l.source == now_fp && !l.own => (l.ancestry, Own::Nothing),
+            // Put together here.
+            Some(l) if l.source == now_fp => (l.ancestry, Own::Unshared),
             // Changed here on the way in (an identity claimed).
-            Some(l) => (l.ancestry.child(&l.source, now.revision), Some(now_fp)),
+            Some(l) => (l.ancestry.child(&l.source, now.revision), Own::Unshared),
             // (The same content, at most another revision: the same
-            // network, which keeps the revision it came about at.)
+            // network, which keeps the revision it came about at, and
+            // whether others have it.)
             None if before.as_deref() == Some(now_fp.as_str()) => {
-                (self.sync.ancestry.clone(), self.sync.own_change.clone())
+                (self.sync.ancestry.clone(), self.sync.own(&now_fp))
             }
             None => {
                 let ancestry = match before {
                     Some(before) => self.sync.ancestry.child(&before, now.revision),
                     None => Ancestry::new(now.revision),
                 };
-                (ancestry, Some(now_fp))
+                (ancestry, Own::Unshared)
             }
         }
     }
@@ -3137,9 +3150,12 @@ impl Controller {
                     self.peer_label(peer),
                     announce.revision
                 );
+                // (Its next one may have replaced it in the table already.)
+                self.peer_has(&fingerprint_hex(&announce.fingerprint));
                 self.maybe_sync();
             }
             Input::Fetched { peer, mode, result } => self.fetched(peer, mode, result).await,
+            Input::SyncServed { text } => self.fetched_from_here(&text),
             Input::SyncPush { peer, text, reply } => {
                 let answer = self.pushed_to_us(peer, text).await;
                 let _ = reply.send(answer);

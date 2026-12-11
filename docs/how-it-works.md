@@ -556,14 +556,17 @@ newer one's is kept (with the signatures: the newer signature), and the log
 names it. If nothing of the change made here is left then, or where both
 started is not known any more (e.g. many changes ago), the newer network
 applies and the change made here is kept in `network.toml.lost-<revision>`
-with a warning. A client sends its change to its server before it fetches a
-newer network (one the server does not take within 15 s is kept the same
-way if that network lacks it), and a change made on an older view is put
-onto the current one. A restart of the daemon changes none of this, nor
-does a crash while it writes a network of another site to its files: it
-noted that network and what came with it in its state directory
-(`taken.json`) before, the next start writes the rest, and the change
-stays one of the site it came from.
+with a warning. What a network was made from is the word of the site that
+sends it: as long as no other site has a change made here (none fetched it
+from here, none announces it), a newer network that says it was made from it
+counts as made at the same time. A client sends its change to its server
+before it fetches a newer network (one the server does not take within 15 s
+is kept the same way if that network lacks it), and a change made on an
+older view is put onto the current one. A restart of the daemon changes none
+of this, nor does a crash while it writes a network of another site to its
+files: it noted that network and what came with it in its state directory
+(`taken.json`) before, the next start writes the rest, and the change stays
+one of the site it came from.
 
 `systemctl reload wanderland` (SIGHUP) takes the files as confirmed, without
 a countdown and rollback. A file edited by hand with the revision it had gets
