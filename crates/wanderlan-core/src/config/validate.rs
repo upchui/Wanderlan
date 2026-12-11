@@ -1,13 +1,14 @@
 //! Semantic validation of a parsed configuration.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 use std::time::Duration;
 
 use super::diag::{ConfigFile, Diagnostic, FieldPath};
 use super::model::{Local, LocalVid, MAX_SITE_NAME_LEN, Network, RpsMode, Site};
 use super::vlan::NATIVE_VID;
 use crate::identity::SiteId;
-use crate::topology::TUNNEL_PREFIX;
+use crate::topology::{TUNNEL_PREFIX, Uplinks};
 
 /// Smallest accepted fixed MSS.
 pub const MSS_MIN: u16 = 536;
@@ -41,6 +42,37 @@ pub fn validate(network: &Network, local: Option<&Local>) -> Vec<Diagnostic> {
         v.local(network, local);
     }
     v.diags
+}
+
+/// The sites whose uplinks lead back to them: the names of the sites of
+/// that loop, in the order of the uplinks, and where in it the site is. Each
+/// site is looked at once, not once for every site below it: a peer may send
+/// a long chain of sites.
+fn loops(network: &Network, uplinks: &Uplinks) -> HashMap<SiteId, (Rc<[String]>, usize)> {
+    let mut out = HashMap::new();
+    // The site from which each was looked at first.
+    let mut seen: HashMap<SiteId, SiteId> = HashMap::new();
+    for start in network.sites.iter().map(|s| s.id) {
+        let mut way = Vec::new();
+        let mut next = Some(start);
+        while let Some(at) = next.filter(|at| !seen.contains_key(at)) {
+            seen.insert(at, start);
+            way.push(at);
+            next = uplinks.up(at);
+        }
+        // Back at a site of this way: from there on it is a loop.
+        let Some(back) = next.filter(|at| seen.get(at) == Some(&start)) else {
+            continue;
+        };
+        let Some(from) = way.iter().position(|at| *at == back) else {
+            continue;
+        };
+        let names: Rc<[String]> = way[from..].iter().map(|id| network.label(*id)).collect();
+        for (i, id) in way[from..].iter().enumerate() {
+            out.insert(*id, (names.clone(), i));
+        }
+    }
+    out
 }
 
 /// Whether `site` has a tunnel that is encrypted.
@@ -592,9 +624,12 @@ impl Validator {
     /// the project decisions). Each pair is reported once, at the site
     /// that comes later (a client: at the client).
     fn families(&mut self, network: &Network) {
-        let position = |id: SiteId| network.sites.iter().position(|s| s.id == id);
+        let mut position: HashMap<SiteId, usize> = HashMap::new();
+        for (i, site) in network.sites.iter().enumerate() {
+            position.entry(site.id).or_insert(i);
+        }
         for (a, b, _) in crate::topology::edges(network) {
-            let (Some(i), Some(j)) = (position(a), position(b)) else {
+            let (Some(&i), Some(&j)) = (position.get(&a), position.get(&b)) else {
                 continue;
             };
             let (first, second) = (&network.sites[i.min(j)], &network.sites[i.max(j)]);
@@ -624,6 +659,8 @@ impl Validator {
     /// Every uplink names another site, and following the uplinks always
     /// ends at a server (no loop).
     fn uplinks(&mut self, network: &Network) {
+        let uplinks = Uplinks::of(network);
+        let loops = loops(network, &uplinks);
         for (i, site) in network.sites.iter().enumerate() {
             let Some(up) = site.uplink else {
                 continue;
@@ -636,7 +673,7 @@ impl Validator {
                 );
                 continue;
             }
-            if network.site(up).is_none() {
+            if uplinks.get(up).is_none() {
                 self.error(
                     path,
                     format!(
@@ -647,27 +684,19 @@ impl Validator {
                 );
                 continue;
             }
-            // Follow the chain; a loop is reported at each of its sites.
-            let mut chain = vec![site.id];
-            let mut current = up;
-            loop {
-                if chain.contains(&current) {
-                    if chain.first() == Some(&current) {
-                        chain.push(current);
-                        let names: Vec<String> =
-                            chain.iter().map(|id| network.label(*id)).collect();
-                        self.error(
-                            path,
-                            format!("the servers form a loop: {}", names.join(" -> ")),
-                        );
-                    }
-                    break;
-                }
-                chain.push(current);
-                match network.site(current).and_then(|s| s.uplink) {
-                    Some(next) => current = next,
-                    None => break,
-                }
+            // A loop is reported at each of its sites, from that site on.
+            if let Some((names, at)) = loops.get(&site.id) {
+                let (before, after) = names.split_at(*at);
+                let names: Vec<&str> = after
+                    .iter()
+                    .chain(before)
+                    .chain(after.first())
+                    .map(String::as_str)
+                    .collect();
+                self.error(
+                    path,
+                    format!("the servers form a loop: {}", names.join(" -> ")),
+                );
             }
         }
         // A manager that is not a site any more is allowed (its sites are
@@ -690,7 +719,7 @@ impl Validator {
             // A direct tunnel whose limit leaves these VLANs out: that
             // limit is the fix.
             let fix = match network.tunnel_limit(a, b) {
-                Some(limit) if crate::topology::tunnel_vlans(network, a, b).is_some() => {
+                Some(limit) if crate::topology::tunnel_between(network, a, b).is_some() => {
                     format!(
                         "the limit of their direct tunnel ({limit}) leaves them out; add them to it or break the ring"
                     )
@@ -734,7 +763,7 @@ impl Validator {
                 continue;
             }
             seen.insert(&tunnel.sites, i);
-            if crate::topology::tunnel_vlans(network, a_id, b_id).is_none() {
+            if crate::topology::tunnel_between(network, a_id, b_id).is_none() {
                 self.warning(
                     path,
                     format!(
@@ -795,7 +824,7 @@ impl Validator {
                         network.label(client)
                     ),
                 );
-            } else if crate::topology::tunnel_vlans(network, a_id, b_id).is_none() {
+            } else if crate::topology::tunnel_between(network, a_id, b_id).is_none() {
                 self.warning(
                     path,
                     format!(
@@ -836,6 +865,7 @@ impl Validator {
         // Per site: local side -> map index, shared VID -> map index.
         let mut locals: BTreeMap<(SiteId, LocalVid), usize> = BTreeMap::new();
         let mut shareds: BTreeMap<(SiteId, u16), usize> = BTreeMap::new();
+        let mut own_vlans: HashMap<SiteId, super::vlan::VlanSet> = HashMap::new();
         for (i, map) in network.maps.iter().enumerate() {
             let id = map.site;
             let site = network.label(id);
@@ -938,9 +968,13 @@ impl Validator {
                     ),
                 );
             }
-            let own_vlans = network.site(id).map(|s| network.own_vlans(s));
             if let LocalVid::Vid(local) = map.local
-                && own_vlans.as_ref().is_some_and(|v| v.contains(local))
+                && network.site(id).is_some_and(|s| {
+                    own_vlans
+                        .entry(id)
+                        .or_insert_with(|| network.own_vlans(s))
+                        .contains(local)
+                })
             {
                 self.warning(
                     FieldPath::map_field(i, "local"),

@@ -6,6 +6,7 @@
 //! both and attaches line numbers to all diagnostics.
 
 mod diag;
+mod limits;
 mod model;
 mod raw;
 mod render;
@@ -14,9 +15,11 @@ mod validate;
 mod vlan;
 
 pub use diag::{ConfigFile, Diagnostic, FieldPath, LineIndex, Severity, SpanMap, has_errors};
+pub use limits::{Limits, MAX_ENTRIES, MAX_SITES};
 pub use model::*;
 pub use raw::{
-    ParsedLocal, ParsedNetwork, local_uses_names, parse_local, parse_network, parse_network_in,
+    ParsedLocal, ParsedNetwork, Unreadable, local_uses_names, parse_local, parse_network,
+    parse_network_in, parse_received,
 };
 pub use render::{fingerprint, local_fingerprint, render_local, render_network, unified_diff};
 pub use validate::{

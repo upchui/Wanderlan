@@ -30,6 +30,7 @@ use serde::Deserialize;
 use serde_spanned::Spanned;
 
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
+use super::limits::{Limits, forwards};
 use super::model::{
     Breakout, BreakoutCheck, Breakouts, Changes, CheckMode, CheckSilent, ConntrackSkip,
     DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT, DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward,
@@ -484,10 +485,59 @@ pub fn parse_network_in(
     text: &str,
     context: Option<&Network>,
 ) -> Result<ParsedNetwork, Vec<Diagnostic>> {
+    parse_any(text, context, None)
+}
+
+/// Why a network that another site sent cannot be taken.
+#[derive(Debug)]
+pub enum Unreadable {
+    /// It is larger than this site takes: why.
+    TooLarge(String),
+    /// Its errors.
+    Invalid(Vec<Diagnostic>),
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(why) => f.write_str(why),
+            Self::Invalid(diags) => {
+                f.write_str("it cannot be read: ")?;
+                diags.first().map_or(Ok(()), |d| d.fmt(f))
+            }
+        }
+    }
+}
+
+/// [`parse_network_in`] for a text another site sent: one larger than
+/// `limits` is refused before anything is done with it.
+pub fn parse_received(
+    text: &str,
+    context: Option<&Network>,
+    limits: Limits,
+) -> Result<ParsedNetwork, Unreadable> {
+    parse_any(text, context, Some(limits)).map_err(|diags| {
+        match diags.iter().find(|d| d.path == too_large()) {
+            Some(diag) => Unreadable::TooLarge(diag.message.clone()),
+            None => Unreadable::Invalid(diags),
+        }
+    })
+}
+
+/// Where an error says that a network is larger than the limits.
+fn too_large() -> FieldPath {
+    FieldPath::network("size")
+}
+
+fn parse_any(
+    text: &str,
+    context: Option<&Network>,
+    limits: Option<Limits>,
+) -> Result<ParsedNetwork, Vec<Diagnostic>> {
     if is_format_1(text) {
-        parse_network_1(text, context)
+        parse_network_1(text, context, limits)
     } else {
-        parse_network_2(text, context)
+        parse_network_2(text, context, limits)
     }
 }
 
@@ -536,8 +586,15 @@ fn link(
     tunnels: Vec<PendingTunnel>,
     pairs: Vec<PendingPair>,
     context: Option<&Network>,
+    limits: Option<Limits>,
     format_1: bool,
 ) -> Vec<(SiteId, SiteId)> {
+    // Too large: nothing more is done with it.
+    let entries = maps.len() + tunnels.len() + pairs.len() + forwards(network);
+    if let Some(Err(why)) = limits.map(|l| l.check_counts(network.sites.len(), entries)) {
+        lw.error(too_large(), why);
+        return Vec::new();
+    }
     // Sites without an identity are known by their name alone.
     for (i, site) in network.sites.iter().enumerate() {
         if site.has_identity() {
@@ -700,6 +757,7 @@ fn is_format_1(text: &str) -> bool {
 fn parse_network_1(
     text: &str,
     context: Option<&Network>,
+    limits: Option<Limits>,
 ) -> Result<ParsedNetwork, Vec<Diagnostic>> {
     let mut lw = Lowering::new(ConfigFile::Network, text);
     let raw: RawNetworkFile = match toml::from_str(text) {
@@ -767,6 +825,7 @@ fn parse_network_1(
         tunnels,
         Vec::new(),
         context,
+        limits,
         true,
     );
 
@@ -786,6 +845,7 @@ fn parse_network_1(
 fn parse_network_2(
     text: &str,
     context: Option<&Network>,
+    limits: Option<Limits>,
 ) -> Result<ParsedNetwork, Vec<Diagnostic>> {
     let mut lw = Lowering::new(ConfigFile::Network, text);
     let raw: RawNetworkFile2 = match toml::from_str(text) {
@@ -982,6 +1042,7 @@ fn parse_network_2(
         tunnels,
         pairs,
         context,
+        limits,
         false,
     );
 

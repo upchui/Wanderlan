@@ -802,6 +802,48 @@ fn uplinks_must_lead_to_a_server() {
 }
 
 #[test]
+fn a_loop_of_servers_is_named_at_each_of_its_sites() {
+    let site = |name: &str, server: &str, last: u8| {
+        format!("[site.{name}]\naddress = \"10.0.0.{last}\"\nserver = \"{server}\"\n")
+    };
+    // Two loops; "x" hangs off the first one, "y" off "x".
+    let network = [
+        "[network]\nvlans = \"10-20\"\n[site.hq]\naddress = \"10.0.0.1\"\n".to_string(),
+        site("y", "x", 2),
+        site("x", "a", 3),
+        site("a", "b", 4),
+        site("b", "c", 5),
+        site("c", "a", 6),
+        site("d", "e", 7),
+        site("e", "d", 8),
+        site("z", "hq", 9),
+    ]
+    .concat();
+    let network = parse_network(&network).unwrap().network.unwrap();
+    let loops: Vec<(String, String)> = crate::config::validate(&network, None)
+        .into_iter()
+        .filter(Diagnostic::is_error)
+        .map(|e| (e.path.to_string(), e.message))
+        .collect();
+    let a_loop = |i: usize, names: &str| {
+        (
+            crate::config::FieldPath::site_field(i, "uplink").to_string(),
+            format!("the servers form a loop: {names}"),
+        )
+    };
+    assert_eq!(
+        loops,
+        [
+            a_loop(3, "a -> b -> c -> a"),
+            a_loop(4, "b -> c -> a -> b"),
+            a_loop(5, "c -> a -> b -> c"),
+            a_loop(6, "d -> e -> d"),
+            a_loop(7, "e -> d -> e"),
+        ]
+    );
+}
+
+#[test]
 fn a_tunnel_can_have_its_own_trunk() {
     let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\ntrunk = \"ens20\"\n";
     let outcome = load(EXAMPLE_NETWORK, local).expect("valid");

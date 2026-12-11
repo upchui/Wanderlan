@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::SiteRules;
 use crate::config::{
-    LocalVid, MAX_SITE_NAME_LEN, Network, Site, VlanMap, VlanSet, has_errors, next_revision,
-    site_name_error, validate,
+    Limits, LocalVid, MAX_SITE_NAME_LEN, Network, Site, VlanMap, VlanSet, has_errors,
+    next_revision, site_name_error, validate,
 };
 use crate::identity::SiteId;
 
@@ -447,6 +447,10 @@ pub fn add_site(
             shared: t.shared,
         });
     }
+    // The other sites would not take it.
+    Limits::for_site_with(Some(network))
+        .check(&new)
+        .map_err(JoinError::Invalid)?;
     let diags = validate(&new, None);
     if has_errors(&diags) {
         let first = diags
@@ -804,6 +808,28 @@ mod tests {
         assert!(!site2.online, "new sites start offline");
         assert_eq!(site2.uplink, Some(site1()), "a client of the inviting site");
         assert!(a.changed);
+    }
+
+    #[test]
+    fn a_network_does_not_grow_past_what_the_sites_take() {
+        let mut full = network();
+        for i in 0..crate::config::MAX_SITES as u32 - 2 {
+            let address = Ipv4Addr::from_bits(Ipv4Addr::new(172, 16, 0, 1).to_bits() + i);
+            full.sites.push(Site {
+                uplink: Some(site1()),
+                ..Site::new(&format!("s{i}"), address)
+            });
+        }
+        let last = join(&full, site1(), "site2", false, NEW, &none()).unwrap();
+        assert_eq!(last.network.sites.len(), crate::config::MAX_SITES);
+        let more = Ipv4Addr::new(10, 0, 9, 9);
+        let refused = join(&last.network, site1(), "site3", false, more, &none());
+        assert!(
+            matches!(&refused, Err(JoinError::Invalid(e)) if e.contains("1001 sites")),
+            "{refused:?}"
+        );
+        // A box that is in it already joins again.
+        assert!(join(&last.network, site1(), "site2", false, NEW, &none()).is_ok());
     }
 
     #[test]

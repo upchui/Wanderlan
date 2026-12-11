@@ -52,6 +52,20 @@ own (a private IPv4 address on the uplink).
   then, which the daemon kept open: the change was rolled back every
   time. Four to six below, a lane of the tunnels stayed out.
 
+### Networks with very many sites
+
+- A client could crash the daemon of its server, or keep it busy for
+  minutes, with a network that has very many sites in one chain. However
+  the sites hang off each other, the checks of a network now need no more
+  stack, and the largest one that is taken over is checked in a fraction
+  of a second.
+- A network that comes from another site may have at most 1000 sites, and
+  at most 10,000 VLAN mappings, tunnel limits, encrypted tunnels and port
+  forwards together. A larger one is refused before anything is done with
+  it, and the log says so; a join or a change that would make the network
+  larger is refused too. A site whose own network is larger already starts
+  and goes on with it.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.

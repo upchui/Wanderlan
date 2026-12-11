@@ -32,10 +32,10 @@
 //! for a part, and every site checks it when it takes over a network, also
 //! from a server.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
-use crate::config::{Breakouts, Changes, Network, Site, VlanMap};
+use crate::config::{Breakouts, Changes, Network, Site, VlanMap, VlanSet};
 use crate::identity::SiteId;
 use crate::signed::{Unit, tunnel_content};
 use crate::topology;
@@ -110,12 +110,25 @@ pub fn may_manage(network: &Network, site: &Site, editor: SiteId) -> bool {
 /// remove that one: a server that removes another server (gone for good)
 /// removes its clients with it, and theirs.
 pub fn may_remove(old: &Network, new: &Network, site: &Site, editor: SiteId) -> bool {
+    let server = client_of(old, editor).is_none();
+    may_remove_by(old, new, site, |by| by.map_or(server, |by| by == editor))
+}
+
+/// [`may_remove`], where `manages` tells who may manage a site: by its
+/// server, `None` for a server ([`may_manage`]).
+fn may_remove_by(
+    old: &Network,
+    new: &Network,
+    site: &Site,
+    manages: impl Fn(Option<SiteId>) -> bool,
+) -> bool {
     let mut at = site;
     for _ in 0..=old.sites.len() {
-        if may_manage(old, at, editor) {
+        let server = server_of(old, at);
+        if manages(server) {
             return true;
         }
-        match server_of(old, at)
+        match server
             .filter(|s| new.site(*s).is_none())
             .and_then(|s| old.site(s))
         {
@@ -365,16 +378,77 @@ pub fn check_relayed(old: &Network, new: &Network, from: SiteId) -> Result<(), S
     check_by(old, new, &editors, Some(from))
 }
 
-/// The editor an error about `site` is told for: the site itself if it is
-/// one of them, otherwise the first (the site that made or passed on the
-/// change).
-fn speaker(editors: &[SiteId], site: SiteId) -> SiteId {
-    editors
-        .iter()
-        .find(|e| **e == site)
-        .or_else(|| editors.first())
-        .copied()
-        .unwrap_or(site)
+/// The sites one of which made a change: the client that passed it on and
+/// every site below it, as many as the client likes. So what one of them may
+/// do is looked up here, not asked of each of them.
+struct Editors {
+    /// The site that made the change or passed it on.
+    first: SiteId,
+    all: HashSet<SiteId>,
+    /// One that is no client of the network, if there is one: every server
+    /// may do the same.
+    server: Option<SiteId>,
+}
+
+impl Editors {
+    /// `sites` as the editors of `network`, the first made the change or
+    /// passed it on.
+    fn new(network: &Network, sites: &[SiteId]) -> Option<Self> {
+        Some(Self {
+            first: *sites.first()?,
+            all: sites.iter().copied().collect(),
+            server: sites
+                .iter()
+                .copied()
+                .find(|e| client_of(network, *e).is_none()),
+        })
+    }
+
+    /// True if `site` is one of them.
+    fn has(&self, site: SiteId) -> bool {
+        self.all.contains(&site)
+    }
+
+    /// The editor an error about `site` is told for: the site itself if it
+    /// is one of them, otherwise the first (the site that made or passed on
+    /// the change).
+    fn speaker(&self, site: SiteId) -> SiteId {
+        if self.has(site) { site } else { self.first }
+    }
+
+    /// Those of them that decide whether one may change something of `sites`
+    /// in `network`: the sites themselves, their servers and a server may do
+    /// what others may not, and none of the others more than the first.
+    fn deciding(&self, network: &Network, sites: &[SiteId]) -> Vec<SiteId> {
+        let mut out = vec![self.first];
+        out.extend(self.server);
+        for site in sites {
+            let up = network.site(*site).and_then(|s| s.uplink);
+            out.extend(
+                [Some(*site), up]
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| self.has(*e)),
+            );
+        }
+        out
+    }
+
+    /// True if one of them may rename `site` ([`may_rename`]).
+    fn may_rename(&self, network: &Network, site: SiteId) -> bool {
+        self.deciding(network, &[site])
+            .into_iter()
+            .any(|e| may_rename(network, site, e))
+    }
+
+    /// True if one of them may remove `site` of `old` in `new`
+    /// ([`may_remove`]).
+    fn may_remove(&self, old: &Network, new: &Network, site: &Site) -> bool {
+        may_remove_by(old, new, site, |server| match server {
+            Some(server) => self.has(server),
+            None => self.server.is_some(),
+        })
+    }
 }
 
 /// [`check_edit`] for changes made by one of `editors` (the first made or
@@ -388,7 +462,10 @@ fn check_by(
     // The identities first: the rest compares the network with the new
     // identities, the changed references to such a site are no changes.
     let (base, rekeys) = crate::rename::rekeyed(old, new);
-    check_rekeys(old, new, &rekeys, editors)?;
+    let Some(before) = Editors::new(old, editors) else {
+        return Ok(());
+    };
+    check_rekeys(old, new, &rekeys, &before)?;
     let now = |e: SiteId| {
         rekeys
             .iter()
@@ -396,11 +473,14 @@ fn check_by(
             .map_or(e, |(_, to)| *to)
     };
     let editors: Vec<SiteId> = editors.iter().map(|e| now(*e)).collect();
+    let Some(editors) = Editors::new(&base, &editors) else {
+        return Ok(());
+    };
     let relayed = relayed.map(now);
     let renamed = crate::rename::renames(&base, new);
     for (id, _, _) in &renamed {
-        if !editors.iter().any(|e| may_rename(&base, *id, *e)) {
-            return Err(why_not_rename(&base, *id, speaker(&editors, *id)));
+        if !editors.may_rename(&base, *id) {
+            return Err(why_not_rename(&base, *id, editors.speaker(*id)));
         }
     }
     // A rename is no change of the rules.
@@ -413,24 +493,24 @@ fn check_by(
     check_changes(&base, new, &editors, relayed)
 }
 
+/// What a site may not do to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Denied {
+    Remove,
+    Move,
+    Change,
+    ChangeOwnVlans,
+}
+
 /// What `editor` may not do to `site` (as it is in `old`) in `new`, if
 /// anything.
-fn check_site(old: &Network, new: &Network, site: &Site, editor: SiteId) -> Result<(), String> {
+fn denied(old: &Network, new: &Network, site: &Site, editor: SiteId) -> Option<Denied> {
     let Some(now) = new.site(site.id) else {
-        return if may_remove(old, new, site, editor) {
-            Ok(())
-        } else {
-            Err(why_not_manage(old, site, editor, "remove"))
-        };
+        return (!may_remove(old, new, site, editor)).then_some(Denied::Remove);
     };
     // Where it is: for its server.
     if (now.address, now.uplink) != (site.address, site.uplink) && !may_manage(old, site, editor) {
-        return Err(why_not_manage(
-            old,
-            site,
-            editor,
-            "change the address or the server of",
-        ));
+        return Some(Denied::Move);
     }
     let (before, mut after) = (rules(old, site), rules(new, now));
     // Made a server by its server: the option `changes`, the encryption,
@@ -446,25 +526,49 @@ fn check_site(old: &Network, new: &Network, site: &Site, editor: SiteId) -> Resu
         }
     }
     if after != before && !may_change(old, site, editor) {
-        return Err(why_not(old, site, editor, "change"));
+        return Some(Denied::Change);
     }
     // Its own VLANs: the site itself, or whoever may change its tunnel.
     if now.own_vlans != site.own_vlans && editor != site.id && !may_change(old, site, editor) {
-        return Err(why_not(old, site, editor, "change the own VLANs of"));
+        return Some(Denied::ChangeOwnVlans);
     }
-    Ok(())
+    None
+}
+
+/// Checks that one of `editors` may do to `site` (as it is in `old`) what
+/// `new` does to it.
+fn check_site(old: &Network, new: &Network, site: &Site, editors: &Editors) -> Result<(), String> {
+    let allowed = if new.site(site.id).is_none() {
+        editors.may_remove(old, new, site)
+    } else {
+        editors
+            .deciding(old, &[site.id])
+            .into_iter()
+            .any(|e| denied(old, new, site, e).is_none())
+    };
+    if allowed {
+        return Ok(());
+    }
+    let editor = editors.speaker(site.id);
+    Err(match denied(old, new, site, editor) {
+        None => return Ok(()),
+        Some(Denied::Remove) => why_not_manage(old, site, editor, "remove"),
+        Some(Denied::Move) => {
+            why_not_manage(old, site, editor, "change the address or the server of")
+        }
+        Some(Denied::Change) => why_not(old, site, editor, "change"),
+        Some(Denied::ChangeOwnVlans) => why_not(old, site, editor, "change the own VLANs of"),
+    })
 }
 
 /// [`check_edit`] for two networks with the same sites and names.
 fn check_changes(
     old: &Network,
     new: &Network,
-    editors: &[SiteId],
+    editors: &Editors,
     relayed: Option<SiteId>,
 ) -> Result<(), String> {
-    let Some(&first) = editors.first() else {
-        return Ok(());
-    };
+    let first = editors.first;
     // The default of every site: by the rights of the site that made or
     // passed on the change (a released site below a restricted one does
     // not open them).
@@ -481,11 +585,13 @@ fn check_changes(
     }
     // The ports of a site: only the site itself; a site new below the
     // client that passes the change on brings its own.
+    let relayed_below = relayed.map_or_else(HashSet::new, |r| topology::below_any(new, &[r]));
     for site in &new.sites {
         let before = old.site(site.id).map(|s| s.ports).unwrap_or_default();
         let brought = old.site(site.id).is_none()
-            && relayed.is_some_and(|r| topology::is_below(new, site.id, r));
-        if site.ports != before && !editors.contains(&site.id) && !brought {
+            && relayed != Some(site.id)
+            && relayed_below.contains(&site.id);
+        if site.ports != before && !editors.has(site.id) && !brought {
             return Err(format!(
                 "only \"{}\" itself may change its ports (`wanderlan settings` there)",
                 new.label(site.id)
@@ -494,12 +600,7 @@ fn check_changes(
     }
     check_server_maps(old, new)?;
     for site in &old.sites {
-        if !editors
-            .iter()
-            .any(|e| check_site(old, new, site, *e).is_ok())
-        {
-            return check_site(old, new, site, speaker(editors, site.id));
-        }
+        check_site(old, new, site, editors)?;
     }
     // The VLANs of a tunnel: whoever may change one of its two sites.
     let pairs: BTreeSet<[SiteId; 2]> = old
@@ -508,17 +609,21 @@ fn check_changes(
         .chain(new.tunnels.iter())
         .map(|t| t.sites)
         .collect();
-    for [a, b] in pairs {
-        // A site removed takes its tunnels with it (whoever may remove it).
-        let removed = [a, b].into_iter().any(|id| {
-            new.site(id).is_none()
-                && old
-                    .site(id)
-                    .is_some_and(|s| editors.iter().any(|e| may_remove(old, new, s, *e)))
-        });
-        if !removed
-            && old.tunnel_limit(a, b) != new.tunnel_limit(a, b)
-            && !editors.iter().any(|e| may_change_tunnel(old, a, b, *e))
+    // A site removed (they may: that is checked above) takes its tunnels
+    // with it.
+    let removed = |[a, b]: [SiteId; 2]| {
+        [a, b]
+            .into_iter()
+            .any(|id| new.site(id).is_none() && old.site(id).is_some())
+    };
+    let (limits_old, limits_new) = (limits(old), limits(new));
+    for pair @ [a, b] in pairs {
+        if limits_old.get(&pair) != limits_new.get(&pair)
+            && !removed(pair)
+            && !editors
+                .deciding(old, &pair)
+                .into_iter()
+                .any(|e| may_change_tunnel(old, a, b, e))
         {
             return Err(why_not_tunnel(old, a, b, first));
         }
@@ -531,16 +636,15 @@ fn check_changes(
         .chain(new.encrypted.iter())
         .copied()
         .collect();
+    let encrypted = |n: &Network| n.encrypted.iter().copied().collect::<HashSet<_>>();
+    let (encrypted_old, encrypted_new) = (encrypted(old), encrypted(new));
     for pair @ [a, b] in pairs {
-        let removed = [a, b].into_iter().any(|id| {
-            new.site(id).is_none()
-                && old
-                    .site(id)
-                    .is_some_and(|s| editors.iter().any(|e| may_remove(old, new, s, *e)))
-        });
-        if !removed
-            && old.encrypted.contains(&pair) != new.encrypted.contains(&pair)
-            && !editors.iter().any(|e| may_encrypt(old, new, a, b, *e))
+        if encrypted_old.contains(&pair) != encrypted_new.contains(&pair)
+            && !removed(pair)
+            && !editors
+                .deciding(old, &pair)
+                .into_iter()
+                .any(|e| may_encrypt(old, new, a, b, e))
         {
             return Err(why_not_encrypt(old, a, b, first));
         }
@@ -554,10 +658,14 @@ fn check_changes(
         ));
     }
     // A client only adds sites below it (its clients, theirs, ...).
+    let editors_below = if editors.server.is_none() {
+        let all: Vec<SiteId> = editors.all.iter().copied().collect();
+        topology::below_any(new, &all)
+    } else {
+        HashSet::new()
+    };
     for added in new.sites.iter().filter(|s| old.site(s.id).is_none()) {
-        let fits = editors
-            .iter()
-            .any(|e| client_of(old, *e).is_none() || topology::is_below(new, added.id, *e));
+        let fits = editors.server.is_some() || editors_below.contains(&added.id);
         if !fits && let Some(up) = client_of(old, first) {
             return Err(format!(
                 "this site (\"{}\") is a client of \"{}\": it may only add clients below it (its own and theirs), not \"{}\"",
@@ -568,6 +676,15 @@ fn check_changes(
         }
     }
     Ok(())
+}
+
+/// The VLAN limits of the tunnels, by the two sites.
+fn limits(network: &Network) -> HashMap<[SiteId; 2], &VlanSet> {
+    let mut out = HashMap::new();
+    for tunnel in &network.tunnels {
+        out.entry(tunnel.sites).or_insert(&tunnel.vlans);
+    }
+    out
 }
 
 /// The settings of `[network]` besides its VLANs: nobody changes them (each
@@ -746,18 +863,16 @@ fn check_rekeys(
     old: &Network,
     new: &Network,
     rekeys: &[(SiteId, SiteId)],
-    editors: &[SiteId],
+    editors: &Editors,
 ) -> Result<(), String> {
     for (from, to) in rekeys {
         let (Some(site), Some(now)) = (old.site(*from), new.site(*to)) else {
             continue;
         };
-        let its_server = site.uplink.is_some_and(|up| editors.contains(&up));
-        let itself = editors.contains(from) || editors.contains(to);
+        let its_server = site.uplink.is_some_and(|up| editors.has(up));
+        let itself = editors.has(*from) || editors.has(*to);
         let allowed = match (site.has_identity(), now.has_identity()) {
-            (false, false) => editors
-                .iter()
-                .any(|e| may_rename(old, *from, *e) || e == to),
+            (false, false) => editors.may_rename(old, *from) || editors.has(*to),
             (false, true) => itself || its_server,
             (true, true) => its_server,
             (true, false) => false,
@@ -765,10 +880,11 @@ fn check_rekeys(
         if allowed {
             continue;
         }
-        let speaker = old.label(speaker(editors, *from));
+        let speaker = editors.speaker(*from);
         return Err(if !site.has_identity() && !now.has_identity() {
-            why_not_rename(old, *from, self::speaker(editors, *from))
+            why_not_rename(old, *from, speaker)
         } else {
+            let speaker = old.label(speaker);
             format!(
                 "this site (\"{speaker}\") may not change the identity of site \"{}\": it changes only when that box joins again with an invitation (`wanderlan reset` there, then `wanderlan join`)",
                 old.label(*from)

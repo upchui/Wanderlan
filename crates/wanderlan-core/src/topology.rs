@@ -17,12 +17,13 @@
 //! Servers must reach each other in the transport network; a client only
 //! needs to reach its uplink.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::Hash;
 use std::net::Ipv4Addr;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::config::{Network, Site, VlanSet};
+use crate::config::{Network, Site, VlanSet, site_pair};
 use crate::identity::{IFNAME_PART_LEN, SiteId};
 
 /// Prefix of the tunnel (VXLAN) interfaces of the default network towards
@@ -204,22 +205,37 @@ pub fn tunnels_for(network: &Network, local: SiteId) -> Vec<Tunnel<'_>> {
     let mut out: Vec<Tunnel<'_>> = network
         .sites
         .iter()
-        .filter(|peer| peer.id != local)
-        .filter_map(|peer| {
-            let kind = if me.uplink == Some(peer.id) {
-                TunnelKind::Uplink
-            } else if peer.uplink == Some(local) {
-                TunnelKind::Client
-            } else if is_server(me) && is_server(peer) {
-                TunnelKind::Server
-            } else {
-                return None;
-            };
-            Some(Tunnel { peer, kind })
-        })
+        .filter_map(|peer| tunnel_to(me, peer))
         .collect();
     out.sort_by(|a, b| (&a.peer.name, a.peer.id).cmp(&(&b.peer.name, b.peer.id)));
     out
+}
+
+/// The tunnel of the site `me` to `peer`, if they have one.
+fn tunnel_to<'a>(me: &Site, peer: &'a Site) -> Option<Tunnel<'a>> {
+    let kind = if peer.id == me.id {
+        return None;
+    } else if me.uplink == Some(peer.id) {
+        TunnelKind::Uplink
+    } else if peer.uplink == Some(me.id) {
+        TunnelKind::Client
+    } else if is_server(me) && is_server(peer) {
+        TunnelKind::Server
+    } else {
+        return None;
+    };
+    Some(Tunnel { peer, kind })
+}
+
+/// The tunnel of the site `a` to the site `b`, if they have one: the one of
+/// [`tunnels_for`], without working out the others.
+pub fn tunnel_between(network: &Network, a: SiteId, b: SiteId) -> Option<Tunnel<'_>> {
+    let me = network.site(a)?;
+    network
+        .sites
+        .iter()
+        .filter(|peer| peer.id == b)
+        .find_map(|peer| tunnel_to(me, peer))
 }
 
 /// The VLANs the tunnel between `a` and `b` carries, or `None` if there is
@@ -229,9 +245,7 @@ pub fn tunnels_for(network: &Network, local: SiteId) -> Vec<Tunnel<'_>> {
 /// (`[[tunnel]]`).
 pub fn tunnel_vlans(network: &Network, a: SiteId, b: SiteId) -> Option<VlanSet> {
     let me = network.site(a)?;
-    let tunnel = tunnels_for(network, a)
-        .into_iter()
-        .find(|t| t.peer.id == b)?;
+    let tunnel = tunnel_between(network, a, b)?;
     Some(vlans_of(network, me, &tunnel))
 }
 
@@ -239,16 +253,9 @@ pub fn tunnel_vlans(network: &Network, a: SiteId, b: SiteId) -> Option<VlanSet> 
 /// ([`tunnels_for`] it).
 pub fn vlans_of(network: &Network, me: &Site, tunnel: &Tunnel<'_>) -> VlanSet {
     let peer = tunnel.peer;
-    let with_own = |s: &Site| -> VlanSet {
-        network
-            .effective_vlans(s)
-            .iter()
-            .chain(network.own_vlans(s).iter())
-            .collect()
-    };
     let (ours, theirs) = match tunnel.kind {
-        TunnelKind::Client => (with_own(me), network.effective_vlans(peer)),
-        TunnelKind::Uplink => (network.effective_vlans(me), with_own(peer)),
+        TunnelKind::Client => (with_own_vlans(network, me), network.effective_vlans(peer)),
+        TunnelKind::Uplink => (network.effective_vlans(me), with_own_vlans(network, peer)),
         TunnelKind::Server => (network.effective_vlans(me), network.effective_vlans(peer)),
     };
     let vlans = ours.intersection(&theirs);
@@ -258,79 +265,185 @@ pub fn vlans_of(network: &Network, me: &Site, tunnel: &Tunnel<'_>) -> VlanSet {
     }
 }
 
+/// The VLANs a site exchanges with the other sites and its own ones.
+fn with_own_vlans(network: &Network, site: &Site) -> VlanSet {
+    network
+        .effective_vlans(site)
+        .iter()
+        .chain(network.own_vlans(site).iter())
+        .collect()
+}
+
 /// All tunnels of the network as unordered site pairs (smaller identity
 /// first), with `true` for tunnels between servers.
 pub fn edges(network: &Network) -> BTreeSet<(SiteId, SiteId, bool)> {
+    let uplinks = Uplinks::of(network);
+    let servers: Vec<SiteId> = network
+        .sites
+        .iter()
+        .map(|s| s.id)
+        .filter(|id| uplinks.get(*id) == Some(None))
+        .collect();
     let mut out = BTreeSet::new();
+    let mut add = |a: SiteId, b: SiteId, between_servers: bool| {
+        if a != b {
+            let [a, b] = site_pair(a, b);
+            out.insert((a, b, between_servers));
+        }
+    };
     for site in &network.sites {
-        for t in tunnels_for(network, site.id) {
-            let (a, b) = if site.id <= t.peer.id {
-                (site.id, t.peer.id)
-            } else {
-                (t.peer.id, site.id)
+        match site.uplink {
+            Some(up) if uplinks.get(up).is_some() => add(site.id, up, false),
+            Some(_) => {}
+            None => servers.iter().for_each(|s| add(*s, site.id, true)),
+        }
+    }
+    out
+}
+
+/// All tunnels of the network ([`edges`]) with the VLANs each carries
+/// ([`tunnel_vlans`]), those between two sites that are online.
+pub fn carried(network: &Network) -> Vec<(SiteId, SiteId, bool, VlanSet)> {
+    // What the tunnels of a site have in common, worked out once per site.
+    let mut sites: HashMap<SiteId, (&Site, VlanSet, VlanSet)> = HashMap::new();
+    for site in &network.sites {
+        sites.entry(site.id).or_insert_with(|| {
+            (
+                site,
+                network.effective_vlans(site),
+                with_own_vlans(network, site),
+            )
+        });
+    }
+    let mut limits: HashMap<[SiteId; 2], &VlanSet> = HashMap::new();
+    for tunnel in &network.tunnels {
+        limits.entry(tunnel.sites).or_insert(&tunnel.vlans);
+    }
+    edges(network)
+        .into_iter()
+        .filter_map(|(a, b, servers)| {
+            let ((me, our, our_own), (peer, their, their_own)) = (sites.get(&a)?, sites.get(&b)?);
+            if !me.online || !peer.online {
+                return None;
+            }
+            let kind = tunnel_to(me, peer)?.kind;
+            if servers != (kind == TunnelKind::Server) {
+                return None; // (The identity is there twice.)
+            }
+            let vlans = match kind {
+                TunnelKind::Client => our_own.intersection(their),
+                TunnelKind::Uplink => our.intersection(their_own),
+                TunnelKind::Server => our.intersection(their),
             };
-            out.insert((a, b, t.kind == TunnelKind::Server));
+            let vlans = match limits.get(&[a, b]) {
+                Some(limit) => vlans.intersection(limit),
+                None => vlans,
+            };
+            Some((a, b, servers, vlans))
+        })
+        .collect()
+}
+
+/// The uplink of each site (of a site that is there twice, the first): a
+/// peer may send a network of many sites in one chain, where they hang is
+/// looked up here, not in the list of the sites.
+pub(crate) struct Uplinks(HashMap<SiteId, Option<SiteId>>);
+
+impl Uplinks {
+    /// The uplinks of the sites of `network`.
+    pub(crate) fn of(network: &Network) -> Self {
+        let mut out = HashMap::with_capacity(network.sites.len());
+        for site in &network.sites {
+            out.entry(site.id).or_insert(site.uplink);
         }
+        Self(out)
     }
-    out
+
+    /// The uplink of `site` (`None` in it: a server); `None`: not a site of
+    /// the network.
+    pub(crate) fn get(&self, site: SiteId) -> Option<Option<SiteId>> {
+        self.0.get(&site).copied()
+    }
+
+    /// The uplink of `site` if it is a site of the network too.
+    pub(crate) fn up(&self, site: SiteId) -> Option<SiteId> {
+        self.get(site)
+            .flatten()
+            .filter(|up| self.0.contains_key(up))
+    }
+
+    /// The chain from `site` up to its server: the site, its uplink, the
+    /// uplink of that, ... Stops at a loop or an unknown site (invalid
+    /// configurations).
+    fn ancestors(&self, site: SiteId) -> Vec<SiteId> {
+        let mut chain = vec![site];
+        let mut seen = HashSet::from([site]);
+        let mut current = site;
+        while let Some(up) = self.up(current).filter(|up| seen.insert(*up)) {
+            chain.push(up);
+            current = up;
+        }
+        chain
+    }
+
+    /// [`is_below`].
+    fn is_below(&self, site: SiteId, root: SiteId) -> bool {
+        if site == root {
+            return false;
+        }
+        // (In a loop the steps end all the same.)
+        let mut current = site;
+        for _ in 0..self.0.len() {
+            match self.up(current) {
+                Some(up) if up == root => return true,
+                Some(up) => current = up,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The sites that hang (directly or indirectly) off one of `roots`.
+    fn below(&self, roots: &[SiteId]) -> HashSet<SiteId> {
+        let mut clients: HashMap<SiteId, Vec<SiteId>> = HashMap::new();
+        for (site, uplink) in &self.0 {
+            if let Some(up) = uplink {
+                clients.entry(*up).or_default().push(*site);
+            }
+        }
+        let mut found = HashSet::new();
+        let mut next: Vec<SiteId> = roots
+            .iter()
+            .copied()
+            .filter(|r| self.0.contains_key(r))
+            .collect();
+        while let Some(at) = next.pop() {
+            for site in clients.get(&at).into_iter().flatten() {
+                if found.insert(*site) {
+                    next.push(*site);
+                }
+            }
+        }
+        found
+    }
 }
 
-/// The uplink of each site (of a site that is there twice, the first). A
-/// client may send a network of thousands of sites in one chain: where they
-/// hang is looked up here, not in the list of the sites.
-fn uplinks(network: &Network) -> BTreeMap<SiteId, Option<SiteId>> {
-    let mut out = BTreeMap::new();
-    for site in &network.sites {
-        out.entry(site.id).or_insert(site.uplink);
-    }
-    out
-}
-
-/// The chain from `site` up to its server: the site, its uplink, the uplink
-/// of that, ... Stops at a loop or an unknown site (invalid configurations).
+/// The chain from `site` up to its server ([`Uplinks::ancestors`]).
 fn ancestors(network: &Network, site: SiteId) -> Vec<SiteId> {
-    let uplinks = uplinks(network);
-    let mut chain = vec![site];
-    let mut seen = BTreeSet::from([site]);
-    let mut current = site;
-    while let Some(up) = uplinks.get(&current).copied().flatten() {
-        if !uplinks.contains_key(&up) || !seen.insert(up) {
-            break;
-        }
-        chain.push(up);
-        current = up;
-    }
-    chain
+    Uplinks::of(network).ancestors(site)
 }
 
 /// True if `site` hangs (directly or indirectly) off `root`: its chain of
 /// servers leads there. A site is not below itself.
 pub fn is_below(network: &Network, site: SiteId, root: SiteId) -> bool {
-    site != root && ancestors(network, site).contains(&root)
+    Uplinks::of(network).is_below(site, root)
 }
 
 /// The sites below `root`: its clients, their clients, ... in the order of
 /// the network.
 pub fn below(network: &Network, root: SiteId) -> Vec<SiteId> {
-    let uplinks = uplinks(network);
-    if !uplinks.contains_key(&root) {
-        return Vec::new();
-    }
-    let mut clients: BTreeMap<SiteId, Vec<SiteId>> = BTreeMap::new();
-    for (site, uplink) in &uplinks {
-        if let Some(up) = uplink {
-            clients.entry(*up).or_default().push(*site);
-        }
-    }
-    let mut found = BTreeSet::new();
-    let mut next = vec![root];
-    while let Some(at) = next.pop() {
-        for site in clients.get(&at).into_iter().flatten() {
-            if *site != root && found.insert(*site) {
-                next.push(*site);
-            }
-        }
-    }
+    let mut found = Uplinks::of(network).below(&[root]);
+    found.remove(&root);
     network
         .sites
         .iter()
@@ -339,19 +452,25 @@ pub fn below(network: &Network, root: SiteId) -> Vec<SiteId> {
         .collect()
 }
 
+/// The sites below one of `roots` ([`is_below`] one of them).
+pub fn below_any(network: &Network, roots: &[SiteId]) -> HashSet<SiteId> {
+    Uplinks::of(network).below(roots)
+}
+
 /// A site that `new` moves away from under the client it hangs off in `old`,
 /// to a place outside that client's sites, as (site, that client). Only its
 /// server tells a site where it went, and that client would no longer know
 /// it (a server knows the whole network, so moving a site away from a server
 /// is fine).
 pub fn stranded(old: &Network, new: &Network) -> Option<(SiteId, SiteId)> {
+    let (before, now) = (Uplinks::of(old), Uplinks::of(new));
     old.sites.iter().find_map(|site| {
         let up = site.uplink?;
-        let up_was_client = old.site(up)?.uplink.is_some();
-        new.site(site.id)?;
-        let known = new
-            .site(up)
-            .is_some_and(|u| u.uplink.is_none() || is_below(new, site.id, up));
+        let up_was_client = before.get(up)?.is_some();
+        now.get(site.id)?;
+        let known = now
+            .get(up)
+            .is_some_and(|its| its.is_none() || now.is_below(site.id, up));
         (up_was_client && !known).then_some((site.id, up))
     })
 }
@@ -395,42 +514,39 @@ pub fn via(network: &Network, from: SiteId, to: SiteId) -> Option<SiteId> {
 }
 
 /// Display order of sites given as `(key, uplink)`: every server (or site
-/// whose uplink is unknown here), each followed by its clients, recursively.
-/// Returns `(index, depth)`; sites in an uplink loop come last at depth 0.
-pub fn tree_order_by<K: PartialEq + Copy>(sites: &[(K, Option<K>)]) -> Vec<(usize, usize)> {
-    fn add<K: PartialEq + Copy>(
-        sites: &[(K, Option<K>)],
-        index: usize,
-        depth: usize,
-        seen: &mut Vec<bool>,
-        out: &mut Vec<(usize, usize)>,
-    ) {
-        if seen.get(index).copied().unwrap_or(true) {
-            return;
-        }
-        if let Some(s) = seen.get_mut(index) {
-            *s = true;
-        }
-        out.push((index, depth));
-        let key = sites.get(index).map(|s| s.0);
-        for (child, (_, uplink)) in sites.iter().enumerate() {
-            if uplink.is_some() && *uplink == key {
-                add(sites, child, depth + 1, seen, out);
-            }
+/// whose uplink is unknown here), each followed by its clients, theirs and
+/// so on. Returns `(index, depth)`; sites in an uplink loop come last at
+/// depth 0.
+pub fn tree_order_by<K: Eq + Hash + Copy>(sites: &[(K, Option<K>)]) -> Vec<(usize, usize)> {
+    let mut clients: HashMap<K, Vec<usize>> = HashMap::new();
+    for (i, (_, uplink)) in sites.iter().enumerate() {
+        if let Some(up) = uplink {
+            clients.entry(*up).or_default().push(i);
         }
     }
+    let known: HashSet<K> = sites.iter().map(|(key, _)| *key).collect();
     let mut seen = vec![false; sites.len()];
     let mut out = Vec::with_capacity(sites.len());
+    // A list of what is left, no recursion: another site decides how many
+    // sites hang below each other.
+    let mut add = |root: usize, out: &mut Vec<(usize, usize)>| {
+        let mut left = vec![(root, 0)];
+        while let Some((index, depth)) = left.pop() {
+            if std::mem::replace(&mut seen[index], true) {
+                continue;
+            }
+            out.push((index, depth));
+            let clients = clients.get(&sites[index].0).into_iter().flatten();
+            left.extend(clients.rev().map(|client| (*client, depth + 1)));
+        }
+    };
     for (i, (_, uplink)) in sites.iter().enumerate() {
-        let root = uplink.is_none_or(|u| !sites.iter().any(|(n, _)| *n == u));
-        if root {
-            add(sites, i, 0, &mut seen, &mut out);
+        if uplink.is_none_or(|up| !known.contains(&up)) {
+            add(i, &mut out);
         }
     }
     for i in 0..sites.len() {
-        if !seen.get(i).copied().unwrap_or(true) {
-            add(sites, i, 0, &mut seen, &mut out);
-        }
+        add(i, &mut out);
     }
     out
 }
@@ -480,7 +596,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
-    use crate::config::{VlanSet, site_pair};
+    use crate::config::VlanSet;
 
     fn id(name: &str) -> SiteId {
         SiteId::provisional(name)

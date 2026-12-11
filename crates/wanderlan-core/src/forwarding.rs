@@ -20,7 +20,7 @@
 //! a VLAN on between server tunnels needs the BPF programs of its tunnels
 //! instead (see [`crate::datapath`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::config::{Network, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
@@ -48,138 +48,265 @@ struct Edge {
 }
 
 fn edges(network: &Network) -> Vec<Edge> {
-    let online = |id: SiteId| network.site(id).is_some_and(|s| s.online);
-    topology::edges(network)
+    topology::carried(network)
         .into_iter()
-        .filter(|(a, b, _)| online(*a) && online(*b))
-        .filter_map(|(a, b, servers)| {
-            let vlans = topology::tunnel_vlans(network, a, b)?;
-            (!vlans.is_empty()).then_some(Edge {
-                a,
-                b,
-                servers,
-                vlans,
-            })
+        .filter(|(_, _, _, vlans)| !vlans.is_empty())
+        .map(|(a, b, servers, vlans)| Edge {
+            a,
+            b,
+            servers,
+            vlans,
         })
         .collect()
 }
 
 /// VLANs with the same tunnels, as (edge indices, VLANs).
 fn classes(edges: &[Edge]) -> Vec<(Vec<usize>, VlanSet)> {
-    let mut by_edges: BTreeMap<Vec<usize>, Vec<u16>> = BTreeMap::new();
+    // Tunnels with the same VLANs are looked at as one: between many servers
+    // there are many of them.
+    let mut alike: HashMap<&VlanSet, Vec<usize>> = HashMap::new();
+    for (i, edge) in edges.iter().enumerate() {
+        alike.entry(&edge.vlans).or_default().push(i);
+    }
+    let alike: Vec<(&VlanSet, Vec<usize>)> = alike.into_iter().collect();
+    let mut by_sets: BTreeMap<Vec<usize>, Vec<u16>> = BTreeMap::new();
     for vid in VID_MIN..=VID_MAX {
-        let carrying: Vec<usize> = edges
+        let carrying: Vec<usize> = alike
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.vlans.contains(vid))
+            .filter(|(_, (vlans, _))| vlans.contains(vid))
             .map(|(i, _)| i)
             .collect();
         if !carrying.is_empty() {
-            by_edges.entry(carrying).or_default().push(vid);
+            by_sets.entry(carrying).or_default().push(vid);
         }
     }
-    by_edges
+    let mut out: Vec<(Vec<usize>, VlanSet)> = by_sets
         .into_iter()
-        .map(|(edges, vids)| (edges, vids.into_iter().collect()))
-        .collect()
+        .map(|(sets, vids)| {
+            let mut members: Vec<usize> = sets
+                .into_iter()
+                .flat_map(|set| alike[set].1.iter().copied())
+                .collect();
+            members.sort_unstable();
+            (members, vids.into_iter().collect())
+        })
+        .collect();
+    out.sort_by(|(a, _), (b, _)| a.cmp(b));
+    out
 }
 
-/// The block of every edge of the graph (Hopcroft–Tarjan).
-fn blocks(edges: &[Edge], members: &[usize]) -> BTreeMap<usize, usize> {
-    let mut nodes: BTreeMap<SiteId, usize> = BTreeMap::new();
-    for &i in members {
-        for id in [edges[i].a, edges[i].b] {
-            let next = nodes.len();
-            nodes.entry(id).or_insert(next);
+/// The tunnels that carry a VLAN as a graph, with its blocks.
+struct Graph {
+    /// The sites, in the order the tunnels name them.
+    sites: Vec<SiteId>,
+    /// The tunnels of each site: the site at the other end, the block.
+    tunnels: Vec<Vec<(usize, usize)>>,
+    /// The sites in the order the search came to them, each with the block
+    /// it came through (none for the first of its part of the graph). A
+    /// site is in that block and in those below it, which begin at it.
+    order: Vec<(usize, Option<usize>)>,
+    /// How many blocks there are.
+    blocks: usize,
+}
+
+impl Graph {
+    /// The graph of the tunnels `members` (indices of `edges`), its blocks
+    /// found by the search of Hopcroft and Tarjan: with a list of the way
+    /// it took, no recursion (another site decides how long a chain of
+    /// sites is, and the stack of a thread is not).
+    fn new(edges: &[Edge], members: &[usize]) -> Self {
+        let mut sites: Vec<SiteId> = Vec::new();
+        let mut node_of: HashMap<SiteId, usize> = HashMap::new();
+        let mut adjacent: Vec<Vec<(usize, usize)>> = Vec::new();
+        for (tunnel, edge) in members.iter().map(|i| &edges[*i]).enumerate() {
+            let [a, b] = [edge.a, edge.b].map(|id| {
+                *node_of.entry(id).or_insert_with(|| {
+                    sites.push(id);
+                    adjacent.push(Vec::new());
+                    sites.len() - 1
+                })
+            });
+            adjacent[a].push((b, tunnel));
+            adjacent[b].push((a, tunnel));
         }
-    }
-    let mut adjacent: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nodes.len()];
-    for &i in members {
-        let (a, b) = (nodes[&edges[i].a], nodes[&edges[i].b]);
-        adjacent[a].push((b, i));
-        adjacent[b].push((a, i));
-    }
-    struct Search<'a> {
-        adjacent: &'a [Vec<(usize, usize)>],
-        depth: Vec<Option<usize>>,
-        low: Vec<usize>,
-        stack: Vec<usize>,
-        block_of: BTreeMap<usize, usize>,
-        blocks: usize,
-    }
-    impl Search<'_> {
-        fn visit(&mut self, node: usize, via: Option<usize>, depth: usize) {
-            self.depth[node] = Some(depth);
-            self.low[node] = depth;
-            for &(next, edge) in &self.adjacent[node] {
-                if Some(edge) == via {
+        let count = sites.len();
+        let mut block_of = vec![0; members.len()];
+        let mut blocks = 0;
+        let mut depth: Vec<Option<usize>> = vec![None; count];
+        // The least depth the sites below one reach.
+        let mut low = vec![0; count];
+        // The next tunnel of each site to look at.
+        let mut at = vec![0; count];
+        let mut found: Vec<usize> = Vec::new();
+        let mut order: Vec<(usize, Option<usize>)> = Vec::new();
+        for root in 0..count {
+            if depth[root].is_some() {
+                continue;
+            }
+            depth[root] = Some(0);
+            order.push((root, None));
+            // The way from the root: each site, and the tunnel to it.
+            let mut way: Vec<(usize, Option<usize>)> = vec![(root, None)];
+            while let Some(&(node, via)) = way.last() {
+                let here = way.len() - 1;
+                if let Some(&(next, tunnel)) = adjacent[node].get(at[node]) {
+                    at[node] += 1;
+                    if Some(tunnel) == via {
+                        continue;
+                    }
+                    match depth[next] {
+                        None => {
+                            found.push(tunnel);
+                            depth[next] = Some(here + 1);
+                            low[next] = here + 1;
+                            // (The tunnel; its block once that is known.)
+                            order.push((next, Some(tunnel)));
+                            way.push((next, Some(tunnel)));
+                        }
+                        Some(d) if d < here => {
+                            found.push(tunnel);
+                            low[node] = low[node].min(d);
+                        }
+                        Some(_) => {}
+                    }
                     continue;
                 }
-                match self.depth[next] {
-                    None => {
-                        self.stack.push(edge);
-                        self.visit(next, Some(edge), depth + 1);
-                        self.low[node] = self.low[node].min(self.low[next]);
-                        if self.low[next] >= depth {
-                            // `node` separates the edges above: one block.
-                            while let Some(e) = self.stack.pop() {
-                                self.block_of.insert(e, self.blocks);
-                                if e == edge {
-                                    break;
-                                }
-                            }
-                            self.blocks += 1;
+                // All its tunnels were looked at: back.
+                way.pop();
+                let (Some(&(before, _)), Some(via)) = (way.last(), via) else {
+                    continue;
+                };
+                low[before] = low[before].min(low[node]);
+                if low[node] + 1 >= here {
+                    // `before` separates the tunnels found since `via`: one
+                    // block.
+                    while let Some(tunnel) = found.pop() {
+                        block_of[tunnel] = blocks;
+                        if tunnel == via {
+                            break;
                         }
                     }
-                    Some(d) if d < depth => {
-                        self.stack.push(edge);
-                        self.low[node] = self.low[node].min(d);
-                    }
-                    Some(_) => {}
+                    blocks += 1;
                 }
             }
         }
-    }
-    let count = nodes.len();
-    let mut search = Search {
-        adjacent: &adjacent,
-        depth: vec![None; count],
-        low: vec![0; count],
-        stack: Vec::new(),
-        block_of: BTreeMap::new(),
-        blocks: 0,
-    };
-    for node in 0..count {
-        if search.depth[node].is_none() {
-            search.visit(node, None, 0);
+        for (_, via) in &mut order {
+            *via = via.map(|tunnel| block_of[tunnel]);
+        }
+        let tunnels = adjacent
+            .into_iter()
+            .map(|of_site| {
+                of_site
+                    .into_iter()
+                    .map(|(next, tunnel)| (next, block_of[tunnel]))
+                    .collect()
+            })
+            .collect();
+        Self {
+            sites,
+            tunnels,
+            order,
+            blocks,
         }
     }
-    search.block_of
-}
 
-/// The tunnels of `me` in one class, grouped by block: (peer, server tunnel).
-fn groups_at(
-    edges: &[Edge],
-    members: &[usize],
-    block_of: &BTreeMap<usize, usize>,
-    me: SiteId,
-) -> Vec<Vec<(SiteId, bool)>> {
-    let mut groups: BTreeMap<usize, Vec<(SiteId, bool)>> = BTreeMap::new();
-    for &i in members {
-        let e = &edges[i];
-        let peer = if e.a == me {
-            e.b
-        } else if e.b == me {
-            e.a
-        } else {
-            continue;
-        };
-        groups
-            .entry(block_of[&i])
-            .or_default()
-            .push((peer, e.servers));
+    /// How many other sites each site reaches: a frame that came to a site
+    /// through a block goes on through the tunnels of its other blocks.
+    ///
+    /// The blocks form a tree (a block hangs off the site it begins at), so
+    /// a site reaches every other one in one way at most: the sites reached
+    /// down the tree are counted from its ends, those up the tree from its
+    /// root.
+    fn reach(&self) -> Vec<usize> {
+        let count = self.sites.len();
+        let mut up_block = vec![None; count];
+        for (node, block) in &self.order {
+            up_block[*node] = *block;
+        }
+        // The site itself and those it reaches through the blocks that begin
+        // at it; of each block, what the site it begins at reaches through it.
+        let mut down = vec![1; count];
+        let mut through = vec![0; self.blocks];
+        for (node, up) in self.order.iter().rev() {
+            for (next, block) in &self.tunnels[*node] {
+                if Some(*block) != *up {
+                    down[*node] += down[*next];
+                    through[*block] += down[*next];
+                }
+            }
+        }
+        // Those it reaches through the block it hangs in.
+        let mut above = vec![0; count];
+        for (node, up) in &self.order {
+            let Some(up) = up else { continue };
+            above[*node] = self.tunnels[*node]
+                .iter()
+                .filter(|(_, block)| block == up)
+                .map(|(next, _)| {
+                    if up_block[*next] == Some(*up) {
+                        down[*next]
+                    } else {
+                        // The site the block begins at: not back into it.
+                        down[*next] - through[*up] + above[*next]
+                    }
+                })
+                .sum();
+        }
+        down.into_iter()
+            .zip(above)
+            .map(|(down, above)| down - 1 + above)
+            .collect()
     }
-    groups.into_values().collect()
+
+    /// The sites that `start` reaches.
+    fn reached_from(&self, start: usize) -> Vec<bool> {
+        let mut reached = vec![false; self.sites.len()];
+        let mut left: Vec<(usize, Option<usize>)> = vec![(start, None)];
+        while let Some((node, from)) = left.pop() {
+            reached[node] = true;
+            left.extend(
+                self.tunnels[node]
+                    .iter()
+                    .filter(|(_, block)| Some(*block) != from)
+                    .map(|(next, block)| (*next, Some(*block))),
+            );
+        }
+        reached
+    }
+
+    /// The first two sites (by identity) that do not reach each other, and
+    /// how many such pairs there are.
+    fn apart(&self) -> Option<(SiteId, SiteId, usize)> {
+        let others = self.sites.len().checked_sub(1)?;
+        let reach = self.reach();
+        let pairs = reach
+            .iter()
+            .map(|r| others.saturating_sub(*r))
+            .sum::<usize>()
+            / 2;
+        let start = (0..self.sites.len())
+            .filter(|node| reach[*node] < others)
+            .min_by_key(|node| self.sites[*node])?;
+        let other = self
+            .reached_from(start)
+            .into_iter()
+            .zip(&self.sites)
+            .filter_map(|(reached, site)| (!reached).then_some(*site))
+            .min()?;
+        Some((self.sites[start], other, pairs))
+    }
+
+    /// The sites `me` has tunnels to, by the block of the tunnel.
+    fn groups_at(&self, me: SiteId) -> Vec<BTreeSet<SiteId>> {
+        let mut groups: BTreeMap<usize, BTreeSet<SiteId>> = BTreeMap::new();
+        if let Some(node) = self.sites.iter().position(|s| *s == me) {
+            for (next, block) in &self.tunnels[node] {
+                groups.entry(*block).or_default().insert(self.sites[*next]);
+            }
+        }
+        groups.into_values().collect()
+    }
 }
 
 /// How the site `me` keeps the split horizon in `network`.
@@ -199,29 +326,28 @@ pub fn forwarding(network: &Network, me: SiteId) -> Forwarding {
         return kernel_only();
     }
     let edges = edges(network);
+    // The sites this one has a tunnel between servers to.
+    let servers: BTreeSet<SiteId> = edges
+        .iter()
+        .filter(|e| e.servers && (e.a == me || e.b == me))
+        .map(|e| if e.a == me { e.b } else { e.a })
+        .collect();
     let mut kernel = true;
     let mut split: BTreeMap<BTreeSet<SiteId>, VlanSet> = BTreeMap::new();
     let mut passes: Vec<(VlanSet, Vec<BTreeSet<SiteId>>)> = Vec::new();
     for (members, vlans) in classes(&edges) {
-        let block_of = blocks(&edges, &members);
-        let groups = groups_at(&edges, &members, &block_of, me);
+        let groups = Graph::new(&edges, &members).groups_at(me);
         let server_groups: Vec<BTreeSet<SiteId>> = groups
             .iter()
-            .map(|g| {
-                g.iter()
-                    .filter(|(_, servers)| *servers)
-                    .map(|(p, _)| *p)
-                    .collect::<BTreeSet<SiteId>>()
-            })
-            .filter(|g| !g.is_empty())
+            .map(|g| g.intersection(&servers).copied().collect())
+            .filter(|g: &BTreeSet<SiteId>| !g.is_empty())
             .collect();
         if server_groups.len() > 1 {
             // Server tunnels in different blocks: this site passes on.
             kernel = false;
             passes.push((vlans.clone(), server_groups));
         }
-        for group in groups.iter().filter(|g| g.len() > 1) {
-            let ports: BTreeSet<SiteId> = group.iter().map(|(p, _)| *p).collect();
+        for ports in groups.into_iter().filter(|g| g.len() > 1) {
             let entry = split.entry(ports).or_default();
             *entry = entry.iter().chain(vlans.iter()).collect();
         }
@@ -244,50 +370,13 @@ pub fn forwarding(network: &Network, me: SiteId) -> Forwarding {
 /// tunnel: (VLANs, the two sites, how many such pairs there are).
 pub fn unreachable(network: &Network) -> Vec<(VlanSet, SiteId, SiteId, usize)> {
     let edges = edges(network);
-    let mut out = Vec::new();
-    for (members, vlans) in classes(&edges) {
-        let block_of = blocks(&edges, &members);
-        // A frame at `node` that came in through block `from` goes on
-        // through every tunnel of another block.
-        let mut sites: BTreeSet<SiteId> = BTreeSet::new();
-        for &i in &members {
-            sites.insert(edges[i].a);
-            sites.insert(edges[i].b);
-        }
-        let mut pairs: Vec<(SiteId, SiteId)> = Vec::new();
-        for &start in &sites {
-            let mut reached: BTreeSet<SiteId> = BTreeSet::from([start]);
-            let mut seen: BTreeSet<(SiteId, usize)> = BTreeSet::new();
-            let mut queue: Vec<(SiteId, Option<usize>)> = vec![(start, None)];
-            while let Some((node, from)) = queue.pop() {
-                for &i in &members {
-                    let e = &edges[i];
-                    let next = if e.a == node {
-                        e.b
-                    } else if e.b == node {
-                        e.a
-                    } else {
-                        continue;
-                    };
-                    let block = block_of[&i];
-                    if from == Some(block) || !seen.insert((next, block)) {
-                        continue;
-                    }
-                    reached.insert(next);
-                    queue.push((next, Some(block)));
-                }
-            }
-            for &other in &sites {
-                if start < other && !reached.contains(&other) {
-                    pairs.push((start, other));
-                }
-            }
-        }
-        if let Some(&(a, b)) = pairs.first() {
-            out.push((vlans, a, b, pairs.len()));
-        }
-    }
-    out
+    classes(&edges)
+        .into_iter()
+        .filter_map(|(members, vlans)| {
+            let (a, b, pairs) = Graph::new(&edges, &members).apart()?;
+            Some((vlans, a, b, pairs))
+        })
+        .collect()
 }
 
 #[cfg(test)]

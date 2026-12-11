@@ -599,16 +599,16 @@ impl Controller {
         if self.config.is_some() || self.pending.is_some() {
             return Err(ApiError::new("this site was configured meanwhile"));
         }
-        let network = match config::parse_network(&text) {
-            Ok(parsed) => parsed.network,
-            Err(diags) => {
-                let msg = diags.first().map_or_else(String::new, ToString::to_string);
-                return Err(ApiError::new(format!(
-                    "the configuration from \"{via}\" cannot be read: {msg}"
-                )));
+        let network =
+            match config::parse_received(&text, None, config::Limits::for_site_with(None)) {
+                Ok(parsed) => parsed.network,
+                Err(e) => {
+                    return Err(ApiError::new(format!(
+                        "the configuration from \"{via}\" cannot be taken: {e}"
+                    )));
+                }
             }
-        }
-        .ok_or_else(|| ApiError::new(format!("\"{via}\" sent an empty configuration")))?;
+            .ok_or_else(|| ApiError::new(format!("\"{via}\" sent an empty configuration")))?;
         // This site in it: by its identity (an inviting site of an older
         // version names it only).
         let me = self
@@ -735,12 +735,11 @@ fn inviter_named(answer: &JoinReply, inviter: SiteId, me: SiteId) -> Result<(), 
         return Ok(());
     };
     let text = network;
-    let network = match config::parse_network(text) {
+    let network = match config::parse_received(text, None, config::Limits::for_site_with(None)) {
         Ok(parsed) => parsed.network,
-        Err(diags) => {
-            let msg = diags.first().map_or_else(String::new, ToString::to_string);
+        Err(e) => {
             return Err(format!(
-                "the configuration from \"{via}\" cannot be read: {msg}"
+                "the configuration from \"{via}\" cannot be taken: {e}"
             ));
         }
     }

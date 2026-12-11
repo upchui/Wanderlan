@@ -857,6 +857,7 @@ impl Controller {
             kind,
             &ours,
             text,
+            self.limits(),
             announced,
             &self.sync.rejected.active(Instant::now()),
             self.sync.sync_failed.get(&peer),
@@ -871,7 +872,9 @@ impl Controller {
         now: Instant,
     ) -> sync_net::PushAnswer {
         // Another change than the one that could not be applied: no pause.
-        let pushed = config::parse_network(&text).ok().and_then(|p| p.network);
+        let pushed = config::parse_received(&text, None, self.limits())
+            .ok()
+            .and_then(|p| p.network);
         let other = match (self.sync.sync_failed.get(&peer), &pushed) {
             (Some(failed), Some(network)) => failed.revision != network.revision,
             _ => false,
@@ -1126,6 +1129,7 @@ impl Controller {
                 // sites below it) must be one they may make in theirs too
                 // (where only signed changes count, its signatures say so),
                 // and both together must make a network.
+                self.limits().check(&m.network)?;
                 if !self.signing.enforced {
                     policy::check_relayed(theirs, &m.network, ours.self_id())?;
                 }
@@ -1176,6 +1180,11 @@ impl Controller {
         );
     }
 
+    /// The size up to which this site takes a network from another one.
+    fn limits(&self) -> config::Limits {
+        config::Limits::for_site_with(self.confirmed.as_ref().map(|c| &c.network))
+    }
+
     /// Takes over a network from `peer` (fetched, or pushed by a client);
     /// `announced_as` is the version it announced (fetched as newer).
     async fn take_over(
@@ -1192,17 +1201,17 @@ impl Controller {
         // A name the text does not have (the view of a client lacks the
         // sites it does not see) is one this site knows.
         let context = self.confirmed.as_ref().map(|c| c.network.clone());
-        let parsed = match config::parse_network_in(&text, context.as_ref()) {
+        let parsed = match config::parse_received(&text, context.as_ref(), self.limits()) {
             Ok(p) => p.network,
-            Err(diags) => {
-                let msg = diags.first().map_or_else(String::new, ToString::to_string);
+            Err(e) => {
+                let msg = e.to_string();
                 if mode == FetchMode::Merge {
-                    return self.refuse_client(id, None, format!("it cannot be read: {msg}"));
+                    return self.refuse_client(id, None, msg);
                 }
                 self.events.emit(
                     Level::Warn,
                     Some(&peer),
-                    format!("The configuration from \"{peer}\" cannot be read: {msg}"),
+                    format!("The configuration from \"{peer}\" is not used: {msg}"),
                 );
                 self.sync
                     .fetch_backoff
@@ -1597,11 +1606,12 @@ fn fetches_pushed(
     kind: TunnelKind,
     ours: &Version,
     text: &str,
+    limits: config::Limits,
     announced: Option<Version>,
     rejected: &BTreeMap<String, u64>,
     failed: Option<&SyncFailed>,
 ) -> Result<(), String> {
-    let pushed = config::parse_network(text)
+    let pushed = config::parse_received(text, None, limits)
         .ok()
         .and_then(|p| p.network)
         .map(|n| Version::of(&n));
@@ -1699,7 +1709,9 @@ fn trusted(
     at: IpAddr,
     text: &str,
 ) -> anyhow::Result<()> {
-    let Ok(Some(theirs)) = config::parse_network_in(text, Some(ours)).map(|p| p.network) else {
+    let limits = config::Limits::for_site_with(Some(ours));
+    let Ok(Some(theirs)) = config::parse_received(text, Some(ours), limits).map(|p| p.network)
+    else {
         return Ok(());
     };
     let entry = if theirs.site(peer).is_some() {
@@ -1891,6 +1903,7 @@ mod tests {
                 TunnelKind::Server,
                 &ours,
                 &text(pushed),
+                config::Limits::for_site_with(None),
                 Some(announced.clone()),
                 &none,
                 failed,

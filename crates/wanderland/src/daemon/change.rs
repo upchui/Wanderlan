@@ -205,6 +205,8 @@ impl Controller {
     async fn refuse_local(&self, cfg: &mut Config, announce: bool) -> Result<(), String> {
         if let Some(confirmed) = &self.confirmed {
             policy::check_edit(&confirmed.network, &cfg.network, confirmed.self_id())?;
+            // A larger network the others would not take.
+            config::Limits::for_site_with(Some(&confirmed.network)).check(&cfg.network)?;
             // What it could not sign the others would refuse.
             if let Some(why) = self.unsignable(&confirmed.network, &cfg.network, &[]) {
                 return Err(why);

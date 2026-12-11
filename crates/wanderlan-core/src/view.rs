@@ -11,10 +11,10 @@
 //! network. A client with clients of its own passes their changes on the
 //! same way, so they travel up through every site on the way.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::config::{
-    MAX_REVISION, Network, Site, TunnelVlans, VlanMap, fingerprint, next_revision, validate,
+    Limits, MAX_REVISION, Network, Site, TunnelVlans, VlanMap, fingerprint, next_revision, validate,
 };
 use crate::identity::SiteId;
 use crate::{policy, topology};
@@ -122,6 +122,8 @@ pub fn merge_signed(full: &Network, view: &Network, from: SiteId) -> Result<Merg
 
 /// [`merge`], with the rights of the hop checked (`hop`) or not.
 fn merge_with(full: &Network, view: &Network, from: SiteId, hop: bool) -> Result<Merged, String> {
+    let limits = Limits::for_site_with(Some(full));
+    limits.check(view)?;
     let (_, rekeyed) = crate::rename::rekeyed(&view_for(full, from), view);
     let mut base = full.clone();
     for (old, new) in &rekeyed {
@@ -146,6 +148,7 @@ fn merge_with(full: &Network, view: &Network, from: SiteId, hop: bool) -> Result
         ));
     }
     let mut merged = merge_named(&base, view, from_now)?;
+    limits.check(&merged)?;
     merged.revision = if fingerprint(&merged) == fingerprint(full) {
         full.revision.max(view.revision)
     } else {
@@ -256,11 +259,13 @@ fn merge_named(full: &Network, view: &Network, from: SiteId) -> Result<Network, 
         .iter()
         .filter(|m| ids.contains(&m.site) && view.site(m.site).is_some_and(owned_view))
         .collect();
+    let own: HashSet<&VlanMap> = own_maps.iter().copied().collect();
     merged
         .maps
-        .retain(|m| !ids.contains(&m.site) || own_maps.contains(&m));
+        .retain(|m| !ids.contains(&m.site) || own.contains(m));
+    let mut there: HashSet<VlanMap> = merged.maps.iter().cloned().collect();
     for map in own_maps {
-        if !merged.maps.contains(map) {
+        if there.insert(map.clone()) {
             merged.maps.push(map.clone());
         }
     }
@@ -289,11 +294,13 @@ fn merge_named(full: &Network, view: &Network, from: SiteId) -> Result<Network, 
             "\"{me}\" may only change the VLANs of its own tunnels"
         ));
     }
+    let in_view: HashSet<&TunnelVlans> = view.tunnels.iter().collect();
     merged
         .tunnels
-        .retain(|t| !own_tunnel(t) || view.tunnels.contains(t));
+        .retain(|t| !own_tunnel(t) || in_view.contains(t));
+    let mut there: HashSet<TunnelVlans> = merged.tunnels.iter().cloned().collect();
     for tunnel in view.tunnels.iter().filter(|t| own_tunnel(t)) {
-        if !merged.tunnels.contains(tunnel) {
+        if there.insert(tunnel.clone()) {
             merged.tunnels.push(tunnel.clone());
         }
     }
@@ -318,11 +325,13 @@ fn merge_named(full: &Network, view: &Network, from: SiteId) -> Result<Network, 
             "\"{me}\" may only change the encryption of its own tunnels"
         ));
     }
+    let in_view: HashSet<[SiteId; 2]> = view.encrypted.iter().copied().collect();
     merged
         .encrypted
-        .retain(|p| !own_pair(p) || view.encrypted.contains(p));
+        .retain(|p| !own_pair(p) || in_view.contains(p));
+    let mut there: HashSet<[SiteId; 2]> = merged.encrypted.iter().copied().collect();
     for pair in view.encrypted.iter().filter(|p| own_pair(p)) {
-        if !merged.encrypted.contains(pair) {
+        if there.insert(*pair) {
             merged.encrypted.push(*pair);
         }
     }
@@ -337,6 +346,9 @@ fn merge_named(full: &Network, view: &Network, from: SiteId) -> Result<Network, 
 
     Ok(merged)
 }
+
+#[cfg(test)]
+mod large_tests;
 
 #[cfg(test)]
 mod tests {

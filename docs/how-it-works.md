@@ -532,6 +532,15 @@ and tells it why. After 15 s the client takes the server's configuration
 back and shows the reason in its overview and in `wanderlan status`. A
 refused configuration is not fetched again for 10 minutes.
 
+A network that comes from another site may have at most 1000 sites, and at
+most 10,000 VLAN mappings, tunnel limits, encrypted tunnels and port
+forwards together: a larger one is refused before anything is done with
+it, so that no site can keep another one busy with it. (1 MiB, the most
+the sites send each other, has room for some 850 sites with their
+signatures.) A join or a change that would make the network larger is
+refused too. A site whose own network is larger already goes on with it,
+and takes one as large.
+
 A change that is based on an outdated revision of this site is refused
 ("reload it and try again"). One made while a peer has a newer network
 that this site has not fetched yet waits for it: the daemon fetches it at
