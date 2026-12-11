@@ -764,6 +764,9 @@ struct Controller {
     former_before: Option<BTreeSet<u16>>,
     /// Those kept for the next start.
     former_kept: BTreeSet<u16>,
+    /// The control ports of the server of this site kept for the next start
+    /// ([`Runtime::server_ports`]).
+    server_ports_kept: BTreeMap<SiteId, Vec<u16>>,
     /// What the box measures in its tunnels: fed with those of this
     /// network.
     pacer: crate::pacer::Pacer,
@@ -1187,6 +1190,7 @@ impl Controller {
         // rate at once.
         let runtime = Runtime {
             measured_up: crate::shaping::load(&paths.measured()),
+            server_ports: crate::former::load(&paths.server_ports()),
             ..runtime()
         };
         let ctl = Controller {
@@ -1203,6 +1207,7 @@ impl Controller {
             direct_kept: crate::direct::Direct::default(),
             former_before: Some(crate::former::load(&paths.former())),
             former_kept: BTreeSet::new(),
+            server_ports_kept: runtime.server_ports.clone(),
             paths,
             events,
             confirmed: None,

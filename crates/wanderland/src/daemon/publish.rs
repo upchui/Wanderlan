@@ -156,8 +156,33 @@ impl Controller {
         self.sync.too_long = peers;
     }
 
+    /// Notes the control port of the server of this site, where it may be
+    /// again later ([`Runtime::control_ports_elsewhere`]), for the next
+    /// start too.
+    fn note_server_ports(&mut self) {
+        let Some(cfg) = &self.config else { return };
+        match cfg.self_site().and_then(|s| s.uplink) {
+            Some(server) => self.runtime.note_server_ports(&cfg.network, server),
+            None => self.runtime.server_ports.clear(),
+        }
+        if self.runtime.server_ports == self.server_ports_kept {
+            return;
+        }
+        let path = self.paths.server_ports();
+        match crate::former::save(&path, &self.runtime.server_ports) {
+            Ok(()) => self
+                .server_ports_kept
+                .clone_from(&self.runtime.server_ports),
+            Err(e) => self.error_once(format!(
+                "Cannot keep the control ports of the server of this site for the next start in {}: {e:#}",
+                path.display()
+            )),
+        }
+    }
+
     /// Updates the probe service and the sync server.
     pub(super) fn publish(&mut self) {
+        self.note_server_ports();
         // (Once the signatures of the new network are settled.)
         if self.publish_held {
             self.publish_due = true;
@@ -728,7 +753,7 @@ mod tests {
             let ctl = this.start(&this.config(port, false));
             assert!(former(&ctl).is_empty(), "{port}");
             drop(ctl);
-            crate::former::save(&this.paths.former(), &[51841].into()).unwrap();
+            crate::former::save(&this.paths.former(), &BTreeSet::from([51841_u16])).unwrap();
         }
     }
 
@@ -749,6 +774,40 @@ mod tests {
         ctl.runtime.peer_ports.insert(this.b, (52821, 52822));
         ctl.publish();
         assert!(elsewhere(&ctl)[&this.b].contains(&51821));
+    }
+
+    /// A client whose server moves its control port twice before the client
+    /// has fetched the network with the first move, and takes the second one
+    /// back: it looks for the server where that was in between too, which
+    /// its network never said, and no other port gives away.
+    #[tokio::test]
+    async fn a_client_looks_for_its_server_where_it_was_in_between() {
+        let this = TestBox::new("between");
+        let mut ctl = this.start(&this.config(51821, true));
+        for control in [51841, 51861] {
+            let tunnel = control + 1;
+            ctl.peer_ports(this.b, wire::Ports { control, tunnel })
+                .await;
+        }
+        let asked = |ctl: &Controller| {
+            let config = ctl.probe_config.borrow();
+            let mut ports = config.elsewhere[&this.b].clone();
+            ports.insert(config.peers[&this.b].port());
+            ports
+        };
+        let known = |ports: &BTreeSet<u16>| [51821, 51841, 51861].iter().all(|p| ports.contains(p));
+        let ports = asked(&ctl);
+        assert!(known(&ports), "{ports:?}");
+        // Over a start of the daemon too: the network says nothing of them.
+        drop(ctl);
+        let ctl = this.start(&this.config(51821, true));
+        let ports = asked(&ctl);
+        assert!(known(&ports), "{ports:?}");
+        // Only as a client.
+        drop(ctl);
+        assert!(this.paths.server_ports().exists());
+        drop(this.start(&this.config(51821, false)));
+        assert!(!this.paths.server_ports().exists());
     }
 
     #[test]

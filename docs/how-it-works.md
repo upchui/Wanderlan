@@ -446,8 +446,9 @@ clients the new ports from there and closes it at once. A server never
 contacts a client first, so a client looks for a server that did not
 answer two probes in a row: it also asks (with every probe for a minute,
 then with every sixth) at the control port of the server's entry in its
-own network, where a server is that took a change back, and at the ports
-(up to six below) from which a site needs the one it was at for its
+own network and at the last eight where it knew the server (it keeps them
+over a restart), where a server is that took a change back, and at the
+ports (up to six below) from which a site needs the one it was at for its
 tunnels, where a server is that moved while the client was off. Where the
 server is, it answers with a request of its own, with the ports it uses.
 

@@ -56,6 +56,10 @@ pub const TUNNEL_MTU: u32 = 1500;
 /// [`crate::api::WgPeerStatus::stuck`]).
 pub const WG_KEEPALIVE: u16 = 25;
 
+/// The last control ports of its server a client remembers
+/// ([`Runtime::note_server_ports`]).
+const SERVER_PORTS: usize = 8;
+
 /// Prefix of the bridges of additional trunks (`wl-<trunk>`). The default
 /// trunk is in the bridge `bridge` of `local.toml` ([`crate::BRIDGE_NAME`]
 /// by default).
@@ -507,6 +511,9 @@ pub struct Runtime {
     /// their probes: they win over their entries in the network, which
     /// learn a change only with the sync.
     pub peer_ports: BTreeMap<SiteId, (u16, u16)>,
+    /// The control ports at which this site knew its server so far, newest
+    /// last (see [`Self::note_server_ports`]).
+    pub server_ports: BTreeMap<SiteId, Vec<u16>>,
     /// The version of wanderlan the direct peers say they run, in their
     /// probes (empty: they say none, they run a version before that).
     pub peer_versions: BTreeMap<SiteId, String>,
@@ -585,19 +592,34 @@ impl Runtime {
             .map_or_else(|| network.control_port_of(peer), |p| p.0)
     }
 
+    /// Notes where `peer`, the server of this site, is now: the control port
+    /// of its entry and the one it told. The last [`SERVER_PORTS`] stay.
+    pub fn note_server_ports(&mut self, network: &Network, peer: SiteId) {
+        let at = self.control_port_of(network, peer);
+        self.server_ports.retain(|id, _| *id == peer);
+        let ports = self.server_ports.entry(peer).or_default();
+        for port in [network.control_port_of(peer), at] {
+            ports.retain(|p| *p != port);
+            ports.push(port);
+        }
+        ports.drain(..ports.len().saturating_sub(SERVER_PORTS));
+    }
+
     /// The other control ports where `peer`, the server of this site, may be
     /// while it does not answer at [`Self::control_port_of`]: it never
     /// contacts a client first, so a client that did not hear of a move
-    /// looks for it. The one of its entry (it took back a change of its
-    /// ports that it had told this site), and those from which a site needs
-    /// the port this site knows for its tunnels (moved there, it closed that
-    /// one at once).
+    /// looks for it. The one of its entry and those it was at before (it
+    /// took back a change of its ports that it had told this site, maybe the
+    /// last of several), and those from which a site needs the port this
+    /// site knows for its tunnels (moved there, it closed that one at once).
     pub fn control_ports_elsewhere(&self, network: &Network, peer: SiteId) -> BTreeSet<u16> {
         let at = self.control_port_of(network, peer);
         let listed = network.control_port_of(peer);
+        let before = self.server_ports.get(&peer).into_iter().flatten().copied();
         [at, listed]
             .into_iter()
             .flat_map(|port| std::iter::once(port).chain(control_ports_needing(port)))
+            .chain(before)
             .filter(|port| *port != at)
             .collect()
     }
@@ -2130,6 +2152,38 @@ mod tests {
         assert!(near.contains(&51821) && !near.contains(&51818), "{near:?}");
         cfg.network.site_mut(buero).unwrap().ports.control = Some(53821);
         assert_eq!(elsewhere(&cfg, None).last(), Some(&53820));
+    }
+
+    /// The control ports at which a client knew its server: those told it
+    /// and those of its entries, the last few, of this server only.
+    #[test]
+    fn a_client_remembers_where_its_server_was() {
+        let cfg = config("heim");
+        let id = |name: &str| cfg.network.named(name).next().unwrap().id;
+        let (buero, haus3) = (id("buero"), id("haus3"));
+        let mut runtime = Runtime::default();
+        runtime.note_server_ports(&cfg.network, buero);
+        assert_eq!(runtime.server_ports[&buero], [51821]);
+        for control in [52821, 53821, 52821] {
+            runtime.peer_ports.insert(buero, (control, control + 1));
+            runtime.note_server_ports(&cfg.network, buero);
+        }
+        assert_eq!(runtime.server_ports[&buero], [53821, 51821, 52821]);
+        let elsewhere = runtime.control_ports_elsewhere(&cfg.network, buero);
+        assert!(elsewhere.contains(&53821) && elsewhere.contains(&51821));
+        assert!(!elsewhere.contains(&52821), "asked there already");
+        for control in 40000..40100 {
+            runtime.peer_ports.insert(buero, (control, control + 1));
+            runtime.note_server_ports(&cfg.network, buero);
+        }
+        let ports = &runtime.server_ports[&buero];
+        assert_eq!(ports.len(), SERVER_PORTS);
+        assert!(
+            ports.contains(&51821) && ports.contains(&40098),
+            "{ports:?}"
+        );
+        runtime.note_server_ports(&cfg.network, haus3);
+        assert!(!runtime.server_ports.contains_key(&buero));
     }
 
     #[test]

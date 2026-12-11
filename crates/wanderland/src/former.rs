@@ -3,10 +3,11 @@
 //! peer that has not followed a change of the port yet still finds the site
 //! there. Each serves while the configuration keeps its address.
 
-use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
 /// The tasks that serve at former control ports, with their address. They
@@ -53,11 +54,12 @@ impl Drop for Formers {
     }
 }
 
-/// The former control ports a peer may still look for this site at, kept
-/// for the next start: a client that is off while the port changes, and
-/// while this daemon starts again (an update), finds the site there all the
-/// same. None where there is no file or it cannot be read.
-pub fn load(path: &Path) -> BTreeSet<u16> {
+/// Control ports kept for the next start in `path`: the former ones a peer
+/// may still look for this site at (a client that is off while the port
+/// changes, and while this daemon starts again, for an update, finds the
+/// site there all the same), or those where a client looks for its server.
+/// None where there is no file or it cannot be read.
+pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -65,8 +67,8 @@ pub fn load(path: &Path) -> BTreeSet<u16> {
 }
 
 /// Keeps them in `path` (removes the file where there are none).
-pub fn save(path: &Path, ports: &BTreeSet<u16>) -> anyhow::Result<()> {
-    if ports.is_empty() {
+pub fn save<T: Serialize + Default + PartialEq>(path: &Path, ports: &T) -> anyhow::Result<()> {
+    if *ports == T::default() {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),

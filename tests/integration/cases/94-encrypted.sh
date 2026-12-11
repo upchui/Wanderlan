@@ -332,6 +332,13 @@ default94
 control94 51818
 check "site3 has the old control port for the VXLAN inside WireGuard" \
   x site3 "ip -d link show \$(tun natc1) | grep -q 'dstport 51821 '"
+# From here on natc2 fetches no network, as one whose fetch met a move: it
+# hears of the moves all the same. Its own network keeps this one, so it
+# knows site3's next port, the default, from site3 alone.
+wait_for 60 "natc2 has the network with this move" \
+  eval '[ "$(jqs natc2 .revision)" = "$(jqs site3 .revision)" ]'
+check "natc2 fetches no network from here on" \
+  x natc2 "nft 'add table inet nosync94; add chain inet nosync94 out { type filter hook output priority 0; }; add rule inet nosync94 out tcp dport 51817-51821 reject'"
 default94
 
 begin "Encryption: the boxes behind the NAT find site3 again after a move they did not hear of"
@@ -353,6 +360,7 @@ check "site3's daemon starts again" x site3 "wl-daemon start"
 wait_for 30 "site3's daemon is back at 51821" \
   x site3 "ss -Hlun | grep -q '10\.100\.11\.10:51821 '"
 moved94 51821
+check "natc2 fetches the network again" x natc2 "nft delete table inet nosync94"
 
 # natc1 is off while site3 moves: to where its tunnels need the old control
 # port, so nothing answers there any more.

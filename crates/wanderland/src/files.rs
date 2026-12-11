@@ -389,6 +389,12 @@ impl Paths {
         self.state_dir.join("former-ports.json")
     }
 
+    /// The control ports at which a client knew its server (see
+    /// `Runtime::note_server_ports`), for the next start.
+    pub fn server_ports(&self) -> PathBuf {
+        self.state_dir.join("server-ports.json")
+    }
+
     /// The names the devices gave in their DHCP requests (see
     /// `crate::devices`), for the next start.
     pub fn names(&self) -> PathBuf {
