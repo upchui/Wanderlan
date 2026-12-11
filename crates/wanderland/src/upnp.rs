@@ -787,6 +787,42 @@ fn follow(target: &Target, state: &Mutex<State>, claims: &Claims) -> bool {
     s.table.mappings.len() != before
 }
 
+/// Closes the ports `close` names (by hand) and answers it: what went.
+/// Returns whether any did.
+fn close_by_hand(close: Close, target: &Target, state: &Mutex<State>, claims: &Claims) -> bool {
+    let closed = {
+        let mut claims = lock(claims);
+        let mut s = lock(state);
+        let (gone, kept): (Vec<PortMapping>, Vec<PortMapping>) =
+            std::mem::take(&mut s.table.mappings)
+                .into_iter()
+                .partition(|m| {
+                    close
+                        .port
+                        .is_some_and(|(p, e)| m.proto == p && m.external == e)
+                        || close.device == Some(m.client)
+                });
+        s.table.mappings = kept;
+        s.tidy(now());
+        publish(&mut claims, &s, &target.router);
+        gone
+    };
+    let any = !closed.is_empty();
+    let _ = close.reply.send(Some(closed));
+    any
+}
+
+/// The ports whose time is up go. Returns whether any did.
+fn expire(target: &Target, state: &Mutex<State>, claims: &Claims) -> bool {
+    let mut claims = lock(claims);
+    let mut s = lock(state);
+    let now = now();
+    let expired = s.table.expire(now);
+    s.tidy(now);
+    publish(&mut claims, &s, &target.router);
+    expired
+}
+
 /// Asks the devices with ports whether they are there (those that did not
 /// ask for anything for a while, and those not known yet); the ports of
 /// one that is gone go. `None`: nobody asked; else whether any went.
@@ -883,6 +919,9 @@ async fn gateway(
                 Err(e) => {
                     lock(&state).upstream = format!("cannot listen at {}: {e}", target.router);
                     report(&inputs, &target, &state).await;
+                    // Meanwhile the ports go as they would: closed by hand,
+                    // their time up, their device gone (the devices cannot
+                    // ask for them, nor give them back).
                     tokio::select! {
                         _ = stop.changed() => break 'sockets,
                         _ = down.changed() => break 'sockets,
@@ -893,7 +932,18 @@ async fn gateway(
                             target = config.borrow_and_update().clone();
                             follow(&target, &state, &claims);
                         }
-                        () = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        Some(close) = closes.recv() => {
+                            if close_by_hand(close, &target, &state, &claims) {
+                                outward(&target, &state).await;
+                            }
+                        }
+                        () = tokio::time::sleep(Duration::from_secs(10)) => {
+                            let expired = expire(&target, &state, &claims);
+                            let went = check_devices(net.as_ref(), &target, &state, &claims, every).await;
+                            if expired || went == Some(true) {
+                                outward(&target, &state).await;
+                            }
+                        }
                     }
                 }
             }
@@ -947,25 +997,8 @@ async fn gateway(
                     }
                 }
                 Some(close) = closes.recv() => {
-                    let closed = {
-                        let mut claims = lock(&claims);
-                        let mut s = lock(&state);
-                        let (gone, kept): (Vec<PortMapping>, Vec<PortMapping>) =
-                            std::mem::take(&mut s.table.mappings)
-                                .into_iter()
-                                .partition(|m| {
-                                    close.port.is_some_and(|(p, e)| m.proto == p && m.external == e)
-                                        || close.device == Some(m.client)
-                                });
-                        s.table.mappings = kept;
-                        s.tidy(now());
-                        publish(&mut claims, &s, &target.router);
-                        gone
-                    };
                     // Answered first: the controller waits for it.
-                    let any = !closed.is_empty();
-                    let _ = close.reply.send(Some(closed));
-                    if any {
+                    if close_by_hand(close, &target, &state, &claims) {
                         report(&inputs, &target, &state).await;
                         outward(&target, &state).await;
                         report(&inputs, &target, &state).await;
@@ -990,15 +1023,7 @@ async fn gateway(
                     }
                 }
                 _ = tick.tick() => {
-                    let expired = {
-                        let mut claims = lock(&claims);
-                        let mut s = lock(&state);
-                        let now = now();
-                        let expired = s.table.expire(now);
-                        s.tidy(now);
-                        publish(&mut claims, &s, &target.router);
-                        expired
-                    };
+                    let expired = expire(&target, &state, &claims);
                     if expired || last_outward.elapsed() >= Duration::from_secs(300) {
                         last_outward = Instant::now();
                         outward(&target, &state).await;
@@ -1747,6 +1772,63 @@ mod tests {
             judge(&mut d, Some(other), 901, 600)
                 .is_some_and(|why| why.starts_with("another device (bb:bb:bb:bb:bb:bb)"))
         );
+    }
+
+    /// A gateway that cannot listen (its router end is not there) closes
+    /// the ports it took up by hand all the same, and the rules follow.
+    #[tokio::test]
+    async fn a_gateway_that_cannot_listen_closes_ports_by_hand() {
+        let mapping = |external: u16| PortMapping {
+            proto: Proto::Udp,
+            external,
+            client: Ipv4Addr::new(10, 44, 0, 3),
+            port: external,
+            description: String::new(),
+            expires: None,
+            via: Via::Upnp,
+        };
+        let mut t = target();
+        t.router = "wl-none44".into();
+        t.restore = Some(Saved {
+            id: 44,
+            mappings: vec![mapping(18080), mapping(18081)],
+            macs: BTreeMap::new(),
+        });
+        let (_config, config_rx) = watch::channel(t.clone());
+        let (_stop, stop_rx) = watch::channel(false);
+        let (closes, closes_rx) = mpsc::channel(8);
+        let (inputs, mut told) = mpsc::channel(64);
+        let claims: Claims = Arc::default();
+        let task = tokio::spawn(gateway(config_rx, stop_rx, closes_rx, inputs, claims, None));
+        let wait = Duration::from_secs(5);
+        let next =
+            async |told: &mut mpsc::Receiver<Input>| match tokio::time::timeout(wait, told.recv())
+                .await
+            {
+                Ok(Some(Input::Upnp {
+                    mappings, status, ..
+                })) => (mappings.len(), status.upstream),
+                _ => panic!("no report"),
+            };
+        let (ports, upstream) = next(&mut told).await;
+        assert!(
+            upstream.starts_with("cannot listen at wl-none44"),
+            "{upstream}"
+        );
+        assert_eq!(ports, 2);
+        let (reply, answer) = oneshot::channel();
+        let close = Close {
+            router: t.router.clone(),
+            port: Some((Proto::Udp, 18080)),
+            device: None,
+            reply,
+        };
+        closes.send(close).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), answer).await;
+        let closed = closed.expect("not answered").unwrap().unwrap();
+        assert_eq!(closed, [mapping(18080)]);
+        assert_eq!(next(&mut told).await.0, 1);
+        task.abort();
     }
 
     #[test]
