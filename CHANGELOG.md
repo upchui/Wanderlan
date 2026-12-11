@@ -45,6 +45,13 @@ own (a private IPv4 address on the uplink).
   of a site) no longer leaves the client unable to read the network from
   its server.
 
+### Encrypted tunnels
+
+- A site with encrypted tunnels can move its control port to three
+  below the old one (51821 to 51818). Its tunnels need the old port
+  then, which the daemon kept open: the change was rolled back every
+  time. Four to six below, a lane of the tunnels stayed out.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.
