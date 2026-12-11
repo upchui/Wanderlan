@@ -133,8 +133,10 @@ box the gateway of that VLAN for it:
 * a port a device opens is forwarded from the uplink of the breakout to it;
   only to the device that asks, ports from 1024 on and none the box uses
   (those of its networks, and what listens on it), at most 16 per device
-  and 64 per breakout; leases as asked, UPnP at most 7 days (one asked for
-  without end too, as UPnP IGD 2 says), NAT-PMP at most a day;
+  and 64 per breakout; never to an address that is the box's own or that no
+  device can have (loopback, link-local, multicast); leases as asked, UPnP at
+  most 7 days (one asked for without end too, as UPnP IGD 2 says), NAT-PMP
+  at most a day;
 * a device that lists the ports sees its own; one that asks for a port of
   another device learns that it is taken, not whose it is;
 * behind a router of its own (a private address on the uplink) it asks that

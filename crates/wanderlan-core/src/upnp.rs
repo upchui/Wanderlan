@@ -144,6 +144,14 @@ impl MapError {
     }
 }
 
+/// True if `address` may be a device of the VLAN, as far as the box knows:
+/// no address of the box itself (`own`, its router end included), and one a
+/// device can have at all ([`crate::forward::target_error`]). Not by the
+/// networks of the uplink: the VLAN may well use the same ones.
+fn is_device(address: Ipv4Addr, own: fn(Ipv4Addr) -> bool) -> bool {
+    crate::forward::target_error(address.into()).is_none() && !own(address)
+}
+
 /// The mappings of one breakout, and its rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Table {
@@ -154,14 +162,20 @@ pub struct Table {
 impl Table {
     /// Adds `m` for `requester`: only for itself, ports from [`MIN_PORT`]
     /// that are not the box's (`reserved`), no port another device has;
-    /// the same port of the same device is renewed.
+    /// the same port of the same device is renewed. An address that is no
+    /// device's gets none (see [`is_device`]): the sender of a request may
+    /// be forged (NAT-PMP is UDP).
     pub fn add(
         &mut self,
         m: PortMapping,
         requester: Ipv4Addr,
         reserved: &BTreeSet<u16>,
+        own: fn(Ipv4Addr) -> bool,
     ) -> Result<(), MapError> {
         if m.client != requester || m.external < MIN_PORT || m.port == 0 {
+            return Err(MapError::NotAuthorized);
+        }
+        if !is_device(m.client, own) {
             return Err(MapError::NotAuthorized);
         }
         if reserved.contains(&m.external) {
@@ -793,6 +807,8 @@ pub struct Context<'a> {
     pub external: Option<Ipv4Addr>,
     /// Ports of the box that no device gets.
     pub reserved: &'a BTreeSet<u16>,
+    /// Whether an address is one of the box itself.
+    pub own: fn(Ipv4Addr) -> bool,
     /// Now (seconds since the epoch).
     pub now: u64,
     /// Seconds the service runs.
@@ -877,7 +893,8 @@ pub fn handle(
                 expires: Some(ctx.now + lease),
                 via: Via::Upnp,
             };
-            ctx.table.add(mapping, ctx.requester, ctx.reserved)?;
+            ctx.table
+                .add(mapping, ctx.requester, ctx.reserved, ctx.own)?;
             Ok(Vec::new())
         }
         "DeletePortMapping" => {
@@ -1153,7 +1170,7 @@ pub fn natpmp(packet: &[u8], ctx: &mut Context<'_>, epoch: u32) -> Option<Vec<u8
                 expires: Some(ctx.now + lifetime),
                 via: Via::NatPmp,
             };
-            match ctx.table.add(mapping, ctx.requester, ctx.reserved) {
+            match ctx.table.add(mapping, ctx.requester, ctx.reserved, ctx.own) {
                 Ok(()) => Some(answer(
                     0,
                     external,
@@ -1173,6 +1190,8 @@ mod tests {
     const DEVICE: Ipv4Addr = Ipv4Addr::new(10, 30, 0, 13);
     const OTHER: Ipv4Addr = Ipv4Addr::new(10, 30, 0, 14);
     const OUTSIDE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+    /// An address of the box itself (its LAN).
+    const BOX: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 2);
 
     fn ctx<'a>(table: &'a mut Table, reserved: &'a BTreeSet<u16>) -> Context<'a> {
         Context {
@@ -1180,6 +1199,7 @@ mod tests {
             requester: DEVICE,
             external: Some(OUTSIDE),
             reserved,
+            own: |a| a == BOX,
             now: 1000,
             uptime: 5,
         }
@@ -1296,6 +1316,57 @@ mod tests {
         assert_eq!(handle(&delete, &mut theirs), Err(MapError::NotAuthorized));
         handle(&delete, &mut ctx(&mut table, &reserved)).unwrap();
         assert!(table.mappings.is_empty());
+    }
+
+    #[test]
+    fn only_a_device_gets_a_port() {
+        let reserved = BTreeSet::new();
+        let mut table = Table::default();
+        let no_device = [
+            // The box: its router end, an address it has elsewhere.
+            crate::breakout::ROUTER_ADDRESS,
+            BOX,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            SSDP_GROUP,
+            Ipv4Addr::new(169, 254, 3, 4),
+            Ipv4Addr::new(240, 0, 0, 1),
+        ];
+        for address in no_device {
+            // By UPnP, for itself and by naming itself.
+            for client in [String::new(), address.to_string()] {
+                let mut ctx = ctx(&mut table, &reserved);
+                ctx.requester = address;
+                assert_eq!(
+                    handle(&add("18080", &client), &mut ctx),
+                    Err(MapError::NotAuthorized),
+                    "{address}"
+                );
+            }
+            // By NAT-PMP: refused (2), with no port.
+            let mut ctx = ctx(&mut table, &reserved);
+            ctx.requester = address;
+            let mut req = vec![0, 2, 0, 0];
+            req.extend_from_slice(&8080u16.to_be_bytes());
+            req.extend_from_slice(&18080u16.to_be_bytes());
+            req.extend_from_slice(&3600u32.to_be_bytes());
+            let answer = natpmp(&req, &mut ctx, 7).unwrap();
+            assert_eq!(&answer[2..4], &2u16.to_be_bytes(), "{address}");
+            assert_eq!(&answer[10..12], &[0, 0], "{address}");
+        }
+        assert_eq!(table.mappings, []);
+        // A device, also one in the same network as the box elsewhere.
+        for (device, port) in [
+            (DEVICE, "18080"),
+            (Ipv4Addr::new(192, 168, 1, 3), "18081"),
+            (Ipv4Addr::new(100, 64, 0, 3), "18082"),
+        ] {
+            let mut ctx = ctx(&mut table, &reserved);
+            ctx.requester = device;
+            handle(&add(port, ""), &mut ctx).unwrap();
+        }
+        assert_eq!(table.mappings.len(), 3);
     }
 
     #[test]

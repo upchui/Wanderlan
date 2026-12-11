@@ -560,6 +560,15 @@ pub(crate) fn listening_recent() -> Arc<BTreeSet<u16>> {
     ports
 }
 
+/// True if `address` is one of the box itself, so that no device can have
+/// it. Not where the kernel takes any address for one of its own
+/// (`ip_nonlocal_bind`): that would leave no device at all.
+fn own_address(address: Ipv4Addr) -> bool {
+    /// Of TEST-NET-1 (RFC 5737): nobody's.
+    const NOBODY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    crate::net::has_address(address.into()) && !crate::net::has_address(NOBODY.into())
+}
+
 /// The ports no device of `router` gets: those of the box, those it listens
 /// on, and those of the other gateways on the same uplink.
 fn reserved_for(
@@ -678,6 +687,7 @@ impl Shared {
                 requester,
                 external: s.external,
                 reserved: &reserved,
+                own: own_address,
                 now,
                 uptime: self.started.elapsed().as_secs(),
             };
@@ -715,7 +725,7 @@ fn take_up(target: &Target, state: &Mutex<State>, claims: &Claims) {
         if m.expires.is_some_and(|t| t <= now) || (m.via == Via::NatPmp && !target.natpmp) {
             continue;
         }
-        let _ = s.table.add(m.clone(), m.client, &reserved);
+        let _ = s.table.add(m.clone(), m.client, &reserved, own_address);
     }
     s.tidy(now);
     for (address, mac) in &saved.macs {
@@ -1732,6 +1742,11 @@ mod tests {
                     mapping(18081, Some(1), Via::Upnp),
                     mapping(18082, Some(far), Via::NatPmp),
                     mapping(51820, Some(far), Via::Upnp),
+                    // From before such a target was refused.
+                    PortMapping {
+                        client: wanderlan_core::breakout::ROUTER_ADDRESS,
+                        ..mapping(18083, Some(far), Via::Upnp)
+                    },
                 ],
                 macs: BTreeMap::from([(Ipv4Addr::new(10, 44, 0, 3), "aa:bb:cc:dd:ee:ff".into())]),
             }),
@@ -1744,13 +1759,20 @@ mod tests {
         });
         take_up(&target, &state, &Claims::default());
         let s = lock(&state);
-        // Not the expired one, not NAT-PMP (off), not a port of the box.
+        // Not the expired one, not NAT-PMP (off), not a port of the box, not
+        // one to the box itself.
         let ports: Vec<u16> = s.table.mappings.iter().map(|m| m.external).collect();
         assert_eq!(ports, [18080]);
         assert_eq!(
             s.devices[&Ipv4Addr::new(10, 44, 0, 3)].mac,
             Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
         );
+    }
+
+    #[test]
+    fn the_box_knows_its_own_addresses() {
+        assert!(own_address(Ipv4Addr::LOCALHOST));
+        assert!(!own_address(Ipv4Addr::new(192, 0, 2, 77)));
     }
 
     #[tokio::test]
