@@ -36,6 +36,11 @@ could crash the daemon (networks with very many sites).
   opened the same port, one of them keeps it: the one whose uplink stays.
   The other loses it, the log says so, and its device can open another.
   Neither got its connections, and none could renew the port.
+- A router in front that stops answering holds the UPnP gateway of a
+  breakout for a few seconds only, not for as long for each port. A port
+  that closes meanwhile is closed there once it answers again, and not at
+  another router in front that was found since. One search for the router
+  in front looks at four of the addresses it names at most.
 
 ### What other sites write to the terminal
 

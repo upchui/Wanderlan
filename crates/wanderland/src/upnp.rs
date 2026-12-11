@@ -43,6 +43,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const GONE_AFTER: u64 = 600;
 /// Set (seconds): a shorter [`GONE_AFTER`] (the integration tests).
 pub const GONE_ENV: &str = "WANDERLAND_UPNP_GONE_SECS";
+/// The router in front: the LOCATIONs asked of those its answers to one
+/// search name (a router has one, or one per version of its gateway).
+const LOCATIONS: usize = 4;
 /// How long the answers of an ARP check are waited for.
 const ARP_WAIT: Duration = Duration::from_secs(2);
 
@@ -340,6 +343,10 @@ impl Front {
     }
 }
 
+/// Ports at the router in front: when each was asked for, and for which
+/// address of the uplink.
+type AtFront = BTreeMap<(Proto, u16), (Instant, Ipv4Addr)>;
+
 /// A device with ports.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Device {
@@ -365,9 +372,11 @@ struct State {
     /// When the router in front was last searched for and not found (or
     /// did not answer).
     no_front_since: Option<Instant>,
-    /// The mappings asked for at the router in front: when, and for which
-    /// address of the uplink.
-    at_front: BTreeMap<(Proto, u16), (Instant, Ipv4Addr)>,
+    /// The mappings asked for at the router in front.
+    at_front: AtFront,
+    /// Where that router is, its uplink and the gateway there: they are its
+    /// also while it does not answer (`front` is `None` then).
+    at_router: Option<(String, Ipv4Addr)>,
     /// Why the router in front refused one, by port.
     refused: BTreeMap<(Proto, u16), String>,
     /// The devices with ports.
@@ -1232,24 +1241,33 @@ async fn outward(target: &Target, state: &Mutex<State>) {
             .is_some_and(|f| f.uplink == target.uplink && Some(f.gateway()) != target.gateway)
         {
             s.front = None;
-            s.at_front.clear();
-            s.refused.clear();
         }
         let needed = target
             .address
             .is_some_and(|a| !wanderlan_core::breakout::is_public(IpAddr::V4(a)));
-        if s.front
+        let old = if s
+            .front
             .as_ref()
             .is_some_and(|f| !needed || f.uplink != target.uplink)
         {
             s.front.take().map(|f| (f, std::mem::take(&mut s.at_front)))
         } else {
             None
+        };
+        // Nor is the next one asked to close them: they are the ports of
+        // the one before, also where that did not answer last.
+        let router = target.gateway.map(|g| (target.uplink.clone(), g));
+        if s.front.is_none() && s.at_router != router {
+            s.at_front.clear();
+            s.refused.clear();
         }
+        old
     };
     if let Some((front, ports)) = old {
         for key in ports.keys() {
-            let _ = call_front(&front, "DeletePortMapping", &entry_args(*key)).await;
+            if close_at_front(&front, *key).await.is_err() {
+                break;
+            }
         }
         lock(state).refused.clear();
     }
@@ -1287,7 +1305,7 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         let s = lock(state);
         (s.front.clone(), s.no_front_since)
     };
-    let mut lost = front.is_none();
+    let lost = front.is_none();
     let front = match front {
         Some(f) => Some(f),
         None if searched.is_some_and(|t| t.elapsed() < Duration::from_secs(240)) => None,
@@ -1304,56 +1322,97 @@ async fn outward(target: &Target, state: &Mutex<State>) {
             "{address} of {} is private, and the router in front offers no UPnP: the ports are open only up to it",
             target.uplink
         );
-        s.at_front.clear();
         return;
     };
     // It answers, or is searched for again (a new port after its restart).
+    let silent = |why: &str| {
+        let mut s = lock(state);
+        s.front = None;
+        s.no_front_since = Some(Instant::now());
+        s.external = Some(address);
+        s.upstream = format!(
+            "{address} of {} is private, and the router in front does not answer ({why}): the ports are open only up to it",
+            target.uplink
+        );
+    };
     let external = match call_front(&front, "GetExternalIPAddress", &[]).await {
         Ok(answer) => {
             upnp::value(&answer, "NewExternalIPAddress").and_then(|a| a.parse::<Ipv4Addr>().ok())
         }
-        Err(why) => {
-            let mut s = lock(state);
-            s.front = None;
-            s.no_front_since = Some(Instant::now());
-            s.external = Some(address);
-            s.upstream = format!(
-                "{address} of {} is private, and the router in front does not answer ({why}): the ports are open only up to it",
-                target.uplink
-            );
-            return;
-        }
+        Err(NotDone::Silent(why) | NotDone::Refused(why)) => return silent(&why),
     };
-    let (wanted, at_front) = {
+    let (wanted, mut at_front) = {
         let s = lock(state);
         (s.table.mappings.clone(), s.at_front.clone())
     };
+    let mut refused = BTreeMap::new();
+    let asked = ask_ports(&front, address, &wanted, lost, &mut at_front, &mut refused).await;
+    {
+        let mut s = lock(state);
+        s.at_front = at_front;
+        s.at_router = Some((front.uplink.clone(), front.gateway()));
+    }
+    if let Err(why) = asked {
+        return silent(&why);
+    }
+    let mut s = lock(state);
+    s.external = external.or(Some(address));
+    s.upstream = match external {
+        Some(e) => format!(
+            "behind the router in front ({address} of {}): it forwards the ports from {e} (UPnP)",
+            target.uplink
+        ),
+        None => format!(
+            "behind the router in front ({address} of {}): it takes the ports, but does not tell its address",
+            target.uplink
+        ),
+    };
+    s.front = Some(front);
+    s.refused = refused;
+}
+
+/// Has the router in front forward the ports `wanted` to `address`, and no
+/// more those of `at_front` that are not among them. What it has then is in
+/// `at_front` (`lost`: it may have lost all of them), why it took others
+/// not in `refused`.
+///
+/// An error (why) where it does not answer: the other ports are left then,
+/// each would wait as long.
+async fn ask_ports(
+    front: &Front,
+    address: Ipv4Addr,
+    wanted: &[PortMapping],
+    mut lost: bool,
+    at_front: &mut AtFront,
+    refused: &mut BTreeMap<(Proto, u16), String>,
+) -> Result<(), String> {
+    let is_wanted = |key: &(Proto, u16)| wanted.iter().any(|m| (m.proto, m.external) == *key);
     // A router in front that restarted has none of the ports any more: one
     // that was found anew, or one that no longer knows the first of them
     // (714: no such entry). It gets them all again.
-    let first = at_front.iter().find(|(key, (_, to))| {
-        *to == address && wanted.iter().any(|m| (m.proto, m.external) == **key)
-    });
+    let first = at_front
+        .iter()
+        .find(|(key, (_, to))| *to == address && is_wanted(key));
     if !lost && let Some((key, _)) = first {
-        lost = call_front(&front, "GetSpecificPortMappingEntry", &entry_args(*key))
-            .await
-            .is_err_and(|e| e.contains("714"));
+        lost = match call_front(front, "GetSpecificPortMappingEntry", &entry_args(*key)).await {
+            Ok(_) => false,
+            Err(NotDone::Refused(why)) => why.contains("714"),
+            Err(NotDone::Silent(why)) => return Err(why),
+        };
     }
-    let mut done = BTreeMap::new();
-    let mut refused = BTreeMap::new();
-    for m in &wanted {
+    for m in wanted {
         let key = (m.proto, m.external);
         match at_front.get(&key) {
             // Renewed every half hour (asked for an hour).
             Some((at, to))
                 if !lost && *to == address && at.elapsed() < Duration::from_secs(1800) =>
             {
-                done.insert(key, (*at, *to));
                 continue;
             }
             // Asked for another address of the uplink: that one goes first.
             Some((_, to)) if *to != address => {
-                let _ = call_front(&front, "DeletePortMapping", &entry_args(key)).await;
+                close_at_front(front, key).await?;
+                at_front.remove(&key);
             }
             _ => {}
         }
@@ -1373,44 +1432,40 @@ async fn outward(target: &Target, state: &Mutex<State>) {
             ),
             ("NewLeaseDuration", "3600".to_string()),
         ];
-        let mut result = call_front(&front, "AddPortMapping", &args).await;
+        let mut result = call_front(front, "AddPortMapping", &args).await;
         // Only permanent leases (725): without one.
-        if result.as_ref().is_err_and(|e| e.contains("725")) {
+        if matches!(&result, Err(NotDone::Refused(why)) if why.contains("725")) {
             if let Some(lease) = args.last_mut() {
                 lease.1 = "0".to_string();
             }
-            result = call_front(&front, "AddPortMapping", &args).await;
+            result = call_front(front, "AddPortMapping", &args).await;
         }
         match result {
             Ok(_) => {
-                done.insert(key, (Instant::now(), address));
+                at_front.insert(key, (Instant::now(), address));
             }
-            Err(why) => {
+            Err(NotDone::Refused(why)) => {
+                at_front.remove(&key);
                 refused.insert(key, format!("the router in front refused it ({why})"));
             }
+            Err(NotDone::Silent(why)) => return Err(why),
         }
     }
-    for key in at_front
-        .keys()
-        .filter(|k| !wanted.iter().any(|m| (m.proto, m.external) == **k))
-    {
-        let _ = call_front(&front, "DeletePortMapping", &entry_args(*key)).await;
+    let closed: Vec<_> = at_front.keys().filter(|k| !is_wanted(k)).copied().collect();
+    for key in closed {
+        close_at_front(front, key).await?;
+        at_front.remove(&key);
     }
-    let mut s = lock(state);
-    s.external = external.or(Some(address));
-    s.upstream = match external {
-        Some(e) => format!(
-            "behind the router in front ({address} of {}): it forwards the ports from {e} (UPnP)",
-            target.uplink
-        ),
-        None => format!(
-            "behind the router in front ({address} of {}): it takes the ports, but does not tell its address",
-            target.uplink
-        ),
-    };
-    s.front = Some(front);
-    s.at_front = done;
-    s.refused = refused;
+    Ok(())
+}
+
+/// Has the router in front forward port `key` no more (whether it did or
+/// not). An error where it does not answer.
+async fn close_at_front(front: &Front, key: (Proto, u16)) -> Result<(), String> {
+    match call_front(front, "DeletePortMapping", &entry_args(key)).await {
+        Ok(_) | Err(NotDone::Refused(_)) => Ok(()),
+        Err(NotDone::Silent(why)) => Err(why),
+    }
 }
 
 /// The UPnP gateway of the router in front, searched for at `uplink`, whose
@@ -1445,7 +1500,9 @@ async fn search_front(
     let mut locations = Vec::new();
     let mut buf = vec![0u8; 2048];
     let until = Instant::now() + wait;
-    while let Some(left) = until.checked_duration_since(Instant::now()) {
+    while locations.len() < LOCATIONS
+        && let Some(left) = until.checked_duration_since(Instant::now())
+    {
         match tokio::time::timeout(left, socket.recv_from(&mut buf)).await {
             Ok(Ok((_, from))) if from.ip() != IpAddr::V4(gateway) => {
                 debug!("UPnP: {from} answers at {uplink}, whose gateway is {gateway}: not taken");
@@ -1476,12 +1533,21 @@ async fn search_front(
     None
 }
 
+/// Why the router in front did not do what it was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotDone {
+    /// It does not answer. Every call waits for that ([`http`]: 2 to 5 s).
+    Silent(String),
+    /// It does not want to.
+    Refused(String),
+}
+
 /// A call of the router in front: its answer, or why not.
 async fn call_front(
     front: &Front,
     action: &str,
     args: &[(&str, String)],
-) -> Result<String, String> {
+) -> Result<String, NotDone> {
     let body = upnp::soap_request(front.service, action, args);
     let soap_action = format!("\"{}#{action}\"", front.service);
     let (status, answer) = http(
@@ -1494,12 +1560,14 @@ async fn call_front(
         ],
         &body,
     )
-    .await?;
+    .await
+    .map_err(NotDone::Silent)?;
     if status == 200 {
         Ok(answer)
     } else {
-        Err(upnp::fault_code(&answer)
-            .map_or_else(|| format!("HTTP {status}"), |c| format!("UPnP error {c}")))
+        let why = upnp::fault_code(&answer)
+            .map_or_else(|| format!("HTTP {status}"), |c| format!("UPnP error {c}"));
+        Err(NotDone::Refused(why))
     }
 }
 
@@ -1903,6 +1971,179 @@ mod tests {
             assert!(s.at_front.is_empty(), "{gateway:?}");
             assert_eq!(lock(&asked).is_empty(), !stays, "{gateway:?}");
         }
+    }
+
+    /// A router in front at `address` that answers the first `answers` calls
+    /// and is silent then: its port, what it was asked for ("Add 18080"),
+    /// and its task.
+    async fn router_at(address: Ipv4Addr, answers: usize) -> (u16, Asked, JoinHandle<()>) {
+        let listener = TcpListener::bind((address, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Asked::default();
+        let log = asked.clone();
+        let task = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"</s:Envelope>\r\n")
+                    && !(request.starts_with(b"GET ") && request.ends_with(b"\r\n\r\n"))
+                {
+                    if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let body = if let Some((_, action)) = request.split_once('#') {
+                    let action = action.split("PortMapping").next().unwrap_or_default();
+                    let action = action.split('"').next().unwrap_or_default();
+                    let port = upnp::value(&request, "NewExternalPort").unwrap_or_default();
+                    let mut log = lock(&log);
+                    log.push(format!("{action} {port}").trim().to_string());
+                    if log.len() > answers {
+                        open.push(stream);
+                        continue;
+                    }
+                    "<NewExternalIPAddress>203.0.113.9</NewExternalIPAddress>".to_string()
+                } else {
+                    description(IP1, "/ctl")
+                };
+                let answer = format!("HTTP/1.1 200 OK\r\n\r\n{body}");
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (port, asked, task)
+    }
+
+    /// The breakout at the uplink `lo` with this gateway, behind which the
+    /// ports `open` are open, and what its gateway knows.
+    fn behind(gateway: Ipv4Addr, open: &[u16]) -> (Target, Mutex<State>) {
+        let target = Target {
+            uplink: "lo".into(),
+            address: Some(Ipv4Addr::new(192, 168, 1, 2)),
+            gateway: Some(gateway),
+            ..target()
+        };
+        let state = Mutex::new(State {
+            uplink: "lo".into(),
+            ..State::default()
+        });
+        lock(&state).table.mappings = open
+            .iter()
+            .map(|port| PortMapping {
+                proto: Proto::Udp,
+                external: *port,
+                client: Ipv4Addr::new(10, 44, 0, 3),
+                port: *port,
+                description: String::new(),
+                expires: None,
+                via: Via::Upnp,
+            })
+            .collect();
+        (target, state)
+    }
+
+    const ADDRESS: &str = "GetExternalIPAddress";
+
+    #[tokio::test]
+    async fn a_router_in_front_that_stops_answering_is_asked_no_more() {
+        let (port, asked, _) = router_at(ROUTER, 3).await;
+        let (mut target, state) = behind(ROUTER, &[18080, 18081, 18082, 18083]);
+        lock(&state).front = Some(front_at(port));
+        // In the middle of the ports: not asked for those after.
+        outward(&target, &state).await;
+        assert_eq!(
+            *lock(&asked),
+            [ADDRESS, "Add 18080", "Add 18081", "Add 18082"]
+        );
+        {
+            let s = lock(&state);
+            assert!(s.front.is_none() && s.upstream.contains("does not answer"));
+            let there: Vec<u16> = s.at_front.keys().map(|(_, port)| *port).collect();
+            assert_eq!(there, [18080, 18081]);
+        }
+        // Nor the next time, which is soon after.
+        let before = lock(&asked).len();
+        outward(&target, &state).await;
+        assert_eq!(lock(&asked).len(), before);
+        // Its uplink went, and its ports are to close there: it is tried
+        // once.
+        let (port, asked, _) = router_at(ROUTER, 0).await;
+        lock(&state).front = Some(front_at(port));
+        assert_eq!(lock(&state).at_front.len(), 2);
+        target.uplink = "other".into();
+        target.address = None;
+        outward(&target, &state).await;
+        assert_eq!(*lock(&asked), ["Delete 18080"]);
+    }
+
+    #[tokio::test]
+    async fn a_port_is_closed_at_the_router_that_has_it() {
+        // Every search at `lo` is answered by the router at the moment,
+        // with as many LOCATIONs as are taken (so it is over at once).
+        let search = sockopt::bound_socket(false, upnp::SSDP_PORT, "lo", None).unwrap();
+        sockopt::join_group(&search, upnp::SSDP_GROUP, sockopt::ifindex("lo")).unwrap();
+        let search = UdpSocket::from_std(std::net::UdpSocket::from(search)).unwrap();
+        let there = Arc::new(Mutex::new(None::<(Ipv4Addr, u16)>));
+        let at = there.clone();
+        tokio::spawn(async move {
+            while let Ok((_, from)) = search.recv_from(&mut [0; 2048]).await {
+                let Some((host, port)) = *lock(&at) else {
+                    continue;
+                };
+                // (Sent from an address of the box elsewhere, where it has
+                // one: not reached there out of `lo`.)
+                let from = (ROUTER, from.port());
+                let socket = UdpSocket::bind((host, 0)).await.unwrap();
+                for i in 0..LOCATIONS {
+                    let text =
+                        format!("HTTP/1.1 200 OK\r\nLOCATION: http://{host}:{port}/{i}\r\n\r\n");
+                    socket.send_to(text.as_bytes(), from).await.unwrap();
+                }
+            }
+        });
+        let all = usize::MAX;
+        for (gateway, closes) in [(ROUTER, true), (OTHER, false)] {
+            let (mut target, state) = behind(ROUTER, &[18080]);
+            let (port, asked, task) = router_at(ROUTER, all).await;
+            *lock(&there) = Some((ROUTER, port));
+            outward(&target, &state).await;
+            assert_eq!(*lock(&asked), [ADDRESS, "Add 18080"]);
+            // It stops answering, and the device closes the port.
+            task.abort();
+            let _ = task.await;
+            outward(&target, &state).await;
+            assert!(lock(&state).front.is_none());
+            lock(&state).table.mappings.clear();
+            lock(&state).no_front_since = None;
+            // The same router is found again, or another one.
+            let (port, asked, _) = router_at(gateway, all).await;
+            *lock(&there) = Some((gateway, port));
+            target.gateway = Some(gateway);
+            outward(&target, &state).await;
+            assert_eq!(lock(&state).front.as_ref().unwrap().gateway(), gateway);
+            let expected = [ADDRESS, "Delete 18080"];
+            assert_eq!(*lock(&asked), expected[..if closes { 2 } else { 1 }]);
+            assert!(lock(&state).at_front.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn one_search_asks_a_few_locations_only() {
+        let page = |path: &str, _| match path {
+            "/0" => description(IP1, "/ctl"),
+            _ => String::new(),
+        };
+        let (router, asked) = web(ROUTER, page).await;
+        let answers = |of: std::ops::Range<u16>| -> Vec<_> {
+            of.rev()
+                .map(|i| (ROUTER, format!("http://{router}/{i}")))
+                .collect()
+        };
+        // Those that are no gateway.
+        assert!(searched(&answers(1..50)).await.is_none());
+        assert_eq!(std::mem::take(&mut *lock(&asked)).len(), LOCATIONS);
+        // One among a few.
+        assert!(searched(&answers(0..4)).await.is_some());
     }
 
     #[tokio::test]
