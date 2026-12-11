@@ -973,10 +973,20 @@ const UPNP_COMMENT_PREFIX: &str = "wanderlan upnp ";
 /// box itself on a mapped port of the uplink get a mark of their own and
 /// the way to the router of their breakout, and go to their device.
 fn upnp_body(specs: &[BreakoutSpec]) -> String {
-    let with: Vec<(&BreakoutSpec, &str)> = specs
+    // A port of an uplink is one device's: where two breakouts that came to
+    // share an uplink gave out the same one, the first has it until one of
+    // their gateways gives it up (in two rules it would be nobody's: the
+    // mark of one breakout, the device of the other).
+    let mut taken = BTreeSet::new();
+    let with: Vec<(&BreakoutSpec, &str, Vec<&crate::upnp::PortMapping>)> = specs
         .iter()
-        .filter(|s| !s.mappings.is_empty())
         .filter_map(|s| s.upnp_uplink().map(|dev| (s, dev)))
+        .map(|(s, dev)| {
+            let own = s.mappings.iter();
+            let own = own.filter(|m| taken.insert((dev, m.proto, m.external)));
+            (s, dev, own.collect())
+        })
+        .filter(|(_, _, own): &(_, _, Vec<_>)| !own.is_empty())
         .collect();
     if with.is_empty() {
         return String::new();
@@ -988,10 +998,9 @@ fn upnp_body(specs: &[BreakoutSpec]) -> String {
     out.push_str("    type filter hook prerouting priority mangle; policy accept;\n");
     // Every packet of the uplink passes here: the lookup of its address
     // (`fib`) only after the cheap tests, one rule per protocol.
-    for (spec, dev) in &with {
+    for (spec, dev, own) in &with {
         for proto in [crate::upnp::Proto::Tcp, crate::upnp::Proto::Udp] {
-            let ports: BTreeSet<u16> = spec
-                .mappings
+            let ports: BTreeSet<u16> = own
                 .iter()
                 .filter(|m| m.proto == proto)
                 .map(|m| m.external)
@@ -1019,8 +1028,8 @@ fn upnp_body(specs: &[BreakoutSpec]) -> String {
     out.push_str("  }\n");
     out.push_str("  chain mapped_nat {\n");
     out.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
-    for (spec, dev) in &with {
-        for m in &spec.mappings {
+    for (_, dev, own) in &with {
+        for m in own {
             let _ = writeln!(
                 out,
                 "    iifname \"{dev}\" fib daddr type local {} dport {} dnat ip to {}:{}",
@@ -2325,6 +2334,68 @@ mod tests {
             body.contains("tcp dport 2869 accept") && !body.contains("5351"),
             "{body}"
         );
+    }
+
+    /// Two breakouts that gave out the same port and came to share an
+    /// uplink: one of them has it, as a whole.
+    #[test]
+    fn a_port_of_an_uplink_is_one_device_s() {
+        use crate::upnp::{PortMapping, Proto, Via};
+        let with = |id: u16, dev: &str, ports: &[(Proto, u16)]| {
+            let mut s = spec(id);
+            s.v4 = Ok(Egress::Main { dev: dev.into() });
+            s.upnp = true;
+            s.mappings = ports
+                .iter()
+                .map(|(proto, external)| PortMapping {
+                    proto: *proto,
+                    external: *external,
+                    client: std::net::Ipv4Addr::new(10, u8::try_from(id).unwrap(), 0, 5),
+                    port: *external,
+                    description: "console".into(),
+                    expires: None,
+                    via: Via::Upnp,
+                })
+                .collect();
+            s
+        };
+        let rules = |a: &BreakoutSpec, b: &BreakoutSpec| {
+            let script = upnp_script(&[a.clone(), b.clone()]);
+            let of = |start: &str| -> Vec<String> {
+                let lines = script.lines().map(str::trim);
+                lines
+                    .filter(|l| l.starts_with("iifname") && l.contains(start))
+                    .map(str::to_string)
+                    .collect()
+            };
+            (of("ct mark set"), of("dnat"))
+        };
+        let a = with(10, "eth0", &[(Proto::Udp, 3074), (Proto::Udp, 3075)]);
+        let b = with(20, "eth1", &[(Proto::Udp, 3074), (Proto::Tcp, 3075)]);
+        let (marks, to) = rules(&a, &b);
+        assert_eq!((marks.len(), to.len()), (3, 4), "{marks:?} {to:?}");
+        let b = with(20, "eth0", &[(Proto::Udp, 3074), (Proto::Tcp, 3075)]);
+        let of_local = "fib daddr type local";
+        let expected = (
+            vec![
+                format!(
+                    "iifname \"eth0\" udp dport {{ 3074, 3075 }} ct state new {of_local} ct mark set 0x5744000a"
+                ),
+                format!(
+                    "iifname \"eth0\" tcp dport 3075 ct state new {of_local} ct mark set 0x57440014"
+                ),
+            ],
+            vec![
+                format!("iifname \"eth0\" {of_local} udp dport 3074 dnat ip to 10.10.0.5:3074"),
+                format!("iifname \"eth0\" {of_local} udp dport 3075 dnat ip to 10.10.0.5:3075"),
+                format!("iifname \"eth0\" {of_local} tcp dport 3075 dnat ip to 10.20.0.5:3075"),
+            ],
+        );
+        assert_eq!(rules(&a, &b), expected);
+        // Nothing left of one: no rules of it.
+        let b = with(20, "eth0", &[(Proto::Udp, 3074)]);
+        let script = upnp_script(&[a, b]);
+        assert!(!script.contains("0x57440014"), "{script}");
     }
 
     /// A connection of a forward stays while the forward lets it in as it

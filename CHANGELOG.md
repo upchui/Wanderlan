@@ -31,6 +31,11 @@ could crash the daemon (networks with very many sites).
   breakouts and port forwards could be without rules, or a rule of one
   without its drop. A name that is only in the configuration did nothing,
   wherever it came from: an uplink gets its rules once the box has it.
+- Where two breakouts with UPnP come to share an uplink (`auto` follows
+  the default route, or somebody changes it) and a device of each had
+  opened the same port, one of them keeps it: the one whose uplink stays.
+  The other loses it, the log says so, and its device can open another.
+  Neither got its connections, and none could renew the port.
 
 ### What other sites write to the terminal
 

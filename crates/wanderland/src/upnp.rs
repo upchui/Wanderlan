@@ -717,6 +717,38 @@ fn take_up(target: &Target, state: &Mutex<State>, claims: &Claims) {
     publish(&mut claims, &s, &target.router);
 }
 
+/// Follows its breakout, which is as `target` now: the ports go that the
+/// gateway may not have any more. True if any went.
+fn follow(target: &Target, state: &Mutex<State>, claims: &Claims) -> bool {
+    let now = now();
+    let mut claims = lock(claims);
+    let mut s = lock(state);
+    s.reserved.clone_from(&target.reserved);
+    s.uplink.clone_from(&target.uplink);
+    let before = s.table.mappings.len();
+    // A port forward took a port: its mapping goes. Off: its NAT-PMP
+    // mappings go.
+    s.table.mappings.retain(|m| {
+        !target.reserved.contains(&m.external) && (target.natpmp || m.via != Via::NatPmp)
+    });
+    // Another uplink: what another gateway gave out there stays its own.
+    let taken = reserved_for(&claims, &s, &target.router, &BTreeSet::new());
+    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut s.table.mappings)
+        .into_iter()
+        .partition(|m| taken.contains(&m.external));
+    s.table.mappings = kept;
+    if !gone.is_empty() {
+        s.notes.push(format!(
+            "{} closed: another breakout has it at {}",
+            ports_text(&gone),
+            target.uplink
+        ));
+    }
+    s.tidy(now);
+    publish(&mut claims, &s, &target.router);
+    s.table.mappings.len() != before
+}
+
 /// Asks the devices with ports whether they are there (those that did not
 /// ask for anything for a while, and those not known yet); the ports of
 /// one that is gone go. `None`: nobody asked; else whether any went.
@@ -858,22 +890,9 @@ async fn gateway(
                     }
                     let before = target.natpmp;
                     target = config.borrow_and_update().clone();
-                    {
-                        let mut claims = lock(&claims);
-                        let mut s = lock(&state);
-                        s.reserved.clone_from(&target.reserved);
-                        s.uplink.clone_from(&target.uplink);
-                        // A port forward took a port: its mapping goes.
-                        s.table
-                            .mappings
-                            .retain(|m| !target.reserved.contains(&m.external));
-                        s.tidy(now());
-                        // Off: its NAT-PMP mappings go.
-                        if !target.natpmp {
-                            s.table.mappings.retain(|m| m.via != Via::NatPmp);
-                            s.tidy(now());
-                        }
-                        publish(&mut claims, &s, &target.router);
+                    // The rules at once, the router in front after.
+                    if follow(&target, &state, &claims) {
+                        report(&inputs, &target, &state).await;
                     }
                     outward(&target, &state).await;
                     report(&inputs, &target, &state).await;
@@ -2018,6 +2037,59 @@ mod tests {
         };
         halt("wlbo44", hangs, &claims, Duration::from_millis(10)).await;
         assert!(lock(&claims).is_empty());
+    }
+
+    /// Two breakouts whose devices opened the same port come to share an
+    /// uplink: the one that was there keeps it.
+    #[test]
+    fn a_port_that_another_gateway_has_at_the_new_uplink_goes() {
+        let claims: Claims = Arc::default();
+        let client = Ipv4Addr::new(10, 44, 0, 3);
+        let mapping = |external, proto| PortMapping {
+            proto,
+            external,
+            client,
+            port: external,
+            description: String::new(),
+            expires: None,
+            via: Via::Upnp,
+        };
+        let gateway = |id, uplink: &str, ports: &[u16]| {
+            let target = Target {
+                id,
+                router: format!("wlbo{id}"),
+                uplink: uplink.into(),
+                ..target()
+            };
+            let state = Mutex::new(State::default());
+            lock(&state).table.mappings = ports.iter().map(|p| mapping(*p, Proto::Udp)).collect();
+            follow(&target, &state, &claims);
+            (target, state)
+        };
+        let open = |state: &Mutex<State>| -> Vec<u16> {
+            let s = lock(state);
+            s.table.mappings.iter().map(|m| m.external).collect()
+        };
+        let (mut a, of_a) = gateway(10, "eth0", &[3074, 18080]);
+        let (b, of_b) = gateway(20, "eth1", &[3074, 18081]);
+        assert_eq!(open(&of_a), [3074, 18080]);
+        assert_eq!(open(&of_b), [3074, 18081]);
+        // The line of a fails: `auto` is eth1 now.
+        a.uplink = "eth1".into();
+        assert!(follow(&a, &of_a, &claims));
+        assert_eq!(open(&of_a), [18080]);
+        assert_eq!(
+            lock(&of_a).notes,
+            ["UDP 3074 closed: another breakout has it at eth1"]
+        );
+        assert!(!follow(&b, &of_b, &claims));
+        assert_eq!(open(&of_b), [3074, 18081]);
+        // The device of b renews it, that of a gets another one.
+        let held = |router: &str, state: &Mutex<State>| {
+            reserved_for(&lock(&claims), &lock(state), router, &BTreeSet::new())
+        };
+        assert_eq!(held("wlbo20", &of_b), BTreeSet::from([18080]));
+        assert_eq!(held("wlbo10", &of_a), BTreeSet::from([3074, 18081]));
     }
 
     #[test]
