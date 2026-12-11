@@ -131,15 +131,9 @@ pub struct Close {
 
 /// The ports the gateways gave out, by router end: its uplink (none while
 /// it goes to another one) and the ports. A port of an uplink goes to one
-/// device only, whichever breakout it is in, of whichever network.
-type Claims = Arc<Mutex<BTreeMap<String, (String, Ports)>>>;
-
-/// Those of the gateways of all networks of the box (each network runs its
-/// own service).
-fn all_claims() -> Claims {
-    static CLAIMS: OnceLock<Claims> = OnceLock::new();
-    CLAIMS.get_or_init(Claims::default).clone()
-}
+/// device only, whichever breakout it is in, of whichever network: each
+/// network runs its own service, and all of them get the one map of the box.
+pub(crate) type Claims = Arc<Mutex<BTreeMap<String, (String, Ports)>>>;
 
 /// Ports of an uplink: TCP and UDP of a number are two.
 type Ports = BTreeSet<(Proto, u16)>;
@@ -186,13 +180,14 @@ pub async fn stop_all(limit: Duration) {
     }
 }
 
-/// Starts the service.
+/// Starts the service, with the ports the gateways of the box gave out.
 pub fn spawn(
     targets: watch::Receiver<Targets>,
     inputs: mpsc::Sender<Input>,
     closes: mpsc::Receiver<Close>,
+    claims: Claims,
 ) -> JoinHandle<()> {
-    tokio::spawn(run(targets, inputs, closes))
+    tokio::spawn(run(targets, inputs, closes, claims))
 }
 
 /// A gateway that runs.
@@ -207,8 +202,8 @@ async fn run(
     mut targets: watch::Receiver<Targets>,
     inputs: mpsc::Sender<Input>,
     mut closes: mpsc::Receiver<Close>,
+    claims: Claims,
 ) {
-    let claims = all_claims();
     // The neighbour tables of the router ends (the device check).
     let net = Netlink::connect()
         .inspect_err(|e| debug!("UPnP: the devices are not asked: {e}"))
@@ -1786,6 +1781,7 @@ mod tests {
     /// network runs its own service).
     #[tokio::test]
     async fn the_gateways_of_two_networks_share_the_ports_of_an_uplink() {
+        let claims = Claims::default();
         let service = |router: &str, client: u8| {
             let mut t = target();
             t.router = router.into();
@@ -1807,7 +1803,7 @@ mod tests {
             let (targets, targets_rx) = watch::channel(Targets { list: vec![t] });
             let (inputs, told) = mpsc::channel(64);
             let (closes, closes_rx) = mpsc::channel(8);
-            let task = spawn(targets_rx, inputs, closes_rx);
+            let task = spawn(targets_rx, inputs, closes_rx, claims.clone());
             (task, told, (targets, closes))
         };
         let ports = async |told: &mut mpsc::Receiver<Input>| match tokio::time::timeout(
@@ -2650,7 +2646,7 @@ mod tests {
         let (targets, targets_rx) = watch::channel(list("eth0", "eth1"));
         let (inputs_tx, mut inputs) = mpsc::channel(8);
         let (_closes, closes_rx) = mpsc::channel(1);
-        let task = spawn(targets_rx, inputs_tx, closes_rx);
+        let task = spawn(targets_rx, inputs_tx, closes_rx, Claims::default());
         let had = reported(&mut inputs, |p| p.len() == 2).await;
         assert_eq!(had["wlbo10"], [3074, 18080]);
         assert_eq!(had["wlbo20"], [3074, 18081]);

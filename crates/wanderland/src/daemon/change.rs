@@ -1637,6 +1637,7 @@ mod tests {
                 reconcile_interval: 30,
                 pacer: crate::pacer::spawn(Err("a test".into()), None),
                 relay: None,
+                upnp_claims: crate::upnp::Claims::default(),
             };
             let name = api::DEFAULT_NETWORK.to_string();
             let (mut ctl, ..) = Controller::new(name, topology::DEFAULT_TAG, paths, &shared);

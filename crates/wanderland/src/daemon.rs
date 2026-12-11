@@ -818,6 +818,9 @@ struct Shared {
     pacer: crate::pacer::Pacer,
     /// The lane relay, where it runs.
     relay: Option<crate::relay::Relay>,
+    /// The ports the UPnP gateways of every network gave out: a port of an
+    /// uplink goes to one device only.
+    upnp_claims: crate::upnp::Claims,
 }
 
 #[cfg(test)]
@@ -834,6 +837,7 @@ impl Shared {
             reconcile_interval: 30,
             pacer: crate::pacer::spawn(Err("a test".into()), None),
             relay: None,
+            upnp_claims: crate::upnp::Claims::default(),
         }
     }
 }
@@ -936,6 +940,7 @@ pub async fn run(args: Args) -> Result<()> {
         reconcile_interval: args.reconcile_interval.max(1),
         pacer,
         relay,
+        upnp_claims: crate::upnp::Claims::default(),
     };
     let mut networks: Vec<NetworkHandle> = Vec::new();
     for (name, tag) in found {
@@ -1183,7 +1188,12 @@ impl Controller {
             ),
             (
                 "UPnP",
-                crate::upnp::spawn(upnp_rx, inputs_tx.clone(), upnp_closes_rx),
+                crate::upnp::spawn(
+                    upnp_rx,
+                    inputs_tx.clone(),
+                    upnp_closes_rx,
+                    shared.upnp_claims.clone(),
+                ),
             ),
             (
                 "breakout check",
@@ -5905,6 +5915,7 @@ mod tests {
             reconcile_interval: 30,
             pacer: crate::pacer::spawn(Err("a test".into()), None),
             relay: None,
+            upnp_claims: crate::upnp::Claims::default(),
         };
         let layout = Layout {
             config_dir: "/nonexistent/wl".into(),
