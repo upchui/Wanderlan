@@ -34,6 +34,8 @@ made for. And fixes for what a rollback or a reset leaves.
 - The log no longer speaks of the previous configuration and the confirmed
   files where a first configuration is rolled back, but says that the site
   is unconfigured again.
+- The log names files kept as `*.rejected` after a rollback only where
+  there are some.
 
 ## [1.3.7] - 2026-12-11
 

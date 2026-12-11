@@ -1497,23 +1497,30 @@ impl Controller {
             self.reconcile().await;
         }
         if files {
-            match self.paths.restore_confirmed() {
-                Ok(back) if back.confirmed => self.events.info(
-                    "The confirmed configuration files were restored; the rejected ones are kept as *.rejected",
-                ),
-                Ok(back) if back.rejected => self
-                    .events
-                    .info("The files of the first configuration are kept as *.rejected"),
-                Ok(_) => {}
-                Err(e) => self.events.error(format!("{e:#}")),
-            }
-            // A first configuration has no confirmed files: its files went
-            // aside, the templates come back.
-            if let Err(e) = self.paths.ensure_files() {
-                self.events.error(format!("{e:#}"));
-            }
+            self.files_back();
         }
         back
+    }
+
+    /// The configuration files hold the confirmed configuration again (the
+    /// templates where there is none); those rejected are set aside (none,
+    /// where they hold it already: edited back by hand).
+    fn files_back(&self) {
+        match self.paths.restore_confirmed() {
+            Ok(back) if !back.rejected => {}
+            Ok(back) if back.confirmed => self.events.info(
+                "The confirmed configuration files were restored; the rejected ones are kept as *.rejected",
+            ),
+            Ok(_) => self
+                .events
+                .info("The files of the first configuration are kept as *.rejected"),
+            Err(e) => self.events.error(format!("{e:#}")),
+        }
+        // A first configuration has no confirmed files: its files went
+        // aside, the templates come back.
+        if let Err(e) = self.paths.ensure_files() {
+            self.events.error(format!("{e:#}"));
+        }
     }
 }
 
@@ -1705,6 +1712,22 @@ mod tests {
             let aside = std::fs::read_to_string(aside).unwrap();
             assert_eq!(aside, render_network(&new.network));
         }
+    }
+
+    /// The log speaks of rejected files only where there are some: those
+    /// that hold the confirmed configuration again (edited back meanwhile)
+    /// are none.
+    #[tokio::test]
+    async fn the_log_names_rejected_files_only_where_there_are_some() {
+        let site = TestBox::new("rejected", &load(5, true, ""), ChangeSource::Local);
+        let paths = site.ctl.paths.clone();
+        site.ctl.files_back();
+        assert_eq!(site.said(), "");
+        assert!(!site.dir.join("etc/network.toml.rejected").exists());
+        std::fs::write(paths.network(), "# by hand\n").unwrap();
+        site.ctl.files_back();
+        assert!(site.said().contains("*.rejected"), "{}", site.said());
+        assert!(site.dir.join("etc/network.toml.rejected").exists());
     }
 
     /// The breakout check learns that a site is not configured any more,
