@@ -8,7 +8,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 use wanderlan_core::api::{PeerStatus, PortState, SiteState, SiteSummary, Status, TuningState};
 use wanderlan_core::topology;
 
-use super::{health_style, list, port_state, titled};
+use super::{health_style, list, port_state, titled, wrapped_rows};
 use crate::tui::app::{App, View};
 use crate::tui::{format, theme};
 
@@ -45,12 +45,7 @@ pub fn health(peer: &PeerStatus) -> Health {
 pub fn draw(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
     let header = header_lines(app, status);
     // Header lines wrap instead of being cut.
-    let width = usize::from(area.width.max(1));
-    let head_height: usize = header
-        .iter()
-        .map(|l| l.width().div_ceil(width).max(1))
-        .sum();
-    let head_height = u16::try_from(head_height).unwrap_or_default();
+    let head_height = u16::try_from(wrapped_rows(&header, area.width)).unwrap_or_default();
     // The traffic of all tunnels, where there is room for it besides the
     // lists.
     let graph_height = if area.height.saturating_sub(head_height) >= GRAPH_FROM {

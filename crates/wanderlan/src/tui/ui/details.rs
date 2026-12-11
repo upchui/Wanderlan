@@ -12,7 +12,7 @@ use wanderlan_core::config::{LocalVid, Network, Site, wireguard_port_for};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
 
-use super::{health_style, list, port_state, titled};
+use super::{health_style, list, port_state, titled, wrapped_rows};
 use crate::tui::app::{App, View};
 use crate::tui::{format, theme, traffic};
 
@@ -1408,8 +1408,7 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     // Wrapped lines count: the scroll ends with the last line in view.
-    let width = usize::from(inner.width.max(1));
-    let total: usize = lines.iter().map(|l| l.width().max(1).div_ceil(width)).sum();
+    let total = wrapped_rows(&lines, inner.width);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let max = total.saturating_sub(usize::from(inner.height));
     app.scrolls

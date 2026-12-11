@@ -13,7 +13,7 @@ use wanderlan_core::identity::SiteId;
 use wanderlan_core::{lanes, relay, topology};
 
 use super::details::{EndPorts, Mark, end_ports, mark};
-use super::{list, titled};
+use super::{list, titled, wrapped_rows};
 use crate::tui::app::App;
 use crate::tui::{format, theme};
 
@@ -395,7 +395,7 @@ pub fn draw(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     let width = usize::from(inner.width.max(1));
     let lines = lines(app, width);
     // Wrapped lines count: the scroll ends with the last line in view.
-    let total: usize = lines.iter().map(|l| l.width().max(1).div_ceil(width)).sum();
+    let total = wrapped_rows(&lines, inner.width);
     let max = u16::try_from(total.saturating_sub(usize::from(inner.height))).unwrap_or(u16::MAX);
     app.scrolls.firewall_max.set(max);
     let scroll = scroll.min(max);

@@ -6,7 +6,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
-use super::{diagnostic_text, titled};
+use super::{diagnostic_text, titled, wrapped_rows};
 use crate::tui::app::{App, Ask, MessageKind};
 use crate::tui::form::{Field, Form, Input};
 use crate::tui::help::{self, HelpLine};
@@ -244,8 +244,7 @@ pub fn measurement(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
             .collect(),
     };
     // Wrapped lines decide how far it scrolls.
-    let width = usize::from(area.width.saturating_sub(2).max(1));
-    let total: usize = text.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
+    let total = wrapped_rows(&text, area.width.saturating_sub(2));
     let visible = usize::from(area.height.saturating_sub(2));
     let max = u16::try_from(total.saturating_sub(visible)).unwrap_or(u16::MAX);
     app.scrolls.measure_max.set(max);
@@ -275,8 +274,7 @@ pub fn help(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         })
         .collect();
     // Wrapped lines decide how far it scrolls.
-    let width = usize::from(area.width.saturating_sub(2).max(1));
-    let total: usize = lines.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
+    let total = wrapped_rows(&lines, area.width.saturating_sub(2));
     let visible = usize::from(area.height.saturating_sub(2));
     let max = u16::try_from(total.saturating_sub(visible)).unwrap_or(u16::MAX);
     app.scrolls.help_max.set(max.max(1));

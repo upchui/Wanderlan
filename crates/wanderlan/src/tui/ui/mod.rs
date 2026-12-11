@@ -458,6 +458,13 @@ fn titled(title: impl Into<String>) -> Block<'static> {
     Block::bordered().title(Span::styled(title.into(), theme::title()))
 }
 
+/// How many rows `lines` take wrapped between words at `width`.
+fn wrapped_rows(lines: &[Line<'static>], width: u16) -> usize {
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1))
+}
+
 /// Name of a port state.
 fn port_state(state: PortState) -> &'static str {
     match state {

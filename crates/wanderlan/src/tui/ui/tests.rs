@@ -637,6 +637,18 @@ fn overview_with_sync_problem() {
 }
 
 #[test]
+fn the_overview_shows_the_last_line_of_a_wrapped_problem() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    // One such word on a row: more rows than its width alone takes.
+    let word = "x".repeat(45);
+    status.sync_problem = Some(format!("{}last", format!("{word} ").repeat(5)));
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let screen = render(&app);
+    assert!(screen.contains("xxx last"), "{screen}");
+}
+
+#[test]
 fn sites_as_tree() {
     let mut app = connected();
     if let Some(d) = &mut app.draft {
