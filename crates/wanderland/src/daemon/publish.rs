@@ -837,6 +837,33 @@ mod tests {
         assert_eq!(ctl.sync.fetch_backoff.get(&this.b), Some(&later));
     }
 
+    /// The change of a client that is longer than its uplink takes is not
+    /// sent every few seconds, each time with a warning: said once, and
+    /// tried again after a minute.
+    #[tokio::test]
+    async fn a_push_longer_than_the_uplink_takes_is_said_once() {
+        let this = TestBox::new("push");
+        let mut ctl = this.start(&this.config(51821, true));
+        let mut cfg = ctl.confirmed.clone().unwrap();
+        let with = "[network]\nvlans = \"10\"\n\n[site.c]\naddress = \"192.0.2.3\"\nforward = [{ vlan = 10, proto = \"tcp\", port = 80, to = \"10.0.0.9\" }]\n";
+        let forward =
+            config::parse_network(with).unwrap().network.unwrap().sites[0].forward[0].clone();
+        cfg.network.sites[0].forward = vec![forward; 20000];
+        assert!(render_network(&cfg.network).len() as u64 > MAX_SIZE);
+        ctl.confirmed = Some(cfg.clone());
+        let fingerprint = config::fingerprint(&cfg.network);
+        for _ in 0..3 {
+            ctl.push_to(this.b, &fingerprint);
+            assert!(!ctl.pushing);
+        }
+        let (events, _) = ctl.events.subscribe();
+        let warned = events
+            .iter()
+            .filter(|e| e.message.starts_with("Cannot send the changes"));
+        assert_eq!(warned.count(), 1);
+        assert!(ctl.sync.push_retry_at > Instant::now() + Duration::from_secs(50));
+    }
+
     #[test]
     fn the_views_kept_are_those_made_anew() {
         let text = "[network]\nvlans = \"10\"\nrevision = 3\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nserver = \"a\"\n\n[site.c]\naddress = \"10.0.0.3\"\nserver = \"b\"\n\n[site.d]\naddress = \"10.0.0.4\"\nserver = \"a\"\n";

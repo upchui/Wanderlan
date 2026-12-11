@@ -50,6 +50,9 @@ impl SyncFailed {
 const REJECT_TTL: Duration = Duration::from_secs(600);
 /// How long a client waits after a push that failed (no answer).
 const PUSH_RETRY: Duration = Duration::from_secs(5);
+/// How long a client waits before it tries again to push a network that is
+/// longer than sites take from each other (its signatures may become fewer).
+const PUSH_TOO_LONG: Duration = Duration::from_secs(60);
 /// How long the uplink may answer busy to the same change before this site
 /// warns (it sends it on).
 const BUSY_WARN_AFTER: Duration = Duration::from_secs(60);
@@ -229,6 +232,8 @@ pub(super) struct SyncState {
     same_content: BTreeMap<SiteId, (String, String)>,
     /// The peers for which the network is too long (said once).
     pub(super) too_long: BTreeSet<SiteId>,
+    /// The network this site could not push for its length (said once).
+    push_too_long: Option<String>,
 }
 
 impl SyncState {
@@ -313,6 +318,7 @@ impl SyncState {
             fetch_announced: None,
             same_content: BTreeMap::new(),
             too_long: BTreeSet::new(),
+            push_too_long: None,
         }
     }
 }
@@ -762,7 +768,7 @@ impl Controller {
     }
 
     /// Sends this site's network to its uplink (`SYNC` with a body).
-    fn push_to(&mut self, peer: SiteId, fingerprint: &str) {
+    pub(super) fn push_to(&mut self, peer: SiteId, fingerprint: &str) {
         let Some(target) = self.control_target(peer) else {
             return;
         };
@@ -775,6 +781,25 @@ impl Controller {
             with_base(render_network(&cfg.network), &self.sync.ancestry),
             &self.signing.records,
         );
+        // Longer than the uplink takes: not sent (the exchange would fail at
+        // once, every few seconds), said once.
+        if text.len() as u64 > sync_net::MAX_SIZE {
+            self.sync.push_retry_at = Instant::now() + PUSH_TOO_LONG;
+            if self.sync.push_too_long.as_deref() != Some(fingerprint) {
+                self.sync.push_too_long = Some(fingerprint.to_string());
+                let label = self.peer_label(peer);
+                self.events.emit(
+                    Level::Warn,
+                    Some(&label),
+                    format!(
+                        "Cannot send the changes of this site to \"{label}\": with its signatures the network is {} KiB long, more than the {} KiB that sites take from each other",
+                        text.len().div_ceil(1024),
+                        sync_net::MAX_SIZE / 1024
+                    ),
+                );
+            }
+            return;
+        }
         self.pushing = true;
         self.sync.pushed = Some(fingerprint.to_string());
         debug!(
