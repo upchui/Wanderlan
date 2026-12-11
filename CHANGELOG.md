@@ -4,8 +4,11 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.3.5] - 2026-12-11
 
-A security fix for breakouts with `upnp = true` behind a router of their
-own (a private IPv4 address on the uplink).
+Security fixes: for breakouts with `upnp = true` behind a router of their
+own (a private IPv4 address on the uplink), and for servers, whose clients
+could crash the daemon (networks with very many sites).
+
+### UPnP behind a router of its own
 
 - Any host in the network of the uplink could pass for the router in front
   of the box, and so have the daemon, which runs as root, send what it
