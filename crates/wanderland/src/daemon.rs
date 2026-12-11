@@ -449,6 +449,9 @@ type Links = Arc<Vec<wanderlan_core::sys::LinkState>>;
 /// The interface the tunnel packets leave by (`None`: no route), by where
 /// they go and from, and when that was asked.
 type Routes = BTreeMap<(IpAddr, Option<IpAddr>), (Instant, Option<u32>)>;
+/// An edit by hand as found: the files, and the version of the network in
+/// effect then.
+type EditSeen = ((String, String), Option<Version>);
 
 /// Derived from the configuration and the runtime state; computed again
 /// only when one of them changed (the status is asked for every second).
@@ -612,6 +615,11 @@ struct Controller {
     joining: bool,
     /// The last error of a step retried every second, logged once.
     last_repeated: Option<String>,
+    /// The edit by hand told of last ([`Controller::keep_edits`]): the
+    /// files and the version of the network in effect then, and whether
+    /// it was kept aside. Where the files cannot be written it is found
+    /// again with each try: told of once.
+    edit_told: Option<(EditSeen, bool)>,
     /// The trunk ports that carry the box itself, as warned last (see
     /// `trunk_check`): warned once per text.
     last_trunk_warning: Option<String>,
@@ -1258,6 +1266,7 @@ impl Controller {
             join_refused: (None, 0),
             joining: false,
             last_repeated: None,
+            edit_told: None,
             last_trunk_warning: None,
             identity: None,
             keyring: None,

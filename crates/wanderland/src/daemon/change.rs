@@ -1364,16 +1364,33 @@ impl Controller {
         if self.confirmed.as_ref().is_some_and(|c| self.files_hold(c)) {
             return;
         }
+        // The same edit again: the files could not be written (a full
+        // disk), and were put back. It is told of once, and once more where
+        // it could not be kept aside before and is now.
+        let seen = self.paths.read().ok().map(|files| {
+            let version = self.confirmed.as_ref().map(|c| Version::of(&c.network));
+            (files, version)
+        });
+        let told = match &self.edit_told {
+            Some((then, kept)) if seen.as_ref() == Some(then) => Some(*kept),
+            _ => None,
+        };
         match self.paths.keep_edits() {
             Ok(kept) if kept.is_empty() => {}
+            Ok(_) if told == Some(true) => {}
             Ok(kept) => {
                 let kept: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
                 self.events.warn(format!(
                     "The configuration files were edited, but the edit was not applied; a confirmed change replaces them, the edit is kept in {} (to apply it, merge it into the files and run `wanderlan apply`)",
                     kept.join(", ")
                 ));
+                self.edit_told = seen.map(|s| (s, true));
             }
-            Err(e) => self.events.error(format!("{e:#}")),
+            Err(e) if told.is_some() => debug!("{e:#}"),
+            Err(e) => {
+                self.events.error(format!("{e:#}"));
+                self.edit_told = seen.map(|s| (s, false));
+            }
         }
     }
 
@@ -1887,6 +1904,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An edit by hand while the files cannot be written (a full disk): it
+    /// is kept aside and told of once, not again with each try.
+    #[tokio::test]
+    async fn an_edit_is_told_of_once_while_the_files_cannot_be_written() {
+        let mut site = TestBox::new("told-once", &load(5, false, ""), ChangeSource::Local);
+        site.ctl.pending = None;
+        let paths = site.ctl.paths.clone();
+        let text = format!("# by hand\n{}", paths.read().unwrap().0);
+        std::fs::write(paths.network(), &text).unwrap();
+        let in_the_way = site.dir.join("etc/.local.toml.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        for _ in 0..3 {
+            site.ctl.adopt_revision(SiteId::provisional("b"), 9);
+        }
+        let said = site.said();
+        assert_eq!(said.matches("were edited").count(), 1, "{said}");
+        // Once they can be written, an edit made again is told of again.
+        std::fs::remove_dir(in_the_way).unwrap();
+        site.ctl.adopt_revision(SiteId::provisional("b"), 9);
+        assert_eq!(site.ctl.confirmed.as_ref().unwrap().network.revision, 9);
+        std::fs::write(paths.network(), &text).unwrap();
+        site.ctl.adopt_revision(SiteId::provisional("b"), 10);
+        let said = site.said();
+        assert_eq!(said.matches("were edited").count(), 2, "{said}");
+    }
+
+    /// An edit by hand while neither the files nor the copy aside of it
+    /// can be written (a full disk): the error is told of once. Once the
+    /// disk has room, the edit is kept aside, and told of, before the files
+    /// are written: it is not lost.
+    #[tokio::test]
+    async fn an_edit_that_cannot_be_kept_aside_is_kept_once_it_can() {
+        let mut site = TestBox::new("kept-later", &load(5, false, ""), ChangeSource::Local);
+        site.ctl.pending = None;
+        let paths = site.ctl.paths.clone();
+        let text = format!("# by hand\n{}", paths.read().unwrap().0);
+        std::fs::write(paths.network(), &text).unwrap();
+        let in_the_way = ["etc/.local.toml.tmp", "etc/.network.toml.edited.tmp"];
+        for path in in_the_way {
+            std::fs::create_dir(site.dir.join(path)).unwrap();
+        }
+        for _ in 0..3 {
+            site.ctl.adopt_revision(SiteId::provisional("b"), 9);
+        }
+        let said = site.said();
+        assert_eq!(said.matches("network.toml.edited").count(), 1, "{said}");
+        assert!(!said.contains("were edited"), "{said}");
+        for path in in_the_way {
+            std::fs::remove_dir(site.dir.join(path)).unwrap();
+        }
+        site.ctl.adopt_revision(SiteId::provisional("b"), 9);
+        assert_eq!(site.ctl.confirmed.as_ref().unwrap().network.revision, 9);
+        let aside = std::fs::read_to_string(site.dir.join("etc/network.toml.edited"));
+        assert_eq!(aside.unwrap(), text);
+        let said = site.said();
+        assert_eq!(said.matches("were edited").count(), 1, "{said}");
     }
 
     /// The breakout check learns that a site is not configured any more,

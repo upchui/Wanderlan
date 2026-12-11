@@ -15,6 +15,10 @@ Fixes for rollbacks and the configuration files.
   `/var/lib/wanderlan` (the disk was full, for example), the next change
   of the configuration files kept them as `*.edited`, with a warning that
   they were edited by hand.
+- Where the configuration files held an edit by hand and could not be
+  written (the disk was full, for example), the warning that the edit was
+  kept as `*.edited`, or the error that it could not be, came again with
+  every try to write them. It comes once.
 
 ## [1.3.13] - 2026-12-12
 
