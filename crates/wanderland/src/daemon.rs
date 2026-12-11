@@ -76,7 +76,7 @@ use crate::sync_net::{self, Offer};
 
 use self::calibration::{KeptHere, TUNING_SILENT};
 use self::publish::ViewCache;
-use self::signing::{Incoming, Signing, with_records};
+use self::signing::{Incoming, Signing, with_names, with_records};
 use self::status::KernelView;
 use self::sync::{Kept, SyncState};
 
@@ -108,6 +108,8 @@ pub enum FetchMode {
     /// From the uplink after a change of this site was not taken over:
     /// replaces the own network only if the uplink refused the change.
     Resync,
+    /// From a server or the uplink: only the names it gives the network.
+    Names,
 }
 
 /// Line after [`REFUSED_MARKER`]: the fingerprint of the network that was
@@ -6017,7 +6019,7 @@ mod tests {
 
     #[test]
     fn older_versions_skip_the_signatures_in_the_header() {
-        use wanderlan_core::signed::{Record, Records, Unit};
+        use wanderlan_core::signed::{Name, Names, Record, Records, Unit};
         let network = config::parse_network(
             "[network]\nrevision = 4\nvlans = \"10\"\n\n[site.a]\naddress = \"10.0.0.1\"\n",
         )
@@ -6028,11 +6030,18 @@ mod tests {
         let me = Identity::from_secret([7; 32]);
         records.insert(Record::sign(&me, Unit::Network, 4, &network, &[1; 64]));
         let fp = "ab".repeat(32);
-        // As this version sends it: a refusal first, the signatures, the
-        // ancestry, the network.
-        let wire = with_records(
-            with_base(config::render_network(&network), &Ancestry::parse(&fp)),
-            &records,
+        let name = Name {
+            server: me.id(),
+            random: [5; wanderlan_core::signed::names::NAME_LEN],
+        };
+        // As this version sends it: a refusal first, the names of the
+        // network, the signatures, the ancestry, the network.
+        let wire = with_names(
+            with_records(
+                with_base(config::render_network(&network), &Ancestry::parse(&fp)),
+                &records,
+            ),
+            &Names::from(name).header(None),
         );
         let text = format!("{REFUSED_MARKER}no\n{REFUSED_FP_MARKER}{fp}\n{wire}");
         assert!(text.contains("\n# wanderlan: sig 4 "), "{text}");
@@ -6044,8 +6053,11 @@ mod tests {
         assert_eq!(ancestry_of(&text).render(), fp);
         let read = config::parse_network(&text).unwrap().network.unwrap();
         assert_eq!(config::fingerprint(&read), config::fingerprint(&network));
-        // This version reads the signatures too.
+        // This version reads the signatures and the names too.
         assert_eq!(Records::parse(&text), records);
+        let mut names = Names::default();
+        assert!(names.learn_from_server(me.id(), &text));
+        assert_eq!(names, Names::from(name));
     }
 
     #[test]

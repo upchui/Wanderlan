@@ -18,12 +18,19 @@
 //! parts that were never signed counts its revision on, and a peer
 //! that signs fetches a network with the same content from a server or its
 //! uplink to take over the records (a client sends them to its uplink).
+//!
+//! What this site signs it signs with the **name of the network** too (see
+//! `wanderlan_core::signed::names`): a server makes one, a client gets that
+//! of its uplink. It keeps those it knows in `network-names`, learns them
+//! with every network text of a server or its uplink, and asks these for
+//! them after a start, and one whose name it does not know again
+//! ([`Controller::names_from`]).
 
 use std::collections::VecDeque;
 
 use wanderlan_core::api::SignatureStatus;
 use wanderlan_core::policy;
-use wanderlan_core::signed::{self, Record, Records, Unit};
+use wanderlan_core::signed::{self, Name, Names, Record, Records, Unit};
 
 use super::*;
 
@@ -44,6 +51,10 @@ const REFUSED: usize = 64;
 const PROBLEMS: usize = 5;
 /// Networks whose problems were told, at most (then told again).
 const TOLD: usize = 64;
+/// How long until a peer that gave the network no name is asked again, and
+/// one that signed with a name this site does not know.
+const NAMES_AGAIN: Duration = Duration::from_secs(1800);
+const NAMES_WANTED: Duration = Duration::from_secs(60);
 
 /// Records that come with a change being applied: received with it, or
 /// signed here.
@@ -129,6 +140,17 @@ pub(super) struct Signing {
     /// The networks refused here for their signatures (stage 2), by
     /// fingerprint: a peer that has one does not hold up changes here.
     pub(super) refused: BTreeSet<String>,
+    /// The names of the network.
+    pub(super) names: Names,
+    /// When each peer was asked for its names last (or told them with its
+    /// network), and the version it ran then (after an update it is asked
+    /// at once).
+    names_asked: BTreeMap<SiteId, (Instant, Option<String>)>,
+    /// The peers whose name a signature lacked that was refused for it.
+    names_wanted: BTreeSet<SiteId>,
+    /// Peers that know names, but lacked signatures with one that this site
+    /// has (an older version passed them on without): they get them once.
+    named_again: BTreeSet<SiteId>,
 }
 
 /// Units kept in [`Signing::added`] at most.
@@ -164,6 +186,21 @@ impl Controller {
                 }
             }
             Err(e) => self.events.error(format!("{e:#}")),
+        }
+        match crate::files::read_optional(&self.paths.network_names()) {
+            Ok(text) => self.signing.names = Names::parse(&text),
+            Err(e) => self.events.error(format!("{e:#}")),
+        }
+    }
+
+    /// Writes the names of the network.
+    fn save_names(&self) {
+        let text = format!(
+            "# The names of the network (its signatures count only with one), written by wanderland.\n{}",
+            self.signing.names.render()
+        );
+        if let Err(e) = crate::files::write_atomic(&self.paths.network_names(), &text) {
+            warn!("{e:#}");
         }
     }
 
@@ -203,16 +240,193 @@ impl Controller {
         let Some(me) = self.identity.clone() else {
             return out;
         };
+        let name = self.own_name(network);
         for unit in units {
-            match crate::random::bytes::<{ wanderlan_core::xeddsa::RANDOM_LEN }>() {
-                Ok(random) => out.insert(Record::sign(&me, unit, seq(&unit), network, &random)),
-                Err(e) => {
-                    warn!("{e:#}");
-                    break;
-                }
+            let Some(random) = signature_random() else {
+                break;
+            };
+            let mut record = Record::sign(&me, unit, seq(&unit), network, &random);
+            if let Some(name) = &name {
+                record.name(&me, name, network, &random);
             }
+            out.insert(record);
         }
         out
+    }
+
+    /// The name this site signs with in `network`.
+    fn own_name(&self, network: &Network) -> Option<Name> {
+        let me = self.own_id()?;
+        let uplink = network.site(me).and_then(|s| s.uplink);
+        self.signing.names.own(me, uplink)
+    }
+
+    /// The header lines of the names of the network for its peers.
+    pub(super) fn names_header(&self) -> String {
+        let own = self
+            .confirmed
+            .as_ref()
+            .and_then(|cfg| self.own_name(&cfg.network));
+        self.signing.names.header(own.as_ref())
+    }
+
+    /// Before this site signs for `network`: a server gives it a name. The
+    /// names of another network this box had with the same key (`replaced`:
+    /// its files were replaced by hand) go first: what it signs here must
+    /// not count there. Returns true if anything changed.
+    fn settle_names(&mut self, network: &Network, replaced: bool) -> bool {
+        let Some(me) = self.own_id() else {
+            return false;
+        };
+        let before = self.signing.names.clone();
+        if replaced {
+            self.signing.names = Names::default();
+        }
+        let server = network.site(me).is_some_and(|s| s.uplink.is_none());
+        if server && self.own_name(network).is_none() {
+            match crate::random::bytes() {
+                Ok(random) => self.signing.names.add(Name { server: me, random }),
+                Err(e) => warn!("{e:#}"),
+            }
+        }
+        if self.signing.names == before {
+            return false;
+        }
+        self.save_names();
+        true
+    }
+
+    /// Signs what this site signed without the name of the network, or with
+    /// another one, with it too. Returns true if it signed any.
+    fn name_signatures(&mut self, network: &Network) -> bool {
+        let (Some(me), Some(name)) = (self.identity.clone(), self.own_name(network)) else {
+            return false;
+        };
+        self.signing
+            .records
+            .name(&me, &name, network, signature_random)
+    }
+
+    /// The inviting site `inviter` let this box join `network` (its text):
+    /// the names of the network are those it gives.
+    pub(super) fn joined_names(&mut self, network: &Network, inviter: SiteId, text: &str) {
+        let uplink = self
+            .own_id()
+            .and_then(|me| network.site(me))
+            .and_then(|s| s.uplink);
+        self.signing.names = Names::default();
+        if uplink == Some(inviter) {
+            self.signing.names.learn_from_uplink(inviter, text);
+        } else {
+            self.signing.names.learn_from_server(inviter, text);
+        }
+        self.save_names();
+    }
+
+    /// Learns the names of the network from a text of `peer`, a server or
+    /// the uplink (fetched with its key).
+    pub(super) fn learn_names(&mut self, peer: SiteId, text: &str) {
+        let Some(cfg) = self.confirmed.clone() else {
+            return;
+        };
+        let kind = topology::tunnels_for(&cfg.network, cfg.self_id())
+            .into_iter()
+            .find(|t| t.peer.id == peer)
+            .map(|t| t.kind);
+        // (A peer without a key is a name in a file.)
+        let learned = match kind.filter(|_| !peer.is_provisional()) {
+            Some(TunnelKind::Server) => self.signing.names.learn_from_server(peer, text),
+            Some(TunnelKind::Uplink) => self.signing.names.learn_from_uplink(peer, text),
+            Some(TunnelKind::Client) | None => return,
+        };
+        // Its text tells all: it is not asked for them soon.
+        let version = self.runtime.peer_versions.get(&peer).cloned();
+        self.signing
+            .names_asked
+            .insert(peer, (Instant::now(), version));
+        let mut spread = false;
+        if learned {
+            debug!(
+                "\"{}\" tells its names of the network",
+                self.peer_label(peer)
+            );
+            self.signing.names_wanted.remove(&peer);
+            self.save_names();
+            spread = self.name_signatures(&cfg.network);
+            // Networks refused for their signatures may fit now.
+            self.sync.rejected.retry();
+            self.records_changed();
+        }
+        // Signatures with the name that the peer had no place for before
+        // its update (its version kept those without): they go there again.
+        let told = match kind {
+            Some(TunnelKind::Uplink) => self.signing.names.of_uplink(peer),
+            _ => self.signing.names.of_server(peer),
+        };
+        if !told {
+            self.signing.named_again.remove(&peer);
+        } else if !self.signing.named_again.contains(&peer)
+            && self.signing.records.name_more_than(&Records::parse(text))
+        {
+            self.signing.named_again.insert(peer);
+            spread = true;
+        }
+        if spread {
+            self.signing.unsent = true;
+            self.signing.bump_wanted = true;
+        }
+    }
+
+    /// The first configuration of this box was taken back: no names, also
+    /// where a join brought them.
+    pub(super) fn forget_network_names(&mut self) {
+        self.signing.names = Names::default();
+        self.paths.clear_network_names();
+    }
+
+    /// A server peer or the uplink to ask for its names of the network: one
+    /// whose name this site does not know, or not the newest, and each once
+    /// after a start: a crash may have come before the signatures with the
+    /// name went to it ([`Self::learn_names`] sees that it lacks them).
+    pub(super) fn names_from(
+        &self,
+        tunnels: &[(SiteId, TunnelKind)],
+        probes: &BTreeMap<SiteId, probe::PeerProbe>,
+        now: Instant,
+    ) -> Option<SiteId> {
+        let ask = |peer: &SiteId, kind: &TunnelKind| {
+            let known = match kind {
+                TunnelKind::Server => self.signing.names.of_server(*peer),
+                TunnelKind::Uplink => self.signing.names.of_uplink(*peer),
+                TunnelKind::Client => return false,
+            };
+            let wanted = self.signing.names_wanted.contains(peer);
+            let asked = self.signing.names_asked.get(peer);
+            let due = match asked {
+                None => true,
+                Some((at, version)) => {
+                    let since = now.duration_since(*at);
+                    version.as_ref() != self.runtime.peer_versions.get(peer)
+                        || since >= NAMES_AGAIN
+                        || (wanted && since >= NAMES_WANTED)
+                }
+            };
+            due && (wanted || !known || asked.is_none())
+                && self.peer_keys.contains_key(peer)
+                && probes.get(peer).is_some_and(|p| p.reachable && p.signs)
+                && self.sync.fetch_backoff.get(peer).is_none_or(|t| *t <= now)
+        };
+        tunnels
+            .iter()
+            .find(|(peer, kind)| ask(peer, kind))
+            .map(|(peer, _)| *peer)
+    }
+
+    /// `peer` is asked for its names of the network (`now`).
+    pub(super) fn asked_names(&mut self, peer: SiteId, now: Instant) {
+        let version = self.runtime.peer_versions.get(&peer).cloned();
+        self.signing.names_asked.insert(peer, (now, version));
+        self.signing.names_wanted.remove(&peer);
     }
 
     /// The units this site changes from `old` to `new` that have no valid
@@ -350,6 +564,14 @@ impl Controller {
         let (doubtful, added) = (self.signing.doubtful.clone(), self.signing.added.clone());
         let (kept_before, changed) = (self.signing.before.clone(), self.signing.changed.clone());
         let me = cfg.self_id();
+        // Files replaced by hand hold another network than the one before.
+        // Names without a signature are of none that was ever in effect (a
+        // join that was taken back).
+        let replaced = incoming.is_none()
+            && self.own_id().is_some_and(|id| {
+                before.is_empty() || signed::another_network(&[&before], network, id)
+            });
+        let named = self.settle_names(network, replaced);
         // The change of a client, taken over here.
         let merged = incoming
             .as_ref()
@@ -361,12 +583,16 @@ impl Controller {
             added,
         }) = incoming
         {
-            self.signing
-                .records
-                .take(&records, network, network.revision, |r| {
+            self.signing.records.take(
+                &records,
+                network,
+                &self.signing.names,
+                network.revision,
+                |r| {
                     checked.as_ref().is_none_or(|c| c.contains(&r.unit))
                         || signed::may_sign(network, me, r)
-                });
+                },
+            );
             if upstream {
                 // Taken over there, or set back.
                 self.signing.added.clear();
@@ -472,6 +698,9 @@ impl Controller {
         for record in filled.iter() {
             self.signing.records.insert(record.clone());
         }
+        // And all it signed with the name of the network (an older version
+        // signs without).
+        let renamed = self.name_signatures(network);
         self.signing.records.settle(network);
         if self.signing.added.len() > ADDED_MAX {
             self.signing.added.clear();
@@ -479,11 +708,12 @@ impl Controller {
         if self.signing.changed.len() > CHANGED_MAX {
             self.signing.changed.clear();
         }
-        if !made.is_empty() || !filled.is_empty() {
+        if !made.is_empty() || !filled.is_empty() || renamed {
             self.signing.unsent = true;
         }
         self.recount();
-        if self.signing.records != before
+        if named
+            || self.signing.records != before
             || self.signing.doubtful != doubtful
             || self.signing.added != added
             || self.signing.before != kept_before
@@ -493,7 +723,7 @@ impl Controller {
         }
         // Signed for a network the peers may have already (not `fresh`):
         // they learn so with the next revision (see `maybe_sync`).
-        if !fresh && (!filled.is_empty() || !made.is_empty()) {
+        if !fresh && (!filled.is_empty() || !made.is_empty() || renamed) {
             self.signing.bump_wanted = true;
         }
         self.maybe_enforce();
@@ -656,7 +886,9 @@ impl Controller {
             added: &self.signing.added,
             changed: &self.signing.changed,
             before: &self.signing.before,
+            names: (now_secs() >= signed::NAMED_FROM).then_some(&self.signing.names),
         });
+        self.signing.names_wanted.extend(&found.unnamed);
         // A client's additions this site passes on to its uplink.
         let added: BTreeSet<Unit> =
             if relayed && cfg.self_site().is_some_and(|s| s.uplink.is_some()) {
@@ -721,9 +953,13 @@ impl Controller {
         };
         let network = &cfg.network;
         let me = cfg.self_id();
-        let taken = self.signing.records.take(received, network, revision, |r| {
-            signed::may_sign(network, me, r)
-        });
+        let names = &self.signing.names;
+        let taken = self
+            .signing
+            .records
+            .take(received, network, names, revision, |r| {
+                signed::may_sign(network, me, r)
+            });
         if taken {
             // The history stays bounded.
             self.signing.records.settle(network);
@@ -796,6 +1032,20 @@ impl Controller {
             problems: self.signing.problems.iter().cloned().collect(),
         })
     }
+}
+
+/// Fresh random bytes for a signature (logged where there are none).
+fn signature_random() -> Option<[u8; wanderlan_core::xeddsa::RANDOM_LEN]> {
+    crate::random::bytes().map_err(|e| warn!("{e:#}")).ok()
+}
+
+/// A network text with the header lines of the names of the network (see
+/// [`with_records`]).
+pub(super) fn with_names(text: String, names: &str) -> String {
+    if names.is_empty() {
+        return text;
+    }
+    format!("{names}{text}")
 }
 
 /// A network text with the header lines of `records` (after a refusal

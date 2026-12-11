@@ -273,9 +273,12 @@ impl Controller {
                 ),
             );
             let view = view::view_for(&confirmed.network, admission.site);
-            let network = with_records(
-                render_network(&view),
-                &self.records_for(&view, Some(admission.site)),
+            let network = with_names(
+                with_records(
+                    render_network(&view),
+                    &self.records_for(&view, Some(admission.site)),
+                ),
+                &self.names_header(),
             );
             return JoinReply::Ok {
                 site: admission.name,
@@ -300,9 +303,12 @@ impl Controller {
         for record in signed.iter() {
             records.insert(record.clone());
         }
-        let network = with_records(
-            render_network(&view),
-            &records.for_view(&view, admission.site),
+        let network = with_names(
+            with_records(
+                render_network(&view),
+                &records.for_view(&view, admission.site),
+            ),
+            &self.names_header(),
         );
         let joined = admission.site;
         let site = admission.network.label(joined);
@@ -670,6 +676,9 @@ impl Controller {
                 "the configuration from \"{via}\" cannot be used: {e}"
             ))
         })?;
+        // Its names too, and no others: this box may have had another
+        // network before (its files emptied by hand) with the same key.
+        self.joined_names(&cfg.network, inviter, &text);
         // Ports another network of the box has: this site takes others (its
         // own change, passed on like every other, signed by this site with
         // the revision it makes; the inviting site's signature of the state

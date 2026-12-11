@@ -15,6 +15,13 @@ check "site3 keeps the signatures and the stage in its state directory" \
 id3=$(jqs site3 .site_id)
 check "the network travels with the signatures (site1 has the one of site3's ports)" \
   x site1 "awk -v id='$id3' '\$1 == \"sig\" && \$3 == id && \$5 == \"ports\" && \$6 == id { found = 1 } END { exit !found }' /var/lib/wanderlan/signatures"
+# The names of the network: site5 signs with the one its server site1 gave.
+id1=$(jqs site1 .site_id)
+id5=$(jqs site5 .site_id)
+wait_for 60 "site5 signs with the name that site1 gives the network" \
+  x site5 "awk -v id='$id1' '\$1 == \"name\" { found = \$2 == id; exit } END { exit !found }' /var/lib/wanderlan/network-names"
+wait_for 60 "site2 has the signature of site5's ports with a name" \
+  x site2 "awk -v id='$id5' '\$1 == \"sig\" && \$5 == \"ports\" && \$6 == id && \$7 == \"proof\" { found = 1 } END { exit !found }' /var/lib/wanderlan/signatures"
 
 begin "Signatures: a server with a manipulated network text is refused"
 

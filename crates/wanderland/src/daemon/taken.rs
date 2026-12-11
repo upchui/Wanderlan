@@ -185,7 +185,8 @@ impl Controller {
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use wanderlan_core::signed::{self, Record};
+    use wanderlan_core::signed::names::{NAME_HEADER, NAME_LEN};
+    use wanderlan_core::signed::{self, Name, Names, Record};
     use wanderlan_core::xeddsa::RANDOM_LEN;
 
     use super::*;
@@ -259,6 +260,27 @@ mod tests {
             ctl
         }
 
+        /// The name b gives the network, and the header line b tells it
+        /// with.
+        fn name_of_b(&self) -> (Name, String) {
+            let name = Name {
+                server: self.b.id(),
+                random: [9; NAME_LEN],
+            };
+            (name, Names::from(name).header(None))
+        }
+
+        /// The state directory as a version leaves it that knows no names
+        /// of a network.
+        fn as_of_an_older_version(&self) {
+            std::fs::remove_file(self.paths.network_names()).unwrap();
+            let text = std::fs::read_to_string(self.paths.signatures()).unwrap();
+            let lines = text.lines().map(|l| l.split(" proof ").next().unwrap());
+            let plain: String = lines.map(|l| format!("{l}\n")).collect();
+            assert_ne!(plain, text);
+            std::fs::write(self.paths.signatures(), plain).unwrap();
+        }
+
         /// The daemon runs, confirms the network with c, signed by b, that
         /// the sync brought (`own`: put together with a change of a the
         /// others do not have), and dies once it wrote `files` of its
@@ -269,11 +291,16 @@ mod tests {
                 ctl.sync.own_change_up = true;
                 ctl.keep_ancestry();
             }
+            // (b told its name with the network.)
+            let (name, told) = self.name_of_b();
+            ctl.learn_names(self.b.id(), &told);
             let (old, new) = (self.config(5, false), self.config(6, true));
             let mut records = Records::default();
             for unit in signed::changes(&old.network, &new.network, &[]) {
                 let random = [7; RANDOM_LEN];
-                records.insert(Record::sign(&self.b, unit, 6, &new.network, &random));
+                let mut record = Record::sign(&self.b, unit, 6, &new.network, &random);
+                record.name(&self.b, &name, &new.network, &random);
+                records.insert(record);
             }
             let checked = records.iter().map(|r| r.unit).collect();
             let pending = Pending {
@@ -317,7 +344,8 @@ mod tests {
             std::fs::read_to_string(self.paths.network()).unwrap()
         }
 
-        /// The units of c are signed by b, none by a.
+        /// The units of c are signed by b, none by a, with the name b gives
+        /// the network.
         fn assert_signed_by_b(&self, ctl: &Controller, step: usize) {
             let (old, new) = (self.config(5, false), self.config(6, true));
             let now = &ctl.confirmed.as_ref().unwrap().network;
@@ -328,6 +356,30 @@ mod tests {
                     Some(self.b.id()),
                     "{unit} in step {step}"
                 );
+                let name = Names::from(self.name_of_b().0);
+                assert!(
+                    record.is_some_and(|r| r.named(now, &name)),
+                    "{unit} in step {step}"
+                );
+            }
+            assert!(ctl.signing.names.of_server(self.b.id()), "step {step}");
+        }
+
+        /// All that a signed is signed with the name it signs with, which
+        /// the state directory holds as well.
+        fn assert_named(&self, ctl: &Controller, at: &str) {
+            let read = |path| std::fs::read_to_string(path).unwrap();
+            let names = Names::parse(&read(self.paths.network_names()));
+            assert_eq!(names, ctl.signing.names, "{at}");
+            let records = Records::parse(&read(self.paths.signatures()));
+            assert_eq!(records, ctl.signing.records, "{at}");
+            let cfg = ctl.confirmed.as_ref().unwrap();
+            let uplink = cfg.self_site().unwrap().uplink;
+            let name = Names::from(names.own(self.a, uplink).unwrap());
+            let own: Vec<_> = records.iter().filter(|r| r.signer == self.a).collect();
+            assert!(!own.is_empty(), "{at}");
+            for record in own {
+                assert!(record.named(&cfg.network, &name), "{record:?}, {at}");
             }
         }
     }
@@ -630,6 +682,148 @@ mod tests {
             let record = ctl.signing.records.valid(now, &unit);
             assert_eq!(record.map(|r| r.signer), Some(site.a), "{unit}, {at}");
         }
+        site.assert_named(ctl, at);
+    }
+
+    /// After the update from a version that knows no names of a network, all
+    /// that this site signed gets the name, at whichever step the daemon
+    /// died. That is no change of this site, and what others have of one
+    /// stays so. After the start it looks whether its peers have these
+    /// signatures: what it knew of that is gone with the crash.
+    #[tokio::test]
+    async fn the_name_in_old_signatures_is_no_change_of_this_site() {
+        for is in [Own::Nothing, Own::Unshared, Own::Shared] {
+            for step in 0.. {
+                let site = TestBox::new("naming");
+                let b = site.b.id();
+                if is != Own::Nothing {
+                    assert!(!site.dies_here(site.config(5, true), 99));
+                }
+                if is == Own::Shared {
+                    site.peer_has_it();
+                }
+                let before = site.start();
+                assert_eq!(own(&before), is);
+                site.as_of_an_older_version();
+                let plain = std::fs::read_to_string(site.paths.signatures()).unwrap();
+                cut::after(Some(step));
+                let end = catch_unwind(AssertUnwindSafe(|| {
+                    let mut ctl = site.start();
+                    let wanted = ctl.signing.bump_wanted;
+                    // (Once b announces the same content.)
+                    ctl.count_on_for_records();
+                    wanted
+                }));
+                cut::after(None);
+                for start in 0..2 {
+                    let at = format!("{is:?}, step {step}, start {start}");
+                    let mut ctl = site.start();
+                    site.assert_named(&ctl, &at);
+                    let network = |c: &Controller| {
+                        config::fingerprint(&c.confirmed.as_ref().unwrap().network)
+                    };
+                    assert_eq!(network(&ctl), network(&before), "{at}");
+                    assert_eq!(own(&ctl), is, "{at}");
+                    assert_eq!(ctl.sync.own_change_up, before.sync.own_change_up, "{at}");
+                    let mut probes = BTreeMap::<SiteId, probe::PeerProbe>::new();
+                    let probe = probes.entry(b).or_default();
+                    (probe.reachable, probe.signs) = (true, true);
+                    let asks = |c: &Controller| {
+                        c.names_from(&[(b, TunnelKind::Server)], &probes, Instant::now())
+                    };
+                    assert_eq!(asks(&ctl), Some(b), "{at}");
+                    let network = render_network(&ctl.confirmed.as_ref().unwrap().network);
+                    let text = with_records(network, &Records::parse(&plain));
+                    ctl.learn_names(b, &with_names(text, &site.name_of_b().1));
+                    assert!(ctl.signing.bump_wanted && ctl.signing.unsent, "{at}");
+                    assert_eq!(asks(&ctl), None, "{at}");
+                }
+                if let Ok(wanted) = end {
+                    assert!(wanted, "the others get them with the next revision");
+                    assert!(step >= 8, "cut off at {step} steps only");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The same at a client, whose server tells it the name.
+    #[tokio::test]
+    async fn the_name_of_the_server_of_a_client_is_there_after_a_crash() {
+        for step in 0.. {
+            let site = TestBox::new("client");
+            let b = site.b.id();
+            let mut client = site.config(6, false);
+            client.network.site_mut(site.a).unwrap().uplink = Some(b);
+            site.paths.write_files(&client).unwrap();
+            let before = site.start();
+            assert!(!before.signing.names.of_uplink(b));
+            let (_, told) = site.name_of_b();
+            cut::after(Some(step));
+            let end = catch_unwind(AssertUnwindSafe(|| {
+                site.start().learn_names(b, &told);
+            }));
+            cut::after(None);
+            let mut ctl = site.start();
+            let at = format!("step {step}");
+            if ctl.signing.names.of_uplink(b) {
+                site.assert_named(&ctl, &at);
+            }
+            // (It asks after the start.)
+            ctl.learn_names(b, &told);
+            assert!(ctl.signing.names.of_uplink(b), "{at}");
+            site.assert_named(&ctl, &at);
+            assert_eq!(own(&ctl), own(&before), "{at}");
+            if end.is_ok() {
+                assert!(step >= 3, "cut off at {step} steps only");
+                return;
+            }
+        }
+    }
+
+    /// A peer that fetches the network has the change in it: the names and
+    /// signatures before it hide nothing.
+    #[tokio::test]
+    async fn a_peer_that_fetches_the_network_with_its_names_has_the_change() {
+        let site = TestBox::new("fetched");
+        assert!(!site.dies_here(site.config(5, true), 99));
+        let mut ctl = site.start();
+        assert_eq!(own(&ctl), Own::Unshared);
+        let text = |c: &Controller, network: &Network| {
+            let text = with_base(render_network(network), &c.sync.ancestry);
+            let text = with_names(with_records(text, &c.signing.records), &c.names_header());
+            assert!(text.starts_with(NAME_HEADER), "{text}");
+            text
+        };
+        // (Another network: the one before.)
+        ctl.fetched_from_here(&text(&ctl, &site.config(5, false).network));
+        assert_eq!(own(&ctl), Own::Unshared);
+        let now = ctl.confirmed.as_ref().unwrap().network.clone();
+        ctl.fetched_from_here(&text(&ctl, &now));
+        assert_eq!(own(&ctl), Own::Shared);
+    }
+
+    /// Names of a network that never was in effect here (a join that was
+    /// taken back) are none of the one that is.
+    #[tokio::test]
+    async fn the_names_of_a_join_that_was_taken_back_are_gone() {
+        let site = TestBox::new("stale");
+        let stale = [site.a, site.b.id()].map(|server| Name {
+            server,
+            random: [1; NAME_LEN],
+        });
+        let mut names = Names::default();
+        stale.into_iter().for_each(|n| names.add(n));
+        std::fs::remove_file(site.paths.signatures()).unwrap();
+        std::fs::write(site.paths.network_names(), names.render()).unwrap();
+        let mut ctl = site.start();
+        let names: Vec<&Name> = ctl.signing.names.iter().collect();
+        assert_eq!(names.len(), 1);
+        assert!(names[0].server == site.a && !stale.contains(names[0]));
+        site.assert_named(&ctl, "a new name");
+        ctl.forget_network_names();
+        assert_eq!(ctl.signing.names, Names::default());
+        assert!(!site.paths.network_names().exists());
     }
 
     /// A note that was left behind says nothing about another network that

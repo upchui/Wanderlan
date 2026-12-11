@@ -539,6 +539,8 @@ mod tests {
     fn a_secret_in_any_part_does_not_get_into_the_archive() {
         use wanderlan_core::identity::Identity;
         use wanderlan_core::join::code_from_bytes;
+        use wanderlan_core::signed::names::{Name, Names};
+        use wanderlan_core::signed::{Record, Unit};
         let (me, peer) = (
             Identity::from_secret([7; 32]),
             Identity::from_secret([8; 32]),
@@ -569,13 +571,29 @@ mod tests {
             .map(|(name, _, _)| *name)
             .chain(FILES.iter().map(|(name, _)| *name))
             .chain(PARTS.iter().copied());
-        // What is no secret, though it looks a bit like one.
+        // What is no secret, though it looks a bit like one: among others a
+        // name of the network and a signature with it, as the text to other
+        // sites has them.
+        let name = Name {
+            server: me.id(),
+            random: [9; 16],
+        };
+        let record = Record {
+            unit: Unit::Site(peer.id()),
+            seq: 7,
+            signer: peer.id(),
+            signature: [8; 64],
+            proof: Some([7; 64]),
+        };
         let keep = format!(
             "site \"{}\" [site.\"{}\"]\n{} K7F3Q-… 10000-20000 aa:bb:cc:dd:ee:ff\n\
-             tcp dport 49152-65535 accept\nthe site's key changed: another box?\n",
+             tcp dport 49152-65535 accept\nthe site's key changed: another box?\n\
+             {}# wanderlan: {}\n",
             me.id(),
             peer.id(),
             "0f".repeat(32),
+            Names::default().header(Some(&name)),
+            record.line(),
         );
         let with_sites = || Bundle {
             sites: [&me, &peer].map(|i| i.id().to_string()).into(),

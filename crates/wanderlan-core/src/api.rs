@@ -3040,6 +3040,10 @@ pub struct NetworkFiles {
     /// `signatures`.
     #[serde(default)]
     pub signatures: String,
+    /// `network-names`: the names of the network (a backup of an older
+    /// version has none).
+    #[serde(default)]
+    pub network_names: String,
     /// `invites.json`: the open invitations of this site.
     #[serde(default)]
     pub invites: String,
@@ -3055,6 +3059,7 @@ impl std::fmt::Debug for NetworkFiles {
             .field("network", &self.network)
             .field("local", &self.local)
             .field("signatures", &self.signatures)
+            .field("network_names", &self.network_names)
             .field("invites", &"(secret)")
             .field("measured", &self.measured)
             .finish()

@@ -526,6 +526,21 @@ and the others refuse it. A site signs only what it changed itself, and
 parts that were never signed (the network as it was before an update): it
 never signs anew what another site changed without a valid signature.
 
+A signature counts only in the network it was made for, also where one key
+has rights in two (a box whose files were replaced by hand, a copy of it).
+For that every server gives the network a **name**, random and made once,
+and a site signs with the name of its server. Nobody sets it: it goes
+around with the network, stays whatever changes there (a site renamed or
+with another key, sites that come and go) and is part of a backup; a reset
+removes it.
+
+Sites of versions before 1.3.8 sign without the name. Such signatures count
+as before until **1 July 2027**; from then on a change counts only with it.
+A client that still runs such a version stays in the network then and takes
+what the others change, but its own changes, and those of the sites below
+it, are refused: update it. A server that still runs one gives no name:
+what it and the sites below it change counts without.
+
 A site gets another key from its own old key, or with a join: the site that
 invites the box (for a client its server, for a server another server)
 signs the change, and the joining box signs with its new key that it takes
@@ -548,7 +563,8 @@ working together:
 
 `wanderlan status` shows the stage (`Signed changes: stage 1 ...` with what
 stage 2 waits for, or `stage 2`); the signatures are kept in
-`/var/lib/wanderlan/signatures`.
+`/var/lib/wanderlan/signatures`, the names of the network next to them in
+`network-names`.
 
 **What the signatures protect, and what not.** They protect what the rules
 above give to one site or to a client's server: the ports and the own

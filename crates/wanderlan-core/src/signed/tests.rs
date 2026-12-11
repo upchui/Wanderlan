@@ -4,6 +4,8 @@ use super::*;
 use crate::config::{Changes, VlanSet};
 use crate::signed;
 
+mod named;
+
 const RANDOM: [u8; RANDOM_LEN] = [3; RANDOM_LEN];
 /// Nothing added by a change of the checking site.
 static NONE: BTreeSet<Unit> = BTreeSet::new();
@@ -83,6 +85,7 @@ fn change<'a>(
         added: &NONE,
         changed: &NO_CHANGES,
         before: &NO_RECORDS,
+        names: None,
     }
 }
 
@@ -454,20 +457,23 @@ fn records_are_taken_from_sites_that_may_sign_them() {
     // b signs the ports of c: only c may.
     let mut got = Records::default();
     got.insert(sign(&network, Unit::Ports(id(3)), 10, 2));
-    assert!(!have.take(&got, &network, 10, may));
+    assert!(!have.take(&got, &network, &Names::default(), 10, may));
     // c anew: a higher number wins, an older one not.
     got.insert(sign(&network, Unit::Ports(id(3)), 10, 3));
-    assert!(!have.take(&got, &network, 10, may), "the same");
+    assert!(
+        !have.take(&got, &network, &Names::default(), 10, may),
+        "the same"
+    );
     got.insert(sign(&network, Unit::Ports(id(3)), 11, 3));
-    assert!(have.take(&got, &network, 11, may));
+    assert!(have.take(&got, &network, &Names::default(), 11, may));
     assert_eq!(have.seq(&Unit::Ports(id(3))), 11);
     got.insert(sign(&network, Unit::Ports(id(3)), 9, 3));
-    assert!(!have.take(&got, &network, 10, may));
+    assert!(!have.take(&got, &network, &Names::default(), 10, may));
     // One that does not sign the unit as it is never.
     let mut other = network.clone();
     other.site_mut(id(3)).unwrap().ports.tunnel = Some(51900);
     got.insert(sign(&other, Unit::Ports(id(3)), 12, 3));
-    assert!(!have.take(&got, &network, 12, may));
+    assert!(!have.take(&got, &network, &Names::default(), 12, may));
 }
 
 /// A record numbered after the revision it comes with would hold a unit
@@ -481,25 +487,25 @@ fn a_record_numbered_too_high_or_a_foreign_tombstone_is_not_taken() {
     let mut got = Records::default();
     got.insert(sign(&network, Unit::Ports(id(3)), u64::MAX, 3));
     assert!(
-        !have.take(&got, &network, u64::MAX, may),
+        !have.take(&got, &network, &Names::default(), u64::MAX, may),
         "above our revision"
     );
     let mut got = Records::default();
     got.insert(sign(&network, Unit::Ports(id(3)), 10, 3));
     got.insert(sign(&network, Unit::Ports(id(3)), 11, 3));
     assert!(
-        !have.take(&got, &network, 10, may),
+        !have.take(&got, &network, &Names::default(), 10, may),
         "above the one it came with"
     );
     // A tombstone of a site that is not there, by a key no site has: not
     // history. By a site of the network (numbered within): taken.
     let mut got = Records::default();
     got.insert(sign(&network, Unit::Site(id(8)), 10, 9));
-    assert!(!have.take(&got, &network, 10, may));
+    assert!(!have.take(&got, &network, &Names::default(), 10, may));
     got.insert(sign(&network, Unit::Site(id(8)), u64::MAX, 2));
-    assert!(!have.take(&got, &network, u64::MAX, may));
+    assert!(!have.take(&got, &network, &Names::default(), u64::MAX, may));
     got.insert(sign(&network, Unit::Site(id(8)), 10, 2));
-    assert!(have.take(&got, &network, 10, may));
+    assert!(have.take(&got, &network, &Names::default(), 10, may));
     // A change signed for a later revision is refused, and nothing numbered
     // above the network stays.
     let mut new = network.clone();
@@ -763,9 +769,11 @@ fn a_client_takes_the_removal_of_the_limit_of_its_tunnel() {
     assert!(found.problems.is_empty(), "{:?}", found.problems);
     assert!(found.signed.contains(&limit));
     let mut kept = stored.clone();
-    assert!(kept.take(&received, &now, now.revision, |r| {
-        found.signed.contains(&r.unit)
-    }));
+    assert!(
+        kept.take(&received, &now, &Names::default(), now.revision, |r| {
+            found.signed.contains(&r.unit)
+        })
+    );
     kept.settle(&now);
     assert!(kept.get(&limit).is_some(), "kept as history");
 }
@@ -787,9 +795,9 @@ fn made_up_tombstones_of_a_client_are_not_taken() {
         let pair = crate::config::site_pair(made_up, id(3));
         flood.insert(sign(&network, Unit::Limit(pair), 10, 3));
     }
-    assert!(!have.take(&flood, &network, 10, may));
+    assert!(!have.take(&flood, &network, &Names::default(), 10, may));
     flood.insert(sign(&network, Unit::Site(id(8)), 10, 2));
-    assert!(have.take(&flood, &network, 10, may));
+    assert!(have.take(&flood, &network, &Names::default(), 10, may));
     have.settle(&network);
     assert!(have.get(&Unit::Site(id(8))).is_some(), "b's tombstone");
     assert_eq!(have.len(), units(&network).len() + 1);

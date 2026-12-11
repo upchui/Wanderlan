@@ -43,6 +43,19 @@
 //! The records travel as header lines of the network texts
 //! (`# wanderlan: sig <seq> <signer> <signature> <unit>`), which older
 //! versions ignore; they are no part of the fingerprint.
+//!
+//! A signature counts only in the network it was made for: where one key
+//! has rights in two networks, a record of one could be replayed in the
+//! other. So a site signs a unit twice: as above (the only signature of the
+//! versions before, which check no other), and once more together with a
+//! name of the network ([`Name`], see [`names`]). The second one is at the
+//! end of the record, where the consent of a new key is too (` proof
+//! <signature>`): the versions before keep and pass on what is there, of
+//! every unit, and look at it only for a consent. Until [`NAMED_FROM`] a
+//! record without it counts too (sites of older versions sign without);
+//! from then on a change counts only with it ([`Change::names`]), as far as
+//! the server of the site that signed it gives the network a name at all.
+//! What is signed already stays so: only what changes is checked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -52,14 +65,28 @@ use crate::identity::{Identity, SiteId, base64_decode, base64_encode};
 use crate::xeddsa::{RANDOM_LEN, SIGNATURE_LEN, Signature};
 use crate::{policy, topology};
 
+pub mod names;
+
+pub use names::{Name, Names};
+
 /// Start of the header line of a record in a network text.
 pub const HEADER: &str = "# wanderlan: sig ";
 /// The word of a record line (in the file of a site).
 const WORD: &str = "sig ";
-/// Before the consent of a new key at the end of a record line.
+/// Before the signature with the name of the network, or the consent of a
+/// new key, at the end of a record line.
 const PROOF: &str = "proof ";
 /// What a signature covers first: another version changes every message.
 const LABEL: &[u8] = b"wanderlan signed unit v1";
+/// What a signature with the name of the network covers first.
+const NAMED_LABEL: &[u8] = b"wanderlan signed unit v2";
+/// From this time on (2027-07-01 00:00 UTC, in seconds since 1970) a change
+/// counts only with a signature that names the network (see the module doc).
+/// A day, not "once every site has the new version": a site of an older
+/// version looks like one that is made to look so, and a site that was off
+/// meanwhile could not tell. Late enough for boxes that update by
+/// themselves and for those that are off for months.
+pub const NAMED_FROM: u64 = 1_814_400_000;
 /// Tombstones and identity changes kept at most (the newest). A site that
 /// comes back after more removals or identity changes than that finds no
 /// signature for those it missed: in stage 2 it refuses the network then
@@ -483,12 +510,22 @@ pub fn copy_unit(from: &Network, to: &mut Network, unit: &Unit) {
     }
 }
 
-/// The message a record signs.
-fn message(unit: &Unit, seq: u64, content: Option<&str>) -> Vec<u8> {
+/// The message a record signs, with the `name` of the network or without.
+fn message(name: Option<&Name>, unit: &Unit, seq: u64, content: Option<&str>) -> Vec<u8> {
     let text = unit.to_string();
-    let mut m = Vec::with_capacity(LABEL.len() + text.len() + 64);
-    m.extend_from_slice(LABEL);
-    m.push(0);
+    let mut m = Vec::with_capacity(LABEL.len() + text.len() + 128);
+    match name {
+        None => {
+            m.extend_from_slice(LABEL);
+            m.push(0);
+        }
+        Some(name) => {
+            m.extend_from_slice(NAMED_LABEL);
+            m.push(0);
+            m.extend_from_slice(name.server.as_bytes());
+            m.extend_from_slice(&name.random);
+        }
+    }
     m.extend_from_slice(text.as_bytes());
     m.push(0);
     m.extend_from_slice(&seq.to_be_bytes());
@@ -513,9 +550,10 @@ pub struct Record {
     pub signer: SiteId,
     /// The signature over the unit, the number and the content.
     pub signature: Signature,
-    /// Of an identity change not signed by the old or the new key: the
-    /// signature of the new key over both ([`takeover_message`]), its
-    /// consent.
+    /// The signature over the three and the name of the network (see the
+    /// module doc). Of an identity change not signed by the old or the new
+    /// key: the signature of the new key over both ([`takeover_message`]),
+    /// its consent.
     pub proof: Option<Signature>,
 }
 
@@ -547,7 +585,7 @@ impl Record {
         network: &Network,
         random: &[u8; RANDOM_LEN],
     ) -> Self {
-        let m = message(&unit, seq, content(network, &unit).as_deref());
+        let m = message(None, &unit, seq, content(network, &unit).as_deref());
         Self {
             unit,
             seq,
@@ -557,6 +595,47 @@ impl Record {
         }
     }
 
+    /// `identity`, its signer, signs it with the `name` of the network too
+    /// (as its unit is in `network`).
+    pub fn name(
+        &mut self,
+        identity: &Identity,
+        name: &Name,
+        network: &Network,
+        random: &[u8; RANDOM_LEN],
+    ) {
+        let now = content(network, &self.unit);
+        let m = message(Some(name), &self.unit, self.seq, now.as_deref());
+        self.proof = Some(identity.sign(&[&m], random));
+    }
+
+    /// True if it carries a signature of its unit as it is in `network` with
+    /// one of `names`, the names of the network.
+    pub fn named(&self, network: &Network, names: &Names) -> bool {
+        let Some(proof) = &self.proof else {
+            return false;
+        };
+        let now = content(network, &self.unit);
+        names.iter().any(|name| {
+            let m = message(Some(name), &self.unit, self.seq, now.as_deref());
+            self.signer.verify(&[&m], proof)
+        })
+    }
+
+    /// True for an identity change that needs the consent of the new key:
+    /// that is in the place of the signature with the name of the network.
+    pub fn needs_consent(&self) -> bool {
+        matches!(self.unit, Unit::Identity(from, to)
+            if !to.is_provisional() && self.signer != to && self.signer != from)
+    }
+
+    /// True if `other` is the same signature (with the name of the network
+    /// or without).
+    pub fn same(&self, other: &Self) -> bool {
+        (self.unit, self.seq, self.signer, self.signature)
+            == (other.unit, other.seq, other.signer, other.signature)
+    }
+
     /// For an identity change: true if the new key agreed to it (it or the
     /// old key signed it, or it carries the consent of the new key), or the
     /// new identity is no key (a site of an older version renamed).
@@ -564,9 +643,7 @@ impl Record {
         let Unit::Identity(from, to) = self.unit else {
             return true;
         };
-        to.is_provisional()
-            || self.signer == to
-            || self.signer == from
+        !self.needs_consent()
             || self
                 .proof
                 .is_some_and(|p| to.verify(&[&takeover_message(from, to)], &p))
@@ -574,11 +651,8 @@ impl Record {
 
     /// True if it is a valid signature of its unit as it is in `network`.
     pub fn verifies(&self, network: &Network) -> bool {
-        let m = message(
-            &self.unit,
-            self.seq,
-            content(network, &self.unit).as_deref(),
-        );
+        let now = content(network, &self.unit);
+        let m = message(None, &self.unit, self.seq, now.as_deref());
         self.signer.verify(&[&m], &self.signature)
     }
 
@@ -651,6 +725,19 @@ impl Record {
     /// signature, so that every site keeps the same.
     fn beats(&self, other: &Self) -> bool {
         (self.seq, self.signature) > (other.seq, other.signature)
+    }
+
+    /// True if it says more of its network than `other`, the same signature:
+    /// with a name of it where `other` has none (also one this site does not
+    /// know yet), or one of `names` where that of `other` is none of them.
+    fn says_more(&self, other: &Self, network: &Network, names: &Names) -> bool {
+        match (&self.proof, &other.proof) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(a), Some(b)) => {
+                a != b && self.named(network, names) && !other.named(network, names)
+            }
+        }
     }
 }
 
@@ -739,11 +826,14 @@ impl Records {
     /// signs only the removals below it, which come with the change). The
     /// signatures are checked last, of as many records at most as the
     /// network has units and history: a text full of made-up records costs
-    /// nothing. Returns true if anything changed.
+    /// nothing. The same signature with the name of the network (one of
+    /// `names`) wins over the one without, whoever signed it: this site
+    /// has that one. Returns true if anything changed.
     pub fn take(
         &mut self,
         received: &Records,
         network: &Network,
+        names: &Names,
         revision: u64,
         may_sign: impl Fn(&Record) -> bool,
     ) -> bool {
@@ -760,9 +850,13 @@ impl Records {
                 continue;
             }
             let identity = matches!(record.unit, Unit::Identity(..));
+            let have = self.0.get(&record.unit).is_some_and(|r| r.same(record));
             // An identity change only as its check found it (`may_sign`),
-            // a tombstone also from a server of the network.
-            let taken = if history {
+            // a tombstone also from a server of the network. One it has
+            // (its signer could sign it then, not now maybe): for the name.
+            let taken = if have {
+                record.consented()
+            } else if history {
                 (may_sign(record) || (!identity && server(record.signer))) && record.consented()
             } else {
                 !identity && may_sign(record)
@@ -779,7 +873,7 @@ impl Records {
             }
             let wins = match self.0.get(&record.unit) {
                 None => true,
-                Some(have) if have == record => false,
+                Some(have) if have.same(record) => record.says_more(have, network, names),
                 Some(have) => !have.verifies(network) || record.beats(have),
             };
             if wins {
@@ -788,6 +882,48 @@ impl Records {
             }
         }
         changed
+    }
+
+    /// `identity` signs with the `name` of the network what it signed
+    /// without a name, or with another one (made before it knew this one, or
+    /// by an older version): the record stays the same else, so it changes
+    /// nothing at a site that looks for no name. `random` are fresh bytes for
+    /// each signature. Returns true if it signed any.
+    pub fn name(
+        &mut self,
+        identity: &Identity,
+        name: &Name,
+        network: &Network,
+        mut random: impl FnMut() -> Option<[u8; RANDOM_LEN]>,
+    ) -> bool {
+        let names = Names::from(*name);
+        let mut signed = false;
+        for record in self.0.values_mut() {
+            if record.signer != identity.id()
+                || (record.needs_consent() && record.proof.is_some())
+                || record.named(network, &names)
+                || !record.verifies(network)
+            {
+                continue;
+            }
+            let Some(random) = random() else {
+                break;
+            };
+            record.name(identity, name, network, &random);
+            signed = true;
+        }
+        signed
+    }
+
+    /// True if `other` lacks a signature with the name of the network that
+    /// these records have (for the same signature without).
+    pub fn name_more_than(&self, other: &Records) -> bool {
+        self.iter().any(|r| {
+            r.proof.is_some()
+                && other
+                    .get(&r.unit)
+                    .is_some_and(|o| o.proof.is_none() && o.same(r))
+        })
     }
 
     /// Keeps the records of the units of `network` and the history (the
@@ -865,6 +1001,12 @@ pub fn checked(network: &Network, me: SiteId, unit: &Unit) -> bool {
 /// it. A client knows only its part; its uplink has the last word on the
 /// rest.
 pub fn on_trust(network: &Network, me: SiteId, unit: &Unit, signer: SiteId) -> bool {
+    uplinks_word(network, me, unit) && network.site(signer).is_none() && !signer.is_provisional()
+}
+
+/// True if `unit` is none of the parts of the client `me` of `network` (its
+/// own and those of the sites below it): its uplink has the last word on it.
+fn uplinks_word(network: &Network, me: SiteId, unit: &Unit) -> bool {
     let client = network.site(me).is_some_and(|s| s.uplink.is_some());
     let mine = |id: SiteId| id == me || topology::is_below(network, id, me);
     let own_part = match *unit {
@@ -872,7 +1014,7 @@ pub fn on_trust(network: &Network, me: SiteId, unit: &Unit, signer: SiteId) -> b
         Unit::Limit([a, b]) | Unit::Encrypted([a, b]) | Unit::Identity(a, b) => mine(a) || mine(b),
         _ => unit.site().is_some_and(mine),
     };
-    client && network.site(signer).is_none() && !signer.is_provisional() && !own_part
+    client && !own_part
 }
 
 /// True if this site (`me`) takes `record` for a unit of `network` that did
@@ -881,6 +1023,28 @@ pub fn on_trust(network: &Network, me: SiteId, unit: &Unit, signer: SiteId) -> b
 pub fn may_sign(network: &Network, me: SiteId, record: &Record) -> bool {
     policy::authorized(network, network, &record.unit, record.signer)
         || on_trust(network, me, &record.unit, record.signer)
+}
+
+/// True if `network` is another one than that of `records` (what a site,
+/// `me`, kept of the network it had before its files were replaced by hand):
+/// there were other sites, and none of them is here, under its identity or
+/// another it got.
+pub fn another_network(records: &[&Records], network: &Network, me: SiteId) -> bool {
+    let all = || records.iter().flat_map(|r| r.iter());
+    let others: BTreeSet<SiteId> = all()
+        .filter_map(|r| match r.unit {
+            Unit::Name(id) if id != me => Some(id),
+            _ => None,
+        })
+        .collect();
+    let here = |id: SiteId| {
+        network.site(id).is_some()
+            || all().any(|r| {
+                matches!(r.unit, Unit::Identity(from, to)
+                    if from == id && network.site(to).is_some())
+            })
+    };
+    !others.is_empty() && !others.into_iter().any(here)
 }
 
 /// The units a change from `old` to `new` changed, after the identity
@@ -1034,6 +1198,68 @@ pub struct Change<'a> {
     /// A change a client passes on: also the rules of the topology (a site
     /// below a client stays there, a server takes no VLAN mapping).
     pub relayed: bool,
+    /// The names of the network, where a change counts only with a signature
+    /// that has one of them (from [`NAMED_FROM`] on); `None`: one without
+    /// counts too.
+    pub names: Option<&'a Names>,
+}
+
+impl Change<'_> {
+    /// The servers whose names of the network `record`, the signature of a
+    /// change, lacks; empty if it counts without or has one of them. `base`
+    /// is the network this site has, `me` this site in it.
+    ///
+    /// It counts without where this site has it already, where its unit is
+    /// its uplink's word anyway ([`on_trust`]), and where the server of its
+    /// signer gave the network no name: it runs an older version, or this
+    /// site never reached it (nothing it could tell a signature of another
+    /// network by). Of a signer that another server had before, both must
+    /// have given one.
+    fn lacks_name(&self, record: &Record, base: &Network, me: SiteId) -> BTreeSet<SiteId> {
+        let none = BTreeSet::new();
+        let Some(names) = self.names else {
+            return none;
+        };
+        let here = [self.stored, self.before];
+        if here
+            .iter()
+            .any(|records| records.get(&record.unit).is_some_and(|r| r.same(record)))
+            || uplinks_word(base, me, &record.unit)
+        {
+            return none;
+        }
+        let uplink = base.site(me).and_then(|s| s.uplink);
+        let (servers, told): (BTreeSet<SiteId>, bool) = match uplink {
+            // A client does not see which server a site hangs off: its
+            // uplink gives it the names.
+            Some(up) => (BTreeSet::from([up]), names.of_uplink(up)),
+            None => {
+                let servers: BTreeSet<SiteId> = [base, self.new]
+                    .into_iter()
+                    .filter_map(|network| topology::server_of(network, record.signer))
+                    .collect();
+                let told = servers.iter().all(|s| names.of_server(*s));
+                (servers, told)
+            }
+        };
+        if !told || record.named(self.new, names) {
+            return none;
+        }
+        // An identity change with the consent of the new key has no place
+        // for the name: the ports of the site, which the same site signed
+        // anew with it (or the site itself since), tell the network.
+        if let Unit::Identity(_, to) = record.unit
+            && record.needs_consent()
+            && [self.received, self.stored].iter().any(|records| {
+                records.get(&Unit::Ports(to)).is_some_and(|r| {
+                    (r.signer == record.signer || r.signer == to) && r.named(self.new, names)
+                })
+            })
+        {
+            return none;
+        }
+        servers
+    }
 }
 
 /// What [`check`] found.
@@ -1047,7 +1273,14 @@ pub struct Checked {
     /// The sites that got another identity without a valid signature: what
     /// is theirs this site never signs on its own.
     pub doubtful: BTreeSet<SiteId>,
+    /// The servers (a client's: its uplink) whose names of the network were
+    /// missing in a signature: this site may not know their newest.
+    pub unnamed: BTreeSet<SiteId>,
 }
+
+/// What is wrong with a signature that lacks the name of the network, after
+/// who made it.
+const UNNAMED: &str = "without the name of this network (by an older version of wanderlan, which has to be updated there, or for another network)";
 
 /// Checks that every unit that changed from `old` to `new` carries the
 /// signature of a site that may change it (see the module doc).
@@ -1071,7 +1304,18 @@ pub fn check(c: &Change<'_>) -> Checked {
     let mut carriers: Vec<(SiteId, SiteId)> = Vec::new();
     for (from, to) in &rekeys {
         let unit = Unit::Identity(*from, *to);
-        match record_of(&unit) {
+        let record = record_of(&unit);
+        let lacks = record.map_or_else(BTreeSet::new, |r| c.lacks_name(r, old, c.me));
+        match record {
+            Some(r) if !lacks.is_empty() => {
+                out.doubtful.insert(*to);
+                out.unnamed.extend(lacks);
+                out.problems.push(format!(
+                    "the other identity of site \"{}\" is signed by \"{}\" {UNNAMED}",
+                    old.label(*from),
+                    label(r.signer)
+                ));
+            }
             Some(r) if policy::authorized(old, new, &unit, r.signer) && r.consented() => {
                 out.signed.insert(unit);
                 carriers.push((*to, r.signer));
@@ -1242,7 +1486,24 @@ pub fn check(c: &Change<'_>) -> Checked {
             || policy::authorized(&base, new, &unit, record.signer)
             || (!signed_here && policy::authorized(new, new, &unit, record.signer))
             || (new.site(record.signer).is_none() && on_trust(&base, me_now, &unit, record.signer));
-        if allowed {
+        // Taken back by the uplink (or by what replaces this site's change):
+        // what this site itself had before, with or without the name.
+        let taken_back = back_ok
+            && stored.is_some_and(|r| record.seq < r.seq)
+            && c.changed.contains_key(&original(&unit));
+        let lacks = if allowed && !taken_back {
+            c.lacks_name(record, &base, me_now)
+        } else {
+            BTreeSet::new()
+        };
+        if !lacks.is_empty() {
+            out.unnamed.extend(lacks);
+            out.problems.push(format!(
+                "{} is signed by \"{}\" {UNNAMED}",
+                what(),
+                label(record.signer)
+            ));
+        } else if allowed {
             out.signed.insert(unit);
         } else {
             out.problems.push(format!(

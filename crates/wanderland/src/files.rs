@@ -684,6 +684,20 @@ impl Paths {
         self.state_dir.join("signatures")
     }
 
+    /// The names of the network this site knows (see
+    /// `wanderlan_core::signed::names`): a file of its own, which an older
+    /// version leaves as it is.
+    pub fn network_names(&self) -> PathBuf {
+        self.state_dir.join("network-names")
+    }
+
+    /// Removes it: the box knows no names.
+    pub fn clear_network_names(&self) {
+        #[cfg(test)]
+        cut::write();
+        let _ = std::fs::remove_file(self.network_names());
+    }
+
     /// What the confirmed network was made from (its ancestry for the
     /// sync), kept for the next start.
     pub fn ancestry(&self) -> PathBuf {
@@ -718,8 +732,8 @@ impl Paths {
     }
 
     /// The files of a backup of this network: the identity, the confirmed
-    /// copy of the configuration, the signatures, the invitations and what
-    /// was measured (missing ones are empty).
+    /// copy of the configuration, the signatures, the names of the network,
+    /// the invitations and what was measured (missing ones are empty).
     pub fn backup(&self) -> Result<NetworkFiles> {
         let confirmed = self.confirmed_copy()?;
         Ok(NetworkFiles {
@@ -727,6 +741,7 @@ impl Paths {
             network: read_optional(&confirmed.join("network.toml"))?,
             local: read_optional(&confirmed.join("local.toml"))?,
             signatures: read_optional(&self.signatures())?,
+            network_names: read_optional(&self.network_names())?,
             invites: read_optional(&self.invites())?,
             measured: read_optional(&self.measured())?,
         })
@@ -740,6 +755,7 @@ impl Paths {
         write_private(&self.identity(), &files.identity)?;
         let state = [
             (self.signatures(), &files.signatures, false),
+            (self.network_names(), &files.network_names, false),
             (self.invites(), &files.invites, true),
             (self.measured(), &files.measured, false),
         ];
@@ -1452,6 +1468,33 @@ mod tests {
         std::fs::remove_file(paths.local()).unwrap();
         std::os::unix::fs::symlink(&secret, paths.local()).unwrap();
         assert!(paths.read().is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A backup holds the names of the network (what the box signs with them
+    /// counts at the others); one of an older version has none.
+    #[test]
+    fn a_backup_holds_the_names_of_the_network() {
+        let (base, paths) = temp_paths("backup-names");
+        std::fs::write(paths.network(), "network").unwrap();
+        std::fs::write(paths.local(), "local").unwrap();
+        paths.save_copy().unwrap();
+        write_atomic(&paths.network_names(), "name a b\n").unwrap();
+        let files = paths.backup().unwrap();
+        assert_eq!(files.network_names, "name a b\n");
+        let json = serde_json::to_string(&files).unwrap();
+        paths.reset().unwrap();
+        assert!(!paths.network_names().exists(), "a reset removes them");
+        paths
+            .restore(&serde_json::from_str(&json).unwrap())
+            .unwrap();
+        let names = || read_optional(&paths.network_names()).unwrap();
+        assert_eq!(names(), "name a b\n");
+        let older = json.replace("network_names", "left_out");
+        paths
+            .restore(&serde_json::from_str(&older).unwrap())
+            .unwrap();
+        assert_eq!(names(), "");
         std::fs::remove_dir_all(base).unwrap();
     }
 

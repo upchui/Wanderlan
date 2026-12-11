@@ -48,6 +48,7 @@ bare() {
 unbuilt() {
   check "$1: nothing of $2 is left, trunk0 is out of br0" bare "$1"
   check "$1 is not configured" x "$1" "wanderlan status --json | jq -e '.state == \"unconfigured\"'"
+  check "$1 keeps no name of a network" x "$1" "[ ! -e /var/lib/wanderlan/network-names ]"
 }
 
 # not_applied <what> <output> [<how it ends>]: the output of a command that

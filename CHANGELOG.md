@@ -2,6 +2,27 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.8] - 2026-12-11
+
+A signature over a part of the network counts only in the network it was
+made for.
+
+- Where the key of a site has rights in two networks (its files replaced by
+  hand, a copy of the box), what it signed in one could be replayed in the
+  other, where it fits there. Every site now signs with a name of the
+  network too, which each server gives it by itself and which goes around
+  with the network. There is nothing to do or to set.
+- Sites of versions before sign without the name, and the versions work
+  together in one network, whichever is updated first. Until 1 July 2027 a
+  signature without the name counts as before; from then on a change counts
+  only with it. What is signed already stays so, and after its update a site
+  signs with the name what it signed before, by itself. A client that still
+  runs an older version after that day stays in the network, but its own
+  changes are refused until it is updated; what a server with an older
+  version and its clients change counts without the name.
+- A backup holds the names of the network; going back to a version before
+  keeps them.
+
 ## [1.3.7] - 2026-12-11
 
 Fixes for clients behind NAT.

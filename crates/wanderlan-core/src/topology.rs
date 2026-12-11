@@ -439,6 +439,13 @@ pub fn is_below(network: &Network, site: SiteId, root: SiteId) -> bool {
     Uplinks::of(network).is_below(site, root)
 }
 
+/// The server `site` hangs off (directly or indirectly), itself if it is
+/// one; `None` if `network` does not have it.
+pub fn server_of(network: &Network, site: SiteId) -> Option<SiteId> {
+    network.site(site)?;
+    ancestors(network, site).last().copied()
+}
+
 /// The sites below `root`: its clients, their clients, ... in the order of
 /// the network.
 pub fn below(network: &Network, root: SiteId) -> Vec<SiteId> {

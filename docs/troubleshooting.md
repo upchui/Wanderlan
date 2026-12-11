@@ -201,7 +201,9 @@
   an older version changed after it was signed stays so until a site that
   may change it changes it again. In stage 2 such a network is refused ("Not
   using the configuration from …"): the site that sent it runs an older
-  version, or someone changed its files by hand.
+  version, or someone changed its files by hand. "Signed by … without the
+  name of this network" (from 1 July 2027 on): that site runs a version
+  before 1.3.8; update it, and its changes are taken again.
 * **A breakout VLAN does not reach the internet**: `wanderlan breakout` says
   where IPv4 and IPv6 leave, or why they go through the tunnel, and which
   IPv6 routers of the VLAN the box learned (none yet: IPv6 goes through the

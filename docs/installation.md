@@ -193,14 +193,15 @@ names it.
 
 `wanderlan backup` writes one file with what makes this box a site, for
 every network it is part of: its identity (the private key), the
-confirmed configuration (`network.toml`, `local.toml`), the signatures,
-the open invitations and what was measured towards the peers. The file is
-encrypted with a passphrase (Argon2id and XChaCha20-Poly1305; asked twice,
-or the first line of `--passphrase-file`) and readable by its owner only;
-keep the passphrase apart from it. Backup and restore run as root: the
-daemon hands the files out over its socket in clear, the private key
-included, which on disk only root reads; it refuses a member of the group
-`wanderlan` who is not root. Only the command line knows the passphrase.
+confirmed configuration (`network.toml`, `local.toml`), the signatures and
+the names of the network they are made with, the open invitations and what
+was measured towards the peers. The file is encrypted with a passphrase
+(Argon2id and XChaCha20-Poly1305; asked twice, or the first line of
+`--passphrase-file`) and readable by its owner only; keep the passphrase
+apart from it. Backup and restore run as root: the daemon hands the files
+out over its socket in clear, the private key included, which on disk only
+root reads; it refuses a member of the group `wanderlan` who is not root.
+Only the command line knows the passphrase.
 
 ```
 sudo wanderlan backup                 # writes wanderlan-<site>-<date>.backup here

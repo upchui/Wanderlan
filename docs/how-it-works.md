@@ -537,6 +537,33 @@ probes counted. The signatures of the
 network in effect and its stage are kept in `signatures` in the state
 directory.
 
+A site signs a part twice: once as every version does (over the part, the
+number and the content), and once more with the name of the network in front
+(see [Signed changes](concepts.md#signed-changes)). The second signature
+stands at the end of the line (` proof <signature>`), where the consent of
+a joining box is too: the versions before keep and pass on what is there
+for every part, and look at it only for a consent. An identity change with
+a consent has no room for it: there the ports of the site, which the same
+site signs with it, must carry the name. A network text has the names as
+header lines (`# wanderlan: name <server> <name>`): of a server's text
+another server takes only the name of that server itself (one could pass
+off the name of another network as that of a third), a client takes all its
+uplink gives and signs with the first. A site fetches the network of every
+server and of its uplink for their names once after a start, and from one
+that gave none again after an update of that peer, else every half hour. It
+adds the name to what it signed before (the number and the first signature
+stay: no change of the network), and that spreads like other signatures
+without a change. `network-names` in the state directory holds the names;
+an older version leaves the file alone, so a box that goes back to one and
+forth again has the same. From 1 July 2027 on
+([`NAMED_FROM`](../crates/wanderlan-core/src/signed.rs)) the check of a
+change asks for the name where the server of the site that signed it gave
+one; not for a signature this site has already, and at a client only for
+its own parts and those of the sites below it (not where its uplink sets
+these back). A refusal for it asks that server for its name again, in case
+it has a new one. A box whose files were replaced by hand by those of a
+network with no other site in common makes a new name.
+
 If a server cannot take over a change of its client (e.g. a new client with a
 name that is already used in the network), it marks the client as `refused`
 and tells it why. After 15 s the client takes the server's configuration
@@ -547,7 +574,7 @@ A network that comes from another site may have at most 1000 sites, and at
 most 10,000 VLAN mappings, tunnel limits, encrypted tunnels and port
 forwards together: a larger one is refused before anything is done with
 it, so that no site can keep another one busy with it. (1 MiB, the most
-the sites send each other, has room for some 850 sites with their
+the sites send each other, has room for some 600 sites with their
 signatures.) A join or a change that would make the network larger is
 refused too. A site whose own network is larger already goes on with it,
 and takes one as large.

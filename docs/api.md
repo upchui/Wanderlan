@@ -127,7 +127,7 @@ Parameters marked `?` are optional. The results are the types of
 | `change_diff` | `revision` | `RevisionDiff`: what a kept revision changed against the one kept before it (unified diff of `network.toml`) |
 | `revision_text` | `revision` | `KeptRevision`: `network.toml` of a kept revision, its signatures as header lines |
 | `backup` | | `NetworkBackup`: the site, the revision and the files of the network for a backup, the identity (the private key of this box) in clear; a configured network only, for root only. `wanderlan backup` encrypts it |
-| `restore` | `identity`, `network`, `local`, `signatures?`, `invites?`, `measured?` (the files of `backup`), `trunk?` | `Restored`: the site, the revision, the number of sites and notes; an unconfigured network only, for root only, which then starts with these files |
+| `restore` | `identity`, `network`, `local`, `signatures?`, `network_names?`, `invites?`, `measured?` (the files of `backup`), `trunk?` | `Restored`: the site, the revision, the number of sites and notes; an unconfigured network only, for root only, which then starts with these files |
 
 An example request of each:
 

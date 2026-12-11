@@ -137,6 +137,28 @@
   there. The signatures protect the parts the rules give to one site or to
   a client's server: ports, own VLANs, names, identities, the tunnels and
   places of the clients of other servers.
+* **A signature names the network by its servers, and has to from a fixed
+  day on.** A signature used to say nothing of its network: with one key in
+  two networks, a change signed in one could be replayed in the other.
+  Nothing a network has is the same at every site for its whole life (its
+  settings and sites change, a client sees only its part), a new field in
+  `network.toml` is refused by older versions, and one name for all would
+  have to be agreed on by servers that update on their own at any hour. So
+  each server names the network itself, and any of these names will do: no
+  agreement, nothing to go wrong when two do it at once. A name counts from
+  the server itself only. The first signature stays what it was, so sites of
+  both versions check each other's, and the one with the name is where older
+  versions keep it without looking. When signatures without it stop to count
+  cannot be told from the network: a site that claims to run an older
+  version looks like one that does, and a site that was off knows least. So
+  it is a day (1 July 2027), months after every box that updates by itself
+  has; until then a replay is possible as before. Nothing is refused that a
+  site has already, and where a server gives no name (it runs an older
+  version, or is never reached) its sites' signatures count without, so that
+  a forgotten box or a downgrade costs at most its own changes. The names
+  keep apart networks that came about apart: the halves of one that was
+  split by hand have the same, and a server that is in both networks can
+  give both the same.
 * **A site is a box with a key, not an address.** Every box has an X25519
   identity; the keys of a tunnel are derived from the two identities
   (Diffie-Hellman, HKDF-SHA256), so they never travel and no third site knows

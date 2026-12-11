@@ -646,7 +646,11 @@ impl Controller {
         .map(|(n, v)| (n, Some(v), FetchMode::Replace))
         .or_else(|| client_changes.map(|(n, v)| (n, Some(v), FetchMode::Merge)))
         .or_else(|| resync.map(|n| (n, None, FetchMode::Resync)))
-        .or_else(|| records_from.map(|n| (n, None, FetchMode::Replace)));
+        .or_else(|| records_from.map(|n| (n, None, FetchMode::Replace)))
+        .or_else(|| {
+            self.names_from(&tunnels, &table, now)
+                .map(|n| (n, None, FetchMode::Names))
+        });
         let Some((peer, version, mode)) = chosen else {
             return;
         };
@@ -676,6 +680,7 @@ impl Controller {
                 self.sync.diverged_since = Some(now);
                 debug!("Asking \"{label}\" whether it took over the change of this site");
             }
+            (FetchMode::Names, _) => self.asked_names(peer, now),
             (_, Some(v)) => self.events.emit(
                 Level::Info,
                 Some(&label),
@@ -827,6 +832,15 @@ impl Controller {
         let announced = self.sync.fetch_announced.take();
         let text = match result {
             Ok(t) => t,
+            // (Asked again after a while, see `names_from`.)
+            Err(e) if mode == FetchMode::Names => {
+                debug!(
+                    "Cannot ask \"{}\" for its name of the network: {e}",
+                    self.peer_label(peer)
+                );
+                self.retry_apply(None).await;
+                return;
+            }
             Err(e) => {
                 self.sync
                     .fetch_backoff
@@ -849,8 +863,14 @@ impl Controller {
         if self.pending.is_some() {
             return;
         }
-        self.take_over(peer, mode, text, announced.map(|(_, v)| v))
-            .await;
+        // The names of the network first: its signatures may have them.
+        if mode != FetchMode::Merge {
+            self.learn_names(peer, &text);
+        }
+        if mode != FetchMode::Names {
+            self.take_over(peer, mode, text, announced.map(|(_, v)| v))
+                .await;
+        }
         // A change made here that waits for it goes on once it is
         // confirmed; it learns at once if it could not be applied here.
         self.retry_apply(None).await;
@@ -1384,6 +1404,8 @@ impl Controller {
                 self.uplink_refused(&peer, &reason);
                 network
             }
+            // Only read for the names (see `fetched`).
+            FetchMode::Names => return TakeOver::Applied,
             FetchMode::Replace => {
                 // The same content (a higher revision, or fetched for its
                 // signatures): only those, and the revision.

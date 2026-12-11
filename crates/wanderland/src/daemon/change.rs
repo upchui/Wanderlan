@@ -1472,6 +1472,7 @@ impl Controller {
             // other networks of the box have.
             self.bridges.clear();
             self.conflicts.clear();
+            self.forget_network_names();
             if let Err(e) = self.host.reset(&self.network, |c| log_change!("{c}")).await {
                 self.events.error(format!("cleanup failed: {e}"));
                 back = Err(e.to_string());

@@ -10,7 +10,7 @@ use super::model::Network;
 /// site does with a network (the checks, the merge of the view of a client,
 /// the signatures) is done in seconds for that many on a small box, and no
 /// real network comes near: the networks that sites exchange have at most
-/// 1 MiB, with the signatures some 850 sites, and the bridge of a server
+/// 1 MiB, with the signatures some 600 sites, and the bridge of a server
 /// takes 1024 ports.
 pub const MAX_SITES: usize = 1000;
 

@@ -24,6 +24,8 @@ pub(super) struct ViewCache {
     key: Option<(Network, Ancestry, Version, u64)>,
     /// The signatures of the network.
     records: Records,
+    /// Its names, as header lines.
+    names: String,
     /// What the views were made from.
     base: Ancestry,
     /// The network as the servers and the uplink get it.
@@ -33,14 +35,15 @@ pub(super) struct ViewCache {
 }
 
 impl ViewCache {
-    /// The version of `network`, made from `ancestry`, signed by `records`
-    /// (of the `generation`); the views start over where one of them is
-    /// another than theirs.
+    /// The version of `network`, made from `ancestry`, signed by `records`,
+    /// with the header lines of its `names` (both of the `generation`); the
+    /// views start over where one of them is another than theirs.
     fn keep(
         &mut self,
         network: &Network,
         ancestry: &Ancestry,
         records: &Records,
+        names: &str,
         generation: u64,
     ) -> Version {
         if let Some((n, a, version, g)) = &self.key
@@ -53,7 +56,10 @@ impl ViewCache {
         let version = Version::of(network);
         *self = Self {
             base: ancestry.child(&version.fingerprint, version.revision),
-            own: with_records(with_base(render_network(network), ancestry), records),
+            own: with_names(
+                with_records(with_base(render_network(network), ancestry), records),
+                names,
+            ),
             key: Some((
                 network.clone(),
                 ancestry.clone(),
@@ -61,6 +67,7 @@ impl ViewCache {
                 generation,
             )),
             records: records.clone(),
+            names: names.to_string(),
             views: BTreeMap::new(),
         };
         version
@@ -70,13 +77,13 @@ impl ViewCache {
     /// (that of [`ViewCache::keep`]). Made from the whole network: a site
     /// that took it for a server's sees whether it holds its changes.
     fn view(&mut self, network: &Network, site: SiteId) -> &(Version, String) {
-        let (base, records) = (&self.base, &self.records);
+        let (base, records, names) = (&self.base, &self.records, &self.names);
         self.views.entry(site).or_insert_with(|| {
             let v = view::view_for(network, site);
             let text = with_base(render_network(&v), base);
             (
                 Version::of(&v),
-                with_records(text, &records.for_view(&v, site)),
+                with_names(with_records(text, &records.for_view(&v, site)), names),
             )
         })
     }
@@ -172,10 +179,12 @@ impl Controller {
             Some(c) => {
                 // Peers get the network in the form every version reads,
                 // with what it was made from (made once per network).
+                let names = self.names_header();
                 let own_version = self.view_cache.keep(
                     &c.network,
                     &self.sync.ancestry,
                     &self.signing.records,
+                    &names,
                     self.signing.generation,
                 );
                 let uplink = c.self_site().and_then(|s| s.uplink);
@@ -709,16 +718,19 @@ mod tests {
             (&smaller, &ancestry),
         ] {
             let records = Records::default();
+            let names = "# wanderlan: name x\n";
             assert_eq!(
-                cache.keep(network, ancestry, &records, 0),
+                cache.keep(network, ancestry, &records, names, 0),
                 Version::of(network)
             );
-            assert_eq!(cache.own, with_base(render_network(network), ancestry));
+            let own = with_base(render_network(network), ancestry);
+            assert_eq!(cache.own, format!("{names}{own}"));
             let base = ancestry.child(&config::fingerprint(network), network.revision);
             let gone = SiteId::provisional("gone");
             for site in network.sites.iter().map(|s| s.id).chain([gone]) {
                 let v = view::view_for(network, site);
-                let fresh = (Version::of(&v), with_base(render_network(&v), &base));
+                let text = with_base(render_network(&v), &base);
+                let fresh = (Version::of(&v), format!("{names}{text}"));
                 assert_eq!(*cache.view(network, site), fresh);
                 assert_eq!(*cache.view(network, site), fresh, "kept");
             }
