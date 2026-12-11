@@ -1736,6 +1736,35 @@ fn w_and_capital_w_switch_the_encryption_of_tunnels_in_the_draft() {
 }
 
 #[test]
+fn the_encryption_of_a_tunnel_between_servers_is_a_change_of_the_draft() {
+    let mut app = connected();
+    app.update(ch('3'));
+    app.update(ch('t'));
+    app.update(ch('w'));
+    assert!(app.draft_dirty());
+    // A configuration that comes again leaves it in the draft.
+    app.update(reply(
+        Request::GetConfig,
+        Reply::Config(fixtures::config_texts()),
+    ));
+    assert!(app.draft_dirty());
+    app.update(ch('a'));
+    let Some(Modal::Review(review)) = &app.modal else {
+        panic!("review expected, got {:?}", app.message);
+    };
+    assert!(review.is_valid());
+    let fx = app.update(key(KeyCode::Enter));
+    let apply = requests(&fx)
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Apply(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("apply request");
+    assert!(apply.config.network.contains("encrypted_tunnels"));
+}
+
+#[test]
 fn the_setup_says_how_a_join_ended() {
     use wanderlan_core::api::{JoinParams, Joined};
     let status = |app: &mut App, s: Status| {

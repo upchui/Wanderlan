@@ -8,8 +8,8 @@
 use wanderlan_core::api::ConfigTexts;
 use wanderlan_core::config::{
     Diagnostic, FieldPath, Local, LocalVid, LossBudget, Network, RelayQueue, Severity, Site,
-    TunnelPin, TunnelVlans, VlanSet, parse_local, parse_network, render_local, render_network,
-    validate,
+    TunnelPin, TunnelVlans, VlanMap, VlanSet, parse_local, parse_network, render_local,
+    render_network, validate,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::topology;
@@ -683,27 +683,48 @@ fn worst<'a>(diags: impl Iterator<Item = &'a Diagnostic>) -> Option<Severity> {
 }
 
 /// Compares two networks ignoring the revision counter and the order of
-/// the mappings and tunnel limits (the daemon may return them in another).
+/// the mappings, tunnel limits and encrypted pairs (the daemon may return
+/// them in another).
 pub fn same_network(a: &Network, b: &Network) -> bool {
-    fn maps(n: &Network) -> Vec<(SiteId, u16, LocalVid)> {
-        let mut list: Vec<_> = n.maps.iter().map(|m| (m.site, m.shared, m.local)).collect();
+    fn sorted_maps(list: &[VlanMap]) -> Vec<(SiteId, u16, LocalVid)> {
+        let mut list: Vec<_> = list.iter().map(|m| (m.site, m.shared, m.local)).collect();
         list.sort_unstable();
         list
     }
-    fn tunnels(n: &Network) -> Vec<&TunnelVlans> {
-        let mut list: Vec<_> = n.tunnels.iter().collect();
+    fn sorted_limits(list: &[TunnelVlans]) -> Vec<&TunnelVlans> {
+        let mut list: Vec<_> = list.iter().collect();
         list.sort_unstable_by_key(|x| x.sites);
         list
     }
-    a.control_port == b.control_port
-        && a.tunnel_port == b.tunnel_port
-        && a.vlans == b.vlans
-        && a.mtu_probe_interval == b.mtu_probe_interval
-        && a.mss == b.mss
-        && a.commit_timeout == b.commit_timeout
-        && a.sites == b.sites
-        && maps(a) == maps(b)
-        && tunnels(a) == tunnels(b)
+    fn sorted_pairs(list: &[[SiteId; 2]]) -> Vec<[SiteId; 2]> {
+        let mut list = list.to_vec();
+        list.sort_unstable();
+        list
+    }
+    // (Every field by its name: a new one does not build until it is here.)
+    let Network {
+        revision: _,
+        control_port,
+        tunnel_port,
+        vlans,
+        mtu_probe_interval,
+        mss,
+        commit_timeout,
+        sites,
+        maps,
+        tunnels,
+        encrypted,
+    } = a;
+    *control_port == b.control_port
+        && *tunnel_port == b.tunnel_port
+        && *vlans == b.vlans
+        && *mtu_probe_interval == b.mtu_probe_interval
+        && *mss == b.mss
+        && *commit_timeout == b.commit_timeout
+        && *sites == b.sites
+        && sorted_maps(maps) == sorted_maps(&b.maps)
+        && sorted_limits(tunnels) == sorted_limits(&b.tunnels)
+        && sorted_pairs(encrypted) == sorted_pairs(&b.encrypted)
 }
 
 #[cfg(test)]
