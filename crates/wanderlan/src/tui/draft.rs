@@ -12,7 +12,7 @@ use wanderlan_core::config::{
     render_network, validate,
 };
 use wanderlan_core::identity::SiteId;
-use wanderlan_core::topology;
+use wanderlan_core::{rename, topology};
 
 use super::diff::{self, DiffKind, DiffLine};
 
@@ -90,6 +90,17 @@ pub struct Draft {
     pub base_local: Option<Box<Local>>,
 }
 
+/// What happened to edits of a draft that moved onto a configuration that
+/// changed meanwhile ([`Draft::rebase_onto`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rebased {
+    /// What both changed: the draft's edit wins.
+    pub both: Vec<String>,
+    /// The sites removed elsewhere that the draft had edits of: those
+    /// edits are gone.
+    pub removed: Vec<String>,
+}
+
 impl Draft {
     /// Creates a draft and validates it.
     pub fn new(base_revision: u64, network: Network, local: Local) -> Self {
@@ -118,16 +129,36 @@ impl Draft {
     /// Moves the edits of the draft onto `running`, which changed while the
     /// draft was edited (a sync, another session): per network setting,
     /// site, mapping, tunnel limit and encrypted pair of servers, what the
-    /// draft changed wins, the rest is what runs now. Returns what both
-    /// changed (the draft's edit wins).
-    pub fn rebase_onto(&mut self, running: &Running) -> Vec<String> {
-        let (Some(base), Some(now)) = (self.base.as_deref().cloned(), running.network.clone())
+    /// draft changed wins, the rest is what runs now. A site removed
+    /// elsewhere stays removed: what the draft changed of it goes. Returns
+    /// what both changed, and the sites whose edits went.
+    pub fn rebase_onto(&mut self, running: &Running) -> Rebased {
+        let (Some(mut base), Some(now)) = (self.base.as_deref().cloned(), running.network.clone())
         else {
             self.rebase(running);
-            return Vec::new();
+            return Rebased::default();
         };
+        // A site with another identity now (it got its own, or its box was
+        // reset and joined again) is not a removed one: its edits follow it.
+        for (old, new) in rename::rekeys(&base, &now) {
+            if base.site(old).map(|s| &s.name) == now.site(new).map(|s| &s.name) {
+                base.rekey(old, new);
+                self.network.rekey(old, new);
+                self.local.rekey(old, new);
+                if let Some(local) = &mut self.base_local {
+                    local.rekey(old, new);
+                }
+            }
+        }
         let mine = &self.network;
         let mut both = Vec::new();
+        let gone = |id: SiteId| base.site(id).is_some() && now.site(id).is_none();
+        let removed = base
+            .sites
+            .iter()
+            .filter(|s| gone(s.id) && edits(&base, mine, s.id))
+            .map(|s| base.label(s.id))
+            .collect();
         macro_rules! setting {
             ($field:ident, $label:expr) => {
                 if mine.$field == base.$field {
@@ -176,6 +207,11 @@ impl Draft {
                     // as they run now.
                     let mut site = d.clone();
                     site.ports = n.ports;
+                    // Its server was removed elsewhere: where it is now.
+                    if site.uplink.is_some_and(gone) {
+                        site.uplink = n.uplink;
+                        site.encrypted = n.encrypted;
+                    }
                     Some(site)
                 }
                 // Removed in the draft.
@@ -212,14 +248,19 @@ impl Draft {
             .encrypted
             .retain(|p| !(base.encrypted.contains(p) && !mine.encrypted.contains(p)));
         for pair in &mine.encrypted {
-            // (Not of a site removed elsewhere.)
-            if !base.encrypted.contains(pair)
-                && !merged.encrypted.contains(pair)
-                && pair.iter().all(|id| merged.site(*id).is_some())
-            {
+            if !base.encrypted.contains(pair) && !merged.encrypted.contains(pair) {
                 merged.encrypted.push(*pair);
             }
         }
+        // Nothing of a site that is gone: not what was edited here of one
+        // removed elsewhere, nor the other way round.
+        let without: Vec<SiteId> = base
+            .sites
+            .iter()
+            .map(|s| s.id)
+            .filter(|id| merged.site(*id).is_none())
+            .collect();
+        merged.remove_sites(&without);
         self.network = merged;
         // local.toml the same way, setting by setting.
         if let Some(base_local) = self.base_local.as_deref().cloned() {
@@ -261,7 +302,7 @@ impl Draft {
             };
         }
         self.rebase(running);
-        both
+        Rebased { both, removed }
     }
 
     /// Validates the draft again after a change.
@@ -709,6 +750,46 @@ fn worst<'a>(diags: impl Iterator<Item = &'a Diagnostic>) -> Option<Severity> {
     found
 }
 
+/// True if the draft `mine` changed something of site `id` of `base`, which
+/// it still has: the site (but its ports, see [`Draft::rebase_onto`]), its
+/// mappings, the limits or the encryption of its tunnels, or what is plugged
+/// into it.
+fn edits(base: &Network, mine: &Network, id: SiteId) -> bool {
+    let (Some(old), Some(new)) = (base.site(id), mine.site(id)) else {
+        return false;
+    };
+    fn differ<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+        a.len() != b.len() || a.iter().any(|x| !b.contains(x))
+    }
+    let maps = |n: &Network| -> Vec<VlanMap> {
+        let of = n.maps.iter().filter(|m| m.site == id);
+        of.cloned().collect()
+    };
+    // (Those to a site that the draft removed went with that one.)
+    let tunnel =
+        |sites: &[SiteId; 2]| sites.contains(&id) && sites.iter().all(|s| mine.site(*s).is_some());
+    let limits = |n: &Network| -> Vec<TunnelVlans> {
+        let of = n.tunnels.iter().filter(|t| tunnel(&t.sites));
+        of.cloned().collect()
+    };
+    let encrypted = |n: &Network| -> Vec<[SiteId; 2]> {
+        let of = n.encrypted.iter().filter(|p| tunnel(p));
+        of.copied().collect()
+    };
+    let plugged_in = mine
+        .sites
+        .iter()
+        .any(|s| s.uplink == Some(id) && base.site(s.id).is_none_or(|b| b.uplink != Some(id)));
+    Site {
+        ports: old.ports,
+        ..new.clone()
+    } != *old
+        || differ(&maps(base), &maps(mine))
+        || differ(&limits(base), &limits(mine))
+        || differ(&encrypted(base), &encrypted(mine))
+        || plugged_in
+}
+
 /// Compares two networks ignoring the revision counter and the order of
 /// the mappings, tunnel limits and encrypted pairs (the daemon may return
 /// them in another).
@@ -862,7 +943,7 @@ mod tests {
             .find(|s| s.name == "office")
             .unwrap()
             .online = false;
-        assert!(draft.rebase_onto(&newer).is_empty());
+        assert_eq!(draft.rebase_onto(&newer), Rebased::default());
         assert_eq!(draft.base_revision, 8);
         let n = &draft.network;
         assert!(
@@ -944,6 +1025,100 @@ mod tests {
             &draft.network,
             newer.network.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn a_draft_holds_nothing_of_a_site_removed_elsewhere() {
+        let running = Running::parse(&fixtures::config_texts()).unwrap();
+        // What runs once home is removed elsewhere.
+        let mut newer = running.clone();
+        newer.revision = 8;
+        newer.network.as_mut().unwrap().remove_sites(&[id("home")]);
+        let edited = |edit: &dyn Fn(&mut Network)| {
+            let mut draft = Draft::from_running(&running).unwrap();
+            edit(&mut draft.network);
+            draft.local.mss = Some(1300);
+            let rebased = draft.rebase_onto(&newer);
+            assert_eq!(draft.errors(), 0, "{:?}", draft.diagnostics);
+            (draft, rebased)
+        };
+        let removed = |names: &[&str]| Rebased {
+            both: Vec::new(),
+            removed: names.iter().map(ToString::to_string).collect(),
+        };
+        let twenty = || Some(VlanSet::from_range(20, 20));
+
+        // Edits of home itself, and those that name it.
+        let map = VlanMap {
+            site: id("home"),
+            local: LocalVid::Vid(130),
+            shared: 30,
+        };
+        let edits: [&dyn Fn(&mut Network); 5] = [
+            &|n| n.site_mut(id("home")).unwrap().vlans = twenty(),
+            &|n| n.maps.push(map.clone()),
+            &|n| n.set_tunnel_limit(id("lab"), id("home"), twenty()),
+            &|n| n.set_tunnel_encrypted(id("hq"), id("home"), true),
+            &|n| n.site_mut(id("cabin")).unwrap().uplink = Some(id("home")),
+        ];
+        for edit in edits {
+            let (draft, rebased) = edited(edit);
+            assert_eq!(rebased, removed(&["home"]));
+            assert!(same_network(
+                &draft.network,
+                newer.network.as_ref().unwrap()
+            ));
+            assert_eq!(draft.local.mss, Some(1300), "the other edits stay");
+        }
+
+        // None of home: nothing to tell.
+        let (draft, rebased) = edited(&|n| n.site_mut(id("lab")).unwrap().vlans = twenty());
+        assert_eq!(rebased, Rebased::default());
+        assert_eq!(draft.network.site(id("lab")).unwrap().vlans, twenty());
+        // Removed here too.
+        let (_, rebased) = edited(&|n| {
+            n.remove_sites(&[id("home")]);
+        });
+        assert_eq!(rebased, Rebased::default());
+    }
+
+    #[test]
+    fn a_draft_holds_nothing_elsewhere_set_up_for_a_site_it_removed() {
+        let running = Running::parse(&fixtures::config_texts()).unwrap();
+        let mut draft = Draft::from_running(&running).unwrap();
+        draft.network.remove_sites(&[id("home")]);
+        let mut newer = running.clone();
+        newer.revision = 8;
+        let net = newer.network.as_mut().unwrap();
+        net.maps.push(VlanMap {
+            site: id("home"),
+            local: LocalVid::Vid(130),
+            shared: 30,
+        });
+        net.set_tunnel_limit(id("lab"), id("home"), Some(VlanSet::from_range(20, 20)));
+        draft.rebase_onto(&newer);
+        assert!(draft.network.site(id("home")).is_none());
+        assert_eq!(draft.errors(), 0, "{:?}", draft.diagnostics);
+    }
+
+    #[test]
+    fn the_edits_of_a_site_follow_it_to_another_identity() {
+        let running = Running::parse(&fixtures::config_texts()).unwrap();
+        let mut draft = Draft::from_running(&running).unwrap();
+        let twenty = Some(VlanSet::from_range(20, 20));
+        draft.network.site_mut(id("home")).unwrap().vlans = twenty.clone();
+        draft
+            .network
+            .set_tunnel_limit(id("lab"), id("home"), twenty.clone());
+        // Its box was reset and joined again.
+        let new = SiteId::from_bytes([7; 32]);
+        let mut newer = running.clone();
+        newer.revision = 8;
+        newer.network.as_mut().unwrap().rekey(id("home"), new);
+        assert_eq!(draft.rebase_onto(&newer), Rebased::default());
+        assert_eq!(draft.network.site(new).unwrap().vlans, twenty);
+        assert_eq!(draft.network.tunnel_limit(id("lab"), new), twenty.as_ref());
+        assert!(draft.network.site(id("home")).is_none());
     }
 
     #[test]

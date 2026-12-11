@@ -79,6 +79,14 @@ could crash the daemon (networks with very many sites).
   signatures that came with it. An edit of the files by hand still counts,
   also one made while the daemon does not run.
 
+### The terminal UI
+
+- Edits of a site that another site or session removes meanwhile no longer
+  go without a word: the message names the site. A mapping or a tunnel
+  limit of it no longer stays in the draft, where it kept everything else
+  from being applied. Those of a site whose box was reset and joined
+  again go on with it.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.

@@ -592,6 +592,81 @@ fn edits_made_during_the_countdown_survive_a_rollback() {
     assert_eq!(d.base_revision, 7, "it builds on what runs");
 }
 
+/// The answer of `get_config` once another site or session removed `gone`.
+fn without(gone: &str) -> Msg {
+    let mut texts = fixtures::config_texts();
+    let mut network = wanderlan_core::config::parse_network(&texts.network)
+        .unwrap()
+        .network
+        .unwrap();
+    network.revision = 8;
+    network.remove_sites(&[id(gone)]);
+    texts.network = wanderlan_core::config::render_network(&network);
+    texts.revision = 8;
+    reply(Request::GetConfig, Reply::Config(texts))
+}
+
+#[test]
+fn edits_of_a_site_removed_elsewhere_go_and_the_message_says_so() {
+    type Edit<'a> = &'a dyn Fn(&mut Draft);
+    let home = |d: &mut Draft| {
+        let at = |s: &wanderlan_core::config::Site| s.name == "home";
+        let index = d.network.sites.iter().position(at).unwrap();
+        d.network.sites[index].vlans = Some(VlanSet::from_range(20, 20));
+    };
+    let mapping = |d: &mut Draft| {
+        d.network.maps.push(wanderlan_core::config::VlanMap {
+            site: id("home"),
+            local: wanderlan_core::config::LocalVid::Vid(130),
+            shared: 30,
+        });
+    };
+    let limit = |d: &mut Draft| {
+        let vlans = Some(VlanSet::from_range(20, 20));
+        d.network.set_tunnel_limit(id("lab"), id("home"), vlans);
+    };
+    let encrypted = |d: &mut Draft| {
+        d.network.set_tunnel_encrypted(id("hq"), id("home"), true);
+    };
+    let edits: [(&str, Edit); 4] = [
+        ("the site", &home),
+        ("a mapping", &mapping),
+        ("a tunnel limit", &limit),
+        ("an encrypted tunnel", &encrypted),
+    ];
+    for (what, edit) in edits {
+        let mut app = connected();
+        // (Another edit too, which stays.)
+        let draft = app.draft.as_mut().unwrap();
+        draft.network.mss = Some(1300);
+        edit(draft);
+        draft.revalidate();
+        assert_eq!(draft.errors(), 0, "{what}: {:?}", draft.diagnostics);
+        app.update(without("home"));
+        let text = app.message.as_ref().map(|m| m.text.clone());
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "Site home was removed elsewhere: your edits of it are gone. The configuration changed (revision 8) while you edited; your draft now builds on it."
+            ),
+            "{what}"
+        );
+        let draft = app.draft.as_ref().unwrap();
+        assert_eq!(draft.errors(), 0, "{what}: {:?}", draft.diagnostics);
+        assert_eq!(draft.network.mss, Some(1300), "{what}");
+    }
+    // One without an edit here is only part of what changed.
+    let mut app = connected();
+    home(app.draft.as_mut().unwrap());
+    app.update(without("lab"));
+    assert_eq!(
+        app.message.as_ref().map(|m| m.text.as_str()),
+        Some(
+            "The configuration changed (revision 8) while you edited; your draft now builds on it."
+        )
+    );
+}
+
 #[test]
 fn a_failed_confirm_after_the_countdown_brings_the_change_back() {
     let mut app = connected();

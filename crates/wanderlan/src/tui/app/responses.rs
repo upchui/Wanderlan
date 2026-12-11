@@ -1,5 +1,7 @@
 //! The answers of the daemon.
 
+use std::fmt::Write as _;
+
 use wanderlan_core::api::{
     ApiError, Applied, ChangeSource, ConfigTexts, Confirmed, Interface, Invitation, Joined,
     Request, ResetReport, SiteState, Status, TrafficPoint, VlanTraffic, VlanTrafficParams,
@@ -10,7 +12,7 @@ use super::types::VLAN_HISTORY_MAX;
 use super::*;
 use crate::client::ClientError;
 use crate::hostinfo;
-use crate::tui::draft::{Draft, Running, same_network};
+use crate::tui::draft::{Draft, Rebased, Running, same_network};
 use crate::tui::traffic;
 use crate::tui::wizard::{Step, Wizard};
 
@@ -558,19 +560,31 @@ impl App {
         } else if let Some(draft) = &mut self.draft {
             // Changed elsewhere while edited here: the edits move onto it,
             // so the review shows only them and the apply fits.
-            let both = draft.rebase_onto(&running);
-            let text = if both.is_empty() {
-                format!(
-                    "The configuration changed (revision {}) while you edited; your draft now builds on it.",
-                    running.revision
-                )
-            } else {
-                format!(
-                    "The configuration changed (revision {}) while you edited; your draft now builds on it, your edits of {} replace the newer ones.",
-                    running.revision,
-                    both.join(", ")
-                )
+            let Rebased { both, removed } = draft.rebase_onto(&running);
+            // (First: the status line shows the begin of a long message.)
+            let mut text = match removed.as_slice() {
+                [] => String::new(),
+                [site] => {
+                    format!("Site {site} was removed elsewhere: your edits of it are gone. ")
+                }
+                sites => format!(
+                    "Sites {} were removed elsewhere: your edits of them are gone. ",
+                    sites.join(", ")
+                ),
             };
+            let _ = write!(
+                text,
+                "The configuration changed (revision {}) while you edited; your draft now builds on it",
+                running.revision
+            );
+            if !both.is_empty() {
+                let _ = write!(
+                    text,
+                    ", your edits of {} replace the newer ones",
+                    both.join(", ")
+                );
+            }
+            text.push('.');
             self.say(MessageKind::Info, text);
         }
         let configured = running.network.is_some();
