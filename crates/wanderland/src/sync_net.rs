@@ -100,7 +100,7 @@ use crate::probe::Me;
 use crate::secure::{self, Closed, read_frame, write_frame};
 
 /// Largest accepted network.toml.
-const MAX_SIZE: u64 = 1024 * 1024;
+pub(crate) const MAX_SIZE: u64 = 1024 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// The time for a line an honest peer sends at once (its request, its tag):
 /// a connection that sits idle holds a slot no longer.
@@ -706,8 +706,8 @@ async fn read_tagged_max<R: tokio::io::AsyncBufRead + Unpin>(
     let len: u64 = parts
         .next()
         .and_then(|l| l.parse().ok())
-        .filter(|l| *l <= max)
         .context("no valid length")?;
+    check_length(len, max)?;
     let mut body = Vec::new();
     tokio::time::timeout(TIMEOUT, reader.take(len).read_to_end(&mut body))
         .await
@@ -716,6 +716,14 @@ async fn read_tagged_max<R: tokio::io::AsyncBufRead + Unpin>(
         bail!("the connection ended early");
     }
     Ok((tag, body))
+}
+
+/// Refuses a body of `len` bytes where sites take at most `max`.
+fn check_length(len: u64, max: u64) -> Result<()> {
+    if len > max {
+        bail!("{len} bytes are more than the {max} that sites take from each other");
+    }
+    Ok(())
 }
 
 /// Serves `SYNC <client id> <client nonce>`.
@@ -1076,6 +1084,11 @@ pub async fn join(
     if text.trim().is_empty() {
         bail!("{target} closed the connection without an answer");
     }
+    if text.len() as u64 == MAX_SIZE && !text.ends_with('\n') {
+        bail!(
+            "{target} answered with a network of more than the {MAX_SIZE} bytes that sites take from each other"
+        );
+    }
     let reply = serde_json::from_str(text.trim())
         .with_context(|| format!("{target} sent an invalid answer"))?;
     Ok((reply, inviter))
@@ -1248,6 +1261,7 @@ async fn exchange_steps(
     kind: Kind,
     body: &str,
 ) -> Result<(SiteId, String)> {
+    check_length(body.len() as u64, MAX_SIZE)?;
     let stream = tokio::time::timeout(TIMEOUT, crate::net::connect_control(peer, local))
         .await
         .context("timeout while connecting")?
@@ -1356,6 +1370,33 @@ mod tests {
         assert!(!at_home.may_ask_from(at(203, 0, 113, 20)));
         let client = Keyed { client: true, ..dc };
         assert!(client.may_ask_from(at(198, 51, 100, 7)));
+    }
+
+    /// A network that is too long says so where it is fetched, and where it
+    /// would be sent.
+    #[tokio::test]
+    async fn a_body_that_is_too_long_is_said_to_be() {
+        let said = async |length: &str| {
+            let line = format!("{} {length}\n", "0".repeat(2 * TAG_LEN));
+            let read = read_tagged(&mut line.as_bytes(), TIMEOUT).await;
+            format!("{:#}", read.unwrap_err())
+        };
+        assert_eq!(
+            said("1048577").await,
+            "1048577 bytes are more than the 1048576 that sites take from each other"
+        );
+        assert_eq!(said("1048576").await, "the connection ended early");
+        assert_eq!(said("-1").await, "no valid length");
+        // (Before it connects.)
+        let (a, b) = (
+            Identity::from_secret([1; 32]),
+            Identity::from_secret([2; 32]),
+        );
+        let keys = a.pair(&b.id()).unwrap();
+        let nobody = SocketAddr::from(([127, 0, 0, 1], 9));
+        let network = "x".repeat(1024 * 1024 + 1);
+        let pushed = push_sync(nobody, None, &a, b.id(), &keys, &network).await;
+        assert_eq!(format!("{:#}", pushed.unwrap_err()), said("1048577").await);
     }
 
     #[tokio::test]

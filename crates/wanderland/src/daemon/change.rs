@@ -7,6 +7,7 @@ use wanderlan_core::merge3;
 use wanderlan_core::policy;
 use wanderlan_core::sync;
 
+use super::publish::too_long;
 use super::sync::Refusal;
 use super::*;
 
@@ -572,6 +573,8 @@ impl Controller {
                     sync::claim_own_id(&mut cfg.network, &mut cfg.local, me);
                 }
                 warnings.extend(self.trunk_warnings(&cfg).await);
+                let signed = &self.signing.records;
+                warnings.extend(too_long(&cfg.network, cfg.self_id(), signed));
                 if let Some(base) = base_revision
                     && let Some(Outdated::Newer {
                         peer,
@@ -723,6 +726,8 @@ impl Controller {
             Err(e) => debug!("{e}"),
         }
         warnings.extend(self.trunk_warnings(&cfg).await);
+        let signed = &self.signing.records;
+        warnings.extend(too_long(&cfg.network, cfg.self_id(), signed));
         let diff = self.diff_against_running(&cfg);
         // Within the range of commit_timeout: a huge value from the API
         // would never roll back (or overflow the deadline).
@@ -1933,6 +1938,55 @@ mod tests {
         let refused = site.ctl.unsignable(&old, &new, &[]).unwrap();
         assert!(refused.ends_with(", and 995 more"), "{refused}");
         assert!(refused.len() < 1000, "{refused}");
+    }
+
+    /// A network that is longer than the others take is said to be, where
+    /// it is made and in the log.
+    #[tokio::test]
+    async fn a_network_that_no_other_site_takes_over_is_told_of() {
+        let one = load(
+            5,
+            false,
+            "forward = [{ vlan = 10, proto = \"tcp\", port = 80, to = \"10.0.0.9\" }]\n",
+        );
+        let with = |forwards: usize| {
+            let mut cfg = one.clone();
+            let b = &mut cfg.network.sites[1];
+            b.forward = vec![b.forward[0].clone(); forwards];
+            cfg
+        };
+        let length = |forwards: usize| render_network(&with(forwards).network).len();
+        let each = length(1001) - length(1000);
+        let of_size = |bytes: usize| with((bytes - length(1000)) / each + 1001);
+        let me = one.self_id();
+        let (fits, long) = (of_size((1 << 20) - 1000), of_size(1 << 20));
+        assert!(too_long(&fits.network, me, &Records::default()).is_none());
+        let told = too_long(&long.network, me, &Records::default()).unwrap();
+        assert!(!told.is_error(), "{told:?}");
+        // With the signatures of all its parts.
+        let mut signed = Records::default();
+        let key = wanderlan_core::identity::Identity::from_secret([1; 32]);
+        let unit = wanderlan_core::signed::Unit::Network;
+        let network = &fits.network;
+        signed.insert(wanderlan_core::signed::Record::sign(
+            &key, unit, 5, network, &[3; 64],
+        ));
+        assert!(too_long(network, me, &signed).is_some());
+        // A client gets its view, not all of it.
+        let mut client = long.network.clone();
+        client.sites[1].uplink = Some(me);
+        assert!(too_long(&client, me, &signed).is_none());
+        // In the log once, and again after it was smaller.
+        let mut site = TestBox::new("long", &fits, ChangeSource::Local);
+        let mut told = Vec::new();
+        for cfg in [&fits, &long, &long, &fits, &long] {
+            site.ctl.confirmed = Some(cfg.clone());
+            site.ctl.publish();
+            let (events, _) = site.ctl.events.subscribe();
+            let text = "more than the 1024 KiB that sites take from each other: \"b\" cannot";
+            told.push(events.iter().filter(|e| e.message.contains(text)).count());
+        }
+        assert_eq!(told, [0, 1, 1, 1, 2]);
     }
 
     /// A change made here while the newer network of a peer was on its way

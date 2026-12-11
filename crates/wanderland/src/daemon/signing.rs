@@ -1037,7 +1037,7 @@ impl Controller {
 
 /// The first few of `parts`, and how many more there are: in a large
 /// network there may be thousands.
-fn some_of(parts: &[String], separator: &str) -> String {
+pub(super) fn some_of(parts: &[String], separator: &str) -> String {
     let more = parts.len().saturating_sub(PARTS);
     let mut text = parts[..parts.len() - more].join(separator);
     if more > 0 {

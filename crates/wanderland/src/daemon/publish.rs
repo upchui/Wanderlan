@@ -2,12 +2,14 @@
 //! the peers, the views of the network and the addresses to answer at (also
 //! the former control ports), the keepalives their tunnels.
 
-use wanderlan_core::config::render_network;
+use wanderlan_core::config::{Diagnostic, render_network};
 use wanderlan_core::mtu::wire::Announce;
-use wanderlan_core::signed::Records;
+use wanderlan_core::signed::{self, Records};
 
+use super::signing::some_of;
 use super::*;
 use crate::probe::Me;
+use crate::sync_net::MAX_SIZE;
 
 /// Former control ports that answer on at most (after several changes).
 const MAX_FORMER: usize = 4;
@@ -101,7 +103,59 @@ fn fingerprint_bytes(hex: &str) -> [u8; 32] {
     out
 }
 
+/// A warning where `network` becomes longer than sites take from each other
+/// with the signatures of all its parts (`records`: those so far) and the
+/// site `me` has one that gets all of it (a client gets its view).
+pub(super) fn too_long(network: &Network, me: SiteId, records: &Records) -> Option<Diagnostic> {
+    if !topology::tunnels_for(network, me)
+        .iter()
+        .any(|t| matches!(t.kind, TunnelKind::Server | TunnelKind::Uplink))
+    {
+        return None;
+    }
+    let lines = with_records(String::new(), records).len();
+    let each = lines.checked_div(records.len()).unwrap_or(0);
+    let length = render_network(network).len() + signed::units(network).len() * each;
+    (length as u64 > MAX_SIZE).then(|| {
+        Diagnostic::warning(
+            config::ConfigFile::Network,
+            config::FieldPath::root(),
+            format!(
+                "with its signatures the network becomes some {} KiB long, more than the {} KiB that sites take from each other: no other site can take it over",
+                length.div_ceil(1024),
+                MAX_SIZE / 1024
+            ),
+        )
+    })
+}
+
 impl Controller {
+    /// Warns once where the network is longer than sites take from each
+    /// other: the peers that get one of the `texts` cannot take it over.
+    fn warn_too_long(&mut self, texts: &BTreeMap<SiteId, String>) {
+        let mut longest = 0;
+        let mut peers = BTreeSet::new();
+        for (peer, text) in texts {
+            if text.len() as u64 > MAX_SIZE {
+                longest = longest.max(text.len());
+                peers.insert(*peer);
+            }
+        }
+        if !peers.is_subset(&self.sync.too_long) {
+            let names: Vec<String> = peers
+                .iter()
+                .map(|id| format!("\"{}\"", self.peer_label(*id)))
+                .collect();
+            self.events.warn(format!(
+                "The network is {} KiB long with its signatures, more than the {} KiB that sites take from each other: {} cannot take it over until it is smaller",
+                longest.div_ceil(1024),
+                MAX_SIZE / 1024,
+                some_of(&names, ", ")
+            ));
+        }
+        self.sync.too_long = peers;
+    }
+
     /// Updates the probe service and the sync server.
     pub(super) fn publish(&mut self) {
         // (Once the signatures of the new network are settled.)
@@ -212,6 +266,7 @@ impl Controller {
             }
         };
         self.sync.expected = expected;
+        self.warn_too_long(&texts);
         let mtu_interval = self
             .config
             .as_ref()

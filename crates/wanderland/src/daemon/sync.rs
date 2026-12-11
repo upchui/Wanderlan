@@ -220,6 +220,8 @@ pub(super) struct SyncState {
     /// content this site has (a version that computes it otherwise): ours
     /// and theirs. Taken for the same, not fetched again and again.
     same_content: BTreeMap<SiteId, (String, String)>,
+    /// The peers for which the network is too long (said once).
+    pub(super) too_long: BTreeSet<SiteId>,
 }
 
 impl SyncState {
@@ -283,6 +285,7 @@ impl SyncState {
             push_busy: BusyPush::default(),
             fetch_announced: None,
             same_content: BTreeMap::new(),
+            too_long: BTreeSet::new(),
         }
     }
 }
