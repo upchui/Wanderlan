@@ -883,10 +883,9 @@ impl Controller {
         true
     }
 
-    /// The lane each tunnel's new flows take before the weights: the one
-    /// with the least round trip by its lane law, where one is clearly
-    /// below lane 0's (by max(1 ms, 4 %): the steering's program changes
-    /// with it). Whether it changed.
+    /// The lane each tunnel's new flows take before the weights
+    /// ([`first_lane`]), by the least round trips the pacer measured.
+    /// Whether it changed (the steering's program changes with it).
     fn lane_first(&mut self, spec: &WgSpec) -> bool {
         let mut first = BTreeMap::new();
         for t in &spec.lane_tunnels {
@@ -896,10 +895,10 @@ impl Controller {
                 .map(|s| s.lanes)
                 .unwrap_or_default();
             let rtt = |lane: u8| laws.iter().find(|l| l.lane == lane)?.rtt_min_ms;
-            let best = std::iter::once(0)
+            let rtts: Vec<(u8, Option<f64>)> = std::iter::once(0)
                 .chain(t.live.iter().copied())
-                .filter_map(|l| Some((l, rtt(l)?)))
-                .min_by(|a, b| a.1.total_cmp(&b.1));
+                .map(|l| (l, rtt(l)))
+                .collect();
             let now = self
                 .runtime
                 .lane_first
@@ -907,11 +906,7 @@ impl Controller {
                 .copied()
                 .filter(|l| t.live.contains(l))
                 .unwrap_or(0);
-            let lane = match (best, rtt(now)) {
-                (Some((lane, r)), Some(now_rtt)) if r + (0.04 * now_rtt).max(1.0) < now_rtt => lane,
-                (Some((lane, _)), None) => lane,
-                _ => now,
-            };
+            let lane = first_lane(now, &rtts);
             if lane != 0 {
                 first.insert(t.peer, lane);
             }
@@ -1116,6 +1111,22 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The lane a tunnel's new flows take before the weights: of its lanes with
+/// the least round trip of each (ms; `None`: not known) the one with the
+/// least, where it is clearly below that of `now`, the one so far (by
+/// max(1 ms, 4 %)); else `now`, also where its own is not known.
+fn first_lane(now: u8, rtts: &[(u8, Option<f64>)]) -> u8 {
+    let known = |(lane, rtt): &(u8, Option<f64>)| Some((*lane, (*rtt)?));
+    let Some((_, so_far)) = rtts.iter().filter_map(known).find(|(l, _)| *l == now) else {
+        return now;
+    };
+    rtts.iter()
+        .filter_map(known)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .filter(|(_, r)| r + (0.04 * so_far).max(1.0) < so_far)
+        .map_or(now, |(lane, _)| lane)
+}
+
 /// The room the steering gives a lane that sends nothing, KiB/s (about
 /// 8 Gbit/s): above what one lane carries.
 const CEILING_KIB: u32 = 1 << 20;
@@ -1185,6 +1196,23 @@ mod weight_tests {
         }
     }
 
+    /// New flows first take the lane with the least round trip, but leave
+    /// the one so far only for one clearly below it, and not while its own
+    /// is not known (a lane that carried nothing yet).
+    #[test]
+    fn the_first_lane_changes_only_for_one_clearly_below() {
+        let both = |a: Option<f64>, b: Option<f64>| [(0, a), (2, b)];
+        assert_eq!(first_lane(0, &both(Some(30.0), Some(24.0))), 2);
+        assert_eq!(first_lane(2, &both(Some(24.0), Some(30.0))), 0);
+        assert_eq!(first_lane(0, &both(Some(24.5), Some(24.0))), 0);
+        for now in [0, 2] {
+            assert_eq!(first_lane(now, &both(None, None)), now);
+            assert_eq!(first_lane(now, &both(Some(24.0), Some(24.0))), now);
+        }
+        assert_eq!(first_lane(0, &both(None, Some(24.0))), 0);
+        assert_eq!(first_lane(2, &both(Some(24.0), None)), 2);
+    }
+
     /// A lane's port seen in use by another program, and a lane's port on
     /// the wire never one of its network's own (kept or not).
     #[test]
@@ -1217,6 +1245,12 @@ mod weight_tests {
         let w = weights(&[room(0, 100, None, None), room(1, 0, None, None)]);
         assert_eq!(w[0], (CEILING_KIB - 100, STEP_KIB));
         assert_eq!(w[1], (CEILING_KIB, STEP_KIB));
+        // Both known, one of them quiet: the new flow takes the quiet one.
+        let w = weights(&[
+            room(0, 16_000, Some(40_000), Some(24.0)),
+            room(1, 0, Some(40_000), Some(25.0)),
+        ]);
+        assert!(w[1].0 > w[0].0, "{w:?}");
         // One known: the other counts as carrying as much, but far.
         let w = weights(&[room(0, 0, Some(40_000), Some(24.0)), room(1, 0, None, None)]);
         assert_eq!(w[0], (40_000, 5_000));

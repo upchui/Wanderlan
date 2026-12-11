@@ -1962,6 +1962,8 @@ pub struct PacerLaneStatus {
     /// Retransmitted per thousand segments over 60 s.
     #[serde(default)]
     pub loss_permille: Option<f64>,
+    /// Its lowest round trip of the last 10 s (ms); while it is quiet the
+    /// least it measured before, where the steering compares it.
     #[serde(default)]
     pub rtt_min_ms: Option<f64>,
 }

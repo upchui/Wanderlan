@@ -1160,9 +1160,10 @@ what the lane's law of the pacer says it carries less what it sent (from
 the WireGuard counters of each lane; a ceiling before its law knows it),
 a quarter of that for a lane whose least round trip is more than 2 ms
 (or 8 %) above the best lane's, each new flow counted against its lane
-until then. So a small flow (DNS, a web request, SSH) goes to a lane on
-the shortest path that has room, and a lane on a longer path takes new
-flows only with four times the room. A kernel that refuses the programs
+until then. A lane that carries nothing at the moment keeps the round trip
+and the edge measured on it before. So a small flow (DNS, a web request,
+SSH) goes to a lane on the shortest path that has room, and a lane on a
+longer path takes new flows only with four times the room. A kernel that refuses the programs
 of the lanes runs the tunnels on lane 1 until the daemon starts again (it
 refuses them as long); a box where no uplink takes them offers one lane
 for 30 minutes, then tries again (with one lane no tunnel has lanes left

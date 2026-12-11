@@ -102,6 +102,9 @@ const LATE_NS: u64 = 1_000_000_000;
 const FENCE_SLOW: Duration = Duration::from_millis(50);
 /// The window of the rate and the connections the status shows (ns).
 const SECOND_NS: u64 = 1_000_000_000;
+/// How long the least round trip a lane keeps stands against higher ones
+/// (ns, [`Lane::rtt`]).
+const LANE_RTT_NS: u64 = 600_000_000_000;
 /// The window of the lag the status shows (ns).
 const LAG_WINDOW_NS: u64 = 60_000_000_000;
 /// How often the log has a line of each tunnel (debug, ns).
@@ -1295,6 +1298,12 @@ struct Lane {
     out: Option<TickOut>,
     /// The estimates of its last tick.
     e: Option<Estimates>,
+    /// Its least round trip (s) and when it was measured (ns), for while it
+    /// is quiet: the estimates forget theirs after 10 s, and the steering
+    /// would take a lane that just ended a transfer for one it does not
+    /// know. Not the last one before the pause: that may be a lone
+    /// segment's, with the delay of its ACK in it.
+    rtt: Option<(f64, u64)>,
     /// The share of the last tick's ACKs at its window, and whether its law
     /// holds its next probe.
     at_allow: f64,
@@ -1311,6 +1320,7 @@ impl Lane {
             law: None,
             out: None,
             e: None,
+            rtt: None,
             at_allow: 0.0,
             hold: false,
             seed,
@@ -1330,6 +1340,18 @@ impl Lane {
             .or(self.seed)
     }
 
+    /// Takes the estimates `e` of its tick at `now`.
+    fn estimated(&mut self, e: Option<Estimates>, now: u64) {
+        self.e = e;
+        if let Some(r) = e.map(|e| e.r_min).filter(|r| *r > 0.0)
+            && self
+                .rtt
+                .is_none_or(|(least, at)| r <= least || now.saturating_sub(at) >= LANE_RTT_NS)
+        {
+            self.rtt = Some((r, now));
+        }
+    }
+
     /// Its law probes: the tunnel's window leaves it room up to its own.
     fn probes(&self) -> bool {
         self.out
@@ -1337,8 +1359,15 @@ impl Lane {
             .is_some_and(|o| o.act && matches!(o.phase, Phase::Refill | Phase::Up))
     }
 
+    /// It measured a round trip within the last 10 s.
+    fn measures(&self) -> bool {
+        self.e.is_some_and(|e| e.r_min > 0.0)
+    }
+
+    /// Its line in the status; with `kept` the round trip of a quiet lane
+    /// is the least it measured before.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn status(&self) -> PacerLaneStatus {
+    fn status(&self, kept: bool) -> PacerLaneStatus {
         let bytes = |w: f64| w.max(0.0).round() as u64;
         let mut status = PacerLaneStatus {
             lane: self.feed.lane,
@@ -1355,7 +1384,9 @@ impl Lane {
             status.rate_bps = Some((e.r * 8.0).round() as u64);
             status.bandwidth_bps = (e.bhat > 0.0).then(|| (e.bhat * 8.0).round() as u64);
             status.loss_permille = Some(e.loss_60s * 1000.0);
-            status.rtt_min_ms = (e.r_min > 0.0).then_some(e.r_min * 1e3);
+            let least = self.rtt.filter(|_| kept).map(|(least, _)| least);
+            let rtt = (e.r_min > 0.0).then_some(e.r_min).or(least);
+            status.rtt_min_ms = rtt.map(|r| r * 1e3);
         }
         status
     }
@@ -1604,7 +1635,7 @@ impl Tunnel {
             ) {
                 x.retrans_ctl = sums.retrans_ctl.wrapping_sub(sums.retrans_tun);
             }
-            lane.e = e;
+            lane.estimated(e, now);
             out.push(e);
         }
         Ok(out)
@@ -2446,7 +2477,13 @@ impl Tunnel {
             status.edge_bytes = o.w_hi.map(|w| w.max(0.0).round() as u64);
             status.competition = Some(o.competition);
         }
-        status.lanes = self.lanes.iter().map(Lane::status).collect();
+        // A quiet lane's round trip stays known where there is another to
+        // compare it with: one that is measured now, or every live lane's.
+        // (Else a lane that never carried a thing would count as farther
+        // than the quiet ones, and get hardly a flow to learn it.)
+        let mut live = self.lanes.iter().filter(|l| l.feed.live);
+        let kept = self.lanes.iter().any(Lane::measures) || live.all(|lane| lane.rtt.is_some());
+        status.lanes = self.lanes.iter().map(|l| l.status(kept)).collect();
         let Some((_, e)) = self.second.back().filter(|_| self.seen) else {
             return status;
         };
@@ -3556,6 +3593,65 @@ mod tests {
         assert_eq!(ctl.lane_live, 0);
         assert!(ctl.lanes.iter().all(|l| *l == CtlLane::default()));
         assert!(core.status()[device].lanes.is_empty());
+    }
+
+    /// A lane stays known while it is quiet: 10 s after its last transfer
+    /// its estimates have no round trip, its status still has the least it
+    /// measured (not that of the last segment before, whose ACK came late),
+    /// for the steering's weights. The other lane's is the one of its
+    /// transfer that goes on; a lane that never carried a thing has none,
+    /// and once all are quiet, none has one as long as that lane has none.
+    #[test]
+    fn a_quiet_lane_keeps_its_least_round_trip() {
+        let maps = Arc::new(FakeMaps::default());
+        let device = "v1lane";
+        let lane = |lane: u8| LaneFeed {
+            lane,
+            port: 50_000 + u16::from(lane),
+            live: true,
+        };
+        let spec = PacerTunnel {
+            lanes: vec![lane(0), lane(1), lane(2)],
+            ..tunnel(device, IF)
+        };
+        let mut core = core(&maps, &[spec]);
+        let mut sim = Sim::default();
+        let mut sims = [Sim::default(), Sim::default(), Sim::default()];
+        // The round trips the status has after the ticks up to `until`:
+        // lane 0 carries something for 2 s (its last round trip 60 ms),
+        // lane 1 up to 15 s, lane 2 between 40 and 41 s.
+        let mut step = 0;
+        let mut rtts = |core: &mut Core, until: u64| -> Vec<Option<f64>> {
+            while step < until {
+                let epoch = core.tunnels[device].epoch;
+                maps.put_stat(IF, &sim.tick(epoch, &transfer(0)));
+                for (lane, sim) in (0u32..).zip(&mut sims) {
+                    let traffic = match (lane, step) {
+                        (0, 0..20) | (1, 0..150) | (2, 400..410) => transfer(0),
+                        (0, 20) => Traffic {
+                            rtts: vec![0.060],
+                            ..transfer(0)
+                        },
+                        _ => Traffic::default(),
+                    };
+                    maps.put_lane_stat(IF, lane, &sim.tick(epoch, &traffic));
+                }
+                core.tick(at(step), 0);
+                step += 1;
+            }
+            let lanes = core.status()[device].lanes.clone();
+            lanes.iter().map(|l| l.rtt_min_ms.map(f64::round)).collect()
+        };
+        let known = Some(20.0);
+        assert_eq!(rtts(&mut core, 150), [known, known, None]);
+        assert_eq!(
+            core.tunnels[device].lanes[0].e.map(|e| e.r_min),
+            Some(0.0),
+            "lane 0 is quiet"
+        );
+        assert_eq!(rtts(&mut core, 400), [None, None, None]);
+        // Once every lane measured its own, they stay.
+        assert_eq!(rtts(&mut core, 600), [known, known, known]);
     }
 
     /// A tunnel whose lanes are gone holds its law's probes for none. The
