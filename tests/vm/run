@@ -370,14 +370,18 @@ done
 wait_until 60 "dev-a reaches $SERVER_ADDR ($SERVER) through the tunnel" \
   vm dev-a "ping -c 2 -i 0.2 -W 1 $SERVER_ADDR" || give_up
 
-# Lines of the journal that describe system changes (as
-# tests/integration/lib.sh; also the programs on TCX, "On <dev> (TCX): …",
-# and the shaper).
+# How many lines of the journal say that the daemon changed something of its
+# box: it marks them itself (`log_change`, crates/wanderland/src/logging.rs;
+# the journal puts F_ before the name of the mark). One from before that has
+# no such line, not even for its bridge: then the lines that look like a
+# change.
 CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [^ ]+( \(TCX\))?: |Shaping |Removing the shaper'
 changes() {
   local s n=0 c
   for s in "${SITES[@]}"; do
-    c=$(vm "$s" "journalctl -u wanderland -b --no-pager -o cat | grep -cE '$CHANGE_RE'" || true)
+    c=$(vm "$s" "journalctl -u wanderland -b --no-pager -o cat F_CHANGE=true | grep -c ." || true)
+    [ "${c:-0}" != 0 ] ||
+      c=$(vm "$s" "journalctl -u wanderland -b --no-pager -o cat | grep -cE '$CHANGE_RE'" || true)
     n=$((n + ${c:-0}))
   done
   echo "$n"

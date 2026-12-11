@@ -131,6 +131,7 @@ fn check(r: &Reseq, found: Result<hold_dev::HoldDevice, String>) -> bool {
         Ok(device) => {
             if device.made {
                 warn!(
+                    change = true,
                     "Lane resequencing: {} was gone, it is made anew (index {})",
                     win::HOLD_DEVICE,
                     device.index

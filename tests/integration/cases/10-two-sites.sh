@@ -105,16 +105,10 @@ client_native_del c-site2
 # the first path MTU measurement first, it puts the MSS clamping in place.
 wait_for 60 "site1 clamps the MSS on the tunnel to site2 after measuring the path MTU" \
   x site1 "wl-hooks \$(tun site2) egress | grep -q 'mss=1406/1386'"
-mark=$(daemon_log_lines site1)
-x site1 "wl-daemon reload"
-sleep 8
-changes=$(daemon_log_since site1 "$mark" | grep -cE "$CHANGE_RE" || true)
-if [ "$changes" = 0 ]; then
-  pass "reloading the same configuration changes nothing"
-else
-  fail "reloading the same configuration made $changes changes"
-  daemon_log_since site1 "$mark"
-fi
+# (And that the log has the mark by which the changes are counted.)
+check "the log marks what the daemon changed at its start" \
+  eval 'changes_since site1 0 | grep " Creating bridge br0 " >/dev/null && changes_since site1 0 | grep " Creating VXLAN tunnel " >/dev/null'
+reload_changes_nothing site1 "reloading the same configuration changes nothing"
 
 begin "All VLANs and untagged: like a trunk between two switches"
 

@@ -72,16 +72,7 @@ check "wanderlan validate rejects two native mappings at one site" \
   x site1 "wanderlan validate /tmp/network-conflict.toml 2>&1 | grep -q 'more than one native mapping'"
 
 # Idempotence with translation rules.
-mark=$(daemon_log_lines site5)
-x site5 "wl-daemon reload"
-sleep 7
-changes=$(daemon_log_since site5 "$mark" | grep -cE "$CHANGE_RE" || true)
-if [ "$changes" = 0 ]; then
-  pass "site5: reloading the configuration with mappings changes nothing"
-else
-  fail "site5: reloading the configuration made $changes changes"
-  daemon_log_since site5 "$mark"
-fi
+reload_changes_nothing site5 "site5: reloading the configuration with mappings changes nothing"
 
 # What an older version left where it was killed and its cleanup did not
 # run: its flower rule in tc (at an earlier priority than the BPF filter,

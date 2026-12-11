@@ -87,6 +87,13 @@ could crash the daemon (networks with very many sites).
   from being applied. Those of a site whose box was reset and joined
   again go on with it.
 
+### The log
+
+- Every line of the log that tells of a change to the box, such as an
+  interface, a route or a program, has a mark now: `journalctl -u wanderland
+  F_CHANGE=true` lists what wanderlan changed and nothing else. The text of
+  the lines is the same.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.

@@ -25,6 +25,8 @@ use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::shape::ShapeState;
 use wanderlan_core::sys::{LinkState, SysError};
 
+use crate::logging::log_change;
+
 /// How long one reconcile may take (a hanging kernel or nft call must not
 /// block the daemon, and with it the API and the rollback deadlines).
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -657,7 +659,7 @@ impl Host {
         state.wants.clear();
         tokio::time::timeout(
             limit,
-            reconcile::teardown(&self.sys, |c| tracing::info!("{c}")),
+            reconcile::teardown(&self.sys, |c| log_change!("{c}")),
         )
         .await
         .map_err(|_| anyhow::anyhow!("did not finish within {} s", limit.as_secs()))?

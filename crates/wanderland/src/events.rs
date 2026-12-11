@@ -10,6 +10,8 @@ use tracing::{error, info, warn};
 use wanderlan_core::api::{Event, Level};
 use wanderlan_core::text;
 
+use crate::logging::log_change;
+
 /// Number of events kept for new subscribers.
 const CAPACITY: usize = 1000;
 
@@ -39,6 +41,19 @@ impl EventLog {
             Level::Warn => warn!("{message}"),
             Level::Error => error!("{message}"),
         }
+        self.keep(level, peer, message);
+    }
+
+    /// Informational event, cleaned as [`Self::emit`] does: a change to the
+    /// box ([`log_change`]).
+    pub fn change(&self, message: impl Into<String>) {
+        let message = text::line(&message.into());
+        log_change!("{message}");
+        self.keep(Level::Info, None, message);
+    }
+
+    /// Keeps an event, for the subscribers and the history.
+    fn keep(&self, level: Level, peer: Option<&str>, message: String) {
         let time_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -89,7 +104,77 @@ impl EventLog {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
+    use tracing_subscriber::fmt::MakeWriter;
+
     use super::*;
+
+    /// What a logger writes, kept.
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Kept {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl MakeWriter<'_> for Kept {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// The tests of the repository count the lines of the log that end so
+    /// (`changes_since` in tests/integration/lib.sh).
+    #[test]
+    fn only_the_line_of_a_change_has_the_mark() {
+        let kept = Kept::default();
+        let logger = || {
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_target(false)
+                    .with_writer(kept.clone())
+                    .finish(),
+            )
+        };
+        // Two, one of them without use: while there is a single one, tracing
+        // turns off for all threads what a thread without it (that of
+        // another test) is the first to log.
+        let (logger, _unused) = (logger(), logger());
+        let events = EventLog::new();
+        tracing::dispatcher::with_default(&logger, || {
+            events.change("Creating bridge br0");
+            events.info("Loaded configuration");
+            log_change!("Cleanup: {}", "Deleting interface br0");
+        });
+        let log = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert!(
+            lines[0].ends_with(" INFO Creating bridge br0 change=true"),
+            "{log}"
+        );
+        assert!(lines[1].ends_with(" INFO Loaded configuration"), "{log}");
+        assert!(
+            lines[2].ends_with(" INFO Cleanup: Deleting interface br0 change=true"),
+            "{log}"
+        );
+        // Who reads the events sees the text alone.
+        let (history, _) = events.subscribe();
+        let texts: Vec<&str> = history.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(texts, ["Creating bridge br0", "Loaded configuration"]);
+        assert!(history.iter().all(|e| e.level == Level::Info));
+    }
 
     /// The reason of a refused change quotes what the other site sent: it
     /// goes to the terminal of `wanderlan log` and into the journal.
@@ -116,5 +201,11 @@ mod tests {
         // What is fine stays as it is.
         log.info("Größe → ≥ 5 µs");
         assert_eq!(log.subscribe().0[1].message, "Größe → ≥ 5 µs");
+        // Nor has a change, which names the site of a tunnel.
+        log.change("Creating a tunnel to site \"x\u{1b}[2J\n\"");
+        assert_eq!(
+            log.subscribe().0[2].message,
+            "Creating a tunnel to site \"x?[2J \""
+        );
     }
 }

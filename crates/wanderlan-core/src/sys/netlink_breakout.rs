@@ -925,7 +925,9 @@ async fn cut_closed(specs: &[BreakoutSpec], uplinks: &Uplinks) {
     match cut {
         Ok((went, left, error)) => {
             if went > 0 {
+                // (Marked as a change, as `log_change` of the daemon does.)
                 tracing::info!(
+                    change = true,
                     "Cut {went} connections of port forwards or mappings that are no longer open"
                 );
             }

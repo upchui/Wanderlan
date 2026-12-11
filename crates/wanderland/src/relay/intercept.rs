@@ -49,6 +49,7 @@ use wanderlan_core::sys::relay_hook::{
 use wanderlan_core::sys::relay_net::{self, RelayNs};
 
 use super::NetInput;
+use crate::logging::log_change;
 
 /// How long a peer stays ready for new splits after a tick saw it so (the
 /// task ticks every second; a daemon that stalls stops splitting).
@@ -277,7 +278,7 @@ impl Intercept {
         // (Veths of a run without its stop or cleanup.)
         let left = relay_net::remove_all(net).await;
         if left > 0 {
-            info!("Lane relay: removed {left} veths of an earlier run");
+            log_change!("Lane relay: removed {left} veths of an earlier run");
         }
         info!(
             "Lane relay: intercepts the new TCP connections of the trunk ports {} where the relay serves (listeners at port {LISTEN_PORT} in its namespace)",
@@ -543,7 +544,7 @@ impl Intercept {
             };
             match relay_net::set_veth_mtu(net, &self.inner, &pair.veth, *mtu).await {
                 Ok(()) => {
-                    info!("Lane relay: {} (MTU {mtu})", relay::wlr_name(pair.veth.k));
+                    log_change!("Lane relay: {} (MTU {mtu})", relay::wlr_name(pair.veth.k));
                     pair.mtu = *mtu;
                 }
                 Err(e) => debug!("Lane relay: {e}"),
@@ -644,7 +645,7 @@ impl Intercept {
                             listener: Arc::new(listener),
                         },
                     );
-                info!(
+                log_change!(
                     "Lane relay: {} for VLAN {} of bridge #{} (MTU {mtu})",
                     relay::wlr_name(k),
                     key.1,
@@ -678,7 +679,7 @@ impl Intercept {
         let (wlr, k) = (pair.veth.wlr, pair.veth.k);
         drop(pair);
         relay_net::remove_veth(net, wlr, Some(&self.inner), k).await;
-        info!("Lane relay: {} removed", relay::wlr_name(k));
+        log_change!("Lane relay: {} removed", relay::wlr_name(k));
     }
 
     /// Removes the entries of the flows through the veths `of`.
@@ -794,14 +795,14 @@ pub async fn cleanup(net: &Netlink) {
     // (First: the programs of that run may still be on the tunnels.)
     let n = relay_hook::clear_pinned(&relay_hook::pin_dir());
     if n > 0 {
-        info!("Cleanup: emptied {n} entries of the lane relay's maps");
+        log_change!("Cleanup: emptied {n} entries of the lane relay's maps");
     }
     let n = relay_net::remove_all(net).await;
     if n > 0 {
-        info!("Cleanup: removed {n} veths of the lane relay");
+        log_change!("Cleanup: removed {n} veths of the lane relay");
     }
     if relay_hook::remove_pins(&relay_hook::pin_dir()) {
-        info!("Cleanup: removed the pins of the lane relay's maps");
+        log_change!("Cleanup: removed the pins of the lane relay's maps");
     }
 }
 

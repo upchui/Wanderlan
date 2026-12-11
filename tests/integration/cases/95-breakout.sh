@@ -411,6 +411,7 @@ listen
 x router "echo outside | timeout 5 nc -N -s 203.0.113.1 10.100.111.10 18443" >/dev/null 2>&1 || true
 check "with the breakout c-site3 sees the real sender" \
   x c-site3 "grep -q outside /tmp/fwd.txt && grep -q 203.0.113.1 /tmp/who.txt"
+reload_changes_nothing site3 "site3: reloading the configuration with a breakout and a port forward changes nothing"
 # NAT reflection: c-site3 reaches it by a public address of site3.
 x site3 "ip addr add 5.11.0.10/32 dev $updev"
 listen

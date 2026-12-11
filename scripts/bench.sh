@@ -537,15 +537,17 @@ encrypted() {
     | length > 0 and all' <<<"$st")" = true ]
 }
 
-# Lines of the daemon log that describe system changes (as
-# tests/integration/lib.sh; also the programs on TCX, "On <dev> (TCX): …",
-# the shaper, and the peers of WireGuard: a peer made anew moves its TX
-# worker).
+# How many lines of the daemon log say that it changed something of its box:
+# it marks them itself (`changes_since` in tests/integration/lib.sh). One
+# from before that has no such line, not even for its bridge: then the lines
+# that look like a change (also the peers of WireGuard: a peer made anew
+# moves its TX worker).
 CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [^ ]+( \(TCX\))?: |Shaping |Removing the shaper|WireGuard device [^ ]+: '
 changes() {
   local s c n=0
   for s in site1 site2; do
-    c=$(x "$s" "grep -cE '$CHANGE_RE' /var/log/wanderland.log" || true)
+    c=$(x "$s" "sed 's/\x1b\[[0-9;]*m//g' /var/log/wanderland.log | grep -c ' change=true\$'" || true)
+    [ "${c:-0}" != 0 ] || c=$(x "$s" "grep -cE '$CHANGE_RE' /var/log/wanderland.log" || true)
     n=$((n + ${c:-0}))
   done
   echo "$n"

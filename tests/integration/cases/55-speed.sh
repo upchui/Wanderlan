@@ -108,6 +108,7 @@ if x site1 "tc qdisc add dev lo root handle 99: cake && tc qdisc del dev lo root
   x site1 "tc qdisc del dev $vx root"
   wait_for 20 "without it, the shaper comes" \
     x site1 "tc qdisc show dev $vx root | grep -q 'cake 574c: root'"
+  reload_changes_nothing site1 "site1: reloading the configuration with shapers changes nothing"
 
   check "site1: shape auto" x site1 "wanderlan settings shape auto --confirm"
   wait_for 20 "auto: 90 % of what the speed test to site5 measured" \

@@ -42,9 +42,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use tracing::{debug, info};
+use tracing::debug;
 use wanderlan_core::api::CongestionStatus;
 use wanderlan_core::config::TcpCongestion;
+
+use crate::logging::log_change;
 
 /// The default of the network namespace of the daemon.
 const SYSCTL: &str = "/proc/sys/net/ipv4/tcp_congestion_control";
@@ -571,9 +573,15 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
 /// What network `network` wants (none: it is not configured, or reset):
 /// the box sets BBR where its networks want it, and puts back the value
 /// before where one has `system` or none is configured. What happened,
-/// for the event log of the network (none: nothing to tell).
-pub fn want(network: &str, wanted: Option<TcpCongestion>) -> Option<String> {
-    with(|state| state.want(network, wanted, &Sysctl, &crate::tuning::state_file(RECORD))).flatten()
+/// for the event log of the network (none: nothing to tell), and whether
+/// that changed the box.
+pub fn want(network: &str, wanted: Option<TcpCongestion>) -> Option<(String, bool)> {
+    with(|state| {
+        let before = state.set().is_some();
+        let said = state.want(network, wanted, &Sysctl, &crate::tuning::state_file(RECORD))?;
+        Some((said, state.set().is_some() != before))
+    })
+    .flatten()
 }
 
 /// Puts back what wanderlan changed (when it stops).
@@ -581,7 +589,7 @@ pub fn restore_all() {
     if let Some(said) =
         with(|state| state.restore(&Sysctl, &crate::tuning::state_file(RECORD))).flatten()
     {
-        info!("{said}");
+        log_change!("{said}");
     }
 }
 
@@ -590,7 +598,7 @@ pub fn restore_all() {
 pub fn restore_recorded() {
     let (said, kept) = restore_from(&Sysctl, &crate::tuning::state_file(RECORD));
     if let Some(said) = said {
-        info!("{said}");
+        log_change!("{said}");
     }
     // Not put back: this run looks after it as after its own.
     if let Some(r) = kept {

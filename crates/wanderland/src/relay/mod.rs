@@ -131,6 +131,8 @@ use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::netlink_mptcp::{FLAG_BACKUP, FLAG_IMPLICIT, FLAG_SUBFLOW};
 use wanderlan_core::sys::relay_net;
 
+use crate::logging::log_change;
+
 pub use intercept::Segment;
 
 /// How often the task applies what the networks fed.
@@ -732,7 +734,7 @@ impl Relay {
         if let Some(i) = self.inner.intercept.lock().await.as_mut() {
             i.stop(&self.inner.net).await;
         }
-        info!(
+        log_change!(
             "Lane relay: stopped, its splits reset, its endpoints, rules, routes, guards, veths and pins removed"
         );
     }

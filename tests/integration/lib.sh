@@ -271,8 +271,55 @@ daemon_log_lines() { x "$1" "wc -l < /var/log/wanderland.log 2>/dev/null || echo
 # Prints the daemon log of a site from line <start>.
 daemon_log_since() { x "$1" "tail -n +$(($2 + 1)) /var/log/wanderland.log 2>/dev/null"; }
 
-# Lines of the daemon log that describe system changes.
-CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [a-z0-9.]+: '
+# The same without the colours of the log.
+daemon_log_plain() { daemon_log_since "$@" | sed 's/\x1b\[[0-9;]*m//g'; }
+
+# The lines that say the daemon changed something of the box: it marks them
+# itself (`log_change`, crates/wanderland/src/logging.rs).
+changes_since() { daemon_log_plain "$@" | grep ' change=true$'; }
+
+# expect_no_changes <site> <line> <what> [<pattern>]: from line <line> of
+# its log on the daemon of the site changed nothing (but what the pattern
+# allows), nothing failed, and it runs.
+expect_no_changes() {
+  local s="$1" mark="$2" what="$3" allowed="${4:-}" state log errors changes
+  state=$(jqs "$s" .state 2>/dev/null)
+  log=$(daemon_log_plain "$s" "$mark")
+  errors=$(grep -E '^[^ ]+ +ERROR ' <<<"$log")
+  changes=$(grep ' change=true$' <<<"$log")
+  [ -z "$allowed" ] || changes=$(grep -vE -- "$allowed" <<<"$changes")
+  if [ "$state" != running ]; then
+    fail "$what: but its daemon is not well (${state:-no answer})"
+  elif [ -n "$errors" ]; then
+    fail "$what: but something failed: $errors"
+  elif [ -n "$changes" ]; then
+    fail "$what: it made $(wc -l <<<"$changes") changes: $changes"
+  else
+    pass "$what"
+    return 0
+  fi
+  printf '%s\n' "$log"
+  return 1
+}
+
+# read_files_since <site> <line>: its daemon has read its files and found
+# them in order. (It does not read them while a change waits to be
+# confirmed; those that are invalid change nothing.)
+read_files_since() { daemon_log_plain "$@" | grep ' Loaded configuration: ' >/dev/null; }
+
+# reload_changes_nothing <site> <what>: its daemon reads its files again,
+# and neither that nor the reconciles in the 8 s after it change anything.
+reload_changes_nothing() {
+  local s="$1" what="$2" mark
+  mark=$(daemon_log_lines "$s")
+  if ! x "$s" "wl-daemon reload"; then
+    fail "$what: but there is no daemon to reload"
+    return 1
+  fi
+  wait_for 15 "$s: the daemon read its files again" read_files_since "$s" "$mark" || return 1
+  sleep 8
+  expect_no_changes "$s" "$mark" "$what"
+}
 
 dump_logs() {
   local svc

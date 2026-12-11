@@ -28,15 +28,8 @@ sleep 6
 # tunnels for the pacer write into maps of the daemon, which makes them anew
 # when it starts: a new daemon replaces those programs its predecessor left
 # (in place, at once). Nothing else changes.
-changes=$(daemon_log_since site4 "$mark" | grep -E "$CHANGE_RE" |
-  grep -v "the IP addresses and DHCP names of the devices are learned" |
-  grep -cv "is measured for its pacer" || true)
-if [ "$changes" = 0 ]; then
-  pass "the restarted daemon changed nothing"
-else
-  fail "the restarted daemon made $changes changes"
-  daemon_log_since site4 "$mark"
-fi
+expect_no_changes site4 "$mark" "the restarted daemon changed nothing" \
+  "the IP addresses and DHCP names of the devices are learned|is measured for its pacer"
 expect_ping c-site4 10.20.0.13 "VLAN 20: site4 reaches site5"
 
 begin "Upgrade from an older build: its configuration file is moved and converted"
@@ -125,8 +118,7 @@ else
 fi
 check "the API socket is still there" x site4 "test -S /run/wanderlan/wanderlan.sock"
 check "the tunnels are still there" x site4 "[ -n \"\$(tun site5)\" ]"
-changes=$(daemon_log_since site4 "$mark" | grep -cE "$CHANGE_RE" || true)
-check "the running daemon changed nothing ($changes changes)" test "$changes" = 0
+expect_no_changes site4 "$mark" "the running daemon changed nothing"
 expect_ping c-site4 10.20.0.13 "VLAN 20: site4 still reaches site5"
 
 begin "A deleted API socket is created again"

@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use wanderlan_core::relay::{
     self, LIMIT_ADD_ADDR_ACCEPTED, LIMIT_SUBFLOWS, PORTS, RelayRoute, RelayRule, RouteTarget,
 };
@@ -46,6 +46,7 @@ use wanderlan_core::sys::netlink_mptcp::{FLAG_SIGNAL, PmLimits};
 use wanderlan_core::sys::{NetOps as _, SysError, nft_ip};
 
 use super::{NetInput, subflows};
+use crate::logging::log_change;
 
 /// How often the kernel is compared with what the relay wants while that
 /// does not change.
@@ -217,7 +218,7 @@ impl Setup {
         match r {
             Ok(()) => {
                 if let Some(why) = self.told.remove(what) {
-                    info!("Lane relay: the {what} are in place (they were not: {why})");
+                    log_change!("Lane relay: the {what} are in place (they were not: {why})");
                 }
                 true
             }
@@ -244,9 +245,12 @@ impl Setup {
             self.record.save(path);
         }
         net.pm_set_limits(want).await.map_err(|e| e.to_string())?;
-        info!(
+        log_change!(
             "Lane relay: MPTCP limits subflows {}, add_addr_accepted {} (were {}, {})",
-            want.subflows, want.add_addr_accepted, now.subflows, now.add_addr_accepted
+            want.subflows,
+            want.add_addr_accepted,
+            now.subflows,
+            now.add_addr_accepted
         );
         Ok(())
     }
@@ -263,7 +267,7 @@ impl Setup {
             self.record.save(path);
         }
         write_add_addr_timeout(ADD_ADDR_TIMEOUT)?;
-        info!(
+        log_change!(
             "Lane relay: MPTCP add_addr_timeout {ADD_ADDR_TIMEOUT} s (was {now} s): an announcement the peer's path manager dropped comes again at once"
         );
         Ok(())
@@ -321,7 +325,7 @@ impl Setup {
                 .pm_add_endpoint(IpAddr::V4(addr), port, FLAG_SIGNAL)
                 .await
             {
-                Ok(()) => info!("Lane relay: MPTCP signal endpoint {addr} port {port}"),
+                Ok(()) => log_change!("Lane relay: MPTCP signal endpoint {addr} port {port}"),
                 Err(e) => {
                     failed.get_or_insert(e.to_string());
                 }
@@ -339,7 +343,7 @@ impl Setup {
     fn clear_time_wait(&mut self, own: Ipv4Addr) {
         match subflows::clear_time_wait(own) {
             Ok(0) => {}
-            Ok(n) => info!(
+            Ok(n) => log_change!(
                 "Lane relay: {n} sockets in TIME_WAIT at the lane ports cleared, so the kernel can listen there again"
             ),
             Err(e) => {
@@ -440,7 +444,7 @@ impl Setup {
             Err(e) => debug!("Lane relay: the sockets of its legs cannot be counted: {e}"),
         }
         if self.remove(net, path).await {
-            info!(
+            log_change!(
                 "Lane relay: no network has tunnels with lanes: its endpoints, rules, routes and guards are removed, the MPTCP limits and add_addr_timeout back"
             );
             self.put = false;
@@ -604,9 +608,10 @@ async fn restore_limits(net: &Netlink, record: &Record) -> bool {
         let back = limits_back(before, now);
         if back != now {
             net.pm_set_limits(back).await?;
-            info!(
+            log_change!(
                 "Lane relay: MPTCP limits back to subflows {}, add_addr_accepted {}",
-                back.subflows, back.add_addr_accepted
+                back.subflows,
+                back.add_addr_accepted
             );
         }
         Ok::<_, SysError>(())
@@ -634,7 +639,7 @@ fn restore_add_addr_timeout(record: &Record) -> bool {
     };
     match r {
         Ok(()) => {
-            info!("Lane relay: MPTCP add_addr_timeout back to {before} s");
+            log_change!("Lane relay: MPTCP add_addr_timeout back to {before} s");
             true
         }
         Err(e) => {
@@ -684,7 +689,7 @@ async fn sweep(net: &Netlink) {
         return;
     }
     let _ = remove_guards().await;
-    info!(
+    log_change!(
         "Cleanup: removed {left} rules, routes and endpoints of the lane relay (it had no record)"
     );
 }
@@ -703,7 +708,7 @@ pub async fn cleanup(net: &Netlink, path: &Path) {
         ..Setup::default()
     };
     if setup.remove(net, path).await {
-        info!("Cleanup: what the lane relay added is removed");
+        log_change!("Cleanup: what the lane relay added is removed");
     }
 }
 

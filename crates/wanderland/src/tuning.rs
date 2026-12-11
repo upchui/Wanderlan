@@ -45,6 +45,8 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use wanderlan_core::config::RpsMode;
 
+use crate::logging::log_change;
+
 /// Where the NICs are.
 const NET: &str = "/sys/class/net";
 /// The NICs whose RPS wanderlan may have changed, with their old values, in
@@ -474,7 +476,7 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<Stri
                 if let Err(e) = write(&nic.path, &nic.original) {
                     debug!("Cannot put back RPS of {name}: {e}");
                 }
-                info!("RPS of {name} back to how it was");
+                log_change!("RPS of {name} back to how it was");
             }
         }
         // Why a NIC cannot be changed counts only while RPS is wanted on it.
@@ -498,7 +500,7 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<Stri
                     nic.irq_from = state.irq_from(&name);
                     nic.apply(&name);
                     if mode == RpsMode::On {
-                        info!(
+                        log_change!(
                             "Spreading the receive work of {name} over {} cores (RPS, as set)",
                             online_cpus()
                         );
@@ -903,7 +905,7 @@ pub fn restore_recorded() {
         Ok(record) if record.boot_id == boot_id() => {
             for (name, (path, index, original)) in &record.nics {
                 if put_back(name, path, *index, original) {
-                    info!("RPS of {name} back to how it was (left by an earlier run)");
+                    log_change!("RPS of {name} back to how it was (left by an earlier run)");
                 }
             }
         }

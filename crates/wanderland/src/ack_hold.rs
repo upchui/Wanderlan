@@ -160,6 +160,7 @@ fn check(hold: &Hold, found: Result<HoldDevice, String>) -> bool {
     };
     if device.made {
         warn!(
+            change = true,
             "The hold of the ACKs: {} was gone, it is made anew (index {})",
             win::HOLD_DEVICE,
             device.index

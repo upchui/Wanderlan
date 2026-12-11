@@ -164,6 +164,12 @@ now=$(nat_opened)
 check "site3 never opened a flow towards the boxes behind the NAT ($opened before, $now now)" \
   test "$now" = "$opened"
 
+# The WireGuard devices, their peers, addresses and routes, the guards of
+# the inner ports: site3 for two clients, natc1 for its own tunnel.
+for s in site3 natc1; do
+  reload_changes_nothing "$s" "$s: reloading the configuration with encrypted tunnels changes nothing"
+done
+
 begin "Encryption: the control traffic carries nothing in the clear"
 
 # A rename reaches every server and natc2 (its own entry): the sync of

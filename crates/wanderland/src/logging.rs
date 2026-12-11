@@ -4,6 +4,16 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+/// `info!` for a change to the box: an interface, an address, a route, a
+/// rule, a program, a setting of the kernel. Its line has the mark
+/// `change=true`: a field, which the journal keeps beside the text
+/// (`journalctl -u wanderland F_CHANGE=true`) and stderr has at the end of
+/// the line. By it the tests see whether the daemon changes anything.
+macro_rules! log_change {
+    ($($arg:tt)+) => { tracing::info!(change = true, $($arg)+) };
+}
+pub(crate) use log_change;
+
 /// Sets up logging. Uses journald when started by systemd (JOURNAL_STREAM is
 /// set) and falls back to stderr otherwise. `RUST_LOG` overrides the level.
 pub fn init() {

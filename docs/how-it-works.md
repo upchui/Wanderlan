@@ -1645,4 +1645,5 @@ runs at a time: `wanderland` started from a shell only explains that it is
 the daemon. Logs go to the journal (`journalctl -u wanderland`) and to the
 event log (`wanderlan log`: the last 1000 events of a network, `--net` for
 another one, kept while the daemon runs); both name only the start of an
-invitation code.
+invitation code. What the daemon changes of the box is marked in the
+journal: `journalctl -u wanderland F_CHANGE=true` lists that alone.

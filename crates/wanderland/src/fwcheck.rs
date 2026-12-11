@@ -38,6 +38,7 @@ use wanderlan_core::sys::breakout::BreakoutOps as _;
 use wanderlan_core::sys::fwcheck::{Conn, Logged, Nflog};
 use wanderlan_core::sys::linux::LinuxSystem;
 
+use crate::logging::log_change;
 use crate::probe::{Asker, ProbeTable};
 use crate::rawframe;
 
@@ -455,7 +456,7 @@ impl Check {
                     if let Err(e) = wanderlan_core::sys::fwcheck::delete_table().await {
                         warn!("breakout check: {e}");
                     }
-                    info!("Breakout check off");
+                    log_change!("Breakout check off");
                 }
                 self.written = None;
                 self.broken = None;
@@ -468,7 +469,7 @@ impl Check {
                         self.recent.clear();
                         self.written = Some(checked.clone());
                         self.broken = None;
-                        info!(
+                        log_change!(
                             "Breakout check on for {}",
                             checked
                                 .iter()

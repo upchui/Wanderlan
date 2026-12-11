@@ -304,7 +304,7 @@ impl Controller {
         self.switch_check
             .send_replace(shared_switch::Targets::default());
         let mut problems = Vec::new();
-        let removed = match self.host.reset(&self.network, |c| info!("{c}")).await {
+        let removed = match self.host.reset(&self.network, |c| log_change!("{c}")).await {
             Ok(changes) => changes.len(),
             Err(e) => {
                 problems.push(format!("removing the interfaces and rules failed: {e}"));
@@ -321,9 +321,7 @@ impl Controller {
         self.forget_tunnels();
         // The TCP congestion control of the box back (where no other
         // network of it wants BBR).
-        if let Some(said) = crate::congestion::want(&self.network, None) {
-            self.events.info(said);
-        }
+        self.want_congestion(None);
         match reconcile::Actual::observe(&self.sys).await {
             Ok(_) if !alone => {}
             Ok(mut actual) => {
@@ -332,7 +330,7 @@ impl Controller {
                 // teardown again.
                 if !reconcile::plan_teardown(&actual).is_empty() {
                     tokio::time::sleep(shared_switch::WAIT + Duration::from_millis(500)).await;
-                    if let Err(e) = self.host.reset(&self.network, |c| info!("{c}")).await {
+                    if let Err(e) = self.host.reset(&self.network, |c| log_change!("{c}")).await {
                         debug!("{e}");
                     }
                     if let Ok(again) = reconcile::Actual::observe(&self.sys).await {
@@ -1427,7 +1425,7 @@ impl Controller {
             // other networks of the box have.
             self.bridges.clear();
             self.conflicts.clear();
-            if let Err(e) = self.host.reset(&self.network, |c| info!("{c}")).await {
+            if let Err(e) = self.host.reset(&self.network, |c| log_change!("{c}")).await {
                 self.events.error(format!("cleanup failed: {e}"));
             }
         }

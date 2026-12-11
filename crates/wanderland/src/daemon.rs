@@ -67,6 +67,7 @@ use crate::history::{self, History, SharedHistory};
 use crate::host::Host;
 use crate::invites::{Invite, Invites};
 use crate::keepalive;
+use crate::logging::log_change;
 use crate::probe::{self, PeerKeys, ProbeConfig, ProbeEvent, ProbeTable};
 use crate::revisions::{Origin, Revisions};
 use crate::shared_switch;
@@ -1601,7 +1602,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     let sys = LinuxSystem::connect().context("Cleanup failed: cannot open a netlink connection")?;
     let result = match tokio::time::timeout(
         CLEANUP_TIMEOUT,
-        reconcile::teardown(&sys, |c| info!("Cleanup: {c}")),
+        reconcile::teardown(&sys, |c| log_change!("Cleanup: {c}")),
     )
     .await
     {
@@ -1633,7 +1634,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
         )
         .await
         {
-            Ok(Ok(true)) => info!("Cleanup: removed {device}"),
+            Ok(Ok(true)) => log_change!("Cleanup: removed {device}"),
             Ok(Ok(false)) => {}
             Ok(Err(e)) => warn!("Cleanup: {e}"),
             Err(_) => warn!(
@@ -3920,14 +3921,22 @@ impl Controller {
         }
     }
 
+    /// What this network wants of the TCP congestion control of the box
+    /// ([`crate::congestion::want`]).
+    fn want_congestion(&self, wanted: Option<config::TcpCongestion>) {
+        match crate::congestion::want(&self.network, wanted) {
+            Some((said, true)) => self.events.change(said),
+            Some((said, false)) => self.events.info(said),
+            None => {}
+        }
+    }
+
     async fn reconcile_once(&mut self) -> Result<Vec<Change>, reconcile::ReconcileError> {
         // Loaded by a firewall at any time: looked at before every round.
         self.runtime.conntrack = std::path::Path::new(CONNTRACK_MAX).exists();
         let events = self.events.clone();
         let Some(cfg) = self.config.clone() else {
-            if let Some(said) = crate::congestion::want(&self.network, None) {
-                events.info(said);
-            }
+            self.want_congestion(None);
             self.runtime.source6 = None;
             self.address_problem = None;
             self.clear_upnp(false);
@@ -3945,15 +3954,13 @@ impl Controller {
             }
             // The host waits for every network to say what it wants.
             self.host
-                .reconcile(&self.network, None, |c| events.info(c.to_string()))
+                .reconcile(&self.network, None, |c| events.change(c.to_string()))
                 .await?;
             return Ok(Vec::new());
         };
         // The TCP of the box itself, whatever else of the configuration
         // fails (see `congestion`).
-        if let Some(said) = crate::congestion::want(&self.network, Some(cfg.local.tcp_congestion)) {
-            events.info(said);
-        }
+        self.want_congestion(Some(cfg.local.tcp_congestion));
         self.follow_own_address(&cfg);
         // What this box offers of WireGuard lanes per tunnel: the peers
         // hear a change with the next probe.
@@ -4026,7 +4033,7 @@ impl Controller {
         let applied = self
             .host
             .reconcile(&self.network, Some(desired.clone()), |c| {
-                events.info(c.to_string());
+                events.change(c.to_string());
             })
             .await;
         // The links the host saw last serve the rest of the round; after a
@@ -4104,7 +4111,7 @@ impl Controller {
         let network_changed = self.applied_key.as_ref().is_some_and(|k| *k != key);
         if (network_changed || reconcile::ports_changed(&changes)) && !self.bridges.is_empty() {
             let bridges = &self.bridges;
-            info!(
+            log_change!(
                 "Flushing learned MAC addresses of {} because the topology changed",
                 bridges.join(", ")
             );
@@ -4788,7 +4795,7 @@ impl Controller {
             match ensured {
                 Ok(added) => {
                     if added {
-                        self.events.info(format!(
+                        self.events.change(format!(
                             "Docker's chain FORWARD drops what it does not accept: the packets of the breakouts are accepted first in its chain {} ({})",
                             wanderlan_core::sys::breakout::DOCKER_USER,
                             family.tool()
