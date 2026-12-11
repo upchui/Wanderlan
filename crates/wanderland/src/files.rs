@@ -506,7 +506,15 @@ impl Paths {
     /// keeps a copy in the state directory.
     pub fn write_confirmed(&self, cfg: &Config) -> Result<()> {
         self.write_files(cfg)?;
-        self.save_copy()
+        self.copy_confirmed(cfg)
+    }
+
+    /// Keeps `cfg` in the state directory as the confirmed configuration.
+    pub fn copy_confirmed(&self, cfg: &Config) -> Result<()> {
+        self.write_copy(
+            &render_network(&cfg.network),
+            &render_local(&cfg.local, Some(&cfg.network)),
+        )
     }
 
     /// Writes `cfg` to the files only (not confirmed: no copy).

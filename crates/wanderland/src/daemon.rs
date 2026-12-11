@@ -1934,12 +1934,9 @@ impl Controller {
             // As written by the daemon: else the identities that were
             // found again (the file names sites by their names) are lost
             // with the next start.
-            let written = if *cfg == before && self.files_hold(cfg) {
-                self.paths.save_copy()
-            } else {
-                self.paths.write_confirmed(cfg)
-            };
-            if let Err(e) = written {
+            if !(*cfg == before && self.files_hold(cfg))
+                && let Err(e) = self.paths.write_files(cfg)
+            {
                 warn!("{e:#}");
             }
         }
@@ -1952,15 +1949,24 @@ impl Controller {
             }
             // What the network in effect last was made from: the revisions
             // its networks came about at (A, B, A) outlast a start, and that
-            // it holds a change others may not have.
-            if let Some(saved) = &saved {
-                let fp = config::fingerprint(saved);
+            // it holds a change others may not have. (Of an edit too, where
+            // a crash came after that was kept.)
+            let of = |network: &Network| {
+                let fp = config::fingerprint(network);
                 let kept = self.kept_ancestry(&fp);
+                (fp, kept)
+            };
+            let edited = edit.then(|| of(&cfg.network));
+            let edited = edited.filter(|(_, kept)| *kept != Kept::default());
+            let cut_off = edited.is_some();
+            if let Some((fp, kept)) = edited.or_else(|| saved.as_ref().map(of)) {
                 self.sync.ancestry = kept.ancestry;
                 self.sync.set_own(&fp, kept.own);
                 self.sync.own_change_up = kept.unsent;
             }
-            self.files_lineage(saved.as_ref(), &cfg.network, edit);
+            if !cut_off {
+                self.files_lineage(saved.as_ref(), &cfg.network, edit);
+            }
         }
         self.confirmed = cfg.clone();
         // (The same revision as kept last: nothing new.)
@@ -1978,9 +1984,26 @@ impl Controller {
         };
         self.switch_signed(cfg, |c| {
             c.settle_signing(previous.as_ref(), edit, false, incoming);
+            c.keep_copy();
         });
         self.paths.clear_taken();
         self.claim_identity();
+    }
+
+    /// Keeps the confirmed configuration in the state directory, as the
+    /// last of all that is written of it: where a crash comes before that,
+    /// the files are newer than the copy, and the next start takes the
+    /// change for one made here, not signed yet, that no other site has
+    /// ([`Self::edited_by_hand`]; one of the sync was noted, see
+    /// [`taken`]). Before the peers get it. Not where the files do not hold
+    /// it (they could not be written).
+    fn keep_copy(&self) {
+        if let Some(cfg) = &self.confirmed
+            && self.files_hold(cfg)
+            && let Err(e) = self.paths.copy_confirmed(cfg)
+        {
+            warn!("{e:#}");
+        }
     }
 
     /// Files that do not load while the confirmed copy does (a crash
@@ -2217,7 +2240,7 @@ impl Controller {
         if !wanderlan_core::sync::claim_own_id(&mut cfg.network, &mut cfg.local, id) {
             return;
         }
-        if let Err(e) = self.paths.write_confirmed(&cfg) {
+        if let Err(e) = self.paths.write_files(&cfg) {
             self.events
                 .error(format!("cannot write the configuration files: {e:#}"));
             return;
@@ -2234,6 +2257,7 @@ impl Controller {
         // at once, with the answer to its hello.)
         self.switch_signed(Some(cfg), |c| {
             c.settle_signing(Some(&before), true, true, None);
+            c.keep_copy();
         });
     }
 
@@ -2453,12 +2477,9 @@ impl Controller {
             }
             // Written back as the daemon writes them (with the identities
             // found again), else kept as they are.
-            let written = if self.files_hold(&cfg) {
-                self.paths.save_copy()
-            } else {
-                self.paths.write_confirmed(&cfg)
-            };
-            if let Err(e) = written {
+            if !self.files_hold(&cfg)
+                && let Err(e) = self.paths.write_files(&cfg)
+            {
                 warn!("{e:#}");
             }
             self.files_lineage(known.as_ref(), &cfg.network, edit);
@@ -2466,6 +2487,7 @@ impl Controller {
             self.note_revision(Some(Origin::new(api::ChangeKind::Files)));
             self.switch_signed(Some(cfg), |c| {
                 c.settle_signing(known.as_ref().filter(|_| edit), edit, false, None);
+                c.keep_copy();
             });
             self.claim_identity();
             self.last_error = None;

@@ -100,6 +100,10 @@ could crash the daemon (networks with very many sites).
   when the change is rolled back: it was lost, while the log said that it
   is kept. And the invitation of a site that joins can be used again after
   that, as the log said: it was used up.
+- The other way round, a site that crashed while it wrote a change made
+  there (or took an edit of its files) could take it for one of another
+  site at the next start: it had no valid signature, a client did not
+  send it to its server, and a newer network replaced it without a word.
 
 ### The terminal UI
 

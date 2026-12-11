@@ -557,6 +557,91 @@ mod tests {
         }
     }
 
+    /// A change made here stays one of this site, that no other has yet,
+    /// at whichever step of its writing the daemon died.
+    #[tokio::test]
+    async fn a_change_made_here_is_one_of_this_site_after_a_crash() {
+        for step in 0.. {
+            let site = TestBox::new("here");
+            let died = site.dies_here(site.config(5, true), step);
+            let new = site.text().contains("revision = 6");
+            for start in 0..2 {
+                let at = format!("step {step}, start {start}");
+                let ctl = site.start();
+                assert_eq!(ctl.sync.own_change_up, new, "{at}");
+                if new {
+                    assert_made_here(&site, &ctl, &at);
+                } else {
+                    assert_eq!(ctl.confirmed, Some(site.config(5, false)), "{at}");
+                    assert_eq!(own(&ctl), Own::Nothing, "{at}");
+                }
+            }
+            if new {
+                site.peer_has_it();
+                assert_eq!(own(&site.start()), Own::Shared, "step {step}");
+            }
+            if !died {
+                assert!(new);
+                assert!(step >= 8, "cut off at {step} steps only");
+                return;
+            }
+        }
+    }
+
+    /// The same for an edit by hand that a start takes, where that start is
+    /// cut off; also after one of a network of the sync.
+    #[tokio::test]
+    async fn an_edit_by_hand_is_one_of_this_site_after_a_crash_at_the_start() {
+        for taken in [false, true] {
+            for step in 0.. {
+                let site = TestBox::new("hand");
+                if taken {
+                    assert!(site.dies(2, false));
+                    let edit = site.text().replace("vlans = \"10\"", "vlans = \"10-11\"");
+                    std::fs::write(site.paths.network(), edit).unwrap();
+                } else {
+                    site.paths.write_files(&site.config(6, true)).unwrap();
+                }
+                cut::after(Some(step));
+                let end = catch_unwind(AssertUnwindSafe(|| drop(site.start())));
+                cut::after(None);
+                for start in 0..2 {
+                    let at = format!("taken {taken}, step {step}, start {start}");
+                    let ctl = site.start();
+                    assert!(ctl.sync.own_change_up, "{at}");
+                    if taken {
+                        assert_eq!(own(&ctl), Own::Unshared, "{at}");
+                        let now = &ctl.confirmed.as_ref().unwrap().network;
+                        let signed = ctl.signing.records.valid(now, &Unit::Network);
+                        assert_eq!(signed.map(|r| r.signer), Some(site.a), "{at}");
+                        site.assert_signed_by_b(&ctl, step);
+                    } else {
+                        assert_made_here(&site, &ctl, &at);
+                    }
+                }
+                if end.is_ok() {
+                    assert!(step >= 5, "cut off at {step} steps only");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The network with c is in effect, made and signed here; no other site
+    /// has it.
+    fn assert_made_here(site: &TestBox, ctl: &Controller, at: &str) {
+        let (old, new) = (site.config(5, false), site.config(6, true));
+        let now = &ctl.confirmed.as_ref().unwrap().network;
+        assert_eq!(*now, new.network, "{at}");
+        assert_eq!(own(ctl), Own::Unshared, "{at}");
+        let before = config::fingerprint(&old.network);
+        assert!(ctl.sync.ancestry.contains(&before), "{at}");
+        for unit in signed::changes(&old.network, &new.network, &[]) {
+            let record = ctl.signing.records.valid(now, &unit);
+            assert_eq!(record.map(|r| r.signer), Some(site.a), "{unit}, {at}");
+        }
+    }
+
     /// A note that was left behind says nothing about another network that
     /// was confirmed since.
     #[tokio::test]

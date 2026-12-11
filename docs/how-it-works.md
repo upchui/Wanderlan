@@ -563,10 +563,12 @@ counts as made at the same time. A client sends its change to its server
 before it fetches a newer network (one the server does not take within 15 s
 is kept the same way if that network lacks it), and a change made on an
 older view is put onto the current one. A restart of the daemon changes none
-of this, nor does a crash while it writes a network of another site to its
-files: it noted that network and what came with it in its state directory
-(`taken.json`) before, the next start writes the rest, and the change stays
-one of the site it came from.
+of this, nor does a crash while it writes a network to its files. One of
+another site, and what came with it, it noted in its state directory
+(`taken.json`) before: the next start writes the rest, and the change stays
+one of the site it came from. A change made here stays one made here: the
+copy of the files in the state directory is written last, and a start takes
+files newer than that copy for an edit by hand.
 
 `systemctl reload wanderland` (SIGHUP) takes the files as confirmed, without
 a countdown and rollback. A file edited by hand with the revision it had gets

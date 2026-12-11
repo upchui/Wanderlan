@@ -1203,7 +1203,7 @@ impl Controller {
         // as a change of this site then.
         let written = self
             .note_taken(&cfg, &pending)
-            .and_then(|()| self.paths.write_confirmed(&cfg));
+            .and_then(|()| self.paths.write_files(&cfg));
         if let Err(e) = written {
             // /etc does not run ahead of what is in effect (written in part).
             if let Some(previous) = &self.confirmed
@@ -1278,15 +1278,23 @@ impl Controller {
                 .lineage
                 .as_ref()
                 .is_some_and(|l| l.source != config::fingerprint(&cfg.network));
-        self.switch_signed(Some(cfg), |c| {
+        let mut copied = Ok(());
+        self.switch_signed(Some(cfg.clone()), |c| {
             c.settle_signing(
                 pending.previous.as_ref().map(|p| &p.network),
                 own,
                 fresh,
                 pending.records.clone(),
             );
+            // (The last of all, see `keep_copy`; the files may hold an edit
+            // of it already.)
+            copied = c.paths.copy_confirmed(&cfg);
         });
-        self.paths.clear_taken();
+        match copied {
+            Ok(()) => self.paths.clear_taken(),
+            // (Noted until the next start finishes it.)
+            Err(e) => self.events.error(format!("{e:#}")),
+        }
         let Some(cfg) = self.confirmed.clone() else {
             return Err(ApiError::new("there is no configuration"));
         };
