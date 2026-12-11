@@ -69,6 +69,10 @@ method, a missing parameter) gets an error with `id` 0, `invalid request:
   not fit.
 * Newer versions add fields (with defaults, so older clients still read
   the answers): a client should ignore fields it does not know.
+* Many texts hold what other sites sent. In every answer and event a
+  control character, and any other that reorders or hides what a terminal
+  shows, is a `?` (a line break a space; a diff keeps its lines). Only the
+  files of `get_config`, `revision_text` and `backup` come as they are.
 
 ## Events
 

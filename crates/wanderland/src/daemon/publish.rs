@@ -191,13 +191,7 @@ impl Controller {
                         expected.insert(*name, v.clone());
                         // A refused change: the client learns why.
                         let text = match self.sync.refused.get(name) {
-                            Some(r) => format!(
-                                "{REFUSED_MARKER}{}\n{}{wire}",
-                                r.reason.replace('\n', " "),
-                                r.fingerprint.as_ref().map_or_else(String::new, |fp| {
-                                    format!("{REFUSED_FP_MARKER}{fp}\n")
-                                }),
-                            ),
+                            Some(r) => format!("{}{wire}", r.header()),
                             None => wire.clone(),
                         };
                         texts.insert(*name, text);

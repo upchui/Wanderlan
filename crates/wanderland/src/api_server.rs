@@ -14,6 +14,7 @@ use wanderlan_core::api::{
     ApiError, DEFAULT_NETWORK, NetworkInfo, Request, RequestEnvelope, ResetReport,
     ResponseEnvelope, ServerMessage,
 };
+use wanderlan_core::text;
 
 use crate::daemon::Input;
 use crate::events::EventLog;
@@ -275,11 +276,12 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
             let _ = send(
                 &out_tx,
                 &invalid(format!("longer than {MAX_REQUEST} bytes")),
+                text::line,
             );
             break;
         }
         let Ok(line) = std::str::from_utf8(&buf) else {
-            if !send(&out_tx, &invalid("not UTF-8".into())) {
+            if !send(&out_tx, &invalid("not UTF-8".into()), text::line) {
                 break;
             }
             continue;
@@ -290,13 +292,14 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
         let envelope: RequestEnvelope = match serde_json::from_str(line) {
             Ok(e) => e,
             Err(e) => {
-                if !send(&out_tx, &invalid(e.to_string())) {
+                if !send(&out_tx, &invalid(e.to_string()), text::line) {
                     break;
                 }
                 continue;
             }
         };
         let id = envelope.id;
+        let clean = clean_for(&envelope.request);
         let route = registry.route(envelope.network.as_deref());
         let result = match (envelope.request, route) {
             (Request::Networks, _) => {
@@ -333,7 +336,7 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
                         match rx.recv().await {
                             // A client that does not read gets no more events.
                             Ok(event) => {
-                                if !send(&tx, &ServerMessage::Event { event }) {
+                                if !send(&tx, &ServerMessage::Event { event }, text::line) {
                                     break;
                                 }
                             }
@@ -382,7 +385,7 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
                 error: Some(error),
             },
         };
-        if !send(&out_tx, &ServerMessage::Response(resp)) {
+        if !send(&out_tx, &ServerMessage::Response(resp), clean) {
             break;
         }
     }
@@ -454,11 +457,117 @@ fn user_name(uid: u32) -> String {
     }
 }
 
-/// Queues a message for the client; false if the client does not keep up
-/// (or is gone): then it is dropped.
-fn send(tx: &mpsc::Sender<String>, msg: &ServerMessage) -> bool {
-    match serde_json::to_string(msg) {
-        Ok(line) => tx.try_send(line).is_ok(),
+/// How the texts in the answer to `request` go to the client. Many hold
+/// what another site sent, and the client shows them on a terminal, so
+/// nothing in them may be what a terminal acts on ([`text`]): each on one
+/// line, unless it has lines of its own. Only whole files go as they are:
+/// they are edited and sent back, or kept.
+fn clean_for(request: &Request) -> fn(&str) -> String {
+    match request {
+        Request::GetConfig | Request::RevisionText(_) | Request::Backup => str::to_string,
+        // With a diff.
+        Request::Validate(_)
+        | Request::Apply(_)
+        | Request::ApplyFiles(_)
+        | Request::ChangeDiff(_) => text::lines,
+        _ => text::line,
+    }
+}
+
+/// Queues a message for the client, its texts as `clean` makes them; false
+/// if the client does not keep up (or is gone): then it is dropped.
+fn send(tx: &mpsc::Sender<String>, msg: &ServerMessage, clean: fn(&str) -> String) -> bool {
+    match serde_json::to_value(msg) {
+        Ok(mut line) => {
+            text::clean(&mut line, &clean);
+            tx.try_send(line.to_string()).is_ok()
+        }
         Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use wanderlan_core::config::{ConfigFile, Diagnostic, FieldPath};
+
+    /// What a controller of the test answers, and what the client gets.
+    async fn asked(request: Value, answer: Result<Value, ApiError>) -> Value {
+        let (inputs, mut rx) = mpsc::channel(1);
+        let (control, _) = mpsc::channel(1);
+        let route = Route {
+            name: DEFAULT_NETWORK.into(),
+            tag: 'x',
+            inputs,
+            events: EventLog::new(),
+            site: Arc::default(),
+        };
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(theirs, Registry::new(vec![route], control)));
+        tokio::spawn(async move {
+            if let Some(Input::Api { reply, .. }) = rx.recv().await {
+                let _ = reply.send(answer);
+            }
+        });
+        let (read, mut write) = ours.into_split();
+        write
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = BufReader::new(read).lines().next_line().await.unwrap();
+        serde_json::from_str(&line.unwrap()).unwrap()
+    }
+
+    /// What another site sent (here the reason of a refused change, the
+    /// name of an uplink) goes to a client without anything a terminal
+    /// acts on, wherever it is in the answer, and on one line.
+    #[tokio::test]
+    async fn a_status_holds_nothing_for_the_terminal() {
+        let rogue = "x\u{1b}[2J\u{9b}m\u{202e}\nüber → 5 µs";
+        let clean = "x?[2J?m? über → 5 µs";
+        let status = json!({
+            "sync_problem": rogue,
+            "peers": [{"refused": rogue, "macs": 3}],
+            "some": {"text": {"added": [[rogue]]}, rogue: null},
+        });
+        let got = asked(json!({"id": 1, "method": "status"}), Ok(status)).await;
+        let expected = json!({"id": 1, "result": {
+            "sync_problem": clean,
+            "peers": [{"refused": clean, "macs": 3}],
+            "some": {"text": {"added": [[clean]]}, clean: null},
+        }});
+        assert_eq!(got, expected);
+        // An error alike, with its diagnostics.
+        let error = ApiError {
+            message: rogue.into(),
+            diagnostics: vec![Diagnostic::error(
+                ConfigFile::Network,
+                FieldPath::root(),
+                rogue,
+            )],
+        };
+        let got = asked(json!({"id": 2, "method": "probe_now"}), Err(error)).await;
+        assert_eq!(got["error"]["message"], clean);
+        assert_eq!(got["error"]["diagnostics"][0]["message"], clean);
+    }
+
+    /// The files come as they are (they are edited and sent back, or
+    /// written to the disk), the lines of a diff stay lines.
+    #[tokio::test]
+    async fn files_come_as_they_are_and_diffs_in_lines() {
+        let file = json!({"network": "# \u{1b}\n\tmtu = 5\n"});
+        for request in [
+            json!({"id": 1, "method": "get_config"}),
+            json!({"id": 1, "method": "revision_text", "params": {"revision": 3}}),
+        ] {
+            assert_eq!(asked(request, Ok(file.clone())).await["result"], file);
+        }
+        let diff = json!({"diff": "-a = \"\u{9b}\"\n+\tb = \"ü\"\n"});
+        let request = json!({"id": 1, "method": "change_diff", "params": {"revision": 3}});
+        assert_eq!(
+            asked(request, Ok(diff)).await["result"]["diff"],
+            "-a = \"?\"\n+\tb = \"ü\"\n"
+        );
     }
 }

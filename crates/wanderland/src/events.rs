@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 use wanderlan_core::api::{Event, Level};
+use wanderlan_core::text;
 
 /// Number of events kept for new subscribers.
 const CAPACITY: usize = 1000;
@@ -29,9 +30,10 @@ impl EventLog {
         })
     }
 
-    /// Records an event.
+    /// Records an event: one line, with nothing in it that a terminal acts
+    /// on (many quote what another site sent).
     pub fn emit(&self, level: Level, peer: Option<&str>, message: impl Into<String>) {
-        let message = message.into();
+        let message = text::line(&message.into());
         match level {
             Level::Info => info!("{message}"),
             Level::Warn => warn!("{message}"),
@@ -43,7 +45,7 @@ impl EventLog {
         let event = Event {
             time_ms,
             level,
-            peer: peer.map(str::to_string),
+            peer: peer.map(text::line),
             message,
         };
         // Sent while the history is locked: a subscriber gets an event either
@@ -82,5 +84,37 @@ impl EventLog {
             .map(|h| h.iter().cloned().collect())
             .unwrap_or_default();
         (history, rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reason of a refused change quotes what the other site sent: it
+    /// goes to the terminal of `wanderlan log` and into the journal.
+    #[test]
+    fn an_event_is_one_line_with_nothing_for_the_terminal_in_it() {
+        let log = EventLog::new();
+        let (_, mut live) = log.subscribe();
+        let name = "x\u{1b}[2J\u{9b}m\nü";
+        let why = wanderlan_core::config::site_name_error(name).unwrap();
+        assert!(why.contains('\u{1b}'), "{why:?}");
+        log.emit(
+            Level::Warn,
+            Some("l\u{7}ab"),
+            format!("Not taking over the changes of client \"lab\": {why}"),
+        );
+        let kept = log.subscribe().0.pop().unwrap();
+        assert_eq!(live.try_recv().unwrap(), kept);
+        assert_eq!(kept.peer.as_deref(), Some("l?ab"));
+        assert!(
+            kept.message.contains("site name \"x?[2J?m ü\" may only"),
+            "{:?}",
+            kept.message
+        );
+        // What is fine stays as it is.
+        log.info("Größe → ≥ 5 µs");
+        assert_eq!(log.subscribe().0[1].message, "Größe → ≥ 5 µs");
     }
 }

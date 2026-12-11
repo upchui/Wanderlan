@@ -68,6 +68,21 @@ pub(super) struct Refusal {
     pub(super) at: std::time::Instant,
 }
 
+impl Refusal {
+    /// The header lines with it on the client's view. A reason may quote
+    /// what the client or the uplink sent: one line, without a control
+    /// character (TOML takes none in a comment, the client could not read
+    /// its view).
+    pub(super) fn header(&self) -> String {
+        let reason = wanderlan_core::text::line(&self.reason);
+        let fingerprint = self
+            .fingerprint
+            .as_ref()
+            .map_or_else(String::new, |fp| format!("{REFUSED_FP_MARKER}{fp}\n"));
+        format!("{REFUSED_MARKER}{reason}\n{fingerprint}")
+    }
+}
+
 /// Fingerprints of configurations that were rejected and are not fetched
 /// again for [`REJECT_TTL`]; after that they get another chance. Those that
 /// did not fit this site (`retry`) get it with the next change made here.

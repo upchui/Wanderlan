@@ -1,5 +1,9 @@
 //! `wanderlan`, terminal UI and command line of wanderlan.
 
+// Before the others: the macros that print.
+#[macro_use]
+mod terminal;
+
 mod backup;
 mod cli;
 mod client;

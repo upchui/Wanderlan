@@ -872,39 +872,31 @@ where
 }
 
 /// The breakouts of a report (`STATE`), within its limits. Its texts go to
-/// the terminal of the server (`wanderlan breakout`): `?` for every
-/// character that is not shown as it is ([`wanderlan_core::text::shown_as_is`]:
-/// no escape sequences, nothing that reorders or moves what is shown,
-/// nothing invisible), at most [`MAX_REPORT_TEXT`] characters each.
+/// the terminal of the server (`wanderlan breakout`): every one of them,
+/// whatever field it is in, as [`wanderlan_core::text::line`] makes it (no
+/// escape sequences, nothing that reorders or moves what is shown, nothing
+/// invisible), at most [`MAX_REPORT_TEXT`] characters each.
 pub(crate) fn parse_report(
     body: &[u8],
 ) -> std::result::Result<Vec<wanderlan_core::api::ReportedBreakout>, String> {
     if body.len() > MAX_REPORT {
         return Err(format!("a report of more than {MAX_REPORT} bytes"));
     }
+    let no_report = |e: serde_json::Error| format!("not a report: {e}");
+    let mut report: serde_json::Value = serde_json::from_slice(body).map_err(no_report)?;
+    wanderlan_core::text::clean(&mut report, &|text| {
+        let line = wanderlan_core::text::line(text);
+        line.chars().take(MAX_REPORT_TEXT).collect()
+    });
     let mut breakouts: Vec<wanderlan_core::api::ReportedBreakout> =
-        serde_json::from_slice(body).map_err(|e| format!("not a report: {e}"))?;
+        serde_json::from_value(report).map_err(no_report)?;
     if breakouts.len() > MAX_REPORTED {
         return Err(format!("more than {MAX_REPORTED} breakouts in a report"));
     }
-    for b in &mut breakouts {
-        let texts = [
-            &mut b.segment,
-            &mut b.blocked,
-            &mut b.ipv4.dev,
-            &mut b.ipv4.gateway,
-            &mut b.ipv4.reason,
-            &mut b.ipv6.dev,
-            &mut b.ipv6.gateway,
-            &mut b.ipv6.reason,
-        ];
-        for text in texts.into_iter().flatten() {
-            *text = text
-                .chars()
-                .take(MAX_REPORT_TEXT)
-                .map(wanderlan_core::text::shown)
-                .collect();
-        }
+    for check in breakouts.iter_mut().filter_map(|b| b.check.as_mut()) {
+        check
+            .recent
+            .truncate(wanderlan_core::api::BreakoutCheckStatus::RECENT);
     }
     Ok(breakouts)
 }
@@ -1780,5 +1772,41 @@ mod tests {
         assert!(taken.try_recv().is_err());
         server.abort();
         controller.abort();
+    }
+
+    /// Every text of a report is clean, also of the breakout check, and it
+    /// keeps no more connections than a client reports.
+    #[test]
+    fn every_text_of_a_report_is_clean() {
+        use wanderlan_core::api::{BreakoutCheckStatus, CheckedFlow, ReportedBreakout};
+        let text = "x\u{1b}[2J\u{9b}m\u{202e}\nüber → 5 µs".to_string();
+        let clean = "x?[2J?m? über → 5 µs".to_string();
+        let report = |text: &str, recent: usize| ReportedBreakout {
+            vid: 13,
+            blocked: Some(text.into()),
+            check: Some(BreakoutCheckStatus {
+                mode: text.into(),
+                silent: text.into(),
+                paused: Some(text.into()),
+                cut: 7,
+                recent: vec![
+                    CheckedFlow {
+                        at: 5,
+                        device: text.into(),
+                        proto: text.into(),
+                        destination: text.into(),
+                        answer: text.into(),
+                    };
+                    recent
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = serde_json::to_string(&[report(&text, 50)]).unwrap();
+        assert_eq!(
+            parse_report(body.as_bytes()).unwrap(),
+            [report(&clean, BreakoutCheckStatus::RECENT)]
+        );
     }
 }

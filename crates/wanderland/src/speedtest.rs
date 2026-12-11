@@ -1372,7 +1372,9 @@ impl Peer {
         ) {
             bail!("\"{}\" answered with a wrong tag", self.name);
         }
-        String::from_utf8(text).context("the answer is not text")
+        // (Why it refuses goes into the log of the daemon.)
+        let text = String::from_utf8(text).context("the answer is not text")?;
+        Ok(wanderlan_core::text::line(&text))
     }
 
     /// Sets RPS on the peer (of `stage`) for a measurement: the interface

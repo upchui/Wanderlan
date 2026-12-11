@@ -6,6 +6,7 @@ mod edit;
 #[cfg(test)]
 mod manual;
 
+use std::io::IsTerminal as _;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -144,7 +145,12 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             if !cfg.configured {
                 bail!("this site is not configured yet");
             }
-            print!("{}", cfg.network);
+            // Into a file or a pipe as it is, to be applied again.
+            if std::io::stdout().is_terminal() {
+                print!("{}", cfg.network);
+            } else {
+                std::print!("{}", cfg.network);
+            }
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Unblock { port }) => {

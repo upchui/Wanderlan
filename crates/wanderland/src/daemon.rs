@@ -5740,6 +5740,18 @@ mod tests {
         assert_eq!(refusal(&format!("[network]\n{REFUSED_MARKER}no\n")), None);
         // It is a TOML comment: the view still parses.
         assert!(wanderlan_core::config::parse_network(&view).is_ok());
+        // Also where the reason quotes what a control character is in (the
+        // name a client sent): TOML takes none in a comment.
+        let why = wanderlan_core::config::site_name_error("x\u{1b}[2J\ny").unwrap();
+        let refused = sync::Refusal {
+            reason: why,
+            fingerprint: Some("ab".into()),
+            at: std::time::Instant::now(),
+        };
+        let view = format!("{}[network]\nrevision = 4\n", refused.header());
+        assert!(refusal(&view).is_some_and(|r| r.starts_with("site name \"x?[2J y\" may only")));
+        assert_eq!(header(&view, REFUSED_FP_MARKER), Some("ab"));
+        assert!(wanderlan_core::config::parse_network(&view).is_ok());
     }
 
     #[test]

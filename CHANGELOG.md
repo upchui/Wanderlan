@@ -29,6 +29,22 @@ own (a private IPv4 address on the uplink).
   without its drop. A name that is only in the configuration did nothing,
   wherever it came from: an uplink gets its rules once the box has it.
 
+### What other sites write to the terminal
+
+- A site of the network could write escape sequences into the terminal of
+  another one (move the cursor, change what is shown): `wanderlan status`,
+  `breakout` and `log` printed some texts as the other site sent them (why
+  a change is refused, the breakout check in the report of a client, the
+  name of an uplink). Everything the commands print is clean of control
+  characters now, and so is every answer of the daemon (`--json` too) and
+  every event in its log, wherever a text comes from. The terminal UI was
+  not affected.
+- A server keeps at most the last 8 refused connections that a client
+  reports of its breakout check.
+- A change of a client refused for a control character in it (in the name
+  of a site) no longer leaves the client unable to read the network from
+  its server.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.
