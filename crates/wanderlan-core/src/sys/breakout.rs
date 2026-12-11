@@ -514,7 +514,16 @@ pub fn fastpath_devices(specs: &[BreakoutSpec]) -> BTreeSet<String> {
         .collect()
 }
 
-/// A set of interface names in nft syntax.
+/// Whether the rules can name the interface `dev` (`iifname "…"`). The
+/// kernel takes a name that they cannot: nftables has no way to write a
+/// `"` in one (it ends there, and what follows is read as rules), and one
+/// that ends with a `*` stands for every interface that starts so. Every
+/// other name is taken as it is between the quotation marks.
+pub fn nameable(dev: &str) -> bool {
+    !dev.contains('"') && !dev.ends_with('*')
+}
+
+/// A set of interface names in nft syntax ([`nameable`] ones).
 fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     let unique: BTreeSet<&str> = names.into_iter().collect();
     let quoted: Vec<String> = unique.iter().map(|n| format!("\"{n}\"")).collect();

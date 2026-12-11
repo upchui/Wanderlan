@@ -3076,6 +3076,54 @@ async fn a_breakout_builds_its_pair_and_goes_again() {
 }
 
 #[test]
+fn an_uplink_the_rules_cannot_name_never_gets_into_them() {
+    use crate::sys::breakout::{Egress, nft_script};
+    // VLAN 20 out of `dev`, VLAN 30 by the default route; and the box has
+    // an interface with that name.
+    let with = |dev: &str| {
+        let network = with_breakout(&format!("{{ 20 = {{ uplink = '{dev}' }}, 30 = {{}} }}"));
+        let mut runtime = breakout_runtime();
+        let line = runtime.uplinks.by_name["eth1"].clone();
+        runtime.uplinks.by_name.insert(dev.into(), line);
+        (config_from(&network, "haus2"), runtime)
+    };
+    let dev = |egress: &Result<Egress, String>| -> Result<String, String> {
+        egress
+            .as_ref()
+            .map(|e| e.dev().into())
+            .map_err(Clone::clone)
+    };
+    // The name would end before its time, or stand for more interfaces.
+    for name in ["wan\"#", "\"", "wan\\\"", "wan*", "wan\\*"] {
+        let (cfg, mut runtime) = with(name);
+        let d = derive(&cfg, &runtime);
+        let why = dev(&d.breakout[0].v4).unwrap_err();
+        assert!(why.contains("cannot name the uplink"), "{why}");
+        // The other breakout of the box runs.
+        assert_eq!(dev(&d.breakout[1].v4).as_deref(), Ok("eth0"));
+        let script = nft_script(&d.breakout, false);
+        assert!(!script.contains(&format!("\"{name}\"")), "{script}");
+        // Nobody set it: the interface of the default route.
+        runtime.uplinks.auto4 = Some(name.into());
+        let d = derive(&cfg, &runtime);
+        assert!(d.breakout.iter().all(|b| b.v4.is_err()), "{name}");
+    }
+    // Between the quotation marks every other character is only itself.
+    for name in [
+        "eth0.100", "büro+1", "-wan", "a*b", "wan;{", "$wan#", "wan\\",
+    ] {
+        let (cfg, runtime) = with(name);
+        let d = derive(&cfg, &runtime);
+        assert_eq!(dev(&d.breakout[0].v4).as_deref(), Ok(name));
+        assert!(nft_script(&d.breakout, false).contains(&format!("oifname != \"{name}\" drop")));
+    }
+    // One that is only in the configuration was no rule before either.
+    let (cfg, _) = with("wan\"#");
+    let why = dev(&derive(&cfg, &breakout_runtime()).breakout[0].v4).unwrap_err();
+    assert!(why.ends_with("does not exist"), "{why}");
+}
+
+#[test]
 fn ipv6_forwarding_leaves_every_interface_its_router_advertisements() {
     let network = with_breakout("{ 20 = {} }");
     let mut runtime = breakout_runtime();

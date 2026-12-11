@@ -10,7 +10,7 @@ use crate::config::{
 use crate::forwarding;
 use crate::identity::{KEY_LEN, PeerIdentity, SiteId, WgSecret};
 use crate::mtu;
-use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf};
+use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf, nameable};
 use crate::sys::nft::{DhcpRule, MssRule, PortDir, SplitRule};
 use crate::sys::nft_ip::Guard;
 use crate::sys::nft_ip::{FixedRule, LearnRule, LearnTable};
@@ -1464,7 +1464,8 @@ pub fn is_own_name(name: &str) -> bool {
 }
 
 /// How one family leaves: by the default route (`uplink` `None`) or out of
-/// the chosen interface, or why it cannot.
+/// the chosen interface, or why it cannot. Every uplink that gets into the
+/// rules of nftables comes from here.
 fn egress(v6: bool, uplink: Option<&str>, uplinks: &Uplinks) -> Result<Egress, String> {
     let family = if v6 { "IPv6" } else { "IPv4" };
     let auto = if v6 { &uplinks.auto6 } else { &uplinks.auto4 };
@@ -1477,6 +1478,11 @@ fn egress(v6: bool, uplink: Option<&str>, uplinks: &Uplinks) -> Result<Egress, S
     let Some(info) = uplinks.by_name.get(&dev) else {
         return Err(format!("the uplink {dev} does not exist"));
     };
+    if !nameable(&dev) {
+        return Err(format!(
+            "the rules of nftables cannot name the uplink {dev} (a \" in its name, or a * at the end of it): rename the interface"
+        ));
+    }
     if !info.up {
         return Err(format!("the uplink {dev} is down"));
     }

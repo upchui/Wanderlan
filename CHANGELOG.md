@@ -2,6 +2,17 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.5] - 2026-12-11
+
+### The breakout and the port forwards
+
+- An uplink with a `"` in its name, or a `*` at the end of it, is not put
+  into the nftables rules any more: its breakouts and port forwards are
+  off, and the status says why. With such an interface on a box, all its
+  breakouts and port forwards could be without rules, or a rule of one
+  without its drop. A name that is only in the configuration did nothing,
+  wherever it came from: an uplink gets its rules once the box has it.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.
