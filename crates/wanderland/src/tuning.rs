@@ -534,6 +534,12 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<Stri
     });
 }
 
+/// What network `network` wants, as it said last ([`want`]).
+#[cfg(test)]
+pub fn wanted(network: &str) -> BTreeMap<String, RpsMode> {
+    with(|state| state.wanted.get(network).cloned().unwrap_or_default()).unwrap_or_default()
+}
+
 /// Which of two settings of one NIC wins: `auto` before `on` before `off`.
 fn rank(mode: RpsMode) -> u8 {
     match mode {

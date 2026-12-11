@@ -28,6 +28,9 @@ made for. And fixes for what a rollback or a reset leaves.
 - After a reset of a site with the breakout check, or a first configuration
   with it that was rolled back, the check wrote its nftables table again
   within 30 seconds. It ends with the configuration now.
+- The spreading of the receive work over the cores (RPS) that a first
+  configuration set on the network cards stayed when it was rolled back,
+  and so did its check of the switch at the trunks. Both end with it now.
 
 ## [1.3.7] - 2026-12-11
 

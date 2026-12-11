@@ -301,12 +301,7 @@ impl Controller {
         // (The rates belong to every network of the box; the statistics
         // replace them every few seconds.)
         self.publish();
-        // No switch check from here on (one under way still ends).
-        self.switch_check
-            .send_replace(shared_switch::Targets::default());
-        // Nor a breakout check: it would miss its table, which goes now, and
-        // write it again.
-        self.fwcheck.send_replace(crate::fwcheck::Targets::default());
+        self.end_checks();
         let mut problems = Vec::new();
         let removed = match self.host.reset(&self.network, |c| log_change!("{c}")).await {
             Ok(changes) => changes.len(),
@@ -363,9 +358,21 @@ impl Controller {
         Ok(ResetReport { removed, problems })
     }
 
-    /// The network has no tunnels any more (a reset): RPS of its NICs back
-    /// (where no other network of the box wants it), their measurements
-    /// and optimizations gone, no switch check of its trunks.
+    /// The network goes from the box now (a reset, a first configuration
+    /// taken back): no switch check from here on (one under way still
+    /// ends), and no breakout check, which would miss its table and write
+    /// it again.
+    fn end_checks(&self) {
+        self.switch_check
+            .send_replace(shared_switch::Targets::default());
+        self.fwcheck
+            .send_replace(crate::fwcheck::Targets::default());
+    }
+
+    /// The network has no tunnels any more (a reset, a first configuration
+    /// taken back): RPS of its NICs back (where no other network of the box
+    /// wants it), their measurements and optimizations gone, no switch check
+    /// of its trunks.
     fn forget_tunnels(&mut self) {
         crate::tuning::want(&self.network, BTreeMap::new(), BTreeMap::new());
         let removed: BTreeSet<String> = self
@@ -391,7 +398,7 @@ impl Controller {
         self.deferred_direct.clear();
         self.kept_here = KeptHere::default();
         for (_, (_, reply)) in std::mem::take(&mut self.tuning_waiters) {
-            let _ = reply.send(Err(ApiError::new("the site was reset")));
+            let _ = reply.send(Err(ApiError::new("this site is not configured any more")));
         }
         self.underlay_nics.clear();
         self.underlay_by_peer.clear();
@@ -1476,12 +1483,12 @@ impl Controller {
             self.bridges.clear();
             self.conflicts.clear();
             self.forget_network_names();
-            // (No breakout check any more, as after a reset.)
-            self.fwcheck.send_replace(crate::fwcheck::Targets::default());
+            self.end_checks();
             if let Err(e) = self.host.reset(&self.network, |c| log_change!("{c}")).await {
                 self.events.error(format!("cleanup failed: {e}"));
                 back = Err(e.to_string());
             }
+            self.forget_tunnels();
             // What else a site that is not configured does without (the TCP
             // congestion control of the box, its UPnP gateways).
             self.reconcile().await;
@@ -1681,6 +1688,36 @@ mod tests {
         site.ctl.fwcheck.send_replace(check());
         site.ctl.reset().await.unwrap();
         assert_eq!(site.ctl.fwcheck.borrow().list, [], "reset");
+    }
+
+    /// A first configuration taken back leaves no settings of RPS and no
+    /// switch check of its trunks behind, as a reset does.
+    #[tokio::test]
+    async fn what_the_tunnels_need_ends_with_the_first_configuration() {
+        let new = load(1, true, "");
+        let mut site = TestBox::first("tunnels-rollback", &new);
+        // (Other tests have the default network. An interface no box has:
+        // nothing is written.)
+        site.ctl.network = "lab".into();
+        let nics = BTreeMap::from([("wl-no-nic".to_string(), config::RpsMode::On)]);
+        crate::tuning::want(&site.ctl.network, nics, BTreeMap::new());
+        assert!(!crate::tuning::wanted(&site.ctl.network).is_empty());
+        let b = new.network.by_name("b").unwrap().id;
+        site.ctl.tunnel_peers.insert(b);
+        site.ctl.switch_check.send_replace(shared_switch::Targets {
+            list: vec![shared_switch::Target {
+                trunk: "eth1".into(),
+                vid: 10,
+                local: Some(20),
+                tunnels: Vec::new(),
+                broadcast: false,
+            }],
+            source: [2; 6],
+        });
+        site.ctl.rollback("a test").await.unwrap();
+        assert!(crate::tuning::wanted(&site.ctl.network).is_empty());
+        assert!(site.ctl.tunnel_peers.is_empty());
+        assert!(site.ctl.switch_check.borrow().list.is_empty());
     }
 
     /// A change made here while the newer network of a peer was on its way
