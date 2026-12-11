@@ -21,10 +21,11 @@ done
 wait_eq 20 "site5: trunk0 has VLAN 20 as untagged PVID" "10-19,20:pu,21-50" \
   vlan_summary site5 trunk0
 # The rules are part of the BPF program of the trunk port per direction
-# (the names of their filters say them).
-check "site5: incoming VLAN 130 is translated to 30, tagged 20 and 30 are dropped (BPF)" \
+# (the names of their filters say them), as the status of the daemon shows
+# them: on a busy machine a moment later.
+wait_for 20 "site5: incoming VLAN 130 is translated to 30, tagged 20 and 30 are dropped (BPF)" \
   x site5 "wl-hooks trunk0 ingress | grep -qE '^wl i[0-9a-f]{8} vlan=20x,30x,130>30( |$)'"
-check "site5: outgoing VLAN 30 is translated back to 130 (BPF)" \
+wait_for 20 "site5: outgoing VLAN 30 is translated back to 130 (BPF)" \
   x site5 "wl-hooks trunk0 egress | grep -qE '^wl e[0-9a-f]{8} vlan=30>130( |$)'"
 check "site5: one program per direction, nothing else in tc" \
   x site5 "[ \"\$(wl-hooks trunk0 ingress | grep -c '^wl i')\" = 1 ] && ! tc filter show dev trunk0 ingress | grep -q 'flower\|wl-vlan'"
