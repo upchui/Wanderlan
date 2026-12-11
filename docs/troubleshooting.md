@@ -553,7 +553,8 @@ codes, no backups.
 `WARNING` or `CRITICAL` with what is wrong, in the words of the status line
 of the terminal UI (`1 blocked, 1 down`), then a line per problem with what
 to do. The exit code is that of a Nagios plugin: 0 OK, 1 WARNING (a tunnel
-down, a refused change, a trunk port missing, a change waiting for
+down, a refused change, a configuration of a neighbour that cannot be
+applied here, a trunk port missing, a change waiting for
 confirmation, a neighbour on another version of wanderlan, ...), 2 CRITICAL (an error, a port blocked by the loop guard,
 every tunnel down, an unconfigured site, the daemon not running or not
 answering within `--timeout`), 3 UNKNOWN (no permission on the socket, a

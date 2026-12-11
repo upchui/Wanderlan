@@ -140,6 +140,25 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             format!("changes refused by peers: {}", refused.join("; ")),
         ));
     }
+    let not_applied: Vec<String> = status
+        .peers
+        .iter()
+        .filter_map(|p| {
+            p.sync_error
+                .as_ref()
+                .map(|why| format!("{}: {why}", p.name))
+        })
+        .collect();
+    if !not_applied.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} not applied", not_applied.len()),
+            format!(
+                "sync failed (changes here wait for it): {}",
+                not_applied.join("; ")
+            ),
+        ));
+    }
     let versions: Vec<String> = status
         .peers
         .iter()
@@ -333,6 +352,22 @@ mod tests {
                 Severity::Warning,
                 "cabin runs 0.0.9 (c463aa1), shop runs an older version; this site runs 0.1.0 (0f3e5d1): update every site to the same version"
             ))
+        );
+    }
+
+    #[test]
+    fn a_configuration_of_a_peer_that_cannot_be_applied_is_a_problem() {
+        let mut status = fixtures::status();
+        status.peers[0].sync_error =
+            Some("its configuration (revision 8) cannot be applied here: no module vxlan".into());
+        let failed = problems(&status)
+            .into_iter()
+            .find(|p| p.short == "1 not applied")
+            .expect("a problem");
+        assert_eq!(failed.severity, Severity::Warning);
+        assert_eq!(
+            failed.text,
+            "sync failed (changes here wait for it): office: its configuration (revision 8) cannot be applied here: no module vxlan"
         );
     }
 
