@@ -1,12 +1,12 @@
 //! Popups: forms, yes/no questions and the help screen.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
-use super::{diagnostic_line, titled};
+use super::{diagnostic_text, titled};
 use crate::tui::app::{App, Ask, MessageKind};
 use crate::tui::form::{Field, Form, Input};
 use crate::tui::help::{self, HelpLine};
@@ -16,6 +16,8 @@ use crate::tui::{format, theme};
 const LABEL_WIDTH: u16 = 17;
 /// Notes shown at most below a form.
 const MAX_NOTES: usize = 3;
+/// Lines the fields of a form keep beside its notes.
+const MIN_FIELDS: usize = 6;
 
 pub fn form(frame: &mut Frame, form: &Form, area: Rect) {
     let popup_width = area.width.min(76);
@@ -60,15 +62,18 @@ pub fn form(frame: &mut Frame, form: &Form, area: Rect) {
         }
     }
     lines.push(Line::raw(""));
+    // The notes stay in view below the fields, however far those scroll.
+    let mut notes = Vec::new();
     for note in form.notes.iter().take(MAX_NOTES) {
-        let mut line = diagnostic_line(note);
-        line.spans.insert(0, Span::raw(" "));
-        lines.push(line);
+        let (text, style) = diagnostic_text(note);
+        for part in format::wrap(&text, usize::from(inner_width.saturating_sub(2))) {
+            notes.push(Line::styled(format!(" {part}"), style));
+        }
     }
     // Only where a field is marked (a refusal of the whole stands above).
     let marked = form.fields.iter().any(|f| f.enabled && f.error.is_some());
     if form.submitted && !form.is_valid() && marked {
-        lines.push(Line::styled(
+        notes.push(Line::styled(
             " Fix the marked fields to save.",
             theme::bad(),
         ));
@@ -76,12 +81,17 @@ pub fn form(frame: &mut Frame, form: &Form, area: Rect) {
     let total = lines.len();
     let popup = area.centered(
         Constraint::Length(popup_width),
-        Constraint::Max(u16::try_from(total + 2).unwrap_or(u16::MAX)),
+        Constraint::Max(u16::try_from(total + notes.len() + 2).unwrap_or(u16::MAX)),
     );
     super::clear_around(frame, popup);
     let block = titled(format!(" {} ", form.title));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
+    let room = usize::from(inner.height).saturating_sub(total.min(MIN_FIELDS));
+    let below = u16::try_from(notes.len().min(room)).unwrap_or_default();
+    let [inner, below] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(below)]).areas(inner);
+    frame.render_widget(Paragraph::new(notes), below);
     // A form taller than the screen scrolls with the focus.
     let visible = usize::from(inner.height);
     let (first, end) = focus_lines;
@@ -90,7 +100,7 @@ pub fn form(frame: &mut Frame, form: &Form, area: Rect) {
         Paragraph::new(lines).scroll((u16::try_from(offset).unwrap_or_default(), 0)),
         inner,
     );
-    super::list::scrollbar(frame, popup, 1, 1, total, offset, visible);
+    super::list::scrollbar(frame, popup, 1, 1 + below.height, total, offset, visible);
     if let Some((line, col)) = cursor
         && line >= offset
         && line < offset + visible

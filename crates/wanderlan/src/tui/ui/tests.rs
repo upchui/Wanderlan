@@ -289,6 +289,38 @@ fn invite_form() {
 }
 
 #[test]
+fn the_notes_of_a_form_stay_in_view_and_wrap() {
+    let mut app = connected();
+    key(&mut app, KeyCode::Char('2'));
+    key(&mut app, KeyCode::Char('i'));
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Tab);
+    }
+    // No VLAN of the network: no field of the form is wrong by itself.
+    typed(&mut app, "60:130");
+    key(&mut app, KeyCode::Enter);
+    let screen = render(&app);
+    assert!(
+        screen.contains("error: map #3: source VLAN 60 is not one of the VLANs of site")
+            && screen.contains("nor of its own VLANs"),
+        "{screen}"
+    );
+    // Also with the focus at the last field, and what the daemon says.
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Tab);
+    }
+    if let Some(crate::tui::app::Modal::Form(form)) = &mut app.modal {
+        form.notes.clear();
+        form.set_note_error(format!("{}the end", "a long reason ".repeat(12)));
+    }
+    let screen = render(&app);
+    assert!(
+        screen.contains("how long the code works") && screen.contains("the end"),
+        "{screen}"
+    );
+}
+
+#[test]
 fn overview_with_refused_client() {
     let mut app = connected();
     let mut status = fixtures::status();
