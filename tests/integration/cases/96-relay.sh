@@ -379,10 +379,19 @@ down=$(relay_iperf96 5299 -R)
 info "iperf3, one connection through the splits: $up Mbit/s from site2's client, $down Mbit/s to it"
 check "VLAN 20: iperf3 both ways carried data" test "${up:-0}" -gt 0 -a "${down:-0}" -gt 0
 # While a split runs, the status shows it and its subflows on every lane.
-x c-natc1 "(timeout 30 iperf3 -s -1 -p 5290 >/dev/null 2>&1 &); sleep 1"
-x c-site2 "(timeout 30 iperf3 -c 10.20.0.31 -p 5290 -t 6 >/dev/null 2>&1 &); sleep 3"
-check "site2: splits run now" test "$(relay_st96 site2 natc1 '.active')" -ge 1
-info "site2: by lane while iperf3 runs (subflows, MiB out, MiB in): $(relay_st96 site2 natc1 '[.lanes[] | "\(.lane): \(.subflows) \(.tx_bytes / 1048576 | floor) \(.rx_bytes / 1048576 | floor)"] | join(", ")')"
+# (A subflow and what it sent leave the status with the split: the checks
+# look at one status, taken while iperf3 runs, which it does until it is
+# stopped below. On a slow machine seconds pass between two looks.)
+# relay_running96: takes that status of site2; its splits run and its
+# lanes' subflows sent 128 MiB in all, whichever lanes it went by.
+relay_running96() {
+  running=$(relay_st96 site2 natc1 '.')
+  jq -e '.active >= 1 and ([.lanes[].tx_bytes] | add) >= 134217728' <<<"$running"
+}
+x c-natc1 "(timeout 120 iperf3 -s -1 -p 5290 >/dev/null 2>&1 &); sleep 1"
+x c-site2 "(timeout 120 iperf3 -c 10.20.0.31 -p 5290 -t 90 >/dev/null 2>&1 &)"
+wait_for 30 "site2: splits run now, 128 MiB of them sent" relay_running96
+info "site2: by lane while iperf3 runs (subflows, MiB out, MiB in): $(jq -r '[.lanes[] | "\(.lane): \(.subflows) \(.tx_bytes / 1048576 | floor) \(.rx_bytes / 1048576 | floor)"] | join(", ")' <<<"$running")"
 info "site2: its legs while iperf3 runs (ports of the subflows, who opened it): $(relay_legs96 site2 | paste -sd ';')"
 # (iperf3's control connection takes site2's one warm leg; its data
 # connection waits for the pool's refill, which site2 dials at once: a leg
@@ -391,10 +400,10 @@ info "site2: its legs while iperf3 runs (ports of the subflows, who opened it): 
 # (MPTcpExtMPJoinSynTxCreatSkErr), and they do not come again.)
 info "natc1: announcements of site2 its kernel could not join: $(x natc1 "nstat -az MPTcpExtMPJoinSynTxCreatSkErr | awk '/CreatSkErr/ {print \$2}'")"
 check "site2: its subflows on every lane sent at least 1 MiB of it" \
-  test "$(relay_st96 site2 natc1 '[.lanes[] | select(.subflows >= 2 and .tx_bytes >= 1048576)] | length')" = 4
-sleep 5
-wait_for 15 "site2: it split them (2 transfers, 3 iperf3 runs of 2 connections each)" \
-  eval "[ \"\$(relay_st96 site2 natc1 '.splits')\" -ge $((before_a + 8)) ]"
+  test "$(jq '[.lanes[] | select(.subflows >= 2 and .tx_bytes >= 1048576)] | length' <<<"$running")" = 4
+xq c-site2 "pkill -x iperf3"
+wait_for 15 "site2: it split them (2 transfers, 3 iperf3 runs of 2 connections each), none runs any more" \
+  eval "[ \"\$(relay_st96 site2 natc1 '.active == 0 and .splits >= $((before_a + 8))')\" = true ]"
 check "natc1: it connected them on for site2" \
   test "$(relay_st96 natc1 site2 '.splits')" -ge $((before_b + 8))
 check "site2: the 16 MiB went to natc1 through its splits" \
