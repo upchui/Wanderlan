@@ -304,6 +304,9 @@ impl Controller {
         // No switch check from here on (one under way still ends).
         self.switch_check
             .send_replace(shared_switch::Targets::default());
+        // Nor a breakout check: it would miss its table, which goes now, and
+        // write it again.
+        self.fwcheck.send_replace(crate::fwcheck::Targets::default());
         let mut problems = Vec::new();
         let removed = match self.host.reset(&self.network, |c| log_change!("{c}")).await {
             Ok(changes) => changes.len(),
@@ -1473,6 +1476,8 @@ impl Controller {
             self.bridges.clear();
             self.conflicts.clear();
             self.forget_network_names();
+            // (No breakout check any more, as after a reset.)
+            self.fwcheck.send_replace(crate::fwcheck::Targets::default());
             if let Err(e) = self.host.reset(&self.network, |c| log_change!("{c}")).await {
                 self.events.error(format!("cleanup failed: {e}"));
                 back = Err(e.to_string());
@@ -1571,6 +1576,16 @@ mod tests {
             Self { dir, ctl }
         }
 
+        /// No configuration yet; the first one, `new`, waits for its
+        /// confirmation.
+        fn first(name: &str, new: &Config) -> Self {
+            let mut site = Self::new(name, new, ChangeSource::Local);
+            site.ctl.paths.reset().unwrap();
+            site.ctl.confirmed = None;
+            site.ctl.pending.as_mut().unwrap().previous = None;
+            site
+        }
+
         /// The change is confirmed while `local.toml` and the invitations
         /// cannot be written (`network.toml` can, before them).
         fn confirm_in_part(&mut self) {
@@ -1641,6 +1656,31 @@ mod tests {
         site.ctl.confirm(true).unwrap();
         assert!(!site.ctl.invites.is_reserved(&code));
         assert!(!open(&site.ctl), "it is used up");
+    }
+
+    /// The breakout check learns that a site is not configured any more,
+    /// after a reset and after a first configuration taken back: it would
+    /// write its table, which went with the rest, again.
+    #[tokio::test]
+    async fn the_breakout_check_ends_with_the_configuration() {
+        let check = || crate::fwcheck::Targets {
+            list: vec![crate::fwcheck::Target {
+                id: 1,
+                vid: 10,
+                router: "wlbo10".into(),
+                way: None,
+                check: config::BreakoutCheck::default(),
+            }],
+        };
+        let mut site = TestBox::first("check-rollback", &load(1, true, ""));
+        site.ctl.fwcheck.send_replace(check());
+        site.ctl.rollback("a test").await.unwrap();
+        assert_eq!(site.ctl.fwcheck.borrow().list, [], "taken back");
+        let mut site = TestBox::first("check-reset", &load(1, true, ""));
+        site.ctl.confirm(true).unwrap();
+        site.ctl.fwcheck.send_replace(check());
+        site.ctl.reset().await.unwrap();
+        assert_eq!(site.ctl.fwcheck.borrow().list, [], "reset");
     }
 
     /// A change made here while the newer network of a peer was on its way

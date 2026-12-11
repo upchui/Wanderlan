@@ -5,7 +5,7 @@ All notable changes to wanderlan are documented in this file.
 ## [1.3.8] - 2026-12-11
 
 A signature over a part of the network counts only in the network it was
-made for.
+made for. And fixes for what a rollback or a reset leaves.
 
 - Where the key of a site has rights in two networks (its files replaced by
   hand, a copy of the box), what it signed in one could be replayed in the
@@ -22,6 +22,12 @@ made for.
   version and its clients change counts without the name.
 - A backup holds the names of the network; going back to a version before
   keeps them.
+
+### Rollback and reset
+
+- After a reset of a site with the breakout check, or a first configuration
+  with it that was rolled back, the check wrote its nftables table again
+  within 30 seconds. It ends with the configuration now.
 
 ## [1.3.7] - 2026-12-11
 
