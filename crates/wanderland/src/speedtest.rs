@@ -684,15 +684,26 @@ async fn receive<R: AsyncRead + Unpin>(reader: &mut R, limit: Duration) -> Resul
     Ok((bytes, first.map_or(Duration::ZERO, |f| f.elapsed())))
 }
 
-/// Writes for `duration`, then closes the sending side.
-async fn send_for<W: AsyncWrite + Unpin>(write: &mut W, duration: Duration) -> Result<()> {
+/// Writes for `duration`, then closes the sending side (within `limit`: a
+/// write waits for a peer that is gone until the kernel gives up, about
+/// 15 min).
+async fn send_for<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    duration: Duration,
+    limit: Duration,
+) -> Result<()> {
     let buf = vec![0u8; CHUNK];
     let until = Instant::now() + duration;
-    while Instant::now() < until {
-        write.write_all(&buf).await?;
-    }
-    write.shutdown().await?;
-    Ok(())
+    let send = async {
+        while Instant::now() < until {
+            write.write_all(&buf).await?;
+        }
+        write.shutdown().await?;
+        Ok(())
+    };
+    tokio::time::timeout(limit, send)
+        .await
+        .context("the measurement took too long")?
 }
 
 /// `<core> <share>` of the busiest core, `- -` without.
@@ -1051,7 +1062,7 @@ where
             // older version does not read it.
             let congestion =
                 crate::sockopt::tcp_congestion(bulk.get_ref()).unwrap_or_else(|_| "-".into());
-            send_for(&mut bulk, ask.duration()).await?;
+            send_for(&mut bulk, ask.duration(), ask.duration() + TIMEOUT).await?;
             Some(congestion)
         }
         (What::TcpUp | What::TcpDown, None) => None,
@@ -1435,7 +1446,7 @@ impl Peer {
         let (bytes, took, core, congestion) = if up {
             // The sender's: this box's.
             let congestion = crate::sockopt::tcp_congestion(&bulk).ok();
-            send_for(&mut bulk, ask.duration()).await?;
+            send_for(&mut bulk, ask.duration(), ask.duration() + TIMEOUT).await?;
             let text = self.reply(&mut conn, TIMEOUT).await?;
             let mut parts = text.split_whitespace();
             let bytes: u64 = parts
@@ -2510,6 +2521,26 @@ mod tests {
         assert!(!budget.take(a, 1, now), "a sent its budget");
         assert!(budget.take(b, 10, now), "b has its own");
         assert!(budget.take(a, 10, now + BUDGET_SPAN), "again later");
+    }
+
+    /// The upload ends after its time, also where the other side takes
+    /// nothing any more: a box that went away during it held the speed
+    /// tests and calibrations with every other up for about 15 min.
+    #[tokio::test]
+    async fn an_upload_ends_where_the_other_side_takes_nothing() {
+        let (time, limit) = (Duration::from_millis(10), Duration::from_millis(100));
+        let (mut write, mut read) = tokio::io::duplex(1024);
+        let begun = Instant::now();
+        let sent = tokio::time::timeout(Duration::from_secs(10), send_for(&mut write, time, limit))
+            .await
+            .expect("it ends");
+        assert!(sent.is_err() && begun.elapsed() >= limit);
+        let reads = tokio::spawn(async move { receive(&mut read, Duration::from_secs(10)).await });
+        send_for(&mut write, time, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let (bytes, _) = reads.await.unwrap().unwrap();
+        assert!(bytes >= CHUNK as u64, "{bytes}");
     }
 
     #[test]
