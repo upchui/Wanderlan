@@ -179,7 +179,8 @@ impl Invites {
 
     /// The reserved invitation is used up already, before the join is
     /// confirmed: the server of this site has the new site (a restart here
-    /// must not let another one in with it). Back with [`Self::release`].
+    /// must not let another one in with it), or it is being confirmed. Back
+    /// with [`Self::release`].
     pub fn take_reserved(&mut self) -> Result<()> {
         let Some(code) = &self.reserved else {
             return Ok(());
@@ -189,7 +190,12 @@ impl Invites {
             .iter()
             .position(|i| normalize_code(&i.code) == *code)
         else {
-            return Ok(());
+            // (Taken before: that may not have been written.)
+            return if self.taken.is_some() {
+                self.save()
+            } else {
+                Ok(())
+            };
         };
         self.taken = Some(self.list.remove(pos));
         self.save()

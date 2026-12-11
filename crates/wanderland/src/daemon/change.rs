@@ -1173,16 +1173,12 @@ impl Controller {
             self.sync.sync_problem = None;
             self.sync.own_change_up = true;
         }
-        // The invitation is used up before the new site is written down: a
-        // crash in between loses the code rather than letting it in twice.
-        if matches!(pending.source, ChangeSource::Join { .. }) {
-            match self.invites.consume_reserved() {
-                Ok(Some(code)) => self
-                    .events
-                    .info(format!("Invitation {} is used up", api::code_start(&code))),
-                Ok(None) => {}
-                Err(e) => self.events.error(format!("{e:#}")),
-            }
+        // The invitation goes before the new site is written down: a crash
+        // in between loses the code rather than letting it in twice. It is
+        // used up once that is done (a rollback gives it back until then).
+        let joined = matches!(pending.source, ChangeSource::Join { .. });
+        if joined && let Err(e) = self.invites.take_reserved() {
+            self.events.error(format!("{e:#}"));
         }
         // Edited by hand meanwhile (a SIGHUP waits): the edit goes onto this
         // change, read with that SIGHUP; else it is kept aside. (After a
@@ -1202,6 +1198,7 @@ impl Controller {
         if edited && carried.is_none() {
             self.keep_edits();
         }
+        let files = self.paths.read();
         // A crash while it is written: what came from a peer does not count
         // as a change of this site then.
         let written = self
@@ -1214,6 +1211,13 @@ impl Controller {
             {
                 self.events.error(format!("{again:#}"));
             }
+            // An edit by hand stays there: the next try finds it, or the
+            // rollback, which keeps it aside.
+            if let Ok(files) = files
+                && let Err(again) = self.paths.write_back(&files)
+            {
+                self.events.error(format!("{again:#}"));
+            }
             self.paths.clear_taken();
             self.pending = Some(pending);
             return Err(ApiError::new(format!(
@@ -1221,6 +1225,15 @@ impl Controller {
             )));
         }
         self.paths.clear_marker();
+        if joined {
+            match self.invites.consume_reserved() {
+                Ok(Some(code)) => self
+                    .events
+                    .info(format!("Invitation {} is used up", api::code_start(&code))),
+                Ok(None) => {}
+                Err(e) => self.events.error(format!("{e:#}")),
+            }
+        }
         if let Some(edit) = carried.filter(|e| *e != cfg)
             && let Err(e) = self.paths.write_files(&edit)
         {
@@ -1468,6 +1481,132 @@ mod tests {
             Ok((Loaded::Configured(cfg), _)) => cfg,
             other => panic!("not a configuration: {other:?}"),
         }
+    }
+
+    /// A box with a network confirmed and a change of it applied.
+    struct TestBox {
+        dir: std::path::PathBuf,
+        ctl: Controller,
+    }
+
+    impl Drop for TestBox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl TestBox {
+        /// The network at revision 5 is confirmed; the change `new` waits
+        /// for its confirmation.
+        fn new(name: &str, new: &Config, source: ChangeSource) -> Self {
+            let dir = std::env::temp_dir().join(format!("wl-change-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let paths = Paths::new(dir.join("etc"), dir.join("state"));
+            let old = load(5, false, "");
+            paths.write_confirmed(&old).unwrap();
+            let sys = LinuxSystem::connect().unwrap();
+            let shared = Shared {
+                host: Host::new(sys.clone(), vec![api::DEFAULT_NETWORK.into()]),
+                sys,
+                rates: Rates::default(),
+                vlan_rates: VlanRates::default(),
+                history: SharedHistory::default(),
+                reconcile_interval: 30,
+                pacer: crate::pacer::spawn(Err("a test".into()), None),
+                relay: None,
+            };
+            let name = api::DEFAULT_NETWORK.to_string();
+            let (mut ctl, ..) = Controller::new(name, topology::DEFAULT_TAG, paths, &shared);
+            ctl.confirmed = Some(old.clone());
+            ctl.config = Some(new.clone());
+            ctl.pending = Some(Pending {
+                previous: Some(old),
+                deadline: Instant::now(),
+                applied_at: std::time::Instant::now(),
+                fingerprint: config::fingerprint(&new.network),
+                source,
+                peer: None,
+                files: None,
+                lineage: None,
+                announced: None,
+                graced: Vec::new(),
+                records: None,
+                user: None,
+                join: None,
+            });
+            Self { dir, ctl }
+        }
+
+        /// The change is confirmed while `local.toml` and the invitations
+        /// cannot be written (`network.toml` can, before them).
+        fn confirm_in_part(&mut self) {
+            // (Where the new one is written first.)
+            let in_the_way = ["etc/.local.toml.tmp", "state/.invites.json.tmp"];
+            for path in in_the_way {
+                std::fs::create_dir(self.dir.join(path)).unwrap();
+            }
+            assert!(self.ctl.confirm(true).is_err());
+            for path in in_the_way {
+                std::fs::remove_dir(self.dir.join(path)).unwrap();
+            }
+            assert!(self.ctl.pending.is_some(), "it still waits");
+        }
+    }
+
+    /// An edit of the files whose confirmation cannot be written stays in
+    /// them: the rollback keeps it aside, and a confirmation after that
+    /// finds it.
+    #[tokio::test]
+    async fn an_edit_outlasts_a_confirmation_that_cannot_be_written() {
+        let new = load(5, true, "");
+        let mut site = TestBox::new("edit", &new, ChangeSource::Local);
+        let paths = site.ctl.paths.clone();
+        let before = paths.read().unwrap();
+        let network = format!("# by hand\n{}", render_network(&new.network));
+        std::fs::write(paths.network(), &network).unwrap();
+        let edit = (network, before.1.clone());
+        site.ctl.pending.as_mut().unwrap().files = Some(edit.clone());
+        site.confirm_in_part();
+        assert_eq!(paths.read().unwrap(), edit);
+        // (As a rollback does.)
+        assert!(paths.restore_confirmed().unwrap());
+        assert_eq!(paths.read().unwrap(), before);
+        let rejected = std::fs::read_to_string(site.dir.join("etc/network.toml.rejected"));
+        assert_eq!(rejected.ok(), Some(edit.0.clone()), "kept aside");
+        std::fs::write(paths.network(), &edit.0).unwrap();
+        site.confirm_in_part();
+        site.ctl.confirm(true).unwrap();
+        let now = site.ctl.confirmed.clone().unwrap().network;
+        assert!(now.by_name("c").is_some());
+        assert_eq!(paths.read().unwrap().0, render_network(&now));
+        assert_eq!(paths.confirmed_network(), Some(now));
+    }
+
+    /// A join whose confirmation cannot be written does not use up the
+    /// invitation: it can be used again after the rollback, and is gone
+    /// after a confirmation that can be written.
+    #[tokio::test]
+    async fn an_invitation_outlasts_a_confirmation_that_cannot_be_written() {
+        let source = ChangeSource::Join { site: "c".into() };
+        let mut site = TestBox::new("invitation", &load(6, true, ""), source);
+        let invites = &mut site.ctl.invites;
+        let code = invites.create(1, api::SiteRules::default(), 0);
+        let code = code.unwrap().code;
+        let open = |ctl: &Controller| {
+            let stored = Invites::load(ctl.paths.invites());
+            assert_eq!(stored.list(), ctl.invites.list(), "on the disk as well");
+            ctl.invites.find_free(&code, 2).is_some()
+        };
+        invites.reserve(&code);
+        site.confirm_in_part();
+        // (As a rollback does.)
+        site.ctl.invites.release().unwrap();
+        assert!(open(&site.ctl), "it can be used again");
+        site.ctl.invites.reserve(&code);
+        site.confirm_in_part();
+        site.ctl.confirm(true).unwrap();
+        assert!(!site.ctl.invites.is_reserved(&code));
+        assert!(!open(&site.ctl), "it is used up");
     }
 
     /// A change made here while the newer network of a peer was on its way

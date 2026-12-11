@@ -517,6 +517,16 @@ impl Paths {
         write_config(&self.local(), &local)
     }
 
+    /// Puts the files back as they were [read](Self::read).
+    pub fn write_back(&self, (network, local): &(String, String)) -> Result<()> {
+        for (path, text) in [(self.network(), network), (self.local(), local)] {
+            if read_optional(&path)? != *text {
+                write_config(&path, text)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Copies the current files into the state directory as the confirmed
     /// version (used at startup and after confirming).
     pub fn save_copy(&self) -> Result<()> {

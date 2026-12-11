@@ -94,6 +94,12 @@ could crash the daemon (networks with very many sites).
   as where it came from. The start writes the rest now, with the
   signatures that came with it. An edit of the files by hand still counts,
   also one made while the daemon does not run.
+- Where the files of a change cannot be written when it is confirmed (the
+  disk is full, for example), an edit by hand of `network.toml` or
+  `local.toml` stays there for the next try, and is kept as `*.rejected`
+  when the change is rolled back: it was lost, while the log said that it
+  is kept. And the invitation of a site that joins can be used again after
+  that, as the log said: it was used up.
 
 ### The terminal UI
 
