@@ -92,6 +92,10 @@ pub const NAMED_FROM: u64 = 1_814_400_000;
 /// signature for those it missed: in stage 2 it refuses the network then
 /// (until it is reset and joins again).
 pub const HISTORY: usize = 256;
+/// What one change removed stays together, also where that is more than
+/// [`HISTORY`] (the sites of a network that others take are some 1000): up
+/// to this many.
+const HISTORY_MAX: usize = 1024;
 
 /// A part of the network that the same sites change (see the module doc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -838,7 +842,7 @@ impl Records {
         may_sign: impl Fn(&Record) -> bool,
     ) -> bool {
         let present: BTreeSet<Unit> = units(network).into_iter().collect();
-        let mut budget = present.len() + HISTORY;
+        let mut budget = present.len() + HISTORY_MAX;
         let server = |id: SiteId| network.site(id).is_some_and(|s| s.uplink.is_none());
         let mut changed = false;
         for record in received.iter() {
@@ -927,8 +931,8 @@ impl Records {
     }
 
     /// Keeps the records of the units of `network` and the history (the
-    /// tombstones and identity changes that hold for it, at most
-    /// [`HISTORY`], the newest).
+    /// tombstones and identity changes that hold for it, the newest
+    /// [`HISTORY`] with all of the same change).
     /// None is numbered after the revision of `network`.
     pub fn settle(&mut self, network: &Network) {
         let present: BTreeSet<Unit> = units(network).into_iter().collect();
@@ -954,7 +958,13 @@ impl Records {
         });
         if history.len() > HISTORY {
             history.sort();
-            for (_, unit) in &history[..history.len() - HISTORY] {
+            // All with the number of the oldest that stays: others take the
+            // change that removed them only with every one.
+            let (oldest, _) = history[history.len() - HISTORY];
+            let gone = history
+                .partition_point(|(seq, _)| *seq < oldest)
+                .max(history.len().saturating_sub(HISTORY_MAX));
+            for (_, unit) in &history[..gone] {
                 self.0.remove(unit);
             }
         }

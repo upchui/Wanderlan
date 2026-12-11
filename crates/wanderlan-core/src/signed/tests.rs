@@ -868,3 +868,64 @@ fn a_lost_change_goes_back_only_where_it_changed() {
     });
     assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
 }
+
+/// 300 sites removed at once: their tombstones stay together, so that
+/// every site takes the removal, and go together once newer ones came.
+#[test]
+fn many_sites_removed_at_once_keep_all_their_tombstones() {
+    let many = |from: u32, count: u32| -> Vec<SiteId> {
+        (from..from + count)
+            .map(|n| {
+                let mut bytes = [7; 32];
+                bytes[..4].copy_from_slice(&n.to_be_bytes());
+                SiteId::from_bytes(bytes)
+            })
+            .collect()
+    };
+    let gone = many(0, 300);
+    let mut old = network();
+    for (n, site) in (1..).zip(&gone) {
+        old.sites.push(Site {
+            id: *site,
+            uplink: Some(id(1)),
+            ..Site::new(&format!("s{n}"), Ipv4Addr::from_bits(0xac10_0000 + n))
+        });
+    }
+    let stored = signed(&network(), 10);
+    let mut new = network();
+    new.revision = 11;
+    let mut records = stored.clone();
+    for site in &gone {
+        records.insert(sign(&new, Unit::Site(*site), 11, 1));
+    }
+    records.settle(&new);
+    let takes = |received: &Records| check(&change(&old, &new, received, &stored, 2)).problems;
+    assert_eq!(takes(&records), [""; 0]);
+    // b passes it on.
+    let mut passed_on = stored.clone();
+    let may = |r: &Record| signed::may_sign(&new, id(2), r);
+    assert!(passed_on.take(&records, &new, &Names::default(), 11, may));
+    passed_on.settle(&new);
+    assert_eq!(takes(&passed_on), [""; 0]);
+    // So after a later removal, until there are as many newer ones.
+    let left = |later: u32| {
+        let mut network = new.clone();
+        network.revision = 11 + u64::from(later);
+        let mut records = records.clone();
+        for (seq, site) in (12..).zip(many(300, later)) {
+            records.insert(sign(&network, Unit::Site(site), seq, 1));
+        }
+        records.settle(&network);
+        let first = records.iter().filter(|r| r.seq == 11).count();
+        (first, records.len() - units(&network).len() - first)
+    };
+    assert_eq!(left(1), (300, 1));
+    assert_eq!(left(256), (0, 256));
+    // One change is no way to fill the history.
+    let mut flood = stored.clone();
+    for site in many(0, 1100) {
+        flood.insert(sign(&new, Unit::Site(site), 11, 1));
+    }
+    flood.settle(&new);
+    assert_eq!(flood.len(), units(&new).len() + HISTORY_MAX);
+}
