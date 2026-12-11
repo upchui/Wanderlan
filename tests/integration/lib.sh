@@ -23,11 +23,22 @@ pass() { printf '    \033[32mok\033[0m %s\n' "$*"; }
 fail() {
   printf '    \033[31mFAIL\033[0m %s\n' "$*"
   FAILURES=$((FAILURES + 1))
-  echo "$CASE: $*" >>"$RUN_DIR/failures"
+  # A line each.
+  printf '%s\n' "$CASE: ${*//$'\n'/ }" >>"$RUN_DIR/failures"
   # GitHub Actions annotations are visible without access to the job logs.
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
     printf '::error title=%s::%s\n' "${CASE//,/;}" "$(printf '%s' "$*" | tr '\n' ' ' | cut -c1-900)"
   fi
+}
+
+# A command that is not there is a failure too: a helper with a mistyped name
+# or one that was renamed. bash calls this in place of the command, in a
+# subshell. (Once per command and case: a wait tries it every second. To
+# stderr: it may be the output of the command that is read.)
+command_not_found_handle() {
+  local what="$1: command not found"
+  grep -qxF -- "$CASE: $what" "$RUN_DIR/failures" 2>/dev/null || fail "$what" >&2
+  return 127
 }
 
 # read_to_end: copies stdin to stdout and, where stdout is a pipe that its

@@ -42,11 +42,24 @@ if [ ! -f "${PREV_DEB:-}" ]; then
   exit 2
 fi
 
-failures=0
-failed=()
+# The failed checks, a line each: in a file, as one in a pipe or a subshell
+# counts too.
+failed=$(mktemp) || exit 1
+failures() { wc -l <"$failed"; }
 begin() { printf '\n== %s\n' "$*"; }
 pass() { echo "  ok    $*"; }
-fail() { echo "  FAIL  $*"; failures=$((failures + 1)); failed+=("$*"); }
+fail() {
+  echo "  FAIL  $*"
+  printf '%s\n' "${*//$'\n'/ }" >>"$failed"
+}
+# A command that is not there is a failure too: a helper with a mistyped name
+# or one that was renamed. bash calls this in place of the command, in a
+# subshell. (Once per command: a wait tries it every second. To stderr: it
+# may be the output of the command that is read.)
+command_not_found_handle() {
+  grep -qxF -- "$1: command not found" "$failed" || fail "$1: command not found" >&2
+  return 127
+}
 # On GitHub also as annotations, 25 lines each: the job log needs a login,
 # the annotations of a check run are public.
 annotate() { # annotate <title> <text> [error|notice]
@@ -226,13 +239,14 @@ journal_since() { # journal_since <host> <cursor>
 }
 
 cleanup() {
-  if [ "$failures" -gt 0 ]; then
-    annotate "failed checks" "$(printf '%s\n' "${failed[@]}")"
+  if [ -s "$failed" ]; then
+    annotate "failed checks" "$(cat "$failed")"
     for s in alpha beta; do
       echo "--- journal of $s"
       x "$s" "journalctl -u wanderland -b --no-pager -o short-monotonic | tail -n 60"
     done
   fi
+  rm -f "$failed"
   [ "${KEEP:-0}" = 1 ] || "${COMPOSE[@]}" down -v -t 1 >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -825,7 +839,7 @@ begin "A crash: the cleanup removes what is left, the restart builds it anew"
 dead=$(x alpha "wl-state --bpf")
 before=$(br0_index)
 cursor=$(journal_cursor alpha)
-failures_before=$failures
+failures_before=$(failures)
 # systemd's debug messages show what became of ExecStopPost.
 x alpha "systemd-analyze log-level debug"
 x alpha "systemctl kill -s KILL wanderland"
@@ -843,7 +857,7 @@ hooks=$(x alpha "journalctl -b --no-pager -o cat --after-cursor='$cursor' UNIT=w
 echo "  info  the hooks after the kill:"
 sed 's/^/          /' <<<"$hooks"
 annotate "hooks after the kill" "$hooks" notice
-if [ "$failures" -gt "$failures_before" ]; then
+if [ "$(failures)" -gt "$failures_before" ]; then
   report=$(
     echo "--- journal of alpha since the kill (all units, without debug messages)"
     x alpha "journalctl -b -p info --no-pager -o short-monotonic --after-cursor='$cursor' | grep -v 'modprobe: WARNING'"
@@ -904,9 +918,8 @@ x alpha "systemctl stop wanderland"
 nothing_left "alpha stopped too: nothing of wanderlan on alpha nor in the kernel" alpha
 
 echo
-if [ "$failures" -eq 0 ]; then
-  echo "systemd test: all checks passed"
-else
-  echo "systemd test: $failures checks FAILED"
+if [ -s "$failed" ]; then
+  echo "systemd test: $(failures) checks FAILED"
+  exit 1
 fi
-[ "$failures" -eq 0 ]
+echo "systemd test: all checks passed"

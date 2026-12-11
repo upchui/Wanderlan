@@ -7,10 +7,27 @@ set -uo pipefail
 IT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export IT_DIR
 # shellcheck source=lib.sh
-source "$IT_DIR/lib.sh"
+source "$IT_DIR/lib.sh" || exit 1
 
 rm -rf "$RUN_DIR"
 mkdir -p "$RUN_DIR"
+
+# The cases to run. Of one with a syntax error bash would run what is before
+# the error, and then go on with the next one.
+cases=()
+broken=
+for file in "$IT_DIR"/cases/*.sh; do
+  num=$(basename "$file" | cut -d- -f1)
+  if [ -n "${CASES:-}" ] && ! grep -qw "$num" <<<"$CASES"; then
+    continue
+  fi
+  bash -n "$file" || broken=1
+  cases+=("$file")
+done
+if [ -n "$broken" ]; then
+  echo "a case has a syntax error: nothing was run" >&2
+  exit 1
+fi
 
 cleanup() {
   if [ "${KEEP:-0}" != 1 ]; then
@@ -33,18 +50,15 @@ for svc in $SERVICES; do
   }
 done
 
-for file in "$IT_DIR"/cases/*.sh; do
-  num=$(basename "$file" | cut -d- -f1)
-  if [ -n "${CASES:-}" ] && ! grep -qw "$num" <<<"$CASES"; then
-    continue
-  fi
+for file in "${cases[@]}"; do
   # shellcheck source=/dev/null
   source "$file"
 done
 
 echo
-if ((FAILURES > 0)); then
-  printf '\033[31m%d check(s) failed:\033[0m\n' "$FAILURES"
+# (The file has those of a pipe or a subshell too, FAILURES does not.)
+if ((FAILURES > 0)) || [ -s "$RUN_DIR/failures" ]; then
+  printf '\033[31m%d check(s) failed:\033[0m\n' "$(wc -l <"$RUN_DIR/failures")"
   cat "$RUN_DIR/failures"
   dump_logs site1 site2 site3 site4 site5 natc1 natc2 v6s1 v6s2 v6c
   exit 1
