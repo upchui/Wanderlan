@@ -337,6 +337,7 @@ pub const SECTIONS: &[Section] = &[
             ("Up/Down", "a VLAN of the tunnel (those with traffic first)"),
             ("Enter", "that VLAN live: every port, its MACs, a graph"),
             ("Left/Right", "the previous / next peer"),
+            ("PgUp/PgDn", "scroll the facts about the peer"),
             ("VLAN: Up/Down", "the previous / next VLAN of this site"),
             ("z", "the graphs: the last 2 min, 10 min or 1 h"),
             ("VLAN: PgUp/PgDn", "scroll its ports (also the mouse wheel)"),

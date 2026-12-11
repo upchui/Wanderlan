@@ -190,7 +190,7 @@ impl App {
                 .min(max);
                 Some(Modal::Firewall { scroll })
             }
-            Modal::Peer { name, vlan } => self.on_peer_key(name, vlan, key, fx),
+            Modal::Peer { name, vlan, scroll } => self.on_peer_key(name, vlan, scroll, key, fx),
             Modal::Vlan { vid, back } => self.on_vlan_key(vid, back, key, fx),
             Modal::Site { name, scroll } => self.on_site_key(name, scroll, key),
             Modal::Review(review) => self.on_review_key(review, key, fx),
@@ -200,14 +200,25 @@ impl App {
     }
 
     /// Peer details: Left/Right the previous or next peer, Up/Down a VLAN
-    /// of its tunnel, Enter opens it.
+    /// of its tunnel, Enter opens it, PgUp/PgDn scroll its facts.
     fn on_peer_key(
         &mut self,
         name: String,
         vlan: Option<u16>,
+        scroll: u16,
         key: &KeyEvent,
         fx: &mut Vec<Effect>,
     ) -> Option<Modal> {
+        // Only where they do not fit, as drawn last.
+        let max = self.scrolls.peer_max.get();
+        let moved = match key.code {
+            KeyCode::PageUp => Some(scroll.min(max).saturating_sub(5)),
+            KeyCode::PageDown => Some(scroll.saturating_add(5).min(max)),
+            _ => None,
+        };
+        if let Some(scroll) = moved {
+            return Some(Modal::Peer { name, vlan, scroll });
+        }
         let peers: Vec<String> = self
             .status
             .as_ref()
@@ -231,28 +242,30 @@ impl App {
             return Some(Modal::Peer {
                 name,
                 vlan: vids.get(n).copied(),
+                scroll,
             });
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => None,
             KeyCode::Char('z') => {
                 self.next_range();
-                Some(Modal::Peer { name, vlan })
+                Some(Modal::Peer { name, vlan, scroll })
             }
             KeyCode::Char('t') => {
                 self.tune(name.clone(), fx);
-                Some(Modal::Peer { name, vlan })
+                Some(Modal::Peer { name, vlan, scroll })
             }
             KeyCode::Char('n') => {
                 self.toggle_tunnel_mode(&name, fx);
-                Some(Modal::Peer { name, vlan })
+                Some(Modal::Peer { name, vlan, scroll })
             }
-            KeyCode::Char('b') => self
-                .loss_budget_form(&name)
-                .or(Some(Modal::Peer { name, vlan })),
+            KeyCode::Char('b') => {
+                self.loss_budget_form(&name)
+                    .or(Some(Modal::Peer { name, vlan, scroll }))
+            }
             KeyCode::Char('l') => {
                 self.cycle_relay_queue(&name, fx);
-                Some(Modal::Peer { name, vlan })
+                Some(Modal::Peer { name, vlan, scroll })
             }
             KeyCode::Enter => match vids.get(at) {
                 Some(&vid) => {
@@ -263,7 +276,7 @@ impl App {
                         back: Some(name),
                     })
                 }
-                None => Some(Modal::Peer { name, vlan }),
+                None => Some(Modal::Peer { name, vlan, scroll }),
             },
             KeyCode::Left | KeyCode::Right => {
                 let here = peers.iter().position(|p| *p == name).unwrap_or_default();
@@ -276,11 +289,12 @@ impl App {
                     Some(other) if *other != name => Some(Modal::Peer {
                         name: other.clone(),
                         vlan: None,
+                        scroll: 0,
                     }),
-                    _ => Some(Modal::Peer { name, vlan }),
+                    _ => Some(Modal::Peer { name, vlan, scroll }),
                 }
             }
-            _ => Some(Modal::Peer { name, vlan }),
+            _ => Some(Modal::Peer { name, vlan, scroll }),
         }
     }
 
@@ -383,6 +397,7 @@ impl App {
                 return back.map(|name| Modal::Peer {
                     name,
                     vlan: Some(vid),
+                    scroll: 0,
                 });
             }
             KeyCode::Char('q') => return None,

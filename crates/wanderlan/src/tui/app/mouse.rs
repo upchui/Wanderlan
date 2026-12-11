@@ -255,7 +255,7 @@ impl App {
             }
             // A click on a VLAN chooses it, a second one opens it.
             ListId::PeerVlans => {
-                let Some(Modal::Peer { name, vlan }) = &mut self.modal else {
+                let Some(Modal::Peer { name, vlan, .. }) = &mut self.modal else {
                     return;
                 };
                 let vid = self

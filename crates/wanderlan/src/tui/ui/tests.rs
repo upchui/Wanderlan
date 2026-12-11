@@ -340,6 +340,29 @@ fn peer_details_refused() {
 }
 
 #[test]
+fn the_facts_of_the_peer_details_scroll_on_a_small_terminal() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.peers[0].sync_error = Some(format!("{}the end", "a long reason ".repeat(12)));
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    key(&mut app, KeyCode::Enter);
+    // What is wrong comes first, in full.
+    let top = render(&app);
+    assert!(
+        top.contains("│ Sync         a long") && top.contains("the end") && !top.contains("│ Sent"),
+        "{top}"
+    );
+    for _ in 0..10 {
+        key(&mut app, KeyCode::PageDown);
+    }
+    let end = render(&app);
+    assert!(!end.contains("│ Sync") && end.contains("│ Sent"), "{end}");
+    // From the last line, not from ten pages down.
+    key(&mut app, KeyCode::PageUp);
+    assert_ne!(render(&app), end);
+}
+
+#[test]
 fn peer_details_name_the_wireguard_port_of_an_encrypted_tunnel() {
     let mut app = connected();
     let mut status = fixtures::status();

@@ -17,7 +17,11 @@ impl App {
 
     /// Opens the details of a peer and reads its VLANs.
     fn open_peer(&mut self, name: String, fx: &mut Vec<Effect>) {
-        self.modal = Some(Modal::Peer { name, vlan: None });
+        self.modal = Some(Modal::Peer {
+            name,
+            vlan: None,
+            scroll: 0,
+        });
         self.request_vlan_traffic(fx);
     }
 

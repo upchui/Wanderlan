@@ -1943,7 +1943,9 @@ fn from_the_peer_details_to_one_vlan_and_back() {
     assert!(polled >= 1, "polled while the window is open");
     // Esc goes back to the peer, with the VLAN chosen.
     app.update(key(KeyCode::Esc));
-    assert!(matches!(&app.modal, Some(Modal::Peer { name, vlan: Some(10) }) if name == "office"));
+    assert!(
+        matches!(&app.modal, Some(Modal::Peer { name, vlan: Some(10), .. }) if name == "office")
+    );
     app.update(vlan_reply(&app, fixtures::vlan_traffic()));
     app.update(key(KeyCode::Down));
     // m in the VLAN window: the MAC table of this VLAN.

@@ -990,7 +990,7 @@ fn lane_table(
     out
 }
 
-pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: Rect) {
+pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, scroll: u16, area: Rect) {
     frame.render_widget(Clear, area);
     let Some(peer) = app
         .status
@@ -1004,12 +1004,9 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
         );
         return;
     };
-    let block = titled(format!(
-        " {} ({}) via {}   Left/Right: other peer  Esc: close ",
-        peer.name, peer.address, peer.port
-    ));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = titled("").inner(area);
+    // (Long lines: wrapped below their label.)
+    let width = usize::from(inner.width.saturating_sub(15));
 
     let config = match (&peer.refused, peer.revision, peer.in_sync) {
         (Some(_), _, _) => "change REFUSED".to_string(),
@@ -1028,27 +1025,31 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
                     .is_ok_and(|p| network.tunnel_limit(me, p.id).is_some())
             })
     });
-    let mut lines = vec![
-        Line::from(vec![
-            label("Tunnel"),
-            Span::styled(port_state(peer.port_state).to_string(), health_style(peer)),
-            Span::raw(format!(
-                "   {}   config {config}",
-                if peer.reachable {
-                    "reachable"
-                } else {
-                    "NOT reachable"
-                }
-            )),
-        ]),
-        rtt_line(peer),
-    ];
+    let mut lines = vec![Line::from(vec![
+        label("Tunnel"),
+        Span::styled(port_state(peer.port_state).to_string(), health_style(peer)),
+        Span::raw(format!(
+            "   {}   config {config}",
+            if peer.reachable {
+                "reachable"
+            } else {
+                "NOT reachable"
+            }
+        )),
+    ])];
+    // What is wrong comes first.
+    for (head, reason, style) in [
+        ("Down", &peer.down_reason, theme::warn()),
+        ("Refused", &peer.refused, theme::bad()),
+        ("Sync", &peer.sync_error, theme::bad()),
+    ] {
+        if let Some(reason) = reason {
+            lines.extend(labelled(head, reason, width, style));
+        }
+    }
+    lines.push(rtt_line(peer));
     lines.extend(probes_lines(app, peer));
-    lines.extend(ports_lines(
-        app,
-        peer,
-        usize::from(inner.width.saturating_sub(15)),
-    ));
+    lines.extend(ports_lines(app, peer, width));
     lines.extend([
         identity_line(peer, app.status.as_ref().map_or("", |s| s.version.as_str())),
         vxlan_line(peer),
@@ -1094,15 +1095,6 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             relayed(peer, false),
         ]),
     ]);
-    if let Some(reason) = &peer.down_reason {
-        lines.insert(
-            1,
-            Line::from(vec![
-                label("Down"),
-                Span::styled(reason.clone(), theme::warn()),
-            ]),
-        );
-    }
     if let Some(note) = peer.fragments_note() {
         let style = if peer.split_above.is_some() {
             theme::dim()
@@ -1128,8 +1120,6 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             Span::styled(shaper.text(), style),
         ]));
     }
-    // (Long lines: wrapped below their label.)
-    let width = usize::from(inner.width.saturating_sub(15));
     lines.extend(encryption_lines(app, peer, width));
     if let Some(pacer) = &peer.pacer {
         let style = if pacer.note.is_some() {
@@ -1155,25 +1145,43 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             Span::styled(format!("broadcasts dropped: {note}"), style),
         ]));
     }
-    if let Some(reason) = &peer.refused {
-        lines.push(Line::from(vec![
-            label("Refused"),
-            Span::styled(reason.clone(), theme::bad()),
-        ]));
-    }
-    if let Some(reason) = &peer.sync_error {
-        lines.push(Line::from(vec![
-            label("Sync"),
-            Span::styled(reason.clone(), theme::bad()),
-        ]));
-    }
-    // As many fact lines as there are, the graphs get the rest.
+    // As many fact lines as there are, the graphs get the rest; where the
+    // graphs keep too little, the facts scroll.
+    let total = lines.len();
     let [facts, graphs] = Layout::vertical([
-        Constraint::Length(u16::try_from(lines.len() + 1).unwrap_or(9)),
+        Constraint::Length(u16::try_from(total + 1).unwrap_or(9)),
         Constraint::Min(6),
     ])
     .areas(inner);
-    frame.render_widget(Paragraph::new(lines), facts);
+    let visible = usize::from(facts.height);
+    let max = u16::try_from(total.saturating_sub(visible)).unwrap_or(u16::MAX);
+    app.scrolls.peer_max.set(max);
+    let scroll = scroll.min(max);
+    let keys = if max > 0 {
+        "PgUp/PgDn: scroll"
+    } else {
+        "Left/Right: other peer"
+    };
+    frame.render_widget(
+        titled(format!(
+            " {} ({}) via {}   {keys}  Esc: close ",
+            peer.name, peer.address, peer.port
+        )),
+        area,
+    );
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), facts);
+    list::scrollbar(
+        frame,
+        Rect {
+            height: facts.height + 2,
+            ..area
+        },
+        1,
+        1,
+        total,
+        usize::from(scroll),
+        visible,
+    );
 
     let [graphs, vlans] =
         Layout::horizontal([Constraint::Min(30), Constraint::Length(28)]).areas(graphs);

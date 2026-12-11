@@ -369,6 +369,8 @@ pub enum Modal {
         name: String,
         /// The chosen VLAN of its list (`None`: the first row).
         vlan: Option<u16>,
+        /// First line of its facts shown.
+        scroll: u16,
     },
     /// The live traffic of one VLAN on every port of this site.
     Vlan {
@@ -590,6 +592,9 @@ pub struct Scrolls {
     pub help_max: std::cell::Cell<u16>,
     /// Largest scroll offset of the measurement window at its last size.
     pub measure_max: std::cell::Cell<u16>,
+    /// Largest scroll offset of the facts in the peer details at their last
+    /// size.
+    pub peer_max: std::cell::Cell<u16>,
     /// Largest scroll offset of the site details at their last size.
     pub site_max: std::cell::Cell<u16>,
     /// Largest scroll offset of the firewall window at its last size.

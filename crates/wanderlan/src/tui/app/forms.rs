@@ -31,7 +31,11 @@ impl App {
             return None;
         };
         let name = self.running.as_ref()?.network.as_ref()?.label(*site);
-        Some(Modal::Peer { name, vlan: None })
+        Some(Modal::Peer {
+            name,
+            vlan: None,
+            scroll: 0,
+        })
     }
 
     /// The form of the breakout of VLAN `selected.1` of site `selected.0`.
