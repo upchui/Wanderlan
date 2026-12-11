@@ -125,6 +125,13 @@ could crash the daemon (networks with very many sites).
   was busy, until systemd killed the daemon: the ports that devices had
   opened (UPnP) stayed open at the router in front.
 
+### Kernels
+
+- A kernel that refuses a program of wanderlan only for the learning of
+  the devices (their IP addresses and names in the MAC table) gets it
+  without that at once. A change at a trunk port with VLAN mappings was
+  rolled back for it. No kernel is known that does this.
+
 ## [1.3.4] - 2026-12-11
 
 A security fix for breakouts with `upnp = true`.

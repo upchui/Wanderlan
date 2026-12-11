@@ -2188,6 +2188,36 @@ async fn the_tunnels_go_in_place_without_the_measuring_the_kernel_refuses() {
 }
 
 #[tokio::test]
+async fn the_programs_go_in_place_without_the_learning_the_kernel_refuses() {
+    // In the same reconcile: at a trunk port with VLAN mappings (haus3) or
+    // without (heim), and on the tunnels. The rest of a program stays.
+    for site in ["heim", "haus3"] {
+        let mut d = desired(site);
+        d.learn_devices = true;
+        let net = fresh();
+        net.refuse_learning_programs();
+        run(&net, &d).await;
+        let tunnels = d.tunnels.iter().map(|t| t.name.as_str());
+        for name in ["ens19"].into_iter().chain(tunnels) {
+            let hook = net.hook(name, Direction::Ingress);
+            assert!(
+                hook.as_ref().is_none_or(|h| h.neigh.is_none()),
+                "{site} {name}: {hook:?}"
+            );
+            let maps = site == "haus3" && name == "ens19";
+            assert_eq!(
+                hook.is_some_and(|h| !h.vlan.is_empty()),
+                maps,
+                "{site} {name}"
+            );
+        }
+        let notes = crate::datapath::reduced_notes(&d, &Actual::observe(&net).await.unwrap());
+        assert_eq!(notes.len(), 1 + d.tunnels.len(), "{notes:?}");
+        assert!(run(&net, &d).await.is_empty(), "once");
+    }
+}
+
+#[tokio::test]
 async fn a_refused_program_of_a_tunnel_leaves_its_split_horizon() {
     // Its program also splits packets, limits the broadcasts and gives
     // VLAN 20 its class: refused, it goes in place with the split horizon

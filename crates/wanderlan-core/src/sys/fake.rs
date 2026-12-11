@@ -48,6 +48,8 @@ pub struct FakeState {
     pub refuse_breakout: BTreeSet<String>,
     /// The verifier refuses the programs with VLAN rules.
     pub refuse_vlan: bool,
+    /// The verifier refuses the programs that learn the devices.
+    pub refuse_neigh: bool,
     /// The verifier refuses the programs that split packets.
     pub refuse_frag: bool,
     /// The verifier refuses the programs that measure for the pacer.
@@ -311,6 +313,12 @@ impl FakeNet {
     /// rules (the others load).
     pub fn refuse_vlan_programs(&self) {
         self.lock().refuse_vlan = true;
+    }
+
+    /// Behaves like a kernel whose verifier refuses the programs that learn
+    /// the devices (the others load).
+    pub fn refuse_learning_programs(&self) {
+        self.lock().refuse_neigh = true;
     }
 
     /// Behaves like a kernel whose verifier refuses the programs that split
@@ -1321,6 +1329,7 @@ impl FakeState {
         let refused = (self.refuse_mss && spec.mss.is_some())
             || (self.refuse_split && !spec.split.is_empty())
             || (self.refuse_vlan && !spec.vlan.is_empty())
+            || (self.refuse_neigh && spec.neigh.is_some())
             || (self.refuse_frag && spec.frag.is_some())
             || refuse_breakout;
         if refused {
