@@ -23,7 +23,8 @@
 //!   another tunnel takes that tunnel unsplit.
 //! - The end: the entries of a flow stay [`LINGER`] after its end (late
 //!   segments), [`FAIL_LINGER`] after a split that failed before its
-//!   splicing (the reset of its socket goes out through them), then go
+//!   splicing (the reset of its socket goes out through them) or that was
+//!   reset on B ([`linger`]), then go
 //!   where no other split holds them and nobody wrote them anew; the end
 //!   goes to the log at debug, one line per split.
 //! - A peer that refuses [`TRIP_AFTER`] splits in a row (busy, policy, no
@@ -78,7 +79,8 @@ pub const CONNECT_WAIT: Duration = Duration::from_secs(10);
 const _: () = assert!(CONNECT_WAIT.as_secs() < super::splice::REPLY_WAIT.as_secs());
 /// How long the entries of a flow stay after the end of its split.
 pub const LINGER: Duration = Duration::from_secs(60);
-/// How long they stay after a split that failed before its splicing.
+/// How long they stay after a split that failed before its splicing, or
+/// that was reset at the server's side ([`linger`]).
 pub const FAIL_LINGER: Duration = Duration::from_secs(5);
 /// The refusals in a row after which a peer takes no new splits, and for
 /// how long.
@@ -907,7 +909,7 @@ impl Splitter {
             ctx.began.elapsed().as_secs_f64()
         );
         // The entries stay for late segments.
-        self.forget_after(&ctx, LINGER);
+        self.forget_after(&ctx, linger(ctx.side, &end.how));
     }
 
     /// A split that failed before its splicing (its socket reset before):
@@ -931,6 +933,18 @@ impl Splitter {
                 maps.remove_flow_if(&ctx.div.0, ctx.div.1, &ctx.inj.0, ctx.inj.1);
             }
         });
+    }
+}
+
+/// How long the entries of a split at `side` that ended `how` stay. On B
+/// only briefly after a reset: A may be starting anew, and a device that
+/// connects again from the same port then passes A unsplit, while the
+/// entries here would still take the server's answers into the relay,
+/// where no split waits for them.
+fn linger(side: Side, how: &How) -> Duration {
+    match (side, how) {
+        (Side::Server, How::Reset(..) | How::Dropped) => FAIL_LINGER,
+        _ => LINGER,
     }
 }
 
@@ -1094,6 +1108,19 @@ mod tests {
         assert_eq!(bytes(5), "5 bytes");
         assert_eq!(bytes(64 << 20), "64.0 MiB");
         assert_eq!(bytes(3 << 19), "1.5 MiB");
+    }
+
+    /// A device whose connection the other box's restart reset may connect
+    /// again from the same port unsplit: the server's side takes the
+    /// answers of the server no longer than the reset needs.
+    #[test]
+    fn the_entries_of_a_reset_split_go_early_at_the_servers_side() {
+        let reset = How::Reset("leg", libc::ECONNRESET);
+        for how in [&reset, &How::Dropped] {
+            assert_eq!(linger(Side::Server, how), FAIL_LINGER);
+            assert_eq!(linger(Side::Device, how), LINGER);
+        }
+        assert_eq!(linger(Side::Server, &How::Closed), LINGER);
     }
 
     /// Accepts that fail for lack of descriptors leave the connections in
