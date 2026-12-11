@@ -28,6 +28,17 @@ if [ -n "$broken" ]; then
   echo "a case has a syntax error: nothing was run" >&2
   exit 1
 fi
+# One that is not there would check nothing, and the run would pass.
+for num in ${CASES:-}; do
+  compgen -G "$IT_DIR/cases/$num-*.sh" >/dev/null || {
+    echo "there is no case $num: nothing was run" >&2
+    exit 1
+  }
+done
+if [ "${#cases[@]}" = 0 ]; then
+  echo "no case to run" >&2
+  exit 1
+fi
 
 cleanup() {
   if [ "${KEEP:-0}" != 1 ]; then
