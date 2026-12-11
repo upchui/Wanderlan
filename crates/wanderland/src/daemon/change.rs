@@ -8,6 +8,7 @@ use wanderlan_core::policy;
 use wanderlan_core::sync;
 
 use super::publish::too_long;
+use super::signing::some_of;
 use super::sync::Refusal;
 use super::*;
 
@@ -89,7 +90,10 @@ impl Outdated {
 fn rebase(base: &Network, change: &Config, now: &Network) -> Result<Config, String> {
     let m = merge3::merge3(base, &change.network, now);
     if !m.conflicts.is_empty() {
-        return Err(format!("both changed the same: {}", m.conflicts.join(", ")));
+        return Err(format!(
+            "both changed the same: {}",
+            some_of(&m.conflicts, ", ")
+        ));
     }
     // The sites that got another identity meanwhile: the trunks of the
     // tunnels to them follow (this site keeps its own, see `apply`).
@@ -2046,6 +2050,31 @@ mod tests {
         let other = load(6, true, "server = \"c\"\n").network;
         let err = rebase(&base, &change, &other).unwrap_err();
         assert!(err.contains("both changed the same"), "{err}");
+    }
+
+    /// Where both changed the same parts, the refusal names some of them,
+    /// in a line of the log, however many there are.
+    #[test]
+    fn a_refusal_for_parts_both_changed_names_only_some_of_them() {
+        let mut base = load(5, false, "");
+        for n in 1..=200u32 {
+            let address = Ipv4Addr::from_bits(0x0a01_0000 + n);
+            base.network
+                .sites
+                .push(Site::new(&format!("s{n}"), address));
+        }
+        let (mut change, mut now) = (base.clone(), base.network.clone());
+        now.revision = 6;
+        // Here and there each of the 200 sites got another address.
+        for n in 2..202u32 {
+            let i = n as usize;
+            change.network.sites[i].address = Ipv4Addr::from_bits(0x0a02_0000 + n).into();
+            now.sites[i].address = Ipv4Addr::from_bits(0x0a03_0000 + n).into();
+        }
+        let err = rebase(&base.network, &change, &now).unwrap_err();
+        assert!(err.starts_with("both changed the same: "), "{err}");
+        assert!(err.ends_with(" more"), "{err}");
+        assert!(err.len() < 1000, "{err}");
     }
 
     /// A change here does not give a site with encrypted tunnels a control

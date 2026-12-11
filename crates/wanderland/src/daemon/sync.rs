@@ -9,6 +9,7 @@ use wanderlan_core::policy;
 use wanderlan_core::signed::{self, Records, Takeback};
 use wanderlan_core::sync;
 
+use super::signing::some_of;
 use super::*;
 
 /// Wait time after a failed fetch before trying the same peer again, at most.
@@ -1283,7 +1284,7 @@ impl Controller {
                 "where both started from is not known here (any more)".to_string()
             }),
             merge3::Replace::Conflicts(what) => {
-                Err(format!("both changed the same: {}", what.join(", ")))
+                Err(format!("both changed the same: {}", some_of(&what, ", ")))
             }
             merge3::Replace::Merged(m) => {
                 // The change of this site (with what it took over from the
@@ -1420,7 +1421,7 @@ impl Controller {
                                 Some(&peer),
                                 format!(
                                     "Client \"{peer}\" changed an older state of the network; where it changed what was changed here meanwhile, this site's is kept: {}",
-                                    m.conflicts.join(", ")
+                                    some_of(&m.conflicts, ", ")
                                 ),
                             );
                         }
@@ -1554,13 +1555,13 @@ impl Controller {
                             lost = true;
                             text.push_str(&format!(
                                 "; where both changed the same, \"{peer}\"'s is kept: {}",
-                                m.conflicts.join(", ")
+                                some_of(&m.conflicts, ", ")
                             ));
                         }
                         if !m.kept_ours.is_empty() {
                             text.push_str(&format!(
                                 "; where both changed the same, this site's newer one is kept: {}",
-                                m.kept_ours.join(", ")
+                                some_of(&m.kept_ours, ", ")
                             ));
                         }
                         self.events.emit(Level::Warn, Some(&peer), text);
