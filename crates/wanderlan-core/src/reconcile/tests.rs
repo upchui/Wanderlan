@@ -2479,6 +2479,98 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
     assert_eq!(net.tc("eth0"), IfTc::default());
 }
 
+/// The key of buero's WireGuard device ([`encrypted`]).
+const BUERO: crate::sys::WgKey = [2; 32];
+
+/// heim, with its tunnel to the server buero encrypted.
+fn encrypted(network: &str) -> Desired {
+    let mut cfg = config_from(network, "heim");
+    cfg.network
+        .set_tunnel_encrypted("heim".into(), "buero".into(), true);
+    let mut runtime = Runtime {
+        wg_private: Some(WgSecret::from_bytes([1; 32])),
+        ..Runtime::default()
+    };
+    runtime.wg_keys.insert("buero".into(), BUERO);
+    runtime
+        .wg_psks
+        .insert("buero".into(), WgSecret::from_bytes([3; 32]));
+    derive(&cfg, &runtime)
+}
+
+/// A server whose packets come from another port than its own (a NAT in
+/// front of it): WireGuard sends there, and the reconcile leaves it so as
+/// long as the session lives, also where the kernel moves it with every
+/// packet. It sets the endpoint at once where that is wanted elsewhere,
+/// where this process did not set it yet, and where the session died.
+#[tokio::test]
+async fn a_peer_that_roams_stays_where_it_is_while_its_session_lives() {
+    use std::time::{Instant, SystemTime};
+    let own: SocketAddr = "10.8.0.2:51823".parse().unwrap();
+    let roamed: SocketAddr = "10.8.0.2:40001".parse().unwrap();
+    let net = fresh();
+    let d = encrypted(NETWORK);
+    let endpoint = || {
+        let devices = net.state().wireguard;
+        let (device, _) = devices.values().next().unwrap();
+        device.peer(&BUERO).unwrap().endpoint
+    };
+    run(&net, &d).await;
+    assert_eq!(endpoint(), Some(own));
+
+    // Under traffic every look finds it moved: nothing to do.
+    net.wg_roam(BUERO, Some(roamed));
+    assert!(run(&net, &d).await.is_empty());
+    assert_eq!(endpoint(), Some(roamed));
+    // Also with a wall clock that was set ahead of its handshakes since.
+    net.wg_roam(BUERO, None);
+    let long = 2 * WG_SESSION;
+    net.change_wg_peer(&BUERO, |p| p.handshake = Some(SystemTime::now() - long));
+    assert!(run(&net, &d).await.is_empty());
+    // Set long ago, the session renewed since.
+    net.change_wg_peer(&BUERO, |p| {
+        p.handshake = Some(SystemTime::now());
+        p.endpoint_set = Some((own, Instant::now().checked_sub(long).unwrap()));
+    });
+    assert!(run(&net, &d).await.is_empty());
+    assert_eq!(endpoint(), Some(roamed));
+
+    // Dead: back to where it is wanted, once.
+    net.change_wg_peer(&BUERO, |p| p.handshake = Some(SystemTime::now() - long));
+    let changes = run(&net, &d).await;
+    assert!(
+        matches!(changes.as_slice(), [Change::SetWgPeers { upsert, .. }] if upsert.len() == 1),
+        "{changes:#?}"
+    );
+    assert_eq!(endpoint(), Some(own));
+    assert!(run(&net, &d).await.is_empty());
+
+    // Another address in the configuration counts at once, in a live
+    // session too, and settles under traffic.
+    net.wg_roam(BUERO, Some(roamed));
+    assert!(run(&net, &d).await.is_empty());
+    let moved = encrypted(&NETWORK.replacen("10.8.0.2", "10.8.0.22", 1));
+    let changes = run(&net, &moved).await;
+    assert!(
+        changes
+            .iter()
+            .any(|c| matches!(c, Change::SetWgPeers { upsert, .. }
+                if upsert[0].set.endpoint == Some("10.8.0.22:51823".parse().unwrap()))),
+        "{changes:#?}"
+    );
+    assert!(run(&net, &moved).await.is_empty());
+
+    // A process that starts does not know where it was set to: once.
+    net.change_wg_peer(&BUERO, |p| p.endpoint_set = None);
+    assert_eq!(run(&net, &moved).await.len(), 1);
+    assert!(run(&net, &moved).await.is_empty());
+    // One without an endpoint gets it.
+    net.wg_roam(BUERO, None);
+    net.change_wg_peer(&BUERO, |p| p.endpoint = None);
+    assert_eq!(run(&net, &moved).await.len(), 1);
+    assert_eq!(endpoint(), Some("10.8.0.22:51823".parse().unwrap()));
+}
+
 /// heim with haus3 as its client behind NAT (`runtime`), and a box whose
 /// uplink eth0 is up, with an address.
 async fn server_with_client(runtime: &Runtime) -> (FakeNet, Desired) {

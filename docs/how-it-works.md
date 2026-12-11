@@ -53,8 +53,12 @@ once more before every start in case that could not run):
   address as allowed IP (/32). A server or a client has the address and WireGuard
   port of its server as endpoint (a client with a keepalive every 25 s),
   as do servers among each other; a server has none for its clients and
-  takes the address their packets come from. A peer whose probes say it
-  restarted is set anew at once (no wait for the next handshake). A device
+  takes the address their packets come from. WireGuard also follows a
+  server whose packets come from elsewhere (a NAT in front of it that
+  gives them another source port): the endpoint is left there while the
+  session lives, and set again at once where another one is wanted, or
+  once there was no handshake for three minutes. A peer whose probes say
+  it restarted is set anew at once (no wait for the next handshake). A device
   of the run before is taken over as it is, its sessions kept. A rule in
   the chain `pre` of the nftables table `ip wanderlan` drops UDP to the
   tunnel port + 2 that did not come in at the device or, with

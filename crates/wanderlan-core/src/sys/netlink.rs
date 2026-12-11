@@ -63,6 +63,8 @@ pub struct Netlink {
     pub(super) genl: std::sync::Arc<tokio::sync::Mutex<Option<genetlink::GenetlinkHandle>>>,
     /// Why this kernel runs no WireGuard device, once that turned out.
     pub(super) wg_missing: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Where the WireGuard peers were set to send to.
+    pub(super) wg_endpoints: std::sync::Arc<std::sync::Mutex<super::netlink_wg::SetEndpoints>>,
 }
 
 impl Netlink {
@@ -82,6 +84,7 @@ impl Netlink {
             fq_missing: std::sync::Arc::default(),
             genl: std::sync::Arc::default(),
             wg_missing: std::sync::Arc::default(),
+            wg_endpoints: std::sync::Arc::default(),
         })
     }
 

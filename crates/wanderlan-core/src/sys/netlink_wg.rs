@@ -11,9 +11,10 @@
 //! (and their `Debug` would show them), so no message is; the private key
 //! the kernel gives back is not kept.
 
-use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, SystemTime};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use genetlink::GenetlinkHandle;
@@ -56,6 +57,41 @@ const EADDRNOTAVAIL: i32 = 99;
 /// `wireguard`), or the interface is no WireGuard device.
 const EOPNOTSUPP: i32 = 95;
 
+/// Where the peers of the devices were set to send to, and when, by the
+/// device (index) and the key of the peer
+/// ([`WgPeerState::endpoint_set`]).
+pub(super) type SetEndpoints = BTreeMap<(u32, WgKey), (SocketAddr, Instant)>;
+
+/// The peers `upsert` of the device `index` were set at `at`, those of
+/// `remove` removed before.
+fn note_endpoints(
+    set: &mut SetEndpoints,
+    index: u32,
+    upsert: &[WgPeerSet],
+    remove: &[WgKey],
+    at: Instant,
+) {
+    for key in remove {
+        set.remove(&(index, *key));
+    }
+    for peer in upsert {
+        match peer.endpoint {
+            Some(endpoint) => set.insert((index, peer.public_key), (endpoint, at)),
+            None => set.remove(&(index, peer.public_key)),
+        };
+    }
+}
+
+/// Tells the peers of `device` (the device `index` as the kernel has it)
+/// where they were set to send to; what is known of peers it does not have
+/// goes.
+fn tell_endpoints(set: &mut SetEndpoints, index: u32, device: &mut WgDevice) {
+    set.retain(|(i, key), _| *i != index || device.peer(key).is_some());
+    for peer in &mut device.peers {
+        peer.endpoint_set = set.get(&(index, peer.public_key)).copied();
+    }
+}
+
 /// What the kernel answered (`-errno`) to an rtnetlink request.
 fn code(e: &rtnetlink::Error) -> Option<i32> {
     match e {
@@ -79,6 +115,7 @@ fn parse_peer(peer: WireguardPeer) -> Option<WgPeerState> {
         public_key: [0; 32],
         psk: WgSecret::from_bytes([0; 32]),
         endpoint: None,
+        endpoint_set: None,
         keepalive: 0,
         allowed: Vec::new(),
         handshake: None,
@@ -209,6 +246,13 @@ fn inner_route(msg: &RouteMessage, index: u32) -> Option<Ipv4Addr> {
 }
 
 impl Netlink {
+    /// Where the WireGuard peers were set to send to.
+    fn endpoints_set(&self) -> MutexGuard<'_, SetEndpoints> {
+        self.wg_endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The generic netlink connection, opened at its first use.
     pub(super) async fn genl(&self) -> SysResult<GenetlinkHandle> {
         let mut slot = self.genl.lock().await;
@@ -312,6 +356,7 @@ impl Netlink {
         let (addresses, routes) = self.inner_state(index).await?;
         device.addresses = addresses;
         device.routes = routes;
+        tell_endpoints(&mut self.endpoints_set(), index, &mut device);
         Ok(Some(device))
     }
 
@@ -390,6 +435,8 @@ impl Netlink {
             .map(remove_message)
             .chain(upsert.iter().map(peer_message))
             .collect();
+        // (Before: a packet of the peer right after may move it already.)
+        let at = Instant::now();
         for block in peers.chunks(PEERS_PER_MESSAGE) {
             let msg = WireguardMessage {
                 cmd: WireguardCmd::SetDevice,
@@ -406,6 +453,7 @@ impl Netlink {
             )
             .await?;
         }
+        note_endpoints(&mut self.endpoints_set(), index, upsert, remove, at);
         Ok(())
     }
 
@@ -574,6 +622,49 @@ mod tests {
         )));
     }
 
+    /// A peer tells where it was set to send to last, until it is set
+    /// without an endpoint or it is gone.
+    #[test]
+    fn a_peer_tells_where_it_was_set_to_send_to() {
+        let at = Instant::now();
+        let set = |key: u8, endpoint: Option<&str>| WgPeerSet {
+            public_key: [key; 32],
+            psk: WgSecret::from_bytes([7; 32]),
+            endpoint: endpoint.map(|e| e.parse().unwrap()),
+            keepalive: 25,
+            inner: "240.0.0.1".parse().unwrap(),
+        };
+        let mut known = SetEndpoints::new();
+        let mut device = WgDevice::default();
+        merge(
+            &mut device,
+            vec![WireguardAttribute::Peers(vec![peer(1, &[]), peer(2, &[])])],
+        );
+        let mut told = |known: &mut SetEndpoints, index| {
+            tell_endpoints(known, index, &mut device);
+            let of = |key: u8| device.peer(&[key; 32]).unwrap().endpoint_set;
+            [of(1), of(2)].map(|e| e.map(|(e, _)| e.to_string()))
+        };
+        let (one, two) = ("192.0.2.1:51823", "[2001:db8::2]:51823");
+        note_endpoints(
+            &mut known,
+            4,
+            &[set(1, Some(one)), set(2, Some(two)), set(3, Some(one))],
+            &[],
+            at,
+        );
+        assert_eq!(told(&mut known, 4), [Some(one.into()), Some(two.into())]);
+        assert_eq!(known.len(), 2, "the device has no third one");
+        assert_eq!(told(&mut known, 5), [None, None], "another device");
+        // Removed and set in one go (a peer that started again), and set
+        // without an endpoint.
+        note_endpoints(&mut known, 4, &[set(1, Some(two))], &[[1; 32]], at);
+        note_endpoints(&mut known, 4, &[set(2, None)], &[], at);
+        assert_eq!(told(&mut known, 4), [Some(two.into()), None]);
+        note_endpoints(&mut known, 4, &[], &[[1; 32]], at);
+        assert!(known.is_empty());
+    }
+
     mod in_kernel {
         use super::super::*;
         use crate::sys::{LinkUpdate, NetOps as _};
@@ -641,6 +732,7 @@ mod tests {
                 let peer = device.peer(&set.public_key).unwrap();
                 assert_eq!(peer.psk, set.psk);
                 assert_eq!(peer.endpoint, set.endpoint);
+                assert_eq!(peer.endpoint_set.map(|(e, _)| e), set.endpoint);
                 assert_eq!(peer.keepalive, 25);
                 assert_eq!(peer.allowed, vec![(IpAddr::V4(other), 32)]);
                 assert!(device.addresses.contains(&me), "{:?}", device.addresses);

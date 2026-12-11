@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use crate::api::BpfWay;
 use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name};
@@ -36,6 +37,10 @@ mod shape;
 
 /// Maximum number of observe/plan/apply rounds before giving up.
 pub const MAX_ROUNDS: usize = 8;
+/// How long a WireGuard session lives at most: a peer in use renews it
+/// before (the clients and servers here all have a keepalive, or their peer
+/// has).
+const WG_SESSION: Duration = Duration::from_secs(180);
 
 /// A snapshot of the parts of the system wanderlan looks at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1830,7 +1835,28 @@ fn peer_holds(have: &WgPeerState, want: &WgPeerSet) -> bool {
     have.psk == want.psk
         && have.keepalive == want.keepalive
         && have.allowed == [(IpAddr::V4(want.inner), 32)]
-        && want.endpoint.is_none_or(|e| have.endpoint == Some(e))
+        && want.endpoint.is_none_or(|e| endpoint_holds(have, e))
+}
+
+/// The peer `have` sends to `want`, or was set to and sends where its
+/// packets come from since: WireGuard follows a peer whose packets come
+/// from elsewhere (a NAT in front of it that gives them another source
+/// port); set back, it would follow the next one again. Only while the
+/// session lives ([`WG_SESSION`]: a handshake since, or it was set since
+/// and moved all the same); of a dead one no packet comes from there any
+/// more. A wanted endpoint that is another one than it was set to never
+/// holds.
+fn endpoint_holds(have: &WgPeerState, want: SocketAddr) -> bool {
+    if have.endpoint == Some(want) {
+        return true;
+    }
+    let Some((set, at)) = have.endpoint_set.filter(|_| have.endpoint.is_some()) else {
+        return false;
+    };
+    // (The kernel's wall clock: one stepped back puts the handshake ahead,
+    // which counts as just now.)
+    let handshake = have.handshake.map(|t| t.elapsed().unwrap_or_default());
+    set == want && (at.elapsed() < WG_SESSION || handshake.is_some_and(|age| age < WG_SESSION))
 }
 
 struct PortWanted<'a> {

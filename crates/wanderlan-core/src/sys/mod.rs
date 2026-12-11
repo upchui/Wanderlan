@@ -165,6 +165,10 @@ pub struct WgPeerState {
     /// Where it sends to: set, or learned from the authenticated packets
     /// of the peer.
     pub endpoint: Option<SocketAddr>,
+    /// Where this process set it to send to last, and when (`None`: not
+    /// yet, or the endpoint was left as it was). It sends elsewhere where
+    /// its packets come from there since.
+    pub endpoint_set: Option<(SocketAddr, std::time::Instant)>,
     /// The interval of its persistent keepalive in seconds (0: none).
     pub keepalive: u16,
     /// The inner addresses it takes and sends to (address, prefix length).

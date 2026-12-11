@@ -128,6 +128,9 @@ pub struct FakeState {
     /// The WireGuard devices by index (with their private keys, which the
     /// kernel would not show).
     pub wireguard: BTreeMap<u32, (super::WgDevice, Option<crate::identity::WgSecret>)>,
+    /// Where the packets of WireGuard peers come from, by their keys: a
+    /// peer sends there with the next packet, wherever it is set to.
+    pub wg_roams: BTreeMap<super::WgKey, std::net::SocketAddr>,
     /// The kernel has no WireGuard.
     pub no_wireguard: bool,
     /// A bridge asked for counters came without them.
@@ -270,6 +273,26 @@ impl FakeNet {
     /// Behaves like a kernel without per-VLAN counters per port.
     pub fn without_vlan_stats(&self) {
         self.lock().no_vlan_stats = true;
+    }
+
+    /// The packets of the WireGuard peer `key` come from `from` from now on
+    /// (`None`: it sends none any more).
+    pub fn wg_roam(&self, key: super::WgKey, from: Option<std::net::SocketAddr>) {
+        let mut s = self.lock();
+        match from {
+            Some(from) => s.wg_roams.insert(key, from),
+            None => s.wg_roams.remove(&key),
+        };
+    }
+
+    /// Changes the WireGuard peer `key` of every device with it.
+    pub fn change_wg_peer(&self, key: &super::WgKey, change: impl Fn(&mut super::WgPeerState)) {
+        let mut s = self.lock();
+        s.wireguard
+            .values_mut()
+            .flat_map(|(device, _)| &mut device.peers)
+            .filter(|p| p.public_key == *key)
+            .for_each(change);
     }
 
     /// Behaves like a kernel whose verifier refuses the programs that clamp
@@ -1092,7 +1115,18 @@ impl NetOps for FakeNet {
     }
 
     async fn wireguard(&self, index: u32) -> SysResult<Option<super::WgDevice>> {
-        Ok(self.lock().wireguard.get(&index).map(|(d, _)| d.clone()))
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        let Some((device, _)) = s.wireguard.get_mut(&index) else {
+            return Ok(None);
+        };
+        for peer in &mut device.peers {
+            if let Some(from) = s.wg_roams.get(&peer.public_key) {
+                peer.endpoint = Some(*from);
+                peer.handshake = Some(std::time::SystemTime::now());
+            }
+        }
+        Ok(Some(device.clone()))
     }
 
     async fn set_wireguard(
@@ -1145,6 +1179,7 @@ impl NetOps for FakeNet {
                         public_key: set.public_key,
                         psk: crate::identity::WgSecret::from_bytes([0; 32]),
                         endpoint: None,
+                        endpoint_set: None,
                         keepalive: 0,
                         allowed: Vec::new(),
                         handshake: None,
@@ -1159,6 +1194,7 @@ impl NetOps for FakeNet {
             if set.endpoint.is_some() {
                 peer.endpoint = set.endpoint;
             }
+            peer.endpoint_set = set.endpoint.map(|e| (e, std::time::Instant::now()));
             peer.keepalive = set.keepalive;
             peer.allowed = vec![(std::net::IpAddr::V4(set.inner), 32)];
         }
