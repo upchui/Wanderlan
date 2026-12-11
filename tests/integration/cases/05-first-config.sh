@@ -172,22 +172,32 @@ begin "First configuration: a later change that cannot be applied goes back to i
 
 # Without the encrypted tunnel its guard would go from nftables.
 x site1 "wanderlan export | grep -v '^encrypted_tunnels' >/tmp/plain.toml"
-taken_back() { # taken_back <how it ends>: site1 takes the change back
+# Another tunnel port of site1 moves the guard to the inner port of the new
+# one: the table is written also where nft does not read it. (Where nothing
+# in it is wanted any more, a table that cannot be read stays as it is: the
+# apply goes through, unless the daemon read it less than 5 s before.)
+x site1 "wanderlan export | sed '/^address = \"${ADDR[site1]}\"/a tunnel_port = 51832' >/tmp/moved.toml"
+check "the change moves the tunnel port of site1" x site1 "grep -c '^tunnel_port = 51832' /tmp/moved.toml | grep -qx 1"
+taken_back() { # taken_back <file> <how it ends>: site1 takes the change back
   local out
-  out=$(x site1 "wanderlan apply --network /tmp/plain.toml" 2>&1)
-  if grep -q "cannot apply the configuration: .*refused by the test; $1" <<<"$out"; then
-    pass "the change is refused: $1"
+  out=$(x site1 "wanderlan apply --network $1" 2>&1)
+  if grep -q "cannot apply the configuration: .*refused by the test; $2" <<<"$out"; then
+    pass "the change is refused: $2"
   else
     fail "unexpected output: $(tail -n 4 <<<"$out")"
   fi
 }
 nft_refuses site1
-taken_back "the previous state was restored"
+taken_back /tmp/plain.toml "the previous state was restored"
 nft_refuses site1 all
-taken_back "restoring the previous state failed too"
+# (After more than 5 s the daemon no longer takes the table from memory, as
+# it read it last: the restore needs it, and cannot read it either.)
+sleep 6
+taken_back /tmp/moved.toml "restoring the previous state failed too"
 nft_works site1
-check "site1 has its encrypted tunnel still" \
-  x site1 "wanderlan export | grep -q '^encrypted_tunnels' && ip link show type wireguard | grep -q wlg && [ \"\$(br-ports br0)\" = 'site3 trunk0' ]"
+check "site1 has its encrypted tunnel still, at its port" \
+  x site1 "wanderlan export | grep -q '^encrypted_tunnels' && ! wanderlan export | grep -q '^tunnel_port = 51832' \
+    && ip link show type wireguard | grep -q wlg && [ \"\$(br-ports br0)\" = 'site3 trunk0' ]"
 wait_eq 30 "site1 runs without an error" running jqs site1 .state
 
 begin "First configuration: a join that cannot be applied leaves nothing behind"
