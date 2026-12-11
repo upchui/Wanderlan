@@ -2,6 +2,22 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.12] - 2026-12-11
+
+Fixes for clients behind NAT.
+
+- A client behind NAT finds its server again within half a minute or so
+  where that moved its control port several times in a row and took the
+  last move back (it was not confirmed, or the server went down before it
+  was). Where the client had not got the configuration of the move before
+  that yet, it did not ask there, and its tunnel stayed down until the
+  server moved again.
+- A site that cannot fetch a newer configuration tries again after two
+  seconds, and less and less often only where that goes on. It waited 30:
+  a client whose server moved its control port at that moment, and also two
+  sites that learn each other's identity at the same time, whose tunnel
+  came up that much later.
+
 ## [1.3.11] - 2026-12-11
 
 A fix for the lanes of encrypted tunnels.
