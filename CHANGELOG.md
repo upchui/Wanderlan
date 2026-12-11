@@ -2,6 +2,27 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.7] - 2026-12-11
+
+Fixes for clients behind NAT.
+
+### Clients behind NAT
+
+- A client behind NAT finds its server again where that took back a change
+  of its control port (the change was not confirmed, or the server went
+  down before it was). The client had heard of the new port at once, and
+  asked there only: its tunnel stayed down until the server moved there
+  again or the client was started anew. While its server does not answer,
+  a client now also asks at the port of its own configuration.
+- A client that was off, or without internet, while its server moved its
+  control port finds it as well where the tunnels of the server need the
+  old port, so that nothing answers there any more, and where the server
+  was updated or started again meanwhile.
+- The encrypted tunnel of a client is up again a few seconds after its
+  server moved its control port or took that back, also where devices talk
+  through it all the while: what the server sent from its old port in the
+  last moment drew the client back there, for up to three minutes.
+
 ## [1.3.6] - 2026-12-11
 
 Hardenings from a security audit, and fixes.
@@ -44,23 +65,6 @@ Hardenings from a security audit, and fixes.
   Up by one, the site lost its lanes. Where a tunnel of the site had the
   new control port, the site also answers there at once after the move,
   and no longer only after up to ten seconds.
-
-### Clients behind NAT
-
-- A client behind NAT finds its server again where that took back a change
-  of its control port (the change was not confirmed, or the server went
-  down before it was). The client had heard of the new port at once, and
-  asked there only: its tunnel stayed down until the server moved there
-  again or the client was started anew. While its server does not answer,
-  a client now also asks at the port of its own configuration.
-- A client that was off, or without internet, while its server moved its
-  control port finds it as well where the tunnels of the server need the
-  old port, so that nothing answers there any more, and where the server
-  was updated or started again meanwhile.
-- The encrypted tunnel of a client is up again a few seconds after its
-  server moved its control port or took that back, also where devices talk
-  through it all the while: what the server sent from its old port in the
-  last moment drew the client back there, for up to three minutes.
 
 ### Sync and changes
 
