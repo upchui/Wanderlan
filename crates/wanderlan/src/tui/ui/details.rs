@@ -199,7 +199,10 @@ fn probes_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
         lines.push(Line::from(vec![
             label(""),
             Span::styled(
-                format!("{since}: check the route to it and {check} (log: 5, p)"),
+                format!(
+                    "{since}: check the route to it and {check} (log: {}, p)",
+                    View::Log.key()
+                ),
                 theme::warn(),
             ),
         ]));

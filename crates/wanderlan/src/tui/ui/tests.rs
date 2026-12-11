@@ -428,7 +428,7 @@ fn peer_details_name_the_wireguard_port_of_an_encrypted_tunnel() {
     let shop = render_size(&app, 130, 50);
     for line in [
         "│ Probes       to 10.8.0.16 UDP/TCP 51821 ",
-        "│              never answered: check the route to it and that this site lets UDP/TCP 51821 and UDP 51823 in (log: 5, p)",
+        "│              never answered: check the route to it and that this site lets UDP/TCP 51821 and UDP 51823 in (log: 7, p)",
         "│ Open ports   at hq, this site: UDP+TCP 51821 ✗  UDP 51823 … WireGuard ",
         "│              at shop: nothing (a client only sends) ",
     ] {

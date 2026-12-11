@@ -108,6 +108,8 @@ could crash the daemon (networks with very many sites).
   limit of it no longer stays in the draft, where it kept everything else
   from being applied. Those of a site whose box was reset and joined
   again go on with it.
+- The window of a neighbour that does not answer names the key of the log
+  (`7`): it named `5`, which is the NAT view.
 
 ### The log
 
