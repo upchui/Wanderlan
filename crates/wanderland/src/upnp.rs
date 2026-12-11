@@ -369,9 +369,9 @@ struct State {
     external: Option<Ipv4Addr>,
     upstream: String,
     front: Option<Front>,
-    /// When the router in front was last searched for and not found (or
-    /// did not answer).
-    no_front_since: Option<Instant>,
+    /// The uplink and the gateway there at which the router in front was
+    /// last searched for and not found (or did not answer), and when.
+    no_front: Option<((String, Ipv4Addr), Instant)>,
     /// The mappings asked for at the router in front.
     at_front: AtFront,
     /// Where that router is, its uplink and the gateway there: they are its
@@ -1311,17 +1311,19 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         s.at_front.clear();
         return;
     };
+    let here = (target.uplink.clone(), gateway);
     let (front, searched) = {
         let s = lock(state);
-        (s.front.clone(), s.no_front_since)
+        let searched = s.no_front.clone().filter(|(at, _)| *at == here);
+        (s.front.clone(), searched)
     };
     let lost = front.is_none();
     let front = match front {
         Some(f) => Some(f),
-        None if searched.is_some_and(|t| t.elapsed() < Duration::from_secs(240)) => None,
+        None if searched.is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(240)) => None,
         None => {
             let found = find_front(&target.uplink, gateway).await;
-            lock(state).no_front_since = found.is_none().then(Instant::now);
+            lock(state).no_front = found.is_none().then(|| (here.clone(), Instant::now()));
             found
         }
     };
@@ -1338,7 +1340,7 @@ async fn outward(target: &Target, state: &Mutex<State>) {
     let silent = |why: &str| {
         let mut s = lock(state);
         s.front = None;
-        s.no_front_since = Some(Instant::now());
+        s.no_front = Some((here.clone(), Instant::now()));
         s.external = Some(address);
         s.upstream = format!(
             "{address} of {} is private, and the router in front does not answer ({why}): the ports are open only up to it",
@@ -1984,7 +1986,7 @@ mod tests {
                 front: Some(front_at(router.port())),
                 at_front: BTreeMap::from([((Proto::Udp, 18080), (Instant::now(), address))]),
                 // (The new one is not searched for now.)
-                no_front_since: Some(Instant::now()),
+                no_front: gateway.map(|g| (("lo".into(), g), Instant::now())),
                 ..State::default()
             });
             outward(&target, &state).await;
@@ -2136,7 +2138,7 @@ mod tests {
             outward(&target, &state).await;
             assert!(lock(&state).front.is_none());
             lock(&state).table.mappings.clear();
-            lock(&state).no_front_since = None;
+            lock(&state).no_front = None;
             // The same router is found again, or another one.
             let (port, asked, _) = router_at(gateway, all).await;
             *lock(&there) = Some((gateway, port));
@@ -2147,6 +2149,30 @@ mod tests {
             assert_eq!(*lock(&asked), expected[..if closes { 2 } else { 1 }]);
             assert!(lock(&state).at_front.is_empty());
         }
+    }
+
+    /// Where the box has a router in front that offers no UPnP, it is not
+    /// searched for again for a while; the one of another uplink, or
+    /// another gateway of the same, is at once.
+    #[tokio::test]
+    async fn the_router_at_another_uplink_is_searched_for_at_once() {
+        let searched = async |target: &Target, state: &Mutex<State>| {
+            let start = Instant::now();
+            outward(target, state).await;
+            // (Nobody answers: one waits for that.)
+            start.elapsed() > Duration::from_secs(1)
+        };
+        // (TEST-NET-1: nobody's.)
+        let gateway = |n| Ipv4Addr::new(192, 0, 2, n);
+        let (mut target, state) = behind(gateway(1), &[]);
+        lock(&state).no_front = Some((("lo".into(), gateway(1)), Instant::now()));
+        assert!(!searched(&target, &state).await);
+        target.gateway = Some(gateway(2));
+        assert!(searched(&target, &state).await);
+        assert!(!searched(&target, &state).await);
+        // (As one found none at another uplink.)
+        lock(&state).no_front.as_mut().unwrap().0.0 = "eth0".into();
+        assert!(searched(&target, &state).await);
     }
 
     #[tokio::test]
