@@ -41,6 +41,13 @@ made for. And fixes for what a rollback or a reset leaves.
   example), the rollback of a later edit of the files left it empty, and
   the site came up unconfigured after the next restart. It is restored now.
 
+### Sync and changes
+
+- Where the files cannot be written while a site takes over a newer
+  revision number, or claims its identity in the network, they stay as they
+  are. What was written of it passed for an edit by hand, with a warning at
+  each further try, and took the place of a real edit kept as `*.edited`.
+
 ## [1.3.7] - 2026-12-11
 
 Fixes for clients behind NAT.

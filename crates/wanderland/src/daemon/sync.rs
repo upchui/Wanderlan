@@ -800,8 +800,7 @@ impl Controller {
             return;
         };
         cfg.network.revision = revision;
-        self.keep_edits();
-        if let Err(e) = self.paths.write_confirmed(&cfg) {
+        if let Err(e) = self.write_revision(&cfg) {
             let message = format!("cannot write the configuration files: {e:#}");
             if self.last_repeated.as_deref() != Some(message.as_str()) {
                 warn!("{message}");

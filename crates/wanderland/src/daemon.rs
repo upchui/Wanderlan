@@ -2274,9 +2274,13 @@ impl Controller {
         if !wanderlan_core::sync::claim_own_id(&mut cfg.network, &mut cfg.local, id) {
             return;
         }
+        let files = self.paths.read();
         if let Err(e) = self.paths.write_files(&cfg) {
             self.events
                 .error(format!("cannot write the configuration files: {e:#}"));
+            if let Err(again) = self.files_as_before(files) {
+                debug!("{again:#}");
+            }
             return;
         }
         self.events.info(format!(

@@ -811,8 +811,7 @@ impl Controller {
         };
         let revision = config::next_revision(cfg.network.revision);
         cfg.network.revision = revision;
-        self.keep_edits();
-        if let Err(e) = self.paths.write_confirmed(&cfg) {
+        if let Err(e) = self.write_revision(&cfg) {
             warn!("cannot write the configuration files: {e:#}");
             return;
         }

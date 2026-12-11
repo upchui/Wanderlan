@@ -1218,17 +1218,9 @@ impl Controller {
             .note_taken(&cfg, &pending)
             .and_then(|()| self.paths.write_files(&cfg));
         if let Err(e) = written {
-            // /etc does not run ahead of what is in effect (written in part).
-            if let Some(previous) = &self.confirmed
-                && let Err(again) = self.paths.write_confirmed(previous)
-            {
-                self.events.error(format!("{again:#}"));
-            }
-            // An edit by hand stays there: the next try finds it, or the
-            // rollback, which keeps it aside.
-            if let Ok(files) = files
-                && let Err(again) = self.paths.write_back(&files)
-            {
+            // (The next try finds an edit by hand, or the rollback, which
+            // keeps it aside.)
+            if let Err(again) = self.files_as_before(files) {
                 self.events.error(format!("{again:#}"));
             }
             self.paths.clear_taken();
@@ -1325,6 +1317,34 @@ impl Controller {
         Ok(Confirmed {
             revision: cfg.network.revision,
         })
+    }
+
+    /// Where the files could not be written, or only in part: /etc does not
+    /// run ahead of what is in effect. An edit by hand stays in them: they
+    /// held `files`.
+    pub(super) fn files_as_before(&self, files: Result<(String, String)>) -> Result<()> {
+        let confirmed = match &self.confirmed {
+            Some(cfg) => self.paths.write_confirmed(cfg),
+            None => Ok(()),
+        };
+        let edit = files.and_then(|files| self.paths.write_back(&files));
+        confirmed.and(edit)
+    }
+
+    /// Writes `cfg`, the network in effect with another revision, as the
+    /// confirmed configuration. Where it cannot be written, the files are
+    /// what they were: what was written of it would pass for an edit by
+    /// hand with the next try, and be kept aside in the place of one.
+    pub(super) fn write_revision(&mut self, cfg: &Config) -> Result<()> {
+        self.keep_edits();
+        let files = self.paths.read();
+        let written = self.paths.write_confirmed(cfg);
+        if written.is_err()
+            && let Err(again) = self.files_as_before(files)
+        {
+            debug!("{again:#}");
+        }
+        written
     }
 
     /// Edits of the files not applied yet are kept aside before the daemon
@@ -1765,6 +1785,55 @@ mod tests {
         paths.set_marker().unwrap();
         site.ctl.startup();
         assert!(site.ctl.confirmed.is_some(), "{}", site.said());
+    }
+
+    /// The network in effect gets another revision or the identity of this
+    /// box, which cannot be written: the files stay what they were, an
+    /// edit by hand too, however often it is tried.
+    #[tokio::test]
+    async fn the_files_do_not_run_ahead_of_what_is_in_effect() {
+        type Write = fn(&mut Controller);
+        let adopt: Write = |c| c.adopt_revision(SiteId::provisional("b"), 9);
+        let count_on: Write = |c| c.count_on_for_records();
+        let claim: Write = |c| c.claim_identity();
+        // (Where the files that cannot be written are written first; the
+        // claim does not wait for the copy.)
+        let (etc, copy) = ("etc/.local.toml.tmp", "state/confirmed/.local.toml.tmp");
+        let cases = [
+            ("adopt", adopt, etc),
+            ("adopt", adopt, copy),
+            ("count-on", count_on, etc),
+            ("count-on", count_on, copy),
+            ("claim", claim, etc),
+        ];
+        for (name, write, in_the_way) in cases {
+            for edited in [false, true] {
+                let what = format!("{name} {in_the_way} {edited}");
+                let mut site = TestBox::new(name, &load(5, false, ""), ChangeSource::Local);
+                site.ctl.pending = None;
+                let paths = site.ctl.paths.clone();
+                if edited {
+                    let text = format!("# by hand\n{}", paths.read().unwrap().0);
+                    std::fs::write(paths.network(), text).unwrap();
+                }
+                let before = paths.read().unwrap();
+                std::fs::create_dir(site.dir.join(in_the_way)).unwrap();
+                for _ in 0..2 {
+                    write(&mut site.ctl);
+                }
+                let revision = site.ctl.confirmed.as_ref().unwrap().network.revision;
+                assert_eq!(revision, 5, "{what}");
+                assert_eq!(paths.read().unwrap(), before, "{what}");
+                let copied = paths.confirmed_network().unwrap().revision;
+                assert_eq!(copied, 5, "{what}");
+                let aside = std::fs::read_to_string(site.dir.join("etc/network.toml.edited"));
+                if edited && name != "claim" {
+                    assert_eq!(aside.unwrap(), before.0, "{what}");
+                } else {
+                    assert!(aside.is_err(), "{what}");
+                }
+            }
+        }
     }
 
     /// The breakout check learns that a site is not configured any more,
