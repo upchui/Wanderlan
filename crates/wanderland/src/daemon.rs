@@ -39,7 +39,7 @@ use wanderlan_core::desired::{self, Runtime};
 use wanderlan_core::identity::{Identity, Keyring, PeerIdentity, SiteId, WgSecret};
 use wanderlan_core::join::{JoinReply, JoinRequest};
 use wanderlan_core::loopguard::format_mac;
-use wanderlan_core::merge3::Ancestry;
+use wanderlan_core::merge3::{Ancestry, Known};
 use wanderlan_core::mtu::wire;
 use wanderlan_core::reconcile::{self, Change};
 use wanderlan_core::sync::Version;
@@ -76,7 +76,7 @@ use self::calibration::{KeptHere, TUNING_SILENT};
 use self::publish::ViewCache;
 use self::signing::{Incoming, Signing, with_records};
 use self::status::KernelView;
-use self::sync::SyncState;
+use self::sync::{Kept, SyncState};
 
 /// Delays of the extra flushes after a topology change. Sites apply a new
 /// configuration a few seconds apart; until all have switched, a bridge can
@@ -1866,11 +1866,22 @@ impl Controller {
             }
         }
         if let Some(cfg) = &cfg {
+            // The networks before it, from the history: a change made here
+            // is put together with one made elsewhere after a start too.
+            for network in self.revisions.networks(Known::KEEP) {
+                let fp = config::fingerprint(&network);
+                self.sync.known.remember(&fp, &network);
+            }
             // What the network in effect last was made from: the revisions
-            // its networks came about at (A, B, A) outlast a start.
-            self.sync.ancestry = saved.as_ref().map_or_else(Ancestry::default, |s| {
-                self.kept_ancestry(&config::fingerprint(s))
-            });
+            // its networks came about at (A, B, A) outlast a start, and that
+            // it holds a change others may not have.
+            if let Some(saved) = &saved {
+                let fp = config::fingerprint(saved);
+                let kept = self.kept_ancestry(&fp);
+                self.sync.ancestry = kept.ancestry;
+                self.sync.own_change = kept.own.then_some(fp);
+                self.sync.own_change_up = kept.unsent;
+            }
             self.files_lineage(saved.as_ref(), &cfg.network, edit);
         }
         self.confirmed = cfg.clone();
@@ -1954,9 +1965,11 @@ impl Controller {
         });
         if edit {
             self.follow_lineage_from(before, now, None);
+            self.sync.own_change_up = true;
         } else if before.as_deref() != Some(config::fingerprint(now).as_str()) {
             self.sync.ancestry = Ancestry::default();
             self.sync.own_change = None;
+            self.sync.own_change_up = false;
             self.sync.known.remember(&config::fingerprint(now), now);
         }
     }
@@ -1965,16 +1978,19 @@ impl Controller {
     /// directory, with its fingerprint, for the next start: without it the
     /// networks it names lose the revisions they came about at, and a
     /// network that came back to an earlier content (A, B, A) may be taken
-    /// for the earlier one.
+    /// for the earlier one. With it that it holds a change others (or the
+    /// uplink) may not have: else a newer network replaces it unseen.
     pub(super) fn keep_ancestry(&mut self) {
         let Some(cfg) = &self.confirmed else {
             return;
         };
-        let text = format!(
-            "{} {}\n",
-            config::fingerprint(&cfg.network),
-            self.sync.ancestry.render()
-        );
+        let fp = config::fingerprint(&cfg.network);
+        let text = Kept {
+            ancestry: self.sync.ancestry.clone(),
+            own: self.sync.own_change.as_ref() == Some(&fp),
+            unsent: self.sync.own_change_up || !self.sync.relayed.is_empty(),
+        }
+        .render(&fp);
         if self.sync.ancestry_kept.as_deref() == Some(text.as_str()) {
             return;
         }
@@ -1984,16 +2000,11 @@ impl Controller {
         }
     }
 
-    /// What the confirmed network with the fingerprint `fp` was made from,
-    /// as [`Self::keep_ancestry`] kept it (nothing known where it kept
-    /// another network's).
-    fn kept_ancestry(&self, fp: &str) -> Ancestry {
+    /// What [`Self::keep_ancestry`] kept of the confirmed network with the
+    /// fingerprint `fp` (nothing known where it kept another network's).
+    fn kept_ancestry(&self, fp: &str) -> Kept {
         let text = crate::files::read_optional(&self.paths.ancestry()).unwrap_or_default();
-        let mut words = text.split_whitespace();
-        if words.next() != Some(fp) {
-            return Ancestry::default();
-        }
-        Ancestry::parse(&words.collect::<Vec<_>>().join(" "))
+        Kept::parse(&text, fp)
     }
 
     /// The identity of this box: the one in the state directory, created
@@ -2388,7 +2399,7 @@ impl Controller {
         let old_uplink = self
             .config
             .as_ref()
-            .and_then(|c| c.self_site().and_then(|s| s.uplink));
+            .map(|c| c.self_site().and_then(|s| s.uplink));
         if let (Some(old), Some(new)) = (&self.config, &cfg)
             && let (Some(before), Some(now)) = (old.self_site(), new.self_site())
             && before.name != now.name
@@ -2448,12 +2459,13 @@ impl Controller {
             .peer_ports
             .retain(|peer, _| new_peers.contains_key(peer));
         self.retest_moved(&old_tunnel_ports);
-        // Another uplink is tested anew (a renamed one is the same).
+        // Another uplink is tested anew (a renamed one is the same; the one
+        // after a start or a reset is the first).
         let uplink = self
             .config
             .as_ref()
             .and_then(|c| c.self_site().and_then(|s| s.uplink));
-        if uplink != old_uplink {
+        if old_uplink.is_some_and(|old| old != uplink) {
             self.runtime.uplink_direct = false;
             // What was passed on to the old one is no longer in question.
             self.sync.relayed.clear();

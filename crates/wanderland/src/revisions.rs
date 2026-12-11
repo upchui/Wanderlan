@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use wanderlan_core::api::{ChangeEntry, ChangeKind, KeptRevision, RevisionDiff};
-use wanderlan_core::config::{Network, fingerprint, render_network, unified_diff};
+use wanderlan_core::config::{Network, fingerprint, parse_network, render_network, unified_diff};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::signed::{HEADER, Records};
 
@@ -157,6 +157,20 @@ impl Revisions {
         });
         self.prune();
         self.save()
+    }
+
+    /// The newest `count` networks kept, the oldest of them first (one
+    /// whose text does not read is left out).
+    pub fn networks(&self, count: usize) -> Vec<Network> {
+        let from = self.entries.len().saturating_sub(count);
+        self.entries
+            .iter()
+            .skip(from)
+            .filter_map(|e| {
+                let text = self.network_text(e.revision).ok()?;
+                parse_network(&text).ok()?.network
+            })
+            .collect()
     }
 
     /// The text of a kept revision, with its signatures.
@@ -335,6 +349,17 @@ mod tests {
         let text = kept.text(2).unwrap().network;
         assert_eq!(Records::parse(&text), signed);
         assert!(!kept.diff(2).unwrap().diff.contains("sig"));
+        // The networks themselves, the newest last.
+        let versions = |n: &[Network]| {
+            n.iter()
+                .map(|n| (n.revision, fingerprint(n)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            versions(&kept.networks(9)),
+            versions(&[network(1, 1300), second.clone()])
+        );
+        assert_eq!(versions(&kept.networks(1)), versions(&[second]));
         // Read back as written.
         assert_eq!(Revisions::load(&dir).list(), kept.list());
         // The last 100.

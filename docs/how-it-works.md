@@ -539,11 +539,12 @@ its own change merges both, part by part (each part is signed as a whole);
 where both changed the same (or one removed a site the other changed), the
 newer one's is kept (with the signatures: the newer signature), and the log
 names it. If nothing of the change made here is left then, or where both
-started is not known any more (e.g. after a restart), the newer network
+started is not known any more (e.g. many changes ago), the newer network
 applies and the change made here is kept in `network.toml.lost-<revision>`
 with a warning. A client sends its change to its server before it fetches a
-newer network, and a change made on an older view is put onto the current
-one.
+newer network (one the server does not take within 15 s is kept the same
+way if that network lacks it), and a change made on an older view is put
+onto the current one. A restart of the daemon changes none of this.
 
 `systemctl reload wanderland` (SIGHUP) takes the files as confirmed, without
 a countdown and rollback. A file edited by hand with the revision it had gets

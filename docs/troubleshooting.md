@@ -275,9 +275,9 @@
 * **A file `network.toml.lost-<revision>`** next to `network.toml`: this
   site and another server changed the network at the same time, and the two
   could not be put together (both changed the same, where both started was
-  not known any more, e.g. after a restart, or together they were not
-  valid); the log says why. The
-  file is the network as it was here: make the change again if it is still
+  not known any more, or together they were not valid), or the server of
+  this client did not take its change in time; the log says why. The file
+  is the network as it was here: make the change again if it is still
   needed, then delete the file.
 * **A change was rolled back**: confirm within the commit timeout (`c`,
   `wanderlan confirm`).

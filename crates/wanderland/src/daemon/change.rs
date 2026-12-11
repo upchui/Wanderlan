@@ -1373,9 +1373,9 @@ impl Controller {
                 {
                     let revision = self.confirmed.as_ref().map_or(0, |c| c.network.revision);
                     self.sync.ancestry = self.sync.ancestry.child(&pending.fingerprint, revision);
-                    self.keep_ancestry();
                     self.sync.own_change_up = true;
                     self.sync.pushed = None;
+                    self.keep_ancestry();
                 }
                 // A site that was there before only wanted to hang off this
                 // site after joining again here.

@@ -6,7 +6,7 @@
 use wanderlan_core::config::{Diagnostic, render_network};
 use wanderlan_core::merge3;
 use wanderlan_core::policy;
-use wanderlan_core::signed::{Records, Takeback};
+use wanderlan_core::signed::{self, Records, Takeback};
 use wanderlan_core::sync;
 
 use super::*;
@@ -174,7 +174,7 @@ pub(super) struct SyncState {
     pub(super) known: merge3::Known,
     /// What the confirmed network was made from.
     pub(super) ancestry: Ancestry,
-    /// The text of it last kept in the state directory.
+    /// The text of it (a [`Kept`]) last kept in the state directory.
     pub(super) ancestry_kept: Option<String>,
     /// The fingerprint of the confirmed network if it holds a change made
     /// here (or put together here) that others may not have.
@@ -235,6 +235,54 @@ impl SyncState {
             push_busy: BusyPush::default(),
             fetch_announced: None,
             same_content: BTreeMap::new(),
+        }
+    }
+}
+
+/// What the sync keeps of the confirmed network in the state directory, for
+/// the next start (see [`Controller::keep_ancestry`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Kept {
+    /// What it was made from.
+    pub(super) ancestry: Ancestry,
+    /// It holds a change made here that others may not have
+    /// ([`SyncState::own_change`]).
+    pub(super) own: bool,
+    /// It holds a change the uplink has not taken over yet
+    /// ([`SyncState::own_change_up`], [`SyncState::relayed`]).
+    pub(super) unsent: bool,
+}
+
+impl Kept {
+    const OWN: &str = "own";
+    const UNSENT: &str = "unsent";
+
+    /// The line for the network with the fingerprint `fp`: the words after
+    /// its ancestry are ones that [`Ancestry::parse`] leaves out.
+    pub(super) fn render(&self, fp: &str) -> String {
+        let ancestry = self.ancestry.render();
+        let words = [
+            (true, fp),
+            (!ancestry.is_empty(), ancestry.as_str()),
+            (self.own, Self::OWN),
+            (self.unsent, Self::UNSENT),
+        ];
+        let words: Vec<&str> = words.iter().filter(|w| w.0).map(|w| w.1).collect();
+        format!("{}\n", words.join(" "))
+    }
+
+    /// Reads it: nothing known where it was kept for another network than
+    /// the one with the fingerprint `fp`.
+    pub(super) fn parse(text: &str, fp: &str) -> Self {
+        let mut words = text.split_whitespace();
+        if words.next() != Some(fp) {
+            return Self::default();
+        }
+        let words: Vec<&str> = words.collect();
+        Self {
+            ancestry: Ancestry::parse(&words.join(" ")),
+            own: words.contains(&Self::OWN),
+            unsent: words.contains(&Self::UNSENT),
         }
     }
 }
@@ -339,6 +387,9 @@ impl Controller {
                         // The uplink has what this site passed on.
                         self.sync.relayed.clear();
                         self.sync.own_change_up = false;
+                        if unsent {
+                            self.keep_ancestry();
+                        }
                         self.signing.added.clear();
                         self.signing.changed.clear();
                         self.signing.before = Records::default();
@@ -356,13 +407,12 @@ impl Controller {
                 TunnelKind::Server => upstream.push((*name, theirs)),
                 // The uplink has the last word on what this site knows, after
                 // it got what this site changed (for a while: one that does
-                // not answer pushes does not hold the sync up).
+                // not answer probes or pushes does not hold the sync up).
                 TunnelKind::Uplink if theirs.revision > ours.revision => {
                     self.sync.diverged_since = None;
                     let since = *self.sync.push_first_since.get_or_insert(now);
                     let first = unsent
                         && self.peer_keys.contains_key(name)
-                        && probe.reachable
                         && now.duration_since(since) < RESYNC_AFTER;
                     if !first || self.sync.pushed.as_deref() == Some(ours.fingerprint.as_str()) {
                         // Taken over there a moment ago: what it announces
@@ -373,7 +423,8 @@ impl Controller {
                         if !self.pushing && !taken {
                             upstream.push((*name, theirs));
                         }
-                    } else {
+                    } else if probe.reachable {
+                        // (It may announce before it answers a probe.)
                         push = Some(*name);
                     }
                 }
@@ -1074,6 +1125,21 @@ impl Controller {
         }
     }
 
+    /// True if this site's change did not get to its uplink and `theirs`,
+    /// the uplink's network, lacks (a part of) it.
+    fn lacks_unsent(&self, theirs: &Network) -> bool {
+        let Some(ours) = &self.confirmed else {
+            return false;
+        };
+        let sent = self.sync.pushed.as_deref() == Some(config::fingerprint(&ours.network).as_str());
+        !sent
+            && self
+                .signing
+                .changed
+                .keys()
+                .any(|unit| signed::content(&ours.network, unit) != signed::content(theirs, unit))
+    }
+
     /// The change of this site that a newer network replaces: kept in a
     /// file next to `network.toml`, with a warning.
     fn keep_lost(&mut self, peer: &str, why: &str) {
@@ -1252,7 +1318,12 @@ impl Controller {
                 {
                     self.uplink_refused(&peer, &reason);
                 }
-                // What the uplink has now replaces what this site passed on.
+                // What the uplink has now replaces what this site passed on:
+                // what it did not get is kept aside.
+                let unsent = self.sync.own_change_up || !self.sync.relayed.is_empty();
+                if unsent && self.has_uplink() && self.lacks_unsent(&network) {
+                    self.keep_lost(&peer, &format!("\"{peer}\" did not take it in time"));
+                }
                 self.sync.relayed.clear();
                 self.sync.own_change_up = false;
                 self.sync.push_first_since = None;
@@ -1643,6 +1714,29 @@ fn trusted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a network was made from and that it holds an unsent change
+    /// outlast a start, with that network only.
+    #[test]
+    fn what_is_kept_of_the_sync_is_read_back() {
+        let (fp, other) = ("ab".repeat(32), "cd".repeat(32));
+        for (own, unsent) in [(false, false), (true, false), (true, true)] {
+            for ancestry in [Ancestry::default(), Ancestry::new(3).child(&other, 4)] {
+                let kept = Kept {
+                    ancestry,
+                    own,
+                    unsent,
+                };
+                let text = kept.render(&fp);
+                assert_eq!(Kept::parse(&text, &fp), kept, "{text}");
+                assert_eq!(Kept::parse(&text, &other), Kept::default());
+            }
+        }
+        // As an older version kept it.
+        let older = Kept::parse(&format!("{fp} @4 {other}:3\n"), &fp);
+        assert_eq!(older.ancestry, Ancestry::new(3).child(&other, 4));
+        assert!(!older.own && !older.unsent);
+    }
 
     #[test]
     fn a_network_fetched_trusting_must_give_the_site_the_identity_that_answered() {
