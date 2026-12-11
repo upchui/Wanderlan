@@ -138,7 +138,10 @@ box the gateway of that VLAN for it:
 * behind a router of its own (a private address on the uplink) it asks that
   router for the same ports by UPnP (again a few minutes after it
   restarted and lost them); where it offers none, the ports are open only
-  up to it, and the status says so.
+  up to it, and the status says so. That router is the gateway of the
+  uplink (the next hop of its default route), and nothing else: what
+  another device in that network answers, or a UPnP answer that leads to
+  another address, does not count.
 
 NAT-PMP takes the sender address of a request on trust (UDP, as RFC 6886
 and every NAT-PMP gateway do): a device of the VLAN can open a port to

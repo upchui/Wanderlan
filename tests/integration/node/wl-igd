@@ -1,0 +1,61 @@
+#!/usr/bin/perl
+# Routers with UPnP (Internet Gateway Devices), as little of one as the box
+# asks, one per <address> of this host: each answers a search (in this
+# order), has its description and its control URL at port 5000, and takes
+# every port. The log has what they got: "<address> GET <path>" and
+# "<address> <action> <protocol> <port> <client>".
+# Usage: wl-igd <external address> <log> <address>...
+use strict;
+use warnings;
+use IO::Handle;
+use IO::Socket::INET;
+use Socket qw(:DEFAULT IPPROTO_IP IP_ADD_MEMBERSHIP pack_ip_mreq);
+
+my ($external, $log, @addresses) = @ARGV;
+my $service = 'urn:schemas-upnp-org:service:WANIPConnection:1';
+$SIG{PIPE} = 'IGNORE';
+open(my $out, '>', $log) or die "$log: $!";
+$out->autoflush(1);
+my $http = IO::Socket::INET->new(LocalPort => 5000, Listen => 16, ReuseAddr => 1)
+  or die "HTTP: $!";
+my $ssdp = IO::Socket::INET->new(Proto => 'udp', LocalPort => 1900, ReuseAddr => 1)
+  or die "SSDP: $!";
+setsockopt($ssdp, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+  pack_ip_mreq(inet_aton('239.255.255.250'), inet_aton($addresses[0])))
+  or die "join: $!";
+
+# The child answers the searches.
+my $child = fork() // die "fork: $!";
+if ($child == 0) {
+  while (my $from = recv($ssdp, my $search, 2048, 0)) {
+    next unless $search =~ /^M-SEARCH/ && $search =~ /InternetGatewayDevice/;
+    for my $address (@addresses) {
+      my $socket = IO::Socket::INET->new(Proto => 'udp', LocalAddr => $address) or next;
+      send($socket, "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: http://$address:5000/igd.xml\r\n\r\n", 0, $from);
+    }
+  }
+  exit;
+}
+$SIG{TERM} = sub { kill 'TERM', $child; exit };
+
+while (my $peer = $http->accept) {
+  my ($text, $got, $length) = ('', '');
+  while (sysread($peer, $got, 4096)) {
+    $text .= $got;
+    my $end = index($text, "\r\n\r\n");
+    next if $end < 0;
+    ($length) = $text =~ /^content-length:\s*(\d+)/mi;
+    last if length($text) - $end - 4 >= ($length // 0);
+  }
+  my ($action) = $text =~ /^soapaction:\s*"[^"#]*#(\w+)"/mi;
+  my %arg = $text =~ /<New(\w+)>([^<]*)</g;
+  my ($what) = $text =~ /^(\S+ \S+)/;
+  $what = join ' ', grep { defined && length } $action, @arg{qw(Protocol ExternalPort InternalClient)}
+    if $action;
+  print $out $peer->sockhost // '?', ' ', $what // '-', "\n";
+  my $answer = $action
+    ? "<s:Envelope><s:Body><u:${action}Response><NewExternalIPAddress>$external</NewExternalIPAddress></u:${action}Response></s:Body></s:Envelope>"
+    : "<root><service><serviceType>$service</serviceType><controlURL>/ctl</controlURL></service></root>";
+  print $peer "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n$answer";
+  close $peer;
+}

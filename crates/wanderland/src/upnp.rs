@@ -23,14 +23,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use wanderlan_core::api::{UpnpDevice, UpnpStatus};
 use wanderlan_core::breakout::mac_text;
 use wanderlan_core::sys::{SysError, SysResult, netlink::Netlink};
-use wanderlan_core::upnp::{self, Context, PortMapping, Proto, Table, Via};
+use wanderlan_core::upnp::{self, Context, PortMapping, Proto, RouterUrl, Table, Via};
 
 use crate::daemon::Input;
 use crate::sockopt;
@@ -69,6 +69,9 @@ pub struct Target {
     pub uplink: String,
     /// Its IPv4 address.
     pub address: Option<Ipv4Addr>,
+    /// The next hop of its default route: the one host there that may be
+    /// the router in front.
+    pub gateway: Option<Ipv4Addr>,
     /// Ports of the box no device gets (those of its networks).
     pub reserved: BTreeSet<u16>,
     /// What its identity (UUID) is made of.
@@ -323,9 +326,18 @@ impl Drop for Tasks {
 #[derive(Debug, Clone)]
 struct Front {
     /// Its type.
-    service: String,
-    /// Its control URL.
-    control: String,
+    service: &'static str,
+    /// Its control URL, at the gateway of the uplink.
+    control: RouterUrl,
+    /// The uplink it was found at.
+    uplink: String,
+}
+
+impl Front {
+    /// The gateway it was found at.
+    fn gateway(&self) -> Ipv4Addr {
+        *self.control.at().ip()
+    }
 }
 
 /// A device with ports.
@@ -350,8 +362,6 @@ struct State {
     external: Option<Ipv4Addr>,
     upstream: String,
     front: Option<Front>,
-    /// The uplink the router in front was found at.
-    front_uplink: String,
     /// When the router in front was last searched for and not found (or
     /// did not answer).
     no_front_since: Option<Instant>,
@@ -1194,10 +1204,25 @@ async fn outward(target: &Target, state: &Mutex<State>) {
     // (no address, or a public one): its ports there go first.
     let old = {
         let mut s = lock(state);
+        // The uplink has another gateway now: that one is searched for, and
+        // the one before is asked nothing any more, not even to close the
+        // ports: its address may be anyone's now. (They end there without
+        // their renewal, as a rule within an hour.)
+        if s.front
+            .as_ref()
+            .is_some_and(|f| f.uplink == target.uplink && Some(f.gateway()) != target.gateway)
+        {
+            s.front = None;
+            s.at_front.clear();
+            s.refused.clear();
+        }
         let needed = target
             .address
             .is_some_and(|a| !wanderlan_core::breakout::is_public(IpAddr::V4(a)));
-        if s.front.is_some() && (!needed || s.front_uplink != target.uplink) {
+        if s.front
+            .as_ref()
+            .is_some_and(|f| !needed || f.uplink != target.uplink)
+        {
             s.front.take().map(|f| (f, std::mem::take(&mut s.at_front)))
         } else {
             None
@@ -1225,9 +1250,20 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         s.front = None;
         return;
     }
-    // Behind a router of its own: its UPnP, found once (and again every 5
-    // minutes while there is none, or it stopped answering; the time here is
-    // below that, as it counts from the end of the last try).
+    // Behind a router of its own, the gateway of the uplink: its UPnP, found
+    // once (and again every 5 minutes while there is none, or it stopped
+    // answering; the time here is below that, as it counts from the end of
+    // the last try).
+    let Some(gateway) = target.gateway else {
+        let mut s = lock(state);
+        s.external = Some(address);
+        s.upstream = format!(
+            "{address} of {0} is private, and {0} has no IPv4 gateway: the ports are open only in its network",
+            target.uplink
+        );
+        s.at_front.clear();
+        return;
+    };
     let (front, searched) = {
         let s = lock(state);
         (s.front.clone(), s.no_front_since)
@@ -1237,7 +1273,7 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         Some(f) => Some(f),
         None if searched.is_some_and(|t| t.elapsed() < Duration::from_secs(240)) => None,
         None => {
-            let found = find_front(&target.uplink).await;
+            let found = find_front(&target.uplink, gateway).await;
             lock(state).no_front_since = found.is_none().then(Instant::now);
             found
         }
@@ -1354,13 +1390,30 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         ),
     };
     s.front = Some(front);
-    s.front_uplink.clone_from(&target.uplink);
     s.at_front = done;
     s.refused = refused;
 }
 
-/// The UPnP gateway of the router in front, searched for at `uplink`.
-async fn find_front(uplink: &str) -> Option<Front> {
+/// The UPnP gateway of the router in front, searched for at `uplink`, whose
+/// gateway is `gateway`.
+async fn find_front(uplink: &str, gateway: Ipv4Addr) -> Option<Front> {
+    let to = SocketAddrV4::new(upnp::SSDP_GROUP, upnp::SSDP_PORT);
+    search_front(uplink, gateway, to, Duration::from_secs(3)).await
+}
+
+/// [`find_front`], asking `to` and waiting `wait` for the answers.
+///
+/// Any host on the LAN of the uplink hears the search and can answer it:
+/// only the answers of the gateway count, and these lead nowhere but to the
+/// gateway itself ([`RouterUrl`]). Else any of them could have the daemon
+/// connect to where it wants, to the services of the box itself too, and be
+/// taken for the router.
+async fn search_front(
+    uplink: &str,
+    gateway: Ipv4Addr,
+    to: SocketAddrV4,
+    wait: Duration,
+) -> Option<Front> {
     let socket = sockopt::bound_socket(false, 0, uplink, None).ok()?;
     sockopt::multicast_out(&socket, sockopt::ifindex(uplink)).ok()?;
     let socket = UdpSocket::from_std(std::net::UdpSocket::from(socket)).ok()?;
@@ -1369,15 +1422,18 @@ async fn find_front(uplink: &str) -> Option<Front> {
         upnp::SSDP_GROUP,
         upnp::SSDP_PORT
     );
-    let to = SocketAddrV4::new(upnp::SSDP_GROUP, upnp::SSDP_PORT);
     socket.send_to(search.as_bytes(), to).await.ok()?;
     let mut locations = Vec::new();
     let mut buf = vec![0u8; 2048];
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + wait;
     while let Some(left) = until.checked_duration_since(Instant::now()) {
         match tokio::time::timeout(left, socket.recv_from(&mut buf)).await {
+            Ok(Ok((_, from))) if from.ip() != IpAddr::V4(gateway) => {
+                debug!("UPnP: {from} answers at {uplink}, whose gateway is {gateway}: not taken");
+            }
             Ok(Ok((n, _))) => {
                 if let Some(l) = upnp::location_of(&String::from_utf8_lossy(&buf[..n]))
+                    .and_then(|l| RouterUrl::parse(&l, gateway))
                     && !locations.contains(&l)
                 {
                     locations.push(l);
@@ -1387,13 +1443,14 @@ async fn find_front(uplink: &str) -> Option<Front> {
         }
     }
     for location in locations {
-        let Ok((_, description)) = http(&location, "GET", &[], "").await else {
+        let Ok((_, description)) = http(uplink, &location, "GET", &[], "").await else {
             continue;
         };
-        if let Some((service, control)) = upnp::wan_service(&description) {
+        if let Some((service, control)) = upnp::wan_service(&description, &location) {
             return Some(Front {
                 service,
-                control: upnp::join_url(&location, &control),
+                control,
+                uplink: uplink.to_string(),
             });
         }
     }
@@ -1406,9 +1463,10 @@ async fn call_front(
     action: &str,
     args: &[(&str, String)],
 ) -> Result<String, String> {
-    let body = upnp::soap_request(&front.service, action, args);
+    let body = upnp::soap_request(front.service, action, args);
     let soap_action = format!("\"{}#{action}\"", front.service);
     let (status, answer) = http(
+        &front.uplink,
         &front.control,
         "POST",
         &[
@@ -1426,21 +1484,26 @@ async fn call_front(
     }
 }
 
-/// A small HTTP/1.1 request: status and body.
+/// A small HTTP/1.1 request out of `uplink`: status and body.
 async fn http(
-    url: &str,
+    uplink: &str,
+    url: &RouterUrl,
     method: &str,
     headers: &[(&str, &str)],
     body: &str,
 ) -> Result<(u16, String), String> {
-    let (host, port, path) = upnp::split_url(url).ok_or_else(|| format!("not a URL: {url}"))?;
-    let connect = TcpStream::connect((host.as_str(), port));
+    let (at, path) = (url.at(), url.path());
+    let connect = async {
+        let socket = TcpSocket::new_v4()?;
+        socket.bind_device(Some(uplink.as_bytes()))?;
+        socket.connect(at.into()).await
+    };
     let mut stream = tokio::time::timeout(Duration::from_secs(2), connect)
         .await
         .map_err(|_| "no answer".to_string())?
         .map_err(|e| e.to_string())?;
     let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHOST: {host}:{port}\r\nCONTENT-LENGTH: {}\r\nCONNECTION: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHOST: {at}\r\nCONTENT-LENGTH: {}\r\nCONNECTION: close\r\n",
         body.len()
     );
     for (name, value) in headers {
@@ -1524,6 +1587,7 @@ mod tests {
             mark: 0,
             uplink: "eth0".into(),
             address: None,
+            gateway: None,
             reserved: BTreeSet::new(),
             seed: String::new(),
             natpmp: false,
@@ -1608,7 +1672,7 @@ mod tests {
         // for one.
         let front = Arc::new(Mutex::new((BTreeSet::<String>::new(), 0)));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let control = format!("http://{}/ctl", listener.local_addr().unwrap());
+        let found = front_at(listener.local_addr().unwrap().port());
         let router = front.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -1642,7 +1706,9 @@ mod tests {
             }
         });
         let target = Target {
+            uplink: "lo".into(),
             address: Some(Ipv4Addr::new(192, 168, 1, 2)),
+            gateway: Some(ROUTER),
             ..target()
         };
         let mapping = |external| PortMapping {
@@ -1655,12 +1721,8 @@ mod tests {
             via: Via::Upnp,
         };
         let state = Mutex::new(State {
-            uplink: "eth0".into(),
-            front: Some(Front {
-                service: "urn:schemas-upnp-org:service:WANIPConnection:1".into(),
-                control,
-            }),
-            front_uplink: "eth0".into(),
+            uplink: "lo".into(),
+            front: Some(found),
             ..State::default()
         });
         lock(&state).table.mappings = vec![mapping(18080), mapping(18081)];
@@ -1677,6 +1739,164 @@ mod tests {
             *lock(&front),
             (["18080", "18081"].map(String::from).into(), 4)
         );
+    }
+
+    /// What the web server of a host was asked: the first line of every
+    /// request (empty: a connection without one).
+    type Asked = Arc<Mutex<Vec<String>>>;
+
+    /// A web server at `address`, at a port of its own: `page` is what it
+    /// serves at a path.
+    async fn web(
+        address: Ipv4Addr,
+        page: impl Fn(&str, SocketAddrV4) -> String + Send + 'static,
+    ) -> (SocketAddrV4, Asked) {
+        let listener = TcpListener::bind((address, 0)).await.unwrap();
+        let at = SocketAddrV4::new(address, listener.local_addr().unwrap().port());
+        let asked = Asked::default();
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0u8; 4096];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                let line = request.lines().next().unwrap_or_default();
+                lock(&log).push(line.to_string());
+                let path = line.split(' ').nth(1).unwrap_or_default();
+                let answer = format!("HTTP/1.1 200 OK\r\n\r\n{}", page(path, at));
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (at, asked)
+    }
+
+    /// The description of a gateway with one service.
+    fn description(service: &str, control: &str) -> String {
+        format!(
+            "<root><service><serviceType>{service}</serviceType><controlURL>{control}</controlURL></service></root>"
+        )
+    }
+
+    const ROUTER: Ipv4Addr = Ipv4Addr::LOCALHOST;
+    const OTHER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+    const IP1: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
+
+    /// The router in front at [`ROUTER`], the uplink `lo`, with its control
+    /// URL at `port`.
+    fn front_at(port: u16) -> Front {
+        Front {
+            service: IP1,
+            control: RouterUrl::parse(&format!("http://{ROUTER}:{port}/ctl"), ROUTER).unwrap(),
+            uplink: "lo".into(),
+        }
+    }
+
+    /// The search at the uplink `lo`, whose gateway is [`ROUTER`], where
+    /// these hosts answer, each with its LOCATION.
+    async fn searched(answers: &[(Ipv4Addr, String)]) -> Option<Front> {
+        let group = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(to) = group.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let answer = async {
+            let (_, from) = group.recv_from(&mut [0; 2048]).await.unwrap();
+            for (host, location) in answers {
+                let socket = UdpSocket::bind((*host, 0)).await.unwrap();
+                let text = format!("HTTP/1.1 200 OK\r\nLOCATION: {location}\r\nST: x\r\n\r\n");
+                socket.send_to(text.as_bytes(), from).await.unwrap();
+            }
+        };
+        let search = search_front("lo", ROUTER, to, Duration::from_secs(1));
+        tokio::join!(answer, search).1
+    }
+
+    #[tokio::test]
+    async fn only_the_gateway_of_the_uplink_is_the_router_in_front() {
+        let page = |path: &str, at: SocketAddrV4| match path {
+            "/elsewhere" => description(IP1, &format!("http://{OTHER}:{}/ctl", at.port())),
+            "/lines" => description(IP1, "/ctl HTTP/1.0\r\n\r\nX: y"),
+            "/space" => description(IP1, "/c tl"),
+            "/type" => description("urn:x:WANIPConnection:1\"\r\nX: y", "/ctl"),
+            "/absolute" => description(IP1, &format!("http://{at}/ctl")),
+            _ => description(IP1, "/ctl"),
+        };
+        let (router, asked) = web(ROUTER, page).await;
+        let (other, asked_other) = web(OTHER, page).await;
+        let was_asked = || std::mem::take(&mut *lock(&asked));
+        // Another host on the LAN of the uplink answers, for itself and
+        // for the router; the router names another host, itself by a name,
+        // and what does not belong into a request line. Nothing is
+        // connected to.
+        let refused = [
+            (OTHER, format!("http://{other}/igd")),
+            (OTHER, format!("http://{router}/igd")),
+            (ROUTER, format!("http://{other}/igd")),
+            (ROUTER, format!("http://{ROUTER}@{other}/igd")),
+            (ROUTER, format!("http://localhost:{}/igd", router.port())),
+            (ROUTER, format!("http://{router}/igd HTTP/1.0\rX: y")),
+            (ROUTER, format!("http://{router}/ig\u{1b}d")),
+        ];
+        let front = searched(&refused).await;
+        assert!(front.is_none(), "{front:?}");
+        assert_eq!(was_asked(), [""; 0]);
+        // A description of the router names a control URL on another host,
+        // or with what does not belong into a request, or a service that
+        // none has.
+        let paths = ["/elsewhere", "/lines", "/space", "/type"];
+        let front = searched(&paths.map(|p| (ROUTER, format!("http://{router}{p}")))).await;
+        assert!(front.is_none(), "{front:?}");
+        assert_eq!(was_asked(), paths.map(|p| format!("GET {p} HTTP/1.1")));
+        // The router is found among them, wherever it has its control URL.
+        for path in ["/igd", "/absolute"] {
+            let mut answers = refused.to_vec();
+            answers.push((ROUTER, format!("http://{router}/elsewhere")));
+            answers.push((ROUTER, format!("http://{router}{path}")));
+            let front = searched(&answers).await.unwrap();
+            assert_eq!(front.service, IP1);
+            assert_eq!(front.control.to_string(), format!("http://{router}/ctl"));
+            assert_eq!(front.gateway(), ROUTER);
+        }
+        assert_eq!(*lock(&asked_other), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_router_in_front_that_is_not_the_gateway_any_more_is_asked_nothing() {
+        let (router, asked) = web(ROUTER, |_, _| String::new()).await;
+        let address = Ipv4Addr::new(192, 168, 1, 2);
+        for (gateway, stays) in [(Some(OTHER), false), (None, false), (Some(ROUTER), true)] {
+            let target = Target {
+                uplink: "lo".into(),
+                address: Some(address),
+                gateway,
+                ..target()
+            };
+            let state = Mutex::new(State {
+                uplink: "lo".into(),
+                front: Some(front_at(router.port())),
+                at_front: BTreeMap::from([((Proto::Udp, 18080), (Instant::now(), address))]),
+                // (The new one is not searched for now.)
+                no_front_since: Some(Instant::now()),
+                ..State::default()
+            });
+            outward(&target, &state).await;
+            let s = lock(&state);
+            assert_eq!(s.front.is_some(), stays, "{gateway:?}");
+            assert!(s.at_front.is_empty(), "{gateway:?}");
+            assert_eq!(lock(&asked).is_empty(), !stays, "{gateway:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_router_in_front_is_reached_by_the_uplink_only() {
+        let (router, asked) = web(ROUTER, |_, _| String::new()).await;
+        let mut front = front_at(router.port());
+        let answer = call_front(&front, "GetExternalIPAddress", &[]).await;
+        assert_eq!(answer, Ok(String::new()));
+        // An uplink that is gone: the routes of the box lead there still.
+        front.uplink = "wl-gone0".into();
+        let answer = call_front(&front, "GetExternalIPAddress", &[]).await;
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(*lock(&asked), ["POST /ctl HTTP/1.1"]);
     }
 
     /// What a gateway without open ports answers to one request of

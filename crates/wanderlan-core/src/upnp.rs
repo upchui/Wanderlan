@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 
@@ -931,11 +931,72 @@ pub fn fault_of(call: &SoapCall, error: MapError) -> (u16, &'static str) {
 
 // ----- As a client of the router in front (double NAT) -----------------------
 
+/// The services that map the ports of a gateway.
+const WAN_SERVICES: [&str; 4] = [
+    "urn:schemas-upnp-org:service:WANIPConnection:1",
+    "urn:schemas-upnp-org:service:WANIPConnection:2",
+    "urn:schemas-upnp-org:service:WANPPPConnection:1",
+    "urn:schemas-upnp-org:service:WANPPPConnection:2",
+];
+
+/// A URL at the router in front of the box: `http` at the very address
+/// that is asked, never at another host, and a path that a request line
+/// can take as it is (visible ASCII: no line break starts another line, no
+/// space ends it). What the daemon connects to is always one of these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterUrl {
+    at: SocketAddrV4,
+    path: String,
+}
+
+impl RouterUrl {
+    /// `url`, if it is one at the address `router`.
+    pub fn parse(url: &str, router: Ipv4Addr) -> Option<Self> {
+        let (host, port, path) = split_url(url)?;
+        if host.parse() != Ok(router) {
+            return None;
+        }
+        Self::new(SocketAddrV4::new(router, port), path)
+    }
+
+    /// `url` in the description that is here: absolute, or relative.
+    pub fn join(&self, url: &str) -> Option<Self> {
+        if url.starts_with("http://") {
+            return Self::parse(url, *self.at.ip());
+        }
+        let slash = if url.starts_with('/') { "" } else { "/" };
+        Self::new(self.at, format!("{slash}{url}"))
+    }
+
+    fn new(at: SocketAddrV4, path: String) -> Option<Self> {
+        path.bytes()
+            .all(|b| b.is_ascii_graphic())
+            .then_some(Self { at, path })
+    }
+
+    /// The address and port of the router.
+    pub fn at(&self) -> SocketAddrV4 {
+        self.at
+    }
+
+    /// The path.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl std::fmt::Display for RouterUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "http://{}{}", self.at, self.path)
+    }
+}
+
 /// The WAN connection service of a gateway description (of the router in
-/// front of the box): its type and control URL; `WANIPConnection` first,
-/// else `WANPPPConnection`.
-pub fn wan_service(description: &str) -> Option<(String, String)> {
-    let mut found: Vec<(String, String)> = Vec::new();
+/// front of the box, found at `location`): its type, one of
+/// [`WAN_SERVICES`], and its control URL; `WANIPConnection` first, else
+/// `WANPPPConnection`.
+pub fn wan_service(description: &str, location: &RouterUrl) -> Option<(&'static str, RouterUrl)> {
+    let mut found: Vec<(&'static str, RouterUrl)> = Vec::new();
     let mut rest = description;
     while let Some(start) = rest.find("<service>") {
         let after = &rest[start + "<service>".len()..];
@@ -943,9 +1004,10 @@ pub fn wan_service(description: &str) -> Option<(String, String)> {
             break;
         };
         let block = &after[..end];
-        if let (Some(kind), Some(control)) =
-            (element(block, "serviceType"), element(block, "controlURL"))
-        {
+        let kind = element(block, "serviceType")
+            .and_then(|kind| WAN_SERVICES.into_iter().find(|s| *s == kind));
+        let control = element(block, "controlURL").and_then(|url| location.join(&url));
+        if let (Some(kind), Some(control)) = (kind, control) {
             found.push((kind, control));
         }
         rest = &after[end..];
@@ -976,7 +1038,7 @@ pub fn fault_code(xml: &str) -> Option<u16> {
 }
 
 /// `http://host:port/path` → host, port (80 without one), path.
-pub fn split_url(url: &str) -> Option<(String, u16, String)> {
+fn split_url(url: &str) -> Option<(String, u16, String)> {
     let rest = url.strip_prefix("http://")?;
     let (authority, path) = rest
         .split_once('/')
@@ -986,22 +1048,6 @@ pub fn split_url(url: &str) -> Option<(String, u16, String)> {
         None => (authority, 80),
     };
     Some((host.to_string(), port, path))
-}
-
-/// A URL of a description (maybe relative) against its location.
-pub fn join_url(location: &str, url: &str) -> String {
-    if url.starts_with("http://") {
-        return url.to_string();
-    }
-    let Some((host, port, _)) = split_url(location) else {
-        return url.to_string();
-    };
-    let path = if url.starts_with('/') {
-        url.to_string()
-    } else {
-        format!("/{url}")
-    };
-    format!("http://{host}:{port}{path}")
 }
 
 /// The location of a search answer.
@@ -1270,17 +1316,20 @@ mod tests {
     #[test]
     fn the_router_in_front_is_found() {
         let description = "<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/l3</controlURL></service></serviceList><deviceList><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType><controlURL>/ppp</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/igdupnp/control/WANIPConn1</controlURL></service></serviceList></device></deviceList></device></root>";
-        let (kind, control) = wan_service(description).unwrap();
+        let location = location_of(
+            "HTTP/1.1 200 OK\r\nLocation: http://192.168.178.1:49000/igddesc.xml\r\n\r\n",
+        );
+        let router = Ipv4Addr::new(192, 168, 178, 1);
+        let location = RouterUrl::parse(&location.unwrap(), router).unwrap();
+        assert_eq!(location.at(), SocketAddrV4::new(router, 49000));
+        assert_eq!(location.path(), "/igddesc.xml");
+        let (kind, control) = wan_service(description, &location).unwrap();
         assert_eq!(kind, "urn:schemas-upnp-org:service:WANIPConnection:1");
         assert_eq!(
-            join_url("http://192.168.178.1:49000/igddesc.xml", &control),
+            control.to_string(),
             "http://192.168.178.1:49000/igdupnp/control/WANIPConn1"
         );
-        assert_eq!(
-            split_url("http://192.168.178.1/x"),
-            Some(("192.168.178.1".to_string(), 80, "/x".to_string()))
-        );
-        let request = soap_request(&kind, "GetExternalIPAddress", &[]);
+        let request = soap_request(kind, "GetExternalIPAddress", &[]);
         assert!(request.contains(
             "<u:GetExternalIPAddress xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">"
         ));
@@ -1297,13 +1346,102 @@ mod tests {
             fault_code(&soap_fault(718, "ConflictInMappingEntry")),
             Some(718)
         );
-        assert_eq!(
-            location_of(
-                "HTTP/1.1 200 OK\r\nLocation: http://192.168.178.1:49000/igddesc.xml\r\n\r\n"
+    }
+
+    #[test]
+    fn a_url_of_the_router_in_front_leads_to_it_alone() {
+        let router = Ipv4Addr::new(192, 168, 1, 1);
+        let parse = |url: &str| RouterUrl::parse(url, router).map(|u| u.to_string());
+        for (url, is) in [
+            ("http://192.168.1.1/x", "http://192.168.1.1:80/x"),
+            ("http://192.168.1.1", "http://192.168.1.1:80/"),
+            (
+                "http://192.168.1.1:5000/a?b=c",
+                "http://192.168.1.1:5000/a?b=c",
+            ),
+        ] {
+            assert_eq!(parse(url).as_deref(), Some(is));
+        }
+        for url in [
+            "http://127.0.0.1:6379/x",
+            "http://192.168.1.2/x",
+            "http://192.168.1.1@192.168.1.2/x",
+            "http://192.168.1.2?@192.168.1.1/x",
+            "http://192.168.1.1.example/x",
+            "http://router/x",
+            "http://[::1]/x",
+            "https://192.168.1.1/x",
+            "http:// 192.168.1.1/x",
+            "http://192.168.1.1\r\nX: y/x",
+            "http://192.168.1.1/x y",
+            "http://192.168.1.1/x\ry",
+            "http://192.168.1.1/x\ny",
+            "http://192.168.1.1/x\0",
+            "http://192.168.1.1/x\u{1b}[2J",
+            "http://192.168.1.1/x\u{85}y",
+            "/x",
+            "",
+        ] {
+            assert_eq!(parse(url), None, "{url:?}");
+        }
+        // What a description names, from where it was.
+        let location = RouterUrl::parse("http://192.168.1.1:5000/d/rootDesc.xml", router).unwrap();
+        let join = |url: &str| location.join(url).map(|u| u.to_string());
+        for (url, is) in [
+            ("/ctl/IPConn", "http://192.168.1.1:5000/ctl/IPConn"),
+            ("ctl/IPConn", "http://192.168.1.1:5000/ctl/IPConn"),
+            ("http://192.168.1.1:1780/ctl", "http://192.168.1.1:1780/ctl"),
+            // (At the router, whatever it looks like.)
+            (
+                "//192.168.1.2/ctl",
+                "http://192.168.1.1:5000//192.168.1.2/ctl",
+            ),
+        ] {
+            assert_eq!(join(url).as_deref(), Some(is));
+        }
+        for url in [
+            "http://192.168.1.2:1780/ctl",
+            "http://localhost/ctl",
+            "/ctl HTTP/1.0\r\n\r\nX: y",
+            "ctl\nx",
+            "/c tl",
+        ] {
+            assert_eq!(join(url), None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn the_router_in_front_has_one_of_the_known_services() {
+        let router = Ipv4Addr::new(192, 168, 1, 1);
+        let location = RouterUrl::parse("http://192.168.1.1:5000/rootDesc.xml", router).unwrap();
+        let service = |kind: &str, control: &str| {
+            format!(
+                "<service><serviceType>{kind}</serviceType><controlURL>{control}</controlURL></service>"
             )
-            .as_deref(),
-            Some("http://192.168.178.1:49000/igddesc.xml")
-        );
+        };
+        let found = |text: &str| wan_service(text, &location).map(|(k, u)| (k, u.to_string()));
+        let at = "http://192.168.1.1:5000/ctl".to_string();
+        for kind in WAN_SERVICES {
+            assert_eq!(found(&service(kind, "/ctl")), Some((kind, at.clone())));
+            assert_eq!(
+                found(&service(kind, "http://192.168.1.1:5000/ctl")),
+                Some((kind, at.clone()))
+            );
+            assert_eq!(found(&service(kind, "http://192.168.1.2:5000/ctl")), None);
+        }
+        for kind in [
+            "urn:x:WANIPConnection:1",
+            "urn:schemas-upnp-org:service:WANIPConnection:1\r\nX: y",
+            "urn:schemas-upnp-org:service:WANIPConnection:1&quot; x=&quot;",
+            "urn:schemas-upnp-org:service:WANIPConnection:",
+            "urn:schemas-upnp-org:service:Layer3Forwarding:1",
+        ] {
+            assert_eq!(found(&service(kind, "/ctl")), None, "{kind:?}");
+        }
+        // One that leads elsewhere does not hide one that does not.
+        let [ip, _, ppp, _] = WAN_SERVICES;
+        let both = service(ip, "http://192.168.1.2/ctl") + &service(ppp, "/ctl");
+        assert_eq!(found(&both), Some((ppp, at)));
     }
 
     #[test]

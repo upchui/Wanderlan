@@ -267,6 +267,30 @@ check "Docker's DOCKER-USER still has the two rules of wanderlan, once each" \
   x site3 "[ \"\$(iptables -S DOCKER-USER | grep -c wanderlan)\" = 2 ]"
 x router "ip route del 5.11.0.10/32" || true
 
+begin "Local breakout: UPnP behind a router of its own"
+
+# The uplink has its private address only: the box asks the router in front
+# for the ports, the gateway of the uplink (10.100.11.254). Another host in
+# that network (10.100.11.66, at the same container) answers the search too,
+# and first: it is not asked for anything.
+lan=$(x router "ip -o -4 addr show | awk '/ 10\\.100\\.11\\./ {print \$2; exit}'")
+x router "ip addr add 10.100.11.66/24 dev $lan
+          (timeout 300 wl-igd 5.11.0.11 /tmp/igd.txt 10.100.11.66 10.100.11.254) >/tmp/igd.err 2>&1 &
+          sleep 1"
+check "UPnP on again" x site3 "wanderlan breakout site3 44 on --upnp on --confirm"
+wait_for 30 "site3 finds the router in front of it, which forwards the ports" \
+  x site3 "wanderlan upnp | grep -q 'behind the router in front (10.100.11.10 of $updev): it forwards the ports from 5.11.0.11'"
+check "c-site3 opens TCP 18092" \
+  x c-site3 "upnpc -m trunk0.44 -e test -a 10.44.0.3 8080 18092 TCP 2>&1 | grep -qi 'is redirected'"
+wait_for 30 "site3 asks the router in front for it" \
+  x router "grep -q '^10.100.11.254 AddPortMapping TCP 18092 10.100.11.10' /tmp/igd.txt"
+check "UPnP off" x site3 "wanderlan breakout site3 44 on --upnp off --confirm"
+wait_for 30 "the router in front closes TCP 18092" \
+  x router "grep -q '^10.100.11.254 DeletePortMapping TCP 18092' /tmp/igd.txt"
+said=$(x router "grep -vc '^10.100.11.254 ' /tmp/igd.txt")
+check "the other host that answered the search got no connection (${said:-?})" test "$said" = 0
+x router "pkill -x wl-igd; ip addr del 10.100.11.66/24 dev $lan" || true
+
 begin "Local breakout: the firewall of the server site decides for it too"
 
 # The gateway of VLAN 44 (c-site2) stands in for a pfSense: its rules come

@@ -4,6 +4,22 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.3.5] - 2026-12-11
 
+A security fix for breakouts with `upnp = true` behind a router of their
+own (a private IPv4 address on the uplink).
+
+- Any host in the network of the uplink could pass for the router in front
+  of the box, and so have the daemon, which runs as root, send what it
+  chose to any address and port the box reaches, also to services that
+  listen on 127.0.0.1 only. The daemon now takes the gateway of the uplink
+  for that router and no other host. It connects to the address of the
+  gateway only, out of the uplink, and refuses a UPnP answer that holds
+  what has no place in a request. Where the uplink gets another gateway,
+  the router there is searched for anew.
+- A router in front that answers UPnP from another address than the one
+  that is the gateway (some pairs of routers with a shared address) is no
+  longer asked for ports: `wanderlan breakout` then says that it offers no
+  UPnP, and the ports are open only up to it.
+
 ### The breakout and the port forwards
 
 - An uplink with a `"` in its name, or a `*` at the end of it, is not put

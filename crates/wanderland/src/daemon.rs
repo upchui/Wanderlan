@@ -4280,6 +4280,7 @@ impl Controller {
             .filter(|b| self.bridges.contains(&b.bridge))
             .filter_map(|b| {
                 let dev = b.upnp_uplink()?;
+                let uplink = self.runtime.uplinks.by_name.get(dev);
                 Some(crate::upnp::Target {
                     id: b.id,
                     vid: b.vid,
@@ -4287,12 +4288,13 @@ impl Controller {
                     mark: b.mark(),
                     uplink: dev.to_string(),
                     // A public one, where it has several.
-                    address: self.runtime.uplinks.by_name.get(dev).and_then(|u| {
+                    address: uplink.and_then(|u| {
                         u.v4.iter()
                             .copied()
                             .find(|a| wanderlan_core::breakout::is_public(std::net::IpAddr::V4(*a)))
                             .or_else(|| u.v4.first().copied())
                     }),
+                    gateway: uplink.and_then(|u| u.default4.flatten()),
                     reserved: reserved.clone(),
                     seed: format!("{site} {} {}", self.network, b.id),
                     natpmp: b.natpmp,
@@ -5811,6 +5813,7 @@ mod tests {
             mark: 0x5742_001e,
             uplink: "eth0".into(),
             address: None,
+            gateway: None,
             reserved: BTreeSet::new(),
             seed: "site net 30".into(),
             natpmp: true,
