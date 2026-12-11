@@ -129,8 +129,8 @@ pub struct Close {
     pub reply: oneshot::Sender<Option<Vec<PortMapping>>>,
 }
 
-/// The ports the gateways gave out, by router end: its uplink and the
-/// ports. A port of an uplink goes to one device only, whichever breakout
+/// The ports the gateways gave out, by router end: its uplink (none while
+/// it goes to another one) and the ports. A port of an uplink goes to one device only, whichever breakout
 /// it is in.
 type Claims = Arc<Mutex<BTreeMap<String, (String, BTreeSet<u16>)>>>;
 
@@ -206,6 +206,17 @@ async fn run(
     let mut running: BTreeMap<String, Running> = BTreeMap::new();
     loop {
         let list = targets.borrow_and_update().list.clone();
+        // Those that go to another uplink leave theirs at once, before one
+        // of them looks who has its ports at the new one ([`follow`]): two
+        // that swap theirs keep their ports.
+        for target in &list {
+            if let Some(r) = running.get(&target.router)
+                && r.config.borrow().uplink != target.uplink
+                && let Some((uplink, _)) = lock(&claims).get_mut(&target.router)
+            {
+                uplink.clear();
+            }
+        }
         let names: Vec<String> = running.keys().cloned().collect();
         for name in names {
             let same = list
@@ -2469,6 +2480,36 @@ mod tests {
         let ports = reported(&mut inputs, |p| !p.is_empty()).await;
         assert_eq!(ports.get("wlbo44"), Some(&vec![18080]));
         stop.send_replace(true);
+        task.await.unwrap();
+    }
+
+    /// Two breakouts whose devices opened the same port swap their uplinks:
+    /// both keep it.
+    #[tokio::test]
+    async fn gateways_that_swap_their_uplinks_keep_their_ports() {
+        let breakout = |id: u16, uplink: &str, port| Target {
+            id,
+            router: format!("wlbo{id}"),
+            uplink: uplink.into(),
+            ..no_router_end(&[3074, port])
+        };
+        let list = |a, b| Targets {
+            list: vec![breakout(10, a, 18080), breakout(20, b, 18081)],
+        };
+        let (targets, targets_rx) = watch::channel(list("eth0", "eth1"));
+        let (inputs_tx, mut inputs) = mpsc::channel(8);
+        let (_closes, closes_rx) = mpsc::channel(1);
+        let task = spawn(targets_rx, inputs_tx, closes_rx);
+        let had = reported(&mut inputs, |p| p.len() == 2).await;
+        assert_eq!(had["wlbo10"], [3074, 18080]);
+        assert_eq!(had["wlbo20"], [3074, 18081]);
+        targets.send_replace(list("eth1", "eth0"));
+        assert_eq!(reported(&mut inputs, |p| p.len() == 2).await, had);
+        // At one uplink one of them does.
+        targets.send_replace(list("eth1", "eth1"));
+        let now = reported(&mut inputs, |p| p.len() == 1).await;
+        assert_eq!(now["wlbo20"], [18081]);
+        drop(targets);
         task.await.unwrap();
     }
 }
