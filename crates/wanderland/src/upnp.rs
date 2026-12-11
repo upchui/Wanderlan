@@ -225,7 +225,7 @@ async fn run(
                 }
                 None => {
                     if let Some(r) = running.remove(&name) {
-                        halt(r).await;
+                        halt(&name, r, &claims, HALT).await;
                     }
                 }
             }
@@ -260,8 +260,8 @@ async fn run(
             tokio::select! {
                 r = targets.changed() => {
                     if r.is_err() {
-                        for (_, r) in running {
-                            halt(r).await;
+                        for (name, r) in running {
+                            halt(&name, r, &claims, HALT).await;
                         }
                         return;
                     }
@@ -280,17 +280,21 @@ async fn run(
     }
 }
 
-/// Stops a gateway: it says goodbye (and closes its ports at the router in
-/// front) for a few seconds at most.
-async fn halt(r: Running) {
+/// How long a gateway that stops has for its goodbye.
+const HALT: Duration = Duration::from_secs(8);
+
+/// Stops the gateway of `router`: it says goodbye (and closes its ports at
+/// the router in front) for `limit` at most. The other gateways may give
+/// out its ports then, also where it did not get to its end (a router in
+/// front that does not answer).
+async fn halt(router: &str, r: Running, claims: &Claims, limit: Duration) {
     let _ = r.stop.send(true);
     let mut task = r.task;
-    if tokio::time::timeout(Duration::from_secs(8), &mut task)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(limit, &mut task).await.is_err() {
         task.abort();
+        let _ = task.await;
     }
+    lock(claims).remove(router);
 }
 
 /// Tasks that end with their owner (a gateway that ends, also by a panic,
@@ -1684,6 +1688,23 @@ mod tests {
         assert_eq!(parse_answer(answer), (200, "aäb".to_string()));
         // A size larger than what came: no panic, what came before.
         assert_eq!(dechunk(b"5\r\nab"), Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_had_to_be_stopped_holds_no_ports() {
+        let claims: Claims = Arc::default();
+        lock(&claims).insert(
+            "wlbo44".to_string(),
+            ("eth0".to_string(), BTreeSet::from([18080])),
+        );
+        let hangs = Running {
+            config: watch::channel(target()).0,
+            stop: watch::channel(false).0,
+            closes: mpsc::channel(1).0,
+            task: tokio::spawn(std::future::pending()),
+        };
+        halt("wlbo44", hangs, &claims, Duration::from_millis(10)).await;
+        assert!(lock(&claims).is_empty());
     }
 
     #[test]
