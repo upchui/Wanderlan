@@ -13,8 +13,6 @@
 #   PREV_DEB           the .deb of the previous version, for the update and
 #                      the downgrade (scripts/systemd-test.sh builds it)
 #   KEEP=1             keep the containers
-# The BPF checks look at the whole kernel, which all containers share: no
-# other test of wanderlan may run at the same time.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 COMPOSE=(docker compose -f "$here/compose.yml")
@@ -186,13 +184,21 @@ settled() { [ "$(mode_of alpha beta) $(mode_of beta alpha)" = "wg wg" ]; }
 handshake_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .wireguard.handshake_secs // 999'; }
 # encrypted_of <box> <peer>: whether its tunnel to the peer is encrypted.
 encrypted_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .encrypted // false'; }
-# The BPF programs and maps of wanderlan in the kernel (all containers share
-# it) that none of the given hosts uses: attached to its interfaces or held
-# by its daemon (wl-state --bpf).
-bpf_orphans() { # bpf_orphans <host to ask> [<host>...]
+# The BPF programs and maps of wanderlan in the kernel, which all containers
+# share, but those that something outside of this run uses (another test) and
+# those from before it ($bpf_before).
+bpf_here() {
+  local pids
+  pids=$("${COMPOSE[@]}" ps -q | xargs -r docker inspect -f '{{.State.Pid}}')
+  # shellcheck disable=SC2086
+  docker run --rm --privileged --pid=host --entrypoint wl-bpf-left \
+    "${SYSTEMDNODE_IMAGE:-wanderlan-systemdnode}" $pids 2>&1 | grep -vxFf <(echo "$bpf_before")
+}
+# Those of them that none of the given hosts uses: attached to its interfaces
+# or held by its daemon (wl-state --bpf).
+bpf_orphans() { # bpf_orphans [<host>...]
   local kernel owned="" h kind id name
-  kernel=$(x "$1" "wl-state --kernel")
-  shift
+  kernel=$(bpf_here)
   for h in "$@"; do owned+=$(x "$h" "wl-state --bpf")$'\n'; done
   while read -r kind id name; do
     [ -z "$kind" ] || grep -qx "$kind $id" <<<"$owned" || echo "$kind $id $name"
@@ -220,9 +226,13 @@ expect_none() {
 # breakout or VLAN interface, no clsact or tc filter on any interface, the
 # uplinks too, no nftables table, rule, route, record, socket or daemon),
 # and the kernel has no BPF program or map of wanderlan (wl_…, the map of
-# the clients behind NAT wl_learn too) that the hosts still running do not
-# use.
-leftovers() { x "$1" wl-state; bpf_orphans "$@"; }
+# the clients behind NAT wl_learn too) of this run that the hosts still
+# running do not use.
+leftovers() {
+  x "$1" wl-state
+  shift
+  bpf_orphans "$@"
+}
 nothing_left() { # nothing_left <what> <host> [<host still running>...]
   local what="$1"
   shift
@@ -251,6 +261,8 @@ cleanup() {
 }
 trap cleanup EXIT
 "${COMPOSE[@]}" down -v -t 1 >/dev/null 2>&1
+bpf_before=""
+bpf_before=$(bpf_here | grep -E '^(prog|map) ')
 "${COMPOSE[@]}" up -d --quiet-pull || exit 1
 # Next to the package of the image (this version): that of the previous one.
 for s in alpha beta; do
@@ -286,8 +298,8 @@ for s in alpha beta; do
 done
 # The daemons hold the maps of their pacers from the start, unconfigured
 # too; nothing else of wanderlan is in the kernel.
-expect_none "the kernel has no BPF program or map of wanderlan but the maps the daemons hold (no other test runs)" \
-  bpf_orphans alpha alpha beta
+expect_none "the kernel has no BPF program or map of wanderlan but the maps the daemons hold" \
+  bpf_orphans alpha beta
 for c in c-alpha c-beta; do
   wait_for 30 "$c is ready" x "$c" "test -f /run/node-ready"
 done
@@ -717,7 +729,7 @@ after_change() {
   now=$(settled beta --bpf)
   check "beta uses BPF programs ($(grep -c '^prog' <<<"$now")), the kernel lists them as wanderlan's" \
     eval 'grep -q "^prog" <<<"$now" && listed beta "$now"'
-  expect_none "no BPF program or map of wanderlan that neither host uses" bpf_orphans beta alpha beta
+  expect_none "no BPF program or map of wanderlan that neither host uses" bpf_orphans alpha beta
 }
 # show_state <host> <wl-state> <title>: it as info, and that it sees what
 # wanderlan built (else the comparisons with it would prove nothing).
@@ -878,7 +890,7 @@ if [ "$(failures)" -gt "$failures_before" ]; then
 fi
 wait_for 30 "VLAN 20 works" ping_ok
 check "none of the $(grep -c . <<<"$dead") BPF programs and maps of the dead daemon is left" gone alpha "$dead"
-expect_none "no BPF program or map of wanderlan that neither host uses" bpf_orphans alpha alpha beta
+expect_none "no BPF program or map of wanderlan that neither host uses" bpf_orphans alpha beta
 healthy
 
 begin "systemctl restart and stop/start"

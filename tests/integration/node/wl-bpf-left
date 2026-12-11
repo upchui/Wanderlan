@@ -1,0 +1,59 @@
+#!/bin/bash
+# wl-bpf-left [<pid>...]: the BPF programs and maps of wanderlan in the
+# kernel, one per line ("prog <id> <name>", "map <id> <name>"), but those in
+# use outside of the containers whose first processes are the <pid>s (of the
+# host). All containers share the kernel: another test run on the machine,
+# or a daemon of its own, has its programs there too.
+# In use: a process holds it open, it hangs on an interface in the network
+# namespace of one, or such a program has the map. What nothing is found to
+# use is listed, as it may come from the given containers.
+# Run privileged and with the processes of the host (docker run --privileged
+# --pid=host).
+set -uo pipefail
+
+list() {
+  progs=$(bpftool -j prog show) && maps=$(bpftool -j map show) || {
+    echo "error: bpftool lists no programs or maps"
+    exit 1
+  }
+}
+ids() { jq -rn --slurpfile progs <(echo "$progs") --slurpfile maps <(echo "$maps") \
+  '($progs[0][] | "prog \(.id)"), ($maps[0][] | "map \(.id)")'; }
+
+# (First and last, so that neither what others load meanwhile is in it nor
+# what they end.)
+list
+first=$(ids)
+
+# namespaces <kind>: that namespace of every thread, "<thread> <namespace>".
+namespaces() { find /proc/[0-9]*/task/[0-9]*/ns/"$1" -maxdepth 0 -printf '%h %l\n' 2>/dev/null; }
+
+# The threads of other containers and of the host, and the network
+# namespaces that only those are in ("net:[…]" and one thread in it).
+own=$(for pid in "$@"; do readlink "/proc/$pid/ns/pid"; done)
+others=$(namespaces pid | awk -v own="$own" 'index(own, $2) == 0 {print $1}')
+nets=$(namespaces net | awk '
+  NR == FNR { other[$1]; next }
+  $1 in other { net[$2] = $1; next }
+  { mine[$2] }
+  END { for (n in net) if (!(n in mine)) print net[n] "/net" }' <(echo "$others") -)
+
+used=$({
+  # (The descriptors of a process: of its first thread.)
+  sed -nE 's,^(/proc/([0-9]+))/task/\2/ns$,\1/fd,p' <<<"$others" \
+    | xargs -r sh -c 'find "$@" -maxdepth 1 -lname "anon_inode:bpf*" -printf "%hinfo/%f\n"' sh 2>/dev/null \
+    | xargs -r sed -nE 's/^(prog|map)_id:[[:space:]]*([0-9]+)$/\1 \2/p' 2>/dev/null
+  for net in $nets; do
+    nsenter --net="$net" bpftool -j net show 2>/dev/null \
+      | jq -r '.[] | ((.tc // []) + (.xdp // []))[] | .id // .prog_id // empty | "prog \(.)"'
+  done
+} | sort -u)
+
+list
+jq -rn --arg used "$used" --arg first "$first" --slurpfile progs <(echo "$progs") --slurpfile maps <(echo "$maps") '
+  def set: split("\n") | map({key: ., value: true}) | from_entries;
+  ($used | set) as $direct | ($first | set) as $first
+  | ([$progs[0][] | select($direct["prog \(.id)"]) | .map_ids[]? | {key: "map \(.)", value: true}]
+      | from_entries + $direct) as $used
+  | ($progs[0][] | {id: "prog \(.id)", name}), ($maps[0][] | {id: "map \(.id)", name})
+  | select((.name // "") | startswith("wl_")) | select($first[.id] and ($used[.id] | not)) | "\(.id) \(.name)"'

@@ -49,6 +49,10 @@ trap cleanup EXIT
 
 log "Starting the test topology"
 "${COMPOSE[@]}" down -v --remove-orphans -t 2 >/dev/null 2>&1
+# What others left in the kernel (case 99 looks for what this run leaves).
+: >"$RUN_DIR/bpf-before"
+bpf_before=$(bpf_left | grep -E '^(prog|map) ')
+echo "$bpf_before" >"$RUN_DIR/bpf-before"
 if ! "${COMPOSE[@]}" up -d --quiet-pull; then
   echo "cannot start the test topology" >&2
   exit 1

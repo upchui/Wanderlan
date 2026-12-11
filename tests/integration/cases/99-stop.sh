@@ -26,14 +26,5 @@ for s in site1 site2 site3 site4 site5 natc1 natc2 v6s1 v6s2 v6c; do
   # take cls_bpf. tests/systemd checks them.)
 done
 
-# The BPF programs and maps of wanderlan in the kernel, which all containers
-# share; listing them takes more than the sites may (CAP_SYS_ADMIN): a
-# privileged container of the same image.
-bpf_left() {
-  local all
-  all=$(docker run --rm --privileged --entrypoint sh "${TESTNODE_IMAGE:-wanderlan-testnode}" \
-    -c 'bpftool prog show && bpftool map show' 2>&1) || { echo "bpftool failed: $all"; return; }
-  grep -E 'name wl_' <<<"$all"
-}
-wait_for 10 "no BPF program or map of wanderlan is left in the kernel (no wl_learn)" \
-  eval '[ -z "$(bpf_left)" ]'
+wait_for 10 "no BPF program or map of this run is left in the kernel (no wl_learn)" \
+  eval '[ -z "$(bpf_left)" ]' || bpf_left | sed 's/^/      left: /'

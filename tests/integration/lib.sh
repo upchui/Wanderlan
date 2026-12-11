@@ -321,6 +321,19 @@ reload_changes_nothing() {
   expect_no_changes "$s" "$mark" "$what"
 }
 
+# bpf_left: the BPF programs and maps of wanderlan that this run left in the
+# kernel, which all containers share: neither those that something outside of
+# this run uses nor those from before it (run.sh notes them). Listing them
+# takes more than the sites may (CAP_SYS_ADMIN): a privileged container of
+# the same image.
+bpf_left() {
+  local pids
+  pids=$("${COMPOSE[@]}" ps -q | xargs -r docker inspect -f '{{.State.Pid}}')
+  # shellcheck disable=SC2086
+  docker run --rm --privileged --pid=host --entrypoint wl-bpf-left \
+    "${TESTNODE_IMAGE:-wanderlan-testnode}" $pids 2>&1 | grep -vxFf "$RUN_DIR/bpf-before"
+}
+
 dump_logs() {
   local svc
   for svc in "$@"; do
