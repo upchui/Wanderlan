@@ -2713,7 +2713,7 @@ impl Controller {
             // The WireGuard device of this network: with the key of the
             // identity of this site.
             if own {
-                wg_private = Some(WgSecret::from_bytes(identity.wireguard_secret()));
+                wg_private = Some(identity.wireguard_secret());
             }
             let peers: Vec<SiteId> = if own {
                 topology::tunnels_for(&cfg.network, cfg.self_id())

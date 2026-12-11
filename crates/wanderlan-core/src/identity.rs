@@ -224,9 +224,11 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// The identity with this private key (32 random bytes).
+    /// The identity with this private key (32 random bytes), which is wiped
+    /// here.
     pub fn from_secret(bytes: [u8; KEY_LEN]) -> Self {
-        let secret = StaticSecret::from(bytes);
+        let bytes = Zeroizing::new(bytes);
+        let secret = StaticSecret::from(*bytes);
         let id = SiteId(PublicKey::from(&secret).to_bytes());
         Self { secret, id }
     }
@@ -234,7 +236,8 @@ impl Identity {
     /// Reads the private key as written by [`Identity::secret_text`].
     pub fn from_secret_text(text: &str) -> Result<Self, IdError> {
         base64_decode_key(text.trim())
-            .map(Self::from_secret)
+            .map(Zeroizing::new)
+            .map(|bytes| Self::from_secret(*bytes))
             .ok_or(IdError)
     }
 
@@ -270,12 +273,12 @@ impl Identity {
     /// identity's private key, so that the key that signs never goes into
     /// the kernel. The raw bytes; WireGuard clamps them, as X25519 does
     /// ([`Self::wireguard_public`]).
-    pub fn wireguard_secret(&self) -> [u8; KEY_LEN] {
+    pub fn wireguard_secret(&self) -> WgSecret {
         let hkdf = Hkdf::<Sha256>::new(Some(WIREGUARD_SALT), self.secret.as_bytes());
-        let mut out = [0u8; KEY_LEN];
+        let mut out = WgSecret([0u8; KEY_LEN]);
         // 32 bytes are far below what HKDF-SHA256 gives (255 * 32): never
         // an error.
-        let _ = hkdf.expand(b"private key", &mut out);
+        let _ = hkdf.expand(b"private key", &mut out.0);
         out
     }
 
@@ -283,7 +286,7 @@ impl Identity {
     /// point): what the peers put into their WireGuard devices for this
     /// site.
     pub fn wireguard_public(&self) -> [u8; KEY_LEN] {
-        PublicKey::from(&StaticSecret::from(self.wireguard_secret())).to_bytes()
+        self.wireguard_secret().public_key()
     }
 
     /// The keys of the tunnel to `peer`. `None` for this site's own identity
@@ -695,11 +698,15 @@ mod tests {
         let (a, b) = (identity(1), identity(2));
         let secret = a.wireguard_secret();
         assert_eq!(secret, identity(1).wireguard_secret(), "deterministic");
-        assert_ne!(&secret, a.secret.as_bytes(), "not the identity's key");
+        assert_ne!(
+            secret.as_bytes(),
+            a.secret.as_bytes(),
+            "not the identity's key"
+        );
         assert_ne!(secret, b.wireguard_secret());
         assert_eq!(
             a.wireguard_public(),
-            x25519_dalek::x25519(secret, x25519_dalek::X25519_BASEPOINT_BYTES)
+            x25519_dalek::x25519(*secret.as_bytes(), x25519_dalek::X25519_BASEPOINT_BYTES)
         );
         assert_ne!(&a.wireguard_public(), a.id().as_bytes());
         let (ab, ba) = (a.pair(&b.id()).unwrap(), b.pair(&a.id()).unwrap());
@@ -708,9 +715,7 @@ mod tests {
         assert_ne!(ab.probe_aead_key(), ab.wireguard_psk());
         let ac = a.pair(&identity(3).id()).unwrap();
         assert_ne!(ab.wireguard_psk(), ac.wireguard_psk());
-        let key = WgSecret::from_bytes(secret);
-        assert_eq!(key.as_bytes(), &secret);
-        assert_eq!(format!("{key:?}"), "WgSecret(..)");
+        assert_eq!(format!("{secret:?}"), "WgSecret(..)");
     }
 
     #[test]
@@ -770,33 +775,48 @@ mod tests {
         assert!(ring.get(&SiteId::from_bytes([9; KEY_LEN])).is_none());
     }
 
-    /// Keys that are dropped leave nothing of themselves in memory: neither
-    /// the raw ones nor the states of the HMACs, which serve as their keys.
-    /// Read through `/proc/self/mem`, as whoever gets at the memory of the
-    /// daemon would.
-    #[test]
-    fn dropped_pair_keys_leave_nothing_in_memory() {
+    /// How many bytes of `keys` that are not 0 are there, and how many of
+    /// them still once it was dropped. Read through `/proc/self/mem`, as
+    /// whoever gets at the memory of the daemon would.
+    fn left_in_memory<T>(keys: Box<T>) -> (usize, usize) {
         use std::os::unix::fs::FileExt as _;
-        let keys = Box::new(identity(1).pair(&identity(2).id()).unwrap());
         let at = std::ptr::from_ref(&*keys).addr() as u64;
         let memory = std::fs::File::open("/proc/self/mem").unwrap();
         // (Both made before the drop: nothing here takes the freed memory.)
-        let mut before = [0u8; size_of::<PairKeys>()];
-        let mut after = before;
+        let mut before = vec![0u8; size_of::<T>()];
+        let mut after = before.clone();
         memory.read_exact_at(&mut before, at).unwrap();
         drop(keys);
         memory.read_exact_at(&mut after, at).unwrap();
-        // Two raw keys and two HMACs of two states each, 32 bytes every
-        // one; the VNI (which is no secret) may stay.
         let secret = before.iter().filter(|b| **b != 0).count();
-        assert!(secret > 150, "{secret}");
         let left = before
             .iter()
             .zip(&after)
             .filter(|(b, a)| **b != 0 && a == b)
             .count();
+        (secret, left)
+    }
+
+    /// Keys that are dropped leave nothing of themselves in memory: neither
+    /// the raw ones nor the states of the HMACs, which serve as their keys.
+    #[test]
+    fn dropped_pair_keys_leave_nothing_in_memory() {
+        let keys = Box::new(identity(1).pair(&identity(2).id()).unwrap());
+        // Two raw keys and two HMACs of two states each, 32 bytes every
+        // one; the VNI (which is no secret) may stay.
+        let (secret, left) = left_in_memory(keys);
+        assert!(secret > 150, "{secret}");
         // (A byte may be the same by chance, where the allocator wrote.)
         assert!(left < 16, "{left} of {secret} bytes are still there");
+    }
+
+    /// Nor does the private key of the WireGuard devices.
+    #[test]
+    fn a_dropped_wireguard_key_leaves_nothing_in_memory() {
+        let (secret, left) = left_in_memory(Box::new(identity(1).wireguard_secret()));
+        assert!(secret > 24, "{secret}");
+        // (The allocator takes 16 of its bytes.)
+        assert!(left < 8, "{left} of {secret} bytes are still there");
     }
 
     #[test]

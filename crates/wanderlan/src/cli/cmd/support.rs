@@ -546,7 +546,7 @@ mod tests {
             Identity::from_secret([8; 32]),
         );
         let private = me.secret_text().trim().to_string();
-        let wireguard = Identity::from_secret(me.wireguard_secret()).secret_text();
+        let wireguard = Identity::from_secret(*me.wireguard_secret().as_bytes()).secret_text();
         let wireguard = wireguard.trim();
         let code = code_from_bytes(&[20, 7, 15, 3, 23, 9, 23, 29, 2, 20]);
         // As they would get there: what is kept in the state directory, a
