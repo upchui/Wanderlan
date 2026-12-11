@@ -1727,6 +1727,20 @@ mod tests {
         assert!(!open(&site.ctl), "it is used up");
     }
 
+    /// The status tells a first configuration that waits for its
+    /// confirmation from a later change: its rollback leaves the site
+    /// unconfigured.
+    #[tokio::test]
+    async fn the_status_tells_a_first_configuration() {
+        let new = load(1, true, "");
+        let site = TestBox::first("status-first", &new);
+        let pending = site.ctl.status().await.pending;
+        assert!(pending.is_some_and(|p| p.first));
+        let site = TestBox::new("status-later", &new, ChangeSource::Local);
+        let pending = site.ctl.status().await.pending;
+        assert!(pending.is_some_and(|p| !p.first));
+    }
+
     /// A first configuration taken back: the log speaks of no previous or
     /// confirmed one, after a rollback as after a start.
     #[tokio::test]

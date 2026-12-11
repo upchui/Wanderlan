@@ -61,6 +61,16 @@ fn wl(rest: &str) -> String {
     format!("`wanderlan{net}{sep}{rest}`")
 }
 
+/// What a rollback did: the previous configuration is back where there was
+/// one (`configured` after it), else the first one is gone.
+pub(crate) fn rolled_back(configured: bool) -> &'static str {
+    if configured {
+        "Rolled back to the previous configuration."
+    } else {
+        "Rolled back: this site is not configured any more."
+    }
+}
+
 /// `wanderlan check` that failed before it asked the daemon: its answer
 /// UNKNOWN (exit code 3), as a monitoring check gives it. `None` for every
 /// other command.
@@ -136,7 +146,8 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         Some(Command::Rollback) => {
             let client = connect(&socket).await?;
             let _: Done = client.call(Request::Rollback).await?;
-            println!("Rolled back to the previous configuration.");
+            let now: ConfigTexts = client.call(Request::GetConfig).await?;
+            println!("{}", rolled_back(now.configured));
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Export) => {

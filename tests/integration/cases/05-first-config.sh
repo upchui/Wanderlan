@@ -131,7 +131,8 @@ x site3 "wl-daemon start"
 wait_for 30 "site3 runs, not configured" \
   x site3 "wanderlan status --json | jq -e '.state == \"unconfigured\"'"
 checked
-check "site3 rolls it back" x site3 "wanderlan rollback"
+check "site3 rolls it back, and says that it is not configured any more" \
+  x site3 "wanderlan rollback | grep -q 'not configured any more'"
 unchecked "the rollback"
 unbuilt site3 "the configuration"
 out=$(daemon_log_plain site3 "$mark")

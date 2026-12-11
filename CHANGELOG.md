@@ -2,6 +2,16 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.14] - 2026-12-12
+
+Fixes for rollbacks and the configuration files.
+
+- After the rollback of a first configuration, `wanderlan rollback` and the
+  terminal UI said that the previous configuration was back. They say now
+  that the site is not configured any more. `wanderlan apply` says that a
+  change it applied is rolled back unless it is confirmed, not that the
+  previous configuration is restored.
+
 ## [1.3.13] - 2026-12-12
 
 Fixes for UPnP at a breakout, for signed networks and for the log.

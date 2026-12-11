@@ -414,6 +414,7 @@ mod tests {
             remaining_secs: 30,
             source: ChangeSource::Local,
             note: None,
+            first: false,
         });
         assert!(
             problems(&status)

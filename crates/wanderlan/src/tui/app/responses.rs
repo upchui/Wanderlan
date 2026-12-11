@@ -939,6 +939,12 @@ impl App {
     }
 
     fn on_rolled_back(&mut self, fx: &mut Vec<Effect>) {
+        // What was rolled back (the status from before tells it).
+        let first = self
+            .status
+            .as_ref()
+            .and_then(|s| s.pending.as_ref())
+            .is_some_and(|p| p.first);
         self.busy = None;
         self.unconfirmed = None;
         self.clear_pending();
@@ -951,10 +957,7 @@ impl App {
                     .into(),
             );
         }
-        self.say(
-            MessageKind::Success,
-            "Rolled back to the previous configuration.",
-        );
+        self.say(MessageKind::Success, crate::cli::rolled_back(!first));
         self.request_status(fx);
         self.request_config(fx);
     }

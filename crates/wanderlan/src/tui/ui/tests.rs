@@ -81,6 +81,7 @@ fn overview_with_pending_change() {
             peer: "office".into(),
         },
         note: None,
+        first: false,
     });
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     insta::assert_snapshot!(render(&app));

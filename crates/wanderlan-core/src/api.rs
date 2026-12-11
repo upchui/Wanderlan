@@ -957,6 +957,10 @@ pub struct PendingChange {
     /// it did not for a while (what to forward and open).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The first configuration of this site: a rollback leaves it
+    /// unconfigured (missing from older versions).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
 }
 
 /// State of a tunnel port.

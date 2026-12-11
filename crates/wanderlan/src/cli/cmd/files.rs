@@ -225,7 +225,7 @@ pub(crate) async fn apply(
                 println!("Applied and confirmed (network revision {}).", c.revision);
             } else {
                 println!(
-                    "Applied. Run {} within {} seconds, otherwise the previous configuration is restored.",
+                    "Applied. Run {} within {} seconds, otherwise it is rolled back.",
                     wl("confirm"),
                     applied.confirm_within_secs
                 );

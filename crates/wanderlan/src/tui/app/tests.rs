@@ -58,6 +58,7 @@ fn with_pending(app: &mut App, source: ChangeSource) {
         remaining_secs: 42,
         source,
         note: None,
+        first: false,
     });
     app.update(reply(Request::Status, Reply::Status(Box::new(status))));
 }
@@ -758,6 +759,28 @@ fn pending_change_can_be_confirmed_or_rolled_back() {
     assert_eq!(requests(&fx), vec![&Request::Rollback]);
 }
 
+/// A rollback says what it did: the previous configuration is back, or the
+/// first one is gone and the site is unconfigured again.
+#[test]
+fn a_rollback_says_whether_there_was_a_configuration_before() {
+    for first in [false, true] {
+        let mut app = connected();
+        let mut status = fixtures::status();
+        status.pending = Some(PendingChange {
+            remaining_secs: 42,
+            source: ChangeSource::Local,
+            note: None,
+            first,
+        });
+        app.update(reply(Request::Status, Reply::Status(Box::new(status))));
+        app.update(reply(Request::Rollback, Reply::Done));
+        let said = app.message.as_ref().map(|m| m.text.clone());
+        let said = said.unwrap_or_default();
+        assert_eq!(said.contains("previous configuration"), !first, "{said}");
+        assert_eq!(said.contains("not configured any more"), first, "{said}");
+    }
+}
+
 #[test]
 fn confirm_without_pending_change_only_informs() {
     let mut app = connected();
@@ -772,6 +795,7 @@ fn banner_names_the_source_and_the_remaining_time() {
         remaining_secs: 9,
         source: ChangeSource::Local,
         note: None,
+        first: false,
     };
     let text = banner_text(&local, false, None, 80);
     assert!(text.contains("UNCONFIRMED CHANGE: rollback in 9 s"));
@@ -782,6 +806,7 @@ fn banner_names_the_source_and_the_remaining_time() {
             peer: "office".into(),
         },
         note: None,
+        first: false,
     };
     assert!(banner_text(&synced, false, None, 80).contains("CHANGE FROM office"));
     assert!(banner_text(&local, true, None, 80).contains("Esc, then c"));
@@ -1048,6 +1073,7 @@ fn a_change_in_place_of_the_one_applied_here_does_not_get_its_label() {
         remaining_secs: 60,
         source: ChangeSource::Local,
         note: None,
+        first: false,
     });
     app.update(reply(Request::Status, Reply::Status(Box::new(status))));
     assert!(app.unconfirmed().is_none());
@@ -1891,6 +1917,7 @@ fn the_setup_says_how_a_join_ended() {
             remaining_secs: 37,
             source: ChangeSource::Sync { peer: "hq".into() },
             note: None,
+            first: false,
         });
         status(&mut app, joining);
         assert_eq!(app.wizard.step, Step::Joining, "still waiting for hq");
@@ -1915,6 +1942,7 @@ fn the_setup_says_how_a_join_ended() {
         remaining_secs: 27,
         source: ChangeSource::Sync { peer: "hq".into() },
         note: Some("\"hq\" does not answer at 10.8.0.1: forward UDP 51821.".into()),
+        first: false,
     });
     status(&mut app, silent);
     status(&mut app, fixtures::unconfigured_status());
