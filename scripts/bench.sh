@@ -24,8 +24,9 @@
 #                         same ref with another way on each side is an A/B:
 #                           scripts/bench.sh --ref . --ref . --access-a helper
 #   --encrypt-a           the tunnel of side A (B) encrypted (WireGuard,
-#   --encrypt-b           `wanderlan encrypt site1 site2 on`); default in the
-#                         clear. The same ref with it on one side is an A/B:
+#   --encrypt-b           `wanderlan encrypt site1 site2 on`) on one lane
+#                         (see below); default in the clear. The same ref
+#                         with it on one side is an A/B:
 #                           scripts/bench.sh --ref . --ref . --encrypt-b
 #   --budget-a B          the loss budget of the tunnel on side A (B), set at
 #   --budget-b B          both sites (`wanderlan settings loss-budget`): off
@@ -80,6 +81,10 @@
 # spread it either). Where one of the router is at least 90 % busy in a
 # measurement, the report says so: the router belongs to no site, so there
 # it may be the limit, not the sites.
+#
+# An encrypted tunnel runs on one lane here (`wanderlan settings lanes
+# site2 1`; four where nothing is set, each a WireGuard device and a peer of
+# its own): one WireGuard peer per site, as in a version before the lanes.
 #
 # Encrypted tunnels: each WireGuard peer sends from one TX worker, on the
 # core the kernel picks by the number of the peer (a counter of the host,
@@ -527,6 +532,16 @@ ready() {
     | length > 0 and all' <<<"$st")" = true ]
 }
 
+# one_lane <site>: its tunnel runs on one lane, so on the only WireGuard
+# device of the site.
+one_lane() {
+  local st
+  st=$(x "$1" "wanderlan status --json") || return 1
+  [ "$(jq -r '.peers[0].wireguard.lanes as $l
+    | ($l.agreed // 1) == 1 and ($l.lanes // [] | length) == 0' <<<"$st")" = true ] &&
+    [ "$(x "t-$1" "wg show interfaces" | wc -w)" = 1 ]
+}
+
 # encrypted <site>: its tunnel runs inside WireGuard, with a handshake, and
 # is up (as `ready`).
 encrypted() {
@@ -607,6 +622,13 @@ for S in "${SIDES[@]}"; do
     x site1 "wanderlan encrypt site1 site2 on --confirm" >&2 || give_up
     for s in site1 site2; do
       wait_until 120 "${SID[S]}: $s: tunnel encrypted, WireGuard handshake, up" encrypted "$s" || give_up
+    done
+    # (A version before the lanes does not know the setting, and has one.)
+    if x site1 "wanderlan settings --help | grep -w lanes" >/dev/null; then
+      x site1 "wanderlan settings lanes site2 1 --confirm" >/dev/null || give_up
+    fi
+    for s in site1 site2; do
+      wait_until 120 "${SID[S]}: $s: the tunnel on one lane" one_lane "$s" || give_up
     done
   fi
   if [ -n "${BUDGET[S]}" ]; then
@@ -1691,7 +1713,7 @@ setup_paragraph() {
     if [ "${ENCRYPT[S]}" = 1 ]; then encrypted=1; else plain=1; fi
   done
   if [ "$encrypted" = 1 ]; then
-    line+=" WireGuard sends from one TX worker per peer, on a core the kernel picks by the number of the peer:"
+    line+=" The encrypted tunnel runs on one lane (four where nothing is set), so one WireGuard peer per site, which sends from one TX worker, on a core the kernel picks by the number of the peer:"
     for S in "${SIDES[@]}"; do
       [ "${ENCRYPT[S]}" = 1 ] || continue
       [ ${#SIDES[@]} = 1 ] || line+=" ${SID[S]}"

@@ -8,7 +8,8 @@
 # from c-site1 to c-site2 through the tunnel, a ping every 50 ms idle and
 # beside 1 and 4 bulk TCP flows (iperf3, CUBIC, c-site1 sends), with the
 # pacer off (`loss-budget off`) and on (the default budget), and with one
-# lane and with two (encrypted tunnels only). The ping counts from 10 s
+# lane and with two (encrypted tunnels only; each count is set, also one:
+# a tunnel where nothing is set has four). The ping counts from 10 s
 # into each run (the pacer's law starts with the first connection and
 # finds its knee in the first seconds) to 1 s before its end; the rate is
 # what the flows delivered over the same window.
@@ -113,9 +114,13 @@ ready() {
     and .mss != null and (if $e == 1 then .encrypted == true and .wireguard.handshake_secs != null
     else true end)] | length > 0 and all' --argjson e "${2:-0}")" = true ]
 }
-lanes_up() { # lanes_up <n>: site1's lanes to site2 agreed and up
-  [ "$(status site1 | jq -r --argjson n "$1" '.peers[0].wireguard.lanes as $l
-    | ($l.agreed // 1) == $n and ([$l.lanes[]? | select(.state == "up")] | length) == $n - 1')" = true ]
+lanes_up() { # lanes_up <n>: n lanes between the sites agreed and up, no others, at both ends
+  local s
+  for s in site1 site2; do
+    [ "$(status "$s" | jq -r --argjson n "$1" '.peers[0].wireguard.lanes as $l
+      | ($l.agreed // 1) == $n and ([$l.lanes[]?.state] | length == $n - 1 and all(. == "up"))')" = true ] ||
+      return 1
+  done
 }
 
 log "Starting the topology $PROJECT"
@@ -202,7 +207,9 @@ budget() { # budget <off|default>
 ROWS=()
 declare -A OFF_RATE
 for lanes in $LANES; do
-  if [ "$lanes" -gt 1 ]; then
+  # (Also one: where nothing is set the tunnel has four. Only one in the
+  # clear, where there is nothing to set.)
+  if [ "$ENCRYPT" = 1 ]; then
     x site1 "wanderlan settings lanes site2 $lanes --confirm" >/dev/null
     wait_until 180 "lanes: $lanes agreed and up" lanes_up "$lanes"
   fi
