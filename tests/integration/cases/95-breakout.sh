@@ -165,9 +165,13 @@ begin "Local breakout: UPnP and NAT-PMP of its own"
 # uplink of site3, above.)
 x site3 "ip addr add 5.11.0.10/32 dev $updev"
 x router "ip route replace 5.11.0.10/32 via 10.100.11.10"
-check "UPnP on for VLAN 44 of site3" x site3 "wanderlan breakout site3 44 on --upnp on --confirm"
+# UPnP comes on without NAT-PMP.
+check "UPnP on for VLAN 44 of site3, which says that NAT-PMP is not" \
+  x site3 "out=\$(wanderlan breakout site3 44 on --upnp on --confirm) && grep -q 'runs without NAT-PMP' <<<\"\$out\""
 wait_for 30 "site3 is the gateway of VLAN 44" \
   x site3 "nft list chain inet wanderlan-breakout input | grep -q 'tcp dport 2869 accept'"
+wait_for 10 "and answers no NAT-PMP" \
+  x site3 "! nft list table inet wanderlan-breakout | grep -q 5351 && wanderlan breakout | grep -q 'UPnP (NAT-PMP off)'"
 wait_for 30 "c-site3 finds the UPnP gateway of site3 (192.0.0.8)" \
   x c-site3 "upnpc -m trunk0.44 -l 2>&1 | grep -q 'http://192.0.0.8:2869/rootDesc.xml'"
 # The router of VLAN 44 (asked for anew: the restart above emptied the map).
@@ -198,7 +202,12 @@ check "wanderlan breakout lists the port, open to the internet" \
 check "c-site3 closes it again" x c-site3 "upnpc -m trunk0.44 -d 18080 TCP >/dev/null 2>&1"
 wait_for 30 "the forwarding of 18080 is gone" \
   x site3 "! nft list table inet wanderlan-upnp 2>/dev/null | grep -q 'dport 18080'"
-# NAT-PMP goes to the gateway address of the device.
+# NAT-PMP goes to the gateway address of the device. UPnP is on already,
+# said once more: it changes nothing of NAT-PMP.
+check "NAT-PMP on for VLAN 44 of site3" x site3 "wanderlan breakout site3 44 on --natpmp on --confirm"
+check "UPnP on once more: nothing to change" \
+  x site3 "wanderlan breakout site3 44 on --upnp on --confirm | grep -q 'Nothing to change for site3'"
+wait_for 30 "site3 answers NAT-PMP" x site3 "nft list chain inet wanderlan-breakout input | grep -q 5351"
 check "NAT-PMP: c-site3 opens UDP 8081" \
   x c-site3 "natpmpc -g 10.44.0.1 -a 8081 8081 udp 3600 2>&1 | grep -qi 'Mapped public port 8081'"
 wait_for 30 "site3 forwards UDP 8081 to c-site3" \

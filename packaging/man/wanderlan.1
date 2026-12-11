@@ -475,7 +475,7 @@ Destinations that still go through the tunnel, e.g. 203.0.113.0/24,2001:db8::/32
 Whether the devices of the VLANs may open ports on the uplink themselves, so the internet reaches them there (UPnP and NAT\-PMP, answered by the box; IPv4): "on" or "off".
 .TP
 \fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR
-With UPnP: NAT\-PMP too ("on", the default) or UPnP alone ("off"; NAT\-PMP takes the sender address on trust, UDP: one device can open a port to another).
+With UPnP: NAT\-PMP too ("on") or UPnP alone ("off", as \-\-upnp on leaves it where UPnP was off; NAT\-PMP takes the sender address on trust, UDP: one device can open a port to another).
 .TP
 \fB\-\-check\fR\ \fICHECK\fR
 The breakout check: every new connection of the breakout passes at once, a test packet of the same device to the same destination goes through the tunnel and the firewall of the server site, and what that firewall refuses is cut. Where the test ends: "firewall" (TTL 1, at the gateway; only for pfSense and OPNsense, whose rules come before the TTL), "behind" (TTL 2, at the router behind it; any firewall), "destination" (a real attempt, the destination sees it) or "off" (the default).
@@ -1191,7 +1191,7 @@ Destinations that still go through the tunnel, e.g. \fB["203.0.113.0/24", "2001:
 The devices of the VLAN may open ports on the uplink themselves (UPnP and NAT\-PMP, answered by the box; IPv4). Default: \fBfalse\fR.
 .TP
 \fBnatpmp\fR = \fIboolean\fR
-With \fBupnp\fR: NAT\-PMP too, or UPnP alone (\fBfalse\fR; NAT\-PMP takes the sender address on trust, so one device can open a port to another). Default: \fBtrue\fR.
+With \fBupnp\fR: NAT\-PMP too, or UPnP alone (\fBfalse\fR; NAT\-PMP takes the sender address on trust, so one device can open a port to another). The terminal UI and \fBwanderlan breakout\fR write \fBfalse\fR where they switch UPnP on, unless NAT\-PMP is asked for. Default: \fBtrue\fR.
 .TP
 \fBcheck\fR = \fI"firewall", "behind", "destination" or "off"\fR
 The breakout check: every new connection of the breakout passes at once, a test packet of the same device to the same destination goes through the tunnel and the firewall of the server site, and what that firewall refuses is cut. Where the test ends: \fB"firewall"\fR (TTL 1, at the gateway; right only for pfSense and OPNsense, which filter before they look at the TTL), \fB"behind"\fR (TTL 2, at the router behind it; any firewall), \fB"destination"\fR (a real attempt without payload, closed again; the destination sees it), \fB"off"\fR; \fB"on"\fR is \fB"firewall"\fR. Set the Block rules of the firewall to Reject, so a refusal is seen at once. Older sites do not read a network with it: update all sites first. Default: \fB"off"\fR.

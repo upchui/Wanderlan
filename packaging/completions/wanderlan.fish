@@ -212,7 +212,7 @@ complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l uplink 
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l except -d 'Destinations that still go through the tunnel, e.g. 203.0.113.0/24,2001:db8::/32; "none": no exceptions' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l upnp -d 'Whether the devices of the VLANs may open ports on the uplink themselves, so the internet reaches them there (UPnP and NAT-PMP, answered by the box; IPv4): "on" or "off"' -r -f -a "on\t''
 off\t''"
-complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l natpmp -d 'With UPnP: NAT-PMP too ("on", the default) or UPnP alone ("off"; NAT-PMP takes the sender address on trust, UDP: one device can open a port to another)' -r -f -a "on\t''
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l natpmp -d 'With UPnP: NAT-PMP too ("on") or UPnP alone ("off", as --upnp on leaves it where UPnP was off; NAT-PMP takes the sender address on trust, UDP: one device can open a port to another)' -r -f -a "on\t''
 off\t''"
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check -d 'The breakout check: every new connection of the breakout passes at once, a test packet of the same device to the same destination goes through the tunnel and the firewall of the server site, and what that firewall refuses is cut. Where the test ends: "firewall" (TTL 1, at the gateway; only for pfSense and OPNsense, whose rules come before the TTL), "behind" (TTL 2, at the router behind it; any firewall), "destination" (a real attempt, the destination sees it) or "off" (the default)' -r -f -a "firewall\t''
 behind\t''

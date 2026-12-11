@@ -18,7 +18,7 @@ expression: render(&app)
 "│ │                  too). A port closes when its device lets go of it, is   ║ │"
 "│ │                  away for 10 minutes, or after 7 days at most.           ║ │"
 "│ │                  off: nothing from outside gets in (going out works)     ║ │"
-"│ │ NAT-PMP          < on >  2 choices                                       ║ │"
+"│ │ NAT-PMP          < off >  2 choices                                      ║ │"
 "│ │                  on: devices may also ask by NAT-PMP (Apple devices,     ║ │"
 "└ │                  many torrent clients); it is UDP and trusts the sender  ║ ┘"
 "  │                  address: one device can open a port to another.         ║  "

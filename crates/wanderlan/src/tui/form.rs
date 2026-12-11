@@ -551,7 +551,8 @@ impl Form {
         } else {
             "off"
         };
-        let natpmp = if entry.is_none_or(|b| b.natpmp) {
+        // UPnP comes on without it.
+        let natpmp = if entry.is_some_and(|b| b.upnp && b.natpmp) {
             "on"
         } else {
             "off"
@@ -601,7 +602,7 @@ impl Form {
                 "natpmp",
                 "NAT-PMP",
                 NATPMP_HINT,
-                vec!["on".into(), "off".into()],
+                vec!["off".into(), "on".into()],
                 natpmp,
             ),
             Field::choice(
@@ -1750,10 +1751,11 @@ impl Form {
                 let check = self.parse_check();
                 let vid = vid?;
                 let check = check?;
+                let mut before = None;
                 if let Some((old_site, old_vid)) = &old
                     && let Some(entry) = candidate.network.site_mut(*old_site)
                 {
-                    entry.breakout.remove(old_vid);
+                    before = entry.breakout.remove(old_vid);
                 }
                 let label = candidate.network.label(site);
                 let Some(entry) = candidate.network.site_mut(site) else {
@@ -1768,7 +1770,12 @@ impl Form {
                     return None;
                 }
                 let upnp = self.value("upnp") == "on";
-                let natpmp = self.value("natpmp") != "off";
+                // Without UPnP it says nothing, and stays as it was.
+                let natpmp = if upnp {
+                    self.value("natpmp") == "on"
+                } else {
+                    before.unwrap_or_default().natpmp
+                };
                 entry.breakout.insert(
                     vid,
                     wanderlan_core::config::Breakout {
@@ -2499,6 +2506,57 @@ mod tests {
             "empty: all VLANs"
         );
         assert!(!form.is_valid());
+    }
+
+    #[test]
+    fn upnp_comes_on_without_nat_pmp_unless_it_is_chosen() {
+        use wanderlan_core::config::Breakout;
+        let mut d = draft();
+        let shop = id("shop");
+        // VLAN 10: UPnP from before, as a file without `natpmp` has it.
+        if let Some(site) = d.network.site_mut(shop) {
+            site.breakout.insert(
+                10,
+                Breakout {
+                    upnp: true,
+                    ..Breakout::default()
+                },
+            );
+            site.breakout.insert(20, Breakout::default());
+        }
+        let choose = |form: &mut Form, key: &'static str, value: &str| {
+            form.focus_on(key);
+            for _ in 0..2 {
+                if form.value(key) != value {
+                    press(form, &d, KeyCode::Right);
+                }
+            }
+            assert_eq!(form.value(key), value, "{key}");
+        };
+        let saved = |existing: Option<u16>, upnp: &str, natpmp: Option<&str>| {
+            let mut form = Form::breakout(&d, existing.map(|vid| (shop, vid)), Some(shop));
+            let vid = existing.unwrap_or(30);
+            if existing.is_none() {
+                form.set_field_value("vlan", "30", &d);
+            }
+            choose(&mut form, "upnp", upnp);
+            if let Some(natpmp) = natpmp {
+                choose(&mut form, "natpmp", natpmp);
+            }
+            let candidate = form.submit(&d).unwrap();
+            let b = &candidate.network.site(shop).unwrap().breakout[&vid];
+            (b.upnp, b.natpmp)
+        };
+        // Switched on, at a new breakout and at one that had it off.
+        for existing in [None, Some(20)] {
+            assert_eq!(saved(existing, "on", None), (true, false));
+            assert_eq!(saved(existing, "on", Some("on")), (true, true));
+            // Off: nothing is said of it, as before.
+            assert_eq!(saved(existing, "off", None), (false, true));
+        }
+        // One that has both keeps both.
+        assert_eq!(saved(Some(10), "on", None), (true, true));
+        assert_eq!(saved(Some(10), "on", Some("off")), (true, false));
     }
 
     #[test]

@@ -352,9 +352,9 @@ pub enum Command {
         /// NAT-PMP, answered by the box; IPv4): "on" or "off".
         #[arg(long, value_parser = ["on", "off"])]
         upnp: Option<String>,
-        /// With UPnP: NAT-PMP too ("on", the default) or UPnP alone ("off";
-        /// NAT-PMP takes the sender address on trust, UDP: one device can
-        /// open a port to another).
+        /// With UPnP: NAT-PMP too ("on") or UPnP alone ("off", as --upnp on
+        /// leaves it where UPnP was off; NAT-PMP takes the sender address on
+        /// trust, UDP: one device can open a port to another).
         #[arg(long, value_parser = ["on", "off"])]
         natpmp: Option<String>,
         #[command(flatten)]

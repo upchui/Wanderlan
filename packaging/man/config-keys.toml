@@ -252,7 +252,9 @@ type = "boolean"
 default = "true"
 meaning = """
 With `upnp`: NAT-PMP too, or UPnP alone (`false`; NAT-PMP takes the sender \
-address on trust, so one device can open a port to another)."""
+address on trust, so one device can open a port to another). The terminal UI \
+and `wanderlan breakout` write `false` where they switch UPnP on, unless \
+NAT-PMP is asked for."""
 
 [[table.key]]
 key = "check"

@@ -127,9 +127,10 @@ opened at the gateway of the network do not work for them.
 `wanderlan breakout <site> <vlan> on --upnp on`; off by default) makes the
 box the gateway of that VLAN for it:
 
-* it answers UPnP (Internet Gateway Device 1, at 192.0.0.8:2869) and
-  NAT-PMP (to the gateway address of the device; PCP falls back to it), and
-  hides the UPnP of the gateway of the network from the VLAN;
+* it answers UPnP (Internet Gateway Device 1, at 192.0.0.8:2869), and
+  NAT-PMP where that is switched on (to the gateway address of the device;
+  PCP falls back to it), and hides the UPnP of the gateway of the network
+  from the VLAN;
 * a port a device opens is forwarded from the uplink of the breakout to it;
   only to the device that asks, ports from 1024 on and none the box uses
   (those of its networks, and what listens on it), at most 16 per device
@@ -150,10 +151,19 @@ box the gateway of that VLAN for it:
 NAT-PMP takes the sender address of a request on trust (UDP, as RFC 6886
 and every NAT-PMP gateway do): a device of the VLAN can open a port to
 another one by giving its address. UPnP needs a TCP connection, which a
-forged address cannot make. Where the devices of the VLAN do not trust each
-other, switch NAT-PMP off and keep UPnP: `natpmp = false` (field "NAT-PMP",
-or `wanderlan breakout <site> <vlan> on --natpmp off`); on by default. Older
-sites do not read a network with `natpmp = false`: update all sites first.
+forged address cannot make. So NAT-PMP is off by default: what switches UPnP
+on, the terminal UI and `wanderlan breakout`, writes `natpmp = false`. Where
+the devices of the VLAN trust each other and need it (some know NAT-PMP
+alone), switch it on (field "NAT-PMP", or `wanderlan breakout <site> <vlan>
+on --natpmp on`).
+
+A breakout from before this default keeps what it had: a `network.toml`
+without `natpmp` means that NAT-PMP is on, at every version, and
+`wanderlan breakout <site> <vlan> on --natpmp off` switches it off. The key
+itself is of 30 November 2026: a site of an earlier 1.1 does not read a
+network that has it. Such a site gets no network from a site of 1.2 or later
+anyway (these talk to it no more), and `wanderlan status`, the terminal UI
+and the log of its neighbours name it as too old: update it first.
 
 A web page that a device opens in its browser opens no port. The gateway
 takes a UPnP control request only with the `SOAPAction` header that UPnP

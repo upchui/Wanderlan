@@ -93,12 +93,7 @@ pub(crate) async fn breakout(
             if let Some(except) = &except {
                 b.except.clone_from(except);
             }
-            if let Some(upnp) = upnp {
-                b.upnp = upnp;
-            }
-            if let Some(natpmp) = natpmp {
-                b.natpmp = natpmp;
-            }
+            switch_ports(b, upnp, natpmp);
             if let Some(mode) = mode {
                 b.check.mode = mode;
             }
@@ -123,13 +118,43 @@ pub(crate) async fn breakout(
         } else {
             let list: config::VlanSet = entry.breakout.keys().copied().collect();
             let checks = checks_said(&entry.breakout, &vlans, tuned);
+            let ports = if natpmp.is_none() {
+                upnp_said(&before, &entry.breakout)
+            } else {
+                String::new()
+            };
             format!(
-                "{} breaks out VLANs {list} to the internet through its own uplink{checks}",
+                "{} breaks out VLANs {list} to the internet through its own uplink{ports}{checks}",
                 entry.name
             )
         }))
     })
     .await
+}
+
+/// The options `--upnp` and `--natpmp` of `wanderlan breakout` (`None`: not
+/// given) on one breakout.
+fn switch_ports(b: &mut config::Breakout, upnp: Option<bool>, natpmp: Option<bool>) {
+    if let Some(upnp) = upnp {
+        b.switch_upnp(upnp);
+    }
+    if let Some(natpmp) = natpmp {
+        b.natpmp = natpmp;
+    }
+}
+
+/// What `wanderlan breakout` says where a change (from `before`) switched
+/// UPnP on and left NAT-PMP off, which the user did not say.
+fn upnp_said(before: &config::Breakouts, breakouts: &config::Breakouts) -> String {
+    let alone: config::VlanSet = breakouts
+        .iter()
+        .filter(|(vid, b)| b.upnp && !b.natpmp && before.get(vid).is_none_or(|b| !b.upnp))
+        .map(|(vid, _)| *vid)
+        .collect();
+    if alone.is_empty() {
+        return String::new();
+    }
+    format!("; UPnP of VLANs {alone} runs without NAT-PMP (--natpmp on adds it)")
 }
 
 /// What `wanderlan breakout` says of the breakout checks of a site after a
@@ -435,4 +460,54 @@ async fn show_breakout(socket: &Path, json: bool) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upnp_comes_on_without_nat_pmp_unless_it_is_asked_for() {
+        let after = |upnp: bool, natpmp: bool, asked: Option<bool>, natpmp_asked: Option<bool>| {
+            let mut b = config::Breakout {
+                upnp,
+                natpmp,
+                ..config::Breakout::default()
+            };
+            switch_ports(&mut b, asked, natpmp_asked);
+            (b.upnp, b.natpmp)
+        };
+        // Switched on: without it, or with it where it is asked for.
+        assert_eq!(after(false, true, Some(true), None), (true, false));
+        assert_eq!(after(false, true, Some(true), Some(true)), (true, true));
+        assert_eq!(after(false, true, Some(true), Some(false)), (true, false));
+        // On already (a file without `natpmp` means with it): as it was.
+        assert_eq!(after(true, true, Some(true), None), (true, true));
+        assert_eq!(after(true, false, Some(true), None), (true, false));
+        // Switched off, or not named: nothing of it changes.
+        assert_eq!(after(true, true, Some(false), None), (false, true));
+        assert_eq!(after(false, true, None, None), (false, true));
+    }
+
+    #[test]
+    fn it_says_that_nat_pmp_is_off() {
+        let breakout = |upnp, natpmp| config::Breakout {
+            upnp,
+            natpmp,
+            ..config::Breakout::default()
+        };
+        let one = |b| config::Breakouts::from([(44, b)]);
+        let said = "; UPnP of VLANs 44 runs without NAT-PMP (--natpmp on adds it)";
+        // A new breakout with UPnP, or UPnP switched on.
+        let new = one(breakout(true, false));
+        assert_eq!(upnp_said(&config::Breakouts::new(), &new), said);
+        assert_eq!(upnp_said(&one(breakout(false, true)), &new), said);
+        // Not where UPnP was on, is off, or NAT-PMP is on.
+        assert_eq!(upnp_said(&new, &new), "");
+        assert_eq!(upnp_said(&new, &one(breakout(false, false))), "");
+        assert_eq!(
+            upnp_said(&config::Breakouts::new(), &one(breakout(true, true))),
+            ""
+        );
+    }
 }

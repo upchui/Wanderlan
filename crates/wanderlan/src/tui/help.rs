@@ -170,7 +170,7 @@ pub const SECTIONS: &[Section] = &[
             ),
             (
                 "NAT-PMP (form)",
-                "off: UPnP alone (NAT-PMP trusts the sender address)",
+                "on: a 2nd way to ask (it trusts the sender address)",
             ),
             (
                 "Breakout check",
@@ -187,8 +187,8 @@ pub const SECTIONS: &[Section] = &[
                gateways are. Who changes the client's tunnel decides. With UPnP on, the \
                devices of the VLAN (game consoles, NAS, torrent clients) open ports on the \
                uplink themselves and are reached there from the internet, for at most 7 \
-               days; p lists and closes them. NAT-PMP is a second way to ask, by UDP: one \
-               device can give another one's address. A breakout bypasses the firewall of \
+               days; p lists and closes them. NAT-PMP is a second way to ask, by UDP, off \
+               unless you switch it on: one device can give another one's address. A breakout bypasses the firewall of \
                the server site; with the breakout check (column CHECK) each new connection \
                still passes at once, but the client sends a test packet of the same device \
                to the same destination through the tunnel, and cuts the connection when \

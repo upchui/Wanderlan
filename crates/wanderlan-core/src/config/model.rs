@@ -1159,8 +1159,10 @@ pub struct Breakout {
     /// NAT-PMP, answered by the box itself; the IGD of the network is
     /// hidden for the VLAN then).
     pub upnp: bool,
-    /// With `upnp`, NAT-PMP too (the default). NAT-PMP trusts the source
-    /// address of its requests (UDP): off, only UPnP (over TCP) is left.
+    /// With `upnp`, NAT-PMP too. NAT-PMP trusts the source address of its
+    /// requests (UDP): off, only UPnP (over TCP) is left. A file that does
+    /// not say it means on, as it always did; what switches UPnP on writes
+    /// off (see [`Breakout::switch_upnp`]).
     pub natpmp: bool,
     /// The breakout check: whether the firewall of the server site would
     /// let each new connection of the breakout out (see
@@ -1177,6 +1179,18 @@ impl Default for Breakout {
             natpmp: true,
             check: BreakoutCheck::default(),
         }
+    }
+}
+
+impl Breakout {
+    /// Switches UPnP. Where it was off, it comes on without NAT-PMP, which
+    /// whoever wants it switches on too; where it was on already, NAT-PMP
+    /// stays as it is.
+    pub fn switch_upnp(&mut self, on: bool) {
+        if on && !self.upnp {
+            self.natpmp = false;
+        }
+        self.upnp = on;
     }
 }
 
