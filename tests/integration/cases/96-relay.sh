@@ -439,6 +439,7 @@ limits_on=$(x natc1 "ip mptcp limits show")
 xp natc1 "$relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs again" x natc1 "wanderlan status --json"
 wait_eq 90 "natc1: site2 is ready for the relay again" true relay_st96 natc1 site2 '.ready'
+wait_eq 90 "natc1: one leg each way again" "$want" relay_legs96 natc1
 check "natc1: 3 MPTCP endpoints" test "$(x natc1 'ip mptcp endpoint show | grep -c .')" = 3
 check "natc1: the limits as before ($limits_on)" test "$(x natc1 'ip mptcp limits show')" = "$limits_on"
 check "natc1: 8 rules by TCP port" test "$(relay_rules96 natc1)" = 8

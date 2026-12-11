@@ -71,7 +71,8 @@
 //!   then after [`BACKOFF_MIN`] up to [`BACKOFF_MAX`] ([`replace_wait`],
 //!   [`dial_for`]). A leg with every lane (that one, or a fallback once
 //!   its join came) starts that wait anew and takes the place of the
-//!   fallback with the fewest lanes. A leg dialed for another count of
+//!   fallback with the fewest lanes; where the fallbacks got every lane
+//!   themselves meanwhile, the one that was to replace them goes. A leg dialed for another count of
 //!   lanes goes at once, uncounted. The status counts the legs closed for
 //!   a missing lane, the ticks in a row that found one, the next dial,
 //!   and a degraded pool's missing lanes. Where the kernel does not list
@@ -142,6 +143,9 @@ pub struct Leg {
     /// The lanes of the tunnel when it was dialed (its routes and joins
     /// are theirs).
     lanes: u8,
+    /// It was dialed beyond a pool full of fallbacks ([`Dial::Probe`]),
+    /// and the pool has not taken it as one of its own yet.
+    probe: bool,
 }
 
 /// The legs of a run.
@@ -308,6 +312,7 @@ impl Pool {
                 ),
                 settled: l.settled,
                 fallback: i >= first_fallback,
+                probe: l.probe,
             })
             .collect();
         let plan = plan(&seen, lanes, self.lacking, size);
@@ -328,9 +333,11 @@ impl Pool {
             match fate {
                 Fate::Stays { settled } => {
                     l.settled = *settled;
+                    l.probe &= !settled;
                     self.legs.push(l);
                 }
                 Fate::Fallback => {
+                    l.probe = false;
                     if !s.fallback {
                         debug!(
                             "Lane relay: a warm leg to {peer} does not have one subflow on every lane {age:.1} s after its hello ({}): kept as a fallback",
@@ -359,6 +366,12 @@ impl Pool {
                     debug!(
                         "Lane relay: a fallback leg to {peer} is closed ({}): a better leg takes its place",
                         lacks(&counts, lanes)
+                    );
+                }
+                Fate::Surplus => {
+                    sock::abort(&l.stream);
+                    debug!(
+                        "Lane relay: a warm leg to {peer} is closed: those it was to replace have every lane themselves now"
                     );
                 }
             }
@@ -479,6 +492,8 @@ struct Seen {
     settled: bool,
     /// It is one of the pool's fallbacks.
     fallback: bool,
+    /// It was dialed to replace one ([`Leg::probe`]).
+    probe: bool,
 }
 
 /// What becomes of a warm leg at a tick ([`plan`]).
@@ -496,6 +511,9 @@ enum Fate {
     Stale,
     /// A fallback that finds no room any more: closed, uncounted.
     Spare,
+    /// It has every lane, and so have as many others as the pool holds,
+    /// without it: closed, uncounted.
+    Surplus,
 }
 
 /// What a tick does with the warm legs of a pool ([`plan`]).
@@ -522,7 +540,10 @@ fn completes(found: &Joins, settled: bool) -> bool {
 /// ticks in a row that found one lacking a lane:
 /// - one dialed for another count of lanes goes, uncounted;
 /// - one with its subflows, or whose joins may still come, stays; one that
-///   got every lane (newly, or a fallback) starts the count anew;
+///   got every lane (newly, or a fallback) starts the count anew. One
+///   dialed to replace a fallback goes instead where it has its subflows
+///   and the pool is full of such legs without it (the fallback got its
+///   joins as well);
 /// - the tick raises the count by one where legs other than the fallbacks
 ///   lack a lane, however many;
 /// - of those that lack a lane, the ones with the most lanes ([`covered`];
@@ -569,6 +590,7 @@ fn plan(seen: &[Seen], lanes: u8, lacking: u32, size: usize) -> Plan {
             Joins::Lacking(_) if kept.contains(&i) => Fate::Fallback,
             Joins::Lacking(_) if s.fallback => Fate::Spare,
             Joins::Lacking(_) => Fate::Lacks,
+            found if s.probe && found.usable() && whole > size => Fate::Surplus,
             found => Fate::Stays {
                 settled: found.usable(),
             },
@@ -892,6 +914,7 @@ impl Legs {
                 own,
                 peer,
                 pool.lanes,
+                why == Dial::Probe,
                 settings,
                 self.epoch.subscribe(),
             ));
@@ -1086,13 +1109,15 @@ fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Dials a warm leg to `peer` (whose tunnel has `lanes` lanes now) and
-/// puts it into its pool (where the claim is still the same).
+/// Dials a warm leg to `peer` (whose tunnel has `lanes` lanes now; `probe`:
+/// [`Leg::probe`]) and puts it into its pool (where the claim is still the
+/// same).
 async fn dial(
     state: Arc<Mutex<State>>,
     own: Ipv4Addr,
     peer: Ipv4Addr,
     lanes: u8,
+    probe: bool,
     settings: Settings,
     mut epoch: watch::Receiver<u64>,
 ) {
@@ -1125,6 +1150,7 @@ async fn dial(
                 since: now,
                 settled: false,
                 lanes,
+                probe,
             });
             pool.capable = true;
             pool.backoff = BACKOFF_MIN;
@@ -1528,6 +1554,7 @@ mod tests {
             found,
             settled,
             fallback,
+            probe: false,
         }
     }
 
@@ -1652,6 +1679,42 @@ mod tests {
         );
         assert_eq!(p.fates, vec![Stale, Fallback, Stale]);
         assert_eq!((p.lacking, p.counted, p.completed), (1, true, false));
+    }
+
+    #[test]
+    fn a_leg_dialed_for_a_fallback_that_got_every_lane_itself_goes() {
+        use Fate::{Fallback, Spare, Stays, Surplus};
+        let whole = |settled, fallback| seen(4, Joins::Complete, settled, fallback);
+        let lacking = || seen(4, Joins::Lacking(vec![1, 0, 1, 1]), false, true);
+        let probe = |found| Seen {
+            probe: true,
+            ..seen(4, found, false, false)
+        };
+        let stays = Stays { settled: true };
+        let fates = |seen: &[Seen], size| plan(seen, 4, 1, size).fates;
+        // Both got every lane, at the same tick or the fallback before.
+        for (settled, fallback) in [(false, true), (true, false)] {
+            let seen = [probe(Joins::Complete), whole(settled, fallback)];
+            assert_eq!(fates(&seen, 1), [Surplus, stays]);
+            // (A larger pool has room for both.)
+            assert_eq!(fates(&seen, 2), [stays, stays]);
+        }
+        // Not while its joins may still come, nor where it has every lane
+        // first: the fallback goes then.
+        let seen = [probe(Joins::Pending), whole(true, false)];
+        assert_eq!(fates(&seen, 1), [Stays { settled: false }, stays]);
+        let seen = [probe(Joins::Complete), lacking()];
+        assert_eq!(fates(&seen, 1), [stays, Spare]);
+        // In the place of one of two fallbacks, of which the other got
+        // every lane: it stays.
+        let seen = [probe(Joins::Complete), whole(false, true), lacking()];
+        assert_eq!(fates(&seen, 2), [stays, stays, Spare]);
+        assert_eq!(fates(&seen, 3), [stays, stays, Fallback]);
+        // Legs dialed for splits are not touched.
+        assert_eq!(
+            fates(&[whole(false, false), whole(true, false)], 1),
+            [stays, stays]
+        );
     }
 
     #[test]
