@@ -2,26 +2,10 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [1.3.8] - 2026-12-11
+## [1.3.9] - 2026-12-11
 
-A signature over a part of the network counts only in the network it was
-made for. And fixes for what a rollback or a reset leaves.
-
-- Where the key of a site has rights in two networks (its files replaced by
-  hand, a copy of the box), what it signed in one could be replayed in the
-  other, where it fits there. Every site now signs with a name of the
-  network too, which each server gives it by itself and which goes around
-  with the network. There is nothing to do or to set.
-- Sites of versions before sign without the name, and the versions work
-  together in one network, whichever is updated first. Until 1 July 2027 a
-  signature without the name counts as before; from then on a change counts
-  only with it. What is signed already stays so, and after its update a site
-  signs with the name what it signed before, by itself. A client that still
-  runs an older version after that day stays in the network, but its own
-  changes are refused until it is updated; what a server with an older
-  version and its clients change counts without the name.
-- A backup holds the names of the network; going back to a version before
-  keeps them.
+Fixes for what a rollback or a reset leaves, for the lanes of encrypted
+tunnels and for the terminal UI.
 
 ### Rollback and reset
 
@@ -47,6 +31,44 @@ made for. And fixes for what a rollback or a reset leaves.
   revision number, or claims its identity in the network, they stay as they
   are. What was written of it passed for an edit by hand, with a warning at
   each further try, and took the place of a real edit kept as `*.edited`.
+
+### Encrypted tunnels
+
+- A site that moves its control port three times within a minute keeps the
+  lanes of its tunnels. The changes of port that come with the moves were
+  taken for a path that changes the packets, and the lanes switched off
+  for half an hour.
+
+### The terminal UI
+
+- A site added there whose server is removed at another site before the
+  draft is applied becomes a client of the site the terminal UI runs on,
+  and a message says so. It kept the server that was gone, and nothing of
+  the draft could be applied until another one was picked.
+- The edits of a site that has not joined yet stay in the draft where that
+  site is renamed elsewhere meanwhile: the terminal UI took it for a
+  removed one.
+
+## [1.3.8] - 2026-12-11
+
+A signature over a part of the network counts only in the network it was
+made for.
+
+- Where the key of a site has rights in two networks (its files replaced by
+  hand, a copy of the box), what it signed in one could be replayed in the
+  other, where it fits there. Every site now signs with a name of the
+  network too, which each server gives it by itself and which goes around
+  with the network. There is nothing to do or to set.
+- Sites of versions before sign without the name, and the versions work
+  together in one network, whichever is updated first. Until 1 July 2027 a
+  signature without the name counts as before; from then on a change counts
+  only with it. What is signed already stays so, and after its update a site
+  signs with the name what it signed before, by itself. A client that still
+  runs an older version after that day stays in the network, but its own
+  changes are refused until it is updated; what a server with an older
+  version and its clients change counts without the name.
+- A backup holds the names of the network; going back to a version before
+  keeps them.
 
 ## [1.3.7] - 2026-12-11
 
