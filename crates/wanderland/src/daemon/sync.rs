@@ -1390,7 +1390,7 @@ impl Controller {
                 self.sync.next_lineage = lineage;
                 self.signing.incoming = Some(incoming);
                 let revision = announced;
-                let result = self.apply(cfg, source, Some(id), None, None, false).await;
+                let result = self.apply(cfg, source, Some(id), None, None, None).await;
                 // What was announced is rejected too on a rollback (an
                 // identity claimed here makes the result differ from it).
                 if result.is_ok()

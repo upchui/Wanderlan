@@ -320,7 +320,7 @@ impl Controller {
         let source = ChangeSource::Join { site: site.clone() };
         self.signing.incoming = Some(Incoming::own(signed));
         match self
-            .apply(cfg, source, Some(joined), None, None, false)
+            .apply(cfg, source, Some(joined), None, None, None)
             .await
         {
             Ok(_) => {
@@ -696,7 +696,7 @@ impl Controller {
             own: false,
         });
         self.signing.incoming = Some(Incoming::own(records));
-        self.apply(cfg, source, uplink, None, None, false).await?;
+        self.apply(cfg, source, uplink, None, None, None).await?;
         // Whom it waits for, to say so if it does not answer.
         if let Some(p) = &mut self.pending {
             p.join = Some(JoinWait {

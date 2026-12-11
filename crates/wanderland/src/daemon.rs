@@ -394,7 +394,8 @@ struct Pending {
     source: ChangeSource,
     /// The peer it came from (a sync), or the site that joins.
     peer: Option<SiteId>,
-    from_files: bool,
+    /// A change from the configuration files: what they held then.
+    files: Option<(String, String)>,
     fingerprint: String,
     /// Where a change taken over from a peer comes from (none: made here).
     lineage: Option<Lineage>,
@@ -3652,6 +3653,7 @@ impl Controller {
             Request::Validate(p) => to_value(&self.validate(&p.config, p.base_revision).await),
             Request::ApplyFiles(params) => {
                 let (network, local) = self.paths.read().map_err(api_err)?;
+                let files = (network.clone(), local.clone());
                 let cfg = self.candidate(&ConfigInput { network, local })?;
                 // An older file (an editor saved what it had open before a
                 // change arrived, a backup) would undo the changes since.
@@ -3665,7 +3667,7 @@ impl Controller {
                 }
                 let timeout = params.timeout_secs.map(Duration::from_secs);
                 let applied = self
-                    .apply(cfg, ChangeSource::Local, None, timeout, None, true)
+                    .apply(cfg, ChangeSource::Local, None, timeout, None, Some(files))
                     .await?;
                 to_value(&applied)
             }

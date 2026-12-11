@@ -653,7 +653,8 @@ impl Controller {
         }
     }
 
-    /// Applies a configuration and starts the confirmation timer.
+    /// Applies a configuration (that of the configuration files, which held
+    /// `files`) and starts the confirmation timer.
     pub(super) async fn apply(
         &mut self,
         mut cfg: Config,
@@ -661,7 +662,7 @@ impl Controller {
         peer: Option<SiteId>,
         timeout: Option<Duration>,
         base_revision: Option<u64>,
-        from_files: bool,
+        files: Option<(String, String)>,
     ) -> Result<Applied, ApiError> {
         let lineage = self.sync.next_lineage.take();
         let records = self.signing.incoming.take();
@@ -719,7 +720,9 @@ impl Controller {
         // Before it is applied: a restart while it is (even one it causes)
         // starts from the confirmed copy, not from the edit. Without the
         // marker, a restart would take the edit for one by hand and keep it.
-        if from_files && let Err(e) = self.paths.set_marker() {
+        if files.is_some()
+            && let Err(e) = self.paths.set_marker()
+        {
             return Err(ApiError::new(format!(
                 "nothing was applied: the change could not be marked as pending ({e:#})"
             )));
@@ -730,7 +733,7 @@ impl Controller {
             Err(e) => {
                 self.set_config(previous);
                 self.reconcile().await;
-                if from_files {
+                if files.is_some() {
                     let _ = self.paths.restore_confirmed();
                 }
                 return Err(ApiError::new(format!(
@@ -767,7 +770,7 @@ impl Controller {
             applied_at: std::time::Instant::now(),
             source,
             peer,
-            from_files,
+            files,
             fingerprint,
             lineage,
             announced: None,
@@ -984,7 +987,7 @@ impl Controller {
                     None,
                     timeout,
                     params.base_revision,
-                    false,
+                    None,
                 )
                 .await;
             self.api_user = None;
@@ -1116,7 +1119,7 @@ impl Controller {
                         None,
                         w.timeout,
                         Some(base),
-                        false,
+                        None,
                     )
                     .await;
                 self.api_user = None;
@@ -1171,13 +1174,21 @@ impl Controller {
             }
         }
         // Edited by hand meanwhile (a SIGHUP waits): the edit goes onto this
-        // change, read with that SIGHUP; else it is kept aside.
-        let carried = if self.reload_wanted && !pending.from_files {
-            self.edit_onto(pending.previous.as_ref(), &cfg)
+        // change, read with that SIGHUP; else it is kept aside. (After a
+        // change from the files an edit is what differs from them.)
+        let (edited, made_from) = match &pending.files {
+            Some(then) => (
+                self.paths.read().is_ok_and(|now| now != *then),
+                self.config.as_ref(),
+            ),
+            None => (true, pending.previous.as_ref()),
+        };
+        let carried = if self.reload_wanted && edited {
+            self.edit_onto(made_from, &cfg)
         } else {
             None
         };
-        if carried.is_none() {
+        if edited && carried.is_none() {
             self.keep_edits();
         }
         if let Err(e) = self.paths.write_confirmed(&cfg) {
@@ -1265,12 +1276,8 @@ impl Controller {
     }
 
     /// Edits of the files not applied yet are kept aside before the daemon
-    /// writes them again (not those of a change from the files waiting for
-    /// confirmation: they are what is written).
+    /// writes them again.
     pub(super) fn keep_edits(&mut self) {
-        if self.paths.marker_exists() {
-            return;
-        }
         match self.paths.keep_edits() {
             Ok(kept) if kept.is_empty() => {}
             Ok(kept) => {
@@ -1404,7 +1411,7 @@ impl Controller {
                 self.events.error(format!("cleanup failed: {e}"));
             }
         }
-        if pending.from_files {
+        if pending.files.is_some() {
             match self.paths.restore_confirmed() {
                 Ok(_) => self.events.info(
                     "The confirmed configuration files were restored; the rejected ones are kept as *.rejected",
