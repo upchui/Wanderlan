@@ -11,6 +11,10 @@ Fixes for rollbacks and the configuration files.
   that the site is not configured any more. `wanderlan apply` says that a
   change it applied is rolled back unless it is confirmed, not that the
   previous configuration is restored.
+- Where the copy of a confirmed change could not be written to
+  `/var/lib/wanderlan` (the disk was full, for example), the next change
+  of the configuration files kept them as `*.edited`, with a warning that
+  they were edited by hand.
 
 ## [1.3.13] - 2026-12-12
 

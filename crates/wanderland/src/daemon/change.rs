@@ -1359,6 +1359,11 @@ impl Controller {
     /// Edits of the files not applied yet are kept aside before the daemon
     /// writes them again.
     pub(super) fn keep_edits(&mut self) {
+        // The files hold what is in effect, where its copy lags behind (it
+        // could not be written when it was confirmed): no edit.
+        if self.confirmed.as_ref().is_some_and(|c| self.files_hold(c)) {
+            return;
+        }
         match self.paths.keep_edits() {
             Ok(kept) if kept.is_empty() => {}
             Ok(kept) => {
@@ -1669,6 +1674,26 @@ mod tests {
             }
             assert!(self.ctl.pending.is_some(), "it still waits");
         }
+    }
+
+    /// A change confirmed while its copy could not be written: the files
+    /// hold what is in effect, which is no edit by hand. The next write of
+    /// the files keeps nothing aside and warns of nothing.
+    #[tokio::test]
+    async fn a_confirmed_change_without_its_copy_is_no_edit() {
+        let mut site = TestBox::new("no-copy", &load(5, true, ""), ChangeSource::Local);
+        // (Where the copy of network.toml is written first.)
+        let in_the_way = site.dir.join("state/confirmed/.network.toml.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        site.ctl.confirm(true).unwrap();
+        std::fs::remove_dir(in_the_way).unwrap();
+        site.ctl.adopt_revision(SiteId::provisional("b"), 9);
+        assert_eq!(site.ctl.confirmed.as_ref().unwrap().network.revision, 9);
+        for name in ["network.toml.edited", "local.toml.edited"] {
+            assert!(!site.dir.join("etc").join(name).exists(), "{name}");
+        }
+        let said = site.said();
+        assert!(!said.contains("edit"), "{said}");
     }
 
     /// An edit of the files whose confirmation cannot be written stays in
