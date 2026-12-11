@@ -169,7 +169,7 @@ impl Table {
         &mut self,
         m: PortMapping,
         requester: Ipv4Addr,
-        reserved: &BTreeSet<u16>,
+        reserved: &BTreeSet<(Proto, u16)>,
         own: fn(Ipv4Addr) -> bool,
     ) -> Result<(), MapError> {
         if m.client != requester || m.external < MIN_PORT || m.port == 0 {
@@ -178,7 +178,7 @@ impl Table {
         if !is_device(m.client, own) {
             return Err(MapError::NotAuthorized);
         }
-        if reserved.contains(&m.external) {
+        if reserved.contains(&(m.proto, m.external)) {
             return Err(MapError::Conflict);
         }
         if let Some(old) = self
@@ -240,11 +240,11 @@ impl Table {
         wanted: u16,
         client: Ipv4Addr,
         internal: u16,
-        reserved: &BTreeSet<u16>,
+        reserved: &BTreeSet<(Proto, u16)>,
     ) -> Option<u16> {
         let start = wanted.max(MIN_PORT);
         (start..=u16::MAX).chain(MIN_PORT..start).find(|p| {
-            !reserved.contains(p)
+            !reserved.contains(&(proto, *p))
                 && self
                     .get(proto, *p)
                     .is_none_or(|m| m.client == client && m.port == internal)
@@ -806,7 +806,7 @@ pub struct Context<'a> {
     /// The address outside (the uplink's, or that of the router in front).
     pub external: Option<Ipv4Addr>,
     /// Ports of the box that no device gets.
-    pub reserved: &'a BTreeSet<u16>,
+    pub reserved: &'a BTreeSet<(Proto, u16)>,
     /// Whether an address is one of the box itself.
     pub own: fn(Ipv4Addr) -> bool,
     /// Now (seconds since the epoch).
@@ -1193,7 +1193,7 @@ mod tests {
     /// An address of the box itself (its LAN).
     const BOX: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 2);
 
-    fn ctx<'a>(table: &'a mut Table, reserved: &'a BTreeSet<u16>) -> Context<'a> {
+    fn ctx<'a>(table: &'a mut Table, reserved: &'a BTreeSet<(Proto, u16)>) -> Context<'a> {
         Context {
             table,
             requester: DEVICE,
@@ -1248,7 +1248,7 @@ mod tests {
 
     #[test]
     fn soap_maps_only_for_the_device_itself() {
-        let reserved = BTreeSet::from([51821, 51822]);
+        let reserved = BTreeSet::from([51821, 51822].map(|port| (Proto::Tcp, port)));
         let mut table = Table::default();
         let call = add("18080", "10.30.0.13");
         assert_eq!(call.args["NewPortMappingDescription"], "game & chat");

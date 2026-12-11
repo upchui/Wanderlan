@@ -130,9 +130,12 @@ pub struct Close {
 }
 
 /// The ports the gateways gave out, by router end: its uplink (none while
-/// it goes to another one) and the ports. A port of an uplink goes to one device only, whichever breakout
-/// it is in.
-type Claims = Arc<Mutex<BTreeMap<String, (String, BTreeSet<u16>)>>>;
+/// it goes to another one) and the ports. A port of an uplink goes to one
+/// device only, whichever breakout it is in.
+type Claims = Arc<Mutex<BTreeMap<String, (String, Ports)>>>;
+
+/// Ports of an uplink: TCP and UDP of a number are two.
+type Ports = BTreeSet<(Proto, u16)>;
 
 /// Set once the daemon stops ([`stop_all`]).
 fn shutdown() -> &'static watch::Sender<bool> {
@@ -583,12 +586,16 @@ fn own_address(address: Ipv4Addr) -> bool {
 /// The ports no device of `router` gets: those of the box, those it listens
 /// on, and those of the other gateways on the same uplink.
 fn reserved_for(
-    claims: &BTreeMap<String, (String, BTreeSet<u16>)>,
+    claims: &BTreeMap<String, (String, Ports)>,
     state: &State,
     router: &str,
     listening: &BTreeSet<u16>,
-) -> BTreeSet<u16> {
-    let mut out: BTreeSet<u16> = state.reserved.union(listening).copied().collect();
+) -> Ports {
+    let mut out: Ports = state
+        .reserved
+        .union(listening)
+        .flat_map(|port| [(Proto::Tcp, *port), (Proto::Udp, *port)])
+        .collect();
     for (other, (uplink, ports)) in claims {
         if other != router && *uplink == state.uplink {
             out.extend(ports);
@@ -598,8 +605,9 @@ fn reserved_for(
 }
 
 /// Notes the ports `router` gave out.
-fn publish(claims: &mut BTreeMap<String, (String, BTreeSet<u16>)>, state: &State, router: &str) {
-    let ports = state.table.mappings.iter().map(|m| m.external).collect();
+fn publish(claims: &mut BTreeMap<String, (String, Ports)>, state: &State, router: &str) {
+    let open = state.table.mappings.iter();
+    let ports = open.map(|m| (m.proto, m.external)).collect();
     claims.insert(router.to_string(), (state.uplink.clone(), ports));
 }
 
@@ -765,7 +773,7 @@ fn follow(target: &Target, state: &Mutex<State>, claims: &Claims) -> bool {
     let taken = reserved_for(&claims, &s, &target.router, &BTreeSet::new());
     let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut s.table.mappings)
         .into_iter()
-        .partition(|m| taken.contains(&m.external));
+        .partition(|m| taken.contains(&(m.proto, m.external)));
     s.table.mappings = kept;
     if !gone.is_empty() {
         s.notes.push(format!(
@@ -2329,13 +2337,14 @@ mod tests {
         assert_eq!(dechunk(b"5\r\nab"), Vec::<u8>::new());
     }
 
+    fn udp<const N: usize>(ports: [u16; N]) -> Ports {
+        ports.map(|port| (Proto::Udp, port)).into()
+    }
+
     #[tokio::test]
     async fn a_gateway_that_had_to_be_stopped_holds_no_ports() {
         let claims: Claims = Arc::default();
-        lock(&claims).insert(
-            "wlbo44".to_string(),
-            ("eth0".to_string(), BTreeSet::from([18080])),
-        );
+        lock(&claims).insert("wlbo44".to_string(), ("eth0".to_string(), udp([18080])));
         let hangs = Running {
             config: watch::channel(target()).0,
             stop: watch::channel(false).0,
@@ -2361,7 +2370,7 @@ mod tests {
             expires: None,
             via: Via::Upnp,
         };
-        let gateway = |id, uplink: &str, ports: &[u16]| {
+        let gateway = |id, uplink: &str, ports: &[(Proto, u16)]| {
             let target = Target {
                 id,
                 router: format!("wlbo{id}"),
@@ -2369,7 +2378,8 @@ mod tests {
                 ..target()
             };
             let state = Mutex::new(State::default());
-            lock(&state).table.mappings = ports.iter().map(|p| mapping(*p, Proto::Udp)).collect();
+            let ports = ports.iter();
+            lock(&state).table.mappings = ports.map(|(proto, p)| mapping(*p, *proto)).collect();
             follow(&target, &state, &claims);
             (target, state)
         };
@@ -2377,48 +2387,54 @@ mod tests {
             let s = lock(state);
             s.table.mappings.iter().map(|m| m.external).collect()
         };
-        let (mut a, of_a) = gateway(10, "eth0", &[3074, 18080]);
-        let (b, of_b) = gateway(20, "eth1", &[3074, 18081]);
-        assert_eq!(open(&of_a), [3074, 18080]);
-        assert_eq!(open(&of_b), [3074, 18081]);
+        // (TCP and UDP of a number are no two of the same.)
+        let (tcp, udp) = (Proto::Tcp, Proto::Udp);
+        let (mut a, of_a) = gateway(10, "eth0", &[(udp, 3074), (udp, 18080), (tcp, 18082)]);
+        let (b, of_b) = gateway(20, "eth1", &[(udp, 3074), (udp, 18081), (udp, 18082)]);
+        assert_eq!(open(&of_a), [3074, 18080, 18082]);
+        assert_eq!(open(&of_b), [3074, 18081, 18082]);
         // The line of a fails: `auto` is eth1 now.
         a.uplink = "eth1".into();
         assert!(follow(&a, &of_a, &claims));
-        assert_eq!(open(&of_a), [18080]);
+        assert_eq!(open(&of_a), [18080, 18082]);
         assert_eq!(
             lock(&of_a).notes,
             ["UDP 3074 closed: another breakout has it at eth1"]
         );
         assert!(!follow(&b, &of_b, &claims));
-        assert_eq!(open(&of_b), [3074, 18081]);
+        assert_eq!(open(&of_b), [3074, 18081, 18082]);
         // The device of b renews it, that of a gets another one.
-        let held = |router: &str, state: &Mutex<State>| {
+        let held = |router: &str, state: &Mutex<State>| -> Ports {
             reserved_for(&lock(&claims), &lock(state), router, &BTreeSet::new())
         };
-        assert_eq!(held("wlbo20", &of_b), BTreeSet::from([18080]));
-        assert_eq!(held("wlbo10", &of_a), BTreeSet::from([3074, 18081]));
+        assert_eq!(
+            held("wlbo20", &of_b),
+            BTreeSet::from([(udp, 18080), (tcp, 18082)])
+        );
+        let of_the_other = [3074, 18081, 18082].map(|port| (udp, port));
+        assert_eq!(held("wlbo10", &of_a), BTreeSet::from(of_the_other));
     }
 
     #[test]
     fn other_gateways_on_the_uplink_hold_their_ports() {
         let mut claims = BTreeMap::new();
-        claims.insert(
-            "wlbo10".to_string(),
-            ("eth0".to_string(), BTreeSet::from([18080])),
-        );
-        claims.insert(
-            "wlbo20".to_string(),
-            ("eth1".to_string(), BTreeSet::from([18081])),
-        );
+        claims.insert("wlbo10".to_string(), ("eth0".to_string(), udp([18080])));
+        claims.insert("wlbo20".to_string(), ("eth1".to_string(), udp([18081])));
         let state = State {
             uplink: "eth0".into(),
             reserved: BTreeSet::from([51821]),
             ..State::default()
         };
         let reserved = reserved_for(&claims, &state, "wlbo30", &BTreeSet::from([22]));
-        assert_eq!(reserved, BTreeSet::from([22, 18080, 51821]));
+        // (Those of the box with both protocols.)
+        let mut expected = udp([22, 18080, 51821]);
+        expected.extend([22, 51821].map(|port| (Proto::Tcp, port)));
+        assert_eq!(reserved, expected);
         // Its own ports are its own.
-        assert!(!reserved_for(&claims, &state, "wlbo10", &BTreeSet::new()).contains(&18080));
+        assert!(
+            !reserved_for(&claims, &state, "wlbo10", &BTreeSet::new())
+                .contains(&(Proto::Udp, 18080))
+        );
     }
 
     /// What the gateways report until one of them has `told`: the ports of
