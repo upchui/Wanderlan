@@ -453,6 +453,24 @@ pub async fn add_veth(
     made
 }
 
+/// The MTU `mtu` on both ends of the veth pair `veth`.
+pub async fn set_veth_mtu(
+    main: &Netlink,
+    inner: &Netlink,
+    veth: &Veth,
+    mtu: u32,
+) -> Result<(), String> {
+    for (net, index) in [(main, veth.wlr), (inner, veth.rv)] {
+        net.handle()
+            .link()
+            .set(LinkUnspec::new_with_index(index).mtu(mtu).build())
+            .execute()
+            .await
+            .map_err(failed(&format!("set the MTU of {}", wlr_name(veth.k))))?;
+    }
+    Ok(())
+}
+
 /// Removes the veth pair whose `wlr<k>` has the index `wlr` (its `rv<k>`
 /// goes with it, and with that its rule and route).
 pub async fn remove_veth(main: &Netlink, wlr: u32, inner: Option<&Netlink>, k: u8) {

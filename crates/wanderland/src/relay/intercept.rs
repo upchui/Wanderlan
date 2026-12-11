@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use wanderlan_core::relay::{self, LISTEN_PORT, VETHS_MAX};
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::observe::{FdbEntry, ObserveOps as _};
@@ -535,6 +535,20 @@ impl Intercept {
                     .collect()
             })
             .unwrap_or_default();
+        // Those of a bridge whose MTU changed take it: their splits go on.
+        // (One that cannot is made anew.)
+        for (key, pair) in &mut self.veths {
+            let Some(mtu) = want.get(key).filter(|mtu| **mtu != pair.mtu) else {
+                continue;
+            };
+            match relay_net::set_veth_mtu(net, &self.inner, &pair.veth, *mtu).await {
+                Ok(()) => {
+                    info!("Lane relay: {} (MTU {mtu})", relay::wlr_name(pair.veth.k));
+                    pair.mtu = *mtu;
+                }
+                Err(e) => debug!("Lane relay: {e}"),
+            }
+        }
         let gone: Vec<(u32, u16)> = self
             .veths
             .iter()
