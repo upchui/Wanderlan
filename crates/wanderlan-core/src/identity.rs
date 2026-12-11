@@ -32,7 +32,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Bytes of a public or private key.
 pub const KEY_LEN: usize = 32;
@@ -309,25 +309,26 @@ impl Identity {
                 .is_ok()
         };
         let mut vni = [0u8; 3];
-        let mut probe = [0u8; KEY_LEN];
-        let mut sync = [0u8; KEY_LEN];
-        let mut probe_aead = [0u8; KEY_LEN];
-        let mut wireguard_psk = [0u8; KEY_LEN];
+        // Wiped at every way out of here.
+        let mut probe = Zeroizing::new([0u8; KEY_LEN]);
+        let mut sync = Zeroizing::new([0u8; KEY_LEN]);
+        let mut probe_aead = Zeroizing::new([0u8; KEY_LEN]);
+        let mut wireguard_psk = Zeroizing::new([0u8; KEY_LEN]);
         if !(expand(b"vni", &mut vni)
-            && expand(b"probe", &mut probe)
-            && expand(b"sync", &mut sync)
-            && expand(b"wlp4", &mut probe_aead)
-            && expand(b"wireguard psk", &mut wireguard_psk))
+            && expand(b"probe", &mut *probe)
+            && expand(b"sync", &mut *sync)
+            && expand(b"wlp4", &mut *probe_aead)
+            && expand(b"wireguard psk", &mut *wireguard_psk))
         {
             return None;
         }
         Some(PairKeys {
             // 24 bits; 0 would read as "no VNI" in some tools.
             vni: u32::from_be_bytes([0, vni[0], vni[1], vni[2]]).max(1),
-            probe: Hmac::<Sha256>::new_from_slice(&probe).ok()?,
-            sync: Hmac::<Sha256>::new_from_slice(&sync).ok()?,
-            probe_aead,
-            wireguard_psk,
+            probe: Hmac::<Sha256>::new_from_slice(&*probe).ok()?,
+            sync: Hmac::<Sha256>::new_from_slice(&*sync).ok()?,
+            probe_aead: *probe_aead,
+            wireguard_psk: *wireguard_psk,
         })
     }
 }
@@ -390,7 +391,9 @@ pub enum PeerIdentity {
 }
 
 /// The keys of the tunnel between two sites. The HMAC states are keyed once;
-/// every tag clones them. The raw keys are wiped when they are dropped.
+/// every tag clones them. All of it is wiped when it is dropped: the raw
+/// keys below, the HMAC states (and their clones) by the `zeroize` feature
+/// of their crates.
 #[derive(Clone)]
 pub struct PairKeys {
     vni: u32,
@@ -765,6 +768,35 @@ mod tests {
             "cached, not derived again"
         );
         assert!(ring.get(&SiteId::from_bytes([9; KEY_LEN])).is_none());
+    }
+
+    /// Keys that are dropped leave nothing of themselves in memory: neither
+    /// the raw ones nor the states of the HMACs, which serve as their keys.
+    /// Read through `/proc/self/mem`, as whoever gets at the memory of the
+    /// daemon would.
+    #[test]
+    fn dropped_pair_keys_leave_nothing_in_memory() {
+        use std::os::unix::fs::FileExt as _;
+        let keys = Box::new(identity(1).pair(&identity(2).id()).unwrap());
+        let at = std::ptr::from_ref(&*keys).addr() as u64;
+        let memory = std::fs::File::open("/proc/self/mem").unwrap();
+        // (Both made before the drop: nothing here takes the freed memory.)
+        let mut before = [0u8; size_of::<PairKeys>()];
+        let mut after = before;
+        memory.read_exact_at(&mut before, at).unwrap();
+        drop(keys);
+        memory.read_exact_at(&mut after, at).unwrap();
+        // Two raw keys and two HMACs of two states each, 32 bytes every
+        // one; the VNI (which is no secret) may stay.
+        let secret = before.iter().filter(|b| **b != 0).count();
+        assert!(secret > 150, "{secret}");
+        let left = before
+            .iter()
+            .zip(&after)
+            .filter(|(b, a)| **b != 0 && a == b)
+            .count();
+        // (A byte may be the same by chance, where the allocator wrote.)
+        assert!(left < 16, "{left} of {secret} bytes are still there");
     }
 
     #[test]
