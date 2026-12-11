@@ -51,7 +51,8 @@ pub const LANE_RETRY: Duration = Duration::from_secs(2 * 60);
 pub const OLD_PORT_KEPT: Duration = Duration::from_secs(60);
 /// The lane server takes this many changes of lane 0's endpoint within
 /// [`ROAM_WINDOW`] while lanes are agreed as a failure ("lane 0 roams"): a
-/// lane handshake that lost its mark on the way reached lane 0.
+/// lane handshake that lost its mark on the way reached lane 0. (Where a
+/// site moved its ports: one more for each move.)
 pub const ROAMS: usize = 3;
 /// See [`ROAMS`].
 pub const ROAM_WINDOW: Duration = Duration::from_secs(60);
@@ -200,8 +201,65 @@ struct Track {
 #[derive(Debug, Default)]
 pub struct LaneHealth {
     lanes: BTreeMap<(SiteId, u8), Track>,
-    /// Lane 0's endpoints at the lane server, by peer: when it changed.
-    roams: BTreeMap<SiteId, (Option<SocketAddr>, VecDeque<Instant>)>,
+    /// Lane 0 at the lane server, by peer.
+    roams: BTreeMap<SiteId, Roams>,
+}
+
+/// How often lane 0's endpoint of one peer changed at the lane server, and
+/// how often the ports of the two sites did, within [`ROAM_WINDOW`].
+#[derive(Debug)]
+struct Roams {
+    endpoint: Option<SocketAddr>,
+    changed: VecDeque<Instant>,
+    /// [`TunnelSample::ports`].
+    ports: (u16, u16),
+    moved: VecDeque<Instant>,
+}
+
+impl Roams {
+    fn new(t: &TunnelSample) -> Self {
+        Self {
+            endpoint: t.lane0_endpoint,
+            changed: VecDeque::new(),
+            ports: t.ports,
+            moved: VecDeque::new(),
+        }
+    }
+
+    /// Takes what was read at `now`: true where lane 0 roams ([`ROAMS`]).
+    /// Where a site moves its ports, lane 0 moves along once: the port of
+    /// the peer is the one its packets come from, and what it sends to a
+    /// new port of this site a NAT in front of it may send from another
+    /// one. One change per move does not count. (A path that changes the
+    /// packets goes on moving lane 0, every few seconds: it is found out a
+    /// little later then.)
+    fn tick(&mut self, now: Instant, t: &TunnelSample) -> bool {
+        if t.lane0_endpoint.is_some() && self.endpoint != t.lane0_endpoint {
+            if self.endpoint.is_some() {
+                self.changed.push_back(now);
+            }
+            self.endpoint = t.lane0_endpoint;
+        }
+        for (before, port) in [(self.ports.0, t.ports.0), (self.ports.1, t.ports.1)] {
+            if before != port {
+                self.moved.push_back(now);
+            }
+        }
+        self.ports = t.ports;
+        for times in [&mut self.changed, &mut self.moved] {
+            while times
+                .front()
+                .is_some_and(|at| now.saturating_duration_since(*at) > ROAM_WINDOW)
+            {
+                times.pop_front();
+            }
+        }
+        let roams = self.changed.len() >= ROAMS + self.moved.len();
+        if roams {
+            self.changed.clear();
+        }
+        roams
+    }
 }
 
 /// One round of [`LaneHealth::tick`]: whether the live lanes changed, the
@@ -221,6 +279,9 @@ pub struct TunnelSample {
     pub lane0_up: bool,
     /// Lane 0's endpoint as its device shows it.
     pub lane0_endpoint: Option<SocketAddr>,
+    /// The WireGuard ports of this site and of the peer, as this site
+    /// knows them.
+    pub ports: (u16, u16),
     /// Its lane peers (1 on) in their devices: when each was put there
     /// ([`lanes_put`]), and what was read (`None`: the device or the peer
     /// is not there).
@@ -298,24 +359,8 @@ impl LaneHealth {
                 }
             }
             if t.role == Role::Server {
-                let (last, changes) = self
-                    .roams
-                    .entry(*peer)
-                    .or_insert_with(|| (t.lane0_endpoint, VecDeque::new()));
-                if t.lane0_endpoint.is_some() && *last != t.lane0_endpoint {
-                    if last.is_some() {
-                        changes.push_back(now);
-                    }
-                    *last = t.lane0_endpoint;
-                }
-                while changes
-                    .front()
-                    .is_some_and(|at| now.saturating_duration_since(*at) > ROAM_WINDOW)
-                {
-                    changes.pop_front();
-                }
-                if changes.len() >= ROAMS {
-                    changes.clear();
+                let roams = self.roams.entry(*peer).or_insert_with(|| Roams::new(t));
+                if roams.tick(now, t) {
                     failures.push((*peer, Failure::Lane0Roams));
                 }
             }
@@ -765,6 +810,7 @@ mod tests {
                 role,
                 lane0_up: true,
                 lane0_endpoint: None,
+                ports: (51823, 51823),
                 lanes: [(1, (set, lane1))].into(),
             },
         )]
@@ -893,6 +939,70 @@ mod tests {
         assert!(roam(240, 1000).is_empty());
     }
 
+    #[test]
+    fn a_move_of_lane_0_with_the_ports_of_a_site_is_not_one_of_the_path() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // When it fails, with lane 0's port at the peer and the WireGuard
+        // ports of the two sites as read at some seconds.
+        let failed = |reads: &[(u64, u16, (u16, u16))]| -> Vec<u64> {
+            let mut h = LaneHealth::default();
+            let mut out = Vec::new();
+            for &(s, port, ports) in reads {
+                let mut t = tunnel(Role::Server, at(0), sample(Some(1), 0, 0));
+                let sample = t.get_mut(&PEER).unwrap();
+                sample.lane0_endpoint = Some(SocketAddr::from(([192, 0, 2, 1], port)));
+                sample.ports = ports;
+                if h.tick(at(s), &t).failures == [(PEER, Failure::Lane0Roams)] {
+                    out.push(s);
+                }
+            }
+            out
+        };
+        // This site moves its ports: the NAT in front of the peer gives
+        // what that sends to the new one another port.
+        let here = [
+            (0, 1, (10, 20)),
+            (5, 1, (11, 20)),
+            (6, 2, (11, 20)),
+            (10, 3, (12, 20)),
+            (15, 3, (13, 20)),
+            (28, 4, (13, 20)),
+            (40, 4, (14, 20)),
+            (41, 5, (14, 20)),
+        ];
+        assert_eq!(failed(&here), [0u64; 0]);
+        // The peer moves: its packets say so before its probes, or after.
+        let there = [
+            (0, 1, (10, 20)),
+            (5, 2, (10, 20)),
+            (6, 2, (10, 21)),
+            (10, 2, (10, 22)),
+            (15, 3, (10, 22)),
+            (20, 4, (10, 23)),
+            (25, 5, (10, 24)),
+        ];
+        assert_eq!(failed(&there), [0u64; 0]);
+        // A path that changes the packets moves it on and on.
+        let path = [
+            (0, 1, (10, 20)),
+            (5, 2, (11, 20)),
+            (6, 1, (11, 20)),
+            (7, 2, (11, 20)),
+            (8, 1, (11, 20)),
+        ];
+        assert_eq!(failed(&path), [8]);
+        // A minute after a move it counts as without one.
+        let later = [
+            (0, 1, (10, 20)),
+            (5, 2, (11, 20)),
+            (66, 1, (11, 20)),
+            (67, 2, (11, 20)),
+            (68, 1, (11, 20)),
+        ];
+        assert_eq!(failed(&later), [68]);
+    }
+
     /// A client tunnel with lanes 1 to 3, all put into their devices at
     /// `set`, as read.
     fn three(set: Instant, lanes: [Option<LaneSample>; 3]) -> BTreeMap<SiteId, TunnelSample> {
@@ -903,6 +1013,7 @@ mod tests {
                 role: Role::Client,
                 lane0_up: true,
                 lane0_endpoint: None,
+                ports: (51823, 51823),
                 lanes: [(1, (set, l1)), (2, (set, l2)), (3, (set, l3))].into(),
             },
         )]
@@ -1103,6 +1214,7 @@ mod tests {
                     role: Role::Client,
                     lane0_up: true,
                     lane0_endpoint: None,
+                    ports: (51823, 51823),
                     lanes: [(2, (set[&(PEER, 2)], sample(Some(s - 1), 1600, 156)))].into(),
                 },
             )]

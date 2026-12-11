@@ -306,12 +306,19 @@ check "site3 has the old control port for a lane" \
   test "$(enc_peer site3 natc1 '[.wireguard.lanes.lanes[]?.port] | join(" ")')" = "51821 51822"
 # Up again by three: WireGuard takes the port of the second lane, which has
 # it until then. (Asked for it first, the kernel refused it, and the change
-# was rolled back.) No third move with lanes within a minute: lane 1 would
-# count as one the path moves, and the lanes would stay off.
+# was rolled back.)
 control94 51820
 wait_eq 120 "natc1's lanes shook hands again, three ports up" "up up" lanes94 natc1 site3
 check "site3's lanes have the ports that go with it" \
   test "$(enc_peer site3 natc1 '[.wireguard.lanes.lanes[]?.port] | join(" ")')" = "51824 51825"
+# Two more, all within a minute or so: each time the NAT sends natc1's lane
+# 1 from another port. (Three such changes within a minute are the sign of a
+# path that changes the packets: site3 took these for that, and switched the
+# lanes off for half an hour.)
+control94 51819
+control94 51820
+sleep 3
+wait_eq 120 "natc1's lanes shook hands again, after four moves" "up up" lanes94 natc1 site3
 if out=$(x natc1 "wanderlan settings lanes site3 default --confirm" 2>&1); then
   pass "natc1 goes back to one lane"
 else

@@ -525,9 +525,10 @@ impl Controller {
         }
         let mut tunnels = BTreeMap::new();
         for t in &spec.lane_tunnels {
-            let Some(lane0) = spec.peer(t.peer) else {
+            let (Some(lane0), Some(cfg)) = (spec.peer(t.peer), &self.config) else {
                 continue;
             };
+            let peer_port = self.runtime.tunnel_port_of(&cfg.network, t.peer);
             let state0 = base.and_then(|d| d.peer(&lane0.set.public_key));
             let lanes = spec
                 .lanes
@@ -561,6 +562,7 @@ impl Controller {
                         .and_then(|s| s.handshake)
                         .is_some_and(|h| h.elapsed().unwrap_or_default() < crate::lanes::ADMIT),
                     lane0_endpoint: state0.and_then(|s| s.endpoint),
+                    ports: (spec.listen_port, config::wireguard_port_for(peer_port)),
                     lanes,
                 },
             );

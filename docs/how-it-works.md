@@ -1176,7 +1176,8 @@ of a client's tunnel gets a handshake within 60 s while lane 1 runs (the
 path or the other end drops or changes their packets, whatever their
 ports), or lane 1 of a server moves three times within a minute (the
 path changes the packets of the lanes so that the server takes them for
-lane 1), the lanes of that tunnel are off for 30 minutes (after no
+lane 1; a move that comes with one of a site's own ports does not
+count), the lanes of that tunnel are off for 30 minutes (after no
 handshake, with new ports then). A lane that cannot be built (its port
 taken) is left out; lane 1 never waits for one.
 
