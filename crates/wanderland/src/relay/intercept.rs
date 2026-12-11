@@ -112,20 +112,22 @@ pub struct Shared {
     /// The veths by (bridge, network VLAN).
     listeners: Mutex<Listeners>,
     /// The MACs splits went to since the mirror's last tick (the bridge,
-    /// the network VLAN, the destination MAC of the SYN).
-    split_to: Mutex<BTreeSet<FdbKey>>,
+    /// the network VLAN, the destination MAC of the SYN), each with the
+    /// VXLAN port of the tunnel it was behind.
+    split_to: Mutex<BTreeMap<FdbKey, u32>>,
 }
 
 impl Shared {
-    /// A split of this box (A) went to `key`'s MAC ([`REMEMBER`]).
-    pub fn split_to(&self, key: FdbKey) {
+    /// A split of this box (A) went to `key`'s MAC, behind the tunnel of
+    /// the VXLAN port `vx` ([`REMEMBER`]).
+    pub fn split_to(&self, key: FdbKey, vx: u32) {
         self.split_to
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key);
+            .insert(key, vx);
     }
 
-    fn take_split_to(&self) -> BTreeSet<FdbKey> {
+    fn take_split_to(&self) -> BTreeMap<FdbKey, u32> {
         std::mem::take(&mut *self.split_to.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -924,12 +926,14 @@ fn load_seen(path: &Path, now: Instant) -> Vec<Restored> {
 /// FDBs) has behind the VXLAN ports of `ports` (port → bridge) first, then
 /// those `seen` had there within [`REMEMBER`] that no other port of their
 /// bridge has now (where the bridge of an entry is unknown, none of them),
-/// the latest first. `seen` takes the MACs of `split_to` (and keeps those
-/// it has) while the bridge has them behind a tunnel, and forgets the rest.
+/// the latest first. `seen` takes the MACs of `split_to`, behind the tunnel
+/// they were split at (or that where the bridge has them now). The bridge
+/// may have forgotten them since: the daemon flushes its FDB at a change of
+/// the topology, and up to 30 s later.
 fn behind(
     entries: &[FdbEntry],
     ports: &BTreeMap<u32, u32>,
-    split_to: &BTreeSet<FdbKey>,
+    split_to: &BTreeMap<FdbKey, u32>,
     seen: &mut BTreeMap<FdbKey, (u32, Instant)>,
     now: Instant,
     max: usize,
@@ -975,15 +979,12 @@ fn behind(
             }
         }
     }
-    for (k, vx) in &live {
-        if split_to.contains(k) || seen.contains_key(k) {
-            seen.insert(*k, (*vx, now));
-        }
+    for (k, vx) in split_to {
+        seen.insert(*k, (*vx, now));
     }
-    // (A split through a remembered MAC keeps it too.)
-    for k in split_to {
-        if let Some((_, at)) = seen.get_mut(k) {
-            *at = now;
+    for (k, vx) in &live {
+        if let Some(of) = seen.get_mut(k) {
+            *of = (*vx, now);
         }
     }
     seen.retain(|k, (vx, at)| {
@@ -1055,8 +1056,8 @@ mod tests {
         // Bridge 10 with the VXLAN port 11 of a hooked tunnel and the trunk 3.
         let ports: BTreeMap<u32, u32> = [(11, 10)].into();
         let mut seen = BTreeMap::new();
-        let none = BTreeSet::new();
-        let to = |keys: &[FdbKey]| keys.iter().copied().collect::<BTreeSet<_>>();
+        let none = BTreeMap::new();
+        let to = |keys: &[FdbKey]| keys.iter().map(|k| (*k, 11)).collect::<BTreeMap<_, _>>();
         let t0 = Instant::now();
         let fdb = [
             entry(1, Some(14), 11, Some(10)),
@@ -1156,6 +1157,32 @@ mod tests {
         );
         assert_eq!(live, 1);
         assert_eq!(want, [(key(9, 14), 11), (key(2, 14), 11)].into());
+    }
+
+    #[test]
+    fn a_destination_the_bridge_forgot_right_after_the_split_stays_behind_its_tunnel() {
+        // (The daemon flushed the FDB between the split and the next look.)
+        let ports: BTreeMap<u32, u32> = [(11, 10), (12, 10)].into();
+        let t = Instant::now();
+        let split = [(key(1, 14), 11)].into();
+        let none = BTreeMap::new();
+        let mut seen = BTreeMap::new();
+        let want = |fdb: &[FdbEntry], ports, split, seen: &mut BTreeMap<_, _>| {
+            behind(fdb, ports, split, seen, t, 100).0
+        };
+        let there: BTreeMap<_, _> = [(key(1, 14), 11)].into();
+        assert_eq!(want(&[], &ports, &split, &mut seen), there);
+        assert_eq!(want(&[], &ports, &none, &mut seen), there);
+        // Not where another port has it by now, or its tunnel lost B1.
+        let local = [entry(1, Some(14), 3, Some(10))];
+        assert!(want(&local, &ports, &split, &mut BTreeMap::new()).is_empty());
+        let gone = [(12, 10)].into();
+        assert!(want(&[], &gone, &split, &mut BTreeMap::new()).is_empty());
+        // Behind the tunnel where the bridge has it by now.
+        let other = [entry(1, Some(14), 12, Some(10))];
+        let there = [(key(1, 14), 12)].into();
+        assert_eq!(want(&other, &ports, &split, &mut seen), there);
+        assert_eq!(want(&[], &ports, &none, &mut seen), there);
     }
 
     #[test]

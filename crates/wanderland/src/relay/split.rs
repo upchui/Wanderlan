@@ -553,11 +553,12 @@ impl Splitter {
         self.shared.hold(flow);
         // The MAC the device's SYN went to (the far router or the server):
         // the mirror keeps it after the bridge forgot it.
-        self.shared.split_to(FdbKey {
+        let to = FdbKey {
             net: bridge,
             vlan,
             mac: inj.src,
-        });
+        };
+        self.shared.split_to(to, div.vx);
         let ctx = Ctx {
             side: Side::Device,
             shown: self.next_id(),
