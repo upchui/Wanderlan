@@ -2,6 +2,14 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.11] - 2026-12-11
+
+A fix for the lanes of encrypted tunnels.
+
+- In the first half minute after a tunnel came up or changed, connections
+  to a device could go through one lane only, although the one before used
+  all of them: the MAC address of the device was forgotten in between.
+
 ## [1.3.10] - 2026-12-11
 
 Fixes for very large networks, for the command line and for UPnP at a
