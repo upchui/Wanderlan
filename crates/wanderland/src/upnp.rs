@@ -131,8 +131,15 @@ pub struct Close {
 
 /// The ports the gateways gave out, by router end: its uplink (none while
 /// it goes to another one) and the ports. A port of an uplink goes to one
-/// device only, whichever breakout it is in.
+/// device only, whichever breakout it is in, of whichever network.
 type Claims = Arc<Mutex<BTreeMap<String, (String, Ports)>>>;
+
+/// Those of the gateways of all networks of the box (each network runs its
+/// own service).
+fn all_claims() -> Claims {
+    static CLAIMS: OnceLock<Claims> = OnceLock::new();
+    CLAIMS.get_or_init(Claims::default).clone()
+}
 
 /// Ports of an uplink: TCP and UDP of a number are two.
 type Ports = BTreeSet<(Proto, u16)>;
@@ -201,7 +208,7 @@ async fn run(
     inputs: mpsc::Sender<Input>,
     mut closes: mpsc::Receiver<Close>,
 ) {
-    let claims: Claims = Arc::default();
+    let claims = all_claims();
     // The neighbour tables of the router ends (the device check).
     let net = Netlink::connect()
         .inspect_err(|e| debug!("UPnP: the devices are not asked: {e}"))
@@ -1772,6 +1779,52 @@ mod tests {
             judge(&mut d, Some(other), 901, 600)
                 .is_some_and(|why| why.starts_with("another device (bb:bb:bb:bb:bb:bb)"))
         );
+    }
+
+    /// The gateways of two networks at one uplink give a port to one device
+    /// only: the second does not take up what the first one has (each
+    /// network runs its own service).
+    #[tokio::test]
+    async fn the_gateways_of_two_networks_share_the_ports_of_an_uplink() {
+        let service = |router: &str, client: u8| {
+            let mut t = target();
+            t.router = router.into();
+            t.uplink = "wl-up90".into();
+            let mapping = PortMapping {
+                proto: Proto::Udp,
+                external: 18090,
+                client: Ipv4Addr::new(10, 44, 0, client),
+                port: 8080,
+                description: String::new(),
+                expires: None,
+                via: Via::Upnp,
+            };
+            t.restore = Some(Saved {
+                id: 44,
+                mappings: vec![mapping],
+                macs: BTreeMap::new(),
+            });
+            let (targets, targets_rx) = watch::channel(Targets { list: vec![t] });
+            let (inputs, told) = mpsc::channel(64);
+            let (closes, closes_rx) = mpsc::channel(8);
+            let task = spawn(targets_rx, inputs, closes_rx);
+            (task, told, (targets, closes))
+        };
+        let ports = async |told: &mut mpsc::Receiver<Input>| match tokio::time::timeout(
+            Duration::from_secs(5),
+            told.recv(),
+        )
+        .await
+        {
+            Ok(Some(Input::Upnp { mappings, .. })) => mappings.len(),
+            _ => panic!("no report"),
+        };
+        let (one, mut told_one, _keep_one) = service("wl-none90", 3);
+        assert_eq!(ports(&mut told_one).await, 1);
+        let (other, mut told_other, _keep_other) = service("wl-none91", 4);
+        assert_eq!(ports(&mut told_other).await, 0);
+        one.abort();
+        other.abort();
     }
 
     /// A gateway that cannot listen (its router end is not there) closes
