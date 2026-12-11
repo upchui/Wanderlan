@@ -133,6 +133,14 @@ fn removed_sites_and_entries() {
         m.conflicts,
         vec!["site \"b\" (removed here, changed there)"]
     );
+    // The removal signed later: gone, with what names the site.
+    let pair = crate::config::site_pair(real(1), real(3));
+    theirs.encrypted.push(pair);
+    let m = merge3_with(&base, &ours, &theirs, |u| *u == Unit::Site(real(3)));
+    assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+    assert_eq!(m.kept_ours.len(), 1);
+    assert!(m.took_ours && m.network.site(real(3)).is_none());
+    assert!(m.network.maps.is_empty() && m.network.encrypted.is_empty());
 }
 
 #[test]
@@ -223,6 +231,17 @@ fn a_newer_network_is_merged_only_where_both_changed() {
     assert_eq!(take(true, &Ancestry::default()), Replace::Loses);
     let unknown = Ancestry::default().child(&"f".repeat(64), 1);
     assert_eq!(take(true, &unknown), Replace::Loses);
+    // Both changed the same and nothing else of ours is left: not taken
+    // as if it held ours.
+    let mut same = ours.clone();
+    same.site_mut(real(3)).unwrap().online = true;
+    same.site_mut(real(3)).unwrap().vlans = Some(vlans("10"));
+    let Replace::Conflicts(what) =
+        on_replace((&ours, &ours_anc), true, &history, (&same, &theirs_anc))
+    else {
+        panic!("the conflict is not told");
+    };
+    assert_eq!(what.len(), 1, "{what:?}");
 }
 
 /// A, B, A: a site added here and removed again, while another site that

@@ -1052,6 +1052,9 @@ impl Controller {
             } else {
                 "where both started from is not known here (any more)".to_string()
             }),
+            merge3::Replace::Conflicts(what) => {
+                Err(format!("both changed the same: {}", what.join(", ")))
+            }
             merge3::Replace::Merged(m) => {
                 // The change of this site (with what it took over from the
                 // sites below it) must be one they may make in theirs too
@@ -1142,7 +1145,8 @@ impl Controller {
         let announced = network.revision;
         let received = Records::parse(&text);
         let mut lineage = None;
-        // This site's change was lost: what it signed may go back.
+        // This site's change (or a part of it) was lost: what it signed may
+        // go back.
         let mut lost = false;
         let network = match mode {
             FetchMode::Merge => {
@@ -1289,9 +1293,16 @@ impl Controller {
                             "\"{peer}\" and this site changed the network at the same time; both changes are kept"
                         );
                         if !m.conflicts.is_empty() {
+                            lost = true;
                             text.push_str(&format!(
                                 "; where both changed the same, \"{peer}\"'s is kept: {}",
                                 m.conflicts.join(", ")
+                            ));
+                        }
+                        if !m.kept_ours.is_empty() {
+                            text.push_str(&format!(
+                                "; where both changed the same, this site's newer one is kept: {}",
+                                m.kept_ours.join(", ")
                             ));
                         }
                         self.events.emit(Level::Warn, Some(&peer), text);

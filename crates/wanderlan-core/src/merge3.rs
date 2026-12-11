@@ -11,7 +11,8 @@
 //! both
 //! changed the same unit differently, `theirs` wins and the unit is named
 //! in [`Merge3::conflicts`] (unless the caller keeps ours: a newer
-//! signature). Sites that got another identity on one side (a claim, a box
+//! signature); the same for a site removed here that `theirs` changed.
+//! Sites that got another identity on one side (a claim, a box
 //! that joined again) are followed on the other first.
 //!
 //! The result is not validated: two changes that are fine on their own can
@@ -67,7 +68,7 @@ pub fn merge3_with(
         kept_ours: Vec::new(),
         took: !ours_rekeys.is_empty(),
     };
-    let units = m.sites(&base, &ours, &mut out);
+    let units = m.sites(&base, &ours, &mut out, &ours_wins);
     for unit in units {
         m.unit(&base, &ours, &mut out, &unit, &ours_wins);
     }
@@ -150,8 +151,15 @@ impl Merger {
     /// The sites added and removed here; returns the units to merge one by
     /// one (those of the sites all three have, the network, the limits, the
     /// encrypted pairs).
-    fn sites(&mut self, base: &Network, ours: &Network, out: &mut Network) -> Vec<Unit> {
-        // Removed here: gone, unless changed there.
+    fn sites(
+        &mut self,
+        base: &Network,
+        ours: &Network,
+        out: &mut Network,
+        ours_wins: impl Fn(&Unit) -> bool,
+    ) -> Vec<Unit> {
+        // Removed here: gone, unless changed there (or where `ours_wins`:
+        // a removal signed after what is there).
         for b in &base.sites {
             if ours.site(b.id).is_some() {
                 continue;
@@ -162,9 +170,16 @@ impl Merger {
                     out.maps.retain(|m| m.site != b.id);
                     self.took = true;
                 }
-                Some(t) => self
-                    .conflicts
-                    .push(format!("site \"{}\" (removed here, changed there)", t.name)),
+                Some(t) => {
+                    let what = format!("site \"{}\" (removed here, changed there)", t.name);
+                    if ours_wins(&Unit::Site(b.id)) {
+                        self.kept_ours.push(what);
+                        out.remove_sites(&[b.id]);
+                        self.took = true;
+                    } else {
+                        self.conflicts.push(what);
+                    }
+                }
                 None => {}
             }
         }
@@ -499,6 +514,9 @@ pub enum Replace {
     Take,
     /// Both changed it: put together, their revision counted on.
     Merged(Box<Merge3>),
+    /// Both changed the same (in words), and that is all ours changed: it
+    /// is lost.
+    Conflicts(Vec<String>),
     /// Ours holds a change that theirs lacks, and where both started from is
     /// not known (any more): ours is lost.
     Loses,
@@ -538,7 +556,11 @@ pub fn on_replace_with(
     };
     let mut m = merge3_with(base, ours.0, theirs.0, ours_wins);
     if !m.took_ours {
-        return Replace::Take;
+        return if m.conflicts.is_empty() {
+            Replace::Take
+        } else {
+            Replace::Conflicts(m.conflicts)
+        };
     }
     m.network.revision = crate::config::next_revision(ours.0.revision.max(theirs.0.revision));
     Replace::Merged(Box::new(m))

@@ -536,9 +536,10 @@ changed the same part, or where the newer network does not come in time
 (neither knew the other's yet) are put together: every network carries the
 fingerprints it was made from, so a server that gets a newer network lacking
 its own change merges both, part by part (each part is signed as a whole);
-where both changed the same, the newer one's is kept (with the signatures:
-the newer signature), and the log names it. If where
-both started is not known any more (e.g. after a restart), the newer network
+where both changed the same (or one removed a site the other changed), the
+newer one's is kept (with the signatures: the newer signature), and the log
+names it. If nothing of the change made here is left then, or where both
+started is not known any more (e.g. after a restart), the newer network
 applies and the change made here is kept in `network.toml.lost-<revision>`
 with a warning. A client sends its change to its server before it fetches a
 newer network, and a change made on an older view is put onto the current
