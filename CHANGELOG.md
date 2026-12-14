@@ -23,6 +23,13 @@ One network of a box breaks out at most.
   that ended took the ports of the new one out of those the box gave out
   (another gateway at the uplink could give them to other devices), and the
   new one could take up ports the other one still had.
+- The breakout check catches the answers to its tests also while another
+  network of the box is added or removed, or loses its breakouts. The check
+  of that network set the count of the tests that wait on the box to 0: the
+  answers went on to the devices, and a test without its answer could
+  refuse its connection. Where the breakouts pass to another network, its
+  check starts as soon as the other one lets the NFLOG group go, not up to
+  30 s later with the advice to load nfnetlink_log.
 
 ## [1.3.19] - 2026-12-14
 

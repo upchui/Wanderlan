@@ -68,6 +68,8 @@ const LAST: Duration = Duration::from_millis(100);
 /// How often it is looked whether the table is still there, and what
 /// failed is tried again.
 const LOOK: Duration = Duration::from_secs(30);
+/// How soon the NFLOG group is bound again where another has it.
+const REBIND: Duration = Duration::from_secs(1);
 
 /// Why connections pass untested while the server is silent.
 const SERVER_SILENT: &str = "the server does not answer";
@@ -391,6 +393,8 @@ struct Check {
     table: Leftover,
     /// Why no test runs at all (the table or NFLOG failed).
     broken: Option<String>,
+    /// When the NFLOG group is bound again (another had it).
+    rebind: Option<Instant>,
     reader: Option<Reader>,
     logged: Option<mpsc::Receiver<Logged>>,
     pending: HashMap<VerdictKey, Pending>,
@@ -421,6 +425,7 @@ impl Check {
             written: None,
             table: Leftover::new(wanted),
             broken: None,
+            rebind: None,
             reader: None,
             logged: None,
             pending: HashMap::new(),
@@ -472,6 +477,11 @@ impl Check {
                     self.poll().await;
                 }
                 _ = look.tick() => self.look().await,
+                () = sleep_until(self.rebind) => {
+                    self.rebind = None;
+                    let list = self.targets.clone();
+                    self.update(Targets { list }).await;
+                }
             }
         }
     }
@@ -605,10 +615,13 @@ impl Check {
                     self.reader = Some(reader);
                     self.logged = Some(rx);
                     self.broken = None;
+                    self.rebind = None;
                 }
-                Err(e) => self.breaks(format!(
-                    "NFLOG group {NFLOG_GROUP}: {e} (kernel module nfnetlink_log?)"
-                )),
+                Err(e) => {
+                    let (why, soon) = unbound(&e);
+                    self.rebind = soon.then(|| Instant::now() + REBIND);
+                    self.breaks(why);
+                }
             }
         } else if self.written.is_none()
             && let Some(reader) = self.reader.take()
@@ -1002,10 +1015,14 @@ impl Check {
         self.set_pending().await;
     }
 
-    /// Tells the BPF programs how many tests wait.
+    /// Tells the BPF programs how many tests wait, with those of the checks
+    /// of the other networks of the box ([`PENDING`]).
     async fn set_pending(&self) {
         let count = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
-        if let Err(e) = self.sys.check_pending(count) {
+        // Under the lock: the last count written has the last share.
+        let mut shares = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = share(&mut shares, self.table.id, count);
+        if let Err(e) = self.sys.check_pending(all) {
             debug!("breakout check: {e}");
         }
     }
@@ -1017,7 +1034,7 @@ impl Check {
         for (_, p) in self.pending.drain() {
             let _ = self.sys.check_probe_remove(&p.key);
         }
-        let _ = self.sys.check_pending(0);
+        self.set_pending().await;
         if let Some(reader) = self.reader.take() {
             reader.stop().await;
         }
@@ -1027,6 +1044,49 @@ impl Check {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, (owner, _)| *owner != me);
     }
+}
+
+impl Drop for Check {
+    /// Also where its task was aborted: its tests count no more (from the
+    /// next count of the box on).
+    fn drop(&mut self) {
+        PENDING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.table.id);
+    }
+}
+
+/// The tests that wait, by check ([`Leftover::id`]). The BPF programs of
+/// the box have one count of them ([`fwcheck::PENDING_MAP`]), and each
+/// network has its own check: the count is the sum, which a check without
+/// tests (of a network added, of one that lost its breakouts or goes)
+/// leaves to the others.
+static PENDING: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+
+/// Notes `count` tests of check `id` in `shares`: how many wait on the box.
+fn share(shares: &mut BTreeMap<u64, u32>, id: u64, count: u32) -> u32 {
+    if count == 0 {
+        shares.remove(&id);
+    } else {
+        shares.insert(id, count);
+    }
+    shares.values().fold(0, |all, n| all.saturating_add(*n))
+}
+
+/// Why the NFLOG group could not be bound (`e`), and whether it is tried
+/// again soon: where another has it, as the check of the network that had
+/// the breakouts of the box until now (it lets it go once that network
+/// follows).
+fn unbound(e: &std::io::Error) -> (String, bool) {
+    if e.raw_os_error() == Some(libc::EBUSY) {
+        let why = format!(
+            "NFLOG group {NFLOG_GROUP} is taken (by the check of another network of the box until it follows, or by another program)"
+        );
+        return (why, true);
+    }
+    let why = format!("NFLOG group {NFLOG_GROUP}: {e} (kernel module nfnetlink_log?)");
+    (why, false)
 }
 
 /// The connection of `flow` in connection tracking (its original tuple).
@@ -1230,5 +1290,38 @@ mod tests {
         assert_eq!(mode().as_deref(), Some("firewall"), "lab's check ended");
         home.update(Targets::default()).await;
         assert_eq!(mode(), None);
+    }
+
+    /// The BPF programs of the box have one count of the tests that wait;
+    /// each network has its own check. One without tests (of a network
+    /// added, of one that lost its breakouts or goes) leaves the tests of
+    /// the others counted (it wrote 0, and their answers were not caught).
+    #[test]
+    fn a_check_without_tests_leaves_those_of_another_network_counted() {
+        let mut shares = BTreeMap::new();
+        let (home, lab) = (1, 2);
+        assert_eq!(share(&mut shares, home, 3), 3);
+        assert_eq!(share(&mut shares, lab, 0), 3, "lab's first update");
+        assert_eq!(share(&mut shares, lab, 2), 5);
+        assert_eq!(share(&mut shares, lab, 0), 3, "lab lost its breakouts");
+        assert_eq!(share(&mut shares, home, 1), 1);
+        assert_eq!(share(&mut shares, home, 0), 0);
+        assert!(shares.is_empty());
+        assert_eq!(share(&mut shares, lab, u32::MAX), u32::MAX);
+        assert_eq!(share(&mut shares, home, 1), u32::MAX);
+    }
+
+    /// The NFLOG group that another has (the check of the network that had
+    /// the breakouts until now) is bound again soon, and said so; the
+    /// kernel module is no question there.
+    #[test]
+    fn a_taken_nflog_group_is_bound_again_soon() {
+        let (why, soon) = unbound(&std::io::Error::from_raw_os_error(libc::EBUSY));
+        assert!(soon);
+        assert!(why.contains("another network"), "{why}");
+        assert!(!why.contains("module"), "{why}");
+        let (why, soon) = unbound(&std::io::Error::from_raw_os_error(libc::EPERM));
+        assert!(!soon);
+        assert!(why.contains("nfnetlink_log"), "{why}");
     }
 }
