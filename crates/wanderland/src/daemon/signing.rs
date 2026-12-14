@@ -158,8 +158,10 @@ pub(super) struct Signing {
 /// Units in [`Signing::added`] above which those the network no longer has
 /// go (the others are at most as many as it has parts).
 const ADDED_MAX: usize = 256;
-/// Units kept in [`Signing::changed`] at most (a site that no other server
-/// gives a network gathers them).
+/// Units in [`Signing::changed`] above which those that neither the network
+/// nor its records have go (a site that no other server gives a network
+/// gathers them; the others are at most as many as it has parts and
+/// records).
 const CHANGED_MAX: usize = 4096;
 
 impl Controller {
@@ -713,8 +715,14 @@ impl Controller {
                 .added
                 .retain(|u| signed::content(network, u).is_some());
         }
+        // Only what has a record here can be set back (the parts the network
+        // has the sync compares too): the rest goes (but not all of it, else
+        // a network that replaces a change of that many parts could not).
         if self.signing.changed.len() > CHANGED_MAX {
-            self.signing.changed.clear();
+            let records = &self.signing.records;
+            self.signing
+                .changed
+                .retain(|u, _| signed::content(network, u).is_some() || records.get(u).is_some());
         }
         if !made.is_empty() || !filled.is_empty() || renamed {
             self.signing.unsent = true;

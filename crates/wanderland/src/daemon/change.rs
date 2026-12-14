@@ -2057,6 +2057,40 @@ mod tests {
         assert_eq!(site.ctl.signing.added.len(), 201);
     }
 
+    /// The parts a change of this site changed, however many: a newer
+    /// network that replaces the change may set them all back. Those of
+    /// which neither the network nor the records have anything any more go.
+    #[tokio::test]
+    async fn a_site_keeps_all_that_its_change_changed() {
+        use wanderlan_core::signed::{Record, Unit};
+        let mut site = TestBox::new("changed", &load(5, false, ""), ChangeSource::Local);
+        let old = site.ctl.confirmed.clone().unwrap();
+        let mut new = old.clone();
+        new.network.revision = 6;
+        for n in 1..=900u32 {
+            let address = Ipv4Addr::from_bits(0x0a01_0000 + n);
+            new.network.sites.push(Site::new(&format!("s{n}"), address));
+        }
+        site.ctl.confirmed = Some(new.clone());
+        site.ctl
+            .settle_signing(Some(&old.network), true, true, None);
+        // (Five of each site.)
+        assert_eq!(site.ctl.signing.changed.len(), 4500);
+        // 400 of the sites removed again, one of them with a tombstone.
+        let mut later = new.clone();
+        later.network.revision = 7;
+        later.network.sites.truncate(502);
+        let gone = Unit::Site(new.network.sites[502].id);
+        let key = wanderlan_core::identity::Identity::from_secret([1; 32]);
+        let tombstone = Record::sign(&key, gone, 7, &later.network, &[3; 64]);
+        site.ctl.signing.records.insert(tombstone);
+        site.ctl.confirmed = Some(later.clone());
+        site.ctl
+            .settle_signing(Some(&new.network), true, true, None);
+        assert_eq!(site.ctl.signing.changed.len(), 2501);
+        assert!(site.ctl.signing.changed.contains_key(&gone));
+    }
+
     /// A server that announced another fingerprint for the network this site
     /// has is taken for the same while this site has that network and the
     /// server is a peer, no longer.

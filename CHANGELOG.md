@@ -2,6 +2,16 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.15] - 2026-12-14
+
+### Signed networks
+
+- A site whose changes changed more than 4096 parts of the network (some
+  800 sites) since another server last gave it a network takes a newer
+  network of another server that replaces them. It had forgotten what they
+  changed: where the network takes only signed changes it refused that
+  network for going back to older signed states, else it warned of them.
+
 ## [1.3.14] - 2026-12-12
 
 Fixes for rollbacks and the configuration files.
