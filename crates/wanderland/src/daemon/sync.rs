@@ -229,8 +229,9 @@ pub(super) struct SyncState {
     fetch_announced: Option<(SiteId, Version)>,
     /// Servers and the uplink that announce another fingerprint for the
     /// content this site has (a version that computes it otherwise): ours
-    /// and theirs. Taken for the same, not fetched again and again.
-    same_content: BTreeMap<SiteId, (String, String)>,
+    /// and theirs. Taken for the same, not fetched again and again (while
+    /// this site has that network, see [`Controller::maybe_sync`]).
+    pub(super) same_content: BTreeMap<SiteId, (String, String)>,
     /// The peers for which the network is too long (said once).
     pub(super) too_long: BTreeSet<SiteId>,
     /// The network this site could not push for its length (said once).
@@ -442,6 +443,11 @@ impl Controller {
             .into_iter()
             .map(|t| (t.peer.id, t.kind))
             .collect();
+        // Taken for the same only while this site has that network and the
+        // peer is one: else forgotten (at worst it is fetched once more).
+        self.sync
+            .same_content
+            .retain(|id, (o, _)| *o == ours.fingerprint && tunnels.iter().any(|(n, _)| n == id));
         let now = Instant::now();
         let table = self.probes.read().map(|t| t.clone()).unwrap_or_default();
         let rejected = self.sync.rejected.active(now);

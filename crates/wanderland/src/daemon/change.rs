@@ -2057,6 +2057,34 @@ mod tests {
         assert_eq!(site.ctl.signing.added.len(), 201);
     }
 
+    /// A server that announced another fingerprint for the network this site
+    /// has is taken for the same while this site has that network and the
+    /// server is a peer, no longer.
+    #[tokio::test]
+    async fn the_same_content_of_a_server_is_forgotten_with_another_network() {
+        let mut site = TestBox::new("same-content", &load(5, true, ""), ChangeSource::Local);
+        let ours =
+            |site: &TestBox| config::fingerprint(&site.ctl.confirmed.as_ref().unwrap().network);
+        let theirs = "ab".repeat(32);
+        let (b, x) = (SiteId::provisional("b"), SiteId::provisional("x"));
+        let before = ours(&site);
+        for id in [b, x] {
+            let entry = (before.clone(), theirs.clone());
+            site.ctl.sync.same_content.insert(id, entry);
+        }
+        site.ctl.confirm(true).unwrap();
+        site.ctl.maybe_sync();
+        assert!(site.ctl.sync.same_content.is_empty());
+        // For this network: kept for b, a server of it, not for x.
+        for id in [b, x] {
+            let entry = (ours(&site), theirs.clone());
+            site.ctl.sync.same_content.insert(id, entry);
+        }
+        site.ctl.maybe_sync();
+        let kept: Vec<SiteId> = site.ctl.sync.same_content.keys().copied().collect();
+        assert_eq!(kept, [b]);
+    }
+
     /// Why a network is refused for its signatures, or a change here for
     /// those this site may not make, fits into a line of the log, however
     /// many parts it is about.
