@@ -36,6 +36,9 @@ Less CPU per packet.
 - The encrypted channel between sites (the sync, the state, the speed
   test's requests) sends each message at once (`TCP_NODELAY`): a round
   trip less at its start, and no wait for a delayed ACK after it.
+- The breakout check (up to 500 tests a second) and the keepalives of
+  client tunnels send their frames over a kept socket: 2 system calls a
+  frame instead of 7.
 - The lane relay keeps four warm connections to each peer instead of two
   (`WANDERLAN_LANE_RELAY_POOL`, 1 to 8): the third and fourth of the
   connections a device opens at once no longer wait some three round trips

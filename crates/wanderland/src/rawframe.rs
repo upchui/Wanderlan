@@ -13,9 +13,11 @@
 //! send its requests, see `upnp`), with a filter in the kernel and none of
 //! the sent frames. Both need `CAP_NET_RAW`.
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 fn invalid<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
@@ -63,42 +65,22 @@ fn addr_len() -> io::Result<libc::socklen_t> {
     libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_ll>()).map_err(invalid)
 }
 
-/// Sends `frame` (a complete Ethernet frame) out of the interface `ifname`.
-#[allow(unsafe_code)]
-pub fn send(ifname: &str, frame: &[u8]) -> io::Result<()> {
-    let index = index_of(ifname)?;
-    let socket = packet_socket()?;
-    let mut addr = link_addr(index, 0);
-    addr.sll_halen = 6;
-    addr.sll_addr[..6].copy_from_slice(frame.get(..6).unwrap_or(&[0; 6]));
-    let len = addr_len()?;
-    // SAFETY: the buffer and the address live for the duration of the call;
-    // the lengths are their exact sizes.
-    let sent = unsafe {
-        libc::sendto(
-            socket.as_raw_fd(),
-            frame.as_ptr().cast::<libc::c_void>(),
-            frame.len(),
-            0,
-            (&raw const addr).cast::<libc::sockaddr>(),
-            len,
-        )
-    };
-    if sent < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
+/// The sockets of [`send`] and [`send_marked`], one per mark (0: none),
+/// opened at the first frame and kept for the frames after it (which
+/// opened one each, and looked up their interface with a socket of their
+/// own: 7 system calls a frame, now 2). Sockets of the network namespace
+/// of the thread that sent first: the daemon sends from its own (the lane
+/// relay's namespace has a thread of its own, which sends none).
+static SENDERS: Mutex<BTreeMap<u32, Arc<OwnedFd>>> = Mutex::new(BTreeMap::new());
 
-/// Sends `frame` (a complete Ethernet frame) out of the interface `ifname`
-/// with the packet mark `mark` (`SO_MARK`, needs `CAP_NET_ADMIN`): the
-/// programs on the interface see it in `skb->mark` (a test of the breakout
-/// check, which the divert of the lane relay leaves alone).
+/// A packet socket of protocol 0 with the packet mark `mark` (`SO_MARK`,
+/// needs `CAP_NET_ADMIN`; 0: none).
 #[allow(unsafe_code)]
-pub fn send_marked(ifname: &str, frame: &[u8], mark: u32) -> io::Result<()> {
-    let index = index_of(ifname)?;
+fn marked_socket(mark: u32) -> io::Result<OwnedFd> {
     let socket = packet_socket()?;
+    if mark == 0 {
+        return Ok(socket);
+    }
     // SAFETY: a u32 for SO_MARK, alive for the call, with its size.
     let rc = unsafe {
         libc::setsockopt(
@@ -112,6 +94,74 @@ pub fn send_marked(ifname: &str, frame: &[u8], mark: u32) -> io::Result<()> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(socket)
+}
+
+/// The kept socket of `mark` ([`SENDERS`]).
+fn sender(mark: u32) -> io::Result<Arc<OwnedFd>> {
+    let mut senders = SENDERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(socket) = senders.get(&mark) {
+        return Ok(Arc::clone(socket));
+    }
+    let socket = Arc::new(marked_socket(mark)?);
+    senders.insert(mark, Arc::clone(&socket));
+    Ok(socket)
+}
+
+/// `ioctl(2)` request: the index of an interface by its name
+/// (`linux/sockios.h`; of the type the target's `ioctl` takes, which the
+/// constant of `libc` is not on musl).
+const SIOCGIFINDEX: libc::Ioctl = 0x8933;
+
+/// `struct ifreq` (`linux/if.h`) as [`SIOCGIFINDEX`] takes it: the name, the
+/// index the kernel writes, the rest of its union.
+#[repr(C)]
+struct IfIndexReq {
+    name: [libc::c_char; libc::IFNAMSIZ],
+    index: libc::c_int,
+    rest: [u8; 20],
+}
+
+/// The index of the interface `ifname`, asked over `socket`
+/// ([`SIOCGIFINDEX`]: what `if_nametoindex` asks over a socket it opens and
+/// closes; an error as there, `ENODEV` for a name too long).
+#[allow(unsafe_code)]
+fn index_over(socket: &OwnedFd, ifname: &str) -> io::Result<libc::c_int> {
+    if ifname.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a NUL in the name of an interface",
+        ));
+    }
+    if ifname.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    let mut req = IfIndexReq {
+        name: [0; libc::IFNAMSIZ],
+        index: 0,
+        rest: [0; 20],
+    };
+    for (to, from) in req.name.iter_mut().zip(ifname.bytes()) {
+        *to = libc::c_char::from_ne_bytes([from]);
+    }
+    // SAFETY: `req` is a `struct ifreq` of its full size, alive for the
+    // call, which writes only its index.
+    let rc = unsafe { libc::ioctl(socket.as_raw_fd(), SIOCGIFINDEX, &raw mut req) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(req.index)
+}
+
+/// `sendto(2)` of `frame` out of the interface `index` over `socket`, to
+/// the MAC at its start.
+#[allow(unsafe_code)]
+fn send_to(
+    socket: &OwnedFd,
+    index: libc::c_int,
+    frame: &[u8],
+    flags: libc::c_int,
+) -> io::Result<()> {
     let mut addr = link_addr(index, 0);
     addr.sll_halen = 6;
     addr.sll_addr[..6].copy_from_slice(frame.get(..6).unwrap_or(&[0; 6]));
@@ -123,7 +173,7 @@ pub fn send_marked(ifname: &str, frame: &[u8], mark: u32) -> io::Result<()> {
             socket.as_raw_fd(),
             frame.as_ptr().cast::<libc::c_void>(),
             frame.len(),
-            0,
+            flags,
             (&raw const addr).cast::<libc::sockaddr>(),
             len,
         )
@@ -133,6 +183,33 @@ pub fn send_marked(ifname: &str, frame: &[u8], mark: u32) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// [`send_marked`] with the kept socket of `mark`. It never waits: where
+/// its send buffer is full (frames of it still wait at a device), the
+/// frame goes over a socket of its own, as every frame did before.
+fn send_with(ifname: &str, frame: &[u8], mark: u32) -> io::Result<()> {
+    let socket = sender(mark)?;
+    let index = index_over(&socket, ifname)?;
+    match send_to(&socket, index, frame, libc::MSG_DONTWAIT) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            send_to(&marked_socket(mark)?, index, frame, 0)
+        }
+        sent => sent,
+    }
+}
+
+/// Sends `frame` (a complete Ethernet frame) out of the interface `ifname`.
+pub fn send(ifname: &str, frame: &[u8]) -> io::Result<()> {
+    send_with(ifname, frame, 0)
+}
+
+/// Sends `frame` (a complete Ethernet frame) out of the interface `ifname`
+/// with the packet mark `mark` (`SO_MARK`, needs `CAP_NET_ADMIN`): the
+/// programs on the interface see it in `skb->mark` (a test of the breakout
+/// check, which the divert of the lane relay leaves alone).
+pub fn send_marked(ifname: &str, frame: &[u8], mark: u32) -> io::Result<()> {
+    send_with(ifname, frame, mark)
 }
 
 /// `setsockopt(2)` option of a packet socket: no copies of the frames this
@@ -566,6 +643,34 @@ impl Tap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The index over a kept socket is what `if_nametoindex` gives, its
+    /// errors too (any socket answers `SIOCGIFINDEX`: here one of
+    /// `AF_UNIX`, which needs no capability).
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_index_over_a_socket_is_that_of_if_nametoindex() {
+        // SAFETY: a plain socket(2) call, checked, then owned.
+        let socket = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        assert_eq!(index_over(&socket, "lo").unwrap(), index_of("lo").unwrap());
+        for name in ["wl-none-such", "a-name-too-long-for-linux", ""] {
+            let over = index_over(&socket, name).unwrap_err();
+            let of = index_of(name).unwrap_err();
+            assert_eq!(
+                over.raw_os_error(),
+                of.raw_os_error(),
+                "{name:?}: {over} {of}"
+            );
+        }
+        assert_eq!(
+            index_over(&socket, "l\0o").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 
     /// Every jump lands inside the program, every failed test on the final
     /// `ret 0`.
