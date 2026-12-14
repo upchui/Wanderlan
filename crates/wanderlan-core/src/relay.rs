@@ -134,8 +134,11 @@ pub const PIPE_DEFAULT: usize = 1 << 20;
 pub const PIPE_MIN: usize = 4096;
 /// See [`PIPE_MIN`].
 pub const PIPE_MAX: usize = 64 << 20;
-/// Warm legs per peer by default, and at most.
-pub const POOL_DEFAULT: usize = 2;
+/// Warm legs per peer by default, and at most. (Beyond the warm legs a
+/// split waits for a leg: the lane client dials its own, the lane server
+/// waits for the refill, some three round trips; four cover the
+/// connections a page or a sync opens at once.)
+pub const POOL_DEFAULT: usize = 4;
 /// See [`POOL_DEFAULT`].
 pub const POOL_MAX: usize = 8;
 /// The congestion controls of the legs by default, the first the kernel
@@ -1243,7 +1246,7 @@ mod tests {
         assert_eq!(pipe(Some("65536")), Ok(65536));
         assert!(pipe(Some("100")).is_err());
         assert!(pipe(Some("1g")).is_err());
-        assert_eq!(pool(None), Ok(2));
+        assert_eq!(pool(None), Ok(4));
         assert_eq!(pool(Some("1")), Ok(1));
         assert!(pool(Some("0")).is_err());
         assert!(pool(Some("9")).is_err());

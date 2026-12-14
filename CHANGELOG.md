@@ -25,6 +25,10 @@ Less CPU per packet.
   calls (a tunnel with four lanes 6 a tick instead of some 27) and waits
   for the programs only after it wrote: less CPU on boxes with many
   tunnels.
+- The lane relay keeps four warm connections to each peer instead of two
+  (`WANDERLAN_LANE_RELAY_POOL`, 1 to 8): the third and fourth of the
+  connections a device opens at once no longer wait some three round trips
+  for one.
 
 ## [1.3.20] - 2026-12-14
 

@@ -1447,7 +1447,7 @@ drops after its subflow acknowledged it (`MPTcpExtNoDSSInWindow`), and
 only the MPTCP retransmission brings it, a fragment per 200 ms; with
 8 MiB each way, runs on a real line went at 5–45 Mbit/s where the line
 gave 80. A send buffer a quarter of the peer's window never comes near
-its edge. Each box keeps two warm legs to each peer, each opened with a
+its edge. Each box keeps four warm legs to each peer, each opened with a
 hello the peer answered with OK, so a split waits for no handshake; a
 split takes one with exactly one subflow on every lane (where none has,
 the one with the most lanes, degraded, while the pool dials on), and the
@@ -1598,7 +1598,7 @@ published to the APT repository, so unattended upgrades reset them too.
 
 **Status.** `wanderlan status` has a line `lane relay:` at every
 encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);
-64.0 MB to the peer, 1.2 MB from it; 2 warm legs; latency first (10 ms
+64.0 MB to the peer, 1.2 MB from it; 4 warm legs; latency first (10 ms
 of queue, set here); legs capped at 302.2 KB (100.0 Mbit/s, round trip
 floor 30.3 ms)`; where nothing sets the queue `…; latency first (10 ms
 of queue, the default)`, where `WANDERLAN_LANE_RELAY_QUEUE_MS` sets it
@@ -1631,7 +1631,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 32 MiB) |
 | `WANDERLAN_LANE_RELAY_NODELAY` | which relay sockets send at once instead of with Nagle: `none` (default), `msk` (the legs), `lan` (the device's and the server's connections), `all` |
 | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
-| `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
+| `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 4, 1 to 8) |
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
 | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10: latency first; `0`: no cap, the legs send from their buffers, throughput first), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
 
