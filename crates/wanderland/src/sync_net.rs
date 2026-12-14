@@ -466,6 +466,7 @@ async fn serve(
         let Some(me) = &offer.me else {
             bail!("{from} asked for the channel, but this site has no identity yet");
         };
+        nodelay(stream.get_ref(), from);
         let (plain, remote, pump) = secure::accept(stream, &me.0, LINE_TIMEOUT).await?;
         let served = serve_channel(plain, remote, from, offer, inputs).await;
         // The connection closes after the end of the peer (or after a
@@ -1225,6 +1226,17 @@ async fn exchange(
     .with_context(|| format!("timeout while exchanging with {peer}"))?
 }
 
+/// The channel's connection to `peer` sends each of its writes at once
+/// (`TCP_NODELAY`): a message of the channel, written whole, would else
+/// wait for the ACK of the one before (Nagle), a round trip, at the
+/// handshake behind the first line, or up to a delayed ACK (40 ms on
+/// Linux) for a request after it.
+fn nodelay(stream: &TcpStream, peer: SocketAddr) {
+    if let Err(e) = stream.set_nodelay(true) {
+        debug!("cannot send at once on the channel with {peer}: {e}");
+    }
+}
+
 /// Connects the channel to the site at `peer` (over IPv6 from `local`),
 /// which must prove `expect` if given: its plain end and the identity the
 /// site proved. A site that closes at once runs an older version
@@ -1236,6 +1248,7 @@ pub(crate) async fn connect_channel(
     expect: Option<SiteId>,
     stream: TcpStream,
 ) -> Result<(tokio::io::DuplexStream, SiteId)> {
+    nodelay(&stream, peer);
     secure::connect(stream, me, expect, TIMEOUT)
         .await
         .map_err(|e| {
