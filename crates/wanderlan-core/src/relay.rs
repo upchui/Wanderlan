@@ -1157,6 +1157,12 @@ pub fn nft_script(own: Ipv4Addr, clients_of: &BTreeSet<Ipv4Addr>, reject: bool) 
         s,
         "add rule {t} {pre} ip daddr {own} tcp dport {ports} iifname != \"wlg*\" drop comment \"{NFT_COMMENT} in\""
     );
+    // (Every packet the box sends passes this chain, those of WireGuard
+    // too: what is no TCP leaves it at its first rule.)
+    let _ = writeln!(
+        s,
+        "add rule {t} {out} meta l4proto != tcp accept comment \"{NFT_COMMENT} out\""
+    );
     for dir in ["sport", "dport"] {
         let _ = writeln!(
             s,
@@ -1621,6 +1627,15 @@ mod tests {
         let s = nft_script(own, &none, true);
         assert!(s.contains("add chain ip wanderlan relay-pre { type filter hook prerouting priority -300; policy accept; }"));
         assert!(s.contains("add rule ip wanderlan relay-pre ip daddr 241.1.2.3 tcp dport 51824-51827 iifname != \"wlg*\" drop comment \"wl relay in\""));
+        let out: Vec<&str> = s
+            .lines()
+            .filter(|l| l.starts_with("add rule ip wanderlan relay-out"))
+            .collect();
+        assert_eq!(
+            out[0],
+            "add rule ip wanderlan relay-out meta l4proto != tcp accept comment \"wl relay out\""
+        );
+        assert_eq!(out.len(), 5);
         assert!(s.contains("add rule ip wanderlan relay-out ip saddr 241.1.2.3 tcp sport 51824-51827 oifname != \"wlg*\" drop"));
         assert!(s.contains("add rule ip wanderlan relay-out ip saddr 241.1.2.3 tcp dport 51824-51827 oifname != \"wlg*\" drop"));
         assert!(s.contains("add rule ip wanderlan relay-out ip daddr 240.0.0.0/5 tcp flags & (syn | ack) == syn oifname != \"lo\" oifname != \"wlg*\" reject with tcp reset comment \"wl relay out\""));

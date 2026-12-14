@@ -31,6 +31,8 @@ Less CPU per packet.
   UDP checksum instead of two.
 - The lane relay's namespace looks for the socket of a segment only where
   it is a SYN (every other segment passed all the same).
+- The lane relay's guards for what the box sends let everything that is
+  no TCP (WireGuard's own packets among them) pass at their first rule.
 - The lane relay keeps four warm connections to each peer instead of two
   (`WANDERLAN_LANE_RELAY_POOL`, 1 to 8): the third and fourth of the
   connections a device opens at once no longer wait some three round trips
