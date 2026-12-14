@@ -260,6 +260,7 @@ impl Controller {
         self.set_config(None);
         // Nothing of the box is this network's any more.
         self.bridges.clear();
+        self.segments.clear();
         self.conflicts.clear();
         self.runtime = super::runtime();
         self.last_trunk_warning = None;
@@ -1535,6 +1536,7 @@ impl Controller {
             // Nothing before: what this network built goes, not what the
             // other networks of the box have.
             self.bridges.clear();
+            self.segments.clear();
             self.conflicts.clear();
             self.forget_network_names();
             self.end_checks();

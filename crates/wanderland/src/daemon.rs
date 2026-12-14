@@ -506,6 +506,10 @@ struct Controller {
     site_name: Arc<RwLock<Option<String>>>,
     /// The bridges of this network's segments, as applied last.
     bridges: Vec<String>,
+    /// The same by the bridge of each segment in this network's desired
+    /// state (one that shares a trunk port with an earlier network of the
+    /// box is in the bridge of that one).
+    segments: BTreeMap<String, String>,
     /// What this network lost to another one on the box.
     conflicts: Vec<String>,
     /// The box did nothing at the last reconcile (another network had not
@@ -1218,6 +1222,7 @@ impl Controller {
             tag,
             site_name,
             bridges: Vec::new(),
+            segments: BTreeMap::new(),
             conflicts: Vec::new(),
             waiting: false,
             has_ports: true,
@@ -4250,6 +4255,7 @@ impl Controller {
         }
         self.conflicts = applied.conflicts;
         self.bridges = applied.bridges;
+        self.segments = applied.segments;
         // Its ports lost to another network of the box, or back: the
         // sockets follow (closed, or opened again) now, as do the ports the
         // tests keep off.
@@ -4295,14 +4301,14 @@ impl Controller {
         }
         self.update_port_map().await;
         self.update_switch_check(&desired);
-        self.update_upnp(&desired);
-        self.update_fwcheck(&desired, applied.breakouts);
+        self.update_upnp(&desired, &applied.breakouts);
+        self.update_fwcheck(&desired, &applied.breakouts);
         // RPS as the settings say: the transport interfaces, the trunk
         // ports and the tunnel interfaces (see `tuning`).
         let mut rps: BTreeMap<String, config::RpsMode> = desired
             .trunks
             .iter()
-            .filter(|t| self.bridges.contains(&t.bridge))
+            .filter(|t| self.segments.contains_key(&t.bridge))
             .map(|t| (t.name.clone(), cfg.local.rps_trunk))
             .collect();
         rps.extend(
@@ -4430,13 +4436,14 @@ impl Controller {
 
     /// The breakouts with the breakout check whose router end is in place,
     /// for its service ([`crate::fwcheck`]), each with the tunnel its tests
-    /// go into. `here`: the breakouts of this network run on the box (the
-    /// table of the check is that of the network whose do).
-    fn update_fwcheck(&mut self, desired: &desired::Desired, here: bool) {
+    /// go into. `running`: the ids of the breakouts of this network that
+    /// run on the box (the table of the check is that of the network whose
+    /// do).
+    fn update_fwcheck(&mut self, desired: &desired::Desired, running: &BTreeSet<u16>) {
         let list: Vec<crate::fwcheck::Target> = desired
             .breakout
             .iter()
-            .filter(|b| here && b.public && b.check.on() && self.bridges.contains(&b.bridge))
+            .filter(|b| b.public && b.check.on() && running.contains(&b.id))
             .map(|b| crate::fwcheck::Target {
                 id: b.id,
                 vid: b.vid,
@@ -4463,11 +4470,12 @@ impl Controller {
         });
     }
 
-    /// The breakouts with UPnP whose router end is in place, for the gateway
-    /// service; what is gone of the others goes from the runtime too, but
-    /// the ports of one whose uplink is missing for the moment wait for it
-    /// ([`follow_upnp`]).
-    fn update_upnp(&mut self, desired: &desired::Desired) {
+    /// The breakouts with UPnP whose router end is in place (`running`:
+    /// the ids of the breakouts of this network that run on the box), for
+    /// the gateway service; what is gone of the others goes from the
+    /// runtime too, but the ports of one whose uplink is missing for the
+    /// moment wait for it ([`follow_upnp`]).
+    fn update_upnp(&mut self, desired: &desired::Desired, running: &BTreeSet<u16>) {
         // Those of the networks (the one above the tunnel port too); what
         // else listens on the box, the gateway reads at each request.
         let mut reserved = self.host.ports_of_others(&self.network);
@@ -4484,7 +4492,7 @@ impl Controller {
         let mut list: Vec<crate::upnp::Target> = desired
             .breakout
             .iter()
-            .filter(|b| self.bridges.contains(&b.bridge))
+            .filter(|b| running.contains(&b.id))
             .filter_map(|b| {
                 let dev = b.upnp_uplink()?;
                 let uplink = self.runtime.uplinks.by_name.get(dev);
@@ -4752,7 +4760,7 @@ impl Controller {
         let list: Vec<shared_switch::Target> = desired
             .trunks
             .iter()
-            .filter(|t| self.bridges.contains(&t.bridge))
+            .filter(|t| self.segments.contains_key(&t.bridge))
             .flat_map(|trunk| {
                 desired::dropped_mappings(&trunk.tc)
                     .into_iter()
@@ -5008,6 +5016,12 @@ impl Controller {
         // The fast path where the setting allows it and the kernel has it.
         self.runtime.breakout_fastpath =
             cfg.local.breakout_fastpath == config::Fastpath::On && fastpath_probe().await.is_ok();
+    }
+
+    /// The bridge on the box of the segment in `bridge` of this network's
+    /// desired state (as derived until the host put it).
+    fn on_box<'a>(&'a self, bridge: &'a str) -> &'a str {
+        self.segments.get(bridge).map_or(bridge, String::as_str)
     }
 
     /// Forgets the learned MAC addresses of the bridges of this network.
@@ -6269,5 +6283,81 @@ mod tests {
         );
         assert_eq!(saved["wlbo30"].mappings, left);
         assert!(mappings.is_empty());
+    }
+
+    /// Network `name` of site1 with `vlans` on trunk0 (its own ports at
+    /// `control`), as it derives its desired state.
+    fn derived_on_trunk0(name: &str, tag: char, vlans: &str, control: u16) -> desired::Desired {
+        let network = format!(
+            "[network]\nrevision = 1\nvlans = \"{vlans}\"\n\n[site.site1]\naddress = \"10.100.1.10\"\ncontrol_port = {control}\n"
+        );
+        let cfg = match config::load(&network, "self = \"site1\"\ntrunk = \"trunk0\"\n")
+            .map(|o| o.loaded)
+        {
+            Ok(Loaded::Configured(cfg)) => cfg,
+            other => panic!("not a configuration: {other:?}"),
+        };
+        let scope = desired::Scope {
+            tag,
+            name: (name != api::DEFAULT_NETWORK).then(|| name.to_string()),
+        };
+        desired::derive_in(&scope, &cfg, &runtime())
+    }
+
+    /// A later network on the trunk port of the default network: its
+    /// segment is in br0, its breakout there gets the breakout check and
+    /// UPnP all the same (they compared br0 with the bridge of its own
+    /// desired state, and never started).
+    #[tokio::test]
+    async fn a_breakout_in_the_bridge_of_an_earlier_network_is_checked_and_has_upnp() {
+        let home = derived_on_trunk0(api::DEFAULT_NETWORK, topology::DEFAULT_TAG, "20", 51820);
+        let mut lab = derived_on_trunk0("lab", 'a', "60", 51830);
+        assert_eq!(home.trunks[0].bridge, "br0");
+        assert_eq!(lab.trunks[0].bridge, "wl-trunk0");
+        lab.breakout = vec![wanderlan_core::sys::breakout::BreakoutSpec {
+            bridge: lab.trunks[0].bridge.clone(),
+            vid: 60,
+            id: 60,
+            router: "wlbo60".into(),
+            port: "wlbp60".into(),
+            mac: [2, 0, 0, 0, 0, 1],
+            trunks: vec!["trunk0".into()],
+            untagged: Vec::new(),
+            except: BTreeSet::new(),
+            v4: Ok(wanderlan_core::sys::breakout::Egress::Main { dev: "eth0".into() }),
+            v6: Err("a test".into()),
+            sysctls: BTreeMap::new(),
+            upnp: true,
+            natpmp: true,
+            mappings: Vec::new(),
+            fastpath: false,
+            public: true,
+            forwards: Vec::new(),
+            next_hops: Vec::new(),
+            check: config::BreakoutCheck {
+                mode: config::CheckMode::Firewall,
+                ..config::BreakoutCheck::default()
+            },
+        }];
+        let merged =
+            wanderlan_core::merge::merge(&[(api::DEFAULT_NETWORK, &home), ("lab", &lab)]).unwrap();
+        let applied = crate::host::Applied::placed(&merged, "lab", true);
+        assert_eq!(applied.bridges, ["br0"]);
+
+        let dir = std::env::temp_dir().join(format!("wl-shared-trunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.join("etc"), dir.join("state"));
+        let shared = Shared::for_tests();
+        let (mut ctl, ..) = Controller::new("lab".into(), 'a', paths, &shared);
+        // As the reconcile takes them.
+        ctl.bridges = applied.bridges.clone();
+        ctl.segments = applied.segments.clone();
+        ctl.update_fwcheck(&lab, &applied.breakouts);
+        ctl.update_upnp(&lab, &applied.breakouts);
+        let checked: Vec<u16> = ctl.fwcheck.borrow().list.iter().map(|t| t.id).collect();
+        let upnp: Vec<u16> = ctl.upnp.borrow().list.iter().map(|t| t.id).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(checked, [60], "the breakout check");
+        assert_eq!(upnp, [60], "UPnP");
     }
 }

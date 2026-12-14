@@ -917,7 +917,7 @@ impl Controller {
                 let (rx_bps, tx_bps) = rates.get(&b.router).copied().unwrap_or_default();
                 BreakoutStatus {
                     vid: b.vid,
-                    bridge: b.bridge.clone(),
+                    bridge: self.on_box(&b.bridge).to_string(),
                     router: b.router.clone(),
                     uplink: me
                         .and_then(|s| s.breakout.get(&b.vid))

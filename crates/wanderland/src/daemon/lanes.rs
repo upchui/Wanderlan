@@ -667,7 +667,9 @@ impl Controller {
             else {
                 continue;
             };
-            let Some(bridge) = links.iter().find(|l| l.name == tunnel.bridge) else {
+            // (In the bridge of an earlier network where it shares one.)
+            let on_box = self.on_box(&tunnel.bridge);
+            let Some(bridge) = links.iter().find(|l| l.name == on_box) else {
                 continue;
             };
             segments
@@ -691,7 +693,7 @@ impl Controller {
             let tunnel = desired.as_ref()?.tunnels.iter().find(|x| x.name == name)?;
             let index = |n: &str| links.iter().find(|l| l.name == n).map(|l| l.index);
             Some(crate::relay::TunnelPorts {
-                bridge: index(&tunnel.bridge)?,
+                bridge: index(self.on_box(&tunnel.bridge))?,
                 vx: index(&tunnel.name)?,
                 vlans: tunnel.vlans.keys().copied().collect(),
             })

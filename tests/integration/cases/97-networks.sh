@@ -140,25 +140,30 @@ wait_for 30 "VLAN 20 (default network) still works" ping_once c-site1 10.20.0.2
 
 begin "Networks: a network that goes while nft is slow leaves no table of its breakout check"
 
-# site3 (its uplink lets it break out) joins lab, a client of site1, on a
-# trunk of its own (one it shares with the default network would put the
-# segment into br0, where lab starts no breakout check), and breaks out
-# VLAN 60 there with the check. Then its nft takes 18 s to write the table
-# of the check and 14 s to delete it, and lab goes while a write is under
-# way. The service of the check has 10 s after the reset before it is
-# aborted (a call of nft may take 30 s): where site3 has another network
-# (a full run: the default network since case 20), the reset leaves the
-# table to the check, which does not get to delete it; where lab is all it
-# has, the reset deletes it, and the write ends after that.
+# site3 (its uplink lets it break out) joins lab, a client of site1, on
+# trunk0, the trunk of its default network: the segment of lab is in br0
+# (where the breakout check of lab did not start: it compared br0 with the
+# bridge of lab's own desired state), and breaks out VLAN 60 there with the
+# check. Then its nft takes 18 s to write the table of the check and 14 s
+# to delete it, and lab goes while a write is under way. The service of
+# the check has 10 s after the reset before it is aborted (a call of nft
+# may take 30 s): where site3 has another network (a full run: the default
+# network since case 20), the reset leaves the table to the check, which
+# does not get to delete it; where lab is all it has, the reset deletes
+# it, and the write ends after that.
 x site3 "wl-daemon start"
 wait_for 30 "site3's daemon answers" x site3 "wanderlan networks list"
-x site3 "ip link add trunk3 type veth peer name trunk3p && ip link set trunk3 up && ip link set trunk3p up"
 cmd=$(x site1 "wanderlan --net lab invite" | join_cmd)
-check "site3 joins lab" x site3 "$cmd --trunk trunk3 >/dev/null"
+check "site3 joins lab on trunk0" x site3 "$cmd --trunk trunk0 >/dev/null"
 check "site1: site3 breaks out VLAN 60 of lab with the check" \
   x site1 "wanderlan --net lab breakout site3 60 on --check firewall --confirm >/dev/null"
 wait_for 60 "site3 writes the table of the check" \
   x site3 "nft list table inet wanderlan-fwcheck | grep -q wlbo60"
+# (In br0 where site3 has the default network, as since case 20.)
+if [ "$(jqs site3 .state)" = running ]; then
+  check "the breakout of lab is in br0" \
+    test "$(x site3 "ip -j link show wlbp60 | jq -r '.[0].master'")" = br0
+fi
 put site3 /usr/local/sbin/nft <<'EOF'
 #!/bin/bash
 if [ "$*" = "-f -" ]; then
@@ -185,7 +190,7 @@ check "site3 removes lab meanwhile" x site3 "wanderlan networks remove lab --yes
 # Once no call of nft of the check runs any more (ended, or killed).
 wait_for 60 "site3: lab left no table of its breakout check" \
   x site3 "while read -r _ pid; do ! kill -0 \$pid 2>/dev/null || exit 1; done </run/nft-slow && ! nft list table inet wanderlan-fwcheck 2>/dev/null"
-x site3 "rm -f /usr/local/sbin/nft /run/nft-slow; ip link del trunk3"
+x site3 "rm -f /usr/local/sbin/nft /run/nft-slow"
 
 begin "Networks: removed again, the default network is as before"
 

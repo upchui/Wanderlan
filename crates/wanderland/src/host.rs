@@ -38,14 +38,18 @@ pub struct Applied {
     pub changes: Vec<Change>,
     /// The bridges of the network's segments on the box.
     pub bridges: Vec<String>,
+    /// The same by the bridge of each segment in the network's desired
+    /// state (one that shares a trunk port with an earlier network is in
+    /// the bridge of that one).
+    pub segments: BTreeMap<String, String>,
     /// What the network lost to earlier ones.
     pub conflicts: Vec<String>,
     /// The network has its ports (else another network of the box has one
     /// of them, and it got nothing: its sockets stay closed).
     pub ports: bool,
-    /// The local breakouts of the network run (else those of another
-    /// network of the box do).
-    pub breakouts: bool,
+    /// The ids of the local breakouts of the network that run (none where
+    /// those of another network of the box do).
+    pub breakouts: BTreeSet<u16>,
     /// Nothing was done: the box waits for another network.
     pub waiting: bool,
     /// The links as the reconcile saw them last, with nothing left to do
@@ -67,14 +71,37 @@ impl Applied {
         Self {
             changes: Vec::new(),
             bridges: Vec::new(),
+            segments: BTreeMap::new(),
             conflicts: Vec::new(),
             ports: true,
-            breakouts: false,
+            breakouts: BTreeSet::new(),
             waiting: true,
             links: None,
             shape: None,
             lanes_failed: BTreeMap::new(),
             lanes: wanderlan_core::datapath::LanesApplied::default(),
+        }
+    }
+
+    /// What network `network` has of the box `merged` (`kept`: it is in
+    /// it), with nothing reconciled yet.
+    pub(crate) fn placed(merged: &Merged, network: &str, kept: bool) -> Self {
+        Self {
+            bridges: if kept {
+                merged.bridges.get(network).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+            segments: if kept {
+                merged.segments.get(network).cloned().unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            },
+            conflicts: merged.conflicts.get(network).cloned().unwrap_or_default(),
+            ports: merged.has_ports(network),
+            breakouts: merged.breakouts(network),
+            waiting: false,
+            ..Self::waiting()
         }
     }
 }
@@ -601,19 +628,11 @@ impl Host {
                     let left = left_out.iter().any(|n| n == network);
                     return Ok(Applied {
                         changes,
-                        bridges: if own.is_some() && !left {
-                            merged.bridges.get(network).cloned().unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        },
-                        conflicts: merged.conflicts.get(network).cloned().unwrap_or_default(),
-                        ports: merged.has_ports(network),
-                        breakouts: merged.has_breakouts(network),
-                        waiting: false,
                         lanes_failed: lanes_of_network(own, &actual.lanes_failed),
                         lanes: lanes_applied(own, &merged.desired, &actual),
                         links: Some(Arc::new(by_index(actual.links))),
                         shape: Some(actual.shape),
+                        ..Applied::placed(&merged, network, own.is_some() && !left)
                     });
                 }
                 // Only a plan that cannot be reached is tried without a

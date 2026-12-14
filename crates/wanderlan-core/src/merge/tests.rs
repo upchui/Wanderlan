@@ -210,6 +210,35 @@ fn a_later_network_needs_no_trunk_and_keeps_no_breakout_without_one() {
     assert!(!merged.has_ports("twin"));
 }
 
+/// A later network finds its segments on the box by the bridges of its own
+/// desired state; the breakouts of one network run, those of a VLAN it lost
+/// are none of them.
+#[test]
+fn a_network_finds_its_segments_and_breakouts_on_the_box() {
+    let mut home = network(51822, "trunk0", "br0", &[10, 20], &["a"]);
+    let mut lab = network(51840, "trunk0", "wl-trunk0", &[60], &["la"]);
+    let iso = network(51830, "trunk1", "wl-trunk1", &[20], &["xa"]);
+    lab.breakout = vec![breakout("wl-trunk0", 60)];
+    let merged = merge(&[("default", &home), ("lab", &lab), ("iso", &iso)]).unwrap();
+    let pair = |own: &str, on_box: &str| BTreeMap::from([(own.to_string(), on_box.to_string())]);
+    assert_eq!(merged.segments["default"], pair("br0", "br0"));
+    assert_eq!(merged.segments["lab"], pair("wl-trunk0", "br0"));
+    assert_eq!(merged.segments["iso"], pair("wl-trunk1", "wl-trunk1"));
+    assert_eq!(merged.breakouts("lab"), BTreeSet::from([60]));
+    assert!(merged.breakouts("default").is_empty());
+    // The default network breaks out VLAN 60 too, which lab loses on br0
+    // with its breakout: only those of the default network run.
+    home.trunks[0].vlans.insert(60, VlanFlags::TAGGED);
+    home.breakout = vec![breakout("br0", 60)];
+    let merged = merge(&[("default", &home), ("lab", &lab)]).unwrap();
+    assert_eq!(merged.breakouts("default"), BTreeSet::from([60]));
+    assert!(merged.breakouts("lab").is_empty());
+    // A network that lost its ports has no segment.
+    let twin = network(51822, "trunk2", "wl-trunk2", &[30], &["ta"]);
+    let merged = merge(&[("default", &home), ("twin", &twin)]).unwrap();
+    assert!(!merged.segments.contains_key("twin"));
+}
+
 #[test]
 fn a_lost_trunk_port_is_no_port_of_the_breakout_either() {
     // trunk0 is mapped by the default network: lab loses it, but keeps its

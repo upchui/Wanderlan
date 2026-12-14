@@ -2,6 +2,14 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.17] - 2026-12-14
+
+- A network that shares its trunk port with an earlier network of the box
+  (its segment is in that one's bridge, `br0` for the default network) runs
+  the breakout check and UPnP of its breakouts there. Neither started, and
+  where the lane relay served that network it found no bridge of its
+  tunnels and split none of their connections.
+
 ## [1.3.16] - 2026-12-14
 
 - Where a network with the breakout check was removed (`wanderlan networks

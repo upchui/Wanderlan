@@ -634,7 +634,7 @@ impl Controller {
             input.trunks = desired
                 .trunks
                 .iter()
-                .filter(|t| self.bridges.contains(&t.bridge))
+                .filter(|t| self.segments.contains_key(&t.bridge))
                 .map(|t| t.name.clone())
                 .collect();
             input.tunnels = desired.tunnels.iter().map(|t| t.name.clone()).collect();

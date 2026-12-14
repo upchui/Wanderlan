@@ -169,6 +169,12 @@ pub struct Merged {
     pub conflicts: BTreeMap<String, Vec<String>>,
     /// The bridges each network's segments are in on the box.
     pub bridges: BTreeMap<String, Vec<String>>,
+    /// The same by the bridge of each segment in the network's own desired
+    /// state: a segment with a trunk port of an earlier network is in the
+    /// bridge of that one.
+    pub segments: BTreeMap<String, BTreeMap<String, String>>,
+    /// The network whose local breakouts the box runs.
+    pub breaking_out: Option<String>,
 }
 
 impl Merged {
@@ -180,14 +186,14 @@ impl Merged {
             .is_some_and(|l| l.iter().any(|x| matches!(x, Lost::Ports { .. })))
     }
 
-    /// True if the local breakouts of `network` run on the box (those of
-    /// one network do).
-    pub fn has_breakouts(&self, network: &str) -> bool {
-        self.has_ports(network)
-            && !self
-                .lost
-                .get(network)
-                .is_some_and(|l| l.iter().any(|x| matches!(x, Lost::Breakout { .. })))
+    /// The ids of the local breakouts of `network` that run on the box
+    /// (those of one network do; one whose segment or VLAN went to an
+    /// earlier network does not).
+    pub fn breakouts(&self, network: &str) -> BTreeSet<u16> {
+        if self.breaking_out.as_deref() != Some(network) {
+            return BTreeSet::new();
+        }
+        self.desired.breakout.iter().map(|b| b.id).collect()
     }
 }
 
@@ -203,6 +209,15 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
     bridges.insert(
         first.0.to_string(),
         first.1.bridges().map(str::to_string).collect(),
+    );
+    let mut by_own: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    by_own.insert(
+        first.0.to_string(),
+        first
+            .1
+            .bridges()
+            .map(|b| (b.to_string(), b.to_string()))
+            .collect(),
     );
     // Who has what, for the messages (and whether it is a control port).
     let mut port_of: BTreeMap<u16, (&str, bool)> = ports(first.1)
@@ -320,6 +335,16 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
                 .map(|name| Lost::Tunnel { name: name.clone() }),
         );
         drop_tunnels(&mut part, &orphans);
+        by_own.insert(
+            network.to_string(),
+            part.trunks
+                .iter()
+                .map(|t| {
+                    let target = bridge_map.get(&t.bridge).unwrap_or(&t.bridge);
+                    (t.bridge.clone(), target.clone())
+                })
+                .collect(),
+        );
         let rename = |bridge: &mut String| {
             if let Some(target) = bridge_map.get(bridge.as_str()) {
                 bridge.clone_from(target);
@@ -446,6 +471,8 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         lost: all_lost,
         conflicts,
         bridges,
+        segments: by_own,
+        breaking_out: breakout_of.map(str::to_string),
     })
 }
 
