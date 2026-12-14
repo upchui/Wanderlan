@@ -15,6 +15,12 @@ Less CPU per packet.
 - The pacer of a tunnel takes every frame that is no TCP (UDP and QUIC,
   ARP, ND) with less CPU: it sees that by its first bytes and passes it on
   before its lookups and the clock.
+- Where connection tracking is loaded (Docker, iptables), the VXLAN
+  packets inside encrypted tunnels skip it on every box, unless
+  `skip_conntrack` is `"off"`: clients and servers without clients made two
+  entries per connection that only waited to expire. A firewall on the box
+  lets them in by the WireGuard devices (`wlg*`), as [the
+  installation](docs/installation.md) says, not by connection state.
 
 ## [1.3.20] - 2026-12-14
 

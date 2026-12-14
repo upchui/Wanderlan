@@ -1130,8 +1130,13 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         (notrack, notrack_out, BTreeSet::new(), BTreeSet::new())
     };
     // The tunnels inside WireGuard (always IPv4): to the inner port of this
-    // site, and from a port per flow to those of the peers.
-    if runtime.conntrack && skips && encrypted {
+    // site, and from a port per flow to those of the peers. On every site
+    // but with `off`: both ends send from a port per flow to the other's
+    // inner port, so the two ways never meet as answers, and each flow
+    // would leave two entries that only wait to expire (a firewall lets
+    // them in by the WireGuard device anyway, its guard keeps out the
+    // rest).
+    if runtime.conntrack && skip != ConntrackSkip::Off && encrypted {
         notrack.insert(inner_port);
         notrack_out.extend(
             tunnels
@@ -2425,8 +2430,10 @@ mod tests {
     /// default, which tracks their tunnel packets), the lane server skips
     /// connection tracking for its WireGuard port and its lanes' ports:
     /// for a tracked packet the kernel's NAT would drop the socket the
-    /// program of the uplink chose. The lane client keeps tracking; `off`
-    /// keeps it at the server too (the daemon offers one lane there).
+    /// program of the uplink chose. The lane client keeps tracking them;
+    /// both skip it for the tunnel inside WireGuard (the inner port, and
+    /// to the peer's). `off` keeps it everywhere (the daemon offers one
+    /// lane there).
     #[test]
     fn a_lane_server_skips_connection_tracking_for_its_wireguard_port() {
         use crate::lanes::{LaneOffer, Role};
@@ -2456,18 +2463,17 @@ mod tests {
         };
         let server = derived("b", None);
         assert_eq!(server.wireguard[0].lane_tunnels[0].role, Role::Server);
-        assert_eq!(server.learn.notrack, [51823, 51825].into());
+        assert_eq!(server.learn.notrack, [51823, 51824, 51825].into());
+        assert_eq!(server.learn.notrack_out, [51824].into());
         let client = derived("a", None);
         assert_eq!(client.wireguard[0].lane_tunnels[0].role, Role::Client);
-        assert!(
-            client.learn.notrack.is_empty(),
-            "{:?}",
-            client.learn.notrack
-        );
+        assert_eq!(client.learn.notrack, [51824].into());
+        assert_eq!(client.learn.notrack_out, [51824].into());
         let off = derived("b", Some("off"));
         assert!(off.learn.notrack.is_empty(), "{:?}", off.learn.notrack);
-        // Without lanes nothing changes: the tunnel packets of two servers
-        // are tracked.
+        assert!(off.learn.notrack_out.is_empty());
+        // Without lanes the WireGuard packets of two servers are tracked
+        // (only the tunnel inside skips it).
         let Loaded::Configured(mut cfg) = load(NET, "self = \"b\"\ntrunk = \"ens19\"\n")
             .unwrap()
             .loaded
@@ -2484,7 +2490,7 @@ mod tests {
                 ..keyed(&cfg, &Runtime::default())
             },
         );
-        assert!(plain.learn.notrack.is_empty(), "{:?}", plain.learn.notrack);
+        assert_eq!(plain.learn.notrack, [51824].into());
     }
 
     /// A tunnel whose ends agree on lanes gets lane devices with a peer of

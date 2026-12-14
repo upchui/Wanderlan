@@ -104,8 +104,8 @@ unless it has one of its own) and the two ports after the tunnel port
   comes out of the WireGuard devices (`wlg*`): the VXLAN packets to the
   tunnel port + 2 come in there, as the decrypted packets of WireGuard,
   IPv4 (from the inner address of the peer), without connection tracking
-  where the tunnels skip it, so a rule for established connections does
-  not let them in. A firewall of IPv4 alone that drops by default in
+  (where it is loaded, unless `skip_conntrack` is `"off"`), so a rule for
+  established or new connections does not let them in. A firewall of IPv4 alone that drops by default in
   INPUT drops them too: the handshakes work, but the tunnel carries
   nothing. For example `iifname "wlg*" accept` in nftables, `iptables -A
   INPUT -i wlg+ -j ACCEPT`, `ufw allow in on wlg+`: by the prefix, as a
