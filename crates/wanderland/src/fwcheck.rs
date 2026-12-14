@@ -20,7 +20,7 @@
 //! the connection passes (unchecked).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +34,7 @@ use wanderlan_core::fwcheck::{
     Verdict, VerdictKey,
 };
 use wanderlan_core::identity::SiteId;
+use wanderlan_core::sys::SysResult;
 use wanderlan_core::sys::breakout::BreakoutOps as _;
 use wanderlan_core::sys::fwcheck::{Conn, Logged, Nflog};
 use wanderlan_core::sys::linux::LinuxSystem;
@@ -139,7 +140,7 @@ pub fn spawn(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let (heard_tx, heard) = mpsc::unbounded_channel();
-        let mut check = Check::new(sys, probes, asker, heard_tx);
+        let mut check = Check::new(sys, probes, asker, heard_tx, targets.clone());
         check.run(targets, heard).await;
         check.stop().await;
     })
@@ -282,6 +283,98 @@ impl Drop for Reader {
     }
 }
 
+/// The check whose table is there: the one that wrote it last (0: none). The
+/// box has one table of the check ([`fwcheck::TABLE`]) and runs the breakouts
+/// of one of its networks at most (see `wanderlan_core::merge`); where those
+/// of a network that goes pass to a later one, the check of that one writes
+/// the table anew. Writes and deletes take their turns: a late delete of the
+/// check of the network that went leaves the new table alone.
+static OWNER: tokio::sync::Mutex<u64> = tokio::sync::Mutex::const_new(0);
+/// The number of the next check ([`OWNER`]).
+static NEXT_CHECK: AtomicU64 = AtomicU64::new(1);
+
+/// The table of the check where its service does not get to delete it. The
+/// service of a network that goes deletes it (the reset does too where no
+/// other network is on the box), and is aborted where it did not end within
+/// the grace of the services of a network that went, also in the middle of
+/// a call of nft (one may take 30 s, and is killed with it), or of a write
+/// that ends after the delete of the reset. A table the network wants no
+/// more goes then all the same, in a task of its own (nft has its timeout
+/// there too); one it still wants stays, as at the stop of the daemon.
+struct Leftover {
+    /// This check, as [`OWNER`] names it.
+    id: u64,
+    /// The breakouts as the controller gave them last.
+    wanted: watch::Receiver<Targets>,
+    /// The table may be there: a write of it began, and it was not deleted
+    /// since.
+    there: bool,
+}
+
+impl Leftover {
+    fn new(wanted: watch::Receiver<Targets>) -> Self {
+        Self {
+            id: NEXT_CHECK.fetch_add(1, Ordering::Relaxed),
+            wanted,
+            there: false,
+        }
+    }
+
+    /// Writes the table anew (`script`): it is this check's then.
+    async fn write(&mut self, script: &str) -> SysResult<()> {
+        self.there = true;
+        let mut owner = OWNER.lock().await;
+        *owner = self.id;
+        wanderlan_core::sys::fwcheck::apply_table(script).await
+    }
+
+    /// Deletes the table, where this check wrote it last.
+    async fn delete(&mut self) -> SysResult<()> {
+        delete_own(&OWNER, self.id, wanderlan_core::sys::fwcheck::delete_table).await?;
+        self.there = false;
+        Ok(())
+    }
+}
+
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        let off = !self.wanted.borrow().list.iter().any(|t| t.check.on());
+        let id = self.id;
+        if self.there
+            && off
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                match delete_own(&OWNER, id, wanderlan_core::sys::fwcheck::delete_table).await {
+                    Ok(true) => log_change!("Breakout check off"),
+                    Ok(false) => {}
+                    Err(e) => warn!("breakout check: {e}"),
+                }
+            });
+        }
+    }
+}
+
+/// Deletes the table with `delete` where check `id` wrote it last (`owner`,
+/// see [`OWNER`]): whether it did. Else it is that of the check of another
+/// network now, and stays.
+async fn delete_own<F>(
+    owner: &tokio::sync::Mutex<u64>,
+    id: u64,
+    delete: impl FnOnce() -> F,
+) -> SysResult<bool>
+where
+    F: std::future::Future<Output = SysResult<()>>,
+{
+    let mut owner = owner.lock().await;
+    if *owner != id {
+        return Ok(false);
+    }
+    delete().await?;
+    *owner = 0;
+    Ok(true)
+}
+
 struct Check {
     sys: LinuxSystem,
     probes: ProbeTable,
@@ -292,6 +385,7 @@ struct Check {
     targets: Vec<Target>,
     /// The routers of the table as written, with their `check_remember`.
     written: Option<Vec<(String, u32)>>,
+    table: Leftover,
     /// Why no test runs at all (the table or NFLOG failed).
     broken: Option<String>,
     reader: Option<Reader>,
@@ -312,6 +406,7 @@ impl Check {
         probes: ProbeTable,
         asker: Asker,
         heard: mpsc::UnboundedSender<Heard>,
+        wanted: watch::Receiver<Targets>,
     ) -> Self {
         Self {
             sys,
@@ -321,6 +416,7 @@ impl Check {
             asking: HashMap::new(),
             targets: Vec::new(),
             written: None,
+            table: Leftover::new(wanted),
             broken: None,
             reader: None,
             logged: None,
@@ -461,8 +557,8 @@ impl Check {
         }
         if self.written.as_ref() != Some(&checked) {
             if checked.is_empty() {
-                if self.written.is_some() {
-                    if let Err(e) = wanderlan_core::sys::fwcheck::delete_table().await {
+                if self.table.there {
+                    if let Err(e) = self.table.delete().await {
                         warn!("breakout check: {e}");
                     }
                     log_change!("Breakout check off");
@@ -470,9 +566,7 @@ impl Check {
                 self.written = None;
                 self.broken = None;
             } else {
-                match wanderlan_core::sys::fwcheck::apply_table(&fwcheck::nft_script(&checked))
-                    .await
-                {
+                match self.table.write(&fwcheck::nft_script(&checked)).await {
                     Ok(()) => {
                         // The sets came empty.
                         self.recent.clear();
@@ -1004,6 +1098,32 @@ mod tests {
             thread: Some(thread),
         });
         assert!(end.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    /// The table goes only with the check that wrote it last: where the
+    /// breakouts of a network that went pass to a later network, a late
+    /// delete of the check of the first one (aborted, or slow) leaves the
+    /// table the check of the other one wrote meanwhile.
+    #[tokio::test]
+    async fn a_check_deletes_the_table_only_where_it_wrote_it_last() {
+        let owner = tokio::sync::Mutex::new(0);
+        let deletes = std::sync::atomic::AtomicUsize::new(0);
+        let deletes = &deletes;
+        let delete = move || async move {
+            deletes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        let (first, other) = (1, 2);
+        *owner.lock().await = first;
+        // The check of the other network wrote it since.
+        *owner.lock().await = other;
+        assert!(!delete_own(&owner, first, delete).await.unwrap());
+        assert_eq!(deletes.load(Ordering::Relaxed), 0, "the other one's");
+        assert!(delete_own(&owner, other, delete).await.unwrap());
+        assert_eq!(deletes.load(Ordering::Relaxed), 1);
+        // Gone: nobody deletes it again.
+        assert!(!delete_own(&owner, other, delete).await.unwrap());
+        assert_eq!(deletes.load(Ordering::Relaxed), 1);
     }
 
     #[test]

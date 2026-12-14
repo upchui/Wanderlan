@@ -1817,7 +1817,9 @@ fn owned_bridges(links: &[wanderlan_core::sys::LinkState]) -> Vec<(u32, String)>
 struct Services(Vec<(&'static str, JoinHandle<()>)>);
 
 /// How long the services of a controller that is gone have to end by
-/// themselves before they are aborted.
+/// themselves before they are aborted. (Shorter than a call of nft may
+/// take: the breakout check deletes its table also then, see
+/// [`crate::fwcheck`].)
 const SERVICES_GRACE: Duration = Duration::from_secs(10);
 
 impl Drop for Services {

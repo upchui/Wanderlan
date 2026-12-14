@@ -2,6 +2,17 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.16] - 2026-12-14
+
+- Where a network with the breakout check was removed (`wanderlan networks
+  remove`) while nft was slow, the table of the check (`inet
+  wanderlan-fwcheck`) could stay: the check did not get to delete it in the
+  time the services of a removed network have, or a write of it that was
+  still under way ended after the removal had deleted it. It is deleted also
+  then, and no more where the breakouts of a later network of the box took
+  over meanwhile: its check had to write the table again, up to 30 s later
+  and with its verdicts lost.
+
 ## [1.3.15] - 2026-12-14
 
 ### Signed networks
