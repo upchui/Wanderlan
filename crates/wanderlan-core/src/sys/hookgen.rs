@@ -1430,12 +1430,14 @@ mod tests {
     /// code, as a digest of them all. (A change of code outside the relay
     /// changes it on purpose; then this is its new one: since the pacer
     /// with lanes reads a connection's lane from the steering's pin at
-    /// every frame, [`crate::sys::pace`], 16 instructions fewer.)
+    /// every frame, [`crate::sys::pace`], 16 instructions fewer; since a
+    /// frame that is no TCP by its first bytes passes no gate of the
+    /// pacer, [`crate::sys::pace::not_tcp`], 770 more.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x5981_a2fd, 498, 667_209));
+        assert_eq!(relay_off_digest(), (0x5caa_9f1e, 498, 667_979));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -1568,28 +1570,29 @@ mod tests {
     /// its new ones: since commit e552940, the subflows of MPTCP that keep
     /// the window of their receiver, [`crate::sys::pacer::ST_MPTCP`]; the
     /// outgoing ones with lanes since they read a connection's lane from
-    /// the steering's pin at every frame.)
+    /// the steering's pin at every frame; all since a frame that is no TCP
+    /// by its first bytes passes no gate, [`crate::sys::pace::not_tcp`].)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
             pacer_hashes(),
             [
-                0xed72_909d,
-                0xf9d9_4f3f,
-                0xed72_909d,
-                0xf9d9_4f3f,
-                0x2a01_7537,
-                0xefe6_bc89,
-                0x2a01_7537,
-                0xefe6_bc89,
-                0xcbe8_3a1e,
-                0xf1b4_9380,
-                0xc27c_abaa,
-                0x83ae_3ff3,
-                0x2da7_40d1,
-                0x54d0_c733,
-                0x2d59_00a1,
-                0x18c0_6e5b,
+                0x8f00_702e,
+                0x2d59_973e,
+                0x8f00_702e,
+                0x2d59_973e,
+                0xe2cc_46e4,
+                0x88a8_8eeb,
+                0xe2cc_46e4,
+                0x88a8_8eeb,
+                0x53e7_0ea9,
+                0x68f7_c69b,
+                0x693d_01ab,
+                0x2796_635a,
+                0x453f_6791,
+                0xd064_a864,
+                0x12e1_ccc8,
+                0x4ff2_0bae,
             ]
         );
     }

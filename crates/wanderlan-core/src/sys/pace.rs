@@ -20,7 +20,10 @@
 //! Only while the daemon asks for it: the control of the tunnel (its own
 //! hash in [`super::pacer::CTL_MAP`]) with [`CF_MEASURE`] or [`CF_ON`],
 //! its lease not over, or while the departure times written before drain
-//! ([`CF_PACE`], [`gate`]). Without it a frame costs two lookups. The
+//! ([`CF_PACE`], [`gate`]). Without it a frame costs two lookups. A frame
+//! that is no TCP by its first bytes passes no gate ([`not_tcp`]): on the
+//! way out its bytes count where the tunnel has counters, on the way in
+//! it passes. The
 //! counters of a tunnel are made by the daemon, its shared sums from the
 //! zeros of [`super::pacer::ZEROS_MAP`] by its first frame, the entry of a
 //! connection likewise by its SYN (either way), or by its first data where
@@ -574,6 +577,44 @@ pub(super) fn gate(a: &mut Asm, next: Label) {
     a.mov(R7, R0);
 }
 
+/// On to `nontcp` where the frame is no TCP for [`parse`] by what the
+/// skb and one byte of the frame tell, before the gate (its lookups and
+/// the clock): neither IPv4 nor IPv6 (by the protocol of the skb), IPv4 of
+/// another protocol, IPv6 with another next header (an extension header,
+/// which `parse` takes for no TCP as well). Where that byte cannot be read
+/// (the frame shorter; directly, its linear part), on after it: the gate
+/// and `parse` decide as before. The frames of UDP, ARP and ND then pay a
+/// few loads, not the gate. r0 to r5 used.
+pub(super) fn not_tcp(a: &mut Asm, access: Access, nontcp: Label) {
+    let v4 = a.label();
+    let maybe = a.label();
+    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JEQ, R2, be16(0x0800), v4);
+    a.jmpi(JNE, R2, be16(0x86dd), nontcp);
+    // The next header of IPv6, the protocol of IPv4.
+    for (at, last) in [(ETH + 6, false), (ETH + 9, true)] {
+        match access {
+            Access::Helper => {
+                load_bytes(a, at, 1, S_OPT, maybe);
+                a.ldx(Size::B, R2, R10, S_OPT);
+            }
+            Access::Direct => {
+                let linear = a.label();
+                bounds(a, R5, at, 1, (R3, R4), linear);
+                a.ja(maybe);
+                a.bind(linear);
+                a.ldx(Size::B, R2, R5, 0);
+            }
+        }
+        a.jmpi(JNE, R2, PROTO_TCP, nontcp);
+        if !last {
+            a.ja(maybe);
+            a.bind(v4);
+        }
+    }
+    a.bind(maybe);
+}
+
 /// r0 = the entry of the tunnel in `map` (its shared sums), made from
 /// zeros where it has none yet; on to `none` where that fails (more tunnels
 /// than the map holds). r0 to r5 used.
@@ -1012,6 +1053,10 @@ fn free_rate(a: &mut Asm) {
 /// ([`departure`], written as `stamp` says). Nothing is left in the
 /// registers. With the hold of the ACKs, its data teaches each connection
 /// the sender's clock of timestamps ([`super::win::hold_learn`]).
+///
+/// A frame that [`not_tcp`] finds no TCP passes no gate: its bytes count
+/// as no TCP where the tunnel has counters (the daemon reads them while it
+/// measures, and then the gate is open), with one lookup.
 pub(super) fn emit(
     a: &mut Asm,
     access: Access,
@@ -1021,7 +1066,9 @@ pub(super) fn emit(
     next: Label,
 ) {
     let nontcp = a.label();
+    let other = a.label();
     let depart = a.label();
+    not_tcp(a, access, other);
     gate(a, next);
     parse(a, access, Direction::Egress, nontcp);
 
@@ -1189,6 +1236,16 @@ pub(super) fn emit(
     a.bind(nontcp);
     a.ldx(Size::W, R2, R6, SKB_LEN);
     add(a, stat::NONTCP_BYTES, R2);
+    a.ja(next);
+
+    // No TCP by its first bytes: the counters of lane 0 alone.
+    a.bind(other);
+    a.ldx(Size::W, R2, R6, SKB_IFINDEX);
+    a.stx(Size::DW, R10, S_IDX, R2);
+    lookup(a, MAP_TUN_STAT, S_IDX);
+    a.jmpi(JEQ, R0, 0, next);
+    a.ldx(Size::W, R2, R6, SKB_LEN);
+    a.atomic_add(Size::DW, R0, stat::NONTCP_BYTES, R2);
 }
 
 /// The generation of the controller is the one the connection (r8) saw
@@ -3378,7 +3435,9 @@ mod tests {
         /// Without the daemon nothing is counted and no entry made: no
         /// control entry, its flags 0, or its lease lapsed; then renewed,
         /// counted, and lapsed again, no more (`t_lease`, as the blocks
-        /// that only measure have it).
+        /// that only measure have it). Only the bytes of what is no TCP by
+        /// its first bytes count wherever the daemon made the counters
+        /// ([`not_tcp`]: that passes no gate).
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn without_the_daemon_nothing_is_counted() {
@@ -3401,10 +3460,14 @@ mod tests {
                     rig.handshake(f, ISN, 0);
                     rig.data(f, S0, 4, MSS);
                     rig.ack(f, S0 + MSS, 32768, &[]);
-                    rig.out(&udp(100), Meta::default());
+                    let other = udp(100);
+                    rig.out(&other, Meta::default());
                     // (The daemon makes the counters with the first
                     // control: zero; the programs make nothing.)
-                    let zero = ctl.map(|_| TunStat::default());
+                    let zero = ctl.map(|_| TunStat {
+                        nontcp_bytes: u64::try_from(other.len()).unwrap(),
+                        ..TunStat::default()
+                    });
                     assert_eq!(rig.maps.stat(IF), Ok(zero), "{what}");
                     assert_eq!(rig.maps.state(IF), Ok(None), "{what}");
                     assert_eq!(rig.maps.conns().map(|c| c.len()), Ok(0), "{what}");
@@ -3500,6 +3563,49 @@ mod tests {
                 );
                 assert_eq!((c.snd_nxt, c.snd_una), (S0 + MSS, S0 + MSS));
                 assert_eq!(rig.stat().delivered, u64::from(MSS));
+            });
+        }
+
+        /// What is no TCP by its first bytes ([`not_tcp`]: UDP of IPv4 and
+        /// IPv6, ARP, TCP of IPv6 behind an extension header, which `parse`
+        /// does not walk) passes no gate: its bytes count as no TCP also
+        /// where the lease of the tunnel ran out, as long as the tunnel has
+        /// counters, and no connection gets an entry. A fragment of TCP
+        /// (its protocol says TCP) waits for the gate as before. On the way
+        /// in each passes as it was.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn what_is_no_tcp_by_its_first_bytes_passes_no_gate() {
+            variants(|rig| {
+                let ip = |last: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 4, last));
+                let f6 = Flow {
+                    local: SocketAddr::new(ip(1), 40070),
+                    remote: SocketAddr::new(ip(2), PORT),
+                };
+                let mut udp6 = f6.out(&Seg::data(S0, 100));
+                udp6[20] = 17;
+                let mut behind_ext = f6.out(&Seg::data(S0, 100));
+                behind_ext[20] = 0;
+                let mut arp = vec![0xff; 6];
+                arp.extend([2, 0, 0, 0, 0, 1, 8, 6]);
+                arp.resize(60, 0);
+                let mut fragment = Flow::v4(40071).out(&Seg::data(S0, MSS));
+                fragment[20..22].copy_from_slice(&185_u16.to_be_bytes());
+                rig.set_ctl(|c| c.lease_ns = 0);
+                let frames = [udp(100), udp6, behind_ext, arp];
+                for frame in &frames {
+                    rig.out(frame, Meta::default());
+                    rig.back(frame);
+                }
+                rig.out(&fragment, Meta::default());
+                let len: usize = frames.iter().map(Vec::len).sum();
+                let s = rig.stat();
+                assert_eq!((s.nontcp_bytes, s.sent), (u64::try_from(len).unwrap(), 0));
+                assert!(rig.maps.conns().unwrap().is_empty());
+                rig.set_ctl(|_| {});
+                rig.out(&fragment, Meta::default());
+                let len = len + fragment.len();
+                assert_eq!(rig.stat().nontcp_bytes, u64::try_from(len).unwrap());
             });
         }
 
@@ -4532,7 +4638,7 @@ mod tests {
         const SINGLE: u32 = 1001;
 
         /// The frames, the rows of the table.
-        const CASES: [&str; 9] = [
+        const CASES: [&str; 10] = [
             "new data (a fresh segment each run)",
             "ACK of a segment (a fresh one each run)",
             "ACK of a segment with a SACK block (a fresh one each run)",
@@ -4540,6 +4646,7 @@ mod tests {
             "the same ACK again (nothing new acked)",
             "the same ACK with a SACK block again",
             "no TCP (UDP, 100 bytes; the same again)",
+            "no TCP on the way in (UDP, 100 bytes; the same again)",
             "no control entry: the gate off (the same ACK again)",
             "the empty program: a fresh segment / the same again",
         ];
@@ -4608,11 +4715,22 @@ mod tests {
             let again = repeated(&rig.ingress, &ack(last, &[]));
             let again_sacked = repeated(&rig.ingress, &ack(last, &[(at(last + 1), at(last + 2))]));
             let other = repeated(&rig.egress, &udp(100));
+            let other_in = repeated(&rig.ingress, &udp(100));
             rig.maps.forget(IF).unwrap();
             let off = repeated(&rig.ingress, &ack(last, &[]));
             let floor = single(&empty, (0..SINGLE).map(data));
             let floor_repeated = repeated(&empty, &data(0));
-            let mut out: Vec<String> = [new, acked, sacked, old, again, again_sacked, other, off]
+            let mut out: Vec<String> = [
+                new,
+                acked,
+                sacked,
+                old,
+                again,
+                again_sacked,
+                other,
+                other_in,
+                off,
+            ]
                 .iter()
                 .map(u32::to_string)
                 .collect();

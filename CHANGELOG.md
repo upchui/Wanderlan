@@ -12,6 +12,9 @@ Less CPU per packet.
   itself (`iif lo`), and no more make the kernel look into every packet it
   routes on the way in for its ports. Where `rp_filter` is strict on the
   lane devices, they stay as they were.
+- The pacer of a tunnel takes every frame that is no TCP (UDP and QUIC,
+  ARP, ND) with less CPU: it sees that by its first bytes and passes it on
+  before its lookups and the clock.
 
 ## [1.3.20] - 2026-12-14
 

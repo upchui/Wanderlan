@@ -55,7 +55,7 @@ use super::hook::{AckHold, PacerLanes};
 use super::pace::{
     ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_FLY, S_HDRW, S_KEY, S_L4, S_LCTL, S_MP, S_NOW,
     S_OPT, S_PAY, S_SEG, S_X, SYN, add, add1, before, conn, ctl, ctl_lane, fly, fly_add, fly_load,
-    fly_sum, gate, lane_point, lookup, not_before, opened, option, parse, retire, stat,
+    fly_sum, gate, lane_point, lookup, not_before, not_tcp, opened, option, parse, retire, stat,
     syn_options, tracked, tstate,
 };
 use super::pacer::{
@@ -110,6 +110,8 @@ pub(super) fn emit(
         a.movi(R2, 0);
         a.stx(Size::DW, R10, S_HOLD, R2);
     }
+    // (No TCP, no ACK: nothing to count, past the gate.)
+    not_tcp(a, access, next);
     gate(a, next);
     parse(a, access, Direction::Ingress, next);
     lookup(a, MAP_CONN, S_KEY);
