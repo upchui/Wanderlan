@@ -1941,6 +1941,7 @@ fn speed_test_window() {
         bits_per_second,
         sent: frame.map(|_| 1000),
         arrived: frame.map(|_| 990),
+        sender_limited: false,
         busiest_core: None,
         congestion: None,
         error: None,

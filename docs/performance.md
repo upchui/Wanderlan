@@ -28,7 +28,14 @@ box itself:
   card carries the tunnels to several peers and
   RPS is one setting of the card: each tunnel's measurement is kept, and the card
   keeps RPS on only if it brings at least 10 % more over all its tunnels
-  and no tunnel loses more than 10 %; a tunnel that is down does not count
+  and no tunnel loses more than 10 %. A measurement that cannot tell the
+  settings apart changes nothing: where the sending box limited the test
+  frames of the setting a box received the most with (nearly all of them
+  arrived, and they went out slower than their pace) and no setting
+  received 10 % more than another, what arrived says what the sender got
+  out, not what the box takes in; that box keeps what was measured before
+  (`wanderlan tune` and the status say `inconclusive`). A tunnel that is
+  down does not count
   meanwhile, one that is removed drops out, and one whose packets come in
   by another card now (a route to its peer changed) drops out of the old
   card's decision and is measured on the new card. Each box decides for itself
@@ -123,7 +130,11 @@ box itself:
   arrived (a router or policer that gave way under them; the log says
   so). Where nearly all of them arrived, nothing gave way: the sender sent
   no more (single frames cost a box more than TCP with its offloads, so
-  on a fast way they may stay far below it), and the rate is taken. A
+  on a fast way they may stay far below it). Through a plain tunnel the
+  larger of the frames' rate and TCP's is then taken: the way carried at
+  least what TCP did, and VXLAN costs a box next to nothing. Through an
+  encrypted tunnel the frames' rate is taken: WireGuard costs the boxes
+  more than the frames, and TCP between them did not pay it. A
   fixed rate shapes every tunnel alike.
   The rate counts the tunnel packets as they leave the box (the outer IP
   packets: what a slow uplink carries, without its own framing): cake

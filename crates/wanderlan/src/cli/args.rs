@@ -197,7 +197,9 @@ pub enum Command {
     ///
     /// For `rps_transport = "auto"` (or `rps_tunnel`) here or there: both
     /// cards keep what all their tunnels speak for (the tunnel interfaces
-    /// take 30 s more).
+    /// take 30 s more). Where the sending box limited the test and no
+    /// setting received 10 % more than another, a box keeps what it had
+    /// (inconclusive).
     Tune {
         /// The peer.
         site: String,

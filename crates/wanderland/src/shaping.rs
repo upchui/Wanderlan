@@ -146,10 +146,17 @@ pub fn on_the_wire(bps: u64, frame: u16, encap: Encap) -> u64 {
 /// rate arrived (a router or policer that gave way under them: the tunnel
 /// carries more than that). Where nearly all of them arrived, nothing gave
 /// way, however far below TCP: the sender sent no more (single frames cost
-/// a box more than TCP with its offloads).
+/// a box more than TCP with its offloads). Where the sender `limited`
+/// them so ([`wanderlan_core::api::SpeedRun::sender_limited`]) below TCP
+/// through a plain tunnel, TCP's rate counts as that of the frames: the
+/// way carried at least that, and a plain tunnel costs a box next to
+/// nothing (VXLAN with the offloads of the card). Through WireGuard the
+/// frames' rate stays: the encryption costs a box more than the frames,
+/// and its TCP did not pay it.
 pub fn for_auto(
     bps: u64,
     lost: bool,
+    limited: bool,
     frame: u16,
     encap: Encap,
     tcp: Option<u64>,
@@ -161,6 +168,9 @@ pub fn for_auto(
             format_rate(bps),
             format_rate(tcp)
         )),
+        Some(tcp) if limited && !lost && !encap.wireguard => {
+            Ok(Some(on_the_wire(bps.max(tcp), frame, encap)))
+        }
         _ => Ok(Some(on_the_wire(bps, frame, encap))),
     }
 }
@@ -178,7 +188,14 @@ pub fn measured(test: &Speedtest, up: bool, encap: Encap) -> Result<Option<u64>,
     let tcp = tcp_of(&test.runs, up);
     tunnel.map_or(Ok(None), |(frame, run)| {
         let lost = crate::speedtest::frames_lost(run);
-        for_auto(run.bits_per_second, lost, frame, encap, tcp)
+        for_auto(
+            run.bits_per_second,
+            lost,
+            run.sender_limited,
+            frame,
+            encap,
+            tcp,
+        )
     })
 }
 
@@ -278,6 +295,7 @@ mod tests {
             bits_per_second: bps,
             sent: None,
             arrived: None,
+            sender_limited: false,
             busiest_core: None,
             congestion: None,
             error: None,
@@ -345,7 +363,7 @@ mod tests {
         );
         // Without a TCP rate to compare with: taken.
         assert_eq!(measured(&runs(1), false, v6).map(|m| m.is_some()), Ok(true));
-        assert_eq!(for_auto(0, true, 1514, v6, Some(1)), Ok(None));
+        assert_eq!(for_auto(0, true, false, 1514, v6, Some(1)), Ok(None));
     }
 
     #[test]
@@ -378,8 +396,66 @@ mod tests {
         // Fewer: it gave way under them.
         assert!(measured(&test(counted(3_000_000, 2_699_999)), true, v4).is_err());
         // The calibration says so of its runs.
-        assert!(for_auto(100, false, 1364, v4, Some(1000)).is_ok_and(|m| m.is_some()));
-        assert!(for_auto(100, true, 1364, v4, Some(1000)).is_err());
+        assert!(for_auto(100, false, false, 1364, v4, Some(1000)).is_ok_and(|m| m.is_some()));
+        assert!(for_auto(100, true, false, 1364, v4, Some(1000)).is_err());
+    }
+
+    #[test]
+    fn a_plain_tunnel_whose_sender_limited_the_frames_takes_tcp() {
+        // The sending box got 18 Gbit/s out in single frames, all of them
+        // arrived, and it sent slower than its pace: the way carried more,
+        // as TCP showed.
+        let limited = SpeedRun {
+            sent: Some(3_000_000),
+            arrived: Some(3_000_000),
+            sender_limited: true,
+            ..run(Some(1364), true, 18_000_000_000)
+        };
+        let test = |frames, encrypted| Speedtest {
+            peer: "b".into(),
+            address: "10.0.0.2".into(),
+            seconds: 2,
+            pmtu: Some(1400),
+            encrypted,
+            mode: None,
+            between_servers: false,
+            port: None,
+            runs: vec![run(None, true, 38_000_000_000), frames],
+        };
+        let v4: Encap = Family::V4.into();
+        assert_eq!(
+            measured(&test(limited.clone(), false), true, v4),
+            Ok(Some(on_the_wire(38_000_000_000, 1364, v4)))
+        );
+        // Above TCP: the frames' rate.
+        let above = SpeedRun {
+            bits_per_second: 40_000_000_000,
+            ..limited.clone()
+        };
+        assert_eq!(
+            measured(&test(above, false), true, v4),
+            Ok(Some(on_the_wire(40_000_000_000, 1364, v4)))
+        );
+        // Through WireGuard: the frames' rate, as before.
+        let wg = Encap {
+            wireguard: true,
+            ..v4
+        };
+        assert_eq!(
+            measured(&test(limited, true), true, wg),
+            Ok(Some(on_the_wire(18_000_000_000, 1364, wg)))
+        );
+        // Not limited by the sender (the way took no more at its pace):
+        // the frames' rate.
+        assert_eq!(
+            for_auto(18_000_000_000, false, false, 1364, v4, Some(38_000_000_000)),
+            Ok(Some(on_the_wire(18_000_000_000, 1364, v4)))
+        );
+        // Without TCP to compare with: the frames' rate.
+        assert_eq!(
+            for_auto(18_000_000_000, false, true, 1364, v4, None),
+            Ok(Some(on_the_wire(18_000_000_000, 1364, v4)))
+        );
     }
 
     #[test]

@@ -65,13 +65,17 @@ pub(crate) async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCo
             (None, Some(why)) if side.off_bps == 0 && side.on_bps == 0 => {
                 println!("  {who:<12} {nic}: unchanged, {why}");
             }
-            (Some(on), _) => println!(
-                "  {who:<12} {nic}: RPS {} ({measured})",
+            // (With a reason: kept from before, the calibration did not
+            // decide.)
+            (Some(on), why) => println!(
+                "  {who:<12} {nic}: RPS {}{} ({measured})",
                 match (on, side.noirq) {
                     (true, true) => "on without IRQ cores",
                     (true, false) => "on",
                     (false, _) => "off",
-                }
+                },
+                why.as_deref()
+                    .map_or_else(String::new, |w| format!(" as before, {w}"))
             ),
             (None, why) => println!(
                 "  {who:<12} {nic}: unchanged{} ({measured})",

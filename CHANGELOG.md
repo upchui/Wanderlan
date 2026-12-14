@@ -2,6 +2,18 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.22] - 2026-12-15
+
+- A calibration of RPS (`rps_transport` or `rps_tunnel` `auto`, `wanderlan
+  tune`) whose test frames the sending box limited, with every setting
+  within 10 % of the others, keeps what the box had (`inconclusive` in
+  `wanderlan tune` and the status) instead of switching RPS off. A peer of
+  an older version keeps its setting for the measurement a minute longer.
+- `shape = "auto"` of a plain tunnel whose speed test or calibration the
+  sending box limited takes what TCP carried where that is more: a slow
+  sender no longer shapes a fast way below it. Encrypted tunnels take the
+  frames' rate as before.
+
 ## [1.3.21] - 2026-12-15
 
 Less CPU per packet.

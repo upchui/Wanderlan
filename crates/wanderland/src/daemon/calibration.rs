@@ -62,6 +62,8 @@ fn tuning_side(s: &crate::speedtest::Side) -> String {
             format!("{nic} unchanged: {why}")
         }
         (Some(rps), Some(card), _) => crate::speedtest::side_text(nic, rps, s.rates, card),
+        // Kept from before (the calibration did not decide).
+        (Some(rps), None, Some(why)) => crate::speedtest::as_before(nic, rps, why, s.rates),
         (Some(rps), None, _) => format!("{nic} RPS {} ({measured})", rps.words()),
         (None, _, Some(why)) => format!("{nic} unchanged: {why} ({measured})"),
         (None, _, None) => format!("{nic} unchanged ({measured})"),

@@ -838,6 +838,11 @@ pub struct SpeedRun {
     /// Frames that arrived (tunnel only).
     #[serde(default)]
     pub arrived: Option<u64>,
+    /// Nearly all frames arrived, and they were sent slower than their pace
+    /// allowed (or as fast as the sender could): the sending box set the
+    /// rate, not the way (tunnel only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sender_limited: bool,
     /// The busiest core of the receiving box: its number and its share of
     /// network work (softirq) in percent.
     #[serde(default)]

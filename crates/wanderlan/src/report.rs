@@ -589,6 +589,7 @@ mod tests {
             bits_per_second: mbit * 1_000_000,
             sent: frame.map(|_| 1000),
             arrived: frame.map(|_| 1000 - lost * 10),
+            sender_limited: false,
             busiest_core: core.map(|share| (3, share)),
             congestion: None,
             error: None,

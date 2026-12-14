@@ -282,6 +282,14 @@ impl Nic {
         Ok(())
     }
 
+    /// The measurement with `peer` ends without a result: its setting goes
+    /// (not that of another one), what the tunnels measured before stays.
+    fn forgo(&mut self, peer: &str) {
+        if self.lease.as_ref().is_some_and(|l| l.peer == peer) {
+            self.lease = None;
+        }
+    }
+
     /// Writes what [`Nic::rps`] says.
     fn apply(&mut self, name: &str) {
         let value = self.value(name);
@@ -727,6 +735,33 @@ fn record_one(nic: &str, peer: &str, rates: Rates) -> Result<Decision, String> {
         if entry.lease.as_ref().is_some_and(|l| l.peer == peer) {
             entry.lease = None;
         }
+        entry.apply(nic);
+        Ok(decision(entry))
+    })
+    .unwrap_or_else(|| Err("internal error".into()))
+}
+
+/// A measurement of the tunnel to `peer` through `nic` (every NIC below
+/// it, [`real_nics`]) that cannot tell the settings apart (see
+/// `speedtest::inconclusive`): the measurement's own setting ends, and the
+/// NIC keeps what its tunnels measured before (this one's too, where it
+/// was measured before). What the first of them keeps.
+pub fn forgo(nic: &str, peer: &str) -> Result<Decision, String> {
+    if let Some(why) = cannot(nic) {
+        return Err(why);
+    }
+    let mut first = None;
+    for real in real_nics(nic) {
+        let kept = forgo_one(&real, peer)?;
+        first.get_or_insert(kept);
+    }
+    first.ok_or_else(|| "internal error".into())
+}
+
+fn forgo_one(nic: &str, peer: &str) -> Result<Decision, String> {
+    with(|state| {
+        let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
+        entry.forgo(peer);
         entry.apply(nic);
         Ok(decision(entry))
     })
@@ -1338,6 +1373,17 @@ mod tests {
         assert!(nic.lease_to("eth0", "c", Rps::On, at, lease).is_ok());
         let later = at + lease;
         assert!(nic.lease_to("eth0", "d", Rps::Off, later, lease).is_ok());
+        // A measurement that could not tell the settings apart ends its
+        // own lease only; what was measured before decides again.
+        nic.forgo("c");
+        assert_eq!(nic.rps(), Rps::Off, "d's lease stays");
+        nic.forgo("d");
+        assert!(nic.lease.is_none());
+        assert_eq!(nic.tunnels.len(), 2, "the measurements before stay");
+        if let Some(b) = nic.tunnels.get_mut("b") {
+            b.up = false;
+        }
+        assert_eq!(nic.rps(), Rps::On, "as a alone measured it before");
     }
 
     #[test]

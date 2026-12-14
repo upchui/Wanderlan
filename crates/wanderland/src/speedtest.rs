@@ -47,9 +47,15 @@
 //!   measured with it just now (its lease); answers `OK <interface>
 //!   <off|on|noirq> <tunnels> <off bit/s> <on bit/s> <bit/s without the IRQ
 //!   cores|->`.
+//! * `inconclusive-rps` (with the same after the magic): what C measured
+//!   cannot tell the settings apart ([`inconclusive`]): S ends the setting
+//!   for C's measurement and keeps what its tunnels measured before (C's
+//!   too), if C measured with it just now; answers as to `keep-rps`. An
+//!   older S refuses it (an unknown measurement): its setting for the
+//!   measurement ends after [`LEASE`].
 //! * `rps-tunnel-on`, `rps-tunnel-off`, `rps-tunnel-noirq`,
-//!   `keep-rps-tunnel`: the same for RPS of S's tunnel interface to C
-//!   (`rps_tunnel`).
+//!   `keep-rps-tunnel`, `inconclusive-rps-tunnel`: the same for RPS of S's
+//!   tunnel interface to C (`rps_tunnel`).
 //! * `measured` (with `<down bit/s>/<up bit/s>` after the magic): what the
 //!   client's test or calibration measured through the tunnel, in bit/s of
 //!   the tunnel packets on the transport ([`crate::shaping::on_the_wire`]);
@@ -98,7 +104,11 @@
 //! each, with frames that fit the path, and where
 //! either box has the third setting (on without the IRQ cores) a third
 //! round with it (the other box has RPS on meanwhile); each box keeps the
-//! setting it received more with (each only if clearly more). First
+//! setting it received more with (each only if clearly more). Where the
+//! sender limited the setting a box received the most with and none
+//! received clearly more than another ([`inconclusive`]: the sending box,
+//! not this one, set what arrived), the box keeps what was measured before.
+//! First
 //! RPS of the transport interfaces (`rps_transport`), with that of the
 //! tunnel interfaces off; then, where `rps_tunnel` is `auto` at either end,
 //! RPS of the tunnel interfaces on top of what the transport kept (about
@@ -249,10 +259,12 @@ enum What {
     Measured,
     RpsTunnel(Rps),
     KeepRpsTunnel,
+    Inconclusive,
+    InconclusiveTunnel,
 }
 
 impl What {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 15] = [
         Self::TcpUp,
         Self::TcpDown,
         Self::TunnelUp,
@@ -266,6 +278,8 @@ impl What {
         Self::RpsTunnel(Rps::Off),
         Self::RpsTunnel(Rps::NoIrq),
         Self::KeepRpsTunnel,
+        Self::Inconclusive,
+        Self::InconclusiveTunnel,
     ];
 
     fn name(self) -> &'static str {
@@ -283,6 +297,8 @@ impl What {
             Self::RpsTunnel(Rps::Off) => "rps-tunnel-off",
             Self::RpsTunnel(Rps::NoIrq) => "rps-tunnel-noirq",
             Self::KeepRpsTunnel => "keep-rps-tunnel",
+            Self::Inconclusive => "inconclusive-rps",
+            Self::InconclusiveTunnel => "inconclusive-rps-tunnel",
         }
     }
 
@@ -291,7 +307,9 @@ impl What {
     fn note(self) -> (usize, usize) {
         match self {
             Self::TunnelDown => (0, 1),
-            Self::KeepRps | Self::KeepRpsTunnel => (2, 3),
+            Self::KeepRps | Self::KeepRpsTunnel | Self::Inconclusive | Self::InconclusiveTunnel => {
+                (2, 3)
+            }
             Self::Measured => (2, 2),
             _ => (0, 0),
         }
@@ -315,7 +333,8 @@ struct Ask {
     size: u16,
     magic: [u8; 4],
     /// What was measured (`<off bit/s>/<on bit/s>[/<bit/s without the IRQ
-    /// cores>]` with `keep-rps*`, `<down bit/s>/<up bit/s>` of the client
+    /// cores>]` with `keep-rps*` and `inconclusive-rps*`, `<down
+    /// bit/s>/<up bit/s>` of the client
     /// with `measured`) or the pace (`tunnel-down`); empty for none.
     note: Vec<u64>,
 }
@@ -338,7 +357,8 @@ impl Ask {
         }
     }
 
-    /// The note of `keep-rps*`: none where a value is made up (nothing
+    /// The note of `keep-rps*` and `inconclusive-rps*`: none where a value
+    /// is made up (nothing
     /// arrived, or more than any card carries).
     fn rates(&self) -> Option<Rates> {
         let plausible = |bps: &u64| (1..=RATE_MAX).contains(bps);
@@ -1136,13 +1156,18 @@ where
             })
         }
         // What this tunnel received here, with the others of the NIC: the
-        // NIC keeps what all of them speak for. Only right after the peer
-        // measured with it (its lease), and only rates that can be.
-        (What::KeepRps | What::KeepRpsTunnel, _) => {
+        // NIC keeps what all of them speak for (where it could not tell the
+        // settings apart, what they measured before). Only right after the
+        // peer measured with it (its lease), and only rates that can be.
+        (
+            What::KeepRps | What::KeepRpsTunnel | What::Inconclusive | What::InconclusiveTunnel,
+            _,
+        ) => {
             let stage = match ask.what {
-                What::KeepRps => Stage::Transport,
+                What::KeepRps | What::Inconclusive => Stage::Transport,
                 _ => Stage::Tunnel,
             };
+            let keep = matches!(ask.what, What::KeepRps | What::KeepRpsTunnel);
             let peer = client.to_string();
             let result = stage_nic(keyed, stage).and_then(|nic| {
                 let rates = ask
@@ -1153,8 +1178,13 @@ where
                         "RPS of {nic} was not set for a measurement with this site just now"
                     ));
                 }
-                let d = crate::tuning::record(&nic, &peer, rates)?;
-                let text = side_text(&nic, d.rps, rates, d);
+                let (d, text) = if keep {
+                    let d = crate::tuning::record(&nic, &peer, rates)?;
+                    (d, side_text(&nic, d.rps, rates, d))
+                } else {
+                    let d = crate::tuning::forgo(&nic, &peer)?;
+                    (d, as_before(&nic, d.rps, INCONCLUSIVE, rates))
+                };
                 info!(
                     "Calibrated the receive work with \"{}\": here {text}",
                     keyed.name
@@ -1412,6 +1442,25 @@ impl Peer {
             .and_then(|ok| parse_kept(ok).ok_or_else(|| format!("answered something else: {ok}"))))
     }
 
+    /// Tells the peer (of `stage`) that what was measured there with each
+    /// setting cannot tell them apart ([`inconclusive`]): its NIC keeps
+    /// what was measured before (the interface, what all its tunnels speak
+    /// for), or why not.
+    async fn inconclusive(
+        &self,
+        stage: Stage,
+        rates: Rates,
+    ) -> Result<Result<(String, crate::tuning::Decision), String>> {
+        let what = match stage {
+            Stage::Transport => What::Inconclusive,
+            Stage::Tunnel => What::InconclusiveTunnel,
+        };
+        let mut conn = self.connect(&Ask::rps(what, Some(rates))).await?;
+        let text = self.reply(&mut conn, TIMEOUT).await?;
+        Ok(answer(&text)
+            .and_then(|ok| parse_kept(ok).ok_or_else(|| format!("answered something else: {ok}"))))
+    }
+
     /// Tells the peer what was measured through the tunnel (bit/s of the
     /// tunnel packets on the transport, `down` from it, `up` to it): its
     /// shaper follows with `shape = "auto"`.
@@ -1485,6 +1534,7 @@ impl Peer {
             bits_per_second: rate(bytes, took),
             sent: None,
             arrived: None,
+            sender_limited: false,
             busiest_core: core,
             congestion,
             error: None,
@@ -1577,6 +1627,7 @@ impl Peer {
                 .unwrap_or_else(|| rate(bytes(arrived), took)),
             sent: Some(sent),
             arrived: Some(arrived),
+            sender_limited: false,
             busiest_core: core,
             congestion: None,
             error: None,
@@ -1586,7 +1637,10 @@ impl Peer {
 
     /// [`Peer::tunnel`] at the pace of that way: again twice as fast while
     /// the pace held the frames back ([`Pace::held_back`]; it stays raised
-    /// for what follows). The measurement that carried the most.
+    /// for what follows). The measurement that carried the most, limited by
+    /// the sender ([`SpeedRun::sender_limited`]) where the last one lost
+    /// nothing and was not held back: it was sent slower than its pace (or
+    /// as fast as the sender could), and the way took all of it.
     async fn flood(&self, up: bool, seconds: u32, size: u16, pace: &mut Pace) -> Result<SpeedRun> {
         let mut best: Option<SpeedRun> = None;
         loop {
@@ -1596,6 +1650,7 @@ impl Peer {
                 Err(e) => return best.ok_or(e),
             };
             let held_back = pace.held_back(up, &run, sent);
+            let sender_limited = !held_back && !frames_lost(&run);
             let more = best
                 .as_ref()
                 .is_none_or(|b| run.bits_per_second > b.bits_per_second);
@@ -1603,7 +1658,9 @@ impl Peer {
                 best = Some(run);
             }
             if !held_back {
-                return best.context("nothing measured");
+                let mut best = best.context("nothing measured")?;
+                best.sender_limited = sender_limited;
+                return Ok(best);
             }
             pace.raise(up);
         }
@@ -1693,6 +1750,7 @@ fn failed(frame: Option<u16>, up: bool, error: &anyhow::Error) -> SpeedRun {
         bits_per_second: 0,
         sent: None,
         arrived: None,
+        sender_limited: false,
         busiest_core: None,
         congestion: None,
         error: Some(format!("{error:#}")),
@@ -1806,9 +1864,10 @@ fn fitting_frame(encap: mtu::Encap, pmtu: Option<u16>) -> u16 {
 /// One measurement of a calibration: what arrived (bit/s), with frames that
 /// fit the path (split ones would all land on one core of the receiver: RPS
 /// spreads IP fragments by their addresses only), at the pace of that way,
-/// and whether frames were lost on the way ([`frames_lost`]). Tried twice;
-/// a measurement that fails does not count as nothing arriving.
-async fn measure(peer: &Peer, up: bool, pace: &mut Pace) -> Result<(u64, bool), String> {
+/// whether frames were lost on the way ([`frames_lost`]), and whether the
+/// sender limited it ([`SpeedRun::sender_limited`]). Tried twice; a
+/// measurement that fails does not count as nothing arriving.
+async fn measure(peer: &Peer, up: bool, pace: &mut Pace) -> Result<(u64, bool, bool), String> {
     let size = fitting_frame(peer.encap, peer.pmtu);
     let run = match peer.flood(up, RUN_SECONDS, size, pace).await {
         Ok(run) => run,
@@ -1817,7 +1876,7 @@ async fn measure(peer: &Peer, up: bool, pace: &mut Pace) -> Result<(u64, bool), 
             .await
             .map_err(|e| format!("a measurement failed: {e:#}"))?,
     };
-    Ok((run.bits_per_second, frames_lost(&run)))
+    Ok((run.bits_per_second, frames_lost(&run), run.sender_limited))
 }
 
 /// What was measured for one box in a calibration.
@@ -1837,6 +1896,9 @@ pub struct Side {
     /// Test frames to it were lost on the way in a run ([`frames_lost`]);
     /// else the sender set the rate, and nothing gave way.
     pub lost: bool,
+    /// The sender limited most runs of the setting it received the most
+    /// with ([`sender_limited`]).
+    pub sender_limited: bool,
 }
 
 impl Side {
@@ -2058,10 +2120,13 @@ async fn measure_stage(
             rps
         }
     };
-    // Setting × runs: what this box received (down) and the peer (up), and
-    // whether test frames were lost on the way each way in any run.
+    // Setting × runs: what this box received (down) and the peer (up),
+    // whether the sender limited each run, and whether test frames were
+    // lost on the way each way in any run.
     let mut down = vec![[0u64; RUNS]; settings.len()];
     let mut up = vec![[0u64; RUNS]; settings.len()];
+    let mut limited_down = vec![[false; RUNS]; settings.len()];
+    let mut limited_up = vec![[false; RUNS]; settings.len()];
     let (mut lost_down, mut lost_up) = (false, false);
     for run in 0..RUNS {
         for (i, rps) in settings.iter().copied().enumerate() {
@@ -2079,11 +2144,13 @@ async fn measure_stage(
                     Err(e) => return Err(format!("{e:#}")),
                 }
             }
-            let (bps, lost) = measure(peer, true, pace).await?;
+            let (bps, lost, limited) = measure(peer, true, pace).await?;
             up[i][run] = bps;
+            limited_up[i][run] = limited;
             lost_up |= lost;
-            let (bps, lost) = measure(peer, false, pace).await?;
+            let (bps, lost, limited) = measure(peer, false, pace).await?;
             down[i][run] = bps;
+            limited_down[i][run] = limited;
             lost_down |= lost;
         }
     }
@@ -2106,7 +2173,8 @@ async fn measure_stage(
         ));
     }
     // Each box keeps what all the tunnels of its NIC speak for, this one
-    // among them.
+    // among them; where its measurement cannot tell the settings apart
+    // ([`inconclusive`]), what they measured before.
     let mut here = Side {
         nic: can.here.clone(),
         rps: None,
@@ -2114,11 +2182,19 @@ async fn measure_stage(
         why_not: can.here_why.clone(),
         card: None,
         lost: lost_down,
+        sender_limited: sender_limited(&here_rates, &limited_down),
     };
     if let (Some(nic), None) = (&can.here, &can.here_why) {
-        let decided = crate::tuning::record(nic, &peer.id.to_string(), here_rates)?;
-        here.rps = Some(decided.rps);
-        here.card = Some(decided);
+        let peer = peer.id.to_string();
+        if inconclusive(&here_rates, &limited_down) {
+            let kept = crate::tuning::forgo(nic, &peer)?;
+            here.rps = Some(kept.rps);
+            here.why_not = Some(INCONCLUSIVE.to_string());
+        } else {
+            let decided = crate::tuning::record(nic, &peer, here_rates)?;
+            here.rps = Some(decided.rps);
+            here.card = Some(decided);
+        }
     }
     let mut there = Side {
         nic: can.there,
@@ -2127,8 +2203,28 @@ async fn measure_stage(
         why_not: can.there_why.clone(),
         card: None,
         lost: lost_up,
+        sender_limited: sender_limited(&there_rates, &limited_up),
     };
-    if can.there_why.is_none() {
+    if can.there_why.is_none() && inconclusive(&there_rates, &limited_up) {
+        match peer.inconclusive(stage, there_rates).await {
+            Ok(Ok((nic, kept))) => {
+                there.nic = Some(nic);
+                there.rps = Some(kept.rps);
+                there.why_not = Some(INCONCLUSIVE.to_string());
+            }
+            // An older peer does not know it: its setting for the
+            // measurement ends by itself (LEASE), and it keeps what it
+            // measured before.
+            Ok(Err(why)) => {
+                debug!("\"{}\" was not told that RPS stays: {why}", peer.name);
+                there.why_not = Some(INCONCLUSIVE.to_string());
+            }
+            Err(e) => {
+                debug!("\"{}\" was not told that RPS stays: {e:#}", peer.name);
+                there.why_not = Some(INCONCLUSIVE.to_string());
+            }
+        }
+    } else if can.there_why.is_none() {
         match peer.keep_rps(stage, there_rates).await {
             Ok(Ok((nic, decided))) => {
                 there.nic = Some(nic);
@@ -2142,6 +2238,67 @@ async fn measure_stage(
     Ok((here, there))
 }
 
+/// Why a box keeps its setting of RPS after a calibration
+/// ([`inconclusive`]).
+pub const INCONCLUSIVE: &str = "inconclusive: the sending box limited the test frames, and the settings received within 10 % of each other";
+
+/// What a box keeps where its calibration did not decide (`why`, as
+/// [`INCONCLUSIVE`]): the setting of its NIC from before, in words as
+/// [`side_text`] (`<nic> RPS <setting> …`).
+pub fn as_before(nic: &str, rps: Rps, why: &str, rates: Rates) -> String {
+    format!(
+        "{nic} RPS {} as before ({why}; {})",
+        rps.words(),
+        summary(&rates)
+    )
+}
+
+/// The settings a side measured, by their place in a stage (off, on, and
+/// on without the IRQ cores where it has that): what it received with each
+/// (medians, bit/s).
+fn measured_settings(rates: &Rates) -> Vec<(usize, u64)> {
+    [Some(rates.off), Some(rates.on), rates.noirq]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, bps)| Some((i, bps?)))
+        .collect()
+}
+
+/// The sender limited ([`SpeedRun::sender_limited`]) most runs of the
+/// setting a side received the most with (`rates`, the medians; `limited`
+/// by setting and run): what it received says what the sending box got
+/// out, not what this one takes in.
+fn sender_limited(rates: &Rates, limited: &[[bool; RUNS]]) -> bool {
+    let Some(best) = measured_settings(rates)
+        .into_iter()
+        .max_by_key(|(_, bps)| *bps)
+        .filter(|(_, bps)| *bps > 0)
+    else {
+        return false;
+    };
+    let runs = limited
+        .get(best.0)
+        .map_or(0, |runs| runs.iter().filter(|l| **l).count());
+    runs * 2 > RUNS
+}
+
+/// The measurement of a side cannot tell its settings apart: the sender
+/// limited the setting it received the most with ([`sender_limited`]), and
+/// none received clearly more than another
+/// ([`crate::tuning::CLEARLY_MORE`]; the decision would keep RPS off
+/// whatever the box takes in). Its NIC keeps what was measured before.
+fn inconclusive(rates: &Rates, limited: &[[bool; RUNS]]) -> bool {
+    let bps: Vec<u64> = measured_settings(rates)
+        .into_iter()
+        .map(|(_, b)| b)
+        .collect();
+    let (Some(most), Some(least)) = (bps.iter().max(), bps.iter().min()) else {
+        return false;
+    };
+    sender_limited(rates, limited)
+        && u128::from(*most) * 100 < u128::from(*least) * u128::from(crate::tuning::CLEARLY_MORE)
+}
+
 /// A side of a stage that was not measured: as it is, and why.
 fn unmeasured(nic: Option<String>, why: Option<String>) -> Side {
     Side {
@@ -2151,6 +2308,7 @@ fn unmeasured(nic: Option<String>, why: Option<String>) -> Side {
         why_not: why,
         card: None,
         lost: false,
+        sender_limited: false,
     }
 }
 
@@ -2253,15 +2411,15 @@ pub async fn calibrate(
     // What the tunnel carries with the settings kept (the tunnel's stage
     // came last, on top of the transport's), for the shapers of both ends:
     // as they count it, and not where it collapsed under the frames.
-    let kept = |side: &Side| (side.kept(), side.lost);
+    let kept = |side: &Side| (side.kept(), side.lost, side.sender_limited);
     let kept = match (&here_tunnel, &there_tunnel) {
         (Some(h), Some(t)) if measured_tunnel => Some((kept(h), kept(t))),
         _ if measured_transport => Some((kept(&here), kept(&there))),
         _ => None,
     };
     let size = fitting_frame(peer.encap, peer.pmtu);
-    let auto = |(bps, lost): (u64, bool), tcp: Option<u64>, way: &str| {
-        crate::shaping::for_auto(bps, lost, size, peer.encap, tcp)
+    let auto = |(bps, lost, limited): (u64, bool, bool), tcp: Option<u64>, way: &str| {
+        crate::shaping::for_auto(bps, lost, limited, size, peer.encap, tcp)
             .inspect_err(|why| {
                 warn!(
                     "The tunnel {way} \"{}\" collapsed under the calibration ({why}): what it carried is not taken for shape = auto",
@@ -2447,6 +2605,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_calibration_the_sender_limited_keeps_the_setting_before() {
+        let rates = |off, on, noirq| Rates { off, on, noirq };
+        // By setting (off, on, on without the IRQ cores) and run.
+        let all = [[true; RUNS]; 3];
+        let none = [[false; RUNS]; 3];
+        let on_only = [[false; RUNS], [true; RUNS], [false; RUNS]];
+        let once = [[false; RUNS], [true, false, false], [false; RUNS]];
+        // The sender limited the best, and off and on came within 10 %:
+        // nothing to tell.
+        assert!(inconclusive(&rates(1_000, 1_050, None), &all));
+        assert!(inconclusive(&rates(1_000, 1_050, None), &on_only));
+        // The sender limited only another setting, or one run of it.
+        assert!(!inconclusive(
+            &rates(1_000, 1_050, None),
+            &[[true; RUNS], [false; RUNS]]
+        ));
+        assert!(!inconclusive(&rates(1_000, 1_050, None), &once));
+        // The way took no more: what was measured counts.
+        assert!(!inconclusive(&rates(1_000, 1_050, None), &none));
+        // Clearly more with one of them: it counts, limited or not.
+        assert!(!inconclusive(&rates(1_000, 1_100, None), &all));
+        assert!(!inconclusive(&rates(1_200, 1_000, None), &all));
+        // The third setting where measured: clearly more with it counts.
+        assert!(inconclusive(&rates(1_000, 1_050, Some(1_080)), &all));
+        assert!(!inconclusive(&rates(1_000, 1_050, Some(1_200)), &all));
+        // ... where not, its runs (on instead) do not.
+        assert!(inconclusive(
+            &rates(1_000, 1_050, None),
+            &[[false; RUNS], [true; RUNS], [false; RUNS]]
+        ));
+        // Nothing arrived: nothing limited.
+        assert!(!inconclusive(&rates(0, 0, None), &all));
+        assert!(!sender_limited(&rates(0, 0, None), &all));
+        assert!(sender_limited(&rates(1_000, 2_000, None), &on_only));
+        assert!(!sender_limited(&rates(2_000, 1_000, None), &on_only));
+        assert!(
+            as_before("eth0", Rps::On, INCONCLUSIVE, rates(1_000, 1_050, None))
+                .starts_with("eth0 RPS on as before (inconclusive: ")
+        );
+        // The peer is told by its own word, with what it received.
+        let ask = Ask::rps(What::InconclusiveTunnel, Some(rates(1_000, 1_050, None)));
+        assert_eq!(
+            ask.line(),
+            "inconclusive-rps-tunnel 1 1514 00000000 1000/1050"
+        );
+        assert_eq!(Ask::parse(ask.line().split_whitespace()), Some(ask));
+        let ask = Ask::rps(What::Inconclusive, Some(rates(1_000, 1_050, Some(990))));
+        assert_eq!(ask.line(), "inconclusive-rps 1 1514 00000000 1000/1050/990");
+        assert_eq!(Ask::parse(ask.line().split_whitespace()), Some(ask));
+    }
+
     /// 40 Mbit/s through a buffer of half a second, 2 s of frames: what
     /// still drains after the sender stopped does not count.
     #[test]
@@ -2489,6 +2699,7 @@ mod tests {
             bits_per_second: 0,
             sent: Some(sent),
             arrived: Some(arrived),
+            sender_limited: false,
             busiest_core: None,
             congestion: None,
             error: None,
