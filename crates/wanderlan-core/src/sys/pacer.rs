@@ -907,6 +907,22 @@ pub trait PacerMaps: Send + Sync + std::fmt::Debug {
         Ok(Some(out))
     }
 
+    /// What a tick reads of the tunnel on `ifindex` ([`TunRead`]): each of
+    /// its entries once where the maps allow it (by default the calls
+    /// above).
+    fn read(&self, ifindex: u32) -> Result<TunRead, String> {
+        let mut lanes = [None; LANES_MAX];
+        for (lane, out) in (0u32..).zip(lanes.iter_mut()) {
+            *out = self.lane_stat(ifindex, lane)?;
+        }
+        Ok(TunRead {
+            stat: self.stat(ifindex)?,
+            lanes,
+            state: self.state(ifindex)?,
+            fly: self.fly_lanes(ifindex)?,
+        })
+    }
+
     /// Sets what the programs of the tunnel on `ifindex` do: the whole
     /// value at once.
     fn set_ctl(&self, ifindex: u32, ctl: &TunCtl) -> Result<(), String>;
@@ -932,6 +948,19 @@ pub trait PacerMaps: Send + Sync + std::fmt::Debug {
     fn forget(&self, ifindex: u32) -> Result<(), String>;
 }
 
+/// What [`PacerMaps::read`] reads of a tunnel at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TunRead {
+    /// [`PacerMaps::stat`].
+    pub stat: Option<TunStat>,
+    /// [`PacerMaps::lane_stat`] of each lane.
+    pub lanes: [Option<TunStat>; LANES_MAX],
+    /// [`PacerMaps::state`].
+    pub state: Option<TunState>,
+    /// [`PacerMaps::fly_lanes`].
+    pub fly: Option<[FlyLane; LANES_MAX]>,
+}
+
 /// The maps in the kernel.
 #[derive(Debug)]
 pub struct KernelMaps {
@@ -942,6 +971,12 @@ pub struct KernelMaps {
     zeros: Map,
     /// The control of each tunnel: its own hash, as put into [`CTL_MAP`].
     ctls: Mutex<BTreeMap<u32, Map>>,
+    /// The counters made in [`STAT_MAP`] (ifindex, lane): only the daemon
+    /// makes and removes them.
+    made: Mutex<BTreeSet<(u32, u32)>>,
+    /// What a read of the counters takes: the bytes of every CPU, and them
+    /// decoded (kept from read to read).
+    scratch: Mutex<(Vec<u8>, Vec<TunStat>)>,
 }
 
 /// A tunnel's own hash of its control ([`CTL_INNER`]).
@@ -969,6 +1004,8 @@ impl KernelMaps {
             )?,
             zeros: Map::array(ZEROS_MAP, ZEROS_SIZE as u32, 1)?,
             ctls: Mutex::new(BTreeMap::new()),
+            made: Mutex::new(BTreeSet::new()),
+            scratch: Mutex::new((Vec::new(), Vec::new())),
         })
     }
 
@@ -988,30 +1025,49 @@ impl KernelMaps {
         read(&self.fly, FLY_MAP, ifindex, fly_of)
     }
 
-    /// The counters of lane `lane` of the tunnel on `ifindex`, of every CPU.
-    fn stat_cpus(&self, ifindex: u32, lane: u32) -> Result<Option<Vec<TunStat>>, String> {
+    /// The counters of lane `lane` of the tunnel on `ifindex`, of every
+    /// CPU, onto `cpus` (one read, into `bytes`): whether it has them.
+    fn stat_cpus(
+        &self,
+        ifindex: u32,
+        lane: u32,
+        (bytes, cpus): &mut (Vec<u8>, Vec<TunStat>),
+    ) -> Result<bool, String> {
         let fail = |e: String| format!("{STAT_MAP}, interface {ifindex}: {e}");
         let key = StatKey { ifindex, lane }.to_bytes();
-        if self.stat.lookup(&key).map_err(fail)?.is_none() {
-            return Ok(None);
+        bytes.resize(self.stat.value_len(), 0);
+        if !self.stat.lookup_into(&key, bytes).map_err(fail)? {
+            return Ok(false);
         }
-        self.stat
-            .per_cpu(&key)
-            .map_err(fail)?
-            .iter()
-            .map(|b| TunStat::from_bytes(b).map_err(fail))
-            .collect::<Result<Vec<_>, String>>()
-            .map(Some)
+        // (Each CPU's value padded to 8 bytes, as the kernel copies it.)
+        for cpu in bytes.chunks(TunStat::SIZE.next_multiple_of(8)) {
+            cpus.push(TunStat::from_bytes(&cpu[..TunStat::SIZE]).map_err(fail)?);
+        }
+        Ok(true)
     }
 
     /// Makes the counters of lane `lane` of the tunnel on `ifindex` (zero
-    /// on every CPU) where it has none.
+    /// on every CPU) where it has none (once: then they are known).
     fn make_stat(&self, ifindex: u32, lane: u32) -> Result<(), String> {
+        if self.made().contains(&(ifindex, lane)) {
+            return Ok(());
+        }
         let key = StatKey { ifindex, lane }.to_bytes();
         self.stat
             .insert(&key, &vec![0u8; self.stat.value_len()])
-            .map(drop)
-            .map_err(|e| format!("{STAT_MAP}, interface {ifindex}: {e}"))
+            .map_err(|e| format!("{STAT_MAP}, interface {ifindex}: {e}"))?;
+        self.made().insert((ifindex, lane));
+        Ok(())
+    }
+
+    /// The counters made.
+    fn made(&self) -> MutexGuard<'_, BTreeSet<(u32, u32)>> {
+        self.made.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a read of the counters takes.
+    fn scratch(&self) -> MutexGuard<'_, (Vec<u8>, Vec<TunStat>)> {
+        self.scratch.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The controls of the tunnels.
@@ -1042,38 +1098,79 @@ fn ifindex_of(key: &[u8]) -> Result<u32, String> {
     Ok(u32::from_ne_bytes(bytes))
 }
 
+/// The counters of a tunnel from those of its lanes, of every CPU (`cpus`,
+/// lane 0's among them), with its sums in flight and of retransmissions
+/// (`fly`).
+fn tunnel_stat(cpus: &[TunStat], fly: Option<&[FlyLane; LANES_MAX]>) -> TunStat {
+    let mut stat = sum_stat(cpus);
+    for lane in fly.into_iter().flatten() {
+        stat.inflight = stat.inflight.wrapping_add(lane.inflight);
+        stat.retrans_ctl = stat.retrans_ctl.wrapping_add(lane.retrans_ctl);
+    }
+    stat
+}
+
+/// The counters of lane `lane` of a tunnel, of every CPU (`cpus`), with its
+/// sums in flight and of retransmissions (`fly`).
+fn lane_stat(cpus: &[TunStat], fly: Option<&[FlyLane; LANES_MAX]>, lane: usize) -> TunStat {
+    let mut stat = sum_stat(cpus);
+    if let Some(fly) = fly.and_then(|f| f.get(lane)) {
+        stat.inflight = fly.inflight;
+        stat.retrans_ctl = fly.retrans_ctl;
+    }
+    stat
+}
+
 impl PacerMaps for KernelMaps {
     fn stat(&self, ifindex: u32) -> Result<Option<TunStat>, String> {
-        let Some(mut cpus) = self.stat_cpus(ifindex, 0)? else {
+        let mut scratch = self.scratch();
+        scratch.1.clear();
+        if !self.stat_cpus(ifindex, 0, &mut scratch)? {
             return Ok(None);
-        };
+        }
         for lane in 1..LANES_MAX as u32 {
-            if let Some(more) = self.stat_cpus(ifindex, lane)? {
-                cpus.extend(more);
-            }
+            self.stat_cpus(ifindex, lane, &mut scratch)?;
         }
-        let mut stat = sum_stat(&cpus);
-        if let Some((_, lanes)) = self.fly(ifindex)? {
-            for lane in lanes {
-                stat.inflight = stat.inflight.wrapping_add(lane.inflight);
-                stat.retrans_ctl = stat.retrans_ctl.wrapping_add(lane.retrans_ctl);
-            }
-        }
-        Ok(Some(stat))
+        let fly = self.fly(ifindex)?;
+        Ok(Some(tunnel_stat(&scratch.1, fly.as_ref().map(|(_, l)| l))))
     }
 
     fn lane_stat(&self, ifindex: u32, lane: u32) -> Result<Option<TunStat>, String> {
-        let Some(cpus) = self.stat_cpus(ifindex, lane)? else {
+        let mut scratch = self.scratch();
+        scratch.1.clear();
+        if !self.stat_cpus(ifindex, lane, &mut scratch)? {
             return Ok(None);
-        };
-        let mut stat = sum_stat(&cpus);
-        if let Some((_, lanes)) = self.fly(ifindex)?
-            && let Some(fly) = lanes.get(lane as usize)
-        {
-            stat.inflight = fly.inflight;
-            stat.retrans_ctl = fly.retrans_ctl;
         }
-        Ok(Some(stat))
+        let fly = self.fly(ifindex)?;
+        let fly = fly.as_ref().map(|(_, l)| l);
+        Ok(Some(lane_stat(&scratch.1, fly, lane as usize)))
+    }
+
+    /// One read of each lane's counters (none before it: a lane without
+    /// them costs the one that finds none) and one of the shared sums.
+    fn read(&self, ifindex: u32) -> Result<TunRead, String> {
+        let mut scratch = self.scratch();
+        scratch.1.clear();
+        let mut at: [Option<std::ops::Range<usize>>; LANES_MAX] = Default::default();
+        for (lane, at) in (0u32..).zip(at.iter_mut()) {
+            let from = scratch.1.len();
+            if self.stat_cpus(ifindex, lane, &mut scratch)? {
+                *at = Some(from..scratch.1.len());
+            }
+        }
+        let fly = self.fly(ifindex)?;
+        let lanes = fly.as_ref().map(|(_, l)| l);
+        let cpus = &scratch.1;
+        let mut out = TunRead {
+            stat: at[0].is_some().then(|| tunnel_stat(cpus, lanes)),
+            state: fly.as_ref().map(|(s, _)| *s),
+            fly: lanes.copied(),
+            ..TunRead::default()
+        };
+        for (lane, (at, out)) in at.iter().zip(out.lanes.iter_mut()).enumerate() {
+            *out = at.clone().map(|r| lane_stat(&cpus[r], lanes, lane));
+        }
+        Ok(out)
     }
 
     fn state(&self, ifindex: u32) -> Result<Option<TunState>, String> {
@@ -1137,7 +1234,7 @@ impl PacerMaps for KernelMaps {
             out.insert(ifindex_of(&key).map_err(fail)?);
         }
         let fail = |e: String| format!("{STAT_MAP}: {e}");
-        for (key, _) in self.stat.entries().map_err(fail)? {
+        for key in self.stat.keys().map_err(fail)? {
             out.insert(StatKey::from_bytes(&key).map_err(fail)?.ifindex);
         }
         Ok(out)
@@ -1153,6 +1250,7 @@ impl PacerMaps for KernelMaps {
             .delete(&ifindex.to_ne_bytes())
             .map_err(|e| format!("{FLY_MAP}, interface {ifindex}: {e}"))?;
         for lane in 0..LANES_MAX as u32 {
+            self.made().remove(&(ifindex, lane));
             self.stat
                 .delete(&StatKey { ifindex, lane }.to_bytes())
                 .map_err(|e| format!("{STAT_MAP}, interface {ifindex}: {e}"))?;

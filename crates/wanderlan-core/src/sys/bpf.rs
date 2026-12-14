@@ -1194,6 +1194,44 @@ impl Map {
         }
     }
 
+    /// [`Map::lookup`] into `value`, a buffer the caller keeps (of
+    /// [`Map::value_len`] bytes): whether there is an entry.
+    pub fn lookup_into(&self, key: &[u8], value: &mut [u8]) -> Result<bool, String> {
+        if key.len() != self.key_size || value.len() != self.value_len() {
+            return Err(format!(
+                "a key of {} or a value of {} bytes for the BPF map",
+                key.len(),
+                value.len()
+            ));
+        }
+        let mut attr = self.elem(Some(key), Some(value));
+        match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            Err(e) => Err(format!("read the BPF map: {e}")),
+        }
+    }
+
+    /// The keys of all entries, without their values (one system call
+    /// each, where [`Map::entries`] takes two and copies the values). One
+    /// that comes or goes meanwhile may be missing; none is listed twice.
+    pub fn keys(&self) -> Result<Vec<Vec<u8>>, String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut key: Option<Vec<u8>> = None;
+        // (As in [`Map::entries`]: a bound for a map that keeps changing.)
+        for _ in 0..u64::from(self.max) * 2 + 16 {
+            let mut next = vec![0u8; self.key_size];
+            let mut attr = self.elem(key.as_deref(), Some(&mut next));
+            match sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut attr) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
+                other => other.map_err(|e| e.to_string())?,
+            };
+            seen.insert(next.clone());
+            key = Some(next);
+        }
+        Ok(seen.into_iter().collect())
+    }
+
     /// Sets the entry of `key` to `value`, whether there is one or not (of
     /// a hash a new element, see [`Map::hash`]).
     pub fn update(&self, key: &[u8], value: &[u8]) -> Result<(), String> {

@@ -53,7 +53,8 @@
 //! fsyncs can take longer on an SD card than the lease lasts).
 //!
 //! The networks feed it their tunnels after each reconcile ([`Pacer::feed`]),
-//! the status reads what it measured and decided ([`Pacer::status`]);
+//! the status reads what it measured and decided ([`Pacer::status`], made
+//! anew once a second and when the tunnels change);
 //! neither waits for a map call, and nothing of it runs on the runtime. A
 //! tunnel made anew (a new index of its interface) starts afresh; one gone
 //! from the feed is forgotten. At the stop the thread clears ON and the
@@ -399,6 +400,8 @@ fn run(mut core: Core, feed: &Mutex<Feed>, shown: &RwLock<Shown>, stop: &mpsc::R
     let mut generation = None;
     let mut due = monotonic_ns();
     let mut reconcile_due = due.saturating_add(RECONCILE_NS);
+    // The status is made anew once a second, and when the tunnels change.
+    let mut shown_at: Option<u64> = None;
     loop {
         let wait = due.saturating_sub(monotonic_ns());
         let stopped = if wait > 0 {
@@ -423,6 +426,7 @@ fn run(mut core: Core, feed: &Mutex<Feed>, shown: &RwLock<Shown>, stop: &mpsc::R
                 feed.networks.clone()
             })
         };
+        let followed = networks.is_some();
         if let Some(networks) = networks {
             core.follow(&networks);
         }
@@ -432,8 +436,11 @@ fn run(mut core: Core, feed: &Mutex<Feed>, shown: &RwLock<Shown>, stop: &mpsc::R
             core.save_seeds(Some(now));
             reconcile_due = now.saturating_add(RECONCILE_NS);
         }
-        let status = core.status();
-        *shown.write().unwrap_or_else(PoisonError::into_inner) = status;
+        if followed || shown_at.is_none_or(|at| now.saturating_sub(at) >= SECOND_NS) {
+            let status = core.status();
+            *shown.write().unwrap_or_else(PoisonError::into_inner) = status;
+            shown_at = Some(now);
+        }
     }
     core.stop(monotonic_ns());
 }
@@ -710,9 +717,15 @@ impl Core {
     /// before once this returns, so the next tick's write may reuse its
     /// element ([`PacerMaps::fence`]). Where the kernel refuses, a tick
     /// lies between two writes of a tunnel (a program would have to run
-    /// for 100 ms to see a torn value); the log says so once.
+    /// for 100 ms to see a torn value); the log says so once. Not after a
+    /// tick that wrote nothing (every tunnel idle): what the last write
+    /// left is fenced.
     fn fence(&mut self) {
-        if self.tunnels.is_empty() {
+        let mut wrote = false;
+        for tunnel in self.tunnels.values_mut() {
+            wrote |= std::mem::take(&mut tunnel.wrote);
+        }
+        if !wrote {
             return;
         }
         let started = Instant::now();
@@ -1208,6 +1221,8 @@ struct Tunnel {
     idle: u32,
     /// Ticks still skipped (an idle tunnel is read once a second).
     skip: u32,
+    /// It wrote its control since the last fence ([`Core::fence`]).
+    wrote: bool,
     /// What its ticks of the last second told: when (ns).
     second: VecDeque<(u64, Estimates)>,
     /// TCP went through it since it is measured.
@@ -1404,6 +1419,7 @@ impl Tunnel {
             bias: 0,
             idle: 0,
             skip: 0,
+            wrote: false,
             second: VecDeque::new(),
             seen: false,
             error: None,
@@ -1542,10 +1558,9 @@ impl Tunnel {
         }
         // (None until its programs counted a frame: the control is written
         // all the same, they count only once it is there.)
-        let mut stat = maps.stat(self.spec.ifindex)?;
+        let read = maps.read(self.spec.ifindex)?;
+        let (mut stat, state, fly) = (read.stat, read.state, read.fly);
         self.ack_hold.read = stat;
-        let state = maps.state(self.spec.ifindex)?;
-        let fly = maps.fly_lanes(self.spec.ifindex)?;
         // In flight what its programs read (the blocks of its lanes).
         let sums = fly.as_ref().map(|fly| read_sums(fly, self.lanes_read()));
         if let (Some(st), Some((inflight, _))) = (stat.as_mut(), sums) {
@@ -1568,7 +1583,7 @@ impl Tunnel {
             // The count its programs' cut compares with the baseline.
             e.retrans_ctl = retrans;
         }
-        let lanes = self.lane_estimates(maps, now, box_cc, fly.as_ref())?;
+        let lanes = self.lane_estimates(&read.lanes, now, box_cc, fly.as_ref());
         if let Some(e) = estimates.as_mut() {
             self.sum_lanes(e, &lanes);
             self.split(e, &lanes, params);
@@ -1615,19 +1630,20 @@ impl Tunnel {
         Ok(())
     }
 
-    /// With lanes: the estimates of each lane's tick (`None`: its programs
-    /// counted nothing yet); its law's count of retransmissions those of
-    /// the connections its own window bound (from the lanes' sums `fly`).
+    /// With lanes: the estimates of each lane's tick from its counters
+    /// (`stats`, by lane; `None`: its programs counted nothing yet); its
+    /// law's count of retransmissions those of the connections its own
+    /// window bound (from the lanes' sums `fly`).
     fn lane_estimates(
         &mut self,
-        maps: &dyn PacerMaps,
+        stats: &[Option<TunStat>; LANES_MAX],
         now: u64,
         box_cc: &str,
         fly: Option<&[FlyLane; LANES_MAX]>,
-    ) -> Result<Vec<Option<Estimates>>, String> {
+    ) -> Vec<Option<Estimates>> {
         let mut out = Vec::with_capacity(self.lanes.len());
         for lane in &mut self.lanes {
-            let st = maps.lane_stat(self.spec.ifindex, u32::from(lane.feed.lane))?;
+            let st = stats.get(usize::from(lane.feed.lane)).copied().flatten();
             let mut e = st.and_then(|st| lane.est.update(now, &st, self.epoch, lane.bias, box_cc));
             if let (Some(x), Some(sums)) = (
                 e.as_mut(),
@@ -1638,7 +1654,7 @@ impl Tunnel {
             lane.estimated(e, now);
             out.push(e);
         }
-        Ok(out)
+        out
     }
 
     /// The lanes its programs read (1: none).
@@ -2267,6 +2283,7 @@ impl Tunnel {
     /// limit, and one timed while the control was decided counts too.
     fn write(&mut self, maps: &dyn PacerMaps, ctl: &TunCtl) -> Result<(), String> {
         maps.set_ctl(self.spec.ifindex, ctl)?;
+        self.wrote = true;
         self.epoch = ctl.epoch;
         if self.drain_began {
             self.drain_began = false;
@@ -2668,8 +2685,9 @@ mod tests {
 
     /// The values of `t_idle` of the prototype: a tunnel without TCP is
     /// read and written about once a second, never less often than its
-    /// lease asks; with traffic again every tick, from the tick in which
-    /// TCP moved (the law must not miss the start of a transfer).
+    /// lease asks (and fenced as often: a tick that wrote nothing needs no
+    /// fence); with traffic again every tick, from the tick in which TCP
+    /// moved (the law must not miss the start of a transfer).
     #[test]
     fn an_idle_tunnel_is_read_once_a_second() {
         let maps = Arc::new(FakeMaps::default());
@@ -2685,6 +2703,8 @@ mod tests {
             lease = ctl.lease_ns;
         }
         assert_eq!(maps.ctl_writes(), 14, "10 ticks, then once a second");
+        // A fence after each tick that wrote, none after those that did not.
+        assert_eq!(maps.fences(), (14, 14));
         assert_eq!(lease, at(40) + LEASE_NS);
         let epoch = core.tunnels["v1a2b"].epoch;
         maps.put_stat(

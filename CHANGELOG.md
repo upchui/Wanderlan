@@ -21,6 +21,10 @@ Less CPU per packet.
   entries per connection that only waited to expire. A firewall on the box
   lets them in by the WireGuard devices (`wlg*`), as [the
   installation](docs/installation.md) says, not by connection state.
+- The daemon's pacer reads the counters of a tunnel with fewer system
+  calls (a tunnel with four lanes 6 a tick instead of some 27) and waits
+  for the programs only after it wrote: less CPU on boxes with many
+  tunnels.
 
 ## [1.3.20] - 2026-12-14
 

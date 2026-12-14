@@ -2806,6 +2806,18 @@ mod tests {
                 assert_eq!(rig.conn(f).lane, 1);
                 assert_eq!(lane(1).inflight, 0);
                 assert_eq!(lane(0).inflight, i64::from(6 * MSS));
+                // The read of a tick (each entry once) is what the reads
+                // one by one give.
+                let one_by_one = crate::sys::pacer::TunRead {
+                    stat: rig.maps.stat(IF).unwrap(),
+                    lanes: std::array::from_fn(|l| {
+                        rig.maps.lane_stat(IF, u32::try_from(l).unwrap()).unwrap()
+                    }),
+                    state: rig.maps.state(IF).unwrap(),
+                    fly: rig.maps.fly_lanes(IF).unwrap(),
+                };
+                assert!(one_by_one.lanes[..3].iter().all(Option::is_some));
+                assert_eq!(rig.maps.read(IF).unwrap(), one_by_one);
             }
         }
 
