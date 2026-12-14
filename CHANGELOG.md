@@ -2,6 +2,10 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.18] - 2026-12-14
+
+- A server keeps its own name of the network however many servers it has.
+
 ## [1.3.17] - 2026-12-14
 
 - A network that shares its trunk port with an earlier network of the box

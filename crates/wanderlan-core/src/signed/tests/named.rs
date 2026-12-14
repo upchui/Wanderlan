@@ -225,7 +225,7 @@ fn a_site_of_an_older_version_is_taken_until_the_names_count() {
     assert!(problems(&record, Some(&Names::default())).is_empty());
     // It went back to one after it gave its name.
     let mut back = names();
-    assert!(back.learn_from_server(id(1), "[network]\nrevision = 3\n"));
+    assert!(back.learn_from_server(id(2), id(1), "[network]\nrevision = 3\n"));
     assert!(problems(&record, Some(&back)).is_empty());
     // Once c runs this version, it signs what it signed with the name too:
     // the same record, taken where it was refused.
@@ -538,19 +538,21 @@ fn a_name_counts_from_the_server_that_gives_it() {
     // a, a server, also tells names of b and d: none of them counts.
     let mut at_b = Names::default();
     at_b.add(name(2, 1));
-    assert!(at_b.learn_from_server(id(1), &text));
-    assert!(!at_b.learn_from_server(id(1), &text), "known");
+    assert!(at_b.learn_from_server(id(2), id(1), &text));
+    assert!(!at_b.learn_from_server(id(2), id(1), &text), "known");
     assert!(at_b.of_server(id(1)) && !at_b.of_server(id(4)));
     assert_eq!(at_b.iter().count(), 2);
     assert_eq!(at_b.own(id(2), None), Some(name(2, 1)), "its own stays");
     // a made another one: the newest first, the one before is known still.
     let anew = names_text(&[name(1, 2)]);
-    assert!(at_b.learn_from_server(id(1), &anew) && !at_b.learn_from_server(id(1), &anew));
+    assert!(
+        at_b.learn_from_server(id(2), id(1), &anew) && !at_b.learn_from_server(id(2), id(1), &anew)
+    );
     assert_eq!(at_b.own(id(1), None), Some(name(1, 2)));
     assert_eq!(at_b.iter().count(), 3);
     // Other servers between do not make it new.
-    assert!(at_b.learn_from_server(id(4), &names_text(&[name(4, 1)])));
-    assert!(!at_b.learn_from_server(id(1), &anew));
+    assert!(at_b.learn_from_server(id(2), id(4), &names_text(&[name(4, 1)])));
+    assert!(!at_b.learn_from_server(id(2), id(1), &anew));
     // c, a client of a: all of them, the first is the one to sign with, and
     // it passes them on to its clients in that order.
     let mut at_c = Names::default();
@@ -588,13 +590,13 @@ fn a_name_counts_from_the_server_that_gives_it() {
 fn the_names_kept_are_bounded() {
     let mut names = names();
     for which in 10..200 {
-        names.learn_from_server(id(1), &names_text(&[name(1, which)]));
+        names.learn_from_server(id(2), id(1), &names_text(&[name(1, which)]));
     }
     assert!(names.of_server(id(2)) && names.of_server(id(4)));
     assert_eq!(names.iter().filter(|n| n.server == id(1)).count(), 4);
     assert_eq!(names.own(id(1), None), Some(name(1, 199)));
     let many: Vec<Name> = (0..200).map(|n| name(5, n)).collect();
-    names.learn_from_server(id(5), &names_text(&many));
+    names.learn_from_server(id(2), id(5), &names_text(&many));
     assert_eq!(names.own(id(5), None), Some(name(5, 0)));
     assert_eq!(names.iter().count(), 10);
 }
@@ -629,4 +631,76 @@ fn another_network_with_the_same_key_is_told() {
     let mut alone = Records::default();
     alone.insert(sign(&here, Unit::Name(id(1)), 10, 1));
     assert!(!another_network(&[&alone], &here, id(1)));
+}
+
+/// The names of `count` servers other than those of these tests, one each.
+fn many_servers(count: u16) -> Vec<Name> {
+    (0..count)
+        .map(|n| {
+            let [hi, lo] = n.to_be_bytes();
+            // (Not the first byte: the key leaves out its lowest bits.)
+            let mut secret = [200; 32];
+            secret[1..3].copy_from_slice(&[hi, lo]);
+            Name {
+                server: Identity::from_secret(secret).id(),
+                random: [lo; names::NAME_LEN],
+            }
+        })
+        .collect()
+}
+
+/// A server (a) learns the names of `others`, the other servers, as the
+/// sync fetches their texts.
+fn learned_by_a(others: &[Name]) -> Names {
+    let mut names = Names::from(name(1, 1));
+    for n in others {
+        assert!(names.learn_from_server(id(1), n.server, &names_text(&[*n])));
+    }
+    names
+}
+
+/// A server keeps the name it gave the network however many servers the
+/// network has: it is the oldest it knows, but no other pushes it out.
+#[test]
+fn a_server_keeps_its_own_name_however_many_servers_the_network_has() {
+    let names = learned_by_a(&many_servers(64));
+    assert_eq!(names.own(id(1), None), Some(name(1, 1)));
+    assert_eq!(names.iter().count(), 65);
+    // Past the most sites a network has, the servers that gave theirs
+    // longest ago go, never this one.
+    let others = many_servers(crate::config::MAX_SITES as u16 + 10);
+    let names = learned_by_a(&others);
+    assert_eq!(names.own(id(1), None), Some(name(1, 1)));
+    assert!(others[10..].iter().all(|n| names.of_server(n.server)));
+    assert!(!others[..10].iter().any(|n| names.of_server(n.server)));
+}
+
+/// Every server of a network with many is known: also the one whose name
+/// came first.
+#[test]
+fn the_names_of_many_servers_are_all_known() {
+    let others = many_servers(100);
+    let names = learned_by_a(&others);
+    assert!(others.iter().all(|n| names.of_server(n.server)));
+    // The file holds them all.
+    assert_eq!(Names::parse(&names.render()), names);
+    // So does a client of a, which signs with the name of a.
+    let own = names.own(id(1), None);
+    let mut at_c = Names::default();
+    assert!(at_c.learn_from_uplink(id(1), &names.header(own.as_ref())));
+    assert_eq!(at_c.own(id(3), Some(id(1))), Some(name(1, 1)));
+    assert!(others.iter().all(|n| at_c.of_server(n.server)));
+}
+
+/// With many servers the names settle: asked again, a server tells what
+/// is known, and nothing changes.
+#[test]
+fn the_names_of_many_servers_settle() {
+    let others = many_servers(100);
+    let mut names = learned_by_a(&others);
+    let before = names.clone();
+    for n in &others {
+        assert!(!names.learn_from_server(id(1), n.server, &names_text(&[*n])));
+    }
+    assert_eq!(names, before);
 }

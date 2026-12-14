@@ -14,6 +14,9 @@
 //! a client, from its uplink: that one gives all it knows, the one to sign
 //! with first.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::config::MAX_SITES;
 use crate::identity::{SiteId, base64_decode, base64_encode};
 
 /// Bytes of the random part of a name.
@@ -24,11 +27,16 @@ pub const NAME_HEADER: &str = "# wanderlan: name ";
 const WORD: &str = "name ";
 /// Before the uplink that gave the first name (in the file of a site).
 const UPLINK: &str = "uplink ";
-/// Names kept at most, and of one server (the newest): a server that lost
-/// its name (set up anew with its key) makes another one, and what it
-/// signed before is still known.
-const MAX: usize = 64;
+/// Names kept of one server (the newest): a server that lost its name (set
+/// up anew with its key) makes another one, and what it signed before is
+/// still known.
 const MAX_OF_SERVER: usize = 4;
+/// Servers whose names are kept at most, besides this site itself (those
+/// that gave their newest name last): as many as a network has sites, so
+/// none of a network is pushed out.
+const MAX_SERVERS: usize = MAX_SITES;
+/// Names read at most from a text or a file.
+const MAX: usize = (MAX_SERVERS + 1) * MAX_OF_SERVER;
 
 /// The name a server gives the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,13 +77,12 @@ pub struct Names {
 impl Names {
     /// The names `lines` hold (each the text of a name).
     fn read<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Name> {
-        let mut out: Vec<Name> = Vec::new();
-        for name in lines.filter_map(Name::parse) {
-            if out.len() < MAX && !out.contains(&name) {
-                out.push(name);
-            }
-        }
-        out
+        let mut seen = BTreeSet::new();
+        lines
+            .filter_map(Name::parse)
+            .filter(|name| seen.insert(*name))
+            .take(MAX)
+            .collect()
     }
 
     /// The names in the header lines of the network text `text`.
@@ -140,25 +147,45 @@ impl Names {
         self.uplink == Some(site) && !self.names.is_empty()
     }
 
-    /// Adds `name` (the newest).
+    /// Adds `name` (the newest; the own one of a server).
     pub fn add(&mut self, name: Name) {
-        self.names.retain(|n| *n != name);
-        self.names.insert(0, name);
-        let mut of_server = 0;
-        self.names.retain(|n| {
-            of_server += usize::from(n.server == name.server);
-            n.server != name.server || of_server <= MAX_OF_SERVER
+        self.put_first(&[name], Some(name.server));
+    }
+
+    /// Puts `given` (the newest first) before the names known, and keeps
+    /// the newest [`MAX_OF_SERVER`] of each server, of the [`MAX_SERVERS`]
+    /// servers that gave one last and always of `me` (this site): a
+    /// server's own name is the oldest it has, and it signs with it however
+    /// many servers the network has.
+    fn put_first(&mut self, given: &[Name], me: Option<SiteId>) {
+        let new: BTreeSet<&Name> = given.iter().collect();
+        let mut names = given.to_vec();
+        names.extend(self.names.iter().filter(|n| !new.contains(n)));
+        let mut of: BTreeMap<SiteId, usize> = BTreeMap::new();
+        let mut servers = 0;
+        names.retain(|n| match of.get_mut(&n.server) {
+            Some(count) => {
+                *count += 1;
+                *count <= MAX_OF_SERVER
+            }
+            None if Some(n.server) == me || servers < MAX_SERVERS => {
+                servers += usize::from(Some(n.server) != me);
+                of.insert(n.server, 1);
+                true
+            }
+            None => false,
         });
-        self.names.truncate(MAX);
+        self.names = names;
     }
 
     /// Learns the names in a network text of the server `peer`: those that
     /// are its own. One that gives none runs an older version (again): its
     /// names are forgotten, what it and its clients sign counts without.
-    /// Returns true if anything changed.
-    pub fn learn_from_server(&mut self, peer: SiteId, text: &str) -> bool {
+    /// `me` is this site, a server. Returns true if anything changed.
+    pub fn learn_from_server(&mut self, me: SiteId, peer: SiteId, text: &str) -> bool {
         let mut given = Self::read_header(text);
         given.retain(|n| n.server == peer);
+        given.truncate(MAX_OF_SERVER);
         if given.is_empty() {
             let known = self.names.len();
             self.names.retain(|n| n.server != peer);
@@ -172,9 +199,7 @@ impl Names {
             return false;
         }
         let before = self.names.clone();
-        for name in given.iter().rev() {
-            self.add(*name);
-        }
+        self.put_first(&given, Some(me));
         self.names != before
     }
 
@@ -185,9 +210,7 @@ impl Names {
         let before = self.clone();
         let given = Self::read_header(text);
         self.uplink = given.first().map(|_| peer);
-        for name in given.iter().rev() {
-            self.add(*name);
-        }
+        self.put_first(&given, None);
         *self != before
     }
 }

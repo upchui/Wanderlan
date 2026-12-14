@@ -6107,7 +6107,8 @@ mod tests {
         // This version reads the signatures and the names too.
         assert_eq!(Records::parse(&text), records);
         let mut names = Names::default();
-        assert!(names.learn_from_server(me.id(), &text));
+        let peer = Identity::from_secret([8; 32]).id();
+        assert!(names.learn_from_server(peer, me.id(), &text));
         assert_eq!(names, Names::from(name));
     }
 

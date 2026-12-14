@@ -315,15 +315,13 @@ impl Controller {
     /// The inviting site `inviter` let this box join `network` (its text):
     /// the names of the network are those it gives.
     pub(super) fn joined_names(&mut self, network: &Network, inviter: SiteId, text: &str) {
-        let uplink = self
-            .own_id()
-            .and_then(|me| network.site(me))
-            .and_then(|s| s.uplink);
+        let me = self.own_id();
+        let uplink = me.and_then(|me| network.site(me)).and_then(|s| s.uplink);
         self.signing.names = Names::default();
         if uplink == Some(inviter) {
             self.signing.names.learn_from_uplink(inviter, text);
-        } else {
-            self.signing.names.learn_from_server(inviter, text);
+        } else if let Some(me) = me {
+            self.signing.names.learn_from_server(me, inviter, text);
         }
         self.save_names();
     }
@@ -340,7 +338,10 @@ impl Controller {
             .map(|t| t.kind);
         // (A peer without a key is a name in a file.)
         let learned = match kind.filter(|_| !peer.is_provisional()) {
-            Some(TunnelKind::Server) => self.signing.names.learn_from_server(peer, text),
+            Some(TunnelKind::Server) => {
+                let me = self.own_id().unwrap_or_else(|| cfg.self_id());
+                self.signing.names.learn_from_server(me, peer, text)
+            }
             Some(TunnelKind::Uplink) => self.signing.names.learn_from_uplink(peer, text),
             Some(TunnelKind::Client) | None => return,
         };
