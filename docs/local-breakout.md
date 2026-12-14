@@ -148,14 +148,20 @@ box the gateway of that VLAN for it:
   another device in that network answers, or a UPnP answer that leads to
   another address, does not count.
 
-NAT-PMP takes the sender address of a request on trust (UDP, as RFC 6886
-and every NAT-PMP gateway do): a device of the VLAN can open a port to
-another one by giving its address. UPnP needs a TCP connection, which a
-forged address cannot make. So NAT-PMP is off by default: what switches UPnP
-on, the terminal UI and `wanderlan breakout`, writes `natpmp = false`. Where
-the devices of the VLAN trust each other and need it (some know NAT-PMP
-alone), switch it on (field "NAT-PMP", or `wanderlan breakout <site> <vlan>
-on --natpmp on`).
+NAT-PMP is UDP (RFC 6886): the sender address of a request is only a
+claim. The box takes a request that opens, renews or closes a port only
+from the MAC address it knows for that address (of the device with ports
+there, which the device check keeps, else of its ARP entry at the router
+end); one from another MAC address gets no answer. For an address it knows
+no MAC address of yet, it asks by ARP and takes the request when the client
+asks again (after 250 ms, as clients do). A device that sends with the MAC
+address of another one as well, or answers ARP in its place, is still not
+told apart from it where the switch lets it; a UPnP request needs a TCP
+connection, for which it would have to get the other one's answers too. So
+NAT-PMP is off by default: what switches UPnP on, the terminal UI and
+`wanderlan breakout`, writes `natpmp = false`. Where the devices of the VLAN
+trust each other and need it (some know NAT-PMP alone), switch it on (field
+"NAT-PMP", or `wanderlan breakout <site> <vlan> on --natpmp on`).
 
 A breakout from before this default keeps what it had: a `network.toml`
 without `natpmp` means that NAT-PMP is on, at every version, and

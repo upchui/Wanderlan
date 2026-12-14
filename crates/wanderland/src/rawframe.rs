@@ -8,9 +8,10 @@
 //!
 //! The sending socket has protocol 0: the kernel never copies a received
 //! frame to it. The receiving one ([`Tap`]) is open only for a test (a few
-//! seconds) or, without BPF, while the DHCP of a shared trunk is watched,
-//! with a filter in the kernel and none of the sent frames. Both need
-//! `CAP_NET_RAW`.
+//! seconds), without BPF while the DHCP of a shared trunk is watched, or
+//! while the gateway of a breakout answers NAT-PMP (the MAC addresses that
+//! send its requests, see `upnp`), with a filter in the kernel and none of
+//! the sent frames. Both need `CAP_NET_RAW`.
 
 use std::ffi::CString;
 use std::io;
@@ -197,6 +198,9 @@ impl Sender {
 const ANCILLARY_VLAN_TAG: u32 = 0xFFFF_F000 + 44;
 /// Classic BPF: 1 if the frame has a VLAN tag (`SKF_AD_VLAN_TAG_PRESENT`).
 const ANCILLARY_VLAN_PRESENT: u32 = 0xFFFF_F000 + 48;
+/// Classic BPF: the type of the frame (`SKF_AD_PKTTYPE`; `PACKET_HOST` 0:
+/// to this host, neither sent by it nor a broadcast).
+const ANCILLARY_PKTTYPE: u32 = 0xFFFF_F000 + 4;
 
 /// Classic BPF opcodes used here.
 mod bpf {
@@ -282,6 +286,30 @@ fn dhcp_program(vid: Option<u16>) -> Vec<libc::sock_filter> {
     with_reject(program)
 }
 
+/// The bytes of a NAT-PMP frame the tap takes: the headers (IPv4 with
+/// options, UDP) and the 12 bytes of a mapping request, with room to spare.
+pub const NATPMP_SNAP: usize = 192;
+
+/// NAT-PMP requests to this host (IPv4, UDP to port 5351, no later
+/// fragment), their first [`NATPMP_SNAP`] bytes.
+fn natpmp_program() -> Vec<libc::sock_filter> {
+    with_reject(vec![
+        op(bpf::LD_W_ABS, ANCILLARY_PKTTYPE),
+        op(bpf::JEQ_K, 0),
+        op(bpf::LD_H_ABS, 12),
+        op(bpf::JEQ_K, 0x0800),
+        op(bpf::LD_B_ABS, 23),
+        op(bpf::JEQ_K, 17),
+        op(bpf::LD_H_ABS, 20),
+        op(bpf::JSET_K, 0x1fff),
+        // X = length of the IP header.
+        op(bpf::LDX_B_MSH, 14),
+        op(bpf::LD_H_IND, 14 + 2),
+        op(bpf::JEQ_K, u32::from(wanderlan_core::upnp::NATPMP_PORT)),
+        op(bpf::RET_K, NATPMP_SNAP as u32),
+    ])
+}
+
 /// The UDP port of the test frames of a speed test (discard).
 pub const TEST_PORT: u16 = wanderlan_core::sys::speed::TEST_PORT;
 
@@ -357,6 +385,12 @@ impl Tap {
     /// check cannot watch them.
     pub fn open_dhcp(ifname: &str, vid: Option<u16>) -> io::Result<Self> {
         Self::open_with(ifname, dhcp_program(vid))
+    }
+
+    /// Opens the tap on `ifname` for the NAT-PMP requests that come in
+    /// there (to this host): who sent them, by MAC address.
+    pub fn open_natpmp(ifname: &str) -> io::Result<Self> {
+        Self::open_with(ifname, natpmp_program())
     }
 
     #[allow(unsafe_code)]
@@ -543,6 +577,7 @@ mod tests {
             dhcp_program(None),
             dhcp_program(Some(30)),
             test_program(*b"wlst"),
+            natpmp_program(),
         ];
         for program in programs {
             let last = program.len() - 1;

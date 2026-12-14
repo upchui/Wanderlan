@@ -164,7 +164,9 @@ impl Table {
     /// that are not the box's (`reserved`), no port another device has;
     /// the same port of the same device is renewed. An address that is no
     /// device's gets none (see [`is_device`]): the sender of a request may
-    /// be forged (NAT-PMP is UDP).
+    /// be forged (NAT-PMP is UDP; the gateway acts on a request of
+    /// [`natpmp_changes`] only from the MAC address it knows for the
+    /// sender).
     pub fn add(
         &mut self,
         m: PortMapping,
@@ -1091,8 +1093,18 @@ pub fn location_of(answer: &str) -> Option<String> {
 
 // ----- NAT-PMP (RFC 6886) ----------------------------------------------------
 
+/// Whether a NAT-PMP packet may change the table ([`natpmp`]): a mapping,
+/// its renewal or its deletion (version 0, opcode 1 or 2, the whole
+/// request). The others (the address outside, PCP, what is too short) only
+/// get an answer. Its sender address is a claim (UDP): the gateway takes it
+/// for these only together with the MAC address it knows for it.
+pub fn natpmp_changes(packet: &[u8]) -> bool {
+    matches!(packet, [0, 1 | 2, ..] if packet.len() >= 12)
+}
+
 /// The answer to a NAT-PMP (or PCP) request, if it is one: a mapping
-/// changes the table (the caller puts it into the rules).
+/// changes the table (the caller puts it into the rules), only one that
+/// [`natpmp_changes`] names.
 pub fn natpmp(packet: &[u8], ctx: &mut Context<'_>, epoch: u32) -> Option<Vec<u8>> {
     let (&version, &opcode) = (packet.first()?, packet.get(1)?);
     // Answers (bit 7) are not requests.
@@ -1451,6 +1463,62 @@ mod tests {
         assert_eq!(&answer[..4], &[0, 129, 0, 1]);
         // An answer is no request.
         assert!(natpmp(&[0, 128, 0, 0], &mut ctx(&mut table, &reserved), 7).is_none());
+    }
+
+    /// Only the requests that `natpmp_changes` names change the table: the
+    /// gateway checks the sender of those, and answers the others as they
+    /// come.
+    #[test]
+    fn natpmp_names_the_requests_that_change_the_table() {
+        let reserved = BTreeSet::new();
+        let request = |version: u8, opcode: u8, internal: u16, lifetime: u32| {
+            let mut req = vec![version, opcode, 0, 0];
+            req.extend_from_slice(&internal.to_be_bytes());
+            req.extend_from_slice(&18081u16.to_be_bytes());
+            req.extend_from_slice(&lifetime.to_be_bytes());
+            req
+        };
+        let mut packets = vec![
+            vec![0, 0],
+            vec![0, 0, 0, 0],
+            vec![0],
+            vec![],
+            vec![0, 1, 0, 0, 0x1f, 0x91],
+            vec![0, 3, 0, 0],
+            vec![0, 128, 0, 0],
+            request(2, 1, 8081, 3600),
+            request(1, 2, 8081, 3600),
+            request(0, 3, 8081, 3600),
+            request(0, 0x81, 8081, 3600),
+        ];
+        let changes = [
+            request(0, 1, 8081, 3600),
+            request(0, 2, 8081, 3600),
+            request(0, 2, 8081, 0),
+            request(0, 1, 0, 0),
+            [request(0, 2, 8082, 60), vec![0; 4]].concat(),
+        ];
+        for packet in &changes {
+            assert!(natpmp_changes(packet), "{packet:?}");
+        }
+        for packet in &packets {
+            assert!(!natpmp_changes(packet), "{packet:?}");
+        }
+        // Mapped, then every other packet leaves the table as it is: the
+        // deletions only where they are named.
+        let mut table = Table::default();
+        for packet in &changes[..2] {
+            natpmp(packet, &mut ctx(&mut table, &reserved), 7);
+        }
+        let before = table.clone();
+        assert_eq!(before.mappings.len(), 2);
+        packets.push(request(0, 2, 8081, 0)[..11].to_vec());
+        for packet in &packets {
+            natpmp(packet, &mut ctx(&mut table, &reserved), 7);
+            assert_eq!(table, before, "{packet:?}");
+        }
+        natpmp(&changes[2], &mut ctx(&mut table, &reserved), 7);
+        assert_eq!(table.mappings.len(), 1);
     }
 
     #[test]

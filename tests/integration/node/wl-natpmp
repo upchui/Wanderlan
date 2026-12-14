@@ -1,0 +1,36 @@
+#!/usr/bin/perl
+# Sends one NAT-PMP mapping request in an Ethernet frame made by hand out of
+# <interface> (a packet socket: neither ARP nor the addresses of the host
+# are asked): from <MAC> and <address> (a port of its own) to <gateway MAC>
+# and <gateway address>, port 5351. It asks for UDP <internal> at
+# <external> for <lifetime> seconds (0: delete; internal 0 with it: all).
+# A device of the VLAN sends such a frame from its own MAC address; the
+# checks send it from that of another one too. Nothing is waited for.
+# Usage: wl-natpmp <interface> <MAC> <gateway MAC> <address> <gateway address> <internal> <external> <lifetime>
+use strict;
+use warnings;
+use Socket qw(SOCK_RAW inet_aton);
+
+my ($dev, $from_mac, $to_mac, $from, $to, $internal, $external, $lifetime) = @ARGV;
+die "usage: wl-natpmp <interface> <MAC> <gateway MAC> <address> <gateway address> <internal> <external> <lifetime>\n"
+  unless defined $lifetime;
+my $mac = sub { my $m = shift; $m =~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i or die "MAC address: $m\n"; pack 'H12', $m =~ s/://gr };
+my $address = sub { inet_aton(shift) // die "address\n" };
+
+my $port = 32768 + int(rand(28000));
+my $request = pack 'CCnnnN', 0, 1, 0, $internal, $external, $lifetime;
+my $udp = pack('nnnn', $port, 5351, 8 + length($request), 0) . $request;
+my $ip = pack('CCnnnCCn', 0x45, 0, 20 + length($udp), int(rand(65536)), 0x4000, 64, 17, 0)
+  . $address->($from) . $address->($to);
+my $sum = 0;
+$sum += $_ for unpack 'n*', $ip;
+$sum = ($sum >> 16) + ($sum & 0xffff) while $sum >> 16;
+substr($ip, 10, 2) = pack 'n', ~$sum & 0xffff;
+my $frame = $mac->($to_mac) . $mac->($from_mac) . pack('n', 0x0800) . $ip . $udp;
+
+open(my $f, '<', "/sys/class/net/$dev/ifindex") or die "$dev: $!\n";
+chomp(my $index = <$f>);
+# AF_PACKET (17), protocol 0: it receives nothing. struct sockaddr_ll.
+socket(my $s, 17, SOCK_RAW, 0) or die "socket: $!\n";
+my $sll = pack 'SnlSCCa8', 17, 0x0800, $index, 0, 0, 6, $mac->($to_mac);
+send($s, $frame, 0, $sll) or die "send: $!\n";

@@ -13,8 +13,12 @@
 //!   breakout, with UPnP, and when the daemon stops ([`stop_all`]: at the
 //!   router in front too). The controller keeps them in `upnp.json`
 //!   ([`Saved`]) for the next start, where the device check takes them up.
+//!
+//! NAT-PMP is UDP: the sender address of a request is only a claim. One
+//! that may change the table counts only from the MAC address the box knows
+//! for that address ([`Sender`]), which a tap at the router end sees.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +37,7 @@ use wanderlan_core::sys::{SysError, SysResult, netlink::Netlink};
 use wanderlan_core::upnp::{self, Context, PortMapping, Proto, RouterUrl, Table, Via};
 
 use crate::daemon::Input;
+use crate::rawframe::{self, Tap};
 use crate::sockopt;
 
 /// HTTP connections of one gateway at once (more are closed).
@@ -617,7 +622,8 @@ fn publish(claims: &mut BTreeMap<String, (String, Ports)>, state: &State, router
 struct Sockets {
     ssdp: Arc<UdpSocket>,
     http: TcpListener,
-    natpmp: Option<UdpSocket>,
+    /// NAT-PMP, and the tap that sees who sends its requests.
+    natpmp: Option<(UdpSocket, Tap)>,
 }
 
 fn open(target: &Target) -> std::io::Result<Sockets> {
@@ -626,8 +632,10 @@ fn open(target: &Target) -> std::io::Result<Sockets> {
     sockopt::join_group(&ssdp, upnp::SSDP_GROUP, sockopt::ifindex(&target.router))?;
     let http = sockopt::bound_socket(true, upnp::IGD_PORT, &target.router, mark)?;
     let natpmp = if target.natpmp {
+        // The tap first: it sees every request the socket gets.
+        let tap = Tap::open_natpmp(&target.router)?;
         let socket = sockopt::bound_socket(false, upnp::NATPMP_PORT, &target.router, mark)?;
-        Some(UdpSocket::from_std(std::net::UdpSocket::from(socket))?)
+        Some((UdpSocket::from_std(std::net::UdpSocket::from(socket))?, tap))
     } else {
         None
     };
@@ -956,8 +964,14 @@ async fn gateway(
             tokio::spawn(answer_searches(sockets.ssdp.clone(), base.clone())),
             tokio::spawn(serve_http(sockets.http, shared.clone())),
         ];
-        if let Some(socket) = sockets.natpmp {
-            tasks.push(tokio::spawn(serve_natpmp(socket, shared.clone())));
+        if let Some((socket, tap)) = sockets.natpmp {
+            tasks.push(tokio::spawn(serve_natpmp(
+                socket,
+                tap,
+                shared.clone(),
+                net.clone(),
+                index,
+            )));
         }
         let tasks = Tasks(tasks);
         outward(&target, &state).await;
@@ -1252,14 +1266,30 @@ async fn serve_one(
     stream.shutdown().await
 }
 
-/// NAT-PMP (and PCP: unsupported, so that its clients fall back).
-async fn serve_natpmp(socket: UdpSocket, shared: Shared) {
+/// NAT-PMP (and PCP: unsupported, so that its clients fall back), at the
+/// router end `index`. A request that may change the table counts only
+/// from the device of its sender address ([`Sender`]): one of another
+/// device gets no answer, nor one while the box does not know the device
+/// yet (asked by ARP meanwhile: a client asks again after 250 ms, then
+/// after twice as long each time).
+async fn serve_natpmp(
+    socket: UdpSocket,
+    tap: Tap,
+    shared: Shared,
+    net: Option<Netlink>,
+    index: u32,
+) {
     let mut buf = [0u8; 1100];
+    let mut frames = Frames::default();
+    let mut refused = Refused::default();
     loop {
         let Ok((n, from)) = socket.recv_from(&mut buf).await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        // Its frame is there already: the tap gets a frame before the IP
+        // stack does. (Read at every request: the tap holds no old ones.)
+        frames.read(&tap, Instant::now());
         let SocketAddr::V4(from) = from else {
             continue;
         };
@@ -1269,11 +1299,222 @@ async fn serve_natpmp(socket: UdpSocket, shared: Shared) {
         if packet.get(1).is_none_or(|op| op & 0x80 != 0) {
             continue;
         }
+        if upnp::natpmp_changes(packet) {
+            let known = known_mac(&shared.state, net.as_ref(), index, *from.ip()).await;
+            match frames.sender(from, packet, known) {
+                Sender::Device => {}
+                Sender::Unknown => continue,
+                Sender::Other(mac) => {
+                    if let Some(before) = refused.note(Instant::now()) {
+                        debug!(
+                            "NAT-PMP at {}: ignored a request from {from} that came from {}, not from the MAC address the box knows for {} ({before} more like it since the last such line)",
+                            shared.router,
+                            mac_text(&mac),
+                            from.ip()
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
         let epoch = u32::try_from(shared.started.elapsed().as_secs()).unwrap_or(u32::MAX);
         let answer = shared.with_table(*from.ip(), |ctx| upnp::natpmp(packet, ctx, epoch));
         if let Some(answer) = answer {
             let _ = socket.send_to(&answer, from).await;
         }
+    }
+}
+
+// ----- The senders of NAT-PMP requests ----------------------------------------
+
+/// How long a frame of the tap waits for its request at the socket (one
+/// that never comes there, dropped on the way, goes then).
+const FRAME_KEEP: Duration = Duration::from_secs(5);
+/// The frames of the tap kept at most (the oldest go first).
+const FRAMES_MAX: usize = 256;
+/// The frames of the tap read at most at once (a flood holds the gateway up
+/// no longer).
+const FRAMES_READ: usize = 4 * FRAMES_MAX;
+/// How often the debug log tells of requests that did not come from the
+/// device of their sender address.
+const REFUSED_EVERY: Duration = Duration::from_secs(60);
+
+/// A NAT-PMP request as the tap saw it, in its Ethernet frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frame {
+    /// Its sender address and port, as the request gives them.
+    from: SocketAddrV4,
+    /// The MAC address it came from.
+    mac: [u8; 6],
+    /// Its UDP payload, as far as the tap took it.
+    payload: Vec<u8>,
+    /// The length of the whole payload.
+    len: usize,
+}
+
+impl Frame {
+    /// The UDP datagram in `frame` (Ethernet, IPv4); `None` for anything
+    /// else. The bytes after the datagram (the padding of a short frame)
+    /// are not its own.
+    fn parse(frame: &[u8]) -> Option<Self> {
+        if frame.get(12..14)? != [0x08, 0x00] {
+            return None;
+        }
+        let ip = frame.get(14..)?;
+        let header = usize::from(ip.first()? & 0x0f) * 4;
+        if ip.first()? >> 4 != 4 || header < 20 || ip.get(9) != Some(&17) {
+            return None;
+        }
+        let source = Ipv4Addr::from(<[u8; 4]>::try_from(ip.get(12..16)?).ok()?);
+        let udp = ip.get(header..)?;
+        let port = u16::from_be_bytes([*udp.first()?, *udp.get(1)?]);
+        let len = usize::from(u16::from_be_bytes([*udp.get(4)?, *udp.get(5)?])).checked_sub(8)?;
+        let payload = udp.get(8..)?;
+        Some(Self {
+            from: SocketAddrV4::new(source, port),
+            mac: frame.get(6..12)?.try_into().ok()?,
+            payload: payload.get(..len).unwrap_or(payload).to_vec(),
+            len,
+        })
+    }
+
+    /// Whether this is the frame of `packet` from `from`.
+    fn carries(&self, from: SocketAddrV4, packet: &[u8]) -> bool {
+        self.from == from && self.len == packet.len() && packet.starts_with(&self.payload)
+    }
+}
+
+/// Who sent a NAT-PMP request that may change the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sender {
+    /// The device of its sender address: it came from the MAC address the
+    /// box knows for that address.
+    Device,
+    /// Another device, of this MAC address: not the one of the address.
+    Other([u8; 6]),
+    /// Not known: the box knows no MAC address for the sender address yet,
+    /// or the tap did not see the request.
+    Unknown,
+}
+
+/// The NAT-PMP requests the tap saw, until the socket gets them: the tap
+/// gets a frame before the IP stack does, so a request at the socket finds
+/// its frame here.
+#[derive(Debug, Default)]
+struct Frames {
+    list: VecDeque<(Instant, Frame)>,
+}
+
+impl Frames {
+    /// Notes a frame the tap saw (read at `now`).
+    fn push(&mut self, now: Instant, frame: Frame) {
+        while self.list.len() >= FRAMES_MAX
+            || self
+                .list
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) > FRAME_KEEP)
+        {
+            self.list.pop_front();
+        }
+        self.list.push_back((now, frame));
+    }
+
+    /// Reads the frames the tap has, without waiting: those of requests
+    /// that may change the table are kept.
+    fn read(&mut self, tap: &Tap, now: Instant) {
+        let mut buf = [0u8; rawframe::NATPMP_SNAP];
+        for _ in 0..FRAMES_READ {
+            let Some(n) = tap.try_recv(&mut buf) else {
+                break;
+            };
+            if let Some(frame) = buf.get(..n).and_then(Frame::parse)
+                && upnp::natpmp_changes(&frame.payload)
+            {
+                self.push(now, frame);
+            }
+        }
+    }
+
+    /// Who sent `packet` from `from`, where `known` is the MAC address the
+    /// box knows for the address: a frame of it from that MAC address, else
+    /// one from another one. The frame taken goes. (A frame that carries
+    /// the same request from the device itself makes another one count
+    /// too: it asks for nothing the device did not ask for.)
+    fn sender(&mut self, from: SocketAddrV4, packet: &[u8], known: Option<[u8; 6]>) -> Sender {
+        let its = |f: &Frame| f.carries(from, packet);
+        let Some(i) = (self.list.iter())
+            .position(|(_, f)| its(f) && Some(f.mac) == known)
+            .or_else(|| self.list.iter().position(|(_, f)| its(f)))
+        else {
+            return Sender::Unknown;
+        };
+        let Some((_, frame)) = self.list.remove(i) else {
+            return Sender::Unknown;
+        };
+        match known {
+            Some(mac) if mac == frame.mac => Sender::Device,
+            Some(_) => Sender::Other(frame.mac),
+            None => Sender::Unknown,
+        }
+    }
+}
+
+/// The MAC address the box knows for `address` at the router end `index`:
+/// that of its device with ports (the device check keeps it), else the one
+/// of its ARP entry there. Without one the kernel asks the address by ARP
+/// (its answer is there when the client asks again).
+async fn known_mac(
+    state: &Mutex<State>,
+    net: Option<&Netlink>,
+    index: u32,
+    address: Ipv4Addr,
+) -> Option<[u8; 6]> {
+    let device = lock(state).devices.get(&address).and_then(|d| d.mac);
+    if device.is_some() {
+        return device;
+    }
+    let net = net?;
+    match net.get_neigh(index, address).await {
+        Ok(entry) => {
+            let mac = entry.and_then(|e| e.lladdr);
+            if mac.is_none()
+                && let Err(e) = net.probe_neigh(index, address).await
+            {
+                debug!("NAT-PMP: cannot ask {address} by ARP: {e}");
+            }
+            mac
+        }
+        Err(e) => {
+            debug!("NAT-PMP: {e}");
+            None
+        }
+    }
+}
+
+/// The requests that did not come from the device of their sender address,
+/// for the debug log: a line a minute at most (no device of the VLAN fills
+/// the log).
+#[derive(Debug, Default)]
+struct Refused {
+    /// When the last line was written.
+    last: Option<Instant>,
+    /// Those since, not told.
+    since: u64,
+}
+
+impl Refused {
+    /// Notes one at `now`: where a line is due, how many were not told
+    /// before it.
+    fn note(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t) < REFUSED_EVERY)
+        {
+            self.since += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.since))
     }
 }
 
@@ -1745,6 +1986,195 @@ mod tests {
             natpmp: false,
             restore: None,
         }
+    }
+
+    const DEVICE_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x44, 0x03];
+    const OTHER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x44, 0x66];
+
+    /// A NAT-PMP mapping request (UDP `internal`, an hour; 0: delete).
+    fn mapping(internal: u16, lifetime: u32) -> Vec<u8> {
+        let mut req = vec![0, 1, 0, 0];
+        req.extend_from_slice(&internal.to_be_bytes());
+        req.extend_from_slice(&internal.to_be_bytes());
+        req.extend_from_slice(&lifetime.to_be_bytes());
+        req
+    }
+
+    /// The Ethernet frame of `payload` from `mac` and `from` to the
+    /// gateway, with `options` words of IP options, padded to the shortest
+    /// frame of Ethernet.
+    fn frame(mac: [u8; 6], from: SocketAddrV4, payload: &[u8], options: usize) -> Vec<u8> {
+        let mut out = vec![0x02, 0x77, 0x6c, 0, 0, 0x2c];
+        out.extend_from_slice(&mac);
+        out.extend_from_slice(&[0x08, 0x00]);
+        let header = 20 + 4 * options;
+        let total = u16::try_from(header + 8 + payload.len()).unwrap();
+        out.push(0x40 | u8::try_from(header / 4).unwrap());
+        out.push(0);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
+        out.extend_from_slice(&from.ip().octets());
+        out.extend_from_slice(&[10, 44, 0, 1]);
+        out.extend(std::iter::repeat_n(1u8, 4 * options));
+        out.extend_from_slice(&from.port().to_be_bytes());
+        out.extend_from_slice(&upnp::NATPMP_PORT.to_be_bytes());
+        let udp = u16::try_from(8 + payload.len()).unwrap();
+        out.extend_from_slice(&udp.to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(payload);
+        out.resize(out.len().max(60), 0);
+        out
+    }
+
+    fn from(port: u16) -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::new(10, 44, 0, 3), port)
+    }
+
+    #[test]
+    fn the_frame_of_a_request_names_its_sender() {
+        let req = mapping(8081, 3600);
+        for options in [0, 2] {
+            let parsed = Frame::parse(&frame(DEVICE_MAC, from(40000), &req, options)).unwrap();
+            assert_eq!(
+                parsed,
+                Frame {
+                    from: from(40000),
+                    mac: DEVICE_MAC,
+                    payload: req.clone(),
+                    len: 12,
+                }
+            );
+            // The padding is no part of it.
+            assert!(parsed.carries(from(40000), &req));
+            assert!(!parsed.carries(from(40001), &req));
+            assert!(!parsed.carries(from(40000), &mapping(8081, 0)));
+            assert!(!parsed.carries(from(40000), &[req.clone(), vec![0]].concat()));
+        }
+        // Only as far as the tap took it: the rest counts by its length.
+        let long = [req.clone(), vec![7; 300]].concat();
+        let taken = &frame(DEVICE_MAC, from(40000), &long, 0)[..rawframe::NATPMP_SNAP];
+        let parsed = Frame::parse(taken).unwrap();
+        assert_eq!(parsed.len, 312);
+        assert!(parsed.carries(from(40000), &long));
+        // Not IPv4 and UDP, or cut off in a header: nothing.
+        let good = frame(DEVICE_MAC, from(40000), &req, 0);
+        let mut tcp = good.clone();
+        tcp[23] = 6;
+        let mut ipv6 = good.clone();
+        ipv6[12..14].copy_from_slice(&[0x86, 0xdd]);
+        let mut short_header = good.clone();
+        short_header[14] = 0x44;
+        for bad in [&tcp[..], &ipv6, &short_header, &good[..40], &[]] {
+            assert_eq!(Frame::parse(bad), None);
+        }
+    }
+
+    #[test]
+    fn a_request_counts_only_from_the_mac_address_of_its_sender() {
+        let now = Instant::now();
+        let map = mapping(8081, 3600);
+        let seen = |list: &[(&[u8; 6], u16, &[u8])]| {
+            let mut frames = Frames::default();
+            for (mac, port, payload) in list {
+                frames.push(
+                    now,
+                    Frame::parse(&frame(**mac, from(*port), payload, 0)).unwrap(),
+                );
+            }
+            frames
+        };
+        // The device's own: once.
+        let mut frames = seen(&[(&DEVICE_MAC, 40000, &map)]);
+        assert_eq!(
+            frames.sender(from(40000), &map, Some(DEVICE_MAC)),
+            Sender::Device
+        );
+        assert_eq!(
+            frames.sender(from(40000), &map, Some(DEVICE_MAC)),
+            Sender::Unknown
+        );
+        // Another device with its address.
+        let mut frames = seen(&[(&OTHER_MAC, 40000, &map)]);
+        assert_eq!(
+            frames.sender(from(40000), &map, Some(DEVICE_MAC)),
+            Sender::Other(OTHER_MAC)
+        );
+        // No MAC address known for the address (asked by ARP), or no frame
+        // seen: not for now.
+        let mut frames = seen(&[(&DEVICE_MAC, 40000, &map)]);
+        assert_eq!(frames.sender(from(40000), &map, None), Sender::Unknown);
+        assert!(frames.list.is_empty());
+        assert_eq!(
+            Frames::default().sender(from(40000), &map, Some(DEVICE_MAC)),
+            Sender::Unknown
+        );
+        // Another device asks for something else with the address and port
+        // of the device while a request of the device waits: not the
+        // device's.
+        let delete = mapping(0, 0);
+        let mut frames = seen(&[(&DEVICE_MAC, 40000, &map), (&OTHER_MAC, 40000, &delete)]);
+        assert_eq!(
+            frames.sender(from(40000), &delete, Some(DEVICE_MAC)),
+            Sender::Other(OTHER_MAC)
+        );
+        assert_eq!(
+            frames.sender(from(40000), &map, Some(DEVICE_MAC)),
+            Sender::Device
+        );
+        // The same request from both, the other one's first: the device's
+        // counts whichever comes first, the other does not.
+        let mut frames = seen(&[(&OTHER_MAC, 40000, &map), (&DEVICE_MAC, 40000, &map)]);
+        assert_eq!(
+            frames.sender(from(40000), &map, Some(DEVICE_MAC)),
+            Sender::Device
+        );
+        assert_eq!(
+            frames.sender(from(40000), &map, Some(DEVICE_MAC)),
+            Sender::Other(OTHER_MAC)
+        );
+    }
+
+    #[test]
+    fn the_frames_of_the_tap_wait_a_while() {
+        let now = Instant::now();
+        let map = mapping(8081, 3600);
+        let at = |port| Frame::parse(&frame(DEVICE_MAC, from(port), &map, 0)).unwrap();
+        let mut frames = Frames::default();
+        frames.push(now, at(40000));
+        frames.push(now + FRAME_KEEP + Duration::from_secs(1), at(40001));
+        assert_eq!(
+            frames.sender(from(40000), &map, Some(DEVICE_MAC)),
+            Sender::Unknown
+        );
+        assert_eq!(
+            frames.sender(from(40001), &map, Some(DEVICE_MAC)),
+            Sender::Device
+        );
+        // The oldest go where there are too many.
+        for port in 0..=u16::try_from(FRAMES_MAX).unwrap() {
+            frames.push(now, at(port));
+        }
+        assert_eq!(frames.list.len(), FRAMES_MAX);
+        assert_eq!(
+            frames.sender(from(0), &map, Some(DEVICE_MAC)),
+            Sender::Unknown
+        );
+        assert_eq!(
+            frames.sender(from(1), &map, Some(DEVICE_MAC)),
+            Sender::Device
+        );
+    }
+
+    #[test]
+    fn refused_requests_take_a_line_a_minute() {
+        let now = Instant::now();
+        let mut refused = Refused::default();
+        assert_eq!(refused.note(now), Some(0));
+        for s in 1..=3 {
+            assert_eq!(refused.note(now + Duration::from_secs(s)), None);
+        }
+        assert_eq!(refused.note(now + REFUSED_EVERY), Some(3));
+        assert_eq!(refused.note(now + REFUSED_EVERY), None);
     }
 
     #[test]

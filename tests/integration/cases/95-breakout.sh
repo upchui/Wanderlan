@@ -213,13 +213,77 @@ check "NAT-PMP: c-site3 opens UDP 8081" \
 wait_for 30 "site3 forwards UDP 8081 to c-site3" \
   x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'udp dport 8081 dnat ip to 10.44.0.3:8081'"
 # A restart of the daemon (also every update) takes the ports up again
-# (upnp.json). From now on a device is gone after 20 s instead of 10 min.
+# (upnp.json). From now on a device is gone after 20 s instead of 10 min,
+# and the gateway writes its debug log.
 mark=$(daemon_log_lines site3)
-x site3 "WANDERLAND_UPNP_GONE_SECS=20 wl-daemon restart"
+x site3 "RUST_LOG=info,wanderland::upnp=debug WANDERLAND_UPNP_GONE_SECS=20 wl-daemon restart"
 wait_for 60 "after a restart site3 forwards UDP 8081 to c-site3 again" \
   x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'udp dport 8081 dnat ip to 10.44.0.3:8081'"
 wait_for 30 "c-site3 answers ARP: wanderlan upnp names its MAC address" \
   x site3 "wanderlan upnp | grep -Eq 'device 10.44.0.3 \([0-9a-f:]{17}\): there'"
+# NAT-PMP is UDP: the sender address of a request is only a claim. One that
+# maps or deletes counts only from the MAC address the box knows for that
+# address (of a device with ports, which the device check keeps, else its
+# ARP entry at the router end). Requests made by hand (wl-natpmp: a frame
+# of its own out of trunk0.44 of c-site3) map from the MAC address of
+# c-site3; those from another one (a device of their own) with an address
+# of c-site3 change nothing. Those go first: once the box took the true one
+# after them, it went through them.
+gwmac=$(x c-site2 "cat /sys/class/net/trunk0.44/address")
+mymac=$(x c-site3 "cat /sys/class/net/trunk0.44/address")
+other=02:00:00:00:44:66
+natpmp_by() { # natpmp_by <MAC> <address> <internal> <external> <lifetime>: UDP, by hand
+  x c-site3 "wl-natpmp trunk0.44 $1 $gwmac $2 10.44.0.1 $3 $4 $5"
+}
+forwards() { # forwards <port> <address>: site3 forwards UDP <port> of its uplink there
+  x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'udp dport $1 dnat ip to $2:$1'"
+}
+no_port() { # no_port <port>: neither a rule nor the gateway has it
+  x site3 "! nft list table inet wanderlan-upnp | grep -Eq 'dport $1([^0-9]|\$)' && ! wanderlan upnp | grep -q 'UDP $1 '"
+}
+nmark=$(daemon_log_lines site3)
+# 10.44.0.3 has UDP 8081, the box knows its MAC address (the device check).
+natpmp_by "$other" 10.44.0.3 0 0 0
+natpmp_by "$other" 10.44.0.3 8084 8084 3600
+natpmp_by "$mymac" 10.44.0.3 8083 8083 3600
+wait_for 30 "a request by hand from the MAC address of c-site3 maps UDP 8083 to it" \
+  forwards 8083 10.44.0.3
+check "those of another device with its address before deleted nothing and mapped nothing (UDP 8081 stays, no 8084)" \
+  eval 'forwards 8081 10.44.0.3 && no_port 8084'
+said=$(daemon_log_plain site3 "$nmark" | grep -c "came from $other" || true)
+check "site3 says so in its debug log, once a minute: one line (${said:-?})" test "$said" = 1
+# 10.44.0.36 of c-site3 has no port: its ARP entry at the router end (made
+# by its traffic) tells.
+x c-site3 "ip addr add 10.44.0.36/24 dev trunk0.44"
+x c-site3 "ping -c 1 -W 2 -I 10.44.0.36 203.0.113.1" >/dev/null 2>&1 || true
+wait_for 10 "site3 has the MAC address of c-site3 for 10.44.0.36 at the router end" \
+  x site3 "ip neigh show 10.44.0.36 dev wlbo44 | grep -q $mymac"
+natpmp_by "$other" 10.44.0.36 8085 8085 3600
+natpmp_by "$mymac" 10.44.0.36 8086 8086 3600
+wait_for 30 "a request by hand from the MAC address of c-site3 maps UDP 8086 to 10.44.0.36" \
+  forwards 8086 10.44.0.36
+check "one of another device with that address before got nothing (UDP 8085)" no_port 8085
+# 10.44.0.37 is new to the box: a request makes it ask by ARP, and the next
+# (a client asks again after 250 ms) maps.
+x c-site3 "ip addr add 10.44.0.37/24 dev trunk0.44"
+natpmp_by "$mymac" 10.44.0.37 8087 8087 3600
+wait_for 10 "site3 asked 10.44.0.37 by ARP, c-site3 answered" \
+  x site3 "ip neigh show 10.44.0.37 dev wlbo44 | grep -q $mymac"
+natpmp_by "$mymac" 10.44.0.37 8087 8087 3600
+wait_for 30 "the same request again maps UDP 8087 to 10.44.0.37" forwards 8087 10.44.0.37
+# natpmpc from an address the box has not seen yet (10.44.0.38): it asks
+# for the address outside first, as many clients do.
+x c-site3 "ip addr add 10.44.0.38/24 dev trunk0.44 && ip route add 10.44.0.1/32 dev trunk0.44 src 10.44.0.38"
+check "NAT-PMP: natpmpc from 10.44.0.38, new to site3, opens UDP 8088 at its first run" \
+  x c-site3 "natpmpc -g 10.44.0.1 -a 8088 8088 udp 3600 2>&1 | grep -qi 'Mapped public port 8088'"
+wait_for 30 "site3 forwards UDP 8088 to 10.44.0.38" forwards 8088 10.44.0.38
+# They go again (from the MAC address of c-site3: deleting counts too).
+natpmp_by "$mymac" 10.44.0.3 8083 0 0
+for a in 36 37 38; do natpmp_by "$mymac" "10.44.0.$a" 0 0 0; done
+wait_for 30 "the ports opened by hand are closed again, UDP 8081 stays" \
+  eval 'forwards 8081 10.44.0.3 && no_port 8083 && no_port 8086 && no_port 8087 && no_port 8088'
+x c-site3 "ip route del 10.44.0.1/32 dev trunk0.44 src 10.44.0.38
+           for a in 36 37 38; do ip addr del 10.44.0.\$a/24 dev trunk0.44; done"
 check "wanderlan upnp close 44 udp 8081" \
   x site3 "wanderlan upnp close 44 udp 8081 | grep -q 'Closed UDP 8081'"
 wait_for 30 "closed by hand: the forwarding of UDP 8081 is gone" \

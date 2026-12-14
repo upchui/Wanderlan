@@ -2,6 +2,11 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.19] - 2026-12-14
+
+- NAT-PMP of a breakout opens, renews and closes ports only for the device
+  that sent the request (the box knows it by its MAC address).
+
 ## [1.3.18] - 2026-12-14
 
 - A server keeps its own name of the network however many servers it has.
