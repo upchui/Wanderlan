@@ -1434,12 +1434,13 @@ mod tests {
     /// frame that is no TCP by its first bytes passes no gate of the
     /// pacer, [`crate::sys::pace::not_tcp`], 770 more; since a lane's mark
     /// changes the UDP checksum once for both its fields,
-    /// [`crate::sys::lanes`], 448 more and one call of the kernel fewer.)
+    /// [`crate::sys::lanes`], 448 more and one call of the kernel fewer;
+    /// since a pure ACK reads no pin, 10 more.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x1d51_60b3, 498, 668_427));
+        assert_eq!(relay_off_digest(), (0x0e40_31ed, 498, 668_437));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -1573,7 +1574,8 @@ mod tests {
     /// the window of their receiver, [`crate::sys::pacer::ST_MPTCP`]; the
     /// outgoing ones with lanes since they read a connection's lane from
     /// the steering's pin at every frame; all since a frame that is no TCP
-    /// by its first bytes passes no gate, [`crate::sys::pace::not_tcp`].)
+    /// by its first bytes passes no gate, [`crate::sys::pace::not_tcp`];
+    /// the outgoing ones with lanes since a pure ACK reads no pin.)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
@@ -1588,13 +1590,13 @@ mod tests {
                 0xe2cc_46e4,
                 0x88a8_8eeb,
                 0x53e7_0ea9,
-                0x68f7_c69b,
+                0x953f_7ff9,
                 0x693d_01ab,
-                0x2796_635a,
+                0x7f87_8fa7,
                 0x453f_6791,
-                0xd064_a864,
+                0x2942_339d,
                 0x12e1_ccc8,
-                0x4ff2_0bae,
+                0xf056_4c7f,
             ]
         );
     }

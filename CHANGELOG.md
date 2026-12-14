@@ -25,6 +25,8 @@ Less CPU per packet.
   calls (a tunnel with four lanes 6 a tick instead of some 27) and waits
   for the programs only after it wrote: less CPU on boxes with many
   tunnels.
+- The pacer of a tunnel with lanes takes a pure ACK (no data) without
+  the hash of its flow and the lookup of its lane.
 - A lane client marks each of its WireGuard packets with one change of the
   UDP checksum instead of two.
 - The lane relay keeps four warm connections to each peer instead of two

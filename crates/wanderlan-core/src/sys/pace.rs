@@ -421,7 +421,7 @@ pub(super) fn lane_point(a: &mut Asm, lanes: PacerLanes) {
 
 /// With lanes, the egress block at a connection (r8): its lane from the pin
 /// of the steering (the flow hash, as the steering at `wlg<t>` reads it),
-/// read on every frame: the steering pins a flow anew, maybe on another
+/// read on every frame with data: the steering pins a flow anew, maybe on another
 /// lane, where its lane is no longer live, where the LRU dropped its pin,
 /// and where its hash changed (Linux gives a socket of the box's own a new
 /// one after a retransmission timeout, `net.core.txrehash`). Where the pin
@@ -429,9 +429,19 @@ pub(super) fn lane_point(a: &mut Asm, lanes: PacerLanes) {
 /// to the new; no pin (the steering pins the flow as this frame passes
 /// it): as it was. Then [`lane_point`]. Per frame one helper (the hash,
 /// which the frame keeps: [`super::flowhash`] after the pacer takes it as
-/// it is) and one lookup, as the steering pays them. r0 to r5 and r9 used.
+/// it is) and one lookup, as the steering pays them. A pure ACK or window
+/// update (no payload, no FIN: nothing for [`data`]) reads no pin: it
+/// keeps its connection's lane, which its next data moves (what it has in
+/// flight stays on the lane it was sent on until then); the hash of its
+/// flow [`super::flowhash`] (or [`super::nat`]) asks for after the pacer.
+/// r0 to r5 and r9 used.
 fn lane_of(a: &mut Asm, lanes: PacerLanes) {
     let point = a.label();
+    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.alui(AND, R2, FIN);
+    a.ldx(Size::DW, R3, R10, S_PAY);
+    a.alu(OR, R2, R3);
+    a.jmpi(JEQ, R2, 0, point);
     a.mov(R1, R6);
     a.call(GET_HASH_RECALC);
     let hashed = a.label();
@@ -2800,8 +2810,12 @@ mod tests {
                 let nxt = rig.data(f, nxt, 1, MSS);
                 assert_eq!(rig.conn(f).lane, 2, "as it was");
                 assert_eq!(lane(1).inflight, i64::from(5 * MSS));
-                // Pinned anew on lane 0.
+                // Pinned anew on lane 0: a pure ACK reads no pin, the
+                // next data moves it.
                 pin_to(&pins, lanes, f, 0);
+                rig.data(f, nxt, 1, 0);
+                assert_eq!(rig.conn(f).lane, 2, "a pure ACK: as it was");
+                assert_eq!(lane(1).inflight, i64::from(5 * MSS));
                 rig.data(f, nxt, 1, MSS);
                 assert_eq!(rig.conn(f).lane, 1);
                 assert_eq!(lane(1).inflight, 0);
@@ -4743,9 +4757,9 @@ mod tests {
                 other_in,
                 off,
             ]
-                .iter()
-                .map(u32::to_string)
-                .collect();
+            .iter()
+            .map(u32::to_string)
+            .collect();
             out.push(format!("{floor} / {floor_repeated}"));
             Some(out)
         }
