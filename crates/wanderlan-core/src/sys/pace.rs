@@ -2494,7 +2494,7 @@ mod tests {
         /// The program of `spec` with the maps `maps`, each frame first
         /// tagged with VLAN `vid` in its metadata (as the bridge leaves it;
         /// a test run's frame has none).
-        fn program(spec: &HookSpec, maps: &KernelMaps, vid: Option<u16>) -> Vec<Insn> {
+        pub(super) fn program(spec: &HookSpec, maps: &KernelMaps, vid: Option<u16>) -> Vec<Insn> {
             let mut insns = Vec::new();
             if let Some(vid) = vid {
                 let mut a = Asm::default();
@@ -4764,6 +4764,87 @@ mod tests {
             Some(out)
         }
 
+        /// The barriers against a speculative store bypass (Spectre v4) the
+        /// verifier put into the program `prog`: the instructions
+        /// `BPF_ST | BPF_NOSPEC` of its translated code (an LFENCE each in
+        /// the JIT of x86, nothing on arm64). Without `CAP_PERFMON` it puts
+        /// one after each store onto the stack that spills a pointer or
+        /// writes a slot that is not yet plain data (one never written, one
+        /// that holds a spilled register: with `CAP_BPF` a store of 8 bytes
+        /// of a bounded value spills it); a store into a value of a map
+        /// gets none.
+        pub(in crate::sys) fn barriers(prog: &OwnedFd) -> usize {
+            use crate::sys::bpf::{ATTR_SIZE, put32, put64, sys_bpf};
+            use std::os::fd::AsRawFd as _;
+            const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+            // `struct bpf_prog_info` up to `xlated_prog_insns`.
+            let get = |info: &mut [u8; 40]| {
+                let mut attr = [0u8; ATTR_SIZE];
+                put32(&mut attr, 0, u32::try_from(prog.as_raw_fd()).unwrap());
+                put32(&mut attr, 4, 40);
+                put64(&mut attr, 8, info.as_mut_ptr() as u64);
+                sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr).unwrap();
+            };
+            let mut info = [0u8; 40];
+            get(&mut info);
+            let len = u32::from_ne_bytes(info[20..24].try_into().unwrap());
+            let mut code = vec![0u8; usize::try_from(len).unwrap()];
+            let mut info = [0u8; 40];
+            info[20..24].copy_from_slice(&len.to_ne_bytes());
+            info[32..40].copy_from_slice(&(code.as_mut_ptr() as u64).to_ne_bytes());
+            get(&mut info);
+            code.chunks(8).filter(|i| i[0] == ST | 0xc0).count()
+        }
+
+        /// The barriers of each block of the pacer ([`barriers`]), each
+        /// alone in its program: without lanes and with 4, in both
+        /// variants, with the capabilities of the service and with
+        /// `CAP_PERFMON` (`refused` where the kernel takes the variant only
+        /// with it).
+        fn barrier_rows() -> Vec<String> {
+            use crate::sys::lanes::{PIN_KEY_SIZE, PIN_VALUE_SIZE, PINS_MAP};
+            use std::os::fd::AsRawFd as _;
+            let maps = restricted(crate::sys::pacer::KernelMaps::create).unwrap();
+            let pins = restricted(|| {
+                crate::sys::bpf::Map::lru_hash(PINS_MAP, PIN_KEY_SIZE, PIN_VALUE_SIZE, 64)
+            })
+            .unwrap();
+            let lanes = crate::sys::hook::PacerLanes {
+                base: 77,
+                peer: std::net::Ipv4Addr::new(192, 0, 2, 2),
+                n: 4,
+            };
+            let mut rows = Vec::new();
+            for (what, direction, with) in [
+                ("data (out)", Direction::Egress, None),
+                ("ACKs (in)", Direction::Ingress, None),
+                ("data (out), 4 lanes", Direction::Egress, Some(lanes)),
+                ("ACKs (in), 4 lanes", Direction::Ingress, Some(lanes)),
+            ] {
+                let mut cells = Vec::new();
+                for perfmon in [false, true] {
+                    for access in Access::ALL {
+                        let spec = HookSpec {
+                            access,
+                            pacer_lanes: with,
+                            ..HookSpec::measuring(direction)
+                        };
+                        let mut insns = super::in_kernel::program(&spec, &maps, None);
+                        set_maps(&mut insns, &[(MAP_LANES, pins.fd().as_raw_fd())]);
+                        let load = || crate::sys::bpf::load(&insns, "test_pacer");
+                        let prog = if perfmon {
+                            restricted_perfmon(load)
+                        } else {
+                            restricted(load)
+                        };
+                        cells.push(prog.map_or("refused".into(), |p| barriers(&p).to_string()));
+                    }
+                }
+                rows.push(format!("| {what} | {} |", cells.join(" | ")));
+            }
+            rows
+        }
+
         /// ns per run of each frame through both blocks, in both variants,
         /// with the capabilities of the service and with `CAP_PERFMON` as
         /// well (the verifier hardens a program against Spectre without
@@ -4806,6 +4887,15 @@ mod tests {
             );
             println!();
             println!("{head}\n{line}\n{}", rows.join("\n"));
+            println!();
+            println!(
+                "The barriers against a speculative store bypass in each block of the pacer \
+                 (`BPF_ST | BPF_NOSPEC` in the translated program, an LFENCE each on x86; in \
+                 the code, not per frame):"
+            );
+            println!();
+            println!("{}", head.replace("| Frame |", "| Block |"));
+            println!("{line}\n{}", barrier_rows().join("\n"));
             println!("--- bpf-cost end ---");
         }
 
