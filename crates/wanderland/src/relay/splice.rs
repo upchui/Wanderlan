@@ -5,8 +5,17 @@
 //!
 //! - A few threads ([`Engine::start`]), each with its epoll; a split stays
 //!   on one. Its two sockets (non-blocking) are registered edge-triggered
-//!   for reading, writing and the end; every event of a split runs both of
-//!   its ways until neither moves.
+//!   for reading, writing, urgent data and the end. A split keeps what the
+//!   events said of each socket ([`Ready`]) and runs only the ways that
+//!   can move, once per batch of events however many of them are its own,
+//!   until neither moves: a source is read while it is readable, a
+//!   destination written while it is writable. A source is no longer
+//!   readable once a splice from it found nothing with its pipe empty
+//!   (with bytes in the pipe it may only be full), a destination no longer
+//!   writable once it took less than the pipe held (its buffer is full;
+//!   the kernel then says when it has room). Once a second every split
+//!   runs as if both its sockets had fired (a lost wakeup stalls nothing
+//!   for long).
 //! - One pipe per way (its size [`super::Settings::pipe`]; what it holds is
 //!   counted, not asked): `splice(src → pipe)` while the pipe has room,
 //!   `splice(pipe → dst)` while it holds bytes.
@@ -17,7 +26,9 @@
 //!   0} from the start: resets), the leg disconnected first (the MPTCP
 //!   fast close on every kernel, [`super::sock::abort`]).
 //! - Urgent data (a device's TCP urgent pointer) cannot pass a splice: its
-//!   mark stops the way for good; the split is reset (`EOPNOTSUPP`).
+//!   mark stops the way for good; the split is reset (`EOPNOTSUPP`). Where
+//!   the mark is is asked (`SIOCATMARK`) only after the socket signalled
+//!   urgent data (`EPOLLPRI`).
 //! - The pipes of all splits hold [`PIPE_BUDGET`] at most (the pipe pages
 //!   count for the user root as a whole): beyond, a split gets pipes of
 //!   the kernel's default size.
@@ -277,31 +288,42 @@ impl Way {
             .saturating_add(u64::try_from(open).unwrap_or(u64::MAX))
     }
 
-    /// Moves what it can from `src` to `dst`; an error with whether it was
-    /// `src`'s.
-    fn pump(&mut self, src: RawFd, dst: RawFd) -> Result<(), (bool, io::Error)> {
+    /// Moves what it can from `src` (readable: `readable`; it signalled
+    /// urgent data: `urgent`) to `dst` (writable: `writable`), and clears
+    /// what it finds no longer so; an error with whether it was `src`'s.
+    fn pump(
+        &mut self,
+        (src, readable): (RawFd, &mut bool),
+        (dst, writable): (RawFd, &mut bool),
+        urgent: bool,
+    ) -> Result<(), (bool, io::Error)> {
         let backlogged = self.backlog.is_some();
         loop {
             let mut moved = false;
-            if !self.eof && self.fill < self.cap {
+            if *readable && !self.eof && self.fill < self.cap {
                 match splice(src, self.w.as_raw_fd(), self.cap - self.fill) {
                     Ok(0) => self.eof = true,
                     Ok(n) => {
                         self.fill += n;
                         moved = true;
                     }
-                    // (Stopped at an urgent mark, the source never moves
-                    // again: the split cannot pass it.)
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        if self.lan && at_mark(src) {
+                        // (Stopped at an urgent mark, the source never
+                        // moves again: the split cannot pass it.)
+                        if self.lan && urgent && at_mark(src) {
                             return Err((true, io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+                        }
+                        // (With bytes in the pipe, it may be the pipe that
+                        // is full: its slots, not its bytes.)
+                        if self.fill == 0 {
+                            *readable = false;
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err((true, e)),
                 }
             }
-            if self.fill > 0 {
+            if *writable && self.fill > 0 {
                 match splice(self.r.as_raw_fd(), dst, self.fill) {
                     Ok(n) => {
                         self.fill = self.fill.saturating_sub(n);
@@ -310,8 +332,13 @@ impl Way {
                             self.backlog_bytes += n as u64;
                         }
                         moved |= n > 0;
+                        // (It took less than the pipe held: its buffer is
+                        // full, the kernel says when it has room.)
+                        if self.fill > 0 {
+                            *writable = false;
+                        }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => *writable = false,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err((false, e)),
                 }
@@ -349,12 +376,54 @@ struct Wait {
     until: Instant,
 }
 
+/// What the events said of a socket of a split (edge-triggered: an event
+/// sets, a call that finds nothing to do clears; see [`Way::pump`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ready {
+    /// It may have bytes (or its end, or an error) to read.
+    read: bool,
+    /// It may take bytes (or have an error).
+    write: bool,
+    /// An event of it had an error (`SO_ERROR` is asked at the next step).
+    error: bool,
+}
+
+impl Ready {
+    /// As if it had fired for everything.
+    const ALL: Self = Self {
+        read: true,
+        write: true,
+        error: false,
+    };
+
+    /// What the event `mask` adds.
+    fn mark(&mut self, mask: u32) {
+        let has = |bits: libc::c_int| mask & (bits as u32) != 0;
+        self.read |= has(libc::EPOLLIN
+            | libc::EPOLLPRI
+            | libc::EPOLLRDHUP
+            | libc::EPOLLHUP
+            | libc::EPOLLERR);
+        self.write |= has(libc::EPOLLOUT | libc::EPOLLHUP | libc::EPOLLERR);
+        self.error |= has(libc::EPOLLERR);
+    }
+}
+
 /// A split on a worker.
 struct Split {
     id: u64,
     epoch: u32,
     lan: OwnedFd,
     leg: OwnedFd,
+    /// What the events said of each.
+    lan_ready: Ready,
+    leg_ready: Ready,
+    /// The connection in the LAN signalled urgent data (`EPOLLPRI`): from
+    /// now on a splice that finds nothing asks whether it stands at the
+    /// mark.
+    urgent: bool,
+    /// It waits for its step in this batch of events.
+    queued: bool,
     /// LAN → leg.
     out: Way,
     /// Leg → LAN.
@@ -367,12 +436,31 @@ struct Split {
 }
 
 impl Split {
-    /// Moves what it can (`error`: an event of the LAN's socket, `Some(false)`,
-    /// or the leg's, `Some(true)`, had an error): how it ended, if it did.
-    /// What it moved is counted ([`Counts`]).
-    fn step(&mut self, error: Option<bool>) -> Option<How> {
+    /// What the event `mask` of the leg (`on_leg`) or of the connection in
+    /// the LAN says.
+    fn mark(&mut self, mask: u32, on_leg: bool) {
+        if on_leg {
+            self.leg_ready.mark(mask);
+        } else {
+            self.lan_ready.mark(mask);
+            self.urgent |= mask & (libc::EPOLLPRI as u32) != 0;
+        }
+    }
+
+    /// Both sockets as if they had fired for everything (its start, and
+    /// the worker's pass once a second).
+    fn arm(&mut self) {
+        self.lan_ready.read = true;
+        self.lan_ready.write = true;
+        self.leg_ready.read = true;
+        self.leg_ready.write = true;
+    }
+
+    /// Moves what it can: how it ended, if it did. What it moved is
+    /// counted ([`Counts`]).
+    fn step(&mut self) -> Option<How> {
         self.cap();
-        let how = self.moves(error);
+        let how = self.moves();
         self.count();
         how
     }
@@ -408,27 +496,36 @@ impl Split {
     }
 
     /// See [`Self::step`].
-    fn moves(&mut self, error: Option<bool>) -> Option<How> {
+    fn moves(&mut self) -> Option<How> {
         let (lan, leg) = (self.lan.as_raw_fd(), self.leg.as_raw_fd());
         // (A socket whose way in already ended would show its reset only
         // at the next write.)
-        if let Some(on_leg) = error {
-            let (fd, name) = if on_leg { (leg, LEG) } else { (lan, LAN) };
-            if let Some(e) = so_error(fd) {
+        for (ready, fd, name) in [
+            (&mut self.lan_ready, lan, LAN),
+            (&mut self.leg_ready, leg, LEG),
+        ] {
+            if std::mem::take(&mut ready.error)
+                && let Some(e) = so_error(fd)
+            {
                 return Some(How::Reset(name, e));
             }
         }
         let errno = |e: &io::Error| e.raw_os_error().unwrap_or(libc::EIO);
-        if let Err((src, e)) = self.out.pump(lan, leg) {
+        let out = self.out.pump(
+            (lan, &mut self.lan_ready.read),
+            (leg, &mut self.leg_ready.write),
+            self.urgent,
+        );
+        if let Err((src, e)) = out {
             return Some(How::Reset(if src { LAN } else { LEG }, errno(&e)));
         }
         if let Some(w) = &mut self.wait {
-            while w.got < REPLY_LEN {
+            while self.leg_ready.read && w.got < REPLY_LEN {
                 // Exactly the reply's bytes: what follows is payload.
                 match recv(leg, &mut w.buf[w.got..]) {
                     Ok(0) => return Some(How::NoReply("the leg ended before the reply")),
                     Ok(n) => w.got += n,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.leg_ready.read = false,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => return Some(How::Reset(LEG, errno(&e))),
                 }
@@ -442,7 +539,12 @@ impl Split {
             }
             self.wait = None;
         }
-        if let Err((src, e)) = self.back.pump(leg, lan) {
+        let back = self.back.pump(
+            (leg, &mut self.leg_ready.read),
+            (lan, &mut self.lan_ready.write),
+            false,
+        );
+        if let Err((src, e)) = back {
             return Some(How::Reset(if src { LEG } else { LAN }, errno(&e)));
         }
         (self.out.shut && self.back.shut).then_some(How::Closed)
@@ -479,6 +581,8 @@ impl Loop {
     fn run(&mut self, rx: &mpsc::Receiver<Msg>, wake: &OwnedFd) -> io::Result<()> {
         epoll_add(&self.ep, wake.as_raw_fd(), libc::EPOLLIN as u32, WAKE)?;
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; EVENTS];
+        // The splits with events in a batch (slot, epoch), each once.
+        let mut queue: Vec<(usize, u32)> = Vec::with_capacity(EVENTS);
         let mut checked = Instant::now();
         loop {
             let n = epoll_wait(&self.ep, &mut events, TICK_MS)?;
@@ -503,9 +607,22 @@ impl Loop {
                 }
                 let slot = ((token & 0xffff_ffff) >> 1) as usize;
                 let epoch = (token >> 32) as u32;
-                let error = (mask & (libc::EPOLLERR as u32) != 0).then_some(token & 1 == 1);
+                if let Some(Some(s)) = self.slots.get_mut(slot)
+                    && s.epoch == epoch
+                {
+                    s.mark(mask, token & 1 == 1);
+                    if !s.queued {
+                        s.queued = true;
+                        queue.push((slot, epoch));
+                    }
+                }
+            }
+            for (slot, epoch) in queue.drain(..) {
                 let how = match self.slots.get_mut(slot) {
-                    Some(Some(s)) if s.epoch == epoch => s.step(error),
+                    Some(Some(s)) if s.epoch == epoch => {
+                        s.queued = false;
+                        s.step()
+                    }
                     _ => continue,
                 };
                 if let Some(how) = how {
@@ -558,7 +675,9 @@ impl Loop {
         });
         // The token: the epoch, the slot, the socket (1: the leg).
         let token = u64::from(self.epoch) << 32 | (slot as u64) << 1;
-        let mask = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
+        let mask =
+            (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLPRI | libc::EPOLLRDHUP | libc::EPOLLET)
+                as u32;
         let registered = epoll_add(&self.ep, job.lan.as_raw_fd(), mask, token)
             .and_then(|()| epoll_add(&self.ep, job.leg.as_raw_fd(), mask, token | 1));
         let split = Split {
@@ -566,6 +685,11 @@ impl Loop {
             epoch: self.epoch,
             lan: job.lan,
             leg: job.leg,
+            // (What came before the registration: tried at once.)
+            lan_ready: Ready::ALL,
+            leg_ready: Ready::ALL,
+            urgent: false,
+            queued: false,
             out,
             back,
             wait: job.reply_of.map(|id| Wait {
@@ -586,7 +710,7 @@ impl Loop {
             return;
         }
         // (What came before the registration.)
-        let how = self.slots[slot].as_mut().and_then(|s| s.step(None));
+        let how = self.slots[slot].as_mut().and_then(Split::step);
         if let Some(how) = how {
             self.finish(slot, how);
         }
@@ -618,27 +742,26 @@ impl Loop {
         (self.ended)(end);
     }
 
-    /// The splits whose reply did not come in time; the caps and counts of
-    /// the others (also of those without events).
+    /// The splits whose reply did not come in time; every other runs as if
+    /// both its sockets had fired (a wakeup the kernel lost, or a readiness
+    /// cleared wrongly, stalls a way for a second at most), with its cap
+    /// and counts (also of those without events).
     fn deadlines(&mut self) {
-        for s in self.slots.iter_mut().flatten() {
-            s.cap();
-            s.count();
-        }
         let now = Instant::now();
-        let late: Vec<usize> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                s.as_ref()
-                    .and_then(|s| s.wait.as_ref())
-                    .is_some_and(|w| w.until <= now)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for slot in late {
-            self.finish(slot, How::NoReply("no reply in time"));
+        let mut ended = Vec::new();
+        for (slot, s) in self.slots.iter_mut().enumerate() {
+            let Some(s) = s else { continue };
+            if s.wait.as_ref().is_some_and(|w| w.until <= now) {
+                ended.push((slot, How::NoReply("no reply in time")));
+                continue;
+            }
+            s.arm();
+            if let Some(how) = s.step() {
+                ended.push((slot, how));
+            }
+        }
+        for (slot, how) in ended {
+            self.finish(slot, how);
         }
     }
 
@@ -1106,6 +1229,114 @@ mod tests {
         // all but what the leg and the server's socket held before.)
         let after = counts.backlog_bytes.load(Ordering::Relaxed);
         assert!(after > before + (8 << 20), "{before} → {after}");
+        e.stop();
+    }
+
+    /// A split that idles between small messages (its sockets' readiness
+    /// cleared) wakes for each, both ways and both at once, well within
+    /// the worker's pass once a second (which would hide a lost wakeup).
+    #[test]
+    fn an_idle_split_wakes_for_every_message() {
+        let (e, _ended) = engine();
+        let (mut device, mut server) = split(&e, 10, None);
+        let limit = Some(Duration::from_millis(500));
+        device.set_read_timeout(limit).unwrap();
+        server.set_read_timeout(limit).unwrap();
+        let mut b = [0u8; 3];
+        for i in 0..12u8 {
+            std::thread::sleep(Duration::from_millis(20));
+            match i % 3 {
+                0 => {
+                    device.write_all(&[i, 1, 2]).unwrap();
+                    server.read_exact(&mut b).unwrap();
+                    assert_eq!(b, [i, 1, 2]);
+                }
+                1 => {
+                    server.write_all(&[i, 3, 4]).unwrap();
+                    device.read_exact(&mut b).unwrap();
+                    assert_eq!(b, [i, 3, 4]);
+                }
+                _ => {
+                    device.write_all(&[i, 5, 6]).unwrap();
+                    server.write_all(&[i, 7, 8]).unwrap();
+                    server.read_exact(&mut b).unwrap();
+                    assert_eq!(b, [i, 5, 6]);
+                    device.read_exact(&mut b).unwrap();
+                    assert_eq!(b, [i, 7, 8]);
+                }
+            }
+        }
+        e.stop();
+    }
+
+    /// The server ends first (its half close reaches the device), the
+    /// device after; every byte both ways, an orderly end.
+    #[test]
+    fn the_server_ends_first() {
+        let (e, ended) = engine();
+        let (mut device, mut server) = split(&e, 11, None);
+        let down = bytes(2 << 20, 5);
+        let up = bytes(3 << 20, 6);
+        let down2 = down.clone();
+        let mut s2 = server.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            s2.write_all(&down2).unwrap();
+            s2.shutdown(Shutdown::Write).unwrap();
+        });
+        let mut got = Vec::new();
+        device.read_to_end(&mut got).unwrap();
+        writer.join().unwrap();
+        assert!(got == down, "the bytes to the device");
+        let up2 = up.clone();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).unwrap();
+            got
+        });
+        device.write_all(&up2).unwrap();
+        device.shutdown(Shutdown::Write).unwrap();
+        assert!(reader.join().unwrap() == up, "the bytes to the server");
+        let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            (end.id, end.out, end.back, end.how),
+            (11, up.len() as u64, down.len() as u64, How::Closed)
+        );
+        e.stop();
+    }
+
+    /// A device that reads nothing for a while: the way to it fills and
+    /// waits for room, then moves every byte.
+    #[test]
+    fn a_device_that_reads_late_gets_every_byte() {
+        let (e, _ended) = engine();
+        let (mut device, server) = split(&e, 12, None);
+        let down = bytes(16 << 20, 7);
+        let n = down.len();
+        let mut s2 = server.try_clone().unwrap();
+        let writer = std::thread::spawn(move || s2.write_all(&down).map(|()| down));
+        std::thread::sleep(Duration::from_millis(500));
+        let mut got = vec![0u8; n];
+        device.read_exact(&mut got).unwrap();
+        let down = writer.join().unwrap().unwrap();
+        assert!(got == down, "the bytes to the device");
+        drop(server);
+        e.stop();
+    }
+
+    /// A reset of the server's side passes to the device.
+    #[test]
+    fn a_reset_of_the_server_passes() {
+        let (e, ended) = engine();
+        let (mut device, server) = split(&e, 13, None);
+        linger0(&server);
+        drop(server);
+        let end = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(end.how, How::Reset(LEG, libc::ECONNRESET));
+        let mut b = [0u8; 1];
+        assert_eq!(
+            device.read(&mut b).map_err(|e| e.kind()),
+            Err(io::ErrorKind::ConnectionReset)
+        );
         e.stop();
     }
 

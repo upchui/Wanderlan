@@ -8,6 +8,10 @@ All notable changes to wanderlan are documented in this file.
   70 ns less of some 210 for a segment of data or an ACK): it keeps what it
   works with next to its counters, not on the stack, where the kernel puts
   a barrier against Spectre behind most writes.
+- The lane relay's splice workers move a split connection with fewer
+  system calls: only the ways that can move, each split once per batch of
+  events, and the urgent mark asked for only after urgent data came (3
+  calls a small message instead of 5).
 
 ## [1.3.22] - 2026-12-15
 
