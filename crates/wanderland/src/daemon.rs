@@ -512,6 +512,14 @@ struct Controller {
     segments: BTreeMap<String, String>,
     /// What this network lost to another one on the box.
     conflicts: Vec<String>,
+    /// The ids of this network's local breakouts that run on the box, as
+    /// applied last (`None`: nothing was applied yet): those of one
+    /// network do, and the routers of another network's may have the same
+    /// names.
+    breakouts: Option<BTreeSet<u16>>,
+    /// The network that has the breakouts of the box, where this one lost
+    /// its own to it.
+    breakouts_lost_to: Option<String>,
     /// The box did nothing at the last reconcile (another network had not
     /// said what it wants yet): reconciled again when the box changes.
     waiting: bool,
@@ -1224,6 +1232,8 @@ impl Controller {
             bridges: Vec::new(),
             segments: BTreeMap::new(),
             conflicts: Vec::new(),
+            breakouts: None,
+            breakouts_lost_to: None,
             waiting: false,
             has_ports: true,
             direct_before: Some(crate::direct::load(&paths.direct())),
@@ -4256,6 +4266,8 @@ impl Controller {
         self.conflicts = applied.conflicts;
         self.bridges = applied.bridges;
         self.segments = applied.segments;
+        self.breakouts = Some(applied.breakouts.clone());
+        self.breakouts_lost_to = applied.breakouts_lost_to;
         // Its ports lost to another network of the box, or back: the
         // sockets follow (closed, or opened again) now, as do the ports the
         // tests keep off.
@@ -6289,11 +6301,26 @@ mod tests {
     /// Network `name` of site1 with `vlans` on trunk0 (its own ports at
     /// `control`), as it derives its desired state.
     fn derived_on_trunk0(name: &str, tag: char, vlans: &str, control: u16) -> desired::Desired {
+        on_trunk(name, tag, vlans, control, "trunk0").1
+    }
+
+    /// The configuration of network `name` of site1 with `vlans` on
+    /// `trunk` (its own ports at `control`), and its desired state.
+    fn on_trunk(
+        name: &str,
+        tag: char,
+        vlans: &str,
+        control: u16,
+        trunk: &str,
+    ) -> (config::Config, desired::Desired) {
         let network = format!(
             "[network]\nrevision = 1\nvlans = \"{vlans}\"\n\n[site.site1]\naddress = \"10.100.1.10\"\ncontrol_port = {control}\n"
         );
-        let cfg = match config::load(&network, "self = \"site1\"\ntrunk = \"trunk0\"\n")
-            .map(|o| o.loaded)
+        let cfg = match config::load(
+            &network,
+            &format!("self = \"site1\"\ntrunk = \"{trunk}\"\n"),
+        )
+        .map(|o| o.loaded)
         {
             Ok(Loaded::Configured(cfg)) => cfg,
             other => panic!("not a configuration: {other:?}"),
@@ -6302,25 +6329,19 @@ mod tests {
             tag,
             name: (name != api::DEFAULT_NETWORK).then(|| name.to_string()),
         };
-        desired::derive_in(&scope, &cfg, &runtime())
+        let desired = desired::derive_in(&scope, &cfg, &runtime());
+        (cfg, desired)
     }
 
-    /// A later network on the trunk port of the default network: its
-    /// segment is in br0, its breakout there gets the breakout check and
-    /// UPnP all the same (they compared br0 with the bridge of its own
-    /// desired state, and never started).
-    #[tokio::test]
-    async fn a_breakout_in_the_bridge_of_an_earlier_network_is_checked_and_has_upnp() {
-        let home = derived_on_trunk0(api::DEFAULT_NETWORK, topology::DEFAULT_TAG, "20", 51820);
-        let mut lab = derived_on_trunk0("lab", 'a', "60", 51830);
-        assert_eq!(home.trunks[0].bridge, "br0");
-        assert_eq!(lab.trunks[0].bridge, "wl-trunk0");
-        lab.breakout = vec![wanderlan_core::sys::breakout::BreakoutSpec {
-            bridge: lab.trunks[0].bridge.clone(),
-            vid: 60,
-            id: 60,
-            router: "wlbo60".into(),
-            port: "wlbp60".into(),
+    /// A breakout of VLAN `vid` of the segment in `bridge` with the check
+    /// and UPnP, out of eth0 for IPv4.
+    fn breakout_spec(bridge: &str, vid: u16) -> wanderlan_core::sys::breakout::BreakoutSpec {
+        wanderlan_core::sys::breakout::BreakoutSpec {
+            bridge: bridge.into(),
+            vid,
+            id: vid,
+            router: format!("wlbo{vid}"),
+            port: format!("wlbp{vid}"),
             mac: [2, 0, 0, 0, 0, 1],
             trunks: vec!["trunk0".into()],
             untagged: Vec::new(),
@@ -6339,7 +6360,20 @@ mod tests {
                 mode: config::CheckMode::Firewall,
                 ..config::BreakoutCheck::default()
             },
-        }];
+        }
+    }
+
+    /// A later network on the trunk port of the default network: its
+    /// segment is in br0, its breakout there gets the breakout check and
+    /// UPnP all the same (they compared br0 with the bridge of its own
+    /// desired state, and never started).
+    #[tokio::test]
+    async fn a_breakout_in_the_bridge_of_an_earlier_network_is_checked_and_has_upnp() {
+        let home = derived_on_trunk0(api::DEFAULT_NETWORK, topology::DEFAULT_TAG, "20", 51820);
+        let mut lab = derived_on_trunk0("lab", 'a', "60", 51830);
+        assert_eq!(home.trunks[0].bridge, "br0");
+        assert_eq!(lab.trunks[0].bridge, "wl-trunk0");
+        lab.breakout = vec![breakout_spec(&lab.trunks[0].bridge, 60)];
         let merged =
             wanderlan_core::merge::merge(&[(api::DEFAULT_NETWORK, &home), ("lab", &lab)]).unwrap();
         let applied = crate::host::Applied::placed(&merged, "lab", true);
@@ -6360,5 +6394,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(checked, [60], "the breakout check");
         assert_eq!(upnp, [60], "UPnP");
+    }
+
+    /// The default network and lab break out VLAN 20 of trunks of their
+    /// own: their routers have the same name (wlbo20), and the default
+    /// network has the breakouts of the box. lab's status shows nothing of
+    /// that router (its traffic, that it is ready), and its forwards are
+    /// not in place: its breakout goes through the tunnel.
+    #[tokio::test]
+    async fn the_status_of_a_network_that_lost_its_breakouts_shows_nothing_of_another() {
+        let (_, mut home) = on_trunk(
+            api::DEFAULT_NETWORK,
+            topology::DEFAULT_TAG,
+            "20",
+            51820,
+            "trunk0",
+        );
+        let (cfg, mut lab) = on_trunk("lab", 'a', "20", 51830, "trunk1");
+        home.breakout = vec![breakout_spec(&home.trunks[0].bridge, 20)];
+        lab.breakout = vec![breakout_spec(&lab.trunks[0].bridge, 20)];
+        assert_ne!(home.trunks[0].bridge, lab.trunks[0].bridge);
+        let merged =
+            wanderlan_core::merge::merge(&[(api::DEFAULT_NETWORK, &home), ("lab", &lab)]).unwrap();
+        let applied = crate::host::Applied::placed(&merged, "lab", true);
+        assert_eq!(
+            applied.breakouts_lost_to.as_deref(),
+            Some(api::DEFAULT_NETWORK)
+        );
+
+        let dir = std::env::temp_dir().join(format!("wl-lost-breakout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.join("etc"), dir.join("state"));
+        let shared = Shared::for_tests();
+        let (mut ctl, ..) = Controller::new("lab".into(), 'a', paths, &shared);
+        let _ = std::fs::remove_dir_all(&dir);
+        // As the reconcile takes them.
+        ctl.bridges = applied.bridges.clone();
+        ctl.segments = applied.segments.clone();
+        ctl.breakouts = Some(applied.breakouts.clone());
+        ctl.breakouts_lost_to = applied.breakouts_lost_to.clone();
+        // The router of the default network's breakout, in place.
+        let router = wanderlan_core::sys::LinkState {
+            index: 7,
+            name: "wlbo20".into(),
+            kind: wanderlan_core::sys::LinkKind::Other("veth".into()),
+            link_type: 1,
+            alias: None,
+            master: Some(3),
+            admin_up: true,
+            oper_up: true,
+            mtu: 1500,
+            isolated: None,
+            traffic: api::Traffic {
+                rx_bytes: 5000,
+                ..api::Traffic::default()
+            },
+        };
+        let rates = BTreeMap::from([("wlbo20".to_string(), (1000, 2000))]);
+        let status = ctl.breakout_status(&cfg, &lab, &[router], &|_| true, &rates, &[]);
+        assert_eq!(status.len(), 1);
+        let b = &status[0];
+        assert!(!b.ready, "the router of the default network");
+        assert_eq!(
+            (b.rx_bps, b.tx_bps, b.traffic),
+            (0, 0, api::Traffic::default())
+        );
+        assert_eq!(b.check, None);
+        let why = "network \"default\" breaks out on this box (one network does at most)";
+        for family in [&b.ipv4, &b.ipv6] {
+            assert_eq!(
+                (family.dev.as_deref(), family.reason.as_deref()),
+                (None, Some(why))
+            );
+        }
+        // In the words of what the network lost.
+        assert_eq!(applied.conflicts, [format!("the local breakout: {why}")]);
+        // Until the first reconcile, as before.
+        ctl.breakouts = None;
+        ctl.breakouts_lost_to = None;
+        let status = ctl.breakout_status(&cfg, &lab, &[], &|_| true, &rates, &[]);
+        assert!(status[0].ready);
+        assert_eq!(status[0].rx_bps, 1000);
     }
 }

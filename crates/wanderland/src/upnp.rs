@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -134,11 +134,18 @@ pub struct Close {
     pub reply: oneshot::Sender<Option<Vec<PortMapping>>>,
 }
 
-/// The ports the gateways gave out, by router end: its uplink (none while
-/// it goes to another one) and the ports. A port of an uplink goes to one
-/// device only, whichever breakout it is in, of whichever network: each
-/// network runs its own service, and all of them get the one map of the box.
-pub(crate) type Claims = Arc<Mutex<BTreeMap<String, (String, Ports)>>>;
+/// The ports the gateways gave out, by gateway (its router end and its
+/// number, [`State::claim`]): its uplink (none while it goes to another one)
+/// and the ports. A port of an uplink goes to one device only, whichever
+/// breakout it is in, of whichever network: each network runs its own
+/// service, and all of them get the one map of the box. The router ends of
+/// the breakouts of two networks may have the same name (`wlbo<vid>`), and
+/// while those of one pass to the other, the gateways of both run: each
+/// has its own entry, and deletes only that.
+pub(crate) type Claims = Arc<Mutex<BTreeMap<(String, u64), (String, Ports)>>>;
+
+/// The number of the next gateway ([`State::claim`]).
+static NEXT_GATEWAY: AtomicU64 = AtomicU64::new(1);
 
 /// Ports of an uplink: TCP and UDP of a number are two.
 type Ports = BTreeSet<(Proto, u16)>;
@@ -197,6 +204,8 @@ pub fn spawn(
 
 /// A gateway that runs.
 struct Running {
+    /// Its number ([`State::claim`]).
+    claim: u64,
     config: watch::Sender<Target>,
     stop: watch::Sender<bool>,
     closes: mpsc::Sender<Close>,
@@ -222,7 +231,7 @@ async fn run(
         for target in &list {
             if let Some(r) = running.get(&target.router)
                 && r.config.borrow().uplink != target.uplink
-                && let Some((uplink, _)) = lock(&claims).get_mut(&target.router)
+                && let Some((uplink, _)) = lock(&claims).get_mut(&(target.router.clone(), r.claim))
             {
                 uplink.clear();
             }
@@ -262,17 +271,20 @@ async fn run(
                 let (config, config_rx) = watch::channel(target.clone());
                 let (stop, stop_rx) = watch::channel(false);
                 let (closes_tx, closes_rx) = mpsc::channel(8);
+                let claim = NEXT_GATEWAY.fetch_add(1, Ordering::Relaxed);
                 let task = tokio::spawn(gateway(
                     config_rx,
                     stop_rx,
                     closes_rx,
                     inputs.clone(),
                     claims.clone(),
+                    claim,
                     net.clone(),
                 ));
                 running.insert(
                     target.router.clone(),
                     Running {
+                        claim,
                         config,
                         stop,
                         closes: closes_tx,
@@ -321,7 +333,7 @@ async fn halt(router: &str, r: Running, claims: &Claims, limit: Duration) {
         task.abort();
         let _ = task.await;
     }
-    lock(claims).remove(router);
+    lock(claims).remove(&(router.to_string(), r.claim));
 }
 
 /// Tasks that end with their owner (a gateway that ends, also by a panic,
@@ -382,6 +394,9 @@ struct Device {
 /// What a gateway knows.
 #[derive(Debug, Default)]
 struct State {
+    /// The number of the gateway: with its router end, its entry in the
+    /// ports of all gateways ([`Claims`]).
+    claim: u64,
     table: Table,
     /// The ports of its networks.
     reserved: BTreeSet<u16>,
@@ -593,7 +608,7 @@ fn own_address(address: Ipv4Addr) -> bool {
 /// The ports no device of `router` gets: those of the box, those it listens
 /// on, and those of the other gateways on the same uplink.
 fn reserved_for(
-    claims: &BTreeMap<String, (String, Ports)>,
+    claims: &BTreeMap<(String, u64), (String, Ports)>,
     state: &State,
     router: &str,
     listening: &BTreeSet<u16>,
@@ -603,8 +618,8 @@ fn reserved_for(
         .union(listening)
         .flat_map(|port| [(Proto::Tcp, *port), (Proto::Udp, *port)])
         .collect();
-    for (other, (uplink, ports)) in claims {
-        if other != router && *uplink == state.uplink {
+    for ((other, claim), (uplink, ports)) in claims {
+        if (other.as_str(), *claim) != (router, state.claim) && *uplink == state.uplink {
             out.extend(ports);
         }
     }
@@ -612,10 +627,11 @@ fn reserved_for(
 }
 
 /// Notes the ports `router` gave out.
-fn publish(claims: &mut BTreeMap<String, (String, Ports)>, state: &State, router: &str) {
+fn publish(claims: &mut BTreeMap<(String, u64), (String, Ports)>, state: &State, router: &str) {
     let open = state.table.mappings.iter();
     let ports = open.map(|m| (m.proto, m.external)).collect();
-    claims.insert(router.to_string(), (state.uplink.clone(), ports));
+    let key = (router.to_string(), state.claim);
+    claims.insert(key, (state.uplink.clone(), ports));
 }
 
 /// The sockets of a gateway, at its router end.
@@ -893,6 +909,7 @@ async fn gateway(
     mut closes: mpsc::Receiver<Close>,
     inputs: mpsc::Sender<Input>,
     claims: Claims,
+    claim: u64,
     net: Option<Netlink>,
 ) {
     let _live = Live::new();
@@ -902,6 +919,7 @@ async fn gateway(
     }
     let mut target = config.borrow_and_update().clone();
     let state = Arc::new(Mutex::new(State {
+        claim,
         reserved: target.reserved.clone(),
         uplink: target.uplink.clone(),
         ..State::default()
@@ -1063,7 +1081,7 @@ async fn gateway(
         s.table.mappings.clear();
         s.devices.clear();
     }
-    lock(&claims).remove(&target.router);
+    lock(&claims).remove(&(target.router.clone(), claim));
     outward(&target, &state).await;
     // No report: the controller let it go (its breakout went, its uplink
     // is missing for the moment, the daemon stops) and keeps what is to
@@ -2253,6 +2271,72 @@ mod tests {
         other.abort();
     }
 
+    /// The breakouts of two networks of the box have router ends of the
+    /// same name (`wlbo<vid>`): while those of one pass to the other, both
+    /// gateways run a moment. Each has its own ports: the second takes up
+    /// none the first one has, and the first one that ends leaves those of
+    /// the second (it took them out of the ports of the box, as they had
+    /// one entry there).
+    #[tokio::test]
+    async fn the_gateways_of_two_networks_with_one_router_name_keep_their_own_ports() {
+        let claims = Claims::default();
+        let service = |router: &str, client: u8, external: &[u16]| {
+            let mut t = target();
+            t.router = router.into();
+            t.uplink = "wl-up92".into();
+            let mapping = |external| PortMapping {
+                proto: Proto::Udp,
+                external,
+                client: Ipv4Addr::new(10, 44, 0, client),
+                port: external,
+                description: String::new(),
+                expires: None,
+                via: Via::Upnp,
+            };
+            t.restore = Some(Saved {
+                id: 44,
+                mappings: external.iter().copied().map(mapping).collect(),
+                macs: BTreeMap::new(),
+            });
+            let (targets, targets_rx) = watch::channel(Targets { list: vec![t] });
+            let (inputs, told) = mpsc::channel(64);
+            let (closes, closes_rx) = mpsc::channel(8);
+            let task = spawn(targets_rx, inputs, closes_rx, claims.clone());
+            (task, told, (targets, closes))
+        };
+        let ports = async |told: &mut mpsc::Receiver<Input>| match tokio::time::timeout(
+            Duration::from_secs(5),
+            told.recv(),
+        )
+        .await
+        {
+            Ok(Some(Input::Upnp { mappings, .. })) => {
+                mappings.iter().map(|m| m.external).collect::<Vec<_>>()
+            }
+            _ => panic!("no report"),
+        };
+        let (lab, mut told_lab, (lab_targets, _lab_closes)) = service("wl-none92", 3, &[18092]);
+        assert_eq!(ports(&mut told_lab).await, [18092]);
+        // The default network takes the breakouts: not the port lab has.
+        let (home, mut told_home, _keep_home) = service("wl-none92", 4, &[18092, 18093]);
+        assert_eq!(ports(&mut told_home).await, [18093], "lab's port");
+        // lab's gateway ends: the port of the default network stays its own.
+        drop(lab_targets);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(15), lab)
+                .await
+                .is_ok()
+        );
+        let (other, mut told_other, _keep_other) = service("wl-none93", 5, &[18093]);
+        assert_eq!(
+            ports(&mut told_other).await,
+            [0u16; 0],
+            "the port of the default network"
+        );
+        home.abort();
+        other.abort();
+    }
+
     /// A gateway that cannot listen (its router end is not there) closes
     /// the ports it took up by hand all the same, and the rules follow.
     #[tokio::test]
@@ -2278,7 +2362,9 @@ mod tests {
         let (closes, closes_rx) = mpsc::channel(8);
         let (inputs, mut told) = mpsc::channel(64);
         let claims: Claims = Arc::default();
-        let task = tokio::spawn(gateway(config_rx, stop_rx, closes_rx, inputs, claims, None));
+        let task = tokio::spawn(gateway(
+            config_rx, stop_rx, closes_rx, inputs, claims, 1, None,
+        ));
         let wait = Duration::from_secs(5);
         let next =
             async |told: &mut mpsc::Receiver<Input>| match tokio::time::timeout(wait, told.recv())
@@ -2905,8 +2991,10 @@ mod tests {
     #[tokio::test]
     async fn a_gateway_that_had_to_be_stopped_holds_no_ports() {
         let claims: Claims = Arc::default();
-        lock(&claims).insert("wlbo44".to_string(), ("eth0".to_string(), udp([18080])));
+        let key = ("wlbo44".to_string(), 1);
+        lock(&claims).insert(key, ("eth0".to_string(), udp([18080])));
         let hangs = Running {
+            claim: 1,
             config: watch::channel(target()).0,
             stop: watch::channel(false).0,
             closes: mpsc::channel(1).0,
@@ -2979,8 +3067,14 @@ mod tests {
     #[test]
     fn other_gateways_on_the_uplink_hold_their_ports() {
         let mut claims = BTreeMap::new();
-        claims.insert("wlbo10".to_string(), ("eth0".to_string(), udp([18080])));
-        claims.insert("wlbo20".to_string(), ("eth1".to_string(), udp([18081])));
+        claims.insert(
+            ("wlbo10".to_string(), 0),
+            ("eth0".to_string(), udp([18080])),
+        );
+        claims.insert(
+            ("wlbo20".to_string(), 0),
+            ("eth1".to_string(), udp([18081])),
+        );
         let state = State {
             uplink: "eth0".into(),
             reserved: BTreeSet::from([51821]),
@@ -3045,7 +3139,7 @@ mod tests {
         let (inputs_tx, mut inputs) = mpsc::channel(8);
         let claims = Claims::default();
         let task = tokio::spawn(gateway(
-            config_rx, stop_rx, closes_rx, inputs_tx, claims, None,
+            config_rx, stop_rx, closes_rx, inputs_tx, claims, 1, None,
         ));
         let ports = reported(&mut inputs, |p| !p.is_empty()).await;
         assert_eq!(ports["wlbo44"], [18080, 18081]);

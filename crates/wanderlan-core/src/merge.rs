@@ -131,9 +131,9 @@ pub fn describe(lost: &[Lost]) -> Vec<String> {
             Lost::Vlan { bridge, vid, owner } => {
                 vlans.entry((bridge, owner)).or_default().push(*vid);
             }
-            Lost::Breakout { owner } => out.push(format!(
-                "the local breakout: network \"{owner}\" breaks out on this box (one network does at most)"
-            )),
+            Lost::Breakout { owner } => {
+                out.push(format!("the local breakout: {}", breakout_taken(owner)));
+            }
             Lost::Forward {
                 forward,
                 port,
@@ -156,6 +156,12 @@ pub fn describe(lost: &[Lost]) -> Vec<String> {
         ));
     }
     out
+}
+
+/// Why the local breakouts of a network do not run on the box: network
+/// `owner` has them there ([`Lost::Breakout`]).
+pub fn breakout_taken(owner: &str) -> String {
+    format!("network \"{owner}\" breaks out on this box (one network does at most)")
 }
 
 /// The box's desired state and what the networks lost.

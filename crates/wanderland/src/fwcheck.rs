@@ -104,10 +104,13 @@ pub struct Targets {
     pub list: Vec<Target>,
 }
 
-/// The status of the check of each router (for every network of the box:
-/// routers have names of their own).
-fn statuses() -> &'static Mutex<BTreeMap<String, BreakoutCheckStatus>> {
-    static STATUS: OnceLock<Mutex<BTreeMap<String, BreakoutCheckStatus>>> = OnceLock::new();
+/// The status of the check of each router, for every network of the box,
+/// with the check that keeps it ([`Leftover::id`]). The breakouts of two
+/// networks may have routers of the same name (`wlbo<vid>`), of which those
+/// of one network run at a time: the check that took a router last keeps
+/// its status, and only that one deletes it.
+fn statuses() -> &'static Mutex<BTreeMap<String, (u64, BreakoutCheckStatus)>> {
+    static STATUS: OnceLock<Mutex<BTreeMap<String, (u64, BreakoutCheckStatus)>>> = OnceLock::new();
     STATUS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -118,11 +121,11 @@ pub fn status(router: &str) -> Option<BreakoutCheckStatus> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(router)
-        .cloned()
+        .map(|(_, s)| s.clone())
 }
 
 fn with_status(router: &str, f: impl FnOnce(&mut BreakoutCheckStatus)) {
-    if let Some(s) = statuses()
+    if let Some((_, s)) = statuses()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get_mut(router)
@@ -523,13 +526,19 @@ impl Check {
             .filter(|t| t.check.on())
             .map(|t| (t.router.clone(), t.check.remember_secs))
             .collect();
-        // The status of each router with the check, the counters kept.
+        // The status of each router with the check, the counters kept; that
+        // of the check of another network (its breakouts ran) anew.
         {
+            let me = self.table.id;
             let mut all = statuses().lock().unwrap_or_else(PoisonError::into_inner);
-            let mine: Vec<&String> = self.targets.iter().map(|t| &t.router).collect();
-            all.retain(|r, _| !mine.contains(&r) || checked.iter().any(|(c, _)| c == r));
+            all.retain(|r, (owner, _)| *owner != me || checked.iter().any(|(c, _)| c == r));
             for t in list.iter().filter(|t| t.check.on()) {
-                let s = all.entry(t.router.clone()).or_default();
+                let fresh = (me, BreakoutCheckStatus::default());
+                let (owner, s) = all.entry(t.router.clone()).or_insert(fresh);
+                if *owner != me {
+                    *owner = me;
+                    *s = BreakoutCheckStatus::default();
+                }
                 s.mode = t.check.mode.as_str().to_string();
                 s.silent = t.check.silent.as_str().to_string();
                 s.remember_secs = t.check.remember_secs;
@@ -1012,10 +1021,11 @@ impl Check {
         if let Some(reader) = self.reader.take() {
             reader.stop().await;
         }
-        let mut all = statuses().lock().unwrap_or_else(PoisonError::into_inner);
-        for t in &self.targets {
-            all.remove(&t.router);
-        }
+        let me = self.table.id;
+        statuses()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, (owner, _)| *owner != me);
     }
 }
 
@@ -1161,5 +1171,64 @@ mod tests {
             assert_eq!(asking.heard(later(990), rtt, later(1020)), Ok(asking));
             assert_eq!(waiting.heard(later(990), rtt, later(1020)), Ok(waiting));
         }
+    }
+
+    /// The breakouts of two networks of the box have routers of the same
+    /// name (`wlbo<vid>`), of which those of one network run at a time:
+    /// where they pass from one to the other, the check of the network that
+    /// lost them leaves the status of the one that has them now (it deleted
+    /// it, until the targets of that one changed).
+    #[tokio::test]
+    async fn a_check_that_loses_its_breakouts_leaves_the_status_of_another_network() {
+        // (The status of the process: a router of this test only.)
+        let router = "wl-twice20";
+        let target = |mode| Target {
+            id: 20,
+            vid: 20,
+            router: router.into(),
+            way: None,
+            check: BreakoutCheck {
+                mode,
+                ..BreakoutCheck::default()
+            },
+        };
+        let new_check = || {
+            let (asker, _asks) = crate::probe::asker();
+            let (heard, _) = mpsc::unbounded_channel();
+            let (_tx, wanted) = watch::channel(Targets::default());
+            Check::new(
+                LinuxSystem::connect().unwrap(),
+                ProbeTable::default(),
+                asker,
+                heard,
+                wanted,
+            )
+        };
+        let mode = || status(router).map(|s| s.mode);
+        // "lab" broke out, then the default network took its breakouts.
+        let mut lab = new_check();
+        let mut home = new_check();
+        lab.update(Targets {
+            list: vec![target(CheckMode::Behind)],
+        })
+        .await;
+        with_status(router, |s| s.cut = 7);
+        home.update(Targets {
+            list: vec![target(CheckMode::Firewall)],
+        })
+        .await;
+        // Its own status, not that of lab's breakout.
+        assert_eq!(mode().as_deref(), Some("firewall"));
+        assert_eq!(status(router).map(|s| s.cut), Some(0));
+        lab.update(Targets::default()).await;
+        assert_eq!(
+            mode().as_deref(),
+            Some("firewall"),
+            "the status of home's check"
+        );
+        lab.stop().await;
+        assert_eq!(mode().as_deref(), Some("firewall"), "lab's check ended");
+        home.update(Targets::default()).await;
+        assert_eq!(mode(), None);
     }
 }

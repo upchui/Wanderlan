@@ -889,13 +889,35 @@ impl Controller {
             .unwrap_or_else(|| Arc::new(desired::derive(cfg, &self.runtime)));
         let view = self.kernel_view(false, false).await;
         let ready = breakout_ready(&desired, &links, &view);
-        self.breakout_status(cfg, &desired, &links, &ready, &BTreeMap::new(), &[])
+        let all = self.breakout_status(cfg, &desired, &links, &ready, &BTreeMap::new(), &[]);
+        // One that does not run is not in place, as one whose VLAN is not on
+        // the trunk: the server is told nothing of it (nor of the network
+        // that has the breakouts of the box).
+        let runs = desired
+            .breakout
+            .iter()
+            .filter(|b| b.public)
+            .map(|b| self.runs(b));
+        all.into_iter()
+            .zip(runs)
+            .filter_map(|(b, runs)| runs.then_some(b))
+            .collect()
+    }
+
+    /// Whether the local breakout `b` of this network runs on the box (each
+    /// until the first reconcile): those of one network of the box do.
+    fn runs(&self, b: &wanderlan_core::sys::breakout::BreakoutSpec) -> bool {
+        self.breakouts
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&b.id))
     }
 
     /// The local breakouts of this site as they are on this box (`links`;
     /// `ready` as [`breakout_ready`] tells), with their traffic of `rates`
-    /// and the IPv6 routers learned (`routers6`).
-    fn breakout_status(
+    /// and the IPv6 routers learned (`routers6`). One that does not run
+    /// shows nothing of the box: the router of its name, if any, is that of
+    /// another network's breakout.
+    pub(super) fn breakout_status(
         &self,
         cfg: &config::Config,
         desired: &desired::Desired,
@@ -905,16 +927,31 @@ impl Controller {
         routers6: &[wanderlan_core::sys::breakout::Router6],
     ) -> Vec<BreakoutStatus> {
         let me = cfg.self_site();
+        // Another network has the breakouts of the box: these go through
+        // the tunnel.
+        let lost = self
+            .breakouts_lost_to
+            .as_deref()
+            .map(wanderlan_core::merge::breakout_taken);
+        let family = |f| match &lost {
+            Some(why) => BreakoutFamily {
+                reason: Some(why.clone()),
+                ..BreakoutFamily::default()
+            },
+            None => breakout_family(f),
+        };
         desired
             .breakout
             .iter()
             .filter(|b| b.public)
             .map(|b| {
-                let router = links.iter().find(|l| l.name == b.router);
+                let runs = self.runs(b);
+                let router = links.iter().find(|l| runs && l.name == b.router);
                 let mut learned: Vec<&wanderlan_core::sys::breakout::Router6> =
-                    routers6.iter().filter(|r| r.id == b.id).collect();
+                    routers6.iter().filter(|r| runs && r.id == b.id).collect();
                 learned.sort_by_key(|r| r.age);
-                let (rx_bps, tx_bps) = rates.get(&b.router).copied().unwrap_or_default();
+                let rate = rates.get(&b.router).filter(|_| runs);
+                let (rx_bps, tx_bps) = rate.copied().unwrap_or_default();
                 BreakoutStatus {
                     vid: b.vid,
                     bridge: self.on_box(&b.bridge).to_string(),
@@ -923,10 +960,10 @@ impl Controller {
                         .and_then(|s| s.breakout.get(&b.vid))
                         .and_then(|c| c.uplink.clone()),
                     except: b.except.iter().map(ToString::to_string).collect(),
-                    ipv4: breakout_family(&b.v4),
-                    ipv6: breakout_family(&b.v6),
-                    ready: ready(b),
-                    blocked: (!self.forward_drops.is_empty()).then(|| {
+                    ipv4: family(&b.v4),
+                    ipv6: family(&b.v6),
+                    ready: runs && ready(b),
+                    blocked: (runs && !self.forward_drops.is_empty()).then(|| {
                         format!(
                             "{} drops forwarded packets (its policy): it must accept those of {} (e.g. ufw: route allow; Docker's chain DOCKER-USER wanderlan fills itself where iptables runs on nftables)",
                             self.forward_drops.join(", "),
@@ -950,7 +987,7 @@ impl Controller {
                         b.fastpath,
                         cfg.local.breakout_fastpath,
                     )),
-                    check: crate::fwcheck::status(&b.router),
+                    check: runs.then(|| crate::fwcheck::status(&b.router)).flatten(),
                 }
             })
             .collect()
@@ -1042,9 +1079,12 @@ impl Controller {
                         spec.router
                     ));
                 }
-                status.active = ready(spec);
+                status.active = self.runs(spec) && ready(spec);
                 if !status.active {
-                    status.reason = Some(format!("its router {} is not in place yet", spec.router));
+                    status.reason = Some(self.breakouts_lost_to.as_deref().map_or_else(
+                        || format!("its router {} is not in place yet", spec.router),
+                        wanderlan_core::merge::breakout_taken,
+                    ));
                 }
                 status
             })

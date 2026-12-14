@@ -2,6 +2,28 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.20] - 2026-12-14
+
+### Two networks on one box with a local breakout each
+
+One network of a box breaks out at most.
+
+- The network that lost its breakouts to the other one shows them going
+  through the tunnel, as they do, in `wanderlan status`, `wanderlan
+  breakout` and the terminal UI, and no longer reports them to its server.
+  Where both had a breakout of the same VLAN it showed the traffic, the
+  breakout check and the readiness of the other network's breakout as its
+  own.
+- The breakout check of the network that took the breakouts over keeps its
+  status (setting, counters, the connections it cut). Where both networks
+  had a breakout of the same VLAN, the check of the other network deleted
+  it, until the breakouts changed again.
+- The UPnP gateways of two networks with a breakout of the same VLAN keep
+  their ports apart while the breakouts pass from one to the other. The one
+  that ended took the ports of the new one out of those the box gave out
+  (another gateway at the uplink could give them to other devices), and the
+  new one could take up ports the other one still had.
+
 ## [1.3.19] - 2026-12-14
 
 - NAT-PMP of a breakout opens, renews and closes ports only for the device

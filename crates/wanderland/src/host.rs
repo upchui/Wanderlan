@@ -50,6 +50,9 @@ pub struct Applied {
     /// The ids of the local breakouts of the network that run (none where
     /// those of another network of the box do).
     pub breakouts: BTreeSet<u16>,
+    /// The network whose local breakouts run on the box, where this one
+    /// lost its own to it ([`merge::Lost::Breakout`]).
+    pub breakouts_lost_to: Option<String>,
     /// Nothing was done: the box waits for another network.
     pub waiting: bool,
     /// The links as the reconcile saw them last, with nothing left to do
@@ -75,6 +78,7 @@ impl Applied {
             conflicts: Vec::new(),
             ports: true,
             breakouts: BTreeSet::new(),
+            breakouts_lost_to: None,
             waiting: true,
             links: None,
             shape: None,
@@ -100,6 +104,12 @@ impl Applied {
             conflicts: merged.conflicts.get(network).cloned().unwrap_or_default(),
             ports: merged.has_ports(network),
             breakouts: merged.breakouts(network),
+            breakouts_lost_to: merged.lost.get(network).and_then(|lost| {
+                lost.iter().find_map(|l| match l {
+                    merge::Lost::Breakout { owner } => Some(owner.clone()),
+                    _ => None,
+                })
+            }),
             waiting: false,
             ..Self::waiting()
         }
