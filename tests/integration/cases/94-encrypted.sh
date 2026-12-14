@@ -40,10 +40,27 @@ blocked94() {
   x nat "nft -j list chain ip block94 fw94" |
     jq '[.nftables[].rule? | select(.) | .expr[] | .counter? | select(.) | .packets] | add // 0'
 }
+# A network that does not reach a site in time (rare, in CI): the logs of
+# its daemon and of the one it comes from tell why, from mark94 on.
+declare -A marks94
+mark94() { # mark94: where the logs of the daemons are now
+  local s
+  for s in site1 site2 site3 natc1 natc2; do marks94[$s]=$(daemon_log_lines "$s"); done
+}
+arrived94() { # arrived94 <site> <from> <wait_for|wait_eq ...>: the wait, failed with the logs
+  local s
+  "${@:3}" && return 0
+  for s in "$1" "$2"; do
+    echo "----- $s: wanderland.log from line $((${marks94[$s]:-0} + 1)) -----"
+    daemon_log_plain "$s" "${marks94[$s]:-0}"
+  done
+  return 1
+}
 
 begin "Encryption: two boxes behind one NAT join site3, encrypted by default"
 
 # natc1 and natc2 leave site1 (case 92) and come back as new boxes.
+mark94
 for c in natc1 natc2; do
   x "$c" "wl-daemon start"
   wait_for 30 "$c: the daemon runs" x "$c" "wanderlan status --json"
@@ -53,7 +70,7 @@ for c in natc1 natc2; do
     check "site1 removes $c" x site1 "wanderlan site remove $c --confirm"
   fi
 done
-wait_eq 60 "site3 knows no natc1 or natc2 any more" 0 \
+arrived94 site3 site1 wait_eq 60 "site3 knows no natc1 or natc2 any more" 0 \
   jqs site3 '[.sites[] | select(.name == "natc1" or .name == "natc2")] | length'
 opened=$(nat_opened)
 
@@ -175,12 +192,13 @@ begin "Encryption: the control traffic carries nothing in the clear"
 # A rename reaches every server and natc2 (its own entry): the sync of
 # site3 with all of them, captured on its control port.
 x site3 "rm -f /tmp/ctl.txt; (timeout 120 tcpdump -nli any -A -s 0 'port 51821' > /tmp/ctl.txt 2>/dev/null) & sleep 1"
+mark94
 check "site3 renames natc2 to natcz" x site3 "wanderlan rename natc2 natcz --confirm"
-wait_eq 60 "natc2 got its new name (the sync ran)" natcz jqs natc2 .site
+arrived94 natc2 site3 wait_eq 60 "natc2 got its new name (the sync ran)" natcz jqs natc2 .site
 check "site3 renames it back" x site3 "wanderlan rename natcz natc2 --confirm"
-wait_eq 60 "natc2 is natc2 again" natc2 jqs natc2 .site
+arrived94 natc2 site3 wait_eq 60 "natc2 is natc2 again" natc2 jqs natc2 .site
 for s in site1 site2; do
-  wait_eq 60 "$s has the network of site3" "$(jqs site3 .fingerprint)" jqs "$s" .fingerprint
+  arrived94 "$s" site3 wait_eq 60 "$s has the network of site3" "$(jqs site3 .fingerprint)" jqs "$s" .fingerprint
 done
 x site3 "pkill -INT -x tcpdump; sleep 1"
 read -r packets probes <<<"$(x site3 "echo \$(grep -c ' > ' /tmp/ctl.txt) \$(grep -c WLP4 /tmp/ctl.txt)")"
@@ -329,13 +347,14 @@ wait_for 30 "VLAN 20: natc1 reaches site3's client on one lane" ping_once c-natc
 # (Up by one: each device takes the port of the next, the lanes too, which
 # stay a while.)
 default94
+mark94
 control94 51818
 check "site3 has the old control port for the VXLAN inside WireGuard" \
   x site3 "ip -d link show \$(tun natc1) | grep -q 'dstport 51821 '"
 # From here on natc2 fetches no network, as one whose fetch met a move: it
 # hears of the moves all the same. Its own network keeps this one, so it
 # knows site3's next port, the default, from site3 alone.
-wait_for 60 "natc2 has the network with this move" \
+arrived94 natc2 site3 wait_for 60 "natc2 has the network with this move" \
   eval '[ "$(jqs natc2 .revision)" = "$(jqs site3 .revision)" ]'
 check "natc2 fetches no network from here on" \
   x natc2 "nft 'add table inet nosync94; add chain inet nosync94 out { type filter hook output priority 0; }; add rule inet nosync94 out tcp dport 51817-51821 reject'"
