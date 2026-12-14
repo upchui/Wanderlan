@@ -923,6 +923,9 @@ pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
         a.movi(R5, 0);
         a.call(helper);
     };
+    // (Only a SYN looks for its socket: every other segment passes.)
+    a.alui(AND, R8, FLAGS);
+    a.jmpi(JNE, R8, SYN, pass);
     sk_lookup(&mut a, SKC_LOOKUP_TCP);
     let none = a.label();
     a.jmpi(JEQ, R0, 0, none);
@@ -930,8 +933,6 @@ pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
     a.call(SK_RELEASE);
     a.ja(pass);
     a.bind(none);
-    a.alui(AND, R8, FLAGS);
-    a.jmpi(JNE, R8, SYN, pass);
     // The listener: the same tuple to its port.
     a.ldx(Size::H, R2, R10, S_TUP + 8);
     a.ld_imm64(R3, u64::from(u16::from_ne_bytes(port.to_be_bytes())) << 16);

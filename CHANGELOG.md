@@ -29,6 +29,8 @@ Less CPU per packet.
   the hash of its flow and the lookup of its lane.
 - A lane client marks each of its WireGuard packets with one change of the
   UDP checksum instead of two.
+- The lane relay's namespace looks for the socket of a segment only where
+  it is a SYN (every other segment passed all the same).
 - The lane relay keeps four warm connections to each peer instead of two
   (`WANDERLAN_LANE_RELAY_POOL`, 1 to 8): the third and fourth of the
   connections a device opens at once no longer wait some three round trips
