@@ -1432,12 +1432,14 @@ mod tests {
     /// with lanes reads a connection's lane from the steering's pin at
     /// every frame, [`crate::sys::pace`], 16 instructions fewer; since a
     /// frame that is no TCP by its first bytes passes no gate of the
-    /// pacer, [`crate::sys::pace::not_tcp`], 770 more.)
+    /// pacer, [`crate::sys::pace::not_tcp`], 770 more; since a lane's mark
+    /// changes the UDP checksum once for both its fields,
+    /// [`crate::sys::lanes`], 448 more and one call of the kernel fewer.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x5caa_9f1e, 498, 667_979));
+        assert_eq!(relay_off_digest(), (0x1d51_60b3, 498, 668_427));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the

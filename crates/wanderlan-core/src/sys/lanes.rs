@@ -506,6 +506,44 @@ fn rewrite(a: &mut Asm, at: i32, check: i32, size: i32, drop: Label) {
     store(a, at, S_VAL, size, drop);
 }
 
+/// The mark of a lane's packet: its ports (4 bytes at `udp` of the frame)
+/// from the value in r7 to that in r8, the first two bytes of its message
+/// (at `udp + 8`) from r9 to r9 with the mark of `lane`, both as a load of
+/// the frame gives them, with one change of the UDP checksum for the two:
+/// their one's complement difference (`~old + new` of each, as the kernel
+/// takes a field of 4 or 2 bytes), folded into 32 bits, which
+/// `bpf_l4_csum_replace` takes as it is (size 0). r0 to r5 used.
+fn mark(a: &mut Asm, udp: i32, lane: u8, drop: Label) {
+    a.mov(R4, R7);
+    a.alu32i(XOR, R4, u32::MAX);
+    a.alu(ADD, R4, R8);
+    a.mov(R2, R9);
+    a.alu32i(XOR, R2, u32::MAX);
+    a.alu(ADD, R4, R2);
+    a.mov(R2, R9);
+    a.alui(OR, R2, i32::from(MARK | lane) << 8);
+    a.alu(ADD, R4, R2);
+    // The carries back in, twice (the first may carry once more).
+    for _ in 0..2 {
+        a.mov(R2, R4);
+        a.alui(RSH, R2, 32);
+        a.zext32(R4);
+        a.alu(ADD, R4, R2);
+    }
+    a.mov(R1, R6);
+    a.movi(R2, udp + 6);
+    a.movi(R3, 0);
+    a.movi(R5, BPF_F_MARK_MANGLED_0);
+    a.call(L4_CSUM_REPLACE);
+    a.jmpi(JNE, R0, 0, drop);
+    a.stx(Size::DW, R10, S_VAL, R8);
+    store(a, udp, S_VAL, 4, drop);
+    a.mov(R8, R9);
+    a.alui(OR, R8, i32::from(MARK | lane) << 8);
+    a.stx(Size::DW, R10, S_VAL, R8);
+    store(a, udp + 8, S_VAL, 2, drop);
+}
+
 /// The program goes on with the frame as it is now (nothing else of the
 /// program looks at it).
 fn pass(a: &mut Asm) {
@@ -1255,11 +1293,7 @@ fn egress_of(
             a.jmpi(JGT, R2, 1, drop);
             h.ldx(a, Size::W, R7, f.udp());
             a.ld_imm64(R8, ports32(w.wire, p.port));
-            rewrite(a, udp, udp + 6, 4, drop);
-            a.mov(R7, R9);
-            a.mov(R8, R9);
-            a.alui(OR, R8, i32::from(MARK | w.lane) << 8);
-            rewrite(a, udp + 8, udp + 6, 2, drop);
+            mark(a, udp, w.lane, drop);
             pass(a);
         }
         a.bind(other);
