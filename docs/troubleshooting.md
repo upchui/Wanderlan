@@ -502,7 +502,8 @@ On the box itself:
   address, ports 51825 to 51827), `ip mptcp limits show` (6 subflows, 3
   accepted announcements at least), `sysctl net.mptcp.add_addr_timeout`
   (1 while the relay runs), `ip rule show` (priorities 1090 to 1097,
-  `proto 88`) and `ip route show table all proto 88` (the lane tables).
+  `proto 88`, `iif lo` unless `rp_filter` is strict) and `ip route show
+  table all proto 88` (the lane tables).
 * `nstat -az 'MPTcp*'`, the kernel's MPTCP counters: `MPTcpExtMPJoinSynRx`
   and `MPTcpExtMPJoinAckRx` count the joins of the lanes that came in,
   `MPTcpExtAddAddrDrop` the announcements dropped (a lane's subflow comes

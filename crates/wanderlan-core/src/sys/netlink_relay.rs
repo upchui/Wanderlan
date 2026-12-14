@@ -31,7 +31,8 @@ fn code(e: &rtnetlink::Error) -> Option<i32> {
 }
 
 /// The relay's rule of `msg`, if it is one (its protocol); one it cannot
-/// read as such is `None` in the pair (it goes).
+/// read as such (also one by another input interface than `lo`) is `None`
+/// in the pair (it goes).
 fn rule_of(msg: &RuleMessage) -> Option<Option<RelayRule>> {
     let ours = msg.attributes.iter().any(
         |a| matches!(a, RuleAttribute::Protocol(RouteProtocol::Other(p)) if *p == RT_PROTOCOL),
@@ -46,10 +47,14 @@ fn rule_of(msg: &RuleMessage) -> Option<Option<RelayRule>> {
         to: None,
         sport: None,
         dport: None,
+        iif_lo: false,
     };
     let mut tcp = false;
+    let mut other_iif = false;
     for a in &msg.attributes {
         match a {
+            RuleAttribute::Iifname(n) if n == "lo" => rule.iif_lo = true,
+            RuleAttribute::Iifname(_) => other_iif = true,
             RuleAttribute::Priority(p) => rule.pref = *p,
             RuleAttribute::Table(t) => rule.table = *t,
             RuleAttribute::Source(IpAddr::V4(s)) if msg.header.src_len == 32 => {
@@ -64,7 +69,7 @@ fn rule_of(msg: &RuleMessage) -> Option<Option<RelayRule>> {
             _ => {}
         }
     }
-    Some(tcp.then_some(rule))
+    Some((tcp && !other_iif).then_some(rule))
 }
 
 /// The relay's route of `msg` (by its protocol, in a lane table), with
@@ -120,14 +125,24 @@ fn route_of(msg: &RouteMessage, names: &BTreeMap<u32, String>) -> Option<Option<
 }
 
 impl Netlink {
-    /// The relay's rules (IPv4) with the messages to delete them.
+    /// The relay's rules (IPv4) with the messages to delete them, those by
+    /// an input interface first: the kernel deletes the first rule that
+    /// matches what a message names, and one without an input interface
+    /// names none (it would take one with `iif lo` that differs only in
+    /// that and comes first; deleted after those, it finds only itself).
     pub async fn relay_rules(&self) -> SysResult<Vec<(Option<RelayRule>, RuleMessage)>> {
-        Ok(self
+        let mut rules: Vec<(Option<RelayRule>, RuleMessage)> = self
             .dump_rules(false)
             .await?
             .into_iter()
             .filter_map(|m| rule_of(&m).map(|r| (r, m)))
-            .collect())
+            .collect();
+        rules.sort_by_key(|(_, m)| {
+            !m.attributes
+                .iter()
+                .any(|a| matches!(a, RuleAttribute::Iifname(_)))
+        });
+        Ok(rules)
     }
 
     /// Adds the relay's rule `rule` (there already: fine).
@@ -147,6 +162,9 @@ impl Netlink {
             req = req.destination_prefix(to, len);
         }
         let attrs = &mut req.message_mut().attributes;
+        if rule.iif_lo {
+            attrs.push(RuleAttribute::Iifname("lo".into()));
+        }
         attrs.push(RuleAttribute::IpProtocol(IpProtocol::Tcp));
         if let Some(p) = rule.sport {
             attrs.push(RuleAttribute::SourcePortRange(RulePortRange {
@@ -262,8 +280,16 @@ mod tests {
         assert_eq!(rule_of(&msg), None);
         msg.attributes
             .push(RuleAttribute::Protocol(RouteProtocol::Other(RT_PROTOCOL)));
-        let want = crate::relay::rules(Ipv4Addr::new(241, 1, 2, 3))[1];
+        let want = crate::relay::rules(Ipv4Addr::new(241, 1, 2, 3), true)[1];
         assert_eq!(rule_of(&msg), Some(Some(want)));
+        // With `iif lo`: the rule of a box without strict reverse path
+        // filtering; another input interface is none of the relay's.
+        msg.attributes.push(RuleAttribute::Iifname("lo".into()));
+        let want = crate::relay::rules(Ipv4Addr::new(241, 1, 2, 3), false)[1];
+        assert_eq!(rule_of(&msg), Some(Some(want)));
+        msg.attributes.pop();
+        msg.attributes.push(RuleAttribute::Iifname("eth0".into()));
+        assert_eq!(rule_of(&msg), Some(None));
     }
 
     #[test]
@@ -337,9 +363,30 @@ mod tests {
                 let net = Netlink::connect().unwrap();
                 let own = Ipv4Addr::new(240, 98, 0, 1);
                 let peer = Ipv4Addr::new(240, 98, 0, 2);
-                let rules = crate::relay::rules(own);
-                for r in &rules {
+                // Those of strict reverse path filtering (as versions
+                // before 1.3.18 wrote them everywhere), then those of `iif
+                // lo` next to them (they differ only in that): the first
+                // go by their messages and leave the others.
+                let strict = crate::relay::rules(own, true);
+                let rules = crate::relay::rules(own, false);
+                for r in strict.iter().chain(&rules) {
                     net.add_relay_rule(r).await.unwrap();
+                }
+                let mut got: Vec<RelayRule> = net
+                    .relay_rules()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|(r, _)| r)
+                    .collect();
+                got.sort();
+                let mut want: Vec<RelayRule> = strict.iter().chain(&rules).copied().collect();
+                want.sort();
+                assert_eq!(got, want);
+                for (r, m) in net.relay_rules().await.unwrap() {
+                    if r.is_some_and(|r| !r.iif_lo) {
+                        net.del_relay_rule(m).await.unwrap();
+                    }
                 }
                 // Twice: fine.
                 net.add_relay_rule(&rules[0]).await.unwrap();

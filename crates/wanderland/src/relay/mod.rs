@@ -158,6 +158,9 @@ pub const DESTINATIONS: &str = "relay-destinations.json";
 pub struct NetInput {
     /// The box's inner address in the network.
     pub own: Ipv4Addr,
+    /// Reverse path filtering is strict on the lane devices
+    /// ([`wanderlan_core::relay::rules`]).
+    pub rp_strict: bool,
     /// The devices of the lanes: 0 the network's WireGuard device, 1 on
     /// its lane devices.
     pub devices: BTreeMap<u8, String>,
@@ -1011,6 +1014,7 @@ mod tests {
     fn input(peers: usize) -> NetInput {
         NetInput {
             own: Ipv4Addr::new(240, 0, 0, 1),
+            rp_strict: false,
             devices: [(0, "wlgx".into()), (1, "wlgx1".into())].into(),
             peers: (0..peers)
                 .map(|i| PeerInput {

@@ -111,9 +111,10 @@ impl Record {
     }
 }
 
-/// What the relay wants of the kernel: its inner address, its routes, the
-/// peers whose joins it rejects.
-type Want = (Ipv4Addr, BTreeSet<RelayRoute>, BTreeSet<Ipv4Addr>);
+/// What the relay wants of the kernel: its inner address, whether reverse
+/// path filtering is strict on the lane devices, its routes, the peers
+/// whose joins it rejects.
+type Want = (Ipv4Addr, bool, BTreeSet<RelayRoute>, BTreeSet<Ipv4Addr>);
 
 /// What the relay put into the kernel.
 #[derive(Debug, Default)]
@@ -153,7 +154,7 @@ impl Setup {
             self.record = Record::load(path).unwrap_or_default();
             self.loaded = true;
         }
-        let want = input.map(|i| (i.own, i.routes(), i.clients_of()));
+        let want = input.map(|i| (i.own, i.rp_strict, i.routes(), i.clients_of()));
         match &want {
             Some((own, ..)) => {
                 self.put = true;
@@ -185,7 +186,7 @@ impl Setup {
                     complete &= self.told("routes", r);
                 }
             }
-            Some((own, routes, clients)) => {
+            Some((own, rp_strict, routes, clients)) => {
                 let r = self.limits(net, path).await;
                 complete &= self.told("limits", r);
                 // (Without it a dropped announcement only comes late: a
@@ -194,7 +195,7 @@ impl Setup {
                 self.told("announcement resends", r);
                 let r = self.endpoints(net, path, Some(*own)).await;
                 complete &= self.told("endpoints", r);
-                let r = rules(net, *own).await;
+                let r = rules(net, *own, *rp_strict).await;
                 complete &= self.told("rules", r);
                 let r = put_routes(net, routes).await;
                 complete &= self.told("routes", r);
@@ -483,18 +484,39 @@ impl Setup {
     }
 }
 
-/// The rules of the relay for `own` (others of its protocol go).
-async fn rules(net: &Netlink, own: Ipv4Addr) -> Result<(), String> {
-    let want: BTreeSet<RelayRule> = relay::rules(own).into_iter().collect();
-    let mut present = BTreeSet::new();
-    for (rule, msg) in net.relay_rules().await.map_err(|e| e.to_string())? {
+/// The rules of the relay for `own` and the reverse path filtering of the
+/// box (`rp_strict`, [`relay::rules`]); others of its protocol go, after
+/// the missing ones are added: where those of `iif lo` take the place of
+/// those without (an update, the filtering no more strict) or back, no
+/// lane is without its rule for a moment.
+async fn rules(net: &Netlink, own: Ipv4Addr, rp_strict: bool) -> Result<(), String> {
+    let want: BTreeSet<RelayRule> = relay::rules(own, rp_strict).into_iter().collect();
+    let add_missing = async |have: &[(Option<RelayRule>, _)]| {
+        let present: BTreeSet<RelayRule> = have.iter().filter_map(|(r, _)| *r).collect();
+        for r in want.difference(&present) {
+            net.add_relay_rule(r).await.map_err(|e| e.to_string())?;
+        }
+        Ok::<_, String>(())
+    };
+    let have = net.relay_rules().await.map_err(|e| e.to_string())?;
+    add_missing(&have).await?;
+    let mut kept = BTreeSet::new();
+    let mut deleted = false;
+    for (rule, msg) in have {
         match rule {
-            Some(r) if want.contains(&r) && present.insert(r) => {}
-            _ => net.del_relay_rule(msg).await.map_err(|e| e.to_string())?,
+            Some(r) if want.contains(&r) && kept.insert(r) => {}
+            _ => {
+                net.del_relay_rule(msg).await.map_err(|e| e.to_string())?;
+                deleted = true;
+            }
         }
     }
-    for r in want.difference(&present) {
-        net.add_relay_rule(r).await.map_err(|e| e.to_string())?;
+    // (The message of a rule without `iif lo` deletes the first rule that
+    // matches the rest, which is a wanted one of `iif lo` where that came
+    // first ([`Netlink::relay_rules`]): it comes back now, the other goes
+    // at the next comparison.)
+    if deleted {
+        add_missing(&net.relay_rules().await.map_err(|e| e.to_string())?).await?;
     }
     Ok(())
 }

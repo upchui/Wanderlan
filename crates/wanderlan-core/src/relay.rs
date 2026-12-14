@@ -954,6 +954,8 @@ pub struct RelayRule {
     pub sport: Option<u16>,
     /// TCP to this port.
     pub dport: Option<u16>,
+    /// Only what the box sends itself (`iif lo`; see [`rules`]).
+    pub iif_lo: bool,
 }
 
 /// The rules of a box whose inner address is `own`, the same on every box
@@ -962,7 +964,17 @@ pub struct RelayRule {
 /// address and port `P_L` (one it opened) looks up the table of lane `L`.
 /// The rules by source port come first: a box's own ephemeral ports never
 /// are its `P_L` (its listeners hold them).
-pub fn rules(own: Ipv4Addr) -> Vec<RelayRule> {
+///
+/// They take only what the box sends itself (`iif lo`, the legs' own
+/// lookups), unless reverse path filtering is strict on the lane devices
+/// (`rp_strict`, [`crate::sys::lanes::rp_strict`]): its check of a subflow
+/// that comes in on a lane device needs them, with the ports of the
+/// packet. A rule by IP protocol or port without `iif lo` makes the
+/// kernel take apart every packet the box routes on the way in (the flow
+/// dissector, for the ports): every packet of WireGuard and VXLAN that
+/// comes in, every one forwarded.
+pub fn rules(own: Ipv4Addr, rp_strict: bool) -> Vec<RelayRule> {
+    let iif_lo = !rp_strict;
     let mut out = Vec::new();
     for (lane, port) in (0u8..).zip(PORTS) {
         out.push(RelayRule {
@@ -972,6 +984,7 @@ pub fn rules(own: Ipv4Addr) -> Vec<RelayRule> {
             to: None,
             sport: Some(port),
             dport: None,
+            iif_lo,
         });
     }
     for (lane, port) in (0u8..).zip(PORTS) {
@@ -982,6 +995,7 @@ pub fn rules(own: Ipv4Addr) -> Vec<RelayRule> {
             to: Some(INNER_NET),
             sport: None,
             dport: Some(port),
+            iif_lo,
         });
     }
     out
@@ -1484,7 +1498,11 @@ mod tests {
     #[test]
     fn the_rules_send_each_lane_port_to_its_table_source_ports_first() {
         let own = Ipv4Addr::new(241, 1, 2, 3);
-        let r = rules(own);
+        // Only the box's own packets, but under strict reverse path
+        // filtering.
+        assert!(rules(own, false).iter().all(|r| r.iif_lo));
+        assert!(rules(own, true).iter().all(|r| !r.iif_lo));
+        let r = rules(own, false);
         assert_eq!(r.len(), 8);
         let prefs: Vec<u32> = r.iter().map(|r| r.pref).collect();
         assert_eq!(prefs, (1090..1098).collect::<Vec<_>>());

@@ -2,6 +2,17 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.21] - 2026-12-15
+
+Less CPU per packet.
+
+- Where the lane relay runs (encrypted networks), the box takes in every
+  packet with less CPU (on x86 about 65 ns less of some 650 for a small
+  one): the relay's routing rules by port take only what the box sends
+  itself (`iif lo`), and no more make the kernel look into every packet it
+  routes on the way in for its ports. Where `rp_filter` is strict on the
+  lane devices, they stay as they were.
+
 ## [1.3.20] - 2026-12-14
 
 ### Two networks on one box with a local breakout each

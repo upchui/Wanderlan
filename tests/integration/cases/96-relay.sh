@@ -64,6 +64,19 @@ relay_dev96() {
   x "$1" "ip -o route get $3 from $2 ipproto tcp sport $4 dport $5" | grep -o 'dev [^ ]*' | cut -d' ' -f2
 }
 relay_rules96() { x "$1" "ip rule show | grep -c '^109[0-7]:.*ipproto tcp' || true"; }
+relay_rules_lo96() { x "$1" "ip rule show | grep -c '^109[0-7]:.*iif lo .*ipproto tcp' || true"; }
+# Whether reverse path filtering is strict for a lane device of $1, as the
+# daemon reads it (the larger of all and default or the device is 1): then
+# the relay's rules take every interface, else only what the box sends.
+rp_strict96() {
+  x "$1" 'c=/proc/sys/net/ipv4/conf; a=$(cat $c/all/rp_filter)
+    for d in $c/default $c/wlg?[1-9]; do
+      [ -e "$d/rp_filter" ] || continue
+      v=$(cat "$d/rp_filter"); [ "$a" -gt "$v" ] && v=$a
+      [ "$v" = 1 ] && { echo strict; exit 0; }
+    done
+    echo loose'
+}
 relay_log96() { # relay_log96 <box> <text>: lines of the log with it
   x "$1" "grep -cF -- '$2' /var/log/wanderland.log || true"
 }
@@ -127,6 +140,10 @@ for s in natc1 site2; do
   check "$s: its limits are 6 subflows, 3 announcements taken" \
     x "$s" "ip mptcp limits show | grep -q 'add_addr_accepted 3 subflows 6'"
   check "$s: 8 rules by TCP port (prefs 1090 to 1097)" test "$(relay_rules96 "$s")" = 8
+  iif=8
+  [ "$(rp_strict96 "$s")" = strict ] && iif=0
+  check "$s: $iif of them take only what the box sends (iif lo; none where rp_filter is strict)" \
+    test "$(relay_rules_lo96 "$s")" = "$iif"
   check "$s: every lane table is unreachable but for the relay's peers" \
     x "$s" "for t in 1464270848 1464270849 1464270850 1464270851; do ip route show table \$t | grep -q '^unreachable 240.0.0.0/5' || exit 1; done"
 done

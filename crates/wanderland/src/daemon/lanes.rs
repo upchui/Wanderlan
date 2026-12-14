@@ -721,6 +721,7 @@ impl Controller {
             .collect();
         Some(crate::relay::NetInput {
             own: spec.address,
+            rp_strict: self.runtime.lanes_rp_strict,
             devices,
             peers,
             segments,

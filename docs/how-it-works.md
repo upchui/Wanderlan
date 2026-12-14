@@ -1426,7 +1426,12 @@ client's kernel joins them: the subflow of lane `n` has port
 51823 + `n` at one end. Rules by TCP port (priorities 1090 to 1097,
 `proto 88`) send each port into the routing table of its lane
 (`0x57470000` + `n` − 1), where the peer's inner address leaves by that
-lane's device; a lane that takes no flows (waiting, failed) rides the
+lane's device. They take only what the box sends itself (`iif lo`): a
+rule by port for every input interface would make the kernel take apart
+every packet it routes on the way in, to find its ports. Only where
+reverse path filtering is strict on the lane devices (`rp_filter` 1)
+they take every interface: that check of a subflow coming in on a lane
+needs them. A lane that takes no flows (waiting, failed) rides the
 next live one. Every lane table ends in `unreachable 240.0.0.0/5`, and
 the relay's chains in the table `ip wanderlan` drop what of these ports
 comes in or would leave by another device: nothing of a leg leaves
