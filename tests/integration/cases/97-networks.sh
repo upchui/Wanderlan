@@ -164,6 +164,28 @@ if [ "$(jqs site3 .state)" = running ]; then
   check "the breakout of lab is in br0" \
     test "$(x site3 "ip -j link show wlbp60 | jq -r '.[0].master'")" = br0
 fi
+# Where site3 is a client in its default network too (a full run: since
+# case 95), that one breaks out a VLAN: the box runs the breakouts of the
+# default network, the earlier one, and lab's goes through the tunnel. Its
+# status says so, and site3 reports no breakout of lab to site1 (it showed
+# the router of the other network's breakout as its own where both had the
+# same VLAN, and reported that). (Set at its server: site3 refuses a change
+# of its own that takes something of lab.)
+up3=$(jqs site3 '[.sites[] | select(.is_self) | .uplink // empty] | join("")')
+if [ -n "$up3" ]; then
+  wait_for 40 "site1 shows the breakout of lab at site3" \
+    x site1 "wanderlan --net lab status --json | jq -e '[.client_breakouts[] | select(.site == \"site3\") | .breakouts[] | select(.vid == 60)] | length == 1' >/dev/null"
+  check "site2: site3 breaks out VLAN 44 of the default network" \
+    x site2 "wanderlan breakout site3 44 on --confirm >/dev/null"
+  wait_for 60 "lab at site3: its breakout goes through the tunnel, as the default network breaks out" \
+    x site3 "wanderlan --net lab status --json | jq -e '.breakout[0] | .ready == false and .check == null and (.ipv4.reason // \"\" | test(\"network .default. breaks out on this box\"))' >/dev/null"
+  wait_for 40 "site1 shows no breakout of lab at site3 any more" \
+    x site1 "wanderlan --net lab status --json | jq -e '[.client_breakouts[] | select(.site == \"site3\") | .breakouts[]] | length == 0' >/dev/null"
+  check "site2: site3 breaks out no VLAN of the default network" \
+    x site2 "wanderlan breakout site3 44 off --confirm >/dev/null"
+  wait_for 60 "site3 writes the table of lab's check again" \
+    x site3 "nft list table inet wanderlan-fwcheck | grep -q wlbo60"
+fi
 put site3 /usr/local/sbin/nft <<'EOF'
 #!/bin/bash
 if [ "$*" = "-f -" ]; then
