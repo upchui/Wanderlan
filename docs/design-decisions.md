@@ -191,8 +191,10 @@
   tunnel they are changing.
 * **UDP probes instead of ICMP** for reachability and path MTU (DF set via
   `IP_PMTUDISC_PROBE`): no raw sockets for them, and the same probes carry
-  the sync announcements (`CAP_NET_RAW` is only for the keepalive frames of
-  the plain client tunnels).
+  the sync announcements (`CAP_NET_RAW` is for frames of their own: the
+  keepalives of the plain client tunnels, the marker and DHCP of the switch
+  check, the frames of a speed test, the tests of the breakout check and the
+  test frame a client gets from its server).
 * **MSS clamping on entering and leaving SYNs** per tunnel port, so both
   directions get the smaller value. Only what goes through a tunnel is
   clamped: the local breakout keeps the MSS of the devices and lowers it only
@@ -211,7 +213,8 @@
   kernel has them, else on `clsact` with `cls_bpf` (see [below](#tcx-or-cls-bpf)): they stay
   in place while the daemon is restarted or killed (a filter by itself, a
   TCX link by its pin), and a daemon that starts again finds them by the
-  hash in their name (on TCX: of the program). No map is pinned.
+  hash in their name (on TCX: of the program). Only the maps of the lane
+  relay are pinned, while a network has tunnels with lanes.
 * <a id="tcx-or-cls-bpf"></a>**TCX where it is measurably faster, cls_bpf otherwise.** A TCX link
   (6.6 and later) has the kernel call the program straight from the hook
   of the interface, without the classifier layer of tc. Measured on x86
@@ -308,7 +311,9 @@
   can untrack a packet: connection tracking runs after tc in the hooks of
   netfilter and keeps its entries by itself, and only a `notrack` rule
   before it (raw priority) exempts a packet. So the table `ip wanderlan`
-  holds only those rules, where connection tracking is loaded.
+  holds those rules, where connection tracking is loaded, and the guard
+  per inner port of the encrypted tunnels, which drops what did not come
+  out of the WireGuard device of its network.
 * <a id="bpf-instead-of-nftables"></a>**The BPF programs instead of the nftables rules of 1.1.x.** The
   programs do what the rules did, as the kernel evaluated them; the few
   places where they differ are the known behaviour, not bugs to fix. The
