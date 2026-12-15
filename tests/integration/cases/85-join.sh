@@ -280,6 +280,15 @@ wait_for 90 "site1 learned it through site5" eval 'entry_of site1 site4 | grep -
 expect_ping c-site4 10.20.0.1 "VLAN 20: site4's client still reaches site1's client"
 check "site4 takes the default port again" x site4 "wanderlan settings control-port default --confirm"
 wait_for 90 "site1 has the default port of site4 again" eval '! entry_of site1 site4 | grep -q "_port ="'
+# A change that its server, or the server of that one, took and lost when it
+# stopped a moment later is sent again (more of it in case 87).
+lose_change site5 site4 restart 10-41
+not_lost site5 site4 10-41
+wait_for 60 "site1 learned the limit of site4 too" limited site1 site4 10-41
+lose_change site1 site4 kill 10-42 site5
+not_lost site1 site4 10-42 site5
+check "site4 drops its limit" x site4 "wanderlan site vlans site4 default --confirm"
+wait_for 60 "site1 learned that too" unlimited site1 site4
 # Where a client is plugged in only its own server decides (site5 for
 # site4), and away from a client + server only when that one knows where it
 # went.
@@ -317,3 +326,6 @@ wait_for 60 "site5's only tunnel leads to site1 again" only_tunnel site5 site1
 keyed site4 site5
 expect_ping c-site4 10.20.0.1 "VLAN 20: site4's client reaches site1's client directly again"
 expect_ping c-site5 10.20.0.1 "VLAN 20: site5 reaches site1's client again"
+# (What lose_change left.)
+drop_own_vlans site5 site1
+drop_own_vlans site1 site5

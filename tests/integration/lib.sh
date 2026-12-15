@@ -243,6 +243,76 @@ reconfigure() {
   done
 }
 
+# ---- a change a server loses ---------------------------------------------
+
+# limited <box> <site> <vlans>: <box> has the network in which <site>
+# carries only these VLANs.
+limited() { entry_of "$1" "$2" | grep -qx "vlans = \"$3\""; }
+unlimited() { ! entry_of "$1" "$2" | grep -q '^vlans ='; }
+in_sync() { [ "$(jqs "$1" ".peers[] | select(.name == \"$2\") | .in_sync")" = true ]; }
+lost_files() { x "$1" "ls /etc/wanderlan/network.toml.lost-* 2>/dev/null || true"; }
+
+# lose_change <server> <site> <restart|kill> <vlans> [<via>]: <site> limits
+# its own VLANs and confirms it; <server> takes the change (through <via>,
+# the client between the two in a chain) but stops before it confirmed it,
+# and after its start gives itself own VLANs, others each time, until its
+# network is the newer one (drop_own_vlans takes them away again). (It
+# confirms a change it took once a peer answers its probe, every 5 s: none of
+# them gets out meanwhile. The change itself goes by TCP.)
+OWN_VLAN=3000
+lose_change() {
+  local server="$1" site="$2" how="$3" vlans="$4" next="${5:-$2}" stop="wl-daemon stop"
+  local what="$1 goes down ($3), starts without the change and makes newer ones of its own" rev out
+  # (Started again only once the killed one is gone, as systemd does.)
+  [ "$how" = kill ] && stop='p=$(cat /run/wanderland.pid); kill -9 "$p"
+      for i in $(seq 100); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done; rm -f /run/wanderland.pid'
+  wait_for 60 "$server and $next are in sync" in_sync "$server" "$next"
+  [ "$next" = "$site" ] || wait_for 60 "$next and $site are in sync" in_sync "$next" "$site"
+  LOST_BEFORE=$(lost_files "$next")
+  x "$server" "nft add table inet mute && nft 'add chain inet mute out { type filter hook output priority -10 ; }' && nft add rule inet mute out oifname != lo meta l4proto udp drop"
+  check "$site limits its VLANs to $vlans, confirmed" \
+    x "$site" "wanderlan site vlans $site $vlans --confirm"
+  wait_for 40 "$server took the change, not confirmed yet" \
+    x "$server" "wanderlan status --json | jq -e '.pending != null'"
+  rev=$(jqs "$next" .revision)
+  # In one go: before the two have heard of each other again.
+  if out=$(x "$server" "$stop; wl-daemon start; nft delete table inet mute
+      for i in \$(seq 50); do wanderlan status --json 2>/dev/null | jq -e '.state == \"running\"' >/dev/null && break; sleep 0.1; done
+      ! site-entry $site | grep -x 'vlans = \"$vlans\"' || exit 1
+      for vlan in \$(seq $((OWN_VLAN + 1)) $((OWN_VLAN + 9))); do
+        # (Another server may have sent it the change already: it waits here
+        # to be confirmed, and no other is taken meanwhile.)
+        for i in \$(seq 50); do out=\$(wanderlan own-vlans $server \$vlan --confirm 2>&1) && break; sleep 0.2; done
+        [ \$i -lt 50 ] || { echo \"\$out\"; exit 1; }
+        [ \"\$(wanderlan status --json | jq .revision)\" -gt $rev ] && exit 0
+      done
+      exit 1" 2>&1); then
+    pass "$what"
+  else
+    fail "$what: $out"
+  fi
+  OWN_VLAN=$((OWN_VLAN + 10))
+  info "$server has revision $(jqs "$server" .revision), $next had $rev"
+}
+
+# drop_own_vlans <server> <peer>: after lose_change, and <peer> has it too.
+drop_own_vlans() {
+  check "$1 drops its own VLANs" x "$1" "wanderlan own-vlans $1 none --confirm"
+  wait_for 60 "$2 has that" without_own_vlans "$2" "$1"
+}
+without_own_vlans() { ! entry_of "$1" "$2" | grep -q '^own_vlans ='; }
+
+# not_lost <server> <site> <vlans> [<via>]: after lose_change all have the
+# change after all, and nothing was kept aside.
+not_lost() {
+  local next="${4:-$2}"
+  wait_for 60 "$1 has the change of $2 after all" limited "$1" "$2" "$3"
+  wait_for 60 "$1 has it for good" x "$1" "wanderlan status --json | jq -e '.pending == null'"
+  wait_for 60 "$next and $1 are in sync" in_sync "$next" "$1"
+  check "$2 still has its change" limited "$2" "$2" "$3"
+  check "$next kept nothing aside" test "$(lost_files "$next")" = "$LOST_BEFORE"
+}
+
 # ---- clients -------------------------------------------------------------
 
 # client_vlan <client> <vid> <cidr>: adds a VLAN subinterface with an address.
