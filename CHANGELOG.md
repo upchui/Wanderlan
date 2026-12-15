@@ -2,6 +2,19 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.25] - 2026-12-15
+
+- A confirmed change made at a client is no longer lost without a word when
+  its server restarts or crashes within seconds of taking it and then
+  changes the network itself: the client sees that its server's newer
+  network never had the change, and sends it once more. Where it cannot
+  tell, or the server loses it again, it keeps its network in
+  `network.toml.lost-<revision>`, with a warning. Servers of older versions
+  take the change sent again too; the client needs the update.
+- The same for a site that joined at a client with clients of its own: its
+  entry is kept that way if the server above loses it, where it was gone
+  without a word.
+
 ## [1.3.24] - 2026-12-15
 
 - On kernels before 7.0 (Debian 13's 6.12 among them), the lane relay's

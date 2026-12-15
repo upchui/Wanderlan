@@ -601,13 +601,29 @@ from here, none announces it), a newer network that says it was made from it
 counts as made at the same time. A client sends its change to its server
 before it fetches a newer network (one the server does not take within 15 s
 is kept the same way if that network lacks it), and a change made on an
-older view is put onto the current one. A restart of the daemon changes none
-of this, nor does a crash while it writes a network to its files. One of
-another site, and what came with it, it noted in its state directory
-(`taken.json`) before: the next start writes the rest, and the change stays
-one of the site it came from. A change made here stays one made here: the
-copy of the files in the state directory is written last, and a start takes
-files newer than that copy for an edit by hand.
+older view is put onto the current one.
+
+A server holds a change it took from another site in memory until a peer
+answers it (up to 5 s or so): if its daemon stops or crashes before that, it
+starts without the change. The change is not lost with it: the site it came
+from still has it. Another server puts it together with the newer network as
+above. A client sees from the signatures of its server's newer network that
+the change never got into it, and sends it once more, with a line in the
+log. Where the signatures do not tell (both changed the same since, the
+client had added a site that is gone there, parts without a signature), or
+where the server loses it a second time, the client takes the server's
+network and keeps its own in `network.toml.lost-<revision>` with a warning.
+What the server had for good and changed or took back itself since is the
+server's to decide: a client that has heard that the server had it takes
+that over without a word.
+
+A restart of the daemon where a change was made changes none of this, nor
+does a crash while it writes a network to its files. One of another site,
+and what came with it, it noted in its state directory (`taken.json`)
+before: the next start writes the rest, and the change stays one of the
+site it came from. A change made here stays one made here: the copy of the
+files in the state directory is written last, and a start takes files newer
+than that copy for an edit by hand.
 
 `systemctl reload wanderland` (SIGHUP) takes the files as confirmed, without
 a countdown and rollback. A file edited by hand with the revision it had gets
