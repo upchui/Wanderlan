@@ -230,6 +230,8 @@ pub(super) struct SyncState {
     /// The fetch from a server or the uplink running now: the version that
     /// peer announced.
     fetch_announced: Option<(SiteId, Version)>,
+    /// The fingerprint of the network this site had when that fetch began.
+    fetch_for: Option<String>,
     /// Servers and the uplink that announce another fingerprint for the
     /// content this site has (a version that computes it otherwise): ours
     /// and theirs. Taken for the same, not fetched again and again (while
@@ -322,6 +324,7 @@ impl SyncState {
             sent_again: None,
             push_busy: BusyPush::default(),
             fetch_announced: None,
+            fetch_for: None,
             same_content: BTreeMap::new(),
             too_long: BTreeSet::new(),
             push_too_long: None,
@@ -721,6 +724,7 @@ impl Controller {
             .clone()
             .filter(|_| mode == FetchMode::Replace)
             .map(|v| (peer, v));
+        self.sync.fetch_for = Some(ours.fingerprint.clone());
         match (&mode, version) {
             (FetchMode::Merge, Some(v)) => self.events.emit(
                 Level::Info,
@@ -903,6 +907,7 @@ impl Controller {
     ) {
         self.fetching = false;
         let announced = self.sync.fetch_announced.take();
+        let fetched_for = self.sync.fetch_for.take();
         let text = match result {
             Ok(t) => {
                 self.sync.fetch_failures.remove(&peer);
@@ -940,6 +945,16 @@ impl Controller {
         // The names of the network first: its signatures may have them.
         if mode != FetchMode::Merge {
             self.learn_names(peer, &text);
+        }
+        // This site changed its network meanwhile (its files were read again,
+        // a site joined): its uplink gets that first, as if the fetch had
+        // not begun (see `maybe_sync`).
+        let ours = self.confirmed.as_ref().map(|c| &c.network);
+        let changed =
+            fetched_for.is_some_and(|f| ours.is_some_and(|n| f != config::fingerprint(n)));
+        if mode == FetchMode::Replace && changed && self.sync.own_change_up && self.has_uplink() {
+            self.retry_apply(None).await;
+            return;
         }
         if mode != FetchMode::Names {
             self.take_over(peer, mode, text, announced.map(|(_, v)| v))

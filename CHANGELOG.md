@@ -14,6 +14,9 @@ All notable changes to wanderlan are documented in this file.
 - A client that restarts no longer sends a change again that its server had
   taken and took back meanwhile (it came back, or was shown as refused): it
   is kept in `network.toml.lost-<revision>`, with a warning.
+- A change made in the files of a client and reloaded while it fetches a
+  newer network is sent to its server first, as any other: it was kept
+  aside, though the server had never got it.
 
 ## [1.3.25] - 2026-12-15
 

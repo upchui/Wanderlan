@@ -92,7 +92,7 @@ impl ViewCache {
 }
 
 /// A hex fingerprint as raw bytes.
-fn fingerprint_bytes(hex: &str) -> [u8; 32] {
+pub(super) fn fingerprint_bytes(hex: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (i, byte) in out.iter_mut().enumerate() {
         *byte = hex

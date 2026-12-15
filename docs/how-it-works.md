@@ -603,9 +603,10 @@ same changes together in another order.) What a network was made from is the
 word of the site that sends it: as long as no other site has a change made
 here (none fetched it from here, none announces it), a newer network that
 says it was made from it counts as made at the same time. A client sends
-its change to its server before it fetches a newer network (one the server
-does not take within 15 s is kept the same way if that network lacks it),
-and a change made on an older view is put onto the current one.
+its change to its server before it fetches a newer network, also one that
+was made while it fetched (one the server does not take within 15 s is kept
+the same way if that network lacks it), and a change made on an older view
+is put onto the current one.
 
 A server holds a change it took from another site in memory until a peer
 answers it (up to 5 s or so): if its daemon stops or crashes before that, it

@@ -592,3 +592,42 @@ async fn a_server_made_a_client_again_signs_with_the_name_of_its_server() {
     assert_eq!(signs_with(&client), s.id);
     assert_eq!(asks(&client), None);
 }
+
+/// A change of a client that came while it fetched a newer network: its
+/// files were edited and read again. Its server never saw it, so it goes
+/// there first, as one made before the fetch does.
+#[tokio::test]
+async fn a_change_made_during_a_fetch_is_sent_first() {
+    let (s, c, network) = boxes("during");
+    let mut server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    server.changes(mss(1300));
+    server.changes(mss(1301));
+    let text = server.view_of(c.id);
+    let theirs = config::parse_network(&text).unwrap().network.unwrap();
+    {
+        let mut probes = client.ctl.probes.write().unwrap();
+        let probe = probes.entry(s.id).or_default();
+        (probe.reachable, probe.signs) = (true, true);
+        probe.announce = Some(wanderlan_core::mtu::wire::Announce {
+            revision: theirs.revision,
+            fingerprint: publish::fingerprint_bytes(&config::fingerprint(&theirs)),
+        });
+    }
+    client.ctl.maybe_sync();
+    assert!(client.ctl.fetching, "{}", client.said());
+    let mut edit = client.network();
+    offline(c.id)(&mut edit);
+    let mut files = client.ctl.confirmed.clone().unwrap();
+    files.network = edit;
+    c.paths.write_files(&files).unwrap();
+    client.ctl.reload_files().await;
+    assert!(!client.network().site(c.id).unwrap().online);
+    client.fetches(&s, text).await;
+    assert!(c.aside().is_empty(), "{}", client.said());
+    assert!(client.sends_again());
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    assert!(!server.network().site(c.id).unwrap().online);
+    assert_eq!(server.network().mss, Some(1301));
+}
