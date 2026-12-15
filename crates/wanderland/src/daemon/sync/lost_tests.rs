@@ -331,6 +331,42 @@ async fn a_change_the_server_took_back_does_not_come_back() {
     }
 }
 
+/// The same for a client that starts again before it heard that the server
+/// had its change for good and took it back: it had its answer. (One the
+/// server lost meanwhile is sent again, as without the start.)
+#[tokio::test]
+async fn a_change_the_server_took_back_does_not_come_back_with_a_start() {
+    for had in [true, false] {
+        let (s, c, network) = boxes("start");
+        let mut server = s.first(&network);
+        let mut client = c.first(&server.view_of(c.id));
+        client.changes(offline(c.id));
+        server.takes(&c, &client.sends(s.id));
+        drop(client);
+        if had {
+            server.ctl.confirm(false).unwrap();
+            server.changes(|n| n.site_mut(c.id).unwrap().online = true);
+        } else {
+            drop(server);
+            server = s.start();
+            server.changes(mss(1300));
+            server.changes(mss(1301));
+        }
+        let mut client = c.start();
+        assert!(!client.sends_again(), "{had}: not before it looks");
+        client.fetches(&s, server.view_of(c.id)).await;
+        assert_eq!(client.sends_again(), !had, "{had}: {}", client.said());
+        assert_eq!(c.aside().len(), usize::from(had), "{}", client.said());
+    }
+    // One the server did not answer: sent.
+    let (s, c, network) = boxes("start");
+    let server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    client.changes(offline(c.id));
+    drop(client);
+    assert!(c.start().sends_again());
+}
+
 /// The same where the client knows that the server had its change: another
 /// part of it is still there. Nothing to keep or to tell.
 #[tokio::test]

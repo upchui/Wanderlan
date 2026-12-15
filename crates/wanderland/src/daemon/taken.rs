@@ -78,6 +78,7 @@ impl Controller {
             ancestry,
             own,
             unsent: self.sync.own_change_up || !self.sync.relayed.is_empty(),
+            taken_up: false,
         };
         let texts = |of: &BTreeSet<Unit>| of.iter().map(ToString::to_string).collect();
         let taken = Taken {

@@ -341,6 +341,10 @@ pub(super) struct Kept {
     /// It holds a change the uplink has not taken over yet
     /// ([`SyncState::own_change_up`], [`SyncState::relayed`]).
     pub(super) unsent: bool,
+    /// The uplink answered that it took that change: it may have lost it
+    /// or changed it since, which its next network tells (see
+    /// [`Controller::lost_there`]).
+    pub(super) taken_up: bool,
 }
 
 impl Kept {
@@ -349,6 +353,7 @@ impl Kept {
     /// neither, and what it kept is not known then.
     const UNSHARED: &str = "unshared";
     const UNSENT: &str = "unsent";
+    const TAKEN_UP: &str = "taken";
 
     /// The line for the network with the fingerprint `fp`: the words after
     /// its ancestry are ones that [`Ancestry::parse`] leaves out.
@@ -360,6 +365,7 @@ impl Kept {
             (self.own != Own::Nothing, Self::OWN),
             (self.own == Own::Unshared, Self::UNSHARED),
             (self.unsent, Self::UNSENT),
+            (self.taken_up, Self::TAKEN_UP),
         ];
         let words: Vec<&str> = words.iter().filter(|w| w.0).map(|w| w.1).collect();
         format!("{}\n", words.join(" "))
@@ -381,6 +387,7 @@ impl Kept {
                 (true, false) => Own::Shared,
             },
             unsent: words.contains(&Self::UNSENT),
+            taken_up: words.contains(&Self::TAKEN_UP),
         }
     }
 }
@@ -1148,6 +1155,9 @@ impl Controller {
                 });
                 self.sync.push_taken = announced.map(|fp| (fp, Instant::now()));
                 self.sync.push_busy = BusyPush::default();
+                // Not sent unasked after a start: the uplink may have taken
+                // it back by then.
+                self.keep_ancestry();
             }
             // Pushed again in a moment (not every second while it is busy).
             // Busy for long, it is said once (e.g. an uplink that takes this
@@ -1963,18 +1973,20 @@ mod tests {
     #[test]
     fn what_is_kept_of_the_sync_is_read_back() {
         let (fp, other) = ("ab".repeat(32), "cd".repeat(32));
-        for (own, unsent) in [
-            (Own::Nothing, false),
-            (Own::Shared, false),
-            (Own::Unshared, false),
-            (Own::Shared, true),
-            (Own::Unshared, true),
+        for (own, unsent, taken_up) in [
+            (Own::Nothing, false, false),
+            (Own::Shared, false, false),
+            (Own::Unshared, false, false),
+            (Own::Shared, true, false),
+            (Own::Unshared, true, false),
+            (Own::Unshared, true, true),
         ] {
             for ancestry in [Ancestry::default(), Ancestry::new(3).child(&other, 4)] {
                 let kept = Kept {
                     ancestry,
                     own,
                     unsent,
+                    taken_up,
                 };
                 let text = kept.render(&fp);
                 assert_eq!(Kept::parse(&text, &fp), kept, "{text}");
@@ -1988,6 +2000,8 @@ mod tests {
         // Nor whether another site had it: not known, so not that none has.
         let older = Kept::parse(&format!("{fp} @4 {other}:3 own unsent\n"), &fp);
         assert_eq!((older.own, older.unsent), (Own::Shared, true));
+        // Nor whether the uplink took it: sent (again).
+        assert!(!older.taken_up);
     }
 
     /// A change made here is only here until a peer has exactly the network

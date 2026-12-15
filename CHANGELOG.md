@@ -11,6 +11,9 @@ All notable changes to wanderlan are documented in this file.
   together with its own.
 - A client that was a server for a while signs with the name that its server
   gives the network at once, not only after the next change from there.
+- A client that restarts no longer sends a change again that its server had
+  taken and took back meanwhile (it came back, or was shown as refused): it
+  is kept in `network.toml.lost-<revision>`, with a warning.
 
 ## [1.3.25] - 2026-12-15
 

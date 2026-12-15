@@ -2047,6 +2047,7 @@ impl Controller {
                 self.sync.ancestry = kept.ancestry;
                 self.sync.set_own(&fp, kept.own);
                 self.sync.own_change_up = kept.unsent;
+                self.sync.pushed = kept.taken_up.then_some(fp);
             }
             if !cut_off {
                 self.files_lineage(saved.as_ref(), &cfg.network, edit);
@@ -2184,6 +2185,7 @@ impl Controller {
             ancestry: self.sync.ancestry.clone(),
             own: self.sync.own(&fp),
             unsent: self.sync.own_change_up || !self.sync.relayed.is_empty(),
+            taken_up: self.taken_up(&fp),
         }
         .render(&fp);
         if self.sync.ancestry_kept.as_deref() == Some(text.as_str()) {
@@ -2193,6 +2195,17 @@ impl Controller {
             Ok(()) => self.sync.ancestry_kept = Some(text),
             Err(e) => warn!("{e:#}"),
         }
+    }
+
+    /// The network with the fingerprint `fp` holds a change the uplink took
+    /// from this site and may not have for good yet.
+    fn taken_up(&self, fp: &str) -> bool {
+        let refused = self.sync.push_refused.as_ref();
+        let unsent = self.sync.own_change_up || !self.sync.relayed.is_empty();
+        unsent
+            && !self.pushing
+            && self.sync.pushed.as_deref() == Some(fp)
+            && refused.is_none_or(|(refused, _)| refused != fp)
     }
 
     /// What [`Self::keep_ancestry`] kept of the confirmed network with the

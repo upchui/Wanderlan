@@ -43,6 +43,30 @@ check "20 s later site1 still has none" unlimited site1 site5
 check "nor has site5" unlimited site5 site5
 check "site5 kept nothing aside" eval '[ "$(lost_files site5)" = "$aside" ]'
 
+begin "Sync: nor does it when the client restarts before it heard of it"
+
+# site1 answers that it took the change, confirms it and takes it back while
+# site5 is down.
+wait_for 60 "site1 and site5 are in sync" in_sync site1 site5
+cut_off site1 udp
+check "site5 limits its VLANs to 10-44, confirmed" \
+  x site5 "wanderlan site vlans site5 10-44 --confirm"
+wait_for 40 "site1 took the change, not confirmed yet" \
+  x site1 "wanderlan status --json | jq -e '.pending != null'"
+sleep 1 # (its answer comes right after that)
+x site5 "wl-daemon stop"
+cut_off site1 none
+wait_for 60 "site1 has it for good" settled87 site1
+check "site1 has the limit of site5" limited site1 site5 10-44
+check "site1 takes it back" x site1 "wanderlan site vlans site5 default --confirm"
+x site5 "wl-daemon start"
+wait_for 60 "site5 has no limit any more" unlimited site5 site5
+check "site5 kept its change aside" eval '[ "$(lost_files site5)" != "$aside" ]'
+wait_for 60 "site5 is in sync with site1" in_sync site5 site1
+sleep 10
+check "10 s later site1 still has no limit for site5" unlimited site1 site5
+check "nor has site5" unlimited site5 site5
+
 begin "Sync: a server's step back outlasts a newer network without it"
 
 # site1 limits itself and takes that back, while site2 changes something and

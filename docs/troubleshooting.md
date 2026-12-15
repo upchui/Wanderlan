@@ -280,7 +280,8 @@
   not known any more, or together they were not valid), or the server of
   this client did not take its change in time, or took it and may have lost
   it in a restart (a client sends such a change again by itself where it can
-  tell, once); the log says why. The file is the network as it was here:
+  tell, once), or took it back while this client was down; the log says
+  why. The file is the network as it was here:
   make the change again if it is still needed, then delete the file.
 * **A change was rolled back**: confirm within the commit timeout (`c`,
   `wanderlan confirm`).
