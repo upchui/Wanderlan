@@ -358,6 +358,54 @@ fn a_b_a(anc_a: &Ancestry) {
     assert_eq!(m.network.site(real(1)).unwrap().vlans, Some(vlans("10,30")));
 }
 
+/// A, B, A, and B comes back with a higher revision only (another site
+/// counted it on): ours was made from that B itself, so the step back
+/// stays, where A, what both were made from, said that nothing changed
+/// here.
+#[test]
+fn an_earlier_network_with_a_higher_revision_takes_nothing_back() {
+    let a = base();
+    let mut b = a.clone();
+    b.revision = 8;
+    b.mss = Some(1300);
+    let mut ours = a.clone();
+    ours.revision = 9;
+    let anc_b = Ancestry::new(7).child(&fp(&a), 8);
+    let anc_ours = anc_b.child(&fp(&b), 9);
+    let mut history = Known::default();
+    for n in [&a, &b] {
+        history.remember(&fp(n), n);
+    }
+    let mut counted_on = b.clone();
+    counted_on.revision = 11;
+    let arrives =
+        |own, anc: &Ancestry| on_replace((&ours, &anc_ours), own, &history, (&counted_on, anc));
+    for own in [Own::Unshared, Own::Shared] {
+        let Replace::Merged(m) = arrives(own, &anc_b) else {
+            panic!("the step back is lost");
+        };
+        assert_eq!((m.network.mss, m.network.revision), (None, 12));
+        assert!(m.conflicts.is_empty());
+        // The other site takes it, also where B was a change of its own
+        // (which this site got from it): both end at the same network.
+        let anc = Ancestry::joined((&fp(&b), &anc_b), (&fp(&ours), &anc_ours), 12);
+        for own in [Own::Nothing, Own::Shared] {
+            let theirs = (&m.network, &anc);
+            let back = on_replace((&counted_on, &anc_b), own, &history, theirs);
+            assert_eq!(back, Replace::Take, "{own:?}");
+        }
+    }
+    // Another site took the step back and went to B again on purpose: that
+    // is another B, made from ours.
+    let again = anc_ours.child(&fp(&ours), 10);
+    assert_eq!(arrives(Own::Shared, &again), Replace::Take);
+    // It does not tell which B it is (an older version, an ancestry not
+    // kept): no guess.
+    let old = Ancestry::parse(&format!("{} {}", fp(&ours), fp(&a)));
+    assert_eq!(arrives(Own::Shared, &old), Replace::Take);
+    assert_eq!(arrives(Own::Shared, &Ancestry::default()), Replace::Loses);
+}
+
 #[test]
 fn a_view_changed_from_an_older_one_keeps_the_newer_changes() {
     // b is a client of hq.

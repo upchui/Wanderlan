@@ -595,13 +595,16 @@ newer one's is kept (with the signatures: the newer signature), and the log
 names it. If nothing of the change made here is left then, or where both
 started is not known any more (e.g. many changes ago), the newer network
 applies and the change made here is kept in `network.toml.lost-<revision>`
-with a warning. What a network was made from is the word of the site that
-sends it: as long as no other site has a change made here (none fetched it
-from here, none announces it), a newer network that says it was made from it
-counts as made at the same time. A client sends its change to its server
-before it fetches a newer network (one the server does not take within 15 s
-is kept the same way if that network lacks it), and a change made on an
-older view is put onto the current one.
+with a warning. A change that one of them took back meanwhile stays taken
+back. (It can return where two servers made the same change, neither
+knowing the other's, and only one took it back, or where servers put the
+same changes together in another order.) What a network was made from is the
+word of the site that sends it: as long as no other site has a change made
+here (none fetched it from here, none announces it), a newer network that
+says it was made from it counts as made at the same time. A client sends
+its change to its server before it fetches a newer network (one the server
+does not take within 15 s is kept the same way if that network lacks it),
+and a change made on an older view is put onto the current one.
 
 A server holds a change it took from another site in memory until a peer
 answers it (up to 5 s or so): if its daemon stops or crashes before that, it

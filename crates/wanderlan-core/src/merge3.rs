@@ -387,6 +387,13 @@ impl Ancestry {
             .any(|e| same(e, (fp, ours.since), &self.from, &lineage))
     }
 
+    /// True if the network `fp` with the ancestry `theirs` is certainly one
+    /// of them: the revision both came about at is known. By its content
+    /// alone it may be a later one that went back to it (A, B, A).
+    fn came_from(&self, fp: &str, theirs: &Self) -> bool {
+        theirs.since != 0 && self.from.iter().any(|(f, s)| f == fp && *s == theirs.since)
+    }
+
     /// The fingerprints of the networks both were made from, the newest
     /// first (by this one's order).
     fn shared<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a str> {
@@ -566,8 +573,18 @@ pub fn on_replace_with(
         return Replace::Take;
     }
     // The newest network both were made from (not one with its content
-    // that only one of them came by later).
-    let Some(base) = theirs.1.shared(ours.1).find_map(|f| history.get(f)) else {
+    // that only one of them came by later): theirs itself where ours was
+    // made from it (a higher revision of it is the same network).
+    let theirs_fp = crate::config::fingerprint(theirs.0);
+    let older = ours
+        .1
+        .came_from(&theirs_fp, theirs.1)
+        .then_some(theirs_fp.as_str());
+    let Some(base) = older
+        .into_iter()
+        .chain(theirs.1.shared(ours.1))
+        .find_map(|f| history.get(f))
+    else {
         return Replace::Loses;
     };
     let mut m = merge3_with(base, ours.0, theirs.0, ours_wins);

@@ -13,6 +13,7 @@ same87() { # the servers have the network of site1
   done
 }
 one_network87() { wait_for 60 "site1 to site4 have one network" same87; }
+settled87() { x "$1" "wanderlan status --json | jq -e '.pending == null'"; }
 
 begin "Sync: a client's change is not lost when its server restarts at once"
 
@@ -41,6 +42,38 @@ sleep 20
 check "20 s later site1 still has none" unlimited site1 site5
 check "nor has site5" unlimited site5 site5
 check "site5 kept nothing aside" eval '[ "$(lost_files site5)" = "$aside" ]'
+
+begin "Sync: a server's step back outlasts a newer network without it"
+
+# site1 limits itself and takes that back, while site2 changes something and
+# undoes it: site3 and site4 count the network with the limit on to site2's
+# revision, above that of site1's step back.
+one_network87
+check "site1 limits its VLANs to 10-45" x site1 "wanderlan site vlans site1 10-45 --confirm"
+for s in site2 site3 site4; do
+  wait_for 60 "$s has the limit" limited "$s" site1 10-45
+done
+one_network87
+for s in site1 site2; do wait_for 60 "$s has nothing to confirm" settled87 "$s"; done
+cut_off site1 all
+cut_off site2 all
+check "site2 gives itself a VLAN and takes it back, unseen" \
+  x site2 "wanderlan own-vlans site2 3090 --confirm && wanderlan own-vlans site2 none --confirm"
+rev=$(jqs site2 .revision)
+cut_off site2 none
+for s in site3 site4; do
+  wait_eq 60 "$s counts on to the revision of site2" "$rev" jqs "$s" .revision
+done
+check "site1 takes its limit back meanwhile" x site1 "wanderlan site vlans site1 default --confirm"
+# It hears of the newer network from site3 or site4, not from site2 (whose
+# network tells that it came back to this one).
+cut_off site1 "$(jqs site1 '.sites[] | select(.name == "site2") | .address')"
+for s in site3 site4 site2; do
+  wait_for 60 "$s has no limit for site1 any more" unlimited "$s" site1
+done
+cut_off site1 none
+check "site1 has none either" unlimited site1 site1
+one_network87
 
 begin "Sync: a server's change is not lost when another server restarts at once"
 

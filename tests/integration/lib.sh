@@ -295,6 +295,23 @@ lose_change() {
   info "$server has revision $(jqs "$server" .revision), $next had $rev"
 }
 
+# cut_off <site> <all|udp|address|none>: nothing gets from <site> to the others
+# and back, to and from that address only, or (udp) nothing that it sends by
+# UDP; none ends it.
+cut_off() {
+  local out="" in="drop"
+  x "$1" "nft delete table inet cutoff 2>/dev/null || true"
+  case "$2" in
+    none) return 0 ;;
+    all) ;;
+    udp) out="meta l4proto udp" in="accept" ;;
+    *) out="ip daddr $2" in="ip saddr $2 drop" ;;
+  esac
+  x "$1" "nft add table inet cutoff && nft 'add chain inet cutoff in { type filter hook input priority -10 ; }' &&
+    nft 'add chain inet cutoff out { type filter hook output priority -10 ; }' &&
+    nft add rule inet cutoff out oifname != lo $out drop && nft add rule inet cutoff in iifname != lo $in"
+}
+
 # drop_own_vlans <server> <peer>: after lose_change, and <peer> has it too.
 drop_own_vlans() {
   check "$1 drops its own VLANs" x "$1" "wanderlan own-vlans $1 none --confirm"

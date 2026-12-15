@@ -2,6 +2,12 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.26] - 2026-12-15
+
+- What a server took back stays taken back when another server changed
+  something and undid it at the same time: the change came back, or (where
+  only signed changes count) the server stayed apart from the others.
+
 ## [1.3.25] - 2026-12-15
 
 - A confirmed change made at a client is no longer lost without a word when
