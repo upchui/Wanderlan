@@ -1497,6 +1497,13 @@ impl Controller {
                     return TakeOver::Applied;
                 };
                 self.uplink_refused(&peer, &reason);
+                // Nothing of this site: once it is a server, a newer
+                // network replaces it as any other (see `concurrent`).
+                lineage = Some(Lineage {
+                    source: fingerprint.clone(),
+                    ancestry: ancestry_of(&text),
+                    own: false,
+                });
                 network
             }
             // Only read for the names (see `fetched`).

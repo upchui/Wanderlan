@@ -14,6 +14,10 @@ All notable changes to wanderlan are documented in this file.
 - The same for a site that joined at a client with clients of its own: its
   entry is kept that way if the server above loses it, where it was gone
   without a word.
+- A client whose server refused its change and then made it a server could
+  stay on another network than the other servers for minutes: it took its
+  server's network for a change of its own, and put it together with the
+  next one.
 
 ## [1.3.24] - 2026-12-15
 

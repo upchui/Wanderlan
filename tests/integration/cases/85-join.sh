@@ -159,6 +159,8 @@ wait_eq 45 "site5 takes site2's configuration back" "site2 site5" \
   jqs site5 '[.sites[].name] | sort | join(" ")'
 check "site5's status tells why" \
   x site5 "wanderlan status | grep -q 'WARNING: Your change was not taken over by \"site2\": .*defined twice'"
+wait_for 30 "site5 does not take site2's configuration for a change of its own" \
+  x site5 "wanderlan status --json | jq -e '.pending == null' && ! grep -qw own /var/lib/wanderlan/ancestry"
 wait_eq 30 "site2 no longer marks site5" null \
   jqs site2 '.peers[] | select(.name == "site5") | .refused'
 wait_for 30 "site5 has no tunnel to the made-up site" x site5 "[ -z \"\$(tun site1)\" ]"
