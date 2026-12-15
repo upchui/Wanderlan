@@ -1435,12 +1435,14 @@ mod tests {
     /// pacer, [`crate::sys::pace::not_tcp`], 770 more; since a lane's mark
     /// changes the UDP checksum once for both its fields,
     /// [`crate::sys::lanes`], 448 more and one call of the kernel fewer;
-    /// since a pure ACK reads no pin, 10 more.)
+    /// since a pure ACK reads no pin, 10 more; since the pacer keeps its
+    /// scratch in the value of its counters, [`crate::sys::pace::scr`],
+    /// 182 more.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x0e40_31ed, 498, 668_437));
+        assert_eq!(relay_off_digest(), (0x87cc_3847, 498, 668_619));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -1575,28 +1577,30 @@ mod tests {
     /// outgoing ones with lanes since they read a connection's lane from
     /// the steering's pin at every frame; all since a frame that is no TCP
     /// by its first bytes passes no gate, [`crate::sys::pace::not_tcp`];
-    /// the outgoing ones with lanes since a pure ACK reads no pin.)
+    /// the outgoing ones with lanes since a pure ACK reads no pin; all
+    /// since the scratch is in the value of the counters,
+    /// [`crate::sys::pace::scr`].)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
             pacer_hashes(),
             [
-                0x8f00_702e,
-                0x2d59_973e,
-                0x8f00_702e,
-                0x2d59_973e,
-                0xe2cc_46e4,
-                0x88a8_8eeb,
-                0xe2cc_46e4,
-                0x88a8_8eeb,
-                0x53e7_0ea9,
-                0x953f_7ff9,
-                0x693d_01ab,
-                0x7f87_8fa7,
-                0x453f_6791,
-                0x2942_339d,
-                0x12e1_ccc8,
-                0xf056_4c7f,
+                0x1fc6_3608,
+                0x4aef_b9e1,
+                0x1fc6_3608,
+                0x4aef_b9e1,
+                0x5a07_b617,
+                0xb048_f985,
+                0x5a07_b617,
+                0xb048_f985,
+                0xc990_0dff,
+                0x920b_27e3,
+                0x35dc_577e,
+                0x82e5_b1c6,
+                0xd0b9_b6a3,
+                0x04b3_88c8,
+                0x3c9f_b0ee,
+                0xbf29_eb61,
             ]
         );
     }
@@ -2474,14 +2478,21 @@ mod tests {
     }
 
     /// What [`uninitialized_reads`] knows of a register: a place on the
-    /// stack, a constant, a map (its placeholder), or nothing.
+    /// stack, a constant, a map (its placeholder), a place in a value of
+    /// the pacer's counters (0: those r7 holds, 1: those a lookup just
+    /// found; their scratch, [`super::pace::scr`], is checked as the stack
+    /// is), or nothing.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Reg {
         Stack(i64),
         Const(i64),
         Map(i32),
+        Stat(usize, i64),
         Unknown,
     }
+
+    /// The bytes of the pacer's scratch.
+    const SCR: usize = super::pace::scr::SIZE;
 
     /// The placeholder the checker gives a tunnel's own hash of its control
     /// (found in the outer map, no descriptor of its own).
@@ -2498,6 +2509,7 @@ mod tests {
         struct State {
             regs: [Option<Reg>; 11],
             stack: [bool; 512],
+            scr: [[bool; SCR]; 2],
         }
         let mut states: Vec<Option<State>> = vec![None; insns.len() + 1];
         let mut regs = [None; 11];
@@ -2506,6 +2518,7 @@ mod tests {
         states[0] = Some(State {
             regs,
             stack: [false; 512],
+            scr: [[false; SCR]; 2],
         });
         let mut out = Vec::new();
         for at in 0..insns.len() {
@@ -2530,15 +2543,27 @@ mod tests {
             };
             let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
             let mut next = vec![at + 1];
-            // The bytes from `base` + `off` (a place on the stack), `len`.
-            let range = |st: &State, r: usize, off: i64, len: i64| -> Option<(usize, usize)> {
-                match st.regs[r] {
-                    Some(Reg::Stack(base)) => {
-                        let from = usize::try_from(512 + base + off).ok()?;
-                        Some((from, from + usize::try_from(len).ok()?))
-                    }
-                    _ => None,
-                }
+            // The bytes from `base` + `off` (a place on the stack, 2, or
+            // in a scratch, 0 or 1), `len`.
+            let range =
+                |st: &State, r: usize, off: i64, len: i64| -> Option<(usize, usize, usize)> {
+                    let (mem, from) = match st.regs[r] {
+                        Some(Reg::Stack(base)) => (2, usize::try_from(512 + base + off).ok()?),
+                        Some(Reg::Stat(k, base)) => (
+                            k,
+                            usize::try_from(base + off - i64::from(super::pace::scr::BASE)).ok()?,
+                        ),
+                        _ => return None,
+                    };
+                    Some((mem, from, from + usize::try_from(len).ok()?))
+                };
+            let written = |st: &State, (mem, from, end): (usize, usize, usize)| match mem {
+                2 => st.stack[from..end].iter().all(|b| *b),
+                k => st.scr[k][from..end].iter().all(|b| *b),
+            };
+            let write = |st: &mut State, (mem, from, end): (usize, usize, usize)| match mem {
+                2 => st.stack[from..end].fill(true),
+                k => st.scr[k][from..end].fill(true),
             };
             match class {
                 LD => {
@@ -2551,13 +2576,17 @@ mod tests {
                 }
                 LDX => {
                     need(&st, src, &mut out);
-                    if let Some((from, end)) = range(&st, src, i64::from(i.off), bytes(i.code))
-                        && st.stack[from..end].iter().any(|b| !b)
+                    if let Some(r) = range(&st, src, i64::from(i.off), bytes(i.code))
+                        && !written(&st, r)
                     {
-                        out.push(format!(
-                            "at {at}: stack {} read before it is written",
-                            from as i64 - 512
-                        ));
+                        out.push(if r.0 == 2 {
+                            format!(
+                                "at {at}: stack {} read before it is written",
+                                r.1 as i64 - 512
+                            )
+                        } else {
+                            format!("at {at}: scratch {} read before it is written", r.1)
+                        });
                     }
                     st.regs[dst] = Some(Reg::Unknown);
                 }
@@ -2566,8 +2595,8 @@ mod tests {
                     if class == STX {
                         need(&st, src, &mut out);
                     }
-                    if let Some((from, end)) = range(&st, dst, i64::from(i.off), bytes(i.code)) {
-                        st.stack[from..end].fill(true);
+                    if let Some(r) = range(&st, dst, i64::from(i.off), bytes(i.code)) {
+                        write(&mut st, r);
                     }
                 }
                 ALU | ALU64 => {
@@ -2583,10 +2612,23 @@ mod tests {
                         (ALU64, ADD, false) => match st.regs[dst] {
                             Some(Reg::Stack(o)) => Reg::Stack(o + i64::from(i.imm)),
                             Some(Reg::Const(c)) => Reg::Const(c + i64::from(i.imm)),
+                            Some(Reg::Stat(k, o)) => Reg::Stat(k, o + i64::from(i.imm)),
                             _ => Reg::Unknown,
                         },
                         _ => Reg::Unknown,
                     });
+                    // r7 onto the counters a lookup found: their scratch
+                    // is what was written through them since.
+                    if dst == usize::from(R7) && st.regs[dst] == Some(Reg::Stat(1, 0)) {
+                        st.scr[0] = st.scr[1];
+                        for r in &mut st.regs {
+                            *r = match *r {
+                                Some(Reg::Stat(1, o)) => Some(Reg::Stat(0, o)),
+                                Some(Reg::Stat(0, _)) => Some(Reg::Unknown),
+                                other => other,
+                            };
+                        }
+                    }
                 }
                 _ if op == CALL => {
                     for r in 1..=helper_args(i.imm) {
@@ -2651,7 +2693,7 @@ mod tests {
                     };
                     for (r, n) in reads {
                         match range(&st, r, 0, n) {
-                            Some((from, end)) if st.stack[from..end].iter().all(|b| *b) => {}
+                            Some(r) if written(&st, r) => {}
                             _ => out.push(format!(
                                 "at {at}: helper {} reads what is not written",
                                 i.imm
@@ -2659,14 +2701,19 @@ mod tests {
                         }
                     }
                     if i.imm == SKB_LOAD_BYTES
-                        && let Some((from, end)) = range(&st, 3, 0, len(4))
+                        && let Some(r) = range(&st, 3, 0, len(4))
                     {
-                        st.stack[from..end].fill(true);
+                        write(&mut st, r);
                     }
                     // (The outer map of the pacer's controls gives the
-                    // tunnel's own hash, looked up with a key of 4.)
+                    // tunnel's own hash, looked up with a key of 4; its
+                    // counters a value with a scratch not yet written.)
                     st.regs[0] = Some(match (i.imm, st.regs[1]) {
                         (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_TUN_CTL))) => Reg::Map(CTL_INNER),
+                        (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_TUN_STAT))) => {
+                            st.scr[1] = [false; SCR];
+                            Reg::Stat(1, 0)
+                        }
                         _ => Reg::Unknown,
                     });
                     for r in &mut st.regs[1..=5] {
@@ -2698,6 +2745,11 @@ mod tests {
                         }
                         for (a, b) in there.stack.iter_mut().zip(st.stack) {
                             *a &= b;
+                        }
+                        for (x, y) in there.scr.iter_mut().zip(st.scr) {
+                            for (a, b) in x.iter_mut().zip(y) {
+                                *a &= b;
+                            }
                         }
                     }
                     none => *none = Some(st.clone()),

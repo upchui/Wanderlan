@@ -57,16 +57,18 @@
 //! behind IPv4 options stay with the helper. One option at a time onto the
 //! same place of the stack, as `mss` walks them.
 //!
-//! The stack, the same for both blocks: the spills, 8-byte stores and loads
-//! only, in [-416, -305]; the key of a connection in [-464, -417], 8-byte
-//! stores of words put together in registers (never a narrow store or a
-//! helper into a spilled slot, see `st8` in [`super::frag`]); the headers
-//! and the options the helper loads in [-104, -33], where `mss` loads its
-//! headers too (and the window the block of the ACKs writes). The other
-//! blocks of a tunnel write elsewhere (the storm limits below -464, the
-//! counters at -136 and -144, the breakouts and the devices above -312;
-//! the neighbours of IPv6 in [-304, -145]), but for [`S_FLY`] at -472,
-//! where only blocks before the pacer's write (the storm limits).
+//! The scratch of both blocks is in the value of the tunnel's counters of
+//! this CPU, behind them ([`scr`], r7): stores into a map value need no
+//! barrier of the verifier, those onto the stack do (without
+//! `CAP_PERFMON`). On the stack, the same for both blocks: the key of the
+//! tunnel and three pointers, 8-byte stores and loads only ([`S_IDX`],
+//! [`S_CTL`], [`S_FLY`], [`S_LFLY`]); the headers and the options the
+//! helper loads in [-104, -33], where `mss` loads its headers too. The
+//! other blocks of a tunnel write elsewhere (the storm limits below -464,
+//! the counters at -136 and -144, the breakouts and the devices above
+//! -312; the neighbours of IPv6 in [-304, -145]), but for [`S_FLY`] at
+//! -472 and [`S_LFLY`] at -504, where only blocks before the pacer's write
+//! (the storm limits).
 
 use super::bpf::*;
 use super::hook::{AckHold, PacerLanes};
@@ -112,7 +114,7 @@ const NS_PER_SEC: i32 = 1_000_000_000;
 const T_HI_MASK: i32 = (1 << 20) - 1;
 
 /// A connection of the box's own: its bit of the flags, also the bit 32 of
-/// [`S_HDRW`] says so.
+/// [`scr::HDRW`] says so.
 const _: () = assert!(CN_OWN == 1);
 
 /// Where the fields of a connection ([`super::pacer::Conn`]) are in its
@@ -285,48 +287,13 @@ pub(super) mod stat {
 /// control map and the shared sums, 4 bytes), then 0 (the key of the zeros;
 /// the 8 bytes the key of the counters of lane 0).
 pub(super) const S_IDX: i16 = -312;
-/// The shared sums of the tunnel (a pointer into [`super::pacer::FLY_MAP`]).
-pub(super) const S_FLY: i16 = -472;
-/// With lanes: the key of the counters of the connection's lane (ifindex,
-/// lane).
-const S_LKEY: i16 = -480;
-/// With lanes: the key of a pin of the steering (16 bytes).
-const S_PIN: i16 = -496;
-/// The block of the shared sums of the connection's lane (lane 0 without
-/// lanes; a pointer into the value of [`S_FLY`]).
-pub(super) const S_LFLY: i16 = -504;
-/// With lanes: the part of the control of the connection's lane (a pointer
-/// into the control).
-pub(super) const S_LCTL: i16 = -512;
 /// The control entry of the tunnel (a pointer into the map).
 pub(super) const S_CTL: i16 = -320;
-/// The time (ns, `bpf_ktime_get_ns`).
-pub(super) const S_NOW: i16 = -328;
-/// The sequence number of the frame, host order.
-pub(super) const S_SEQ: i16 = -336;
-/// Its ACK number (incoming).
-pub(super) const S_ACK: i16 = -344;
-/// Outgoing: its departure time (ns).
-const S_T: i16 = S_ACK;
-/// Its payload (bytes).
-pub(super) const S_PAY: i16 = -352;
-/// Its TCP flags, the length of its TCP header (bytes) << 8, its window
-/// (raw, host order) << 16; outgoing, 1 << 32 for a frame of the box's own.
-pub(super) const S_HDRW: i16 = -360;
-/// Where its TCP header starts in the frame, where it ends << 32.
-pub(super) const S_L4: i16 = -368;
-/// Incoming: the MSS of the connection.
-pub(super) const S_SEG: i16 = -376;
-/// The walks over the options and the arguments of [`old_data`].
-pub(super) const S_X: [i16; 5] = [-384, -392, -400, -408, -416];
-/// What the walk over the options of a SYN found of MPTCP ([`HS_MP`] or 0,
-/// [`syn_options`]), until the entry has it (a slot of [`S_X`] that
-/// [`opened`] leaves as it is).
-pub(super) const S_MP: i16 = S_X[3];
-/// The key of the connection ([`super::pacer::ConnKey`], 44 bytes), in
-/// words of 8 bytes.
-pub(super) const S_KEY: i16 = -464;
-const KEY: [i16; 6] = [-464, -456, -448, -440, -432, -424];
+/// The shared sums of the tunnel (a pointer into [`super::pacer::FLY_MAP`]).
+pub(super) const S_FLY: i16 = -472;
+/// With lanes: the block of the shared sums of the connection's lane (a
+/// pointer into the value of [`S_FLY`]; lane 0's on the way of a SYN).
+pub(super) const S_LFLY: i16 = -504;
 /// The IPv6 header and the TCP header after it; the IPv4 header without
 /// options and the TCP header after it, the TCP header in the same place.
 const S_IP6: i16 = -104;
@@ -338,11 +305,84 @@ pub(super) const S_OPT: i16 = -40;
 /// The length of the option at [`S_OPT`].
 const S_OPT_LEN: i16 = S_OPT + 1;
 
+/// The scratch of both blocks: offsets from r7, in the value of the
+/// counters ([`super::pacer::STAT_MAP`]) behind [`super::pacer::TunStat`],
+/// of this CPU ([`super::pacer::STAT_SCRATCH`] bytes). Not on the stack:
+/// without `CAP_PERFMON` the verifier puts a barrier against a speculative
+/// store bypass (an `LFENCE` on x86) behind the first store into each slot
+/// of the stack and behind each store into a slot that held a pointer, and
+/// none behind a store into a map value. Nothing in it outlives the frame:
+/// each way writes what it reads (the test `every_way_reads_only_what_it_wrote`
+/// holds it to that), and a frame of a tunnel's CPU passes the blocks
+/// whole before the next (a tc program runs with the bottom halves off; a
+/// copy that a fragment's [`super::frag`] sends runs before the pacer's
+/// blocks). With lanes, [`lane_point`] moves r7 onto the counters of the
+/// connection's lane: what is written before it ([`CARRIED`]) goes along.
+pub(super) mod scr {
+    use super::super::pacer::TunStat;
+
+    /// Where it starts.
+    pub(in crate::sys) const BASE: i16 = TunStat::SIZE as i16;
+    /// With lanes: the part of the control of the connection's lane
+    /// ([`super::super::pacer::CtlLane`], a copy; [`super::ctl_lane`]).
+    pub(in crate::sys) const LCTL: i16 = BASE;
+    /// The key of the connection ([`super::super::pacer::ConnKey`], 44
+    /// bytes), in words of 8 bytes.
+    pub(in crate::sys) const KEY: i16 = BASE + 24;
+    pub(in crate::sys) const KEY_W: [i16; 6] =
+        [KEY, KEY + 8, KEY + 16, KEY + 24, KEY + 32, KEY + 40];
+    /// The sequence number of the frame, host order.
+    pub(in crate::sys) const SEQ: i16 = BASE + 72;
+    /// Its ACK number (incoming).
+    pub(in crate::sys) const ACK: i16 = BASE + 80;
+    /// Outgoing: its departure time (ns).
+    pub(in crate::sys) const T: i16 = ACK;
+    /// Its payload (bytes).
+    pub(in crate::sys) const PAY: i16 = BASE + 88;
+    /// Its TCP flags, the length of its TCP header (bytes) << 8, its window
+    /// (raw, host order) << 16; outgoing, 1 << 32 for a frame of the box's
+    /// own.
+    pub(in crate::sys) const HDRW: i16 = BASE + 96;
+    /// Where its TCP header starts in the frame, where it ends << 32.
+    pub(in crate::sys) const L4: i16 = BASE + 104;
+    /// The time (ns, `bpf_ktime_get_ns`).
+    pub(in crate::sys) const NOW: i16 = BASE + 112;
+    /// What [`super::lane_point`] carries onto the counters of a lane: all
+    /// from [`BASE`] to here.
+    pub(in crate::sys) const CARRIED: i16 = BASE + 120;
+    /// Incoming: the MSS of the connection.
+    pub(in crate::sys) const SEG: i16 = BASE + 120;
+    /// The walks over the options and the arguments of
+    /// [`super::old_data`].
+    pub(in crate::sys) const X: [i16; 5] =
+        [BASE + 128, BASE + 136, BASE + 144, BASE + 152, BASE + 160];
+    /// What the walk over the options of a SYN found of MPTCP
+    /// ([`super::HS_MP`] or 0, [`super::syn_options`]), until the entry
+    /// has it (a slot of [`X`] that [`super::opened`] leaves as it is).
+    pub(in crate::sys) const MP: i16 = X[3];
+    /// With lanes: the key of the counters of the connection's lane
+    /// (ifindex, lane).
+    pub(in crate::sys) const LKEY: i16 = BASE + 168;
+    /// With lanes: the key of a pin of the steering (16 bytes).
+    pub(in crate::sys) const PIN: i16 = BASE + 176;
+    /// Incoming: the window the block of the ACKs writes into the frame.
+    pub(in crate::sys) const OPT: i16 = BASE + 192;
+    /// Its size.
+    pub(in crate::sys) const SIZE: usize = super::super::pacer::STAT_SCRATCH;
+    const _: () = assert!(OPT as usize + 8 <= BASE as usize + SIZE);
+}
+
 /// r0 = the value of the map `map` at the key on the stack at `key` (0
 /// where there is none). r0 to r5 used.
 pub(super) fn lookup(a: &mut Asm, map: i32, key: i16) {
+    lookup_at(a, map, R10, key);
+}
+
+/// r0 = the value of the map `map` at the key at `base` + `key` (the
+/// stack, r10, or the scratch, r7). r0 to r5 used.
+pub(super) fn lookup_at(a: &mut Asm, map: i32, base: u8, key: i16) {
     a.ld_map_fd(R1, map);
-    a.mov(R2, R10);
+    a.mov(R2, base);
     a.alui(ADD, R2, i32::from(key));
     a.call(MAP_LOOKUP_ELEM);
 }
@@ -355,17 +395,40 @@ pub(super) fn add(a: &mut Asm, field: i16, reg: u8) {
     a.atomic_add(Size::DW, R7, field, reg);
 }
 
-/// The shared sum `field` of the connection's lane ([`fly`], [`S_LFLY`])
-/// += `reg` (atomic: every CPU adds to it), `t` used.
-pub(super) fn fly_add(a: &mut Asm, field: i16, reg: u8, t: u8) {
-    a.ldx(Size::DW, t, R10, S_LFLY);
-    a.atomic_add(Size::DW, t, field, reg);
+/// The shared sum `field` of the connection's lane ([`fly`]; with `lanes`
+/// at [`S_LFLY`], else lane 0's) += `reg` (atomic: every CPU adds to it),
+/// `t` used.
+pub(super) fn fly_add(a: &mut Asm, lanes: bool, field: i16, reg: u8, t: u8) {
+    let at = fly_point(a, lanes, t);
+    a.atomic_add(Size::DW, t, at + field, reg);
 }
 
 /// `out` = the shared sum `field` of the connection's lane.
-pub(super) fn fly_load(a: &mut Asm, field: i16, out: u8) {
-    a.ldx(Size::DW, out, R10, S_LFLY);
-    a.ldx(Size::DW, out, out, field);
+pub(super) fn fly_load(a: &mut Asm, lanes: bool, field: i16, out: u8) {
+    let at = fly_point(a, lanes, out);
+    a.ldx(Size::DW, out, out, at + field);
+}
+
+/// `t` = the block of the shared sums of the connection's lane less the
+/// offset returned (lane 0's without lanes: the shared sums of the tunnel).
+fn fly_point(a: &mut Asm, lanes: bool, t: u8) -> i16 {
+    if lanes {
+        a.ldx(Size::DW, t, R10, S_LFLY);
+        0
+    } else {
+        a.ldx(Size::DW, t, R10, S_FLY);
+        fly::LANE0
+    }
+}
+
+/// With lanes: [`S_LFLY`] lane 0's block of the shared sums (the way of a
+/// SYN, which [`lane_point`] does not pass). r2 used.
+pub(super) fn fly_lane0(a: &mut Asm, lanes: bool) {
+    if lanes {
+        a.ldx(Size::DW, R2, R10, S_FLY);
+        a.alui(ADD, R2, i32::from(fly::LANE0));
+        a.stx(Size::DW, R10, S_LFLY, R2);
+    }
 }
 
 /// `out` = the sum of the shared sums `field` of the lanes of a tunnel
@@ -380,10 +443,12 @@ pub(super) fn fly_sum(a: &mut Asm, n: u8, field: i16, out: u8, t: u8) {
     }
 }
 
-/// With lanes: [`S_LFLY`], [`S_LCTL`] and r7 (the counters) those of the
-/// lane of the connection (r8; lane 0 where it has none yet). r0 to r5
-/// used.
-pub(super) fn lane_point(a: &mut Asm, lanes: PacerLanes) {
+/// With lanes: [`S_LFLY`], [`scr::LCTL`] (a copy) and r7 (the counters)
+/// those of the lane of the connection (r8; lane 0 where it has none yet).
+/// Where r7 moves, the scratch written so far ([`scr::CARRIED`]; outgoing
+/// not [`scr::ACK`], which is the departure time there, written later)
+/// goes along. r0 to r5 used.
+pub(super) fn lane_point(a: &mut Asm, lanes: PacerLanes, direction: Direction) {
     let done = a.label();
     let pointed = a.label();
     let ways: Vec<Label> = (0..lanes.n).map(|_| a.label()).collect();
@@ -400,8 +465,10 @@ pub(super) fn lane_point(a: &mut Asm, lanes: PacerLanes) {
         a.alui(ADD, R3, i32::from(fly::LANE0 + k16 * fly::BLOCK));
         a.stx(Size::DW, R10, S_LFLY, R3);
         a.ldx(Size::DW, R3, R10, S_CTL);
-        a.alui(ADD, R3, i32::from(ctl::LANES + k16 * ctl::LANE_SIZE));
-        a.stx(Size::DW, R10, S_LCTL, R3);
+        for w in (0..ctl::LANE_SIZE).step_by(8) {
+            a.ldx(Size::DW, R5, R3, ctl::LANES + k16 * ctl::LANE_SIZE + w);
+            a.stx(Size::DW, R7, scr::LCTL + w, R5);
+        }
         a.movi(R4, i32::try_from(k).unwrap_or(0));
         a.ja(pointed);
     }
@@ -412,9 +479,16 @@ pub(super) fn lane_point(a: &mut Asm, lanes: PacerLanes) {
     a.ldx(Size::W, R2, R6, SKB_IFINDEX);
     a.alui(LSH, R4, 32);
     a.alu(OR, R2, R4);
-    a.stx(Size::DW, R10, S_LKEY, R2);
-    lookup(a, MAP_TUN_STAT, S_LKEY);
+    a.stx(Size::DW, R7, scr::LKEY, R2);
+    lookup_at(a, MAP_TUN_STAT, R7, scr::LKEY);
     a.jmpi(JEQ, R0, 0, done);
+    for w in (scr::BASE..scr::CARRIED).step_by(8) {
+        if w == scr::ACK && direction == Direction::Egress {
+            continue;
+        }
+        a.ldx(Size::DW, R1, R7, w);
+        a.stx(Size::DW, R0, w, R1);
+    }
     a.mov(R7, R0);
     a.bind(done);
 }
@@ -437,9 +511,9 @@ pub(super) fn lane_point(a: &mut Asm, lanes: PacerLanes) {
 /// r0 to r5 and r9 used.
 fn lane_of(a: &mut Asm, lanes: PacerLanes) {
     let point = a.label();
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, FIN);
-    a.ldx(Size::DW, R3, R10, S_PAY);
+    a.ldx(Size::DW, R3, R7, scr::PAY);
     a.alu(OR, R2, R3);
     a.jmpi(JEQ, R2, 0, point);
     a.mov(R1, R6);
@@ -449,13 +523,13 @@ fn lane_of(a: &mut Asm, lanes: PacerLanes) {
     a.alui(ADD, R0, 1);
     a.bind(hashed);
     a.zext32(R0);
-    a.stx(Size::DW, R10, S_PIN + 8, R0);
+    a.stx(Size::DW, R7, scr::PIN + 8, R0);
     a.ld_imm64(
         R2,
         u64::from(lanes.base) | u64::from(u32::from_ne_bytes(lanes.peer.octets())) << 32,
     );
-    a.stx(Size::DW, R10, S_PIN, R2);
-    lookup(a, MAP_LANES, S_PIN);
+    a.stx(Size::DW, R7, scr::PIN, R2);
+    lookup_at(a, MAP_LANES, R7, scr::PIN);
     a.jmpi(JEQ, R0, 0, point);
     // r3 = the pin's lane + 1, r2 = the connection's.
     a.ldx(Size::W, R3, R0, 0);
@@ -497,7 +571,7 @@ fn lane_of(a: &mut Asm, lanes: PacerLanes) {
         a.bind(moved);
     }
     a.bind(point);
-    lane_point(a, lanes);
+    lane_point(a, lanes, Direction::Egress);
 }
 
 /// The counter `field` of the tunnel += 1, `reg` used.
@@ -535,11 +609,11 @@ fn difference(a: &mut Asm, x: u8, y: u8, t: u8) {
 /// while a time written before may still wait in fq, up to the latest of
 /// the tunnel, [`tstate::T_HI`]; both blocks count then too, so that the
 /// sum in flight stays whole). Then r7 = the counters of the tunnel of
-/// this CPU (on to `next` where it has none: the daemon makes them before
-/// its first control), [`S_FLY`] its shared sums (made from zeros where it
-/// has none yet; on to `next` where that fails: more tunnels than the map
-/// holds), [`S_LFLY`] lane 0's block of them, and [`S_CTL`], [`S_NOW`].
-/// r0 to r5 and r9 used.
+/// this CPU and its scratch ([`scr`]; on to `next` where it has none: the
+/// daemon makes them before its first control), [`S_FLY`] its shared sums
+/// (made from zeros where it has none yet; on to `next` where that fails:
+/// more tunnels than the map holds), [`S_CTL`] and [`scr::NOW`]. r0 to r5
+/// and r9 used.
 pub(super) fn gate(a: &mut Asm, next: Label) {
     let counting = a.label();
     let drain = a.label();
@@ -559,8 +633,11 @@ pub(super) fn gate(a: &mut Asm, next: Label) {
     a.mov(R2, R9);
     a.alui(AND, R2, (CF_ON | CF_MEASURE | CF_PACE) as i32);
     a.jmpi(JEQ, R2, 0, next);
+    lookup(a, MAP_TUN_STAT, S_IDX);
+    a.jmpi(JEQ, R0, 0, next);
+    a.mov(R7, R0);
     a.call(KTIME_GET_NS);
-    a.stx(Size::DW, R10, S_NOW, R0);
+    a.stx(Size::DW, R7, scr::NOW, R0);
     a.ldx(Size::DW, R1, R10, S_CTL);
     a.mov(R2, R9);
     a.alui(AND, R2, (CF_ON | CF_MEASURE) as i32);
@@ -575,16 +652,11 @@ pub(super) fn gate(a: &mut Asm, next: Label) {
     lookup(a, MAP_TUN_FLY, S_IDX);
     a.jmpi(JEQ, R0, 0, next);
     a.ldx(Size::DW, R2, R0, tstate::T_HI);
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.jmp(JGT, R3, R2, next);
     a.bind(counting);
     entry(a, MAP_TUN_FLY, next);
     a.stx(Size::DW, R10, S_FLY, R0);
-    a.alui(ADD, R0, i32::from(fly::LANE0));
-    a.stx(Size::DW, R10, S_LFLY, R0);
-    lookup(a, MAP_TUN_STAT, S_IDX);
-    a.jmpi(JEQ, R0, 0, next);
-    a.mov(R7, R0);
 }
 
 /// On to `nontcp` where the frame is no TCP for [`parse`] by what the
@@ -669,24 +741,24 @@ fn off_deadline(a: &mut Asm, c: u8, out: u8, t: u8) {
 }
 
 /// r2 = the 32-bit words at `lo` and `hi` of `h` (the low and the high
-/// half), onto the stack at `to`. r2 and r3 used.
+/// half), into the scratch at `to`. r2 and r3 used.
 fn pair(a: &mut Asm, h: Bytes, (lo, hi): (i16, i16), to: i16) {
     h.ldx(a, Size::W, R2, lo);
     h.ldx(a, Size::W, R3, hi);
     a.alui(LSH, R3, 32);
     a.alu(OR, R2, R3);
-    a.stx(Size::DW, R10, to, R2);
+    a.stx(Size::DW, R7, to, R2);
 }
 
 /// Reads the headers of a TCP frame, as the prototype does: IPv4 (no
 /// fragment, a whole packet; its options skipped) or IPv6 (TCP right
 /// after the header, no extension header) after the Ethernet header, a TCP
 /// header of at least 20 bytes; on to `nontcp` where the frame is none.
-/// Then the key of the connection at [`S_KEY`] (the local end the source
-/// where `direction` is `Egress`, else the destination), and [`S_SEQ`],
-/// [`S_ACK`] (incoming), [`S_HDRW`] (outgoing with whether the frame is the
+/// Then the key of the connection at [`scr::KEY`] (the local end the source
+/// where `direction` is `Egress`, else the destination), and [`scr::SEQ`],
+/// [`scr::ACK`] (incoming), [`scr::HDRW`] (outgoing with whether the frame is the
 /// box's own: it came in through no interface, or through the one the
-/// daemon names, [`super::pacer::TunCtl::own_iif`]), [`S_L4`], [`S_PAY`]
+/// daemon names, [`super::pacer::TunCtl::own_iif`]), [`scr::L4`], [`scr::PAY`]
 /// (of a GSO packet by the length of the skb: its IP header may not say
 /// it; else by the IP header: the padding of a short frame is none). r0 to
 /// r5, r8 and r9 used.
@@ -716,11 +788,11 @@ pub(super) fn parse(a: &mut Asm, access: Access, direction: Direction, nontcp: L
     a.alui(OR, R8, ETH + IP6);
     // The addresses, as the key has them: the local one but its first 4
     // bytes (in r5, for the word with the remote port), the remote one.
-    pair(a, h6, (local6 + 4, local6 + 8), KEY[2]);
-    pair(a, h6, (local6 + 12, remote6), KEY[3]);
-    pair(a, h6, (remote6 + 4, remote6 + 8), KEY[4]);
+    pair(a, h6, (local6 + 4, local6 + 8), scr::KEY_W[2]);
+    pair(a, h6, (local6 + 12, remote6), scr::KEY_W[3]);
+    pair(a, h6, (remote6 + 4, remote6 + 8), scr::KEY_W[4]);
     h6.ldx(a, Size::W, R2, remote6 + 12);
-    a.stx(Size::DW, R10, KEY[5], R2);
+    a.stx(Size::DW, R7, scr::KEY_W[5], R2);
     h6.ldx(a, Size::W, R5, local6);
     a.alui(LSH, R5, 32);
     let t6 = h6.advance(a, IP6 as i16);
@@ -737,12 +809,12 @@ pub(super) fn parse(a: &mut Asm, access: Access, direction: Direction, nontcp: L
     a.jmpi(JNE, R2, 0, nontcp);
     // The addresses as `::ffff:a.b.c.d`.
     a.ld_imm64(R2, 0xffff << 48);
-    a.stx(Size::DW, R10, KEY[2], R2);
-    a.stx(Size::DW, R10, KEY[4], R2);
+    a.stx(Size::DW, R7, scr::KEY_W[2], R2);
+    a.stx(Size::DW, R7, scr::KEY_W[4], R2);
     h4.ldx(a, Size::W, R2, local4);
-    a.stx(Size::DW, R10, KEY[3], R2);
+    a.stx(Size::DW, R7, scr::KEY_W[3], R2);
     h4.ldx(a, Size::W, R2, remote4);
-    a.stx(Size::DW, R10, KEY[5], R2);
+    a.stx(Size::DW, R7, scr::KEY_W[5], R2);
     a.movi(R5, 0);
     // r3 = the length of the packet, r2 = version and header length.
     h4.ldx(a, Size::H, R3, 2);
@@ -782,7 +854,7 @@ pub(super) fn parse(a: &mut Asm, access: Access, direction: Direction, nontcp: L
     t.ldx(a, Size::H, R3, 2);
     let (lport, rport) = if egress { (R2, R3) } else { (R3, R2) };
     a.alu(OR, R5, rport);
-    a.stx(Size::DW, R10, KEY[1], R5);
+    a.stx(Size::DW, R7, scr::KEY_W[1], R5);
     // The first word: the interface, the VLAN (0 without a tag), the local
     // port.
     let untagged = a.label();
@@ -796,14 +868,14 @@ pub(super) fn parse(a: &mut Asm, access: Access, direction: Direction, nontcp: L
     a.alu(OR, lport, R4);
     a.ldx(Size::W, R4, R6, SKB_IFINDEX);
     a.alu(OR, lport, R4);
-    a.stx(Size::DW, R10, KEY[0], lport);
+    a.stx(Size::DW, R7, scr::KEY_W[0], lport);
     t.ldx(a, Size::W, R2, 4);
     a.swap32(R2);
-    a.stx(Size::DW, R10, S_SEQ, R2);
+    a.stx(Size::DW, R7, scr::SEQ, R2);
     if !egress {
         t.ldx(a, Size::W, R2, 8);
         a.swap32(R2);
-        a.stx(Size::DW, R10, S_ACK, R2);
+        a.stx(Size::DW, R7, scr::ACK, R2);
     }
     // r3 = the length of the TCP header.
     t.ldx(a, Size::B, R3, 12);
@@ -821,7 +893,7 @@ pub(super) fn parse(a: &mut Asm, access: Access, direction: Direction, nontcp: L
     if egress {
         own(a);
     }
-    a.stx(Size::DW, R10, S_HDRW, R2);
+    a.stx(Size::DW, R7, scr::HDRW, R2);
     // r1 = where the TCP header starts, r0 = where it ends.
     a.mov(R1, R8);
     a.zext32(R1);
@@ -830,7 +902,7 @@ pub(super) fn parse(a: &mut Asm, access: Access, direction: Direction, nontcp: L
     a.mov(R4, R0);
     a.alui(LSH, R4, 32);
     a.alu(OR, R4, R1);
-    a.stx(Size::DW, R10, S_L4, R4);
+    a.stx(Size::DW, R7, scr::L4, R4);
     let by_ip = a.label();
     let none = a.label();
     let done = a.label();
@@ -849,7 +921,7 @@ pub(super) fn parse(a: &mut Asm, access: Access, direction: Direction, nontcp: L
     a.bind(none);
     a.movi(R4, 0);
     a.bind(done);
-    a.stx(Size::DW, R10, S_PAY, R4);
+    a.stx(Size::DW, R7, scr::PAY, R4);
 }
 
 /// r2 |= 1 << 32 where the frame is the box's own: it came in through no
@@ -880,7 +952,7 @@ pub(super) const OPT_SACK: i32 = 5;
 const OPT_MPTCP: i32 = 30;
 
 /// One step of a walk over the options of TCP (r9 the offset in the frame,
-/// up to the end of the TCP header in [`S_L4`]): on to `done` at its end,
+/// up to the end of the TCP header in [`scr::L4`]): on to `done` at its end,
 /// at EOL, at an option of a length below 2 or beyond the header, or where
 /// the frame is shorter; over a NOP to `stepped`. Else falls through with
 /// r2 = its kind, r3 = its length (the option fits). Its kind and length
@@ -888,7 +960,7 @@ const OPT_MPTCP: i32 = 30;
 /// ends with it, ends the walk as the end would). r0 to r5 used.
 pub(super) fn option(a: &mut Asm, done: Label, stepped: Label) {
     let not_nop = a.label();
-    a.ldx(Size::DW, R2, R10, S_L4);
+    a.ldx(Size::DW, R2, R7, scr::L4);
     a.alui(RSH, R2, 32);
     a.jmp(JGE, R9, R2, done);
     a.mov(R2, R9);
@@ -903,13 +975,13 @@ pub(super) fn option(a: &mut Asm, done: Label, stepped: Label) {
     a.jmpi(JLT, R3, 2, done);
     a.mov(R4, R9);
     a.alu(ADD, R4, R3);
-    a.ldx(Size::DW, R5, R10, S_L4);
+    a.ldx(Size::DW, R5, R7, scr::L4);
     a.alui(RSH, R5, 32);
     a.jmp(JGT, R4, R5, done);
 }
 
-/// The window scale and the MSS of a SYN: `S_X[0]` = the scale (0xff where
-/// none; at most 14), `S_X[1]` = the MSS (0 where none); [`S_MP`] =
+/// The window scale and the MSS of a SYN: `scr::X[0]` = the scale (0xff where
+/// none; at most 14), `scr::X[1]` = the MSS (0 where none); [`scr::MP`] =
 /// [`HS_MP`] where it has an option of MPTCP (kind 30, any length and
 /// subtype: in a SYN or a SYN-ACK only `MP_CAPABLE` and `MP_JOIN` may
 /// be), else 0. The options are walked as the prototype walks them: from
@@ -920,11 +992,11 @@ pub(super) fn option(a: &mut Asm, done: Label, stepped: Label) {
 pub(super) fn syn_options(a: &mut Asm) {
     let done = a.label();
     a.movi(R2, 0xff);
-    a.stx(Size::DW, R10, S_X[0], R2);
+    a.stx(Size::DW, R7, scr::X[0], R2);
     a.movi(R2, 0);
-    a.stx(Size::DW, R10, S_X[1], R2);
-    a.stx(Size::DW, R10, S_MP, R2);
-    a.ldx(Size::DW, R9, R10, S_L4);
+    a.stx(Size::DW, R7, scr::X[1], R2);
+    a.stx(Size::DW, R7, scr::MP, R2);
+    a.ldx(Size::DW, R9, R7, scr::L4);
     a.zext32(R9);
     a.alui(ADD, R9, TCP);
     for _ in 0..SYN_STEPS {
@@ -947,7 +1019,7 @@ pub(super) fn syn_options(a: &mut Asm) {
         a.jmpi(JLE, R2, 14, keep);
         a.movi(R2, 14);
         a.bind(keep);
-        a.stx(Size::DW, R10, S_X[0], R2);
+        a.stx(Size::DW, R7, scr::X[0], R2);
         a.bind(ws_read);
         a.alui(ADD, R9, 3);
         a.ja(stepped);
@@ -960,7 +1032,7 @@ pub(super) fn syn_options(a: &mut Asm) {
         load_at(a, S_OPT, 2, mss_read);
         a.ldx(Size::H, R2, R10, S_OPT);
         a.swap16(R2);
-        a.stx(Size::DW, R10, S_X[1], R2);
+        a.stx(Size::DW, R7, scr::X[1], R2);
         a.bind(mss_read);
         a.alui(ADD, R9, 4);
         a.ja(stepped);
@@ -968,7 +1040,7 @@ pub(super) fn syn_options(a: &mut Asm) {
         a.bind(not_mss);
         a.jmpi(JNE, R2, OPT_MPTCP, not_mp);
         a.movi(R2, i32::from(HS_MP));
-        a.stx(Size::DW, R10, S_MP, R2);
+        a.stx(Size::DW, R7, scr::MP, R2);
         a.bind(not_mp);
         a.alu(ADD, R9, R3);
         a.bind(stepped);
@@ -998,7 +1070,7 @@ pub(super) fn tracked(a: &mut Asm, no: Label) {
 
 /// The connection (r8) ends: what it still had in flight (where it counts)
 /// leaves the sum of the tunnel (r7). r2 and r3 used.
-pub(super) fn retire(a: &mut Asm) {
+pub(super) fn retire(a: &mut Asm, lanes: bool) {
     let done = a.label();
     tracked(a, done);
     a.ldx(Size::W, R2, R8, conn::SND_NXT);
@@ -1008,7 +1080,7 @@ pub(super) fn retire(a: &mut Asm) {
     a.jmp32i(JGE, R2, HALF, done);
     a.movi(R3, 0);
     a.alu(SUB, R3, R2);
-    fly_add(a, fly::INFLIGHT, R3, R2);
+    fly_add(a, lanes, fly::INFLIGHT, R3, R2);
     a.bind(done);
     a.ldx(Size::B, R2, R8, conn::STATE);
     a.alui(OR, R2, i32::from(ST_DONE));
@@ -1024,29 +1096,30 @@ pub(super) fn make(a: &mut Asm, flags: i32, failed: Label) {
     a.jmpi(JEQ, R0, 0, failed);
     a.mov(R3, R0);
     a.ld_map_fd(R1, MAP_CONN);
-    a.mov(R2, R10);
-    a.alui(ADD, R2, i32::from(S_KEY));
+    a.mov(R2, R7);
+    a.alui(ADD, R2, i32::from(scr::KEY));
     a.movi(R4, flags);
     a.call(MAP_UPDATE_ELEM);
     a.mov(R9, R0);
-    lookup(a, MAP_CONN, S_KEY);
+    lookup_at(a, MAP_CONN, R7, scr::KEY);
     a.jmpi(JEQ, R0, 0, failed);
     a.mov(R8, R0);
 }
 
 /// A new entry where a SYN opens a connection ([`ANY`]: one that was there
 /// ends, [`retire`], and its departure time stays: never before its queue;
-/// `S_X[2]` used): r8 = it; on to `failed` where there is none.
-pub(super) fn opened(a: &mut Asm, failed: Label) {
+/// `scr::X[2]` used): r8 = it; on to `failed` where there is none.
+pub(super) fn opened(a: &mut Asm, lanes: bool, failed: Label) {
     let fresh = a.label();
     a.movi(R2, 0);
     a.jmpi(JEQ, R8, 0, fresh);
-    retire(a);
+    fly_lane0(a, lanes);
+    retire(a, lanes);
     a.ldx(Size::DW, R2, R8, conn::T_LAST);
     a.bind(fresh);
-    a.stx(Size::DW, R10, S_X[2], R2);
+    a.stx(Size::DW, R7, scr::X[2], R2);
     make(a, ANY, failed);
-    a.ldx(Size::DW, R2, R10, S_X[2]);
+    a.ldx(Size::DW, R2, R7, scr::X[2]);
     a.stx(Size::DW, R8, conn::T_LAST, R2);
 }
 
@@ -1086,8 +1159,8 @@ pub(super) fn emit(
     // (which may still carry a socket: a veth keeps it).
     let fwd = a.label();
     let counted = a.label();
-    a.ldx(Size::DW, R2, R10, S_PAY);
-    a.ldx(Size::DW, R3, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
+    a.ldx(Size::DW, R3, R7, scr::HDRW);
     a.alui(RSH, R3, 32);
     a.jmpi(JEQ, R3, 0, fwd);
     add(a, stat::OWN_BYTES, R2);
@@ -1099,7 +1172,7 @@ pub(super) fn emit(
     add1(a, stat::SK_FWD, R2);
     a.bind(counted);
 
-    lookup(a, MAP_CONN, S_KEY);
+    lookup_at(a, MAP_CONN, R7, scr::KEY);
     a.mov(R8, R0);
 
     // A SYN: a device behind this box (or the box) opens a connection, a
@@ -1109,14 +1182,14 @@ pub(super) fn emit(
     let synack = a.label();
     let fill = a.label();
     let again = a.label();
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, SYN);
     a.jmpi(JEQ, R2, 0, not_syn);
     syn_options(a);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, ACK);
     a.jmpi(JNE, R2, 0, synack);
-    opened(a, next);
+    opened(a, lanes.is_some(), next);
     a.movi(R9, i32::from(HS_SYN));
     a.ja(fill);
     a.bind(synack);
@@ -1127,21 +1200,21 @@ pub(super) fn emit(
     a.movi(R9, i32::from(HS_SYNACK));
     a.bind(fill);
     let unscaled = a.label();
-    a.ldx(Size::DW, R2, R10, S_X[0]);
+    a.ldx(Size::DW, R2, R7, scr::X[0]);
     a.jmpi(JEQ, R2, 0xff, unscaled);
     a.alui(OR, R9, i32::from(HS_WS));
     a.bind(unscaled);
-    a.ldx(Size::DW, R2, R10, S_MP);
+    a.ldx(Size::DW, R2, R7, scr::MP);
     a.alu(OR, R9, R2);
     a.stx(Size::B, R8, conn::HS_OUT, R9);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(RSH, R2, 32);
     a.ldx(Size::B, R3, R8, conn::FLAGS);
     a.alu(OR, R3, R2);
     a.stx(Size::B, R8, conn::FLAGS, R3);
-    a.ldx(Size::DW, R2, R10, S_X[1]);
+    a.ldx(Size::DW, R2, R7, scr::X[1]);
     a.stx(Size::H, R8, conn::MSS, R2);
-    a.ldx(Size::DW, R2, R10, S_SEQ);
+    a.ldx(Size::DW, R2, R7, scr::SEQ);
     a.stx(Size::W, R8, conn::ISN, R2);
     a.alui(ADD, R2, 1);
     for field in [
@@ -1155,7 +1228,7 @@ pub(super) fn emit(
         a.stx(Size::W, R8, field, R2);
     }
     generation_seen(a);
-    a.ldx(Size::DW, R2, R10, S_NOW);
+    a.ldx(Size::DW, R2, R7, scr::NOW);
     a.stx(Size::DW, R8, conn::LAST_NS, R2);
     free_rate(a);
     a.bind(again);
@@ -1168,15 +1241,15 @@ pub(super) fn emit(
     let have = a.label();
     a.bind(not_syn);
     a.jmpi(JNE, R8, 0, have);
-    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
     a.jmpi(JEQ, R2, 0, next);
     make(a, NOEXIST, next);
     a.jmpi(JNE, R9, 0, have);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(RSH, R2, 32);
     a.alui(OR, R2, i32::from(CN_PACEONLY));
     a.stx(Size::B, R8, conn::FLAGS, R2);
-    a.ldx(Size::DW, R2, R10, S_SEQ);
+    a.ldx(Size::DW, R2, R7, scr::SEQ);
     for field in [
         conn::ISN,
         conn::SND_NXT,
@@ -1192,7 +1265,7 @@ pub(super) fn emit(
     // Never at an allowance of the box.
     a.movi(R2, -2);
     a.stx(Size::W, R8, conn::LIM_ROUND, R2);
-    a.ldx(Size::DW, R2, R10, S_NOW);
+    a.ldx(Size::DW, R2, R7, scr::NOW);
     a.stx(Size::DW, R8, conn::LAST_NS, R2);
     free_rate(a);
     // Its departure times behind every queue of the tunnel: from the
@@ -1200,7 +1273,7 @@ pub(super) fn emit(
     // waits in fq).
     let behind = a.label();
     a.ldx(Size::DW, R0, R10, S_FLY);
-    a.ldx(Size::DW, R2, R10, S_NOW);
+    a.ldx(Size::DW, R2, R7, scr::NOW);
     a.ldx(Size::DW, R3, R0, tstate::T_HI);
     a.jmp(JLE, R3, R2, behind);
     a.mov(R2, R3);
@@ -1216,10 +1289,10 @@ pub(super) fn emit(
     // is set (never before its queue).
     let alive = a.label();
     a.movi(R9, 0);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, RST);
     a.jmpi(JEQ, R2, 0, alive);
-    retire(a);
+    retire(a, lanes.is_some());
     a.movi(R9, 1);
     a.alui(LSH, R9, 32);
     a.ja(depart);
@@ -1281,9 +1354,9 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
     let end = a.label();
     let old_data_at = a.label();
     // r1 = FIN, r2 = the payload.
-    a.ldx(Size::DW, R1, R10, S_HDRW);
+    a.ldx(Size::DW, R1, R7, scr::HDRW);
     a.alui(AND, R1, FIN);
-    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
     a.mov(R0, R2);
     a.alu(OR, R0, R1);
     a.jmpi(JEQ, R0, 0, next);
@@ -1296,7 +1369,7 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
     // r3 = seq, r4 = its end (with the FIN), r5 = the segment (of a GSO
     // packet its size, else the payload, at least 1), r1 = the segments,
     // r0 = the highest sent (snd_nxt).
-    a.ldx(Size::DW, R3, R10, S_SEQ);
+    a.ldx(Size::DW, R3, R7, scr::SEQ);
     a.mov(R4, R3);
     a.alu(ADD, R4, R2);
     a.alu(ADD, R4, R1);
@@ -1315,7 +1388,7 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
     a.bind(segs);
     // The segments of new data: all of them (fewer where the frame
     // repeats some).
-    a.stx(Size::DW, R10, S_X[4], R1);
+    a.stx(Size::DW, R7, scr::X[4], R1);
     a.ldx(Size::W, R0, R8, conn::SND_NXT);
     not_before(a, R0, R4, R2, old);
 
@@ -1353,19 +1426,19 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
     a.bind(olds);
     a.mov(R4, R1);
     a.alu(SUB, R4, R2);
-    a.stx(Size::DW, R10, S_X[4], R4);
+    a.stx(Size::DW, R7, scr::X[4], R4);
     let some = a.label();
     a.jmpi(JNE, R2, 0, some);
     a.movi(R2, 1);
     a.bind(some);
     a.alui(LSH, R0, 32);
     a.alu(OR, R0, R3);
-    a.stx(Size::DW, R10, S_X[0], R0);
+    a.stx(Size::DW, R7, scr::X[0], R0);
     a.alui(LSH, R2, 32);
     a.alu(OR, R2, R5);
-    a.stx(Size::DW, R10, S_X[1], R2);
+    a.stx(Size::DW, R7, scr::X[1], R2);
     a.movi(R2, BACK_TO_NEW);
-    a.stx(Size::DW, R10, S_X[2], R2);
+    a.stx(Size::DW, R7, scr::X[2], R2);
     a.ja(old_data_at);
 
     // Not beyond what was sent: data below it not yet acked, a first
@@ -1373,7 +1446,7 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
     // carries old or no data).
     a.bind(old);
     a.movi(R9, 0);
-    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
     a.jmpi(JEQ, R2, 0, end);
     a.ldx(Size::W, R2, R8, conn::SND_UNA);
     not_before(a, R2, R4, R0, end);
@@ -1383,12 +1456,12 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
     a.bind(from_una);
     a.alui(LSH, R4, 32);
     a.alu(OR, R4, R3);
-    a.stx(Size::DW, R10, S_X[0], R4);
+    a.stx(Size::DW, R7, scr::X[0], R4);
     a.alui(LSH, R1, 32);
     a.alu(OR, R1, R5);
-    a.stx(Size::DW, R10, S_X[1], R1);
+    a.stx(Size::DW, R7, scr::X[1], R1);
     a.movi(R2, BACK_TO_END);
-    a.stx(Size::DW, R10, S_X[2], R2);
+    a.stx(Size::DW, R7, scr::X[2], R2);
 
     a.bind(old_data_at);
     old_data(a, lanes, hold, new, end);
@@ -1397,9 +1470,9 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
     // active in this epoch; r9 = the end of the timed segment (0: none).
     a.bind(new);
     a.ldx(Size::W, R0, R8, conn::SND_NXT);
-    a.ldx(Size::DW, R3, R10, S_SEQ);
-    a.ldx(Size::DW, R2, R10, S_PAY);
-    a.ldx(Size::DW, R1, R10, S_HDRW);
+    a.ldx(Size::DW, R3, R7, scr::SEQ);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
+    a.ldx(Size::DW, R1, R7, scr::HDRW);
     a.alui(AND, R1, FIN);
     a.mov(R4, R3);
     a.alu(ADD, R4, R2);
@@ -1408,10 +1481,10 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
     mark(a);
     a.stx(Size::W, R8, conn::SND_NXT, R4);
     a.alu32(SUB, R4, R0);
-    fly_add(a, fly::INFLIGHT, R4, R0);
+    fly_add(a, lanes.is_some(), fly::INFLIGHT, R4, R0);
     add(a, stat::SENT, R4);
     let segs = a.label();
-    a.ldx(Size::DW, R1, R10, S_X[4]);
+    a.ldx(Size::DW, R1, R7, scr::X[4]);
     a.jmpi(JNE, R1, 0, segs);
     a.movi(R1, 1);
     a.bind(segs);
@@ -1430,14 +1503,14 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
     // The FIN; the time; the timed segment with the time it leaves.
     a.bind(end);
     let open = a.label();
-    a.ldx(Size::DW, R1, R10, S_HDRW);
+    a.ldx(Size::DW, R1, R7, scr::HDRW);
     a.alui(AND, R1, FIN);
     a.jmpi(JEQ, R1, 0, open);
     a.ldx(Size::B, R1, R8, conn::HS_OUT);
     a.alui(OR, R1, i32::from(HS_FIN));
     a.stx(Size::B, R8, conn::HS_OUT, R1);
     a.bind(open);
-    a.ldx(Size::DW, R1, R10, S_NOW);
+    a.ldx(Size::DW, R1, R7, scr::NOW);
     a.stx(Size::DW, R8, conn::LAST_NS, R1);
     a.ja(next);
 }
@@ -1475,7 +1548,7 @@ fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
     // r1 = now, r3 = the frame's own time where it is ahead by at most a
     // second, else now.
     let own = a.label();
-    a.ldx(Size::DW, R1, R10, S_NOW);
+    a.ldx(Size::DW, R1, R7, scr::NOW);
     a.ldx(Size::DW, R2, R6, SKB_TSTAMP);
     a.mov(R3, R1);
     a.jmp(JLE, R2, R1, own);
@@ -1501,7 +1574,7 @@ fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
     let ramp = a.label();
     let limit = a.label();
     let within = a.label();
-    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
     a.ldx(Size::W, R0, R8, conn::NS_PER_KIB);
     a.alu(MUL, R2, R0);
     a.alui(RSH, R2, 10);
@@ -1550,13 +1623,13 @@ fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
     // r2 = the time. Ahead of now: written where it is not the frame's own.
     let past = a.label();
     let stamped = a.label();
-    a.stx(Size::DW, R10, S_T, R2);
-    a.ldx(Size::DW, R1, R10, S_NOW);
+    a.stx(Size::DW, R7, scr::T, R2);
+    a.ldx(Size::DW, R1, R7, scr::NOW);
     a.ldx(Size::DW, R3, R6, SKB_TSTAMP);
     a.jmp(JLE, R2, R1, past);
     a.stx(Size::DW, R8, conn::T_LAST, R2);
     a.jmp(JEQ, R2, R3, stamped);
-    set_time(a, stamp, (R10, S_T));
+    set_time(a, stamp, (R7, scr::T));
     a.ja(stamped);
     // Not ahead: fq sorts the frame by its own time (at most a second
     // ahead), raised to t_last where it would go before what waits
@@ -1594,17 +1667,17 @@ fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
     a.alui(AND, R2, CF_PACE as i32);
     a.jmpi(JEQ, R2, 0, marked);
     a.ldx(Size::DW, R0, R10, S_FLY);
-    a.ldx(Size::DW, R2, R10, S_T);
+    a.ldx(Size::DW, R2, R7, scr::T);
     a.ldx(Size::DW, R3, R0, tstate::T_HI);
     a.jmp(JLE, R2, R3, highest);
     a.alui(OR, R2, T_HI_MASK);
     a.alui(ADD, R2, 1);
     a.stx(Size::DW, R0, tstate::T_HI, R2);
     a.bind(highest);
-    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
     a.jmpi(JEQ, R2, 0, marked);
-    a.ldx(Size::DW, R2, R10, S_T);
-    a.ldx(Size::DW, R1, R10, S_NOW);
+    a.ldx(Size::DW, R2, R7, scr::T);
+    a.ldx(Size::DW, R1, R7, scr::NOW);
     a.jmp(JGT, R2, R1, ahead);
     a.mov(R1, R2);
     a.bind(ahead);
@@ -1617,7 +1690,7 @@ fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
     a.mov(R2, R9);
     a.zext32(R2);
     a.jmpi(JEQ, R2, 0, unmarked);
-    a.ldx(Size::DW, R1, R10, S_T);
+    a.ldx(Size::DW, R1, R7, scr::T);
     a.alui(RSH, R1, 10);
     a.zext32(R1);
     a.alui(LSH, R2, 32);
@@ -1628,8 +1701,8 @@ fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
     a.alui(RSH, R9, 32);
     a.jmpi(JEQ, R9, 0, next);
     a.ld_map_fd(R1, MAP_CONN);
-    a.mov(R2, R10);
-    a.alui(ADD, R2, i32::from(S_KEY));
+    a.mov(R2, R7);
+    a.alui(ADD, R2, i32::from(scr::KEY));
     a.call(MAP_DELETE_ELEM);
     a.ja(next);
 }
@@ -1641,7 +1714,7 @@ fn drain(a: &mut Asm) {
     let done = a.label();
     a.mov(R2, R1);
     a.jmp(JLE, R4, R1, done);
-    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
     a.ldx(Size::W, R0, R5, ctl::LINE_NPK);
     a.alu(MUL, R2, R0);
     a.alui(RSH, R2, 10);
@@ -1701,7 +1774,7 @@ fn mark(a: &mut Asm) {
     holes_live(a, no);
     a.ldx(Size::DW, R1, R8, conn::RTT_MARK);
     a.jmpi(JEQ, R1, 0, yes);
-    a.ldx(Size::DW, R5, R10, S_NOW);
+    a.ldx(Size::DW, R5, R7, scr::NOW);
     a.alui(RSH, R5, 10);
     a.alu32(SUB, R5, R1);
     a.jmp32i(JSLE, R5, MARK_STALE, no);
@@ -1850,18 +1923,18 @@ fn hole_take(a: &mut Asm, i: usize) {
     a.bind(done);
 }
 
-/// Old data [s, e) (`S_X[0]`: s | e << 32; s not below the cumulative
-/// ACK), in segments of `seg` bytes, `n` of them at most (`S_X[1]`: seg |
+/// Old data [s, e) (`scr::X[0]`: s | e << 32; s not below the cumulative
+/// ACK), in segments of `seg` bytes, `n` of them at most (`scr::X[1]`: seg |
 /// n << 32): first sightings (what lay in a hole: lost or reordered before
 /// the box) and segments sent again (the rest: the connection's
 /// retransmissions, its timed segment given up, Karn; those the window of
 /// the tunnel answers for, [`ctl_retrans`], and the probe's [`cut`]). Then
-/// back to `new` or `end` (`S_X[2]`, [`BACK_TO_NEW`] or [`BACK_TO_END`];
+/// back to `new` or `end` (`scr::X[2]`, [`BACK_TO_NEW`] or [`BACK_TO_END`];
 /// r9 = 0 there). With the hold of the ACKs (`hold`), a first sighting
 /// ends the hold of the connection ([`super::win::hold_late`]). r0 to r5
 /// and r9 used.
 fn old_data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, new: Label, end: Label) {
-    a.ldx(Size::DW, R1, R10, S_X[0]);
+    a.ldx(Size::DW, R1, R7, scr::X[0]);
     a.mov(R2, R1);
     a.zext32(R1);
     a.alui(RSH, R2, 32);
@@ -1870,7 +1943,7 @@ fn old_data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, new: Label, end:
     hole_take(a, 1);
     // r3 = seg (at least 1), r4 = n; r5 = the segments: of the length, at
     // most n, at least 1.
-    a.ldx(Size::DW, R3, R10, S_X[1]);
+    a.ldx(Size::DW, R3, R7, scr::X[1]);
     a.mov(R4, R3);
     a.zext32(R3);
     a.alui(RSH, R4, 32);
@@ -1916,25 +1989,25 @@ fn old_data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, new: Label, end:
     a.sti(Size::DW, R8, conn::RTT_MARK, 0);
     add(a, stat::RETRANS_SEGS, R5);
     ctl_retrans(a, back);
-    fly_add(a, fly::RETRANS_CTL, R5, R1);
+    fly_add(a, lanes.is_some(), fly::RETRANS_CTL, R5, R1);
     if lanes.is_some() {
         // (Those of connections the tunnel's window bound: its cut's.)
         let lane_bound = a.label();
         a.ldx(Size::B, R1, R8, conn::BOUND);
         a.jmpi(JNE, R1, 0, lane_bound);
-        fly_add(a, fly::RETRANS_TUN, R5, R1);
+        fly_add(a, lanes.is_some(), fly::RETRANS_TUN, R5, R1);
         a.bind(lane_bound);
     }
     cut(a, lanes, back);
     a.bind(back);
-    a.ldx(Size::DW, R1, R10, S_X[2]);
+    a.ldx(Size::DW, R1, R7, scr::X[2]);
     a.jmpi(JEQ, R1, BACK_TO_NEW, new);
     a.movi(R9, 0);
     a.ja(end);
 }
 
 /// On to `no` unless the retransmission (of old data from the low half of
-/// `S_X[0]` on) counts toward the window of the tunnel and the probe's cut
+/// `scr::X[0]` on) counts toward the window of the tunnel and the probe's cut
 /// (`retrans_ctl`): the box rewrites the window of the connection
 /// ([`ST_OURS`]), it had 0.8 of its cap in flight (now, or at its most in
 /// this round or the last: the sender's recovery may have lowered it by the
@@ -1962,7 +2035,7 @@ fn ctl_retrans(a: &mut Asm, no: Label) {
     a.ldx(Size::W, R2, R8, conn::CAP);
     a.alui(LSH, R2, 2);
     a.jmp(JLT, R1, R2, no);
-    a.ldx(Size::DW, R1, R10, S_X[0]);
+    a.ldx(Size::DW, R1, R7, scr::X[0]);
     a.zext32(R1);
     a.ldx(Size::W, R2, R8, conn::GEN_NXT);
     before(a, R1, R2, R3, no);
@@ -1984,7 +2057,7 @@ fn cut(a: &mut Asm, lanes: Option<PacerLanes>, done: Label) {
     a.alui(AND, R2, (CF_ON | CF_MEASURE | CF_CUT) as i32);
     a.jmpi(JNE, R2, (CF_ON | CF_CUT) as i32, done);
     a.ldx(Size::DW, R2, R1, ctl::LEASE_NS);
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.jmp(JGT, R3, R2, done);
     a.ldx(Size::DW, R9, R10, S_FLY);
     // r2 = the tag of the generation; cut already?
@@ -2027,7 +2100,7 @@ fn cut(a: &mut Asm, lanes: Option<PacerLanes>, done: Label) {
     a.zext32(R4);
     a.mov(R0, R4);
     a.bind(fits);
-    a.ldx(Size::DW, R4, R10, S_NOW);
+    a.ldx(Size::DW, R4, R7, scr::NOW);
     a.stx(Size::DW, R9, tstate::CUT_NS, R4);
     a.stx(Size::DW, R9, tstate::CUT_RETRANS, R3);
     a.alui(LSH, R2, 32);

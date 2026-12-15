@@ -53,10 +53,9 @@ use std::sync::{PoisonError, RwLock};
 use super::bpf::*;
 use super::hook::{AckHold, PacerLanes};
 use super::pace::{
-    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_FLY, S_HDRW, S_KEY, S_L4, S_LCTL, S_MP, S_NOW,
-    S_OPT, S_PAY, S_SEG, S_X, SYN, add, add1, before, conn, ctl, ctl_lane, fly, fly_add, fly_load,
-    fly_sum, gate, lane_point, lookup, not_before, not_tcp, opened, option, parse, retire, stat,
-    syn_options, tracked, tstate,
+    ACK, FIN, HALF, OPT_SACK, RST, S_CTL, S_FLY, S_OPT, SYN, add, add1, before, conn, ctl,
+    ctl_lane, fly, fly_add, fly_load, fly_sum, gate, lane_point, lookup_at, not_before, not_tcp,
+    opened, option, parse, retire, scr, stat, syn_options, tracked, tstate,
 };
 use super::pacer::{
     CF_MEASURE, CF_ON, CN_PACEONLY, CUT_TAG, HE_DATA, HE_LATE, HE_ODD, HE_RETRANS, HE_WINDOW,
@@ -77,21 +76,22 @@ const NOP_NOP_TS: i32 = 0x0a08_0101;
 const TCP_WINDOW: i32 = 14;
 const TCP_CHECK: i32 = 16;
 
-// The stack: what [`acked`] found acked, then (where the box rewrites) the
-// edge of the receiver and that of the box, in slots of [`S_X`] the walk
-// over the SACK option no longer needs.
+// The scratch: what [`acked`] found acked, then (where the box rewrites)
+// the edge of the receiver and that of the box, in slots of [`scr::X`]
+// the walk over the SACK option no longer needs.
 /// The bytes of new data the ACK acked (0: none).
-const S_ACKED: i16 = S_X[1];
+const S_ACKED: i16 = scr::X[1];
 /// The edge the box sets.
-const S_EDGE: i16 = S_X[2];
+const S_EDGE: i16 = scr::X[2];
 /// The edge the receiver advertised.
-const S_RCV_EDGE: i16 = S_X[3];
+const S_RCV_EDGE: i16 = scr::X[3];
 
 /// The time a frame leaves through the device of the hold ([`hold`]; 0:
-/// it passes on as it is), for [`emit_release`] at the end of the program
-/// (a slot of [`S_X`] the block of the ACKs never uses, which no block
-/// after it writes).
-const S_HOLD: i16 = S_X[4];
+/// it passes on as it is), for [`emit_release`] at the end of the program:
+/// on the stack (offset from r10; the release reads it after other blocks
+/// used r7), where the pacer's scratch was before, which no block after it
+/// writes.
+const S_HOLD: i16 = -416;
 
 /// The block of the ACKs from a tunnel (incoming on it), r6 the skb: on to
 /// `next`, the frame as it was but for its window ([`window`]); on to
@@ -114,7 +114,7 @@ pub(super) fn emit(
     not_tcp(a, access, next);
     gate(a, next);
     parse(a, access, Direction::Ingress, next);
-    lookup(a, MAP_CONN, S_KEY);
+    lookup_at(a, MAP_CONN, R7, scr::KEY);
     a.mov(R8, R0);
 
     // A SYN: the other side opens a connection to one behind this box
@@ -123,15 +123,15 @@ pub(super) fn emit(
     let not_syn = a.label();
     let synack = a.label();
     let fill = a.label();
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, SYN);
     a.jmpi(JEQ, R2, 0, not_syn);
     syn_options(a);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, ACK);
     a.jmpi(JNE, R2, 0, synack);
-    opened(a, next);
-    a.ldx(Size::DW, R2, R10, S_NOW);
+    opened(a, lanes.is_some(), next);
+    a.ldx(Size::DW, R2, R7, scr::NOW);
     a.stx(Size::DW, R8, conn::LAST_NS, R2);
     a.movi(R9, i32::from(HS_SYN));
     a.ja(fill);
@@ -143,19 +143,19 @@ pub(super) fn emit(
     a.movi(R9, i32::from(HS_SYNACK));
     a.bind(fill);
     let unscaled = a.label();
-    a.ldx(Size::DW, R2, R10, S_X[0]);
+    a.ldx(Size::DW, R2, R7, scr::X[0]);
     a.movi(R3, 0);
     a.jmpi(JEQ, R2, 0xff, unscaled);
     a.alui(OR, R9, i32::from(HS_WS));
     a.mov(R3, R2);
     a.bind(unscaled);
-    a.ldx(Size::DW, R2, R10, S_MP);
+    a.ldx(Size::DW, R2, R7, scr::MP);
     a.alu(OR, R9, R2);
     a.stx(Size::B, R8, conn::HS_IN, R9);
     a.stx(Size::B, R8, conn::RSHIFT, R3);
-    a.ldx(Size::DW, R2, R10, S_X[1]);
+    a.ldx(Size::DW, R2, R7, scr::X[1]);
     a.stx(Size::H, R8, conn::MSS_IN, R2);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(RSH, R2, 16);
     a.stx(Size::W, R8, conn::SYN_WIN, R2);
     a.ja(next);
@@ -164,7 +164,7 @@ pub(super) fn emit(
     let have = a.label();
     a.bind(not_syn);
     a.jmpi(JNE, R8, 0, have);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, ACK);
     a.jmpi(JEQ, R2, 0, next);
     add1(a, stat::UNK_ACKS, R2);
@@ -172,21 +172,21 @@ pub(super) fn emit(
     a.bind(have);
     // (Its ACKs count on its data's lane, whatever lane they came on.)
     if let Some(lanes) = lanes {
-        lane_point(a, lanes);
+        lane_point(a, lanes, Direction::Ingress);
     }
     if let Some(h) = hold_acks {
         hold(a, h);
     }
 
-    reset(a, next);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    reset(a, lanes.is_some(), next);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, ACK);
     a.jmpi(JEQ, R2, 0, next);
     tracked(a, next);
     mss(a);
     control(a);
     sack_walk(a);
-    acked(a, next);
+    acked(a, lanes.is_some(), next);
     per_ack(a, lanes);
     rounds(a, lanes, next);
     window(a, lanes, next, drop);
@@ -322,11 +322,11 @@ pub(super) fn hold_learn(a: &mut Asm) {
     a.ldx(Size::B, R2, R8, conn::FLAGS);
     a.alui(AND, R2, i32::from(CN_PACEONLY));
     a.jmpi(JNE, R2, 0, done);
-    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
     a.jmpi(JEQ, R2, 0, done);
     timestamp(a, 4, done);
     a.alui(MUL, R2, NS_PER_MS);
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.alu(SUB, R3, R2);
     a.ldx(Size::B, R2, R8, conn::HOLD_TS);
     a.alui(AND, R2, i32::from(HT_LEARNED));
@@ -337,7 +337,7 @@ pub(super) fn hold_learn(a: &mut Asm) {
     a.ja(done);
     a.bind(first);
     a.stx(Size::DW, R8, conn::TS_OFF, R3);
-    a.ldx(Size::DW, R2, R10, S_NOW);
+    a.ldx(Size::DW, R2, R7, scr::NOW);
     a.alui(RSH, R2, 20);
     a.stx(Size::W, R8, conn::HOLD_T0, R2);
     a.ldx(Size::B, R2, R8, conn::HOLD_TS);
@@ -360,17 +360,17 @@ pub(super) fn hold_late(a: &mut Asm) {
 /// TSecr; host order), where its options start with NOP NOP and the
 /// timestamp (as Linux sends them); else on to `none`. r0 to r5 used.
 fn timestamp(a: &mut Asm, at: i32, none: Label) {
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(RSH, R2, 8);
     a.alui(AND, R2, 0xff);
     a.jmpi(JLT, R2, 32, none);
-    a.ldx(Size::DW, R2, R10, S_L4);
+    a.ldx(Size::DW, R2, R7, scr::L4);
     a.zext32(R2);
     a.alui(ADD, R2, 20);
     load_at(a, S_OPT, 4, none);
     a.ldx(Size::W, R2, R10, S_OPT);
     a.jmpi(JNE, R2, NOP_NOP_TS, none);
-    a.ldx(Size::DW, R2, R10, S_L4);
+    a.ldx(Size::DW, R2, R7, scr::L4);
     a.zext32(R2);
     a.alui(ADD, R2, 20 + at);
     load_at(a, S_OPT, 4, none);
@@ -428,7 +428,7 @@ fn hold(a: &mut Asm, h: AckHold) {
     a.jmpi(JEQ, R3, 0, done);
     // Its window (in units of 2^20 ns, wrapping), from its first
     // timestamp; no segment sent again or seen late.
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.alui(RSH, R3, 20);
     a.ldx(Size::W, R4, R8, conn::HOLD_T0);
     a.alu32(SUB, R3, R4);
@@ -438,10 +438,10 @@ fn hold(a: &mut Asm, h: AckHold) {
     a.alui(AND, R2, i32::from(HT_LATE));
     a.jmpi(JNE, R2, 0, by_late);
     // No data from the other side.
-    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
     a.jmpi(JNE, R2, 0, by_data);
     // A pure ACK with its timestamp: r2 = when the data it acks passed.
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, SYN | RST);
     a.jmpi(JNE, R2, 0, other);
     timestamp(a, 8, other);
@@ -449,7 +449,7 @@ fn hold(a: &mut Asm, h: AckHold) {
     a.ldx(Size::DW, R3, R8, conn::TS_OFF);
     a.alu(ADD, R2, R3);
     // Not in the future, at most a second back.
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.jmp(JGT, R2, R3, by_odd);
     a.alu(SUB, R3, R2);
     a.jmpi(JGT, R3, HOLD_BACK_NS, by_odd);
@@ -466,7 +466,7 @@ fn hold(a: &mut Asm, h: AckHold) {
     a.mov(R2, R3);
     a.bind(later);
     let lead = a.label();
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.alui(ADD, R3, HOLD_LEAD_NS);
     a.jmp(JGE, R2, R3, lead);
     a.mov(R2, R3);
@@ -500,11 +500,11 @@ fn hold(a: &mut Asm, h: AckHold) {
     a.bind(drain);
     a.ldx(Size::B, R2, R8, conn::HOLD_END);
     a.jmpi(JEQ, R2, i32::from(HE_DATA), done);
-    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::DW, R2, R7, scr::PAY);
     a.jmpi(JNE, R2, 0, done);
     a.ldx(Size::DW, R2, R8, conn::HOLD_LAST);
     a.jmpi(JEQ, R2, 0, done);
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.mov(R4, R2);
     a.alui(ADD, R4, HOLD_DRAIN_NS);
     a.jmp(JGT, R3, R4, done);
@@ -519,7 +519,7 @@ fn hold(a: &mut Asm, h: AckHold) {
     a.bind(send);
     a.stx(Size::DW, R10, S_HOLD, R2);
     add1(a, stat::HOLD_ACKS, R3);
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.alu(SUB, R2, R3);
     a.alui(DIV, R2, 1000);
     add(a, stat::HOLD_US, R2);
@@ -552,21 +552,21 @@ pub(super) fn emit_release(a: &mut Asm, h: AckHold) {
 
 /// A RST (r8 the connection): it ends and its entry goes; on to `next`.
 /// Else on after it. r0 to r5 used.
-fn reset(a: &mut Asm, next: Label) {
+fn reset(a: &mut Asm, lanes: bool, next: Label) {
     let alive = a.label();
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(AND, R2, RST);
     a.jmpi(JEQ, R2, 0, alive);
-    retire(a);
+    retire(a, lanes);
     a.ld_map_fd(R1, MAP_CONN);
-    a.mov(R2, R10);
-    a.alui(ADD, R2, i32::from(S_KEY));
+    a.mov(R2, R7);
+    a.alui(ADD, R2, i32::from(scr::KEY));
     a.call(MAP_DELETE_ELEM);
     a.ja(next);
     a.bind(alive);
 }
 
-/// [`S_SEG`] = the MSS of the connection (r8): that of its SYN (1300
+/// [`scr::SEG`] = the MSS of the connection (r8): that of its SYN (1300
 /// without one), less where the other side's is lower, at least 500.
 fn mss(a: &mut Asm) {
     let set = a.label();
@@ -584,7 +584,7 @@ fn mss(a: &mut Asm) {
     a.jmpi(JGE, R2, 500, least);
     a.movi(R2, 500);
     a.bind(least);
-    a.stx(Size::DW, R10, S_SEG, R2);
+    a.stx(Size::DW, R7, scr::SEG, R2);
 }
 
 /// The first ACK of a connection whose handshake the box saw (not made
@@ -638,9 +638,9 @@ fn control(a: &mut Asm) {
     a.alui(ADD, R3, -2);
     a.stx(Size::W, R8, conn::LIM_ROUND, R3);
     // Its first allowance is held like one reached.
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.stx(Size::DW, R8, conn::LIM_NS, R3);
-    a.ldx(Size::DW, R3, R10, S_HDRW);
+    a.ldx(Size::DW, R3, R7, scr::HDRW);
     a.alui(RSH, R3, 16);
     a.stx(Size::W, R8, conn::LAST_RAW, R3);
     a.ldx(Size::W, R3, R8, conn::SND_UNA);
@@ -654,7 +654,7 @@ fn control(a: &mut Asm) {
 }
 
 /// The SACK option of the ACK: r9 = the highest right edge of its blocks
-/// within (ack, snd_nxt] (the ACK where none); `S_X[0]` = the bytes of a
+/// within (ack, snd_nxt] (the ACK where none); `scr::X[0]` = the bytes of a
 /// D-SACK block (RFC 2883: a first block below the cumulative ACK, or
 /// inside the second block, as `tcp_check_dsack` tells them) | 1 << 32
 /// where it has the option (it is no duplicate ACK then). Edges beyond what
@@ -666,19 +666,19 @@ fn sack_walk(a: &mut Asm) {
     let found = a.label();
     let walked = a.label();
     // The options: none, or not even one block.
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(RSH, R2, 8);
     a.alui(AND, R2, 0xff);
     a.jmpi(JLT, R2, 30, none);
     a.jmpi(JNE, R2, 32, walk);
-    a.ldx(Size::DW, R2, R10, S_L4);
+    a.ldx(Size::DW, R2, R7, scr::L4);
     a.zext32(R2);
     a.alui(ADD, R2, 20);
     load_at(a, S_OPT, 4, none);
     a.ldx(Size::W, R2, R10, S_OPT);
     a.jmpi(JEQ, R2, NOP_NOP_TS, none);
     a.bind(walk);
-    a.ldx(Size::DW, R9, R10, S_L4);
+    a.ldx(Size::DW, R9, R7, scr::L4);
     a.zext32(R9);
     a.alui(ADD, R9, 20);
     for _ in 0..SACK_STEPS {
@@ -690,23 +690,23 @@ fn sack_walk(a: &mut Asm) {
     }
     a.ja(none);
 
-    // The option (r9 its offset, r3 its length): `S_X[1]` = its offset |
+    // The option (r9 its offset, r3 its length): `scr::X[1]` = its offset |
     // its blocks << 32. r9 = the highest right edge from here on; the first
-    // two blocks into `S_X[2]` and `S_X[3]` (left << 32 | right).
+    // two blocks into `scr::X[2]` and `scr::X[3]` (left << 32 | right).
     a.bind(found);
     a.alui(ADD, R3, -2);
     a.alui(RSH, R3, 3);
     a.alui(LSH, R3, 32);
     a.alu(OR, R3, R9);
-    a.stx(Size::DW, R10, S_X[1], R3);
-    a.ldx(Size::DW, R9, R10, S_ACK);
+    a.stx(Size::DW, R7, scr::X[1], R3);
+    a.ldx(Size::DW, R9, R7, scr::ACK);
     // After how many blocks the walk ended: none, the first, the first two
     // (or more).
     let ended = [a.label(), a.label(), a.label()];
     for (b, n) in (0..SACK_BLOCKS).zip(0_i32..) {
         let stop = ended[b.min(2)];
         let edge = a.label();
-        a.ldx(Size::DW, R2, R10, S_X[1]);
+        a.ldx(Size::DW, R2, R7, scr::X[1]);
         a.mov(R3, R2);
         a.alui(RSH, R3, 32);
         a.jmpi(JLE, R3, n, stop);
@@ -721,7 +721,7 @@ fn sack_walk(a: &mut Asm) {
             a.mov(R0, R4);
             a.alui(LSH, R0, 32);
             a.alu(OR, R0, R5);
-            a.stx(Size::DW, R10, S_X[2 + b], R0);
+            a.stx(Size::DW, R7, scr::X[2 + b], R0);
         }
         not_before(a, R9, R5, R0, edge);
         a.ldx(Size::W, R1, R8, conn::SND_NXT);
@@ -736,10 +736,10 @@ fn sack_walk(a: &mut Asm) {
     let has = a.label();
     a.bind(ended[2]);
     first_block(a, no_dsack);
-    a.ldx(Size::DW, R3, R10, S_ACK);
+    a.ldx(Size::DW, R3, R7, scr::ACK);
     before(a, R1, R3, R0, dsack);
     // Inside the second block.
-    a.ldx(Size::DW, R4, R10, S_X[3]);
+    a.ldx(Size::DW, R4, R7, scr::X[3]);
     a.mov(R3, R4);
     a.alui(RSH, R3, 32);
     a.zext32(R4);
@@ -748,7 +748,7 @@ fn sack_walk(a: &mut Asm) {
     a.ja(dsack);
     a.bind(ended[1]);
     first_block(a, no_dsack);
-    a.ldx(Size::DW, R3, R10, S_ACK);
+    a.ldx(Size::DW, R3, R7, scr::ACK);
     not_before(a, R1, R3, R0, no_dsack);
     a.bind(dsack);
     a.mov(R3, R2);
@@ -761,20 +761,20 @@ fn sack_walk(a: &mut Asm) {
     a.movi(R2, 1);
     a.alui(LSH, R2, 32);
     a.alu(OR, R3, R2);
-    a.stx(Size::DW, R10, S_X[0], R3);
+    a.stx(Size::DW, R7, scr::X[0], R3);
     a.ja(walked);
 
     a.bind(none);
-    a.ldx(Size::DW, R9, R10, S_ACK);
+    a.ldx(Size::DW, R9, R7, scr::ACK);
     a.movi(R3, 0);
-    a.stx(Size::DW, R10, S_X[0], R3);
+    a.stx(Size::DW, R7, scr::X[0], R3);
     a.bind(walked);
 }
 
 /// r1 = the left edge of the first SACK block, r2 its right one; on to
 /// `empty` where it holds nothing. r0 used.
 fn first_block(a: &mut Asm, empty: Label) {
-    a.ldx(Size::DW, R2, R10, S_X[2]);
+    a.ldx(Size::DW, R2, R7, scr::X[2]);
     a.mov(R1, R2);
     a.alui(RSH, R1, 32);
     a.zext32(R2);
@@ -787,14 +787,14 @@ fn first_block(a: &mut Asm, empty: Label) {
 /// blocks a segment left: credit), an old ACK (on to `next`, as it is);
 /// then what left up to max(ACK, highest SACK), at most what was sent,
 /// leaves the sum once: delivered.
-fn acked(a: &mut Asm, next: Label) {
+fn acked(a: &mut Asm, lanes: bool, next: Label) {
     let not_new = a.label();
     let counted = a.label();
     let old = a.label();
     a.movi(R3, 0);
-    a.stx(Size::DW, R10, S_ACKED, R3);
+    a.stx(Size::DW, R7, S_ACKED, R3);
     // r1 = ack, r2 = snd_una, r0 = snd_nxt.
-    a.ldx(Size::DW, R1, R10, S_ACK);
+    a.ldx(Size::DW, R1, R7, scr::ACK);
     a.ldx(Size::W, R2, R8, conn::SND_UNA);
     a.ldx(Size::W, R0, R8, conn::SND_NXT);
     not_before(a, R2, R1, R3, not_new);
@@ -809,7 +809,7 @@ fn acked(a: &mut Asm, next: Label) {
     a.jmp32i(JLT, R4, HALF, positive);
     a.movi(R4, 0);
     a.bind(positive);
-    a.stx(Size::DW, R10, S_ACKED, R4);
+    a.stx(Size::DW, R7, S_ACKED, R4);
     a.stx(Size::W, R8, conn::SND_UNA, R1);
     let spent = a.label();
     let credited = a.label();
@@ -829,9 +829,9 @@ fn acked(a: &mut Asm, next: Label) {
     // something in flight.
     a.bind(not_new);
     a.jmp(JNE, R1, R2, old);
-    a.ldx(Size::DW, R3, R10, S_PAY);
+    a.ldx(Size::DW, R3, R7, scr::PAY);
     a.jmpi(JNE, R3, 0, counted);
-    a.ldx(Size::DW, R3, R10, S_HDRW);
+    a.ldx(Size::DW, R3, R7, scr::HDRW);
     a.mov(R4, R3);
     a.alui(AND, R4, FIN);
     a.jmpi(JNE, R4, 0, counted);
@@ -839,11 +839,11 @@ fn acked(a: &mut Asm, next: Label) {
     a.ldx(Size::W, R4, R8, conn::LAST_RAW);
     a.jmp(JNE, R3, R4, counted);
     not_before(a, R1, R0, R3, counted);
-    a.ldx(Size::DW, R3, R10, S_X[0]);
+    a.ldx(Size::DW, R3, R7, scr::X[0]);
     a.alui(RSH, R3, 32);
     a.jmpi(JNE, R3, 0, counted);
     a.ldx(Size::W, R3, R8, conn::CREDIT);
-    a.ldx(Size::DW, R4, R10, S_SEG);
+    a.ldx(Size::DW, R4, R7, scr::SEG);
     a.alu(ADD, R3, R4);
     a.mov(R5, R0);
     a.alu32(SUB, R5, R1);
@@ -856,7 +856,7 @@ fn acked(a: &mut Asm, next: Label) {
 
     // The highest SACKed sequence.
     let sacked = a.label();
-    a.ldx(Size::DW, R3, R10, S_X[0]);
+    a.ldx(Size::DW, R3, R7, scr::X[0]);
     a.alui(RSH, R3, 32);
     a.jmpi(JEQ, R3, 0, sacked);
     a.ldx(Size::W, R3, R8, conn::SACK_HI);
@@ -886,7 +886,7 @@ fn acked(a: &mut Asm, next: Label) {
     add(a, stat::DELIVERED, R2);
     a.movi(R4, 0);
     a.alu(SUB, R4, R2);
-    fly_add(a, fly::INFLIGHT, R4, R3);
+    fly_add(a, lanes, fly::INFLIGHT, R4, R3);
     a.bind(left);
 }
 
@@ -901,10 +901,10 @@ fn acked(a: &mut Asm, next: Label) {
 /// straight copies, one per slot).
 fn per_ack(a: &mut Asm, lanes: Option<PacerLanes>) {
     let no_dsack = a.label();
-    a.ldx(Size::DW, R2, R10, S_X[0]);
+    a.ldx(Size::DW, R2, R7, scr::X[0]);
     a.zext32(R2);
     a.jmpi(JEQ, R2, 0, no_dsack);
-    a.ldx(Size::DW, R3, R10, S_SEG);
+    a.ldx(Size::DW, R3, R7, scr::SEG);
     a.alu(ADD, R2, R3);
     a.alui(ADD, R2, -1);
     a.alu(DIV, R2, R3);
@@ -914,7 +914,7 @@ fn per_ack(a: &mut Asm, lanes: Option<PacerLanes>) {
     a.jmpi(JEQ, R3, 0, no_dsack);
     add(a, stat::DSACK_CTL, R2);
     a.bind(no_dsack);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(RSH, R2, 16);
     a.stx(Size::W, R8, conn::LAST_RAW, R2);
     add1(a, stat::ACKS, R2);
@@ -923,13 +923,12 @@ fn per_ack(a: &mut Asm, lanes: Option<PacerLanes>) {
     // daemon found too much in it; with lanes the lane's).
     a.ldx(Size::DW, R1, R10, S_CTL);
     if lanes.is_some() {
-        a.ldx(Size::DW, R2, R10, S_LCTL);
-        a.ldx(Size::DW, R2, R2, ctl_lane::BIAS);
+        a.ldx(Size::DW, R2, R7, scr::LCTL + ctl_lane::BIAS);
     } else {
         a.ldx(Size::DW, R2, R1, ctl::BIAS);
     }
     a.ldx(Size::W, R1, R1, ctl::EPOCH);
-    fly_load(a, fly::INFLIGHT, R9);
+    fly_load(a, lanes.is_some(), fly::INFLIGHT, R9);
     a.alu(SUB, R9, R2);
     add(a, stat::FSUM, R9);
     add1(a, stat::FCNT, R2);
@@ -943,10 +942,10 @@ fn per_ack(a: &mut Asm, lanes: Option<PacerLanes>) {
     a.jmpi(JEQ, R2, 0, no_rtt);
     a.mov(R3, R2);
     a.alui(RSH, R3, 32);
-    a.ldx(Size::DW, R0, R10, S_ACK);
+    a.ldx(Size::DW, R0, R7, scr::ACK);
     before(a, R0, R3, R0, no_rtt);
     a.sti(Size::DW, R8, conn::RTT_MARK, 0);
-    a.ldx(Size::DW, R4, R10, S_NOW);
+    a.ldx(Size::DW, R4, R7, scr::NOW);
     a.alui(RSH, R4, 10);
     a.alu32(SUB, R4, R2);
     a.jmp32i(JGE, R4, HALF, no_rtt);
@@ -1009,10 +1008,10 @@ fn rounds(a: &mut Asm, lanes: Option<PacerLanes>, next: Label) {
     a.ldx(Size::B, R2, R8, conn::HS_OUT);
     a.alui(AND, R2, i32::from(HS_FIN));
     a.jmpi(JEQ, R2, 0, open);
-    a.ldx(Size::DW, R2, R10, S_ACK);
+    a.ldx(Size::DW, R2, R7, scr::ACK);
     a.ldx(Size::W, R3, R8, conn::SND_NXT);
     before(a, R2, R3, R4, open);
-    retire(a);
+    retire(a, lanes.is_some());
     a.ja(next);
     a.bind(open);
 
@@ -1028,7 +1027,7 @@ fn rounds(a: &mut Asm, lanes: Option<PacerLanes>, next: Label) {
     let in_round = a.label();
     let was = a.label();
     let streak = a.label();
-    a.ldx(Size::DW, R2, R10, S_ACK);
+    a.ldx(Size::DW, R2, R7, scr::ACK);
     a.ldx(Size::W, R3, R8, conn::ROUND_END);
     before(a, R2, R3, R4, in_round);
     a.ldx(Size::W, R2, R8, conn::LIM_ROUND);
@@ -1069,14 +1068,14 @@ fn rounds(a: &mut Asm, lanes: Option<PacerLanes>, next: Label) {
     a.alui(AND, R2, i32::from(ST_OURS));
     a.jmpi(JEQ, R2, 0, below);
     a.ldx(Size::W, R2, R8, conn::SND_NXT);
-    a.ldx(Size::DW, R3, R10, S_SEG);
+    a.ldx(Size::DW, R3, R7, scr::SEG);
     a.alui(LSH, R3, 1);
     a.alu32(ADD, R2, R3);
     a.ldx(Size::W, R3, R8, conn::RE_ADV);
     before(a, R2, R3, R4, below);
     a.ldx(Size::W, R2, R8, conn::ROUND_NO);
     a.stx(Size::W, R8, conn::LIM_ROUND, R2);
-    a.ldx(Size::DW, R2, R10, S_NOW);
+    a.ldx(Size::DW, R2, R7, scr::NOW);
     a.stx(Size::DW, R8, conn::LIM_NS, R2);
     a.bind(below);
     let unlimited = a.label();
@@ -1135,8 +1134,7 @@ fn lane_rate(a: &mut Asm, lanes: Option<PacerLanes>) {
         return;
     }
     let kept = a.label();
-    a.ldx(Size::DW, R0, R10, S_LCTL);
-    a.ldx(Size::W, R0, R0, ctl_lane::NPK);
+    a.ldx(Size::W, R0, R7, scr::LCTL + ctl_lane::NPK);
     a.jmp(JLE, R0, R4, kept);
     a.mov(R4, R0);
     a.bind(kept);
@@ -1151,8 +1149,7 @@ fn fair(a: &mut Asm, lanes: Option<PacerLanes>, out: u8, t: u8) {
         return;
     }
     let kept = a.label();
-    a.ldx(Size::DW, t, R10, S_LCTL);
-    a.ldx(Size::W, t, t, ctl_lane::FAIR);
+    a.ldx(Size::W, t, R7, scr::LCTL + ctl_lane::FAIR);
     a.jmpi(JEQ, t, 0, kept);
     a.jmp(JGE, t, out, kept);
     a.mov(out, t);
@@ -1240,7 +1237,7 @@ fn window(a: &mut Asm, lanes: Option<PacerLanes>, next: Label, drop: Label) {
     a.alui(AND, R2, (CF_ON | CF_MEASURE) as i32);
     a.jmpi(JNE, R2, CF_ON as i32, receivers);
     a.ldx(Size::DW, R2, R1, ctl::LEASE_NS);
-    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.ldx(Size::DW, R3, R7, scr::NOW);
     a.jmp(JGT, R3, R2, receivers);
     a.ldx(Size::B, R2, R8, conn::STATE);
     a.alui(AND, R2, i32::from(ST_MPTCP));
@@ -1249,11 +1246,11 @@ fn window(a: &mut Asm, lanes: Option<PacerLanes>, next: Label, drop: Label) {
     edge(a, next, release, drop);
     // r2 = the receiver's edge: the ACK and its window, scaled.
     a.bind(receivers);
-    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.ldx(Size::DW, R2, R7, scr::HDRW);
     a.alui(RSH, R2, 16);
     a.ldx(Size::B, R3, R8, conn::RSHIFT);
     a.alu(LSH, R2, R3);
-    a.ldx(Size::DW, R3, R10, S_ACK);
+    a.ldx(Size::DW, R3, R7, scr::ACK);
     a.alu32(ADD, R2, R3);
     a.bind(release);
     let kept = a.label();
@@ -1303,7 +1300,7 @@ fn allowance(a: &mut Asm, lanes: Option<PacerLanes>) {
     let others = a.label();
     a.ldx(Size::DW, R1, R10, S_CTL);
     match lanes {
-        None => fly_load(a, fly::INFLIGHT, R2),
+        None => fly_load(a, false, fly::INFLIGHT, R2),
         Some(l) => fly_sum(a, l.n, fly::INFLIGHT, R2, R3),
     }
     a.ldx(Size::DW, R3, R1, ctl::BIAS);
@@ -1333,7 +1330,7 @@ fn allowance(a: &mut Asm, lanes: Option<PacerLanes>) {
     a.ldx(Size::W, R4, R8, conn::LIM_ROUND);
     a.alu32(SUB, R3, R4);
     a.jmp32i(JSGT, R3, 1, validate);
-    a.ldx(Size::DW, R4, R10, S_ACKED);
+    a.ldx(Size::DW, R4, R7, S_ACKED);
     a.jmpi(JEQ, R4, 0, bound);
     a.ldx(Size::W, R5, R1, ctl::SLACK);
     a.alui(LSH, R5, 1);
@@ -1363,7 +1360,7 @@ fn allowance(a: &mut Asm, lanes: Option<PacerLanes>) {
     a.jmpi(JNE, R4, 0, held);
     a.movi(R4, HOLD_DEFAULT_NS as i32);
     a.bind(held);
-    a.ldx(Size::DW, R5, R10, S_NOW);
+    a.ldx(Size::DW, R5, R7, scr::NOW);
     a.ldx(Size::DW, R0, R8, conn::LIM_NS);
     a.alu(SUB, R5, R0);
     a.jmp(JLE, R5, R4, bound);
@@ -1373,7 +1370,7 @@ fn allowance(a: &mut Asm, lanes: Option<PacerLanes>) {
     a.mov(R4, R5);
     a.bind(most);
     a.ldx(Size::W, R5, R1, ctl::HEAD);
-    a.ldx(Size::DW, R0, R10, S_SEG);
+    a.ldx(Size::DW, R0, R7, scr::SEG);
     a.alui(LSH, R0, 2);
     a.jmp(JGE, R5, R0, head);
     a.mov(R5, R0);
@@ -1404,7 +1401,7 @@ fn allowance(a: &mut Asm, lanes: Option<PacerLanes>) {
     a.jmp(JSLE, R4, R2, floor);
     a.mov(R2, R4);
     a.bind(floor);
-    a.ldx(Size::DW, R4, R10, S_SEG);
+    a.ldx(Size::DW, R4, R7, scr::SEG);
     a.alui(LSH, R4, 1);
     a.jmp(JSLE, R4, R2, two);
     a.mov(R2, R4);
@@ -1420,12 +1417,10 @@ fn lane_room(a: &mut Asm) {
     let tunnel = a.label();
     let others = a.label();
     let done = a.label();
-    a.ldx(Size::DW, R0, R10, S_LCTL);
-    a.ldx(Size::W, R4, R0, ctl_lane::ALLOW);
+    a.ldx(Size::W, R4, R7, scr::LCTL + ctl_lane::ALLOW);
     a.jmpi(JEQ, R4, 0, tunnel);
-    fly_load(a, fly::INFLIGHT, R2);
-    a.ldx(Size::DW, R0, R10, S_LCTL);
-    a.ldx(Size::DW, R0, R0, ctl_lane::BIAS);
+    fly_load(a, true, fly::INFLIGHT, R2);
+    a.ldx(Size::DW, R0, R7, scr::LCTL + ctl_lane::BIAS);
     a.alu(SUB, R2, R0);
     a.alu(SUB, R2, R3);
     a.jmpi(JSGT, R2, 0, others);
@@ -1466,7 +1461,7 @@ fn edge(a: &mut Asm, next: Label, release: Label, drop: Label) {
     a.jmp(JLE, R3, R2, credit);
     a.mov(R3, R2);
     a.bind(credit);
-    a.ldx(Size::DW, R4, R10, S_ACK);
+    a.ldx(Size::DW, R4, R7, scr::ACK);
     a.alu32(ADD, R3, R4);
     a.ldx(Size::W, R5, R8, conn::SACK_HI);
     not_before(a, R5, R3, R0, anchored);
@@ -1483,11 +1478,11 @@ fn edge(a: &mut Asm, next: Label, release: Label, drop: Label) {
     a.bind(free);
     // r1 = the scale, r0 = the window of the ACK, r2 = the receiver's edge.
     a.ldx(Size::B, R1, R8, conn::RSHIFT);
-    a.ldx(Size::DW, R0, R10, S_HDRW);
+    a.ldx(Size::DW, R0, R7, scr::HDRW);
     a.alui(RSH, R0, 16);
     a.mov(R2, R0);
     a.alu(LSH, R2, R1);
-    a.ldx(Size::DW, R3, R10, S_ACK);
+    a.ldx(Size::DW, R3, R7, scr::ACK);
     a.alu32(ADD, R2, R3);
     not_before(a, R5, R2, R4, release);
     // r4 = the window for it.
@@ -1508,36 +1503,36 @@ fn edge(a: &mut Asm, next: Label, release: Label, drop: Label) {
     a.jmp(JGE, R4, R0, release);
     // The edges (the box's as the window gives it) onto the stack; the
     // window into the frame, as on the wire.
-    a.stx(Size::DW, R10, S_RCV_EDGE, R2);
+    a.stx(Size::DW, R7, S_RCV_EDGE, R2);
     a.mov(R9, R4);
     a.alu(LSH, R4, R1);
-    a.ldx(Size::DW, R3, R10, S_ACK);
+    a.ldx(Size::DW, R3, R7, scr::ACK);
     a.alu32(ADD, R4, R3);
-    a.stx(Size::DW, R10, S_EDGE, R4);
+    a.stx(Size::DW, R7, S_EDGE, R4);
     a.mov(R2, R9);
     a.swap16(R2);
-    a.stx(Size::H, R10, S_OPT, R2);
+    a.stx(Size::H, R7, scr::OPT, R2);
     let stored = a.label();
     a.mov(R1, R6);
-    a.ldx(Size::DW, R2, R10, S_L4);
+    a.ldx(Size::DW, R2, R7, scr::L4);
     a.zext32(R2);
     a.alui(ADD, R2, TCP_WINDOW);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(S_OPT));
+    a.mov(R3, R7);
+    a.alui(ADD, R3, i32::from(scr::OPT));
     a.movi(R4, 2);
     a.movi(R5, 0);
     a.call(SKB_STORE_BYTES);
     a.jmpi(JEQ, R0, 0, stored);
-    a.ldx(Size::DW, R2, R10, S_RCV_EDGE);
+    a.ldx(Size::DW, R2, R7, S_RCV_EDGE);
     a.ja(release);
     // The checksum: the old and the new window as on the wire (16 bits at
     // an even offset of the header).
     a.bind(stored);
     a.mov(R1, R6);
-    a.ldx(Size::DW, R2, R10, S_L4);
+    a.ldx(Size::DW, R2, R7, scr::L4);
     a.zext32(R2);
     a.alui(ADD, R2, TCP_CHECK);
-    a.ldx(Size::DW, R3, R10, S_HDRW);
+    a.ldx(Size::DW, R3, R7, scr::HDRW);
     a.alui(RSH, R3, 16);
     a.swap16(R3);
     a.mov(R4, R9);
@@ -1546,7 +1541,7 @@ fn edge(a: &mut Asm, next: Label, release: Label, drop: Label) {
     a.call(L4_CSUM_REPLACE);
     a.jmpi(JNE, R0, 0, drop);
     let kept = a.label();
-    a.ldx(Size::DW, R2, R10, S_EDGE);
+    a.ldx(Size::DW, R2, R7, S_EDGE);
     a.ldx(Size::W, R3, R8, conn::RE_ADV);
     not_before(a, R3, R2, R4, kept);
     a.stx(Size::W, R8, conn::RE_ADV, R2);

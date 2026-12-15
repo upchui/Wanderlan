@@ -30,7 +30,7 @@
 //! | [`CONN_MAP`] | LRU hash, [`CONN_MAP_SIZE`] | [`ConnKey`] | [`Conn`] | the programs | the programs; the daemon every 5 s |
 //! | [`CTL_MAP`] | hash of maps, [`TUN_MAP_SIZE`] | ifindex (u32) | a hash of its own ([`CTL_INNER`], one entry at 0: [`TunCtl`]) | the daemon, the whole value | the programs |
 //! | [`FLY_MAP`] | hash, [`TUN_MAP_SIZE`] | ifindex | [`FLY_SIZE`] bytes: [`TunState`] in block 0, [`FlyLane`] of lane L in block 1 + L | the programs, plain stores (block 0) and atomic adds | the programs; the daemon |
-//! | [`STAT_MAP`] | hash with a value per CPU, [`STAT_MAP_SIZE`], allocated per entry | [`StatKey`] (ifindex, lane) | [`TunStat`] | the programs, adds to their CPU's copy | the daemon, summed |
+//! | [`STAT_MAP`] | hash with a value per CPU, [`STAT_MAP_SIZE`], allocated per entry | [`StatKey`] (ifindex, lane) | [`TunStat`], then [`STAT_SCRATCH`] bytes of the programs' scratch | the programs, adds to their CPU's copy | the daemon, summed |
 //! | [`ZEROS_MAP`] | array, 1 | 0 | [`ZEROS_SIZE`] zero bytes | nobody | the programs |
 //!
 //! Every field has one writer. The programs make the entry of a tunnel in
@@ -112,6 +112,12 @@ pub const STAT_MAP: &str = "wl_tun_stat";
 pub const TUN_MAP_SIZE: u32 = 1024;
 /// Entries of [`STAT_MAP`]: every lane of every tunnel.
 pub const STAT_MAP_SIZE: u32 = TUN_MAP_SIZE * LANES_MAX as u32;
+/// The scratch of the programs behind the counters in a value of
+/// [`STAT_MAP`] (the copy of their CPU: [`super::pace::scr`]); the daemon
+/// never reads it.
+pub const STAT_SCRATCH: usize = 200;
+/// A value of [`STAT_MAP`] (of one CPU).
+const STAT_VALUE: usize = TunStat::SIZE + STAT_SCRATCH;
 /// The map a new entry starts from (an array of one zero value).
 pub const ZEROS_MAP: &str = "wl_tun_zeros";
 /// Its value: as large as the largest entry made from it (the value of
@@ -999,7 +1005,7 @@ impl KernelMaps {
             stat: Map::percpu_hash_sparse(
                 STAT_MAP,
                 StatKey::SIZE as u32,
-                TunStat::SIZE as u32,
+                STAT_VALUE as u32,
                 STAT_MAP_SIZE,
             )?,
             zeros: Map::array(ZEROS_MAP, ZEROS_SIZE as u32, 1)?,
@@ -1040,7 +1046,7 @@ impl KernelMaps {
             return Ok(false);
         }
         // (Each CPU's value padded to 8 bytes, as the kernel copies it.)
-        for cpu in bytes.chunks(TunStat::SIZE.next_multiple_of(8)) {
+        for cpu in bytes.chunks(STAT_VALUE.next_multiple_of(8)) {
             cpus.push(TunStat::from_bytes(&cpu[..TunStat::SIZE]).map_err(fail)?);
         }
         Ok(true)

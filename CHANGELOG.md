@@ -2,6 +2,13 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.23] - 2026-12-15
+
+- The pacer of a tunnel takes each TCP frame with less CPU on x86 (about
+  70 ns less of some 210 for a segment of data or an ACK): it keeps what it
+  works with next to its counters, not on the stack, where the kernel puts
+  a barrier against Spectre behind most writes.
+
 ## [1.3.22] - 2026-12-15
 
 - A calibration of RPS (`rps_transport` or `rps_tunnel` `auto`, `wanderlan
