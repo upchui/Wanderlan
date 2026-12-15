@@ -39,7 +39,11 @@
 //!   takes one ([`judge`]). A split takes such a leg; else it looks again
 //!   for up to [`TAKE_PATIENCE`] at one whose joins may still come
 //!   (younger than [`SETTLE`]); else a fallback (below); else the young
-//!   one ([`pick`]).
+//!   one ([`pick`]). It looks again when something changed: a dial
+//!   ended, a tick judged the legs, or the path manager told of an event
+//!   (a join established, [`super::pm_events`]), at the latest after
+//!   [`TAKE_BACKSTOP`]; where the kernel does not tell its events, every
+//!   [`TAKE_LOOK`].
 //! - A split has the pool dial what it lacks at once (the leg it takes,
 //!   or the one it finds missing), not at the next tick: every leg it
 //!   lacks in parallel, and one more for each split that waits for a leg
@@ -92,13 +96,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
 use wanderlan_core::lanes::Role;
@@ -130,6 +134,10 @@ pub const SETTLE: Duration = Duration::from_secs(3);
 /// refill), and how often.
 pub const TAKE_PATIENCE: Duration = Duration::from_millis(250);
 const TAKE_LOOK: Duration = Duration::from_millis(10);
+/// How long a split that waits for a leg waits at most for a change
+/// before it looks again, where the path manager's events wake it (in case
+/// an event does not come).
+const TAKE_BACKSTOP: Duration = Duration::from_millis(50);
 /// How often a leg waiting for a split checks that this box still serves
 /// its peer.
 const SERVE_CHECK: Duration = Duration::from_secs(1);
@@ -161,6 +169,9 @@ pub struct Legs {
     /// Ends every task of the legs of a claim (the listener's, the dials,
     /// the accepted legs) when it changes.
     epoch: watch::Sender<u64>,
+    /// The path manager's events wake the splits that wait for a leg
+    /// ([`Self::watch_events`]).
+    events: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Default)]
@@ -186,6 +197,9 @@ struct State {
     /// (for the dials of a split's refill).
     settings: Option<Settings>,
     guarded: bool,
+    /// Wakes the splits that wait for a leg ([`Legs::take`]): a dial
+    /// ended, a tick judged the legs, the path manager told of an event.
+    changed: Arc<Notify>,
 }
 
 #[derive(Debug)]
@@ -839,7 +853,35 @@ impl Legs {
         Self {
             state: Arc::default(),
             epoch: watch::Sender::new(0),
+            events: Arc::default(),
         }
+    }
+
+    /// Wakes the splits that wait for a leg at every event of the path
+    /// manager (its multicast group `group`), in a thread of its own while
+    /// the legs are there; an error where it cannot (they look every
+    /// [`TAKE_LOOK`] then).
+    pub fn watch_events(&self, group: u32) -> std::io::Result<()> {
+        let fd = super::pm_events::subscribe(group)?;
+        let changed = Arc::downgrade(&self.lock().changed);
+        let on = self.events.clone();
+        on.store(true, Ordering::Relaxed);
+        let started = std::thread::Builder::new()
+            .name("wl-relay-pm".into())
+            .spawn(move || {
+                if let Err(e) = super::pm_events::run(&fd, &changed) {
+                    debug!(
+                        "Lane relay: the path manager's events: {e}; a split that waits for a leg looks every {} ms",
+                        TAKE_LOOK.as_millis()
+                    );
+                }
+                on.store(false, Ordering::Relaxed);
+            });
+        if let Err(e) = started {
+            self.events.store(false, Ordering::Relaxed);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -988,6 +1030,8 @@ impl Legs {
                 self.refill(pool, input.own, peer, settings, now);
             }
         }
+        // (A leg judged complete, one gone.)
+        s.changed.notify_waiters();
     }
 
     /// Dials what the pool of `peer` lacks now ([`dials`]), each dial in a
@@ -1083,12 +1127,23 @@ impl Legs {
             peer,
             counted: false,
         };
+        let changed = self.lock().changed.clone();
         loop {
+            // (Woken by what changes from now on, also while it looks.)
+            let changed = changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let patient = start.elapsed() < TAKE_PATIENCE;
             if let Some(taken) = self.take_now(peer, patient, &mut waits.counted) {
                 return taken;
             }
-            tokio::time::sleep(TAKE_LOOK).await;
+            let look = if self.events.load(Ordering::Relaxed) {
+                TAKE_BACKSTOP
+            } else {
+                TAKE_LOOK
+            };
+            let wait = TAKE_PATIENCE.saturating_sub(start.elapsed()).min(look);
+            let _ = timeout(wait, changed).await;
         }
     }
 
@@ -1219,7 +1274,7 @@ fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
 
 /// Dials a warm leg to `peer` (whose tunnel has `lanes` lanes now; `probe`:
 /// [`Leg::probe`]) and puts it into its pool (where the claim is still the
-/// same).
+/// same); wakes the splits that wait for a leg once it ends.
 async fn dial(
     state: Arc<Mutex<State>>,
     own: Ipv4Addr,
@@ -1238,10 +1293,14 @@ async fn dial(
     if *epoch.borrow() != at {
         return;
     }
-    let Some(pool) = s.pools.get_mut(&peer) else {
+    let State { pools, changed, .. } = &mut *s;
+    let Some(pool) = pools.get_mut(&peer) else {
         return;
     };
     pool.dialing = pool.dialing.saturating_sub(1);
+    // (They look once the pool took what came of it: the lock is held
+    // until then.)
+    changed.notify_waiters();
     let now = Instant::now();
     match result {
         Ok(stream) => {

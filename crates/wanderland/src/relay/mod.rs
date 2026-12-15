@@ -108,6 +108,7 @@
 mod cap;
 mod intercept;
 pub mod leg;
+mod pm_events;
 mod setup;
 mod sock;
 mod splice;
@@ -815,6 +816,16 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         }
     };
     let legs = Arc::new(leg::Legs::new());
+    // (A split that waits for a leg looks again at each event of the path
+    // manager, else every 10 ms.)
+    let events = match net.pm_events_group().await {
+        Ok(Some(group)) => legs.watch_events(group).map_err(|e| e.to_string()),
+        Ok(None) => Err("the kernel has no group of them".into()),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = events {
+        debug!("Lane relay: no events of the path manager: {e}");
+    }
     let splitter = match split::Splitter::start(&intercept, legs.clone(), settings) {
         Ok(s) => s,
         Err(e) => {

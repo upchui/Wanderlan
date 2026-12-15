@@ -24,6 +24,9 @@ All notable changes to wanderlan are documented in this file.
   fifth to eighth no longer wait three to six round trips for one (with a
   round trip of 20 ms: 22 ms to their first byte instead of 62 to 133),
   and a quiet peer holds two.
+- A connection that waits for a warm connection of the lane relay (all
+  taken, a new one on its way) goes on as soon as the new one has its
+  lanes: the kernel's MPTCP events wake it, not a look every 10 ms.
 
 ## [1.3.22] - 2026-12-15
 

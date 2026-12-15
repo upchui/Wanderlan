@@ -56,6 +56,10 @@ pub const FLAG_BACKUP: u32 = 4;
 /// and announces nothing).
 pub const FLAG_IMPLICIT: u32 = 16;
 
+/// The multicast group of the path manager's events (a connection or a
+/// subflow established or closed, an announcement; since Linux 5.12).
+const EVENTS_GROUP: &str = "mptcp_pm_events";
+
 /// An endpoint of the path manager.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PmEndpoint {
@@ -291,6 +295,17 @@ impl Netlink {
             self.forget_genl().await;
         }
         result
+    }
+
+    /// The id of the multicast group of the path manager's events
+    /// ([`EVENTS_GROUP`]; `None`: the kernel has none).
+    pub async fn pm_events_group(&self) -> SysResult<Option<u32>> {
+        let handle = self.genl().await?;
+        let family = handle
+            .resolve_family::<PmMessage>()
+            .await
+            .map_err(|e| SysError::new("look up MPTCP's path manager", e))?;
+        Ok(family.multicast_groups.get(EVENTS_GROUP).copied())
     }
 
     /// The path manager's limits (an error where the kernel has no MPTCP).
