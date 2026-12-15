@@ -1852,9 +1852,10 @@ ends it (a device or server that answers but reads nothing, such as a
 paused download, keeps it, as long as the box has the memory: see *Devices
 that take nothing* below). The
 connections of the device and of the server are the namespace's TCP
-(CUBIC, buffers autotuned); every relay socket coalesces with Nagle
-(measured best). `RUST_LOG=info,wanderland::relay=debug` logs each split
-with its bytes.
+(CUBIC, buffers autotuned) and send at once (`TCP_NODELAY`: a message
+its sender writes in two pieces does not wait for a delayed ACK of the
+other end, 40 ms on Linux); the legs coalesce with Nagle.
+`RUST_LOG=info,wanderland::relay=debug` logs each split with its bytes.
 
 **Its traffic counts to the tunnel.** What a split carries passes the
 tunnel's VXLAN device by, so its counters miss it; every 2 s the daemon
@@ -2611,7 +2612,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `bbr` where the kernel has it, else `cubic`) |
 | `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 4 MiB; keep it a quarter of the other end's receive buffer or less) |
 | `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes at most (default 32 MiB; each leg receives with what it needs, within the box's budget, see *Memory* in [The lane relay](#the-lane-relay)) |
-| `WANDERLAN_LANE_RELAY_NODELAY` | which relay sockets send at once instead of with Nagle: `none` (default), `msk` (the legs), `lan` (the device's and the server's connections), `all` |
+| `WANDERLAN_LANE_RELAY_NODELAY` | which relay sockets send at once instead of with Nagle: `none`, `msk` (the legs), `lan` (default: the device's and the server's connections), `all` |
 | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer as many as its splits began within a second at most over the last 10 minutes, 2 to 8; 4 at the start) |
 | `WANDERLAN_LANE_RELAY_SUBFLOWS` | the most subflows of a leg, 1 to 16 (default 8, 16 from Linux 7.2 on; never more than the kernel takes) |

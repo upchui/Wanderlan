@@ -36,8 +36,8 @@ use crate::mtu;
 /// where both boxes run it), `0` off (a switch for a diagnosis).
 pub const ENV: &str = "WANDERLAN_LANE_RELAY";
 /// Which relay sockets send at once (`TCP_NODELAY`) instead of coalescing
-/// with Nagle: `none` (the default, measured best), `msk` (the legs),
-/// `lan` (the device and server legs), `all`.
+/// with Nagle: `none`, `msk` (the legs), `lan` (the device's and the
+/// server's connections; the default, [`NODELAY_DEFAULT`]), `all`.
 pub const NODELAY_ENV: &str = "WANDERLAN_LANE_RELAY_NODELAY";
 /// The size of the relay's pipes (bytes; default [`PIPE_DEFAULT`]).
 pub const PIPE_ENV: &str = "WANDERLAN_LANE_RELAY_PIPE";
@@ -454,10 +454,25 @@ pub struct Nodelay {
     pub lan: bool,
 }
 
-/// [`Nodelay`] of `value` (unset: none).
+/// The sockets that send at once where [`NODELAY_ENV`] is unset: the
+/// device's and the server's connections. Their endpoints set
+/// `TCP_NODELAY` for what they write in pieces (SSH, RDP, databases,
+/// HTTP/2), but their connections end at the relay: with Nagle there, the
+/// second piece of a message waited until the endpoint acknowledged the
+/// first, and an endpoint that waits for the rest of the message does that
+/// only with its delayed ACK (40 ms on Linux).
+/// The legs keep Nagle, which coalesces what several splices bring: a
+/// message in two pieces waited for nothing there when measured.
+pub const NODELAY_DEFAULT: Nodelay = Nodelay {
+    msk: false,
+    lan: true,
+};
+
+/// [`Nodelay`] of `value` (unset: [`NODELAY_DEFAULT`]).
 pub fn nodelay(value: Option<&str>) -> Result<Nodelay, String> {
     let (msk, lan) = match value.map(str::trim) {
-        None | Some("" | "none") => (false, false),
+        None | Some("") => return Ok(NODELAY_DEFAULT),
+        Some("none") => (false, false),
         Some("msk") => (true, false),
         Some("lan") => (false, true),
         Some("all") => (true, true),
@@ -1238,8 +1253,7 @@ pub enum SplitSocket {
 /// The options of a socket of a split (set when the split begins).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitOpts {
-    /// `TCP_NODELAY` ([`NODELAY_ENV`]); else Nagle coalesces (measured
-    /// best).
+    /// `TCP_NODELAY` ([`NODELAY_ENV`]); else Nagle coalesces.
     pub nodelay: bool,
     /// The keepalive: idle, interval (s), count. A split lives as long as
     /// its connection: half an hour idle before the first probe, a quarter
@@ -1716,7 +1730,8 @@ mod tests {
 
     #[test]
     fn the_settings_have_their_defaults_and_bounds() {
-        assert_eq!(nodelay(None), Ok(Nodelay::default()));
+        assert_eq!(nodelay(None), Ok(NODELAY_DEFAULT));
+        assert_eq!(nodelay(Some(" ")), Ok(NODELAY_DEFAULT));
         assert_eq!(nodelay(Some("none")), Ok(Nodelay::default()));
         assert_eq!(
             nodelay(Some("msk")),
@@ -2097,12 +2112,11 @@ mod tests {
     }
 
     #[test]
-    fn nagle_coalesces_on_every_split_socket_unless_the_variable_says() {
-        let none = nodelay(None).unwrap();
-        let leg = split_opts(SplitSocket::Leg, none);
-        let lan = split_opts(SplitSocket::Lan, none);
-        // The default, as measured best: Nagle everywhere.
-        assert!(!leg.nodelay && !lan.nodelay);
+    fn the_lan_sockets_send_at_once_and_the_legs_coalesce_by_default() {
+        let default = nodelay(None).unwrap();
+        let leg = split_opts(SplitSocket::Leg, default);
+        let lan = split_opts(SplitSocket::Lan, default);
+        assert!(!leg.nodelay && lan.nodelay);
         // Every socket resets on an error, keeps alive the same way.
         assert!(leg.linger0 && lan.linger0);
         assert_eq!(leg.keepalive, (1800, 60, 15));

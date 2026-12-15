@@ -46,7 +46,7 @@
 //! | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `bbr` where the kernel has it, else `cubic`; one the kernel does not have: the default) |
 //! | `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 4 MiB; keep it a quarter of the other end's receive buffer or less) |
 //! | `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 32 MiB; less for a leg whose device takes nothing, where the box's TCP memory is little: [`memory`]) |
-//! | `WANDERLAN_LANE_RELAY_NODELAY` | `none` (default: Nagle on every relay socket, measured best), `msk`, `lan`, `all` |
+//! | `WANDERLAN_LANE_RELAY_NODELAY` | which relay sockets send at once (`TCP_NODELAY`) instead of with Nagle: `none`, `msk` (the legs), `lan` (default: the device's and the server's connections, whose endpoints would wait for a delayed ACK between two pieces of a message), `all` |
 //! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer the most splits begun within a second over the last 10 minutes, 2 to 8; 4 at the start) |
 //! | `WANDERLAN_LANE_RELAY_SUBFLOWS` | the most subflows of a leg (1 to 16; default 8, from Linux 7.2 on 16) |

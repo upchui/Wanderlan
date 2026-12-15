@@ -1964,9 +1964,9 @@ receive buffer where its device takes nothing and the box's TCP memory
 (\fBnet.ipv4.tcp_mem\fR) is little.
 .TP
 .B WANDERLAN_LANE_RELAY_NODELAY
-Which relay sockets send at once instead of with Nagle: \fBnone\fR (the
-default), \fBmsk\fR (between the boxes), \fBlan\fR (to the device and the
-server), \fBall\fR.
+Which relay sockets send at once instead of with Nagle: \fBnone\fR,
+\fBmsk\fR (between the boxes), \fBlan\fR (to the device and the server;
+the default), \fBall\fR.
 .TP
 .B WANDERLAN_LANE_RELAY_PIPE\fR, \fBWANDERLAN_LANE_RELAY_POOL
 The bytes of each pipe of a split (default 1 MiB); the warm connections

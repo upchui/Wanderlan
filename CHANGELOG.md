@@ -64,6 +64,13 @@ All notable changes to wanderlan are documented in this file.
 - A lane that was out carries data again within some seconds after it is
   back. Its subflows waited for their retransmission timers before, up to two
   minutes. `WANDERLAN_LANE_RELAY_RESUME=0` turns this off with the rest.
+- A request or an answer that a program writes in two or more small
+  pieces no longer stalls in the lane relay for the other end's delayed
+  ACK (40 ms on Linux): the relay sends what it has for a device or a
+  server at once (`TCP_NODELAY`). `WANDERLAN_LANE_RELAY_NODELAY=none`
+  brings back the way before. No configuration changes. A UDP test with
+  `iperf3 -R` begins to read 40 ms earlier and no longer loses its first
+  datagrams in its own receive buffer.
 
 ## [1.5.0] - 2026-12-22
 
