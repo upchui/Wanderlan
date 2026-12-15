@@ -39,7 +39,8 @@ pub const ENV: &str = "WANDERLAN_LANE_RELAY";
 pub const NODELAY_ENV: &str = "WANDERLAN_LANE_RELAY_NODELAY";
 /// The size of the relay's pipes (bytes; default [`PIPE_DEFAULT`]).
 pub const PIPE_ENV: &str = "WANDERLAN_LANE_RELAY_PIPE";
-/// The warm legs per peer (default [`POOL_DEFAULT`], 1 to [`POOL_MAX`]).
+/// The warm legs per peer, 1 to [`POOL_MAX`] (unset: each peer's pool
+/// sized by its splits, [`POOL_MIN`] to [`POOL_MAX`]).
 pub const POOL_ENV: &str = "WANDERLAN_LANE_RELAY_POOL";
 /// `SO_SNDBUF` of the legs (bytes; default [`LEG_SNDBUF`]; [`leg_buffer`]).
 pub const SNDBUF_ENV: &str = "WANDERLAN_LANE_RELAY_SNDBUF";
@@ -134,13 +135,19 @@ pub const PIPE_DEFAULT: usize = 1 << 20;
 pub const PIPE_MIN: usize = 4096;
 /// See [`PIPE_MIN`].
 pub const PIPE_MAX: usize = 64 << 20;
-/// Warm legs per peer by default, and at most. (Beyond the warm legs a
-/// split waits for a leg: the lane client dials its own, the lane server
-/// waits for the refill, some three round trips; four cover the
-/// connections a page or a sync opens at once.)
+/// Warm legs per peer where nothing sets them: the most splits to the peer
+/// begun within a second lately ([`POOL_HOLD`]), at least [`POOL_MIN`],
+/// at most [`POOL_MAX`]; [`POOL_DEFAULT`] until the peer's splits had a
+/// [`POOL_HOLD`] to show it. (Beyond the warm legs a split waits for a
+/// leg: the lane client dials its own, the lane server waits for the
+/// refill, some three round trips.)
 pub const POOL_DEFAULT: usize = 4;
 /// See [`POOL_DEFAULT`].
+pub const POOL_MIN: usize = 2;
+/// See [`POOL_DEFAULT`]; also the most [`POOL_ENV`] sets.
 pub const POOL_MAX: usize = 8;
+/// How long the most splits begun within a second size a pool.
+pub const POOL_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
 /// The congestion controls of the legs by default, the first the kernel
 /// has (set on the MPTCP socket only: the kernel syncs it to every
 /// subflow): BBR where the kernel has it, else CUBIC, which every kernel
@@ -363,13 +370,14 @@ pub fn leg_cap(rate: u64, rtt_us: u32, queue_ms: u32, legs: usize, max: u32) -> 
         .clamp(LEG_CAP_MIN.min(max), max)
 }
 
-/// The warm legs per peer ([`POOL_ENV`]; unset: [`POOL_DEFAULT`]).
-pub fn pool(value: Option<&str>) -> Result<usize, String> {
+/// The warm legs per peer ([`POOL_ENV`]; unset: `None`, each peer's pool
+/// sized by its splits, see [`POOL_DEFAULT`]).
+pub fn pool(value: Option<&str>) -> Result<Option<usize>, String> {
     let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(POOL_DEFAULT);
+        return Ok(None);
     };
     match v.parse::<usize>() {
-        Ok(n) if (1..=POOL_MAX).contains(&n) => Ok(n),
+        Ok(n) if (1..=POOL_MAX).contains(&n) => Ok(Some(n)),
         _ => Err(format!("{POOL_ENV}={v} is no number from 1 to {POOL_MAX}")),
     }
 }
@@ -1252,8 +1260,10 @@ mod tests {
         assert_eq!(pipe(Some("65536")), Ok(65536));
         assert!(pipe(Some("100")).is_err());
         assert!(pipe(Some("1g")).is_err());
-        assert_eq!(pool(None), Ok(4));
-        assert_eq!(pool(Some("1")), Ok(1));
+        assert_eq!(pool(None), Ok(None));
+        assert_eq!(pool(Some(" ")), Ok(None));
+        assert_eq!(pool(Some("1")), Ok(Some(1)));
+        assert_eq!(pool(Some("8")), Ok(Some(8)));
         assert!(pool(Some("0")).is_err());
         assert!(pool(Some("9")).is_err());
         assert_eq!(ports(None), Ok(None));

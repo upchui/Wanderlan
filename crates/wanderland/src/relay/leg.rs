@@ -13,8 +13,14 @@
 //!   (and is reset when this box stops serving the peer); or a split at
 //!   once (a leg dialed for it). A split goes to the splits
 //!   ([`super::split::Splitter::begin_b`]).
-//! - The pool keeps [`super::Settings::pool`] warm legs to every peer,
-//!   each opened with a hello the peer answered with OK; one that ends
+//! - The pool keeps warm legs to every peer: as many as the environment
+//!   sets ([`super::Settings::pool`]), else as many as splits to the peer
+//!   began within a second at most over the last [`relay::POOL_HOLD`]
+//!   ([`Demand`]), [`relay::POOL_MIN`] to [`relay::POOL_MAX`]
+//!   ([`relay::POOL_DEFAULT`] at the start). Where it holds more legs with
+//!   their subflows than that (the most fell), the tick closes the oldest
+//!   while no split waits. Each leg is opened with a hello the peer
+//!   answered with OK; one that ends
 //!   (the keepalive finds a dead peer, the peer stopped serving) is dialed
 //!   anew. A peer that answered with OK or busy relays ([`Legs::capable`]:
 //!   its tunnel gets the relay's blocks here, so that it can serve this
@@ -84,7 +90,7 @@
 //!   ([`super::setup`]).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -218,6 +224,75 @@ struct Pool {
     told_ready: bool,
     /// The peer answered a hello with OK or busy: it relays.
     capable: bool,
+    /// The splits to the peer begun lately: the pool's size where the
+    /// environment sets none.
+    demand: Demand,
+}
+
+/// The splits to a peer begun lately ([`Demand::size`]).
+#[derive(Debug)]
+struct Demand {
+    /// When the splits of the last second began ([`relay::POOL_MAX`] of
+    /// them at most: more do not count).
+    recent: VecDeque<Instant>,
+    /// Per minute (its start, the oldest first, within
+    /// [`relay::POOL_HOLD`]): the most splits begun within a second.
+    peaks: VecDeque<(Instant, usize)>,
+}
+
+/// The time a split counts among those begun within a second, and the
+/// time a peak of [`Demand`] stands for.
+const SECOND: Duration = Duration::from_secs(1);
+const MINUTE: Duration = Duration::from_secs(60);
+
+impl Demand {
+    /// As if [`relay::POOL_DEFAULT`] splits had begun at once at `now`.
+    fn new(now: Instant) -> Self {
+        Self {
+            recent: VecDeque::new(),
+            peaks: VecDeque::from([(now, relay::POOL_DEFAULT)]),
+        }
+    }
+
+    /// A split began at `now`.
+    fn begun(&mut self, now: Instant) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= SECOND)
+            || self.recent.len() >= relay::POOL_MAX
+        {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(now);
+        let n = self.recent.len();
+        match self.peaks.back_mut() {
+            Some((start, peak)) if now.saturating_duration_since(*start) < MINUTE => {
+                *peak = (*peak).max(n);
+            }
+            _ => self.peaks.push_back((now, n)),
+        }
+        while self
+            .peaks
+            .front()
+            .is_some_and(|(start, _)| now.saturating_duration_since(*start) >= relay::POOL_HOLD)
+        {
+            self.peaks.pop_front();
+        }
+    }
+
+    /// The warm legs the pool keeps at `now`: the most splits begun within
+    /// a second over the last [`relay::POOL_HOLD`], [`relay::POOL_MIN`] to
+    /// [`relay::POOL_MAX`].
+    fn size(&self, now: Instant) -> usize {
+        self.peaks
+            .iter()
+            .filter(|(start, _)| now.saturating_duration_since(*start) < relay::POOL_HOLD)
+            .map(|(_, peak)| *peak)
+            .max()
+            .unwrap_or(0)
+            .clamp(relay::POOL_MIN, relay::POOL_MAX)
+    }
 }
 
 impl Pool {
@@ -238,6 +313,34 @@ impl Pool {
             failed: None,
             told_ready: false,
             capable: false,
+            demand: Demand::new(now),
+        }
+    }
+
+    /// The warm legs it keeps at `now` with `settings`: as the environment
+    /// sets, else by the splits begun lately ([`Demand::size`]).
+    fn size(&self, settings: Settings, now: Instant) -> usize {
+        settings.pool.unwrap_or_else(|| self.demand.size(now))
+    }
+
+    /// Closes the oldest legs with their subflows beyond `size` (with the
+    /// fallbacks), while no split waits: the pool needs fewer now. (Young
+    /// legs, probes and fallbacks are [`plan`]'s.)
+    fn trim(&mut self, peer: Ipv4Addr, size: usize) {
+        if self.waiting > 0 {
+            return;
+        }
+        let mut settled = self.legs.iter().filter(|l| l.settled).count();
+        while settled + self.fallbacks.len() > size {
+            let Some(i) = self.legs.iter().position(|l| l.settled) else {
+                break;
+            };
+            let l = self.legs.remove(i);
+            sock::abort(&l.stream);
+            settled -= 1;
+            debug!(
+                "Lane relay: a warm leg to {peer} is closed: the pool keeps {size} now (its splits began fewer at once lately)"
+            );
         }
     }
 
@@ -827,7 +930,9 @@ impl Legs {
                 pool.lanes = p.lanes;
                 pool.completed(now);
             }
-            let lacking = pool.check(peer, now, settings.pool);
+            let size = pool.size(settings, now);
+            let lacking = pool.check(peer, now, size);
+            pool.trim(peer, size);
             if lacking > 0 {
                 *replaced.entry(peer).or_default() += u64::from(lacking);
             }
@@ -898,7 +1003,7 @@ impl Legs {
         let shape = pool.shape();
         for why in dials(
             shape,
-            settings.pool,
+            pool.size(settings, now),
             now < pool.next_dial,
             now < pool.replace_after,
         ) {
@@ -970,6 +1075,9 @@ impl Legs {
     /// once.
     pub async fn take(&self, peer: Ipv4Addr) -> Option<Leg> {
         let start = Instant::now();
+        if let Some(pool) = self.lock().pools.get_mut(&peer) {
+            pool.demand.begun(start);
+        }
         let mut waits = Waits {
             legs: self,
             peer,
@@ -1431,6 +1539,83 @@ mod tests {
         let mut other = hello;
         other[4] = relay::VERSION + 1;
         assert_eq!(check(&other, a, b).err(), Some((Status::Version, 0)));
+    }
+
+    /// A pool sized by its splits: the most begun within a second over
+    /// the hold, 2 to 8; 4 until the first hold ends.
+    #[test]
+    fn a_pool_is_sized_by_the_splits_begun_within_a_second() {
+        let t0 = Instant::now();
+        let mut d = Demand::new(t0);
+        let hold = relay::POOL_HOLD;
+        assert_eq!(d.size(t0), relay::POOL_DEFAULT);
+        assert_eq!(d.size(t0 + hold - SECOND), relay::POOL_DEFAULT);
+        assert_eq!(d.size(t0 + hold), relay::POOL_MIN, "nothing begun");
+        let t1 = t0 + hold;
+        for i in 0..6 {
+            d.begun(t1 + Duration::from_millis(150 * i));
+        }
+        assert_eq!(d.size(t1 + SECOND), 6, "six within a second");
+        // One every two seconds: one each, the six stand.
+        for i in 0..20 {
+            d.begun(t1 + 2 * MINUTE + Duration::from_secs(2 * i));
+        }
+        assert_eq!(d.size(t1 + 3 * MINUTE), 6);
+        for _ in 0..20 {
+            d.begun(t1 + 4 * MINUTE);
+        }
+        assert_eq!(d.size(t1 + 4 * MINUTE), relay::POOL_MAX, "at most");
+        assert_eq!(d.size(t1 + 4 * MINUTE + hold - SECOND), relay::POOL_MAX);
+        assert_eq!(
+            d.size(t1 + 4 * MINUTE + hold),
+            relay::POOL_MIN,
+            "the hold over"
+        );
+        // (It keeps a peak per minute of the hold at most.)
+        assert!(d.peaks.len() <= 11, "{} peaks", d.peaks.len());
+    }
+
+    /// A pool that keeps fewer now closes its oldest legs with their
+    /// subflows, not while a split waits, never a young one.
+    #[tokio::test]
+    async fn a_pool_that_keeps_fewer_closes_its_oldest_legs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let peer = Ipv4Addr::new(240, 0, 0, 2);
+        let now = Instant::now();
+        let mut pool = Pool::new(now, 4, true);
+        let mut far = Vec::new();
+        for i in 0..5 {
+            let stream = TcpStream::connect(at).await.unwrap();
+            far.push(listener.accept().await.unwrap().0);
+            pool.legs.push(Leg {
+                stream,
+                peer,
+                since: now,
+                settled: i < 4,
+                lanes: 4,
+                probe: false,
+            });
+        }
+        let ports = |pool: &Pool| -> Vec<u16> {
+            pool.legs
+                .iter()
+                .map(|l| l.stream.local_addr().unwrap().port())
+                .collect()
+        };
+        let before = ports(&pool);
+        pool.waiting = 1;
+        pool.trim(peer, 2);
+        assert_eq!(ports(&pool), before, "not while a split waits");
+        pool.waiting = 0;
+        pool.trim(peer, 2);
+        assert_eq!(
+            ports(&pool),
+            before[2..],
+            "the two oldest went, the young one stays"
+        );
+        pool.trim(peer, 1);
+        assert_eq!(ports(&pool), before[3..]);
     }
 
     /// A subflow from port `local` to port `remote`.

@@ -17,6 +17,13 @@ All notable changes to wanderlan are documented in this file.
   the splits that move bytes, nor use up the pipe pages of root, beyond
   which processes of root without `CAP_SYS_ADMIN` (in containers, for
   one) got pipes of 8 KiB (a few hundred idle splits were enough).
+- The lane relay keeps as many warm connections to each peer as
+  connections to it began within a second at most over the last 10
+  minutes, 2 to 8 (4 at the start; `WANDERLAN_LANE_RELAY_POOL` still sets
+  a fixed number): where devices open up to eight at once again, the
+  fifth to eighth no longer wait three to six round trips for one (with a
+  round trip of 20 ms: 22 ms to their first byte instead of 62 to 133),
+  and a quiet peer holds two.
 
 ## [1.3.22] - 2026-12-15
 

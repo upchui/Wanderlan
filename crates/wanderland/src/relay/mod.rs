@@ -48,7 +48,7 @@
 //! | `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 32 MiB) |
 //! | `WANDERLAN_LANE_RELAY_NODELAY` | `none` (default: Nagle on every relay socket, measured best), `msk`, `lan`, `all` |
 //! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
-//! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer (default 2, 1 to 8) |
+//! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer the most splits begun within a second over the last 10 minutes, 2 to 8; 4 at the start) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
 //! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; default 10 ms, latency first; `0`: no cap, the legs send from their buffer, throughput first); a tunnel's `relay_queue` in `local.toml` wins over it ([`PeerInput::queue_ms`]) |
 //!
@@ -258,8 +258,9 @@ pub struct Settings {
     pub nodelay: Nodelay,
     /// The bytes of a splice pipe.
     pub pipe: usize,
-    /// The warm legs to each peer.
-    pub pool: usize,
+    /// The warm legs to each peer: as the environment sets them, or
+    /// (`None`) per peer by its splits ([`relay::POOL_DEFAULT`]).
+    pub pool: Option<usize>,
     /// The queue allowance of the legs' send caps (ms; 0: none): the
     /// box's, for the peers whose tunnels set none ([`PeerInput::queue_ms`]);
     /// [`relay::QUEUE_DEFAULT_MS`] where the environment sets none.
@@ -823,7 +824,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     };
     relay::set_on();
     info!(
-        "Lane relay: on: TCP through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, {}, Nagle off on {}, pipes of {} bytes, {} warm legs per peer)",
+        "Lane relay: on: TCP through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, {}, Nagle off on {}, pipes of {} bytes, {})",
         relay::PORT_FIRST,
         relay::PORTS[1],
         relay::PORT_LAST,
@@ -843,7 +844,14 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             (true, true) => "all",
         },
         settings.pipe,
-        settings.pool,
+        match settings.pool {
+            Some(n) => format!("{n} warm legs per peer"),
+            None => format!(
+                "warm legs per peer as many as its splits begin within a second, {} to {}",
+                relay::POOL_MIN,
+                relay::POOL_MAX
+            ),
+        },
     );
     Some(Relay {
         inner: Arc::new(Inner {
