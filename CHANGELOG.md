@@ -2,6 +2,14 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.24] - 2026-12-15
+
+- On kernels before 7.0 (Debian 13's 6.12 among them), the lane relay's
+  splice workers take about half the CPU for what comes in over the relay
+  (a download through it) at 200 Mbit/s to 1 Gbit/s: a splice from the
+  relay's connection asks only for what it holds, where the kernel
+  allocated and zeroed up to 1 MiB of pages for each one.
+
 ## [1.3.23] - 2026-12-15
 
 - The pacer of a tunnel takes each TCP frame with less CPU on x86 (about

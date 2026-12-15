@@ -1395,7 +1395,10 @@ devices' connections pass unsplit meanwhile.
 
 **The payload stays in the kernel.** Each split joins its two sockets
 with `splice(2)` through a pipe (1 MiB), both ways, each pipe taken while
-bytes move and given back once empty (an idle split holds none); the
+bytes move and given back once empty (an idle split holds none; before
+Linux 7.0, whose MPTCP splices by itself, a splice from the leg asks for
+what the leg holds: the kernel's fallback allocates, and on Debian zeroes,
+a page for every slot it may fill); the
 daemon reads and writes only the header and the reply. A FIN passes as a
 half close; an error or a reset at one side resets the other (an MPTCP
 fast close on a leg). A split lives as long as its connection: half an

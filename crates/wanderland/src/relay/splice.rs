@@ -18,7 +18,9 @@
 //!   for long).
 //! - A pipe per way while bytes move (its size [`super::Settings::pipe`];
 //!   what it holds is counted, not asked): `splice(src → pipe)` while the
-//!   pipe has room, `splice(pipe → dst)` while it holds bytes. A way takes
+//!   pipe has room (from a leg, where the kernel's MPTCP has no splice of
+//!   its own, before 7.0, as much as the leg holds: [`leg_bounded`]),
+//!   `splice(pipe → dst)` while it holds bytes. A way takes
 //!   its pipe from its worker's spare ones ([`Pipes`]) when its source is
 //!   readable and gives it back once it is empty: an idle split holds no
 //!   pipe (only its two sockets), and the spares a second did not need are
@@ -173,6 +175,12 @@ impl Engine {
     /// Starts `workers` threads (one at least) with pipes of `pipe` bytes;
     /// the ends of the splits go to `ended`.
     pub fn start(workers: usize, pipe: usize, ended: Ended) -> io::Result<Self> {
+        Self::start_with(workers, pipe, leg_bounded(), ended)
+    }
+
+    /// [`Self::start`], a splice from a leg asking for what it holds where
+    /// `bound_leg` ([`leg_bounded`]).
+    fn start_with(workers: usize, pipe: usize, bound_leg: bool, ended: Ended) -> io::Result<Self> {
         let mut out = Vec::new();
         for i in 0..workers.max(1) {
             let wake = eventfd()?;
@@ -182,7 +190,9 @@ impl Engine {
             std::thread::Builder::new()
                 .name(format!("relay-splice-{i}"))
                 .spawn(move || {
-                    if let Err(e) = Loop::new(pipe, ended).and_then(|mut l| l.run(&rx, &theirs)) {
+                    if let Err(e) =
+                        Loop::new(pipe, bound_leg, ended).and_then(|mut l| l.run(&rx, &theirs))
+                    {
                         warn!("Lane relay: a splice worker failed: {e}");
                     }
                 })?;
@@ -338,6 +348,38 @@ struct Way {
     backlog: Option<Instant>,
     backlog_ns: u64,
     backlog_bytes: u64,
+    /// A splice from its source asks for what the source holds, not for
+    /// the pipe's room ([`asked`]).
+    bound: bool,
+}
+
+/// Whether a splice from a leg asks for what the leg holds instead of all
+/// the room of its pipe: where the kernel's MPTCP has no `splice_read` of
+/// its own (`mptcp_splice_read` came with Linux 7.0; 6.12.y and 6.18.y
+/// lack it). There a splice from an MPTCP socket takes the kernel's
+/// fallback (`copy_splice_read`), which allocates a page for every slot of
+/// the pipe the length may fill, reads into them and frees the rest, each
+/// zeroed first where `init_on_alloc` is on (Debian's kernels): up to
+/// 1 MiB for a splice that moves a few KiB, and for the last one of every
+/// event, which finds nothing. An unknown kernel asks so too.
+fn leg_bounded() -> bool {
+    static BOUNDED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::offload::kernel().is_none_or(|v| v < (7, 0)));
+    *BOUNDED
+}
+
+/// The bytes a splice from `src` into a pipe with `room` free asks for:
+/// the room, or where the way is `bound` what `src` holds (`FIONREAD`) in
+/// whole pages, one at least (its end, an error or nothing to read show as
+/// with the room), not beyond the room. (An ioctl that fails: the room.)
+fn asked(src: RawFd, room: usize, bound: bool) -> usize {
+    const PAGE: usize = 4096;
+    if !bound {
+        return room;
+    }
+    readable_bytes(src).map_or(room, |n| {
+        n.max(1).div_ceil(PAGE).saturating_mul(PAGE).min(room)
+    })
 }
 
 /// Why a way stopped: its source failed, its destination, or no pipe.
@@ -348,8 +390,9 @@ enum Fault {
 }
 
 impl Way {
-    /// A way from the LAN (`lan`) or from the leg, without a pipe yet.
-    fn new(lan: bool) -> Self {
+    /// A way from the LAN (`lan`) or from the leg, without a pipe yet; one
+    /// from the leg asks for what it holds where `bound_leg`.
+    fn new(lan: bool, bound_leg: bool) -> Self {
         Self {
             pipe: None,
             lan,
@@ -360,6 +403,7 @@ impl Way {
             backlog: None,
             backlog_ns: 0,
             backlog_bytes: 0,
+            bound: !lan && bound_leg,
         }
     }
 
@@ -411,7 +455,8 @@ impl Way {
                 && *readable
                 && !self.eof
             {
-                match splice(src, pipe.w.as_raw_fd(), pipe.cap - self.fill) {
+                let len = asked(src, pipe.cap - self.fill, self.bound);
+                match splice(src, pipe.w.as_raw_fd(), len) {
                     Ok(0) => self.eof = true,
                     Ok(n) => {
                         self.fill += n;
@@ -677,6 +722,8 @@ struct Loop {
     free: Vec<usize>,
     epoch: u32,
     pipes: Pipes,
+    /// A splice from a leg asks for what the leg holds ([`leg_bounded`]).
+    bound_leg: bool,
     ended: Ended,
 }
 
@@ -686,13 +733,14 @@ static SMALL_PIPES: AtomicBool = AtomicBool::new(false);
 static OVER_BUDGET: AtomicBool = AtomicBool::new(false);
 
 impl Loop {
-    fn new(pipe: usize, ended: Ended) -> io::Result<Self> {
+    fn new(pipe: usize, bound_leg: bool, ended: Ended) -> io::Result<Self> {
         Ok(Self {
             ep: epoll()?,
             slots: Vec::new(),
             free: Vec::new(),
             epoch: 0,
             pipes: Pipes::new(pipe),
+            bound_leg,
             ended,
         })
     }
@@ -778,8 +826,8 @@ impl Loop {
             leg_ready: Ready::ALL,
             urgent: false,
             queued: false,
-            out: Way::new(true),
-            back: Way::new(false),
+            out: Way::new(true, self.bound_leg),
+            back: Way::new(false, self.bound_leg),
             wait: job.reply_of.map(|id| Wait {
                 id,
                 buf: [0; REPLY_LEN],
@@ -1008,6 +1056,20 @@ fn at_mark(fd: RawFd) -> bool {
     rc == 0 && at != 0
 }
 
+/// The bytes a socket holds to be read (`FIONREAD`; an MPTCP socket at
+/// its end says 1).
+#[allow(unsafe_code)]
+fn readable_bytes(fd: RawFd) -> Option<usize> {
+    let mut n: libc::c_int = 0;
+    // SAFETY: an open socket; an int that lives for the call.
+    let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut n) };
+    if rc == 0 {
+        usize::try_from(n).ok()
+    } else {
+        None
+    }
+}
+
 /// Disconnects a socket (`connect(AF_UNSPEC)`): a reset; of an MPTCP
 /// connection the fast close (see [`super::sock::abort`]).
 #[allow(unsafe_code)]
@@ -1091,13 +1153,22 @@ mod tests {
         crate::sockopt::set(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, &l).unwrap();
     }
 
-    /// An engine of one worker with small pipes, its ends in a channel.
+    /// An engine of one worker with small pipes, its ends in a channel; a
+    /// splice from a leg asks for what it holds (as before Linux 7.0,
+    /// whatever the kernel of the test).
     fn engine() -> (Engine, mpsc::Receiver<End>) {
+        engine_with(true)
+    }
+
+    /// [`engine`], a splice from a leg asking for what it holds where
+    /// `bound_leg`, else for all of its pipe's room.
+    fn engine_with(bound_leg: bool) -> (Engine, mpsc::Receiver<End>) {
         let (tx, rx) = mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
-        let e = Engine::start(
+        let e = Engine::start_with(
             1,
             64 << 10,
+            bound_leg,
             Arc::new(move |end| {
                 let _ = tx.lock().unwrap().send(end);
             }),
@@ -1128,7 +1199,43 @@ mod tests {
 
     #[test]
     fn both_ways_move_every_byte_and_a_half_close_passes() {
-        let (e, ended) = engine();
+        both_ways_move_every_byte(true);
+    }
+
+    #[test]
+    fn both_ways_move_every_byte_where_the_leg_is_asked_for_the_room() {
+        both_ways_move_every_byte(false);
+    }
+
+    #[test]
+    fn a_splice_from_a_bound_leg_asks_for_what_it_holds_in_pages() {
+        let (mut a, b) = pair();
+        let fd = b.as_raw_fd();
+        assert_eq!(asked(fd, 1 << 20, false), 1 << 20);
+        // (Nothing there: one page, which shows its end, an error or
+        // nothing to read.)
+        assert_eq!(asked(fd, 1 << 20, true), 4096);
+        a.write_all(&bytes(5000, 3)).unwrap();
+        let held = |n| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while readable_bytes(fd) != Some(n) {
+                assert!(Instant::now() < until, "{n} bytes arrive");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        held(5000);
+        assert_eq!(asked(fd, 1 << 20, true), 8192);
+        assert_eq!(asked(fd, 6000, true), 6000);
+        a.write_all(&bytes(20_000, 4)).unwrap();
+        held(25_000);
+        assert_eq!(asked(fd, 1 << 20, true), 7 * 4096);
+        assert_eq!(asked(fd, 16 << 10, true), 16 << 10);
+    }
+
+    /// Both ways of a split move every byte, a half close passes (a splice
+    /// from the leg asks for what it holds where `bound_leg`).
+    fn both_ways_move_every_byte(bound_leg: bool) {
+        let (e, ended) = engine_with(bound_leg);
         let (mut device, mut server) = split(&e, 1, None);
         let up = bytes(3 << 20, 1);
         let down = bytes(5 << 20, 2);
