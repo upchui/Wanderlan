@@ -1394,13 +1394,14 @@ no reply: not the server's answers) gets no new splits for 30 s; the
 devices' connections pass unsplit meanwhile.
 
 **The payload stays in the kernel.** Each split joins its two sockets
-with `splice(2)` through a pipe (1 MiB), both ways; the daemon reads and
-writes only the header and the reply. A FIN passes as a half close; an
-error or a reset at one side resets the other (an MPTCP fast close on a
-leg). A split lives as long as its connection: half an hour idle before
-the first keepalive, a quarter of an hour of silence ends it (a device or
-server that answers but reads nothing, such as a paused download, keeps
-it). The
+with `splice(2)` through a pipe (1 MiB), both ways, each pipe taken while
+bytes move and given back once empty (an idle split holds none); the
+daemon reads and writes only the header and the reply. A FIN passes as a
+half close; an error or a reset at one side resets the other (an MPTCP
+fast close on a leg). A split lives as long as its connection: half an
+hour idle before the first keepalive, a quarter of an hour of silence
+ends it (a device or server that answers but reads nothing, such as a
+paused download, keeps it). The
 connections of the device and of the server are the namespace's TCP
 (CUBIC, buffers autotuned); every relay socket coalesces with Nagle
 (measured best). `RUST_LOG=info,wanderland::relay=debug` logs each split
@@ -1582,14 +1583,15 @@ namespace, and its maps pinned below `/sys/fs/bpf/wanderlan/relay`;
 is left (a reset, the last tunnel gone), all of it goes, the limits and
 the resend time back; the stop removes it all, and `wanderland
 --cleanup` what a killed run left. The relay's pipes count for root's
-pipe pages, its descriptors (6 per split) for the daemon's limit, which
-it raises up to the unit's 524288; within 256 of that limit, or for 10 s
-after an accept that ran out of descriptors, the box is ready for no
-peer and new connections pass unsplit (the log says so once a minute at
-most); the connections already in the listener's queue are tried again
-every 100 ms and taken once descriptors are free. A device that floods
-SYNs through a ready tunnel fills the relay listener's queue of its VLAN
-(no SYN cookies there) for up to half a minute.
+pipe pages, its descriptors (up to 6 per split, 2 while it idles) for
+the daemon's limit, which it raises up to the unit's 524288; within 256
+of that limit, or for 10 s after an accept that ran out of descriptors,
+the box is ready for no peer and new connections pass unsplit (the log
+says so once a minute at most); the connections already in the
+listener's queue are tried again every 100 ms and taken once descriptors
+are free. A device that floods SYNs through a ready tunnel fills the
+relay listener's queue of its VLAN (no SYN cookies there) for up to half
+a minute.
 
 **A restart resets the splits.** The splits end with the daemon: a
 restart or an update resets every split connection on both boxes (an

@@ -12,6 +12,11 @@ All notable changes to wanderlan are documented in this file.
   system calls: only the ways that can move, each split once per batch of
   events, and the urgent mark asked for only after urgent data came (3
   calls a small message instead of 5).
+- A split connection of the lane relay holds its pipes only while bytes
+  move: idle ones (SSH, IMAP IDLE) no longer take the large pipes from
+  the splits that move bytes, nor use up the pipe pages of root, beyond
+  which processes of root without `CAP_SYS_ADMIN` (in containers, for
+  one) got pipes of 8 KiB (a few hundred idle splits were enough).
 
 ## [1.3.22] - 2026-12-15
 

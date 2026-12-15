@@ -16,9 +16,13 @@
 //!   the kernel then says when it has room). Once a second every split
 //!   runs as if both its sockets had fired (a lost wakeup stalls nothing
 //!   for long).
-//! - One pipe per way (its size [`super::Settings::pipe`]; what it holds is
-//!   counted, not asked): `splice(src → pipe)` while the pipe has room,
-//!   `splice(pipe → dst)` while it holds bytes.
+//! - A pipe per way while bytes move (its size [`super::Settings::pipe`];
+//!   what it holds is counted, not asked): `splice(src → pipe)` while the
+//!   pipe has room, `splice(pipe → dst)` while it holds bytes. A way takes
+//!   its pipe from its worker's spare ones ([`Pipes`]) when its source is
+//!   readable and gives it back once it is empty: an idle split holds no
+//!   pipe (only its two sockets), and the spares a second did not need are
+//!   closed.
 //! - The end of a way: its source at EOF and its pipe drained, then
 //!   `shutdown(dst, SHUT_WR)` (a FIN, or the leg's `DATA_FIN`): half
 //!   closes pass. Both ways ended: an orderly close (`SO_LINGER` cleared).
@@ -29,9 +33,9 @@
 //!   mark stops the way for good; the split is reset (`EOPNOTSUPP`). Where
 //!   the mark is is asked (`SIOCATMARK`) only after the socket signalled
 //!   urgent data (`EPOLLPRI`).
-//! - The pipes of all splits hold [`PIPE_BUDGET`] at most (the pipe pages
-//!   count for the user root as a whole): beyond, a split gets pipes of
-//!   the kernel's default size.
+//! - The pipes of all workers hold [`PIPE_BUDGET`] at most (the pipe pages
+//!   count for the user root as a whole): beyond, a way gets a pipe of the
+//!   kernel's default size, closed once it is empty.
 //! - At the device's side the leg's first 8 bytes are the other box's
 //!   reply to the split header ([`Job::reply_of`]): they are read (exactly
 //!   them) before the leg's way to the device starts; a reply but OK, the
@@ -228,12 +232,96 @@ impl Engine {
     }
 }
 
-/// A way of a split: its pipe and what it holds.
-struct Way {
+/// A pipe: its ends, its size (counted in [`PIPE_BYTES`] while it is
+/// there).
+struct Pipe {
     r: OwnedFd,
     w: OwnedFd,
-    /// The pipe's size (counted in [`PIPE_BYTES`] while it is there).
     cap: usize,
+    /// Made with the size asked for (not beyond the budget): kept among the
+    /// spares once empty.
+    spare: bool,
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        PIPE_BYTES.fetch_sub(self.cap, Ordering::Relaxed);
+    }
+}
+
+/// The pipes of a worker that no way holds, and the size asked for.
+struct Pipes {
+    spares: Vec<Pipe>,
+    size: usize,
+    /// The fewest spares since the last [`Self::trim`].
+    low: usize,
+}
+
+/// The spares a worker keeps at most.
+const SPARES_MAX: usize = 16;
+
+impl Pipes {
+    fn new(size: usize) -> Self {
+        Self {
+            spares: Vec::new(),
+            size,
+            low: 0,
+        }
+    }
+
+    /// A spare, or a new pipe of the size asked for (beyond the budget of
+    /// the kernel's default size).
+    fn take(&mut self) -> io::Result<Pipe> {
+        if let Some(p) = self.spares.pop() {
+            self.low = self.low.min(self.spares.len());
+            return Ok(p);
+        }
+        self.low = 0;
+        let size = if PIPE_BYTES.load(Ordering::Relaxed) + self.size <= PIPE_BUDGET {
+            self.size
+        } else {
+            if !OVER_BUDGET.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "Lane relay: the pipes of its splits hold {} MiB: the next ones get the kernel's default size",
+                    PIPE_BUDGET >> 20
+                );
+            }
+            0
+        };
+        let (r, w, cap) = pipe(size)?;
+        PIPE_BYTES.fetch_add(cap, Ordering::Relaxed);
+        if size > 0 && cap < size && !SMALL_PIPES.swap(true, Ordering::Relaxed) {
+            warn!(
+                "Lane relay: its pipes hold {cap} bytes, not the {size} asked for (fs.pipe-max-size, or the pipe pages of the user)"
+            );
+        }
+        Ok(Pipe {
+            r,
+            w,
+            cap,
+            spare: size > 0,
+        })
+    }
+
+    /// An empty pipe back: a spare, or closed (one beyond the budget, or
+    /// beyond [`SPARES_MAX`]).
+    fn give(&mut self, p: Pipe) {
+        if p.spare && self.spares.len() < SPARES_MAX {
+            self.spares.push(p);
+        }
+    }
+
+    /// Closes the spares the last second did not need (a worker's tick).
+    fn trim(&mut self) {
+        let n = self.low.min(self.spares.len());
+        self.spares.drain(..n);
+        self.low = self.spares.len();
+    }
+}
+
+/// A way of a split: its pipe while bytes move, what it holds.
+struct Way {
+    pipe: Option<Pipe>,
     /// Its source is the connection in the LAN (where urgent data comes).
     lan: bool,
     /// The bytes in it.
@@ -252,22 +340,18 @@ struct Way {
     backlog_bytes: u64,
 }
 
-impl Drop for Way {
-    fn drop(&mut self) {
-        PIPE_BYTES.fetch_sub(self.cap, Ordering::Relaxed);
-    }
+/// Why a way stopped: its source failed, its destination, or no pipe.
+enum Fault {
+    Src(io::Error),
+    Dst(io::Error),
+    Pipe(io::Error),
 }
 
 impl Way {
-    /// A way with a pipe of `size` bytes (0: the kernel's default) from
-    /// the LAN (`lan`) or from the leg.
-    fn new(size: usize, lan: bool) -> io::Result<Self> {
-        let (r, w, cap) = pipe(size)?;
-        PIPE_BYTES.fetch_add(cap, Ordering::Relaxed);
-        Ok(Self {
-            r,
-            w,
-            cap,
+    /// A way from the LAN (`lan`) or from the leg, without a pipe yet.
+    fn new(lan: bool) -> Self {
+        Self {
+            pipe: None,
             lan,
             fill: 0,
             eof: false,
@@ -276,7 +360,7 @@ impl Way {
             backlog: None,
             backlog_ns: 0,
             backlog_bytes: 0,
-        })
+        }
     }
 
     /// The time it was backlogged in all (ns), up to `now` where it is.
@@ -290,18 +374,44 @@ impl Way {
 
     /// Moves what it can from `src` (readable: `readable`; it signalled
     /// urgent data: `urgent`) to `dst` (writable: `writable`), and clears
-    /// what it finds no longer so; an error with whether it was `src`'s.
+    /// what it finds no longer so; its pipe taken from `pipes` while bytes
+    /// move, given back once empty.
     fn pump(
         &mut self,
         (src, readable): (RawFd, &mut bool),
         (dst, writable): (RawFd, &mut bool),
         urgent: bool,
-    ) -> Result<(), (bool, io::Error)> {
+        pipes: &mut Pipes,
+    ) -> Result<(), Fault> {
+        let r = self.pump_with((src, readable), (dst, writable), urgent, pipes);
+        // (Empty: back to the spares, also after an error.)
+        if self.fill == 0
+            && let Some(p) = self.pipe.take()
+        {
+            pipes.give(p);
+        }
+        r
+    }
+
+    /// See [`Self::pump`].
+    fn pump_with(
+        &mut self,
+        (src, readable): (RawFd, &mut bool),
+        (dst, writable): (RawFd, &mut bool),
+        urgent: bool,
+        pipes: &mut Pipes,
+    ) -> Result<(), Fault> {
         let backlogged = self.backlog.is_some();
         loop {
             let mut moved = false;
-            if *readable && !self.eof && self.fill < self.cap {
-                match splice(src, self.w.as_raw_fd(), self.cap - self.fill) {
+            if *readable && !self.eof && self.pipe.is_none() {
+                self.pipe = Some(pipes.take().map_err(Fault::Pipe)?);
+            }
+            if let Some(pipe) = self.pipe.as_ref().filter(|p| self.fill < p.cap)
+                && *readable
+                && !self.eof
+            {
+                match splice(src, pipe.w.as_raw_fd(), pipe.cap - self.fill) {
                     Ok(0) => self.eof = true,
                     Ok(n) => {
                         self.fill += n;
@@ -311,7 +421,7 @@ impl Way {
                         // (Stopped at an urgent mark, the source never
                         // moves again: the split cannot pass it.)
                         if self.lan && urgent && at_mark(src) {
-                            return Err((true, io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+                            return Err(Fault::Src(io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
                         }
                         // (With bytes in the pipe, it may be the pipe that
                         // is full: its slots, not its bytes.)
@@ -320,11 +430,13 @@ impl Way {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err((true, e)),
+                    Err(e) => return Err(Fault::Src(e)),
                 }
             }
-            if *writable && self.fill > 0 {
-                match splice(self.r.as_raw_fd(), dst, self.fill) {
+            if let Some(pipe) = self.pipe.as_ref().filter(|_| self.fill > 0)
+                && *writable
+            {
+                match splice(pipe.r.as_raw_fd(), dst, self.fill) {
                     Ok(n) => {
                         self.fill = self.fill.saturating_sub(n);
                         self.bytes += n as u64;
@@ -340,7 +452,7 @@ impl Way {
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => *writable = false,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err((false, e)),
+                    Err(e) => return Err(Fault::Dst(e)),
                 }
             }
             if !moved {
@@ -456,11 +568,11 @@ impl Split {
         self.leg_ready.write = true;
     }
 
-    /// Moves what it can: how it ended, if it did. What it moved is
-    /// counted ([`Counts`]).
-    fn step(&mut self) -> Option<How> {
+    /// Moves what it can (its pipes from `pipes`): how it ended, if it
+    /// did. What it moved is counted ([`Counts`]).
+    fn step(&mut self, pipes: &mut Pipes) -> Option<How> {
         self.cap();
-        let how = self.moves();
+        let how = self.moves(pipes);
         self.count();
         how
     }
@@ -496,7 +608,7 @@ impl Split {
     }
 
     /// See [`Self::step`].
-    fn moves(&mut self) -> Option<How> {
+    fn moves(&mut self, pipes: &mut Pipes) -> Option<How> {
         let (lan, leg) = (self.lan.as_raw_fd(), self.leg.as_raw_fd());
         // (A socket whose way in already ended would show its reset only
         // at the next write.)
@@ -511,13 +623,19 @@ impl Split {
             }
         }
         let errno = |e: &io::Error| e.raw_os_error().unwrap_or(libc::EIO);
+        let fault = |f: Fault, (src, dst): (&'static str, &'static str)| match f {
+            Fault::Src(e) => How::Reset(src, errno(&e)),
+            Fault::Dst(e) => How::Reset(dst, errno(&e)),
+            Fault::Pipe(e) => How::Reset("a pipe", errno(&e)),
+        };
         let out = self.out.pump(
             (lan, &mut self.lan_ready.read),
             (leg, &mut self.leg_ready.write),
             self.urgent,
+            pipes,
         );
-        if let Err((src, e)) = out {
-            return Some(How::Reset(if src { LAN } else { LEG }, errno(&e)));
+        if let Err(f) = out {
+            return Some(fault(f, (LAN, LEG)));
         }
         if let Some(w) = &mut self.wait {
             while self.leg_ready.read && w.got < REPLY_LEN {
@@ -543,9 +661,10 @@ impl Split {
             (leg, &mut self.leg_ready.read),
             (lan, &mut self.lan_ready.write),
             false,
+            pipes,
         );
-        if let Err((src, e)) = back {
-            return Some(How::Reset(if src { LEG } else { LAN }, errno(&e)));
+        if let Err(f) = back {
+            return Some(fault(f, (LEG, LAN)));
         }
         (self.out.shut && self.back.shut).then_some(How::Closed)
     }
@@ -557,7 +676,7 @@ struct Loop {
     slots: Vec<Option<Split>>,
     free: Vec<usize>,
     epoch: u32,
-    pipe: usize,
+    pipes: Pipes,
     ended: Ended,
 }
 
@@ -573,7 +692,7 @@ impl Loop {
             slots: Vec::new(),
             free: Vec::new(),
             epoch: 0,
-            pipe,
+            pipes: Pipes::new(pipe),
             ended,
         })
     }
@@ -621,7 +740,7 @@ impl Loop {
                 let how = match self.slots.get_mut(slot) {
                     Some(Some(s)) if s.epoch == epoch => {
                         s.queued = false;
-                        s.step()
+                        s.step(&mut self.pipes)
                     }
                     _ => continue,
                 };
@@ -637,37 +756,6 @@ impl Loop {
     }
 
     fn add(&mut self, job: Job) {
-        // (Beyond the budget: pipes of the kernel's default size.)
-        let size = if PIPE_BYTES.load(Ordering::Relaxed) + 2 * self.pipe <= PIPE_BUDGET {
-            self.pipe
-        } else {
-            if !OVER_BUDGET.swap(true, Ordering::Relaxed) {
-                tracing::info!(
-                    "Lane relay: the pipes of its splits hold {} MiB: the next ones get the kernel's default size",
-                    PIPE_BUDGET >> 20
-                );
-            }
-            0
-        };
-        let ways = Way::new(size, true).and_then(|out| Ok((out, Way::new(size, false)?)));
-        let (out, back) = match ways {
-            Ok(w) => w,
-            Err(e) => {
-                (self.ended)(End {
-                    id: job.id,
-                    out: 0,
-                    back: 0,
-                    how: How::Reset("a pipe", e.raw_os_error().unwrap_or(libc::EIO)),
-                });
-                return;
-            }
-        };
-        if size > 0 && out.cap < size && !SMALL_PIPES.swap(true, Ordering::Relaxed) {
-            warn!(
-                "Lane relay: its pipes hold {} bytes, not the {} asked for (fs.pipe-max-size, or the pipe pages of the user)",
-                out.cap, self.pipe
-            );
-        }
         self.epoch = self.epoch.wrapping_add(1);
         let slot = self.free.pop().unwrap_or_else(|| {
             self.slots.push(None);
@@ -690,8 +778,8 @@ impl Loop {
             leg_ready: Ready::ALL,
             urgent: false,
             queued: false,
-            out,
-            back,
+            out: Way::new(true),
+            back: Way::new(false),
             wait: job.reply_of.map(|id| Wait {
                 id,
                 buf: [0; REPLY_LEN],
@@ -710,7 +798,9 @@ impl Loop {
             return;
         }
         // (What came before the registration.)
-        let how = self.slots[slot].as_mut().and_then(Split::step);
+        let how = self.slots[slot]
+            .as_mut()
+            .and_then(|s| s.step(&mut self.pipes));
         if let Some(how) = how {
             self.finish(slot, how);
         }
@@ -742,11 +832,13 @@ impl Loop {
         (self.ended)(end);
     }
 
-    /// The splits whose reply did not come in time; every other runs as if
-    /// both its sockets had fired (a wakeup the kernel lost, or a readiness
-    /// cleared wrongly, stalls a way for a second at most), with its cap
-    /// and counts (also of those without events).
+    /// The spares the last second did not need closed; the splits whose
+    /// reply did not come in time; every other runs as if both its sockets
+    /// had fired (a wakeup the kernel lost, or a readiness cleared wrongly,
+    /// stalls a way for a second at most), with its cap and counts (also of
+    /// those without events).
     fn deadlines(&mut self) {
+        self.pipes.trim();
         let now = Instant::now();
         let mut ended = Vec::new();
         for (slot, s) in self.slots.iter_mut().enumerate() {
@@ -756,7 +848,7 @@ impl Loop {
                 continue;
             }
             s.arm();
-            if let Some(how) = s.step() {
+            if let Some(how) = s.step(&mut self.pipes) {
                 ended.push((slot, how));
             }
         }
@@ -1338,6 +1430,36 @@ mod tests {
             Err(io::ErrorKind::ConnectionReset)
         );
         e.stop();
+    }
+
+    /// A way's empty pipe goes back among the spares and is taken again;
+    /// the spares a second did not need are closed, and one made beyond
+    /// the budget is not kept.
+    #[test]
+    fn the_spare_pipes_are_taken_again_and_trimmed() {
+        let mut pipes = Pipes::new(64 << 10);
+        let a = pipes.take().unwrap();
+        let b = pipes.take().unwrap();
+        assert!(a.cap >= 64 << 10 && a.spare);
+        let rb = b.r.as_raw_fd();
+        pipes.give(a);
+        pipes.give(b);
+        let c = pipes.take().unwrap();
+        assert_eq!(c.r.as_raw_fd(), rb, "the last one given back, no new pipe");
+        pipes.give(c);
+        // (Two were needed at once in this second: both stay.)
+        pipes.trim();
+        assert_eq!(pipes.spares.len(), 2);
+        let d = pipes.take().unwrap();
+        pipes.give(d);
+        pipes.trim();
+        assert_eq!(pipes.spares.len(), 1, "a second that needed one");
+        pipes.trim();
+        assert!(pipes.spares.is_empty(), "a second that needed none");
+        let mut e = pipes.take().unwrap();
+        e.spare = false;
+        pipes.give(e);
+        assert!(pipes.spares.is_empty(), "beyond the budget: closed");
     }
 
     /// Urgent data stops a splice for good: the split is reset, it does

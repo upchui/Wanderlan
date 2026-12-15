@@ -80,9 +80,9 @@
 //! that has endpoints of its own that do more than open subflows. Once no
 //! network has tunnels with lanes and no leg is left (a reset, the last
 //! tunnel gone), all of it goes again, the limits and the resend time
-//! back ([`setup::Setup::settle`]). The relay's pipes count for root's
-//! pipe pages (at most [`splice::PIPE_BUDGET`] of them are made larger
-//! than the default). A device that floods SYNs through a ready tunnel
+//! back ([`setup::Setup::settle`]). The relay's pipes (one per way of a
+//! split while its bytes move) count for root's pipe pages (at most
+//! [`splice::PIPE_BUDGET`] of them are made larger than the default). A device that floods SYNs through a ready tunnel
 //! fills the relay listener's queue of its VLAN (no SYN cookies there) for
 //! up to half a minute. Every TCP port is split, SSH too, unless
 //! `WANDERLAN_LANE_RELAY_PORTS` names some.
