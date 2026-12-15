@@ -1580,6 +1580,9 @@ impl Controller {
                 match self.concurrent(&network, &theirs, &local, &received) {
                     Ok(None) => network,
                     Ok(Some(m)) => {
+                        // It is never in effect here, but the next network
+                        // of that server may be made from it.
+                        self.sync.known.remember(&fingerprint, &network);
                         let ours_fp = self
                             .confirmed
                             .as_ref()

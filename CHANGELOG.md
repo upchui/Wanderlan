@@ -7,6 +7,8 @@ All notable changes to wanderlan are documented in this file.
 - What a server took back stays taken back when another server changed
   something and undid it at the same time: the change came back, or (where
   only signed changes count) the server stayed apart from the others.
+- Nor does it come back after that server had put the change of another one
+  together with its own.
 
 ## [1.3.25] - 2026-12-15
 

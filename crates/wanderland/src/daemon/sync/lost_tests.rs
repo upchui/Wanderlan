@@ -1,7 +1,8 @@
 //! A change of a client that its server took and lost: it waits there for
 //! its confirmation, in memory only, and a server that stops or crashes
 //! meanwhile starts without it. The daemons of both, each with its files;
-//! what they send each other is what the sync server would hand out.
+//! what they send each other is what the sync server would hand out. (And a
+//! change of a server that another server puts together with its own.)
 
 use wanderlan_core::config::Site;
 use wanderlan_core::signed::Unit;
@@ -133,9 +134,9 @@ impl Daemon {
         with_records(text, &self.ctl.signing.records)
     }
 
-    /// What its client `client` fetches.
-    fn view_of(&self, client: SiteId) -> String {
-        self.ctl.offer.borrow().keyed[&client].view.to_string()
+    /// What the site `site` (a client, another server) fetches.
+    fn view_of(&self, site: SiteId) -> String {
+        self.ctl.offer.borrow().keyed[&site].view.to_string()
     }
 
     /// The change its client sent waits for its confirmation here.
@@ -166,6 +167,40 @@ impl Daemon {
         self.ctl
             .fetched(server.id, FetchMode::Replace, Ok(text))
             .await;
+    }
+
+    /// It fetched the newer network `text` from `from`, put a change of its
+    /// own together with it, if it has one, and confirmed that.
+    async fn takes_over(&mut self, from: &TestBox, text: String) {
+        let theirs = config::parse_network(&text).unwrap().network.unwrap();
+        let (received, ancestry) = (Records::parse(&text), ancestry_of(&text));
+        self.fetches(from, text).await;
+        let ours = self.ctl.confirmed.clone().unwrap();
+        let merged = self
+            .ctl
+            .concurrent(&theirs, &ancestry, &ours.local, &received)
+            .unwrap();
+        let fp = |n| config::fingerprint(n);
+        let lineage = Lineage {
+            source: fp(merged.as_ref().map_or(&theirs, |m| &m.network)),
+            ancestry: merged.as_ref().map_or(ancestry.clone(), |m| {
+                Ancestry::joined(
+                    (&fp(&theirs), &ancestry),
+                    (&fp(&ours.network), &self.ctl.sync.ancestry),
+                    m.network.revision,
+                )
+            }),
+            own: merged.is_some(),
+        };
+        let network = merged.map_or(theirs, |m| m.network);
+        let incoming = self
+            .ctl
+            .check_signed(from.id, &network, &received, Takeback::None, false);
+        let source = ChangeSource::Sync {
+            peer: from.name.into(),
+        };
+        self.pending(network, source, Some((incoming.unwrap(), Some(lineage))));
+        self.ctl.confirm(false).unwrap();
     }
 
     /// Its change goes to the server (again) before it takes a newer
@@ -458,4 +493,35 @@ async fn a_site_that_joined_through_the_client_is_not_lost() {
     let aside = c.aside();
     assert_eq!(aside.len(), 1, "{}", client.said());
     assert!(aside[0].by_name("x").is_some());
+}
+
+/// Two servers: t put a change of s together with its own, then s takes a
+/// part of its change back. t never had the network of s itself in effect,
+/// yet it is what both started from: the step back stays.
+#[tokio::test]
+async fn a_step_back_of_a_server_outlasts_a_merge() {
+    for enforced in [false, true] {
+        let (s, t) = (TestBox::new("merge", "s"), TestBox::new("merge", "t"));
+        let network = format!(
+            "[network]\nvlans = \"10\"\nrevision = 5\n\n[site.s]\nid = \"{}\"\naddress = \"192.0.2.1\"\n\n[site.t]\nid = \"{}\"\naddress = \"192.0.2.2\"\n",
+            s.id, t.id
+        );
+        let (mut a, mut b) = (s.first(&network), t.first(&network));
+        let vlans = |vlans: &'static str| move |n: &mut Network| n.vlans = vlans.parse().unwrap();
+        a.ctl.signing.enforced = enforced;
+        b.ctl.signing.enforced = enforced;
+        a.changes(vlans("10,20"));
+        a.changes(offline(s.id));
+        b.changes(offline(t.id));
+        b.takes_over(&s, a.view_of(t.id)).await;
+        let online = |d: &Daemon, id| d.network().site(id).unwrap().online;
+        assert!(!online(&b, s.id) && !online(&b, t.id));
+        a.changes(|n| n.site_mut(s.id).unwrap().online = true);
+        a.changes(vlans("10,30"));
+        b.takes_over(&s, a.view_of(t.id)).await;
+        assert!(online(&b, s.id), "{enforced}: the step back is undone");
+        assert!(!online(&b, t.id), "{enforced}");
+        assert_eq!(b.network().vlans, a.network().vlans);
+        assert!(s.aside().is_empty() && t.aside().is_empty());
+    }
 }
