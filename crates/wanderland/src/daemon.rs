@@ -90,6 +90,9 @@ const GRACE: Duration = Duration::from_secs(300);
 /// How old the links, the routes of the tunnels and the rest the status
 /// reads of the kernel may be (every client of the API asks every second).
 const KERNEL_TTL: Duration = Duration::from_secs(1);
+/// What [`Controller::links_watched`] keeps at most while no interface
+/// changes (a change the link watch did not hear is seen after it).
+const LINKS_WATCHED_TTL: Duration = Duration::from_secs(60);
 /// How old what the network cards below an interface take over may be for
 /// the outer UDP checksum of the tunnels by it (it rarely changes; reading
 /// it takes a few ioctls per card).
@@ -594,8 +597,10 @@ struct Controller {
     config_id: u64,
     /// What the status needs from the configuration, until it changes.
     derived: std::sync::Mutex<Option<Derived>>,
-    /// The links as read last, or as the last reconcile saw them.
-    links_cache: std::sync::Mutex<Option<(Instant, Links)>>,
+    /// The links as read last, or as the last reconcile saw them: when, and
+    /// the link watch's count of changes before they were read (none where
+    /// that is not known, see [`Self::links_watched`]).
+    links_cache: std::sync::Mutex<Option<(Instant, Option<u64>, Links)>>,
     /// The interfaces the tunnel packets leave by, as asked last.
     routes_cache: std::sync::Mutex<Routes>,
     /// Whether the tunnels by an Ethernet interface carry an outer UDP
@@ -705,6 +710,9 @@ struct Controller {
     /// An interface of the box with `rx-gro-list` on: no lanes while it is
     /// (a list of packets comes in as one, only the first rewritten).
     lane_gro_list: Option<String>,
+    /// When [`Self::lane_gro_list`] was looked for last, and the link
+    /// watch's count of changes of the links it was looked for in.
+    lane_gro_list_at: Option<(Instant, u64)>,
     /// A push to the uplink is running.
     pushing: bool,
     /// The tunnels this site sends keepalives through.
@@ -1318,6 +1326,7 @@ impl Controller {
             lane_tx: BTreeMap::new(),
             lane_gen: 0,
             lane_gro_list: None,
+            lane_gro_list_at: None,
             pushing: false,
             keepalive: keepalive_tx,
             switch_check: switch_tx,
@@ -4205,6 +4214,9 @@ impl Controller {
         // that while admits the lane (`step` in `crate::lanes` takes one
         // after this time only).
         let put_at = Instant::now();
+        // (Before the links are read: a change of an interface meanwhile
+        // makes the links the round leaves old.)
+        let generation = self.host.link_generation();
         let applied = self
             .host
             .reconcile(&self.network, Some(desired.clone()), |c| {
@@ -4213,7 +4225,10 @@ impl Controller {
             .await;
         // The links the host saw last serve the rest of the round; after a
         // failure (which may have changed some all the same) none do.
-        self.seed_links(applied.as_ref().ok().and_then(|a| a.links.clone()));
+        self.seed_links(
+            applied.as_ref().ok().and_then(|a| a.links.clone()),
+            generation,
+        );
         let applied = applied?;
         // The box waits for another network: nothing was applied.
         self.waiting = applied.waiting;
@@ -5135,17 +5150,55 @@ impl Controller {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .filter(|(at, _)| at.elapsed() < max_age)
-            .map(|(_, links)| links.clone());
+            .filter(|(at, _, _)| at.elapsed() < max_age)
+            .map(|(_, _, links)| links.clone());
         if let Some(links) = cached {
             return Ok(links);
         }
+        // (Asked before they are read: a change while they are read makes
+        // them old.)
+        let generation = self.host.link_generation();
         let mut links = self.sys.links().await?;
         // (As the host gives those of a reconcile.)
         links.sort_by_key(|l| l.index);
         let links = Arc::new(links);
-        self.seed_links(Some(links.clone()));
+        *self
+            .links_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((Instant::now(), generation, links.clone()));
         Ok(links)
+    }
+
+    /// [`Self::links`] for what reads them often and needs no counters (the
+    /// health of the lanes, every second): while the link watch runs, those
+    /// read last as long as no interface changed since
+    /// ([`crate::host::Host::link_generation`]), up to
+    /// [`LINKS_WATCHED_TTL`]; else at most `max_age` old. A full dump of the
+    /// links of the box (every interface with its counters) per second and
+    /// network is gone where nothing changes. With the link watch's count
+    /// before they were read (none where that is not known).
+    async fn links_watched(
+        &self,
+        max_age: Duration,
+    ) -> wanderlan_core::sys::SysResult<(Links, Option<u64>)> {
+        let generation = self.host.link_generation();
+        let cached = self
+            .links_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(at, read_at, _)| {
+                at.elapsed() < max_age
+                    || (generation.is_some()
+                        && *read_at == generation
+                        && at.elapsed() < LINKS_WATCHED_TTL)
+            })
+            .map(|(_, read_at, links)| (links.clone(), *read_at));
+        match cached {
+            Some(cached) => Ok(cached),
+            None => Ok((self.links(Duration::ZERO).await?, generation)),
+        }
     }
 
     /// The broadcasts the tunnels dropped beyond the limits (`storm`): a
@@ -5188,13 +5241,16 @@ impl Controller {
         }
     }
 
-    /// Keeps `links` as read now (`None`: forgets those kept).
-    fn seed_links(&self, links: Option<Links>) {
+    /// Keeps `links` as read now (`None`: forgets those kept), by a
+    /// reconcile that started when the link watch's count was `generation`
+    /// (`None`: not known, they are not kept beyond `max_age` for
+    /// [`Self::links_watched`]).
+    fn seed_links(&self, links: Option<Links>, generation: Option<u64>) {
         *self
             .links_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            links.map(|l| (Instant::now(), l));
+            links.map(|l| (Instant::now(), generation, l));
     }
 
     // ---- status --------------------------------------------------------------

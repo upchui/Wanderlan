@@ -790,8 +790,9 @@ impl Controller {
             return;
         };
         // (Read again next time: without the links every tunnel would look
-        // missing, and the watch would start over.)
-        let links = match self.links(KERNEL_TTL).await {
+        // missing, and the watch would start over. Read anew only where an
+        // interface changed since: with lanes this runs every second.)
+        let (links, generation) = match self.links_watched(KERNEL_TTL).await {
             Ok(links) => links,
             Err(e) => {
                 debug!("{e}");
@@ -871,7 +872,7 @@ impl Controller {
             let level = if news.warn { Level::Warn } else { Level::Info };
             self.events.emit(level, Some(&news.peer), news.text);
         }
-        self.tick_lanes(&spec, &links, device.as_ref(), &lane_devices)
+        self.tick_lanes(&spec, (&links, generation), device.as_ref(), &lane_devices)
             .await;
     }
 

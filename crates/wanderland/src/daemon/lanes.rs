@@ -433,12 +433,12 @@ impl Controller {
     pub(super) async fn tick_lanes(
         &mut self,
         spec: &WgSpec,
-        links: &[LinkState],
+        (links, generation): (&[LinkState], Option<u64>),
         base: Option<&WgDevice>,
         devices: &LaneDevices,
     ) {
         let now = Instant::now();
-        let mut again = self.gro_list_seen(links);
+        let mut again = self.gro_list_seen(links, generation);
         // A lane device just made took its reverse path filtering from
         // `default` when the reconcile read it, and udev may set its own
         // right after (`net.ipv4.conf.*.rp_filter`): the lanes deliver as
@@ -730,8 +730,19 @@ impl Controller {
     }
 
     /// Looks for an interface with `rx-gro-list` on (not one of wanderlan):
-    /// whether that changed what this box offers.
-    fn gro_list_seen(&mut self, links: &[LinkState]) -> bool {
+    /// whether that changed what this box offers. A few ioctls per
+    /// interface: not again while the link watch's count `generation` of
+    /// the links stays the same (a change of the features of an interface
+    /// is a change it hears, `NETDEV_FEAT_CHANGE`), up to
+    /// [`super::LINKS_WATCHED_TTL`].
+    fn gro_list_seen(&mut self, links: &[LinkState], generation: Option<u64>) -> bool {
+        let unchanged = self.lane_gro_list_at.is_some_and(|(at, seen)| {
+            generation == Some(seen) && at.elapsed() < super::LINKS_WATCHED_TTL
+        });
+        if unchanged {
+            return false;
+        }
+        self.lane_gro_list_at = generation.map(|g| (Instant::now(), g));
         let seen = links
             .iter()
             .filter(|l| {

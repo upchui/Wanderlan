@@ -13,6 +13,10 @@ All notable changes to wanderlan are documented in this file.
   sending box limited takes what TCP carried where that is more: a slow
   sender no longer shapes a fast way below it. Encrypted tunnels take the
   frames' rate as before.
+- With lanes, the daemon no longer lists every interface of the box each
+  second, nor asks each for its offloads (3 ioctls an interface each
+  second): it reads them again when the kernel tells of a change of an
+  interface, and at least once a minute.
 
 ## [1.3.21] - 2026-12-15
 

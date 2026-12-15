@@ -192,6 +192,11 @@ pub struct Host {
     /// Counts the changes of the box made by others (interfaces,
     /// addresses), as the link watch tells them.
     links: watch::Sender<u64>,
+    /// Counts every change of an interface or address the link watch
+    /// hears, wanderlan's own too ([`Self::link_generation`]).
+    link_events: AtomicU64,
+    /// The link watch runs.
+    link_watched: AtomicBool,
     /// What is wrong with the directories of the networks (found at the
     /// start and when a network is added, see `Layout::scan_report`), for
     /// the status.
@@ -275,6 +280,8 @@ impl Host {
             changed: AtomicU64::new(0),
             own: std::sync::Mutex::new(OwnChanges::default()),
             links: watch::Sender::new(0),
+            link_events: AtomicU64::new(0),
+            link_watched: AtomicBool::new(false),
             file_problems: std::sync::RwLock::new(Vec::new()),
         })
     }
@@ -336,6 +343,30 @@ impl Host {
     /// Tells when the interfaces or addresses of the box changed.
     pub fn subscribe_links(&self) -> watch::Receiver<u64> {
         self.links.subscribe()
+    }
+
+    /// The link watch heard of a change of an interface or an address
+    /// (wanderlan's own too), or that it lost some.
+    pub fn link_event(&self) {
+        self.link_events.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The link watch runs from now on (`on`), or no longer.
+    pub fn link_watch(&self, on: bool) {
+        self.link_watched.store(on, Ordering::Release);
+        self.link_event();
+    }
+
+    /// While the link watch runs: a count that changes with every change of
+    /// an interface of the box (`RTM_NEWLINK`, `RTM_DELLINK`: its state, its
+    /// master, its name, its alias, its features) and of an address. Links
+    /// read while it stayed the same are as they are now, but for their
+    /// counters (and the moment the watch takes to hear a change). `None`
+    /// without the watch.
+    pub fn link_generation(&self) -> Option<u64> {
+        self.link_watched
+            .load(Ordering::Acquire)
+            .then(|| self.link_events.load(Ordering::Acquire))
     }
 
     fn order(&self) -> Vec<String> {

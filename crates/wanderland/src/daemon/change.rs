@@ -295,7 +295,7 @@ impl Controller {
         if let Ok(mut d) = self.derived.lock() {
             *d = None;
         }
-        self.seed_links(None);
+        self.seed_links(None, None);
         if let Ok(mut k) = self.kernel_cache.lock() {
             *k = None;
         }

@@ -3,7 +3,11 @@
 //! anew, an address that came) make every network reconcile once they
 //! settled, so that a new uplink gets its BPF program and the learning of
 //! its NAT within a second or two, not only at the next periodic reconcile.
-//! One watch for the box ([`crate::host::Host::links_changed`]).
+//! One watch for the box ([`crate::host::Host::links_changed`]). Every
+//! change it hears, wanderlan's own too, also tells the networks that the
+//! links they read before are old ([`crate::host::Host::link_generation`]):
+//! what reads them every second (the health of the lanes) reads them again
+//! only then.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -139,12 +143,16 @@ pub fn spawn(sys: &LinuxSystem, host: Arc<Host>) -> JoinHandle<()> {
                     if failing {
                         info!("The interfaces of the box are watched again");
                     }
+                    // (What the networks read of the links from now on is
+                    // current until the next event.)
+                    host.link_watch(true);
                     let mut filter = Filter::default();
                     loop {
                         let due = filter.due();
                         tokio::select! {
                             event = events.recv() => {
                                 let Some(event) = event else { break };
+                                host.link_event();
                                 if filter.event(&event, &host.own_changes(), Instant::now()) {
                                     debug!("Interface changed: {event:?}");
                                 }
@@ -156,6 +164,7 @@ pub fn spawn(sys: &LinuxSystem, host: Arc<Host>) -> JoinHandle<()> {
                             }
                         }
                     }
+                    host.link_watch(false);
                     warn!(
                         "The watch of the interfaces of the box ended; a new uplink is taken \
                          up by the periodic reconcile until it runs again"
