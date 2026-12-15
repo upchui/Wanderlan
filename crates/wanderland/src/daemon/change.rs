@@ -1196,6 +1196,11 @@ impl Controller {
             self.sync.sync_problem = None;
             self.sync.own_change_up = true;
         }
+        // A site that joined here: the uplink took it before it was answered,
+        // but may lose it until it is confirmed there.
+        if matches!(pending.source, ChangeSource::Join { .. }) {
+            self.sync.own_change_up = true;
+        }
         // The invitation goes before the new site is written down: a crash
         // in between loses the code rather than letting it in twice. It is
         // used up once that is done (a rollback gives it back until then).

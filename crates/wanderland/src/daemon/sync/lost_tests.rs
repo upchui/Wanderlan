@@ -430,3 +430,32 @@ async fn a_change_passed_on_is_sent_again() {
     assert!(!server.network().site(x.id).unwrap().online);
     assert_eq!(server.network().mss, Some(1301));
 }
+
+/// A site that joined through a client: the server had taken it before the
+/// client confirmed it, and lost it the same way.
+#[tokio::test]
+async fn a_site_that_joined_through_the_client_is_not_lost() {
+    let (s, c, network) = boxes("join");
+    let mut server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    let mut with = client.network();
+    with.revision += 1;
+    with.sites.push(Site {
+        id: Identity::from_secret([9; 32]).id(),
+        uplink: Some(c.id),
+        ..Site::new("x", std::net::Ipv4Addr::new(192, 0, 2, 9))
+    });
+    let source = ChangeSource::Join { site: "x".into() };
+    client.pending(with, source, None);
+    client.ctl.confirm(false).unwrap();
+    client.sends(s.id);
+    drop(server);
+    server = s.start();
+    server.changes(mss(1300));
+    server.changes(mss(1301));
+    client.fetches(&s, server.view_of(c.id)).await;
+    // (Whether the server removed it is not known.)
+    let aside = c.aside();
+    assert_eq!(aside.len(), 1, "{}", client.said());
+    assert!(aside[0].by_name("x").is_some());
+}
