@@ -86,3 +86,34 @@ x site3 "cp /tmp/network.signed /etc/wanderlan/network.toml && cp /tmp/confirmed
 x site3 "wl-daemon start"
 wait_eq 60 "site3 has the network of the others again" "$fp" jqs site3 .fingerprint
 wait_eq 30 "site3 takes only signed changes again" 2 jqs site3 .signatures.stage
+
+begin "Signatures: a server made a client again signs with the name of its server"
+
+signs_as() { # <site> <server>: the first name is the one a client signs with
+  x "$1" "awk -v id='$2' '\$1 == \"name\" { found = \$2 == id; exit } END { exit !found }' /var/lib/wanderlan/network-names"
+}
+quiet86() { # the network goes from site to site no more
+  local rev
+  rev=$(jqs site1 .revision)
+  sleep 12
+  [ "$(jqs site1 .revision)" = "$rev" ] &&
+    [ "$(jqs site5 .fingerprint)" = "$(jqs site1 .fingerprint)" ]
+}
+check "site1 makes site5 a server" x site1 "wanderlan role site5 server --confirm"
+wait_for 60 "site5 has its tunnels to the servers" \
+  x site5 "[ -n \"\$(tun site2)\" ] && [ -n \"\$(tun site3)\" ]"
+wait_for 60 "site5 has that for good" x site5 "wanderlan status --json | jq -e '.pending == null'"
+# A box that is a server for the first time makes its name: the newest, it
+# comes first (site5 was one in case 85, and got site1's again since).
+x site5 "wl-daemon stop; cd /var/lib/wanderlan
+  { grep -v '^name' network-names; grep '^name $id5 ' network-names
+    grep '^name' network-names | grep -v '^name $id5 '; } >/tmp/names
+  cat /tmp/names >network-names; wl-daemon start"
+check "site5's own name of the network comes first" signs_as site5 "$id5"
+# (The next network from site1 would bring the name along: there is none.)
+wait_for 90 "nobody changes the network any more" quiet86
+check "site1 makes site5 its client again" x site1 "wanderlan role site5 client site1 --confirm"
+wait_for 60 "site5's only tunnel leads to site1 again" \
+  x site5 "[ \"\$(br-ports br0 tunnels)\" = site1 ]"
+wait_for 30 "site5 signs with the name that site1 gives the network again" signs_as site5 "$id1"
+expect_ping c-site5 10.20.0.1 "VLAN 20: site5 reaches site1's client again"

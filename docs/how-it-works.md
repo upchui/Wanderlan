@@ -551,7 +551,8 @@ another server takes only the name of that server itself (one could pass
 off the name of another network as that of a third), a client takes all its
 uplink gives and signs with the first. A site fetches the network of every
 server and of its uplink for their names once after a start, and from one
-that gave none again after an update of that peer, else every half hour. It
+that gave none again after an update of that peer, else every half hour; a
+server that becomes a client asks its uplink at once. It
 adds the name to what it signed before (the number and the first signature
 stay: no change of the network), and that spreads like other signatures
 without a change. `network-names` in the state directory holds the names;

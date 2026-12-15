@@ -287,12 +287,22 @@ impl Controller {
         if replaced {
             self.signing.names = Names::default();
         }
-        let server = network.site(me).is_some_and(|s| s.uplink.is_none());
-        if server && self.own_name(network).is_none() {
-            match crate::random::bytes() {
-                Ok(random) => self.signing.names.add(Name { server: me, random }),
-                Err(e) => warn!("{e:#}"),
+        match network.site(me).map(|s| s.uplink) {
+            Some(None) => {
+                self.signing.names.no_uplink();
+                if self.own_name(network).is_none() {
+                    match crate::random::bytes() {
+                        Ok(random) => self.signing.names.add(Name { server: me, random }),
+                        Err(e) => warn!("{e:#}"),
+                    }
+                }
             }
+            // It told its names last when it was another server here, or not
+            // at all: asked again, for the one to sign with.
+            Some(Some(uplink)) if !self.signing.names.of_uplink(uplink) => {
+                self.signing.names_asked.remove(&uplink);
+            }
+            _ => {}
         }
         if self.signing.names == before {
             return false;

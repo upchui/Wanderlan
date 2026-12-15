@@ -525,3 +525,34 @@ async fn a_step_back_of_a_server_outlasts_a_merge() {
         assert!(s.aside().is_empty() && t.aside().is_empty());
     }
 }
+
+/// A client that was a server in between gave the network a name of its
+/// own. A client again, it asks its server for the one to sign with: what
+/// it got before, and as a server, does not count any more.
+#[tokio::test]
+async fn a_server_made_a_client_again_signs_with_the_name_of_its_server() {
+    let (s, c, network) = boxes("names");
+    let mut server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    client.fetches(&s, server.view_of(c.id)).await;
+    let signs_with = |d: &Daemon| d.ctl.signing.names.own(c.id, Some(s.id)).unwrap().server;
+    assert_eq!(signs_with(&client), s.id);
+    for uplink in [None, Some(s.id)] {
+        server.changes(|n| n.site_mut(c.id).unwrap().uplink = uplink);
+        client.takes_over(&s, server.view_of(c.id)).await;
+    }
+    // (Nothing can be applied in a test, which pauses the next fetch.)
+    client.ctl.sync.fetch_backoff.clear();
+    let mut probes = BTreeMap::<SiteId, probe::PeerProbe>::new();
+    let probe = probes.entry(s.id).or_default();
+    (probe.reachable, probe.signs) = (true, true);
+    let asks = |d: &Daemon| {
+        let uplink = [(s.id, TunnelKind::Uplink)];
+        d.ctl.names_from(&uplink, &probes, Instant::now())
+    };
+    assert_eq!(asks(&client), Some(s.id));
+    let text = Ok(server.view_of(c.id));
+    client.ctl.fetched(s.id, FetchMode::Names, text).await;
+    assert_eq!(signs_with(&client), s.id);
+    assert_eq!(asks(&client), None);
+}

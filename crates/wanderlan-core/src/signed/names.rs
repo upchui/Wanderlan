@@ -147,6 +147,12 @@ impl Names {
         self.uplink == Some(site) && !self.names.is_empty()
     }
 
+    /// This site is a server now: no uplink gives it the name to sign with
+    /// (a later one, also the same again, is asked for it).
+    pub fn no_uplink(&mut self) {
+        self.uplink = None;
+    }
+
     /// Adds `name` (the newest; the own one of a server).
     pub fn add(&mut self, name: Name) {
         self.put_first(&[name], Some(name.server));

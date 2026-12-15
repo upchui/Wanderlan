@@ -9,6 +9,8 @@ All notable changes to wanderlan are documented in this file.
   only signed changes count) the server stayed apart from the others.
 - Nor does it come back after that server had put the change of another one
   together with its own.
+- A client that was a server for a while signs with the name that its server
+  gives the network at once, not only after the next change from there.
 
 ## [1.3.25] - 2026-12-15
 

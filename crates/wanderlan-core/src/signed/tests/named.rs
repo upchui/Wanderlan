@@ -570,6 +570,13 @@ fn a_name_counts_from_the_server_that_gives_it() {
     assert_eq!(at_c.iter().count(), 4);
     // Made a server it has none of its own yet.
     assert_eq!(at_c.own(id(3), None), None);
+    // It gives itself one, and no uplink gave the first any more: a client
+    // of b again, it asks b which to sign with.
+    at_c.no_uplink();
+    at_c.add(name(3, 1));
+    assert!(!at_c.of_uplink(id(2)));
+    assert!(at_c.learn_from_uplink(id(2), &names_text(&[name(2, 1)])));
+    assert_eq!(at_c.own(id(3), Some(id(2))), Some(name(2, 1)));
     // The file holds them, and nothing a text or a file has else is one.
     for names in [&at_b, &at_c, &below, &Names::default()] {
         assert_eq!(Names::parse(&names.render()), *names);
