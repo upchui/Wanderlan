@@ -4,9 +4,9 @@
 //! keeps what the sync knows between its rounds.
 
 use wanderlan_core::config::{Diagnostic, render_network};
-use wanderlan_core::merge3;
+use wanderlan_core::merge3::{self, SentChange};
 use wanderlan_core::policy;
-use wanderlan_core::signed::{self, Records, Takeback};
+use wanderlan_core::signed::{Records, Takeback};
 use wanderlan_core::sync;
 
 use super::signing::some_of;
@@ -222,6 +222,9 @@ pub(super) struct SyncState {
     /// The uplink refused that push: the fingerprint and why (its view may
     /// not say so, e.g. after a restart there).
     pub(super) push_refused: Option<(String, String)>,
+    /// The fingerprint of the change the uplink took and lost, sent to it
+    /// once more (see [`Controller::lost_there`]).
+    sent_again: Option<String>,
     /// How long the uplink has answered busy to that push.
     pub(super) push_busy: BusyPush,
     /// The fetch from a server or the uplink running now: the version that
@@ -316,6 +319,7 @@ impl SyncState {
             push_retry_at: now,
             pushed: None,
             push_refused: None,
+            sent_again: None,
             push_busy: BusyPush::default(),
             fetch_announced: None,
             same_content: BTreeMap::new(),
@@ -528,6 +532,7 @@ impl Controller {
                         // The uplink has what this site passed on.
                         self.sync.relayed.clear();
                         self.sync.own_change_up = false;
+                        self.sync.sent_again = None;
                         if unsent {
                             self.keep_ancestry();
                         }
@@ -1312,19 +1317,47 @@ impl Controller {
         }
     }
 
-    /// True if this site's change did not get to its uplink and `theirs`,
-    /// the uplink's network, lacks (a part of) it.
-    fn lacks_unsent(&self, theirs: &Network) -> bool {
+    /// The newer network `theirs` of the uplink `peer` (with the signatures
+    /// `received`) replaces what this site passed on. True if it must not
+    /// yet: the uplink took the change and lost it before it was confirmed
+    /// there (it waits there in memory only: a restart, a crash), so it goes
+    /// there first, once more; the uplink puts it onto its network. Once
+    /// only: the change may be what the uplink does not survive. A change it
+    /// does not have otherwise is kept aside, one it had and changed since
+    /// is the uplink's.
+    fn lost_there(&mut self, peer: &str, theirs: &Network, received: &Records) -> bool {
         let Some(ours) = &self.confirmed else {
             return false;
         };
-        let sent = self.sync.pushed.as_deref() == Some(config::fingerprint(&ours.network).as_str());
-        !sent
-            && self
-                .signing
-                .changed
-                .keys()
-                .any(|unit| signed::content(&ours.network, unit) != signed::content(theirs, unit))
+        let fp = config::fingerprint(&ours.network);
+        let found = merge3::sent_change(
+            (&ours.network, &self.signing.records),
+            self.signing.changed.keys(),
+            (theirs, received),
+        );
+        let sent = self.sync.pushed.as_deref() == Some(fp.as_str());
+        let why = match found {
+            SentChange::Had => return false,
+            _ if !sent => format!("\"{peer}\" did not take it in time"),
+            SentChange::Lost if self.sync.sent_again.as_deref() != Some(fp.as_str()) => {
+                self.events.emit(
+                    Level::Info,
+                    Some(peer),
+                    format!(
+                        "\"{peer}\" took the change of this site, but its newer configuration lacks it (it may have stopped before the change was confirmed there); it is sent again"
+                    ),
+                );
+                self.sync.sent_again = Some(fp);
+                self.sync.pushed = None;
+                return true;
+            }
+            SentChange::Lost => format!("\"{peer}\" took it twice and lost it again"),
+            SentChange::Unknown => {
+                format!("\"{peer}\" took it, and lost it or changed the same since")
+            }
+        };
+        self.keep_lost(peer, &why);
+        false
     }
 
     /// The change of this site that a newer network replaces: kept in a
@@ -1513,10 +1546,10 @@ impl Controller {
                     self.uplink_refused(&peer, &reason);
                 }
                 // What the uplink has now replaces what this site passed on:
-                // what it did not get is kept aside.
+                // what it does not have is sent again or kept aside.
                 let unsent = self.sync.own_change_up || !self.sync.relayed.is_empty();
-                if unsent && self.has_uplink() && self.lacks_unsent(&network) {
-                    self.keep_lost(&peer, &format!("\"{peer}\" did not take it in time"));
+                if unsent && self.has_uplink() && self.lost_there(&peer, &network, &received) {
+                    return TakeOver::Applied;
                 }
                 self.sync.relayed.clear();
                 self.sync.own_change_up = false;
@@ -1907,6 +1940,9 @@ fn trusted(
         ),
     }
 }
+
+#[cfg(test)]
+mod lost_tests;
 
 #[cfg(test)]
 mod tests {

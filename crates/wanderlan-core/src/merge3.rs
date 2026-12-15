@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 use crate::config::Network;
 use crate::identity::SiteId;
 use crate::rename::rekeyed;
-use crate::signed::{Unit, content, copy_unit};
+use crate::signed::{Records, Unit, content, copy_unit};
 
 /// What [`merge3`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,6 +580,68 @@ pub fn on_replace_with(
     }
     m.network.revision = crate::config::next_revision(ours.0.revision.max(theirs.0.revision));
     Replace::Merged(Box::new(m))
+}
+
+/// What a newer network of the uplink says of a change of this site (see
+/// [`sent_change`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentChange {
+    /// The uplink has it, or had it and changed it since (its word is the
+    /// last).
+    Had,
+    /// The uplink does not have it and never did (or lost it before it was
+    /// confirmed there).
+    Lost,
+    /// Something else is there, and not whether the uplink had the change
+    /// before: it changed the same part, or a site the change added is not
+    /// there (a client is not told of one its server removed).
+    Unknown,
+}
+
+/// What became of the change of this site (a client) to the parts `changed`
+/// of its network `ours`, in the network `theirs` of its uplink; each with
+/// its signatures. A part is signed with the revision of the network that
+/// changed it, and the uplink's network with the change has that revision or
+/// a higher one: a part signed there before the change was never changed by
+/// it, and where one part of the change is there as this site signed it, the
+/// uplink had all that was signed up to then.
+pub fn sent_change<'a>(
+    ours: (&Network, &Records),
+    changed: impl Iterator<Item = &'a Unit> + Clone,
+    theirs: (&Network, &Records),
+) -> SentChange {
+    let (here, rekeys) = rekeyed(ours.0, theirs.0);
+    let now = |unit: &Unit| rekeys.iter().fold(*unit, |u, (a, b)| u.rekeyed(*a, *b));
+    // Up to this number the uplink had what this site signed.
+    let had = changed
+        .clone()
+        .filter_map(|u| ours.1.get(u).zip(theirs.1.get(&now(u))))
+        .filter(|(our, their)| our.same(their))
+        .map(|(our, _)| our.seq)
+        .max();
+    let everywhere = |id: SiteId| here.site(id).is_some() && theirs.0.site(id).is_some();
+    let mut found = SentChange::Had;
+    for unit in changed {
+        let (sent, unit) = (ours.1.seq(unit), now(unit));
+        if content(&here, &unit) == content(theirs.0, &unit) || had.is_some_and(|had| sent <= had) {
+            continue;
+        }
+        // What belongs to a site that only one of them has: its entry tells.
+        let one_sided = |s: &crate::config::Site| unit.touches(s.id) && !everywhere(s.id);
+        let mut sites = here.sites.iter().chain(&theirs.0.sites);
+        if !matches!(unit, Unit::Site(_)) && sites.any(one_sided) {
+            continue;
+        }
+        let told = match unit {
+            Unit::Site(id) if theirs.0.site(id).is_none() => theirs.1.get(&unit).is_some(),
+            _ => !theirs.1.is_empty(),
+        };
+        if told && theirs.1.seq(&unit) < sent {
+            return SentChange::Lost;
+        }
+        found = SentChange::Unknown;
+    }
+    found
 }
 
 #[cfg(test)]

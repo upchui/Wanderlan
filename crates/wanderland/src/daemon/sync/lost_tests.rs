@@ -1,0 +1,432 @@
+//! A change of a client that its server took and lost: it waits there for
+//! its confirmation, in memory only, and a server that stops or crashes
+//! meanwhile starts without it. The daemons of both, each with its files;
+//! what they send each other is what the sync server would hand out.
+
+use wanderlan_core::config::Site;
+use wanderlan_core::signed::Unit;
+
+use super::*;
+use crate::daemon::signing::Incoming;
+
+/// A box with its files.
+struct TestBox {
+    name: &'static str,
+    dir: std::path::PathBuf,
+    paths: Paths,
+    shared: Shared,
+    id: SiteId,
+}
+
+impl Drop for TestBox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl TestBox {
+    fn new(test: &str, name: &'static str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("wl-lost-{test}-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.join("etc"), dir.join("state"));
+        Self {
+            name,
+            id: paths.create_identity().unwrap().id(),
+            shared: Shared::for_tests(),
+            dir,
+            paths,
+        }
+    }
+
+    /// The daemon starts.
+    fn start(&self) -> Daemon {
+        let (mut ctl, ..) = Controller::new(
+            api::DEFAULT_NETWORK.into(),
+            topology::DEFAULT_TAG,
+            self.paths.clone(),
+            &self.shared,
+        );
+        ctl.startup();
+        Daemon { ctl }
+    }
+
+    /// The daemon starts for the first time, with the network `text`.
+    fn first(&self, text: &str) -> Daemon {
+        let local = format!("self = \"{}\"\ntrunk = \"eth1\"\n", self.name);
+        let cfg = match config::load(text, &local).map(|o| o.loaded) {
+            Ok(Loaded::Configured(cfg)) => cfg,
+            other => panic!("not a configuration: {other:?}"),
+        };
+        self.paths.write_files(&cfg).unwrap();
+        let mut daemon = self.start();
+        daemon.ctl.sync.ancestry = ancestry_of(text);
+        daemon.ctl.keep_ancestry();
+        daemon
+    }
+
+    /// The networks kept aside.
+    fn aside(&self) -> Vec<Network> {
+        let files = std::fs::read_dir(self.dir.join("etc")).unwrap();
+        files
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("toml.lost-"))
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .map(|t| config::parse_network(&t).unwrap().network.unwrap())
+            .collect()
+    }
+}
+
+/// The daemon of a box; gone with it (a stop, a crash) is what it has in
+/// memory only.
+struct Daemon {
+    ctl: Controller,
+}
+
+impl Daemon {
+    fn network(&self) -> Network {
+        self.ctl.confirmed.clone().unwrap().network
+    }
+
+    fn pending(
+        &mut self,
+        network: Network,
+        source: ChangeSource,
+        came: Option<(Incoming, Option<Lineage>)>,
+    ) {
+        let mut cfg = self.ctl.confirmed.clone().unwrap();
+        cfg.network = network;
+        let (records, lineage) = came.map_or((None, None), |(r, l)| (Some(r), l));
+        self.ctl.pending = Some(Pending {
+            previous: self.ctl.config.clone(),
+            deadline: Instant::now(),
+            applied_at: std::time::Instant::now(),
+            source,
+            peer: None,
+            files: None,
+            lineage,
+            fingerprint: config::fingerprint(&cfg.network),
+            announced: None,
+            graced: Vec::new(),
+            records,
+            user: None,
+            join: None,
+        });
+        self.ctl.set_config(Some(cfg));
+    }
+
+    /// A change made here, confirmed.
+    fn changes(&mut self, change: impl FnOnce(&mut Network)) {
+        let mut network = self.network();
+        change(&mut network);
+        self.pending(network, ChangeSource::Local, None);
+        self.ctl.confirm(true).unwrap();
+    }
+
+    /// What it sends its server, which takes it.
+    fn sends(&mut self, server: SiteId) -> String {
+        let network = self.network();
+        self.ctl.sync.pushed = Some(config::fingerprint(&network));
+        let ok = Ok(sync_net::PushAnswer::Ok);
+        self.ctl.push_answered(server, ok);
+        let text = with_base(render_network(&network), &self.ctl.sync.ancestry);
+        with_records(text, &self.ctl.signing.records)
+    }
+
+    /// What its client `client` fetches.
+    fn view_of(&self, client: SiteId) -> String {
+        self.ctl.offer.borrow().keyed[&client].view.to_string()
+    }
+
+    /// The change its client sent waits for its confirmation here.
+    fn takes(&mut self, client: &TestBox, text: &str) {
+        let own = self.network();
+        let pushed = config::parse_network(text).unwrap().network.unwrap();
+        let known = &self.ctl.sync.known;
+        let pushed = merge3::rebase_view(known, &own, client.id, &pushed, &ancestry_of(text))
+            .map_or(pushed, |m| m.network);
+        let network = view::merge(&own, &pushed, client.id).unwrap().network;
+        let fingerprint = config::fingerprint(&pushed);
+        let received = Records::parse(text);
+        let incoming = self
+            .ctl
+            .check_signed(client.id, &network, &received, Takeback::None, true);
+        let source = ChangeSource::Sync {
+            peer: client.name.into(),
+        };
+        self.pending(network, source, Some((incoming.unwrap(), None)));
+        if self.ctl.has_uplink() {
+            self.ctl.sync.relayed.insert(client.id, fingerprint);
+        }
+    }
+
+    /// It fetched `text` from its server (nothing is applied in a test: no
+    /// rights).
+    async fn fetches(&mut self, server: &TestBox, text: String) {
+        self.ctl
+            .fetched(server.id, FetchMode::Replace, Ok(text))
+            .await;
+    }
+
+    /// Its change goes to the server (again) before it takes a newer
+    /// network.
+    fn sends_again(&self) -> bool {
+        let unsent = self.ctl.sync.own_change_up || !self.ctl.sync.relayed.is_empty();
+        unsent && self.ctl.sync.pushed.is_none()
+    }
+
+    fn said(&self) -> String {
+        let (events, _) = self.ctl.events.subscribe();
+        let lines: Vec<String> = events.into_iter().map(|e| e.message).collect();
+        lines.join("\n")
+    }
+}
+
+/// The server s of the client c, and t, another server.
+fn boxes(test: &str) -> (TestBox, TestBox, String) {
+    let (s, c) = (TestBox::new(test, "s"), TestBox::new(test, "c"));
+    let t = Identity::from_secret([7; 32]).id();
+    let network = format!(
+        "[network]\nvlans = \"10\"\nrevision = 5\n\n[site.s]\nid = \"{}\"\naddress = \"192.0.2.1\"\n\n[site.c]\nid = \"{}\"\naddress = \"192.0.2.2\"\nserver = \"{}\"\n\n[site.t]\nid = \"{t}\"\naddress = \"192.0.2.3\"\n",
+        s.id, c.id, s.id
+    );
+    (s, c, network)
+}
+
+/// c takes itself offline (a part its server may change too).
+fn offline(c: SiteId) -> impl Fn(&mut Network) {
+    move |n| n.site_mut(c).unwrap().online = false
+}
+
+fn mss(mss: u16) -> impl Fn(&mut Network) {
+    move |n| n.mss = Some(mss)
+}
+
+/// The server starts again before it confirmed the change, and changes the
+/// network itself, once and again: the change reaches it all the same.
+#[tokio::test]
+async fn a_change_lost_by_the_server_is_sent_again() {
+    for (enforced, changes) in [(false, 2), (true, 3)] {
+        let (s, c, network) = boxes("again");
+        let mut server = s.first(&network);
+        let mut client = c.first(&server.view_of(c.id));
+        server.ctl.signing.enforced = enforced;
+        client.ctl.signing.enforced = enforced;
+        server.ctl.keep_ancestry();
+        client.changes(offline(c.id));
+        server.takes(&c, &client.sends(s.id));
+        drop(server);
+        let mut server = s.start();
+        assert!(server.network().site(c.id).unwrap().online, "it waited");
+        for i in 0..changes {
+            server.changes(mss(1300 + i));
+        }
+        client.fetches(&s, server.view_of(c.id)).await;
+        assert!(client.sends_again(), "{}", client.said());
+        assert!(c.aside().is_empty());
+        assert!(!client.network().site(c.id).unwrap().online);
+        server.takes(&c, &client.sends(s.id));
+        server.ctl.confirm(false).unwrap();
+        let both = server.network();
+        assert!(!both.site(c.id).unwrap().online);
+        assert_eq!(both.mss, Some(1299 + changes));
+        assert!(both.revision > client.network().revision);
+        // Which the client takes without a word.
+        client.fetches(&s, server.view_of(c.id)).await;
+        assert!(!client.ctl.sync.own_change_up);
+        assert!(c.aside().is_empty(), "{}", client.said());
+    }
+}
+
+/// A server that loses it again: kept aside, not sent forever.
+#[tokio::test]
+async fn a_change_the_server_loses_twice_is_kept_aside() {
+    let (s, c, network) = boxes("twice");
+    let mut server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    client.changes(offline(c.id));
+    for round in 0..2u16 {
+        assert!(c.aside().is_empty());
+        server.takes(&c, &client.sends(s.id));
+        drop(server);
+        server = s.start();
+        server.changes(mss(1300 + 2 * round));
+        server.changes(mss(1301 + 2 * round));
+        client.fetches(&s, server.view_of(c.id)).await;
+    }
+    assert!(!client.ctl.sync.own_change_up);
+    let aside = c.aside();
+    assert_eq!(aside.len(), 1);
+    assert!(!aside[0].site(c.id).unwrap().online);
+    assert!(
+        client.said().contains("replaces a change made here"),
+        "{}",
+        client.said()
+    );
+}
+
+/// The server has the last word: what it took and then took back itself,
+/// or changed the same part of, does not come back from the client. The
+/// client never saw that the server had it: it keeps its change aside.
+#[tokio::test]
+async fn a_change_the_server_took_back_does_not_come_back() {
+    for had in [true, false] {
+        let (s, c, network) = boxes("back");
+        let mut server = s.first(&network);
+        let mut client = c.first(&server.view_of(c.id));
+        client.changes(offline(c.id));
+        server.takes(&c, &client.sends(s.id));
+        if had {
+            server.ctl.confirm(false).unwrap();
+            server.changes(|n| n.site_mut(c.id).unwrap().online = true);
+        } else {
+            // Lost there, and the same part changed since.
+            drop(server);
+            server = s.start();
+            server.changes(|n| n.site_mut(c.id).unwrap().vlans = Some("10".parse().unwrap()));
+            server.changes(|n| {
+                n.site_mut(c.id).unwrap().forward = Vec::new();
+                n.mss = Some(1300);
+            });
+        }
+        client.fetches(&s, server.view_of(c.id)).await;
+        assert!(!client.sends_again(), "{had}: {}", client.said());
+        assert!(!client.ctl.sync.own_change_up);
+        assert_eq!(c.aside().len(), 1, "{had}: {}", client.said());
+    }
+}
+
+/// The same where the client knows that the server had its change: another
+/// part of it is still there. Nothing to keep or to tell.
+#[tokio::test]
+async fn a_change_the_server_had_is_its_own_to_change() {
+    let (s, c, network) = boxes("had");
+    let mut server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    client.changes(|n| {
+        let site = n.site_mut(c.id).unwrap();
+        site.online = false;
+        site.ports.control = Some(51900);
+    });
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    server.changes(|n| n.site_mut(c.id).unwrap().online = true);
+    client.fetches(&s, server.view_of(c.id)).await;
+    assert!(!client.sends_again());
+    assert!(c.aside().is_empty(), "{}", client.said());
+}
+
+/// One the server refused: its answer stands.
+#[tokio::test]
+async fn a_change_the_server_refused_does_not_come_back() {
+    let (s, c, network) = boxes("refused");
+    let mut server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    client.changes(offline(c.id));
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.pending.as_mut().unwrap().peer = Some(c.id);
+    server.ctl.pending.as_mut().unwrap().announced = Some(config::fingerprint(&client.network()));
+    server.ctl.rollback("a test").await.unwrap();
+    server.changes(mss(1300));
+    server.changes(mss(1301));
+    client.fetches(&s, server.view_of(c.id)).await;
+    assert!(!client.sends_again());
+    assert!(!client.ctl.sync.own_change_up);
+    assert!(
+        client.said().contains("was not taken over by \"s\""),
+        "{}",
+        client.said()
+    );
+    assert!(c.aside().is_empty());
+}
+
+/// A site the client added: a server tells its client nothing of one it
+/// removed itself, so whether it lost or removed it is not known. Kept
+/// aside, and not sent again.
+#[tokio::test]
+async fn a_site_the_server_lost_or_removed() {
+    let x = Identity::from_secret([9; 32]).id();
+    for (had, changes) in [(false, 2), (true, 0)] {
+        let (s, c, network) = boxes("site");
+        let mut server = s.first(&network);
+        let mut client = c.first(&server.view_of(c.id));
+        client.changes(|n| {
+            n.sites.push(Site {
+                id: x,
+                uplink: Some(c.id),
+                ..Site::new("x", std::net::Ipv4Addr::new(192, 0, 2, 9))
+            });
+        });
+        server.takes(&c, &client.sends(s.id));
+        if had {
+            server.ctl.confirm(false).unwrap();
+            server.changes(|n| n.sites.retain(|s| s.id != x));
+        } else {
+            drop(server);
+            server = s.start();
+        }
+        for i in 0..changes {
+            server.changes(mss(1300 + i));
+        }
+        assert!(server.network().site(x).is_none());
+        client.fetches(&s, server.view_of(c.id)).await;
+        let at = format!("{had} {changes}: {}", client.said());
+        assert!(!client.sends_again(), "{at}");
+        assert_eq!(c.aside().len(), 1, "{at}");
+    }
+}
+
+/// A network whose signatures did not come with it (none can tell): kept
+/// aside, never sent again.
+#[tokio::test]
+async fn a_change_no_signature_tells_of_is_kept_aside() {
+    let (s, c, network) = boxes("unsigned");
+    let server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    client.changes(offline(c.id));
+    client.sends(s.id);
+    drop(server);
+    let mut server = s.start();
+    server.changes(mss(1300));
+    server.changes(mss(1301));
+    let text = server.view_of(c.id);
+    let bare: String = text
+        .lines()
+        .filter(|l| !l.starts_with("# wanderlan: "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(bare, text);
+    client.fetches(&s, bare).await;
+    assert!(!client.sends_again());
+    assert_eq!(c.aside().len(), 1, "{}", client.said());
+}
+
+/// A chain: c passes on a change of its own client x, and s loses it.
+#[tokio::test]
+async fn a_change_passed_on_is_sent_again() {
+    let (s, c, network) = boxes("chain");
+    let x = TestBox::new("chain", "x");
+    let network = format!(
+        "{network}\n[site.x]\nid = \"{}\"\naddress = \"192.0.2.9\"\nserver = \"{}\"\n",
+        x.id, c.id
+    );
+    let mut server = s.first(&network);
+    let mut middle = c.first(&server.view_of(c.id));
+    let mut below = x.first(&middle.view_of(x.id));
+    below.changes(offline(x.id));
+    middle.takes(&x, &below.sends(c.id));
+    middle.ctl.confirm(false).unwrap();
+    assert!(middle.ctl.signing.changed.contains_key(&Unit::Tunnel(x.id)));
+    server.takes(&c, &middle.sends(s.id));
+    drop(server);
+    let mut server = s.start();
+    server.changes(mss(1300));
+    server.changes(mss(1301));
+    middle.fetches(&s, server.view_of(c.id)).await;
+    assert!(middle.sends_again(), "{}", middle.said());
+    assert!(c.aside().is_empty());
+    server.takes(&c, &middle.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    assert!(!server.network().site(x.id).unwrap().online);
+    assert_eq!(server.network().mss, Some(1301));
+}

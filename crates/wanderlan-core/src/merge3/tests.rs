@@ -494,3 +494,87 @@ fn a_revision_is_reverted_alone_unless_changed_again() {
     assert_eq!(reverted.back, ["b"]);
     assert!(reverted.network.site(real(3)).is_some());
 }
+
+/// What became of a change of the client a in the network of its uplink hq,
+/// each part told by the numbers of its signatures.
+#[test]
+fn a_change_the_uplink_lost_is_told_from_one_it_changed_again() {
+    use crate::identity::Identity;
+    use crate::signed::{Record, changes, units};
+    let (hq, a) = (
+        Identity::from_secret([1; 32]),
+        Identity::from_secret([2; 32]),
+    );
+    let mut base = base();
+    base.sites[0].id = hq.id();
+    base.sites[1].id = a.id();
+    base.sites[1].uplink = Some(hq.id());
+    base.sites[2].uplink = Some(a.id());
+    let b = base.sites[2].id;
+    let signed = |by: &Identity, seq, network: &Network, units: Vec<Unit>, on: &Records| {
+        let mut out = on.clone();
+        for unit in units {
+            out.insert(Record::sign(by, unit, seq, network, &[7; 64]));
+        }
+        out
+    };
+    let first = signed(&hq, 7, &base, units(&base), &Records::default());
+    // `change` made by `by` on a network, with its signatures.
+    let change = |by: &Identity, on: &(Network, Records), change: &dyn Fn(&mut Network)| {
+        let mut network = on.0.clone();
+        change(&mut network);
+        network.revision += 1;
+        let parts = changes(&on.0, &network, &[]);
+        let records = signed(by, network.revision, &network, parts, &on.1);
+        (network, records)
+    };
+    let base = (base, first);
+    let other = change(&hq, &base, &|n| n.mss = Some(1300));
+    let other = change(&hq, &other, &|n| n.mss = Some(1301));
+    let what = |ours: &(Network, Records), theirs: &(Network, Records)| {
+        let changed = changes(&base.0, &ours.0, &[]);
+        let view = theirs.1.for_view(&theirs.0, a.id());
+        sent_change((&ours.0, &ours.1), changed.iter(), (&theirs.0, &view))
+    };
+    let limit = |n: &mut Network| n.set_tunnel_limit(a.id(), b, Some(vlans("10")));
+    let remove = |n: &mut Network| n.sites.retain(|s| s.id != b);
+    let offline = |n: &mut Network| n.site_mut(b).unwrap().online = false;
+    for made in [&limit as &dyn Fn(&mut Network), &remove, &offline] {
+        let ours = change(&a, &base, made);
+        assert_eq!(what(&ours, &other), SentChange::Lost);
+        // Taken over, and something else changed since.
+        let later = change(&hq, &ours, &|n| n.mss = Some(1300));
+        assert_eq!(what(&ours, &later), SentChange::Had);
+    }
+    // Taken back there: nothing tells that from one it never had and
+    // changed itself.
+    let ours = change(&a, &base, &offline);
+    let back = change(&hq, &ours, &|n| n.site_mut(b).unwrap().online = true);
+    assert_eq!(what(&ours, &back), SentChange::Unknown);
+    let ours = change(&a, &base, &limit);
+    let back = change(&hq, &ours, &|n| n.tunnels.clear());
+    assert_eq!(what(&ours, &back), SentChange::Unknown);
+    // But where another part of it is still there.
+    let both = change(&a, &base, &|n| {
+        offline(n);
+        limit(n);
+    });
+    let back = change(&hq, &both, &|n| n.site_mut(b).unwrap().online = true);
+    assert_eq!(what(&both, &back), SentChange::Had);
+    // A site added by hand, whose box joined there since: it is there.
+    let ours = change(&a, &base, &|n| {
+        n.sites.push(Site {
+            id: SiteId::provisional("new"),
+            uplink: Some(a.id()),
+            ..site("new", 9)
+        });
+    });
+    let mut joined = ours.clone();
+    joined.0.rekey(SiteId::provisional("new"), real(9));
+    joined.0.revision += 1;
+    assert_eq!(what(&ours, &joined), SentChange::Had);
+    // Gone: the uplink tells its client nothing of what it removed.
+    let gone = change(&hq, &ours, &|n| n.sites.retain(|s| s.name != "new"));
+    assert_eq!(what(&ours, &gone), SentChange::Unknown);
+    assert_eq!(what(&ours, &other), SentChange::Unknown);
+}
