@@ -99,7 +99,7 @@ pub fn leg_options(fd: &impl AsRawFd, nodelay: bool) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("congestion control {cc}: {e}")))?;
     let (send, receive) = wanderlan_core::relay::leg_buffers();
     set_send_buffer(&fd, send)?;
-    set_buffer(fd, (SO_RCVBUFFORCE, libc::SO_RCVBUF), receive)?;
+    set_receive_buffer(&fd, receive)?;
     let on = libc::c_int::from(nodelay);
     set(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, &on)?;
     keepalive(fd)
@@ -127,6 +127,35 @@ fn set_buffer(
 /// (6.12: `mptcp_sol_socket_sync_intval`, `sync_socket_options`).
 pub fn set_send_buffer(fd: &impl AsRawFd, size: u32) -> io::Result<()> {
     set_buffer(fd.as_raw_fd(), (SO_SNDBUFFORCE, libc::SO_SNDBUF), size)
+}
+
+/// The receive buffer of a leg (`size` bytes as set): at its start, and its
+/// share of the box's TCP memory later ([`super::memory`]). Its subflows
+/// get it too, as with [`set_send_buffer`]; what a smaller one no longer
+/// takes is not lost (the sender sends it again).
+pub fn set_receive_buffer(fd: &impl AsRawFd, size: u32) -> io::Result<()> {
+    set_buffer(fd.as_raw_fd(), (SO_RCVBUFFORCE, libc::SO_RCVBUF), size)
+}
+
+/// The bytes of the box's memory that what a socket received holds (the
+/// first value of `SO_MEMINFO`), also what is not in order yet.
+#[allow(unsafe_code)]
+pub fn receive_memory(fd: &impl AsRawFd) -> Option<u32> {
+    const SO_MEMINFO: libc::c_int = 55;
+    let mut held: u32 = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<u32>()).ok()?;
+    // SAFETY: an open socket; `held` and `len` live for the call, `len` is
+    // the size of `held`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_MEMINFO,
+            (&raw mut held).cast(),
+            &raw mut len,
+        )
+    };
+    (rc == 0).then_some(held)
 }
 
 /// The keepalive of [`KEEPALIVE`].
