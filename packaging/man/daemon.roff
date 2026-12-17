@@ -38,6 +38,9 @@ tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
 It changes the MPTCP settings of the whole box while it runs (the limits,
 three signal endpoints, \fBnet.mptcp.add_addr_timeout\fR 1 s), and a
 restart or an update of the daemon resets the connections it splits.
+Where the TCP memory of the box (\fBnet.ipv4.tcp_mem\fR) runs short, it
+resets connections whose device took nothing for 10 s, the one that holds
+the most first, and the log says so.
 .PP
 \fBsystemctl reload wanderland\fR (SIGHUP) reads the configuration files of
 every network again after they were edited by hand, and takes them as

@@ -1430,7 +1430,8 @@ half close; an error or a reset at one side resets the other (an MPTCP
 fast close on a leg). A split lives as long as its connection: half an
 hour idle before the first keepalive, a quarter of an hour of silence
 ends it (a device or server that answers but reads nothing, such as a
-paused download, keeps it). The
+paused download, keeps it, as long as the box has the memory: see *Devices
+that take nothing* below). The
 connections of the device and of the server are the namespace's TCP
 (CUBIC, buffers autotuned); every relay socket coalesces with Nagle
 (measured best). `RUST_LOG=info,wanderland::relay=debug` logs each split
@@ -1554,8 +1555,8 @@ after three seconds in a row below the queue and lowers it a step a
 second above twice the queue, not below what the probes found. Where the
 cap at its highest gain still holds the rate, the legs to that peer send
 uncapped for five minutes. The splits that begin within the same second
-share one cap. The cap only ever lowers the send buffer; the receive
-buffer keeps its 32 MiB. In an emulation (four lanes of their own limits
+share one cap. The cap only ever lowers the send buffer, never the
+receive buffer. In an emulation (four lanes of their own limits
 and a shared FIFO of 80 ms, one CUBIC connection through a split for
 20 s with a ping every 50 ms beside it):
 
@@ -1570,6 +1571,40 @@ and a shared FIFO of 80 ms, one CUBIC connection through a split for
 
 (Mbit/s from the third second on, the ping's median above an idle one;
 one run each, which differ from run to run by about 5 %.)
+
+**Devices that take nothing.** What a device does not take (a paused
+download, a computer that is gone without a word) waits in the receive
+buffer of its leg, 32 MiB as set, which the kernel doubles. The kernel
+counts the buffers of all TCP and MPTCP sockets of the box together, over
+every network namespace, against the three marks of `net.ipv4.tcp_mem`: by
+default about 4.7, 6.2 and 9.4 % of the RAM (97, 130 and 195 MB of 2 GB).
+Beyond the second mark it clamps the windows of all of them to a few
+segments until they hold less than the first; beyond the third it refuses
+every socket to send, while MPTCP goes on receiving. Four full legs are
+beyond the third mark on a box with 2 GB, and then no leg sends any more, no
+hello is answered, no new split begins and no half close gets through, until
+the TCP towards those devices gives up after about a quarter of an hour. So:
+
+* A leg with 1 MiB or more waiting for its device gets a share of the
+  memory as its receive buffer: half of what is left below half of the
+  first mark, in powers of two, at least 128 KiB and at most its full
+  buffer (as set, which the kernel doubles). The workers look ten times a
+  second while bytes move, else once. On a box with plenty of memory that is
+  the full buffer. Once nothing waits the leg has its full buffer again.
+* Every other leg keeps its full buffer, however little is left: an MPTCP
+  connection that holds more than its buffer out of order takes nothing
+  more, also not the piece it waits for, and would stand for good.
+* Beyond the second mark, until less than the first is held, each splice
+  worker resets one split a second that moved nothing for 10 s, the one
+  whose leg holds the most first. The log says so each time it begins
+  (`Lane relay: the TCP memory of this box is short (…)`).
+
+A leg is read only while its pipe is empty: on Linux 6.12 every look into a
+leg whose buffer is full takes one more packet in and wakes the worker
+again, which kept the workers busy and filled the leg past its buffer. Each
+box looks after its own memory, whatever version the other one runs: what a
+download leaves waits on the box at the device, what an upload leaves on the
+box at the server.
 
 **When a peer is ready.** A tunnel relays only where both ends send the
 relay bit for it (see [WireGuard lanes](#wireguard-lanes)), also where
@@ -1661,7 +1696,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY` | unset or `1`: on where the box can; `0`: off, nothing of it is made |
 | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `bbr` where the kernel has it, else `cubic`) |
 | `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 4 MiB; keep it a quarter of the other end's receive buffer or less) |
-| `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 32 MiB) |
+| `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 32 MiB; less for a leg whose device takes nothing, where the box's TCP memory is little) |
 | `WANDERLAN_LANE_RELAY_NODELAY` | which relay sockets send at once instead of with Nagle: `none` (default), `msk` (the legs), `lan` (the device's and the server's connections), `all` |
 | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer as many as its splits began within a second at most over the last 10 minutes, 2 to 8; 4 at the start) |
