@@ -108,6 +108,7 @@
 mod cap;
 mod intercept;
 pub mod leg;
+mod memory;
 mod pm_events;
 mod setup;
 mod sock;
