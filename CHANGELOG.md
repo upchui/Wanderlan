@@ -2,6 +2,25 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.27] - 2026-12-17
+
+- Devices that stop taking data (a paused download, a computer that is gone
+  without a word) no longer stall the lane relay of a box with little
+  memory: what waited for four of them was more than the kernel lets all
+  the TCP of a box with 2 GB of RAM hold, and then no connection through
+  the relay began or got any further (`lane relay: on, not ready`) until
+  the kernel gave those devices up, after about a quarter of an hour. What
+  waits for such a device now gets a share of the memory that is left; every
+  other connection keeps its full buffer.
+- Where the TCP memory of the box runs short all the same, the relay resets
+  connections that moved nothing for 10 seconds, the one that holds the most
+  first, until enough is free: a download paused just then breaks off. The
+  log says so (`the TCP memory of this box is short`).
+- On Linux 6.12 (Debian 13) a device that takes nothing no longer keeps the
+  lane relay's splice workers busy (one core each, up to eight).
+- Each box protects its own memory: for downloads the box at the devices
+  needs the update, for uploads the one at the server.
+
 ## [1.3.26] - 2026-12-15
 
 - What a server took back stays taken back when another server changed

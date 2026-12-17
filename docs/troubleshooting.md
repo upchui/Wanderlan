@@ -484,6 +484,21 @@ devices' TCP connections through it:
   is down), `the peer refused the last splits: none for a while` (three
   in a row: 30 s unsplit), `the tunnel's programs are not in place yet`.
 
+A connection that breaks off while its device takes nothing (a paused
+download) may have been reset because the box's TCP memory ran short: then
+the log has `Lane relay: the TCP memory of this box is short (…)`. `grep
+^TCP: /proc/net/sockstat` shows what all TCP of the box holds (`mem`, in pages),
+`sysctl net.ipv4.tcp_mem` the kernel's three marks in the same pages (by
+default by the RAM): beyond the second the relay resets connections that
+stand still, beyond the third no TCP of the box sends any more. Where it
+comes back, more RAM or higher marks help, or a smaller
+`WANDERLAN_LANE_RELAY_RCVBUF` (with `WANDERLAN_LANE_RELAY_SNDBUF` of the
+other end at a quarter of it or less). Before 1.3.27 the relay itself could
+fill that memory on a box with little RAM: `on, not ready (no leg to the
+peer: no answer to the hello within 5 s)` for about a quarter of an hour,
+with a `mem` beyond the third mark at one end. See *Devices that take
+nothing* in [The lane relay](how-it-works.md#the-lane-relay).
+
 A device's connection that is reset right after it opened went to a
 closed port, or to a host that did not answer within 10 s: the relay
 answers the SYN at once and resets the connection once the other box

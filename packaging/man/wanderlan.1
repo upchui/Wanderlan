@@ -1526,6 +1526,9 @@ tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
 It changes the MPTCP settings of the whole box while it runs (the limits,
 three signal endpoints, \fBnet.mptcp.add_addr_timeout\fR 1 s), and a
 restart or an update of the daemon resets the connections it splits.
+Where the TCP memory of the box (\fBnet.ipv4.tcp_mem\fR) runs short, it
+resets connections whose device took nothing for 10 s, the one that holds
+the most first, and the log says so.
 .PP
 \fBsystemctl reload wanderland\fR (SIGHUP) reads the configuration files of
 every network again after they were edited by hand, and takes them as
@@ -1615,6 +1618,8 @@ The congestion control of the lane relay's connections between the boxes
 .B WANDERLAN_LANE_RELAY_SNDBUF\fR, \fBWANDERLAN_LANE_RELAY_RCVBUF
 Their send and receive buffers in bytes (default 4 MiB and 32 MiB; keep
 the send buffer a quarter of the other end's receive buffer or less).
+A connection whose device takes nothing gets a smaller receive buffer where
+the box's TCP memory (\fBnet.ipv4.tcp_mem\fR) is little.
 .TP
 .B WANDERLAN_LANE_RELAY_NODELAY
 Which relay sockets send at once instead of with Nagle: \fBnone\fR (the
