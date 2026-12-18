@@ -517,10 +517,10 @@ On the box itself:
   their round trip, window and retransmissions.
 * `ip mptcp endpoint show` (the three signal endpoints at the inner
   address, ports 51825 to 51827), `ip mptcp limits show` (6 subflows, 3
-  accepted announcements at least), `sysctl net.mptcp.add_addr_timeout`
-  (1 while the relay runs), `ip rule show` (priorities 1090 to 1097,
-  `proto 88`, `iif lo` unless `rp_filter` is strict) and `ip route show
-  table all proto 88` (the lane tables).
+  accepted announcements at least), `sysctl net.mptcp.add_addr_timeout
+  net.mptcp.blackhole_timeout` (1 and 0 while the relay runs), `ip rule
+  show` (priorities 1090 to 1097, `proto 88`, `iif lo` unless `rp_filter`
+  is strict) and `ip route show table all proto 88` (the lane tables).
 * `nstat -az 'MPTcp*'`, the kernel's MPTCP counters: `MPTcpExtMPJoinSynRx`
   and `MPTcpExtMPJoinAckRx` count the joins of the lanes that came in,
   `MPTcpExtAddAddrDrop` the announcements dropped (a lane's subflow comes
@@ -530,7 +530,14 @@ On the box itself:
   window (kernels before 7.4; a leg then crawls for seconds: keep
   `WANDERLAN_LANE_RELAY_SNDBUF` a quarter of the other end's receive
   buffer or less), `MPTcpExtMPFastcloseTx` and `MPTcpExtMPFastcloseRx`
-  the legs reset (a split that failed, a restart).
+  the legs reset (a split that failed, a restart), `MPTcpExtBlackhole`
+  the times the kernel took a path for one that drops MPTCP and
+  `MPTcpExtMPCapableSYNTXDisabled` the connections it then dialed as
+  plain TCP. Before 1.3.28 a peer away for a few seconds could do that:
+  `degraded: lane 2 has no subflow, …` for up to an hour, with that
+  counter rising at each new leg; `sysctl -w
+  net.mptcp.blackhole_timeout=3600` (writing it, with any value, ends
+  it) or the update helps.
 
 `wanderlan support` collects all of it.
 

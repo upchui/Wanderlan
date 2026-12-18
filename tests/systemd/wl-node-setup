@@ -12,11 +12,13 @@ ip addr flush dev "$dev"
 ip link set "$dev" down
 ip link set "$dev" name trunk0
 ip link set trunk0 up
-# The MPTCP path manager's limits and resend time of announcements at boot
-# (the lane relay raises the one and lowers the other while it runs, and
-# puts them back): wl-state shows what differs. Empty lines where the
-# kernel has no MPTCP.
+# The MPTCP path manager's limits, its resend time of announcements and the
+# time MPTCP stays off after a blackhole at boot (the lane relay raises the
+# first and lowers the others while it runs, and puts them back): wl-state
+# shows what differs. Empty lines where the kernel has no MPTCP (or, the
+# last, no blackhole detection).
 {
   ip mptcp limits show 2>/dev/null || echo
   cat /proc/sys/net/mptcp/add_addr_timeout 2>/dev/null || echo
+  cat /proc/sys/net/mptcp/blackhole_timeout 2>/dev/null || echo
 } > /run/wl-boot-mptcp

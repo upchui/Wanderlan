@@ -36,7 +36,9 @@ later, MPTCP on with the kernel's path manager (\fBwanderlan kernel\fR
 says), IPv4 TCP only, and only the first network by name with encrypted
 tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
 It changes the MPTCP settings of the whole box while it runs (the limits,
-three signal endpoints, \fBnet.mptcp.add_addr_timeout\fR 1 s), and a
+three signal endpoints, \fBnet.mptcp.add_addr_timeout\fR 1 s,
+\fBnet.mptcp.blackhole_timeout\fR 0: a peer away for a few seconds no
+longer turns MPTCP off for an hour), and a
 restart or an update of the daemon resets the connections it splits.
 Where the TCP memory of the box (\fBnet.ipv4.tcp_mem\fR) runs short, it
 resets connections whose device took nothing for 10 s, the one that holds

@@ -67,8 +67,11 @@
 //! - A leg that lacks a lane [`SETTLE`] after its hello lacks it for
 //!   longer: the lane client's kernel dropped an announcement of the
 //!   peer's (`MPTcpExtAddAddrDrop`) and the announcer's resends (every
-//!   [`super::setup::ADD_ADDR_TIMEOUT`] s where the relay runs, at most
-//!   three) did not come through either; or a lane's subflow ended. The
+//!   second where the relay runs, [`MptcpSysctl::AddAddrTimeout`], at
+//!   most three) did not come through either; or a lane's subflow ended;
+//!   or it is no MPTCP connection at all (its first SYNs got no answer,
+//!   the kernel sent the next one without `MP_CAPABLE`:
+//!   [`MptcpSysctl::BlackholeTimeout`]). The
 //!   pool keeps such legs as fallbacks where it has room ([`plan`]): the legs with
 //!   every lane leave room for those with the most lanes (none twice, none
 //!   on a lane the tunnel does not have); the others are closed (a fast
@@ -92,6 +95,9 @@
 //!   them).
 //! - Nothing listens or dials before the guards are in place
 //!   ([`super::setup`]).
+//!
+//! [`MptcpSysctl::AddAddrTimeout`]: wanderlan_core::sys::mptcp_sysctl::MptcpSysctl::AddAddrTimeout
+//! [`MptcpSysctl::BlackholeTimeout`]: wanderlan_core::sys::mptcp_sysctl::MptcpSysctl::BlackholeTimeout
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

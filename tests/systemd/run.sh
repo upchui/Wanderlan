@@ -159,8 +159,8 @@ relay_kernel() {
 # relay_ready <box> <peer>: its lane relay splits toward the peer now.
 relay_ready() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] | select(.name == $p) | .relay.ready == true' >/dev/null; }
 # relay_left <box>: what of the lane relay is on the box (wl-state: its
-# rules, routes, MPTCP endpoints, limits and resend time other than at boot,
-# its record, its veths, its pins).
+# rules, routes, MPTCP endpoints, limits, resend time and blackhole_timeout
+# other than at boot, its record, its veths, its pins).
 relay_left() { x "$1" wl-state | grep -E '^(relay |link wlr|pin relay|file /var/lib/wanderlan/relay)'; }
 # lanes_four <box> <peer>: its tunnel to the peer has four WireGuard lanes.
 lanes_four() {
@@ -360,6 +360,8 @@ if [ "$RELAY" = 1 ]; then
     'relay mptcp endpoint' "$relay_out"
   check "alpha: its rules by port (proto 88) and its record" \
     eval 'grep -q "^relay rule -4 " <<<"$relay_out" && grep -q "^file /var/lib/wanderlan/relay.json$" <<<"$relay_out"'
+  check "alpha: the kernel's detection of MPTCP blackholes is off (the unit lets it write blackhole_timeout)" \
+    eval 'grep -q "^relay mptcp blackhole_timeout 0 " <<<"$relay_out"'
   wait_for 30 "VLAN 20: the clients reach each other with the relay on" ping_ok
 else
   echo "  info  the kernel is below the lane relay's gates: skipped"
@@ -417,7 +419,7 @@ check "no nftables table is left" x alpha "! nft list table bridge wanderlan 2>/
 wait_for 30 "the state directory exists and is empty" \
   x alpha "[ -d /var/lib/wanderlan ] && [ -z \"\$(ls -A /var/lib/wanderlan)\" ]"
 if [ "$RELAY" = 1 ]; then
-  expect_none "alpha: nothing of the lane relay is left (rules, routes, endpoints, limits, resend time, veths, pins)" \
+  expect_none "alpha: nothing of the lane relay is left (rules, routes, endpoints, limits, resend time, blackhole_timeout, veths, pins)" \
     relay_left alpha
 fi
 check "the configuration files are the package templates" \

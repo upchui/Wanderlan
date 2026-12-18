@@ -1496,7 +1496,21 @@ that accepts a leg at once. While the relay runs, the path manager sends an
 announcement again after 1 s (`net.mptcp.add_addr_timeout`, 120 s by
 default): a kernel drops an announcement that comes while it still
 handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came
-two minutes late.
+two minutes late. And while it runs, the kernel's detection of MPTCP
+blackholes is off (`net.mptcp.blackhole_timeout` at 0, 3600 s by
+default; Linux 6.12 on): where the SYNs of an MPTCP connection with
+`MP_CAPABLE` go unanswered three times and the next one, without it, is
+answered (about 3 s later, as a SYN goes again every second at first),
+the kernel takes the path for one that drops MPTCP and opens every MPTCP
+connection the box dials as plain TCP for an hour, twice as long when it
+happens again right after. A peer away for two or three seconds (its
+daemon restarts, its line drops out) when the pool dials is enough: on a
+real Debian 13 box every leg it dialed for up to an hour after had lane 1
+only (`degraded: lane 2 has no subflow, …`). The legs run inside
+WireGuard, where nothing on the path sees their options, and a leg of
+plain TCP is of no use to the relay; without the detection the leg that
+met the peer away still goes on as plain TCP by itself, the pool replaces
+it, and the next one is MPTCP again.
 
 **The legs' cap.** The legs pass by the tunnel's pacer, and a leg's
 congestion control fills the queue at the narrowest point of the path
@@ -1735,14 +1749,18 @@ neither end have one lane.
 the MPTCP path manager's three signal endpoints, which it announces on
 every MPTCP connection of the box, those of other programs too; its
 limits, raised to 6 subflows and 3 accepted announcements per connection
-(never lowered); `net.mptcp.add_addr_timeout` at 1 s; the rules and
+(never lowered); `net.mptcp.add_addr_timeout` at 1 s;
+`net.mptcp.blackhole_timeout` at 0 (the detection of MPTCP blackholes
+off, for the box's other programs too: one that dials MPTCP over a path
+that really drops it waits about 3 s for each connection, which then
+goes on as plain TCP); the rules and
 routes above; the relay's chains in `ip wanderlan`; its veths and
 namespace, and its maps pinned below `/sys/fs/bpf/wanderlan/relay`;
 `relay.json` (what it added to the path manager, for the cleanup) and
 `relay-destinations.json` (the MACs its splits went to, kept a day) in
 `/var/lib/wanderlan`. Once no network has tunnels with lanes and no leg
 is left (a reset, the last tunnel gone), all of it goes, the limits and
-the resend time back; the stop removes it all, and `wanderland
+the two settings back; the stop removes it all, and `wanderland
 --cleanup` what a killed run left. The relay's pipes count for root's
 pipe pages, its descriptors (up to 6 per split, 2 while it idles) for
 the daemon's limit, which it raises up to the unit's 524288; within 256
