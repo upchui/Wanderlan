@@ -42,7 +42,11 @@
 //! it is still such a frame: as it is). Without the detour such a frame
 //! stays as it is, as before.
 //!
-//! The split, from the last part to the first: the header is made that of
+//! The split, from the last part to the first (as many as the packet needs,
+//! up to the largest IPv4 packet: a frame larger than its interface comes
+//! from a LAN of jumbo frames, or from where something before the box put
+//! the fragments of a datagram together again, as the firewall of a
+//! hypervisor does): the header is made that of
 //! the part, a copy of the frame goes to the egress of the same interface
 //! (`bpf_clone_redirect`), where the whole program runs again and this
 //! block (before it only the split horizon and the drops of the breakouts,
@@ -150,6 +154,11 @@ const HDR: i16 = -24;
 /// The 2 bytes [`probe`] reads back.
 const PROBE: i16 = -32;
 const IP: i32 = 20;
+/// The largest IPv4 packet (its length field): what the split takes. A
+/// frame larger than its interface reaches it from a LAN of jumbo frames,
+/// or where something before the box put the fragments of a datagram
+/// together again (the firewall of a hypervisor), as one frame.
+const IP_MAX: i32 = 65535;
 /// The IPv6 header, the minimum MTU, and what a Packet Too Big quotes of
 /// the packet (the answer fills the minimum MTU).
 const IP6: i32 = 40;
@@ -238,6 +247,7 @@ fn store(a: &mut Asm, to: i32, from: i16, len: i32, failed: Label) {
 /// counted where `count`), goes to `partial` (its checksum is still to be
 /// computed), or stays as it is (`ok`).
 fn ipv6(a: &mut Asm, l: i32, count: bool, partial: Label, ok: Label, drop: Label) {
+    // (`l`: the largest packet sent on, and the MTU the answer gives.)
     let answer = a.label();
     // Not to multicast, not from multicast or nobody.
     load_bytes(a, 0, ETH, S6_ETH_IN, ok);
@@ -426,6 +436,7 @@ fn store_header(a: &mut Asm, failed: Label) {
 pub(super) fn emit(
     a: &mut Asm,
     limit: u16,
+    whole: bool,
     count: bool,
     detour: Option<Detour>,
     ok: Label,
@@ -434,19 +445,34 @@ pub(super) fn emit(
     let l = i32::from(limit.max(MIN_LIMIT));
     // The payload of every part but the last: a multiple of 8.
     let chunk = (l - IP) & !7;
-    // At most what fits the tunnel interface (1500 bytes).
-    let parts = (1500 - IP + chunk - 1) / chunk;
-    let whole = a.label();
-    let copy = a.label();
+    // Up to the largest IPv4 packet (see [`IP_MAX`]).
+    let parts = (IP_MAX - IP + chunk - 1) / chunk;
+    let packet = a.label();
     let trailer = a.label();
     let split = a.label();
     let v6 = a.label();
-    // IPv6 is answered only where the limit is not below its minimum.
-    let with_v6 = l >= IPV6_MIN_MTU;
+    // Split between the boxes (`whole`): a frame of up to a full one goes
+    // on whole, marked so (see [`emit_whole`]); only a larger one is split
+    // or answered here. IPv6 is answered only where the limit (the size
+    // the answer gives) is not below its minimum.
+    let (answer6, with_v6) = if whole {
+        (FULL, true)
+    } else {
+        (l, l >= IPV6_MIN_MTU)
+    };
+    let in_parts = if whole { a.label() } else { ok };
+    // A GSO packet that is not split here (split between the boxes:
+    // marked, not counted: its segments are cut and fragmented as the
+    // kernel finds them).
+    let mark = if whole { a.label() } else { ok };
     // A frame whose checksum is still to be computed: through the detour,
     // else as it is; and so a GSO packet of UDP with segments too large.
     let partial = if detour.is_some() { a.label() } else { ok };
-    let gso = if detour.is_some() { a.label() } else { ok };
+    let gso = if detour.is_some() || whole {
+        a.label()
+    } else {
+        ok
+    };
 
     // A frame that fits goes on at once, and so does a GSO packet (cut
     // into segments later; by its size: the count of segments of one from
@@ -459,11 +485,15 @@ pub(super) fn emit(
     if with_v6 {
         a.jmpi(JEQ, R2, i32::from(0x86ddu16.to_be()), v6);
     }
-    a.jmpi(JNE, R2, i32::from(0x0800u16.to_be()), ok);
+    // Neither IPv4 nor IPv6 (also a frame with its VLAN tag in it), and
+    // IPv4 with options: as it is (split between the boxes: whole, where
+    // it is not larger than a full frame with a tag).
+    let other = if whole { a.label() } else { ok };
+    a.jmpi(JNE, R2, i32::from(0x0800u16.to_be()), other);
     // The IP header onto the stack.
     load_bytes(a, ETH, IP, HDR, ok);
     a.ldx(Size::B, R2, R10, HDR);
-    a.jmpi(JNE, R2, 0x45, ok);
+    a.jmpi(JNE, R2, 0x45, other);
     // r7: the length of the packet; r8: flags and fragment offset.
     a.ldx(Size::H, R7, R10, HDR + 2);
     a.swap16(R7);
@@ -472,34 +502,46 @@ pub(super) fn emit(
     // A frame longer than its packet (r2 its end): a copy made below, or
     // one with a trailer. A copy is a fragment whose header says its part,
     // the end of the frame, after exactly the payload of the parts before
-    // it (k of them): that goes. One shorter (cut, a header that lies) is
-    // left as it is (the stack drops it).
+    // it (k of them, 1 to parts − 1: a multiple of the chunk): that goes.
+    // One shorter (cut, a header that lies) is left as it is (the stack
+    // drops it).
     a.mov(R2, R7);
     a.alui(ADD, R2, ETH);
     a.ldx(Size::W, R3, R6, SKB_LEN);
     a.jmp(JGT, R2, R3, ok);
-    a.jmp(JEQ, R2, R3, whole);
-    // (Only where there are copies: the verifier takes no code that is
-    // never reached.)
-    if parts > 1 {
-        a.mov(R4, R8);
-        a.alui(AND, R4, 0x1fff);
-        a.jmpi(JEQ, R4, 0, trailer);
-        a.mov(R4, R3);
-        a.alu(SUB, R4, R2);
-        for k in 1..parts {
-            a.jmpi(JEQ, R4, k * chunk, copy);
-        }
-        a.ja(trailer);
-        a.bind(copy);
-        a.alu(SUB, R2, R3);
+    a.jmp(JEQ, R2, R3, packet);
+    a.mov(R4, R8);
+    a.alui(AND, R4, 0x1fff);
+    a.jmpi(JEQ, R4, 0, trailer);
+    a.mov(R4, R3);
+    a.alu(SUB, R4, R2);
+    a.jmpi(JGT, R4, (parts - 1) * chunk, trailer);
+    a.mov(R5, R4);
+    a.alui(MOD, R5, chunk);
+    a.jmpi(JNE, R5, 0, trailer);
+    // The kernel takes out at most 0xfff bytes at a time
+    // (`bpf_skb_adjust_room`): r7 what is still to go.
+    a.mov(R7, R4);
+    let last = a.label();
+    for _ in 0..(IP_MAX - 1) / ROOM_STEP {
+        a.jmpi(JLE, R7, ROOM_STEP, last);
         a.mov(R1, R6);
+        a.movi(R2, -ROOM_STEP);
         a.movi(R3, 0);
         a.movi(R4, 0);
         a.call(SKB_ADJUST_ROOM);
         a.jmpi(JNE, R0, 0, drop);
-        a.ja(ok);
+        a.alui(ADD, R7, -ROOM_STEP);
     }
+    a.bind(last);
+    a.movi(R2, 0);
+    a.alu(SUB, R2, R7);
+    a.mov(R1, R6);
+    a.movi(R3, 0);
+    a.movi(R4, 0);
+    a.call(SKB_ADJUST_ROOM);
+    a.jmpi(JNE, R0, 0, drop);
+    a.ja(ok);
     // Anything else after the packet (padding, the FCS a card left, also
     // behind a fragment) is cut, before anything else is done to the frame
     // (see the module doc); then it is a packet as any other.
@@ -508,8 +550,13 @@ pub(super) fn emit(
     a.movi(R3, 0);
     a.call(SKB_CHANGE_TAIL);
     a.jmpi(JNE, R0, 0, ok);
-    a.bind(whole);
+    a.bind(packet);
     a.jmpi(JLE, R7, l, ok);
+    // Split between the boxes: a packet of up to a full frame whole (a copy
+    // made below, trimmed above, never gets here).
+    if whole {
+        a.jmpi(JLE, R7, FULL, in_parts);
+    }
     a.mov(R2, R8);
     a.alui(AND, R2, 0x1fff);
     a.jmpi(JNE, R2, 0, split);
@@ -526,9 +573,6 @@ pub(super) fn emit(
     // cut the end of a frame that lost bytes before (its transport header
     // stays behind).
     a.bind(split);
-    a.mov(R2, R7);
-    a.alui(ADD, R2, -IP);
-    a.jmpi(JGT, R2, parts * chunk, ok);
     // Its checksum still to be computed (told by the header checksum, which
     // every part gets anew below): not split here (see the module doc).
     probe(a, ETH + 10, HDR + 10, PROBE, partial, ok, drop);
@@ -558,13 +602,21 @@ pub(super) fn emit(
     a.bind(id);
     a.stx(Size::H, R10, HDR + 4, R2);
     a.bind(keep_id);
+    // r7 from here: whether a part left already (the last one leaves
+    // first). Each part reads the frame as it is now (the length of the
+    // packet before it is cut, then the end of the part before): the
+    // verifier then meets the same few states at the start of each part,
+    // where with the packet's length in a register it would follow one way
+    // per part through all of them (instructions processed by the square
+    // of the parts).
+    a.movi(R7, 0);
     for k in (1..parts).rev() {
         let skip = a.label();
         let size = a.label();
         let more = a.label();
         // r3: the payload from this part on.
-        a.mov(R3, R7);
-        a.alui(ADD, R3, -IP);
+        a.ldx(Size::W, R3, R6, SKB_LEN);
+        a.alui(ADD, R3, -(ETH + IP));
         a.jmpi(JLE, R3, k * chunk, skip);
         a.alui(ADD, R3, -(k * chunk));
         a.mov(R2, R3);
@@ -576,10 +628,12 @@ pub(super) fn emit(
         a.stx(Size::H, R10, HDR + 2, R2);
         // MF but on the last part, which keeps the packet's own.
         a.movi(R4, 0x2000);
+        a.jmpi(JNE, R7, 0, more);
         a.jmpi(JGT, R3, chunk, more);
         a.mov(R4, R8);
         a.alui(AND, R4, 0x2000);
         a.bind(more);
+        a.movi(R7, 1);
         a.mov(R2, R8);
         a.alui(AND, R2, 0x1fff);
         a.alui(ADD, R2, k * chunk / 8);
@@ -613,44 +667,112 @@ pub(super) fn emit(
 
     if with_v6 {
         a.bind(v6);
-        ipv6(a, l, count, partial, ok, drop);
+        if whole {
+            // Up to a full frame (with a tag, or a trailer) whole.
+            a.ldx(Size::W, R2, R6, SKB_LEN);
+            a.jmpi(JLE, R2, ETH + 4 + FULL, in_parts);
+        }
+        ipv6(a, answer6, count, partial, ok, drop);
     }
 
-    if let Some(d) = detour {
+    if whole {
+        a.bind(other);
+        a.ldx(Size::W, R2, R6, SKB_LEN);
+        a.jmpi(JLE, R2, ETH + 4 + FULL, in_parts);
+        a.ja(ok);
+    }
+
+    if detour.is_some() || whole {
         // A GSO packet of UDP whose segments (without IP options or
         // extension headers) are larger than the limit: through the detour,
-        // which cuts it. Any other as it is.
+        // which cuts it (split between the boxes: whole, where its segments
+        // are not larger than a full frame; the kernel cuts it and
+        // fragments the tunnel packets). Without the detour as it is. Any
+        // other GSO packet as it is (split between the boxes: whole; TCP is
+        // clamped, its segments fit).
         a.bind(gso);
         let gso4 = a.label();
+        let large = if detour.is_some() { partial } else { ok };
+        // Segments larger than the limit: r2 the size of one.
+        let big = a.label();
         a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
         a.jmpi(JEQ, R2, i32::from(0x0800u16.to_be()), gso4);
         if with_v6 {
-            a.jmpi(JNE, R2, i32::from(0x86ddu16.to_be()), ok);
+            a.jmpi(JNE, R2, i32::from(0x86ddu16.to_be()), mark);
             load_bytes(a, ETH, 8, S6_HDR, ok);
             a.ldx(Size::B, R2, R10, S6_HDR);
             a.alui(RSH, R2, 4);
-            a.jmpi(JNE, R2, 6, ok);
+            a.jmpi(JNE, R2, 6, mark);
             a.ldx(Size::B, R2, R10, S6_HDR + 6);
-            a.jmpi(JNE, R2, 17, ok);
+            a.jmpi(JNE, R2, 17, mark);
             a.ldx(Size::W, R2, R6, SKB_GSO_SIZE);
             a.alui(ADD, R2, IP6 + 8);
-            a.jmpi(JGT, R2, l, partial);
+            a.jmpi(JGT, R2, l, big);
+            a.ja(ok);
+        } else {
+            a.ja(mark);
         }
-        a.ja(ok);
+        // (IPv4 UDP: of a socket with `UDP_SEGMENT`, UDP GRO, and the
+        // fragments of a datagram in one GSO packet, the legacy UFO of a
+        // tap or virtio: each segment carries at most the size more than
+        // the header, the first fragment its UDP header in it.)
         a.bind(gso4);
         load_bytes(a, ETH, IP, HDR, ok);
         a.ldx(Size::B, R2, R10, HDR);
-        a.jmpi(JNE, R2, 0x45, ok);
+        a.jmpi(JNE, R2, 0x45, mark);
         a.ldx(Size::B, R2, R10, HDR + 9);
-        a.jmpi(JNE, R2, 17, ok);
+        a.jmpi(JNE, R2, 17, mark);
         a.ldx(Size::W, R2, R6, SKB_GSO_SIZE);
         a.alui(ADD, R2, IP + 8);
-        a.jmpi(JGT, R2, l, partial);
+        a.jmpi(JGT, R2, l, big);
         a.ja(ok);
+        a.bind(big);
+        if whole {
+            a.jmpi(JLE, R2, FULL, in_parts);
+        }
+        a.ja(large);
+    }
 
+    if whole {
+        a.bind(in_parts);
+        emit_whole(a, count, ok);
+        a.bind(mark);
+        emit_whole(a, false, ok);
+    }
+
+    if let Some(d) = detour {
         a.bind(partial);
         super::detour::emit_send(a, d, count, ok);
     }
+}
+
+/// A full frame: the largest IP packet a frame of an interface of 1500
+/// bytes carries.
+const FULL: i32 = 1500;
+
+/// The most `bpf_skb_adjust_room` takes out of a frame at a time (it takes
+/// no more than 0xfff bytes).
+const ROOM_STEP: i32 = 4088;
+
+/// A frame larger than the limit that goes whole to a peer that takes its
+/// tunnel packets in parts (`whole` of [`emit`]): the kernel fragments its
+/// VXLAN packet between the inner addresses of the two boxes, inside
+/// WireGuard (the route to the peer has the MTU of the path through
+/// WireGuard), and the peer puts it together before VXLAN; the frame
+/// arrives as it left. It is marked `PACKET_HOST` first: the VXLAN driver
+/// answers a frame of a bridge larger than its route (IPv4 with DF, every
+/// IPv6) with an ICMP error as from the path and drops it
+/// (`skb_tunnel_check_pmtu`), but not a frame for this host; the mark goes
+/// with the encapsulation (`skb_scrub_packet`). Counted as split; on to
+/// `ok`.
+fn emit_whole(a: &mut Asm, count: bool, ok: Label) {
+    if count {
+        super::hookgen::count(a, Count::Split);
+    }
+    a.mov(R1, R6);
+    a.movi(R2, PACKET_HOST);
+    a.call(SKB_CHANGE_TYPE);
+    a.ja(ok);
 }
 
 /// The program of an older version (a filter of its own, `TC_ACT_OK` at
@@ -661,7 +783,7 @@ pub(super) fn legacy_program(limit: u16) -> Vec<Insn> {
     let ok = a.label();
     let drop = a.label();
     a.mov(R6, R1);
-    emit(&mut a, limit, false, None, ok, drop);
+    emit(&mut a, limit, false, false, None, ok, drop);
     // Parts left already: the rest with the wrong header is worth nothing.
     a.bind(drop);
     a.movi(R0, TC_ACT_SHOT);
@@ -715,6 +837,15 @@ mod tests {
         }
     }
 
+    /// The program of a tunnel whose frames go whole to a peer that
+    /// reassembles their tunnel packets.
+    fn whole_spec(limit: u16) -> HookSpec {
+        HookSpec {
+            whole: true,
+            ..spec(limit)
+        }
+    }
+
     #[test]
     fn the_program_is_whole() {
         for limit in [MIN_LIMIT, 1346, 1446] {
@@ -726,7 +857,21 @@ mod tests {
                 "the same block, other ends ({limit})"
             );
             let insns = program;
-            assert!(insns.len() < 500, "{} instructions", insns.len());
+            // The parts up to the largest IPv4 packet, unrolled: under 60
+            // instructions each (152 at the smallest limit, 49 at 1386).
+            let parts =
+                (IP_MAX - IP + ((i32::from(limit) - IP) & !7) - 1) / ((i32::from(limit) - IP) & !7);
+            let most = 1000 + 60 * usize::try_from(parts).unwrap_or(0);
+            assert!(
+                insns.len() < most,
+                "{} instructions at limit {limit} ({parts} parts)",
+                insns.len()
+            );
+            // Split between the boxes: a few more (the mark; below the
+            // minimum of IPv6 its answer too).
+            let whole = hookgen::program(&whole_spec(limit));
+            let more = whole.len().saturating_sub(insns.len());
+            assert!((1..400).contains(&more), "{more} more at limit {limit}");
             // IPv6 is answered only where the limit is not below its minimum.
             let v6 = insns
                 .iter()
@@ -801,6 +946,16 @@ mod tests {
                     libc::SO_RCVTIMEO,
                     (&raw const tv).cast(),
                     std::mem::size_of::<libc::timeval>() as u32,
+                );
+                // Room for the parts of the largest packets: each copy
+                // holds the frame up to its part (taken out of a clone).
+                let room: libc::c_int = 16 << 20;
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUFFORCE,
+                    (&raw const room).cast(),
+                    std::mem::size_of::<libc::c_int>() as u32,
                 );
                 OwnedFd::from_raw_fd(fd)
             }
@@ -993,8 +1148,17 @@ mod tests {
         #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_the_program() {
             for limit in [MIN_LIMIT, 1346, 1446] {
-                if let Err(e) = hookgen::load(&spec(limit), hookgen::Maps::default()) {
-                    panic!("limit {limit}: {e}");
+                for spec in [spec(limit), super::whole_spec(limit)] {
+                    let insns = hookgen::program(&spec);
+                    match crate::sys::bpf::load_stats(&insns, "wl_frag") {
+                        Ok((_, stats)) => {
+                            eprintln!("limit {limit}, whole {}: {stats}", spec.whole);
+                        }
+                        Err(e) => panic!("limit {limit}, whole {}: {e}", spec.whole),
+                    }
+                    if let Err(e) = hookgen::load(&spec, hookgen::Maps::default()) {
+                        panic!("limit {limit}: {e}");
+                    }
                 }
                 if let Err(e) = crate::sys::bpf::load(&legacy_program(limit), "wl_frag") {
                     panic!("limit {limit}, the program of older versions: {e}");
@@ -1221,6 +1385,29 @@ mod tests {
                 parts.iter().all(|p| p[18..20] == [0x12, 0x34]),
                 "a fragment keeps its ID"
             );
+
+            // Packets that need more than two parts (a packet put together
+            // before the box, a jumbo frame): as many as they need, every
+            // one within the limit, the last with the packet's own MF.
+            let mtu = LinkUpdate {
+                mtu: Some(9100),
+                ..LinkUpdate::default()
+            };
+            net.update_link(a, &mtu).await.unwrap();
+            for (limit, len, count) in [(1000, 4000, 5), (1000, 9000, 10), (MIN_LIMIT, 9000, 21)] {
+                net.set_hook(a, &spec(limit)).await.unwrap();
+                let fits = 14 + usize::from(limit);
+                for proto in [17, 1] {
+                    let sent = frame(len, proto, false, None);
+                    send(&tx, &sent);
+                    let parts = receive(&rx);
+                    let lengths: Vec<usize> = parts.iter().map(Vec::len).collect();
+                    assert_eq!(parts.len(), count, "{len} at {limit}: {lengths:?}");
+                    assert!(lengths.iter().all(|l| *l <= fits), "{lengths:?}");
+                    assert_eq!(reassemble(&parts), sent[34..]);
+                    one_new_id(&parts);
+                }
+            }
 
             net.del_hook(a, Direction::Egress).await.unwrap();
             assert_eq!(limit(&tc(&net, a).await), None);

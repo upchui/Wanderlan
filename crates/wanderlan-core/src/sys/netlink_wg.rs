@@ -27,7 +27,7 @@ use netlink_packet_wireguard::{
 use rtnetlink::packet_route::AddressFamily;
 use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage};
 use rtnetlink::packet_route::route::{
-    RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope,
+    RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteMetric, RouteProtocol, RouteScope,
 };
 use rtnetlink::{LinkWireguard, RouteMessageBuilder};
 use zeroize::Zeroize as _;
@@ -222,8 +222,9 @@ fn remove_message(key: &WgKey) -> WireguardPeer {
 }
 
 /// A route of wanderlan to an inner address through the device `index`:
-/// its address (main table, /32, `proto static`, out of `index`).
-fn inner_route(msg: &RouteMessage, index: u32) -> Option<Ipv4Addr> {
+/// its address (main table, /32, `proto static`, out of `index`) and its
+/// MTU (`None`: the device's).
+fn inner_route(msg: &RouteMessage, index: u32) -> Option<(Ipv4Addr, Option<u16>)> {
     let table = msg
         .attributes
         .iter()
@@ -243,8 +244,15 @@ fn inner_route(msg: &RouteMessage, index: u32) -> Option<Ipv4Addr> {
     {
         return None;
     }
+    let mtu = msg.attributes.iter().find_map(|a| match a {
+        RouteAttribute::Metrics(m) => m.iter().find_map(|m| match m {
+            RouteMetric::Mtu(v) => u16::try_from(*v).ok(),
+            _ => None,
+        }),
+        _ => None,
+    });
     msg.attributes.iter().find_map(|a| match a {
-        RouteAttribute::Destination(RouteAddress::Inet(d)) => Some(*d),
+        RouteAttribute::Destination(RouteAddress::Inet(d)) => Some((*d, mtu)),
         _ => None,
     })
 }
@@ -366,7 +374,10 @@ impl Netlink {
 
     /// The IPv4 addresses on the device `index`, and the routes of
     /// wanderlan through it.
-    async fn inner_state(&self, index: u32) -> SysResult<(BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>)> {
+    async fn inner_state(
+        &self,
+        index: u32,
+    ) -> SysResult<(BTreeSet<Ipv4Addr>, BTreeMap<Ipv4Addr, Option<u16>>)> {
         let _dump = self.dump_guard().await;
         let mut addresses = BTreeSet::new();
         let mut stream = self
@@ -387,7 +398,7 @@ impl Netlink {
             }
         }
         drop(stream);
-        let mut routes = BTreeSet::new();
+        let mut routes = BTreeMap::new();
         let mut stream = self
             .handle()
             .route()
@@ -501,6 +512,7 @@ impl Netlink {
         name: &str,
         address: Ipv4Addr,
         add: bool,
+        mtu: Option<u16>,
     ) -> SysResult<()> {
         // `scope link` as `ip route add … dev` gives it; a removal takes
         // the route of any scope.
@@ -509,12 +521,18 @@ impl Netlink {
         } else {
             RouteScope::NoWhere
         };
-        let msg = RouteMessageBuilder::<Ipv4Addr>::new()
+        let mut msg = RouteMessageBuilder::<Ipv4Addr>::new()
             .destination_prefix(address, 32)
             .output_interface(index)
             .protocol(ROUTE_PROTOCOL)
             .scope(scope)
             .build();
+        if let (true, Some(mtu)) = (add, mtu) {
+            msg.attributes
+                .push(RouteAttribute::Metrics(vec![RouteMetric::Mtu(u32::from(
+                    mtu,
+                ))]));
+        }
         if add {
             self.handle()
                 .route()
@@ -522,7 +540,10 @@ impl Netlink {
                 .replace()
                 .execute()
                 .await
-                .map_err(|e| SysError::new(format!("add route {address}/32 dev {name}"), e))
+                .map_err(|e| {
+                    let mtu = mtu.map_or_else(String::new, |m| format!(" mtu {m}"));
+                    SysError::new(format!("add route {address}/32 dev {name}{mtu}"), e)
+                })
         } else {
             match self.handle().route().del(msg).execute().await {
                 Err(e) if matches!(code(&e), Some(ENOENT | ESRCH | ENODEV)) => Ok(()),
@@ -734,7 +755,9 @@ mod tests {
                     .await
                     .unwrap();
                 net.add_inner_address(index, name, me).await.unwrap();
-                net.set_inner_route(index, name, other, true).await.unwrap();
+                net.set_inner_route(index, name, other, true, None)
+                    .await
+                    .unwrap();
 
                 let device = net.wireguard(index).await.unwrap().unwrap();
                 assert_eq!(device.public_key, Some(secret.public_key()));
@@ -747,7 +770,19 @@ mod tests {
                 assert_eq!(peer.keepalive, 25);
                 assert_eq!(peer.allowed, vec![(IpAddr::V4(other), 32)]);
                 assert!(device.addresses.contains(&me), "{:?}", device.addresses);
-                assert_eq!(device.routes, BTreeSet::from([other]));
+                assert_eq!(device.routes, BTreeMap::from([(other, None)]));
+                // With an MTU (a tunnel split between the boxes), read back;
+                // and without again.
+                net.set_inner_route(index, name, other, true, Some(1440))
+                    .await
+                    .unwrap();
+                let device = net.wireguard(index).await.unwrap().unwrap();
+                assert_eq!(device.routes, BTreeMap::from([(other, Some(1440))]));
+                net.set_inner_route(index, name, other, true, None)
+                    .await
+                    .unwrap();
+                let device = net.wireguard(index).await.unwrap().unwrap();
+                assert_eq!(device.routes, BTreeMap::from([(other, None)]));
 
                 // Without an endpoint the one there stays.
                 let again = WgPeerSet {
@@ -761,7 +796,7 @@ mod tests {
                 assert_eq!(peer.endpoint, set.endpoint);
                 assert_eq!(peer.keepalive, 0);
 
-                net.set_inner_route(index, name, other, false)
+                net.set_inner_route(index, name, other, false, None)
                     .await
                     .unwrap();
                 net.set_wg_peers(index, name, &[], &[set.public_key])

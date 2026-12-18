@@ -172,8 +172,11 @@ impl NetOps for LinuxSystem {
         name: &str,
         address: std::net::Ipv4Addr,
         add: bool,
+        mtu: Option<u16>,
     ) -> SysResult<()> {
-        self.net.set_inner_route(index, name, address, add).await
+        self.net
+            .set_inner_route(index, name, address, add, mtu)
+            .await
     }
     fn wireguard_unavailable(&self) -> Option<String> {
         self.net.wireguard_unavailable()

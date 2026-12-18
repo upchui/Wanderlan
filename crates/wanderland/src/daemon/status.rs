@@ -362,6 +362,9 @@ impl Controller {
                     .get(&port)
                     .copied()
                     .filter(|_| split_error.is_none());
+                // Split between the boxes (IPv6 answered above a full
+                // frame, whatever the limit).
+                let split_between = split_above.is_some() && desired.whole.contains(&port);
                 // (A Packet Too Big only where IPv6 may be that large.)
                 let split_count = |what, min: u16| {
                     split_above
@@ -443,10 +446,14 @@ impl Controller {
                     pmtu: probe.and_then(|p| p.pmtu),
                     mss,
                     fragments_lost: probe.and_then(|p| p.fragments_lost),
+                    split_between,
                     split_above,
                     split_error,
                     split_frames: split_count(hook::Count::Split, 0),
-                    ptb_sent: split_count(hook::Count::PacketTooBig, 1280),
+                    ptb_sent: split_count(
+                        hook::Count::PacketTooBig,
+                        if split_between { 0 } else { 1280 },
+                    ),
                     detoured: split_count(hook::Count::Detoured, 0),
                     macs,
                     rx_bps,

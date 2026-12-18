@@ -459,6 +459,7 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         out.tunnels.sort_by(|a, b| a.name.cmp(&b.name));
         out.mss.extend(part.mss);
         out.frag.extend(part.frag);
+        out.whole.extend(part.whole);
         out.split.extend(part.split);
         out.dhcp.extend(part.dhcp);
         out.learn.extend(&part.learn);
@@ -518,6 +519,7 @@ fn drop_tunnels(part: &mut Desired, names: &BTreeSet<String>) {
     part.learn.fixed.retain(|f| !vnis.contains(&f.vni));
     part.mss.retain(|m| !names.contains(&m.port));
     part.frag.retain(|name, _| !names.contains(name));
+    part.whole.retain(|name| !names.contains(name));
     for device in &mut part.wireguard {
         device.peers.retain(|p| !names.contains(&p.tunnel));
         for lane in &mut device.lanes {

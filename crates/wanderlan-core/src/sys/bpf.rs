@@ -759,6 +759,8 @@ pub(super) fn set_maps(insns: &mut [Insn], fds: &[(i32, i32)]) -> usize {
 pub(super) const SKB_LEN: i16 = 0;
 /// Whom the frame is for (`PACKET_HOST`, `PACKET_OTHERHOST` …).
 pub(super) const SKB_PKT_TYPE: i16 = 4;
+/// `skb->pkt_type` of a frame for this host (to its own MAC address).
+pub(super) const PACKET_HOST: i32 = 0;
 /// `skb->pkt_type` of broadcast and multicast frames.
 pub(super) const PACKET_BROADCAST: i32 = 1;
 pub(super) const PACKET_MULTICAST: i32 = 2;
@@ -830,6 +832,9 @@ pub(super) const SKB_VLAN_POP: i32 = 19;
 pub(super) const REDIRECT: i32 = 23;
 pub(super) const SKB_LOAD_BYTES: i32 = 26;
 pub(super) const CSUM_DIFF: i32 = 28;
+/// `bpf_skb_change_type(skb, type)`: `skb->pkt_type` (only from and to
+/// `PACKET_HOST` up to `PACKET_OTHERHOST`).
+pub(super) const SKB_CHANGE_TYPE: i32 = 32;
 pub(super) const GET_HASH_RECALC: i32 = 34;
 pub(super) const SKB_CHANGE_TAIL: i32 = 38;
 pub(super) const SET_HASH_INVALID: i32 = 41;

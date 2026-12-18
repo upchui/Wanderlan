@@ -688,6 +688,7 @@ impl FakeNet {
                 .collect(),
             learn_chain: true,
             empty_chain: false,
+            frag_chain: false,
             ip: true,
             ip6: false,
         });
@@ -1286,17 +1287,19 @@ impl NetOps for FakeNet {
         name: &str,
         address: std::net::Ipv4Addr,
         add: bool,
+        mtu: Option<u16>,
     ) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!(
-            "{} route {address} dev {name}",
-            if add { "add" } else { "del" }
+            "{} route {address} dev {name}{}",
+            if add { "add" } else { "del" },
+            mtu.map_or_else(String::new, |m| format!(" mtu {m}"))
         ));
         let Some((device, _)) = s.wireguard.get_mut(&index) else {
             return Err(err("set route", "No such device"));
         };
         if add {
-            device.routes.insert(address);
+            device.routes.insert(address, mtu);
         } else {
             device.routes.remove(&address);
         }

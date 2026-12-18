@@ -93,6 +93,11 @@ pub struct HookSpec {
     /// Split IPv4 packets larger than this many bytes (outgoing frames of a
     /// tunnel, [`super::frag`]).
     pub frag: Option<u16>,
+    /// With [`Self::frag`]: the peer takes the tunnel packets in parts, so
+    /// a frame of up to a full one goes on whole, its VXLAN packet split
+    /// between the two boxes inside WireGuard ([`super::frag`]); only a
+    /// larger one is split (IPv4) or answered (IPv6) by the program.
+    pub whole: bool,
     /// With [`Self::frag`]: a frame whose checksum the card still has to
     /// compute, or a UDP GSO packet with segments too large, goes through
     /// the daemon's detour first, which completes it ([`super::detour`]),
@@ -779,6 +784,7 @@ impl HookSpec {
             ecn: None,
             breakout: BreakoutHook::default(),
             frag: None,
+            whole: false,
             detour: None,
             storm: None,
             prio: Vec::new(),
@@ -981,6 +987,9 @@ impl HookSpec {
         }
         if let Some(limit) = self.frag {
             rest.push(format!("frag={limit}"));
+            if self.whole {
+                rest.push("whole".into());
+            }
             if self.detour.is_some() {
                 rest.push("detour".into());
             }
@@ -1252,9 +1261,15 @@ impl HookSpec {
             parts.push("tunnel packets over IPv6 too".into());
         }
         if let Some(limit) = self.frag {
-            parts.push(format!(
-                "IPv4 packets larger than {limit} bytes are split by this box"
-            ));
+            if self.whole {
+                parts.push(format!(
+                    "frames larger than {limit} bytes go whole, their tunnel packets split between the boxes (IPv4 packets larger than a full frame split by this box)"
+                ));
+            } else {
+                parts.push(format!(
+                    "IPv4 packets larger than {limit} bytes are split by this box"
+                ));
+            }
             if self.detour.is_some() {
                 parts.push(format!(
                     "those whose checksum is still to be computed and UDP GSO packets go through {} first",
@@ -1378,6 +1393,8 @@ pub struct HookName {
     pub breakout: bool,
     /// The token `frag=`.
     pub frag: Option<u16>,
+    /// The token `whole` (after `frag=`).
+    pub whole: bool,
 }
 
 /// Reads the name of a filter of ours ([`HookSpec::name`]); `None` for any
@@ -1408,6 +1425,7 @@ pub fn parse_name(name: &str) -> Option<HookName> {
         learn: false,
         breakout: false,
         frag: None,
+        whole: false,
     };
     for word in words {
         if word.starts_with("vlan=") {
@@ -1436,6 +1454,8 @@ pub fn parse_name(name: &str) -> Option<HookName> {
             out.breakout = true;
         } else if let Some(limit) = word.strip_prefix("frag=") {
             out.frag = limit.parse().ok();
+        } else if word == "whole" {
+            out.whole = true;
         }
     }
     Some(out)
@@ -1485,6 +1505,7 @@ pub fn parse_filter_name(name: &str) -> Option<HookName> {
             learn: false,
             breakout: false,
             frag: None,
+            whole: false,
         })
     })
 }
@@ -1575,6 +1596,7 @@ mod tests {
                 learn: false,
                 breakout: false,
                 frag: Some(1446),
+                whole: false,
             }
         );
         // Tokens of later versions are skipped.
@@ -1590,6 +1612,20 @@ mod tests {
             parse_name(&tunnel.name()).unwrap().mss,
             Some(Mss { v4: 1406, v6: 1386 })
         );
+        // Split between the boxes: a token of its own, after the limit.
+        let whole = HookSpec {
+            whole: true,
+            ..tunnel.clone()
+        };
+        assert!(
+            whole.name().ends_with(" frag=1446 whole"),
+            "{}",
+            whole.name()
+        );
+        assert_ne!(whole.hash(), tunnel.hash());
+        let read = parse_name(&whole.name()).unwrap();
+        assert_eq!((read.frag, read.whole), (Some(1446), true));
+        assert!(!parse_name(&tunnel.name()).unwrap().whole);
         for other in [
             "wl-vlan i1234abcd 130>30",
             "wl-frag-1446",
@@ -1612,6 +1648,7 @@ mod tests {
                 learn: false,
                 breakout: false,
                 frag: None,
+                whole: false,
             })
         );
         assert_eq!(parse_filter_name(&spec.name()), Some(parsed));

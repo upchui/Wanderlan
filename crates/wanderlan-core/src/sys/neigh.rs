@@ -530,7 +530,7 @@ mod tests {
         use std::os::fd::{AsRawFd as _, OwnedFd};
 
         use super::*;
-        use crate::sys::bpf::{Map, restricted, test_run_from};
+        use crate::sys::bpf::{Map, SKB_CHANGE_TYPE, restricted, test_run_from};
         use crate::sys::hook::{
             DHCP_KEY_SIZE, DHCP_MAP, DHCP_MAP_SIZE, DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, HookSpec,
             NEIGH_KEY_SIZE, NEIGH_MAP, NEIGH_MAP_SIZE, NEIGH_VALUE_SIZE,
@@ -586,9 +586,6 @@ mod tests {
                     .collect()
             }
         }
-
-        /// `bpf_skb_change_type`.
-        const SKB_CHANGE_TYPE: i32 = 32;
 
         /// The program of a trunk port with the PVID 30, the frame tagged
         /// first (`tag`: its TCI, in the metadata as the receive path

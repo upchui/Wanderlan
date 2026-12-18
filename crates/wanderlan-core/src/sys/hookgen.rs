@@ -230,7 +230,15 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     }
     if let Some(limit) = spec.frag {
         let next = a.label();
-        frag::emit(&mut a, limit, spec.count, spec.detour, next, drop);
+        frag::emit(
+            &mut a,
+            limit,
+            spec.whole,
+            spec.count,
+            spec.detour,
+            next,
+            drop,
+        );
         a.bind(next);
     }
     if !spec.dhcp.is_empty() {
@@ -1622,12 +1630,13 @@ mod tests {
     /// scratch in the value of its counters, [`crate::sys::pace::scr`],
     /// 182 more; since the split tells a frame whose checksum is still to
     /// be computed by the kernel's own state, [`crate::sys::frag`], 2 960
-    /// fewer.)
+    /// fewer; since the split cuts a packet into as many parts as it needs,
+    /// up to the largest IPv4 packet, [`crate::sys::frag`], 330 380 more.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0xccd8_17f8, 498, 665_659));
+        assert_eq!(relay_off_digest(), (0xc6cb_5ff0, 498, 996_039));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -2653,7 +2662,7 @@ mod tests {
         match helper {
             KTIME_GET_NS | GET_PRANDOM_U32 => 0,
             SKB_VLAN_POP | GET_HASH_RECALC | SET_HASH_INVALID | lanes::SK_RELEASE => 1,
-            MAP_LOOKUP_ELEM | MAP_DELETE_ELEM | REDIRECT | SET_HASH => 2,
+            MAP_LOOKUP_ELEM | MAP_DELETE_ELEM | REDIRECT | SET_HASH | SKB_CHANGE_TYPE => 2,
             CLONE_REDIRECT
             | SKB_VLAN_PUSH
             | SKB_CHANGE_TAIL

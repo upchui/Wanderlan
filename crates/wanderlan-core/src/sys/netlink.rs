@@ -1083,8 +1083,9 @@ impl NetOps for Netlink {
         name: &str,
         address: Ipv4Addr,
         add: bool,
+        mtu: Option<u16>,
     ) -> SysResult<()> {
-        self.wg_route(index, name, address, add).await
+        self.wg_route(index, name, address, add, mtu).await
     }
 
     fn wireguard_unavailable(&self) -> Option<String> {

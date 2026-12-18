@@ -166,6 +166,7 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
                 learn: false,
                 breakout: false,
                 frag: Some(1446),
+                whole: false,
             }),
             tcx: false,
         }]
@@ -1226,6 +1227,7 @@ fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
             learn: false,
             breakout: false,
             frag: None,
+            whole: false,
         }),
         tcx: false,
     }

@@ -423,7 +423,15 @@ per probe, so that no counter has to be kept across restarts:
 | Probe | In the clear (authenticated with the rest) | Then | Encrypted |
 |-------|--------------------------------------------|------|-----------|
 | request | `WLP4`, kind (1), sequence number (4 bytes), identity of the sender (32; the receiver finds the key by it), length (2) | nonce (24) | flags, revision (8), fingerprint (32), nonce of its run (16), control and tunnel port, public key of its WireGuard device (32), its version of wanderlan (at most 48) |
-| reply | `WLP4`, kind (2), sequence number, length | nonce (24) | flags, how large the request arrived, revision, fingerprint |
+| reply | `WLP4`, kind (2, or 6 with a second byte of flags), sequence number, length | nonce (24) | flags, how large the request arrived, revision, fingerprint, (kind 6) the second byte of flags |
+
+The first byte of a reply's flags is full (among them whether the
+responder reads the compression's table, and a tag of its run). A site
+that reads a second byte says so in the nonce of its run (bytes 1 to 4
+are `WLm1`), and only such a requester gets a reply of kind 6, one byte
+longer, with it: whether the responder puts fragments together for the
+split between the boxes. A version before reads kind 2 only and gets
+that.
 
 The tag (16 bytes) follows the encrypted part, and the zeros up to the
 size measured (path MTU probes) follow outside the encryption, so a large
@@ -721,8 +729,11 @@ sends one more probe of a full frame
 without DF. If it gets no answer, it logs `Fragmented packets to "<peer>"
 are lost on the way` and from then on splits the IPv4 packets towards that
 peer itself: a packet larger than the path MTU − 54 (1446 bytes on a path
-of 1500) leaves as two IPv4 fragments (DF cleared, as VPN gateways do), each
-of which fits the tunnel; the destination puts them together. The fragments
+of 1500) leaves as IPv4 fragments (DF cleared, as VPN gateways do), each
+of which fits the tunnel: two for a full frame, as many as it needs for a
+larger packet (one put together before the box, a jumbo frame); the
+destination puts them together. (Between two encrypted boxes of 1.3.29 on,
+the boxes do that instead, see below.) The fragments
 keep the hash of their flow, so the tunnel sends them from the source port of
 the flow's other packets (the same receive queue at the peer, no
 reordering). This runs in
@@ -759,13 +770,48 @@ parts. No BPF helper can complete it, so the box keeps a veth pair for it:
 tells such a packet by the kernel's own state of it (a checksum update
 without the pseudo header leaves it as it is and changes any other) and
 sends it out of `wlsum`, where the kernel computes the checksum (and cuts a
-GSO packet whose segments are larger than the limit into its segments);
+GSO packet whose segments are larger than the limit into its segments, also
+a datagram that comes as one GSO packet of its fragments, the legacy UFO of
+a tap or virtio);
 the program on `wlsumb` sends each back into the tunnel, where it is split
 (IPv4) or answered with a Packet Too Big (IPv6) as any other. TCP is not
 sent there: it is clamped. The daemon makes the pair at its start and puts
 it back where it went; while it is not in place such packets leave unsplit
 and are fragmented outside, as before. It goes when the daemon stops, and
 `wanderland --cleanup` removes it after every end of the service.
+
+Between two boxes that both can, an encrypted tunnel splits between the
+boxes instead: a frame larger than the limit, up to a full one, goes into the
+tunnel whole, and the kernel fragments its VXLAN packet between the two
+boxes' addresses in WireGuard, before WireGuard encrypts the parts (the
+route to the peer's address in WireGuard has the MTU of the path through
+WireGuard, 1440 on a path of 1500; a frame of the bridge is marked for this
+host on its way into VXLAN, which would otherwise answer it with an ICMP
+error as from the path and drop it). The peer's kernel puts the VXLAN
+packet together before VXLAN, and the device behind it gets the frame as it
+left: the devices reassemble nothing. Where the box split the IP packets,
+the parts of a packet whose other part was lost stayed in the reassembly of
+the device that got them, in Linux for 30 s in at most 4 MB: under overload
+with loss that memory fills within seconds, and from then on nearly every
+split packet is lost. The box that reassembles has its own limits: the parts
+of a packet wait 1 s instead of 30, in up to 1/32 of the memory (at most
+64 MiB) instead of 4 MB (`net.ipv4.ipfrag_time` and `ipfrag_high_thresh` of
+its network namespace, so for every IPv4 reassembly there, also connection
+tracking's; only widened, the values before written down in the state
+directory first and put back when no tunnel is encrypted any more, when the
+daemon stops, and by `wanderland --cleanup` after a crash). It says so in
+the answers to its peer's probes; a box of a version before, one that cannot
+set its limits (a read-only `/proc/sys`) and one with
+`WANDERLAN_TUNNEL_SPLIT=0` do not, and their peers split the IP packets as
+described above. Fragments to the box's address in WireGuard that did not
+come out of the WireGuard device are dropped before any reassembly (the
+chain `frag` of the nftables table `ip wanderlan`, before the defragmenting
+of connection tracking): one from outside could otherwise complete a tunnel
+packet that came out of WireGuard. The box itself still splits IPv4 packets
+larger than a full frame, and answers IPv6 ones with a Packet Too Big of
+1500. `wanderlan status` says `frames larger than 1386 bytes go whole, their
+tunnel packets split between the boxes` (`--json`: `split_between`); the
+frames sent so count as split.
 
 The program counts what it does there, per tunnel: `wanderlan status` shows
 `frames split 12, Packet Too Big sent 3` below the note at the tunnel (the

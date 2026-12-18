@@ -1363,7 +1363,9 @@ mod tests {
                 net.update_link(i, &up).await.unwrap();
             }
             net.add_inner_address(b, "wlrqb", ib).await.unwrap();
-            net.set_inner_route(b, "wlrqb", ia, true).await.unwrap();
+            net.set_inner_route(b, "wlrqb", ia, true, None)
+                .await
+                .unwrap();
             net.add_clsact(b).await.unwrap();
             let spec = HookSpec {
                 reseq: Some(Reseq {

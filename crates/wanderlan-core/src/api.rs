@@ -1104,6 +1104,13 @@ pub struct PeerStatus {
     /// [`crate::sys::frag`]).
     #[serde(default)]
     pub split_above: Option<u16>,
+    /// Split between the boxes: frames larger than [`Self::split_above`]
+    /// (up to a full one) go whole, their tunnel packets are fragmented
+    /// inside WireGuard and the peer puts them together (it says it can,
+    /// see [`crate::mtu::wire::MORE_REASSEMBLES`]); only IPv4 packets
+    /// larger than a full frame are split by this box.
+    #[serde(default)]
+    pub split_between: bool,
     /// Why this box cannot split them where it should.
     #[serde(default)]
     pub split_error: Option<String>,
@@ -2424,6 +2431,14 @@ impl PeerStatus {
     pub fn fragments_note(&self) -> Option<String> {
         let lost = self.fragments_lost == Some(true);
         match (self.split_above, &self.split_error) {
+            (Some(limit), _) if self.split_between => Some(format!(
+                "frames larger than {limit} bytes go whole, their tunnel packets split between the boxes (the peer puts them together); IPv4 packets larger than 1500 bytes are split by this box, IPv6 senders are told 1500 (Packet Too Big){}",
+                if lost {
+                    " (fragments are lost on the way)"
+                } else {
+                    ""
+                }
+            )),
             (Some(limit), _) => Some(format!(
                 "IPv4 packets larger than {limit} bytes are split by this box{}{}",
                 if limit >= 1280 {
@@ -2456,7 +2471,7 @@ impl PeerStatus {
         let limit = self.split_above?;
         let n = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |n| n.to_string());
         let mut out = format!("frames split {}", n(self.split_frames));
-        if limit >= 1280 {
+        if limit >= 1280 || self.split_between {
             out.push_str(&format!(", Packet Too Big sent {}", n(self.ptb_sent)));
         }
         if let Some(d) = self.detoured.filter(|d| *d > 0) {

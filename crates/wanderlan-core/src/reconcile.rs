@@ -377,11 +377,14 @@ pub enum Change {
     /// Take an inner address that is not the site's off its WireGuard
     /// device.
     DelInnerAddress { name: String, address: Ipv4Addr },
-    /// Route the inner address of a peer through the WireGuard device.
+    /// Route the inner address of a peer through the WireGuard device, with
+    /// the MTU of its path where its tunnel splits between the boxes
+    /// (replacing a route there with another MTU).
     AddInnerRoute {
         name: String,
         address: Ipv4Addr,
         peer: String,
+        mtu: Option<u16>,
     },
     /// Remove a route to an inner address through the WireGuard device.
     DelInnerRoute { name: String, address: Ipv4Addr },
@@ -610,7 +613,14 @@ impl fmt::Display for Change {
                 name,
                 address,
                 peer,
-            } => write!(f, "Routing {address} (site \"{peer}\") through {name}"),
+                mtu,
+            } => write!(
+                f,
+                "Routing {address} (site \"{peer}\") through {name}{}",
+                mtu.map_or_else(String::new, |m| format!(
+                    " with MTU {m} (its tunnel packets split between the boxes)"
+                ))
+            ),
             Self::DelInnerRoute { name, address } => {
                 write!(f, "No route to {address} through {name} any more")
             }
@@ -749,6 +759,17 @@ impl fmt::Display for Change {
                                 .collect();
                             format!("UDP {} only from {}", g.port, devs.join(", "))
                         })
+                        .chain(table.frag_guards.iter().map(|g| {
+                            let devs: Vec<&str> = std::iter::once(&g.dev)
+                                .chain(&g.lanes)
+                                .map(String::as_str)
+                                .collect();
+                            format!(
+                                "IPv4 fragments to {} only from {}",
+                                g.address,
+                                devs.join(", ")
+                            )
+                        }))
                         .collect();
                     let notrack: BTreeSet<u16> =
                         table.notrack.union(&table.notrack6).copied().collect();
@@ -1590,15 +1611,17 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
         .map(|p| (p.set.inner, p.peer_name.as_str()))
         .collect();
     for (address, peer) in &routes {
-        if !device.routes.contains(address) {
+        let mtu = spec.route_mtu.get(address).copied();
+        if device.routes.get(address) != Some(&mtu) {
             out.push(Change::AddInnerRoute {
                 name: name(),
                 address: *address,
                 peer: (*peer).to_string(),
+                mtu,
             });
         }
     }
-    for address in device.routes.iter().filter(|a| !routes.contains_key(a)) {
+    for address in device.routes.keys().filter(|a| !routes.contains_key(a)) {
         out.push(Change::DelInnerRoute {
             name: name(),
             address: *address,
@@ -2258,12 +2281,14 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             net.del_inner_address(index_of(name)?, name, *address)
                 .await?;
         }
-        Change::AddInnerRoute { name, address, .. } => {
-            net.set_inner_route(index_of(name)?, name, *address, true)
+        Change::AddInnerRoute {
+            name, address, mtu, ..
+        } => {
+            net.set_inner_route(index_of(name)?, name, *address, true, *mtu)
                 .await?;
         }
         Change::DelInnerRoute { name, address } => {
-            net.set_inner_route(index_of(name)?, name, *address, false)
+            net.set_inner_route(index_of(name)?, name, *address, false, None)
                 .await?;
         }
         Change::DeleteLink { name, .. } => net.delete_link(index_of(name)?).await?,

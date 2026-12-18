@@ -1661,6 +1661,14 @@ timestamps. Unset or \fB0\fR: the box takes them out of the SYNs that come
 to it, 12 bytes more payload in every packet (not where
 \fBnet.ipv4.tcp_syncookies\fR is 2).
 .TP
+.B WANDERLAN_TUNNEL_SPLIT
+\fB0\fR: the box no longer splits the tunnel packets of its encrypted
+tunnels between the boxes: it does not tell its peers that it reassembles
+them (and leaves the limits of its IPv4 reassembly alone), so they split
+the IP packets of frames larger than the path as before, and it splits
+those it sends the same way. Unset or \fB1\fR: on, towards the peers that
+reassemble.
+.TP
 .B WANDERLAN_COMPRESS
 \fB0\fR: the box compresses none of the VXLAN packets of its encrypted
 tunnels and no longer tells its peers that it decodes them, so they send
