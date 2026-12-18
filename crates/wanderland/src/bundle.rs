@@ -10,18 +10,29 @@
 //! (after every end of the service, a crash too) removes them in any case
 //! ([`bundle::remove`]).
 //!
+//! The daemon also looks after the loss ([`judge`]): as a receiver it finds
+//! out, per peer, where many pieces of its bundles are lost, whether more
+//! frames come without them ([`bundle::Judge`]), and tells the peer so ([`bundle::LossNote`], on the
+//! way of the messages of the table of the compression); as a sender it
+//! bundles nothing to a peer that says so ([`heard`]).
+//!
 //! Nothing of it where the bundling is off here ([`bundle::ENV`]); no
 //! devices where no rest waits ([`bundle::HOLD_ENV`]`=0`).
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
+use wanderlan_core::identity::SiteId;
 use wanderlan_core::sys::bundle;
 use wanderlan_core::sys::hook::BundleHold;
 use wanderlan_core::sys::netlink::Netlink;
 
 use crate::host::Host;
+use crate::probe::Teller;
 
 /// How often the watch looks at the devices.
 pub const CHECK_EVERY: Duration = Duration::from_secs(5);
@@ -119,5 +130,62 @@ pub async fn stop(net: &Netlink) {
     bundle::set(None);
     if let Err(e) = bundle::remove(net).await {
         warn!("The timer of the bundling: {e}");
+    }
+}
+
+/// The peers of a network whose bundles this box takes, by their inner
+/// address there.
+pub type Peers = BTreeMap<SiteId, Ipv4Addr>;
+
+/// Judges the loss of the bundles from `peers` ([`bundle::Judge`]) and
+/// tells each peer where its rests shall go on their own: at once, again
+/// every [`bundle::EASE_AGAIN`] while they shall, and when that is over.
+/// Ends with the channel.
+pub fn judge(peers: watch::Receiver<Peers>, teller: Teller) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut judges: BTreeMap<SiteId, (bundle::Judge, Option<Instant>)> = BTreeMap::new();
+        let mut tick = tokio::time::interval(bundle::JUDGE_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while peers.has_changed().is_ok() {
+            tick.tick().await;
+            let Some(maps) = bundle::made_maps() else {
+                continue;
+            };
+            let now = peers.borrow().clone();
+            judges.retain(|id, _| now.contains_key(id));
+            for (id, inner) in now {
+                let (judge, told) = judges.entry(id).or_default();
+                let alone = judge.look(maps.arrived(inner));
+                let due = match (alone, &told) {
+                    (true, Some(at)) => at.elapsed() >= bundle::EASE_AGAIN,
+                    (true, None) | (false, Some(_)) => true,
+                    (false, None) => false,
+                };
+                if due && teller.tell(id, bundle::LossNote { alone }.encode()) {
+                    if told.is_some() != alone {
+                        debug!(
+                            "The bundles from {inner}: {}",
+                            if alone {
+                                "many pieces are lost, it shall send the rests on their own"
+                            } else {
+                                "it shall bundle the rests again"
+                            }
+                        );
+                    }
+                    *told = alone.then(Instant::now);
+                }
+            }
+        }
+    })
+}
+
+/// The peer at `inner` said whether the rests to it shall go on their own.
+pub fn heard(inner: Ipv4Addr, note: bundle::LossNote) {
+    let Some(maps) = bundle::made_maps() else {
+        return;
+    };
+    let keep = note.alone.then_some(bundle::EASE_KEEP);
+    if let Err(e) = maps.ease(inner, keep) {
+        debug!("The bundles to {inner}: {e}");
     }
 }

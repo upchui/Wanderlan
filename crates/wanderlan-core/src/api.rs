@@ -1303,6 +1303,10 @@ pub struct BundleStatus {
     /// Packets that went on uncut (another CPU was at it).
     #[serde(default)]
     pub uncut: u64,
+    /// Nothing is bundled to the peer for now: much is lost on the way (the
+    /// line gets more than it carries), and more arrives so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eased: bool,
     /// Pieces whose other did not come, on the network's WireGuard devices
     /// (all their tunnels).
     #[serde(default)]
@@ -1342,6 +1346,9 @@ impl BundleStatus {
                     ms(self.wait_max_us)
                 ));
             }
+        }
+        if self.eased {
+            out.push_str("; every rest on its own for now (the line gets more than it carries, and more arrives so)");
         }
         if self.lost > 0 {
             out.push_str(&format!(

@@ -15,6 +15,9 @@
 #   - the goodput at a line of --rate Mbit/s (tbf in the router), over it;
 #   - with loss and reordering (netem in the router): the datagrams lost;
 #   - both directions at once;
+#   - full frames offered from below the line's rate to far above it, the
+#     line with a queue counted in bytes and one counted in packets (only
+#     with --parts sweep);
 #   - the round trips of small packets beside such a stream, and of full
 #     frames one at a time (no stream).
 #
@@ -25,18 +28,22 @@
 #   --secs S    seconds per run (default 5)
 #   --sizes S   UDP payloads in bytes (default "1472 1400 1300")
 #   --modes M   the settings (default "on off")
-#   --parts P   of "cost line loss both ping" (default: all)
+#   --parts P   of "cost line loss both ping" (the default) and "sweep"
+#   --offers O  percent of the line offered in the sweep (default "80 85 90
+#               95 100 110 130 150")
+#   --shape R   a shaper on the tunnels of both boxes (`shape`, e.g. 95mbit)
 #   --name N    the report: target/bench/N.md (default bundle-lab)
 #
 #   KEEP=1        keep the containers afterwards
 #   IMAGE=...     a testnode image to measure instead of the working tree
-#   PROJECT, UL, TR  another project and other subnets (10.158 and 10.248)
+#   PROJECT, UL, TR  another project and other subnets (10.161 and 10.241)
 #   DAEMON_ENV=...   more environment for both daemons
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 
 RATE=100 MBIT=80 SECS=5 SIZES="1472 1400 1300" MODES="on off" PARTS="cost line loss both ping"
+OFFERS="80 85 90 95 100 110 130 150" SHAPE=""
 name=bundle-lab
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -46,6 +53,8 @@ while [ $# -gt 0 ]; do
     --sizes) SIZES=${2:?}; shift 2 ;;
     --modes) MODES=${2:?}; shift 2 ;;
     --parts) PARTS=${2:?}; shift 2 ;;
+    --offers) OFFERS=${2:?}; shift 2 ;;
+    --shape) SHAPE=${2:?}; shift 2 ;;
     --name) name=${2:?}; shift 2 ;;
     -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
@@ -55,7 +64,7 @@ part() { [[ " $PARTS " == *" $1 "* ]]; }
 
 BENCH_DIR=tests/bench
 PROJECT=${PROJECT:-wanderlan-bundle-lab}
-UL=${UL:-10.158} TR=${TR:-10.248}
+UL=${UL:-10.161} TR=${TR:-10.241}
 export BENCH_TOOLS_IMAGE=wanderlan-bench-tools
 RAW=target/bench/$name
 OUT=target/bench/$name.md
@@ -73,10 +82,12 @@ if [ -z "${IMAGE:-}" ]; then
 fi
 docker build -q -t "$BENCH_TOOLS_IMAGE" "$BENCH_DIR" >/dev/null
 
+# (/proc/sys writable, as for the service: the split between the boxes needs
+# the limits of the reassembly.)
 cat >"$RAW/override.yml" <<'EOF'
 services:
-  site1: { security_opt: [seccomp=unconfined, apparmor=unconfined] }
-  site2: { security_opt: [seccomp=unconfined, apparmor=unconfined] }
+  site1: { security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined] }
+  site2: { security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined] }
 EOF
 dc() {
   BENCH_IMAGE=$IMAGE BENCH_UL=$UL BENCH_TR=$TR \
@@ -144,7 +155,8 @@ address = \"$UL.2.10\"
 "
 for s in site1 site2; do
   printf '%s' "$network" | put "$s" /etc/wanderlan/network.toml
-  printf 'self = "%s"\ntrunk = "trunk0"\nfragments = "inside"\n' "$s" | put "$s" /etc/wanderlan/local.toml
+  printf 'self = "%s"\ntrunk = "trunk0"\nfragments = "inside"\n%s' "$s" "${SHAPE:+shape = \"$SHAPE\"
+}" | put "$s" /etc/wanderlan/local.toml
 done
 for s in site1 site2; do xp "$s" "${DAEMON_ENV:-} wl-daemon start"; done
 for s in site1 site2; do
@@ -248,6 +260,25 @@ for mode in $MODES; do
       log "$mode, at the line, $size bytes: $(tail -n 1 "$OUT")"
     done
     line
+  fi
+  if part sweep; then
+    for queue in bytes packets; do
+      printf '\n| Offered (%% of %s Mbit/s, data), queue in %s | Sent | Arrived | Lost | Goodput Mbit/s |\n|---:|---:|---:|---:|---:|\n' "$RATE" "$queue" >>"$OUT"
+      if [ "$queue" = bytes ]; then
+        line root tbf rate "${RATE}mbit" burst 64kb latency 30ms
+      else
+        line root handle 1: tbf rate "${RATE}mbit" burst 64kb limit 100mb
+        x t-router "tc qdisc add dev $TO2 parent 1:1 handle 10: pfifo limit 250"
+      fi
+      for offer in $OFFERS; do
+        read -r sent got <<<"$(iperf 1472 "$((RATE * offer * 10))K" "$SECS")"
+        awk -v offer="$offer" -v got="$got" -v sent="$sent" -v s="$SECS" 'BEGIN {
+          printf "| %d | %d | %d | %.1f %% | %.2f |\n", offer, sent, got, 100 * (sent - got) / sent,
+            got / s * 1472 * 8 / 1e6 }' >>"$OUT"
+        log "$mode, queue in $queue: $(tail -n 1 "$OUT")"
+      done
+      line
+    done
   fi
   if part loss; then
     printf '\n| The router | Sent | Arrived | Lost |\n|---|---:|---:|---:|\n' >>"$OUT"

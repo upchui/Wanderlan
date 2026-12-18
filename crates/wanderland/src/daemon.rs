@@ -598,6 +598,8 @@ struct Controller {
     /// The table of the compression ([`crate::table`]): what it is told,
     /// what it stands at, and the peers it was told last.
     table_cmds: mpsc::Sender<crate::table::Cmd>,
+    /// The peers whose bundles this box takes ([`crate::bundle::judge`]).
+    bundle_peers: watch::Sender<crate::bundle::Peers>,
     table_status: watch::Receiver<crate::table::Status>,
     table_told: Option<BTreeMap<SiteId, crate::table::Peer>>,
     offer: watch::Sender<Offer>,
@@ -1264,6 +1266,7 @@ impl Controller {
         let (asker, asks) = probe::asker();
         let (teller, tells) = probe::teller();
         let (table_cmds, table_rx) = mpsc::channel(256);
+        let (bundle_peers, bundle_peers_rx) = watch::channel(crate::bundle::Peers::new());
         let (table_status_tx, table_status) = watch::channel(crate::table::Status::default());
         let services = Services(vec![
             (
@@ -1276,6 +1279,10 @@ impl Controller {
                     asks,
                     tells,
                 ),
+            ),
+            (
+                "loss of the bundles",
+                crate::bundle::judge(bundle_peers_rx, teller.clone()),
             ),
             (
                 "compression table",
@@ -1356,6 +1363,7 @@ impl Controller {
             probes,
             asker,
             table_cmds,
+            bundle_peers,
             table_status,
             table_told: None,
             offer: offer_tx,
@@ -3554,7 +3562,10 @@ impl Controller {
                 }
             }
             Input::Probe(ProbeEvent::Table { peer, plain }) => {
-                if self
+                // (Not one of the table: what the peer says of the bundles.)
+                if let Some(note) = wanderlan_core::sys::bundle::LossNote::decode(&plain) {
+                    crate::bundle::heard(topology::inner_address(&peer), note);
+                } else if self
                     .table_cmds
                     .try_send(crate::table::Cmd::Message { peer, plain })
                     .is_err()
@@ -4438,6 +4449,7 @@ impl Controller {
             self.update_port_map().await;
         }
         self.tell_table().await;
+        self.tell_bundles();
         self.watch_storms().await;
         if let Err(e) = result {
             let msg = e.to_string();
@@ -4513,6 +4525,27 @@ impl Controller {
         {
             self.table_told = Some(peers);
         }
+    }
+
+    /// Tells the watch of the loss of the bundles the peers this box takes
+    /// them from.
+    fn tell_bundles(&self) {
+        let peers: crate::bundle::Peers = match &self.config {
+            Some(cfg) if self.unbundles && !self.runtime.bundle_off => {
+                topology::tunnels_for(&cfg.network, cfg.self_id())
+                    .into_iter()
+                    .map(|t| t.peer.id)
+                    .filter(|peer| cfg.network.tunnel_encrypted(cfg.self_id(), *peer))
+                    .map(|peer| (peer, topology::inner_address(&peer)))
+                    .collect()
+            }
+            _ => crate::bundle::Peers::new(),
+        };
+        self.bundle_peers.send_if_modified(|p| {
+            let changed = *p != peers;
+            *p = peers;
+            changed
+        });
     }
 
     /// What this network wants of the TCP congestion control of the box

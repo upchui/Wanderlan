@@ -638,6 +638,7 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_BU_TX, m.tx.as_raw_fd()));
         fds.push((MAP_BU_RX, m.rx.as_raw_fd()));
         fds.push((MAP_BU_FLOW, m.flow.as_raw_fd()));
+        fds.push((MAP_BU_EASE, m.ease.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -2993,9 +2994,10 @@ mod tests {
                             (4, 0)
                         }
                         // (The bundling: by device and peer, then the
-                        // slot; the flows of the detour.)
+                        // slot; the flows of the detour; the peers
+                        // nothing is bundled to.)
                         Some(Reg::Map(MAP_BU_TX | MAP_BU_RX)) => (8, 0),
-                        Some(Reg::Map(BU_INNER | MAP_BU_FLOW)) => (4, 0),
+                        Some(Reg::Map(BU_INNER | MAP_BU_FLOW | MAP_BU_EASE)) => (4, 0),
                         // (Its key: the ifindex and the lane.)
                         Some(Reg::Map(MAP_TUN_STAT)) => (8, 0),
                         Some(Reg::Map(MAP_LANES)) => (i64::from(lanes::PIN_KEY_SIZE), 8),

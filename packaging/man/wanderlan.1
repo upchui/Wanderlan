@@ -1669,6 +1669,18 @@ the IP packets of frames larger than the path as before, and it splits
 those it sends the same way. Unset or \fB1\fR: on, towards the peers that
 reassemble.
 .TP
+.B WANDERLAN_BUNDLE
+\fB0\fR: the box no longer sends the rest of a tunnel packet larger than the
+path in the packet of the next one, and no longer tells its peers that it
+takes such bundles; the kernel fragments the packets between the boxes
+(\fBWANDERLAN_TUNNEL_SPLIT\fR) both ways. Unset or \fB1\fR: on, towards the
+peers that take them.
+.TP
+.B WANDERLAN_BUNDLE_HOLD
+For tests: how long a rest waits at most for the next packet, in
+microseconds (0 to 1000, default 1000). \fB0\fR: none waits, every rest goes
+at once in a packet of its own.
+.TP
 .B WANDERLAN_COMPRESS
 \fB0\fR: the box compresses none of the VXLAN packets of its encrypted
 tunnels and no longer tells its peers that it decodes them, so they send

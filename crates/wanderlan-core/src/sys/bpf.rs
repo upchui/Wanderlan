@@ -193,10 +193,12 @@ pub(super) const MAP_CT_CNT: i32 = 33;
 /// The maps of the bundling of the split packets ([`super::bundle`]): the
 /// rests waiting per WireGuard device and peer ([`super::bundle::TX_MAP`]),
 /// the parts waiting for their other one ([`super::bundle::RX_MAP`]), the
-/// flows sent through the detour last ([`super::bundle::FLOW_MAP`]).
+/// flows sent through the detour last ([`super::bundle::FLOW_MAP`]), the
+/// peers nothing is bundled to for now ([`super::bundle::EASE_MAP`]).
 pub(super) const MAP_BU_TX: i32 = 37;
 pub(super) const MAP_BU_RX: i32 = 38;
 pub(super) const MAP_BU_FLOW: i32 = 39;
+pub(super) const MAP_BU_EASE: i32 = 40;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]

@@ -53,6 +53,15 @@
 //! next packet stands for itself. A sender that starts again has another
 //! epoch; pieces of different frames never meet.
 //!
+//! **A line over its rate.** A packet lost costs both the frames with a
+//! piece in it. Where a line gets far more than it carries, sending the
+//! rests on their own may do better: a queue counted in bytes drops the
+//! small packets least. The receiver counts, per peer, the frames it put
+//! together and the pieces whose other never came; where many are lost it
+//! tries both ways and keeps the better one ([`Judge`]): its daemon says so
+//! ([`LossNote`]), and the sender bundles nothing to it for a while
+//! ([`EASE_MAP`], [`EASE_KEEP`]).
+//!
 //! WireGuard hands the packets of a peer on from one CPU at a time, so a
 //! ring has one writer. The sender's side may run on several CPUs at once:
 //! it holds a lock for the few copies ([`TRIES`]); where it does not get
@@ -150,6 +159,10 @@ pub const RX_MAP: &str = "wl_bu_rx";
 /// The flows whose large frames went through the detour last
 /// ([`super::frag`]): by the low bits of their hash, the hash and the time.
 pub const FLOW_MAP: &str = "wl_bu_flow";
+/// The peers that get more with every rest on its own ([`LossNote`]): by
+/// inner address,
+/// until when every rest goes on its own (ns of `CLOCK_MONOTONIC`).
+pub const EASE_MAP: &str = "wl_bu_ease";
 /// The slots of [`FLOW_MAP`] (a power of 2), and one more for the latest of
 /// all flows.
 pub(super) const FLOWS: i32 = 256;
@@ -210,6 +223,13 @@ mod rx {
     pub const META: i16 = 12;
     pub const DATA: i16 = 16;
 }
+/// The last value of a ring holds no piece but what the receiver counted
+/// (u64 each).
+const TALLY: i32 = HEADS + RESTS;
+/// Frames put together.
+const TALLY_WHOLE: i16 = 0;
+/// Pieces whose other never came.
+const TALLY_LOST: i16 = 8;
 /// The size of a value of a ring.
 pub const RX_VALUE: u32 = 16 + BUF as u32;
 
@@ -588,7 +608,19 @@ pub(super) fn emit_out(
         a.jmp(JGT, R5, R3, decided);
         a.ldx(Size::W, R1, R9, tx::RUN);
         a.jmpi(JLT, R1, RUN, decided);
+        // (Nor to a peer that gets more without it.)
+        let bundles = a.label();
+        a.ld_map_fd(R1, MAP_BU_EASE);
+        a.mov(R2, R10);
+        a.alui(ADD, R2, i32::from(S_KEY) + 4);
+        a.call(MAP_LOOKUP_ELEM);
         a.movi(R4, 0);
+        a.jmpi(JEQ, R0, 0, bundles);
+        a.ldx(Size::DW, R1, R0, 0);
+        a.ldx(Size::DW, R2, R10, S_NOW);
+        a.jmp(JLE, R1, R2, bundles);
+        a.movi(R4, 1);
+        a.bind(bundles);
         a.bind(decided);
     }
     a.stx(Size::DW, R10, S_FLUSH, R4);
@@ -969,13 +1001,28 @@ fn keep(a: &mut Asm, off: i32, rests: bool, open: bool, count: bool, bad: Label)
     a.alui(ADD, R3, i32::from(rx::DATA));
     a.call(SKB_LOAD_BYTES);
     a.jmpi(JNE, R0, 0, bad);
+    let free = a.label();
+    a.ldx(Size::DW, R1, R10, S_LOST);
+    a.jmpi(JEQ, R1, 0, free);
+    tally(a, TALLY_LOST);
     if count {
-        let free = a.label();
-        a.ldx(Size::DW, R1, R10, S_LOST);
-        a.jmpi(JEQ, R1, 0, free);
         super::hookgen::count(a, Count::BundleLost);
-        a.bind(free);
     }
+    a.bind(free);
+}
+
+/// One more in the counter at `at` of the ring in r9 ([`TALLY`]).
+fn tally(a: &mut Asm, at: i16) {
+    let none = a.label();
+    a.sti(Size::DW, R10, S_IDX, TALLY);
+    a.mov(R1, R9);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_IDX));
+    a.call(MAP_LOOKUP_ELEM);
+    a.jmpi(JEQ, R0, 0, none);
+    a.movi(R1, 1);
+    a.atomic_add(Size::DW, R0, at, R1);
+    a.bind(none);
 }
 
 /// The IP header of a frame put together: the length in r2 (host order),
@@ -1130,6 +1177,7 @@ pub(super) fn emit_in(
     a.ldx(Size::W, R2, R6, SKB_IFINDEX);
     a.movi(R3, BPF_F_INGRESS);
     a.call(CLONE_REDIRECT);
+    tally(a, TALLY_WHOLE);
     a.ldx(Size::DW, R2, R10, S_PLEN);
     a.alu(ADD, R2, R8);
     a.alui(ADD, R2, off + IP);
@@ -1170,6 +1218,7 @@ pub(super) fn emit_in(
     a.ldx(Size::DW, R3, R10, S_PMETA);
     a.ldx(Size::B, R4, R10, S_HDR + 1);
     frame_header(a, off, bad);
+    tally(a, TALLY_WHOLE);
     a.ja(next);
     // No first piece for its rest (or it has none).
     a.bind(no_prev);
@@ -1181,6 +1230,7 @@ pub(super) fn emit_in(
     keep(a, off, true, true, count, bad);
     a.bind(late);
     whole_with_next(a, off, bad);
+    tally(a, TALLY_WHOLE);
     a.ja(next);
     a.bind(wait);
     keep(a, off, false, true, count, bad);
@@ -1399,6 +1449,7 @@ pub struct BundleFds<'a> {
     pub tx: std::os::fd::BorrowedFd<'a>,
     pub rx: std::os::fd::BorrowedFd<'a>,
     pub flow: std::os::fd::BorrowedFd<'a>,
+    pub ease: std::os::fd::BorrowedFd<'a>,
 }
 
 /// A device's index and a peer's inner address.
@@ -1411,6 +1462,7 @@ pub struct BundleMaps {
     tx: Map,
     rx: Map,
     flow: Map,
+    ease: Map,
     inner: Mutex<std::collections::BTreeMap<(Direction, Place), Map>>,
 }
 
@@ -1429,7 +1481,7 @@ fn rx_inner() -> Result<Map, String> {
     Map::array(
         RX_MAP,
         RX_VALUE,
-        u32::try_from(HEADS + RESTS).unwrap_or_default(),
+        u32::try_from(TALLY + 1).unwrap_or_default(),
     )
 }
 
@@ -1439,6 +1491,7 @@ impl BundleMaps {
             tx: Map::hash_of_maps(TX_MAP, KEY_LEN, &tx_inner()?, MAPS_MAX)?,
             rx: Map::hash_of_maps(RX_MAP, KEY_LEN, &rx_inner()?, MAPS_MAX)?,
             flow: Map::array(FLOW_MAP, 8, u32::try_from(FLOWS + 1).unwrap_or_default())?,
+            ease: Map::hash(EASE_MAP, 4, 8, MAPS_MAX)?,
             inner: Mutex::new(std::collections::BTreeMap::new()),
         })
     }
@@ -1448,6 +1501,7 @@ impl BundleMaps {
             tx: self.tx.fd(),
             rx: self.rx.fd(),
             flow: self.flow.fd(),
+            ease: self.ease.fd(),
         }
     }
 
@@ -1522,6 +1576,58 @@ impl BundleMaps {
         });
     }
 
+    /// What came from `peer`, on all its devices.
+    pub fn arrived(&self, peer: Ipv4Addr) -> Arrived {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = u32::try_from(TALLY).unwrap_or_default().to_ne_bytes();
+        let mut out = Arrived::default();
+        for ((direction, place), map) in inner.iter() {
+            if *direction != Direction::Ingress || place.1 != peer {
+                continue;
+            }
+            let Ok(Some(v)) = map.lookup(&key) else {
+                continue;
+            };
+            let at = |off: i16| {
+                usize::try_from(off)
+                    .ok()
+                    .and_then(|o| v.get(o..o + 8))
+                    .and_then(|b| b.try_into().ok())
+                    .map_or(0, u64::from_ne_bytes)
+            };
+            out.whole = out.whole.wrapping_add(at(TALLY_WHOLE));
+            out.lost = out.lost.wrapping_add(at(TALLY_LOST));
+        }
+        out
+    }
+
+    /// Every rest to `peer` goes on its own for `keep` from now on; with
+    /// `None` they are bundled again.
+    pub fn ease(&self, peer: Ipv4Addr, keep: Option<std::time::Duration>) -> Result<(), String> {
+        match keep {
+            Some(keep) => {
+                let keep = u64::try_from(keep.as_nanos()).unwrap_or(u64::MAX);
+                let until = super::netlink_tc::monotonic_ns().saturating_add(keep);
+                self.ease.update(&peer.octets(), &until.to_ne_bytes())
+            }
+            None => {
+                // (None there: nothing to do.)
+                let _ = self.ease.delete(&peer.octets());
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether every rest to `peer` goes on its own for now.
+    pub fn eased(&self, peer: Ipv4Addr) -> bool {
+        self.ease
+            .lookup(&peer.octets())
+            .ok()
+            .flatten()
+            .and_then(|v| v.try_into().ok())
+            .is_some_and(|v| u64::from_ne_bytes(v) > super::netlink_tc::monotonic_ns())
+    }
+
     /// What was counted towards `peer` on device `index`.
     pub fn stats(&self, index: u32, peer: Ipv4Addr) -> Option<TxStats> {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1554,9 +1660,219 @@ pub fn made_maps() -> Option<Arc<BundleMaps>> {
         .map(Arc::clone)
 }
 
+// --- A line far over its rate -------------------------------------------------
+
+/// What a receiver counted of one peer ([`BundleMaps::arrived`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Arrived {
+    /// Frames put together.
+    pub whole: u64,
+    /// Pieces whose other never came.
+    pub lost: u64,
+}
+
+/// How long a [`LossNote`] holds at the sender; the receiver says it again
+/// every [`EASE_AGAIN`] while it holds.
+pub const EASE_KEEP: std::time::Duration = std::time::Duration::from_secs(3);
+pub const EASE_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often the receiver looks at its counters.
+pub const JUDGE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+/// The looks of a window, whose counts are judged together.
+const WINDOW: u32 = 4;
+/// The looks left out after the other way began: what is still under way.
+const SETTLE: u32 = 2;
+/// The frames and pieces of a window that tell something.
+const WINDOW_LEAST: u64 = 100;
+/// Pieces lost per 100 frames put together: above the first the other way
+/// is worth a try (a line that gets some 5 % more than it carries), below
+/// the second the rests are bundled without one.
+const LOSSY: u64 = 25;
+const CALM: u64 = 12;
+/// How much better (percent) the other way has to be to stay.
+const BETTER: u64 = 4;
+/// The windows before the other way is tried again (about 20 s).
+const TRY_AGAIN: u32 = 20;
+
+/// Finds out, where many pieces of a peer's bundles are lost, which way
+/// brings more of its frames: bundled, or every rest on its own. That
+/// depends on the queue that overflows (counted in bytes it drops the small
+/// packets least, counted in packets as often as the large ones) and on how
+/// far, so both are tried for a second, and the better one stays for a
+/// while.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Judge {
+    /// The counters at the last look.
+    last: Option<Arrived>,
+    /// What came in this window so far, and its looks.
+    whole: u64,
+    lost: u64,
+    looks: u32,
+    /// Looks still left out.
+    skip: u32,
+    /// Every rest goes on its own.
+    alone: bool,
+    /// The frames of a window the way before, while the other is tried.
+    trial: Option<u64>,
+    /// The windows until the next try.
+    wait: u32,
+}
+
+impl Judge {
+    /// Looks at the counters `now` (every [`JUDGE_EVERY`]): whether every
+    /// rest shall go on its own.
+    pub fn look(&mut self, now: Arrived) -> bool {
+        // (Counters that went back: made anew.)
+        let last = self
+            .last
+            .replace(now)
+            .filter(|l| l.whole <= now.whole && l.lost <= now.lost)
+            .unwrap_or(now);
+        if self.skip > 0 {
+            self.skip -= 1;
+            return self.alone;
+        }
+        self.whole += now.whole - last.whole;
+        self.lost += now.lost - last.lost;
+        self.looks += 1;
+        if self.looks < WINDOW {
+            return self.alone;
+        }
+        let (whole, lost) = (self.whole, self.lost);
+        (self.whole, self.lost, self.looks) = (0, 0, 0);
+        self.wait = self.wait.saturating_sub(1);
+        let per_100 = |n: u64| lost.saturating_mul(100) > whole.saturating_mul(n);
+        if whole.saturating_add(lost) < WINDOW_LEAST || !per_100(CALM) {
+            // Little comes, or nearly all of it: bundled.
+            *self = Self {
+                last: self.last,
+                skip: if self.alone { SETTLE } else { 0 },
+                ..Self::default()
+            };
+        } else if let Some(before) = self.trial.take() {
+            // The other way ran for a window: it stays where it is better.
+            if whole.saturating_mul(100) <= before.saturating_mul(100 + BETTER) {
+                self.turn();
+            }
+            self.wait = TRY_AGAIN;
+        } else if per_100(LOSSY) && self.wait == 0 {
+            self.trial = Some(whole);
+            self.turn();
+        }
+        self.alone
+    }
+
+    /// The other way from now on.
+    fn turn(&mut self) {
+        self.alone = !self.alone;
+        self.skip = SETTLE;
+    }
+}
+
+/// What a receiver tells the sender of its bundles, sealed like the
+/// messages of the table of the compression ([`ctable::Message`], whose
+/// first byte is another: a version that does not know this one drops it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossNote {
+    /// More frames arrive with every rest on its own: so for
+    /// [`EASE_KEEP`].
+    pub alone: bool,
+}
+
+/// The first byte of a [`LossNote`].
+const NOTE: u8 = 0x42;
+
+impl LossNote {
+    pub fn encode(self) -> Vec<u8> {
+        vec![NOTE, u8::from(self.alone)]
+    }
+
+    /// The note in `b`; `None` for anything else.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        match b {
+            [NOTE, alone @ 0..=1] => Some(Self { alone: *alone == 1 }),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The receiver tries the other way where much is lost and keeps the
+    /// better one: on a line whose queue drops the small packets least
+    /// every rest on its own, on one that drops all alike bundled; where
+    /// little is lost, or little comes, it tries nothing.
+    #[test]
+    fn the_receiver_keeps_the_way_that_brings_more() {
+        // What comes per look, bundled and on their own.
+        type Line = [(u64, u64); 2];
+        const BYTES: Line = [(1500, 900), (1750, 1100)];
+        const PACKETS: Line = [(1500, 900), (900, 1300)];
+        const GOOD: Line = [(2000, 100), (2000, 100)];
+        const FULL: Line = [(2000, 500), (2000, 300)];
+        let run = |judge: &mut Judge, at: &mut Arrived, line: Line, looks: u32| -> u32 {
+            let mut alone = 0;
+            for _ in 0..looks {
+                let now = judge.look(*at);
+                let (whole, lost) = line[usize::from(now)];
+                at.whole += whole;
+                at.lost += lost;
+                alone += u32::from(now);
+            }
+            alone
+        };
+        let fresh = || {
+            (
+                Judge::default(),
+                Arrived {
+                    whole: 5000,
+                    lost: 70,
+                },
+            )
+        };
+        let (mut j, mut at) = fresh();
+        assert_eq!(run(&mut j, &mut at, GOOD, 400), 0, "nothing to try");
+        // (A try of the other way: a window and what settles before it.)
+        let once = WINDOW + SETTLE;
+        let alone = run(&mut j, &mut at, BYTES, 400);
+        assert!(j.alone, "kept");
+        let tries = 400 / (TRY_AGAIN * WINDOW) + 1;
+        assert!(alone >= 400 - WINDOW - tries * 2 * once, "{alone} of 400");
+        // The line recovers: bundled again at once.
+        assert!(run(&mut j, &mut at, GOOD, 400) <= once);
+        assert!(!j.alone);
+        let (mut j, mut at) = fresh();
+        let alone = run(&mut j, &mut at, PACKETS, 400);
+        assert!(!j.alone || j.trial.is_some());
+        assert!((1..=tries * 2 * once).contains(&alone), "{alone} of 400");
+        // Below what is worth a try.
+        let (mut j, mut at) = fresh();
+        assert_eq!(run(&mut j, &mut at, [(2000, 400); 2], 400), 0);
+        // No better: back.
+        let (mut j, mut at) = fresh();
+        run(&mut j, &mut at, FULL, 3);
+        assert!(run(&mut j, &mut at, [(1500, 900), (1520, 900)], 400) <= tries * 2 * once);
+        // Hardly anything comes any more; counters made anew.
+        let (mut j, mut at) = fresh();
+        run(&mut j, &mut at, BYTES, 60);
+        assert!(j.alone);
+        assert!(run(&mut j, &mut at, [(2, 3); 2], 400) <= once);
+        assert!(!j.alone);
+        assert!(!j.look(Arrived::default()));
+    }
+
+    #[test]
+    fn the_note_of_the_loss_comes_back_and_nothing_else_does() {
+        for alone in [false, true] {
+            let note = LossNote { alone };
+            assert_eq!(LossNote::decode(&note.encode()), Some(note));
+            assert_eq!(ctable::Message::decode(&note.encode()), None);
+        }
+        for other in [&[][..], &[NOTE], &[NOTE, 2], &[NOTE, 1, 0], &[1, 1]] {
+            assert_eq!(LossNote::decode(other), None);
+        }
+    }
 
     /// What a full frame costs on a path of 1500 bytes over IPv4: 16 of
     /// them in 17 packets.
@@ -2100,6 +2416,7 @@ mod tests {
                         .map(|n| packet([1522, 1522, 1480, 1554][n as usize % 4], 254, n))
                         .collect()
                 };
+                let maps = made_maps().unwrap();
                 let frames = sent(0);
                 let set: BTreeSet<Vec<u8>> = frames.iter().map(|f| plain(f)).collect();
                 let out = lab.cut(&frames, gap);
@@ -2127,8 +2444,18 @@ mod tests {
                     way.sort_by_key(|(at, _)| *at);
                     let way: Vec<Vec<u8>> = way.into_iter().map(|(_, b)| b).collect();
                     let mut want = reference(&way);
+                    let before = maps.arrived(SRC.into());
                     let mut got = lab.join(&way);
                     say!("{what}: {} of {} frames arrive", got.len(), frames.len());
+                    let now = maps.arrived(SRC.into());
+                    assert_eq!(
+                        now.whole - before.whole,
+                        got.len() as u64,
+                        "{what}: counted as put together"
+                    );
+                    // (A piece is counted as lost when its slot is taken
+                    // again: those of the last packets later.)
+                    say!("{what}: {} pieces counted as lost", now.lost - before.lost);
                     assert!(
                         got.iter().all(|f| set.contains(f)),
                         "{what}: a foreign frame"
@@ -2140,9 +2467,26 @@ mod tests {
                     got.sort();
                     same(&got, &want, what);
                 }
+                // Its receiver gets more without: every rest on its own,
+                // until it says otherwise.
+                let peer = DST.into();
+                assert!(!maps.eased(peer));
+                maps.ease(peer, Some(EASE_KEEP)).unwrap();
+                assert!(maps.eased(peer));
+                let eased = lab.cut(&frames, gap);
+                assert_eq!(eased.len(), 2 * frames.len(), "every rest on its own");
+                same(
+                    &reference(&eased),
+                    &frames.iter().map(|f| plain(f)).collect::<Vec<_>>(),
+                    "on their own",
+                );
+                maps.ease(peer, None).unwrap();
+                assert!(!maps.eased(peer));
+                assert!(lab.cut(&frames, gap).len() < 350, "bundled again");
+                maps.ease(peer, Some(std::time::Duration::ZERO)).unwrap();
+                assert!(lab.cut(&frames, gap).len() < 350, "the time is over");
                 // The sender starts again (its epoch another): the packets
                 // of both runs mixed.
-                let maps = made_maps().unwrap();
                 maps.prepare(lab.a, Direction::Egress, &BTreeSet::new())
                     .unwrap();
                 maps.prepare(lab.a, Direction::Egress, &[DST.into()].into())

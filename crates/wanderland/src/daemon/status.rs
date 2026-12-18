@@ -837,6 +837,9 @@ impl Controller {
             })
             .unwrap_or_default();
         let waited = t.joined.saturating_add(t.late);
+        let eased = inner
+            .zip(made_maps())
+            .is_some_and(|(inner, maps)| maps.eased(inner));
         api::BundleStatus {
             sends,
             peer_takes: self.runtime.unbundlers.contains(&id),
@@ -849,6 +852,7 @@ impl Controller {
             wait_mean_us: t.held_ns.checked_div(waited).unwrap_or(0) / 1000,
             wait_max_us: t.held_max_ns / 1000,
             uncut: t.busy,
+            eased: sends && eased,
             lost: drops.0,
             failed: drops.1,
         }
