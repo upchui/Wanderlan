@@ -103,8 +103,10 @@ ProtectSystem=strict
 # (add_addr_timeout) and the time MPTCP stays off after a blackhole
 # (blackhole_timeout, 0 while it runs), the values before back on stop;
 # "-": a kernel without MPTCP has neither, one before 6.12 no
-# blackhole_timeout.
-ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf -/proc/sys/net/ipv6/conf /proc/sys/net/ipv4/tcp_congestion_control -/proc/sys/net/mptcp/add_addr_timeout -/proc/sys/net/mptcp/blackhole_timeout /sys/devices -/sys/fs/bpf/wanderlan
+# blackhole_timeout. The limits of the IPv4 reassembly (ipfrag_time,
+# ipfrag_high_thresh) for the tunnel packets the encrypted peers split
+# between the boxes, only widened, the values before back on stop.
+ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf -/proc/sys/net/ipv6/conf /proc/sys/net/ipv4/tcp_congestion_control /proc/sys/net/ipv4/ipfrag_time /proc/sys/net/ipv4/ipfrag_high_thresh -/proc/sys/net/mptcp/add_addr_timeout -/proc/sys/net/mptcp/blackhole_timeout /sys/devices -/sys/fs/bpf/wanderlan
 ReadOnlyPaths=-/sys/devices/system
 ProtectHome=yes
 PrivateTmp=yes
