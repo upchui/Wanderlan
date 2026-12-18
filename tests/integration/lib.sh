@@ -347,6 +347,11 @@ client_native_del() { x "$1" "ip addr flush dev trunk0"; }
 
 ping_once() { x "$1" "ping -c 2 -i 0.2 -W 1 $2"; }
 
+# A jq filter over the output of `iperf3 -u -J` (either direction): true
+# where datagrams were sent and at least 99 % of them arrived. Not
+# `.end.sum.lost_percent`: that is the sender's, 0 also where none arrived.
+UDP_ARRIVED='(.end.sum_sent.packets // 0) > 0 and (.end.sum_received.packets // 0) * 100 >= .end.sum_sent.packets * 99'
+
 expect_ping() {
   local c="$1" ip="$2" what="${3:-$1 reaches $2}"
   wait_for "${PING_TIMEOUT:-20}" "$what" ping_once "$c" "$ip"
