@@ -239,6 +239,30 @@ fn peer_details() {
     insta::assert_snapshot!(render(&app));
 }
 
+/// The tunnel settings of a peer: named in its details with their key, on
+/// the smallest terminal too, and a window of their own.
+#[test]
+fn the_tunnel_settings_of_a_peer() {
+    let mut app = connected();
+    key(&mut app, KeyCode::Enter);
+    let details = render(&app);
+    assert!(
+        details.contains("│ Settings      s  Tunnel settings: relay queue auto (default)"),
+        "{details}"
+    );
+    key(&mut app, KeyCode::Char('s'));
+    insta::assert_snapshot!("tunnel_settings", render(&app));
+    insta::assert_snapshot!("tunnel_settings_wide", render_size(&app, 100, 40));
+    // A value of one's own: the field beside it.
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Down);
+    for c in "25".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    insta::assert_snapshot!("tunnel_settings_own_value", render_size(&app, 100, 40));
+}
+
 #[test]
 fn invitations() {
     let mut app = connected();

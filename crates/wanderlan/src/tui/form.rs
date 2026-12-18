@@ -53,9 +53,9 @@ pub enum FormKind {
     /// A port forward of a site (as it was: site and forward); `None` adds
     /// one.
     Forward(Option<(SiteId, Forward)>),
-    /// The loss budget, the relay queue and the lanes of the tunnel of
-    /// this box to a site (local.toml).
-    LossBudget(SiteId),
+    /// The settings of the tunnel of this box to a site (local.toml): its
+    /// relay queue, loss budget, lanes, mode and address.
+    Tunnel(SiteId),
 }
 
 /// The editable value of a field.
@@ -305,18 +305,12 @@ impl Form {
                 .iter()
                 .any(|t| t.peer.id == site.id)
         {
-            fields.push(Field::choice(
-                "tunnel_mode",
+            fields.push(tunnel_mode_field(
                 "Tunnel from here",
-                TUNNEL_FROM_HERE_HINT,
-                [TunnelPin::Auto, TunnelPin::Nat]
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-                draft.local.tunnel_pin(site.id).as_str(),
+                draft.local.tunnel_pin(site.id),
             ));
             fields.push(loss_budget_field(draft.local.loss_budget(site.id)));
-            fields.push(relay_queue_field(draft.local.relay_queue(site.id)));
+            fields.extend(relay_queue_fields(draft.local.relay_queue(site.id)));
             fields.push(lanes_field(draft.local.lanes(site.id)));
         }
         // Where this box reaches it (local.toml): only for a site this box
@@ -327,14 +321,9 @@ impl Form {
                 .iter()
                 .any(|t| t.peer.id == site.id && t.kind != topology::TunnelKind::Client)
         {
-            fields.push(Field::text(
-                "tunnel_address",
+            fields.push(tunnel_address_field(
                 "Address from here",
-                ADDRESS_FROM_HERE_HINT,
-                draft
-                    .local
-                    .tunnel_address(site.id)
-                    .map_or_else(String::new, |a| a.to_string()),
+                draft.local.tunnel_address(site.id),
             ));
         }
         for f in &mut fields {
@@ -829,24 +818,44 @@ impl Form {
         )
     }
 
-    /// Form for the loss budget, the relay queue and the lanes of the
-    /// tunnel of this box to `site` (local.toml): `b` in the details of a
-    /// peer.
-    pub fn loss_budget(draft: &Draft, site: SiteId) -> Self {
-        let fields = vec![
-            loss_budget_field(draft.local.loss_budget(site)),
-            relay_queue_field(draft.local.relay_queue(site)),
-            lanes_field(draft.local.lanes(site)),
-        ];
+    /// Form for the settings of the tunnel of this box to `site`
+    /// (local.toml), all in one place: `s` in the details of a peer (`b`
+    /// there goes to the loss budget).
+    pub fn tunnel(draft: &Draft, site: SiteId) -> Self {
+        let local = &draft.local;
+        let mut fields = relay_queue_fields(local.relay_queue(site));
+        fields.extend([
+            loss_budget_field(local.loss_budget(site)),
+            lanes_field(local.lanes(site)),
+            tunnel_mode_field("Mode", local.tunnel_pin(site)),
+        ]);
+        // Where this box reaches it: not for a client of this site, as in
+        // the form of the site.
+        if local.self_id.is_some_and(|me| {
+            topology::tunnels_for(&draft.network, me)
+                .iter()
+                .any(|t| t.peer.id == site && t.kind != topology::TunnelKind::Client)
+        }) {
+            fields.push(tunnel_address_field("Address", local.tunnel_address(site)));
+        }
         Self::new(
-            FormKind::LossBudget(site),
-            format!(
-                "Loss budget, relay queue and lanes of the tunnel to {}",
-                draft.network.label(site)
-            ),
+            FormKind::Tunnel(site),
+            format!("Tunnel settings: to {}", draft.network.label(site)),
             fields,
             draft,
         )
+    }
+
+    /// The form where the box sets a relay queue of its own for its tunnels
+    /// without one (`ms`; [`wanderlan_core::relay::QUEUE_ENV`], as the
+    /// status says): the default, `auto`, is that queue.
+    pub fn with_box_queue(mut self, ms: Option<u32>) -> Self {
+        if let (Some(ms), Some(field)) = (ms, self.field_mut("relay_queue"))
+            && let Input::Choice { options, .. } = &mut field.input
+        {
+            options[0] = box_queue_label(ms);
+        }
+        self
     }
 
     /// Form for the VLANs of the tunnel between the sites `a` and `b`.
@@ -1117,7 +1126,8 @@ impl Form {
         }
     }
 
-    /// Fields that depend on another one: NAT-PMP of a breakout only with
+    /// Fields that depend on another one: the milliseconds of a relay queue
+    /// only with a value of one's own, NAT-PMP of a breakout only with
     /// UPnP on, the settings of its breakout check only with the check on.
     fn update_enabled(&mut self) {
         if matches!(self.kind, FormKind::Forward(_)) {
@@ -1129,6 +1139,18 @@ impl Form {
                     "a range keeps its numbers at the device"
                 } else {
                     FORWARD_PORT_HINT
+                }
+                .into();
+            }
+        }
+        if matches!(self.kind, FormKind::Site(_) | FormKind::Tunnel(_)) {
+            let own = self.value("relay_queue") == QUEUE_OWN;
+            if let Some(field) = self.field_mut("relay_queue_ms") {
+                field.enabled = own;
+                field.hint = if own {
+                    QUEUE_MS_HINT
+                } else {
+                    "only with a value of your own"
                 }
                 .into();
             }
@@ -1266,7 +1288,7 @@ impl Form {
                         .unwrap_or(draft.network.tunnels.len()),
                 )
             }
-            FormKind::Vlans | FormKind::Local | FormKind::LossBudget(_) => None,
+            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) => None,
         }
     }
 
@@ -1285,7 +1307,7 @@ impl Form {
                 i,
                 &format!("forward.{}", self.forward_index(draft)),
             )),
-            FormKind::Vlans | FormKind::Local | FormKind::LossBudget(_) => None,
+            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) => None,
         }
     }
 
@@ -1310,19 +1332,19 @@ impl Form {
     fn path_of(&self, key: &str, draft: &Draft) -> FieldPath {
         let i = self.index(draft).unwrap_or_default();
         match &self.kind {
-            FormKind::Site(Some(id)) if key == "tunnel_mode" => {
+            FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "tunnel_mode" => {
                 FieldPath::local(&format!("tunnels.{id}.mode"))
             }
-            FormKind::Site(Some(id)) if key == "tunnel_address" => {
+            FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "tunnel_address" => {
                 FieldPath::local(&format!("tunnels.{id}.address"))
             }
-            FormKind::Site(Some(id)) | FormKind::LossBudget(id) if key == "loss_budget" => {
+            FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "loss_budget" => {
                 FieldPath::local(&format!("tunnels.{id}.loss_budget"))
             }
-            FormKind::Site(Some(id)) | FormKind::LossBudget(id) if key == "relay_queue" => {
+            FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "relay_queue" => {
                 FieldPath::local(&format!("tunnels.{id}.relay_queue"))
             }
-            FormKind::Site(Some(id)) | FormKind::LossBudget(id) if key == "lanes" => {
+            FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "lanes" => {
                 FieldPath::local(&format!("tunnels.{id}.lanes"))
             }
             FormKind::Site(_)
@@ -1352,7 +1374,7 @@ impl Form {
                 }
             }
             FormKind::Vlans => FieldPath::network(key),
-            FormKind::Local | FormKind::LossBudget(_) => FieldPath::local(key),
+            FormKind::Local | FormKind::Tunnel(_) => FieldPath::local(key),
         }
     }
 
@@ -1423,23 +1445,11 @@ impl Form {
                     return None;
                 }
                 let encrypt = self.value("encrypted") != PLAIN;
-                // The loss budget of the tunnel from here, where it was
-                // changed.
-                let budget = if self.field("loss_budget").is_some_and(|f| f.touched) {
-                    Some(self.parse_loss_budget()?)
-                } else {
-                    None
-                };
-                let queue = if self.field("relay_queue").is_some_and(|f| f.touched) {
-                    Some(self.parse_relay_queue()?)
-                } else {
-                    None
-                };
-                let lanes = if self.field("lanes").is_some_and(|f| f.touched) {
-                    Some(self.parse_lanes()?)
-                } else {
-                    None
-                };
+                // The tunnel from here: settings of this box in the draft
+                // (before a rename moves them to a new identity).
+                if let Some(id) = id {
+                    self.tunnel_from_here(draft, &mut candidate, id, site.address)?;
+                }
                 // What was not touched stays as it is now: a sync may have
                 // changed it since the form was opened.
                 let touched = |key: &str| self.field(key).is_some_and(|f| f.touched);
@@ -1450,56 +1460,6 @@ impl Form {
                     kept("vlans"),
                     kept("own_vlans"),
                 );
-                // The tunnel from here: a setting of this box in the draft
-                // (before a rename moves it to a new identity).
-                if let Some(id) = id
-                    && touched("tunnel_mode")
-                {
-                    let pin = self.value("tunnel_mode").parse().unwrap_or_default();
-                    candidate.local.set_tunnel_pin(id, pin);
-                }
-                if let (Some(id), Some(budget)) = (id, budget) {
-                    candidate.local.set_loss_budget(id, budget);
-                }
-                if let (Some(id), Some(queue)) = (id, queue) {
-                    candidate.local.set_relay_queue(id, queue);
-                }
-                if let (Some(id), Some(lanes)) = (id, lanes) {
-                    candidate.local.set_lanes(id, lanes);
-                }
-                // Where this box reaches it: empty, or its address in the
-                // network, is no entry; refused as by `wanderlan settings
-                // tunnel-address` (not one of its own, another family).
-                if let Some(id) = id
-                    && touched("tunnel_address")
-                {
-                    let text = self.value("tunnel_address");
-                    let text = text.trim();
-                    let at = if text.is_empty() {
-                        None
-                    } else if let Ok(at) = text.parse::<IpAddr>() {
-                        let label = draft.network.label(id);
-                        if at == site.address {
-                            None
-                        } else if let Some(why) =
-                            settings::tunnel_address_error(&label, site.address, at)
-                        {
-                            self.set_error("tunnel_address", why);
-                            return None;
-                        } else {
-                            Some(at)
-                        }
-                    } else {
-                        self.set_error(
-                            "tunnel_address",
-                            format!(
-                                "\"{text}\" is not an IP address (IPv4 like 203.0.113.7 or IPv6 like 2001:db8::7); empty: its address in the network"
-                            ),
-                        );
-                        return None;
-                    };
-                    candidate.local.set_tunnel_address(id, at);
-                }
                 match index.and_then(|i| candidate.network.sites.get_mut(i)) {
                     Some(slot) => {
                         let mut site = site;
@@ -1697,16 +1657,11 @@ impl Form {
                     .unwrap_or_else(|| SiteId::provisional(""));
                 self.apply_settings(&mut candidate, me)?;
             }
-            FormKind::LossBudget(id) => {
-                if draft.network.site(id).is_none() {
+            FormKind::Tunnel(id) => {
+                let Some(address) = draft.network.site(id).map(|s| s.address) else {
                     return self.gone(&format!("Site {}", draft.network.label(id)));
-                }
-                let budget = self.parse_loss_budget()?;
-                let queue = self.parse_relay_queue()?;
-                let lanes = self.parse_lanes()?;
-                candidate.local.set_loss_budget(id, budget);
-                candidate.local.set_relay_queue(id, queue);
-                candidate.local.set_lanes(id, lanes);
+                };
+                self.tunnel_from_here(draft, &mut candidate, id, address)?;
             }
             FormKind::Breakout(old) => {
                 if let Some((site, vid)) = &old {
@@ -2163,20 +2118,80 @@ impl Form {
         }
     }
 
-    /// The relay queue field: empty or `default` is `auto`.
+    /// The relay queue fields: one of the choices, or a queue of one's own
+    /// in the field beside it.
     fn parse_relay_queue(&mut self) -> Option<RelayQueue> {
-        let text = self.value("relay_queue");
-        match text.trim() {
-            "" | "default" => return Some(RelayQueue::Auto),
-            _ => {}
+        match self.value("relay_queue").as_str() {
+            QUEUE_OWN => {}
+            QUEUE_OFF => return Some(RelayQueue::Off),
+            _ => return Some(RelayQueue::Auto),
         }
-        match text.parse() {
-            Ok(queue) => Some(queue),
-            Err(e) => {
-                self.set_error("relay_queue", e);
+        match self.value("relay_queue_ms").parse() {
+            Ok(queue @ RelayQueue::Ms(_)) => Some(queue),
+            _ => {
+                self.set_error(
+                    "relay_queue_ms",
+                    format!("1 to {} ms", wanderlan_core::relay::QUEUE_MAX_MS),
+                );
                 None
             }
         }
+    }
+
+    /// The settings of this box's tunnel to the site `id` (local.toml) that
+    /// were changed, into `candidate`; the others stay as they are there.
+    /// `home`: its address in the network.
+    fn tunnel_from_here(
+        &mut self,
+        draft: &Draft,
+        candidate: &mut Draft,
+        id: SiteId,
+        home: IpAddr,
+    ) -> Option<()> {
+        let touched = |form: &Self, key: &str| form.field(key).is_some_and(|f| f.touched);
+        let local = &mut candidate.local;
+        if touched(self, "relay_queue") || touched(self, "relay_queue_ms") {
+            local.set_relay_queue(id, self.parse_relay_queue()?);
+        }
+        if touched(self, "loss_budget") {
+            local.set_loss_budget(id, self.parse_loss_budget()?);
+        }
+        if touched(self, "lanes") {
+            local.set_lanes(id, self.parse_lanes()?);
+        }
+        if touched(self, "tunnel_mode") {
+            local.set_tunnel_pin(id, self.value("tunnel_mode").parse().unwrap_or_default());
+        }
+        // Where this box reaches it: empty, or its address in the network,
+        // is no entry; refused as by `wanderlan settings tunnel-address`
+        // (not one of its own, another family).
+        if touched(self, "tunnel_address") {
+            let text = self.value("tunnel_address");
+            let text = text.trim();
+            let at = if text.is_empty() {
+                None
+            } else if let Ok(at) = text.parse::<IpAddr>() {
+                let label = draft.network.label(id);
+                if at == home {
+                    None
+                } else if let Some(why) = settings::tunnel_address_error(&label, home, at) {
+                    self.set_error("tunnel_address", why);
+                    return None;
+                } else {
+                    Some(at)
+                }
+            } else {
+                self.set_error(
+                    "tunnel_address",
+                    format!(
+                        "\"{text}\" is not an IP address (IPv4 like 203.0.113.7 or IPv6 like 2001:db8::7); empty: its address in the network"
+                    ),
+                );
+                return None;
+            };
+            local.set_tunnel_address(id, at);
+        }
+        Some(())
     }
 
     /// The lanes field: empty or `default` (as the other end sets; set at
@@ -2356,18 +2371,75 @@ fn loss_budget_field(budget: LossBudget) -> Field {
     )
 }
 
-/// The field `relay_queue`: the queue of the lane relay's legs of a tunnel
-/// of this box, as written (`auto`, `off`, `10ms`).
-fn relay_queue_field(queue: RelayQueue) -> Field {
+/// The choices of the field `relay_queue`. The first is that of a tunnel
+/// with nothing set; where the box sets a default of its own it says so
+/// ([`Form::with_box_queue`]).
+const QUEUE_AUTO: &str = "auto (default)";
+const QUEUE_OFF: &str = "off";
+const QUEUE_OWN: &str = "own value";
+
+/// `auto` where the box sets its queue (`ms`; 0: no cap).
+pub fn box_queue_label(ms: u32) -> String {
+    match ms {
+        0 => "auto (off, set on the box)".to_string(),
+        ms => format!("auto ({ms} ms, set on the box)"),
+    }
+}
+
+/// What the relay queue trades, in a line, then its choices.
+const QUEUE_HINT: &str = "rate against ping, for what this box sends\n\
+    auto: a short ping, a transfer a little slower\n\
+    off: the most rate, a ping beside a transfer waits\n\
+    own value: as auto, with a queue of your own\n\
+    both ways: set it at the other end too\n\
+    (the lane relay's: TCP through an encrypted tunnel)";
+
+/// The milliseconds of a relay queue of one's own.
+const QUEUE_MS_HINT: &str = "1 to 1000 ms of queue on the path; the default is 10";
+
+/// The fields of the relay queue of a tunnel of this box: `relay_queue`,
+/// one of the choices, and `relay_queue_ms`, the queue of one's own.
+fn relay_queue_fields(queue: RelayQueue) -> Vec<Field> {
+    let (chosen, ms) = match queue {
+        RelayQueue::Auto => (QUEUE_AUTO, String::new()),
+        RelayQueue::Off => (QUEUE_OFF, String::new()),
+        RelayQueue::Ms(n) => (QUEUE_OWN, n.to_string()),
+    };
+    vec![
+        Field::choice(
+            "relay_queue",
+            "Relay queue",
+            QUEUE_HINT,
+            [QUEUE_AUTO, QUEUE_OFF, QUEUE_OWN]
+                .map(String::from)
+                .to_vec(),
+            chosen,
+        ),
+        Field::text("relay_queue_ms", "Own value (ms)", QUEUE_MS_HINT, ms),
+    ]
+}
+
+/// The field `tunnel_mode`: how this box's tunnel to a site runs.
+fn tunnel_mode_field(label: &'static str, pin: TunnelPin) -> Field {
+    Field::choice(
+        "tunnel_mode",
+        label,
+        TUNNEL_FROM_HERE_HINT,
+        [TunnelPin::Auto, TunnelPin::Nat]
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        pin.as_str(),
+    )
+}
+
+/// The field `tunnel_address`: where this box reaches a site.
+fn tunnel_address_field(label: &'static str, address: Option<IpAddr>) -> Field {
     Field::text(
-        "relay_queue",
-        "Relay queue",
-        "the queue the lane relay may keep on the path to it, rate against round trip: 1ms \
-         to 1000ms such as 10ms (latency first, at a small cost in rate), off (no cap, \
-         throughput first), or auto (the box's default: 10 ms unless the daemon's environment sets \
-         another); it caps what this box sends, set it at both ends for both ways; only on \
-         this box",
-        queue.to_string(),
+        "tunnel_address",
+        label,
+        ADDRESS_FROM_HERE_HINT,
+        address.map_or_else(String::new, |a| a.to_string()),
     )
 }
 
@@ -2629,10 +2701,16 @@ mod tests {
         let d = draft();
         let at = |d: &Draft, name: &str| d.network.sites.iter().position(|s| s.name == name);
         let mut form = Form::site(&d, at(&d, "lab"));
-        let keys: Vec<&str> = form.fields.iter().rev().take(4).map(|f| f.key).collect();
+        let keys: Vec<&str> = form.fields.iter().rev().take(5).map(|f| f.key).collect();
         assert_eq!(
             keys,
-            ["tunnel_address", "lanes", "relay_queue", "loss_budget"]
+            [
+                "tunnel_address",
+                "lanes",
+                "relay_queue_ms",
+                "relay_queue",
+                "loss_budget"
+            ]
         );
         assert_eq!(form.value("tunnel_mode"), "auto");
         form.focus_on("tunnel_mode");
@@ -2702,7 +2780,7 @@ mod tests {
     }
 
     /// The loss budget of this box's tunnel to a site: a row of the site
-    /// form and a form of its own (`b` in the details of the peer), in
+    /// form and of the tunnel settings (`b` in the details of the peer), in
     /// local.toml of the draft; empty is auto again, a share out of range an
     /// error on the field.
     #[test]
@@ -2721,12 +2799,10 @@ mod tests {
             LossBudget::Percent(150)
         );
         assert_eq!(candidate.network_text(), d.network_text(), "only this box");
-        let mut form = Form::loss_budget(&candidate, id("lab"));
-        assert_eq!(
-            form.title,
-            "Loss budget, relay queue and lanes of the tunnel to lab"
-        );
+        let mut form = Form::tunnel(&candidate, id("lab"));
+        assert_eq!(form.title, "Tunnel settings: to lab");
         assert_eq!(form.value("loss_budget"), "1.5%");
+        form.focus_on("loss_budget");
         form.handle_key(&ctrl_u);
         let back = form.submit(&candidate).unwrap();
         assert!(back.local.loss_budgets.is_empty());
@@ -2740,7 +2816,7 @@ mod tests {
             "{error:?}"
         );
         // The lanes beside it: default follows the other end (no entry).
-        let mut form = Form::loss_budget(&candidate, id("lab"));
+        let mut form = Form::tunnel(&candidate, id("lab"));
         assert_eq!(form.value("lanes"), "default");
         form.focus_on("lanes");
         form.handle_key(&ctrl_u);
@@ -2759,26 +2835,164 @@ mod tests {
         type_text(&mut form, &candidate, "default");
         let back = form.submit(&three).unwrap();
         assert!(back.local.lanes.is_empty());
-        // The relay queue beside them: off, 10 ms, auto again; out of range
-        // an error on the field.
-        let mut form = Form::loss_budget(&candidate, id("lab"));
-        assert_eq!(form.value("relay_queue"), "auto");
+    }
+
+    /// The choices of the field `relay_queue` of `form`.
+    fn queues(form: &Form) -> Vec<String> {
+        match form.field("relay_queue").map(|f| &f.input) {
+            Some(Input::Choice { options, .. }) => options.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Takes the choice `name` of the relay queue, with the keys.
+    fn choose_queue(form: &mut Form, draft: &Draft, name: &str) {
         form.focus_on("relay_queue");
-        form.handle_key(&ctrl_u);
-        type_text(&mut form, &candidate, "10ms");
-        let ten = form.submit(&candidate).unwrap();
-        assert_eq!(ten.local.relay_queue(id("lab")), RelayQueue::Ms(10));
-        form.handle_key(&ctrl_u);
-        type_text(&mut form, &candidate, "2000");
-        assert!(form.submit(&candidate).is_none(), "above 1000 ms");
-        let error = form.field("relay_queue").and_then(|f| f.error.clone());
+        for _ in 0..queues(form).len() {
+            if form.value("relay_queue") == name {
+                return;
+            }
+            press(form, draft, KeyCode::Right);
+        }
+        panic!("no {name}: {:?}", queues(form));
+    }
+
+    /// The relay queue in the tunnel settings (`s` in the details of the
+    /// peer) and in the form of the site: auto (default), off and a value
+    /// of one's own in ms; auto is no line in local.toml.
+    #[test]
+    fn the_relay_queue_is_a_choice_of_the_tunnel_settings() {
+        let d = draft();
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let mut form = Form::tunnel(&d, id("lab"));
+        // The first field, with what it trades in its first line.
+        assert_eq!(form.fields[form.focus].key, "relay_queue");
+        assert_eq!(queues(&form), ["auto (default)", "off", "own value"]);
+        assert_eq!(form.value("relay_queue"), "auto (default)");
         assert!(
-            error.as_deref().is_some_and(|e| e.contains("1 to 1000 ms")),
-            "{error:?}"
+            form.fields[0]
+                .hint
+                .starts_with("rate against ping, for what this box sends\n")
         );
+        assert!(!form.field("relay_queue_ms").unwrap().enabled);
+        choose_queue(&mut form, &d, "off");
+        let off = form.submit(&d).unwrap();
+        assert_eq!(off.local.relay_queue(id("lab")), RelayQueue::Off);
+        assert_eq!(off.network_text(), d.network_text(), "only this box");
+        // Another change leaves it as it is.
+        let mut form = Form::tunnel(&off, id("lab"));
+        assert_eq!(form.value("relay_queue"), "off");
+        form.focus_on("lanes");
         form.handle_key(&ctrl_u);
-        let back = form.submit(&ten).unwrap();
+        type_text(&mut form, &off, "2");
+        let lanes = form.submit(&off).unwrap();
+        assert_eq!(lanes.local.relay_queue(id("lab")), RelayQueue::Off);
+        assert_eq!(lanes.local.lanes(id("lab")), Some(2));
+        // A value of one's own: the field beside it; none or one out of
+        // range is an error there.
+        let mut form = Form::tunnel(&off, id("lab"));
+        choose_queue(&mut form, &off, "own value");
+        assert!(form.field("relay_queue_ms").unwrap().enabled);
+        assert!(form.submit(&off).is_none(), "no value yet");
+        assert_eq!(form.fields[form.focus].key, "relay_queue_ms");
+        for wrong in ["2000", "0", "auto", "ten"] {
+            form.handle_key(&ctrl_u);
+            type_text(&mut form, &off, wrong);
+            assert!(form.submit(&off).is_none(), "{wrong}");
+            let error = form.field("relay_queue_ms").and_then(|f| f.error.clone());
+            assert_eq!(error.as_deref(), Some("1 to 1000 ms"), "{wrong}");
+        }
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &off, "25");
+        let own = form.submit(&off).unwrap();
+        assert_eq!(own.local.relay_queue(id("lab")), RelayQueue::Ms(25));
+        // It comes back as set; another value of it alone is a change too.
+        let mut form = Form::tunnel(&own, id("lab"));
+        assert_eq!(form.value("relay_queue"), "own value");
+        assert_eq!(form.value("relay_queue_ms"), "25");
+        form.focus_on("relay_queue_ms");
+        type_text(&mut form, &own, "0");
+        let more = form.submit(&own).unwrap();
+        assert_eq!(more.local.relay_queue(id("lab")), RelayQueue::Ms(250));
+        // The default again: no line.
+        let mut form = Form::tunnel(&own, id("lab"));
+        choose_queue(&mut form, &own, "auto (default)");
+        let back = form.submit(&own).unwrap();
         assert!(back.local.relay_queues.is_empty(), "auto is no entry");
+        // The same in the form of the site.
+        let lab = d.network.sites.iter().position(|s| s.name == "lab");
+        let mut form = Form::site(&d, lab);
+        assert_eq!(form.value("relay_queue"), "auto (default)");
+        choose_queue(&mut form, &d, "off");
+        let off = form.submit(&d).unwrap();
+        assert_eq!(off.local.relay_queue(id("lab")), RelayQueue::Off);
+    }
+
+    /// Where the box's environment sets the relay queue, the default says
+    /// which.
+    #[test]
+    fn the_relay_queue_of_the_box_is_the_default_in_the_tunnel_settings() {
+        let d = draft();
+        let plain = Form::tunnel(&d, id("lab"));
+        assert_eq!(queues(&plain.clone().with_box_queue(None)), queues(&plain));
+        let none = plain.clone().with_box_queue(Some(0));
+        assert_eq!(none.value("relay_queue"), "auto (off, set on the box)");
+        let mut form = plain.with_box_queue(Some(20));
+        let auto = "auto (20 ms, set on the box)";
+        assert_eq!(queues(&form), [auto, "off", "own value"]);
+        assert_eq!(form.value("relay_queue"), auto);
+        choose_queue(&mut form, &d, "off");
+        let off = form.submit(&d).unwrap();
+        assert_eq!(off.local.relay_queue(id("lab")), RelayQueue::Off);
+        choose_queue(&mut form, &off, auto);
+        let back = form.submit(&off).unwrap();
+        assert!(back.local.relay_queues.is_empty());
+    }
+
+    /// The tunnel settings have the mode and the address of the tunnel
+    /// too, and leave what was not changed as it is.
+    #[test]
+    fn the_tunnel_settings_hold_the_mode_and_the_address() {
+        let d = draft();
+        let keys = |f: &Form| f.fields.iter().map(|f| f.key).collect::<Vec<_>>();
+        let mut form = Form::tunnel(&d, id("lab"));
+        assert_eq!(
+            keys(&form),
+            [
+                "relay_queue",
+                "relay_queue_ms",
+                "loss_budget",
+                "lanes",
+                "tunnel_mode",
+                "tunnel_address"
+            ]
+        );
+        form.focus_on("tunnel_mode");
+        press(&mut form, &d, KeyCode::Right);
+        form.focus_on("tunnel_address");
+        type_text(&mut form, &d, "203.0.113.20");
+        let new = form.submit(&d).unwrap();
+        assert!(new.local.pinned_nat(id("lab")));
+        assert_eq!(
+            new.local.tunnel_address(id("lab")),
+            "203.0.113.20".parse().ok()
+        );
+        assert!(new.local.relay_queues.is_empty() && new.local.loss_budgets.is_empty());
+        assert_eq!(new.network_text(), d.network_text(), "only this box");
+        // What something else changed since the form was opened stays.
+        let mut form = Form::tunnel(&d, id("lab"));
+        form.focus_on("lanes");
+        form.handle_key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut form, &new, "2");
+        let both = form.submit(&new).unwrap();
+        assert!(both.local.pinned_nat(id("lab")));
+        assert_eq!(both.local.lanes(id("lab")), Some(2));
+        // Another family: refused as by the command; a client of this site
+        // is answered where its packets come from.
+        form.focus_on("tunnel_address");
+        type_text(&mut form, &d, "2001:db8::7");
+        assert!(form.submit(&d).is_none(), "another family");
+        assert!(!keys(&Form::tunnel(&d, id("shop"))).contains(&"tunnel_address"));
     }
 
     #[test]

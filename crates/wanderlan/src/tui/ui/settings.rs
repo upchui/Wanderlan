@@ -399,8 +399,8 @@ fn help_text(draft: &Draft, setting: Option<Setting>) -> String {
                 ""
             };
             format!(
-                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {}) before and after.{both}{encrypted}",
-                View::Overview.key()
+                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {overview}) before and after.{both}{encrypted} The tunnel's other settings (relay queue, loss budget, lanes): {overview}, Enter on {name}, s.",
+                overview = View::Overview.key()
             )
         }
         None => String::new(),

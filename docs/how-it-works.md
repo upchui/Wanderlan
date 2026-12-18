@@ -1643,10 +1643,13 @@ as any bulk TCP does: uncapped, a ping beside one transfer waits for that
 queue (on a real line with 200 ms of buffer it took 170 to 230 ms instead
 of 45 to 60). So by default the relay caps what its legs have on the way
 (latency first): about the rate of the uncapped legs, with a ping that
-takes 10 to 30 ms longer than on the idle line (the table below). It is a
-choice per tunnel: `relay_queue` of the tunnel in `local.toml`
-(`wanderlan settings relay-queue <site> 10ms|off|auto`, `l` in the peer
-details of the terminal UI; see [Configuration](configuration.md)) sets
+takes 10 to 30 ms longer than on the idle line (the table below). On a real
+line one connection got 44.7 Mbit/s up with the cap and 49.1 without, 86.0
+and 90.2 down; the ping beside it took 102 and 170 ms up, 103 and 124 ms
+down. It is a choice per tunnel: `relay_queue` of the tunnel in `local.toml`
+(`wanderlan settings relay-queue <site> auto|off|<ms>`, "Relay queue" in the
+tunnel settings of the terminal UI, `s` in the peer details; see
+[Configuration](configuration.md)) sets
 `"off"` (no cap, throughput first) or a queue such as `"10ms"` (latency
 first); `"auto"`, the default, takes the box's
 `WANDERLAN_LANE_RELAY_QUEUE_MS` (unset: 10 ms; `0`: no cap). It caps what

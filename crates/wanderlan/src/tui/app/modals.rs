@@ -259,10 +259,13 @@ impl App {
                 self.toggle_tunnel_mode(&name, fx);
                 Some(Modal::Peer { name, vlan, scroll })
             }
-            KeyCode::Char('b') => {
-                self.loss_budget_form(&name)
+            KeyCode::Char('s') => {
+                self.tunnel_form(&name, None)
                     .or(Some(Modal::Peer { name, vlan, scroll }))
             }
+            KeyCode::Char('b') => self
+                .tunnel_form(&name, Some("loss_budget"))
+                .or(Some(Modal::Peer { name, vlan, scroll })),
             KeyCode::Char('l') => {
                 self.cycle_relay_queue(&name, fx);
                 Some(Modal::Peer { name, vlan, scroll })
@@ -345,10 +348,10 @@ impl App {
         self.apply_setting(&new, fx);
     }
 
-    /// The form of the loss budget of the tunnel to the peer `name`: a
-    /// setting of this host (local.toml), applied at once when saved (`c`
-    /// keeps it). A refused one comes back as it was.
-    fn loss_budget_form(&mut self, name: &str) -> Option<Modal> {
+    /// The settings of the tunnel to the peer `name` (local.toml), applied
+    /// at once when saved (`c` keeps them), on the field `key`. A refused
+    /// form comes back as it was.
+    fn tunnel_form(&mut self, name: &str, key: Option<&str>) -> Option<Modal> {
         let Some(running) = self.running.as_ref().and_then(Draft::from_running) else {
             self.not_configured();
             return None;
@@ -360,7 +363,10 @@ impl App {
                 return None;
             }
         };
-        let fresh = Form::loss_budget(&running, peer);
+        let mut fresh = Form::tunnel(&running, peer).with_box_queue(self.box_queue(name));
+        if let Some(key) = key {
+            fresh.focus_on(key);
+        }
         let form = match self.setting_pending.take() {
             Some(p) if !self.setting_applying() && p.kind == fresh.kind => p,
             other => {
@@ -369,6 +375,24 @@ impl App {
             }
         };
         Some(Modal::Form(form))
+    }
+
+    /// The relay queue that the tunnel to the peer `name` has from the box's
+    /// environment, as the daemon says (none where the tunnel sets its own).
+    pub fn box_queue(&self, name: &str) -> Option<u32> {
+        let relay = self.peer(name)?.relay.as_ref()?;
+        relay.queue_ms.filter(|_| relay.queue_env)
+    }
+
+    /// The form of the site `index` of `draft`, with the box's relay queue
+    /// where its tunnel there has one.
+    pub(super) fn site_form(&self, draft: &Draft, index: usize) -> Form {
+        let queue = draft
+            .network
+            .sites
+            .get(index)
+            .and_then(|s| self.box_queue(&self.running_name(s.id)));
+        Form::site(draft, Some(index)).with_box_queue(queue)
     }
 
     /// The VLAN window: Up/Down the previous or next VLAN, m its MAC
@@ -835,7 +859,7 @@ impl App {
                     (Some(i), Some(id)) if self.may_edit(id) => {
                         self.sites_selected = i;
                         let draft = self.draft.as_ref()?;
-                        Some(Modal::Form(Form::site(draft, Some(i))))
+                        Some(Modal::Form(self.site_form(draft, i)))
                     }
                     _ => Some(Modal::Site { name, scroll }),
                 }

@@ -13,7 +13,7 @@ expression: render(&app)
 "│ │                  of a client: who changes its tunnel (VLANs, mappings,   █ │"
 "│ │                  breakouts, port forwards, online); a server: every      █ │"
 "│ │                  server                                                  █ │"
-"│ │ Encryption         encrypted (WireGuard)                                 █ │"
+"│ │ Encryption         encrypted (WireGuard)                                 ║ │"
 "│ │                  of a client: its tunnel; made a server: its tunnels to  ║ │"
 "│ │                  the other servers (those of a server: w in VLANs, t)    ║ │"
 "│ │ Own VLANs                                                                ║ │"
