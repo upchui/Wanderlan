@@ -12,7 +12,11 @@
 # grants) or `drift` (the wait of every packet is the same for a while, then
 # another from 0 to --vary ms, every --vary-every ms on average, as a mobile
 # line's). Where --lane-rates is set, each lane meets a limit of its own
-# before (an ifb, HTB), in the direction measured.
+# before (an ifb, HTB), in the direction measured. --loaded makes a way
+# take longer while it carries more than 6 Mbit/s (a busy mobile cell: its
+# grants, others' traffic; the probes took 45 ms more beside any transfer
+# than without one), --spike makes some of the waits of the drift 150 to
+# 500 ms long (that cell's ping: 829 ms at most, 77 in the median).
 #
 # Per queue allowance (0: no cap), direction and count of connections:
 # iperf3 (CUBIC) through the relay, what the receiver got per second, and a
@@ -25,7 +29,7 @@
 #          [--vary-on up|down|both] [--fifo MS] [--lane-rates "R R R R"]
 #          [--lane-delays "D D D D"] [--duration S] [--queues "0 10"]
 #          [--dirs "up down"] [--flows "1 4"] [--dead N] [--beside R]
-#          [--reps N] [--family 4|6] [--name N]
+#          [--loaded MS] [--spike P] [--reps N] [--family 4|6] [--name N]
 #   --up R           Mbit/s from site1 to site2 (default 52)
 #   --down R         Mbit/s from site2 to site1 (default 111)
 #   --delay D        ms each way (default 18: a round trip of 36 ms)
@@ -36,6 +40,10 @@
 #   --vary-on W      the way it waits on: up (default, from the client, as
 #                    a mobile line's grants), down, both
 #   --fifo MS        the FIFO in front of each rate, in ms of it (default 200)
+#   --loaded MS      each way takes this much longer while it carries more
+#                    than 6 Mbit/s (measured every 20 ms; default 0)
+#   --spike P        the part of the drift's waits that are 150 to 500 ms
+#                    (default 0)
 #   --lane-rates L   Mbit/s of each lane alone (default none)
 #   --lane-delays L  ms more of each lane (default "0 3 1 5" with rates)
 #   --duration S     seconds per run (default 45)
@@ -69,6 +77,7 @@ export LC_ALL=C
 UP=52 DOWN=111 DELAY=18 VARY=40 VARY_ON=up KIND=drift EVERY=200 FIFO=200 DURATION=45
 LANE_RATES="" LANE_DELAYS="0 3 1 5" QUEUES="0 10" DIRS="up down" FLOWS="1 4" DEAD=0 BESIDE="" REPS=1
 FAMILY=4
+LOADED=0 SPIKE=0
 name=relay-cap
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -88,6 +97,8 @@ while [ $# -gt 0 ]; do
     --flows) FLOWS=${2:?}; shift 2 ;;
     --dead) DEAD=${2:?}; shift 2 ;;
     --beside) BESIDE=${2:?}; shift 2 ;;
+    --loaded) LOADED=${2:?}; shift 2 ;;
+    --spike) SPIKE=${2:?}; shift 2 ;;
     --reps) REPS=${2:?}; shift 2 ;;
     --family) FAMILY=${2:?}; shift 2 ;;
     --name) name=${2:?}; shift 2 ;;
@@ -231,6 +242,8 @@ way() { # way <device> <Mbit/s> <0|1: it varies>: its qdiscs
   if [ "$3" = 1 ] && [ "$VARY" != 0 ]; then
     # (With a rate netem keeps the order where the delay falls.)
     if [ "$KIND" = bunch ]; then slot="slot 0ms ${VARY}ms"; else slot="rate 10gbit"; fi
+  elif [ "$LOADED" != 0 ]; then
+    slot="rate 10gbit"
   fi
   echo "tc qdisc replace dev $1 root handle 1: netem delay ${DELAY}ms $slot limit 100000 &&
     tc qdisc add dev $1 parent 1: handle 2: tbf rate ${2}mbit burst 32kb limit $fifo"
@@ -239,24 +252,51 @@ vu=0 vd=0
 case "$VARY_ON" in up) vu=1 ;; down) vd=1 ;; both) vu=1 vd=1 ;; *) echo "--vary-on: up, down or both" >&2; exit 2 ;; esac
 line="$(way "$TO2" "$UP" $vu) && $(way "$TO1" "$DOWN" $vd)"
 x t-router "$line"
-drift() { # drift <device> <seed>: a wait of 0 to VARY ms more, another every EVERY ms
+drift() { # drift <device> <seed> <vary>: a wait of 0 to <vary> ms more, another
+  # every EVERY ms (SPIKE of them 150 to 500 ms), LOADED more while the way
+  # carries more than 6 Mbit/s
   put t-router /tmp/drift.pl <<'EOF'
-use Time::HiRes qw(sleep);
-my ($dev, $delay, $vary, $every, $seed) = @ARGV;
+use Time::HiRes qw(sleep time);
+my ($dev, $delay, $vary, $every, $seed, $loaded, $spike) = @ARGV;
 srand($seed);
 $| = 1;
+my ($wait, $next, $until, $last, $set) = (0, 0, 0, -1, -1);
+my $bytes = "/sys/class/net/$dev/statistics/tx_bytes";
 while (1) {
-  printf "qdisc change dev %s root handle 1: netem delay %.1fms rate 10gbit limit 100000\n", $dev, $delay + rand($vary);
-  sleep($every * (0.25 + rand(1.5)) / 1000);
+  my $now = time;
+  if ($vary > 0 && $now >= $next) {
+    $wait = $spike > 0 && rand() < $spike ? 150 + rand(350) : rand($vary);
+    $next = $now + $every * (0.25 + rand(1.5)) / 1000;
+  }
+  if ($loaded > 0 && open(my $f, "<", $bytes)) {
+    my $b = <$f>;
+    close $f;
+    # (6 Mbit/s: more than the acknowledgements of a transfer the other way.)
+    $until = $now + 0.1 if $last >= 0 && $b - $last > 15000;
+    $last = $b;
+  }
+  my $d = $delay + $wait + ($now < $until ? $loaded : 0);
+  if (abs($d - $set) >= 0.1) {
+    printf "qdisc change dev %s root handle 1: netem delay %.1fms rate 10gbit limit 100000\n", $dev, $d;
+    $set = $d;
+  }
+  sleep(0.02);
 }
 EOF
-  dc exec -d t-router sh -c "perl /tmp/drift.pl $1 $DELAY $VARY $EVERY $2 | tc -force -batch -"
+  dc exec -d t-router sh -c "perl /tmp/drift.pl $1 $DELAY $3 $EVERY $2 $LOADED $SPIKE | tc -force -batch -"
 }
-if [ "$KIND" = drift ] && [ "$VARY" != 0 ]; then
-  [ $vu = 0 ] || drift "$TO2" 1
-  [ $vd = 0 ] || drift "$TO1" 2
-fi
+# (Each way that varies or takes longer under load has one.)
+for w in "$TO2 1 $vu" "$TO1 2 $vd"; do
+  read -r dev seed varies <<<"$w"
+  if [ "$KIND" = drift ] && [ "$VARY" != 0 ] && [ "$varies" = 1 ]; then
+    drift "$dev" "$seed" "$VARY"
+  elif [ "$LOADED" != 0 ]; then
+    drift "$dev" "$seed" 0
+  fi
+done
 said="up $UP, down $DOWN Mbit/s, $DELAY ms each way, a wait of 0 to $VARY ms ($KIND, $VARY_ON), FIFOs of $FIFO ms"
+if [ "$SPIKE" != 0 ]; then said="$said, $SPIKE of the waits 150 to 500 ms"; fi
+if [ "$LOADED" != 0 ]; then said="$said, $LOADED ms more on a way that carries more than 6 Mbit/s"; fi
 log "The line: $said"
 { echo "$line"; x t-router "tc qdisc show dev $TO2; tc qdisc show dev $TO1"; } >"$RAW/line.txt"
 

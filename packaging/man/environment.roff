@@ -60,7 +60,8 @@ keep at the narrowest point of the path (default 10, latency first):
 their send buffers are capped so that a probe beside them takes as long as
 on the idle path and that queue; more where the round trip of the path
 varies, or one connection needs it to keep the path busy (about 25 ms at
-most).
+most), and where the path takes longer under any load (a busy mobile cell:
+up to 75 ms over the idle path).
 \fB0\fR: no cap, they send from the buffers above; that gives one
 connection the most rate (throughput first), and a ping beside it waits
 for the queue its congestion control keeps.

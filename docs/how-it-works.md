@@ -1662,6 +1662,22 @@ relay steers that window by a round trip, not by a rate:
   a real line kept 0.6, each push took them for stuck and a third of their
   window). Pushes that find nothing come ever less often, every 48 s at
   last.
+* Where the probes stay above the aim by half its queue though the window
+  went down by a fifth (or may not go down, or the transfer just began),
+  the legs get half the window for one second (a **dip**): their queue
+  drains, and the probes of its second half tell what the line takes
+  under load without it. On a busy mobile cell they took 45 ms longer
+  beside any transfer than on the idle line (122 against 77 ms in the
+  median): the cell's grants and the others' traffic, no queue of the
+  legs. The window went down by a third there, the round trip stayed,
+  and an upload got 31 Mbit/s where uncapped legs got 40. Where the dip
+  takes most of that time too, the aim is what the line takes under load
+  and the queue, 75 ms over the idle line at most (uncapped legs: 180
+  more); a dip a minute checks it, and it holds 10 minutes without one,
+  so a cell that calms down gets its short round trip back. Where the dip
+  takes the probes down to the idle line the queue was the legs' own,
+  and dips come ever less often (once a minute at last). On a quiet line
+  the probes stay at the aim and no dip comes.
 * A leg that moved nothing for three seconds though it had bytes to send
   (its device at the other end takes nothing) has no share of the window;
   it gets one again in the second in which it moves.
