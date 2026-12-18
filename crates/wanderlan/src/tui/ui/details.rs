@@ -638,6 +638,60 @@ fn mode_line(peer: &PeerStatus) -> Line<'static> {
     }
 }
 
+/// The settings of this box's tunnel to the peer (local.toml), with the key
+/// that opens all of them: the relay queue, the loss budget and the lanes,
+/// each as it holds and where it comes from. (The mode and the address have
+/// rows of their own.)
+fn settings_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'static>> {
+    use wanderlan_core::config::RelayQueue;
+    let Some(running) = app.running.as_ref() else {
+        return Vec::new();
+    };
+    let Some(id) = running
+        .network
+        .as_ref()
+        .and_then(|n| n.find(&peer.name).ok())
+        .map(|s| s.id)
+    else {
+        return Vec::new();
+    };
+    let local = &running.local;
+    let queue = match (local.relay_queue(id), app.box_queue(&peer.name)) {
+        (RelayQueue::Auto, Some(ms)) => crate::tui::form::box_queue_label(ms),
+        (RelayQueue::Auto, None) => "auto (default)".to_string(),
+        (RelayQueue::Off, _) => "off (set here)".to_string(),
+        (RelayQueue::Ms(ms), _) => format!("{ms} ms (set here)"),
+    };
+    let lanes = local
+        .lanes(id)
+        .map_or_else(|| "default".to_string(), |n| format!("{n} (set here)"));
+    let text = format!(
+        "relay queue {queue}, loss budget {}, lanes {lanes}",
+        local.loss_budget(id).label()
+    );
+    let name = "Tunnel settings: ";
+    // (The key and the name once, the values wrapped beside them.)
+    let indent = 4;
+    format::wrap(&format!("{name}{text}"), width.saturating_sub(indent))
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| match part.strip_prefix(name) {
+            Some(values) if i == 0 => Line::from(vec![
+                label("Settings"),
+                Span::styled(" s ", theme::key()),
+                Span::raw(" "),
+                Span::styled(name, theme::bold()),
+                Span::raw(values.to_string()),
+            ]),
+            _ => Line::from(vec![
+                label(""),
+                Span::raw(" ".repeat(indent)),
+                Span::raw(part),
+            ]),
+        })
+        .collect()
+}
+
 /// `text` below `head`, wrapped to `width`.
 fn labelled(head: &str, text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
     format::wrap(text, width)
@@ -1067,6 +1121,7 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, scroll:
             lines.extend(labelled(head, reason, width, style));
         }
     }
+    lines.extend(settings_lines(app, peer, width));
     lines.push(rtt_line(peer));
     lines.extend(probes_lines(app, peer));
     lines.extend(ports_lines(app, peer, width));

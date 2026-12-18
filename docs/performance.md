@@ -703,9 +703,12 @@ relay](how-it-works.md#the-lane-relay) has the table and how to repeat
 it, `scripts/relay-cap.sh`). Uncapped they send from a send buffer of
 4 MiB into a receive buffer of 32 MiB, and their congestion control fills
 the queue there as any bulk TCP does. `relay_queue = "off"` of the tunnel
-in `local.toml` (`wanderlan settings relay-queue <site> off`, `l` in the
-peer details of the terminal UI; at both ends for both ways) turns the
-cap off (throughput first). In a VM with one queue per
+in `local.toml` (`wanderlan settings relay-queue <site> off`, or "Relay
+queue" in the tunnel settings of the terminal UI, `s` in the peer details;
+at both ends for both ways) turns the cap off (throughput first): on a real
+line one connection got 49.1 instead of 44.7 Mbit/s up so, and 90.2
+instead of 86.0 down, with the ping beside it at 170 instead of 102 ms up
+and 124 instead of 103 ms down. In a VM with one queue per
 network device lanes add workers, not queues: all lanes arrive on the
 one receive queue of the receiving site, which carries the return trip
 too. As an upper bound there, plain WireGuard between the boxes

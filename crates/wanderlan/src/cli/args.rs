@@ -469,7 +469,7 @@ pub enum Command {
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
         /// or default; for loss-budget: a share such as 1%, auto or off;
-        /// for relay-queue: off, milliseconds such as 10ms, or auto;
+        /// for relay-queue: auto, off, or milliseconds such as 25ms;
         /// for lanes: 1 to 4 or default;
         /// for storm-vlan: frames/s, off or default; for priority: voice,
         /// video, bulk or default (without it: shown).
@@ -1113,11 +1113,12 @@ pub enum SettingName {
     LossBudget,
     /// The queue the lane relay's connections to a site may keep at the
     /// narrowest point of the path, a trade of rate for round trip:
-    /// `<site> 10ms` (1 to 1000 ms: latency first, at a small cost in rate),
-    /// `<site> off` (no cap: throughput first), `<site> auto` (the box's
-    /// default: `WANDERLAN_LANE_RELAY_QUEUE_MS`, else 10 ms, latency
-    /// first). It caps what this box sends; set it at both ends for both
-    /// ways.
+    /// `<site> auto` (the box's default: `WANDERLAN_LANE_RELAY_QUEUE_MS`,
+    /// else 10 ms; latency first: a ping beside a transfer waits less, at a
+    /// small cost in rate), `<site> off` (no cap, the most rate, and that
+    /// ping waits: throughput first), `<site> 25ms` (1 to 1000 ms: as auto,
+    /// with a queue of your own). It caps what this box sends; set it at
+    /// both ends for both ways.
     RelayQueue,
     /// The WireGuard lanes of the tunnel to a site: `<site> 2` to `4`
     /// (extra WireGuard devices of the tunnel, each its own UDP flow on

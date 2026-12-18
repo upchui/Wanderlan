@@ -346,7 +346,7 @@ fn b_in_the_peer_details_sets_its_loss_budget_at_once() {
     app.update(key(KeyCode::Enter));
     app.update(ch('b'));
     assert!(
-        matches!(&app.modal, Some(Modal::Form(f)) if f.title == "Loss budget, relay queue and lanes of the tunnel to office")
+        matches!(&app.modal, Some(Modal::Form(f)) if f.title == "Tunnel settings: to office" && f.fields[f.focus].key == "loss_budget")
     );
     app.update(Msg::Key(KeyEvent::new(
         KeyCode::Char('u'),
@@ -400,6 +400,62 @@ fn l_in_the_peer_details_switches_its_relay_queue_at_once() {
     assert!(!app.draft_dirty());
     assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "office"));
     assert_eq!(app.busy, Some(Busy::Applying));
+}
+
+#[test]
+fn s_in_the_peer_details_opens_the_tunnel_settings() {
+    let mut app = connected();
+    app.update(key(KeyCode::Enter));
+    app.update(ch('s'));
+    assert!(
+        matches!(&app.modal, Some(Modal::Form(f)) if f.title == "Tunnel settings: to office" && f.fields[f.focus].key == "relay_queue")
+    );
+    // Right: auto (default), off.
+    app.update(key(KeyCode::Right));
+    let fx = app.update(key(KeyCode::Enter));
+    let apply = requests(&fx)
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Apply(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("apply request");
+    assert!(
+        apply.config.local.contains(&format!(
+            "[tunnels.\"{}\"]\nrelay_queue = \"off\"\n",
+            id("office")
+        )),
+        "{}",
+        apply.config.local
+    );
+    // Applied at once, not in the draft, back to the peer.
+    assert!(!app.draft_dirty());
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "office"));
+    assert_eq!(app.busy, Some(Busy::Applying));
+}
+
+#[test]
+fn the_tunnel_settings_name_the_relay_queue_of_the_box() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.peers[0].relay = Some(wanderlan_core::api::RelayStatus {
+        queue_ms: Some(20),
+        queue_env: true,
+        ..Default::default()
+    });
+    app.update(reply(Request::Status, Reply::Status(Box::new(status))));
+    app.update(key(KeyCode::Enter));
+    app.update(ch('s'));
+    match &app.modal {
+        Some(Modal::Form(f)) => {
+            let queue = f.fields.iter().find(|x| x.key == "relay_queue");
+            assert_eq!(
+                queue.map(|x| x.value()),
+                Some("auto (20 ms, set on the box)")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

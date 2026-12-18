@@ -748,7 +748,7 @@ Where this box reaches a site instead of at its address in the network: \fB<site
 The share of retransmitted segments the tunnel to a site may have: \fB<site> 1%\fR (0.1 % to 10 %), \fB<site> auto\fR (1 %), \fB<site> off\fR (only measured). The pacer of the tunnel holds its TCP to it.
 .TP
 \fBrelay\-queue\fR
-The queue the lane relay's connections to a site may keep at the narrowest point of the path, a trade of rate for round trip: \fB<site> 10ms\fR (1 to 1000 ms: latency first, at a small cost in rate), \fB<site> off\fR (no cap: throughput first), \fB<site> auto\fR (the box's default: \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR, else 10 ms, latency first). It caps what this box sends; set it at both ends for both ways.
+The queue the lane relay's connections to a site may keep at the narrowest point of the path, a trade of rate for round trip: \fB<site> auto\fR (the box's default: \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR, else 10 ms; latency first: a ping beside a transfer waits less, at a small cost in rate), \fB<site> off\fR (no cap, the most rate, and that ping waits: throughput first), \fB<site> 25ms\fR (1 to 1000 ms: as auto, with a queue of your own). It caps what this box sends; set it at both ends for both ways.
 .TP
 \fBlanes\fR
 The WireGuard lanes of the tunnel to a site: \fB<site> 2\fR to \fB4\fR (extra WireGuard devices of the tunnel, each its own UDP flow on the path), \fB<site> 1\fR (never more than one), \fB<site> default\fR (follow what the other end sets; set at neither end: four where both boxes run the lane relay, else one). The tunnel gets as many as both ends can (encrypted tunnels only).
@@ -758,7 +758,7 @@ The WireGuard lanes of the tunnel to a site: \fB<site> 2\fR to \fB4\fR (extra Wi
 Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address, loss\-budget, relay\-queue and lanes: the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
 .TP
 \fIMODE\fR
-For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for relay\-queue: off, milliseconds such as 10ms, or auto; for lanes: 1 to 4 or default; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
+For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for relay\-queue: auto, off, or milliseconds such as 25ms; for lanes: 1 to 4 or default; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
 .TP
 \fB\-\-json\fR
 Print all settings as JSON.

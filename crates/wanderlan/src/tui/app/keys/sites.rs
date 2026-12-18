@@ -81,7 +81,7 @@ impl App {
                 }
             }
             KeyCode::Char('e') if selected < count => {
-                self.modal = Some(Modal::Form(Form::site(draft, Some(selected))));
+                self.modal = Some(Modal::Form(self.site_form(draft, selected)));
             }
             KeyCode::Char('N') if selected < count => {
                 self.modal = Some(Modal::Form(Form::rename(draft, selected)));

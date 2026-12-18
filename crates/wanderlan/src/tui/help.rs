@@ -67,15 +67,17 @@ pub const SECTIONS: &[Section] = &[
                In the details, n pins the tunnel to NAT: nat (always through NAT, one flow \
                from tunnel port to tunnel port) instead of auto (direct where the other end \
                is reached, else through NAT), or back to auto; only on this box, applied at \
-               once, c keeps it. b there sets the loss budget of the tunnel: the share of \
-               retransmitted segments it may have (auto: 1 %; 0.1 % to 10 %; or off: only \
-               measured), which the pacer holds its TCP to (its form has the relay queue and \
-               the lanes too); only on this box, applied at once. l there switches the \
-               relay queue of the tunnel: auto (the box's default: 10 ms, latency first, \
-               unless the daemon's environment sets another), off (the lane relay sends \
-               uncapped: throughput first) or 10 ms (a short queue on the path: latency \
-               first, at a small cost in rate); it caps what this box sends, so set it at \
-               both ends for both ways. \
+               once, c keeps it. s there opens the tunnel settings, all this box sets for \
+               that tunnel in one window, applied at once too. The relay queue trades rate \
+               against ping for what this box sends: auto (the default: a short queue on the \
+               path, 10 ms unless the daemon's environment sets another, at a small cost in \
+               rate), off (the lane relay sends uncapped, a ping beside a transfer waits) or \
+               a value of your own in ms; set it at both ends for both ways; l switches it \
+               without the window (auto, off, 10 ms). The loss \
+               budget is the share of retransmitted segments the tunnel may have (auto: 1 %; \
+               0.1 % to 10 %; or off: only measured), which the pacer holds its TCP to; b \
+               opens the window there. Beside them the lanes, the mode and, for a server, \
+               the address this box reaches it at. \
                The rows Open ports show which ports the tunnel needs open, or forwarded \
                with the same numbers by a router in front, at the ends that listen (a \
                client needs none; all lanes arrive at the lane server's WireGuard port): ✓ \
@@ -491,6 +493,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("Esc", "close"),
             ],
             Modal::Peer { .. } => vec![
+                ("s", "tunnel settings"),
                 ("Up/Down", "VLAN"),
                 ("Enter", "open VLAN"),
                 ("Left/Right", "other peer"),
@@ -523,7 +526,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
             Modal::Form(f)
                 if matches!(
                     f.kind,
-                    FormKind::Local | FormKind::OwnPorts(_) | FormKind::LossBudget(_)
+                    FormKind::Local | FormKind::OwnPorts(_) | FormKind::Tunnel(_)
                 ) =>
             {
                 vec![

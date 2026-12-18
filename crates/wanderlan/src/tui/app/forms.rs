@@ -13,21 +13,21 @@ use crate::tui::form::{Form, FormEvent, FormKind};
 use crate::tui::ports::{PortPicker, PortTarget};
 use crate::tui::uplinks::UplinkPicker;
 
-/// The forms of the settings of this host (local.toml, its own ports, the
-/// loss budget of a tunnel): they are applied when saved, not kept in the
+/// The forms of the settings of this host (local.toml, its own ports, those
+/// of a tunnel): they are applied when saved, not kept in the
 /// draft.
 fn applies_at_once(kind: &FormKind) -> bool {
     matches!(
         kind,
-        FormKind::Local | FormKind::OwnPorts(_) | FormKind::LossBudget(_)
+        FormKind::Local | FormKind::OwnPorts(_) | FormKind::Tunnel(_)
     )
 }
 
 impl App {
-    /// Where a form goes once closed: the loss budget of a tunnel back to
-    /// the details of its peer (`b` there), the others to the view.
+    /// Where a form goes once closed: the settings of a tunnel back to the
+    /// details of its peer (`s` there), the others to the view.
     fn form_closed(&self, form: &Form) -> Option<Modal> {
-        let FormKind::LossBudget(site) = &form.kind else {
+        let FormKind::Tunnel(site) = &form.kind else {
             return None;
         };
         let name = self.running.as_ref()?.network.as_ref()?.label(*site);
