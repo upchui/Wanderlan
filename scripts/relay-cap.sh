@@ -433,7 +433,7 @@ done
   echo
   echo "- Date: $(date -u '+%Y-%m-%d %H:%M UTC'); host kernel $(uname -r) ($(uname -m))"
   echo "- Line: $said${LANE_RATES:+; each lane $LANE_RATES Mbit/s, + $LANE_DELAYS ms}"
-  echo "- The devices' connections and pings over IPv$FAMILY (to $DST)${DAEMON_ENV:+; the daemons with $DAEMON_ENV}; splits of IPv6 that ended in site1's logs: $(cat "$RAW"/q*-site1.log 2>/dev/null | grep -c 'Lane relay: split .*]:[0-9]* (VLAN 20) over .* ended' || true)"
+  echo "- The devices' connections and pings over IPv$FAMILY (to $DST)${DAEMON_ENV:+; the daemons with $DAEMON_ENV}; connections of IPv6 site1 split per queue: $(for f in "$RAW"/q*-site1.log; do grep -o 'interception .*' "$f" | tail -n 1 | grep -o 'split-v6 [0-9]*' | grep -o '[0-9]*$' || echo 0; done 2>/dev/null | paste -sd ' ')"
   if ((DEAD > 0)); then echo "- Beside them $DEAD connections whose device takes nothing"; fi
   if [ -n "$BESIDE" ]; then echo "- Beside everything a stream of $BESIDE Mbit/s down, a burst every 2 s"; fi
   echo "- iperf3 CUBIC, $DURATION s, what the receiver got; ping every 50 ms, from 5 s on"
