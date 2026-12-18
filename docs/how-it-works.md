@@ -61,7 +61,11 @@ once more before every start in case that could not run):
   ports says so a moment before it moves: what it still sent from the old
   one draws the endpoint back there. So it is set once more three seconds
   later, where it is the one it was before.) A peer whose probes say
-  it restarted is set anew at once (no wait for the next handshake). A device
+  it restarted is set anew at once (no wait for the next handshake), and
+  again a second later, up to three times, where no handshake followed:
+  the peer learns this site's key from the same probe whose answer tells
+  of its new run, so the first handshake may come before it put this site
+  into its device, and WireGuard itself would try again only 5 s later. A device
   of the run before is taken over as it is, its sessions kept. A rule in
   the chain `pre` of the nftables table `ip wanderlan` drops UDP to the
   tunnel port + 2 that did not come in at the device or, with
@@ -1958,7 +1962,12 @@ short packets without their entry, counts them, notes when, and tells the
 sender within 50 ms, which defines those entries again; a new run of the
 receiver's daemon makes the sender define all of them again, as soon as
 it sees the new run (in the first answer to a probe; its table messages
-carry the new run too). Each box defines towards a peer only where the
+carry the new run too). Where the unit restarts the receiver, its
+WireGuard device goes with the old sessions, so nothing reaches the new
+run before the sender saw it and set its WireGuard anew: no short packet
+is dropped then (in the test network a ping found no way for 1.4 to 6.5 s
+at such a restart, as long as the next probe takes, 6.4 to 11.5 s between
+two boxes of 1.3.28). Each box defines towards a peer only where the
 peer says in its answers that it decodes the table (a bit, per tunnel):
 a peer of 1.3.28 or older never says it and gets its packets as before.
 
