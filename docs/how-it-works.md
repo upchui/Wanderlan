@@ -902,8 +902,8 @@ counted in packets drops all alike, and bundled more arrive. So the receiver
 counts, per peer, the frames it put together and the pieces whose other
 never came. Where more than 25 pieces are lost per 100 frames it has the
 sender try the other way for a second (a message sealed as those of the
-table), keeps the one that brought more, and looks again about every 20 s
-while it lasts. A shaper on the tunnel
+table), keeps the one that brought more, and tries again after 5 s, then
+less and less often (at most every 40 s) while it lasts. A shaper on the tunnel
 ([`shape`](performance.md)) drops whole frames before they are cut: with it
 the line carries full frames at any overload.
 

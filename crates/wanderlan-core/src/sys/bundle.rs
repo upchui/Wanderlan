@@ -1690,8 +1690,11 @@ const LOSSY: u64 = 25;
 const CALM: u64 = 12;
 /// How much better (percent) the other way has to be to stay.
 const BETTER: u64 = 4;
-/// The windows before the other way is tried again (about 20 s).
-const TRY_AGAIN: u32 = 20;
+/// The windows (about a second each) before the other way is tried again:
+/// few at first, where the first try may have been wrong, twice as many each
+/// time it was no better, at most the second.
+const TRY_FIRST: u32 = 5;
+const TRY_MOST: u32 = 40;
 
 /// Finds out, where many pieces of a peer's bundles are lost, which way
 /// brings more of its frames: bundled, or every rest on its own. That
@@ -1713,8 +1716,9 @@ pub struct Judge {
     alone: bool,
     /// The frames of a window the way before, while the other is tried.
     trial: Option<u64>,
-    /// The windows until the next try.
+    /// The windows until the next try, and those between the last two.
     wait: u32,
+    gap: u32,
 }
 
 impl Judge {
@@ -1750,10 +1754,13 @@ impl Judge {
             };
         } else if let Some(before) = self.trial.take() {
             // The other way ran for a window: it stays where it is better.
-            if whole.saturating_mul(100) <= before.saturating_mul(100 + BETTER) {
+            self.gap = if whole.saturating_mul(100) <= before.saturating_mul(100 + BETTER) {
                 self.turn();
-            }
-            self.wait = TRY_AGAIN;
+                (self.gap * 2).clamp(TRY_FIRST, TRY_MOST)
+            } else {
+                TRY_FIRST
+            };
+            self.wait = self.gap;
         } else if per_100(LOSSY) && self.wait == 0 {
             self.trial = Some(whole);
             self.turn();
@@ -1837,7 +1844,8 @@ mod tests {
         let once = WINDOW + SETTLE;
         let alone = run(&mut j, &mut at, BYTES, 400);
         assert!(j.alone, "kept");
-        let tries = 400 / (TRY_AGAIN * WINDOW) + 1;
+        // (After 5, 10, 20 and 40 windows: not more than 5 in 100.)
+        let tries = 5;
         assert!(alone >= 400 - WINDOW - tries * 2 * once, "{alone} of 400");
         // The line recovers: bundled again at once.
         assert!(run(&mut j, &mut at, GOOD, 400) <= once);
