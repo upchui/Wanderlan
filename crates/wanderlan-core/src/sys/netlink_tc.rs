@@ -1651,7 +1651,11 @@ mod tests {
             count_key(&key.to_ne_bytes()),
             Some((7, Count::PacketTooBig))
         );
-        assert_eq!(count_key(&((9_u64 << 32) | 7).to_ne_bytes()), None);
+        assert_eq!(
+            count_key(&((9_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::TableMiss))
+        );
+        assert_eq!(count_key(&((10_u64 << 32) | 7).to_ne_bytes()), None);
     }
 
     /// A reconcile reads the filters of every interface now and then, else

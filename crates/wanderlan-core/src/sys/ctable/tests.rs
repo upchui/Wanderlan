@@ -59,44 +59,40 @@ fn keys_and_entries_have_the_programs_layout() {
     assert_eq!(Key::from_bytes(&odd[..19]), None);
 }
 
-/// A message says what the receiver has and missed, in parts of at most
-/// [`MSG_CONFIRM_MAX`] entries; anything else does not decode.
+/// A message says what the receiver has and missed; anything else does
+/// not decode.
 #[test]
 fn messages_come_back_as_they_were() {
     let m = Message {
         reset: true,
         epoch: 0x0102_0304_0506_0708,
-        confirm: (0..100u8).map(|i| (i, i % 3 == 0, conv(i))).collect(),
-        missed: vec![3, 9, 250],
+        seq: 77,
+        confirm: (0..48u8).map(|i| (i, i % 3 == 0, conv(i))).collect(),
+        missed: (0..64u8).collect(),
     };
-    let parts = m.encode();
-    assert_eq!(parts.len(), 3);
-    assert!(parts.iter().all(|p| p.len() < 1100));
-    let back: Vec<Message> = parts.iter().map(|p| Message::decode(p).unwrap()).collect();
-    assert!(back[0].reset && !back[1].reset && !back[2].reset);
-    assert_eq!(back[0].missed, m.missed);
-    assert!(back[1].missed.is_empty());
-    assert!(back.iter().all(|b| b.epoch == m.epoch));
-    let all: Vec<_> = back.iter().flat_map(|b| b.confirm.clone()).collect();
-    assert_eq!(all, m.confirm);
+    let b = m.encode();
+    assert!(b.len() <= crate::mtu::wire::TABLE_MAX);
+    assert_eq!(Message::decode(&b), Some(m.clone()));
     let empty = Message {
         reset: false,
         epoch: 1,
+        seq: 1,
         confirm: Vec::new(),
         missed: Vec::new(),
     };
-    assert_eq!(empty.encode().len(), 1);
-    assert_eq!(Message::decode(&empty.encode()[0]), Some(empty));
-    let p = &parts[2];
-    assert_eq!(Message::decode(&p[..p.len() - 1]), None, "cut short");
-    let mut longer = p.clone();
+    assert_eq!(Message::decode(&empty.encode()), Some(empty));
+    assert_eq!(Message::decode(&b[..b.len() - 1]), None, "cut short");
+    let mut longer = b.clone();
     longer.push(0);
     assert_eq!(Message::decode(&longer), None, "longer");
-    let mut version = p.clone();
+    let mut version = b.clone();
     version[0] = 2;
     assert_eq!(Message::decode(&version), None, "another version");
-    let mut flags = p.clone();
-    flags[13] |= 0x40;
+    let mut flags = b.clone();
+    flags[17] |= 0x40;
+    assert_eq!(Message::decode(&flags), None, "an unknown flag of an entry");
+    let mut flags = b.clone();
+    flags[1] |= 2;
     assert_eq!(Message::decode(&flags), None, "an unknown flag");
 }
 
@@ -109,10 +105,21 @@ fn states(ops: &[Op]) -> Vec<(u32, u8)> {
         .collect()
 }
 
+fn msg(epoch: u64, seq: u32, confirm: &[(u8, bool, Conv)], missed: &[u8]) -> Message {
+    Message {
+        reset: false,
+        epoch,
+        seq,
+        confirm: confirm.to_vec(),
+        missed: missed.to_vec(),
+    }
+}
+
 /// A conversation gets an entry after [`WANT_MIN`] packets within
 /// [`WANT_WINDOW`], defining; only the exact confirmation of its index,
 /// generation and conversation makes it confirmed; a miss, a new epoch of
-/// the receiver, its reset make it define again.
+/// the receiver, its reset make it define again; a message of an epoch
+/// before, or not newer than the last, changes nothing.
 #[test]
 fn an_entry_is_used_only_after_its_exact_confirmation() {
     let now = Instant::now();
@@ -148,47 +155,73 @@ fn an_entry_is_used_only_after_its_exact_confirmation() {
     assert!(s.want(conv(1), 9, now).is_empty(), "it has one");
     assert_eq!(s.counts(), (0, 1));
     // Not exactly what it defined: nothing.
-    assert!(s.confirmed(7, 0, true, &conv(1)).is_empty(), "generation");
-    assert!(
-        s.confirmed(7, 0, false, &conv(2)).is_empty(),
-        "conversation"
-    );
-    let mut other = conv(1);
-    other.tci = Some(5);
-    assert!(s.confirmed(7, 0, false, &other).is_empty(), "tag");
-    assert!(s.confirmed(7, 1, false, &conv(1)).is_empty(), "index");
+    let mut tagged = conv(1);
+    tagged.tci = Some(5);
+    let wrong = [
+        (0, true, conv(1)),
+        (0, false, conv(2)),
+        (0, false, tagged),
+        (1, false, conv(1)),
+    ];
+    assert!(states(&s.message(&msg(7, 1, &wrong, &[]))).is_empty());
+    assert_eq!(s.counts(), (0, 1));
+    let right = [(0, false, conv(1))];
     assert_eq!(
-        states(&s.confirmed(7, 0, false, &conv(1))),
+        states(&s.message(&msg(7, 2, &right, &[]))),
         vec![(h, ST_CONFIRMED)]
     );
     assert_eq!(s.counts(), (1, 0));
-    assert!(s.confirmed(7, 0, false, &conv(1)).is_empty(), "already");
-    // A miss: defining again.
-    assert_eq!(states(&s.missed(7, 0)), vec![(h, ST_DEFINING)]);
-    assert!(s.missed(7, 0).is_empty());
+    // A miss: defining again; a copy of the message before, or one
+    // overtaken, changes nothing.
     assert_eq!(
-        states(&s.confirmed(7, 0, false, &conv(1))),
+        states(&s.message(&msg(7, 3, &[], &[0]))),
+        vec![(h, ST_DEFINING)]
+    );
+    assert!(
+        states(&s.message(&msg(7, 2, &right, &[]))).is_empty(),
+        "old"
+    );
+    assert!(
+        states(&s.message(&msg(7, 3, &right, &[]))).is_empty(),
+        "again"
+    );
+    assert_eq!(
+        states(&s.message(&msg(7, 4, &right, &[]))),
         vec![(h, ST_CONFIRMED)]
     );
     // Another epoch (a new table there): every confirmed entry defines
-    // again, before its confirmation of that epoch counts.
-    let ops = s.confirmed(8, 0, false, &conv(1));
-    assert_eq!(states(&ops), vec![(h, ST_DEFINING), (h, ST_CONFIRMED)]);
-    let ops = s.missed(9, 5);
+    // again before its confirmation of that epoch counts; the epoch before
+    // counts no more.
     assert_eq!(
-        states(&ops),
-        vec![(h, ST_DEFINING)],
-        "a miss of a new epoch"
+        states(&s.message(&msg(8, 1, &right, &[]))),
+        vec![(h, ST_DEFINING), (h, ST_CONFIRMED)]
+    );
+    assert!(
+        states(&s.message(&msg(7, 9, &[], &[0]))).is_empty(),
+        "replaced"
     );
     assert_eq!(
-        states(&s.confirmed(9, 0, false, &conv(1))),
+        states(&s.message(&msg(9, 1, &[], &[5]))),
+        vec![(h, ST_DEFINING)],
+        "a message of a new epoch"
+    );
+    assert_eq!(
+        states(&s.message(&msg(9, 2, &right, &[]))),
         vec![(h, ST_CONFIRMED)]
     );
-    assert_eq!(states(&s.reset()), vec![(h, ST_DEFINING)]);
+    let mut reset = msg(9, 3, &[], &[]);
+    reset.reset = true;
+    assert_eq!(states(&s.message(&reset)), vec![(h, ST_DEFINING)]);
     assert_eq!(
-        states(&s.confirmed(9, 0, false, &conv(1))),
-        vec![(h, ST_CONFIRMED)],
-        "after a reset any epoch"
+        states(&s.message(&msg(9, 4, &right, &[]))),
+        vec![(h, ST_CONFIRMED)]
+    );
+    // The peer started again: all define again, its epoch counts no more.
+    assert_eq!(states(&s.reset()), vec![(h, ST_DEFINING)]);
+    assert!(states(&s.message(&msg(9, 5, &right, &[]))).is_empty());
+    assert_eq!(
+        states(&s.message(&msg(10, 1, &right, &[]))),
+        vec![(h, ST_CONFIRMED)]
     );
 }
 
@@ -269,15 +302,17 @@ fn indexes_wait_and_change_their_generation() {
 }
 
 /// The receiver tells the entries definitions came for since its last look
-/// (whole and valid ones only) and the indexes short packets missed; its
-/// first message says its table is new.
+/// (whole and valid ones only) and the indexes short packets missed, in
+/// numbered messages; its first says its table is new.
 #[test]
 fn the_receiver_confirms_what_it_has() {
     let mut r = Receiver::new(6, 99);
     let mut entries = vec![RxEntry::from_bytes(&[0; 32]).unwrap(); 256];
-    let first = r.looked(&entries, 10_000).unwrap();
-    assert!(first.reset && first.confirm.is_empty() && first.epoch == 99);
-    assert_eq!(r.looked(&entries, 10_050), None, "nothing new");
+    let first = r.looked(&entries, 10_000);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].reset && first[0].confirm.is_empty() && first[0].epoch == 99);
+    assert_eq!(first[0].seq, 1);
+    assert!(r.looked(&entries, 10_050).is_empty(), "nothing new");
     let mut e = RxEntry::of(&conv(4), true, 3);
     e.dseen = 10_060;
     entries[4] = e;
@@ -286,11 +321,31 @@ fn the_receiver_confirms_what_it_has() {
     torn.dseen = 10_060;
     entries[5] = torn;
     entries[9].missed = 10_070;
-    let m = r.looked(&entries, 10_100).unwrap();
-    assert!(!m.reset);
-    assert_eq!(m.confirm, vec![(4, true, conv(4))]);
-    assert_eq!(m.missed, vec![9]);
-    assert_eq!(r.looked(&entries, 10_150), None, "told once");
+    let m = r.looked(&entries, 10_100);
+    assert_eq!(m.len(), 1);
+    assert!(!m[0].reset);
+    assert_eq!(m[0].seq, 2);
+    assert_eq!(m[0].confirm, vec![(4, true, conv(4))]);
+    assert_eq!(m[0].missed, vec![9]);
+    assert!(r.looked(&entries, 10_150).is_empty(), "told once");
+    // Many: in several messages.
+    for (i, e) in entries.iter_mut().enumerate() {
+        *e = RxEntry::of(&conv(u8::try_from(i).unwrap()), false, 1);
+        e.dseen = 10_160;
+        e.missed = 10_160;
+    }
+    let m = r.looked(&entries, 10_200);
+    assert_eq!(m.len(), 6);
+    assert_eq!(m.iter().map(|m| m.confirm.len()).sum::<usize>(), 256);
+    assert_eq!(m.iter().map(|m| m.missed.len()).sum::<usize>(), 256);
+    assert_eq!(
+        m.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        [3, 4, 5, 6, 7, 8]
+    );
+    assert!(
+        m.iter()
+            .all(|m| m.encode().len() <= crate::mtu::wire::TABLE_MAX)
+    );
     // (The time wraps.)
     assert!(after(5, u32::MAX - 5));
     assert!(!after(u32::MAX - 5, 5));
@@ -310,8 +365,8 @@ fn the_switch_turns_the_table_off_with_0_only() {
 #[test]
 fn slots_are_given_per_device_and_peer() {
     let dev = "wlg-test-slots";
-    let a = Ipv4Addr::new(10, 255, 0, 1);
-    let b = Ipv4Addr::new(10, 255, 0, 2);
+    let a = SiteId::from_bytes([0xa1; 32]);
+    let b = SiteId::from_bytes([0xb2; 32]);
     let sa = assign(dev, a).unwrap();
     assert_eq!(assign(dev, a), Some(sa));
     let sb = assign(dev, b).unwrap();
@@ -319,7 +374,7 @@ fn slots_are_given_per_device_and_peer() {
     assert_eq!(slot_of(dev, b), Some(sb));
     assert_eq!(release(dev, |p| p == a), vec![sb]);
     assert_eq!(slot_of(dev, b), None);
-    let c = Ipv4Addr::new(10, 255, 0, 3);
+    let c = SiteId::from_bytes([0xc3; 32]);
     assert_ne!(assign(dev, c), Some(sb), "held");
     release(dev, |_| false);
 }

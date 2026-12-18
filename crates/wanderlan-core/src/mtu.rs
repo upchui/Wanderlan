@@ -427,6 +427,12 @@ pub mod wire {
     const KIND_REPLY: u8 = 2;
     const KIND_HELLO: u8 = 3;
     const KIND_HELLO_REPLY: u8 = 4;
+    const KIND_TABLE: u8 = 5;
+    /// The clear header of a message of the table: magic, kind, sender,
+    /// length.
+    const TABLE_CLEAR: usize = 4 + 1 + KEY_LEN + 2;
+    /// The longest message of the table ([`table`]).
+    pub const TABLE_MAX: usize = 1200;
 
     /// The nonce of the run of a request.
     pub type Nonce = [u8; NONCE_LEN];
@@ -464,6 +470,12 @@ pub mod wire {
     /// ([`crate::sys::compress`]), which may send them so from then on.
     /// Versions before never set it and ignore it.
     pub const FLAG_DECODES: u8 = 4;
+    /// Flag of a reply: the responder decodes the packets of the table of
+    /// the compression from the requester and keeps their entries
+    /// ([`crate::sys::ctable`]), which may send them from then on, and
+    /// takes messages of the table ([`table`]). Versions before never set
+    /// it and ignore it.
+    pub const FLAG_TABLE: u8 = 8;
     /// The bits of a reply's flags (4 to 7) that carry the tag of the
     /// responder's run ([`run_tag`]): the requester sees a new run of the
     /// responder's daemon in its first answer, not only once that run's
@@ -621,6 +633,9 @@ pub mod wire {
         Hello(Hello),
         /// The answer to a hello, as anonymous.
         HelloReply(Hello),
+        /// A message of the table of the compression, of the sender
+        /// ([`open_table`] opens it).
+        Table(SiteId),
     }
 
     fn cipher(keys: &PairKeys) -> XChaCha20Poly1305 {
@@ -802,6 +817,38 @@ pub mod wire {
         })
     }
 
+    /// Encodes a message of the table of the compression `plain` (at most
+    /// [`TABLE_MAX`] bytes) of `sender` (this site) to the run of the peer
+    /// with `to_run` (the nonce of its requests), encrypted with `nonce`
+    /// (random, never used twice): bound to that run, so that one of
+    /// another run of the peer (before, or a copy sent again later) does
+    /// not open there.
+    pub fn table(
+        plain: &[u8],
+        sender: &SiteId,
+        to_run: &Nonce,
+        keys: &PairKeys,
+        nonce: &AeadNonce,
+    ) -> Option<Vec<u8>> {
+        if plain.is_empty() || plain.len() > TABLE_MAX {
+            return None;
+        }
+        let mut clear = Vec::with_capacity(TABLE_CLEAR + AEAD_NONCE_LEN + plain.len() + AEAD_TAG);
+        clear.extend_from_slice(MAGIC);
+        clear.push(KIND_TABLE);
+        clear.extend_from_slice(sender.as_bytes());
+        seal(clear, plain, &[to_run], keys, nonce)
+    }
+
+    /// Opens the message of the table in `buf` to this site's run with
+    /// `run` (its nonce), with `keys`: `None` if it does not open.
+    pub fn open_table(buf: &[u8], run: &Nonce, keys: &PairKeys) -> Option<Vec<u8>> {
+        let Some(Probe::Table(_)) = decode(buf) else {
+            return None;
+        };
+        open(buf, TABLE_CLEAR, &[run], keys)
+    }
+
     /// Encodes a hello of `sender` (this site), in the clear.
     pub fn hello(seq: u32, announce: &Announce, sender: &SiteId) -> Vec<u8> {
         hello_of_kind(KIND_HELLO, seq, announce, sender)
@@ -871,6 +918,10 @@ pub mod wire {
                 Some(Probe::Reply(ReplyHeader {
                     seq: u32::from_be_bytes(array(buf, 5)?),
                 }))
+            }
+            KIND_TABLE => {
+                sealed_len(buf, TABLE_CLEAR, 1, TABLE_MAX)?;
+                Some(Probe::Table(SiteId::from_bytes(array(buf, 5)?)))
             }
             kind @ (KIND_HELLO | KIND_HELLO_REPLY) if buf.len() == HELLO_LEN => {
                 let hello = Hello {
@@ -1185,6 +1236,43 @@ mod tests {
         assert_eq!(wire::legacy::sender(&old), Some(a.id()));
         assert_eq!(wire::legacy::version(&old, &ba).as_deref(), Some("1.1.9"));
         assert_eq!(wire::legacy::version(&old, &ca), None);
+    }
+
+    /// A message of the table opens only with the keys of the pair and at
+    /// the run it is bound to; in the clear only its sender; an older
+    /// version takes it for nothing it knows.
+    #[test]
+    fn a_message_of_the_table_opens_only_at_its_run() {
+        use crate::identity::Identity;
+        let a = Identity::from_secret([1; 32]);
+        let b = Identity::from_secret([2; 32]);
+        let c = Identity::from_secret([3; 32]);
+        let ab = a.pair(&b.id()).unwrap();
+        let ba = b.pair(&a.id()).unwrap();
+        let cb = c.pair(&b.id()).unwrap();
+        let run = [5u8; wire::NONCE_LEN];
+        let plain = b"what the receiver has".to_vec();
+        let m = wire::table(&plain, &a.id(), &run, &ab, &[7; wire::AEAD_NONCE_LEN]).unwrap();
+        assert_eq!(wire::decode(&m), Some(Probe::Table(a.id())));
+        assert!(!m.windows(plain.len()).any(|w| w == plain.as_slice()));
+        assert_eq!(wire::open_table(&m, &run, &ba), Some(plain.clone()));
+        assert_eq!(
+            wire::open_table(&m, &[6; wire::NONCE_LEN], &ba),
+            None,
+            "another run"
+        );
+        assert_eq!(wire::open_table(&m, &run, &cb), None, "other keys");
+        let mut changed = m.clone();
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        assert_eq!(wire::open_table(&changed, &run, &ba), None, "changed");
+        assert!(!wire::older(&m));
+        assert!(wire::table(&[], &a.id(), &run, &ab, &[7; 24]).is_none());
+        let long = vec![0; wire::TABLE_MAX + 1];
+        assert!(wire::table(&long, &a.id(), &run, &ab, &[7; 24]).is_none());
+        let most = vec![0; wire::TABLE_MAX];
+        let m = wire::table(&most, &a.id(), &run, &ab, &[7; 24]).unwrap();
+        assert_eq!(wire::open_table(&m, &run, &ba), Some(most));
     }
 
     #[test]

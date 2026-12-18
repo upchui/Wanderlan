@@ -693,6 +693,14 @@ fn encryption_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'sta
             theme::dim()
         };
         lines.extend(labelled("Compression", &c.text(), width, style));
+        if let Some(t) = &c.table {
+            let style = if t.dropped > 0 {
+                theme::warn()
+            } else {
+                theme::dim()
+            };
+            lines.extend(labelled("Table", &t.text(), width, style));
+        }
     }
     // Its lane relay: on and ready with its splits, or why not (its
     // subflows per lane are in the table).

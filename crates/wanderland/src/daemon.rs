@@ -557,6 +557,11 @@ struct Controller {
     probes: ProbeTable,
     /// Measures the round trip to a peer now (for the relay's legs).
     asker: probe::Asker,
+    /// The table of the compression ([`crate::table`]): what it is told,
+    /// what it stands at, and the peers it was told last.
+    table_cmds: mpsc::Sender<crate::table::Cmd>,
+    table_status: watch::Receiver<crate::table::Status>,
+    table_told: Option<BTreeMap<SiteId, crate::table::Peer>>,
     offer: watch::Sender<Offer>,
     ports: watch::Sender<PortMap>,
     rates: Rates,
@@ -875,6 +880,9 @@ pub async fn run(args: Args) -> Result<()> {
     // RPS and the TCP congestion control an earlier run could not put back
     // itself (a crash, a kill).
     crate::tuning::set_state_dir(&args.state_dir);
+    // Whether the table of the compression waits before it gives indexes
+    // (a run before since the boot).
+    crate::table::note_start(&args.state_dir);
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
@@ -1192,6 +1200,9 @@ impl Controller {
         let (fwcheck_tx, fwcheck_rx) = watch::channel(crate::fwcheck::Targets::default());
         let (upnp_closes, upnp_closes_rx) = mpsc::channel(8);
         let (asker, asks) = probe::asker();
+        let (teller, tells) = probe::teller();
+        let (table_cmds, table_rx) = mpsc::channel(256);
+        let (table_status_tx, table_status) = watch::channel(crate::table::Status::default());
         let services = Services(vec![
             (
                 "probes",
@@ -1201,7 +1212,12 @@ impl Controller {
                     probe_event_tx,
                     shared.history.clone(),
                     asks,
+                    tells,
                 ),
+            ),
+            (
+                "compression table",
+                crate::table::spawn(table_rx, teller, table_status_tx, crate::table::wait_from()),
             ),
             ("sync", sync_net::spawn(offer_rx, inputs_tx.clone())),
             ("keepalive", keepalive::spawn(keepalive_rx)),
@@ -1275,6 +1291,9 @@ impl Controller {
             probe_config: probe_tx,
             probes,
             asker,
+            table_cmds,
+            table_status,
+            table_told: None,
             offer: offer_tx,
             ports: ports_tx,
             rates: shared.rates.clone(),
@@ -1921,12 +1940,14 @@ async fn sleep_until_opt(at: Option<Instant>) {
 /// daemon's start said so (an experiment,
 /// [`wanderlan_core::sys::lanes::STRIPE_ENV`]); the compression between
 /// the WireGuard devices is off where it said so
-/// ([`wanderlan_core::sys::compress::ENV`]).
+/// ([`wanderlan_core::sys::compress::ENV`]), its table where that or its
+/// own switch said so ([`wanderlan_core::sys::ctable::ENV`]).
 fn runtime() -> Runtime {
     Runtime {
         learn_devices: true,
         lane_stripe: wanderlan_core::sys::lanes::stripe(),
         compress_off: wanderlan_core::sys::compress::off(),
+        table_off: wanderlan_core::sys::compress::off() || wanderlan_core::sys::ctable::off(),
         ..Runtime::default()
     }
 }
@@ -3283,6 +3304,30 @@ impl Controller {
                     self.reconcile().await;
                 }
             }
+            Input::Probe(ProbeEvent::Tables { peer, tables }) => {
+                let changed = if tables {
+                    self.runtime.table_peers.insert(peer)
+                } else {
+                    self.runtime.table_peers.remove(&peer)
+                };
+                if changed {
+                    debug!(
+                        "\"{}\" {} the table of the compression",
+                        self.peer_label(peer),
+                        if tables { "decodes" } else { "does not decode" }
+                    );
+                    self.reconcile().await;
+                }
+            }
+            Input::Probe(ProbeEvent::Table { peer, plain }) => {
+                if self
+                    .table_cmds
+                    .try_send(crate::table::Cmd::Message { peer, plain })
+                    .is_err()
+                {
+                    debug!("the queue of the table of the compression is full");
+                }
+            }
             Input::Probe(ProbeEvent::WireguardKey { peer, key }) => {
                 if self.runtime.wg_keys.insert(peer, key) != Some(key) {
                     debug!(
@@ -3301,6 +3346,11 @@ impl Controller {
                     debug!("\"{}\" started again: keepalive now", self.peer_label(peer));
                     self.keepalive.send_modify(|k| k.kick += 1);
                 }
+                // Its table is gone: every entry towards it defines again.
+                let _ = self
+                    .table_cmds
+                    .send(crate::table::Cmd::Restarted(peer))
+                    .await;
                 self.reset_wireguard_peer(peer).await;
             }
             Input::Probe(ProbeEvent::Endpoint { peer, addr }) => {
@@ -4148,6 +4198,7 @@ impl Controller {
         if result.is_err() {
             self.update_port_map().await;
         }
+        self.tell_table().await;
         self.watch_storms().await;
         if let Err(e) = result {
             let msg = e.to_string();
@@ -4156,6 +4207,72 @@ impl Controller {
                     .error(format!("Cannot apply the configuration: {msg}"));
             }
             self.last_error = Some(msg);
+        }
+    }
+
+    /// The slots of the table of the compression
+    /// ([`wanderlan_core::sys::ctable::assign`]): one per peer of an
+    /// encrypted tunnel (while one is free), none where the table is off
+    /// here. The peers hear of a change with the next probe (their slot
+    /// decides whether the answers say the box decodes the table).
+    fn table_slots(&mut self, cfg: &Config) {
+        use wanderlan_core::sys::ctable;
+        let device = topology::wireguard_name(self.tag);
+        let peers: BTreeSet<SiteId> = if self.runtime.table_off {
+            BTreeSet::new()
+        } else {
+            topology::tunnels_for(&cfg.network, cfg.self_id())
+                .into_iter()
+                .map(|t| t.peer.id)
+                .filter(|peer| cfg.network.tunnel_encrypted(cfg.self_id(), *peer))
+                .collect()
+        };
+        ctable::release(&device, |peer| peers.contains(&peer));
+        let mut slots = BTreeMap::new();
+        for peer in peers {
+            match ctable::assign(&device, peer) {
+                Some(slot) => {
+                    slots.insert(peer, slot);
+                }
+                None => self.error_once(format!(
+                    "The table of the compression has no slot for \"{}\": every slot of the box is taken (its packets are compressed without it)",
+                    cfg.network.label(peer)
+                )),
+            }
+        }
+        if slots != self.runtime.table_slots {
+            self.runtime.table_slots = slots;
+            self.publish();
+        }
+    }
+
+    /// Tells the table of the compression its peers where they changed:
+    /// those with a slot, and towards which of them this box defines
+    /// entries (they decode the compression and its table, the table and
+    /// the compression are not off here).
+    async fn tell_table(&mut self) {
+        let send_on = !self.runtime.table_off && !self.runtime.compress_off;
+        let peers: BTreeMap<SiteId, crate::table::Peer> = self
+            .runtime
+            .table_slots
+            .iter()
+            .map(|(peer, slot)| {
+                let send = send_on
+                    && self.runtime.decoders.contains(peer)
+                    && self.runtime.table_peers.contains(peer);
+                (*peer, crate::table::Peer { slot: *slot, send })
+            })
+            .collect();
+        if self.table_told.as_ref() == Some(&peers) {
+            return;
+        }
+        if self
+            .table_cmds
+            .send(crate::table::Cmd::Peers(peers.clone()))
+            .await
+            .is_ok()
+        {
+            self.table_told = Some(peers);
         }
     }
 
@@ -4254,6 +4371,7 @@ impl Controller {
             }
             self.last_trunk_warning = trunk_warning;
         }
+        self.table_slots(&cfg);
         let desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
         for (peer, reason) in &desired.unbuilt {
             let peer = cfg.network.label(*peer);

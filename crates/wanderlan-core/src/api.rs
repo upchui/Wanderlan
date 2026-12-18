@@ -1267,6 +1267,97 @@ pub struct CompressStatus {
     /// Packets whose compression failed halfway on those devices, dropped.
     #[serde(default)]
     pub failed: u64,
+    /// The table of the compression with the peer ([`CompressTable`]);
+    /// `None` where the peer has no slot here, or from a daemon before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<CompressTable>,
+}
+
+/// The table of the compression with a peer ([`crate::sys::ctable`]): the
+/// conversations (VNI, MACs, VLAN tag) of its frames by short indexes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressTable {
+    /// The table is off on this box (`WANDERLAN_COMPRESS_TABLE=0`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+    /// This box defines entries towards the peer (it decodes the table).
+    #[serde(default)]
+    pub sends: bool,
+    /// The peer says it decodes the table from this box.
+    #[serde(default)]
+    pub peer_decodes: bool,
+    /// Nothing is defined for this many seconds still (a start of the
+    /// daemon that is not the first since the boot).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub waiting_secs: u64,
+    /// Entries towards the peer in use (confirmed by it), and defining.
+    #[serde(default)]
+    pub entries: u64,
+    #[serde(default)]
+    pub defining: u64,
+    /// Entries of the peer's kept here.
+    #[serde(default)]
+    pub received: u64,
+    /// Packets to the peer: short (an entry), definitions, without an
+    /// entry (compressed as before).
+    #[serde(default)]
+    pub sent_short: u64,
+    #[serde(default)]
+    pub sent_defining: u64,
+    #[serde(default)]
+    pub sent_without: u64,
+    /// Packets from the peer: short ones decoded, definitions decoded.
+    #[serde(default)]
+    pub received_short: u64,
+    #[serde(default)]
+    pub received_defining: u64,
+    /// Short packets from the peer without their entry here, dropped
+    /// (the peer hears of them and defines again).
+    #[serde(default)]
+    pub dropped: u64,
+}
+
+impl CompressTable {
+    /// One line: the entries both ways, what was sent and received by
+    /// them, the drops.
+    pub fn text(&self) -> String {
+        if self.off {
+            return "off here (WANDERLAN_COMPRESS_TABLE=0)".to_string();
+        }
+        let mut out = if self.sends {
+            format!(
+                "{} entries to the peer ({} defining)",
+                self.entries, self.defining
+            )
+        } else if self.peer_decodes {
+            "none to the peer (it is not compressed to)".to_string()
+        } else {
+            "none to the peer (it does not decode the table: an older version, or off there)"
+                .to_string()
+        };
+        out.push_str(&format!(", {} from it", self.received));
+        if self.waiting_secs > 0 {
+            out.push_str(&format!(
+                "; waits {} s before it defines (the daemon ran before since the boot)",
+                self.waiting_secs
+            ));
+        }
+        out.push_str(&format!(
+            "; sent {} short, {} defining, {} without; received {} short, {} defining",
+            self.sent_short,
+            self.sent_defining,
+            self.sent_without,
+            self.received_short,
+            self.received_defining
+        ));
+        if self.dropped > 0 {
+            out.push_str(&format!(
+                "; {} short packets dropped (no entry here)",
+                self.dropped
+            ));
+        }
+        out
+    }
 }
 
 impl CompressStatus {
@@ -1532,6 +1623,11 @@ pub struct LaneStatus {
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -3489,6 +3585,41 @@ mod tests {
         assert_eq!(
             waiting.text(),
             "to the peer only (this box does not decode yet); 1 packets failed to compress (dropped, all tunnels of the network)"
+        );
+    }
+
+    #[test]
+    fn the_table_reads_as_a_line() {
+        let off = CompressTable {
+            off: true,
+            ..Default::default()
+        };
+        assert_eq!(off.text(), "off here (WANDERLAN_COMPRESS_TABLE=0)");
+        let on = CompressTable {
+            sends: true,
+            peer_decodes: true,
+            entries: 12,
+            defining: 1,
+            received: 9,
+            sent_short: 1000,
+            sent_defining: 20,
+            sent_without: 5,
+            received_short: 900,
+            received_defining: 18,
+            dropped: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            on.text(),
+            "12 entries to the peer (1 defining), 9 from it; sent 1000 short, 20 defining, 5 without; received 900 short, 18 defining; 2 short packets dropped (no entry here)"
+        );
+        let old = CompressTable {
+            waiting_secs: 0,
+            ..Default::default()
+        };
+        assert!(
+            old.text()
+                .starts_with("none to the peer (it does not decode the table")
         );
     }
 

@@ -423,6 +423,20 @@ impl Controller {
                     .collect(),
                 _ => BTreeSet::new(),
             },
+            tables: match &self.config {
+                Some(cfg)
+                    if self.decodes && !self.runtime.compress_off && !self.runtime.table_off =>
+                {
+                    peers
+                        .keys()
+                        .filter(|peer| {
+                            encrypted(cfg, **peer) && self.runtime.table_slots.contains_key(*peer)
+                        })
+                        .copied()
+                        .collect()
+                }
+                _ => BTreeSet::new(),
+            },
         });
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())

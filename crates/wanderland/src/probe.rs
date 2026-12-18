@@ -273,6 +273,11 @@ pub struct ProbeConfig {
     /// not turned off here): every reply to them says so
     /// ([`wire::FLAG_DECODES`]).
     pub decodes: BTreeSet<SiteId>,
+    /// The peers whose packets of the table of the compression this box
+    /// decodes by their entries (they have a slot here, the decoder with
+    /// it is in place, the table is not off here): every reply to them
+    /// says so ([`wire::FLAG_TABLE`]).
+    pub tables: BTreeSet<SiteId>,
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -517,8 +522,16 @@ pub enum ProbeEvent {
     /// The tunnel of a client and its server runs direct (at that address
     /// of the peer) or through NAT (`None`).
     Direct { peer: SiteId, at: Option<IpAddr> },
-    /// The daemon of a peer started again (its probes carry a new nonce).
+    /// The daemon of a peer started again (its probes carry a new nonce,
+    /// or its answers the tag of a new run).
     Restarted { peer: SiteId },
+    /// Whether a peer decodes the packets of the table of the compression
+    /// from this box, as its last valid answer said
+    /// ([`wire::FLAG_TABLE`]).
+    Tables { peer: SiteId, tables: bool },
+    /// A message of the table of the compression from a peer, opened
+    /// ([`wanderlan_core::sys::ctable::Message`]).
+    Table { peer: SiteId, plain: Vec<u8> },
     /// A peer uses other ports now (said in its authenticated requests).
     Ports { peer: SiteId, ports: wire::Ports },
     /// A peer runs another version of wanderlan than it said before, or
@@ -771,6 +784,66 @@ struct Ask {
 /// How often a peer that is asked gets a probe until it answers.
 const ASK_PROBES: u32 = 2;
 
+/// Sends the messages of the table of the compression to peers
+/// ([`Teller::tell`]).
+#[derive(Debug, Clone)]
+pub struct Teller(mpsc::Sender<(SiteId, Vec<u8>)>);
+
+/// The messages of a [`Teller`], for the probe service.
+#[derive(Debug)]
+pub struct Tells(mpsc::Receiver<(SiteId, Vec<u8>)>);
+
+/// A teller and what it tells, for the probe service.
+pub fn teller() -> (Teller, Tells) {
+    let (tx, rx) = mpsc::channel(256);
+    (Teller(tx), Tells(rx))
+}
+
+impl Teller {
+    /// Sends `plain` to `peer`, sealed for the run of its daemon that
+    /// counts here, at the control port where it is probed: whether it
+    /// was taken (a full queue takes nothing; the table tells again).
+    pub fn tell(&self, peer: SiteId, plain: Vec<u8>) -> bool {
+        self.0.try_send((peer, plain)).is_ok()
+    }
+}
+
+/// Sends the message of the table `plain` to `peer`: sealed with the keys
+/// of the pair for the run of its daemon whose requests count here (none
+/// known yet: not sent), to where it is probed (a passive peer where it
+/// answered a challenge).
+async fn send_table(shared: &Shared, peer: SiteId, plain: &[u8]) {
+    let (me, keys, to) = {
+        let cfg = shared.config.borrow();
+        let to = if cfg.passive.contains(&peer) {
+            shared
+                .endpoints
+                .lock()
+                .ok()
+                .and_then(|e| e.get(&peer).copied())
+        } else {
+            cfg.peers.get(&peer).copied()
+        };
+        (cfg.me.clone(), cfg.keys.get(&peer).cloned(), to)
+    };
+    let (Some(me), Some(PeerKeys { keys, .. }), Some(to)) = (me, keys, to) else {
+        return;
+    };
+    let run = shared
+        .fresh
+        .lock()
+        .ok()
+        .and_then(|f| f.get(&peer).and_then(|f| f.run.as_ref().map(|r| r.nonce)));
+    let Some(run) = run else { return };
+    let Some(nonce) = aead_nonce() else { return };
+    let Some(packet) = wire::table(plain, &me.0.id(), &run, &keys, &nonce) else {
+        return;
+    };
+    if let Err(e) = shared.socket.send_to(&packet, to).await {
+        debug!("cannot send a message of the table to {to}: {e}");
+    }
+}
+
 /// An [`Asker`] and what the probe service takes its questions from.
 pub fn asker() -> (Asker, Asks) {
     let (tx, rx) = mpsc::channel(16);
@@ -857,8 +930,9 @@ pub fn spawn(
     events: mpsc::Sender<ProbeEvent>,
     history: crate::history::SharedHistory,
     asks: Asks,
+    tells: Tells,
 ) -> JoinHandle<()> {
-    tokio::spawn(run(config, table, events, history, asks))
+    tokio::spawn(run(config, table, events, history, asks, tells))
 }
 
 /// How often the probe tasks are checked.
@@ -875,6 +949,7 @@ async fn run(
     events: mpsc::Sender<ProbeEvent>,
     history: crate::history::SharedHistory,
     mut asks: Asks,
+    mut tells: Tells,
 ) {
     // The sockets of former control ports, answering on.
     let mut formers = Formers::default();
@@ -986,6 +1061,10 @@ async fn run(
                 Some(ask) = asks.0.recv() => {
                     while asked.try_join_next().is_some() {}
                     asked.spawn(answer_ask(shared.clone(), ask));
+                }
+                Some((peer, plain)) = tells.0.recv() => {
+                    send_table(&shared, peer, &plain).await;
+                    continue;
                 }
                 () = tokio::time::sleep(SUPERVISE) => {}
             }
@@ -1484,6 +1563,24 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 }
                 continue;
             }
+            // A message of the table: from a peer whose identity is known,
+            // to this run.
+            Some(wire::Probe::Table(sender)) => {
+                let (peer, keys) = {
+                    let cfg = shared.config.borrow();
+                    let peer = cfg.peer_with(sender);
+                    (
+                        peer,
+                        peer.and_then(|p| cfg.keys.get(&p).map(|k| k.keys.clone())),
+                    )
+                };
+                if let (Some(peer), Some(keys)) = (peer, keys)
+                    && let Some(plain) = wire::open_table(packet, &shared.nonce, &keys)
+                {
+                    let _ = events.try_send(ProbeEvent::Table { peer, plain });
+                }
+                continue;
+            }
             // The answer to a hello: for the hello that went there with its
             // number, never for an authenticated probe.
             Some(wire::Probe::HelloReply(hello)) => {
@@ -1512,7 +1609,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // A request of a peer whose identity is known names it by that
         // (several clients behind one NAT share an address, `keyed`); one of
         // a peer whose identity this site does not know yet by the address.
-        let (peer, announce_self, passive, decodes, me) = {
+        let (peer, announce_self, passive, decodes, tables, me) = {
             let cfg = shared.config.borrow();
             let peer = cfg
                 .peer_with(header.sender)
@@ -1523,7 +1620,8 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 .map_or(cfg.announce, |(n, ..)| cfg.announce_of(*n));
             let passive = peer.as_ref().is_some_and(|(n, ..)| cfg.passive.contains(n));
             let decodes = peer.as_ref().is_some_and(|(n, ..)| cfg.decodes.contains(n));
-            (peer, announce, passive, decodes, cfg.me.clone())
+            let tables = peer.as_ref().is_some_and(|(n, ..)| cfg.tables.contains(n));
+            (peer, announce, passive, decodes, tables, cfg.me.clone())
         };
         let Some((peer, direct, keyed)) = peer else {
             debug!("ignoring probe from {from}, not a peer");
@@ -1561,7 +1659,8 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             wire::FLAG_DECODES
         } else {
             0
-        } | wire::run_tag_flags(&shared.nonce);
+        } | if tables && keyed { wire::FLAG_TABLE } else { 0 }
+            | wire::run_tag_flags(&shared.nonce);
         // A request carries nothing that tells a copy sent again from
         // elsewhere: of a client, what it says (the test of its tunnel, its
         // ports) counts only from the address where it answered a
@@ -2284,6 +2383,8 @@ async fn probe_peer(
     // `None` before the first one, which is told either way (a loop that
     // starts again does not know what the one before told).
     let mut decodes: Option<bool> = None;
+    // The same of the table of the compression.
+    let mut tables: Option<bool> = None;
     let mut every = shared.config.borrow().mtu_interval;
     let mut generation = shared.config.borrow().generation;
     // At a client, towards its uplink: the test of the tunnel, and the own
@@ -2316,6 +2417,14 @@ async fn probe_peer(
                     .send(ProbeEvent::Decodes {
                         peer: name,
                         decodes: false,
+                    })
+                    .await;
+            }
+            if tables.take() == Some(true) {
+                let _ = events
+                    .send(ProbeEvent::Tables {
+                        peer: name,
+                        tables: false,
                     })
                     .await;
             }
@@ -2474,6 +2583,7 @@ async fn probe_peer(
             next_mtu = Some(Instant::now());
             recheck = None;
             decodes = None;
+            tables = None;
             let _ = events.send(ProbeEvent::Restarted { peer: name }).await;
         }
         // Every valid answer says whether the peer decodes (a lost one
@@ -2486,6 +2596,16 @@ async fn probe_peer(
                     .send(ProbeEvent::Decodes {
                         peer: name,
                         decodes: now,
+                    })
+                    .await;
+            }
+            let now = reply_flags & wire::FLAG_TABLE != 0;
+            if tables != Some(now) {
+                tables = Some(now);
+                let _ = events
+                    .send(ProbeEvent::Tables {
+                        peer: name,
+                        tables: now,
                     })
                     .await;
             }
@@ -3331,9 +3451,16 @@ mod tests {
         let b = Arc::new(Identity::from_secret([2; 32]));
         let wait = Duration::from_millis(500);
         let (sa, ..) = service(&a, Some(b.id())).await;
-        for (decodes, to) in [(true, OTHER), (false, THIRD)] {
+        for (decodes, tables, to) in [
+            (true, false, OTHER),
+            (false, false, THIRD),
+            (true, true, OTHER),
+        ] {
             let (sb, ..) = service_with(&b, Some(a.id()), "127.0.0.1:0", |c| {
                 c.decodes.insert(to);
+                if tables {
+                    c.tables.insert(to);
+                }
             })
             .await
             .unwrap();
@@ -3342,10 +3469,44 @@ mod tests {
                 panic!("{out:?}")
             };
             assert_eq!(flags & wire::FLAG_DECODES != 0, decodes);
+            assert_eq!(flags & wire::FLAG_TABLE != 0, tables);
             assert_eq!(wire::run_tag_of(flags), Some(wire::run_tag(&sb.nonce)));
             let tag = wire::run_tag_flags(&sb.nonce);
-            assert_eq!(flags & !wire::FLAG_DECODES & !wire::FLAG_DIRECT & !tag, 0);
+            let known = wire::FLAG_DECODES | wire::FLAG_TABLE | wire::FLAG_DIRECT | tag;
+            assert_eq!(flags & !known, 0);
         }
+    }
+
+    /// A message of the table of the compression comes to the table where
+    /// it is sealed by a known peer for this run; one for another run (a
+    /// copy from before this start) does not.
+    #[tokio::test]
+    async fn a_message_of_the_table_comes_only_to_its_run() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sb, _, mut events) = service_with(&b, Some(a.id()), "127.0.0.1:0", |_| {})
+            .await
+            .unwrap();
+        let keys = a.pair(&b.id()).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut other_run = sb.nonce;
+        other_run[0] ^= 1;
+        for (run, plain) in [(other_run, vec![1u8; 20]), (sb.nonce, vec![2u8; 30])] {
+            let packet = wire::table(&plain, &a.id(), &run, &keys, &aead_nonce().unwrap()).unwrap();
+            socket.send_to(&packet, port(&sb)).await.unwrap();
+        }
+        let heard = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events.recv().await {
+                    Some(ProbeEvent::Table { peer, plain }) => break (peer, plain),
+                    Some(_) => {}
+                    None => panic!("the probes ended"),
+                }
+            }
+        })
+        .await
+        .expect("not heard");
+        assert_eq!(heard, (OTHER, vec![2u8; 30]));
     }
 
     /// A new run of the peer's daemon counts once, whether its first
@@ -3518,7 +3679,14 @@ mod tests {
         let (tx, rx) = watch::channel(config.clone());
         let (events, _events) = mpsc::channel(16);
         let (asker, asks) = asker();
-        let service = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        let service = spawn(
+            rx,
+            ProbeTable::default(),
+            events,
+            Arc::default(),
+            asks,
+            teller().1,
+        );
         // The next request of the site to the client, and where from.
         let mut buf = vec![0u8; 2048];
         let mut asked = async |wait: Duration| {
@@ -3619,7 +3787,14 @@ mod tests {
         });
         let (events, _events) = mpsc::channel(16);
         let (_asker, asks) = asker();
-        let there = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        let there = spawn(
+            rx,
+            ProbeTable::default(),
+            events,
+            Arc::default(),
+            asks,
+            teller().1,
+        );
         let (_tx2, rx) = watch::channel(ProbeConfig {
             bind: Some(own),
             peers: [(server.id(), told)].into(),
@@ -3630,7 +3805,14 @@ mod tests {
         });
         let (events, mut heard) = mpsc::channel(16);
         let (_asker2, asks) = asker();
-        let here = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        let here = spawn(
+            rx,
+            ProbeTable::default(),
+            events,
+            Arc::default(),
+            asks,
+            teller().1,
+        );
         let found = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match heard.recv().await {
@@ -3712,7 +3894,14 @@ mod tests {
         let (tx, rx) = watch::channel(config.clone());
         let (events, _events) = mpsc::channel(16);
         let (_asker, asks) = asker();
-        let service = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        let service = spawn(
+            rx,
+            ProbeTable::default(),
+            events,
+            Arc::default(),
+            asks,
+            teller().1,
+        );
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let none = wire::Announce::default();
         let ask = own_request(1, 0, none, &b, [7; wire::NONCE_LEN], None);
@@ -3766,7 +3955,14 @@ mod tests {
         let (_tx, rx) = watch::channel(config);
         let (events, _events) = mpsc::channel(16);
         let (_asker, asks) = asker();
-        let service = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
+        let service = spawn(
+            rx,
+            ProbeTable::default(),
+            events,
+            Arc::default(),
+            asks,
+            teller().1,
+        );
         let taken = || std::net::UdpSocket::bind(bind).is_err();
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(tunnel);

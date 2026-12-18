@@ -63,11 +63,11 @@
 //! [`HOLD`] (the run before may have sent any index with any generation).
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::bpf::Map;
+use crate::identity::SiteId;
 
 /// The IP protocol of a packet of the table.
 pub const PROTO: u8 = 254;
@@ -178,6 +178,9 @@ pub const IDLE_SCAN: Duration = Duration::from_secs(10);
 pub const IDLE_SCANS: u32 = 3;
 /// The scans without a packet after which an entry goes anyway.
 pub const IDLE_SCANS_MAX: u32 = 60;
+/// The epochs of a receiver before that a sender keeps, so that their
+/// messages count no more.
+const OLD_EPOCHS: usize = 8;
 
 /// What a frame of a conversation has the same in every packet: the VNI,
 /// both MACs, the VLAN tag (its TCI) or none. What an entry stands for.
@@ -373,11 +376,11 @@ pub fn hold() -> Duration {
 // --- The slots -----------------------------------------------------------
 
 /// The slots of the peers of this process (all its networks): by the
-/// network's WireGuard device and the peer's inner address; freed ones
-/// with the time they were freed.
+/// network's WireGuard device and the peer's identity; freed ones with the
+/// time they were freed.
 #[derive(Debug, Default)]
 struct Registry {
-    by: BTreeMap<(String, Ipv4Addr), u8>,
+    by: BTreeMap<(String, SiteId), u8>,
     freed: BTreeMap<u8, Instant>,
 }
 
@@ -391,7 +394,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// The slot of `peer` on the network's device `device`: the one it has, or
 /// a free one (freed [`hold`] ago or never used); `None` where all are
 /// taken.
-pub fn assign(device: &str, peer: Ipv4Addr) -> Option<u8> {
+pub fn assign(device: &str, peer: SiteId) -> Option<u8> {
     let mut r = registry();
     if let Some(s) = r.by.get(&(device.to_string(), peer)) {
         return Some(*s);
@@ -407,15 +410,15 @@ pub fn assign(device: &str, peer: Ipv4Addr) -> Option<u8> {
 }
 
 /// The slot `peer` has on `device`, without giving one.
-pub fn slot_of(device: &str, peer: Ipv4Addr) -> Option<u8> {
+pub fn slot_of(device: &str, peer: SiteId) -> Option<u8> {
     registry().by.get(&(device.to_string(), peer)).copied()
 }
 
 /// Frees the slots of `device` whose peers `keep` does not keep: their
-/// slots (to be cleared by the caller before they are used again).
-pub fn release(device: &str, keep: impl Fn(Ipv4Addr) -> bool) -> Vec<u8> {
+/// slots (cleared before another peer gets them, [`TableMaps::clear`]).
+pub fn release(device: &str, keep: impl Fn(SiteId) -> bool) -> Vec<u8> {
     let mut r = registry();
-    let gone: Vec<(String, Ipv4Addr)> =
+    let gone: Vec<(String, SiteId)> =
         r.by.keys()
             .filter(|(d, p)| d == device && !keep(*p))
             .cloned()
@@ -670,8 +673,12 @@ pub struct Sender {
     freed: Vec<Option<Instant>>,
     gens: Vec<bool>,
     by_conv: HashMap<Conv, u8>,
-    /// The receiver's epoch its confirmations were of.
-    epoch: Option<u64>,
+    /// The receiver's epoch its confirmations are of, with the number of
+    /// its last message taken.
+    epoch: Option<(u64, u32)>,
+    /// The epochs of the receiver's tables before (the last first, at most
+    /// [`OLD_EPOCHS`]): their messages count no more.
+    old_epochs: std::collections::VecDeque<u64>,
     /// The peer decodes the table now: new entries are given.
     pub active: bool,
     /// Packets of conversations without an entry: how many since when.
@@ -693,6 +700,7 @@ impl Sender {
             gens: vec![false; n],
             by_conv: HashMap::new(),
             epoch: None,
+            old_epochs: std::collections::VecDeque::new(),
             active: false,
             wanted: HashMap::new(),
             full: 0,
@@ -779,13 +787,62 @@ impl Sender {
         ]
     }
 
-    /// Takes the receiver's epoch: where it is another, every confirmed
-    /// entry defines again (they were confirmed by a table that is gone).
-    fn epoch(&mut self, epoch: u64, ops: &mut Vec<Op>) {
-        if self.epoch != Some(epoch) {
-            self.epoch = Some(epoch);
+    /// A message of the receiver: of an epoch it replaced, or not newer
+    /// than the last of its epoch, nothing (a copy, or overtaken on the
+    /// way); of another epoch (a new table there) every confirmed entry
+    /// defines again first, as with a reset; then the entries it confirms
+    /// exactly as this box defines them become confirmed, those it missed
+    /// define again.
+    pub fn message(&mut self, m: &Message) -> Vec<Op> {
+        let mut ops = Vec::new();
+        if self.old_epochs.contains(&m.epoch) {
+            return ops;
+        }
+        match self.epoch {
+            Some((epoch, seq)) if epoch == m.epoch => {
+                if m.seq <= seq {
+                    return ops;
+                }
+            }
+            before => {
+                if let Some((epoch, _)) = before {
+                    self.old_epochs.push_front(epoch);
+                    self.old_epochs.truncate(OLD_EPOCHS);
+                }
+                ops.extend(self.demote_all());
+            }
+        }
+        self.epoch = Some((m.epoch, m.seq));
+        if m.reset {
             ops.extend(self.demote_all());
         }
+        for (index, generation, conv) in &m.confirm {
+            let i = usize::from(*index);
+            if let Some(e) = &mut self.entries[i]
+                && !e.confirmed
+                && e.generation == *generation
+                && e.conv == *conv
+            {
+                e.confirmed = true;
+                ops.push(Op::State {
+                    handle: self.handle(i),
+                    state: self.state(i),
+                });
+            }
+        }
+        for index in &m.missed {
+            let i = usize::from(*index);
+            if let Some(e) = &mut self.entries[i]
+                && e.confirmed
+            {
+                e.confirmed = false;
+                ops.push(Op::State {
+                    handle: self.handle(i),
+                    state: self.state(i),
+                });
+            }
+        }
+        ops
     }
 
     fn demote_all(&mut self) -> Vec<Op> {
@@ -804,48 +861,15 @@ impl Sender {
         ops
     }
 
-    /// The receiver (of `epoch`) has `index` as `conv` of generation `generation`:
-    /// confirmed where that is exactly what this box defines there.
-    pub fn confirmed(&mut self, epoch: u64, index: u8, generation: bool, conv: &Conv) -> Vec<Op> {
-        let mut ops = Vec::new();
-        self.epoch(epoch, &mut ops);
-        let i = usize::from(index);
-        if let Some(e) = &mut self.entries[i]
-            && !e.confirmed
-            && e.generation == generation
-            && e.conv == *conv
-        {
-            e.confirmed = true;
-            ops.push(Op::State {
-                handle: self.handle(i),
-                state: self.state(i),
-            });
-        }
-        ops
-    }
-
-    /// Short packets of `index` missed at the receiver (of `epoch`): it
-    /// defines again.
-    pub fn missed(&mut self, epoch: u64, index: u8) -> Vec<Op> {
-        let mut ops = Vec::new();
-        self.epoch(epoch, &mut ops);
-        let i = usize::from(index);
-        if let Some(e) = &mut self.entries[i]
-            && e.confirmed
-        {
-            e.confirmed = false;
-            ops.push(Op::State {
-                handle: self.handle(i),
-                state: self.state(i),
-            });
-        }
-        ops
-    }
-
-    /// The receiver's table is new (its daemon started again, it said so):
-    /// every entry defines again, the same index and generation.
+    /// The receiver's table is gone (the peer's daemon started again, or
+    /// says it no longer decodes the table): every entry defines again,
+    /// with its index and generation; the epoch of the table before counts
+    /// no more.
     pub fn reset(&mut self) -> Vec<Op> {
-        self.epoch = None;
+        if let Some((epoch, _)) = self.epoch.take() {
+            self.old_epochs.push_front(epoch);
+            self.old_epochs.truncate(OLD_EPOCHS);
+        }
         self.demote_all()
     }
 
@@ -918,11 +942,13 @@ impl Sender {
 // --- The receiver -----------------------------------------------------------
 
 /// What the receiver of one peer's slot keeps: its epoch (new with every
-/// run, and with every slot given anew), when it last looked.
+/// run, and with every slot given anew), the number of its last message,
+/// when it last looked.
 #[derive(Debug, Clone)]
 pub struct Receiver {
     pub slot: u8,
     pub epoch: u64,
+    seq: u32,
     last: Option<u32>,
     /// The peer is to hear that this table is new.
     pub reset: bool,
@@ -933,36 +959,54 @@ impl Receiver {
         Self {
             slot,
             epoch,
+            seq: 0,
             last: None,
             reset: true,
         }
     }
 
-    /// What to tell the peer after a look at the entries at `now`: the
-    /// entries definitions came for since the last look (whole and valid),
-    /// those short packets missed since; `None`: nothing.
-    pub fn looked(&mut self, entries: &[RxEntry], now: u32) -> Option<Message> {
+    /// What to tell the peer after a look at the entries at `now` (each
+    /// message at most [`MSG_CONFIRM_MAX`] entries and [`MSG_MISSED_MAX`]
+    /// misses, numbered): the entries definitions came for since the last
+    /// look (whole and valid), those short packets missed since; that the
+    /// table is new, once.
+    pub fn looked(&mut self, entries: &[RxEntry], now: u32) -> Vec<Message> {
         // (At the first look: what came in the last half second.)
         let since = self.last.unwrap_or(now.wrapping_sub(500));
         self.last = Some(now);
-        let mut m = Message {
-            reset: std::mem::take(&mut self.reset),
-            epoch: self.epoch,
-            confirm: Vec::new(),
-            missed: Vec::new(),
-        };
+        let mut confirm = Vec::new();
+        let mut missed = Vec::new();
         for (i, e) in entries.iter().enumerate() {
             let index = u8::try_from(i).unwrap_or(u8::MAX);
             if after(e.dseen, since)
                 && let Some((conv, generation)) = e.conv()
             {
-                m.confirm.push((index, generation, conv));
+                confirm.push((index, generation, conv));
             }
             if after(e.missed, since) {
-                m.missed.push(index);
+                missed.push(index);
             }
         }
-        (m.reset || !m.confirm.is_empty() || !m.missed.is_empty()).then_some(m)
+        let mut out = Vec::new();
+        let mut reset = std::mem::take(&mut self.reset);
+        let mut confirm = confirm.chunks(MSG_CONFIRM_MAX);
+        let mut missed = missed.chunks(MSG_MISSED_MAX);
+        loop {
+            let c = confirm.next().unwrap_or_default();
+            let m = missed.next().unwrap_or_default();
+            if c.is_empty() && m.is_empty() && !reset {
+                break;
+            }
+            self.seq = self.seq.wrapping_add(1);
+            out.push(Message {
+                reset: std::mem::take(&mut reset),
+                epoch: self.epoch,
+                seq: self.seq,
+                confirm: c.to_vec(),
+                missed: m.to_vec(),
+            });
+        }
+        out
     }
 }
 
@@ -975,61 +1019,63 @@ pub struct Message {
     pub reset: bool,
     /// The epoch of the receiver's table.
     pub epoch: u64,
-    /// The receiver has these entries (index, generation, conversation).
+    /// The number of the message in its epoch (from 1 on).
+    pub seq: u32,
+    /// The receiver has these entries (index, generation, conversation;
+    /// at most [`MSG_CONFIRM_MAX`]).
     pub confirm: Vec<(u8, bool, Conv)>,
-    /// Short packets of these indexes missed.
+    /// Short packets of these indexes missed (at most [`MSG_MISSED_MAX`]).
     pub missed: Vec<u8>,
 }
 
 /// The version of the messages.
 const MSG_VERSION: u8 = 1;
-/// The entries one message confirms at most (it stays below 1100 bytes).
+/// The entries one message confirms at most.
 pub const MSG_CONFIRM_MAX: usize = 48;
+/// The misses one message tells at most.
+pub const MSG_MISSED_MAX: usize = 64;
 /// The bytes of a confirmed entry in a message.
 const MSG_ENTRY: usize = 19;
+/// The bytes before the entries: version, flags, epoch, number, the counts.
+const MSG_HEAD: usize = 1 + 1 + 8 + 4 + 1 + 1;
 
 impl Message {
-    /// The messages that say it (each at most [`MSG_CONFIRM_MAX`] entries;
-    /// the reset and the misses in the first).
-    pub fn encode(&self) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut chunks: Vec<&[(u8, bool, Conv)]> = self.confirm.chunks(MSG_CONFIRM_MAX).collect();
-        if chunks.is_empty() {
-            chunks.push(&[]);
+    /// The message as it goes (at most 16 + 48 * 19 + 64 bytes, below
+    /// [`crate::mtu::wire::TABLE_MAX`]); more than it may carry is cut.
+    pub fn encode(&self) -> Vec<u8> {
+        let confirm = &self.confirm[..self.confirm.len().min(MSG_CONFIRM_MAX)];
+        let missed = &self.missed[..self.missed.len().min(MSG_MISSED_MAX)];
+        let mut b = Vec::with_capacity(MSG_HEAD + confirm.len() * MSG_ENTRY + missed.len());
+        b.push(MSG_VERSION);
+        b.push(u8::from(self.reset));
+        b.extend_from_slice(&self.epoch.to_be_bytes());
+        b.extend_from_slice(&self.seq.to_be_bytes());
+        b.push(u8::try_from(confirm.len()).unwrap_or(0));
+        b.push(u8::try_from(missed.len()).unwrap_or(0));
+        for (index, generation, conv) in confirm {
+            b.push(*index);
+            b.push(u8::from(*generation) | if conv.tci.is_some() { RX_TAGGED } else { 0 });
+            b.extend_from_slice(&conv.vni.to_be_bytes()[1..]);
+            b.extend_from_slice(&conv.dst);
+            b.extend_from_slice(&conv.src);
+            b.extend_from_slice(&conv.tci.unwrap_or(0).to_be_bytes());
         }
-        for (n, chunk) in chunks.into_iter().enumerate() {
-            let first = n == 0;
-            let missed: &[u8] = if first { &self.missed } else { &[] };
-            let mut b = vec![MSG_VERSION, u8::from(first && self.reset)];
-            b.extend_from_slice(&self.epoch.to_be_bytes());
-            b.push(u8::try_from(chunk.len()).unwrap_or(0));
-            b.push(u8::try_from(missed.len().min(255)).unwrap_or(0));
-            for (index, generation, conv) in chunk {
-                b.push(*index);
-                b.push(u8::from(*generation) | if conv.tci.is_some() { RX_TAGGED } else { 0 });
-                b.extend_from_slice(&conv.vni.to_be_bytes()[1..]);
-                b.extend_from_slice(&conv.dst);
-                b.extend_from_slice(&conv.src);
-                b.extend_from_slice(&conv.tci.unwrap_or(0).to_be_bytes());
-            }
-            b.extend(missed.iter().take(255));
-            out.push(b);
-        }
-        out
+        b.extend_from_slice(missed);
+        b
     }
 
     /// The message in `b`; `None` for anything else.
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if *b.first()? != MSG_VERSION || b.len() < 12 {
+        if *b.first()? != MSG_VERSION || b.len() < MSG_HEAD || b[1] & !1 != 0 {
             return None;
         }
-        let n = usize::from(b[10]);
-        let m = usize::from(b[11]);
-        if b.len() != 12 + n * MSG_ENTRY + m {
+        let n = usize::from(b[14]);
+        let m = usize::from(b[15]);
+        if n > MSG_CONFIRM_MAX || m > MSG_MISSED_MAX || b.len() != MSG_HEAD + n * MSG_ENTRY + m {
             return None;
         }
         let mut confirm = Vec::with_capacity(n);
-        for e in b[12..12 + n * MSG_ENTRY].chunks(MSG_ENTRY) {
+        for e in b[MSG_HEAD..MSG_HEAD + n * MSG_ENTRY].chunks(MSG_ENTRY) {
             let flags = e[1];
             if flags & !(RX_TAGGED | 1) != 0 {
                 return None;
@@ -1048,8 +1094,9 @@ impl Message {
         Some(Self {
             reset: b[1] & 1 != 0,
             epoch: u64::from_be_bytes(b[2..10].try_into().ok()?),
+            seq: u32::from_be_bytes(b[10..14].try_into().ok()?),
             confirm,
-            missed: b[12 + n * MSG_ENTRY..].to_vec(),
+            missed: b[MSG_HEAD + n * MSG_ENTRY..].to_vec(),
         })
     }
 }

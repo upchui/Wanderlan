@@ -319,6 +319,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         }
         if let Some(c) = p.wireguard.as_ref().and_then(|w| w.compress.as_ref()) {
             println!("  compression: {}", c.text());
+            if let Some(t) = &c.table {
+                println!("    table: {}", t.text());
+            }
         }
         if let Some(relay) = &p.relay {
             println!("  lane relay: {}", relay.text());

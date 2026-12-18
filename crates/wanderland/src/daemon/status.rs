@@ -806,7 +806,39 @@ impl Controller {
             off,
             undecodable: drops.0,
             failed: drops.1,
+            table: self.table_status(id),
         }
+    }
+
+    /// The table of the compression with `id`: off here, or what its slot
+    /// stands at (none without one).
+    fn table_status(&self, id: SiteId) -> Option<api::CompressTable> {
+        use wanderlan_core::sys::ctable::Stat;
+        if self.runtime.table_off {
+            return Some(api::CompressTable {
+                off: true,
+                ..api::CompressTable::default()
+            });
+        }
+        let status = self.table_status.borrow();
+        let t = status.get(&id)?;
+        let count = |s: Stat| t.counters[s as usize];
+        let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+        Some(api::CompressTable {
+            off: false,
+            sends: t.send,
+            peer_decodes: self.runtime.table_peers.contains(&id),
+            waiting_secs: if t.send { t.waiting_s } else { 0 },
+            entries: n(t.confirmed),
+            defining: n(t.defining),
+            received: n(t.entries),
+            sent_short: count(Stat::TxShort),
+            sent_defining: count(Stat::TxDef),
+            sent_without: count(Stat::TxPlain),
+            received_short: count(Stat::RxShort),
+            received_defining: count(Stat::RxDef),
+            dropped: count(Stat::RxDropped),
+        })
     }
 
     /// The WireGuard of the encrypted tunnels, every
