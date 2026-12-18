@@ -174,6 +174,8 @@ struct Uses {
     /// Those of the table of the compression
     /// ([`super::ctable::table_maps`]).
     table: bool,
+    /// Those of the bundling ([`super::bundle::kernel_maps`]).
+    bundle: bool,
 }
 
 impl Uses {
@@ -190,6 +192,7 @@ impl Uses {
             relay: hookgen::uses_relay(spec),
             check: super::fwcheck_hook::uses_maps(&spec.breakout),
             table: hookgen::uses_table(spec),
+            bundle: hookgen::uses_bundle(spec),
         }
     }
 
@@ -205,6 +208,7 @@ impl Uses {
             || self.relay
             || self.check
             || self.table
+            || self.bundle
     }
 }
 
@@ -403,6 +407,11 @@ impl Programs {
         } else {
             None
         };
+        let bundle_maps = if uses.bundle {
+            Some(super::bundle::kernel_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -426,6 +435,7 @@ impl Programs {
                 relay: relay_maps.as_ref().map(|m| m.fds()),
                 check: check_maps.as_ref().map(|m| m.fds()),
                 table: table_maps.as_ref().map(|m| m.fds()),
+                bundle: bundle_maps.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -659,6 +669,25 @@ impl Programs {
             }
         }
     }
+}
+
+/// Room in the maps of the bundling for the peers of `spec` on interface
+/// `index`, before its program goes there ([`super::bundle`]).
+fn bundle_room(index: u32, spec: &HookSpec) -> Result<(), String> {
+    let peers: BTreeSet<_> = spec
+        .bundle
+        .iter()
+        .flat_map(|b| b.peers.iter().map(|p| p.inner))
+        .collect();
+    let maps = if peers.is_empty() {
+        match super::bundle::made_maps() {
+            Some(maps) => maps,
+            None => return Ok(()),
+        }
+    } else {
+        super::bundle::kernel_maps()?
+    };
+    maps.prepare(index, spec.direction, &peers)
 }
 
 /// The interface and what of a key of the map of the counters (as the
@@ -1374,6 +1403,9 @@ impl Netlink {
             .map(|(index, _)| *index)
             .collect();
         self.programs().prune_counts(&counting);
+        if let Some(maps) = super::bundle::made_maps() {
+            maps.prune(&counting);
+        }
         Ok(out)
     }
 }
@@ -1475,6 +1507,7 @@ impl TcOps for Netlink {
             spec.direction.frames()
         );
         let (fd, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
+        bundle_room(index, spec).map_err(|e| SysError::new(&op, e))?;
         self.set_bpf(
             &op,
             index,
@@ -1498,6 +1531,7 @@ impl TcOps for Netlink {
             spec.direction.frames()
         );
         let (_, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
+        bundle_room(index, spec).map_err(|e| SysError::new(&op, e))?;
         let fd = self
             .programs()
             .fd_of(loaded.hash())
@@ -1742,6 +1776,7 @@ mod tests {
             relay: true,
             check: true,
             table: true,
+            bundle: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),

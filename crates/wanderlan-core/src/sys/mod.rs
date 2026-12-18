@@ -8,6 +8,7 @@
 pub mod bpf;
 pub mod breakout;
 pub mod breakout_hook;
+pub mod bundle;
 pub mod caps;
 pub mod clsact;
 pub mod compress;

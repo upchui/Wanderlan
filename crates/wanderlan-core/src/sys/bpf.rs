@@ -69,6 +69,8 @@ pub(super) const MEM: u8 = 0x60;
 /// The mode of an atomic operation on memory, the operation in the
 /// immediate ([`Asm::atomic_add`]).
 pub(super) const ATOMIC: u8 = 0xc0;
+/// `BPF_XCHG` (with `BPF_FETCH`), the immediate of [`Asm::atomic_xchg`].
+pub(super) const XCHG: i32 = 0xe0 | 0x01;
 pub(super) const K: u8 = 0x00;
 pub(super) const X: u8 = 0x08;
 pub(super) const ADD: u8 = 0x00;
@@ -188,6 +190,13 @@ pub(super) const MAP_CT_ST: i32 = 30;
 pub(super) const MAP_CT_WANT: i32 = 31;
 pub(super) const MAP_CT_RX: i32 = 32;
 pub(super) const MAP_CT_CNT: i32 = 33;
+/// The maps of the bundling of the split packets ([`super::bundle`]): the
+/// rests waiting per WireGuard device and peer ([`super::bundle::TX_MAP`]),
+/// the parts waiting for their other one ([`super::bundle::RX_MAP`]), the
+/// flows sent through the detour last ([`super::bundle::FLOW_MAP`]).
+pub(super) const MAP_BU_TX: i32 = 37;
+pub(super) const MAP_BU_RX: i32 = 38;
+pub(super) const MAP_BU_FLOW: i32 = 39;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -330,6 +339,17 @@ impl Asm {
             "an atomic add is of 32 or 64 bits"
         );
         self.push(STX | ATOMIC | size as u8, dst, src, off, i32::from(ADD));
+    }
+
+    /// `src = xchg(*(size *)(dst + off), src)`, of 32 bits ([`Size::W`]) or
+    /// 64: the value there before into `src` (`BPF_XCHG`), for a lock and
+    /// for what one program of several CPUs may take.
+    pub(super) fn atomic_xchg(&mut self, size: Size, dst: u8, off: i16, src: u8) {
+        debug_assert!(
+            matches!(size, Size::W | Size::DW),
+            "an atomic exchange is of 32 or 64 bits"
+        );
+        self.push(STX | ATOMIC | size as u8, dst, src, off, XCHG);
     }
 
     pub(super) fn jmpi(&mut self, op: u8, dst: u8, imm: i32, to: Label) {

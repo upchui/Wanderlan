@@ -64,9 +64,13 @@
 //!   trunk port and a tunnel ([`super::neigh`]): with the VLAN of the
 //!   network; it never changes or drops a frame;
 //! * compressing the VXLAN packets to the peers that decode, outgoing on a
-//!   WireGuard device ([`super::compress`]): last, after the steering of
+//!   WireGuard device ([`super::compress`]): after the steering of
 //!   the lanes (which redirects a packet to the lane device, whose program
-//!   compresses it there).
+//!   compresses it there);
+//! * cutting the packets too large for the path and bundling their rests,
+//!   outgoing on a WireGuard device ([`super::bundle`]): last, so that it
+//!   sees the packet as it leaves; its other side comes first of all on the
+//!   way in, before the decoder.
 //!
 //! The programs of an uplink and of the ports of a breakout refer to the
 //! maps of the learned endpoints and of the IPv6 routers, those of a tunnel
@@ -126,7 +130,7 @@ use super::hook::{Count, HookSpec};
 use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, mss, nat,
+    breakout_hook, bundle, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, mss, nat,
     neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
 };
 
@@ -151,6 +155,16 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     if let Some(base) = spec.to_base {
         lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
         return a;
+    }
+    // The pieces of a bundle are put together first: compressed frames.
+    if let Some(b) = spec
+        .bundle
+        .as_ref()
+        .filter(|_| spec.direction == Direction::Ingress)
+    {
+        let next = a.label();
+        bundle::emit_in(&mut a, spec.access, b, counts(spec), next, drop);
+        a.bind(next);
     }
     // A compressed packet is decoded before anything looks at it.
     if let Some(c) = spec
@@ -233,7 +247,7 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         frag::emit(
             &mut a,
             limit,
-            spec.whole,
+            (spec.whole, spec.cut_later),
             spec.count,
             spec.detour,
             next,
@@ -302,6 +316,16 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         compress::emit_encode(&mut a, spec.access, c, counts(spec), next, drop);
         a.bind(next);
     }
+    // What is still too large for the path then is cut.
+    if let Some(b) = spec
+        .bundle
+        .as_ref()
+        .filter(|_| spec.direction == Direction::Egress)
+    {
+        let next = a.label();
+        bundle::emit_out(&mut a, spec.access, b, counts(spec), next, drop);
+        a.bind(next);
+    }
     // An ACK the hold of the ACKs holds leaves through its device; else
     // nothing (more) to do: on to the filters after ours.
     if let Some(h) = hold_acks
@@ -339,6 +363,7 @@ pub fn counts(spec: &HookSpec) -> bool {
                 .compress
                 .as_ref()
                 .is_some_and(|c| spec.direction == Direction::Ingress || !c.peers.is_empty())
+            || spec.bundle.as_ref().is_some_and(|b| !b.peers.is_empty())
             || spec.vlan.iter().any(|(_, a)| *a == TcAction::Drop)
             || (spec.direction == Direction::Ingress
                 && spec.lanes.as_ref().is_some_and(|l| !l.serve.is_empty())))
@@ -366,6 +391,14 @@ pub fn uses_reseq(spec: &HookSpec) -> bool {
 /// compression ([`super::ctable`]): it has peers of the table.
 pub fn uses_table(spec: &HookSpec) -> bool {
     spec.compress.as_ref().is_some_and(|c| !c.table.is_empty())
+}
+
+/// True if the program for `spec` uses the maps of the bundling
+/// ([`bundle::kernel_maps`]): on a WireGuard device with peers, and on a
+/// tunnel that remembers the flows of the detour for it.
+pub fn uses_bundle(spec: &HookSpec) -> bool {
+    spec.bundle.as_ref().is_some_and(|b| !b.peers.is_empty())
+        || (spec.frag.is_some() && frag::remembers(spec.whole, spec.cut_later, spec.detour))
 }
 
 /// True if the program for `spec` uses the maps of the lane relay
@@ -449,6 +482,8 @@ pub struct Maps<'a> {
     pub check: Option<fwcheck_hook::CheckFds<'a>>,
     /// The maps of the table of the compression ([`super::ctable`]).
     pub table: Option<super::ctable::TableFds<'a>>,
+    /// The maps of the bundling ([`super::bundle`]).
+    pub bundle: Option<bundle::BundleFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -585,6 +620,17 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_CT_WANT, m.want.as_raw_fd()));
         fds.push((MAP_CT_RX, m.rx.as_raw_fd()));
         fds.push((MAP_CT_CNT, m.cnt.as_raw_fd()));
+    }
+    if uses_bundle(spec) {
+        let Some(m) = maps.bundle else {
+            return Err(LoadError::other(
+                "load the BPF program: it bundles split tunnel packets, but has no maps for that"
+                    .into(),
+            ));
+        };
+        fds.push((MAP_BU_TX, m.tx.as_raw_fd()));
+        fds.push((MAP_BU_RX, m.rx.as_raw_fd()));
+        fds.push((MAP_BU_FLOW, m.flow.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -1502,6 +1548,58 @@ mod tests {
             pacer_lanes: Some(PACER_LANES),
             ..HookSpec::new(Direction::Ingress)
         });
+        // The bundling: on a WireGuard device alone and with the steering
+        // and the compression, one peer and several, with the timer and
+        // without; the other side; a tunnel whose packets are cut later.
+        let bundle = |n: u8, hold: bool| {
+            Some(crate::sys::hook::Bundle {
+                l3: true,
+                peers: (0..n)
+                    .map(|k| crate::sys::hook::BundlePeer {
+                        inner: [10, 99, 0, 2 + k].into(),
+                        port: 51823,
+                        room: 1440 - 16 * u16::from(k),
+                    })
+                    .collect(),
+                hold: hold.then_some(crate::sys::hook::BundleHold {
+                    to: 92,
+                    ns: bundle::HOLD_NS,
+                }),
+            })
+        };
+        let carried: Vec<HookSpec> = out
+            .iter()
+            .filter(|s| s.compress.is_some())
+            .cloned()
+            .collect();
+        for spec in carried {
+            for (n, hold) in [(1, true), (3, true), (3, false)] {
+                if spec.direction == Direction::Egress || hold {
+                    out.push(HookSpec {
+                        bundle: bundle(n, hold && spec.direction == Direction::Egress),
+                        ..spec.clone()
+                    });
+                }
+            }
+        }
+        for direction in [Direction::Egress, Direction::Ingress] {
+            out.push(HookSpec {
+                bundle: bundle(2, direction == Direction::Egress).map(|b| {
+                    crate::sys::hook::Bundle { l3: false, ..b }
+                }),
+                ..HookSpec::new(direction)
+            });
+        }
+        out.push(HookSpec {
+            frag: Some(1386),
+            whole: true,
+            detour: Some(crate::sys::hook::Detour { to: 90, back: 91 }),
+            cut_later: true,
+            mss: Some(MSS),
+            pacer: true,
+            flow_hash: true,
+            ..HookSpec::new(Direction::Egress)
+        });
         // Those that split or drop for the VLAN rules, counting as the
         // programs of the daemon do.
         let counting: Vec<HookSpec> = out
@@ -1582,8 +1680,8 @@ mod tests {
 
     /// FNV-1a over the names and the code of every program of
     /// [`programs`] whose spec has no lane relay, no breakout check, no
-    /// compression and no detour, with their number and that of their
-    /// instructions.
+    /// compression, no bundling and no detour, with their number and that of
+    /// their instructions.
     fn relay_off_digest() -> (u32, usize, usize) {
         let mut h: u32 = 0x811c_9dc5;
         let mut eat = |b: u8| {
@@ -1600,6 +1698,8 @@ mod tests {
                         || t.starts_with("bocheck=")
                         || t.starts_with("comp=")
                         || t == "decomp"
+                        || t.starts_with("bundle=")
+                        || t == "unbundle"
                         || t == "detour"
                 })
             })
@@ -2320,9 +2420,9 @@ mod tests {
     /// get hash, change tail, clear the hash, set hash, adjust room, l3
     /// checksum, set the departure time, change head, the lookups of
     /// sockets.
-    const READ_ONLY: [i32; 25] = [
-        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 43, 48, 50, 84, 85, 86, 99, 124,
-        192,
+    const READ_ONLY: [i32; 26] = [
+        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 32, 34, 38, 41, 43, 48, 50, 84, 85, 86, 99,
+        124, 192,
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
@@ -2692,6 +2792,9 @@ mod tests {
         Const(i64),
         Map(i32),
         Stat(usize, i64),
+        /// A place in a value of a map of the bundling (whole, all zero
+        /// when it is made).
+        Value,
         Unknown,
     }
 
@@ -2701,6 +2804,8 @@ mod tests {
     /// The placeholder the checker gives a tunnel's own hash of its control
     /// (found in the outer map, no descriptor of its own).
     const CTL_INNER: i32 = -7;
+    /// The same for an inner map of the bundling.
+    const BU_INNER: i32 = -8;
 
     /// The reads of registers or bytes of the stack that nothing wrote, on
     /// any way through the program, every jump taken and not taken. The
@@ -2714,6 +2819,8 @@ mod tests {
             regs: [Option<Reg>; 11],
             stack: [bool; 512],
             scr: [[bool; SCR]; 2],
+            /// The slots of the stack that hold a pointer into a value.
+            spilled: BTreeMap<i16, Reg>,
         }
         let mut states: Vec<Option<State>> = vec![None; insns.len() + 1];
         let mut regs = [None; 11];
@@ -2723,6 +2830,7 @@ mod tests {
             regs,
             stack: [false; 512],
             scr: [[false; SCR]; 2],
+            spilled: BTreeMap::new(),
         });
         let mut out = Vec::new();
         for at in 0..insns.len() {
@@ -2792,12 +2900,21 @@ mod tests {
                             format!("at {at}: scratch {} read before it is written", r.1)
                         });
                     }
-                    st.regs[dst] = Some(Reg::Unknown);
+                    st.regs[dst] = Some(match st.spilled.get(&i.off) {
+                        Some(v) if src == usize::from(R10) && bytes(i.code) == 8 => *v,
+                        _ => Reg::Unknown,
+                    });
                 }
                 ST | STX => {
                     need(&st, dst, &mut out);
                     if class == STX {
                         need(&st, src, &mut out);
+                    }
+                    if dst == usize::from(R10) {
+                        st.spilled.remove(&(i.off & !7));
+                        if class == STX && bytes(i.code) == 8 && st.regs[src] == Some(Reg::Value) {
+                            st.spilled.insert(i.off, Reg::Value);
+                        }
                     }
                     if let Some(r) = range(&st, dst, i64::from(i.off), bytes(i.code)) {
                         write(&mut st, r);
@@ -2817,6 +2934,7 @@ mod tests {
                             Some(Reg::Stack(o)) => Reg::Stack(o + i64::from(i.imm)),
                             Some(Reg::Const(c)) => Reg::Const(c + i64::from(i.imm)),
                             Some(Reg::Stat(k, o)) => Reg::Stat(k, o + i64::from(i.imm)),
+                            Some(Reg::Value) => Reg::Value,
                             _ => Reg::Unknown,
                         },
                         _ => Reg::Unknown,
@@ -2858,6 +2976,10 @@ mod tests {
                         Some(Reg::Map(MAP_TUN_CTL | CTL_INNER | MAP_TUN_ZEROS | MAP_TUN_FLY)) => {
                             (4, 0)
                         }
+                        // (The bundling: by device and peer, then the
+                        // slot; the flows of the detour.)
+                        Some(Reg::Map(MAP_BU_TX | MAP_BU_RX)) => (8, 0),
+                        Some(Reg::Map(BU_INNER | MAP_BU_FLOW)) => (4, 0),
                         // (Its key: the ifindex and the lane.)
                         Some(Reg::Map(MAP_TUN_STAT)) => (8, 0),
                         Some(Reg::Map(MAP_LANES)) => (i64::from(lanes::PIN_KEY_SIZE), 8),
@@ -2899,6 +3021,7 @@ mod tests {
                     };
                     for (r, n) in reads {
                         match range(&st, r, 0, n) {
+                            _ if st.regs[r] == Some(Reg::Value) => {}
                             Some(r) if written(&st, r) => {}
                             _ => out.push(format!(
                                 "at {at}: helper {} reads what is not written",
@@ -2916,6 +3039,10 @@ mod tests {
                     // counters a value with a scratch not yet written.)
                     st.regs[0] = Some(match (i.imm, st.regs[1]) {
                         (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_TUN_CTL))) => Reg::Map(CTL_INNER),
+                        (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_BU_TX | MAP_BU_RX))) => {
+                            Reg::Map(BU_INNER)
+                        }
+                        (MAP_LOOKUP_ELEM, Some(Reg::Map(BU_INNER))) => Reg::Value,
                         (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_TUN_STAT))) => {
                             st.scr[1] = [false; SCR];
                             Reg::Stat(1, 0)
@@ -2949,6 +3076,7 @@ mod tests {
                                 _ => None,
                             };
                         }
+                        there.spilled.retain(|k, v| st.spilled.get(k) == Some(v));
                         for (a, b) in there.stack.iter_mut().zip(st.stack) {
                             *a &= b;
                         }
@@ -3072,6 +3200,7 @@ mod tests {
             relay: [relay_hook::RelayMaps; 2],
             check: [fwcheck_hook::CheckMaps; 2],
             table: [crate::sys::ctable::TableMaps; 2],
+            bundle: [bundle::BundleMaps; 2],
         }
 
         impl DaemonMaps {
@@ -3117,6 +3246,7 @@ mod tests {
                     relay: [(), ()].map(|()| relay_hook::RelayMaps::create().unwrap()),
                     check: [(), ()].map(|()| fwcheck_hook::CheckMaps::create().unwrap()),
                     table: [(), ()].map(|()| crate::sys::ctable::TableMaps::create().unwrap()),
+                    bundle: [(), ()].map(|()| bundle::BundleMaps::create().unwrap()),
                 }
             }
 
@@ -3145,6 +3275,7 @@ mod tests {
                     relay: uses_relay(spec).then(|| self.relay[k].fds()),
                     check: fwcheck_hook::uses_maps(&spec.breakout).then(|| self.check[k].fds()),
                     table: uses_table(spec).then(|| self.table[k].fds()),
+                    bundle: uses_bundle(spec).then(|| self.bundle[k].fds()),
                 }
             }
         }
@@ -3171,6 +3302,7 @@ mod tests {
                     relay: Some(maps.relay[0].fds()),
                     check: Some(maps.check[0].fds()),
                     table: Some(maps.table[0].fds()),
+                    bundle: Some(maps.bundle[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -4028,6 +4160,7 @@ mod tests {
                 relay: None,
                 check: None,
                 table: None,
+                bundle: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -4060,6 +4193,7 @@ mod tests {
                 relay: None,
                 check: None,
                 table: None,
+                bundle: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()
