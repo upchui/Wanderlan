@@ -59,7 +59,11 @@
   runs and how many packets did not decode (dropped). `WANDERLAN_COMPRESS=0`
   on one box (`systemctl edit wanderland`, `Environment=…`) turns it off
   for its tunnels both ways, as its peers then send their packets
-  uncompressed too.
+  uncompressed too. Its line `table:` (since 1.3.29) counts the short
+  packets dropped without their entry: a few after a restart of either
+  daemon are expected (the sender defines them again within a second),
+  a count that keeps growing is not; `WANDERLAN_COMPRESS_TABLE=0` on one
+  box turns only the [table](how-it-works.md#the-table) off.
 * <a id="no-handshake"></a>**"no WireGuard handshake with "hq" 45 s
   after it was set, though its control port answers: is UDP 51823
   forwarded to it at the router in front of it, and open?"** (on the

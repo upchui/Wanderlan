@@ -345,6 +345,18 @@ wait_for 30 "VLAN 20: the clients reach each other" ping_ok
 wait_for 60 "the tunnel runs through WireGuard at both ends (encrypted by default)" settled
 check "WireGuard under the hardened unit: the device of the network, a handshake both ways" \
   eval 'x alpha "ip -d link show wlgx | grep -q wireguard" && [ "$(handshake_of alpha beta)" -lt 180 ] && [ "$(handshake_of beta alpha)" -lt 180 ]'
+# The table of the compression (on TCX here): both ends define entries
+# towards each other, the pings of the clients go short, the start is noted
+# in the state directory (the unit lets it write there only).
+# table_of <box> <peer>: "<defines entries> <the peer decodes the table>"
+table_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .wireguard.compress.table | "\(.sends) \(.peer_decodes)"'; }
+wait_for 60 "the table of the compression runs both ways" \
+  eval '[ "$(table_of alpha beta) $(table_of beta alpha)" = "true true true true" ]'
+x c-alpha "ping -c 20 -i 0.05 -W 1 10.20.0.2" >/dev/null 2>&1 || true
+wait_for 30 "alpha: the clients' pings went short to beta (by the table)" \
+  eval '[ "$(x alpha "wanderlan status --json" | jq -r ".peers[] | select(.name == \"beta\") | .wireguard.compress.table.sent_short // 0")" -gt 0 ]'
+check "alpha: the start is noted in /var/lib/wanderlan/compress-table" \
+  x alpha "test -s /var/lib/wanderlan/compress-table"
 healthy
 
 begin "The lane relay under the hardened unit"
