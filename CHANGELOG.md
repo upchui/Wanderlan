@@ -57,6 +57,16 @@ All notable changes to wanderlan are documented in this file.
   `ipv6_why`, `ipv6_splits` in `relay`); the log's counts of the
   interception (`Lane relay: interception …`) have `split-v6` and
   `not-ready-v6`.
+- A download through a tunnel no longer crawls at a few hundred kbit/s
+  after a connection through the same tunnel ended without the box
+  seeing its end (its RST lost on a congested line, a device gone without
+  a word): the pacer kept what that connection had in flight in the sum
+  of its lane, every 5 s anew, until the box restarted, and gave every new
+  connection on that lane the least window, 2 segments (`snd_wnd:2816` at
+  the sender, its window 11 with a scale of 8). A connection that sent no
+  segment for 3 s now counts nothing in flight there; its next segment
+  counts it again. The same for IPv4 and IPv6; 1.3.28 and older did the
+  same.
 
 ## [1.3.28] - 2026-12-18
 
