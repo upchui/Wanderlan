@@ -57,8 +57,7 @@ attach() { # attach <site>: hdr.o on every WireGuard device of the box
       [ -n "$own" ] && [ -n "$peer" ] || exit 1
       i=$(cat /sys/class/net/$d/ifindex)
       bpftool map update pinned $P/m/hdr_devs key hex $(printf "%02x %02x 00 00" $((i & 255)) $((i >> 8))) value hex $(hex $own) $(hex $peer) || exit 1
-      wg set $d peer $(wg show $d peers) allowed-ips $peer/32,240.0.0.0/5 || exit 1
-      tc qdisc add dev $d clsact 2>/dev/null
+            tc qdisc add dev $d clsact 2>/dev/null
       tc filter replace dev $d egress prio 60000 handle 1 bpf da object-pinned $P/p/hdr_egress &&
       tc filter replace dev $d ingress prio 60000 handle 1 bpf da object-pinned $P/p/hdr_ingress || exit 1
     done'
@@ -90,7 +89,8 @@ case "$cmd" in
     ;;
   mode)
     m=$1 env="" q=${QUEUE:-10}
-    [ "$m" = hdr ] && env="WANDERLAN_LANE_RELAY_HEADERS=1"
+    # (HDR_ENV=" ": the program alone, as towards a peer that does not know it.)
+    [ "$m" = hdr ] && env=${HDR_ENV:-WANDERLAN_LANE_RELAY_HEADERS=1}
     for s in site1 site2; do
       detach $s
       # Under strict reverse path filtering wanderlan's program on a lane

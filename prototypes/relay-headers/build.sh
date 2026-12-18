@@ -7,4 +7,6 @@ cd "$(dirname "$0")" && docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/w -w /
   gcc -O2 -Wall -static -o rt rt.c -lbpf -lelf -lz -lzstd
   mkdir -p /tmp/b; cp hdr.o rt.c /tmp/b; $B -DOFF=14 -DBREAK -o /tmp/b/hdr14.o
   (cd /tmp/b; gcc -O2 -Wall -static -o /w/rt-broken rt.c -lbpf -lelf -lz -lzstd)
+  $B -DOFF=14 -DBREAK2 -o /tmp/b/hdr14.o
+  (cd /tmp/b; gcc -O2 -Wall -static -o /w/rt-broken2 rt.c -lbpf -lelf -lz -lzstd)
   aarch64-linux-gnu-gcc -O2 -Wall -static -o rt-arm64 rt.c -lbpf -lelf -lz -lzstd'

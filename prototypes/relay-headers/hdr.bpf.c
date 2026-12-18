@@ -615,7 +615,14 @@ int hdr_ingress(struct __sk_buff *skb)
 			return TC_ACT_UNSPEC;
 		}
 		rel = expand(e->iseq, seq - e->isn);
+		/* (The check is that of the start of the sender's block, which
+		 * may lie before the 4 GB that this segment is behind.) */
+#ifndef BREAK2
+		if (n.t.urg != bpf_htons(check(e->isn, rel)) &&
+		    (rel < 0xffff || n.t.urg != bpf_htons(check(e->isn, rel - 0xffff)))) {
+#else /* (the negative test of rt.c) */
 		if (n.t.urg != bpf_htons(check(e->isn, rel))) {
+#endif
 			/* of another subflow with these ports, or so late that
 			 * the numbers have wrapped since */
 			count(IN_STALE, 1);

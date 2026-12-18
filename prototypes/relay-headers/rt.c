@@ -112,7 +112,7 @@ static int parse(const uint8_t *p, int hl, struct dss *d, uint8_t *sack) {
   return 0;
 }
 
-static unsigned long n_comp, n_ack, n_full, n_wrong, n_pkts, n_drop, n_fin, n_sack, n_wrap, n_old;
+static unsigned long n_comp, n_ack, n_full, n_wrong, n_pkts, n_drop, n_fin, n_sack, n_wrap, n_old, n_cut, n_over;
 static char why[200];
 // Compares what came out with what went in. 0: the same for TCP and MPTCP.
 static int same(const struct pkt *a, const struct pkt *b, uint32_t isn) {
@@ -215,7 +215,10 @@ int main(int c, char **v) {
         if (d8) { w64(q + z, dack); z += 8; } else { w32(q + z, dack); z += 4; }
         w64(q + z, dsn); w32(q + z + 8, rel - off); w16(q + z + 12, off + pl + more + fin); z += 14; q[1] = z; q[z] = q[z + 1] = 1; ol += z + 2;
         if (one_in(8)) fl |= 8;
-        if (seq == m->nxt) { uint32_t was = m->nxt, by = pl + upto(jump); m->nxt += by; m->pos += by; m->dnxt = dsn + pl; if (m->nxt < was) n_wrap++; }
+        if (seq == m->nxt) { uint32_t was = m->nxt, by = pl + upto(jump), left = -(m->nxt - m->isn);
+          // (often to just before the next 4 GB of the subflow)
+          if (left > 3000 && left < 200000000) by = left - 1 - upto(1300);
+          m->nxt += by; m->pos += by; m->dnxt = dsn + pl; if (m->nxt < was) n_wrap++; }
         if (fin && !more) n_fin++;
       }
       uint64_t pos = m->pos;
@@ -224,6 +227,19 @@ int main(int c, char **v) {
       if (n < 0) { printf("dropped on the way out\n"); n_wrong++; continue; }
       n_pkts++;
       if (o.b[ETH + 9] == 252) n_ack++; else if (o.b[ETH + 32] & 8) n_comp++; else n_full++;
+      // a later segment of the block: GSO copies the header, with its sequence
+      if (pl > 1 && o.b[ETH + 9] == 6 && o.b[ETH + 32] & 8 && one_in(2)) {
+        int j = 1 + upto(pl - 1), hw = 20 + (o.b[ETH + 32] >> 4) * 4, hk = 40 + ol;
+        struct { struct pkt *p; int h; } two[2] = { { &o, hw }, { &k, hk } };
+        o.n = n;
+        for (int i = 0; i < 2; i++) {
+          uint8_t *q = two[i].p->b + ETH;
+          memmove(q + two[i].h, q + two[i].h + j, two[i].p->n - ETH - two[i].h - j);
+          two[i].p->n -= j; w16(q + 2, two[i].p->n - ETH); w16(q + 10, 0); w16(q + 10, ~sum(q, 20)); w32(q + 24, r32(q + 24) + j);
+        }
+        n = o.n; n_cut++;
+        if ((uint32_t)(r32(k.b + ETH + 24) - m->isn) < (uint32_t)j) n_over++;
+      }
       int at = -1, lost = 0;
       if (one_in(10)) { n_drop++; lost = 1; }              // lost
       else if (one_in(4) && nl < 8) at = nl++;   // late
@@ -241,8 +257,8 @@ int main(int c, char **v) {
         // (what it is behind now; new packets within `jump` of the last one)
         int64_t behind = i >= 0 ? (int64_t)(s[!to].pos - late[i].pos) : 0;
         int comp = wire->b[ETH + 9] == 6 && wire->b[ETH + 32] & 8;
-        if (comp && g < 0 && behind > (1ll << 31) - 2 * (int64_t)jump - 20000000) { n_old++; if (!one_in(4)) late[i] = late[--nl]; continue; }
-        if (comp && g >= 0 && behind > (1ll << 31) + 2 * (int64_t)jump + 20000000) { if (n_wrong++ < 5) printf("WRONG: subflow %d step %d: taken %lld behind\n", f, st, (long long)behind); }
+        if (comp && g < 0 && behind > (1ll << 31) - 2 * (int64_t)jump - 420000000) { n_old++; if (!one_in(4)) late[i] = late[--nl]; continue; }
+        if (comp && g >= 0 && behind > (1ll << 31) + 2 * (int64_t)jump + 420000000) { if (n_wrong++ < 5) printf("WRONG: subflow %d step %d: taken %lld behind\n", f, st, (long long)behind); }
         if (g < 0 || same(in, &t, isn)) {
           if (g < 0) strcpy(why, "dropped on the way in");
           if (n_wrong++ < 5) printf("WRONG: subflow %d step %d: %s\n", f, st, why);
@@ -253,8 +269,8 @@ int main(int c, char **v) {
       if (one_in(2)) { y->rcv = m->nxt; y->drcv = m->dnxt; m->una = m->nxt - upto(m->nxt - m->una < 8000000 ? m->nxt - m->una : 8000000); }
     }
   }
-  printf("packets %lu: compressed %lu, short ACKs %lu, full %lu; SACK %lu, DATA_FIN %lu, sequence wraps %lu, over 2 GB late and refused %lu; %lu runs\n",
-         n_pkts, n_comp, n_ack, n_full, n_sack, n_fin, n_wrap, n_old, runs);
+  printf("packets %lu: compressed %lu, short ACKs %lu, full %lu; SACK %lu, DATA_FIN %lu, sequence wraps %lu, later segments of a block %lu (%lu over the 4 GB), over 2 GB late and refused %lu; %lu runs\n",
+         n_pkts, n_comp, n_ack, n_full, n_sack, n_fin, n_wrap, n_cut, n_over, n_old, runs);
   printf("RT %s: %lu wrong\n", n_wrong ? "FAILED" : "OK", n_wrong);
   if (boot) printf("test result: %s. %d passed; %d failed; BPF packets %lu, compressed %lu, short ACKs %lu\n", n_wrong ? "FAILED" : "ok", !n_wrong, !!n_wrong, n_pkts, n_comp, n_ack);
   return n_wrong ? 2 : 0;

@@ -49,6 +49,14 @@ static int64_t check(const uint8_t *b, size_t n, uint64_t seed, uint64_t at) {
 }
 static uint64_t rnd(uint64_t *s) { *s = *s * 6364136223846793005ull + 1442695040888963407ull; return *s >> 33; }
 
+// Only a transfer that is complete ends with a clean close: every other end
+// here (a stall, an error, the time limit) is a reset, so that a clean end
+// too early at the other end (SHORT) can only come from in between.
+static int cur = -1;
+static const char *cur_who = "";
+static void hard(int fd) { struct linger l = { 1, 0 }; setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof l); close(fd); }
+static void killed(int s) { (void)s; if (cur >= 0) { hard(cur); dprintf(1, "%s ended by the time limit\n", cur_who); } _exit(3); }
+
 // Sends `out` bytes (seed so) and takes `in` bytes (seed si) at once, then
 // the tail each way. 0 right, 2 wrong, 3 cut off.
 static int run(int fd, const char *who, uint64_t so, uint64_t out, uint64_t si, uint64_t in) {
@@ -59,6 +67,8 @@ static int run(int fd, const char *who, uint64_t so, uint64_t out, uint64_t si, 
   size_t mt = 0, tt = 0;
   int wr = 1;
   fcntl(fd, F_SETFL, O_NONBLOCK);
+  cur = fd; cur_who = who;
+  signal(SIGTERM, killed);
   for (;;) {
     struct pollfd p = { fd, 0, 0 };
     int tail_ready = sent == out && got == in;
@@ -143,7 +153,9 @@ int main(int argc, char **argv) {
         if (full(fd, &h, sizeof h, 0) || h.magic != MAGIC) { printf("server: no head\n"); _exit(1); }
         char who[64];
         snprintf(who, sizeof who, "server %lx", h.seed);
-        _exit(run(fd, who, h.seed ^ 1, h.down, h.seed, h.up));
+        int e = run(fd, who, h.seed ^ 1, h.down, h.seed, h.up);
+        if (e) hard(fd);
+        _exit(e);
       }
       close(fd);
     }
@@ -164,7 +176,8 @@ int main(int argc, char **argv) {
       int e = 3;
       if (connect(fd, ai->ai_addr, ai->ai_addrlen) || full(fd, &h, sizeof h, 1)) { printf("%s: %s\n", who, strerror(errno)); sleep(1); }
       else e = run(fd, who, h.seed, up, h.seed ^ 1, down);
-      close(fd);
+      cur = -1;
+      if (e) hard(fd); else close(fd);
       freeaddrinfo(ai);
       if (e == 2) _exit(2);
       if (e > w) w = e;
