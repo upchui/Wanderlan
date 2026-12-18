@@ -565,7 +565,7 @@ relay_fit96() {
   x c-site2 "head -c 16M /dev/urandom > /tmp/fitb96.bin"
   up=$(x c-natc1 "sha256sum < /tmp/fit96.bin | cut -c1-64")
   down=$(x c-site2 "sha256sum < /tmp/fitb96.bin | cut -c1-64")
-  before=$(($(frags96 natc1) + $(frags96 site2) + $(frags96 router) + $(frags96 nat)))
+  before=$(for b in natc1 site2 router nat; do frags96 "$b"; done | tr '\n' ' ')
   dev=$(dev96 natc1 10.100.2.10)
   me=$(x natc1 "ip -o -4 addr show dev $dev | awk '{print \$4; exit}'")
   me=${me%/*}
@@ -582,13 +582,19 @@ relay_fit96() {
     test "$(x c-natc1 "sha256sum < /tmp/fitb96.out | cut -c1-64")" = "$down"
   check "path $pmtu ($tag): natc1's client's connections went through the relay" \
     test "$(relay_count96 natc1 ":518[67] \\(VLAN 20\\) over $s2 ended: ")" -ge 2
-  after=$(($(frags96 natc1) + $(frags96 site2) + $(frags96 router) + $(frags96 nat)))
+  after=$(for b in natc1 site2 router nat; do frags96 "$b"; done | tr '\n' ' ')
   xq natc1 "pkill -x tcpdump; sleep 0.5"
-  info "path $pmtu: fragments made on the way meanwhile: $((after - before))"
-  # (A probe of a full frame without DF after a measurement makes two; a
-  # leg's packet too large for the path would make thousands here.)
+  read -r -a b4 <<<"$before"
+  read -r -a af <<<"$after"
+  made=$((af[0] - b4[0] + af[1] - b4[1] + af[2] - b4[2] + af[3] - b4[3]))
+  info "path $pmtu: fragments made on the way meanwhile: $made (natc1 $((af[0] - b4[0])), site2 $((af[1] - b4[1])), the router $((af[2] - b4[2])), the NAT $((af[3] - b4[3])))"
+  # (A probe of a full frame without DF after a measurement makes two, and
+  # the boxes measure their other peers too: site2 measures one whose path
+  # is below what it sends every 15 s, more such probes the longer the
+  # transfer takes on a busy host. A leg's packet too large for the path
+  # would make thousands here.)
   check "path $pmtu ($tag): natc1, site2, the router and the NAT fragmented none of the legs' packets" \
-    test $((after - before)) -le 16
+    test "$made" -le 100
   # Each way: the UDP payload most of the large packets had (the legs'
   # full segments), how many, and how many were larger: only the probes of
   # the path MTU (a full frame through WireGuard, two per measurement).
