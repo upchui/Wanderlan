@@ -21,7 +21,7 @@ All notable changes to wanderlan are documented in this file.
   its peer's probes; towards a box of a version before, or one that cannot
   set them, the box splits as before. Fragments to the box's address in
   WireGuard that did not come out of WireGuard are dropped before any
-  reassembly (nftables, chain `frag`). `wanderlan status` says `frames
+  reassembly (nftables, chain `wl-fragments`). `wanderlan status` says `frames
   larger than 1386 bytes go whole, their tunnel packets split between the
   boxes` (`split_between`); `WANDERLAN_TUNNEL_SPLIT=0` turns it off on a
   box.

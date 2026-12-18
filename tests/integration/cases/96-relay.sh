@@ -876,7 +876,7 @@ wait_eq 90 "path 1492 (fragments lost): site2 to natc1 too" true \
 check "natc1: the route to site2's address in WireGuard has the MTU of the path through it" \
   x natc1 "ip route show $s2 | grep -q ' mtu 1432'"
 check "natc1: fragments to its address in WireGuard only out of WireGuard" \
-  x natc1 "nft list chain ip wanderlan frag | grep -q 'ip daddr $n1 .*iifname != .*wlgx.* drop'"
+  x natc1 "nft list chain ip wanderlan wl-fragments | grep -q 'ip daddr $n1 .*iifname != .*wlgx.* drop'"
 check "natc1: the parts of a packet wait 1 s, in more memory" \
   test "$(x natc1 'cat /proc/sys/net/ipv4/ipfrag_time') $(($(x natc1 'cat /proc/sys/net/ipv4/ipfrag_high_thresh') > 4194304))" = "1 1"
 wait_for 90 "path 1492 (fragments lost): VLAN 20: a full frame passes, whole" \

@@ -805,7 +805,7 @@ set its limits (a read-only `/proc/sys`) and one with
 `WANDERLAN_TUNNEL_SPLIT=0` do not, and their peers split the IP packets as
 described above. Fragments to the box's address in WireGuard that did not
 come out of the WireGuard device are dropped before any reassembly (the
-chain `frag` of the nftables table `ip wanderlan`, before the defragmenting
+chain `wl-fragments` of the nftables table `ip wanderlan`, before the defragmenting
 of connection tracking): one from outside could otherwise complete a tunnel
 packet that came out of WireGuard. The box itself still splits IPv4 packets
 larger than a full frame, and answers IPv6 ones with a Packet Too Big of
