@@ -464,6 +464,32 @@ pub mod wire {
     /// ([`crate::sys::compress`]), which may send them so from then on.
     /// Versions before never set it and ignore it.
     pub const FLAG_DECODES: u8 = 4;
+    /// The bits of a reply's flags (4 to 7) that carry the tag of the
+    /// responder's run ([`run_tag`]): the requester sees a new run of the
+    /// responder's daemon in its first answer, not only once that run's
+    /// requests count. Versions before send 0 there (no tag) and ignore
+    /// them.
+    pub const RUN_TAG_SHIFT: u8 = 4;
+
+    /// The tag of the run with the nonce `run` (1 to 15), as its replies
+    /// carry it and as its requests show it: another tag is another run
+    /// (the same may be one, one time in 15).
+    pub fn run_tag(run: &Nonce) -> u8 {
+        run[0] % 15 + 1
+    }
+
+    /// The flags of a reply of the run with the nonce `run` that carry its
+    /// tag.
+    pub fn run_tag_flags(run: &Nonce) -> u8 {
+        run_tag(run) << RUN_TAG_SHIFT
+    }
+
+    /// The tag of the responder's run in the flags of a reply; `None`: it
+    /// says none (a version before).
+    pub fn run_tag_of(flags: u8) -> Option<u8> {
+        let tag = flags >> RUN_TAG_SHIFT;
+        (tag != 0).then_some(tag)
+    }
     /// Flag of a request of a client to its server: send me a test frame
     /// for this request (see [`crate::nat`]).
     pub const FLAG_TEST_ME: u8 = 1;
