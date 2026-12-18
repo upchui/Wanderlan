@@ -4,69 +4,24 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.3.29] - 2026-12-18
 
-- Encrypted tunnels carry everything but TCP in 32 bytes less per packet
-  than plain VXLAN between two boxes of 1.3.29, 18 more than with 1.3.28:
-  the two boxes agree on a short number for each conversation (its VNI,
-  MAC addresses and VLAN tag), and its packets carry that number instead
-  (2 bytes after the IP header, IP protocol 254). A ping of 56 bytes takes
-  172 bytes on the path (188 with 1.3.28, 204 plain), a datagram of 64
-  bytes 188 (204, 220), a frame that fits 1468 instead of 1500; in the
-  lab a line of 20 Mbit/s carried 8 % more datagrams of 64 bytes than
-  with 1.3.28 (16 % more than plain), 5 % more of 200 bytes. A
-  conversation gets its number after 3 packets within a second; its
-  packets go as definitions (which decode by themselves) until the other
-  box confirms exactly what it holds, and only then short. A short packet
-  whose entry the receiver does not hold whole is dropped and counted,
-  never rebuilt from half an entry or another conversation's; the sender
-  hears of it within 50 ms and defines the entry again. After a restart
-  of the receiving daemon its peers define all entries again as soon as
-  they see the new run. A box uses the table only towards a peer that
-  says it decodes it, so a peer of 1.3.28 or older gets its packets as
-  before. `wanderlan status` shows it per tunnel (`table: 12 entries to
-  the peer (0 defining), 9 from it; sent … short …`), with the short
-  packets dropped, if any; `WANDERLAN_COMPRESS_TABLE=0` turns the table
-  off on a box and keeps the compression without it.
-- A peer's daemon that starts again is seen in its first answer to a
-  probe, not up to 10 s later with its requests: the compression to it
-  no longer goes off and on again after such a start.
-- A box sets the WireGuard of a peer whose daemon started again anew
-  once more a second later (up to three times) where no handshake
-  followed: the peer learns the box's key from the same probe whose
-  answer tells of its new run, so the first handshake could come too
-  early, and WireGuard tried again only 5 s later. In the test network a
-  restart of a server cut its client's traffic for 1.4 to 6.5 s, 6.4 to
-  11.5 s between two boxes of 1.3.28.
-- The lane relay splits the devices' TCP connections of IPv6 too, as
-  those of IPv4: a SYN alone of IPv6 whose TCP header follows the IPv6
-  header (no extension header, no fragment), with a hop limit of 32 or
-  more, between addresses that are not link-local, gets its SYN-ACK from
-  the box and rides one MPTCP connection over all lanes to the other box,
-  which connects on to the server with the device's address. The
-  connections between the boxes stay IPv4 between the inner addresses;
-  what they carry for IPv4 is as before.
-- Only between boxes that both take it: a box says so in its answer to
-  the other box's first connection, so a box of 1.3.28 or older gets
-  the devices' IPv6 through VXLAN as before, both ways, and no
-  connection is lost. A box whose kernel has no IPv6 (`ipv6.disable=1`)
-  splits IPv4 only; `WANDERLAN_LANE_RELAY_IPV6=0` turns IPv6 off on a box
-  (it then takes none from its peers either).
-- `wanderlan status` says at the end of the line `lane relay:` whether
-  both are split (`; IPv4 and IPv6`) or why IPv4 only (`; IPv4 only (the
-  peer does not take IPv6: 1.3.28 or older, or off there)`), and counts
-  the splits of IPv6 (`7 since the start (3 of IPv6)`; `--json`: `ipv6`,
-  `ipv6_why`, `ipv6_splits` in `relay`); the log's counts of the
-  interception (`Lane relay: interception …`) have `split-v6` and
-  `not-ready-v6`.
-- A download through a tunnel no longer crawls at a few hundred kbit/s
-  after a connection through the same tunnel ended without the box
-  seeing its end (its RST lost on a congested line, a device gone without
-  a word): the pacer kept what that connection had in flight in the sum
-  of its lane, every 5 s anew, until the box restarted, and gave every new
-  connection on that lane the least window, 2 segments (`snd_wnd:2816` at
-  the sender, its window 11 with a scale of 8). A connection that sent no
-  segment for 3 s now counts nothing in flight there; its next segment
-  counts it again. The same for IPv4 and IPv6; 1.3.28 and older did the
-  same.
+- The lane relay carries the devices' TCP connections of IPv6 too, as
+  those of IPv4: one connection rides all lanes to the other box, which
+  connects on to the server with the device's address. Only between two
+  boxes that both take it: a box says so in its answer to the other box's
+  first connection, so a box of 1.3.28 or older gets the devices' IPv6
+  through VXLAN as before, both ways, and no connection is lost. IPv6
+  with an extension header or a fragment, between link-local addresses
+  or with a hop limit below 32 passes unsplit, as before; the connections
+  between the boxes stay IPv4 between the inner addresses. A box whose
+  kernel has no IPv6 (`ipv6.disable=1`) splits IPv4 only;
+  `WANDERLAN_LANE_RELAY_IPV6=0` turns IPv6 off on a box (it then takes
+  none from its peers either). `wanderlan status` says at the end of the
+  line `lane relay:` whether both are split (`; IPv4 and IPv6`) or why
+  IPv4 only (`; IPv4 only (the peer does not take IPv6: 1.3.28 or older,
+  or off there)`), and counts the splits of IPv6 (`7 since the start (3
+  of IPv6)`; `--json`: `ipv6`, `ipv6_why`, `ipv6_splits` in `relay`); the
+  log's counts of the interception (`Lane relay: interception …`) have
+  `split-v6` and `not-ready-v6`.
 - One TCP connection through the lane relay on a busy mobile cell gets
   most of the rate it gets without the cap: where the line takes longer
   under any load (the cell's grants, the others' traffic: on a real cell a
@@ -89,9 +44,53 @@ All notable changes to wanderlan are documented in this file.
   the cap: 130 to 250 ms more; before: 45 to 70 ms more at half the
   rate). On a quiet line no dip comes, and rate and ping stay as they
   were.
-- `scripts/relay-cap.sh` emulates such a cell: `--loaded MS` (a way takes
-  that much longer while it carries more than 6 Mbit/s) and `--spike P`
-  (that part of the drift's waits 150 to 500 ms long).
+- A download through a tunnel no longer crawls at a few hundred kbit/s
+  after a connection through the same tunnel ended without the box
+  seeing its end (its RST lost on a congested line, a device gone without
+  a word): the pacer kept what that connection had in flight in the sum
+  of its lane, every 5 s anew, until the box restarted, and gave every new
+  connection on that lane the least window, 2 segments (`snd_wnd:2816` at
+  the sender, its window 11 with a scale of 8). A connection that sent no
+  segment for 3 s now counts nothing in flight there; its next segment
+  counts it again. The same for IPv4 and IPv6; 1.3.28 and older did the
+  same.
+- Encrypted tunnels carry everything but TCP in 32 bytes less per packet
+  than plain VXLAN between two boxes of 1.3.29, 18 more than with 1.3.28:
+  the two boxes agree on a short number for each conversation (its VNI,
+  MAC addresses and VLAN tag), and its packets carry that number instead
+  (2 bytes after the IP header, IP protocol 254). A ping of 56 bytes takes
+  172 bytes on the path (188 with 1.3.28, 204 plain), a datagram of 64
+  bytes 188 (204, 220), a frame that fits 1468 instead of 1500; in the
+  lab a line of 20 Mbit/s carried 8 % more datagrams of 64 bytes than
+  with 1.3.28 (16 % more than plain), 5 % more of 200 bytes. A
+  conversation gets its number after 3 packets within a second; its
+  packets go as definitions (which decode by themselves) until the other
+  box confirms exactly what it holds, and only then short. A short packet
+  whose entry the receiver does not hold whole is dropped and counted,
+  never rebuilt from half an entry or another conversation's; the sender
+  hears of it within 50 ms and defines the entry again. After a restart
+  of the receiving daemon its peers define all entries again as soon as
+  they see the new run. A box uses the table only towards a peer that
+  says it decodes it, so a peer of 1.3.28 or older gets its packets as
+  before. `wanderlan status` shows it per tunnel (`table: 12 entries to
+  the peer (0 defining), 9 from it; sent … short …`), with the short
+  packets dropped, if any; `WANDERLAN_COMPRESS_TABLE=0` turns the table
+  off on a box and keeps the compression without it.
+- A restart of a peer's daemon costs less. A box sees it in the peer's
+  first answer to a probe, not up to 10 s later with its requests, so the
+  compression to it no longer goes off and on again after such a start.
+  Where no handshake follows, the box sets the peer's WireGuard anew once
+  more a second later (up to three times): the peer learns the box's key
+  from the same probe whose answer tells of its new run, so the first
+  handshake could come too early, and WireGuard tried again only 5 s
+  later. In the test network a restart of a server cut its client's
+  traffic for 1.4 to 6.5 s, 6.4 to 11.5 s between two boxes of 1.3.28.
+- The lab scripts: `scripts/relay-cap.sh` emulates a busy cell
+  (`--loaded MS`: a way takes that much longer while it carries more than
+  6 Mbit/s; `--spike P`: that part of the drift's waits 150 to 500 ms
+  long) and runs the devices' connections over IPv6 (`--family 6`);
+  `scripts/compress-lab.sh` compares the table, the compression without
+  it (`stateless`) and none.
 
 ## [1.3.28] - 2026-12-18
 
