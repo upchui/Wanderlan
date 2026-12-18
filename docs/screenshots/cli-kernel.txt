@@ -1,19 +1,21 @@
 $ wanderlan kernel
 Linux 7.3.7-2-cachyos (x86_64)
 
+Kernel version                   ok: 7.3.7-2-cachyos (6.6 or later)
 Bridge and tunnels               ok: bridge with VLAN filtering, VXLAN, veth
 nftables                         ok: connection tracking exceptions, local breakout
 BPF programs on the interfaces   ok: MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies, clients behind NAT, local breakout
 Skipping connection tracking     ok: notrack for the tunnel packets
 Local breakout                   ok: NAT, masquerading, policy routing (the port forwards too)
 Fast path of the local breakout  ok: a flowtable for the established connections of the breakout
+Breakout check                   ok: new connections of a breakout tested against the firewall of the server site
 Shaper of the tunnels            ok: cake on the tunnels (shape)
 Pacing of the tunnels            ok: fq on the tunnels, for the pacer of each
 Encrypted tunnels (WireGuard)    ok: VXLAN inside WireGuard, guarded by nftables
 BBR for the TCP of the box       ok: the congestion control of the connections of the box itself (tcp_congestion)
+Lane relay                       ok: a device's TCP connection through an encrypted tunnel rides one MPTCP connection over all its lanes
 Direct packet access             ok: the BPF programs read the frames directly and write them through helpers
 TCX links                        ok, another way: the BPF programs hang on filters of cls_bpf: no BPF file system is mounted at /sys/fs/bpf (where the links are pinned)
-Departure times of frames        ok: with their clock (bpf_skb_set_tstamp), for the pacing of the tunnels
 Measuring of the tunnels         ok: the BPF programs of the tunnels measure and steer their TCP for the pacer
 
 Modules:
@@ -39,12 +41,20 @@ Modules:
   sch_fq             loaded
   wireguard          loaded
   tcp_bbr            loaded
+  nft_reject_ipv4    loaded
+  nft_reject_inet    loaded
+  nft_log            loaded
+  nfnetlink_log      loaded
+  nf_conntrack_netlink loaded
+  inet_diag          loaded
+  tcp_diag           loaded
+  mptcp_diag         loaded
 Kernel configuration: /proc/config.gz
 
 BPF programs of wanderlan:
-  eth1             ingress  cls_bpf  wl i824fcbe5 ecn
+  eth0             ingress  cls_bpf  wl i824fcbe5 ecn
   trunk0           ingress  cls_bpf  wl i9141dcf7 neigh
-  vxn5lrmz7lj3pvx  egress   cls_bpf  wl e31cc06e9 mss=1406/1386 pace
-  vxn5lrmz7lj3pvx  ingress  cls_bpf  wl i82c22301 mss=1406/1386 win neigh
+  vxlneirpkfxud4p  egress   cls_bpf  wl e3c9fb0ee mss=1406/1386 pace hash
+  vxlneirpkfxud4p  ingress  cls_bpf  wl i5a07b617 mss=1406/1386 win neigh
 
 wanderlan runs on this kernel.

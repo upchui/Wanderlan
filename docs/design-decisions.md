@@ -18,7 +18,7 @@
   wanderlan's) and was 2–4 times slower on a Raspberry Pi 4, which has no
   AES instructions (ChaCha20 is fast without them); MACsec is missing in the
   kernels of Raspberry Pi OS; crypto in BPF needs the kfuncs of kernel 6.10
-  and BTF (the programs of wanderlan run from 5.15 on without), and a
+  and BTF (the programs of wanderlan run from 6.6 on without), and a
   kernel module of wanderlan's own would have to be built for every kernel
   and would never be as well reviewed. The VXLAN tunnel stays, inside
   WireGuard: the bridge, the split horizon, the BPF programs and the shaper
@@ -208,15 +208,15 @@
   runs in one tc program per interface and direction, assembled by
   wanderlan itself (no compiler, no BTF), its settings as constants: a
   frame nothing concerns costs a few instructions, and it works the same on
-  every kernel from 5.15 on, without kernel modules of nftables for bridges
+  every kernel from 6.6 on, without kernel modules of nftables for bridges
   and without vendor options. The programs hang on TCX links where the
-  kernel has them, else on `clsact` with `cls_bpf` (see [below](#tcx-or-cls-bpf)): they stay
+  box lets them, else on `clsact` with `cls_bpf` (see [below](#tcx-or-cls-bpf)): they stay
   in place while the daemon is restarted or killed (a filter by itself, a
   TCX link by its pin), and a daemon that starts again finds them by the
   hash in their name (on TCX: of the program). Only the maps of the lane
   relay are pinned, while a network has tunnels with lanes.
 * <a id="tcx-or-cls-bpf"></a>**TCX where it is measurably faster, cls_bpf otherwise.** A TCX link
-  (6.6 and later) has the kernel call the program straight from the hook
+  has the kernel call the program straight from the hook
   of the interface, without the classifier layer of tc. Measured on x86
   (kernel 7.3, `scripts/bpf-cost.sh --veth`, five runs, frames through a
   veth pair, both ways right after each other round by round): the hook
@@ -228,10 +228,10 @@
   one interface, out at another). The price: links in the BPF file
   system, so a path the daemon writes (`/sys/fs/bpf/wanderlan`, made by
   the unit; besides `/sys/devices` the only part of `/sys` it may write),
-  and a probe at the start. So TCX is the default where the kernel has it, a
+  and a probe at the start. So TCX is the default where a
   BPF file system is mounted at `/sys/fs/bpf` (systemd mounts one) and the
-  probe passes; cls_bpf on 5.15 and 6.1, without a BPF file system (most
-  containers), or once a link fails. `WANDERLAN_BPF_ATTACH=cls_bpf` in
+  probe passes; cls_bpf without a BPF file system (most containers), on a
+  kernel built without TCX, or once a link fails. `WANDERLAN_BPF_ATTACH=cls_bpf` in
   the environment of the service (`systemctl edit wanderland`) keeps
   cls_bpf. Each link is pinned with its program (the program tells the
   hash of what it does, which a link does not, and is the old one for
@@ -246,8 +246,8 @@
   cleanup of the unit or a TCX link failed, and a seamless move (a
   program that ends the processing of the frames while it moves) would
   need a second variant of the code.
-* <a id="cap-perfmon"></a>**The programs read the frames directly where the kernel takes it
-  without `CAP_PERFMON`, and write them through helpers.** Every program
+* <a id="cap-perfmon"></a>**The programs read the frames directly, without
+  `CAP_PERFMON`, and write them through helpers.** Every program
   comes in two variants that give the same verdict and frame: one reads the
   headers in the frame itself (`data`, `data_end`, a bounds check, the
   helper where the frame is not linear that far), the other through
@@ -257,10 +257,9 @@
   should an override of the unit grant it): what the verifier loads with
   it, it leaves without its hardening against Spectre (variants 1 and 4:
   no masking of pointer arithmetic, no barrier after stores to the stack).
-  The daemon checks at its start with a small program whether the kernel
-  takes direct access without it (6.1.53 on, 6.6 and later); where it does
-  not (5.15 and early 6.1, the kernels of Raspberry Pi OS 11), every
-  program takes the helper variant. A program the kernel refuses in its
+  Linux takes direct access without it from 6.6 on; the daemon checks it at
+  its start with a small program, and on a kernel that does not (one of a
+  vendor, say) every program takes the helper variant. A program the kernel refuses in its
   direct variant gets the helper one, with the reason in the log and the
   status. `WANDERLAN_BPF_ACCESS=helper` in the environment of the service
   (`systemctl edit wanderland`:
@@ -413,13 +412,20 @@
   daemon only reads counters and writes one control per tunnel every
   100 ms, with a lease of 3 s: a daemon that hangs or ends leaves the
   tunnels as they would be without it.
-* **Raspberry Pi OS 11 is not supported.** Its kernels (5.15, 6.1) are
-  built without the VLAN filtering of the bridge
-  (`CONFIG_BRIDGE_VLAN_FILTERING`), which every site needs; `wanderlan
-  kernel` says so. Raspberry Pi OS 12 (bookworm) and later work. The
-  kernels of Pi OS 11 stay in the checks of the BPF programs
-  (`scripts/pi-kernels.sh`), because other boards run such kernels
-  ([Installation](installation.md#kernel-modules-and-bpf)).
+* <a id="kernel-6-6"></a>**Linux 6.6 is the oldest kernel.** Until 1.3.30
+  wanderlan ran from 5.15 on. What that cost: a second way to give a frame
+  its departure time, a hold of ACKs that had to ask for the version, tests
+  that skipped what old kernels cannot do, and four old kernels in every
+  check of the programs. From 6.6 on every kernel has TCX links,
+  `bpf_skb_set_tstamp`, direct access to the frames without `CAP_PERFMON`
+  and ifb devices that take what a BPF program redirects. The fallbacks that
+  a newer kernel needs too stayed (no BPF file system, a program the
+  verifier finds too complex, a kernel built without an option). The limit
+  is the kernel, not the distribution, and the package refuses the update
+  before it stops anything: a box that cannot run the new version keeps its
+  tunnels ([Installation](installation.md#older-kernels)). A kernel from 6.6
+  on that is built without something a site needs is not refused: no
+  version ran there (`wanderlan kernel` says what is missing).
 * <a id="rps-tunnel-on-top"></a>**RPS of the tunnel interfaces is calibrated on top of the
   transport's**, in a second round with what the transport kept, not over
   every combination of both (twice as long again): the tunnel interface

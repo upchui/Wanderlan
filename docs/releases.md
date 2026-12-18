@@ -19,13 +19,16 @@ tests, systemd test) is published by `publish.yml`:
   tells apart the commits that share a number;
 * into the signed repository on the branch `gh-pages` (one commit without
   history), suite `stable`; the newest 20 versions per architecture stay,
-  tagged releases forever; apt fetches the indices by their hash
+  tagged releases forever, and so does 1.3.30, the last version for kernels
+  before 6.6 (`LAST_FOR_OLDER` in `scripts/apt-repo.sh`; the [preinst of the
+  package](../packaging/debian/preinst) and the daemon name it, and tests
+  compare them); apt fetches the indices by their hash
   (`Acquire-By-Hash`), so a cache that still serves the `InRelease` of the
   publication before never mixes it with newer indices (those of the last
   hour stay);
 * `verify-apt.yml` then installs it from GitHub Pages with the [commands of the
   README](../README.md#installation)
-  on Debian 13, Debian 12 and Ubuntu 24.04, also exactly this version and a
+  on Debian 13 and Ubuntu 24.04, also exactly this version and a
   downgrade, and runs two hosts with an invitation.
 
 CI counts the version when its run starts. A push during the CI run of
