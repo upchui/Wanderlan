@@ -170,6 +170,17 @@ pub(super) const MAP_RL_FDB: i32 = 25;
 pub(super) const MAP_FW_GW: i32 = 26;
 pub(super) const MAP_FW_PROBE: i32 = 27;
 pub(super) const MAP_FW_PEND: i32 = 28;
+/// The maps of the table of the compression ([`super::ctable`]): the
+/// entries a box sends by ([`super::ctable::TX_MAP`]), their states
+/// ([`super::ctable::STATE_MAP`]), the conversations without one
+/// ([`super::ctable::WANT_MAP`]), the entries it decodes by
+/// ([`super::ctable::RX_MAP`]), the counters per peer
+/// ([`super::ctable::COUNT_MAP`]).
+pub(super) const MAP_CT_TX: i32 = 29;
+pub(super) const MAP_CT_ST: i32 = 30;
+pub(super) const MAP_CT_WANT: i32 = 31;
+pub(super) const MAP_CT_RX: i32 = 32;
+pub(super) const MAP_CT_CNT: i32 = 33;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -957,6 +968,25 @@ impl Map {
         Self::create(BPF_MAP_TYPE_HASH, name, (key_size, value_size, max), None)
     }
 
+    /// [`Map::hash`], each element allocated when it is made
+    /// (`BPF_F_NO_PREALLOC`), not all with the map: for a map whose entries
+    /// only the daemon makes and few of `max` are ever used. A deleted
+    /// element is handed out again as soon as with [`Map::hash`].
+    pub fn hash_sparse(
+        name: &str,
+        key_size: u32,
+        value_size: u32,
+        max: u32,
+    ) -> Result<Self, String> {
+        Self::create_with(
+            BPF_MAP_TYPE_HASH,
+            name,
+            (key_size, value_size, max),
+            None,
+            (BPF_F_NO_PREALLOC, None),
+        )
+    }
+
     /// Creates a hash of maps (`BPF_MAP_TYPE_HASH_OF_MAPS`) named `name`,
     /// keys of `key_size` bytes, at most `max` entries, whose values are
     /// maps like `inner` (its kind, sizes and entries): a program looks the
@@ -1327,6 +1357,51 @@ impl Map {
             from = Some(next);
         }
         Err(fail(&"it does not end"))
+    }
+
+    /// The values of the keys `start..start + count` of an array (one
+    /// system call, `BPF_MAP_LOOKUP_BATCH` from the key before `start`), in
+    /// the order of their keys; fewer where the array ends before.
+    pub fn array_range(&self, start: u32, count: u32) -> Result<Vec<Vec<u8>>, String> {
+        let fail = |e: &dyn std::fmt::Display| format!("read the BPF array in a batch: {e}");
+        if self.cpus.is_some() || self.key_size != 4 {
+            return Err(fail(&"not an array without a value per CPU"));
+        }
+        let count = count.min(self.max.saturating_sub(start));
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let n = usize::try_from(count).map_err(|e| fail(&e))?;
+        let map_fd = u32::try_from(self.fd.as_raw_fd()).map_err(|e| fail(&e))?;
+        // (Of an array the token is the last key given: the one before.)
+        let before = start.checked_sub(1).map(u32::to_ne_bytes);
+        let mut keys = vec![0u8; n * 4];
+        let mut values = vec![0u8; n * self.value_size];
+        let mut next = [0u8; 4];
+        let mut attr = [0u8; ATTR_SIZE];
+        put64(
+            &mut attr,
+            0,
+            before.as_ref().map_or(0, |b| b.as_ptr() as u64),
+        );
+        put64(&mut attr, 8, next.as_mut_ptr() as u64);
+        put64(&mut attr, 16, keys.as_mut_ptr() as u64);
+        put64(&mut attr, 24, values.as_mut_ptr() as u64);
+        put32(&mut attr, 32, count);
+        put32(&mut attr, 36, map_fd);
+        match sys_bpf(BPF_MAP_LOOKUP_BATCH, &mut attr) {
+            Ok(_) => {}
+            // (The last batch of the array: as many as there are.)
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => return Err(fail(&e)),
+        }
+        let got = u32::from_ne_bytes([attr[32], attr[33], attr[34], attr[35]]);
+        let got = usize::try_from(got).map_err(|e| fail(&e))?.min(n);
+        Ok(values
+            .chunks(self.value_size)
+            .take(got)
+            .map(<[u8]>::to_vec)
+            .collect())
     }
 }
 

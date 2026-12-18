@@ -732,6 +732,7 @@ fn compress_of(
             l3: true,
             port: wg.inner_port,
             peers: Vec::new(),
+            table: wg.decode_table.clone(),
         };
         let local = wg.lanes.iter().filter(|l| l.local).map(|l| &l.name);
         for name in std::iter::once(&wg.name).chain(local) {
@@ -748,6 +749,7 @@ fn compress_of(
             l3: true,
             port: wg.inner_port,
             peers: wg.compress.clone(),
+            table: wg.table.clone(),
         };
         let lanes = wg.lanes.iter().map(|l| &l.name);
         for name in std::iter::once(&wg.name).chain(lanes) {
@@ -2466,6 +2468,7 @@ mod tests {
             l3: true,
             port: wg.inner_port,
             peers: Vec::new(),
+            table: Vec::new(),
         };
         let compress_of = |hooks: &BTreeMap<(String, Direction), HookSpec>, name: &str, dir| {
             hooks

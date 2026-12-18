@@ -354,6 +354,12 @@ pub fn uses_reseq(spec: &HookSpec) -> bool {
     spec.reseq.is_some()
 }
 
+/// True if the program for `spec` uses the maps of the table of the
+/// compression ([`super::ctable`]): it has peers of the table.
+pub fn uses_table(spec: &HookSpec) -> bool {
+    spec.compress.as_ref().is_some_and(|c| !c.table.is_empty())
+}
+
 /// True if the program for `spec` uses the maps of the lane relay
 /// ([`relay_hook::kernel_maps`]): it diverts into the relay (B1; B2 needs
 /// none).
@@ -433,6 +439,8 @@ pub struct Maps<'a> {
     pub relay: Option<relay_hook::RelayFds<'a>>,
     /// The maps of the breakout check ([`super::fwcheck_hook`]).
     pub check: Option<fwcheck_hook::CheckFds<'a>>,
+    /// The maps of the table of the compression ([`super::ctable`]).
+    pub table: Option<super::ctable::TableFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -556,6 +564,19 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
             ));
         };
         fds.extend(fwcheck_hook::map_fds(m));
+    }
+    if uses_table(spec) {
+        let Some(m) = maps.table else {
+            return Err(LoadError::other(
+                "load the BPF program: it uses the table of the compression, but has no maps for it"
+                    .into(),
+            ));
+        };
+        fds.push((MAP_CT_TX, m.tx.as_raw_fd()));
+        fds.push((MAP_CT_ST, m.st.as_raw_fd()));
+        fds.push((MAP_CT_WANT, m.want.as_raw_fd()));
+        fds.push((MAP_CT_RX, m.rx.as_raw_fd()));
+        fds.push((MAP_CT_CNT, m.cnt.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -1090,6 +1111,7 @@ mod tests {
                         )
                     })
                     .collect(),
+                table: Vec::new(),
             })
         };
         for n in [1, 40] {
@@ -1115,6 +1137,52 @@ mod tests {
         });
         out.push(HookSpec {
             compress: comp(0),
+            ..HookSpec::new(Direction::Ingress)
+        });
+        // With the table of the compression: to some peers (one of one,
+        // most of many, behind the steering), from some sources (one, the
+        // most), also before the resequencing.
+        let tab = |n: u8, of: u8| {
+            comp(n).map(|mut c| {
+                c.table = (0..of.min(n))
+                    .map(|i| (std::net::Ipv4Addr::new(247, 128, 1, 200 + i), i * 3))
+                    .collect();
+                c
+            })
+        };
+        for (n, of) in [(1, 1), (40, 30)] {
+            out.push(HookSpec {
+                compress: tab(n, of),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        out.push(HookSpec {
+            steer: Some(crate::sys::lanes::tests::steer(true)),
+            compress: tab(3, 2),
+            ..HookSpec::new(Direction::Egress)
+        });
+        for of in [1, 128] {
+            out.push(HookSpec {
+                compress: tab(0, of).map(|mut c| {
+                    c.table = (0..of)
+                        .map(|i| (std::net::Ipv4Addr::new(247, 128, 1, i), i))
+                        .collect();
+                    c
+                }),
+                ..HookSpec::new(Direction::Ingress)
+            });
+        }
+        out.push(HookSpec {
+            reseq: Some(crate::sys::hook::Reseq {
+                port: 51829,
+                base: 7,
+                delay_ns: 12_000_000,
+                hold: Some(9),
+            }),
+            compress: tab(0, 1).map(|mut c| {
+                c.table = vec![(std::net::Ipv4Addr::new(247, 128, 1, 9), 5)];
+                c
+            }),
             ..HookSpec::new(Direction::Ingress)
         });
         for hold in [Some(9), None] {
@@ -2953,6 +3021,7 @@ mod tests {
             reseq: [crate::sys::lanes::reseq::ReseqMaps; 2],
             relay: [relay_hook::RelayMaps; 2],
             check: [fwcheck_hook::CheckMaps; 2],
+            table: [crate::sys::ctable::TableMaps; 2],
         }
 
         impl DaemonMaps {
@@ -2997,6 +3066,7 @@ mod tests {
                         .map(|()| crate::sys::lanes::reseq::ReseqMaps::create().unwrap()),
                     relay: [(), ()].map(|()| relay_hook::RelayMaps::create().unwrap()),
                     check: [(), ()].map(|()| fwcheck_hook::CheckMaps::create().unwrap()),
+                    table: [(), ()].map(|()| crate::sys::ctable::TableMaps::create().unwrap()),
                 }
             }
 
@@ -3024,6 +3094,7 @@ mod tests {
                     reseq: uses_reseq(spec).then(|| self.reseq[k].fds()),
                     relay: uses_relay(spec).then(|| self.relay[k].fds()),
                     check: fwcheck_hook::uses_maps(&spec.breakout).then(|| self.check[k].fds()),
+                    table: uses_table(spec).then(|| self.table[k].fds()),
                 }
             }
         }
@@ -3049,6 +3120,7 @@ mod tests {
                     reseq: Some(maps.reseq[0].fds()),
                     relay: Some(maps.relay[0].fds()),
                     check: Some(maps.check[0].fds()),
+                    table: Some(maps.table[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -3065,6 +3137,7 @@ mod tests {
                     needs.reseq.map(|_| Maps { reseq: None, ..all }),
                     needs.relay.map(|_| Maps { relay: None, ..all }),
                     needs.check.map(|_| Maps { check: None, ..all }),
+                    needs.table.map(|_| Maps { table: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -3904,6 +3977,7 @@ mod tests {
                 reseq: None,
                 relay: None,
                 check: None,
+                table: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -3935,6 +4009,7 @@ mod tests {
                 reseq: None,
                 relay: None,
                 check: None,
+                table: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

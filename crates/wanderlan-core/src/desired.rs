@@ -198,6 +198,16 @@ pub struct WgSpec {
     /// ([`Runtime::compress_off`]); by inner address, with the port of
     /// their tunnels inside. Every device decodes, whatever it sends.
     pub compress: Vec<(Ipv4Addr, u16)>,
+    /// Those of [`WgSpec::compress`] that the table of the compression
+    /// goes to ([`crate::sys::ctable`]): they said they decode it
+    /// ([`Runtime::table_peers`]) and have a slot here
+    /// ([`Runtime::table_slots`]), unless the table is off here
+    /// ([`Runtime::table_off`]); with their slot.
+    pub table: Vec<(Ipv4Addr, u8)>,
+    /// The peers whose packets of the table write and read their entries
+    /// here: every encrypted peer with a slot, unless the table is off
+    /// here; by inner address, with the slot.
+    pub decode_table: Vec<(Ipv4Addr, u8)>,
 }
 
 impl WgSpec {
@@ -596,6 +606,16 @@ pub struct Runtime {
     /// ([`crate::sys::compress::ENV`], read at the start); it decodes all
     /// the same.
     pub compress_off: bool,
+    /// The table of the compression is off here
+    /// ([`crate::sys::ctable::ENV`], or the compression is off): the
+    /// stateless compression only, to every peer.
+    pub table_off: bool,
+    /// The peers that decode the table of the compression, as their
+    /// answers to the probes say ([`crate::mtu::wire::FLAG_TABLE`]).
+    pub table_peers: BTreeSet<SiteId>,
+    /// The slot of the table of each encrypted peer here
+    /// ([`crate::sys::ctable::assign`]).
+    pub table_slots: BTreeMap<SiteId, u8>,
 }
 
 impl Runtime {
@@ -1204,6 +1224,16 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                     })
                     .collect()
             },
+            table: if runtime.compress_off || runtime.table_off {
+                Vec::new()
+            } else {
+                table_of(&tunnels, runtime, true)
+            },
+            decode_table: if runtime.table_off {
+                Vec::new()
+            } else {
+                table_of(&tunnels, runtime, false)
+            },
         }],
         _ => Vec::new(),
     };
@@ -1285,6 +1315,25 @@ struct LaneTunnel<'a> {
 /// server's box, which its programs translate to the server's one
 /// WireGuard port on the wire) once a port on the wire is chosen for the
 /// lane; the lane server learns where the client's lanes are.
+/// The peers of the table of the compression on the network's WireGuard
+/// device ([`WgSpec::table`] with `send`, else [`WgSpec::decode_table`]):
+/// the encrypted tunnels over IPv4 inside with a slot, to send also only
+/// those whose peer decodes the compression and its table; by inner
+/// address, with the slot.
+fn table_of(tunnels: &[TunnelSpec], runtime: &Runtime, send: bool) -> Vec<(Ipv4Addr, u8)> {
+    tunnels
+        .iter()
+        .filter(|t| t.encap.wireguard)
+        .filter(|t| {
+            !send || (runtime.decoders.contains(&t.peer) && runtime.table_peers.contains(&t.peer))
+        })
+        .filter_map(|t| match (t.remote, runtime.table_slots.get(&t.peer)) {
+            (Some(SocketAddr::V4(r)), Some(slot)) => Some((*r.ip(), *slot)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn lane_peers_of(
     t: &LaneTunnel<'_>,
     runtime: &Runtime,
