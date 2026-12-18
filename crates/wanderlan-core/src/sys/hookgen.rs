@@ -130,8 +130,8 @@ use super::hook::{Count, HookSpec};
 use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, bundle, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, mss, nat,
-    neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
+    breakout_hook, bundle, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, mss,
+    nat, neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -152,11 +152,9 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let mut a = Asm::default();
     let drop = a.label();
     a.mov(R6, R1);
-    if let Some(base) = spec.to_base {
-        lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
-        return a;
-    }
-    // The pieces of a bundle are put together first: compressed frames.
+    // The pieces of a bundle are put together first: compressed frames
+    // (also where a lane hands on to the network's device: its sequence
+    // numbers are those of the lane).
     if let Some(b) = spec
         .bundle
         .as_ref()
@@ -165,6 +163,15 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         let next = a.label();
         bundle::emit_in(&mut a, spec.access, b, counts(spec), next, drop);
         a.bind(next);
+    }
+    if let Some(base) = spec.to_base {
+        lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
+        if a.is_used(drop) {
+            a.bind(drop);
+            a.movi(R0, TC_ACT_SHOT);
+            a.exit();
+        }
+        return a;
     }
     // A compressed packet is decoded before anything looks at it.
     if let Some(c) = spec
@@ -1582,11 +1589,20 @@ mod tests {
                 }
             }
         }
+        // A lane device that hands on to the network's device puts the
+        // bundles of its lane together first.
+        for keep in [None, Some((47000, 47007))] {
+            out.push(HookSpec {
+                to_base: Some(7),
+                to_base_keep: keep,
+                bundle: bundle(2, false),
+                ..HookSpec::new(Direction::Ingress)
+            });
+        }
         for direction in [Direction::Egress, Direction::Ingress] {
             out.push(HookSpec {
-                bundle: bundle(2, direction == Direction::Egress).map(|b| {
-                    crate::sys::hook::Bundle { l3: false, ..b }
-                }),
+                bundle: bundle(2, direction == Direction::Egress)
+                    .map(|b| crate::sys::hook::Bundle { l3: false, ..b }),
                 ..HookSpec::new(direction)
             });
         }

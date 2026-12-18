@@ -71,6 +71,12 @@ pub struct Applied {
     /// ([`wanderlan_core::datapath::decodes`]); `None`: nothing was
     /// reconciled.
     pub decodes: Option<bool>,
+    /// Whether the network's WireGuard devices put bundles together now
+    /// ([`wanderlan_core::datapath::unbundles`]), and the peers (inner
+    /// addresses) whose tunnel packets its programs cut and bundle
+    /// ([`wanderlan_core::datapath::bundling`]); `None`: nothing was
+    /// reconciled.
+    pub bundles: Option<(bool, BTreeSet<std::net::Ipv4Addr>)>,
 }
 
 impl Applied {
@@ -89,6 +95,7 @@ impl Applied {
             lanes_failed: BTreeMap::new(),
             lanes: wanderlan_core::datapath::LanesApplied::default(),
             decodes: None,
+            bundles: None,
         }
     }
 
@@ -126,6 +133,27 @@ impl Applied {
 /// `own`: its tunnels' marks and pacers. Where it has no tunnel with lanes
 /// nothing of them is judged (`judged` false: the lanes of the other
 /// networks are theirs).
+/// What the programs of the network's WireGuard devices (`own`, its part of
+/// `desired`) bundle: whether they put the bundles of their peers together
+/// ([`wanderlan_core::datapath::unbundles`]), and the peers whose tunnel
+/// packets they cut ([`wanderlan_core::datapath::bundling`]).
+fn bundles_of(
+    own: Option<&Desired>,
+    desired: &Desired,
+    actual: &wanderlan_core::reconcile::Actual,
+) -> (bool, BTreeSet<std::net::Ipv4Addr>) {
+    use wanderlan_core::datapath::{Bundling, bundling, unbundles};
+    let devices = own.map_or(&[][..], |own| own.wireguard.as_slice());
+    let takes = !devices.is_empty() && devices.iter().all(|wg| unbundles(desired, actual, wg));
+    let sends = devices
+        .iter()
+        .flat_map(|wg| bundling(desired, actual, wg))
+        .filter(|(_, how)| *how == Bundling::Runs)
+        .map(|(inner, _)| inner)
+        .collect();
+    (takes, sends)
+}
+
 fn lanes_applied(
     own: Option<&Desired>,
     all: &Desired,
@@ -676,6 +704,7 @@ impl Host {
                         changes,
                         lanes_failed: lanes_of_network(own, &actual.lanes_failed),
                         lanes: lanes_applied(own, &merged.desired, &actual),
+                        bundles: Some(bundles_of(own, &merged.desired, &actual)),
                         decodes: Some(own.is_some_and(|own| {
                             wanderlan_core::datapath::decodes(
                                 &merged.desired,

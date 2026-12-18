@@ -1111,6 +1111,10 @@ pub struct PeerStatus {
     /// larger than a full frame are split by this box.
     #[serde(default)]
     pub split_between: bool,
+    /// Of those, this box cuts the tunnel packets itself and sends the rest
+    /// of one in the packet of the next ([`WgPeerStatus::bundle`]).
+    #[serde(default)]
+    pub bundled: bool,
     /// Why this box cannot split them where it should.
     #[serde(default)]
     pub split_error: Option<String>,
@@ -1254,6 +1258,105 @@ pub struct WgPeerStatus {
     /// ([`CompressStatus`]); `None` from a daemon before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compress: Option<CompressStatus>,
+    /// The bundling of the tunnel packets too large for the path
+    /// ([`BundleStatus`]); `None` from a daemon before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<BundleStatus>,
+}
+
+/// The bundling between the WireGuard devices ([`crate::sys::bundle`]): the
+/// rest of a tunnel packet too large for the path travels in the packet of
+/// the next one. The counters are of this daemon's run, all lanes together.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleStatus {
+    /// This box cuts and bundles what goes to the peer (its programs are in
+    /// place, the path is smaller than a full frame's tunnel packet).
+    #[serde(default)]
+    pub sends: bool,
+    /// The peer says it takes bundles (its answers to the probes).
+    #[serde(default)]
+    pub peer_takes: bool,
+    /// This box tells the peer that it takes bundles.
+    #[serde(default)]
+    pub takes: bool,
+    /// The bundling is off on this box (`WANDERLAN_BUNDLE=0`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+    /// Tunnel packets cut.
+    #[serde(default)]
+    pub frames: u64,
+    /// Rests that went in the packet of the next one.
+    #[serde(default)]
+    pub joined: u64,
+    /// Rests that went at once in a packet of their own.
+    #[serde(default)]
+    pub alone: u64,
+    /// Rests that waited in vain: sent by the timer.
+    #[serde(default)]
+    pub late: u64,
+    /// How long the rests of `joined` and `late` waited (µs): the mean and
+    /// the longest.
+    #[serde(default)]
+    pub wait_mean_us: u64,
+    #[serde(default)]
+    pub wait_max_us: u64,
+    /// Packets that went on uncut (another CPU was at it).
+    #[serde(default)]
+    pub uncut: u64,
+    /// Pieces whose other did not come, on the network's WireGuard devices
+    /// (all their tunnels).
+    #[serde(default)]
+    pub lost: u64,
+    /// Packets that failed to be cut on those devices, dropped.
+    #[serde(default)]
+    pub failed: u64,
+}
+
+impl BundleStatus {
+    /// One line: "both ways; 16000 packets cut, the rest of 15000 in the
+    /// next one (waited 0.1 ms, at most 1.0 ms)".
+    pub fn text(&self) -> String {
+        let mut out = match (self.sends, self.takes) {
+            _ if self.off => "off here (WANDERLAN_BUNDLE=0)".to_string(),
+            (true, true) => "both ways".to_string(),
+            (true, false) => "to the peer only (this box takes none yet)".to_string(),
+            (false, true) if self.peer_takes => {
+                "from the peer only (every tunnel packet fits the path, or is fragmented)"
+                    .to_string()
+            }
+            (false, true) => {
+                "from the peer only (it takes none: an older version, or off there)".to_string()
+            }
+            (false, false) => "none (this box takes none yet)".to_string(),
+        };
+        if self.frames > 0 {
+            let ms = |us: u64| format!("{}.{}", us / 1000, us % 1000 / 100);
+            out.push_str(&format!(
+                "; {} packets cut, the rest of {} in the next one",
+                self.frames, self.joined
+            ));
+            if self.joined + self.late > 0 {
+                out.push_str(&format!(
+                    " (waited {} ms, at most {} ms)",
+                    ms(self.wait_mean_us),
+                    ms(self.wait_max_us)
+                ));
+            }
+        }
+        if self.lost > 0 {
+            out.push_str(&format!(
+                "; {} pieces came without their other (all tunnels of the network)",
+                self.lost
+            ));
+        }
+        if self.failed > 0 {
+            out.push_str(&format!(
+                "; {} packets failed (dropped, all tunnels of the network)",
+                self.failed
+            ));
+        }
+        out
+    }
 }
 
 /// The compression of the VXLAN packets of an encrypted tunnel between the
@@ -2432,7 +2535,12 @@ impl PeerStatus {
         let lost = self.fragments_lost == Some(true);
         match (self.split_above, &self.split_error) {
             (Some(limit), _) if self.split_between => Some(format!(
-                "frames larger than {limit} bytes go whole, their tunnel packets split between the boxes (the peer puts them together); IPv4 packets larger than 1500 bytes are split by this box, IPv6 senders are told 1500 (Packet Too Big){}",
+                "frames larger than {limit} bytes go whole, their tunnel packets split between the boxes{} (the peer puts them together); IPv4 packets larger than 1500 bytes are split by this box, IPv6 senders are told 1500 (Packet Too Big){}",
+                if self.bundled {
+                    ", the rest of one in the packet of the next"
+                } else {
+                    ""
+                },
                 if lost {
                     " (fragments are lost on the way)"
                 } else {
@@ -3962,6 +4070,46 @@ mod tests {
                 .as_deref(),
             Some("frames split 7, Packet Too Big sent 0")
         );
+        // Split between the boxes, with the bundling and without.
+        let between = |more: &str| {
+            peer(&format!(
+                r#","split_above":1386,"split_between":true{more}"#
+            ))
+            .fragments_note()
+            .unwrap()
+        };
+        assert!(between("").contains("split between the boxes (the peer puts"));
+        assert!(
+            between(r#","bundled":true"#)
+                .contains("between the boxes, the rest of one in the packet of the next (the peer")
+        );
+        let bundle = BundleStatus {
+            sends: true,
+            peer_takes: true,
+            takes: true,
+            ..BundleStatus::default()
+        };
+        assert_eq!(bundle.text(), "both ways");
+        let bundle = BundleStatus {
+            frames: 16_000,
+            joined: 15_000,
+            alone: 900,
+            late: 100,
+            wait_mean_us: 140,
+            wait_max_us: 1030,
+            lost: 3,
+            ..bundle
+        };
+        assert_eq!(
+            bundle.text(),
+            "both ways; 16000 packets cut, the rest of 15000 in the next one (waited 0.1 ms, at most 1.0 ms); 3 pieces came without their other (all tunnels of the network)"
+        );
+        let off = BundleStatus {
+            off: true,
+            peer_takes: true,
+            ..BundleStatus::default()
+        };
+        assert_eq!(off.text(), "off here (WANDERLAN_BUNDLE=0)");
         assert_eq!(peer("").storm_note(), None);
         let storm = peer(
             r#","storm_drops":[{"vlan":20,"dropped":1520,"last_secs":5},{"vlan":30,"dropped":12,"last_secs":300}]"#,

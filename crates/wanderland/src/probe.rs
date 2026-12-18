@@ -288,6 +288,20 @@ pub struct ProbeConfig {
     /// says so ([`wire::MORE_REASSEMBLES`],
     /// where the peer reads it).
     pub reassembles: BTreeSet<SiteId>,
+    /// The peers whose bundles this box puts together (their tunnels are
+    /// encrypted, the program is in place, the bundling is not off here):
+    /// every reply to them says so ([`wire::MORE_UNBUNDLES`], where the
+    /// peer reads it).
+    pub unbundles: BTreeSet<SiteId>,
+}
+
+impl ProbeConfig {
+    /// The second byte of flags of an answer to `peer`.
+    fn more_for(&self, peer: SiteId) -> u8 {
+        let flag = |peers: &BTreeSet<SiteId>, flag| if peers.contains(&peer) { flag } else { 0 };
+        flag(&self.reassembles, wire::MORE_REASSEMBLES)
+            | flag(&self.unbundles, wire::MORE_UNBUNDLES)
+    }
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -578,6 +592,10 @@ pub enum ProbeEvent {
     /// boxes ([`wire::MORE_REASSEMBLES`] in its answers; told like
     /// [`ProbeEvent::Decodes`]).
     Reassembles { peer: SiteId, reassembles: bool },
+    /// Whether a peer puts the bundles of this box together
+    /// ([`wire::MORE_UNBUNDLES`] in its answers; told like
+    /// [`ProbeEvent::Decodes`]).
+    Unbundles { peer: SiteId, unbundles: bool },
 }
 
 /// A probe waiting for its reply: from where it was sent to, with that
@@ -1344,11 +1362,7 @@ fn former_answer(
     } else {
         0
     };
-    let more = wire::reads_more(&request.nonce).then_some(if cfg.reassembles.contains(&peer) {
-        wire::MORE_REASSEMBLES
-    } else {
-        0
-    });
+    let more = wire::reads_more(&request.nonce).then_some(cfg.more_for(peer));
     let reply = reply_packet(
         request.seq,
         request.len,
@@ -1644,7 +1658,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // A request of a peer whose identity is known names it by that
         // (several clients behind one NAT share an address, `keyed`); one of
         // a peer whose identity this site does not know yet by the address.
-        let (peer, announce_self, passive, decodes, tables, reassembles, me) = {
+        let (peer, announce_self, passive, decodes, tables, more, me) = {
             let cfg = shared.config.borrow();
             let peer = cfg
                 .peer_with(header.sender)
@@ -1656,16 +1670,14 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             let passive = peer.as_ref().is_some_and(|(n, ..)| cfg.passive.contains(n));
             let decodes = peer.as_ref().is_some_and(|(n, ..)| cfg.decodes.contains(n));
             let tables = peer.as_ref().is_some_and(|(n, ..)| cfg.tables.contains(n));
-            let reassembles = peer
-                .as_ref()
-                .is_some_and(|(n, ..)| cfg.reassembles.contains(n));
+            let more = peer.as_ref().map_or(0, |(n, ..)| cfg.more_for(*n));
             (
                 peer,
                 announce,
                 passive,
                 decodes,
                 tables,
-                reassembles,
+                more,
                 cfg.me.clone(),
             )
         };
@@ -1709,11 +1721,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         } | if tables && keyed { wire::FLAG_TABLE } else { 0 }
             | wire::run_tag_flags(&shared.nonce);
         // The second byte of flags, to a run that reads it.
-        let more = wire::reads_more(&request.nonce).then_some(if reassembles && keyed {
-            wire::MORE_REASSEMBLES
-        } else {
-            0
-        });
+        let more = wire::reads_more(&request.nonce).then_some(if keyed { more } else { 0 });
         // A request carries nothing that tells a copy sent again from
         // elsewhere: of a client, what it says (the test of its tunnel, its
         // ports) counts only from the address where it answered a
@@ -2444,6 +2452,8 @@ async fn probe_peer(
     // Whether it reassembles the tunnel packets split between the boxes,
     // the same (`ProbeEvent::Reassembles`).
     let mut reassembles: Option<bool> = None;
+    // Whether it puts bundles together, the same.
+    let mut unbundles: Option<bool> = None;
     let mut every = shared.config.borrow().mtu_interval;
     let mut generation = shared.config.borrow().generation;
     // At a client, towards its uplink: the test of the tunnel, and the own
@@ -2493,6 +2503,14 @@ async fn probe_peer(
                     .send(ProbeEvent::Reassembles {
                         peer: name,
                         reassembles: false,
+                    })
+                    .await;
+            }
+            if unbundles.take() == Some(true) {
+                let _ = events
+                    .send(ProbeEvent::Unbundles {
+                        peer: name,
+                        unbundles: false,
                     })
                     .await;
             }
@@ -2684,6 +2702,16 @@ async fn probe_peer(
                     .send(ProbeEvent::Reassembles {
                         peer: name,
                         reassembles: now,
+                    })
+                    .await;
+            }
+            let now = reply_more & wire::MORE_UNBUNDLES != 0;
+            if unbundles != Some(now) {
+                unbundles = Some(now);
+                let _ = events
+                    .send(ProbeEvent::Unbundles {
+                        peer: name,
+                        unbundles: now,
                     })
                     .await;
             }

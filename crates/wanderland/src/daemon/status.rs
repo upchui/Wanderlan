@@ -288,10 +288,14 @@ impl Controller {
         };
         // What the compression dropped on the network's WireGuard devices
         // (all their tunnels), where the programs are this daemon's.
+        // (And what the bundling did not put together, or failed to cut.)
+        let mut bundle_drops = (0, 0);
+        let mut wg_indexes = Vec::new();
         let compress_drops = wg_spec.map_or((0, 0), |spec| {
             let mut drops = (0, 0);
             let devices = std::iter::once(&spec.name).chain(spec.lanes.iter().map(|l| &l.name));
             for link in devices.filter_map(|name| links.iter().find(|l| l.name == *name)) {
+                wg_indexes.push(link.index);
                 for direction in [Direction::Ingress, Direction::Egress] {
                     if view
                         .hook(link.index, direction)
@@ -299,8 +303,14 @@ impl Controller {
                     {
                         let n = |what| view.counts.get(&(link.index, what)).copied().unwrap_or(0);
                         match direction {
-                            Direction::Ingress => drops.0 += n(hook::Count::Undecodable),
-                            Direction::Egress => drops.1 += n(hook::Count::CompressFailed),
+                            Direction::Ingress => {
+                                drops.0 += n(hook::Count::Undecodable);
+                                bundle_drops.0 += n(hook::Count::BundleLost);
+                            }
+                            Direction::Egress => {
+                                drops.1 += n(hook::Count::CompressFailed);
+                                bundle_drops.1 += n(hook::Count::BundleFailed);
+                            }
                         }
                     }
                 }
@@ -365,6 +375,10 @@ impl Controller {
                 // Split between the boxes (IPv6 answered above a full
                 // frame, whatever the limit).
                 let split_between = split_above.is_some() && desired.whole.contains(&port);
+                let bundled = split_between
+                    && wg_spec
+                        .and_then(|s| s.peer(id))
+                        .is_some_and(|p| self.bundling.contains(&p.set.inner));
                 // (A Packet Too Big only where IPv6 may be that large.)
                 let split_count = |what, min: u16| {
                     split_above
@@ -402,6 +416,7 @@ impl Controller {
                     let mut wg =
                         self.wg_peer_status(id, spec, device, ready, probe, &lane_devices)?;
                     wg.compress = Some(self.compress_status(id, spec, compress_drops));
+                    wg.bundle = Some(self.bundle_status(id, spec, &wg_indexes, bundle_drops));
                     Some(wg)
                 });
                 let pacer = desired
@@ -447,6 +462,7 @@ impl Controller {
                     mss,
                     fragments_lost: probe.and_then(|p| p.fragments_lost),
                     split_between,
+                    bundled,
                     split_above,
                     split_error,
                     split_frames: split_count(hook::Count::Split, 0),
@@ -793,7 +809,49 @@ impl Controller {
             none_there: probe.is_some_and(|p| p.no_wireguard),
             lanes: self.lanes_status(id, spec, lanes),
             compress: None,
+            bundle: None,
         })
+    }
+
+    /// The bundling of the tunnel to `id` on the network's WireGuard
+    /// devices (`spec`, their indexes in `devices`), with what the
+    /// programs of this daemon dropped there (`drops`: pieces without their
+    /// other, packets that failed; all tunnels of the devices).
+    fn bundle_status(
+        &self,
+        id: SiteId,
+        spec: &desired::WgSpec,
+        devices: &[u32],
+        drops: (u64, u64),
+    ) -> api::BundleStatus {
+        use wanderlan_core::sys::bundle::{TxStats, made_maps};
+        let inner = spec.peer(id).map(|p| p.set.inner);
+        let sends = inner.is_some_and(|inner| self.bundling.contains(&inner));
+        let t = inner
+            .zip(made_maps())
+            .map(|(inner, maps)| {
+                devices
+                    .iter()
+                    .filter_map(|index| maps.stats(*index, inner))
+                    .fold(TxStats::default(), TxStats::plus)
+            })
+            .unwrap_or_default();
+        let waited = t.joined.saturating_add(t.late);
+        api::BundleStatus {
+            sends,
+            peer_takes: self.runtime.unbundlers.contains(&id),
+            takes: self.unbundles && !self.runtime.bundle_off,
+            off: self.runtime.bundle_off,
+            frames: t.frames,
+            joined: t.joined,
+            alone: t.alone,
+            late: t.late,
+            wait_mean_us: t.held_ns.checked_div(waited).unwrap_or(0) / 1000,
+            wait_max_us: t.held_max_ns / 1000,
+            uncut: t.busy,
+            lost: drops.0,
+            failed: drops.1,
+        }
     }
 
     /// The compression of the tunnel to `id` in the network's WireGuard

@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::api::BpfWay;
 use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name};
 use crate::config::VlanSet;
+use crate::datapath::Bundling;
 use crate::desired::{Desired, OWNER_ALIAS, SEGMENT_PREFIX, TUNNEL_MTU, WgPeerSpec, WgSpec};
 use crate::identity::WgSecret;
 use crate::sys::bpf::Access;
@@ -106,6 +107,11 @@ pub struct Actual {
     /// the programs of the tunnels that split send them through it
     /// ([`crate::datapath::hooks`]).
     pub detour: Option<crate::sys::hook::Detour>,
+    /// The timer of the bundling between the WireGuard devices, where the
+    /// daemon put it in place ([`crate::sys::bundle::current`]): the
+    /// programs of the devices cut and bundle
+    /// ([`crate::datapath::hooks`]); `None`: the kernel fragments.
+    pub bundle: Option<crate::sys::hook::BundleHold>,
     /// The resequencing of striped lanes, an experiment the daemon turned
     /// on ([`crate::sys::lanes::reseq::state`]): the programs of the lanes
     /// stamp and clear ([`crate::datapath::hooks`]).
@@ -249,6 +255,7 @@ impl Actual {
             hooks_refused: net.hooks_refused(),
             ack_hold: crate::sys::win::hold_acks(),
             detour: crate::sys::detour::current(),
+            bundle: crate::sys::bundle::current(),
             lane_reseq: crate::sys::lanes::reseq::state(),
             relay_keep: crate::relay::kept_ports(),
             relay: crate::relay::hooked(),
@@ -1143,8 +1150,9 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             }
         }
         for spec in &desired.wireguard {
+            let bundling = crate::datapath::bundling(desired, actual, spec);
             if !spec.lanes.is_empty() {
-                wg_changes.extend(wireguard_with_lanes(spec, actual, &mut deletes)?);
+                wg_changes.extend(wireguard_with_lanes(spec, actual, &bundling, &mut deletes)?);
                 continue;
             }
             let create = Change::CreateWireguard {
@@ -1160,7 +1168,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                     return Err(PlanError::Foreign(link.name.clone()));
                 }
                 (Some(link), Some(device)) => {
-                    wg_changes.extend(wireguard_changes(spec, link, device));
+                    wg_changes.extend(wireguard_changes(spec, link, device, &bundling));
                 }
                 (Some(link), None) => {
                     deletes.push(Change::DeleteLink {
@@ -1537,7 +1545,12 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
 /// wanted stay as they are, with their sessions), up, the inner address,
 /// the routes to the peers (after it is up: the kernel takes no route
 /// through a device that is down, and drops those there).
-fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<Change> {
+fn wireguard_changes(
+    spec: &WgSpec,
+    link: &LinkState,
+    device: &WgDevice,
+    bundling: &BTreeMap<Ipv4Addr, Bundling>,
+) -> Vec<Change> {
     let name = || spec.name.clone();
     let mut out = Vec::new();
     if link.alias.as_deref() != Some(spec.alias.as_str()) {
@@ -1611,8 +1624,16 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
         .map(|p| (p.set.inner, p.peer_name.as_str()))
         .collect();
     for (address, peer) in &routes {
-        let mtu = spec.route_mtu.get(address).copied();
-        if device.routes.get(address) != Some(&mtu) {
+        let have = device.routes.get(address);
+        // (Cut by the programs of the devices: no MTU once they are in
+        // place. While one is put in place anew the route stays: the one
+        // before works until then, and the next round looks again.)
+        let mtu = match bundling.get(address) {
+            Some(Bundling::Runs) => None,
+            Some(Bundling::Coming) if have == Some(&None) => None,
+            _ => spec.route_mtu.get(address).copied(),
+        };
+        if have != Some(&mtu) {
             out.push(Change::AddInnerRoute {
                 name: name(),
                 address: *address,
@@ -1647,6 +1668,7 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
 fn wireguard_with_lanes(
     spec: &WgSpec,
     actual: &Actual,
+    bundling: &BTreeMap<Ipv4Addr, Bundling>,
     deletes: &mut Vec<Change>,
 ) -> Result<Vec<Change>, PlanError> {
     let mut pre = Vec::new();
@@ -1761,7 +1783,7 @@ fn wireguard_with_lanes(
             // Up, the address and the routes as without lanes (the peers
             // are left out there: they are above and in the burst).
             post.extend(
-                wireguard_changes(spec, link, device)
+                wireguard_changes(spec, link, device, bundling)
                     .into_iter()
                     .filter(|c| {
                         !matches!(
@@ -2760,12 +2782,13 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
                 }
                 // The kernel refused the program of a tunnel with the
                 // measuring of the pacer (or there are no maps for it), or
-                // one with the learning of the devices: the next round puts
+                // one with the learning of the devices, or that of a
+                // WireGuard device with the bundling: the next round puts
                 // it in place without that (`datapath::hooks`), all else of
                 // it stays.
                 Err(e)
                     if matches!(failing, Change::SetHook { spec, .. }
-                        if spec.pacer || spec.neigh.is_some())
+                        if spec.pacer || spec.neigh.is_some() || spec.bundle.is_some())
                         && net.hooks_refused() != actual.hooks_refused =>
                 {
                     tracing::warn!("{e}");
@@ -3083,6 +3106,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         hooks_refused: BTreeMap::new(),
         ack_hold: None,
         detour: None,
+        bundle: None,
         lane_reseq: None,
         relay_keep: None,
         relay: None,

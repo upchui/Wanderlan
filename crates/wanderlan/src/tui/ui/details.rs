@@ -756,6 +756,16 @@ fn encryption_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'sta
             lines.extend(labelled("Table", &t.text(), width, style));
         }
     }
+    // The bundling of the tunnel packets too large for the path, where
+    // there is something to say of it.
+    if let Some(b) = wg.and_then(|w| w.bundle.as_ref()) {
+        let style = if b.failed > 0 {
+            theme::warn()
+        } else {
+            theme::dim()
+        };
+        lines.extend(labelled("Bundling", &b.text(), width, style));
+    }
     // Its lane relay: on and ready with its splits, or why not (its
     // subflows per lane are in the table).
     if let Some(relay) = &peer.relay {

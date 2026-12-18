@@ -1300,6 +1300,32 @@ pub fn hold_of(value: Option<&str>) -> Result<u32, String> {
         .ok_or_else(|| format!("{HOLD_ENV}={v} is no number of µs from 0 to 1000"))
 }
 
+/// The switches as the start read them ([`start`]): off, the longest wait
+/// (ns).
+static SWITCH: std::sync::OnceLock<(bool, u32)> = std::sync::OnceLock::new();
+
+/// Reads the switches at the start of the daemon: what [`ENV`] and
+/// [`HOLD_ENV`] say; one that says nothing it can read leaves the bundling
+/// on, the wait as it is.
+pub fn start(off: Option<&str>, hold: Option<&str>) -> (Result<bool, String>, Result<u32, String>) {
+    let (off, hold) = (off_of(off), hold_of(hold));
+    let _ = SWITCH.set((
+        *off.as_ref().unwrap_or(&false),
+        *hold.as_ref().unwrap_or(&HOLD_NS),
+    ));
+    (off, hold)
+}
+
+/// The bundling is off on this box ([`ENV`]).
+pub fn off() -> bool {
+    SWITCH.get().is_some_and(|s| s.0)
+}
+
+/// The longest wait of a rest on this box (ns, [`HOLD_ENV`]).
+pub fn hold_ns() -> u32 {
+    SWITCH.get().map_or(HOLD_NS, |s| s.1)
+}
+
 /// What a path of `pmtu` bytes carries inside WireGuard for the bundling
 /// (the inner packet, [`crate::relay::leg_mtu`]'s `inner`): `None` where it
 /// is too small for two pieces per frame, or large enough for every frame.
@@ -1744,7 +1770,12 @@ mod tests {
                             .map_or_else(|| format!("?{}", g.len()), |p| p.to_string())
                     })
                     .collect();
-                panic!("{what}: {} of {}: {}", got.len(), want.len(), places.join(" "));
+                panic!(
+                    "{what}: {} of {}: {}",
+                    got.len(),
+                    want.len(),
+                    places.join(" ")
+                );
             }
         }
 
@@ -1848,7 +1879,9 @@ mod tests {
                 let links = net.links().await.unwrap();
                 let index = |n: &str| links.iter().find(|l| l.name == n).unwrap().index;
                 let bridge = index("wlbubr");
-                for n in ["wlbua", "wlbub", "wlbuc", "wlbud", "wlbue", "wlbuf", "wlbubr"] {
+                for n in [
+                    "wlbua", "wlbub", "wlbuc", "wlbud", "wlbue", "wlbuf", "wlbubr",
+                ] {
                     let quiet = format!("/proc/sys/net/ipv6/conf/{n}/disable_ipv6");
                     let _ = std::fs::write(quiet, "1");
                     let up = LinkUpdate {
@@ -2005,16 +2038,17 @@ mod tests {
                     let want: Vec<Vec<u8>> = many.iter().map(|f| plain(f)).collect();
                     same(&reference(&out), &want, "the reference");
                     same(&lab.join(&out), &want, "the program");
-                    say!("{access:?}: 256 full frames in {} packets, {s:?}", out.len());
+                    say!(
+                        "{access:?}: 256 full frames in {} packets, {s:?}",
+                        out.len()
+                    );
                     assert!(out.len() < 256 + 48, "{} packets", out.len());
                     assert_eq!(s.joined + s.late + s.alone, s.frames);
                     assert!(s.joined > 200 && s.late >= 1, "{s:?}");
                     // Sizes mixed, one flow (by its hash).
                     let sizes = [1522, 80, 1522, 1554, 1441, 300, 1500, 1440, 46, 1522];
                     let mixed: Vec<Vec<u8>> = (0..400u32)
-                        .map(|n| {
-                            packet(sizes[n as usize % sizes.len()], 254, n)
-                        })
+                        .map(|n| packet(sizes[n as usize % sizes.len()], 254, n))
                         .collect();
                     let out = lab.cut(&mixed, std::time::Duration::from_micros(20));
                     let want: Vec<Vec<u8>> = mixed.iter().map(|f| plain(f)).collect();
@@ -2095,7 +2129,10 @@ mod tests {
                     let mut want = reference(&way);
                     let mut got = lab.join(&way);
                     say!("{what}: {} of {} frames arrive", got.len(), frames.len());
-                    assert!(got.iter().all(|f| set.contains(f)), "{what}: a foreign frame");
+                    assert!(
+                        got.iter().all(|f| set.contains(f)),
+                        "{what}: a foreign frame"
+                    );
                     if reach == 0 {
                         same(&got, &want, what);
                     }

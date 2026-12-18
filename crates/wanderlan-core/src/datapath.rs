@@ -380,6 +380,14 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
         if spec.pacer_hold.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.pacer_hold = None;
         }
+        // (The WireGuard devices without the bundling: the kernel
+        // fragments, the route keeps its MTU.)
+        if spec.bundle.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.bundle = None;
+        }
+        if spec.cut_later && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.cut_later = false;
+        }
         // (The split without the detour: as before.)
         if spec.detour.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.detour = None;
@@ -531,6 +539,11 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
             spec.whole = desired.whole.contains(&tunnel.name);
             // Through the detour of the daemon where it is in place.
             spec.detour = actual.detour;
+            // Cut on the WireGuard device.
+            spec.cut_later = spec.whole
+                && actual.detour.is_some()
+                && actual.bundle.is_some()
+                && desired.bundled.contains(&tunnel.name);
         }
         if let Some(storm) = &tunnel.storm {
             out.entry((tunnel.name.clone(), Direction::Egress))
@@ -612,6 +625,7 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     lanes_of(desired, actual, &mut out);
     pacer_lanes_of(desired, actual, &mut out);
     compress_of(desired, actual, &mut out);
+    bundle_of(desired, actual, &mut out);
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
     // bridge gave it for its port, as the nftables rule of older versions
@@ -773,6 +787,158 @@ fn compress_of(
     }
 }
 
+/// The bundling between the WireGuard devices ([`crate::sys::bundle`]):
+/// what leaves for the peers of [`crate::desired::WgSpec::bundle`] is cut
+/// on every device of the network (where the daemon's timer and detour are
+/// in place); what comes in is put together where it was decrypted, also
+/// on a lane device that hands on to the network's device (each device of
+/// the peer counts its packets for itself).
+fn bundle_of(
+    desired: &Desired,
+    actual: &Actual,
+    out: &mut BTreeMap<(String, Direction), HookSpec>,
+) {
+    use crate::sys::hook::Bundle;
+    for wg in &desired.wireguard {
+        let hold = actual
+            .bundle
+            .filter(|_| actual.detour.is_some() && !wg.bundle.is_empty());
+        let sends = hold.map(|hold| Bundle {
+            l3: true,
+            peers: wg.bundle.clone(),
+            hold: (hold.ns > 0).then_some(hold),
+        });
+        let takes = (!wg.unbundle.is_empty()).then(|| Bundle {
+            l3: true,
+            peers: wg.unbundle.clone(),
+            hold: None,
+        });
+        for name in wg_devices(wg, actual) {
+            for (direction, bundle) in [(Direction::Egress, &sends), (Direction::Ingress, &takes)] {
+                if bundle.is_some() {
+                    out.entry((name.to_string(), direction))
+                        .or_insert_with(|| HookSpec::new(direction))
+                        .bundle
+                        .clone_from(bundle);
+                }
+            }
+        }
+    }
+}
+
+/// The network's WireGuard device and its lane devices, those there are.
+fn wg_devices<'a>(
+    wg: &'a crate::desired::WgSpec,
+    actual: &'a Actual,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::once(&wg.name)
+        .chain(wg.lanes.iter().map(|l| &l.name))
+        .filter(|name| actual.links.contains_key(*name))
+        .map(String::as_str)
+}
+
+/// Whether the program `specs` ([`hooks`]) asks for on `name` and
+/// `direction` is in place.
+fn in_place(
+    specs: &BTreeMap<(String, Direction), HookSpec>,
+    actual: &Actual,
+    name: &str,
+    direction: Direction,
+) -> bool {
+    let Some(spec) = specs.get(&(name.to_string(), direction)) else {
+        return false;
+    };
+    let placed = actual
+        .links
+        .get(name)
+        .and_then(|link| actual.tc.get(&link.index))
+        .and_then(|tc| {
+            tc.tcx
+                .get(&direction)
+                .or_else(|| tc.hooks.get(&direction))
+                .and_then(|h| h.hash)
+        });
+    placed == Some(spec.hash())
+}
+
+/// How the bundling to a peer stands ([`bundling`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bundling {
+    /// Its programs are wanted and not all in place.
+    Coming,
+    /// Every device cuts its packets, and its tunnel hands them on ready to
+    /// be cut: the route to it needs no MTU.
+    Runs,
+}
+
+/// The peers (inner addresses) of the WireGuard device `wg` whose tunnel
+/// packets its programs cut, as the kernel took them ([`hooks`]); one
+/// missing here has its packets fragmented by the kernel
+/// ([`crate::desired::WgSpec::route_mtu`]).
+pub fn bundling(
+    desired: &Desired,
+    actual: &Actual,
+    wg: &crate::desired::WgSpec,
+) -> BTreeMap<std::net::Ipv4Addr, Bundling> {
+    if wg.bundle.is_empty() || actual.bpf_unavailable.is_some() {
+        return BTreeMap::new();
+    }
+    let specs = hooks(desired, actual);
+    let mut out = BTreeMap::new();
+    for peer in &wg.bundle {
+        let tunnel = desired.tunnels.iter().find(|t| {
+            desired.bundled.contains(&t.name)
+                && t.remote.map(|r| r.ip()) == Some(std::net::IpAddr::V4(peer.inner))
+        });
+        let Some(tunnel) = tunnel else { continue };
+        // Every program as it is wanted has its part.
+        let cuts = |name: &str| {
+            specs
+                .get(&(name.to_string(), Direction::Egress))
+                .and_then(|s| s.bundle.as_ref())
+                .is_some_and(|b| b.peers.contains(peer))
+        };
+        let ready = specs
+            .get(&(tunnel.name.clone(), Direction::Egress))
+            .is_some_and(|s| s.cut_later);
+        if !ready || !actual.links.contains_key(&wg.name) || !wg_devices(wg, actual).all(cuts) {
+            continue;
+        }
+        let runs = wg_devices(wg, actual)
+            .chain(std::iter::once(tunnel.name.as_str()))
+            .all(|name| in_place(&specs, actual, name, Direction::Egress));
+        out.insert(
+            peer.inner,
+            if runs {
+                Bundling::Runs
+            } else {
+                Bundling::Coming
+            },
+        );
+    }
+    out
+}
+
+/// True if this box puts the bundles together that come in on the
+/// WireGuard device `wg` and its lanes (it may say so to its peers,
+/// [`crate::mtu::wire::MORE_UNBUNDLES`]): the program that does it is in
+/// place on each.
+pub fn unbundles(desired: &Desired, actual: &Actual, wg: &crate::desired::WgSpec) -> bool {
+    if wg.unbundle.is_empty()
+        || actual.bpf_unavailable.is_some()
+        || !actual.links.contains_key(&wg.name)
+    {
+        return false;
+    }
+    let specs = hooks(desired, actual);
+    wg_devices(wg, actual).all(|name| {
+        specs
+            .get(&(name.to_string(), Direction::Ingress))
+            .is_some_and(|s| s.bundle.is_some())
+            && in_place(&specs, actual, name, Direction::Ingress)
+    })
+}
+
 /// True if this box decodes the compressed VXLAN packets that come in on
 /// the WireGuard devices `devices` (the network's devices of `desired`; it
 /// may say so to their peers, [`crate::mtu::wire::FLAG_DECODES`]): there is
@@ -790,22 +956,10 @@ pub fn decodes<'a>(
     let mut any = false;
     devices.into_iter().all(|name| {
         any = true;
-        let Some(link) = actual.links.get(name) else {
-            return false;
-        };
-        let Some(spec) = specs
+        specs
             .get(&(name.to_string(), Direction::Ingress))
-            .filter(|s| s.compress.is_some())
-        else {
-            return false;
-        };
-        let placed = actual.tc.get(&link.index).and_then(|tc| {
-            tc.tcx
-                .get(&Direction::Ingress)
-                .or_else(|| tc.hooks.get(&Direction::Ingress))
-                .and_then(|h| h.hash)
-        });
-        placed == Some(spec.hash())
+            .is_some_and(|s| s.compress.is_some())
+            && in_place(&specs, actual, name, Direction::Ingress)
     }) && any
 }
 
@@ -2499,6 +2653,8 @@ mod tests {
         runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
         runtime.lane_ports.insert((peer, 1), 61001);
         runtime.lanes_live.insert(peer, [1].into());
+        // (The bundling has a test of its own.)
+        runtime.bundle_off = true;
         let d = crate::desired::derive(&cfg, &runtime);
         let wg = d.wireguard[0].clone();
         assert!(wg.compress.is_empty());
@@ -2638,6 +2794,171 @@ mod tests {
         there.hooks_refused = [(with[&into].hash(), "refused".into())].into();
         assert_eq!(hooks(&to, &there).get(&into), None);
         assert!(!decodes(&to, &there, one));
+    }
+
+    /// The bundling: every WireGuard device puts the bundles of its peers
+    /// together, also a lane that hands on to the network's device; to a
+    /// peer that takes them every device cuts and the tunnel hands its
+    /// frames on ready for it, only where the timer and the detour are in
+    /// place; it runs once all these programs are; a refused one runs
+    /// without it, and then nothing counts as bundled.
+    #[test]
+    fn the_bundling_goes_to_the_wireguard_devices() {
+        use crate::identity::{SiteId, WgSecret};
+        use crate::lanes::LaneOffer;
+        use crate::sys::hook::{Bundle, BundleHold, Detour};
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.a]\naddress = \"10.8.0.1\"\n\n[site.b]\naddress = \"10.8.0.2\"\n";
+        let Loaded::Configured(mut cfg) = load(NET, "self = \"a\"\ntrunk = \"ens19\"\n")
+            .unwrap()
+            .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("a".into(), "b".into(), true);
+        for strict in [false, true] {
+            let mut runtime = crate::desired::keyed(&cfg, &Runtime::default());
+            runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+            let peer = SiteId::from("b");
+            runtime.wg_keys.insert(peer, [2; 32]);
+            runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+            runtime.lane_offers.insert(peer, LaneOffer::new(Some(2), 4));
+            runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+            runtime.lane_ports.insert((peer, 1), 61001);
+            runtime.lanes_live.insert(peer, [1].into());
+            runtime.lanes_rp_strict = strict;
+            runtime.pmtu.insert(peer, 1500);
+            runtime.fragments_lost.insert(peer);
+            runtime.reassemblers.insert(peer);
+            let before = crate::desired::derive(&cfg, &runtime);
+            runtime.unbundlers.insert(peer);
+            let d = crate::desired::derive(&cfg, &runtime);
+            let wg = d.wireguard[0].clone();
+            assert!(!wg.lanes.is_empty());
+            assert_eq!(wg.lanes.iter().any(|l| !l.local), strict);
+            let tunnel = d.tunnels[0].name.clone();
+            let mut devices = vec![wg.name.as_str()];
+            devices.extend(wg.lanes.iter().map(|l| l.name.as_str()));
+            let mut there = actual(&d, &devices);
+            let part = |hooks: &BTreeMap<(String, Direction), HookSpec>, name: &str, dir| {
+                hooks
+                    .get(&(name.to_string(), dir))
+                    .and_then(|s: &HookSpec| s.bundle.clone())
+            };
+            let later = |hooks: &BTreeMap<(String, Direction), HookSpec>| {
+                hooks[&(tunnel.clone(), Direction::Egress)].cut_later
+            };
+            let takes = Bundle {
+                l3: true,
+                peers: wg.unbundle.clone(),
+                hold: None,
+            };
+            let hold = BundleHold {
+                to: 77,
+                ns: 1_000_000,
+            };
+            let detour = Some(Detour { to: 90, back: 91 });
+            // Without the timer, or the detour: only taken.
+            let least = |there: &Actual, d: &Desired| {
+                let specs = hooks(d, there);
+                for name in &devices {
+                    let into = part(&specs, name, Direction::Ingress);
+                    assert_eq!(into, Some(takes.clone()), "{name}");
+                    assert_eq!(part(&specs, name, Direction::Egress), None, "{name}");
+                }
+                assert!(!later(&specs));
+                assert!(bundling(d, there, &d.wireguard[0]).is_empty());
+            };
+            least(&there, &d);
+            there.detour = detour;
+            least(&there, &d);
+            there.bundle = Some(hold);
+            there.detour = None;
+            least(&there, &d);
+            there.detour = detour;
+            // Nor to a peer that takes none.
+            least(&there, &before);
+            // Both: cut on every device.
+            let specs = hooks(&d, &there);
+            let sends = Bundle {
+                l3: true,
+                peers: wg.bundle.clone(),
+                hold: Some(hold),
+            };
+            for name in &devices {
+                assert_eq!(part(&specs, name, Direction::Egress), Some(sends.clone()));
+            }
+            assert!(later(&specs));
+            let none = Actual {
+                bundle: Some(BundleHold { to: 0, ns: 0 }),
+                ..there.clone()
+            };
+            let specs_none = hooks(&d, &none);
+            assert_eq!(
+                part(&specs_none, &wg.name, Direction::Egress),
+                Some(Bundle {
+                    hold: None,
+                    ..sends.clone()
+                }),
+                "no wait: every rest at once"
+            );
+            // It runs once the programs of every device and of the tunnel
+            // are in place.
+            let inner = wg.bundle[0].inner;
+            let place = |there: &mut Actual, name: &str, direction| {
+                let state = crate::sys::tc::HookState {
+                    hash: Some(specs[&(name.to_string(), direction)].hash()),
+                    name: String::new(),
+                    own: true,
+                    before: Vec::new(),
+                };
+                let index = there.links[name].index;
+                let tc = there.tc.entry(index).or_default();
+                tc.tcx.insert(direction, state);
+            };
+            assert!(!unbundles(&d, &there, &wg));
+            for name in devices.iter().copied().chain([tunnel.as_str()]) {
+                assert_eq!(
+                    bundling(&d, &there, &wg),
+                    [(inner, Bundling::Coming)].into()
+                );
+                place(&mut there, name, Direction::Egress);
+            }
+            assert_eq!(bundling(&d, &there, &wg), [(inner, Bundling::Runs)].into());
+            for name in &devices {
+                assert!(!unbundles(&d, &there, &wg));
+                place(&mut there, name, Direction::Ingress);
+            }
+            assert!(unbundles(&d, &there, &wg));
+            // A program refused with it: without it, the rest of it stays.
+            let lane = wg.lanes[0].name.clone();
+            for name in [&wg.name, &lane] {
+                let out = (name.clone(), Direction::Egress);
+                let mut refused = there.clone();
+                refused.hooks_refused = [(specs[&out].hash(), "refused".into())].into();
+                // (One with nothing else is gone.)
+                let without = HookSpec {
+                    bundle: None,
+                    ..specs[&out].clone()
+                };
+                let less = hooks(&d, &refused);
+                assert_eq!(
+                    less.get(&out),
+                    Some(&without).filter(|s| !s.is_empty()),
+                    "{name}"
+                );
+                assert!(bundling(&d, &refused, &wg).is_empty());
+            }
+            let out = (tunnel.clone(), Direction::Egress);
+            let mut refused = there.clone();
+            refused.hooks_refused = [(specs[&out].hash(), "refused".into())].into();
+            assert!(!later(&hooks(&d, &refused)));
+            assert!(bundling(&d, &refused, &wg).is_empty());
+            // No BPF: nothing of it.
+            there.bpf_unavailable = Some("no BPF".into());
+            assert!(bundling(&d, &there, &wg).is_empty());
+            assert!(!unbundles(&d, &there, &wg));
+        }
     }
 
     #[test]
