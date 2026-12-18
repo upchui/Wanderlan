@@ -225,6 +225,38 @@ fn an_entry_is_used_only_after_its_exact_confirmation() {
     );
 }
 
+/// A peer that says for a while that it does not decode the table (one
+/// answer is enough) keeps its table and its epoch: the entries define
+/// again, and its next messages of that epoch confirm them; only a new
+/// run of the peer retires the epoch.
+#[test]
+fn a_pause_of_the_peer_keeps_its_epoch() {
+    let now = Instant::now();
+    let mut s = Sender::new(2, None);
+    s.active = true;
+    s.want(conv(1), WANT_MIN, now);
+    let h = handle(2, 0);
+    let right = [(0, false, conv(1))];
+    assert_eq!(
+        states(&s.message(&msg(7, 1, &right, &[]))),
+        vec![(h, ST_CONFIRMED)]
+    );
+    // It does not decode the table for a moment, then again.
+    assert_eq!(states(&s.demote()), vec![(h, ST_DEFINING)]);
+    assert!(
+        states(&s.message(&msg(7, 1, &right, &[]))).is_empty(),
+        "a copy"
+    );
+    assert_eq!(
+        states(&s.message(&msg(7, 2, &right, &[]))),
+        vec![(h, ST_CONFIRMED)],
+        "the next message of its epoch confirms"
+    );
+    // A new run of it: its epoch counts no more.
+    assert_eq!(states(&s.reset()), vec![(h, ST_DEFINING)]);
+    assert!(states(&s.message(&msg(7, 3, &right, &[]))).is_empty());
+}
+
 /// An index freed waits [`HOLD`] and comes back with the other generation;
 /// a start that is not the first since the boot gives none for [`HOLD`];
 /// entries unused go where the table is full, and after a long time

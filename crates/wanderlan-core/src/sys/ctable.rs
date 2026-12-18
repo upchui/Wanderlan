@@ -861,10 +861,20 @@ impl Sender {
         ops
     }
 
-    /// The receiver's table is gone (the peer's daemon started again, or
-    /// says it no longer decodes the table): every entry defines again,
-    /// with its index and generation; the epoch of the table before counts
-    /// no more.
+    /// This box stops sending short packets to the peer (it says it no
+    /// longer decodes the table, or the compression went off): every entry
+    /// defines again, with its index and generation. The receiver's table
+    /// may well be the same when it decodes again, so its epoch still
+    /// counts: its next messages confirm what it holds (else a peer that
+    /// said so for one answer would never confirm anything again).
+    pub fn demote(&mut self) -> Vec<Op> {
+        self.demote_all()
+    }
+
+    /// The receiver's table is gone (the peer's daemon started again):
+    /// every entry defines again, with its index and generation; the epoch
+    /// of the table before counts no more (a message of the run before
+    /// that comes late confirms nothing).
     pub fn reset(&mut self) -> Vec<Op> {
         if let Some((epoch, _)) = self.epoch.take() {
             self.old_epochs.push_front(epoch);

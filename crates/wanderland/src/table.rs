@@ -186,8 +186,10 @@ fn set_peers(
     for (id, peer) in now {
         match peers.get_mut(id) {
             Some(state) => {
+                // (Its table may be the same when it sends again: its epoch
+                // stays, see `Sender::demote`.)
                 if state.peer.send && !peer.send {
-                    ops.extend(state.sender.reset());
+                    ops.extend(state.sender.demote());
                 }
                 state.peer = *peer;
                 state.sender.active = peer.send;

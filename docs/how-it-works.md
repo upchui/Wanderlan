@@ -1970,6 +1970,9 @@ at such a restart, as long as the next probe takes, 6.4 to 11.5 s between
 two boxes of 1.3.28). Each box defines towards a peer only where the
 peer says in its answers that it decodes the table (a bit, per tunnel):
 a peer of 1.3.28 or older never says it and gets its packets as before.
+Where an answer does not say it for a while, the entries define again;
+the peer's table is still the one it confirmed from, so its next message
+confirms them again (only a new run of the peer brings a new table).
 
 **Memory**: per box 128 peers with a table (a peer beyond them is
 compressed without it), 256 entries per peer. The maps take about 1.4 MB
