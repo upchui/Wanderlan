@@ -19,10 +19,19 @@
 # bytes, and subflows on every lane that carried bytes. The other way
 # (site2's client to natc1's, site2 splits) the same, also with iperf3. A
 # lane that goes down at natc1: its table leads over another lane at once,
-# a transfer passes, and back once it is up. A restart leaves nothing
-# twice. Started without CAP_SYS_ADMIN (no namespace), the relay is off and
+# a transfer passes, and back once it is up. At a path of 1492, full
+# frames split in two pass compressed. A restart leaves nothing
+# twice, and the compression runs both ways again. The compression of the
+# VXLAN packets between the WireGuard devices (all but TCP): both boxes
+# say it runs both ways; pings (the ARP of a flushed neighbour first)
+# and UDP of small and large datagrams pass
+# compressed (protocol 253 between the inner addresses), none lost; off
+# at site2 (WANDERLAN_COMPRESS=0, as with an older version there) nothing
+# is compressed either way and all passes, and after site2's next restart
+# both ways again. Started without CAP_SYS_ADMIN (no namespace), the relay is off and
 # says why, nothing of it is there, the tunnel has one lane, the box with
-# the relay does not relay to it, and TCP passes both ways unsplit. (After
+# the relay does not relay to it, and TCP passes both ways unsplit, in
+# VXLAN, not compressed; no packet failed to decode. (After
 # 10; natc1 leaves site2 again at the end. Skipped below the relay's
 # kernel gates: x86_64 or aarch64, 6.12 or later, MPTCP on.)
 
@@ -82,6 +91,71 @@ relay_log96() { # relay_log96 <box> <text>: lines of the log with it
 }
 relay_st96() { # relay_st96 <box> <peer site> <jq expression on its relay status>
   jqs "$1" ".peers[] | select(.name == \"$2\") | .relay | $3"
+}
+# comp96 <box> <peer>: what its status says of the compression of its
+# tunnel to the peer: "<sends compressed> <the peer decodes> <it decodes>
+# <undecodable> <failed>"
+comp96() {
+  relay_peer96 "$1" "$2" '.wireguard.compress | "\(.sends) \(.peer_decodes) \(.decodes) \(.undecodable) \(.failed)"'
+}
+comp_capture96() { # natc1 captures the packets of protocol 253 on all its devices
+  x natc1 "rm -f /tmp/comp96.txt; (timeout 120 tcpdump -nli any 'ip proto 253' > /tmp/comp96.txt 2>/dev/null &); sleep 1"
+}
+# comp_seen96: stops the capture: "<protocol 253 to site2> <from site2>"
+# (one that comes in on a lane that hands it on to wlgx is seen twice).
+comp_seen96() {
+  sleep 1
+  xq natc1 "pkill -x tcpdump; sleep 0.5"
+  x natc1 "echo \$(grep -c 'IP $n1 > $s2:' /tmp/comp96.txt) \$(grep -c 'IP $s2 > $n1:' /tmp/comp96.txt)"
+}
+# comp_ping96 <count> <size> [<-M do|dont>]: natc1's client pings site2's
+# (ping checks the data that comes back) while natc1 captures: "<lost>
+# <wrong data> <253 to site2> <from site2>".
+comp_ping96() {
+  local out
+  comp_capture96
+  out=$(x c-natc1 "ping -c $1 -i 0.02 -W 2 -s $2 -M ${3:-do} 10.20.0.2 2>&1" || true)
+  echo "$(awk '/packets transmitted/ { print $1 - $4; f = 1 } END { if (!f) print "x" }' <<<"$out") $(grep -c 'wrong data' <<<"$out") $(comp_seen96)"
+}
+# comp_udp96 <bytes>: 3 s of iperf3 -u at 5 Mbit/s in datagrams of <bytes>
+# from natc1's client to site2's while natc1 captures: "<less than 1 % lost>
+# <253 to site2> <from site2>"
+comp_udp96() {
+  local ok
+  comp_capture96
+  x c-site2 "(timeout 30 iperf3 -s -1 -p 5286 >/dev/null 2>&1 &); sleep 1"
+  ok=$(x c-natc1 "timeout 30 iperf3 -u -c 10.20.0.2 -p 5286 -t 3 -b 5M -l $1 -J" |
+    jq '(.end.sum.lost_percent // 100) < 1')
+  echo "$ok $(comp_seen96)"
+}
+# comp_pass96 <tag> <how>: pings and UDP of 64 and 1400 bytes pass, none
+# lost; <how> 253: compressed both ways, else none. (Full frames: at the
+# path of 1492, split by the box. At 1500, where the box leaves them to be
+# fragmented outside, they did not get through here, compressed or not.)
+comp_pass96() {
+  local tag=$1 how=$2 lost wrong out in ok size
+  wait_for 60 "$tag: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
+  # (The neighbour flushed: its ARP request, a broadcast, goes first.)
+  x c-natc1 "ip neigh flush all"
+  read -r lost wrong out in <<<"$(comp_ping96 50 56)"
+  info "$tag: 50 pings: $lost lost, $wrong with wrong data; protocol 253 at natc1: $out to site2, $in from it"
+  check "$tag: VLAN 20: 50 pings from natc1's client to site2's and back, none lost, no wrong data" \
+    test "${lost:-x} ${wrong:-x}" = "0 0"
+  if [ "$how" = 253 ]; then
+    check "$tag: they went compressed, both ways" test "${out:-0}" -ge 50 -a "${in:-0}" -ge 50
+  else
+    check "$tag: they went uncompressed, both ways" test "${out:-1}" = 0 -a "${in:-1}" = 0
+  fi
+  for size in 64 1400; do
+    read -r ok out in <<<"$(comp_udp96 $size)"
+    info "$tag: UDP in datagrams of $size bytes: less than 1 % lost: $ok; protocol 253 at natc1: $out to site2, $in from it"
+    check "$tag: VLAN 20: 3 s of UDP in datagrams of $size bytes, less than 1 % lost" test "$ok" = true
+    if [ "$how" = 253 ]; then
+      check "$tag: they went compressed" test "${out:-0}" -ge 1000
+    else
+      check "$tag: they went uncompressed" test "${out:-1}" = 0
+    fi
+  done
 }
 
 begin "Lane relay: one MPTCP connection per leg, one subflow per lane"
@@ -540,6 +614,14 @@ wait_for 90 "path 1492: natc1's lane tables lead to site2 with MTU 1432" \
 wait_for 90 "path 1492: site2's to natc1 too" \
   x site2 "ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu 1432 '"
 relay_fit96 1492 1432 "fragments lost"
+# (Once the probes found that fragments are lost, both boxes split the
+# frames that do not fit themselves.)
+wait_for 90 "path 1492 (fragments lost): VLAN 20: a full frame passes, split" \
+  x c-natc1 "ping -c 1 -W 2 -s 1472 -M dont 10.20.0.2"
+read -r lost wrong out in <<<"$(comp_ping96 20 1472 dont)"
+info "path 1492: 20 full frames split in two: $lost lost; protocol 253 at natc1: $out to site2, $in from it"
+check "path 1492 (fragments lost): VLAN 20: 20 pings of full frames, split in two on their way, pass compressed both ways" \
+  test "${lost:-x} ${wrong:-x}" = "0 0" -a "${out:-0}" -ge 40 -a "${in:-0}" -ge 40
 for s in natc1 site2; do
   info "$s: fragments that came in and were dropped: $(x "$s" "nft list chain ip frag96 pre | grep -o 'packets [0-9]*'")"
   frag_drop96 "$s" delete
@@ -594,7 +676,46 @@ check "natc1: one relay block in the program of its tunnel to site2" \
 check "natc1: the relay's chains once each" \
   test "$(x natc1 "nft list table ip wanderlan | grep -c 'chain relay-'")" = 3
 wait_for 60 "natc1 splits a connection of its client to site2's again" relay_once96
+wait_eq 60 "after natc1's restart: site2 compresses both ways again" "true true true 0 0" comp96 site2 natc1
 wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
+
+begin "Compression: the VXLAN packets between the WireGuard devices, all but TCP"
+
+wait_eq 60 "natc1: its tunnel to site2 compresses both ways, none undecodable" "true true true 0 0" comp96 natc1 site2
+wait_eq 60 "site2: its tunnel to natc1 too" "true true true 0 0" comp96 site2 natc1
+check "wanderlan status says it in the lines of the tunnel" \
+  x natc1 "wanderlan status | grep -q 'compression: both ways (all but TCP)'"
+check "natc1: the program of wlgx decodes on the way in and compresses on the way out" \
+  x natc1 "wl-hooks wlgx ingress | grep -q ' decomp' && wl-hooks wlgx egress | grep -q ' comp=1'"
+check "natc1: so do its lanes' on the way out" \
+  x natc1 "for d in wlgx1 wlgx2 wlgx3; do wl-hooks \$d egress | grep -q ' comp=1' || exit 1; done"
+comp_pass96 "compressed" 253
+# Off at site2 (as an older version there, which does not say it
+# decodes): it compresses nothing, natc1 sends its packets as they are.
+xp site2 "WANDERLAN_COMPRESS=0 $relay_env wl-daemon restart"
+wait_for 30 "site2: the daemon runs again, compression off" x site2 "wanderlan status --json"
+check "site2: its log says it is off" \
+  x site2 "grep -q 'WANDERLAN_COMPRESS=0' /var/log/wanderland.log"
+wait_eq 60 "site2: its status says it is off, nothing compressed to natc1" "false true false 0 0" comp96 site2 natc1
+wait_eq 60 "natc1: site2 does not decode, nothing compressed to it" "false false true 0 0" comp96 natc1 site2
+check "natc1: wanderlan status says the peer does not decode" \
+  x natc1 "wanderlan status | grep -q 'compression: from the peer only (it does not decode'"
+check "natc1: its program of wlgx compresses nothing (it decodes still)" \
+  x natc1 "wl-hooks wlgx ingress | grep -q ' decomp' && ! wl-hooks wlgx egress | grep -q ' comp='"
+comp_pass96 "off at site2" none
+xp site2 "$relay_env wl-daemon restart"
+wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
+wait_eq 60 "after site2's restart: natc1 compresses both ways again" "true true true 0 0" comp96 natc1 site2
+wait_eq 60 "site2 too" "true true true 0 0" comp96 site2 natc1
+wait_for 60 "after site2's restart: VLAN 20: pings pass again" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
+read -r lost wrong out in <<<"$(comp_ping96 50 56)"
+info "after site2's restart: 50 pings: $lost lost, $wrong with wrong data; protocol 253 at natc1: $out to site2, $in from it"
+# (natc1 may count site2's new start only with a later request of site2,
+# seconds after an answer of the new run said that it decodes: then it
+# sends uncompressed until the next answer, some ms, which may fall into
+# the pings. Nothing is lost by it.)
+check "after site2's restart: 50 pings pass compressed both ways (natc1's but a few), none lost" \
+  test "${lost:-x} ${wrong:-x}" = "0 0" -a "${out:-0}" -ge 45 -a "${in:-0}" -ge 50
 
 begin "Lane relay: off where its namespace cannot be made, nothing relayed to a box without it"
 
@@ -654,6 +775,20 @@ relay_plain96() { # relay_plain96 <from client> <to address> <listening client> 
 wait_for 60 "VLAN 20: TCP from site2's client to natc1's passes (the relay on at site2 only)" \
   relay_plain96 c-site2 10.20.0.31 c-natc1 5292
 wait_for 30 "VLAN 20: and from natc1's client to site2's" relay_plain96 c-natc1 10.20.0.2 c-site2 5293
+# TCP in VXLAN is not compressed: 4 MiB unsplit while natc1 captures.
+x c-natc1 "head -c 4M /dev/urandom > /tmp/tcp96.bin"
+x natc1 "rm -f /tmp/vx96.txt; (timeout 120 tcpdump -nli any 'ip and udp dst port 51824' > /tmp/vx96.txt 2>/dev/null &); sleep 1"
+comp_capture96
+x c-site2 "(timeout 60 nc -l 5294 > /dev/null) >/dev/null 2>&1 & sleep 1"
+check "VLAN 20: 4 MiB of TCP from natc1's client to site2's, unsplit" \
+  x c-natc1 "timeout 60 nc -N 10.20.0.2 5294 < /tmp/tcp96.bin"
+read -r out in <<<"$(comp_seen96)"
+vx=$(x natc1 "pkill -x tcpdump; sleep 0.5; grep -c . /tmp/vx96.txt || true")
+info "natc1 while 4 MiB of TCP passed: $vx VXLAN packets; protocol 253: $out to site2, $in from it"
+check "natc1: they went in VXLAN, not compressed (protocol 253: a few, other frames)" \
+  test "${vx:-0}" -ge 2000 -a "${out:-999}" -lt 100 -a "${in:-999}" -lt 100
+check "natc1 and site2: no packet failed to decode or compress" \
+  test "$(comp96 natc1 site2 | cut -d' ' -f4-) $(comp96 site2 natc1 | cut -d' ' -f4-)" = "0 0 0 0"
 # (By its log, which names every split at debug: its status of the tunnel
 # reads "one lane" with no counts once its lanes to natc1 are gone, which
 # may be only now.)

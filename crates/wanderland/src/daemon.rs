@@ -529,6 +529,11 @@ struct Controller {
     /// This network has its ports on the box (else its sockets stay closed:
     /// another network has one of them).
     has_ports: bool,
+    /// The network's WireGuard device decodes compressed packets (its
+    /// program with the decoder is in place, as the last reconcile found):
+    /// the answers to the probes of its encrypted peers say so, unless the
+    /// compression is off here.
+    decodes: bool,
     paths: Paths,
     /// What ran direct before this start, until the first configuration
     /// takes it ([`Self::seed_direct`]).
@@ -1251,6 +1256,7 @@ impl Controller {
             breakouts_lost_to: None,
             waiting: false,
             has_ports: true,
+            decodes: false,
             direct_before: Some(crate::direct::load(&paths.direct())),
             direct_kept: crate::direct::Direct::default(),
             former_before: Some(crate::former::load(&paths.former())),
@@ -1913,11 +1919,14 @@ async fn sleep_until_opt(at: Option<Instant>) {
 /// The runtime information before anything is known: the programs learn
 /// the devices for the MAC table; the lanes stripe the flows where the
 /// daemon's start said so (an experiment,
-/// [`wanderlan_core::sys::lanes::STRIPE_ENV`]).
+/// [`wanderlan_core::sys::lanes::STRIPE_ENV`]); the compression between
+/// the WireGuard devices is off where it said so
+/// ([`wanderlan_core::sys::compress::ENV`]).
 fn runtime() -> Runtime {
     Runtime {
         learn_devices: true,
         lane_stripe: wanderlan_core::sys::lanes::stripe(),
+        compress_off: wanderlan_core::sys::compress::off(),
         ..Runtime::default()
     }
 }
@@ -3250,6 +3259,30 @@ impl Controller {
             Input::Probe(ProbeEvent::Lanes { peer, offer }) => {
                 self.peer_lanes(peer, offer).await;
             }
+            Input::Probe(ProbeEvent::Decodes { peer, decodes }) => {
+                let changed = if decodes {
+                    self.runtime.decoders.insert(peer)
+                } else {
+                    self.runtime.decoders.remove(&peer)
+                };
+                if changed {
+                    let what = if decodes {
+                        "decodes"
+                    } else {
+                        "no longer decodes"
+                    };
+                    info!(
+                        "\"{}\" {what} compressed packets{}",
+                        self.peer_label(peer),
+                        if self.runtime.compress_off && decodes {
+                            " (this box compresses nothing: off here)"
+                        } else {
+                            ""
+                        }
+                    );
+                    self.reconcile().await;
+                }
+            }
             Input::Probe(ProbeEvent::WireguardKey { peer, key }) => {
                 if self.runtime.wg_keys.insert(peer, key) != Some(key) {
                     debug!(
@@ -4294,6 +4327,20 @@ impl Controller {
         );
         self.lanes_failed(&applied.lanes_failed);
         self.lanes_applied(applied.lanes);
+        if let Some(decodes) = applied.decodes
+            && decodes != self.decodes
+        {
+            self.decodes = decodes;
+            debug!(
+                "The WireGuard device {} compressed packets",
+                if decodes {
+                    "decodes"
+                } else {
+                    "does not decode"
+                }
+            );
+            self.publish();
+        }
         for conflict in &applied.conflicts {
             self.error_once(format!(
                 "Left out because another network on this box has it: {conflict}"

@@ -166,6 +166,29 @@ pub struct HookSpec {
     /// the devices' SYNs it splits (B1), incoming its replies past the
     /// other blocks (B2). `None`: no code of it at all.
     pub relay: Option<super::relay_hook::RelayHook>,
+    /// The compression of the VXLAN packets between the WireGuard devices
+    /// ([`super::compress`]): outgoing on a network's WireGuard device and
+    /// its lane devices, last, the packets to the peers that decode;
+    /// incoming on the network's device and its lane devices that hand on
+    /// themselves, first, every compressed packet decoded (or dropped).
+    /// `None`: no code of it at all.
+    pub compress: Option<Compress>,
+}
+
+/// The compression of the VXLAN packets of a network's WireGuard device
+/// ([`super::compress`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compress {
+    /// The packets are IP packets (a WireGuard device); else they come
+    /// after an Ethernet header (the test runs).
+    pub l3: bool,
+    /// Incoming: the UDP port of the VXLAN tunnels inside on this box, the
+    /// destination port of every packet decoded.
+    pub port: u16,
+    /// Outgoing: the peers whose packets are compressed (they announced
+    /// that they decode), by their inner address, each with the UDP port of
+    /// its VXLAN tunnels inside (only packets to it). Incoming: none.
+    pub peers: Vec<(std::net::Ipv4Addr, u16)>,
 }
 
 /// The resequencing of the striped lanes of a network
@@ -549,6 +572,12 @@ pub enum Count {
     /// A marked packet of a WireGuard lane that no lane here took
     /// (incoming frames of an uplink, [`super::lanes`]).
     LaneDrop,
+    /// A compressed packet that did not decode, dropped (incoming frames
+    /// of a WireGuard device, [`super::compress`]).
+    Undecodable,
+    /// A packet whose compression failed halfway, dropped (outgoing frames
+    /// of a WireGuard device, [`super::compress`]).
+    CompressFailed,
 }
 
 impl Count {
@@ -562,6 +591,8 @@ impl Count {
             Self::MappedDropOut => 4,
             Self::StormDrop(vid) => 5 | u32::from(vid) << 16,
             Self::LaneDrop => 6,
+            Self::Undecodable => 7,
+            Self::CompressFailed => 8,
         }
     }
 
@@ -576,6 +607,8 @@ impl Count {
             Self::MappedDropIn,
             Self::MappedDropOut,
             Self::LaneDrop,
+            Self::Undecodable,
+            Self::CompressFailed,
         ]
         .into_iter()
         .find(|c| c.code() == kind)
@@ -722,6 +755,7 @@ impl HookSpec {
             lanes: None,
             reseq: None,
             relay: None,
+            compress: None,
         }
     }
 
@@ -758,6 +792,10 @@ impl HookSpec {
             && self.to_base.is_none()
             && self.reseq.is_none()
             && self.relay.is_none()
+            && self
+                .compress
+                .as_ref()
+                .is_none_or(|c| self.direction == Direction::Egress && c.peers.is_empty())
             && self
                 .lanes
                 .as_ref()
@@ -941,6 +979,12 @@ impl HookSpec {
         }
         if let Some(relay) = &self.relay {
             rest.push(relay.token());
+        }
+        if let Some(c) = &self.compress {
+            rest.push(match self.direction {
+                Direction::Egress => format!("comp={}", c.peers.len()),
+                Direction::Ingress => "decomp".into(),
+            });
         }
         if let Some(lanes) = &self.lanes {
             if !lanes.serve.is_empty() {
@@ -1208,6 +1252,19 @@ impl HookSpec {
         }
         if let Some(relay) = &self.relay {
             parts.push(relay.describe());
+        }
+        if let Some(c) = &self.compress {
+            match self.direction {
+                Direction::Egress if !c.peers.is_empty() => {
+                    let peers: Vec<String> = c.peers.iter().map(|(a, _)| a.to_string()).collect();
+                    parts.push(format!(
+                        "the VXLAN packets to {} are compressed (all but TCP)",
+                        peers.join(", ")
+                    ));
+                }
+                Direction::Egress => {}
+                Direction::Ingress => parts.push("compressed VXLAN packets are decoded".into()),
+            }
         }
         if let Some(lanes) = &self.lanes {
             for s in &lanes.serve {

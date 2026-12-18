@@ -73,6 +73,22 @@ All notable changes to wanderlan are documented in this file.
   all of it. A box that answers every connection with a SYN cookie
   (`net.ipv4.tcp_syncookies` 2) keeps them;
   `WANDERLAN_LANE_RELAY_TIMESTAMPS=1` keeps them on any box.
+- Encrypted tunnels carry everything but TCP in 14 bytes less per packet
+  between two boxes of 1.3.28: the headers of a frame's VXLAN packet that
+  the other end knows (the port, the UDP length and checksum, VXLAN's
+  flags, the TPID of the VLAN tag, the EtherType) stay out of what
+  WireGuard encrypts, and the other end writes them back before VXLAN sees
+  the packet. VXLAN, the tunnel interfaces and the trunks see the same
+  frames as before. Each packet decodes by itself, lost or reordered ones
+  change nothing. As WireGuard pads to 16 bytes, a packet is 16 bytes
+  shorter on the path or as long as before: on a real line small UDP
+  datagrams got 8 to 20 % more through, large ones 1 to 2 %, full frames
+  nothing; TCP is not compressed, and the round trip does not change. A
+  box compresses only towards a peer that says it decodes, so a peer of
+  1.3.27 or older gets its packets as before. `wanderlan status` shows it
+  per tunnel (`compression: both ways (all but TCP)`), with the packets
+  dropped that did not decode, if any. `WANDERLAN_COMPRESS=0` turns it off
+  on a box (it still decodes).
 - Performance in the documentation lists the bytes of every kind of packet
   through a tunnel (TCP through the relay, TCP and UDP through VXLAN,
   split frames, ACKs, what the boxes send themselves).

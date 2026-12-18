@@ -3,6 +3,9 @@
 # client behind fw6, a stateful firewall of IPv6 (no NAT: only the answers
 # to its own flows come in). The tunnels run over IPv6; v6s1 reaches v6c
 # like a client behind NAT until the firewall lets the tunnel port in.
+# Encrypted over IPv6, the tunnel compresses its VXLAN packets between the
+# WireGuard devices (all but TCP): pings, small and full, pass compressed
+# both ways.
 
 v6_peer() { # v6_peer <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"
@@ -97,3 +100,34 @@ check "v6s1 sends to the address of v6c" \
 wait_for 30 "VLAN 20: v6c reaches v6s2 through v6s1 (direct)" \
   x v6c "ping -c 2 -i 0.2 -W 1 -I trunk0p.20 10.20.6.2"
 x fw6 "nft flush set ip6 fw open"
+
+begin "IPv6: an encrypted tunnel over IPv6 compresses its VXLAN packets"
+
+out=$(x v6s1 "wanderlan encrypt v6c on --confirm" 2>&1)
+if grep -q 'is encrypted' <<<"$out"; then
+  pass "v6s1 encrypts its tunnel to v6c"
+else
+  fail "unexpected output of wanderlan encrypt v6c on: $out"
+fi
+wait_eq 90 "v6s1: the tunnel to v6c runs through WireGuard over IPv6" "confirmed true up" \
+  v6_peer v6s1 v6c '"\(.identity_state) \(.encrypted // false) \(.port_state)"'
+v6_comp() { # v6_comp <site> <peer>: "<sends> <peer decodes> <decodes> <undecodable> <failed>"
+  v6_peer "$1" "$2" '.wireguard.compress | "\(.sends) \(.peer_decodes) \(.decodes) \(.undecodable) \(.failed)"'
+}
+wait_eq 60 "v6s1: it compresses both ways with v6c" "true true true 0 0" v6_comp v6s1 v6c
+wait_eq 60 "v6c: with v6s1 too" "true true true 0 0" v6_comp v6c v6s1
+wait_for 30 "VLAN 20: v6c reaches v6s1 through WireGuard" \
+  x v6c "ping -c 2 -i 0.2 -W 1 -I trunk0p.20 10.20.6.1"
+for size in 56 1472; do
+  x v6c "rm -f /tmp/comp93.txt; (timeout 60 tcpdump -nli any 'ip proto 253' > /tmp/comp93.txt 2>/dev/null &); sleep 1"
+  ping_out=$(x v6c "ping -c 30 -i 0.05 -W 2 -s $size -M dont -I trunk0p.20 10.20.6.1 2>&1" || true)
+  sleep 1
+  xq v6c "pkill -x tcpdump; sleep 0.5"
+  seen=$(x v6c "grep -c . /tmp/comp93.txt || true")
+  info "v6c: 30 pings of $size bytes: $(grep -o '[0-9]* received' <<<"$ping_out"); protocol 253: $seen packets"
+  check "VLAN 20: 30 pings of $size bytes from v6c to v6s1 and back, none lost" \
+    grep -q '30 packets transmitted, 30 received' <<<"$ping_out"
+  check "v6c: they went compressed both ways (protocol 253)" test "${seen:-0}" -ge 60
+done
+check "v6s1 and v6c: no packet failed to decode or compress" \
+  test "$(v6_comp v6s1 v6c | cut -d' ' -f4-) $(v6_comp v6c v6s1 | cut -d' ' -f4-)" = "0 0 0 0"

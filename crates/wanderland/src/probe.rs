@@ -268,6 +268,11 @@ pub struct ProbeConfig {
     /// peer: in every request to it ([`wire::lane_flags`]); a peer without
     /// an entry gets none (its tunnel is not encrypted).
     pub lanes: BTreeMap<SiteId, LaneOffer>,
+    /// The peers whose compressed VXLAN packets this box decodes (their
+    /// tunnels are encrypted, the decoder is in place, the compression is
+    /// not turned off here): every reply to them says so
+    /// ([`wire::FLAG_DECODES`]).
+    pub decodes: BTreeSet<SiteId>,
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -532,6 +537,11 @@ pub enum ProbeEvent {
         peer: SiteId,
         key: [u8; wanderlan_core::identity::KEY_LEN],
     },
+    /// Whether a peer decodes the compressed VXLAN packets of the
+    /// encrypted tunnel to it ([`wire::FLAG_DECODES`] in its answers; told
+    /// when it changes, `false` also when its daemon started again, until
+    /// an answer of the new run says it).
+    Decodes { peer: SiteId, decodes: bool },
 }
 
 /// A probe waiting for its reply: from where it was sent to, with that
@@ -1493,7 +1503,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // A request of a peer whose identity is known names it by that
         // (several clients behind one NAT share an address, `keyed`); one of
         // a peer whose identity this site does not know yet by the address.
-        let (peer, announce_self, passive, me) = {
+        let (peer, announce_self, passive, decodes, me) = {
             let cfg = shared.config.borrow();
             let peer = cfg
                 .peer_with(header.sender)
@@ -1503,7 +1513,8 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 .as_ref()
                 .map_or(cfg.announce, |(n, ..)| cfg.announce_of(*n));
             let passive = peer.as_ref().is_some_and(|(n, ..)| cfg.passive.contains(n));
-            (peer, announce, passive, cfg.me.clone())
+            let decodes = peer.as_ref().is_some_and(|(n, ..)| cfg.decodes.contains(n));
+            (peer, announce, passive, decodes, cfg.me.clone())
         };
         let Some((peer, direct, keyed)) = peer else {
             debug!("ignoring probe from {from}, not a peer");
@@ -1535,7 +1546,12 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             }
             continue;
         };
-        let mut flags = 0;
+        // (Only the peer with the key opens the reply that says it.)
+        let mut flags = if decodes && keyed {
+            wire::FLAG_DECODES
+        } else {
+            0
+        };
         // A request carries nothing that tells a copy sent again from
         // elsewhere: of a client, what it says (the test of its tunnel, its
         // ports) counts only from the address where it answered a
@@ -2251,6 +2267,11 @@ async fn probe_peer(
     let mut recheck: Option<Duration> = None;
     // The starts of the peer's daemon seen (see `PeerProbe::starts`).
     let mut starts = peer_starts(&table, name);
+    // Whether the peer decodes the compressed packets of the tunnel to it,
+    // as its last valid answer said (and told as `ProbeEvent::Decodes`);
+    // `None` before the first one, which is told either way (a loop that
+    // starts again does not know what the one before told).
+    let mut decodes: Option<bool> = None;
     let mut every = shared.config.borrow().mtu_interval;
     let mut generation = shared.config.borrow().generation;
     // At a client, towards its uplink: the test of the tunnel, and the own
@@ -2276,6 +2297,16 @@ async fn probe_peer(
             starts = now_starts;
             next_mtu = Some(Instant::now());
             recheck = None;
+            // Nothing compressed to it until its new run says it decodes
+            // (it may run an older version now).
+            if decodes.take() == Some(true) {
+                let _ = events
+                    .send(ProbeEvent::Decodes {
+                        peer: name,
+                        decodes: false,
+                    })
+                    .await;
+            }
         }
         // Another interval counts from the last measurement; measured at
         // once when the measurement starts (no fixed MSS any more).
@@ -2417,6 +2448,20 @@ async fn probe_peer(
             let at = t.direct().then_some(addr);
             if at.is_some() != u.direct {
                 report_direct(&shared, &events, name, at);
+            }
+        }
+        // Every valid answer says whether the peer decodes (a lost one
+        // changes nothing).
+        if let Outcome::Answered(_, reply_flags) = outcome {
+            let now = reply_flags & wire::FLAG_DECODES != 0;
+            if decodes != Some(now) {
+                decodes = Some(now);
+                let _ = events
+                    .send(ProbeEvent::Decodes {
+                        peer: name,
+                        decodes: now,
+                    })
+                    .await;
             }
         }
         let flags = test.as_ref().map_or(0, UplinkTest::flags);
@@ -3210,6 +3255,29 @@ mod tests {
         );
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
         assert_eq!(announced(&table, OTHER), Some(2));
+    }
+
+    /// The answers say that the box decodes the compressed VXLAN packets
+    /// to the peers it says so to, and to no other.
+    #[tokio::test]
+    async fn an_answer_says_whether_the_box_decodes() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let wait = Duration::from_millis(500);
+        let (sa, ..) = service(&a, Some(b.id())).await;
+        for (decodes, to) in [(true, OTHER), (false, THIRD)] {
+            let (sb, ..) = service_with(&b, Some(a.id()), "127.0.0.1:0", |c| {
+                c.decodes.insert(to);
+            })
+            .await
+            .unwrap();
+            let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, wait).await;
+            let Outcome::Answered(_, flags) = out else {
+                panic!("{out:?}")
+            };
+            assert_eq!(flags & wire::FLAG_DECODES != 0, decodes);
+            assert_eq!(flags & !wire::FLAG_DECODES & !wire::FLAG_DIRECT, 0);
+        }
     }
 
     #[tokio::test]

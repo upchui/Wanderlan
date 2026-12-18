@@ -1236,6 +1236,70 @@ pub struct WgPeerStatus {
     /// ([`LanesStatus`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lanes: Option<LanesStatus>,
+    /// The compression of the VXLAN packets between the WireGuard devices
+    /// ([`CompressStatus`]); `None` from a daemon before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress: Option<CompressStatus>,
+}
+
+/// The compression of the VXLAN packets of an encrypted tunnel between the
+/// WireGuard devices ([`crate::sys::compress`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressStatus {
+    /// This box compresses what goes to the peer (all but TCP).
+    #[serde(default)]
+    pub sends: bool,
+    /// The peer says it decodes (its answers to the probes).
+    #[serde(default)]
+    pub peer_decodes: bool,
+    /// This box tells the peer that it decodes (its decoder is in place
+    /// and the compression is not off here; it decodes either way where
+    /// its decoder is in place).
+    #[serde(default)]
+    pub decodes: bool,
+    /// The compression is off on this box (`WANDERLAN_COMPRESS=0`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+    /// Compressed packets that did not decode on the network's WireGuard
+    /// devices (all their tunnels), dropped.
+    #[serde(default)]
+    pub undecodable: u64,
+    /// Packets whose compression failed halfway on those devices, dropped.
+    #[serde(default)]
+    pub failed: u64,
+}
+
+impl CompressStatus {
+    /// One line: "both ways", "this way only (the peer does not decode)",
+    /// with the drops where there are any.
+    pub fn text(&self) -> String {
+        let mut out = match (self.sends, self.decodes) {
+            _ if self.off => "off here (WANDERLAN_COMPRESS=0)".to_string(),
+            (true, true) => "both ways (all but TCP)".to_string(),
+            (true, false) => "to the peer only (this box does not decode yet)".to_string(),
+            (false, true) if self.peer_decodes => {
+                "from the peer only (the peer decodes, nothing compressed here yet)".to_string()
+            }
+            (false, true) => {
+                "from the peer only (it does not decode: an older version, or off there)"
+                    .to_string()
+            }
+            (false, false) => "none (this box does not decode yet)".to_string(),
+        };
+        if self.undecodable > 0 {
+            out.push_str(&format!(
+                "; {} packets did not decode (dropped, all tunnels of the network)",
+                self.undecodable
+            ));
+        }
+        if self.failed > 0 {
+            out.push_str(&format!(
+                "; {} packets failed to compress (dropped, all tunnels of the network)",
+                self.failed
+            ));
+        }
+        out
+    }
 }
 
 impl WgPeerStatus {
@@ -3388,6 +3452,45 @@ pub struct MacEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_compression_reads_as_a_line() {
+        let both = CompressStatus {
+            sends: true,
+            peer_decodes: true,
+            decodes: true,
+            ..Default::default()
+        };
+        assert_eq!(both.text(), "both ways (all but TCP)");
+        let old_peer = CompressStatus {
+            decodes: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            old_peer.text(),
+            "from the peer only (it does not decode: an older version, or off there)"
+        );
+        let off = CompressStatus {
+            decodes: true,
+            off: true,
+            undecodable: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            off.text(),
+            "off here (WANDERLAN_COMPRESS=0); 3 packets did not decode (dropped, all tunnels of the network)"
+        );
+        let waiting = CompressStatus {
+            sends: true,
+            peer_decodes: true,
+            failed: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            waiting.text(),
+            "to the peer only (this box does not decode yet); 1 packets failed to compress (dropped, all tunnels of the network)"
+        );
+    }
 
     #[test]
     fn the_lanes_of_a_tunnel_read_as_a_line_and_one_per_lane() {

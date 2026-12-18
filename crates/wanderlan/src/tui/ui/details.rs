@@ -685,6 +685,15 @@ fn encryption_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'sta
             }
         }
     }
+    // The compression between the WireGuard devices.
+    if let Some(c) = wg.and_then(|w| w.compress.as_ref()) {
+        let style = if c.undecodable + c.failed > 0 {
+            theme::warn()
+        } else {
+            theme::dim()
+        };
+        lines.extend(labelled("Compression", &c.text(), width, style));
+    }
     // Its lane relay: on and ready with its splits, or why not (its
     // subflows per lane are in the table).
     if let Some(relay) = &peer.relay {

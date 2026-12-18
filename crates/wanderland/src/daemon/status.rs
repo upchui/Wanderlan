@@ -286,6 +286,27 @@ impl Controller {
             Some(spec) if !spec.lanes.is_empty() => self.read_lane_devices(spec, &links).await,
             _ => super::lanes::LaneDevices::new(),
         };
+        // What the compression dropped on the network's WireGuard devices
+        // (all their tunnels), where the programs are this daemon's.
+        let compress_drops = wg_spec.map_or((0, 0), |spec| {
+            let mut drops = (0, 0);
+            let devices = std::iter::once(&spec.name).chain(spec.lanes.iter().map(|l| &l.name));
+            for link in devices.filter_map(|name| links.iter().find(|l| l.name == *name)) {
+                for direction in [Direction::Ingress, Direction::Egress] {
+                    if view
+                        .hook(link.index, direction)
+                        .is_some_and(|state| state.own)
+                    {
+                        let n = |what| view.counts.get(&(link.index, what)).copied().unwrap_or(0);
+                        match direction {
+                            Direction::Ingress => drops.0 += n(hook::Count::Undecodable),
+                            Direction::Egress => drops.1 += n(hook::Count::CompressFailed),
+                        }
+                    }
+                }
+            }
+            drops
+        });
         // Why the programs of a tunnel measure nothing, read once.
         let unmeasured = wanderlan_core::sys::pacer::missing();
         let peers = tunnels
@@ -375,7 +396,10 @@ impl Controller {
                     .wg_ready_now(probe, port_state, in_sync)
                     .then(|| self.wg_ready.get(&id).copied().unwrap_or_else(Instant::now));
                 let wireguard = wg_spec.zip(wg_device.as_ref()).and_then(|(spec, device)| {
-                    self.wg_peer_status(id, spec, device, ready, probe, &lane_devices)
+                    let mut wg =
+                        self.wg_peer_status(id, spec, device, ready, probe, &lane_devices)?;
+                    wg.compress = Some(self.compress_status(id, spec, compress_drops));
+                    Some(wg)
                 });
                 let pacer = desired
                     .tunnels
@@ -760,7 +784,29 @@ impl Controller {
             port: peer.set.endpoint.map_or(spec.listen_port, |e| e.port()),
             none_there: probe.is_some_and(|p| p.no_wireguard),
             lanes: self.lanes_status(id, spec, lanes),
+            compress: None,
         })
+    }
+
+    /// The compression of the tunnel to `id` in the network's WireGuard
+    /// device (`spec`), with what it dropped there (`drops`: undecodable,
+    /// failed; all tunnels of the device).
+    fn compress_status(
+        &self,
+        id: SiteId,
+        spec: &desired::WgSpec,
+        drops: (u64, u64),
+    ) -> api::CompressStatus {
+        let off = self.runtime.compress_off;
+        let peer_decodes = self.runtime.decoders.contains(&id);
+        api::CompressStatus {
+            sends: peer_decodes && !off && !spec.compress.is_empty(),
+            peer_decodes,
+            decodes: self.decodes && !off,
+            off,
+            undecodable: drops.0,
+            failed: drops.1,
+        }
     }
 
     /// The WireGuard of the encrypted tunnels, every

@@ -10,6 +10,7 @@ pub mod breakout;
 pub mod breakout_hook;
 pub mod caps;
 pub mod clsact;
+pub mod compress;
 pub mod dhcp;
 pub mod ecn;
 pub mod fake;
