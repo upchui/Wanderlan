@@ -160,7 +160,7 @@ fn a_key_of_the_fdb_mirror_reads_back() {
 /// The tests that need a real kernel (see the tests of
 /// [`crate::sys::frag`]).
 mod in_kernel {
-    use std::net::SocketAddrV4;
+    use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
     use std::time::{Duration, Instant};
 
@@ -206,14 +206,22 @@ mod in_kernel {
         (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (6, 12)
     }
 
-    /// A TCP segment of IPv4 in a tagged frame.
+    /// The device and the server of IPv6 (as [`DEV`] and [`SRV`]), those of
+    /// the server's side of a split, a device's link-local address.
+    const DEV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 1);
+    const SRV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 2);
+    const DEV6_2: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 3);
+    const SRV6_2: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 4);
+    const DEV6_LL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+
+    /// A TCP segment of IPv4 or IPv6 in a tagged frame.
     #[derive(Debug, Clone)]
     struct Seg {
         vid: u16,
         dst_mac: [u8; 6],
         src_mac: [u8; 6],
-        from: SocketAddrV4,
-        to: SocketAddrV4,
+        from: SocketAddr,
+        to: SocketAddr,
         flags: u8,
         seq: u32,
         ack: u32,
@@ -273,7 +281,81 @@ mod in_kernel {
         f
     }
 
+    /// The tagged frame of an IPv6 packet with the TCP segment `l4`, its
+    /// next header `next` (`ext` the extension headers before the TCP
+    /// header, the first of them of type `next`), checksum right.
+    fn ip6_frame(
+        vid: u16,
+        (dst_mac, src_mac): ([u8; 6], [u8; 6]),
+        (from, to): (Ipv6Addr, Ipv6Addr),
+        (next, hops): (u8, u8),
+        ext: &[u8],
+        l4: &[u8],
+    ) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&dst_mac);
+        f.extend_from_slice(&src_mac);
+        f.extend_from_slice(&[0x81, 0]);
+        f.extend_from_slice(&vid.to_be_bytes());
+        f.extend_from_slice(&[0x86, 0xdd]);
+        f.extend_from_slice(&[0x60, 0, 0, 0]);
+        f.extend_from_slice(&u16::try_from(ext.len() + l4.len()).unwrap().to_be_bytes());
+        f.extend_from_slice(&[next, hops]);
+        f.extend_from_slice(&from.octets());
+        f.extend_from_slice(&to.octets());
+        f.extend_from_slice(ext);
+        let mut l4 = l4.to_vec();
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&from.octets());
+        pseudo.extend_from_slice(&to.octets());
+        pseudo.extend_from_slice(&u32::try_from(l4.len()).unwrap().to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 6]);
+        let c = fold(sum(&l4, sum(&pseudo, 0)));
+        l4[16..18].copy_from_slice(&c);
+        f.extend_from_slice(&l4);
+        f
+    }
+
+    /// The frame of a segment of IPv6 behind a hop-by-hop header (8 bytes
+    /// of padding).
+    fn frame_hop_by_hop(s: &Seg) -> Vec<u8> {
+        let (SocketAddr::V6(from), SocketAddr::V6(to)) = (s.from, s.to) else {
+            panic!("a segment of IPv6");
+        };
+        ip6_frame(
+            s.vid,
+            (s.dst_mac, s.src_mac),
+            (*from.ip(), *to.ip()),
+            (0, s.ttl),
+            &[6, 0, 1, 4, 0, 0, 0, 0],
+            &tcp_bytes(s),
+        )
+    }
+
     fn frame(s: &Seg) -> Vec<u8> {
+        let t = tcp_bytes(s);
+        match (s.from, s.to) {
+            (SocketAddr::V4(from), SocketAddr::V4(to)) => ip_frame(
+                s.vid,
+                (s.dst_mac, s.src_mac),
+                (*from.ip(), *to.ip()),
+                (6, s.ttl),
+                &t,
+            ),
+            (SocketAddr::V6(from), SocketAddr::V6(to)) => ip6_frame(
+                s.vid,
+                (s.dst_mac, s.src_mac),
+                (*from.ip(), *to.ip()),
+                (6, s.ttl),
+                &[],
+                &t,
+            ),
+            _ => panic!("two families"),
+        }
+    }
+
+    /// The TCP header and data of a segment (its checksum 0).
+    fn tcp_bytes(s: &Seg) -> Vec<u8> {
         let mut t = Vec::new();
         t.extend_from_slice(&s.from.port().to_be_bytes());
         t.extend_from_slice(&s.to.port().to_be_bytes());
@@ -285,13 +367,7 @@ mod in_kernel {
         t.extend_from_slice(&[0, 0, 0, 0]);
         t.extend_from_slice(&s.opts);
         t.extend_from_slice(&s.data);
-        ip_frame(
-            s.vid,
-            (s.dst_mac, s.src_mac),
-            (*s.from.ip(), *s.to.ip()),
-            (6, s.ttl),
-            &t,
-        )
+        t
     }
 
     fn udp_frame(vid: u16, from: SocketAddrV4, to: SocketAddrV4) -> Vec<u8> {
@@ -304,17 +380,40 @@ mod in_kernel {
         ip_frame(vid, (S_MAC, D_MAC), (*from.ip(), *to.ip()), (17, 64), &u)
     }
 
-    /// The segment of a tagged frame of TCP over IPv4, the MSS it offers.
+    /// The segment of a tagged frame of TCP over IPv4 or IPv6 (no
+    /// extension headers), the MSS it offers.
     fn parse(f: &[u8]) -> Option<(Seg, Option<u16>)> {
         let be = |at: usize| u16::from_be_bytes([f[at], f[at + 1]]);
         let be32 = |at: usize| u32::from_be_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]]);
-        if f.len() < 58 || be(12) != 0x8100 || be(16) != 0x0800 || f[18] != 0x45 || f[27] != 6 {
+        if f.len() < 58 || be(12) != 0x8100 {
             return None;
         }
         let ip = |at: usize| Ipv4Addr::new(f[at], f[at + 1], f[at + 2], f[at + 3]);
-        let t = 38;
+        let ip6 = |at: usize| {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&f[at..at + 16]);
+            Ipv6Addr::from(a)
+        };
+        // Where the TCP header is, the end of the packet, the addresses,
+        // the TTL or hop limit.
+        let (t, total, from, to, ttl) = match be(16) {
+            0x0800 if f[18] == 0x45 && f[27] == 6 => (
+                38,
+                18 + usize::from(be(20)),
+                SocketAddr::V4(SocketAddrV4::new(ip(30), be(38))),
+                SocketAddr::V4(SocketAddrV4::new(ip(34), be(40))),
+                f[26],
+            ),
+            0x86dd if f.len() >= 78 && f[18] >> 4 == 6 && f[24] == 6 => (
+                58,
+                58 + usize::from(be(22)),
+                SocketAddr::V6(SocketAddrV6::new(ip6(26), be(58), 0, 0)),
+                SocketAddr::V6(SocketAddrV6::new(ip6(42), be(60), 0, 0)),
+                f[25],
+            ),
+            _ => return None,
+        };
         let doff = usize::from(f[t + 12] >> 4) * 4;
-        let total = usize::from(be(20));
         let opts = f[t + 20..t + doff].to_vec();
         let mut mss = None;
         let mut i = 0;
@@ -339,14 +438,14 @@ mod in_kernel {
                 vid: be(14) & 0x0fff,
                 dst_mac,
                 src_mac,
-                from: SocketAddrV4::new(ip(30), be(t)),
-                to: SocketAddrV4::new(ip(34), be(t + 2)),
+                from,
+                to,
                 flags: f[t + 13],
                 seq: be32(t + 4),
                 ack: be32(t + 8),
-                ttl: f[26],
+                ttl,
                 opts,
-                data: f[t + doff..(18 + total).min(f.len())].to_vec(),
+                data: f[t + doff..total.min(f.len())].to_vec(),
             },
             mss,
         ))
@@ -454,7 +553,7 @@ mod in_kernel {
     }
 
     /// The segments among `frames` from `from` to `to`.
-    fn segs(frames: &[Vec<u8>], from: SocketAddrV4, to: SocketAddrV4) -> Vec<(Seg, Option<u16>)> {
+    fn segs(frames: &[Vec<u8>], from: SocketAddr, to: SocketAddr) -> Vec<(Seg, Option<u16>)> {
         frames
             .iter()
             .filter_map(|f| parse(f))
@@ -493,24 +592,36 @@ mod in_kernel {
         (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    /// The local or the remote address of a TCP socket.
+    /// The local or the remote address of a TCP socket (of IPv6 without
+    /// flow label and scope).
     #[allow(unsafe_code)]
-    fn address(fd: &OwnedFd, peer: bool) -> SocketAddrV4 {
+    fn address(fd: &OwnedFd, peer: bool) -> SocketAddr {
         // SAFETY: plain old data; the address lives for the call, with its
-        // size.
+        // size; read as the family it says it is.
         unsafe {
-            let mut a: libc::sockaddr_in = std::mem::zeroed();
-            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let mut a: libc::sockaddr_storage = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             let rc = if peer {
                 libc::getpeername(fd.as_raw_fd(), (&raw mut a).cast(), &raw mut len)
             } else {
                 libc::getsockname(fd.as_raw_fd(), (&raw mut a).cast(), &raw mut len)
             };
             assert_eq!(rc, 0, "the address of a socket");
-            SocketAddrV4::new(
-                Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()),
-                u16::from_be(a.sin_port),
-            )
+            if i32::from(a.ss_family) == libc::AF_INET6 {
+                let a = (&raw const a).cast::<libc::sockaddr_in6>().read();
+                SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(a.sin6_addr.s6_addr),
+                    u16::from_be(a.sin6_port),
+                    0,
+                    0,
+                ))
+            } else {
+                let a = (&raw const a).cast::<libc::sockaddr_in>().read();
+                SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()),
+                    u16::from_be(a.sin_port),
+                ))
+            }
         }
     }
 
@@ -533,21 +644,36 @@ mod in_kernel {
     /// Connects the non-blocking socket `fd` to `to` (it goes on in the
     /// background).
     #[allow(unsafe_code)]
-    fn connect_start(fd: &OwnedFd, to: SocketAddrV4) {
-        let a = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: to.port().to_be(),
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes(to.ip().octets()),
-            },
-            sin_zero: [0; 8],
+    fn connect_start(fd: &OwnedFd, to: SocketAddr) {
+        // SAFETY: plain old data.
+        let mut a: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        let len = match to {
+            SocketAddr::V4(to) => {
+                let v4 = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: to.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(to.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                // SAFETY: the smaller address into the larger.
+                unsafe { (&raw mut a).cast::<libc::sockaddr_in>().write(v4) };
+                std::mem::size_of::<libc::sockaddr_in>()
+            }
+            SocketAddr::V6(to) => {
+                a.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                a.sin6_port = to.port().to_be();
+                a.sin6_addr.s6_addr = to.ip().octets();
+                std::mem::size_of::<libc::sockaddr_in6>()
+            }
         };
         // SAFETY: the address lives for the call, with its size.
         let rc = unsafe {
             libc::connect(
                 fd.as_raw_fd(),
                 (&raw const a).cast(),
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                libc::socklen_t::try_from(len).unwrap(),
             )
         };
         let e = std::io::Error::last_os_error();
@@ -600,6 +726,122 @@ mod in_kernel {
         after[c as usize] - before[c as usize]
     }
 
+    /// What the tests of a device's connection run on (see
+    /// [`a_device_s_connection_ends_in_the_relay_and_the_rest_passes`]).
+    struct Bench {
+        br: u32,
+        t0: u32,
+        t1: u32,
+        x0: u32,
+        x1: u32,
+        v: relay_net::Veth,
+        maps: Arc<RelayMaps>,
+    }
+
+    /// The bridge, its trunk port and its tunnel's port with B1 and B2,
+    /// the relay's veth of VLAN 20 in the namespace (its rules and routes,
+    /// of IPv6 too where the namespace has it), the peer ready (of IPv4),
+    /// the server's MAC behind the tunnel.
+    async fn bench(net: &Netlink, inner: &Netlink, ns: &RelayNs) -> Bench {
+        for name in ["wlrt0", "wlrx0", "wlrbr", "wlr0"] {
+            if let Some(i) = index(net, name).await {
+                let _ = net.delete_link(i).await;
+            }
+        }
+        net.create_veth("wlrt0", "wlrt1", [2, 0, 0, 0, 0x0e, 0x10])
+            .await
+            .unwrap();
+        net.create_veth("wlrx0", "wlrx1", [2, 0, 0, 0, 0x0e, 0x11])
+            .await
+            .unwrap();
+        let options = BridgeOptions {
+            vlan_filtering: true,
+            stp: false,
+            default_pvid: 0,
+            nf_call: false,
+            vlan_stats: false,
+        };
+        net.create_bridge("wlrbr", &options).await.unwrap();
+        let br = index(net, "wlrbr").await.unwrap();
+        let [t0, t1, x0, x1] = [
+            index(net, "wlrt0").await.unwrap(),
+            index(net, "wlrt1").await.unwrap(),
+            index(net, "wlrx0").await.unwrap(),
+            index(net, "wlrx1").await.unwrap(),
+        ];
+        for port in [t0, x0] {
+            let update = LinkUpdate {
+                master: Some(Some(br)),
+                ..LinkUpdate::default()
+            };
+            net.update_link(port, &update).await.unwrap();
+            net.add_vlans(
+                port,
+                false,
+                &[(VID, VlanFlags::TAGGED), (VID_OTHER, VlanFlags::TAGGED)],
+            )
+            .await
+            .unwrap();
+        }
+        for link in [t0, t1, x0, x1, br] {
+            up(net, link).await;
+        }
+
+        // B1 and B2 on the tunnel's port, as the daemon puts them there.
+        net.add_clsact(x0).await.unwrap();
+        let out = HookSpec {
+            relay: Some(RelayHook::Divert(RelayDivert {
+                net: br,
+                peer: PEER,
+                trunks: vec![t0],
+                ports: None,
+            })),
+            flow_hash: true,
+            ..HookSpec::new(Direction::Egress)
+        };
+        net.set_hook(x0, &out).await.unwrap();
+        let into = HookSpec {
+            relay: Some(RelayHook::Skip),
+            mss: Some(Mss { v4: 1200, v6: 1180 }),
+            ..HookSpec::new(Direction::Ingress)
+        };
+        net.set_hook(x0, &into).await.unwrap();
+
+        // The relay's side.
+        let maps = kernel_maps().unwrap();
+        relay_net::prepare(inner, ns.ipv6()).await.unwrap();
+        let v = relay_net::add_veth(net, inner, ns, 0, 1500).await.unwrap();
+        maps.set_veth(
+            VethKey { net: br, vlan: VID },
+            VethValue {
+                wlr: v.wlr,
+                rv_mac: v.rv_mac,
+            },
+        )
+        .unwrap();
+        maps.set_ready(PEER, now_ns() + 600_000_000_000).unwrap();
+        // The server's MAC behind the tunnel (the daemon's mirror of
+        // the FDB).
+        maps.set_fdb(
+            FdbKey {
+                net: br,
+                vlan: VID,
+                mac: S_MAC,
+            },
+            x0,
+        )
+        .unwrap();
+        Bench {
+            br,
+            t0,
+            t1,
+            x0,
+            x1,
+            v,
+            maps,
+        }
+    }
+
     /// B3 and B4 pass the verifier of the running kernel in both variants
     /// (the direct one with `CAP_PERFMON` where it needs it), with only
     /// the capabilities of the service.
@@ -621,6 +863,7 @@ mod in_kernel {
                     &mut insns,
                     &[
                         (MAP_RL_INJ, maps.fds().inj.as_raw_fd()),
+                        (MAP_RL_INJ6, maps.fds().inj6.as_raw_fd()),
                         (MAP_RL_CNT, maps.fds().cnt.as_raw_fd()),
                     ],
                 );
@@ -670,96 +913,15 @@ mod in_kernel {
         restricted_async(|| async move {
             let net = Netlink::connect().unwrap();
             let inner = ns.netlink(tokio::runtime::Handle::current()).unwrap();
-            for name in ["wlrt0", "wlrx0", "wlrbr", "wlr0"] {
-                if let Some(i) = index(&net, name).await {
-                    let _ = net.delete_link(i).await;
-                }
-            }
-            net.create_veth("wlrt0", "wlrt1", [2, 0, 0, 0, 0x0e, 0x10])
-                .await
-                .unwrap();
-            net.create_veth("wlrx0", "wlrx1", [2, 0, 0, 0, 0x0e, 0x11])
-                .await
-                .unwrap();
-            let options = BridgeOptions {
-                vlan_filtering: true,
-                stp: false,
-                default_pvid: 0,
-                nf_call: false,
-                vlan_stats: false,
-            };
-            net.create_bridge("wlrbr", &options).await.unwrap();
-            let br = index(&net, "wlrbr").await.unwrap();
-            let [t0, t1, x0, x1] = [
-                index(&net, "wlrt0").await.unwrap(),
-                index(&net, "wlrt1").await.unwrap(),
-                index(&net, "wlrx0").await.unwrap(),
-                index(&net, "wlrx1").await.unwrap(),
-            ];
-            for port in [t0, x0] {
-                let update = LinkUpdate {
-                    master: Some(Some(br)),
-                    ..LinkUpdate::default()
-                };
-                net.update_link(port, &update).await.unwrap();
-                net.add_vlans(
-                    port,
-                    false,
-                    &[(VID, VlanFlags::TAGGED), (VID_OTHER, VlanFlags::TAGGED)],
-                )
-                .await
-                .unwrap();
-            }
-            for link in [t0, t1, x0, x1, br] {
-                up(&net, link).await;
-            }
-
-            // B1 and B2 on the tunnel's port, as the daemon puts them there.
-            net.add_clsact(x0).await.unwrap();
-            let out = HookSpec {
-                relay: Some(RelayHook::Divert(RelayDivert {
-                    net: br,
-                    peer: PEER,
-                    trunks: vec![t0],
-                    ports: None,
-                })),
-                flow_hash: true,
-                ..HookSpec::new(Direction::Egress)
-            };
-            net.set_hook(x0, &out).await.unwrap();
-            let into = HookSpec {
-                relay: Some(RelayHook::Skip),
-                mss: Some(Mss { v4: 1200, v6: 1180 }),
-                ..HookSpec::new(Direction::Ingress)
-            };
-            net.set_hook(x0, &into).await.unwrap();
-
-            // The relay's side.
-            let maps = kernel_maps().unwrap();
-            relay_net::prepare(&inner).await.unwrap();
-            let v = relay_net::add_veth(&net, &inner, ns, 0, 1500)
-                .await
-                .unwrap();
-            maps.set_veth(
-                VethKey { net: br, vlan: VID },
-                VethValue {
-                    wlr: v.wlr,
-                    rv_mac: v.rv_mac,
-                },
-            )
-            .unwrap();
-            maps.set_ready(PEER, now_ns() + 600_000_000_000).unwrap();
-            // The server's MAC behind the tunnel (the daemon's mirror of
-            // the FDB).
-            maps.set_fdb(
-                FdbKey {
-                    net: br,
-                    vlan: VID,
-                    mac: S_MAC,
-                },
+            let Bench {
+                br,
+                t0,
+                t1,
                 x0,
-            )
-            .unwrap();
+                x1,
+                v,
+                maps,
+            } = bench(&net, &inner, ns).await;
             let inject = load_inject(&maps).unwrap();
             let assign = load_assign(&maps, LISTEN_PORT).unwrap();
             let _b3 = relay_net::attach_inject(v.wlr, inject.as_fd()).unwrap();
@@ -769,9 +931,9 @@ mod in_kernel {
 
             let dev = socket(t1);
             let tun = socket(x1);
-            let at = |ip: Ipv4Addr, port: u16| SocketAddrV4::new(ip, port);
+            let at = |ip: Ipv4Addr, port: u16| SocketAddr::V4(SocketAddrV4::new(ip, port));
             // UDP goes into the tunnel as it was (and the bridge forwards).
-            let udp = udp_frame(VID, at(DEV, 5353), at(SRV, 9));
+            let udp = udp_frame(VID, SocketAddrV4::new(DEV, 5353), SocketAddrV4::new(SRV, 9));
             let mut through = false;
             for _ in 0..20 {
                 send(&dev, &udp);
@@ -1054,6 +1216,320 @@ mod in_kernel {
             assert_eq!(delta(&before, &now, Counter::AssignMiss), 0, "{now:?}");
 
             drop((conn, onward, listener));
+            relay_net::remove_veth(&net, v.wlr, Some(&inner), 0).await;
+            for link in [br, t0, x0] {
+                net.delete_link(link).await.unwrap();
+            }
+        });
+    }
+
+    /// The same for a device's connection of IPv6 (unique local addresses):
+    /// its SYN through the trunk port ends in the listener of IPv6 (the
+    /// SYN-ACK back to the device in its VLAN from the server's MAC), the
+    /// entries of IPv6 name the veth and the tunnel, the SYN again gets a
+    /// SYN-ACK again, the data of both ways goes between device and relay
+    /// only. A SYN with a hop limit below 32, one from a link-local
+    /// address, one behind a hop-by-hop header and one while the peer is
+    /// ready for IPv4 only go into the tunnel as they were. The server's
+    /// side: an onward socket of IPv6 as the device connects through the
+    /// trunk port.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_SYS_ADMIN"]
+    fn a_device_s_connection_of_ipv6_ends_in_the_relay_and_the_rest_passes() {
+        if !relay_kernel() {
+            eprintln!("the relay needs 6.12 or later: the test skipped");
+            return;
+        }
+        let ns = RelayNs::spawn().expect("the relay's namespace (CAP_SYS_ADMIN)");
+        assert!(ns.ipv6(), "IPv6 in the relay's namespace: {:?}", ns.notes());
+        let ns = &ns;
+        restricted_async(|| async move {
+            let net = Netlink::connect().unwrap();
+            let inner = ns.netlink(tokio::runtime::Handle::current()).unwrap();
+            let Bench {
+                br,
+                t0,
+                t1,
+                x0,
+                x1,
+                v,
+                maps,
+            } = bench(&net, &inner, ns).await;
+            maps.set_ready6(PEER, now_ns() + 600_000_000_000).unwrap();
+            let inject = load_inject(&maps).unwrap();
+            let assign = load_assign(&maps, LISTEN_PORT).unwrap();
+            let _b3 = relay_net::attach_inject(v.wlr, inject.as_fd()).unwrap();
+            let _b4 = relay_net::attach_assign(ns, v.rv, &assign).unwrap();
+            let listener = relay_net::listen6(ns, 0).unwrap();
+            let before = counters(&maps);
+
+            let dev = socket(t1);
+            let tun = socket(x1);
+            let at = |ip: Ipv6Addr, port: u16| SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0));
+            // A device's SYN: the relay's SYN-ACK, nothing into the tunnel.
+            let (d, s) = (at(DEV6, 41000), at(SRV6, 8080));
+            let syn = Seg {
+                vid: VID,
+                dst_mac: S_MAC,
+                src_mac: D_MAC,
+                from: d,
+                to: s,
+                flags: SYN_F,
+                seq: 1000,
+                ack: 0,
+                ttl: 64,
+                opts: SYN_OPTS.to_vec(),
+                data: Vec::new(),
+            };
+            let mut synacks = Vec::new();
+            // (The first SYNs may meet the bridge before it knows the
+            // device.)
+            for _ in 0..3 {
+                send(&dev, &frame(&syn));
+                synacks = segs(&received(&dev), s, d);
+                if !synacks.is_empty() {
+                    break;
+                }
+            }
+            assert!(!synacks.is_empty(), "a SYN-ACK: {:?}", counters(&maps));
+            let (synack, mss) = &synacks[0];
+            assert_eq!(synack.flags, SYN_F | ACK_F);
+            assert_eq!(synack.ack, 1001);
+            assert_eq!(synack.vid, VID, "the device's VLAN");
+            assert_eq!(
+                (synack.dst_mac, synack.src_mac),
+                (D_MAC, S_MAC),
+                "to the device from the server's MAC"
+            );
+            assert_eq!(*mss, Some(1440), "the listener's MSS of IPv6, not clamped");
+            let in_tunnel = received(&tun);
+            assert!(
+                segs(&in_tunnel, d, s).is_empty(),
+                "the SYN is not in the tunnel"
+            );
+            let now = counters(&maps);
+            assert_eq!(delta(&before, &now, Counter::Split6), 1, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::Split), 0, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::AssignOk), 1, "{now:?}");
+            let flow = Flow6 {
+                saddr: DEV6,
+                daddr: SRV6,
+                sport: 41000,
+                dport: 8080,
+            };
+            assert!(
+                maps.div6_of(&DivKey6 {
+                    net: br,
+                    vlan: VID,
+                    flow
+                })
+                .unwrap()
+                .is_some_and(|e| e.wlr == v.wlr && e.vx == x0 && e.rv_mac == v.rv_mac)
+            );
+            let reply = maps
+                .inj6_of(&InjKey6 {
+                    wlr: v.wlr,
+                    flow: flow.reversed(),
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (reply.peer, reply.vlan, reply.dst, reply.src, reply.vx),
+                (PEER, VID, D_MAC, S_MAC, x0)
+            );
+
+            // The SYN again: the SYN-ACK again, no second split.
+            send(&dev, &frame(&syn));
+            let again = segs(&received(&dev), s, d);
+            assert!(
+                again
+                    .iter()
+                    .any(|(a, _)| a.flags == SYN_F | ACK_F && a.seq == synack.seq),
+                "a SYN-ACK for the SYN again: {again:?}"
+            );
+            let now = counters(&maps);
+            assert_eq!(delta(&before, &now, Counter::Split6), 1, "{now:?}");
+
+            // The ACK: the connection.
+            let ack = Seg {
+                flags: ACK_F,
+                seq: 1001,
+                ack: synack.seq.wrapping_add(1),
+                opts: Vec::new(),
+                ..syn.clone()
+            };
+            send(&dev, &frame(&ack));
+            let conn = accept(&listener).expect("the relay accepts the device's connection");
+            assert_eq!(address(&conn, false), s, "as the server");
+            assert_eq!(address(&conn, true), d, "from the device");
+
+            // Data both ways, none of it in the tunnel.
+            let data = Seg {
+                flags: ACK_F | PSH_F,
+                data: b"hello".to_vec(),
+                ..ack.clone()
+            };
+            send(&dev, &frame(&data));
+            assert_eq!(read_some(&conn), b"hello");
+            write_all(&conn, b"world");
+            let mut got = Vec::new();
+            let start = Instant::now();
+            while got.is_empty() && start.elapsed() < Duration::from_secs(3) {
+                got = segs(&received(&dev), s, d)
+                    .into_iter()
+                    .filter(|(a, _)| !a.data.is_empty())
+                    .collect();
+            }
+            assert_eq!(got.len(), 1, "the relay's data to the device: {got:?}");
+            assert_eq!(got[0].0.data, b"world");
+            assert_eq!(
+                (got[0].0.vid, got[0].0.dst_mac, got[0].0.src_mac),
+                (VID, D_MAC, S_MAC)
+            );
+            let in_tunnel = received(&tun);
+            assert!(
+                segs(&in_tunnel, d, s).is_empty() && segs(&in_tunnel, s, d).is_empty(),
+                "nothing of the connection in the tunnel"
+            );
+
+            // The rest passes into the tunnel as it was.
+            let other = |sport: u16, f: &dyn Fn(&mut Seg)| {
+                let mut seg = Seg {
+                    from: at(DEV6, sport),
+                    ..syn.clone()
+                };
+                f(&mut seg);
+                seg
+            };
+            let before_rest = counters(&maps);
+            let rest = [
+                (
+                    "a hop limit below 32",
+                    frame(&other(41001, &|s| s.ttl = 16)),
+                ),
+                (
+                    "a link-local device",
+                    frame(&other(41002, &|s| s.from = at(DEV6_LL, 41002))),
+                ),
+                (
+                    "a hop-by-hop header",
+                    frame_hop_by_hop(&other(41003, &|_| {})),
+                ),
+                (
+                    "a Fast Open cookie",
+                    frame(&other(41004, &|s| s.opts = TFO_OPTS.to_vec())),
+                ),
+            ];
+            for (what, f) in &rest {
+                send(&dev, f);
+                assert!(
+                    received(&tun).contains(f),
+                    "{what}: into the tunnel as it was"
+                );
+            }
+            maps.clear_ready6(PEER).unwrap();
+            let unready = frame(&other(41005, &|_| {}));
+            send(&dev, &unready);
+            assert!(
+                received(&tun).contains(&unready),
+                "a SYN while the peer takes no IPv6: into the tunnel as it was"
+            );
+            maps.set_ready6(PEER, now_ns() + 600_000_000_000).unwrap();
+            let now = counters(&maps);
+            assert_eq!(delta(&before_rest, &now, Counter::NotReady6), 1, "{now:?}");
+            assert_eq!(delta(&before_rest, &now, Counter::NotReady), 0, "{now:?}");
+            assert_eq!(delta(&before_rest, &now, Counter::Split6), 0, "{now:?}");
+
+            // The server's side: the daemon's entries, the onward socket.
+            let (d2, s2) = (at(DEV6_2, 41100), at(SRV6_2, 8080));
+            let t = now_ns();
+            let flow2 = Flow6 {
+                saddr: SRV6_2,
+                daddr: DEV6_2,
+                sport: 8080,
+                dport: 41100,
+            };
+            maps.add_flow_keys(
+                &FlowKeys::V6(
+                    DivKey6 {
+                        net: br,
+                        vlan: VID,
+                        flow: flow2,
+                    },
+                    InjKey6 {
+                        wlr: v.wlr,
+                        flow: flow2.reversed(),
+                    },
+                ),
+                &DivValue {
+                    wlr: v.wlr,
+                    rv_mac: v.rv_mac,
+                    vx: x0,
+                    t,
+                },
+                &InjValue {
+                    peer: PEER,
+                    vlan: VID,
+                    dst: S2_MAC,
+                    src: D2_MAC,
+                    vx: x0,
+                    t,
+                },
+            )
+            .unwrap();
+            let onward = relay_net::onward_socket(ns, 0, d2).unwrap();
+            connect_start(&onward, s2);
+            let out = segs(&received(&dev), d2, s2);
+            assert_eq!(out.len(), 1, "the onward SYN at the server: {out:?}");
+            let (osyn, _) = &out[0];
+            assert_eq!(osyn.flags, SYN_F);
+            assert_eq!(
+                (osyn.vid, osyn.dst_mac, osyn.src_mac),
+                (VID, S2_MAC, D2_MAC),
+                "in the VLAN, to the server, as the device"
+            );
+            let synack2 = Seg {
+                vid: VID,
+                dst_mac: D2_MAC,
+                src_mac: S2_MAC,
+                from: s2,
+                to: d2,
+                flags: SYN_F | ACK_F,
+                seq: 5000,
+                ack: osyn.seq.wrapping_add(1),
+                ttl: 64,
+                opts: vec![2, 4, 5, 0xa0],
+                data: Vec::new(),
+            };
+            send(&dev, &frame(&synack2));
+            assert!(wait(&onward, libc::POLLOUT), "the onward socket connects");
+            assert_eq!(so_error(&onward), 0, "the onward socket connects");
+            let acks = segs(&received(&dev), d2, s2);
+            assert!(
+                acks.iter()
+                    .any(|(a, _)| a.flags & ACK_F != 0 && a.ack == 5001),
+                "its ACK at the server: {acks:?}"
+            );
+            assert!(
+                segs(&received(&tun), s2, d2).is_empty(),
+                "the server's SYN-ACK is not in the tunnel"
+            );
+
+            let now = counters(&maps);
+            eprintln!(
+                "counters: {}",
+                Counter::ALL
+                    .iter()
+                    .map(|c| format!("{} {}", c.name(), delta(&before, &now, *c)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            assert_eq!(delta(&before, &now, Counter::InjMiss), 0, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::OtherVx), 0, "{now:?}");
+            assert_eq!(delta(&before, &now, Counter::AssignMiss), 0, "{now:?}");
+
+            drop((conn, onward, listener));
+            maps.clear_ready6(PEER).unwrap();
             relay_net::remove_veth(&net, v.wlr, Some(&inner), 0).await;
             for link in [br, t0, x0] {
                 net.delete_link(link).await.unwrap();

@@ -18,6 +18,14 @@
 # status of both boxes shows the relay on and ready, the splits and their
 # bytes, and subflows on every lane that carried bytes. The other way
 # (site2's client to natc1's, site2 splits) the same, also with iperf3. A
+# The devices' IPv6 (unique local addresses on VLAN 20, both boxes take
+# it): their connections are split as those of IPv4, both ways, 16 MiB
+# each way byte-exact; between link-local addresses they are not; with
+# the relay's IPv6 off at site2 (WANDERLAN_LANE_RELAY_IPV6=0, as a box of
+# 1.3.28 there) natc1 says so and IPv6 passes unsplit both ways, IPv4 is
+# still split; a restart of either box while a transfer of IPv6 runs
+# resets it, and the next one is split again. At a path of 1492 and
+# where the relay is off, IPv6 passes too. A
 # lane that goes down at natc1: its table leads over another lane at once,
 # a transfer passes, and back once it is up. At a path of 1492, full
 # frames split in two pass compressed. A restart leaves nothing
@@ -184,6 +192,20 @@ if ! x site2 'v=$(uname -r); maj=${v%%.*}; min=${v#*.}; min=${min%%[!0-9]*}
 fi
 limits_natc1=$(x natc1 "ip mptcp limits show")
 limits_site2=$(x site2 "ip mptcp limits show")
+# The kernel's detection of MPTCP blackholes is off on both boxes, as the
+# relay makes it where the unit runs it (tests/systemd checks that): here
+# /proc/sys is read-only for the daemon, so the test writes it through a
+# proc of its own. Else the leg SYNs that a restart of the peer leaves
+# unanswered turn MPTCP off for an hour, and the legs ride one lane.
+# blackhole96 <box> <seconds>
+blackhole96() {
+  xp "$1" "d=\$(mktemp -d) && mount -t proc proc \$d && echo $2 > \$d/sys/net/mptcp/blackhole_timeout; s=\$?; umount \$d; rmdir \$d; exit \$s"
+}
+blackhole_natc1=$(x natc1 "cat /proc/sys/net/mptcp/blackhole_timeout")
+blackhole_site2=$(x site2 "cat /proc/sys/net/mptcp/blackhole_timeout")
+for s in natc1 site2; do
+  check "$s: the kernel's detection of MPTCP blackholes is off" blackhole96 "$s" 0
+done
 # (Each split goes to the log at debug.)
 # (The table of the compression waits 5 s after a start, not 150.)
 relay_env="WANDERLAN_LANE_RELAY_POOL=1 WANDERLAN_COMPRESS_TABLE_HOLD=5 RUST_LOG=info,wanderland::relay=debug,wanderland::daemon=debug"
@@ -520,6 +542,169 @@ check "site2: the 16 MiB went to natc1 through its splits" \
 check "natc1: and the 16 MiB back to the device" \
   test "$(relay_count96 natc1 ":5297 \\(VLAN 20\\) for $s2 ended: 0 bytes to the server, 16.0 MiB to the device")" -gt 0
 
+begin "Lane relay: the devices' IPv6, split as IPv4"
+
+# Unique local addresses of the clients on VLAN 20, and a link-local one
+# each (a flush of the device by an earlier case took its own).
+d6n=fd00:20::31
+d6s=fd00:20::2
+for c in c-natc1:$d6n:31 c-site2:$d6s:2; do
+  a=${c#*:}
+  x "${c%%:*}" "ip -6 addr add ${a%:*}/64 dev trunk0.20 nodad 2>/dev/null || ip -6 addr show dev trunk0.20 | grep -q '${a%:*}/64'
+    ip -6 -o addr show dev trunk0.20 scope link | grep -q . || ip -6 addr add fe80::20:${a##*:}/64 dev trunk0.20 nodad"
+done
+for s in natc1 site2; do
+  check "$s: its relay takes TCP of IPv4 and IPv6 (its log)" \
+    x "$s" "grep 'Lane relay: on: ' /var/log/wanderland.log | tail -n 1 | grep -q 'TCP of IPv4 and IPv6 '"
+done
+wait_eq 30 "natc1: site2 takes the splits of IPv6 (its status)" true relay_st96 natc1 site2 '.ipv6'
+wait_eq 30 "site2: natc1 too" true relay_st96 site2 natc1 '.ipv6'
+check "wanderlan status says it in the lines of the tunnel" \
+  x natc1 "wanderlan status | grep 'lane relay: on' | grep -q '; IPv4 and IPv6'"
+expect_ping c-natc1 $d6s "VLAN 20: IPv6: natc1's client reaches site2's through the tunnel"
+# relay_v6once96 <from client> <to address> <listening client> <port> <box>
+# <peer's inner address>: a connection of IPv6 that <box> splits (its log
+# has one more split of the port that ended).
+relay_v6once96() {
+  local before
+  before=$(relay_count96 "$5" "\\]:$4 \\(VLAN 20\\) over $6 ended")
+  x "$3" "(timeout 10 nc -6 -l $4 >/dev/null) >/dev/null 2>&1 & sleep 0.5"
+  x "$1" "echo once6 | timeout 5 nc -N $2 $4" || return 1
+  sleep 1
+  [ "$(relay_count96 "$5" "\\]:$4 \\(VLAN 20\\) over $6 ended")" -gt "$before" ]
+}
+wait_for 60 "natc1 splits a connection of IPv6 of its client to site2's" \
+  relay_v6once96 c-natc1 $d6s c-site2 5390 natc1 "$s2"
+# relay_v6pass96 <tag> <port>: 16 MiB of IPv6 from natc1's client to
+# site2's and 16 MiB back (ports <port> and the next), byte-exact, both
+# split by natc1 and connected on by site2.
+relay_v6pass96() {
+  local tag=$1 port=$2 up down
+  x c-natc1 "head -c 16M /dev/urandom > /tmp/v6up96.bin"
+  x c-site2 "head -c 16M /dev/urandom > /tmp/v6down96.bin"
+  up=$(x c-natc1 "sha256sum < /tmp/v6up96.bin | cut -c1-64")
+  down=$(x c-site2 "sha256sum < /tmp/v6down96.bin | cut -c1-64")
+  x c-site2 "rm -f /tmp/v6up96.out; (timeout 120 nc -6 -l $port > /tmp/v6up96.out) >/dev/null 2>&1 & sleep 1"
+  check "$tag: VLAN 20: 16 MiB of IPv6 from natc1's client to site2's" \
+    x c-natc1 "timeout 120 nc -N $d6s $port < /tmp/v6up96.bin"
+  wait_eq 30 "$tag: they arrived byte-exact (sha256)" "$up" \
+    x c-site2 "sha256sum < /tmp/v6up96.out | cut -c1-64"
+  x c-site2 "(timeout 120 nc -6 -l -N $((port + 1)) < /tmp/v6down96.bin) >/dev/null 2>&1 & sleep 1"
+  check "$tag: VLAN 20: 16 MiB of IPv6 back from site2's client" \
+    x c-natc1 "rm -f /tmp/v6down96.out; timeout 120 nc $d6s $((port + 1)) < /dev/null > /tmp/v6down96.out"
+  check "$tag: they arrived byte-exact (sha256)" \
+    test "$(x c-natc1 "sha256sum < /tmp/v6down96.out | cut -c1-64")" = "$down"
+  wait_for 15 "$tag: natc1 split both (16 MiB to the server, then to the device)" \
+    eval "[ \"\$(relay_count96 natc1 '\\]:$port \\(VLAN 20\\) over $s2 ended: 16.0 MiB to the server')\" -gt 0 ] &&
+      [ \"\$(relay_count96 natc1 '\\]:$((port + 1)) \\(VLAN 20\\) over $s2 ended: 0 bytes to the server, 16.0 MiB to the device')\" -gt 0 ]"
+  check "$tag: site2 connected them on for natc1" \
+    test "$(relay_count96 site2 "\\]:$port \\(VLAN 20\\) for $n1 ended: 16.0 MiB to the server")" -gt 0
+}
+relay_v6pass96 "IPv6" 5391
+info "natc1: a split of IPv6 in its log: $(x natc1 "grep -F ']:5391 (VLAN 20)' /var/log/wanderland.log | grep ' ended' | tail -n 1 | sed 's/.*Lane relay: //'")"
+# The other way: site2's client to natc1's, site2 splits.
+wait_for 60 "site2 splits a connection of IPv6 of its client to natc1's" \
+  relay_v6once96 c-site2 $d6n c-natc1 5393 site2 "$n1"
+x c-site2 "head -c 16M /dev/urandom > /tmp/v6rup96.bin"
+v6rup_sum=$(x c-site2 "sha256sum < /tmp/v6rup96.bin | cut -c1-64")
+x c-natc1 "rm -f /tmp/v6rup96.out; (timeout 120 nc -6 -l 5394 > /tmp/v6rup96.out) >/dev/null 2>&1 & sleep 1"
+check "VLAN 20: 16 MiB of IPv6 from site2's client to natc1's" \
+  x c-site2 "timeout 120 nc -N $d6n 5394 < /tmp/v6rup96.bin"
+wait_eq 30 "VLAN 20: they arrived byte-exact (sha256)" "$v6rup_sum" \
+  x c-natc1 "sha256sum < /tmp/v6rup96.out | cut -c1-64"
+wait_for 15 "site2: it split them" \
+  eval "[ \"\$(relay_count96 site2 '\\]:5394 \\(VLAN 20\\) over $n1 ended: 16.0 MiB to the server')\" -gt 0 ]"
+check "natc1: 5 splits of IPv6 at least, as either side (its status)" \
+  test "$(relay_st96 natc1 site2 '.ipv6_splits >= 5')" = true
+check "wanderlan status counts them" \
+  x natc1 "wanderlan status | grep 'lane relay: on' | grep -q ' of IPv6)'"
+check "VLAN 20: IPv4 is still split" relay_once96
+# Not split: between link-local addresses (and through VXLAN as before).
+ll_site2=$(x c-site2 "ip -6 -o addr show dev trunk0.20 scope link | awk '{print \$4; exit}'")
+ll_site2=${ll_site2%/*}
+x c-natc1 "ping -6 -c 2 -i 0.2 -W 1 $ll_site2%trunk0.20 >/dev/null 2>&1 || true"
+x c-site2 "rm -f /tmp/ll96.txt; (timeout 15 nc -6 -l 5395 > /tmp/ll96.txt) >/dev/null 2>&1 & sleep 1"
+check "VLAN 20: TCP between link-local addresses ($ll_site2) passes" \
+  eval "x c-natc1 'echo ll96 | timeout 10 nc -N $ll_site2%trunk0.20 5395' && sleep 1 && x c-site2 'grep -q ll96 /tmp/ll96.txt'"
+check "natc1: it split none of it" \
+  test "$(relay_count96 natc1 'Lane relay: .*:5395 \(VLAN 20\)')" = 0
+
+begin "Lane relay: IPv6 where the peer takes none (off at site2, as 1.3.28)"
+
+xp site2 "WANDERLAN_LANE_RELAY_IPV6=0 $relay_env wl-daemon restart"
+wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
+check "site2: its log says the relay takes IPv4 only, and why" \
+  x site2 "grep 'Lane relay: on: ' /var/log/wanderland.log | tail -n 1 | grep -q 'TCP of IPv4 (WANDERLAN_LANE_RELAY_IPV6=0 here)'"
+wait_eq 90 "natc1: site2 is ready for the relay again" true relay_st96 natc1 site2 '.ready'
+wait_eq 30 "natc1: site2 takes no splits of IPv6 (its status)" \
+  "false true" relay_st96 natc1 site2 '"\(.ipv6) \(.ipv6_why | contains("peer does not take"))"'
+check "natc1: its log says it" \
+  x natc1 "grep -q 'Lane relay: $s2 does not take the splits of IPv6' /var/log/wanderland.log"
+check "wanderlan status says it" \
+  x natc1 "wanderlan status | grep 'lane relay: on' | grep -q '; IPv4 only (the peer does not take IPv6'"
+# relay_v6plain96 <from client> <to address> <listening client> <port>:
+# 4 MiB of IPv6 arrive byte-exact.
+relay_v6plain96() {
+  local sum
+  x "$1" "head -c 4M /dev/urandom > /tmp/v6plain96.bin"
+  sum=$(x "$1" "sha256sum < /tmp/v6plain96.bin | cut -c1-64")
+  x "$3" "rm -f /tmp/v6plain96.out; (timeout 60 nc -6 -l $4 > /tmp/v6plain96.out) >/dev/null 2>&1 & sleep 1"
+  x "$1" "timeout 60 nc -N $2 $4 < /tmp/v6plain96.bin" || return 1
+  sleep 1
+  [ "$(x "$3" "sha256sum < /tmp/v6plain96.out | cut -c1-64")" = "$sum" ]
+}
+wait_for 30 "VLAN 20: 4 MiB of IPv6 from natc1's client to site2's arrive byte-exact" \
+  relay_v6plain96 c-natc1 $d6s c-site2 5380
+wait_for 30 "VLAN 20: and from site2's client to natc1's" \
+  relay_v6plain96 c-site2 $d6n c-natc1 5381
+check "natc1 and site2 split neither (through VXLAN)" \
+  test "$(relay_count96 natc1 'Lane relay: .*:538[01] \(VLAN 20\)') $(relay_count96 site2 'Lane relay: .*:538[01] \(VLAN 20\)')" = "0 0"
+wait_for 60 "VLAN 20: IPv4 is still split by natc1" relay_once96
+xp site2 "$relay_env wl-daemon restart"
+wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
+wait_eq 90 "natc1: site2 takes the splits of IPv6 again" true relay_st96 natc1 site2 '.ipv6'
+
+begin "Lane relay: a restart of either box while a transfer of IPv6 runs"
+
+# relay_v6restart96 <box>: iperf3 of IPv6 from natc1's client to site2's
+# runs through a split; <box> restarts: the transfer ends (reset, as every
+# split at a restart) within 30 s, and the next connection is split again.
+relay_v6restart96() {
+  local box=$1 t
+  x c-site2 "(timeout 90 iperf3 -s -1 -p 5382 >/dev/null 2>&1 &); sleep 1"
+  x c-natc1 "rm -f /tmp/v6ip96.json; (timeout 90 iperf3 -c $d6s -p 5382 -t 60 -J > /tmp/v6ip96.json 2>&1 &); sleep 3"
+  check "$box: before its restart the transfer of IPv6 runs through a split" \
+    test "$(relay_st96 natc1 site2 '.active >= 1')" = true
+  xp "$box" "$relay_env wl-daemon restart"
+  t=0
+  while [ $t -lt 30 ] && x c-natc1 "pgrep -x iperf3 >/dev/null"; do sleep 1; t=$((t + 1)); done
+  info "$box restarted: the transfer of IPv6 ended after $t s: $(x c-natc1 "jq -r '.error // \"no error\"' /tmp/v6ip96.json 2>/dev/null || true")"
+  check "$box restarted: the transfer of IPv6 ended within 30 s (reset)" test $t -lt 30
+  xq c-natc1 "pkill -x iperf3 || true"
+  xq c-site2 "pkill -x iperf3 || true"
+  wait_for 30 "$box: the daemon runs again" x "$box" "wanderlan status --json"
+  wait_eq 90 "after $box's restart: natc1 takes site2 for IPv6 again" true relay_st96 natc1 site2 '.ipv6'
+  wait_for 60 "after $box's restart: natc1 splits a connection of IPv6 again" \
+    relay_v6once96 c-natc1 $d6s c-site2 5383 natc1 "$s2"
+}
+relay_v6restart96 site2
+relay_v6restart96 natc1
+relay_v6pass96 "after the restarts" 5384
+# (The legs as before the restarts, for what follows.)
+# relay_legdiag96: what the boxes say of their legs (where they are not
+# as wanted).
+relay_legdiag96() {
+  local s
+  for s in natc1 site2; do
+    info "$s: legs: $(relay_legs96 $s | paste -sd ';'); endpoints: $(x $s 'ip mptcp endpoint show' | paste -sd ';'); limits: $(x $s 'ip mptcp limits show')"
+    info "$s: $(x $s "nstat -az | awk '/MPJoin|AddAddr|EchoAdd|Blackhole|MPCapable.*(Fallback|Disabled)/ && \$2 > 0 {printf \"%s %s, \", \$1, \$2}'")"
+    info "$s: relay: $(jqs $s '.peers[] | select(.relay != null and .relay.on) | .relay | {ready, why, warm, replaced, lanes: [.lanes[] | .subflows]}' | jq -c .)"
+    info "$s: log: $(x $s "grep -E 'Lane relay: (a warm leg|the pool|.* lacks|.*degraded|.* is closed)' /var/log/wanderland.log | tail -n 6 | sed 's/^.*Lane relay: //'" | paste -sd '|')"
+  done
+}
+wait_eq 90 "natc1: one leg each way again" "$want" relay_legs96 natc1 || relay_legdiag96
+wait_eq 30 "site2: the same legs" "$want" relay_legs96 site2 || relay_legdiag96
+
 begin "Lane relay: the legs fill the measured path, without TCP timestamps"
 
 # relay_subflows96 <box>: of the subflows of its legs, how many, how many
@@ -636,6 +821,7 @@ wait_for 90 "path 1492: natc1's lane tables lead to site2 with MTU 1432" \
 wait_for 90 "path 1492: site2's to natc1 too" \
   x site2 "ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu 1432 '"
 relay_fit96 1492 1432 "fragments lost"
+relay_v6pass96 "path 1492 (fragments lost)" 5386
 # (Once the probes found that fragments are lost, both boxes split the
 # frames that do not fit themselves.)
 wait_for 90 "path 1492 (fragments lost): VLAN 20: a full frame passes, split" \
@@ -689,7 +875,7 @@ check "natc1: the limits as before ($limits_on)" test "$(x natc1 'ip mptcp limit
 check "natc1: 8 rules by TCP port" test "$(relay_rules96 natc1)" = 8
 check "natc1: as many veths of the relay as before ($veths)" test "$(relay_veths96 natc1)" = "$veths"
 if x natc1 "test \"\$(stat -f -c %T /sys/fs/bpf 2>/dev/null)\" = bpf_fs"; then
-  check "natc1: the pins of the 6 maps" test "$(x natc1 'ls /sys/fs/bpf/wanderlan/relay | wc -l')" = 6
+  check "natc1: the pins of the 9 maps" test "$(x natc1 'ls /sys/fs/bpf/wanderlan/relay | wc -l')" = 9
 else
   info "natc1: no bpffs in the container, the pins of the relay's maps go unchecked"
 fi
@@ -970,6 +1156,9 @@ relay_plain96() { # relay_plain96 <from client> <to address> <listening client> 
 wait_for 60 "VLAN 20: TCP from site2's client to natc1's passes (the relay on at site2 only)" \
   relay_plain96 c-site2 10.20.0.31 c-natc1 5292
 wait_for 30 "VLAN 20: and from natc1's client to site2's" relay_plain96 c-natc1 10.20.0.2 c-site2 5293
+wait_for 30 "VLAN 20: IPv6 from site2's client to natc1's passes (4 MiB byte-exact)" \
+  relay_v6plain96 c-site2 $d6n c-natc1 5288
+wait_for 30 "VLAN 20: and from natc1's client to site2's" relay_v6plain96 c-natc1 $d6s c-site2 5289
 # TCP in VXLAN is not compressed: 4 MiB unsplit while natc1 captures.
 x c-natc1 "head -c 4M /dev/urandom > /tmp/tcp96.bin"
 x natc1 "rm -f /tmp/vx96.txt; (timeout 120 tcpdump -nli any 'ip and udp dst port 51824' > /tmp/vx96.txt 2>/dev/null &); sleep 1"
@@ -988,7 +1177,7 @@ check "natc1 and site2: no packet failed to decode or compress" \
 # reads "one lane" with no counts once its lanes to natc1 are gone, which
 # may be only now.)
 check "site2: it split none of them" \
-  test "$(relay_count96 site2 'Lane relay: .*:529[23] \(VLAN 20\)')" = 0
+  test "$(relay_count96 site2 'Lane relay: .*:(529[23]|528[89]) \(VLAN 20\)')" = 0
 x site2 "wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 60 "site2: no MPTCP endpoints" 0 eval "x site2 'ip mptcp endpoint show | grep -c . || true'"
@@ -1001,3 +1190,5 @@ xq natc1 "wanderlan reset --yes"
 check "site2 removes natc1" x site2 "wanderlan site remove natc1 --confirm"
 wait_eq 60 "site2 has no tunnel to natc1 any more" "" eval "x site2 'tun natc1'"
 client_vlan_del c-natc1 20
+blackhole96 natc1 "${blackhole_natc1:-3600}" || true
+blackhole96 site2 "${blackhole_site2:-3600}" || true

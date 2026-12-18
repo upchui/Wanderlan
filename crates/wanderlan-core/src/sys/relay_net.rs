@@ -10,24 +10,30 @@
 //!   process. Sockets and netlink connections made in that thread
 //!   ([`RelayNs::run`]) belong to it wherever they are used.
 //! * Its settings ([`SYSCTLS`]): no forwarding, no reverse path filtering,
-//!   no SYN cookies and no TIME-WAIT, path MTU probing, CUBIC, no IPv6.
-//!   All of them, or no namespace: only those of IPv6 may be missing (a
-//!   kernel without IPv6), and CUBIC (where the host does not allow it). Where `/proc/sys` is read-only (the unit's
+//!   no SYN cookies and no TIME-WAIT, path MTU probing, CUBIC; IPv6 on, but
+//!   without addresses of its own on new devices, router solicitations or
+//!   router advertisements (its devices speak only the TCP the relay
+//!   diverts into it). All of them, or no namespace: only those of IPv6 may
+//!   be missing (a kernel without IPv6: then the relay splits IPv4 only,
+//!   [`RelayNs::ipv6`]), and CUBIC (where the host does not allow it). Where `/proc/sys` is read-only (the unit's
 //!   `ProtectKernelTunables=yes`, a container), the thread mounts a `proc`
 //!   of its own in a mount namespace of its own.
 //! * One veth pair per network VLAN ([`add_veth`]): `wlr<k>` in the box's
 //!   namespace (no bridge port, no address; B3 on its ingress, the
-//!   [`crate::relay::VETH_ALIAS`]), `rv<k>` in the relay's (no ARP, the
-//!   MTU of the bridge, no address; B4 on its ingress), with the rule
-//!   `iif rv<k> lookup` [`crate::relay::NS_TABLE`] (every address is local
-//!   there: `local 0.0.0.0/0 dev lo`) and `default dev rv<k> metric k`
-//!   for the sockets bound to it.
-//! * One listener per veth ([`listen`]): `0.0.0.0:`[`crate::relay::LISTEN_PORT`],
-//!   `IP_TRANSPARENT`, bound to `rv<k>`; the onward sockets of the server's
-//!   side ([`onward_socket`]).
+//!   [`crate::relay::VETH_ALIAS`]), `rv<k>` in the relay's (no ARP, so no
+//!   neighbour discovery of IPv6 either, the MTU of the bridge, no
+//!   address; B4 on its ingress), with the rule `iif rv<k> lookup`
+//!   [`crate::relay::NS_TABLE`] (every address is local there: `local
+//!   0.0.0.0/0 dev lo`, and of IPv6 `local ::/0 dev lo`) and `default dev
+//!   rv<k> metric k` (IPv6: metric 1024 + k) for the sockets bound to it.
+//! * One listener per veth and family ([`listen`], [`listen6`]):
+//!   `0.0.0.0:`[`crate::relay::LISTEN_PORT`] with `IP_TRANSPARENT`, and
+//!   `[::]` of the same port with `IPV6_TRANSPARENT` and `IPV6_V6ONLY`,
+//!   bound to `rv<k>`; the onward sockets of the server's side
+//!   ([`onward_socket`]).
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
@@ -45,7 +51,13 @@ use crate::relay::{
 
 /// The settings of the relay's namespace (below `/proc/sys`), as the
 /// design has them: a new namespace copies some of IPv4's from the box's.
-pub const SYSCTLS: [(&str, &str); 12] = [
+/// (Those of TCP below `net/ipv4` hold for its IPv6 too.) IPv6 is on for
+/// the devices' connections of IPv6: no forwarding, no router
+/// advertisements taken (so no router solicitations sent), and a new
+/// device (every `rv<k>`, made after these) gets no address of its own
+/// (`addr_gen_mode` 1: no link-local one, no duplicate address detection,
+/// nothing it would send).
+pub const SYSCTLS: [(&str, &str); 16] = [
     ("net/ipv4/ip_forward", "0"),
     ("net/ipv4/conf/all/rp_filter", "0"),
     ("net/ipv4/conf/default/rp_filter", "0"),
@@ -56,8 +68,12 @@ pub const SYSCTLS: [(&str, &str); 12] = [
     ("net/ipv4/tcp_mtu_probing", "1"),
     ("net/ipv4/tcp_no_metrics_save", "1"),
     ("net/ipv4/tcp_congestion_control", "cubic"),
-    ("net/ipv6/conf/all/disable_ipv6", "1"),
-    ("net/ipv6/conf/default/disable_ipv6", "1"),
+    ("net/ipv6/conf/all/forwarding", "0"),
+    ("net/ipv6/conf/all/accept_ra", "0"),
+    ("net/ipv6/conf/default/accept_ra", "0"),
+    ("net/ipv6/conf/default/addr_gen_mode", "1"),
+    ("net/ipv6/conf/all/disable_ipv6", "0"),
+    ("net/ipv6/conf/default/disable_ipv6", "0"),
 ];
 /// The backlog of a listener.
 const BACKLOG: i32 = 1024;
@@ -72,6 +88,8 @@ pub struct RelayNs {
     ns: OwnedFd,
     /// The settings that are not made and may be missing ([`may_miss`]).
     notes: Vec<String>,
+    /// It has IPv6 with all its settings (none of them missing).
+    ipv6: bool,
 }
 
 impl RelayNs {
@@ -99,11 +117,19 @@ impl RelayNs {
         let (ns, notes) = made
             .recv()
             .map_err(|_| "the thread of the relay's namespace ended".to_string())??;
+        let ipv6 = !notes.iter().any(|n| n.starts_with("net/ipv6/"));
         Ok(Self {
             jobs: Mutex::new(jobs),
             ns,
             notes,
+            ipv6,
         })
+    }
+
+    /// It has IPv6 (the kernel has it, all its settings are made): the
+    /// relay splits the devices' connections of IPv6 too.
+    pub fn ipv6(&self) -> bool {
+        self.ipv6
     }
 
     /// Runs `f` in the namespace's thread: what it returned.
@@ -201,6 +227,19 @@ fn sysctls() -> (Vec<String>, Vec<String>) {
     }
     let (missing, failed): (Vec<_>, Vec<_>) =
         failed.into_iter().partition(|(name, e)| may_miss(name, e));
+    // (A namespace without all of IPv6's settings has no IPv6: the relay
+    // splits IPv4 only there.)
+    if missing
+        .iter()
+        .any(|(name, _)| name.starts_with("net/ipv6/"))
+    {
+        for name in [
+            "net/ipv6/conf/all/disable_ipv6",
+            "net/ipv6/conf/default/disable_ipv6",
+        ] {
+            let _ = std::fs::write(Path::new("/proc/sys").join(name), "1");
+        }
+    }
     let said = |v: Vec<(String, io::Error)>| -> Vec<String> {
         v.into_iter()
             .map(|(name, e)| format!("{name}: {e}"))
@@ -209,14 +248,14 @@ fn sysctls() -> (Vec<String>, Vec<String>) {
     (said(missing), said(failed))
 }
 
-/// A setting that may be missing: one of IPv6 that is not there (a kernel
-/// without IPv6, `ipv6.disable=1`: the namespace has none either), and
-/// the congestion control, a preference only (a namespace of its own may
-/// take only one of `tcp_allowed_congestion_control`; without it the
+/// A setting that may be missing: one of IPv6 (a kernel without IPv6,
+/// `ipv6.disable=1`, has none in the namespace either; one that refuses a
+/// setting of it: the relay splits IPv4 only, [`RelayNs::ipv6`]), and the
+/// congestion control, a preference only (a namespace of its own may take
+/// only one of `tcp_allowed_congestion_control`; without it the
 /// namespace's connections take the box's default).
-fn may_miss(name: &str, e: &io::Error) -> bool {
-    (name.starts_with("net/ipv6/") && e.kind() == io::ErrorKind::NotFound)
-        || name == "net/ipv4/tcp_congestion_control"
+fn may_miss(name: &str, _e: &io::Error) -> bool {
+    name.starts_with("net/ipv6/") || name == "net/ipv4/tcp_congestion_control"
 }
 
 /// A mount namespace of this thread's own, with a new `proc` on `/proc`
@@ -294,9 +333,9 @@ async fn index_of(net: &Netlink, name: &str) -> Result<Option<u32>, String> {
 }
 
 /// What the relay's namespace needs before its first veth: `lo` up and
-/// the table where every address is local ([`NS_TABLE`]); `inner` its
-/// netlink connection.
-pub async fn prepare(inner: &Netlink) -> Result<(), String> {
+/// the table where every address is local ([`NS_TABLE`]), of IPv6 too
+/// where it has IPv6 (`ipv6`); `inner` its netlink connection.
+pub async fn prepare(inner: &Netlink, ipv6: bool) -> Result<(), String> {
     let lo = index_of(inner, "lo")
         .await?
         .ok_or("the relay's namespace has no lo")?;
@@ -322,7 +361,33 @@ pub async fn prepare(inner: &Netlink) -> Result<(), String> {
         .replace()
         .execute()
         .await
-        .map_err(failed("add the local route of the relay's namespace"))
+        .map_err(failed("add the local route of the relay's namespace"))?;
+    if !ipv6 {
+        return Ok(());
+    }
+    let local6 = RouteMessageBuilder::<Ipv6Addr>::new()
+        .table_id(NS_TABLE)
+        .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
+        .kind(RouteType::Local)
+        .output_interface(lo)
+        .protocol(RouteProtocol::Other(RT_PROTOCOL))
+        .build();
+    inner
+        .handle()
+        .route()
+        .add(local6)
+        .replace()
+        .execute()
+        .await
+        .map_err(failed(
+            "add the local route of IPv6 of the relay's namespace",
+        ))
+}
+
+/// The metric of the default route of IPv6 of `rv<k>` (the kernel takes
+/// 0 for 1024).
+fn metric6(k: u8) -> u32 {
+    1024 + u32::from(k)
 }
 
 /// The name of an interface in the box's namespace (`main`) that takes
@@ -341,8 +406,9 @@ pub async fn foreign_name(main: &Netlink, k: u8) -> Result<Option<String>, Strin
 
 /// Makes the veth pair `k` with the MTU `mtu`: `wlr<k>` here (`main`),
 /// `rv<k>` in the relay's namespace (`ns`, its netlink connection
-/// `inner`), with its rule and route there. A device of the relay of that
-/// name left over goes first; one of someone else stays (an error).
+/// `inner`), with its rule and route there (of IPv6 too where the
+/// namespace has it). A device of the relay of that name left over goes
+/// first; one of someone else stays (an error).
 pub async fn add_veth(
     main: &Netlink,
     inner: &Netlink,
@@ -442,6 +508,37 @@ pub async fn add_veth(
             .execute()
             .await
             .map_err(failed(&format!("add the default route of {rv_n}")))?;
+        if ns.ipv6() {
+            let mut rule = inner
+                .handle()
+                .rule()
+                .add()
+                .v6()
+                .table_id(NS_TABLE)
+                .priority(NS_RULE_PREF + u32::from(k))
+                .action(RuleAction::ToTable);
+            let attrs = &mut rule.message_mut().attributes;
+            attrs.push(RuleAttribute::Iifname(rv_n.clone()));
+            attrs.push(RuleAttribute::Protocol(RouteProtocol::Other(RT_PROTOCOL)));
+            match rule.execute().await {
+                Err(rtnetlink::Error::NetlinkError(e)) if e.code.map(|c| -c.get()) == Some(17) => {}
+                r => r.map_err(failed(&format!("add the rule of IPv6 of {rv_n}")))?,
+            }
+            let default6 = RouteMessageBuilder::<Ipv6Addr>::new()
+                .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
+                .output_interface(rv)
+                .priority(metric6(k))
+                .protocol(RouteProtocol::Other(RT_PROTOCOL))
+                .build();
+            inner
+                .handle()
+                .route()
+                .add(default6)
+                .replace()
+                .execute()
+                .await
+                .map_err(failed(&format!("add the default route of IPv6 of {rv_n}")))?;
+        }
         Ok::<Veth, String>(Veth { k, wlr, rv, rv_mac })
     }
     .await;
@@ -481,9 +578,10 @@ pub async fn remove_veth(main: &Netlink, wlr: u32, inner: Option<&Netlink>, k: u
     }
 }
 
-/// Deletes the rule of `rv<k>` in the relay's namespace.
+/// Deletes the rules of `rv<k>` in the relay's namespace (of IPv6 too,
+/// where there is one).
 async fn del_rule(inner: &Netlink, k: u8) -> Result<(), String> {
-    let mut rule = inner
+    let mut v4 = inner
         .handle()
         .rule()
         .add()
@@ -491,17 +589,30 @@ async fn del_rule(inner: &Netlink, k: u8) -> Result<(), String> {
         .table_id(NS_TABLE)
         .priority(NS_RULE_PREF + u32::from(k))
         .action(RuleAction::ToTable);
-    rule.message_mut()
-        .attributes
-        .push(RuleAttribute::Iifname(rv_name(k)));
-    let msg = rule.message_mut().clone();
-    inner
+    let mut v6 = inner
         .handle()
         .rule()
-        .del(msg)
-        .execute()
-        .await
-        .map_err(|e| e.to_string())
+        .add()
+        .v6()
+        .table_id(NS_TABLE)
+        .priority(NS_RULE_PREF + u32::from(k))
+        .action(RuleAction::ToTable);
+    let msgs = [v4.message_mut().clone(), v6.message_mut().clone()];
+    let mut out = Ok(());
+    for (i, mut msg) in msgs.into_iter().enumerate() {
+        msg.attributes.push(RuleAttribute::Iifname(rv_name(k)));
+        let r = inner
+            .handle()
+            .rule()
+            .del(msg)
+            .execute()
+            .await
+            .map_err(|e| e.to_string());
+        if i == 0 {
+            out = r;
+        }
+    }
+    out
 }
 
 /// Removes every veth of the relay in the box's namespace (by its alias,
@@ -597,6 +708,64 @@ fn transparent_socket(dev: &str, at: SocketAddrV4) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// A TCP socket of IPv6 only (non-blocking, close on exec) bound to the
+/// device `dev`, `IPV6_TRANSPARENT` and `SO_REUSEADDR`, bound to `at` (as
+/// [`transparent_socket`] of IPv4).
+#[allow(unsafe_code)]
+fn transparent_socket6(dev: &str, at: SocketAddrV6) -> io::Result<OwnedFd> {
+    // SAFETY: plain arguments; the result is checked.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_INET6,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::IPPROTO_TCP,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just opened, owned by nobody else.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_int(&fd, libc::SOL_IPV6, libc::IPV6_V6ONLY, 1)?;
+    set_int(&fd, libc::SOL_IPV6, libc::IPV6_TRANSPARENT, 1)?;
+    set_int(&fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    let name = dev.as_bytes();
+    // SAFETY: the name lives for the call, with its length.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name.as_ptr().cast(),
+            libc::socklen_t::try_from(name.len()).unwrap_or(0),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let addr = libc::sockaddr_in6 {
+        sin6_family: libc::AF_INET6 as libc::sa_family_t,
+        sin6_port: at.port().to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: libc::in6_addr {
+            s6_addr: at.ip().octets(),
+        },
+        sin6_scope_id: 0,
+    };
+    // SAFETY: the address lives for the call, with its size.
+    let rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast(),
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
 /// The listener of the veth `k` in the relay's namespace: the devices'
 /// connections of its VLAN, whatever their destination (B4 hands their
 /// SYNs to it); non-blocking.
@@ -615,14 +784,38 @@ pub fn listen(ns: &RelayNs, k: u8) -> Result<OwnedFd, String> {
     .map_err(|e| format!("listen on {}: {e}", rv_name(k)))
 }
 
-/// A socket for the connection on to a server in the relay's namespace
-/// (the server's side of a split), as the device `from`, through the veth
-/// `k`: bound, not yet connected; non-blocking. The entries of its flow
-/// ([`super::relay_hook::RelayMaps::add_flow`]) come before its connect.
-pub fn onward_socket(ns: &RelayNs, k: u8, from: SocketAddrV4) -> Result<OwnedFd, String> {
+/// The listener of IPv6 of the veth `k` in the relay's namespace (where it
+/// has IPv6), as [`listen`] of IPv4.
+pub fn listen6(ns: &RelayNs, k: u8) -> Result<OwnedFd, String> {
     let dev = rv_name(k);
-    ns.run(move || transparent_socket(&dev, from))?
-        .map_err(|e| format!("a socket from {from} on {}: {e}", rv_name(k)))
+    ns.run(move || {
+        let fd = transparent_socket6(
+            &dev,
+            SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, LISTEN_PORT, 0, 0),
+        )?;
+        // SAFETY: an open, bound socket.
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::listen(fd.as_raw_fd(), BACKLOG) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    })?
+    .map_err(|e| format!("listen for IPv6 on {}: {e}", rv_name(k)))
+}
+
+/// A socket for the connection on to a server in the relay's namespace
+/// (the server's side of a split), as the device `from` (of IPv4 or IPv6),
+/// through the veth `k`: bound, not yet connected; non-blocking. The
+/// entries of its flow ([`super::relay_hook::RelayMaps::add_flow_keys`])
+/// come before its connect.
+pub fn onward_socket(ns: &RelayNs, k: u8, from: SocketAddr) -> Result<OwnedFd, String> {
+    let dev = rv_name(k);
+    ns.run(move || match from {
+        SocketAddr::V4(v4) => transparent_socket(&dev, v4),
+        SocketAddr::V6(v6) => transparent_socket6(&dev, v6),
+    })?
+    .map_err(|e| format!("a socket from {from} on {}: {e}", rv_name(k)))
 }
 
 /// B3 on `wlr<k>` (its index `wlr`, the box's namespace): its TCX link.

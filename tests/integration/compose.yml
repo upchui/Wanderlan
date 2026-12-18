@@ -85,6 +85,8 @@ services:
     environment:
       ROLE: client
       TRUNK_NET: "10.200.31."
+    # (IPv6 on: its connections of IPv6 through the lane relay, case 96.)
+    sysctls: *ipv6
     networks:
       tr-natc1: { ipv4_address: 10.200.31.20 }
 

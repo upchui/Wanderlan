@@ -1385,16 +1385,20 @@ keep a short queue for a shorter round trip: see *The legs' cap*).
 
 **What is split.** The first block of the program on the way out of the
 tunnel's VXLAN port (B1) takes a new connection of a device: a SYN alone
-(no data) of IPv4 TCP without IP options, not a fragment, with a TTL of
-32 or more, without the TCP options MD5, TCP-AO, MPTCP (the device's
-own) or a Fast Open cookie, that came in at a trunk port of the network
-and goes to a MAC the bridge has behind this tunnel (not a copy of a
-flood), while the peer is ready (below), to every port
-(`WANDERLAN_LANE_RELAY_PORTS` names some). Everything else passes as
-before: IPv6, UDP, the box's own TCP, what goes from one tunnel to
-another, connections open before the relay was ready, and every
-connection of a tunnel with one lane or of one where an end sends no
-relay bit (such as a box with `shape`), whatever lanes are set there.
+(no data) of TCP over IPv4 (without IP options, not a fragment, with a
+TTL of 32 or more) or over IPv6 (the TCP header right after the IPv6
+header, so no extension header and no fragment; a hop limit of 32 or
+more; neither address link-local), without the TCP options MD5, TCP-AO,
+MPTCP (the device's own) or a Fast Open cookie, that came in at a trunk
+port of the network and goes to a MAC the bridge has behind this tunnel
+(not a copy of a flood), while the peer is ready (below; for IPv6: and
+takes it), to every port (`WANDERLAN_LANE_RELAY_PORTS` names some).
+Everything else passes as before: IPv6 to a peer that does not take it
+(1.3.28 and older; see *IPv6*), UDP, the box's own TCP, what goes from
+one tunnel to another, connections open before the relay was ready, and
+every connection of a tunnel with one lane or of one where an end sends
+no relay bit (such as a box with `shape`), whatever lanes are set
+there.
 
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
@@ -1413,6 +1417,24 @@ answers to the device go into B's relay (B1 of B's tunnel). B tries for
 status of 8 bytes before any byte of the server: OK, or refused,
 unreachable, timeout, busy or policy, on which A resets the device's
 connection.
+
+**IPv6.** A device's connection of IPv6 is split the same way, with
+maps of its own in the kernel (those of IPv4 are as before). The legs
+stay IPv4 between the inner addresses: the header names the family and
+carries the addresses of IPv6 as they are. The relay's namespace has
+IPv6 without an address of its own (no router advertisements taken, no
+link-local addresses, `rv<k>` without ARP or neighbour discovery): a
+listener of IPv6 per veth beside that of IPv4, its rules and a route
+`::/0` per veth, a local route `::/0` in its table 100. A box takes the
+splits of IPv6 where that namespace has IPv6 (not where the kernel was
+booted with `ipv6.disable=1`) and `WANDERLAN_LANE_RELAY_IPV6` is not
+`0`; it says so in its answer to the other box's first leg (the hello),
+and the other box splits the devices' IPv6 to it only then. A box of
+1.3.28 or older answers without it: its devices' IPv6 goes through
+VXLAN both ways as before, and nothing of it is lost (a header of IPv6
+it would refuse never reaches it). The MSS a device gets from the
+listener is that of IPv6 (the veth's MTU less 60); B connects with the
+device's own MSS, as for IPv4.
 
 So a device sees its connection open before the server answered: **a
 closed port or a host that does not answer looks open, then the
@@ -1807,10 +1829,12 @@ SSH session through the tunnel, a download). Every push to `main` is
 published to the APT repository, so unattended upgrades reset them too.
 
 **Status.** `wanderlan status` has a line `lane relay:` at every
-encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);
-64.0 MB to the peer, 1.2 MB from it; 4 warm legs; latency first (10 ms
-of queue, set here); legs capped at 302.2 KB (100.0 Mbit/s, round trip
-floor 30.3 ms, aimed at 45.0 ms)`; where nothing sets the queue
+encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed,
+3 of IPv6); 64.0 MB to the peer, 1.2 MB from it; 4 warm legs; latency
+first (10 ms of queue, set here); legs capped at 302.2 KB
+(100.0 Mbit/s, round trip floor 30.3 ms, aimed at 45.0 ms); IPv4 and
+IPv6`, or at the end `IPv4 only (…)` with why: `the peer does not take
+IPv6: 1.3.28 or older, or off there`, or this box's reason); where nothing sets the queue
 `…; latency first (10 ms of queue, the default)`, where `WANDERLAN_LANE_RELAY_QUEUE_MS` sets it
 `(…, set by WANDERLAN_LANE_RELAY_QUEUE_MS)`, where the tunnel's
 `relay_queue` is `off` `…; throughput first (legs not capped, set
@@ -1824,7 +1848,9 @@ ends`), and why a tunnel has fewer than four lanes. See
 [Troubleshooting](troubleshooting.md#the-lane-relay) for how to check
 it.
 
-**Not done yet**: IPv6 (the devices' side and the legs are IPv4), ICMP of
+**Not done yet**: legs over IPv6 (the legs are IPv4 between the inner
+addresses, also for the devices' IPv6), the devices' IPv6 behind
+extension headers (they pass unsplit), ICMP of
 a split flow, urgent data (a split whose device sends it is reset),
 keeping the splits over a restart of the daemon, the congestion control
 and the buffers of the legs per tunnel (the variables below are per box;
@@ -1836,6 +1862,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | Variable | Value |
 |---|---|
 | `WANDERLAN_LANE_RELAY` | unset or `1`: on where the box can; `0`: off, nothing of it is made |
+| `WANDERLAN_LANE_RELAY_IPV6` | unset or `1`: the devices' connections of IPv6 are split too where the relay's namespace has IPv6; `0`: IPv4 only (this box says so to its peers, which then split no IPv6 to it either: as a box of 1.3.28) |
 | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `bbr` where the kernel has it, else `cubic`) |
 | `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 4 MiB; keep it a quarter of the other end's receive buffer or less) |
 | `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 32 MiB; less for a leg whose device takes nothing, where the box's TCP memory is little) |

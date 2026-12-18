@@ -1993,10 +1993,10 @@ mod tests {
             let next: Vec<(usize, [Ptr; 13])> = match class {
                 // The priority of the frame, into the skb (r6, from a
                 // register: the classes in the shaper); its departure time
-                // (the pacer of the tunnels); its mark and the word over
-                // IPCB's flags (the lane relay's blocks).
+                // (the pacer of the tunnels); its mark and the words over
+                // IPCB's and IP6CB's flags (the lane relay's blocks).
                 STX if dst == usize::from(R6)
-                    && [SKB_PRIORITY, SKB_TSTAMP, SKB_MARK, SKB_CB3].contains(&i.off) =>
+                    && [SKB_PRIORITY, SKB_TSTAMP, SKB_MARK, SKB_CB2, SKB_CB3].contains(&i.off) =>
                 {
                     vec![(at + 1, regs)]
                 }
@@ -2822,7 +2822,9 @@ mod tests {
                         // (The lane relay's.)
                         Some(Reg::Map(MAP_RL_DIV)) => (24, 24),
                         Some(Reg::Map(MAP_RL_INJ)) => (16, 32),
-                        Some(Reg::Map(MAP_RL_READY | MAP_RL_CNT)) => (4, 0),
+                        Some(Reg::Map(MAP_RL_DIV6)) => (48, 24),
+                        Some(Reg::Map(MAP_RL_INJ6)) => (48, 32),
+                        Some(Reg::Map(MAP_RL_READY | MAP_RL_READY6 | MAP_RL_CNT)) => (4, 0),
                         Some(Reg::Map(MAP_RL_VETH)) => (8, 0),
                         Some(Reg::Map(MAP_RL_FDB)) => (12, 0),
                         // (The breakout check's: the tests' values are

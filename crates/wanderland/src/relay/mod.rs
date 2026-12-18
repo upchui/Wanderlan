@@ -283,6 +283,10 @@ pub struct Settings {
     pub queue_env: bool,
     /// The legs keep their TCP timestamps ([`relay::TIMESTAMPS_ENV`]).
     pub timestamps: bool,
+    /// The devices' connections of IPv6 are split too (and the peer's
+    /// taken): [`relay::IPV6_ENV`] is not `0` and, once the relay started,
+    /// its namespace has IPv6 ([`relay_net::RelayNs::ipv6`]).
+    pub ipv6: bool,
 }
 
 impl Settings {
@@ -305,6 +309,8 @@ impl Settings {
             relay::queue_ms(queue.as_deref()).map_err(|e| format!("{}: {e}", relay::QUEUE_ENV))?;
         let timestamps = relay::timestamps(var(relay::TIMESTAMPS_ENV).as_deref())
             .map_err(|e| format!("{}: {e}", relay::TIMESTAMPS_ENV))?;
+        let ipv6 = relay::ipv6_switch(var(relay::IPV6_ENV).as_deref())
+            .map_err(|e| format!("{}: {e}", relay::IPV6_ENV))?;
         Ok(Self {
             nodelay,
             pipe,
@@ -312,6 +318,7 @@ impl Settings {
             queue_ms,
             queue_env: queue.is_some_and(|q| !q.trim().is_empty()),
             timestamps,
+            ipv6,
         })
     }
 }
@@ -365,6 +372,16 @@ struct View {
 /// Why the relay does not run on this box (the status says it for every
 /// encrypted tunnel).
 static REFUSED: OnceLock<String> = OnceLock::new();
+
+/// Why this box splits no connections of IPv6 where the relay runs
+/// (`None`: it splits them; set once at the start).
+static IPV6_OFF: OnceLock<Option<String>> = OnceLock::new();
+
+/// This box splits the devices' connections of IPv6 (the relay started
+/// with them): what its answers to the hellos of its peers say.
+fn splits_ipv6() -> bool {
+    matches!(IPV6_OFF.get(), Some(None))
+}
 
 /// The status of the relay for a tunnel to a peer of `network` (`None`:
 /// none, as in a test without a start); `inner`: the peer's inner address
@@ -543,8 +560,15 @@ impl Relay {
                     && legs.ready(p)
                     && splitter.is_some_and(|s| !s.tripped(p))
             };
-            if i.tick(&self.inner.net, input.as_ref(), |p| legs.capable(p), ready)
-                .await
+            let ipv6 = |p: Ipv4Addr| legs.takes_ipv6(p) == Some(true);
+            if i.tick(
+                &self.inner.net,
+                input.as_ref(),
+                |p| legs.capable(p),
+                ready,
+                ipv6,
+            )
+            .await
             {
                 self.inner.hooks.fetch_add(1, Ordering::SeqCst);
             }
@@ -718,6 +742,19 @@ impl Relay {
             .unwrap_or_default();
         let caps = self.inner.splitter.as_ref().and_then(|s| s.caps(peer));
         let queue = self.inner.splitter.as_ref().map(|s| s.queue(peer));
+        // IPv6: where this box splits it and the peer's hello said whether
+        // it takes it.
+        let (ipv6, ipv6_why) = match IPV6_OFF.get() {
+            Some(Some(why)) => (Some(false), Some(format!("this box: {why}"))),
+            _ => match self.inner.legs.takes_ipv6(peer) {
+                Some(true) => (Some(true), None),
+                Some(false) => (
+                    Some(false),
+                    Some("the peer does not take IPv6: 1.3.28 or older, or off there".into()),
+                ),
+                None => (None, None),
+            },
+        };
         RelayStatus {
             on,
             ready,
@@ -737,6 +774,9 @@ impl Relay {
             queue_set: queue.is_some_and(|(_, set)| set),
             queue_env: queue.is_some_and(|(_, set)| !set) && self.inner.settings.queue_env,
             lanes: v.subflows.lanes(peer, lanes),
+            ipv6,
+            ipv6_why,
+            ipv6_splits: count.v6,
         }
     }
 
@@ -799,15 +839,25 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     if let Err(e) = can_try() {
         return refuse(e, false);
     }
-    match relay_net::started() {
-        Some(Ok(_)) => {}
+    let ns_ipv6 = match relay_net::started() {
+        Some(Ok(ns)) => ns.ipv6(),
         Some(Err(e)) => return refuse(e.clone(), false),
         None => return refuse("the relay's network namespace was not made".into(), false),
-    }
-    let settings = match Settings::from_env() {
+    };
+    let mut settings = match Settings::from_env() {
         Ok(s) => s,
         Err(e) => return refuse(e, true),
     };
+    // (Why IPv6 is not split, for the status; none where it is.)
+    let ipv6_off = if !settings.ipv6 {
+        Some(format!("{}=0 here", relay::IPV6_ENV))
+    } else if !ns_ipv6 {
+        Some("no IPv6 in this box's relay namespace".to_string())
+    } else {
+        None
+    };
+    settings.ipv6 = ipv6_off.is_none();
+    let _ = IPV6_OFF.set(ipv6_off);
     match leg_cc(std::env::var(relay::CC_ENV).ok().as_deref()) {
         Ok(cc) => relay::set_leg_cc(cc),
         Err(e) => return refuse(e, false),
@@ -835,7 +885,13 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     if let Err(e) = gates(net).await {
         return refuse(e, false);
     }
-    let intercept = match intercept::Intercept::start(net, &state_dir.join(DESTINATIONS)).await {
+    let intercept = match intercept::Intercept::start(
+        net,
+        &state_dir.join(DESTINATIONS),
+        settings.ipv6,
+    )
+    .await
+    {
         Ok(i) => i,
         Err(e) => {
             cleanup(net, state_dir).await;
@@ -863,7 +919,11 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         };
     relay::set_on();
     info!(
-        "Lane relay: on: TCP through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, {}, Nagle off on {}, pipes of {} bytes, {})",
+        "Lane relay: on: TCP {} through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, {}, Nagle off on {}, pipes of {} bytes, {})",
+        match IPV6_OFF.get().and_then(Option::as_ref) {
+            None => "of IPv4 and IPv6".to_string(),
+            Some(why) => format!("of IPv4 ({why})"),
+        },
         relay::PORT_FIRST,
         relay::PORTS[1],
         relay::PORT_LAST,

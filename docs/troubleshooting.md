@@ -495,6 +495,18 @@ devices' TCP connections through it:
   through: its firewall drops TCP 51825 to 51827 on `wlg*`, or the lane
   is down), `the peer refused the last splits: none for a while` (three
   in a row: 30 s unsplit), `the tunnel's programs are not in place yet`.
+* **`…; IPv4 only (…)`** at the end of `on`: the devices' connections of
+  IPv6 pass unsplit through VXLAN, with why: `the peer does not take
+  IPv6: 1.3.28 or older, or off there` (update it, or
+  `WANDERLAN_LANE_RELAY_IPV6=0` is set there), `this box:
+  WANDERLAN_LANE_RELAY_IPV6=0 here`, or `this box: no IPv6 in this box's
+  relay namespace` (the kernel was booted with `ipv6.disable=1`).
+  `…; IPv4 and IPv6`: both are split; `(… 3 of IPv6)` counts the splits
+  of IPv6 since the start. A connection between link-local addresses, or
+  with an extension header after the IPv6 header, is never split. To see
+  one: `RUST_LOG=info,wanderland::relay=debug` logs each split, the
+  addresses of IPv6 in brackets (`split … [fd00::31]:40000 →
+  [fd00::2]:443 (VLAN 20) over …`).
 
 A connection that breaks off while its device takes nothing (a paused
 download) may have been reset because the box's TCP memory ran short: then

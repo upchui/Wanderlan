@@ -36,6 +36,27 @@ All notable changes to wanderlan are documented in this file.
   early, and WireGuard tried again only 5 s later. In the test network a
   restart of a server cut its client's traffic for 1.4 to 6.5 s, 6.4 to
   11.5 s between two boxes of 1.3.28.
+- The lane relay splits the devices' TCP connections of IPv6 too, as
+  those of IPv4: a SYN alone of IPv6 whose TCP header follows the IPv6
+  header (no extension header, no fragment), with a hop limit of 32 or
+  more, between addresses that are not link-local, gets its SYN-ACK from
+  the box and rides one MPTCP connection over all lanes to the other box,
+  which connects on to the server with the device's address. The
+  connections between the boxes stay IPv4 between the inner addresses;
+  what they carry for IPv4 is as before.
+- Only between boxes that both take it: a box says so in its answer to
+  the other box's first connection, so a box of 1.3.28 or older gets
+  the devices' IPv6 through VXLAN as before, both ways, and no
+  connection is lost. A box whose kernel has no IPv6 (`ipv6.disable=1`)
+  splits IPv4 only; `WANDERLAN_LANE_RELAY_IPV6=0` turns IPv6 off on a box
+  (it then takes none from its peers either).
+- `wanderlan status` says at the end of the line `lane relay:` whether
+  both are split (`; IPv4 and IPv6`) or why IPv4 only (`; IPv4 only (the
+  peer does not take IPv6: 1.3.28 or older, or off there)`), and counts
+  the splits of IPv6 (`7 since the start (3 of IPv6)`; `--json`: `ipv6`,
+  `ipv6_why`, `ipv6_splits` in `relay`); the log's counts of the
+  interception (`Lane relay: interception …`) have `split-v6` and
+  `not-ready-v6`.
 
 ## [1.3.28] - 2026-12-18
 

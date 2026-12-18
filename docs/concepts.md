@@ -482,7 +482,9 @@ device's side answers its SYN at once and carries the connection to the
 other box as one MPTCP connection over all lanes, and that box connects
 on to the server with the device's address. It runs by default on every
 box that can (x86_64 or aarch64, Linux 6.12 or later, MPTCP on;
-`WANDERLAN_LANE_RELAY=0` turns it off), for the IPv4 TCP of the devices.
+`WANDERLAN_LANE_RELAY=0` turns it off), for the TCP of the devices over
+IPv4 and IPv6 (IPv6 where both boxes have 1.3.29 or later; the legs
+between the boxes are IPv4 inside WireGuard either way).
 Where both boxes run it, a tunnel whose lanes are set at neither end has
 four, else one. What a device sees: a closed port or a host that does
 not answer looks open at first, then the connection is reset; a restart
