@@ -191,6 +191,18 @@ fn merge(device: &mut WgDevice, attributes: Vec<WireguardAttribute>) {
     }
 }
 
+/// What a device lets its peer use: the peer's inner address, and
+/// (PROTOTYPE, [`crate::relay::HEADERS_ENV`]) the whole range of the inner
+/// addresses, whose low bits carry what the packets leave out; the program
+/// on the way in takes no other packet with another source.
+pub(crate) fn allowed_of(inner: Ipv4Addr) -> Vec<(IpAddr, u8)> {
+    let mut out = vec![(IpAddr::V4(inner), 32)];
+    if crate::relay::headers_on() {
+        out.push((IpAddr::V4(Ipv4Addr::new(240, 0, 0, 0)), 5));
+    }
+    out
+}
+
 /// The attributes that set `peer`: its key, the preshared key, its inner
 /// address as the only allowed one (replacing those it had), the
 /// keepalive, and its endpoint where one is given (else the kernel keeps
@@ -201,11 +213,18 @@ fn peer_message(peer: &WgPeerSet) -> WireguardPeer {
         WireguardPeerAttribute::PresharedKey(*peer.psk.as_bytes()),
         WireguardPeerAttribute::Flags(WireguardPeerFlags::ReplaceAllowedIps),
         WireguardPeerAttribute::PersistentKeepalive(peer.keepalive),
-        WireguardPeerAttribute::AllowedIps(vec![WireguardAllowedIp(vec![
-            WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv4),
-            WireguardAllowedIpAttr::IpAddr(IpAddr::V4(peer.inner)),
-            WireguardAllowedIpAttr::Cidr(32),
-        ])]),
+        WireguardPeerAttribute::AllowedIps(
+            allowed_of(peer.inner)
+                .into_iter()
+                .map(|(ip, cidr)| {
+                    WireguardAllowedIp(vec![
+                        WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv4),
+                        WireguardAllowedIpAttr::IpAddr(ip),
+                        WireguardAllowedIpAttr::Cidr(cidr),
+                    ])
+                })
+                .collect(),
+        ),
     ];
     if let Some(endpoint) = peer.endpoint {
         attrs.push(WireguardPeerAttribute::Endpoint(endpoint));

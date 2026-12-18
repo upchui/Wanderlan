@@ -49,7 +49,15 @@ attach() { # attach <site>: hdr.o on every WireGuard device of the box
   x "t-$1" 'mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
     P=/sys/fs/bpf/hdr; if [ ! -d $P ]; then mkdir $P && bpftool prog loadall /hdr/hdr.o $P/p pinmaps $P/m; fi
     bpftool map update pinned $P/m/hdr_conf key 0 0 0 0 value '"${CONF:-0}"' 0 0 0
+    own=$(ip -4 -o addr show | grep -oE "240\\.[0-9.]+|24[1-7]\\.[0-9.]+" | head -1)
+    hex() { printf "%02x %02x %02x %02x" $(echo $1 | tr . " "); }
     for d in $(ls /sys/class/net | grep "^wlg"); do
+      # The two addresses of the tunnel, and the range its one peer may use.
+      peer=$(wg show $d allowed-ips | grep -oE "24[0-7]\\.[0-9.]+/32" | head -1); peer=${peer%/32}
+      [ -n "$own" ] && [ -n "$peer" ] || exit 1
+      i=$(cat /sys/class/net/$d/ifindex)
+      bpftool map update pinned $P/m/hdr_devs key hex $(printf "%02x %02x 00 00" $((i & 255)) $((i >> 8))) value hex $(hex $own) $(hex $peer) || exit 1
+      wg set $d peer $(wg show $d peers) allowed-ips $peer/32,240.0.0.0/5 || exit 1
       tc qdisc add dev $d clsact 2>/dev/null
       tc filter replace dev $d egress prio 60000 handle 1 bpf da object-pinned $P/p/hdr_egress &&
       tc filter replace dev $d ingress prio 60000 handle 1 bpf da object-pinned $P/p/hdr_ingress || exit 1
@@ -146,7 +154,7 @@ case "$cmd" in
       echo -n "$s: "
       x t-$s "test -d /sys/fs/bpf/hdr && bpftool -j map dump pinned /sys/fs/bpf/hdr/m/hdr_stats" 2>/dev/null | python3 -c '
 import json, sys
-n = "out_gso out_single out_segs out_full out_big out_ack out_ack_full out_fail in_comp in_merged in_ack in_full in_dsn32 in_noentry in_fail in_datafin out_datafin".split()
+n = "out_gso out_single out_segs out_full out_big out_ack out_ack_full out_fail in_comp in_merged in_ack in_full in_dsn32 in_noentry in_fail in_datafin out_datafin in_stale in_spoof".split()
 t = sys.stdin.read()
 if not t: print("no program"); sys.exit()
 r = []
