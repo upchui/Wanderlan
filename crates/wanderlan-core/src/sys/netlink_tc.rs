@@ -171,6 +171,9 @@ struct Uses {
     relay: bool,
     /// Those of the breakout check ([`super::fwcheck_hook::check_maps`]).
     check: bool,
+    /// Those of the table of the compression
+    /// ([`super::ctable::table_maps`]).
+    table: bool,
 }
 
 impl Uses {
@@ -186,6 +189,7 @@ impl Uses {
             reseq: hookgen::uses_reseq(spec),
             relay: hookgen::uses_relay(spec),
             check: super::fwcheck_hook::uses_maps(&spec.breakout),
+            table: hookgen::uses_table(spec),
         }
     }
 
@@ -200,6 +204,7 @@ impl Uses {
             || self.reseq
             || self.relay
             || self.check
+            || self.table
     }
 }
 
@@ -393,6 +398,11 @@ impl Programs {
         } else {
             None
         };
+        let table_maps = if uses.table {
+            Some(super::ctable::table_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -415,6 +425,7 @@ impl Programs {
                 reseq: reseq_maps.as_ref().map(|m| m.fds()),
                 relay: relay_maps.as_ref().map(|m| m.fds()),
                 check: check_maps.as_ref().map(|m| m.fds()),
+                table: table_maps.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -1722,6 +1733,7 @@ mod tests {
             reseq: true,
             relay: true,
             check: true,
+            table: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),

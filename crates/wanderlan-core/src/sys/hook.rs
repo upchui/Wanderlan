@@ -189,6 +189,14 @@ pub struct Compress {
     /// that they decode), by their inner address, each with the UDP port of
     /// its VXLAN tunnels inside (only packets to it). Incoming: none.
     pub peers: Vec<(std::net::Ipv4Addr, u16)>,
+    /// The peers of the table of the compression ([`super::ctable`]), by
+    /// their inner address, with their slot: outgoing those of
+    /// [`Compress::peers`] that decode it (the rest get the stateless
+    /// compression), incoming those whose packets of the table write and
+    /// read the entries of their slot (a packet of the table from another
+    /// source decodes only where it defines its entry). Empty: no map of
+    /// the table in the program.
+    pub table: Vec<(std::net::Ipv4Addr, u8)>,
 }
 
 /// The resequencing of the striped lanes of a network
@@ -578,6 +586,10 @@ pub enum Count {
     /// A packet whose compression failed halfway, dropped (outgoing frames
     /// of a WireGuard device, [`super::compress`]).
     CompressFailed,
+    /// A short packet of the table of the compression without its entry
+    /// here, dropped (incoming frames of a WireGuard device,
+    /// [`super::ctable`]).
+    TableMiss,
 }
 
 impl Count {
@@ -593,6 +605,7 @@ impl Count {
             Self::LaneDrop => 6,
             Self::Undecodable => 7,
             Self::CompressFailed => 8,
+            Self::TableMiss => 9,
         }
     }
 
@@ -609,6 +622,7 @@ impl Count {
             Self::LaneDrop,
             Self::Undecodable,
             Self::CompressFailed,
+            Self::TableMiss,
         ]
         .into_iter()
         .find(|c| c.code() == kind)
@@ -985,6 +999,10 @@ impl HookSpec {
                 Direction::Egress => format!("comp={}", c.peers.len()),
                 Direction::Ingress => "decomp".into(),
             });
+            if !c.table.is_empty() {
+                let slots: Vec<String> = c.table.iter().map(|(_, s)| s.to_string()).collect();
+                rest.push(format!("tab={}", slots.join(",")));
+            }
         }
         if let Some(lanes) = &self.lanes {
             if !lanes.serve.is_empty() {
@@ -1264,6 +1282,19 @@ impl HookSpec {
                 }
                 Direction::Egress => {}
                 Direction::Ingress => parts.push("compressed VXLAN packets are decoded".into()),
+            }
+            if !c.table.is_empty() {
+                let peers: Vec<String> = c.table.iter().map(|(a, _)| a.to_string()).collect();
+                parts.push(match self.direction {
+                    Direction::Egress => format!(
+                        "the frames to {} use the table of the compression",
+                        peers.join(", ")
+                    ),
+                    Direction::Ingress => format!(
+                        "the packets of the table from {} are decoded by their entries",
+                        peers.join(", ")
+                    ),
+                });
             }
         }
         if let Some(lanes) = &self.lanes {
