@@ -4,6 +4,10 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.3.30] - 2026-12-18
 
+- The test whether fragments reach a peer is made again after 30 s where
+  the peer did not answer while it ran (its daemon starting, for one):
+  such a box went without the split until the next measurement of the
+  path, five minutes later (or `wanderlan probe`).
 - UDP datagrams larger than the path from a VM or container on the box
   itself (a tap or veth port of the bridge) reach peers whose path loses
   fragments: the box split them only where their checksum was complete,

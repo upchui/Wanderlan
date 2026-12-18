@@ -65,9 +65,13 @@
 //! answer comes, the path loses fragments, and this box splits the IPv4
 //! packets towards that peer itself (see `wanderlan_core::sys::frag`); if
 //! one comes again, it stops. A path may begin or stop losing fragments
-//! with its MTU the same, so the probe never waits for another MTU. The
-//! socket sends without DF only for that probe; no measurement leaves
-//! meanwhile.
+//! with its MTU the same, so the probe never waits for another MTU. Where
+//! the peer stopped answering at all meanwhile (a small probe after the
+//! lost one is not answered either: its daemon starts again), the test is
+//! void, as such a measurement is: what was found stays, and the
+//! measurement with the test is made again after [`MTU_RETRY`], not only
+//! after the interval. The socket sends without DF only for that probe; no
+//! measurement leaves meanwhile.
 //!
 //! A request also carries the ports its sender uses now (under its tag, see
 //! [`wire::Ports`]): the peers follow a change of them at once, before they
@@ -2768,7 +2772,32 @@ async fn probe_peer(
             // one that found the path as it was (a path may begin or stop
             // losing them with its MTU the same).
             if measured.is_some() {
-                let lost = fragments_lost(sizer, encap, pmtu, last_lost).await;
+                let tested = fragments_lost(sizer, encap, pmtu).await;
+                // A void test keeps what was found before and is made again
+                // soon (with the path MTU from the last result: two probes),
+                // as a void measurement is: else a box whose peer was busy
+                // starting again at that moment would not know for a whole
+                // interval that fragments are lost.
+                let lost = match tested {
+                    FragTest::Found(lost) => lost,
+                    FragTest::Void => {
+                        let retry = MTU_RETRY.min(interval);
+                        if wait > retry {
+                            next_mtu = Instant::now().checked_add(retry);
+                        }
+                        info!(
+                            "\"{}\" stopped answering while fragmented packets were tested: nothing concluded{}, again in {} s",
+                            label(&shared, name),
+                            match last_lost {
+                                Some(true) => ", they stay split",
+                                Some(false) => ", they stay whole",
+                                None => "",
+                            },
+                            retry.as_secs()
+                        );
+                        last_lost
+                    }
+                };
                 if lost != last_lost {
                     let who = label(&shared, name);
                     match lost {
@@ -2795,27 +2824,34 @@ async fn probe_peer(
     }
 }
 
+/// What the test whether fragments get through found ([`fragments_lost`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FragTest {
+    /// Lost (`true`) or not; `None` where there is nothing to test.
+    Found(Option<bool>),
+    /// The peer stopped answering at all during the test (its daemon starts
+    /// again): that says nothing about the fragments.
+    Void,
+}
+
 /// Whether fragmented packets are lost on the way to a peer with path MTU
 /// `pmtu` through a tunnel wrapped as `encap`: a probe of a full frame in
 /// its tunnel packet without DF ([`mtu::Encap::probe_max`]), as often as
 /// the path MTU probes try a size. `None` where a full frame fits the
 /// path, and over IPv6 (no router fragments it; such a tunnel splits
-/// inside); `last` (what was found before) where the peer stopped
-/// answering at all meanwhile.
-async fn fragments_lost(
-    sizer: Sizer<'_>,
-    encap: mtu::Encap,
-    pmtu: Option<u16>,
-    last: Option<bool>,
-) -> Option<bool> {
+/// inside); void where the peer stopped answering at all meanwhile.
+async fn fragments_lost(sizer: Sizer<'_>, encap: mtu::Encap, pmtu: Option<u16>) -> FragTest {
     let full = encap.probe_max();
-    if encap.family.is_v6() || pmtu? >= full {
-        return None;
+    let Some(pmtu) = pmtu else {
+        return FragTest::Found(None);
+    };
+    if encap.family.is_v6() || pmtu >= full {
+        return FragTest::Found(None);
     }
     match sizer.fit(full, MTU_ATTEMPTS, true).await {
-        Fit::Fits => Some(false),
-        Fit::TooLarge | Fit::Refused => Some(true),
-        Fit::Silent => last,
+        Fit::Fits => FragTest::Found(Some(false)),
+        Fit::TooLarge | Fit::Refused => FragTest::Found(Some(true)),
+        Fit::Silent => FragTest::Void,
     }
 }
 
@@ -4472,8 +4508,11 @@ mod tests {
         let gone = sizer(quiet.local_addr().unwrap());
         assert_eq!(gone.fit(full, MTU_ATTEMPTS, false).await, Fit::Silent);
         let encap = mtu::Encap::plain(mtu::Family::V4);
-        let lost = fragments_lost(gone, encap, Some(1400), Some(false)).await;
-        assert_eq!(lost, Some(false));
+        let tested = fragments_lost(gone, encap, Some(1400)).await;
+        assert_eq!(tested, FragTest::Void);
+        // Where the peer answers: found.
+        let tested = fragments_lost(sizer(port(&sb)), encap, Some(1400)).await;
+        assert_eq!(tested, FragTest::Found(Some(false)));
     }
 
     #[test]
