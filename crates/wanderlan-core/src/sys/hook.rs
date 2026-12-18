@@ -93,6 +93,11 @@ pub struct HookSpec {
     /// Split IPv4 packets larger than this many bytes (outgoing frames of a
     /// tunnel, [`super::frag`]).
     pub frag: Option<u16>,
+    /// With [`Self::frag`]: a frame whose checksum the card still has to
+    /// compute, or a UDP GSO packet with segments too large, goes through
+    /// the daemon's detour first, which completes it ([`super::detour`]),
+    /// and is split as it comes back.
+    pub detour: Option<Detour>,
     /// Limit the broadcast and multicast frames per VLAN (outgoing frames
     /// of a tunnel, [`super::storm`]).
     pub storm: Option<super::storm::StormLimits>,
@@ -237,6 +242,19 @@ pub struct PacerLanes {
     pub peer: std::net::Ipv4Addr,
     /// The lanes, lane 0 included (2 to 4).
     pub n: u8,
+}
+
+/// The detour of the frames the split cannot cut as they are
+/// ([`super::detour`]): the device they leave through (the kernel computes
+/// their checksums and cuts GSO packets into segments there) and the one
+/// they come back on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detour {
+    /// The index of [`super::detour::SEND_DEVICE`].
+    pub to: u32,
+    /// The index of [`super::detour::BACK_DEVICE`]: a frame that came in
+    /// there came back already and never goes again.
+    pub back: u32,
 }
 
 /// The hold of the ACKs of the tunnels ([`super::win::HOLD_ENV`]).
@@ -590,6 +608,11 @@ pub enum Count {
     /// here, dropped (incoming frames of a WireGuard device,
     /// [`super::ctable`]).
     TableMiss,
+    /// A frame sent through the detour before its split, because its
+    /// checksum was still to be computed or it was a GSO packet whose
+    /// segments are too large (outgoing frames of a tunnel,
+    /// [`super::detour`]).
+    Detoured,
 }
 
 impl Count {
@@ -606,6 +629,7 @@ impl Count {
             Self::Undecodable => 7,
             Self::CompressFailed => 8,
             Self::TableMiss => 9,
+            Self::Detoured => 10,
         }
     }
 
@@ -623,6 +647,7 @@ impl Count {
             Self::Undecodable,
             Self::CompressFailed,
             Self::TableMiss,
+            Self::Detoured,
         ]
         .into_iter()
         .find(|c| c.code() == kind)
@@ -754,6 +779,7 @@ impl HookSpec {
             ecn: None,
             breakout: BreakoutHook::default(),
             frag: None,
+            detour: None,
             storm: None,
             prio: Vec::new(),
             count: false,
@@ -955,6 +981,9 @@ impl HookSpec {
         }
         if let Some(limit) = self.frag {
             rest.push(format!("frag={limit}"));
+            if self.detour.is_some() {
+                rest.push("detour".into());
+            }
         }
         if let Some(storm) = &self.storm {
             rest.push(storm.token());
@@ -1226,6 +1255,12 @@ impl HookSpec {
             parts.push(format!(
                 "IPv4 packets larger than {limit} bytes are split by this box"
             ));
+            if self.detour.is_some() {
+                parts.push(format!(
+                    "those whose checksum is still to be computed and UDP GSO packets go through {} first",
+                    super::detour::SEND_DEVICE
+                ));
+            }
         }
         if let Some(storm) = &self.storm {
             parts.push(storm.describe());

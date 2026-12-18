@@ -1115,6 +1115,13 @@ pub struct PeerStatus {
     /// IPv6 packets too large answered with a Packet Too Big, the same way.
     #[serde(default)]
     pub ptb_sent: Option<u64>,
+    /// Frames sent through the detour before their split, the same way
+    /// (their checksum still to be computed, or GSO packets of UDP whose
+    /// segments are too large: from a VM or container on this box, see
+    /// [`crate::sys::detour`]); each is split as it comes back (a GSO
+    /// packet as its segments) and counted in [`Self::split_frames`] too.
+    #[serde(default)]
+    pub detoured: Option<u64>,
     /// Learned MAC addresses behind this port.
     pub macs: usize,
     /// Receive rate in bit/s.
@@ -2443,13 +2450,17 @@ impl PeerStatus {
 
     /// How often this box split a frame and told an IPv6 sender the size
     /// (with [`PeerStatus::fragments_note`]), where it splits: "frames split
-    /// 12, Packet Too Big sent 3" (`-`: not known).
+    /// 12, Packet Too Big sent 3" (`-`: not known), and where frames went
+    /// through the detour first ", through the detour 5".
     pub fn split_counts(&self) -> Option<String> {
         let limit = self.split_above?;
         let n = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |n| n.to_string());
         let mut out = format!("frames split {}", n(self.split_frames));
         if limit >= 1280 {
             out.push_str(&format!(", Packet Too Big sent {}", n(self.ptb_sent)));
+        }
+        if let Some(d) = self.detoured.filter(|d| *d > 0) {
+            out.push_str(&format!(", through the detour {d}"));
         }
         Some(out)
     }
@@ -3922,6 +3933,19 @@ mod tests {
                 .split_counts()
                 .as_deref(),
             Some("frames split 0")
+        );
+        // The detour where frames went through it.
+        assert_eq!(
+            peer(r#","split_above":1386,"split_frames":7,"ptb_sent":0,"detoured":5"#)
+                .split_counts()
+                .as_deref(),
+            Some("frames split 7, Packet Too Big sent 0, through the detour 5")
+        );
+        assert_eq!(
+            peer(r#","split_above":1386,"split_frames":7,"ptb_sent":0,"detoured":0"#)
+                .split_counts()
+                .as_deref(),
+            Some("frames split 7, Packet Too Big sent 0")
         );
         assert_eq!(peer("").storm_note(), None);
         let storm = peer(

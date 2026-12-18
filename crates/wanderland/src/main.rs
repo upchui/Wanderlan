@@ -11,6 +11,7 @@ mod api_server;
 mod args;
 mod congestion;
 mod daemon;
+mod detour;
 mod devices;
 mod direct;
 mod events;

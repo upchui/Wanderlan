@@ -230,7 +230,7 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     }
     if let Some(limit) = spec.frag {
         let next = a.label();
-        frag::emit(&mut a, limit, spec.count, next, drop);
+        frag::emit(&mut a, limit, spec.count, spec.detour, next, drop);
         a.bind(next);
     }
     if !spec.dhcp.is_empty() {
@@ -981,6 +981,31 @@ mod tests {
             prio: prio(true),
             ..HookSpec::new(Direction::Egress)
         });
+        // A tunnel that splits through the detour: alone (the smallest
+        // limit, without IPv6, and that of a path of 1500 through
+        // WireGuard), counted, and with every other block of a tunnel.
+        let detour = Some(super::super::hook::Detour { to: 90, back: 91 });
+        for limit in [500, 1386] {
+            out.push(HookSpec {
+                frag: Some(limit),
+                detour,
+                count: true,
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        out.push(HookSpec {
+            split: split(true),
+            dhcp: dhcp(),
+            mss: Some(MSS),
+            nat: Some(51822),
+            frag: Some(1386),
+            detour,
+            storm: Some(storm(true)),
+            prio: prio(true),
+            pacer: true,
+            count: true,
+            ..HookSpec::new(Direction::Egress)
+        });
         // An uplink: with and without Ethernet, one or several tunnel
         // ports; tunnel packets over IPv4, and over IPv6 too.
         for l3 in [false, true] {
@@ -1548,8 +1573,9 @@ mod tests {
     }
 
     /// FNV-1a over the names and the code of every program of
-    /// [`programs`] whose spec has no lane relay, no breakout check and no
-    /// compression, with their number and that of their instructions.
+    /// [`programs`] whose spec has no lane relay, no breakout check, no
+    /// compression and no detour, with their number and that of their
+    /// instructions.
     fn relay_off_digest() -> (u32, usize, usize) {
         let mut h: u32 = 0x811c_9dc5;
         let mut eat = |b: u8| {
@@ -1566,6 +1592,7 @@ mod tests {
                         || t.starts_with("bocheck=")
                         || t.starts_with("comp=")
                         || t == "decomp"
+                        || t == "detour"
                 })
             })
             .collect();
@@ -1593,12 +1620,14 @@ mod tests {
     /// [`crate::sys::lanes`], 448 more and one call of the kernel fewer;
     /// since a pure ACK reads no pin, 10 more; since the pacer keeps its
     /// scratch in the value of its counters, [`crate::sys::pace::scr`],
-    /// 182 more.)
+    /// 182 more; since the split tells a frame whose checksum is still to
+    /// be computed by the kernel's own state, [`crate::sys::frag`], 2 960
+    /// fewer.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x87cc_3847, 498, 668_619));
+        assert_eq!(relay_off_digest(), (0xccd8_17f8, 498, 665_659));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -1994,9 +2023,19 @@ mod tests {
                 // The priority of the frame, into the skb (r6, from a
                 // register: the classes in the shaper); its departure time
                 // (the pacer of the tunnels); its mark and the words over
-                // IPCB's and IP6CB's flags (the lane relay's blocks).
+                // IPCB's and IP6CB's flags (the lane relay's blocks); the
+                // marks of the detour in its cb (the split).
                 STX if dst == usize::from(R6)
-                    && [SKB_PRIORITY, SKB_TSTAMP, SKB_MARK, SKB_CB2, SKB_CB3].contains(&i.off) =>
+                    && [
+                        SKB_PRIORITY,
+                        SKB_TSTAMP,
+                        SKB_MARK,
+                        SKB_CB0,
+                        SKB_CB1,
+                        SKB_CB2,
+                        SKB_CB3,
+                    ]
+                    .contains(&i.off) =>
                 {
                     vec![(at + 1, regs)]
                 }

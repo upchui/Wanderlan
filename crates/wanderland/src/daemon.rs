@@ -925,6 +925,8 @@ pub async fn run(args: Args) -> Result<()> {
     // The hold of the ACKs (an experiment, off unless set), before the
     // networks make the programs of their tunnels.
     let ack_hold = crate::ack_hold::start(&sys.net).await;
+    // The detour of the frames the split cannot cut as they are, the same.
+    let detour = crate::detour::start(&sys.net).await;
     // The resequencing of striped lanes (an experiment, off unless set),
     // its device the same.
     let reseq = crate::reseq::start(&sys.net).await;
@@ -981,6 +983,10 @@ pub async fn run(args: Args) -> Result<()> {
             crate::ack_hold::spawn(sys.net.clone(), host.clone(), hold.clone()),
         ));
     }
+    tasks.push((
+        "detour of the split",
+        crate::detour::spawn(sys.net.clone(), host.clone(), detour),
+    ));
     if let Some(r) = &reseq {
         tasks.push((
             "lane resequencing",
@@ -1120,6 +1126,7 @@ pub async fn run(args: Args) -> Result<()> {
     if let Some(hold) = &ack_hold {
         crate::ack_hold::stop(&shared.sys.net, hold).await;
     }
+    crate::detour::stop(&shared.sys.net).await;
     if let Some(r) = &reseq {
         crate::reseq::stop(&shared.sys.net, r).await;
     }
@@ -1749,12 +1756,14 @@ fn interface_list(
             up: l.admin_up,
             master: l.master.and_then(name_of),
             mtu: l.mtu,
-            // Its bridges, tunnels and breakouts, and the lane relay's
-            // veths wlr<k> (the way of a VLAN's devices into the relay's
-            // namespace: never a trunk; their alias is another, so that
-            // the reconcile leaves them alone).
+            // Its bridges, tunnels and breakouts, the lane relay's veths
+            // wlr<k> (the way of a VLAN's devices into the relay's
+            // namespace) and the detour of the split (wlsum, wlsumb):
+            // never a trunk; the alias of these is another, so that the
+            // reconcile leaves them alone.
             managed: desired::is_owner_alias(l.alias.as_deref())
-                || l.alias.as_deref() == Some(wanderlan_core::relay::VETH_ALIAS),
+                || l.alias.as_deref() == Some(wanderlan_core::relay::VETH_ALIAS)
+                || l.alias.as_deref() == Some(wanderlan_core::sys::detour::ALIAS),
             carries: carries.get(&l.index).cloned().unwrap_or_default(),
         })
         .collect()
@@ -1833,6 +1842,25 @@ pub async fn cleanup(args: &Args) -> Result<()> {
         match tokio::time::timeout(
             HOLD_CLEANUP_TIMEOUT,
             wanderlan_core::sys::hold_dev::remove(&sys.net),
+        )
+        .await
+        {
+            Ok(Ok(true)) => log_change!("Cleanup: removed {device}"),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!("Cleanup: {e}"),
+            Err(_) => warn!(
+                "Cleanup: {device} not removed within {} s",
+                HOLD_CLEANUP_TIMEOUT.as_secs()
+            ),
+        }
+    }
+    // The veth pair of the detour of the split (no alias of wanderlan
+    // either), on the same terms.
+    if result.is_ok() {
+        let device = wanderlan_core::sys::detour::SEND_DEVICE;
+        match tokio::time::timeout(
+            HOLD_CLEANUP_TIMEOUT,
+            wanderlan_core::sys::detour::remove(&sys.net),
         )
         .await
         {
@@ -6269,6 +6297,46 @@ mod tests {
             ResetNext::Again
         );
         assert_eq!(reset_next(Some(None), set, WG_RESET_TRIES), ResetNext::Done);
+    }
+
+    /// The veths of the lane relay and of the detour of the split are
+    /// wanderlan's in the list of interfaces: never a trunk, so that a
+    /// join without `--trunk` finds the one trunk of the box beside them.
+    #[test]
+    fn the_veths_of_the_daemon_are_no_trunk() {
+        let link = |index: u32, name: &str, alias: Option<&str>| wanderlan_core::sys::LinkState {
+            index,
+            name: name.into(),
+            kind: LinkKind::Other("veth".into()),
+            link_type: 1,
+            alias: alias.map(str::to_string),
+            master: None,
+            admin_up: true,
+            oper_up: true,
+            mtu: 1500,
+            isolated: None,
+            traffic: api::Traffic::default(),
+        };
+        let detour = Some(wanderlan_core::sys::detour::ALIAS);
+        let links = [
+            link(2, "trunk0", None),
+            link(3, "wlsum", detour),
+            link(4, "wlsumb", detour),
+            link(5, "wlr1", Some(wanderlan_core::relay::VETH_ALIAS)),
+        ];
+        let list = interface_list(&links, &BTreeMap::new());
+        let managed: Vec<_> = list
+            .iter()
+            .filter(|i| i.managed)
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(managed, ["wlsum", "wlsumb", "wlr1"]);
+        assert!(
+            list.iter()
+                .filter(|i| i.is_trunk_candidate(&list))
+                .map(|i| i.name.as_str())
+                .eq(["trunk0"])
+        );
     }
 
     /// Networks that do not end are waited for until one deadline for all,

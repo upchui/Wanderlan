@@ -767,13 +767,17 @@ pub(super) const PACKET_OTHERHOST: i32 = 3;
 /// The mark of the frame (`skb->mark`; a program of tc may write it).
 pub(super) const SKB_MARK: i16 = 8;
 pub(super) const SKB_PROTOCOL: i16 = 16;
+/// `__sk_buff.cb[0]` to `cb[2]` (a program of tc may write them; the
+/// detour carries its marks there, [`super::detour`]).
+pub(super) const SKB_CB0: i16 = 48;
+pub(super) const SKB_CB1: i16 = 52;
 /// `__sk_buff.cb[3]` (a program of tc may write it): at tc ingress it lies
 /// over `IPCB(skb)->flags`, which the socket lookups of the helpers read
 /// (`inet_sdif`) before the IP layer set them ([`super::relay_hook`]).
 pub(super) const SKB_CB3: i16 = 60;
 /// `__sk_buff.cb[2]`: at tc ingress it lies over `IP6CB(skb)->flags`,
 /// which the socket lookups of IPv6 read (`inet6_sdif`) before the IP
-/// layer set them ([`super::relay_hook`]).
+/// layer set them ([`super::relay_hook`]); the detour's third mark.
 pub(super) const SKB_CB2: i16 = 56;
 /// The VLAN tag in the metadata (outgoing, the bridge's): whether there is
 /// one, its TCI, its protocol (network order).

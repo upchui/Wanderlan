@@ -108,8 +108,62 @@ x c-site2 "ip -6 addr add fd20::2/64 dev trunk0.20 nodad 2>/dev/null || true"
 expect_ping c-site1 "-6 -s 1452 fd20::2" "a 1500-byte IPv6 packet arrives after a Packet Too Big"
 check "c-site1 learned the size from site1 (path MTU 1446 to fd20::2)" \
   x c-site1 "ip -6 route get fd20::2 | grep -q 'mtu 1446'"
+
+# UDP from a socket of a device (a container here, as a VM or container on
+# the box itself): its kernel leaves the checksum to its veth, so the frame
+# comes to the tunnel with it still to be computed (CHECKSUM_PARTIAL). Such
+# a frame goes through the detour of the daemon first (wlsum, wlsumb) and
+# is split as it comes back. Fragments lost both ways now.
+x router "nft add rule ip wlfrag pre ip saddr ${ADDR[site2]} ip daddr ${ADDR[site1]} ip frag-off and 0x1fff != 0 drop"
+xq site2 "wanderlan probe"
+wait_for 90 "site2 finds the fragments to site1 lost too" \
+  x site2 "grep -q 'Fragmented packets to \"site1\" are lost on the way' /var/log/wanderland.log"
+for s in site1 site2; do
+  check "$s: the veth pair of the detour is there" \
+    x "$s" "ip -o link show wlsum | grep -q 'wlsum@wlsumb' && ip -o link show wlsumb | grep -q 'wlsumb@wlsum'"
+  check "$s: wlsum computes the checksums itself (tx-checksumming off), wlsumb does no GRO" \
+    x "$s" "ethtool -k wlsum | grep -q '^tx-checksumming: off' && ethtool -k wlsumb | grep -q '^generic-receive-offload: off'"
+done
+wait_for 30 "site1 sends the frames it cannot split as they are through the detour" \
+  x site1 "wl-hooks \$(tun site2) egress | grep -qE ' frag=1446 detour( |$)'"
+wait_for 30 "site2 too, to site1" \
+  x site2 "wl-hooks \$(tun site1) egress | grep -qE ' frag=1446 detour( |$)'"
+# udp50 <client> <server address> <bytes> [-R]: 2 s of iperf3 -u at 2
+# Mbit/s in datagrams of <bytes> from c-<client>'s socket (-R: to it):
+# true where less than 1 % is lost.
+udp50() {
+  local server=c-site2
+  [ "$1" = site2 ] && server=c-site1
+  x "$server" "(timeout 30 iperf3 -s -1 -p 5250 >/dev/null 2>&1 &); sleep 1"
+  x "c-$1" "timeout 30 iperf3 -u -c $2 -p 5250 -t 2 -b 2M -l $3 ${4:-} -J" |
+    jq '(.end.sum.lost_percent // 100) < 1'
+}
+# (1418 bytes of UDP make a packet of 1446, the limit; 1472 a full frame;
+# 4000 bytes leave the sender in fragments, whose checksum it computed.)
+for size in 1300 1380 1400 1418 1419 1472 4000; do
+  check "UDP in datagrams of $size bytes from c-site1's socket to c-site2, less than 1 % lost" \
+    test "$(udp50 site1 10.20.0.2 "$size")" = true
+  check "UDP in datagrams of $size bytes from c-site2's socket to c-site1, less than 1 % lost" \
+    test "$(udp50 site1 10.20.0.2 "$size" -R)" = true
+done
+for s in site1 site2; do
+  n=$(jqs "$s" ".peers[] | select(.name == \"$([ "$s" = site1 ] && echo site2 || echo site1)\") | .detoured // 0")
+  check "$s counts the frames it sent through the detour ($n)" test "${n:-0}" -gt 0
+done
+check "site1: wanderlan status says so at the tunnel" \
+  x site1 "wanderlan status | grep -qE '  frames split [1-9][0-9]*, Packet Too Big sent [0-9]+, through the detour [1-9]'"
+# IPv6: a UDP datagram of a socket too large for the path gets its Packet
+# Too Big (to an address whose path MTU c-site1 has not learned yet).
+x c-site2 "ip -6 addr add fd20::3/64 dev trunk0.20 nodad 2>/dev/null || true"
+wait_for 20 "c-site1 reaches fd20::3" x c-site1 "ping -6 -c 1 -W 1 fd20::3"
+check "c-site1 knows no path MTU to fd20::3 yet" \
+  x c-site1 "! ip -6 route get fd20::3 | grep -q ' mtu '"
+x c-site1 "head -c 1452 /dev/zero | timeout 3 nc -6 -u -w 1 fd20::3 5004" || true
+wait_for 10 "c-site1 learned the size from site1 after a UDP datagram of 1500 bytes from its socket (path MTU 1446 to fd20::3)" \
+  x c-site1 "ip -6 route get fd20::3 | grep -q 'mtu 1446'"
 x c-site1 "ip -6 addr del fd20::1/64 dev trunk0.20 2>/dev/null || true"
 x c-site2 "ip -6 addr del fd20::2/64 dev trunk0.20 2>/dev/null || true"
+x c-site2 "ip -6 addr del fd20::3/64 dev trunk0.20 2>/dev/null || true"
 # Its program counted both (the status, read first: see lib.sh).
 split=$(jqs site1 '.peers[] | select(.name == "site2") | .split_frames // 0')
 ptb=$(jqs site1 '.peers[] | select(.name == "site2") | .ptb_sent // 0')
@@ -125,3 +179,8 @@ wait_for 60 "site1 finds the fragments to site2 arriving again" \
   x site1 "grep -q 'Fragmented packets to \"site2\" arrive again' /var/log/wanderland.log"
 wait_for 30 "site1 no longer splits them (its program only clamps the MSS)" \
   x site1 "! wl-hooks \$(tun site2) egress | grep -q 'frag=' && ! tc filter show dev \$(tun site2) egress | grep -q 'wl-frag' && wl-hooks \$(tun site2) egress | grep -q ' mss=1406/1386'"
+xq site2 "wanderlan probe"
+wait_for 90 "site2 finds the fragments to site1 arriving again" \
+  x site2 "grep -q 'Fragmented packets to \"site1\" arrive again' /var/log/wanderland.log"
+wait_for 30 "site2 no longer splits them" \
+  x site2 "! wl-hooks \$(tun site1) egress | grep -q 'frag='"

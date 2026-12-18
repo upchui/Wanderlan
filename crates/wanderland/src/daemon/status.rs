@@ -447,6 +447,7 @@ impl Controller {
                     split_error,
                     split_frames: split_count(hook::Count::Split, 0),
                     ptb_sent: split_count(hook::Count::PacketTooBig, 1280),
+                    detoured: split_count(hook::Count::Detoured, 0),
                     macs,
                     rx_bps,
                     tx_bps,
