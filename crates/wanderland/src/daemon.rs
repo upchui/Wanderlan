@@ -853,6 +853,10 @@ struct Controller {
     /// How often the pacer's wishes for fq on the tunnels of this network
     /// had changed at the last reconcile ([`wanderlan_core::sys::pacer_fq`]).
     fq_wishes: u64,
+    /// The send limits of the box: fed with the encrypted tunnels of this
+    /// network, and how to reach their peers.
+    limits: crate::sendlimit::SendLimits,
+    teller: probe::Teller,
     /// The lane relay, where it runs: fed with this
     /// network's tunnels with lanes ([`crate::relay::Relay::feed`]).
     relay: Option<crate::relay::Relay>,
@@ -884,6 +888,9 @@ struct Shared {
     /// What the box measures in the tunnels of every network
     /// ([`crate::pacer`]).
     pacer: crate::pacer::Pacer,
+    /// The send limits of the encrypted tunnels of every network
+    /// ([`crate::sendlimit`]).
+    limits: crate::sendlimit::SendLimits,
     /// The lane relay, where it runs.
     relay: Option<crate::relay::Relay>,
     /// The ports the UPnP gateways of every network gave out: a port of an
@@ -898,12 +905,13 @@ impl Shared {
         let sys = LinuxSystem::connect().unwrap();
         Self {
             host: Host::new(sys.clone(), vec![api::DEFAULT_NETWORK.into()]),
-            sys,
+            sys: sys.clone(),
             rates: Rates::default(),
             vlan_rates: VlanRates::default(),
             history: SharedHistory::default(),
             reconcile_interval: 30,
             pacer: crate::pacer::spawn(Err("a test".into()), None),
+            limits: crate::sendlimit::spawn(sys.net.clone(), None),
             relay: None,
             upnp_claims: crate::upnp::Claims::default(),
         }
@@ -1009,6 +1017,10 @@ pub async fn run(args: Args) -> Result<()> {
         maps.map(|m| m as Arc<dyn PacerMaps>),
         Some(args.state_dir.join(PACER_SEEDS)),
     );
+    let limits = crate::sendlimit::spawn(
+        sys.net.clone(),
+        Some(args.state_dir.join(crate::sendlimit::FILE)),
+    );
     let shared = Shared {
         sys,
         host: host.clone(),
@@ -1017,6 +1029,7 @@ pub async fn run(args: Args) -> Result<()> {
         history,
         reconcile_interval: args.reconcile_interval.max(1),
         pacer,
+        limits,
         relay,
         upnp_claims: crate::upnp::Claims::default(),
     };
@@ -1095,6 +1108,13 @@ pub async fn run(args: Args) -> Result<()> {
         {
             warn!("The lane relay did not stop in time; the cleanup removes the rest");
         }
+    }
+    // No tunnel is limited any more; what was learned is kept.
+    if tokio::time::timeout(STOP_PACER, shared.limits.stop())
+        .await
+        .is_err()
+    {
+        warn!("The send limits did not stop in time; they end with their lease");
     }
     // The programs of the tunnels measure no more before the teardown
     // removes them.
@@ -1246,7 +1266,7 @@ impl Controller {
         let (fwcheck_tx, fwcheck_rx) = watch::channel(crate::fwcheck::Targets::default());
         let (upnp_closes, upnp_closes_rx) = mpsc::channel(8);
         let (asker, asks) = probe::asker();
-        let (teller, tells) = probe::teller();
+        let (teller, tells) = probe::teller(Some(shared.limits.inbox(&name)));
         let (table_cmds, table_rx) = mpsc::channel(256);
         let (table_status_tx, table_status) = watch::channel(crate::table::Status::default());
         let services = Services(vec![
@@ -1263,7 +1283,12 @@ impl Controller {
             ),
             (
                 "compression table",
-                crate::table::spawn(table_rx, teller, table_status_tx, crate::table::wait_from()),
+                crate::table::spawn(
+                    table_rx,
+                    teller.clone(),
+                    table_status_tx,
+                    crate::table::wait_from(),
+                ),
             ),
             ("sync", sync_net::spawn(offer_rx, inputs_tx.clone())),
             ("keepalive", keepalive::spawn(keepalive_rx)),
@@ -1437,6 +1462,8 @@ impl Controller {
             former_binds: Vec::new(),
             last_bind: None,
             pacer: shared.pacer.clone(),
+            limits: shared.limits.clone(),
+            teller,
             pacer_fed: Vec::new(),
             fq_wishes: 0,
             relay: shared.relay.clone(),
@@ -1587,6 +1614,7 @@ async fn remove_network(
     networks.remove(at);
     registry.remove(name);
     shared.pacer.feed(name, Vec::new());
+    shared.limits.forget(name);
     if let Some(r) = &shared.relay {
         r.feed(name, None);
     }
@@ -2755,6 +2783,7 @@ impl Controller {
         if self.config.is_none() {
             self.pacer_fed.clear();
             self.pacer.feed(&self.network, Vec::new());
+            self.limits.forget(&self.network);
         }
         let new_peers = self.direct_peers();
         let now = Instant::now();
@@ -4420,6 +4449,33 @@ impl Controller {
         }
     }
 
+    /// The slots of the send limits: every tunnel with one
+    /// ([`desired::limited`]) has one, as far as they last.
+    fn limit_slots(&mut self, cfg: &Config) {
+        use wanderlan_core::sys::limit;
+        let device = topology::wireguard_name(self.tag);
+        let peers: BTreeSet<SiteId> = topology::tunnels_for(&cfg.network, cfg.self_id())
+            .into_iter()
+            .map(|t| t.peer.id)
+            .filter(|peer| desired::limited(cfg, *peer))
+            .collect();
+        limit::release(&device, |peer| peers.contains(&peer));
+        let mut slots = BTreeMap::new();
+        for peer in peers {
+            match limit::assign(&device, peer) {
+                Some(slot) => {
+                    slots.insert(peer, slot);
+                }
+                None => self.error_once(format!(
+                    "The tunnel to \"{}\" has no send limit (shape): all {} the box can have are taken",
+                    cfg.network.label(peer),
+                    limit::SLOTS
+                )),
+            }
+        }
+        self.runtime.limit_slots = slots;
+    }
+
     /// Tells the table of the compression its peers where they changed:
     /// those with a slot, and towards which of them this box defines
     /// entries (they decode the compression and its table, the table and
@@ -4546,6 +4602,7 @@ impl Controller {
             self.last_trunk_warning = trunk_warning;
         }
         self.table_slots(&cfg);
+        self.limit_slots(&cfg);
         let desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
         for (peer, reason) in &desired.unbuilt {
             let peer = cfg.network.label(*peer);
@@ -4589,6 +4646,7 @@ impl Controller {
                 applied.shape.as_ref(),
                 &applied.lanes.pacer,
             );
+            self.feed_limits(&cfg, &desired, links, applied.limit_missing.as_ref());
         }
         let changes = applied.changes;
         // The peers this put into the WireGuard device of the network, and
@@ -4778,6 +4836,53 @@ impl Controller {
             })
             .collect();
         self.refeed_pacer();
+    }
+
+    /// The encrypted tunnels of this network for the send limits
+    /// ([`crate::sendlimit`]): every one (its peer may ask what arrived),
+    /// with the limit of those that have one (`missing`: why the programs
+    /// cannot hold it, as the reconcile left them).
+    fn feed_limits(
+        &self,
+        cfg: &Config,
+        desired: &desired::Desired,
+        links: &[wanderlan_core::sys::LinkState],
+        missing: Option<&String>,
+    ) {
+        let index = |name: &str| links.iter().find(|l| l.name == name).map(|l| l.index);
+        let fed = desired
+            .wireguard
+            .iter()
+            .flat_map(|wg| {
+                wg.peers.iter().map(move |p| {
+                    let devices = std::iter::once((&wg.name, &wg.peers))
+                        .chain(wg.lanes.iter().map(|l| (&l.name, &l.peers)))
+                        .filter_map(|(name, peers)| {
+                            let key = peers.iter().find(|q| q.peer == p.peer)?.set.public_key;
+                            Some((index(name)?, key))
+                        })
+                        .collect();
+                    let limit = self
+                        .runtime
+                        .limit_slots
+                        .get(&p.peer)
+                        .filter(|_| desired::limited(cfg, p.peer))
+                        .map(|slot| crate::sendlimit::FedLimit {
+                            slot: *slot,
+                            setting: cfg.local.shape_of(p.peer),
+                            missing: missing.cloned(),
+                            lifted: self.runtime.unshaped.contains(&p.peer),
+                        });
+                    crate::sendlimit::Fed {
+                        peer: p.peer,
+                        name: p.peer_name.clone(),
+                        devices,
+                        limit,
+                    }
+                })
+            })
+            .collect();
+        self.limits.feed(&self.network, &self.teller, fed);
     }
 
     /// The tunnels fed after the last reconcile, with what changes between
@@ -6414,12 +6519,13 @@ mod tests {
         let sys = LinuxSystem::connect().unwrap();
         let shared = Shared {
             host: Host::new(sys.clone(), vec!["lab".into()]),
-            sys,
+            sys: sys.clone(),
             rates: Rates::default(),
             vlan_rates: VlanRates::default(),
             history: SharedHistory::default(),
             reconcile_interval: 30,
             pacer: crate::pacer::spawn(Err("a test".into()), None),
+            limits: crate::sendlimit::spawn(sys.net.clone(), None),
             relay: None,
             upnp_claims: crate::upnp::Claims::default(),
         };

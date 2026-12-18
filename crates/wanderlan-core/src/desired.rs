@@ -214,6 +214,12 @@ pub struct WgSpec {
     /// here: every encrypted peer with a slot, unless the table is off
     /// here; by inner address, with the slot.
     pub decode_table: Vec<(Ipv4Addr, u8)>,
+    /// The tunnels with a send limit, or that learn one ([`limited`],
+    /// [`crate::sys::limit`]): by the inner address of the peer, with its
+    /// slot ([`Runtime::limit_slots`]). Everything into them is counted as
+    /// it leaves this device and its lane devices, and wanderlan's fq on
+    /// them keeps it until its time.
+    pub limit: Vec<crate::sys::limit::LimitPeer>,
 }
 
 impl WgSpec {
@@ -225,6 +231,11 @@ impl WgSpec {
     /// Its lane device of lane `lane`.
     pub fn lane(&self, lane: u8) -> Option<&WgLaneSpec> {
         self.lanes.iter().find(|l| l.lane == lane)
+    }
+
+    /// Its device and those of its lanes, by name.
+    pub fn devices(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.lanes.iter().map(|l| l.name.as_str()))
     }
 
     /// The same without the lanes `from` and above (`1`: none), the
@@ -644,6 +655,9 @@ pub struct Runtime {
     /// The slot of the table of each encrypted peer here
     /// ([`crate::sys::ctable::assign`]).
     pub table_slots: BTreeMap<SiteId, u8>,
+    /// The slots of the send limits ([`crate::sys::limit::assign`]) by the
+    /// peer of their tunnel: those of [`limited`], as far as slots last.
+    pub limit_slots: BTreeMap<SiteId, u8>,
 }
 
 impl Runtime {
@@ -1013,7 +1027,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 shape: shape_of(cfg, runtime, peer),
                 rps: cfg.local.rps_tunnel != crate::config::RpsMode::Off,
                 storm: crate::sys::storm::StormLimits::of(cfg.local.storm, &cfg.local.storm_vlans),
-                priority: if cfg.local.shape == crate::config::Shape::Off {
+                priority: if cfg.local.shape_of(peer) == crate::config::Shape::Off {
                     Vec::new()
                 } else {
                     cfg.local.priority.iter().map(|(v, p)| (*v, *p)).collect()
@@ -1067,7 +1081,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             shape: shape_of(cfg, runtime, peer),
             rps: cfg.local.rps_tunnel != crate::config::RpsMode::Off,
             storm: crate::sys::storm::StormLimits::of(cfg.local.storm, &cfg.local.storm_vlans),
-            priority: if cfg.local.shape == crate::config::Shape::Off {
+            priority: if cfg.local.shape_of(peer) == crate::config::Shape::Off {
                 Vec::new()
             } else {
                 cfg.local.priority.iter().map(|(v, p)| (*v, *p)).collect()
@@ -1277,6 +1291,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             } else {
                 table_of(&tunnels, runtime, false)
             },
+            limit: limits_of(cfg, &tunnels, runtime),
         }],
         _ => Vec::new(),
     };
@@ -1374,6 +1389,44 @@ fn table_of(tunnels: &[TunnelSpec], runtime: &Runtime, send: bool) -> Vec<(Ipv4A
         })
         .filter_map(|t| match (t.remote, runtime.table_slots.get(&t.peer)) {
             (Some(SocketAddr::V4(r)), Some(slot)) => Some((*r.ip(), *slot)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The tunnel to `peer` has a send limit, or learns one
+/// ([`crate::sys::limit`]): it is encrypted and its `shape` is not off. Not
+/// where VLANs have a class (`[priority]`): the classes are the tins of
+/// cake, so such a tunnel has cake on its interface as a plain one
+/// ([`crate::sys::shape`]), and no lane relay, whose connections would pass
+/// it by.
+pub fn limited(cfg: &Config, peer: SiteId) -> bool {
+    cfg.local.shape_of(peer) != Shape::Off
+        && cfg.local.priority.is_empty()
+        && cfg.network.tunnel_encrypted(cfg.self_id(), peer)
+}
+
+/// The tunnels with a send limit on the network's WireGuard device
+/// ([`WgSpec::limit`]).
+fn limits_of(
+    cfg: &Config,
+    tunnels: &[TunnelSpec],
+    runtime: &Runtime,
+) -> Vec<crate::sys::limit::LimitPeer> {
+    use crate::sys::limit::{LimitPeer, OVER_V4, OVER_V6};
+    tunnels
+        .iter()
+        .filter(|t| t.encap.wireguard && limited(cfg, t.peer))
+        .filter_map(|t| match (t.remote, runtime.limit_slots.get(&t.peer)) {
+            (Some(SocketAddr::V4(r)), Some(slot)) => Some(LimitPeer {
+                inner: *r.ip(),
+                slot: *slot,
+                over: if t.encap.family.is_v6() {
+                    OVER_V6
+                } else {
+                    OVER_V4
+                },
+            }),
             _ => None,
         })
         .collect()
@@ -2037,12 +2090,13 @@ fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTree
 /// The rate (bit/s) of the shaper of the tunnel to `peer` (see
 /// [`crate::sys::shape`]): the one of `shape`, or with `auto`
 /// [`SHAPE_AUTO_PERCENT`] of what was measured towards the peer (none
-/// before). None while the tunnel is measured.
+/// before). None while the tunnel is measured, and where the send limit
+/// takes its place ([`limited`]).
 pub fn shape_of(cfg: &Config, runtime: &Runtime, peer: SiteId) -> Option<u64> {
-    if runtime.unshaped.contains(&peer) {
+    if runtime.unshaped.contains(&peer) || limited(cfg, peer) {
         return None;
     }
-    match cfg.local.shape {
+    match cfg.local.shape_of(peer) {
         Shape::Off => None,
         Shape::Rate(bps) => Some(bps),
         Shape::Auto => runtime.measured_up.get(&peer).copied().and_then(auto_shape),

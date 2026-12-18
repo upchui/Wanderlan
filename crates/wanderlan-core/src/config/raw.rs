@@ -286,6 +286,7 @@ struct RawLocalTunnel {
     mode: Option<Spanned<String>>,
     loss_budget: Option<Spanned<String>>,
     relay_queue: Option<Spanned<String>>,
+    shape: Option<Spanned<String>>,
     lanes: Option<Spanned<i64>>,
     address: Option<Spanned<String>>,
 }
@@ -1880,26 +1881,23 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let mut tunnel_modes = std::collections::BTreeMap::new();
     let mut loss_budgets = std::collections::BTreeMap::new();
     let mut relay_queues = std::collections::BTreeMap::new();
+    let mut shapes = std::collections::BTreeMap::new();
     let mut lanes = std::collections::BTreeMap::new();
     let mut tunnel_addresses = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
         // (The first key of the table names it in an error.)
-        let key = match (
-            &tunnel.trunk,
-            &tunnel.mode,
-            &tunnel.loss_budget,
-            &tunnel.relay_queue,
-            &tunnel.lanes,
-            &tunnel.address,
-        ) {
-            (Some(_), ..) => "trunk",
-            (None, Some(_), ..) => "mode",
-            (None, None, Some(_), ..) => "loss_budget",
-            (None, None, None, Some(_), ..) => "relay_queue",
-            (None, None, None, None, Some(_), _) => "lanes",
-            (None, None, None, None, None, Some(_)) => "address",
-            _ => "trunk",
-        };
+        let key = [
+            (tunnel.trunk.is_some(), "trunk"),
+            (tunnel.mode.is_some(), "mode"),
+            (tunnel.loss_budget.is_some(), "loss_budget"),
+            (tunnel.relay_queue.is_some(), "relay_queue"),
+            (tunnel.shape.is_some(), "shape"),
+            (tunnel.lanes.is_some(), "lanes"),
+            (tunnel.address.is_some(), "address"),
+        ]
+        .into_iter()
+        .find(|(there, _)| *there)
+        .map_or("trunk", |(_, key)| key);
         let r = Ref {
             path: FieldPath::local(&format!("tunnels.{site}.{key}")),
             text: site,
@@ -1970,6 +1968,19 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                     path,
                     format!("the relay queue of the tunnel to \"{name}\": {e}"),
                 ),
+            }
+        }
+        // What the box sends into it at most: kept as written (`off` is not
+        // the same as following the box, which is no entry).
+        let path = FieldPath::local(&format!("tunnels.{id}.shape"));
+        if let Some(text) = lw.take(&path, tunnel.shape) {
+            match text.parse::<Shape>() {
+                Ok(shape) => {
+                    if shapes.insert(id, shape).is_some() {
+                        twice(&mut lw, path);
+                    }
+                }
+                Err(e) => lw.error(path, format!("the shape of the tunnel to \"{name}\": {e}")),
             }
         }
         // Its WireGuard lanes: 1 is kept as written (never more than one,
@@ -2115,6 +2126,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         tunnel_modes,
         loss_budgets,
         relay_queues,
+        shapes,
         lanes,
         tunnel_addresses,
         commit_timeout,

@@ -498,6 +498,7 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 .filter(|(_, q)| **q != RelayQueue::Auto)
                 .map(|(s, _)| s),
         )
+        .chain(local.shapes.keys())
         .chain(local.lanes.keys())
         .copied()
         .collect();
@@ -506,6 +507,7 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         let mode = local.tunnel_pin(site);
         let budget = local.loss_budget(site);
         let queue = local.relay_queue(site);
+        let shape = local.shapes.get(&site).copied();
         let lanes = local.lanes(site);
         let address = local.tunnel_address(site);
         let label = comment(&name(site));
@@ -555,6 +557,18 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 );
             }
         }
+        match shape {
+            None => {}
+            Some(Shape::Off) => {
+                let _ = writeln!(out, "# No limit of what this box sends to \"{label}\".");
+            }
+            Some(_) => {
+                let _ = writeln!(
+                    out,
+                    "# What this box sends to \"{label}\" at most (into the tunnel)."
+                );
+            }
+        }
         if let Some(n) = lanes {
             let _ = writeln!(
                 out,
@@ -581,6 +595,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         }
         if queue != RelayQueue::Auto {
             let _ = writeln!(out, "relay_queue = \"{queue}\"");
+        }
+        if let Some(shape) = shape {
+            let _ = writeln!(out, "shape = \"{shape}\"");
         }
         if let Some(n) = lanes {
             let _ = writeln!(out, "lanes = {n}");

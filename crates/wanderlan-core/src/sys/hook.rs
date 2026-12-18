@@ -183,6 +183,10 @@ pub struct HookSpec {
     /// themselves, first, every compressed packet decoded (or dropped).
     /// `None`: no code of it at all.
     pub compress: Option<Compress>,
+    /// The send limit of the tunnels inside WireGuard ([`super::limit`]):
+    /// outgoing on a network's WireGuard device and its lane devices, after
+    /// the compression. `None`: no code of it at all.
+    pub limit: Option<super::limit::Limit>,
 }
 
 /// The compression of the VXLAN packets of a network's WireGuard device
@@ -802,6 +806,7 @@ impl HookSpec {
             reseq: None,
             relay: None,
             compress: None,
+            limit: None,
         }
     }
 
@@ -842,6 +847,7 @@ impl HookSpec {
                 .compress
                 .as_ref()
                 .is_none_or(|c| self.direction == Direction::Egress && c.peers.is_empty())
+            && self.limit.as_ref().is_none_or(|l| l.peers.is_empty())
             && self
                 .lanes
                 .as_ref()
@@ -1041,6 +1047,10 @@ impl HookSpec {
                 let slots: Vec<String> = c.table.iter().map(|(_, s)| s.to_string()).collect();
                 rest.push(format!("tab={}", slots.join(",")));
             }
+        }
+        if let Some(limit) = &self.limit {
+            let slots: Vec<String> = limit.peers.iter().map(|p| p.slot.to_string()).collect();
+            rest.push(format!("limit={}", slots.join(",")));
         }
         if let Some(lanes) = &self.lanes {
             if !lanes.serve.is_empty() {
@@ -1346,6 +1356,13 @@ impl HookSpec {
                     ),
                 });
             }
+        }
+        if let Some(l) = &self.limit {
+            let peers: Vec<String> = l.peers.iter().map(|p| p.inner.to_string()).collect();
+            parts.push(format!(
+                "everything to {} is counted, and leaves at the send limit of its tunnel",
+                peers.join(", ")
+            ));
         }
         if let Some(lanes) = &self.lanes {
             for s in &lanes.serve {

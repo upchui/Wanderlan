@@ -372,6 +372,29 @@ impl Netlink {
         Ok(Some(device))
     }
 
+    /// What the peers of the WireGuard device `index` sent here and got
+    /// from here (key, bytes received, bytes sent), nothing else of it:
+    /// read often while the send limit of a tunnel is learned.
+    pub async fn wg_counts(&self, index: u32) -> SysResult<Vec<(WgKey, u64, u64)>> {
+        let msg = WireguardMessage {
+            cmd: WireguardCmd::GetDevice,
+            attributes: vec![WireguardAttribute::IfIndex(index)],
+        };
+        let mut device = WgDevice::default();
+        self.wg_request(
+            &format!("read the counters of WireGuard device #{index}"),
+            msg,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            |m| merge(&mut device, m.attributes),
+        )
+        .await?;
+        Ok(device
+            .peers
+            .iter()
+            .map(|p| (p.public_key, p.rx_bytes, p.tx_bytes))
+            .collect())
+    }
+
     /// The IPv4 addresses on the device `index`, and the routes of
     /// wanderlan through it.
     async fn inner_state(

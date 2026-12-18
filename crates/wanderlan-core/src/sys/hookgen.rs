@@ -66,7 +66,10 @@
 //! * compressing the VXLAN packets to the peers that decode, outgoing on a
 //!   WireGuard device ([`super::compress`]): last, after the steering of
 //!   the lanes (which redirects a packet to the lane device, whose program
-//!   compresses it there).
+//!   compresses it there);
+//! * the send limit of the tunnels, outgoing on a WireGuard device
+//!   ([`super::limit`]): after it, so that it counts every packet once, with
+//!   the size it leaves with.
 //!
 //! The programs of an uplink and of the ports of a breakout refer to the
 //! maps of the learned endpoints and of the IPv6 routers, those of a tunnel
@@ -126,8 +129,8 @@ use super::hook::{Count, HookSpec};
 use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, mss, nat,
-    neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
+    breakout_hook, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, limit, mss,
+    nat, neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -302,6 +305,11 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         compress::emit_encode(&mut a, spec.access, c, counts(spec), next, drop);
         a.bind(next);
     }
+    if let Some(l) = spec.limit.as_ref().filter(|_| uses_limit(spec)) {
+        let next = a.label();
+        limit::emit(&mut a, spec.access, spec.stamp, l, next, drop);
+        a.bind(next);
+    }
     // An ACK the hold of the ACKs holds leaves through its device; else
     // nothing (more) to do: on to the filters after ours.
     if let Some(h) = hold_acks
@@ -366,6 +374,12 @@ pub fn uses_reseq(spec: &HookSpec) -> bool {
 /// compression ([`super::ctable`]): it has peers of the table.
 pub fn uses_table(spec: &HookSpec) -> bool {
     spec.compress.as_ref().is_some_and(|c| !c.table.is_empty())
+}
+
+/// True if the program for `spec` uses the maps of the send limit of the
+/// tunnels ([`super::limit`]): it has peers with one.
+pub fn uses_limit(spec: &HookSpec) -> bool {
+    spec.direction == Direction::Egress && spec.limit.as_ref().is_some_and(|l| !l.peers.is_empty())
 }
 
 /// True if the program for `spec` uses the maps of the lane relay
@@ -449,6 +463,8 @@ pub struct Maps<'a> {
     pub check: Option<fwcheck_hook::CheckFds<'a>>,
     /// The maps of the table of the compression ([`super::ctable`]).
     pub table: Option<super::ctable::TableFds<'a>>,
+    /// The maps of the send limit of the tunnels ([`super::limit`]).
+    pub limit: Option<limit::LimitFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -585,6 +601,18 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_CT_WANT, m.want.as_raw_fd()));
         fds.push((MAP_CT_RX, m.rx.as_raw_fd()));
         fds.push((MAP_CT_CNT, m.cnt.as_raw_fd()));
+    }
+    if uses_limit(spec) {
+        let Some(m) = maps.limit else {
+            return Err(LoadError::other(
+                "load the BPF program: it limits what a tunnel sends, but has no maps for that"
+                    .into(),
+            ));
+        };
+        fds.push((MAP_LIM_CTL, m.ctl.as_raw_fd()));
+        fds.push((MAP_LIM_CLOCK, m.clock.as_raw_fd()));
+        fds.push((MAP_LIM_FLOW, m.flow.as_raw_fd()));
+        fds.push((MAP_LIM_CNT, m.count.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -1183,6 +1211,39 @@ mod tests {
                 c
             })
         };
+        // With the send limit: alone (one peer, many, both variants of the
+        // departure time), after the compression and the steering.
+        let limit = |n: u8| {
+            Some(limit::Limit {
+                l3: true,
+                peers: (0..n)
+                    .map(|i| limit::LimitPeer {
+                        inner: std::net::Ipv4Addr::new(247, 128, 1, 200 + i),
+                        slot: i,
+                        over: if i % 2 == 0 {
+                            limit::OVER_V4
+                        } else {
+                            limit::OVER_V6
+                        },
+                    })
+                    .collect(),
+            })
+        };
+        for (n, stamp) in [(1, Stamp::Store), (1, Stamp::Helper), (40, Stamp::Helper)] {
+            out.push(HookSpec {
+                limit: limit(n),
+                stamp,
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        out.push(HookSpec {
+            steer: Some(crate::sys::lanes::tests::steer(true)),
+            compress: tab(3, 3),
+            limit: limit(3),
+            stamp: Stamp::Helper,
+            count: true,
+            ..HookSpec::new(Direction::Egress)
+        });
         for (n, of) in [(1, 1), (40, 30)] {
             out.push(HookSpec {
                 compress: tab(n, of),
@@ -1582,7 +1643,7 @@ mod tests {
 
     /// FNV-1a over the names and the code of every program of
     /// [`programs`] whose spec has no lane relay, no breakout check, no
-    /// compression and no detour, with their number and that of their
+    /// compression, no detour and no send limit, with their number and that of their
     /// instructions.
     fn relay_off_digest() -> (u32, usize, usize) {
         let mut h: u32 = 0x811c_9dc5;
@@ -1601,6 +1662,7 @@ mod tests {
                         || t.starts_with("comp=")
                         || t == "decomp"
                         || t == "detour"
+                        || t.starts_with("limit=")
                 })
             })
             .collect();
@@ -2013,11 +2075,17 @@ mod tests {
     /// comparison found it not 0. On every way through the program.
     fn stray_stores(insns: &[Insn]) -> Vec<String> {
         // The registers, then the slots of the stack the pacer spills its
-        // shared sums into ([`super::pace::S_FLY`], [`super::pace::S_LFLY`]).
-        const SLOTS: [i16; 2] = [super::pace::S_FLY, super::pace::S_LFLY];
+        // shared sums into ([`super::pace::S_FLY`], [`super::pace::S_LFLY`])
+        // and the send limit its counters and its cell ([`limit::SPILLS`]).
+        const SLOTS: [i16; 4] = [
+            super::pace::S_FLY,
+            super::pace::S_LFLY,
+            limit::SPILLS[0],
+            limit::SPILLS[1],
+        ];
         let slot = |off: i16| SLOTS.iter().position(|s| *s == off).map(|k| 11 + k);
-        let mut states: Vec<Option<[Ptr; 13]>> = vec![None; insns.len() + 1];
-        states[0] = Some([Ptr::Other; 13]);
+        let mut states: Vec<Option<[Ptr; 15]>> = vec![None; insns.len() + 1];
+        states[0] = Some([Ptr::Other; 15]);
         let mut out = Vec::new();
         for at in 0..insns.len() {
             let Some(mut regs) = states[at].take() else {
@@ -2028,7 +2096,7 @@ mod tests {
             let (class, op) = (i.code & 0x07, i.code & 0xf0);
             let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
             // Where to go on, with the registers there.
-            let next: Vec<(usize, [Ptr; 13])> = match class {
+            let next: Vec<(usize, [Ptr; 15])> = match class {
                 // The priority of the frame, into the skb (r6, from a
                 // register: the classes in the shaper); its departure time
                 // (the pacer of the tunnels); its mark and the words over
@@ -2060,6 +2128,11 @@ mod tests {
                         } else {
                             Ptr::Other
                         };
+                    }
+                    // (An atomic operation that gives the value before it:
+                    // in its register, the exchange in r0.)
+                    if i.code & 0xe0 == ATOMIC && i.imm & 1 != 0 {
+                        regs[if i.imm == 1 { src } else { 0 }] = Ptr::Other;
                     }
                     vec![(at + 1, regs)]
                 }
@@ -2885,6 +2958,9 @@ mod tests {
                             (i64::from(crate::fwcheck::PROBE_KEY_SIZE), 0)
                         }
                         Some(Reg::Map(MAP_FW_PEND)) => (4, 0),
+                        Some(Reg::Map(
+                            MAP_LIM_CTL | MAP_LIM_CLOCK | MAP_LIM_FLOW | MAP_LIM_CNT,
+                        )) => (4, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
@@ -3072,6 +3148,7 @@ mod tests {
             relay: [relay_hook::RelayMaps; 2],
             check: [fwcheck_hook::CheckMaps; 2],
             table: [crate::sys::ctable::TableMaps; 2],
+            limit: [limit::LimitMaps; 2],
         }
 
         impl DaemonMaps {
@@ -3117,6 +3194,7 @@ mod tests {
                     relay: [(), ()].map(|()| relay_hook::RelayMaps::create().unwrap()),
                     check: [(), ()].map(|()| fwcheck_hook::CheckMaps::create().unwrap()),
                     table: [(), ()].map(|()| crate::sys::ctable::TableMaps::create().unwrap()),
+                    limit: [(), ()].map(|()| limit::LimitMaps::create().unwrap()),
                 }
             }
 
@@ -3145,6 +3223,7 @@ mod tests {
                     relay: uses_relay(spec).then(|| self.relay[k].fds()),
                     check: fwcheck_hook::uses_maps(&spec.breakout).then(|| self.check[k].fds()),
                     table: uses_table(spec).then(|| self.table[k].fds()),
+                    limit: uses_limit(spec).then(|| self.limit[k].fds()),
                 }
             }
         }
@@ -3171,6 +3250,7 @@ mod tests {
                     relay: Some(maps.relay[0].fds()),
                     check: Some(maps.check[0].fds()),
                     table: Some(maps.table[0].fds()),
+                    limit: Some(maps.limit[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -3188,6 +3268,7 @@ mod tests {
                     needs.relay.map(|_| Maps { relay: None, ..all }),
                     needs.check.map(|_| Maps { check: None, ..all }),
                     needs.table.map(|_| Maps { table: None, ..all }),
+                    needs.limit.map(|_| Maps { limit: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -4028,6 +4109,7 @@ mod tests {
                 relay: None,
                 check: None,
                 table: None,
+                limit: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -4060,6 +4142,7 @@ mod tests {
                 relay: None,
                 check: None,
                 table: None,
+                limit: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

@@ -69,6 +69,10 @@ pub(super) const MEM: u8 = 0x60;
 /// The mode of an atomic operation on memory, the operation in the
 /// immediate ([`Asm::atomic_add`]).
 pub(super) const ATOMIC: u8 = 0xc0;
+/// In the immediate of an atomic operation: it gives the value before it.
+const FETCH: i32 = 0x01;
+/// The atomic compare and exchange (it always gives the value before).
+const CMPXCHG: i32 = 0xf0 | FETCH;
 pub(super) const K: u8 = 0x00;
 pub(super) const X: u8 = 0x08;
 pub(super) const ADD: u8 = 0x00;
@@ -188,6 +192,14 @@ pub(super) const MAP_CT_ST: i32 = 30;
 pub(super) const MAP_CT_WANT: i32 = 31;
 pub(super) const MAP_CT_RX: i32 = 32;
 pub(super) const MAP_CT_CNT: i32 = 33;
+/// The maps of the send limit of the encrypted tunnels ([`super::limit`]):
+/// what the daemon says ([`super::limit::CTL_MAP`]), the clocks
+/// ([`super::limit::CLOCK_MAP`]), the flows ([`super::limit::FLOW_MAP`]),
+/// the counters ([`super::limit::COUNT_MAP`]).
+pub(super) const MAP_LIM_CTL: i32 = 50;
+pub(super) const MAP_LIM_CLOCK: i32 = 51;
+pub(super) const MAP_LIM_FLOW: i32 = 52;
+pub(super) const MAP_LIM_CNT: i32 = 53;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -330,6 +342,27 @@ impl Asm {
             "an atomic add is of 32 or 64 bits"
         );
         self.push(STX | ATOMIC | size as u8, dst, src, off, i32::from(ADD));
+    }
+
+    /// `src = fetch_and_add((u64 *)(dst + off), src)`: an atomic add of 64
+    /// bits that gives the value before it in `src` (`BPF_ATOMIC` with
+    /// `BPF_ADD | BPF_FETCH`; 5.12 on, on arm64 5.18 on). Alignment as in
+    /// [`Asm::atomic_add`].
+    pub(super) fn fetch_add(&mut self, dst: u8, off: i16, src: u8) {
+        self.push(
+            STX | ATOMIC | Size::DW as u8,
+            dst,
+            src,
+            off,
+            i32::from(ADD) | FETCH,
+        );
+    }
+
+    /// `r0 = cmpxchg((u64 *)(dst + off), r0, src)`: `src` goes there where
+    /// it holds what r0 does; r0 gets what it held (`BPF_CMPXCHG`; the
+    /// kernels of [`Asm::fetch_add`]).
+    pub(super) fn cmpxchg(&mut self, dst: u8, off: i16, src: u8) {
+        self.push(STX | ATOMIC | Size::DW as u8, dst, src, off, CMPXCHG);
     }
 
     pub(super) fn jmpi(&mut self, op: u8, dst: u8, imm: i32, to: Label) {

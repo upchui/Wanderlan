@@ -71,6 +71,10 @@ pub struct Applied {
     /// ([`wanderlan_core::datapath::decodes`]); `None`: nothing was
     /// reconciled.
     pub decodes: Option<bool>,
+    /// Why the send limits of the network's tunnels cannot hold
+    /// ([`wanderlan_core::datapath::limit_missing`]; `None`: they can, or
+    /// it has none).
+    pub limit_missing: Option<String>,
 }
 
 impl Applied {
@@ -89,6 +93,7 @@ impl Applied {
             lanes_failed: BTreeMap::new(),
             lanes: wanderlan_core::datapath::LanesApplied::default(),
             decodes: None,
+            limit_missing: None,
         }
     }
 
@@ -683,6 +688,13 @@ impl Host {
                                 own.wireguard.iter().map(|w| w.name.as_str()),
                             )
                         })),
+                        limit_missing: own
+                            .iter()
+                            .flat_map(|own| &own.wireguard)
+                            .find(|w| !w.limit.is_empty())
+                            .and_then(|w| {
+                                wanderlan_core::datapath::limit_missing(&merged.desired, &actual, w)
+                            }),
                         links: Some(Arc::new(by_index(actual.links))),
                         shape: Some(actual.shape),
                         ..Applied::placed(&merged, network, own.is_some() && !left)

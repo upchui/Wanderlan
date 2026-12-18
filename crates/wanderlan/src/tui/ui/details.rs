@@ -639,7 +639,8 @@ fn mode_line(peer: &PeerStatus) -> Line<'static> {
 }
 
 /// The settings of this box's tunnel to the peer (local.toml), with the key
-/// that opens all of them: the relay queue, the loss budget and the lanes,
+/// that opens all of them: the relay queue, the shape, the loss budget and
+/// the lanes,
 /// each as it holds and where it comes from. (The mode and the address have
 /// rows of their own.)
 fn settings_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'static>> {
@@ -665,8 +666,12 @@ fn settings_lines(app: &App, peer: &PeerStatus, width: usize) -> Vec<Line<'stati
     let lanes = local
         .lanes(id)
         .map_or_else(|| "default".to_string(), |n| format!("{n} (set here)"));
+    let shape = local.shapes.get(&id).map_or_else(
+        || format!("{} (as the box)", local.shape),
+        |shape| format!("{shape} (set here)"),
+    );
     let text = format!(
-        "relay queue {queue}, loss budget {}, lanes {lanes}",
+        "relay queue {queue}, shape {shape}, loss budget {}, lanes {lanes}",
         local.loss_budget(id).label()
     );
     let name = "Tunnel settings: ";

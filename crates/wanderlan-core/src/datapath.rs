@@ -380,6 +380,11 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
         if spec.pacer_hold.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.pacer_hold = None;
         }
+        // (The send limit before the compression goes: without it the
+        // tunnel runs unlimited, and the status says so.)
+        if spec.limit.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.limit = None;
+        }
         // (The split without the detour: as before.)
         if spec.detour.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.detour = None;
@@ -612,6 +617,7 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     lanes_of(desired, actual, &mut out);
     pacer_lanes_of(desired, actual, &mut out);
     compress_of(desired, actual, &mut out);
+    limits_of(desired, actual, &mut out);
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
     // bridge gave it for its port, as the nftables rule of older versions
@@ -771,6 +777,78 @@ fn compress_of(
             }
         }
     }
+}
+
+/// The send limit of the tunnels ([`crate::sys::limit`]): on the way out of
+/// the network's device and of each of its lane devices, for the tunnels
+/// with one ([`crate::desired::WgSpec::limit`]).
+fn limits_of(
+    desired: &Desired,
+    actual: &Actual,
+    out: &mut BTreeMap<(String, Direction), HookSpec>,
+) {
+    for wg in desired.wireguard.iter().filter(|w| !w.limit.is_empty()) {
+        for name in wg.devices() {
+            if actual.links.contains_key(name) {
+                out.entry((name.to_string(), Direction::Egress))
+                    .or_insert_with(|| HookSpec::new(Direction::Egress))
+                    .limit = Some(crate::sys::limit::Limit {
+                    l3: true,
+                    peers: wg.limit.clone(),
+                });
+            }
+        }
+    }
+}
+
+/// Why the send limits of the WireGuard device `wg` cannot hold, in the
+/// state `actual` the reconcile left; `None`: they can. They need the
+/// programs with them on the device and on each of its lanes, and
+/// wanderlan's fq there, which keeps a packet until its time (without it
+/// the packets would leave at once, and only drops hold a rate).
+pub fn limit_missing(
+    desired: &Desired,
+    actual: &Actual,
+    wg: &crate::desired::WgSpec,
+) -> Option<String> {
+    use crate::sys::shape::{Owner, RootQdisc};
+    if let Some(why) = &actual.bpf_unavailable {
+        return Some(format!("no BPF programs on this kernel: {why}"));
+    }
+    if let Some(why) = &actual.shape.fq_unavailable {
+        return Some(why.clone());
+    }
+    let specs = hooks(desired, actual);
+    for name in wg.devices() {
+        let Some(link) = actual.links.get(name) else {
+            return Some(format!("{name} is not there"));
+        };
+        let Some(spec) = specs
+            .get(&(name.to_string(), Direction::Egress))
+            .filter(|s| s.limit.is_some())
+        else {
+            return Some(format!("the kernel refused the program of {name} with it"));
+        };
+        let placed = actual.tc.get(&link.index).and_then(|tc| {
+            tc.tcx
+                .get(&Direction::Egress)
+                .or_else(|| tc.hooks.get(&Direction::Egress))
+                .and_then(|h| h.hash)
+        });
+        if placed != Some(spec.hash()) {
+            return Some(format!("the program of {name} is not in place"));
+        }
+        match actual.shape.roots.get(&link.index).map(RootQdisc::owner) {
+            Some(Owner::Fq) => {}
+            Some(Owner::Foreign) => {
+                return Some(format!(
+                    "a root qdisc of someone else is on {name}: wanderlan leaves it alone"
+                ));
+            }
+            _ => return Some(format!("{name} has no fq")),
+        }
+    }
+    None
 }
 
 /// True if this box decodes the compressed VXLAN packets that come in on

@@ -25,6 +25,7 @@ pub mod hook;
 pub mod hookgen;
 pub mod lanes;
 pub mod learn;
+pub mod limit;
 pub mod linux;
 pub mod mptcp_sysctl;
 pub mod mss;

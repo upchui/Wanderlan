@@ -1309,6 +1309,7 @@ fn a_restricted_site_changes_no_vlans() {
                     "tunnel_mode",
                     "loss_budget",
                     "relay_queue",
+                    "shape",
                     "lanes",
                     "tunnel_address"
                 ]

@@ -1,0 +1,386 @@
+//! The law against paths made up here: a queue that fills and drops, with
+//! packets lost by chance, for one or more tunnels.
+
+use super::*;
+
+const MBIT: f64 = 125_000.0;
+/// A step of the simulation (s), and those between two questions.
+const DT: f64 = 0.005;
+const ASK: u32 = 20;
+
+/// How much a tunnel wants to send.
+#[derive(Clone, Copy)]
+enum Wants {
+    /// At this rate, whatever is lost (UDP).
+    Steady(f64),
+    /// As TCP: more until it loses, then less.
+    Tcp,
+}
+
+/// The loss in a round trip from which TCP sends less here (the relay's
+/// legs take some, as BBR does).
+const TCP_TAKES: f64 = 0.04;
+
+struct Sender {
+    wants: Wants,
+    rate: f64,
+    sent: f64,
+    got: f64,
+    /// What was lost in the last round trip.
+    lost: f64,
+    round: f64,
+    /// What it sends now (bytes/s).
+    now: f64,
+}
+
+/// A path: its rate (bytes/s), its buffer (bytes), the share it loses
+/// whatever the rate.
+struct Path {
+    rate: f64,
+    buffer: f64,
+    random: f64,
+    queue: f64,
+    now: f64,
+    seed: u64,
+    law: Law<u8>,
+    senders: BTreeMap<u8, Sender>,
+    answers: VecDeque<(f64, u8, Sample)>,
+    n: u32,
+    said: Vec<(f64, u8, Said)>,
+    /// What every tunnel got through, what was lost, and the longest queue
+    /// (s), since [`Path::reset`].
+    through: f64,
+    dropped: f64,
+    longest: f64,
+    began: f64,
+}
+
+impl Path {
+    fn new(rate: f64, buffer: f64, random: f64) -> Self {
+        Self {
+            rate: rate * MBIT,
+            buffer,
+            random,
+            queue: 0.0,
+            now: 0.0,
+            seed: 7,
+            law: Law::default(),
+            senders: BTreeMap::new(),
+            answers: VecDeque::new(),
+            n: 0,
+            said: Vec::new(),
+            through: 0.0,
+            dropped: 0.0,
+            longest: 0.0,
+            began: 0.0,
+        }
+    }
+
+    fn with(mut self, key: u8, wants: Wants, learned: Option<f64>) -> Self {
+        self.begin(key, wants);
+        let learned = learned.map(|rate| Learned {
+            rate: rate * MBIT,
+            loss: 0.0,
+            t: 0.0,
+        });
+        self.law.tunnels.insert(key, Tunnel::new(learned, 0.0));
+        self
+    }
+
+    fn begin(&mut self, key: u8, wants: Wants) {
+        self.senders.insert(
+            key,
+            Sender {
+                wants,
+                rate: 2.0 * MBIT,
+                sent: 0.0,
+                got: 0.0,
+                lost: 0.0,
+                round: 0.0,
+                now: 0.0,
+            },
+        );
+    }
+
+    /// 0 to 1, evenly.
+    fn chance(&mut self) -> f64 {
+        self.seed = self
+            .seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        #[allow(clippy::cast_precision_loss)]
+        let v = (self.seed >> 33) as f64 / (1_u64 << 31) as f64;
+        v
+    }
+
+    fn reset(&mut self) {
+        self.through = 0.0;
+        self.dropped = 0.0;
+        self.longest = 0.0;
+        self.began = self.now;
+    }
+
+    fn step(&mut self) {
+        let keys: Vec<u8> = self.senders.keys().copied().collect();
+        self.queue = (self.queue - self.rate * DT).max(0.0);
+        let mut offered = Vec::new();
+        for k in &keys {
+            let limit = self.law.tunnels[k].limit(self.now).unwrap_or(f64::INFINITY);
+            let s = self.senders.get_mut(k).unwrap();
+            if self.now - s.round >= 0.05 {
+                s.round = self.now;
+                s.rate = match s.wants {
+                    Wants::Steady(rate) => rate * MBIT,
+                    Wants::Tcp if s.lost > s.rate * 0.05 * TCP_TAKES => {
+                        (s.rate * 0.8).max(5.0 * MBIT)
+                    }
+                    Wants::Tcp => (s.rate * 1.15).min(limit * 1.2).min(1250.0 * MBIT),
+                };
+                s.lost = 0.0;
+            }
+            offered.push(s.rate.min(limit) * DT);
+        }
+        let total: f64 = offered.iter().sum();
+        let room = (self.buffer - self.queue + self.rate * DT).max(0.0);
+        let over = if total > room {
+            1.0 - room / total
+        } else {
+            0.0
+        };
+        for (k, offered) in keys.iter().zip(offered) {
+            let packets = offered / PACKET;
+            // (The packets lost by chance, about as they come.)
+            let mean = packets * self.random;
+            let by_chance = if self.random > 0.0 {
+                (mean + (self.chance() - 0.5) * (12.0 * mean).sqrt()).max(0.0) / packets.max(1e-9)
+            } else {
+                0.0
+            };
+            let lost = offered * (over + (1.0 - over) * by_chance).min(1.0);
+            let s = self.senders.get_mut(k).unwrap();
+            s.sent += offered;
+            s.got += offered - lost;
+            s.lost += lost;
+            s.now = offered / DT;
+            self.through += offered - lost;
+            self.dropped += lost;
+        }
+        self.queue = (self.queue + total.min(room)).min(self.buffer + self.rate * DT);
+        self.longest = self.longest.max(self.queue / self.rate);
+        if self.n.is_multiple_of(ASK) {
+            for k in &keys {
+                // (Lost as any other packet; read a moment early or late.)
+                let dead = self.chance() < over;
+                let off = (self.chance() - 0.5) * 0.002;
+                let early = (self.chance() - 0.5) * 0.002;
+                let s = &self.senders[k];
+                if dead || s.now < 30_000.0 {
+                    continue;
+                }
+                let at = self.now + self.queue / self.rate + 0.01;
+                let sample = Sample {
+                    sent: self.now,
+                    tx: s.sent / 1.02,
+                    path: s.sent,
+                    rx: (s.got + early * self.rate.min(s.now)).max(0.0) / 1.02,
+                    came: at + off + 500.0,
+                    at: at + off + 500.0,
+                };
+                self.answers.push_back((at + 0.01, *k, sample));
+            }
+        }
+        while self.answers.front().is_some_and(|(at, ..)| *at <= self.now) {
+            let (_, k, sample) = self.answers.pop_front().unwrap();
+            let now = self.now;
+            self.law.tunnels.get_mut(&k).unwrap().sample(sample, now);
+        }
+        if self.n % ASK == ASK / 2 {
+            let now = self.now;
+            for (k, s) in self.law.tick(now) {
+                self.said.push((now, k, s));
+            }
+        }
+        self.n += 1;
+        self.now += DT;
+    }
+
+    fn run(&mut self, secs: f64) {
+        let until = self.now + secs;
+        while self.now < until {
+            self.step();
+        }
+    }
+
+    /// What got through (Mbit/s), and the share lost, since the reset.
+    fn rate(&self) -> f64 {
+        self.through / (self.now - self.began) / MBIT
+    }
+
+    fn loss(&self) -> f64 {
+        self.dropped / (self.through + self.dropped)
+    }
+
+    /// The limit of `key` (Mbit/s).
+    fn limit(&self, key: u8) -> Option<f64> {
+        self.law.tunnels[&key].learned().map(|l| l / MBIT)
+    }
+}
+
+/// Found within seconds, at most 2 % below what the path carries, and held
+/// there with next to no loss: UDP and TCP, a small and a deep buffer.
+#[test]
+fn the_limit_is_just_below_what_the_path_carries() {
+    for (wants, buffer) in [
+        (Wants::Steady(120.0), 100e3),
+        (Wants::Steady(300.0), 100e3),
+        (Wants::Tcp, 100e3),
+        (Wants::Tcp, 30e3),
+        (Wants::Steady(150.0), 3e6),
+        (Wants::Tcp, 3e6),
+    ] {
+        let mut p = Path::new(100.0, buffer, 0.0).with(1, wants, None);
+        p.run(8.0);
+        let found = p.limit(1);
+        p.reset();
+        p.run(120.0);
+        println!(
+            "buffer {buffer}: found {found:?}, then {:?}: {:.2} Mbit/s, {:.4} % lost, {:?}",
+            p.limit(1),
+            p.rate(),
+            p.loss() * 100.0,
+            p.said
+        );
+        assert!(
+            found.is_some_and(|l| (96.0..100.5).contains(&l)),
+            "{found:?}"
+        );
+        assert!(p.rate() > 98.0, "{}", p.rate());
+        assert!(p.loss() < 0.001, "{}", p.loss());
+    }
+}
+
+/// A path that loses 1 % whatever the rate is not limited, nor is one with
+/// more.
+#[test]
+fn loss_by_chance_is_no_limit() {
+    for random in [0.003, 0.01, 0.03, 0.1] {
+        for wants in [Wants::Steady(50.0), Wants::Tcp] {
+            let mut p = Path::new(300.0, 1e6, random).with(1, wants, None);
+            p.run(60.0);
+            println!(
+                "{random}: {:?}, base {}, {:?}",
+                p.limit(1),
+                p.law.tunnels[&1].loss(),
+                p.said
+            );
+            let sends = p.senders[&1].rate / MBIT;
+            assert!(
+                p.limit(1).is_none_or(|l| l > (sends * 1.05).min(285.0)),
+                "{:?} where it sends {sends}",
+                p.limit(1)
+            );
+        }
+    }
+}
+
+/// Where the path loses 1 % anyway and carries 100 Mbit/s, the limit is
+/// found all the same.
+#[test]
+fn the_limit_is_found_where_packets_are_lost_by_chance_too() {
+    let mut p = Path::new(100.0, 100e3, 0.01).with(1, Wants::Steady(130.0), None);
+    p.run(30.0);
+    p.reset();
+    p.run(120.0);
+    println!(
+        "{:?} {:.2} {:.4} {:?}",
+        p.limit(1),
+        p.rate(),
+        p.loss(),
+        p.said
+    );
+    assert!(p.limit(1).is_some_and(|l| (94.0..101.0).contains(&l)));
+    assert!(p.loss() < 0.015);
+}
+
+/// 50, 300, 50 Mbit/s: up within the time of a try and some seconds, down
+/// within a few.
+#[test]
+fn it_follows_the_line() {
+    for wants in [Wants::Steady(400.0), Wants::Tcp] {
+        let mut p = Path::new(50.0, 100e3, 0.0).with(1, wants, None);
+        p.run(60.0);
+        assert!(p.limit(1).is_some_and(|l| (48.0..50.5).contains(&l)));
+        p.rate = 300.0 * MBIT;
+        p.run(90.0);
+        println!("up: {:?} {:?}", p.limit(1), p.said);
+        assert!(p.limit(1).is_some_and(|l| (288.0..303.0).contains(&l)));
+        p.said.clear();
+        p.rate = 50.0 * MBIT;
+        p.run(5.0);
+        println!("down: {:?} {:?}", p.limit(1), p.said);
+        assert!(p.limit(1).is_some_and(|l| (46.0..50.5).contains(&l)));
+        p.reset();
+        p.run(20.0);
+        assert!(p.loss() < 0.005, "{}", p.loss());
+    }
+}
+
+/// What is known from before holds at once, and is corrected where it is
+/// no longer so.
+#[test]
+fn it_begins_with_what_it_learned() {
+    let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(150.0), Some(98.0));
+    p.run(30.0);
+    assert!(p.loss() < 0.002, "{}", p.loss());
+    let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(150.0), Some(40.0));
+    p.run(30.0);
+    println!("{:?} {:?}", p.limit(1), p.said);
+    assert!(p.limit(1).is_some_and(|l| l > 96.0));
+}
+
+/// Two tunnels on one upload: together below what it carries, about the
+/// same to each, and all of it to one when the other goes quiet.
+#[test]
+fn two_tunnels_share_one_upload() {
+    for wants in [Wants::Steady(150.0), Wants::Tcp] {
+        let mut p =
+            Path::new(100.0, 100e3, 0.0)
+                .with(1, wants, None)
+                .with(2, Wants::Steady(0.0), None);
+        p.run(20.0);
+        p.begin(2, wants);
+        // (Its counters go on from where they were: from nothing.)
+        p.run(60.0);
+        let (a, b) = (p.limit(1).unwrap(), p.limit(2).unwrap());
+        println!("{a} + {b} = {}: {:?}", a + b, p.said);
+        assert!((94.0..101.0).contains(&(a + b)), "{a} + {b}");
+        assert!(a / b < 1.5 && b / a < 1.5, "{a}, {b}");
+        p.reset();
+        p.run(60.0);
+        assert!(p.loss() < 0.003, "{}", p.loss());
+        assert!(p.rate() > 96.0, "{}", p.rate());
+        p.said.clear();
+        p.senders.get_mut(&2).unwrap().wants = Wants::Steady(0.0);
+        p.run(10.0);
+        println!("alone: {:?} {:?}", p.limit(1), p.said);
+        assert!(p.limit(1).is_some_and(|l| l > 95.0), "{:?}", p.limit(1));
+    }
+}
+
+/// A path dead for some seconds leaves the limit as it was.
+#[test]
+fn a_dead_path_says_nothing() {
+    let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(150.0), None);
+    p.run(20.0);
+    let before = p.limit(1).unwrap();
+    p.random = 1.0;
+    for _ in 0..600 {
+        p.step();
+        p.answers.clear();
+    }
+    p.random = 0.0;
+    p.run(3.0);
+    let after = p.limit(1).unwrap();
+    println!("{before} {after} {:?}", p.said);
+    assert!((after / before - 1.0).abs() < 0.04);
+}

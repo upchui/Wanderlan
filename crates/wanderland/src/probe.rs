@@ -732,6 +732,8 @@ struct Shared {
     fresh: Arc<Mutex<HashMap<SiteId, Fresh>>>,
     /// The round trips of the last hour, for the graphs.
     history: crate::history::SharedHistory,
+    /// Who takes the messages of the send limits.
+    limits: Option<crate::sendlimit::Inbox>,
 }
 
 impl Shared {
@@ -804,14 +806,19 @@ const ASK_PROBES: u32 = 2;
 #[derive(Debug, Clone)]
 pub struct Teller(mpsc::Sender<(SiteId, Vec<u8>)>);
 
-/// The messages of a [`Teller`], for the probe service.
+/// The messages of a [`Teller`], for the probe service, and where those of
+/// the send limits that come go ([`crate::sendlimit`]).
 #[derive(Debug)]
-pub struct Tells(mpsc::Receiver<(SiteId, Vec<u8>)>);
+pub struct Tells(
+    mpsc::Receiver<(SiteId, Vec<u8>)>,
+    Option<crate::sendlimit::Inbox>,
+);
 
-/// A teller and what it tells, for the probe service.
-pub fn teller() -> (Teller, Tells) {
+/// A teller and what it tells, for the probe service. `limits`: who takes
+/// the messages of the send limits.
+pub fn teller(limits: Option<crate::sendlimit::Inbox>) -> (Teller, Tells) {
     let (tx, rx) = mpsc::channel(256);
-    (Teller(tx), Tells(rx))
+    (Teller(tx), Tells(rx, limits))
 }
 
 impl Teller {
@@ -1049,6 +1056,7 @@ async fn run(
             reported: Mutex::new(HashMap::new()),
             fresh: fresh.clone(),
             history: history.clone(),
+            limits: tells.1.clone(),
         });
         let receiver = tokio::spawn(receive(shared.clone(), table.clone(), events.clone()));
         let mut prober: BTreeMap<SiteId, (Target, JoinHandle<()>)> = BTreeMap::new();
@@ -1612,7 +1620,14 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 if let (Some(peer), Some(keys)) = (peer, keys)
                     && let Some(plain) = wire::open_table(packet, &shared.nonce, &keys)
                 {
-                    let _ = events.try_send(ProbeEvent::Table { peer, plain });
+                    // (One of the send limits: the time counts.)
+                    if crate::sendlimit::is_message(&plain) {
+                        if let Some(limits) = &shared.limits {
+                            limits.take(peer, plain);
+                        }
+                    } else {
+                        let _ = events.try_send(ProbeEvent::Table { peer, plain });
+                    }
                 }
                 continue;
             }
@@ -3456,6 +3471,7 @@ mod tests {
             reported: Mutex::new(HashMap::new()),
             fresh: Arc::default(),
             history: std::sync::Arc::default(),
+            limits: None,
         });
         let table: ProbeTable = Arc::new(RwLock::new(BTreeMap::new()));
         let (events, received) = mpsc::channel(16);
@@ -3795,7 +3811,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         // The next request of the site to the client, and where from.
         let mut buf = vec![0u8; 2048];
@@ -3913,7 +3929,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         let (_tx2, rx) = watch::channel(ProbeConfig {
             bind: Some(own),
@@ -3931,7 +3947,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         let found = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -4020,7 +4036,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let none = wire::Announce::default();
@@ -4081,7 +4097,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         let taken = || std::net::UdpSocket::bind(bind).is_err();
         tokio::time::sleep(Duration::from_millis(100)).await;

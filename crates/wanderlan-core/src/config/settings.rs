@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use super::{
     ConntrackSkip, Fastpath, Fragments, Local, LossBudget, MSS_MAX, MSS_MIN, Network, Priority,
-    RelayQueue, RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN,
-    address_error, family_name,
+    RelayQueue, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm, TcpCongestion, TunnelPin,
+    VID_MAX, VID_MIN, address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -356,11 +356,15 @@ pub fn apply(
         Value::Shape(shape) => {
             local.shape = shape;
             match shape {
+                Shape::Off => "This box sends into its tunnels without a limit".to_string(),
                 Shape::Auto => format!(
-                    "The tunnels of this site are shaped: {} (a tunnel not measured yet is not: `wanderlan speedtest <site>`)",
+                    "This box sends into each of its tunnels at most: {} (an encrypted tunnel learns it in running traffic; a plain one takes {SHAPE_AUTO_PERCENT} % of what `wanderlan speedtest <site>` measured)",
                     shape.label()
                 ),
-                _ => format!("The tunnels of this site are shaped: {}", shape.label()),
+                Shape::Rate(bps) => format!(
+                    "This box sends into each of its tunnels at most {} (IP packets on the path)",
+                    format_rate(bps)
+                ),
             }
         }
         Value::BreakoutFastpath(fastpath) => {
@@ -413,7 +417,7 @@ pub fn apply(
 
 /// What a class in the shaper needs: " (no effect while shape is off)".
 fn shaper_note(local: &Local) -> &'static str {
-    if local.shape == Shape::Off && !local.priority.is_empty() {
+    if !local.shapes_any() && !local.priority.is_empty() {
         " (no effect while shape is off)"
     } else {
         ""
@@ -667,6 +671,62 @@ pub fn show_relay_queues(network: &Network, local: &Local) -> String {
         format!("{auto} for every tunnel  (default)")
     } else {
         format!("{} (set here); the others {auto}", set.join(", "))
+    }
+}
+
+/// Sets what this site `me` sends into its tunnel to `site` (a name or an
+/// identity) at most: `value` is `off`, `auto`, a rate (`90mbit`), or
+/// `default` (as the box, [`Local::shape`]: no entry). Returns what
+/// changed, in a sentence.
+pub fn apply_shape(
+    network: &Network,
+    local: &mut Local,
+    me: SiteId,
+    site: &str,
+    value: &str,
+) -> Result<String, String> {
+    let shape = match value.trim() {
+        "default" | "" => None,
+        other => Some(other.parse::<Shape>()?),
+    };
+    let peer = network.find(site)?.id;
+    let label = network.label(peer);
+    let tunnel = topology::tunnels_for(network, me)
+        .iter()
+        .any(|t| t.peer.id == peer);
+    // `default` still removes the entry of a tunnel that is gone.
+    if !tunnel && !(shape.is_none() && local.shapes.contains_key(&peer)) {
+        return Err(format!(
+            "this site has no tunnel to \"{label}\"; a shape is only for the tunnel to a peer"
+        ));
+    }
+    local.set_shape(peer, shape);
+    let encrypted = network.tunnel_encrypted(me, peer);
+    Ok(match shape {
+        None if !tunnel => format!("The shape of the tunnel to {label} is removed"),
+        None => format!(
+            "The shape of the tunnel to {label} is that of the box again: {}",
+            local.shape
+        ),
+        Some(Shape::Off) => format!("This box sends to {label} without a limit"),
+        Some(Shape::Auto) if encrypted => format!(
+            "This box sends to {label} just below the rate above which the path drops; it learns that in running traffic, and does not limit before"
+        ),
+        Some(Shape::Auto) => format!(
+            "This box sends to {label} at most {SHAPE_AUTO_PERCENT} % of what `wanderlan speedtest {label}` measured (a plain tunnel; one not measured yet has no limit)"
+        ),
+        Some(Shape::Rate(bps)) => format!(
+            "This box sends to {label} at most {} (IP packets on the path); set it at {label} too for the other way",
+            format_rate(bps)
+        ),
+    })
+}
+
+/// The shape of the tunnel to `peer` as shown: its own, or that of the box.
+pub fn show_shape(local: &Local, peer: SiteId) -> String {
+    match local.shapes.get(&peer) {
+        Some(own) => own.to_string(),
+        None => format!("{}  (as the box)", local.shape),
     }
 }
 
@@ -984,7 +1044,20 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             local.fragments.label(),
             local.fragments == Fragments::default(),
         ),
-        Setting::Shape => marked(&local.shape.label(), local.shape == Shape::default()),
+        Setting::Shape => {
+            let all = marked(&local.shape.label(), local.shape == Shape::default());
+            let mut own: Vec<String> = local
+                .shapes
+                .iter()
+                .map(|(id, s)| format!("{} {s}", network.label(*id)))
+                .collect();
+            own.sort();
+            if own.is_empty() {
+                all
+            } else {
+                format!("{all}; by tunnel: {}", own.join(", "))
+            }
+        }
         Setting::BreakoutFastpath => marked(
             local.breakout_fastpath.label(),
             local.breakout_fastpath == Fastpath::default(),

@@ -681,7 +681,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .PP
 The settings of this site: shown, or one of them changed. They change this site only; every site sets its own.
 .PP
-Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings loss\-budget hq 1%\fR, \fBwanderlan settings relay\-queue hq 10ms\fR, \fBwanderlan settings lanes hq 3\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
+Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings loss\-budget hq 1%\fR, \fBwanderlan settings relay\-queue hq 10ms\fR, \fBwanderlan settings shape hq 90mbit\fR, \fBwanderlan settings lanes hq 3\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
 .TP
 \fISETTING\fR
 The setting to change; without it all are shown.
@@ -718,7 +718,7 @@ Which tunnel packets skip connection tracking: clients (the client tunnels of a 
 Where IPv4 packets too large for the path are split: auto (by this box towards the peers whose path loses fragments, else the tunnel packets outside; over IPv6 always by this box), inside (by this box towards every peer), outside.
 .TP
 \fBshape\fR
-A shaper (cake) on every tunnel: off, auto (90 % of what a speed test or calibration measured towards the peer), or a rate such as 500mbit.
+What this box sends into a tunnel at most, counted as IP packets on the path: off, auto, or a rate such as 90mbit; for every tunnel, or with a site for the one to it: \fB<site> 90mbit\fR, \fB<site> auto\fR, \fB<site> off\fR, \fB<site> default\fR (as the box). On an encrypted tunnel it holds over all lanes and for everything in it, the lane relay too, and auto learns the rate in running traffic: just below the one above which the path drops, and no limit until it knows it. On a plain tunnel (and an encrypted one with priority) it is a shaper (cake), and auto takes 90 % of what a speed test or calibration measured towards the peer. Several tunnels share the upload of the box: with rates of your own, keep their sum below it.
 .TP
 \fBbreakout\-fastpath\fR
 The fast path of the local breakouts of this box (a flowtable): on (established connections skip connection tracking, routing and the firewall of the box) or off.
@@ -755,10 +755,10 @@ The WireGuard lanes of the tunnel to a site: \fB<site> 2\fR to \fB4\fR (extra Wi
 .RE
 .TP
 \fIVALUE\fR
-Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address, loss\-budget, relay\-queue and lanes: the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
+Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address, loss\-budget, relay\-queue and lanes (and shape, for one tunnel): the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
 .TP
 \fIMODE\fR
-For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for relay\-queue: auto, off, or milliseconds such as 25ms; for lanes: 1 to 4 or default; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
+For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for relay\-queue: auto, off, or milliseconds such as 25ms; for shape of one tunnel: auto, off, a rate such as 90mbit, or default (as the box); for lanes: 1 to 4 or default; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
 .TP
 \fB\-\-json\fR
 Print all settings as JSON.
@@ -1273,7 +1273,7 @@ Which tunnel packets skip connection tracking where it is loaded: \fB"clients"\f
 Where IPv4 packets too large for the path are split: \fB"auto"\fR (by this box towards the peers whose path loses fragments, else the tunnel packets outside; in a network over IPv6 always by this box), \fB"inside"\fR (by this box towards every peer whose path is smaller than a full frame), \fB"outside"\fR. Default: \fBauto\fR.
 .TP
 \fBshape\fR = \fI"off", "auto" or a rate\fR
-A shaper (cake) on every tunnel of this site: \fB"off"\fR, \fB"auto"\fR (90 % of what was measured through each tunnel towards its peer) or a rate such as \fB"500mbit"\fR or \fB"1.5gbit"\fR. A box that shapes offers no lane relay: its encrypted tunnels set at neither end have one lane, and those with \fBlanes\fR set split no connection. Default: \fBoff\fR.
+The most this box sends into each of its tunnels that has no \fBshape\fR of its own (\fB[tunnels."<site>"]\fR): \fB"off"\fR no limit, \fB"auto"\fR, or a rate such as \fB"90mbit"\fR or \fB"1.5gbit"\fR, counted as IP packets on the path. An encrypted tunnel has a send limit: one for everything in it, over all its lanes, the lane relay too; \fB"auto"\fR learns it in running traffic (just below the rate above which the path drops; no limit before it is known). A plain tunnel has a shaper (cake) on its interface; \fB"auto"\fR is 90 % of what a speed test measured towards its peer (none before). So has an encrypted tunnel where VLANs have a class (\fB[priority]\fR, the tins of cake); it offers no lane relay. Default: \fBoff\fR.
 .TP
 \fBbreakout_fastpath\fR = \fI"on" or "off"\fR
 The fast path of the local breakouts of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s (where the kernel has flowtables). Default: \fBon\fR.
@@ -1303,6 +1303,9 @@ The share of segments sent again that the tunnel may cost: \fB"0.1%"\fR to \fB"1
 .TP
 \fBrelay_queue\fR = \fI"auto", "off" or milliseconds such as "10ms"\fR
 The queue the lane relay's connections from this box to that site may keep at the narrowest point of the path, rate against round trip: \fB"10ms"\fR (\fB"1ms"\fR to \fB"1000ms"\fR, also \fB"10"\fR) about that much queue, a shorter round trip beside a transfer at a small cost in rate (latency first; more queue where the path needs it); \fB"off"\fR (also \fB"0"\fR) no cap, the most rate for one connection (throughput first); \fB"auto"\fR the box's \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR (see ENVIRONMENT), else 10 ms. It caps what this box sends, its upload on the tunnel: set it at both ends for both ways. A change holds at once. \fBwanderlan settings relay\-queue <site> <ms>|off|auto\fR; \fB"auto"\fR is never written. Older versions refuse a local.toml with it: set it back to auto before a downgrade. Default: \fBauto (WANDERLAN_LANE_RELAY_QUEUE_MS, else 10 ms)\fR.
+.TP
+\fBshape\fR = \fI"off", "auto" or a rate\fR
+The most this box sends into its tunnel to that site, instead of the \fBshape\fR of the box: \fB"off"\fR, \fB"auto"\fR or a rate such as \fB"90mbit"\fR. It limits what this box sends, its upload on the tunnel: set it at both ends for both ways. Tunnels with rates of their own on one upload: the sum has to stay below what the upload carries. \fBwanderlan settings shape <site> <rate>|off|auto|default\fR. Older versions refuse a local.toml with it: set it back to default before a downgrade. Default: \fBas `shape` of the box\fR.
 .TP
 \fBlanes\fR = \fIinteger, 1 to 4\fR
 The WireGuard lanes of the tunnel to that site: extra WireGuard devices of the tunnel (\fBwlgx1\fR to \fBwlgx3\fR, local UDP ports 51825 to 51827), each its own UDP flow on the path, for paths whose routers spread flows over links of their own; the lane relay carries one TCP connection of a device over all of them (see DAEMON). The tunnel gets as many as both ends can: the smaller of two set counts, the set count where the other end sets none; where neither sets it, 4 where both boxes run the lane relay, else one. \fB1\fR means never more than one, whatever the other end sets (and no split). Only an encrypted tunnel has lanes. Lanes need no port forward and no rule at the router: on the wire they go to the WireGuard port of the tunnel. A firewall on the box that lets in \fBwlgx\fR by its name must let in the lane devices too (\fBwlg*\fR), and inside the tunnel TCP 51824 to 51827 (the lane relay's connections). \fBwanderlan settings lanes <site> <1\-4>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBnone: as the other end; set at neither end, 4 where both boxes run the lane relay, else 1\fR.

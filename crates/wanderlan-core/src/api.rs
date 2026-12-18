@@ -1988,11 +1988,15 @@ impl StormDrops {
     }
 }
 
-/// The shaper of a tunnel (`shape`, see [`crate::sys::shape`]).
+/// What `shape` does for a tunnel: the send limit of an encrypted one
+/// ([`crate::sys::limit`]), else a shaper ([`crate::sys::shape`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShaperStatus {
-    /// The rate it shapes to (bit/s of the frames in the tunnel), where it
-    /// is in place.
+    /// It is a send limit (a daemon before has none).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit: bool,
+    /// The rate it holds the tunnel to (bit/s of IP packets on the path),
+    /// where it is in place.
     #[serde(default)]
     pub rate_bps: Option<u64>,
     /// Why there is none (not measured yet, a root qdisc of someone else, a
@@ -2005,6 +2009,13 @@ pub struct ShaperStatus {
     /// Packets it marked with ECN instead of dropping them, the same way.
     #[serde(default)]
     pub ecn_marks: Option<u64>,
+    /// The longest a packet waited at the send limit (µs): of the lane
+    /// relay's connections (they are held back, nothing of them is
+    /// dropped), and of the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_relay_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_rest_us: Option<u64>,
 }
 
 impl ShaperStatus {
@@ -2014,6 +2025,9 @@ impl ShaperStatus {
         let Some(bps) = self.rate_bps else {
             return format!("none: {}", self.note.as_deref().unwrap_or("-"));
         };
+        if self.limit {
+            return self.limit_text(bps);
+        }
         let mut out = format!("cake at {}", crate::config::format_rate(bps));
         if let Some(note) = &self.note {
             out.push_str(&format!(" ({note})"));
@@ -2026,6 +2040,35 @@ impl ShaperStatus {
             }
             (Some(drops), None) => out.push_str(&format!("; {drops} packets dropped")),
             _ => {}
+        }
+        out
+    }
+
+    /// ... of a send limit: "send limit 98.4mbit (learned: just below what
+    /// the path carries); 12 packets dropped, the longest wait 14 ms".
+    fn limit_text(&self, bps: u64) -> String {
+        // (What is learned has no round numbers.)
+        let shown = if bps >= 10_000_000 {
+            bps / 100_000 * 100_000
+        } else {
+            bps / 1000 * 1000
+        };
+        let mut out = format!("send limit {}", crate::config::format_rate(shown.max(1)));
+        if let Some(note) = &self.note {
+            out.push_str(&format!(" ({note})"));
+        }
+        if let Some(drops) = self.drops {
+            out.push_str(&format!("; {drops} packets dropped"));
+        }
+        let waits: Vec<String> = [
+            ("the relay's connections", self.wait_relay_us),
+            ("the rest", self.wait_rest_us),
+        ]
+        .iter()
+        .filter_map(|(what, us)| us.map(|us| format!("{what} {} ms", us.div_ceil(1000))))
+        .collect();
+        if !waits.is_empty() {
+            out.push_str(&format!("; the longest wait: {}", waits.join(", ")));
         }
         out
     }

@@ -1,0 +1,1088 @@
+//! The send limit of an encrypted tunnel (setting `shape` on a tunnel inside
+//! WireGuard): everything the box sends into the tunnel, the VXLAN packets
+//! and the connections of the lane relay, over all lanes together, leaves
+//! at no more than a rate.
+//!
+//! The block runs last in the program on the way out of the network's
+//! WireGuard device and of each of its lane devices ([`emit`]), after the
+//! compression: there every packet to the peer passes once, whatever lane
+//! it takes, with the size it has inside WireGuard. It counts what the
+//! packet takes on the path (the IP packets of WireGuard) and gives it a
+//! departure time from clocks all lanes share; wanderlan's fq on those
+//! devices ([`super::shape`]) keeps it until then. No qdisc the lanes would
+//! have to go through one after the other, no second queue.
+//!
+//! * The **clock of the tunnel** (`M`) moves on by the time every byte takes
+//!   at the rate, whoever sent it: the sum never gets above the rate (but
+//!   for [`BURST_NS`] after a pause).
+//! * The **lane relay's connections** (TCP of this box) leave by a clock of
+//!   their own (`T`), at the rate less what the rest used in the epoch
+//!   before ([`EPOCH_SHIFT`]), at least half of it. Their packets belong to
+//!   sockets of this box: what waits in fq holds the socket back (TCP small
+//!   queues), and one that would wait too long is refused, so that TCP
+//!   keeps it and sends it later: nothing is lost on the way.
+//! * **The rest** (VXLAN: UDP, TCP the relay does not split) leaves by the
+//!   clock of the tunnel; what would wait too long is dropped, as at the
+//!   end of any line (the sender of a device sees it there).
+//! * **Small flows first**: a flow that takes less than its share (a ping, a
+//!   call, the start of a connection, the ACKs) leaves at once, whatever
+//!   waits, and its time goes onto both clocks: the bulk gives way. What a
+//!   flow took is kept by its hash in two rows of cells (the lesser one
+//!   counts: only a flow that meets a large one in both is taken for one).
+//!   All that goes first together takes at most half the rate, so a flood
+//!   of small flows waits as the rest does.
+//!
+//! The daemon writes the rate ([`Ctl`]) with a lease: where it hangs or
+//! ends, the limit ends with the lease, and everything passes as without
+//! one. Without a rate the block only counts (what `shape = "auto"`
+//! learns from). Nothing here is loaded where no tunnel has the setting.
+
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::os::fd::BorrowedFd;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use super::bpf::*;
+use crate::identity::SiteId;
+
+// --- The layout ------------------------------------------------------------
+
+/// The tunnels of the box that can have a limit (or learn one) at a time.
+pub const SLOTS: u32 = 64;
+/// The cells of a row of the flows of a slot.
+const CELLS: u32 = 2048;
+/// The cells of a slot: two rows.
+const FLOWS: u32 = 2 * CELLS;
+
+/// The map the daemon says the rates in (array, a [`Ctl`] per slot).
+pub const CTL_MAP: &str = "wl_lim_ctl";
+/// The map of the clocks of the slots (array).
+pub const CLOCK_MAP: &str = "wl_lim_clock";
+/// The map of the flows (array of u64, [`FLOWS`] per slot).
+pub const FLOW_MAP: &str = "wl_lim_flow";
+/// The map of the counters of the slots ([`Counters`], per CPU).
+pub const COUNT_MAP: &str = "wl_lim_cnt";
+
+/// What the IP packets of WireGuard add to a packet inside: the outer IPv4
+/// or IPv6 header, UDP, the header and the tag of WireGuard.
+pub const OVER_V4: u8 = 20 + 8 + 16 + 16;
+pub const OVER_V6: u8 = 40 + 8 + 16 + 16;
+
+/// How far behind the present a clock falls in a pause: that much may
+/// leave at once after it.
+const BURST_NS: i32 = 1_000_000;
+/// An epoch is 2^27 ns (134 ms): how many flows there are, and what the
+/// rest takes, are counted over one.
+const EPOCH_SHIFT: i32 = 27;
+/// A flow is never ahead of the present by more than this: a flow that was
+/// large is a small one again after it.
+const FLOW_CAP_NS: i32 = 200_000_000;
+/// ... and counts as a large one at this at the latest.
+const FLOW_LARGE_NS: i32 = 150_000_000;
+/// The flows the share of one is reckoned with, at least and at most.
+const FLOWS_MIN: i32 = 8;
+const FLOWS_MAX: i32 = 4096;
+/// The longest the rest waits for its time.
+pub const WAIT_REST_NS: u64 = 15_000_000;
+/// The longest a packet of the lane relay waits.
+pub const WAIT_TCP_NS: u64 = 100_000_000;
+
+/// The fields of a [`Ctl`].
+mod ctl {
+    pub const NPK: i16 = 0;
+    pub const LEASE: i16 = 8;
+    pub const WAIT_REST: i16 = 16;
+    pub const WAIT_TCP: i16 = 24;
+    pub const SIZE: u32 = 32;
+}
+
+/// The clocks of a slot: of the tunnel, of the relay, of the small flows,
+/// the epoch, its flows and what the rest took, for the epochs of even and
+/// odd number.
+mod clock {
+    pub const M: i16 = 0;
+    pub const T: i16 = 8;
+    pub const X: i16 = 16;
+    pub const EPOCH: i16 = 24;
+    pub const COUNT: [i16; 2] = [32, 40];
+    pub const REST: [i16; 2] = [48, 56];
+    pub const SIZE: u32 = 64;
+}
+
+/// The counters of a slot ([`Counters`]).
+mod count {
+    pub const BYTES: i16 = 0;
+    pub const PACKETS: i16 = 8;
+    pub const FIRST: i16 = 16;
+    pub const WAITED: i16 = 24;
+    pub const WAIT_SUM: i16 = 32;
+    pub const MAX_TCP: i16 = 40;
+    pub const MAX_REST: i16 = 48;
+    pub const HELD: i16 = 56;
+    pub const DROPPED: i16 = 64;
+    pub const DROPPED_BYTES: i16 = 72;
+    pub const SIZE: u32 = 80;
+}
+
+// --- What the program is made from --------------------------------------------
+
+/// The send limit in the program of a network's WireGuard device
+/// ([`super::hook::HookSpec::limit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limit {
+    /// The packets are IP packets (a WireGuard device); else they come
+    /// after an Ethernet header (the test runs).
+    pub l3: bool,
+    /// The peers whose tunnels have a limit or learn one.
+    pub peers: Vec<LimitPeer>,
+}
+
+/// A tunnel with a send limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LimitPeer {
+    /// The inner address of the peer: where everything in the tunnel goes.
+    pub inner: Ipv4Addr,
+    /// Its slot in the maps ([`assign`]).
+    pub slot: u8,
+    /// What WireGuard and the path add to a packet ([`OVER_V4`],
+    /// [`OVER_V6`]).
+    pub over: u8,
+}
+
+// The stack (below what the blocks before used, or over what they are done
+// with; every slot written with stores of 8 bytes only, but the first,
+// which only helpers write).
+/// The IP header (20 bytes), then the headers inside a GSO packet.
+const S_H: i16 = -296;
+const S_SLOT: i16 = -264;
+const S_KEY: i16 = -256;
+const S_NPK: i16 = -248;
+const S_PROTO: i16 = -240;
+const S_FLOWS: i16 = -232;
+const S_REST: i16 = -224;
+const S_EPOCH: i16 = -216;
+const S_ROW: i16 = -208;
+const S_BYTES: i16 = -200;
+const S_HASH: i16 = -192;
+const S_SEGS: i16 = -184;
+const S_COUNT: i16 = -176;
+const S_LEASE: i16 = -168;
+const S_WAIT: i16 = -160;
+const S_AT: i16 = -152;
+/// Those that hold a pointer to a value of a map (the checks of the tests
+/// follow them).
+#[cfg(test)]
+pub(super) const SPILLS: [i16; 2] = [S_COUNT, S_ROW];
+
+/// Adds the register `by` to the counter at `at` (r1, r2 used).
+fn add(a: &mut Asm, at: i16, by: u8) {
+    debug_assert!(by != R1 && by != R2);
+    a.ldx(Size::DW, R1, R10, S_COUNT);
+    a.ldx(Size::DW, R2, R1, at);
+    a.alu(ADD, R2, by);
+    a.stx(Size::DW, R1, at, R2);
+}
+
+/// One more in the counter at `at` (r1, r2 used).
+fn add1(a: &mut Asm, at: i16) {
+    a.ldx(Size::DW, R1, R10, S_COUNT);
+    a.ldx(Size::DW, R2, R1, at);
+    a.alui(ADD, R2, 1);
+    a.stx(Size::DW, R1, at, R2);
+}
+
+/// Looks the u32 key at `key` on the stack up in `map`: its value in r0, on
+/// to `none` where there is none. r1 to r5 used.
+fn lookup(a: &mut Asm, map: i32, key: i16, none: Label) {
+    a.ld_map_fd(R1, map);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(key));
+    a.call(MAP_LOOKUP_ELEM);
+    a.jmpi(JEQ, R0, 0, none);
+}
+
+/// Takes `cost` (a register other than r0 to r3, ns) from the clock at `at`
+/// (r7 the clocks, r8 now): r1 = the time the packet may leave, the clock
+/// on by the cost. A clock that fell further behind than [`BURST_NS`]
+/// starts from there (one of the packets that come at once sets it; the
+/// others add to it). r0, r2, r3 used.
+fn take(a: &mut Asm, at: i16, cost: u8) {
+    let done = a.label();
+    a.mov(R1, cost);
+    a.fetch_add(R7, at, R1);
+    a.mov(R3, R8);
+    a.alui(ADD, R3, -BURST_NS);
+    a.jmp(JGE, R1, R3, done);
+    a.mov(R0, R1);
+    a.alu(ADD, R0, cost);
+    a.mov(R2, R3);
+    a.alu(ADD, R2, cost);
+    a.cmpxchg(R7, at, R2);
+    a.mov(R1, R3);
+    a.bind(done);
+}
+
+/// `emit(cur)` for the epoch of even or of odd number, by the number on the
+/// stack (r0 used to tell).
+fn by_epoch(a: &mut Asm, mut emit: impl FnMut(&mut Asm, usize)) {
+    let odd = a.label();
+    let done = a.label();
+    a.ldx(Size::DW, R0, R10, S_EPOCH);
+    a.alui(AND, R0, 1);
+    a.jmpi(JNE, R0, 0, odd);
+    emit(a, 0);
+    a.ja(done);
+    a.bind(odd);
+    emit(a, 1);
+    a.bind(done);
+}
+
+/// r9 = the bytes the packet takes on the path (r9 before: what one packet
+/// adds). One packet: padded to 16 bytes by WireGuard. A GSO packet: as
+/// the segments it will be cut into, each with the headers of all; for
+/// plain TCP the kernel says it, for what is inside VXLAN it looks at the
+/// wrong headers, so they are read here. r0 to r5, r8 used; on to `next`
+/// where the headers are not there.
+fn wire_bytes(a: &mut Asm, off: i32, next: Label) {
+    let gso = a.label();
+    let counted = a.label();
+    let some = a.label();
+    let inside = a.label();
+    let tagged = a.label();
+    let at_ip = a.label();
+    let v6 = a.label();
+    let l4 = a.label();
+    let udp = a.label();
+    let sized = a.label();
+    len(a, SKB_LEN, off);
+    a.ldx(Size::W, R1, R6, SKB_GSO_SIZE);
+    a.jmpi(JNE, R1, 0, gso);
+    a.alui(ADD, R2, 15);
+    a.alui(RSH, R2, 4);
+    a.alui(LSH, R2, 4);
+    a.alu(ADD, R9, R2);
+    a.ja(counted);
+
+    a.bind(gso);
+    // (A frame of a virtual machine may come without the number.)
+    a.ldx(Size::W, R3, R6, SKB_GSO_SEGS);
+    a.jmpi(JNE, R3, 0, some);
+    a.mov(R3, R2);
+    a.alu(DIV, R3, R1);
+    a.alui(ADD, R3, 1);
+    a.bind(some);
+    a.stx(Size::DW, R10, S_SEGS, R3);
+    a.alu(MUL, R9, R3);
+    a.ldx(Size::DW, R1, R10, S_PROTO);
+    a.jmpi(JNE, R1, PROTO_TCP, inside);
+    len(a, SKB_WIRE_LEN, off);
+    a.alu(ADD, R9, R2);
+    a.ja(counted);
+
+    // Inside VXLAN: r8 where the inner IP header is (IP, UDP, VXLAN, the
+    // Ethernet header, its tag).
+    a.bind(inside);
+    load_bytes(a, off + 48, 8, S_H, next);
+    a.ldx(Size::H, R2, R10, S_H);
+    a.movi(R8, off + 50);
+    a.jmpi(JEQ, R2, be16(0x8100), tagged);
+    a.ja(at_ip);
+    a.bind(tagged);
+    a.ldx(Size::H, R2, R10, S_H + 4);
+    a.movi(R8, off + 54);
+    a.bind(at_ip);
+    a.stx(Size::DW, R10, S_KEY, R2);
+    a.mov(R2, R8);
+    load_at(a, S_H, 16, next);
+    a.ldx(Size::DW, R2, R10, S_KEY);
+    a.jmpi(JEQ, R2, be16(0x86dd), v6);
+    a.ldx(Size::B, R3, R10, S_H + 9);
+    a.ldx(Size::B, R4, R10, S_H);
+    a.alui(AND, R4, 0xf);
+    a.alui(LSH, R4, 2);
+    a.alu(ADD, R8, R4);
+    a.ja(l4);
+    a.bind(v6);
+    a.ldx(Size::B, R3, R10, S_H + 6);
+    a.alui(ADD, R8, 40);
+    a.bind(l4);
+    // r8: where TCP or UDP starts; then the headers of a segment.
+    a.jmpi(JNE, R3, PROTO_TCP, udp);
+    a.mov(R2, R8);
+    a.alui(ADD, R2, 12);
+    load_at(a, S_H, 4, next);
+    a.ldx(Size::B, R3, R10, S_H);
+    a.alui(AND, R3, 0xf0);
+    a.alui(RSH, R3, 2);
+    a.alu(ADD, R8, R3);
+    a.ja(sized);
+    a.bind(udp);
+    a.alui(ADD, R8, 8);
+    a.bind(sized);
+    if off != 0 {
+        a.alui(SUB, R8, off);
+    }
+    a.ldx(Size::DW, R3, R10, S_SEGS);
+    a.alui(ADD, R3, -1);
+    a.alu(MUL, R8, R3);
+    a.alu(ADD, R9, R8);
+    len(a, SKB_LEN, off);
+    a.alu(ADD, R9, R2);
+    a.bind(counted);
+}
+
+/// r2 = the length `field` of the skb, without the `off` bytes before its
+/// IP header.
+fn len(a: &mut Asm, field: i16, off: i32) {
+    a.ldx(Size::W, R2, R6, field);
+    if off != 0 {
+        a.alui(SUB, R2, off);
+    }
+}
+
+/// The protocol number of TCP.
+const PROTO_TCP: i32 = 6;
+
+/// The limit of the packets to the peers of `limit`: counted, given their
+/// departure time; on to `next`, or to `drop` with one that would wait too
+/// long. r6 the skb, an IP packet of a WireGuard device; every other
+/// register used.
+pub(super) fn emit(
+    a: &mut Asm,
+    access: Access,
+    stamp: Stamp,
+    limit: &Limit,
+    next: Label,
+    drop: Label,
+) {
+    let off = if limit.l3 { 0 } else { ETH };
+    let peer = a.label();
+    let passed = a.label();
+    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JNE, R2, be16(0x0800), next);
+    let h = read(a, access, (off, 20), S_H, R5, next);
+    h.ldx(a, Size::W, R2, 16);
+    h.ldx(a, Size::B, R7, 9);
+    for p in &limit.peers {
+        let other = a.label();
+        a.jmp32i(JNE, R2, u32::from_ne_bytes(p.inner.octets()), other);
+        a.movi(R8, i32::from(p.slot));
+        a.movi(R9, i32::from(p.over));
+        a.ja(peer);
+        a.bind(other);
+    }
+    a.ja(next);
+
+    a.bind(peer);
+    a.stx(Size::DW, R10, S_SLOT, R8);
+    a.stx(Size::DW, R10, S_PROTO, R7);
+    lookup(a, MAP_LIM_CTL, S_SLOT, next);
+    a.ldx(Size::DW, R1, R0, ctl::NPK);
+    a.stx(Size::DW, R10, S_NPK, R1);
+    a.ldx(Size::DW, R1, R0, ctl::LEASE);
+    a.stx(Size::DW, R10, S_LEASE, R1);
+    // (The longest wait of its kind.)
+    let tcp = a.label();
+    let waits = a.label();
+    a.jmpi(JEQ, R7, PROTO_TCP, tcp);
+    a.ldx(Size::DW, R1, R0, ctl::WAIT_REST);
+    a.ja(waits);
+    a.bind(tcp);
+    a.ldx(Size::DW, R1, R0, ctl::WAIT_TCP);
+    a.bind(waits);
+    a.stx(Size::DW, R10, S_WAIT, R1);
+    wire_bytes(a, off, next);
+    a.stx(Size::DW, R10, S_BYTES, R9);
+    lookup(a, MAP_LIM_CNT, S_SLOT, next);
+    a.stx(Size::DW, R10, S_COUNT, R0);
+    a.ldx(Size::DW, R1, R10, S_NPK);
+    a.jmpi(JEQ, R1, 0, passed);
+    a.call(KTIME_GET_NS);
+    a.ldx(Size::DW, R1, R10, S_LEASE);
+    a.jmp(JGT, R0, R1, passed);
+    a.mov(R8, R0);
+    // r8 now, r9 the time the packet takes at the rate, r7 the clocks.
+    a.ldx(Size::DW, R1, R10, S_NPK);
+    a.alu(MUL, R9, R1);
+    a.alui(RSH, R9, 10);
+    lookup(a, MAP_LIM_CLOCK, S_SLOT, passed);
+    a.mov(R7, R0);
+    epoch(a);
+    let express = a.label();
+    flow(a, express, passed);
+    bulk(a, stamp, passed, drop);
+
+    // A small flow: at once, its time on both clocks.
+    a.bind(express);
+    take(a, clock::M, R9);
+    take(a, clock::T, R9);
+    add1(a, count::FIRST);
+    a.bind(passed);
+    a.ldx(Size::DW, R3, R10, S_BYTES);
+    add(a, count::BYTES, R3);
+    add1(a, count::PACKETS);
+    a.ja(next);
+}
+
+/// The epoch (r8 now, r7 the clocks): a new one starts from nothing (and
+/// the one before it too, where none of it passed). On the stack the flows
+/// and what the rest took in the one before. r0 to r3 used.
+fn epoch(a: &mut Asm) {
+    let same = a.label();
+    let after = a.label();
+    a.mov(R1, R8);
+    a.alui(RSH, R1, EPOCH_SHIFT);
+    a.stx(Size::DW, R10, S_EPOCH, R1);
+    a.ldx(Size::DW, R2, R7, clock::EPOCH);
+    a.jmp(JEQ, R1, R2, same);
+    a.stx(Size::DW, R7, clock::EPOCH, R1);
+    a.mov(R3, R1);
+    a.alui(ADD, R3, -1);
+    a.jmp(JEQ, R2, R3, after);
+    for i in [0, 1] {
+        a.sti(Size::DW, R7, clock::COUNT[i], 0);
+        a.sti(Size::DW, R7, clock::REST[i], 0);
+    }
+    a.ja(same);
+    a.bind(after);
+    by_epoch(a, |a, cur| {
+        a.sti(Size::DW, R7, clock::COUNT[cur], 0);
+        a.sti(Size::DW, R7, clock::REST[cur], 0);
+    });
+    a.bind(same);
+    by_epoch(a, |a, cur| {
+        a.ldx(Size::DW, R1, R7, clock::COUNT[1 - cur]);
+        a.ldx(Size::DW, R2, R7, clock::REST[1 - cur]);
+    });
+    a.stx(Size::DW, R10, S_FLOWS, R1);
+    a.stx(Size::DW, R10, S_REST, R2);
+}
+
+/// The flow of the packet: its cells on by what it takes of a share (twice
+/// the time its bytes take at the rate, times the flows), and on to
+/// `express` where it is a small one; else on after it. r0 to r5 used.
+fn flow(a: &mut Asm, express: Label, passed: Label) {
+    a.mov(R1, R6);
+    a.call(GET_HASH_RECALC);
+    a.zext32(R0);
+    a.stx(Size::DW, R10, S_HASH, R0);
+    for row in [0, 1] {
+        a.ldx(Size::DW, R1, R10, S_HASH);
+        if row == 1 {
+            a.alui(RSH, R1, 16);
+        }
+        a.alui(AND, R1, CELLS as i32 - 1);
+        a.ldx(Size::DW, R2, R10, S_SLOT);
+        a.alui(MUL, R2, FLOWS as i32);
+        a.alu(ADD, R1, R2);
+        a.alui(ADD, R1, row * CELLS as i32);
+        a.stx(Size::DW, R10, S_KEY, R1);
+        lookup(a, MAP_LIM_FLOW, S_KEY, passed);
+        if row == 0 {
+            a.stx(Size::DW, R10, S_ROW, R0);
+        }
+    }
+    // r4, r5 the cells, r1 the flow's time, r3 twice the flows.
+    a.mov(R5, R0);
+    a.ldx(Size::DW, R4, R10, S_ROW);
+    a.ldx(Size::DW, R1, R4, 0);
+    a.ldx(Size::DW, R2, R5, 0);
+    // The first packet of the flow in this epoch (the low byte of the
+    // first cell says which epoch wrote it): one flow more.
+    let seen = a.label();
+    a.ldx(Size::DW, R0, R10, S_EPOCH);
+    a.alu(XOR, R0, R1);
+    a.alui(AND, R0, 0xff);
+    a.jmpi(JEQ, R0, 0, seen);
+    by_epoch(a, |a, cur| {
+        a.movi(R3, 1);
+        a.atomic_add(Size::DW, R7, clock::COUNT[cur], R3);
+    });
+    a.bind(seen);
+    let lesser = a.label();
+    let ahead = a.label();
+    a.jmp(JLE, R1, R2, lesser);
+    a.mov(R1, R2);
+    a.bind(lesser);
+    a.jmp(JGE, R1, R8, ahead);
+    a.mov(R1, R8);
+    a.bind(ahead);
+    a.ldx(Size::DW, R3, R10, S_FLOWS);
+    let least = a.label();
+    let most = a.label();
+    a.jmpi(JGE, R3, FLOWS_MIN, least);
+    a.movi(R3, FLOWS_MIN);
+    a.bind(least);
+    a.jmpi(JLE, R3, FLOWS_MAX, most);
+    a.movi(R3, FLOWS_MAX);
+    a.bind(most);
+    a.alui(LSH, R3, 1);
+    // r0 what the packet takes of its share, r2 where a flow is a large
+    // one (4.5 KiB of it).
+    a.mov(R0, R9);
+    a.alu(MUL, R0, R3);
+    a.ldx(Size::DW, R2, R10, S_NPK);
+    a.alu(MUL, R2, R3);
+    a.alui(MUL, R2, 9);
+    a.alui(RSH, R2, 1);
+    let below = a.label();
+    a.jmpi(JLE, R2, FLOW_LARGE_NS, below);
+    a.movi(R2, FLOW_LARGE_NS);
+    a.bind(below);
+    let large = a.label();
+    let small = a.label();
+    let full = a.label();
+    let written = a.label();
+    a.mov(R3, R1);
+    a.alu(SUB, R3, R8);
+    a.jmp(JGE, R3, R2, large);
+    // A small one: where the small ones together are not above half the
+    // rate (their clock runs at that; 64 KiB ahead at most).
+    let late = a.label();
+    a.ldx(Size::DW, R3, R7, clock::X);
+    a.jmp(JGE, R3, R8, late);
+    a.mov(R3, R8);
+    a.bind(late);
+    a.ldx(Size::DW, R2, R10, S_NPK);
+    a.alui(LSH, R2, 6);
+    a.alu(ADD, R2, R8);
+    a.jmp(JGT, R3, R2, full);
+    a.alu(ADD, R3, R9);
+    a.alu(ADD, R3, R9);
+    a.stx(Size::DW, R7, clock::X, R3);
+    a.movi(R2, 1);
+    a.ja(small);
+    a.bind(full);
+    a.mov(R1, R8);
+    a.alui(ADD, R1, FLOW_CAP_NS);
+    a.bind(large);
+    a.movi(R2, 0);
+    a.bind(small);
+    // Its cells on.
+    a.alu(ADD, R1, R0);
+    a.mov(R3, R8);
+    a.alui(ADD, R3, FLOW_CAP_NS);
+    a.jmp(JLE, R1, R3, written);
+    a.mov(R1, R3);
+    a.bind(written);
+    a.stx(Size::DW, R5, 0, R1);
+    a.alui(RSH, R1, 8);
+    a.alui(LSH, R1, 8);
+    a.ldx(Size::DW, R3, R10, S_EPOCH);
+    a.alui(AND, R3, 0xff);
+    a.alu(OR, R1, R3);
+    a.stx(Size::DW, R4, 0, R1);
+    a.jmpi(JEQ, R2, 1, express);
+}
+
+/// A packet of a large flow: its time from the clock of its kind, or to
+/// `drop` where that is too far ahead. Never goes on after it.
+fn bulk(a: &mut Asm, stamp: Stamp, passed: Label, drop: Label) {
+    let relay = a.label();
+    let held = a.label();
+    let lost = a.label();
+    a.ldx(Size::DW, R1, R10, S_PROTO);
+    a.jmpi(JEQ, R1, PROTO_TCP, relay);
+    // The rest: by the clock of the tunnel.
+    too_late(a, clock::M, lost);
+    by_epoch(a, |a, cur| {
+        a.atomic_add(Size::DW, R7, clock::REST[cur], R9);
+    });
+    take(a, clock::M, R9);
+    depart(a, stamp, count::MAX_REST, passed);
+    a.bind(lost);
+    add1(a, count::DROPPED);
+    a.ldx(Size::DW, R3, R10, S_BYTES);
+    add(a, count::DROPPED_BYTES, R3);
+    a.ja(drop);
+
+    // The relay: by its own, at the rate less what the rest took of the
+    // epoch before (at most half of it).
+    a.bind(relay);
+    too_late(a, clock::T, held);
+    let half = a.label();
+    a.ldx(Size::DW, R1, R10, S_REST);
+    a.jmpi(JLE, R1, 1 << (EPOCH_SHIFT - 1), half);
+    a.movi(R1, 1 << (EPOCH_SHIFT - 1));
+    a.bind(half);
+    a.movi(R2, 1 << EPOCH_SHIFT);
+    a.alu(SUB, R2, R1);
+    a.alui(RSH, R2, 10);
+    a.mov(R4, R9);
+    a.alui(LSH, R4, EPOCH_SHIFT - 10);
+    a.alu(DIV, R4, R2);
+    take(a, clock::T, R4);
+    a.stx(Size::DW, R10, S_AT, R1);
+    take(a, clock::M, R9);
+    a.ldx(Size::DW, R1, R10, S_AT);
+    depart(a, stamp, count::MAX_TCP, passed);
+    a.bind(held);
+    add1(a, count::HELD);
+    a.ja(drop);
+}
+
+/// On to `to` where the clock at `at` is ahead of now by more than the
+/// longest wait. r1, r2 used.
+fn too_late(a: &mut Asm, at: i16, to: Label) {
+    a.ldx(Size::DW, R1, R7, at);
+    a.ldx(Size::DW, R2, R10, S_WAIT);
+    a.alu(ADD, R2, R8);
+    a.jmp(JGT, R1, R2, to);
+}
+
+/// The packet leaves at r1 (at once where that is past): counted, with the
+/// longest wait of its kind at `max`, then on to `passed`.
+fn depart(a: &mut Asm, stamp: Stamp, max: i16, passed: Label) {
+    a.jmp(JLE, R1, R8, passed);
+    a.stx(Size::DW, R10, S_AT, R1);
+    a.mov(R3, R1);
+    a.alu(SUB, R3, R8);
+    add1(a, count::WAITED);
+    add(a, count::WAIT_SUM, R3);
+    let shorter = a.label();
+    a.ldx(Size::DW, R1, R10, S_COUNT);
+    a.ldx(Size::DW, R2, R1, max);
+    a.jmp(JGE, R2, R3, shorter);
+    a.stx(Size::DW, R1, max, R3);
+    a.bind(shorter);
+    a.ldx(Size::DW, R2, R10, S_AT);
+    if stamp == Stamp::Helper {
+        a.mov(R1, R6);
+        a.movi(R3, BPF_SKB_CLOCK_MONOTONIC);
+        a.call(SKB_SET_TSTAMP);
+        a.jmpi(JEQ, R0, 0, passed);
+        a.ldx(Size::DW, R2, R10, S_AT);
+    }
+    a.stx(Size::DW, R6, SKB_TSTAMP, R2);
+    a.ja(passed);
+}
+
+// --- The daemon's side ----------------------------------------------------------
+
+/// What the daemon says of a slot: the rate and until when it holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ctl {
+    /// How long a KiB takes at the rate (ns); 0: no limit, only counted.
+    pub npk: u64,
+    /// The limit holds up to this time (`CLOCK_MONOTONIC`, ns).
+    pub lease: u64,
+    /// The longest waits (ns), of the rest and of the relay.
+    pub wait_rest: u64,
+    pub wait_tcp: u64,
+}
+
+impl Ctl {
+    /// The limit `rate` (bit/s; 0: none) up to `lease`. A packet waits up to
+    /// [`WAIT_REST_NS`] or [`WAIT_TCP_NS`], at a low rate the time 16 and 32
+    /// KiB take (half a second at most): else not a few packets would fit.
+    pub fn new(rate: u64, lease: u64) -> Self {
+        if rate == 0 {
+            return Self::default();
+        }
+        let npk = (1024 * 8 * 1_000_000_000_u64 / rate).max(1);
+        let most = 500_000_000;
+        Self {
+            npk,
+            lease,
+            wait_rest: npk.saturating_mul(16).clamp(WAIT_REST_NS, most),
+            wait_tcp: npk.saturating_mul(32).clamp(WAIT_TCP_NS, most),
+        }
+    }
+
+    fn to_bytes(self) -> [u8; ctl::SIZE as usize] {
+        let mut out = [0; ctl::SIZE as usize];
+        for (at, v) in [
+            (ctl::NPK, self.npk),
+            (ctl::LEASE, self.lease),
+            (ctl::WAIT_REST, self.wait_rest),
+            (ctl::WAIT_TCP, self.wait_tcp),
+        ] {
+            let at = usize::try_from(at).unwrap_or(0);
+            out[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+        }
+        out
+    }
+}
+
+/// What the programs counted of a slot, since its maps were made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// The bytes that left (IP packets on the path), and the packets (a GSO
+    /// packet is one).
+    pub bytes: u64,
+    pub packets: u64,
+    /// Those of small flows, which left at once.
+    pub first: u64,
+    /// Those that waited for their time, the sum of their waits and the
+    /// longest, of the relay and of the rest (ns).
+    pub waited: u64,
+    pub wait_sum: u64,
+    pub max_tcp: u64,
+    pub max_rest: u64,
+    /// Packets of the relay its TCP kept for later.
+    pub held: u64,
+    /// Packets of the rest dropped, and their bytes.
+    pub dropped: u64,
+    pub dropped_bytes: u64,
+}
+
+impl Counters {
+    /// Adds what one CPU counted.
+    fn add(&mut self, v: &[u8]) {
+        let get = |at: i16| {
+            let at = usize::try_from(at).unwrap_or(0);
+            v.get(at..at + 8)
+                .and_then(|b| b.try_into().ok())
+                .map_or(0, u64::from_ne_bytes)
+        };
+        self.bytes += get(count::BYTES);
+        self.packets += get(count::PACKETS);
+        self.first += get(count::FIRST);
+        self.waited += get(count::WAITED);
+        self.wait_sum += get(count::WAIT_SUM);
+        self.max_tcp = self.max_tcp.max(get(count::MAX_TCP));
+        self.max_rest = self.max_rest.max(get(count::MAX_REST));
+        self.held += get(count::HELD);
+        self.dropped += get(count::DROPPED);
+        self.dropped_bytes += get(count::DROPPED_BYTES);
+    }
+}
+
+/// The descriptors of the maps, for [`super::hookgen::load`].
+#[derive(Debug, Clone, Copy)]
+pub struct LimitFds<'a> {
+    pub ctl: BorrowedFd<'a>,
+    pub clock: BorrowedFd<'a>,
+    pub flow: BorrowedFd<'a>,
+    pub count: BorrowedFd<'a>,
+}
+
+/// The maps of the send limits of this process (all networks; made at the
+/// first program that uses them, never pinned).
+#[derive(Debug)]
+pub struct LimitMaps {
+    ctl: Map,
+    clock: Map,
+    flow: Map,
+    count: Map,
+}
+
+impl LimitMaps {
+    pub fn create() -> Result<Self, String> {
+        Ok(Self {
+            ctl: Map::array(CTL_MAP, ctl::SIZE, SLOTS)?,
+            clock: Map::array(CLOCK_MAP, clock::SIZE, SLOTS)?,
+            flow: Map::array(FLOW_MAP, 8, SLOTS * FLOWS)?,
+            count: Map::percpu_array(COUNT_MAP, count::SIZE, SLOTS)?,
+        })
+    }
+
+    pub fn fds(&self) -> LimitFds<'_> {
+        LimitFds {
+            ctl: self.ctl.fd(),
+            clock: self.clock.fd(),
+            flow: self.flow.fd(),
+            count: self.count.fd(),
+        }
+    }
+
+    /// Says what holds for `slot`.
+    pub fn set(&self, slot: u8, ctl: Ctl) -> Result<(), String> {
+        self.ctl
+            .update(&u32::from(slot).to_ne_bytes(), &ctl.to_bytes())
+            .map_err(|e| format!("{CTL_MAP}: {e}"))
+    }
+
+    /// What was counted of `slot`.
+    pub fn counters(&self, slot: u8) -> Result<Counters, String> {
+        let mut out = Counters::default();
+        for v in self
+            .count
+            .per_cpu(&u32::from(slot).to_ne_bytes())
+            .map_err(|e| format!("{COUNT_MAP}: {e}"))?
+        {
+            out.add(&v);
+        }
+        Ok(out)
+    }
+}
+
+static MAPS: Mutex<Option<Arc<LimitMaps>>> = Mutex::new(None);
+
+/// The maps of this process: made by the first call (again after one that
+/// failed), kept until it ends.
+pub fn limit_maps() -> Result<Arc<LimitMaps>, String> {
+    let mut maps = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(m) = &*maps {
+        return Ok(Arc::clone(m));
+    }
+    let m = Arc::new(LimitMaps::create()?);
+    *maps = Some(Arc::clone(&m));
+    Ok(m)
+}
+
+/// The maps of this process where they were made; `None` before.
+pub fn made_limit_maps() -> Option<Arc<LimitMaps>> {
+    MAPS.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(Arc::clone)
+}
+
+// --- The slots -------------------------------------------------------------------
+
+/// The slots of the tunnels of this process (all networks), by the
+/// network's WireGuard device and the peer.
+fn slots() -> std::sync::MutexGuard<'static, BTreeMap<(String, SiteId), u8>> {
+    static S: OnceLock<Mutex<BTreeMap<(String, SiteId), u8>>> = OnceLock::new();
+    S.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The slot of the tunnel to `peer` of the network's device `device`: the
+/// one it has, or a free one; `None` where all are taken.
+pub fn assign(device: &str, peer: SiteId) -> Option<u8> {
+    let mut slots = slots();
+    let key = (device.to_string(), peer);
+    if let Some(s) = slots.get(&key) {
+        return Some(*s);
+    }
+    let slot = (0..u8::try_from(SLOTS).unwrap_or(u8::MAX))
+        .find(|s| !slots.values().any(|taken| taken == s))?;
+    slots.insert(key, slot);
+    Some(slot)
+}
+
+/// Frees the slots of `device` whose peers `keep` does not keep; their
+/// limits end.
+pub fn release(device: &str, keep: impl Fn(SiteId) -> bool) {
+    let maps = made_limit_maps();
+    slots().retain(|(d, p), slot| {
+        let stays = d != device || keep(*p);
+        if !stays && let Some(maps) = &maps {
+            let _ = maps.set(*slot, Ctl::default());
+        }
+        stays
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_is_said_in_time_per_kib() {
+        assert_eq!(Ctl::new(0, 5), Ctl::default());
+        let c = Ctl::new(100_000_000, 5);
+        assert_eq!((c.npk, c.lease), (81_920, 5));
+        assert_eq!((c.wait_rest, c.wait_tcp), (WAIT_REST_NS, WAIT_TCP_NS));
+        // At 1 Mbit/s a full packet takes 12 ms: more than one may wait.
+        assert_eq!(Ctl::new(1_000_000, 5).wait_rest, 16 * 8_192_000);
+        assert_eq!(Ctl::new(1_000, 5).wait_tcp, 500_000_000);
+    }
+
+    #[test]
+    fn a_tunnel_keeps_its_slot_and_a_free_one_is_given_again() {
+        let peer = |n: u8| SiteId::from_bytes([n; 32]);
+        let a = assign("wlgtest0", peer(1)).unwrap();
+        let b = assign("wlgtest0", peer(2)).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(assign("wlgtest0", peer(1)), Some(a));
+        let other = assign("wlgtest1", peer(1)).unwrap();
+        assert!(other != a && other != b);
+        release("wlgtest0", |p| p == peer(2));
+        assert_eq!(assign("wlgtest0", peer(2)), Some(b));
+        assert_eq!(assign("wlgtest0", peer(3)), Some(a), "the freed one");
+        release("wlgtest0", |_| false);
+        release("wlgtest1", |_| false);
+    }
+
+    mod in_kernel {
+        use std::time::Instant;
+
+        use super::*;
+        use crate::sys::hook::HookSpec;
+        use crate::sys::hookgen::{self, Maps};
+        use crate::sys::tc::Direction;
+
+        const DST: Ipv4Addr = Ipv4Addr::new(247, 128, 1, 2);
+        const SLOT: u8 = 3;
+        const RATE: u64 = 100_000_000;
+
+        /// An IP packet of `len` bytes to `DST` with the protocol `proto`
+        /// and the source port `port`, after an Ethernet header.
+        fn frame(proto: u8, port: u16, len: usize) -> Vec<u8> {
+            let mut f = TEST_RUN_HOST.to_vec();
+            f.extend_from_slice(&[2, 0, 0, 0, 0, 1, 8, 0]);
+            f.extend_from_slice(&[0x45, 0]);
+            f.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+            f.extend_from_slice(&[0, 0, 0, 0, 64, proto, 0, 0, 247, 128, 1, 1]);
+            f.extend_from_slice(&DST.octets());
+            f.extend_from_slice(&port.to_be_bytes());
+            f.extend_from_slice(&[0xca, 0x70]);
+            f.resize(14 + len, 0);
+            if proto == 6 {
+                f[14 + 32] = 0x50;
+            }
+            f
+        }
+
+        fn spec(access: Access) -> HookSpec {
+            let mut spec = HookSpec::new(Direction::Egress);
+            spec.access = access;
+            if probe_tstamp().is_ok() {
+                spec.stamp = Stamp::Helper;
+            }
+            spec.limit = Some(Limit {
+                l3: false,
+                peers: vec![LimitPeer {
+                    inner: DST,
+                    slot: SLOT,
+                    over: OVER_V4,
+                }],
+            });
+            spec
+        }
+
+        fn both(test: impl Fn(&OwnedFd, &LimitMaps) + Sync) {
+            for access in Access::ALL {
+                restricted(|| {
+                    let maps = LimitMaps::create().unwrap();
+                    let load = Maps {
+                        limit: Some(maps.fds()),
+                        ..Maps::default()
+                    };
+                    let prog = hookgen::load(&spec(access), load).unwrap();
+                    test(&prog, &maps);
+                });
+            }
+        }
+
+        use std::os::fd::OwnedFd;
+
+        const PASS: u32 = u32::from_ne_bytes(TC_ACT_UNSPEC.to_ne_bytes());
+        const SHOT: u32 = TC_ACT_SHOT as u32;
+
+        /// The packets to the peer are counted as they are on the path,
+        /// those to others not; without a rate, or once the lease is over,
+        /// all pass.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn what_leaves_is_counted_as_on_the_path() {
+            both(|prog, maps| {
+                let mut elsewhere = frame(17, 9, 500);
+                elsewhere[14 + 19] = 77;
+                assert_eq!(test_run(prog, &elsewhere).unwrap().0, PASS);
+                assert_eq!(maps.counters(SLOT).unwrap(), Counters::default());
+                let run = test_run_repeat(prog, &frame(17, 9, 1401), 0, 5000).unwrap();
+                assert_eq!(run.ret, PASS);
+                let c = maps.counters(SLOT).unwrap();
+                assert_eq!((c.packets, c.bytes), (5000, 5000 * (1408 + 60)));
+                assert_eq!((c.waited, c.dropped, c.held), (0, 0, 0));
+                // A limit whose lease is over holds nothing back.
+                maps.set(SLOT, Ctl::new(1_000_000, 1)).unwrap();
+                let run = test_run_repeat(prog, &frame(17, 9, 1401), 0, 5000).unwrap();
+                assert_eq!(run.ret, PASS);
+                let c = maps.counters(SLOT).unwrap();
+                assert_eq!((c.packets, c.waited, c.dropped), (10_000, 0, 0));
+            });
+        }
+
+        /// A GSO packet inside VXLAN counts with the headers of every
+        /// segment: IPv4 and IPv6, with a tag and without, TCP and UDP.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_gso_packet_counts_as_its_segments() {
+            both(|prog, maps| {
+                for tagged in [false, true] {
+                    for v6 in [false, true] {
+                        for tcp in [false, true] {
+                            let mut f = frame(17, 9, 3000);
+                            let mut at = 14 + 48;
+                            if tagged {
+                                f[at..at + 2].copy_from_slice(&[0x81, 0]);
+                                at += 4;
+                            }
+                            let ether: [u8; 2] = if v6 { [0x86, 0xdd] } else { [8, 0] };
+                            f[at..at + 2].copy_from_slice(&ether);
+                            at += 2;
+                            let proto = if tcp { 6 } else { 17 };
+                            if v6 {
+                                f[at] = 0x60;
+                                f[at + 6] = proto;
+                                at += 40;
+                            } else {
+                                f[at] = 0x45;
+                                f[at + 9] = proto;
+                                at += 20;
+                            }
+                            at += if tcp {
+                                f[at + 12] = 0x80;
+                                32
+                            } else {
+                                8
+                            };
+                            let headers = u64::try_from(at - 14).unwrap();
+                            let mut skb = [0u8; SKB_SIZE];
+                            skb[164..168].copy_from_slice(&3u32.to_ne_bytes());
+                            skb[176..180].copy_from_slice(&1000u32.to_ne_bytes());
+                            let before = maps.counters(SLOT).unwrap().bytes;
+                            let (run, _) = test_run_skb(prog, &f, &skb, 1).unwrap();
+                            assert_eq!(run.ret, PASS);
+                            assert_eq!(
+                                maps.counters(SLOT).unwrap().bytes - before,
+                                3000 + 2 * headers + 3 * 60,
+                                "tag {tagged}, IPv6 {v6}, TCP {tcp}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+
+        /// A flood leaves at the rate: what would wait longer than the
+        /// longest wait is dropped (the relay's TCP keeps it), a small flow
+        /// passes at once meanwhile.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_flood_leaves_at_the_rate_and_a_ping_at_once() {
+            both(|prog, maps| {
+                for (proto, wait) in [(17, WAIT_REST_NS), (6, WAIT_TCP_NS)] {
+                    maps.set(SLOT, Ctl::new(RATE, u64::MAX)).unwrap();
+                    let before = maps.counters(SLOT).unwrap();
+                    let start = Instant::now();
+                    let run = test_run_repeat(prog, &frame(proto, 9, 1400), 0, 20_000).unwrap();
+                    let took = u64::try_from(start.elapsed().as_nanos()).unwrap();
+                    assert_eq!(run.ret, SHOT, "{proto}");
+                    let c = maps.counters(SLOT).unwrap();
+                    let time = (c.bytes - before.bytes) * 8 * 1_000_000_000 / RATE;
+                    let packet = 200_000;
+                    assert!(
+                        time <= took + wait + 1_000_000 + 2 * packet,
+                        "{proto}: {time} ns of packets in {took}"
+                    );
+                    assert!(time >= wait - packet, "{proto}: {time} ns of packets");
+                    let (lost, kept) = (c.dropped - before.dropped, c.held - before.held);
+                    let refused = 20_000 - (c.packets - before.packets);
+                    assert_eq!(
+                        (lost, kept),
+                        if proto == 6 {
+                            (0, refused)
+                        } else {
+                            (refused, 0)
+                        }
+                    );
+                    let max = if proto == 6 { c.max_tcp } else { c.max_rest };
+                    assert!(max <= wait && max > wait / 2, "{proto}: waited {max}");
+                    // Another flow, small: at once.
+                    let (ret, _) = test_run(prog, &frame(1, 0x0800, 84)).unwrap();
+                    assert_eq!(ret, PASS);
+                    assert_eq!(maps.counters(SLOT).unwrap().first, c.first + 1);
+                    // (The clocks and the flow run out before the next.)
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                }
+            });
+        }
+    }
+}
