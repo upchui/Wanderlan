@@ -101,6 +101,11 @@ pub struct Actual {
     /// on ([`crate::sys::win::hold_acks`]): the programs of the tunnels
     /// carry it ([`crate::datapath::hooks`]).
     pub ack_hold: Option<crate::sys::hook::AckHold>,
+    /// The detour of the frames the split cannot cut as they are, where the
+    /// daemon put its devices in place ([`crate::sys::detour::current`]):
+    /// the programs of the tunnels that split send them through it
+    /// ([`crate::datapath::hooks`]).
+    pub detour: Option<crate::sys::hook::Detour>,
     /// The resequencing of striped lanes, an experiment the daemon turned
     /// on ([`crate::sys::lanes::reseq::state`]): the programs of the lanes
     /// stamp and clear ([`crate::datapath::hooks`]).
@@ -243,6 +248,7 @@ impl Actual {
             direct_refused: net.direct_refused(),
             hooks_refused: net.hooks_refused(),
             ack_hold: crate::sys::win::hold_acks(),
+            detour: crate::sys::detour::current(),
             lane_reseq: crate::sys::lanes::reseq::state(),
             relay_keep: crate::relay::kept_ports(),
             relay: crate::relay::hooked(),
@@ -3051,6 +3057,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         direct_refused: BTreeSet::new(),
         hooks_refused: BTreeMap::new(),
         ack_hold: None,
+        detour: None,
         lane_reseq: None,
         relay_keep: None,
         relay: None,

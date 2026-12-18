@@ -2,6 +2,29 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.30] - 2026-12-18
+
+- UDP datagrams larger than the path from a VM or container on the box
+  itself (a tap or veth port of the bridge) reach peers whose path loses
+  fragments: the box split them only where their checksum was complete,
+  and such a VM or container sends nearly every one with the checksum
+  still to be computed (as it leaves the host), so they left unsplit,
+  were fragmented outside and lost. Above about 1380 bytes on a path of
+  1500 through WireGuard none arrived, ping and UDP of the box or a router
+  behind it did. Such a packet now goes through a veth pair of the daemon
+  without checksum offload (`wlsum`, `wlsumb`) first, where the kernel
+  completes its checksum, and is split as it comes back; a GSO packet of
+  UDP (a burst of datagrams in one, `UDP_SEGMENT` or UDP GRO on the way)
+  whose segments are larger than the limit too, which the kernel cuts into
+  its datagrams there. The box tells such a packet by the kernel's own
+  state of it, no longer by its checksum field, so UDP-Lite and other
+  protocols with a checksum still to be computed are no longer split into
+  parts WireGuard drops. IPv6 the same: such a packet gets its Packet Too
+  Big as it comes back (it went on unanswered and was lost). `wanderlan
+  status` counts them (`through the detour 5`, `detoured`); the pair goes
+  when the daemon stops. Where it cannot be made such packets leave as
+  before, and the log says why.
+
 ## [1.3.29] - 2026-12-18
 
 - The lane relay carries the devices' TCP connections of IPv6 too, as

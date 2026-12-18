@@ -28,7 +28,10 @@
 # where the relay is off, IPv6 passes too. A
 # lane that goes down at natc1: its table leads over another lane at once,
 # a transfer passes, and back once it is up. At a path of 1492, full
-# frames split in two pass compressed. A restart leaves nothing
+# frames split in two pass compressed, and so does UDP of the devices'
+# sockets (their checksum still to be computed, as from a VM: through the
+# detour of the box) of 1300 to 1472 and 4000 bytes both ways; with the
+# compression off at site2 and fragments lost the same. A restart leaves nothing
 # twice, and the compression runs both ways again. The compression of the
 # VXLAN packets between the WireGuard devices (all but TCP): both boxes
 # say it runs both ways; pings (the ARP of a flushed neighbour first)
@@ -150,6 +153,28 @@ comp_udp96() {
   ok=$(x c-natc1 "timeout 30 iperf3 -u -c 10.20.0.2 -p 5286 -t 3 -b 5M -l $1 -J" |
     jq '(.end.sum.lost_percent // 100) < 1')
   echo "$ok $(comp_seen96)"
+}
+# udp_sizes96 <tag>: UDP of a socket of the devices (their veth leaves the
+# checksum to be computed, as a VM's virtio port does) in datagrams of 1300
+# to 1472 bytes and of 4000 (fragmented by the sender), both ways, 2 s at
+# 2 Mbit/s each: less than 1 % lost. Where fragments are lost, the frames
+# go through the detour of the box first and are split as they come back;
+# the boxes count them.
+udp_sizes96() {
+  local size dir ok from
+  for size in 1300 1380 1400 1472 4000; do
+    for dir in "" -R; do
+      from="natc1's client to site2's"
+      [ -n "$dir" ] && from="site2's client to natc1's"
+      x c-site2 "(timeout 30 iperf3 -s -1 -p 5287 >/dev/null 2>&1 &); sleep 1"
+      ok=$(x c-natc1 "timeout 30 iperf3 -u -c 10.20.0.2 -p 5287 -t 2 -b 2M -l $size $dir -J" |
+        jq '(.end.sum.lost_percent // 100) < 1')
+      check "$1: VLAN 20: UDP in datagrams of $size bytes from $from, less than 1 % lost" test "$ok" = true
+    done
+  done
+  check "$1: natc1 sent frames through the detour" \
+    test "$(relay_peer96 natc1 site2 '.detoured // 0')" -gt 0
+  check "$1: site2 too" test "$(relay_peer96 site2 natc1 '.detoured // 0')" -gt 0
 }
 # comp_pass96 <tag> <how>: pings and UDP of 64 and 1400 bytes pass, none
 # lost; <how> 253: compressed both ways (protocol 253 or 254), else none. (Full frames: at the
@@ -830,6 +855,7 @@ read -r lost wrong out in sout sin <<<"$(comp_ping96 20 1472 dont)"
 info "path 1492: 20 full frames split in two: $lost lost; compressed at natc1: $out to site2, $in from it (short: $sout, $sin)"
 check "path 1492 (fragments lost): VLAN 20: 20 pings of full frames, split in two on their way, pass compressed both ways" \
   test "${lost:-x} ${wrong:-x}" = "0 0" -a "${out:-0}" -ge 40 -a "${in:-0}" -ge 40
+udp_sizes96 "path 1492 (fragments lost), compressed"
 for s in natc1 site2; do
   info "$s: fragments that came in and were dropped: $(x "$s" "nft list chain ip frag96 pre | grep -o 'packets [0-9]*'")"
   frag_drop96 "$s" delete
@@ -913,6 +939,23 @@ wait_eq 60 "natc1: site2 does not decode the table, nothing defined to it" "fals
 check "natc1: its program of wlgx compresses nothing (it decodes still)" \
   x natc1 "wl-hooks wlgx ingress | grep -q ' decomp' && ! wl-hooks wlgx egress | grep -q ' comp='"
 comp_pass96 "off at site2" none
+# Fragments lost on the path of 1500 with the compression off: both boxes
+# split, UDP of the devices' sockets passes both ways.
+for s in natc1 site2; do frag_drop96 "$s" add; done
+xq natc1 "wanderlan probe"
+xq site2 "wanderlan probe"
+wait_eq 90 "fragments lost, compression off: natc1 splits to site2" true \
+  relay_peer96 natc1 site2 '.split_above != null'
+wait_eq 90 "fragments lost, compression off: site2 splits to natc1" true \
+  relay_peer96 site2 natc1 '.split_above != null'
+udp_sizes96 "fragments lost, compression off"
+for s in natc1 site2; do frag_drop96 "$s" delete; done
+xq natc1 "wanderlan probe"
+xq site2 "wanderlan probe"
+wait_eq 90 "fragments pass again: natc1 no longer splits to site2" true \
+  relay_peer96 natc1 site2 '.split_above == null'
+wait_eq 90 "fragments pass again: site2 no longer splits to natc1" true \
+  relay_peer96 site2 natc1 '.split_above == null'
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 60 "after site2's restart: natc1 compresses both ways again" "true true true 0 0" comp96 natc1 site2

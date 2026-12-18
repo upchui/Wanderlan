@@ -12,6 +12,7 @@ pub mod caps;
 pub mod clsact;
 pub mod compress;
 pub mod ctable;
+pub mod detour;
 pub mod dhcp;
 pub mod ecn;
 pub mod fake;

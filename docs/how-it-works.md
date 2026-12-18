@@ -743,15 +743,36 @@ IPv6 packet too large as an IPv6 router does: it does not send it on, its
 sender gets an ICMPv6 Packet Too Big with the size (as if from the
 destination) and sends smaller (UDP and ping fragmented by the sender, TCP
 with a smaller MSS). TCP needs none of it: its MSS is clamped, every segment
-fits. Not split, fragmented outside as before: IPv4 with options, and UDP
-or TCP of a VM or container on the same host as the box whose checksum its
-network card still computes. A kernel without BPF (`wanderlan kernel`)
-fragments outside only; the status says so.
+fits. Not split, fragmented outside as before: IPv4 with options. A kernel
+without BPF (`wanderlan kernel`) fragments outside only; the status says
+so.
+
+A VM or container on the box itself (a tap or veth port of the bridge)
+sends nearly every packet with its checksum still to be computed: the
+kernel leaves that to the device the packet leaves through
+(`CHECKSUM_PARTIAL`, the field holds only the sum of the pseudo header),
+and often sends a burst of UDP datagrams as one GSO packet (`UDP_SEGMENT`,
+or UDP GRO put them together on the way). Split as it is, such a packet
+would get its checksum over one part only, or WireGuard would drop the
+parts. No BPF helper can complete it, so the box keeps a veth pair for it:
+`wlsum` without checksum offload and `wlsumb`. The program of the tunnel
+tells such a packet by the kernel's own state of it (a checksum update
+without the pseudo header leaves it as it is and changes any other) and
+sends it out of `wlsum`, where the kernel computes the checksum (and cuts a
+GSO packet whose segments are larger than the limit into its segments);
+the program on `wlsumb` sends each back into the tunnel, where it is split
+(IPv4) or answered with a Packet Too Big (IPv6) as any other. TCP is not
+sent there: it is clamped. The daemon makes the pair at its start and puts
+it back where it went; while it is not in place such packets leave unsplit
+and are fragmented outside, as before. It goes when the daemon stops, and
+`wanderland --cleanup` removes it after every end of the service.
 
 The program counts what it does there, per tunnel: `wanderlan status` shows
 `frames split 12, Packet Too Big sent 3` below the note at the tunnel (the
 peer details of the terminal UI: `Counted`; `--json`: `split_frames`,
-`ptb_sent`), each frame once however many parts it became. The counters run
+`ptb_sent`), each frame once however many parts it became, and where packets
+went through the detour first `, through the detour 5` (`detoured`; a GSO
+packet once, its segments as frames split). The counters run
 from when the daemon put the program in place and go with it. After a
 restart of the daemon they are not known (`-`, `null`) until the program
 changes: the program in place still counts into the map of the daemon

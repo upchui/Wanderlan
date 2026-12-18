@@ -12,7 +12,9 @@
 //! * Every tunnel with an MSS: clamping TCP SYNs both ways, to the MSS of
 //!   the rules of [`Desired::mss`] ([`crate::sys::mss`]).
 //! * A tunnel towards a peer whose path loses fragments: splitting packets
-//!   on its egress ([`crate::sys::frag`]).
+//!   on its egress ([`crate::sys::frag`]), those whose checksum is still to
+//!   be computed and UDP GSO packets through the detour of the daemon first
+//!   where it is in place ([`Actual::detour`], [`crate::sys::detour`]).
 //! * Every tunnel where a VLAN has a limit of its broadcasts (`storm`,
 //!   [`TunnelSpec::storm`]): on its egress ([`crate::sys::storm`]).
 //! * Every tunnel with a shaper where VLANs have a class
@@ -378,6 +380,10 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
         if spec.pacer_hold.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.pacer_hold = None;
         }
+        // (The split without the detour: as before.)
+        if spec.detour.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.detour = None;
+        }
         if spec.steer.as_ref().is_some_and(|s| s.stamp)
             && actual.hooks_refused.contains_key(&spec.hash())
             && let Some(steer) = &mut spec.steer
@@ -517,9 +523,12 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
             }
         }
         if let Some(limit) = desired.frag.get(&tunnel.name) {
-            out.entry((tunnel.name.clone(), Direction::Egress))
-                .or_insert_with(|| HookSpec::new(Direction::Egress))
-                .frag = Some(*limit);
+            let spec = out
+                .entry((tunnel.name.clone(), Direction::Egress))
+                .or_insert_with(|| HookSpec::new(Direction::Egress));
+            spec.frag = Some(*limit);
+            // Through the detour of the daemon where it is in place.
+            spec.detour = actual.detour;
         }
         if let Some(storm) = &tunnel.storm {
             out.entry((tunnel.name.clone(), Direction::Egress))
@@ -1480,6 +1489,37 @@ mod tests {
         assert_eq!((split.vlan.len(), split.frag), (0, Some(1446)));
         // What they split and drop is counted (the status shows it).
         assert!(hooks.values().all(|spec| spec.count));
+        // Without the detour of the daemon none goes through it.
+        assert!(hooks.values().all(|spec| spec.detour.is_none()));
+    }
+
+    #[test]
+    fn tunnels_that_split_take_the_detour_where_it_is() {
+        let mut d = desired("haus3");
+        let tunnel = d.tunnels[0].name.clone();
+        d.frag.insert(tunnel.clone(), 1386);
+        let detour = crate::sys::hook::Detour { to: 90, back: 91 };
+        let mut there = actual(&d, &[]);
+        there.detour = Some(detour);
+        let hooks = hooks(&d, &there);
+        let split = &hooks[&(tunnel.clone(), Direction::Egress)];
+        assert_eq!((split.frag, split.detour), (Some(1386), Some(detour)));
+        assert!(
+            split.name().contains(" frag=1386 detour"),
+            "{}",
+            split.name()
+        );
+        // Only the tunnels that split.
+        assert!(
+            hooks
+                .iter()
+                .filter(|((n, _), _)| *n != tunnel)
+                .all(|(_, spec)| spec.detour.is_none())
+        );
+        // Where the kernel refused the program with it: the split alone.
+        there.hooks_refused = [(split.hash(), "refused".into())].into();
+        let without = &hooks_of(&d, &there)[&(tunnel, Direction::Egress)];
+        assert_eq!((without.frag, without.detour), (Some(1386), None));
     }
 
     #[test]

@@ -14,12 +14,33 @@
 //! limit is a constant of the code. What it leaves as it is (fragmented
 //! outside as before):
 //!
-//! * frames with the VLAN tag in the frame, GSO packets;
+//! * frames with the VLAN tag in the frame, GSO packets but those of UDP
+//!   (below);
 //! * IPv4 with options;
 //! * TCP and SCTP (TCP is clamped, and comes in GSO packets);
-//! * UDP whose checksum the network card still has to compute (a packet of
-//!   a VM or container on the box itself: the field holds the sum of the
-//!   pseudo header): split, the card would compute it over one part only.
+//! * where the daemon has no detour ([`super::detour`]): a packet whose
+//!   checksum is still to be computed (below).
+//!
+//! A packet of a VM or container on the box itself (a tap or veth port of
+//! the bridge) mostly comes with its checksum still to be computed
+//! (`CHECKSUM_PARTIAL`: the field holds the sum of the pseudo header, the
+//! kernel or the card computes the rest as it leaves): split, that would
+//! be computed over one part only, or (in a part without the transport
+//! header) at a place that is no longer in the frame (WireGuard warns and
+//! drops it). The program tells such a frame exactly: `bpf_l4_csum_replace`
+//! without the pseudo header changes nothing in it and the field in any
+//! other ([`probe`]; at the header checksum of IPv4, which the split
+//! writes anew, or the source MAC of IPv6, which the answer writes anew).
+//! No helper can clear that state, so such a frame goes through the
+//! detour (`bpf_redirect` to a veth without checksum offload, where the
+//! kernel computes the checksum as on every such device, back into the
+//! egress of its tunnel, [`super::detour`]) and is split as it comes back,
+//! as any other. So does a GSO packet of UDP (from a socket with
+//! `UDP_SEGMENT`, or put together by UDP GRO on its way) whose segments are
+//! larger than the limit: the kernel cuts it there, each segment comes back
+//! as a packet of its own. A frame that came back never goes again (where
+//! it is still such a frame: as it is). Without the detour such a frame
+//! stays as it is, as before.
 //!
 //! The split, from the last part to the first: the header is made that of
 //! the part, a copy of the frame goes to the egress of the same interface
@@ -54,14 +75,19 @@
 //! all) and goes back into the bridge as if it came out of the tunnel
 //! (`bpf_redirect` to the ingress), to the sender; the sender sends smaller
 //! (UDP and ping fragmented, TCP with a smaller MSS). Not for an error, a
-//! multicast frame or sender, or UDP/TCP whose checksum the card still
-//! computes; not for a packet that fits in a frame with a trailer; not
-//! where the limit is below the IPv6 minimum of 1280.
+//! multicast frame or sender; not for a packet that fits in a frame with a
+//! trailer; not where the limit is below the IPv6 minimum of 1280. A
+//! packet whose checksum is still to be computed goes through the detour
+//! first, as above (its answer would quote it with a checksum the kernel
+//! then completes inside the quote, after the checksum of the answer was
+//! computed), and so does a GSO packet of UDP whose segments are larger
+//! than the limit: each of them is answered as it comes back.
 //!
 //! Where the program counts ([`super::hook::HookSpec::count`]), a frame
-//! split and a Packet Too Big sent each add one to their counter of the
-//! tunnel ([`super::hookgen::count`]): the frame once, not each part (the
-//! copies never get to the split).
+//! split, a Packet Too Big sent and a frame sent through the detour each
+//! add one to their counter of the tunnel ([`super::hookgen::count`]): the
+//! frame once, not each part (the copies never get to the split; a frame
+//! that came back from the detour is split and counted as any other).
 //!
 //! The frame is read with `bpf_skb_load_bytes` and written with
 //! `bpf_skb_store_bytes` in both variants of the programs (see
@@ -73,7 +99,7 @@
 //! `CAP_PERFMON`.
 
 use super::bpf::*;
-use super::hook::Count;
+use super::hook::{Count, Detour};
 use crate::mtu;
 
 /// The tc priority of the filter older versions had for this (on the egress
@@ -121,8 +147,8 @@ pub fn limit_of(name: &str) -> Option<u16> {
 
 /// The IPv4 header on the stack (8-byte aligned; every field naturally).
 const HDR: i16 = -24;
-/// The UDP checksum on the stack.
-const UDP_CHECK: i16 = -32;
+/// The 2 bytes [`probe`] reads back.
+const PROBE: i16 = -32;
 const IP: i32 = 20;
 /// The IPv6 header, the minimum MTU, and what a Packet Too Big quotes of
 /// the packet (the answer fills the minimum MTU).
@@ -209,11 +235,9 @@ fn store(a: &mut Asm, to: i32, from: i16, len: i32, failed: Label) {
 
 /// The IPv6 branch (see the module doc): the frame becomes a Packet Too Big
 /// to its sender (the program ends with the result of `bpf_redirect`;
-/// counted where `count`), or stays as it is (`ok`).
-fn ipv6(a: &mut Asm, l: i32, count: bool, ok: Label, drop: Label) {
-    let not_icmp = a.label();
-    let tcp = a.label();
-    let l4 = a.label();
+/// counted where `count`), goes to `partial` (its checksum is still to be
+/// computed), or stays as it is (`ok`).
+fn ipv6(a: &mut Asm, l: i32, count: bool, partial: Label, ok: Label, drop: Label) {
     let answer = a.label();
     // Not to multicast, not from multicast or nobody.
     load_bytes(a, 0, ETH, S6_ETH_IN, ok);
@@ -236,45 +260,22 @@ fn ipv6(a: &mut Asm, l: i32, count: bool, ok: Label, drop: Label) {
     a.ldx(Size::DW, R3, R10, S6_HDR + 16);
     a.alu(OR, R2, R3);
     a.jmpi(JEQ, R2, 0, ok);
-    // r7: the next header. No error answers an error.
-    a.ldx(Size::B, R7, R10, S6_HDR + 6);
-    a.jmpi(JNE, R7, 58, not_icmp);
+    // No error answers an error.
+    a.ldx(Size::B, R2, R10, S6_HDR + 6);
+    a.jmpi(JNE, R2, 58, answer);
     load_bytes(a, ETH + IP6, 1, S6_L4, ok);
     a.ldx(Size::B, R2, R10, S6_L4);
     a.jmpi(JLT, R2, 128, ok);
-    a.ja(answer);
-    // UDP or TCP whose checksum the card still computes: as it is.
-    a.bind(not_icmp);
-    a.jmpi(JEQ, R7, 6, tcp);
-    a.jmpi(JNE, R7, 17, answer);
-    a.movi(R8, ETH + IP6 + 6);
-    a.ja(l4);
-    a.bind(tcp);
-    a.movi(R8, ETH + IP6 + 16);
-    a.bind(l4);
-    a.mov(R2, R8);
-    load_at(a, S6_L4, 2, ok);
-    copy8(a, S6_HDR + 8, S6_PSEUDO, 32);
-    // Its last 8 bytes in one store (see `st8`): the length of the payload
-    // as 32 bits, the next header.
-    a.ldx(Size::H, R2, R10, S6_HDR + 4);
-    a.alui(LSH, R2, 16);
-    a.mov(R3, R7);
-    a.alui(LSH, R3, 56);
-    a.alu(OR, R2, R3);
-    a.stx(Size::DW, R10, S6_PSEUDO + 32, R2);
-    csum_stack(a, S6_PSEUDO, 40, None);
-    a.zext32(R0);
-    fold16(a, R0, R1);
-    a.ldx(Size::H, R3, R10, S6_L4);
-    a.jmp(JEQ, R0, R3, ok);
 
     // The answer. Its Ethernet header first: back to the sender (the
-    // addresses of the frame, swapped), and the last way on to `ok`; after
-    // the first `st8` only `drop` or the end (see `st8`).
+    // addresses of the frame, swapped), and the last way on to `ok` or
+    // `partial` (a frame whose checksum is still to be computed, told by
+    // the source MAC, which the answer writes anew); after the first `st8`
+    // only `drop` or the end (see `st8`).
     a.bind(answer);
     load_bytes(a, 6, 6, S6_ETH_OUT, ok);
     load_bytes(a, 0, 6, S6_ETH_OUT + 6, ok);
+    probe(a, 6, S6_ETH_IN + 6, S6_CSUM, partial, ok, drop);
     a.sti(
         Size::H,
         R10,
@@ -345,6 +346,37 @@ fn ipv6(a: &mut Asm, l: i32, count: bool, ok: Label, drop: Label) {
     a.exit();
 }
 
+/// Whether the checksum of the frame is still to be computed
+/// (`CHECKSUM_PARTIAL`; then on to `partial`): `bpf_l4_csum_replace`
+/// without the pseudo header changes nothing in such a frame, and in any
+/// other the 2 bytes at `at` (as if a field of 0 became 1: never the same
+/// bytes after it). Those were `orig` (on the stack) before; they are read
+/// back into `scratch`. Where the helper fails (nothing written) on to
+/// `failed`, where the bytes cannot be read back to `drop`. The bytes at
+/// `at` must be ones every way after this writes anew (but those to
+/// `partial` and `failed`).
+fn probe(
+    a: &mut Asm,
+    at: i32,
+    orig: i16,
+    scratch: i16,
+    partial: Label,
+    failed: Label,
+    drop: Label,
+) {
+    a.mov(R1, R6);
+    a.movi(R2, at);
+    a.movi(R3, 0);
+    a.movi(R4, 1);
+    a.movi(R5, 2);
+    a.call(L4_CSUM_REPLACE);
+    a.jmpi(JNE, R0, 0, failed);
+    load_bytes(a, at, 2, scratch, drop);
+    a.ldx(Size::H, R2, R10, scratch);
+    a.ldx(Size::H, R3, R10, orig);
+    a.jmp(JEQ, R2, R3, partial);
+}
+
 /// `r` = `r` folded to 16 bits twice (ones' complement), with `tmp`.
 fn fold16(a: &mut Asm, r: u8, tmp: u8) {
     for _ in 0..2 {
@@ -387,9 +419,18 @@ fn store_header(a: &mut Asm, failed: Label) {
 /// copy as for its frame may come before it (the split horizon, the drops
 /// of the local breakouts): the copies
 /// it sends go through the whole program again, are trimmed here and then
-/// meet every later block once, as every part does. With `count`, a frame
-/// split and a Packet Too Big sent are counted.
-pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label) {
+/// meet every later block once, as every part does. So does a frame that
+/// comes back from the `detour` (where there is one; the program ends
+/// where a frame goes there). With `count`, a frame split, a Packet Too Big
+/// sent and a frame sent through the detour are counted.
+pub(super) fn emit(
+    a: &mut Asm,
+    limit: u16,
+    count: bool,
+    detour: Option<Detour>,
+    ok: Label,
+    drop: Label,
+) {
     let l = i32::from(limit.max(MIN_LIMIT));
     // The payload of every part but the last: a multiple of 8.
     let chunk = (l - IP) & !7;
@@ -402,14 +443,18 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     let v6 = a.label();
     // IPv6 is answered only where the limit is not below its minimum.
     let with_v6 = l >= IPV6_MIN_MTU;
+    // A frame whose checksum is still to be computed: through the detour,
+    // else as it is; and so a GSO packet of UDP with segments too large.
+    let partial = if detour.is_some() { a.label() } else { ok };
+    let gso = if detour.is_some() { a.label() } else { ok };
 
     // A frame that fits goes on at once, and so does a GSO packet (cut
     // into segments later; by its size: the count of segments of one from
-    // a tap, vhost or veth may still be 0 here).
+    // a tap, vhost or veth may still be 0 here) but one of UDP.
     a.ldx(Size::W, R2, R6, SKB_LEN);
     a.jmpi(JLE, R2, ETH + l, ok);
     a.ldx(Size::W, R2, R6, SKB_GSO_SIZE);
-    a.jmpi(JNE, R2, 0, ok);
+    a.jmpi(JNE, R2, 0, gso);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     if with_v6 {
         a.jmpi(JEQ, R2, i32::from(0x86ddu16.to_be()), v6);
@@ -468,31 +513,11 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     a.mov(R2, R8);
     a.alui(AND, R2, 0x1fff);
     a.jmpi(JNE, R2, 0, split);
-    // The first part (or the whole) of a datagram: by its protocol.
+    // The first part (or the whole) of a datagram: TCP and SCTP as they
+    // are.
     a.ldx(Size::B, R3, R10, HDR + 9);
     a.jmpi(JEQ, R3, 6, ok);
     a.jmpi(JEQ, R3, 132, ok);
-    a.jmpi(JNE, R3, 17, split);
-    // UDP: its checksum still to be computed (the field holds the sum of
-    // the pseudo header, as Linux and virtio leave it): as it is.
-    load_bytes(a, ETH + IP + 6, 2, UDP_CHECK, ok);
-    a.ldx(Size::W, R2, R10, HDR + 12);
-    a.ldx(Size::W, R3, R10, HDR + 16);
-    a.alu(ADD, R2, R3);
-    // (protocol + UDP length) << 8, as Linux adds it on little-endian.
-    a.mov(R3, R7);
-    a.alui(ADD, R3, 17 - IP);
-    a.alui(LSH, R3, 8);
-    a.alu(ADD, R2, R3);
-    for _ in 0..2 {
-        a.mov(R3, R2);
-        a.alui(RSH, R3, 32);
-        a.zext32(R2);
-        a.alu(ADD, R2, R3);
-    }
-    fold16(a, R2, R3);
-    a.ldx(Size::H, R3, R10, UDP_CHECK);
-    a.jmp(JEQ, R2, R3, ok);
 
     // The parts from the last to the first: each a copy that leaves at
     // once (it loses the payload before its part, see above), then the
@@ -504,6 +529,9 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     a.mov(R2, R7);
     a.alui(ADD, R2, -IP);
     a.jmpi(JGT, R2, parts * chunk, ok);
+    // Its checksum still to be computed (told by the header checksum, which
+    // every part gets anew below): not split here (see the module doc).
+    probe(a, ETH + 10, HDR + 10, PROBE, partial, ok, drop);
     if count {
         super::hookgen::count(a, Count::Split);
     }
@@ -585,7 +613,43 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
 
     if with_v6 {
         a.bind(v6);
-        ipv6(a, l, count, ok, drop);
+        ipv6(a, l, count, partial, ok, drop);
+    }
+
+    if let Some(d) = detour {
+        // A GSO packet of UDP whose segments (without IP options or
+        // extension headers) are larger than the limit: through the detour,
+        // which cuts it. Any other as it is.
+        a.bind(gso);
+        let gso4 = a.label();
+        a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+        a.jmpi(JEQ, R2, i32::from(0x0800u16.to_be()), gso4);
+        if with_v6 {
+            a.jmpi(JNE, R2, i32::from(0x86ddu16.to_be()), ok);
+            load_bytes(a, ETH, 8, S6_HDR, ok);
+            a.ldx(Size::B, R2, R10, S6_HDR);
+            a.alui(RSH, R2, 4);
+            a.jmpi(JNE, R2, 6, ok);
+            a.ldx(Size::B, R2, R10, S6_HDR + 6);
+            a.jmpi(JNE, R2, 17, ok);
+            a.ldx(Size::W, R2, R6, SKB_GSO_SIZE);
+            a.alui(ADD, R2, IP6 + 8);
+            a.jmpi(JGT, R2, l, partial);
+        }
+        a.ja(ok);
+        a.bind(gso4);
+        load_bytes(a, ETH, IP, HDR, ok);
+        a.ldx(Size::B, R2, R10, HDR);
+        a.jmpi(JNE, R2, 0x45, ok);
+        a.ldx(Size::B, R2, R10, HDR + 9);
+        a.jmpi(JNE, R2, 17, ok);
+        a.ldx(Size::W, R2, R6, SKB_GSO_SIZE);
+        a.alui(ADD, R2, IP + 8);
+        a.jmpi(JGT, R2, l, partial);
+        a.ja(ok);
+
+        a.bind(partial);
+        super::detour::emit_send(a, d, count, ok);
     }
 }
 
@@ -597,7 +661,7 @@ pub(super) fn legacy_program(limit: u16) -> Vec<Insn> {
     let ok = a.label();
     let drop = a.label();
     a.mov(R6, R1);
-    emit(&mut a, limit, false, ok, drop);
+    emit(&mut a, limit, false, None, ok, drop);
     // Parts left already: the rest with the wrong header is worth nothing.
     a.bind(drop);
     a.movi(R0, TC_ACT_SHOT);
@@ -1042,18 +1106,24 @@ mod tests {
             send(&tx, &cut);
             assert_eq!(receive(&rx), vec![cut]);
 
-            // TCP, and UDP whose checksum the card still computes: as they are.
+            // TCP: as it is.
             let tcp = frame(1500, 6, true, None);
             send(&tx, &tcp);
             assert_eq!(receive(&rx), vec![tcp]);
+            // UDP whose checksum field holds the sum of the pseudo header
+            // (as one still to be computed), but complete for the kernel
+            // (from a packet socket): split as any other (only the state of
+            // the kernel counts, see `super::super::detour`).
             let sum = u32::from_ne_bytes(SRC) + u32::from_ne_bytes(DST) + ((17 + 1480u32) << 8);
             let mut sum = u64::from(sum);
             while sum > 0xffff {
                 sum = (sum & 0xffff) + (sum >> 16);
             }
-            let partial = frame(1500, 17, false, Some((sum as u16).to_ne_bytes()));
-            send(&tx, &partial);
-            assert_eq!(receive(&rx), vec![partial]);
+            let looks_partial = frame(1500, 17, false, Some((sum as u16).to_ne_bytes()));
+            send(&tx, &looks_partial);
+            let parts = receive(&rx);
+            assert_eq!(parts.len(), 2, "{:?}", shape(&parts));
+            assert_eq!(reassemble(&parts), looks_partial[34..]);
 
             // IPv6 too large: a Packet Too Big back to the sender, the
             // packet goes no further.
@@ -1087,8 +1157,7 @@ mod tests {
             let mut sum = pseudo6(&p[22..38], &p[38..54], 1240, 58);
             sum.extend_from_slice(&p[54..]);
             assert_eq!(checksum(&sum), 0, "ICMPv6 checksum");
-            // IPv6 that fits, also with a trailer, and UDP whose checksum
-            // the card computes: on.
+            // IPv6 that fits, also with a trailer: on.
             let small = frame6(1400, 17, None);
             send(&tx, &small);
             assert_eq!(receive6(&rx, false), vec![small]);
@@ -1096,11 +1165,19 @@ mod tests {
             send(&tx, &full);
             assert_eq!(receive6(&rx, false), vec![full]);
             assert!(receive6(&tx, true).is_empty(), "no Packet Too Big");
-            let partial = !checksum(&pseudo6(&SRC6, &DST6, 1460, 17));
-            let partial = frame6(1500, 17, Some(partial.to_be_bytes()));
-            send(&tx, &partial);
-            assert_eq!(receive6(&rx, false), vec![partial]);
-            assert!(receive6(&tx, true).is_empty());
+            // UDP that only looks as if its checksum were still to be
+            // computed: answered as any other.
+            let looks_partial = !checksum(&pseudo6(&SRC6, &DST6, 1460, 17));
+            let looks_partial = frame6(1500, 17, Some(looks_partial.to_be_bytes()));
+            send(&tx, &looks_partial);
+            assert!(receive6(&rx, false).is_empty());
+            let back = receive6(&tx, true);
+            assert_eq!(back.len(), 1, "one Packet Too Big");
+            assert_eq!(
+                back[0][62..],
+                looks_partial[14..14 + 1232],
+                "quoted as it was"
+            );
 
             // The smallest limit (a path of 576 through WireGuard): four
             // parts, each within it; a fragment split again.
