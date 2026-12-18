@@ -43,6 +43,7 @@ mod speedtest;
 mod stats;
 mod storm;
 mod sync_net;
+mod table;
 mod trunk_check;
 mod tuning;
 mod upnp;
@@ -207,6 +208,15 @@ fn compress_switch() {
         ),
         Ok(false) => {}
         Err(e) => tracing::warn!("{e}; the compression stays on"),
+    }
+    use wanderlan_core::sys::ctable;
+    match ctable::start(std::env::var(ctable::ENV).ok().as_deref()) {
+        Ok(true) => tracing::info!(
+            "The table of the compression: off ({}=0): this box sends and keeps no entries; the compression without it stays",
+            ctable::ENV
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("{e}; the table of the compression stays on"),
     }
 }
 
