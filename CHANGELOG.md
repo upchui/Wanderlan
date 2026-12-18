@@ -67,6 +67,31 @@ All notable changes to wanderlan are documented in this file.
   segment for 3 s now counts nothing in flight there; its next segment
   counts it again. The same for IPv4 and IPv6; 1.3.28 and older did the
   same.
+- One TCP connection through the lane relay on a busy mobile cell gets
+  most of the rate it gets without the cap: where the line takes longer
+  under any load (the cell's grants, the others' traffic: on a real cell a
+  ping beside a transfer took 45 ms more than on the idle line, 122
+  against 77 ms in the median), the cap took that for a queue of its own,
+  cut its window by a third, the round trip stayed, and an upload got 31
+  Mbit/s where it got 40 without the cap. Now, where the pings stay above
+  the aim though the window went down, the relay halves the window for a
+  second (a dip): where the pings take about as long then, the line takes
+  that long under load, and the cap aims at that and its queue, 75 ms over
+  the idle line at most; a dip a minute checks it, and it holds ten
+  minutes without one, so a cell that calms down gets its short ping
+  back. Where a dip takes the pings down to the idle line the queue was
+  the cap's own, and dips come ever less often. On an emulated busy cell
+  (40 Mbit/s up, 60 down, 42 ms and a wait of up to 70 more, 45 ms more
+  under load, a wait of 150 to 500 ms now and then) the later of three
+  transfers got 82 to 97 % of the rate without the cap where they got 46
+  to 61 %, the first in each direction learns it within about 10 s, and a
+  ping beside them took 60 to 120 ms more than on the idle line (without
+  the cap: 130 to 250 ms more; before: 45 to 70 ms more at half the
+  rate). On a quiet line no dip comes, and rate and ping stay as they
+  were.
+- `scripts/relay-cap.sh` emulates such a cell: `--loaded MS` (a way takes
+  that much longer while it carries more than 6 Mbit/s) and `--spike P`
+  (that part of the drift's waits 150 to 500 ms long).
 
 ## [1.3.28] - 2026-12-18
 
