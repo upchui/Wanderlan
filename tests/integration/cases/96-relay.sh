@@ -148,8 +148,10 @@ for s in natc1 site2; do
     x "$s" "for t in 1464270848 1464270849 1464270850 1464270851; do ip route show table \$t | grep -q '^unreachable 240.0.0.0/5' || exit 1; done"
 done
 # (The relay's tick after the lanes take flows routes them: within a second.)
-wait_for 30 "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1420" \
-  x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*src $n1 .*mtu 1420'"
+# (MTU 1440: the room of the path of 1500 through WireGuard, once measured;
+# 1420 before that.)
+wait_for 60 "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1440" \
+  x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*src $n1 .*mtu 1440 advmss 1514'"
 check "natc1: the join guard refuses site2's joins (natc1 is the lane client)" \
   x natc1 "nft list chain ip wanderlan relay-in | grep -q 'ip saddr $s2 tcp dport 51825-51827'"
 check "site2: no join guard (it is no lane client)" \
@@ -427,6 +429,127 @@ check "site2: the 16 MiB went to natc1 through its splits" \
   test "$(relay_count96 site2 ":5296 \\(VLAN 20\\) over $n1 ended: 16.0 MiB to the server")" -gt 0
 check "natc1: and the 16 MiB back to the device" \
   test "$(relay_count96 natc1 ":5297 \\(VLAN 20\\) for $s2 ended: 0 bytes to the server, 16.0 MiB to the device")" -gt 0
+
+begin "Lane relay: the legs fill the measured path, without TCP timestamps"
+
+# relay_subflows96 <box>: of the subflows of its legs, how many, how many
+# carry no TCP timestamps (their MSS is the path MTU less 40, the IPv4 and
+# TCP headers), how many carry them (less 52), and their path MTUs (each
+# once). (ss of newer iproute2 prints no "ts" for a connection that has
+# them: the MSS tells.)
+relay_subflows96() {
+  x "$1" "ss -tinH state established '( sport >= :51824 and sport <= :51827 ) or ( dport >= :51824 and dport <= :51827 )'" |
+    awk '/^[^ \t]/ { next }
+      { n++; mss = 0; pmtu = 0
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^mss:/) mss = substr($i, 5) + 0
+          if ($i ~ /^pmtu:/) pmtu = substr($i, 6) + 0
+        }
+        if (mss + 40 == pmtu) none++
+        if (mss + 52 == pmtu) ts++
+        m[pmtu] = 1 }
+      END { s = ""; for (v in m) s = s (s == "" ? "" : ",") v; printf "%d %d %d %s\n", n, none, ts, s }'
+}
+frags96() { # frags96 <box>: the IPv4 fragments its kernel made (FragCreates)
+  x "$1" "awk '/^Ip:/ { if (!c) { for (i = 1; i <= NF; i++) if (\$i == \"FragCreates\") c = i } else print \$c }' /proc/net/snmp"
+}
+dev96() { # dev96 <box> <address>: the interface it reaches the address by
+  x "$1" "ip -o route get $2" | grep -o 'dev [^ ]*' | cut -d' ' -f2
+}
+# relay_fit96 <path MTU> <leg MTU> <tag>: both boxes' legs carry no
+# timestamps; 16 MiB each way through the splits arrive byte-exact; on the
+# path the largest packet of the legs each way is the leg MTU and the
+# headers of WireGuard and UDP/IPv4 (60), most are that large, and no box
+# on the way made a fragment (the path loses them where <tag> says so).
+# (The subflows' own path MTU, as ss shows it, changes only when they next
+# send: their packets on the path tell it.)
+relay_fit96() {
+  local pmtu=$1 mtu=$2 tag=$3 s n none ts mtus before after dev sizes up down me
+  for s in natc1 site2; do
+    read -r n none ts mtus <<<"$(relay_subflows96 "$s")"
+    info "path $pmtu: $s: its legs' subflows: $n, $none without timestamps (MSS = path MTU - 40), $ts with them (- 52), path MTU $mtus"
+    check "path $pmtu: $s: its legs' $n subflows run without TCP timestamps" \
+      test "${n:-0}" -ge 8 -a "${none:-0}" = "${n:-0}" -a "${ts:-1}" = 0
+  done
+  x c-natc1 "head -c 16M /dev/urandom > /tmp/fit96.bin"
+  x c-site2 "head -c 16M /dev/urandom > /tmp/fitb96.bin"
+  up=$(x c-natc1 "sha256sum < /tmp/fit96.bin | cut -c1-64")
+  down=$(x c-site2 "sha256sum < /tmp/fitb96.bin | cut -c1-64")
+  before=$(($(frags96 natc1) + $(frags96 site2) + $(frags96 router) + $(frags96 nat)))
+  dev=$(dev96 natc1 10.100.2.10)
+  me=$(x natc1 "ip -o -4 addr show dev $dev | awk '{print \$4; exit}'")
+  me=${me%/*}
+  x natc1 "rm -f /tmp/fit96.txt; (timeout 300 tcpdump -nli $dev 'udp and host 10.100.2.10 and ip[2:2] > 1000' > /tmp/fit96.txt 2>/dev/null &); sleep 1"
+  x c-site2 "rm -f /tmp/fit96.out; (timeout 120 nc -l 5186 > /tmp/fit96.out) >/dev/null 2>&1 & sleep 1"
+  check "path $pmtu ($tag): VLAN 20: 16 MiB from natc1's client to site2's" \
+    x c-natc1 "timeout 120 nc -N 10.20.0.2 5186 < /tmp/fit96.bin"
+  wait_eq 30 "path $pmtu ($tag): VLAN 20: they arrived byte-exact (sha256)" "$up" \
+    x c-site2 "sha256sum < /tmp/fit96.out | cut -c1-64"
+  x c-site2 "(timeout 120 nc -l -N 5187 < /tmp/fitb96.bin) >/dev/null 2>&1 & sleep 1"
+  check "path $pmtu ($tag): VLAN 20: 16 MiB back from site2's client" \
+    x c-natc1 "rm -f /tmp/fitb96.out; timeout 120 nc 10.20.0.2 5187 < /dev/null > /tmp/fitb96.out"
+  check "path $pmtu ($tag): VLAN 20: they arrived byte-exact (sha256)" \
+    test "$(x c-natc1 "sha256sum < /tmp/fitb96.out | cut -c1-64")" = "$down"
+  check "path $pmtu ($tag): natc1's client's connections went through the relay" \
+    test "$(relay_count96 natc1 ":518[67] \\(VLAN 20\\) over $s2 ended: ")" -ge 2
+  after=$(($(frags96 natc1) + $(frags96 site2) + $(frags96 router) + $(frags96 nat)))
+  xq natc1 "pkill -x tcpdump; sleep 0.5"
+  info "path $pmtu: fragments made on the way meanwhile: $((after - before))"
+  # (A probe of a full frame without DF after a measurement makes two; a
+  # leg's packet too large for the path would make thousands here.)
+  check "path $pmtu ($tag): natc1, site2, the router and the NAT fragmented none of the legs' packets" \
+    test $((after - before)) -le 16
+  # Each way: the UDP payload most of the large packets had (the legs'
+  # full segments), how many, and how many were larger: only the probes of
+  # the path MTU (a full frame through WireGuard, two per measurement).
+  sizes=$(x natc1 "awk -v me=$me -v top=$((mtu + 32)) '{ l = 0; for (i = 1; i < NF; i++) if (\$i == \"length\") l = \$(i + 1) + 0
+      w = index(\$3, me \".\") == 1 ? \"out\" : \"in\"
+      c[w \" \" l]++; if (l > top) big[w]++ }
+    END { for (k in c) { split(k, a, \" \"); if (c[k] > n[a[1]]) { n[a[1]] = c[k]; m[a[1]] = a[2] } }
+      print m[\"out\"] + 0, n[\"out\"] + 0, big[\"out\"] + 0, m[\"in\"] + 0, n[\"in\"] + 0, big[\"in\"] + 0 }' /tmp/fit96.txt")
+  info "path $pmtu: the legs' packets on natc1's way out: UDP payload of most, how many, how many larger; on its way in: $sizes"
+  read -r -a sizes <<<"$sizes"
+  check "path $pmtu ($tag): natc1's legs send packets of $((mtu + 60)) bytes on the path (UDP payload $((mtu + 32))), none larger but the probes" \
+    test "${sizes[0]:-0}" = $((mtu + 32)) -a "${sizes[1]:-0}" -ge 1000 -a "${sizes[2]:-9}" -le 4
+  check "path $pmtu ($tag): site2's too" \
+    test "${sizes[3]:-0}" = $((mtu + 32)) -a "${sizes[4]:-0}" -ge 1000 -a "${sizes[5]:-9}" -le 4
+}
+relay_fit96 1500 1440 "fragments pass"
+
+# A path of 1492 (PPPoE) between site2 and the router, which loses every
+# fragment: the legs of both ends follow the measurement to 1432 (1.3.27
+# took 1420; WireGuard pads a segment of 1432 to no more than its route's
+# MTU, so 1492 on the path), the warm legs too (a leg's SYN announced 1514,
+# not its route's MTU less 40), and nothing is fragmented on the way.
+r2=$(x router "ip -o addr show | awk '/10[.]100[.]2[.]254/ {print \$2; exit}'")
+s2ul=$(dev96 site2 10.100.2.254)
+frag_drop96() { # frag_drop96 <box> add|delete: it drops every IPv4 fragment that comes in
+  if [ "$2" = add ]; then
+    x "$1" "nft add table ip frag96 && nft add chain ip frag96 pre '{ type filter hook prerouting priority -450; }' && nft add rule ip frag96 pre 'ip frag-off & 0x3fff != 0' counter drop"
+  else
+    x "$1" "nft delete table ip frag96"
+  fi
+}
+x router "ip link set dev $r2 mtu 1492"
+x site2 "ip link set dev $s2ul mtu 1492"
+for s in natc1 site2; do frag_drop96 "$s" add; done
+xq natc1 "wanderlan probe"
+xq site2 "wanderlan probe"
+wait_for 90 "path 1492: natc1's lane tables lead to site2 with MTU 1432" \
+  x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu 1432 '"
+wait_for 90 "path 1492: site2's to natc1 too" \
+  x site2 "ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu 1432 '"
+relay_fit96 1492 1432 "fragments lost"
+for s in natc1 site2; do
+  info "$s: fragments that came in and were dropped: $(x "$s" "nft list chain ip frag96 pre | grep -o 'packets [0-9]*'")"
+  frag_drop96 "$s" delete
+done
+x router "ip link set dev $r2 mtu 1500"
+x site2 "ip link set dev $s2ul mtu 1500"
+xq natc1 "wanderlan probe"
+xq site2 "wanderlan probe"
+wait_for 90 "path 1500 again: the lane tables lead with MTU 1440 again" \
+  eval "x natc1 \"ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu 1440 '\" && x site2 \"ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu 1440 '\""
 
 begin "Lane relay: a lane that goes down, its subflows ride another"
 

@@ -1468,7 +1468,32 @@ the relay's chains in the table `ip wanderlan` drop what of these ports
 comes in or would leave by another device: nothing of a leg leaves
 outside WireGuard. Their join guard resets the joins of the lane server
 (with `nft_reject_ipv4`; else it drops them), so every leg has exactly
-one subflow per lane. A leg sends with BBR where the kernel has it, else
+one subflow per lane. A leg's routes have the MTU that the path to the
+peer carries through WireGuard as the probes measured it (see [MTU and
+MSS](#mtu-and-mss)): the path less the outer IP and UDP headers and
+WireGuard's 32 bytes: 1440 on a path of 1500 over IPv4 (1420 over IPv6),
+1432 over PPPoE, 1554 where every frame fits, 1420 until the path is
+measured (1408 over IPv6; 1.3.27 and older: a multiple of 16, 1420 at
+most). WireGuard pads a packet to a multiple of 16 only up to the MTU of
+the route it took, so a segment of a leg stays within the path padded
+too; the tunnel's own traffic, routed at the device's MTU, keeps a
+multiple of 16 (up to 15 bytes less). Its SYNs announce an MSS of
+1514 (what the WireGuard device carries), so each end sends what its own
+route allows and a leg follows the measured path for its whole life. Each
+box takes the TCP timestamps out of the SYNs that come to its leg ports
+through WireGuard (`reset tcp option timestamp`, comment `wl relay ts` in
+the chain `relay-pre`) and answers without them, so the legs run without
+them, whichever version opened them: 12 bytes more payload in every
+segment. What they guard against, an old segment arriving after the
+sequence numbers wrapped, cannot get through WireGuard's replay window,
+and Linux takes the round trip from when it sent each segment. A box
+that sends a SYN cookie for every connection (`net.ipv4.tcp_syncookies`
+2) keeps them, as a cookie without them loses the window scale, and so
+does one whose nftables cannot write the rule (the log says so);
+`WANDERLAN_LANE_RELAY_TIMESTAMPS=1` keeps them. On a path of 1500 a
+segment of a leg so carries 1372 bytes of payload in 1500 on the path,
+where it carried 1340 in 1480 (see [Bytes per
+packet](performance.md#bytes-per-packet)). A leg sends with BBR where the kernel has it, else
 CUBIC (set on the MPTCP socket, which gives it to every subflow), from a
 send buffer of 4 MiB into a receive buffer of 32 MiB (on a real line one
 split carried about 72 % of ten direct connections with 2 MiB, about
@@ -1815,6 +1840,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer as many as its splits began within a second at most over the last 10 minutes, 2 to 8; 4 at the start) |
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
 | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10: latency first; `0`: no cap, the legs send from their buffers, throughput first), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
+| `WANDERLAN_LANE_RELAY_TIMESTAMPS` | `1`: the legs keep their TCP timestamps; unset or `0`: the box takes them out of the SYNs that come to its leg ports (not where `net.ipv4.tcp_syncookies` is 2) |
 
 ## Loops
 

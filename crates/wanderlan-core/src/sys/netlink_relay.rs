@@ -16,7 +16,7 @@ use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleMessage, Rule
 
 use super::netlink::Netlink;
 use super::{SysError, SysResult};
-use crate::relay::{RT_PROTOCOL, RelayRoute, RelayRule, RouteTarget, TABLE_BASE};
+use crate::relay::{LEG_ADVMSS, RT_PROTOCOL, RelayRoute, RelayRule, RouteTarget, TABLE_BASE};
 
 /// `EEXIST`, `ENOENT`, `ESRCH`.
 const EEXIST: i32 = 17;
@@ -234,7 +234,7 @@ impl Netlink {
                     .pref_source(*src);
                 metrics = Some(vec![
                     RouteMetric::Mtu(u32::from(*mtu)),
-                    RouteMetric::Advmss(u32::from(mtu.saturating_sub(40))),
+                    RouteMetric::Advmss(u32::from(LEG_ADVMSS)),
                 ]);
             }
         }
