@@ -13,9 +13,9 @@
 # bounding set, and root gets all back at exec.)
 # Runs in the image of the stage `pikernel` (see scripts/pi-kernels.sh), with
 # the test binary at /kernel-tests and a cache for the packages at /cache.
-# A BPF file system is mounted at /sys/fs/bpf (the TCX links of 6.6 on are
-# pinned there; the line `BPF attach on …` says which way the daemon takes
-# on each kernel).
+# A BPF file system is mounted at /sys/fs/bpf (the TCX links are pinned
+# there; the line `BPF attach on …` says which way the daemon takes on each
+# kernel).
 # PI_KERNEL_CMDLINE: more parameters for the kernel command line, those of
 # a module (<module>.<parameter>=…) also for insmod as modprobe does it
 # (e.g. ipv6.disable=1; the line IN-KERNEL says "no IPv6" then).
@@ -23,11 +23,13 @@
 # separated by spaces, e.g. netlink_wg::tests::in_kernel::).
 #
 # A kernel is <series>:<variant>:
-#   6.18:v8, 6.18:2712   Raspberry Pi OS 12+ (v8: Pi 3/4/400/Zero 2/CM4,
-#                        2712: Pi 5), the newest package of that series
-#   bullseye:<date>      a package raspberrypi-kernel of Raspberry Pi OS 11
-#                        (bullseye:20230405 is 6.1.21, bullseye:20221104 5.15)
-#   debian:<12|13>       the kernel of Debian (metapackage linux-image-arm64,
+#   6.18:v8, 6.18:2712   Raspberry Pi OS (v8: Pi 3/4/400/Zero 2/CM4, 2712:
+#                        Pi 5), the newest package of that series
+#   6.6.47:v8            exactly that release of it: the oldest 6.6 of
+#                        Raspberry Pi OS that wanderlan runs on (those before,
+#                        6.6.20 to 6.6.31, are built without the VLAN
+#                        filtering of the bridge)
+#   debian:13            the kernel of Debian (metapackage linux-image-arm64,
 #                        newest of the release, -updates and -security)
 #   ubuntu:<24.04|26.04> the kernel of Ubuntu from <release>-updates
 #                        (metapackage linux-image-generic: linux-image-unsigned,
@@ -35,8 +37,7 @@
 #                        26.04 is an EFI zboot image)
 set -euo pipefail
 
-NEW_POOL=https://archive.raspberrypi.com/debian/pool/main/l/linux
-OLD_POOL=https://archive.raspberrypi.org/debian/pool/main/r/raspberrypi-firmware
+PI_POOL=https://archive.raspberrypi.com/debian/pool/main/l/linux
 DEBIAN=https://deb.debian.org/debian
 DEBIAN_SECURITY=https://deb.debian.org/debian-security
 UBUNTU=https://ports.ubuntu.com/ubuntu-ports
@@ -62,10 +63,13 @@ fetch() {
   fi
 }
 
-# The newest package of a series and variant in the pool of Raspberry Pi OS 12+.
+# The newest package of a series (6.6) or release (6.6.47) and variant in the
+# pool of Raspberry Pi OS.
 newest() {
-  curl -fsSL "$NEW_POOL/" |
-    grep -oE "linux-image-$1\.[0-9]+(-[0-9]+)?\+rpt-rpi-$2_[^\"]*_arm64\.deb" |
+  local release="$1"
+  [[ $release == *.*.* ]] || release="$release\.[0-9]+"
+  curl -fsSL "$PI_POOL/" |
+    grep -oE "linux-image-$release(-[0-9]+)?\+rpt-rpi-$2_[^\"]*_arm64\.deb" |
     sort -uV | tail -n 1
 }
 
@@ -103,9 +107,8 @@ kernel_of() {
 debs() {
   local series="$1" variant="$2" dir="$3" deb suite kernel u
   case "$series" in
-    bullseye) echo "$OLD_POOL/raspberrypi-kernel_1.${variant}-1_arm64.deb" ;;
     debian)
-      case "$variant" in 12) suite=bookworm ;; 13) suite=trixie ;; *) suite=$variant ;; esac
+      case "$variant" in 13) suite=trixie ;; *) suite=$variant ;; esac
       index "$dir/index" "$DEBIAN" "$suite" "$suite-updates" || return 1
       index "$dir/index" "$DEBIAN_SECURITY" "$suite-security" || return 1
       kernel=$(kernel_of "$dir/index" linux-image-arm64)
@@ -128,7 +131,7 @@ debs() {
     *)
       deb=$(newest "$series" "$variant")
       [ -n "$deb" ] || { echo "no kernel $series for rpi-$variant in the pool" >&2; return 1; }
-      echo "$NEW_POOL/$deb"
+      echo "$PI_POOL/$deb"
       ;;
   esac
 }
@@ -178,15 +181,15 @@ unpack() {
     mkdir -p "$dir/root/lib/modules"
     cp -a "$dir/root/usr/lib/modules/." "$dir/root/lib/modules/"
   fi
-  kernel=$(find "$dir/root/boot" -maxdepth 1 \( -name 'vmlinuz-*' -o -name kernel8.img \) | head -n 1)
+  kernel=$(find "$dir/root/boot" -maxdepth 1 -name 'vmlinuz-*' | head -n 1)
   [ -n "$kernel" ] || { echo "no arm64 kernel in the packages" >&2; return 1; }
   image "$kernel" "$dir/kernel"
 }
 
-# The module directory of the arm64 kernel (a package of bullseye has several).
+# The module directory of the kernel.
 moddir() {
   find "$1/root/lib/modules" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
-    grep -E '(-v8\+|rpi-v8|rpi-2712|-arm64|-generic)$' | head -n 1
+    grep -E '(rpi-v8|rpi-2712|-arm64|-generic)$' | head -n 1
 }
 
 # unpacked <file> <to>: a module, decompressed.
@@ -236,7 +239,7 @@ initramfs() {
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
-# (For the pins of the TCX links; older kernels refuse TCX anyway.)
+# (For the pins of the TCX links.)
 mount -t bpf bpf /sys/fs/bpf 2>/dev/null || echo "no BPF file system"
 # lo up, as on any running box (a test of the relay's routes has it stand
 # in for a lane device, and a route through a device that is down is
@@ -283,8 +286,7 @@ boot() {
 
 KERNELS=("$@")
 [ ${#KERNELS[@]} -gt 0 ] ||
-  KERNELS=(6.18:v8 6.18:2712 6.12:v8 6.6:v8 bullseye:20230405 bullseye:20221104
-    debian:12 debian:13 ubuntu:24.04)
+  KERNELS=(6.18:v8 6.18:2712 6.12:v8 6.6:v8 debian:13 ubuntu:24.04)
 failed=()
 for k in "${KERNELS[@]}"; do
   echo "== kernel $k" >&2

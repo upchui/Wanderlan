@@ -65,9 +65,9 @@ tunnels) run in two ways:
 
 * `scripts/kernel-tests.sh`: on the kernel of this machine, as root in a
   container (NET_ADMIN, BPF).
-* `scripts/pi-kernels.sh`: on the kernels of Raspberry Pi OS (5.15 to 6.18,
-  Pi 3/4 and Pi 5), Debian 12 and 13 and Ubuntu 24.04 (arm64). Each package
+* `scripts/pi-kernels.sh`: on the kernels of Raspberry Pi OS (6.6, 6.12 and
+  6.18, Pi 3/4 and Pi 5), Debian 13 and Ubuntu 24.04 (arm64). Each package
   is fetched once (Docker volume `wanderlan-pi-kernels`) and booted in QEMU
   with the test binary in an initramfs (`tests/pi/boot-kernels`), so every
   program meets the verifier and JIT of that kernel. Arguments pick kernels,
-  e.g. `scripts/pi-kernels.sh 6.18:2712 bullseye:20221104 debian:12`.
+  e.g. `scripts/pi-kernels.sh 6.18:2712 6.6.47:v8 debian:13`.
