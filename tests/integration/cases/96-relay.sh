@@ -151,7 +151,7 @@ comp_udp96() {
   comp_capture96
   x c-site2 "(timeout 30 iperf3 -s -1 -p 5286 >/dev/null 2>&1 &); sleep 1"
   ok=$(x c-natc1 "timeout 30 iperf3 -u -c 10.20.0.2 -p 5286 -t 3 -b 5M -l $1 -J" |
-    jq '(.end.sum.lost_percent // 100) < 1')
+    jq "$UDP_ARRIVED")
   echo "$ok $(comp_seen96)"
 }
 # udp_sizes96 <tag>: UDP of a socket of the devices (their veth leaves the
@@ -168,7 +168,7 @@ udp_sizes96() {
       [ -n "$dir" ] && from="site2's client to natc1's"
       x c-site2 "(timeout 30 iperf3 -s -1 -p 5287 >/dev/null 2>&1 &); sleep 1"
       ok=$(x c-natc1 "timeout 30 iperf3 -u -c 10.20.0.2 -p 5287 -t 2 -b 2M -l $size $dir -J" |
-        jq '(.end.sum.lost_percent // 100) < 1')
+        jq "$UDP_ARRIVED")
       check "$1: VLAN 20: UDP in datagrams of $size bytes from $from, less than 1 % lost" test "$ok" = true
     done
   done

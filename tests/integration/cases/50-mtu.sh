@@ -136,7 +136,7 @@ udp50() {
   [ "$1" = site2 ] && server=c-site1
   x "$server" "(timeout 30 iperf3 -s -1 -p 5250 >/dev/null 2>&1 &); sleep 1"
   x "c-$1" "timeout 30 iperf3 -u -c $2 -p 5250 -t 2 -b 2M -l $3 ${4:-} -J" |
-    jq '(.end.sum.lost_percent // 100) < 1'
+    jq "$UDP_ARRIVED"
 }
 # (1418 bytes of UDP make a packet of 1446, the limit; 1472 a full frame;
 # 4000 bytes leave the sender in fragments, whose checksum it computed.)
