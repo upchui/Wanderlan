@@ -216,19 +216,19 @@ fn an_entry_is_used_only_after_its_exact_confirmation() {
         states(&s.message(&msg(9, 4, &right, &[]))),
         vec![(h, ST_CONFIRMED)]
     );
-    // The peer started again: all define again, its epoch counts no more.
-    assert_eq!(states(&s.reset()), vec![(h, ST_DEFINING)]);
-    assert!(states(&s.message(&msg(9, 5, &right, &[]))).is_empty());
+    // The peer started again: all define again; the first message of its
+    // new run (another epoch) confirms, the run before counts no more.
+    assert_eq!(states(&s.demote()), vec![(h, ST_DEFINING)]);
     assert_eq!(
         states(&s.message(&msg(10, 1, &right, &[]))),
         vec![(h, ST_CONFIRMED)]
     );
+    assert!(states(&s.message(&msg(9, 5, &[], &[0]))).is_empty());
 }
 
 /// A peer that says for a while that it does not decode the table (one
 /// answer is enough) keeps its table and its epoch: the entries define
-/// again, and its next messages of that epoch confirm them; only a new
-/// run of the peer retires the epoch.
+/// again, and its next messages of that epoch confirm them.
 #[test]
 fn a_pause_of_the_peer_keeps_its_epoch() {
     let now = Instant::now();
@@ -252,9 +252,39 @@ fn a_pause_of_the_peer_keeps_its_epoch() {
         vec![(h, ST_CONFIRMED)],
         "the next message of its epoch confirms"
     );
-    // A new run of it: its epoch counts no more.
-    assert_eq!(states(&s.reset()), vec![(h, ST_DEFINING)]);
-    assert!(states(&s.message(&msg(7, 3, &right, &[]))).is_empty());
+}
+
+/// A new run of the peer that this box sees only after the run's first
+/// message (its answer came late): the entries define again, and the next
+/// messages of that run's epoch confirm them; a late message of the run
+/// before, once the new epoch counted, changes nothing.
+#[test]
+fn a_new_run_seen_after_its_first_message_keeps_its_epoch() {
+    let now = Instant::now();
+    let mut s = Sender::new(4, None);
+    s.active = true;
+    s.want(conv(1), WANT_MIN, now);
+    let h = handle(4, 0);
+    let right = [(0, false, conv(1))];
+    assert_eq!(
+        states(&s.message(&msg(7, 1, &right, &[]))),
+        vec![(h, ST_CONFIRMED)]
+    );
+    // The new run's first message, then this box sees the new run.
+    assert_eq!(
+        states(&s.message(&msg(8, 1, &right, &[]))),
+        vec![(h, ST_DEFINING), (h, ST_CONFIRMED)]
+    );
+    assert_eq!(states(&s.demote()), vec![(h, ST_DEFINING)]);
+    assert_eq!(
+        states(&s.message(&msg(8, 2, &right, &[]))),
+        vec![(h, ST_CONFIRMED)],
+        "its epoch still counts"
+    );
+    assert!(
+        states(&s.message(&msg(7, 9, &[], &[0]))).is_empty(),
+        "the run before"
+    );
 }
 
 /// An index freed waits [`HOLD`] and comes back with the other generation;

@@ -126,7 +126,7 @@ async fn run(
                     }
                     Cmd::Restarted(peer) => {
                         if let Some(state) = peers.get_mut(&peer) {
-                            ops.extend(state.sender.reset());
+                            ops.extend(state.sender.demote());
                         }
                     }
                 }

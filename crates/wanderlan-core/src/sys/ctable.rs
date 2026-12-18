@@ -861,25 +861,18 @@ impl Sender {
         ops
     }
 
-    /// This box stops sending short packets to the peer (it says it no
-    /// longer decodes the table, or the compression went off): every entry
-    /// defines again, with its index and generation. The receiver's table
-    /// may well be the same when it decodes again, so its epoch still
-    /// counts: its next messages confirm what it holds (else a peer that
-    /// said so for one answer would never confirm anything again).
+    /// The receiver's table may be gone or other: the peer's daemon
+    /// started again, or this box stops sending short packets to it (it
+    /// says it no longer decodes the table, or the compression went off).
+    /// Every entry defines again, with its index and generation. The epoch
+    /// it knows is not retired here: the new run may have sent its first
+    /// message before this box saw the run (its epoch would never count
+    /// then), and where the table is the one before, its next messages
+    /// confirm what it holds. A message of a new epoch retires the one
+    /// before (see [`Self::message`]); one of the run before that comes
+    /// late can at most confirm an entry the receiver no longer holds,
+    /// whose short packets it drops and reports, so it defines again.
     pub fn demote(&mut self) -> Vec<Op> {
-        self.demote_all()
-    }
-
-    /// The receiver's table is gone (the peer's daemon started again):
-    /// every entry defines again, with its index and generation; the epoch
-    /// of the table before counts no more (a message of the run before
-    /// that comes late confirms nothing).
-    pub fn reset(&mut self) -> Vec<Op> {
-        if let Some((epoch, _)) = self.epoch.take() {
-            self.old_epochs.push_front(epoch);
-            self.old_epochs.truncate(OLD_EPOCHS);
-        }
         self.demote_all()
     }
 
