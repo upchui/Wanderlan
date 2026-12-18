@@ -281,6 +281,8 @@ pub struct Settings {
     /// `queue_ms` is what the environment set ([`relay::QUEUE_ENV`]), not
     /// the default.
     pub queue_env: bool,
+    /// The legs keep their TCP timestamps ([`relay::TIMESTAMPS_ENV`]).
+    pub timestamps: bool,
 }
 
 impl Settings {
@@ -301,12 +303,15 @@ impl Settings {
         let queue = var(relay::QUEUE_ENV);
         let queue_ms =
             relay::queue_ms(queue.as_deref()).map_err(|e| format!("{}: {e}", relay::QUEUE_ENV))?;
+        let timestamps = relay::timestamps(var(relay::TIMESTAMPS_ENV).as_deref())
+            .map_err(|e| format!("{}: {e}", relay::TIMESTAMPS_ENV))?;
         Ok(Self {
             nodelay,
             pipe,
             pool,
             queue_ms,
             queue_env: queue.is_some_and(|q| !q.trim().is_empty()),
+            timestamps,
         })
     }
 }
@@ -895,7 +900,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             inputs: Mutex::default(),
             legs,
             splitter: Some(splitter),
-            setup: tokio::sync::Mutex::default(),
+            setup: tokio::sync::Mutex::new(setup::Setup::new(settings.timestamps)),
             stopped: AtomicBool::new(false),
             intercept: tokio::sync::Mutex::new(Some(intercept)),
             hooks: AtomicU64::new(0),

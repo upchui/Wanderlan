@@ -60,6 +60,22 @@ All notable changes to wanderlan are documented in this file.
   whose path really drops MPTCP then waits about 3 s for each connection,
   which goes on as plain TCP. Each box needs the update for the
   connections it dials itself.
+- TCP through the lane relay carries about 1 % more over the same line:
+  every packet between the two boxes carries 1372 bytes of the transfer in
+  1500 on a path of 1500, where it carried 1340 in 1480. The relay's
+  connections fill the path as measured (they kept 20 bytes free on every
+  path of 1500 and more over IPv4, and 8 to 12 over PPPoE, DS-Lite or IPv6
+  outside) and run without TCP timestamps (12 bytes in every packet),
+  which WireGuard makes needless. A connection opened before the path was
+  measured, after a start, no longer keeps the smaller packets for its
+  whole life. Each box takes the timestamps out of the connections that
+  come to it, so a peer of 1.3.27 gets part of it, both boxes on 1.3.28
+  all of it. A box that answers every connection with a SYN cookie
+  (`net.ipv4.tcp_syncookies` 2) keeps them;
+  `WANDERLAN_LANE_RELAY_TIMESTAMPS=1` keeps them on any box.
+- Performance in the documentation lists the bytes of every kind of packet
+  through a tunnel (TCP through the relay, TCP and UDP through VXLAN,
+  split frames, ACKs, what the boxes send themselves).
 
 ## [1.3.27] - 2026-12-17
 

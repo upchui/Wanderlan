@@ -30,6 +30,8 @@ use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::mtu;
+
 /// The switch of the relay: unset, empty or `1` on (a tunnel is split only
 /// where both boxes run it), `0` off (a switch for a diagnosis).
 pub const ENV: &str = "WANDERLAN_LANE_RELAY";
@@ -58,6 +60,10 @@ pub const PORTS_ENV: &str = "WANDERLAN_LANE_RELAY_PORTS";
 /// a tunnel's `relay_queue` in `local.toml`
 /// ([`crate::config::RelayQueue`]) wins over it.
 pub const QUEUE_ENV: &str = "WANDERLAN_LANE_RELAY_QUEUE_MS";
+/// `1`: the legs keep their TCP timestamps; unset, empty or `0`: a box
+/// takes them out of the SYNs that come to its leg ports
+/// ([`timestamps`], [`strips_timestamps`], [`nft_script`]).
+pub const TIMESTAMPS_ENV: &str = "WANDERLAN_LANE_RELAY_TIMESTAMPS";
 
 /// The TCP ports of the leg on a box's inner address, by lane: the
 /// daemon's listener (lane 0), the path manager's endpoints (lanes 1 to
@@ -88,10 +94,25 @@ pub fn in_inner_net(addr: Ipv4Addr) -> bool {
     let (net, len) = INNER_NET;
     u32::from(addr) >> (32 - len) == u32::from(net) >> (32 - len)
 }
-/// The MTU of a leg's route at most (its MSS 40 less): a subflow's packet
-/// fragments never, padded by WireGuard included, on a path of 1484 bytes
-/// or more.
-pub const MTU_CAP: u16 = 1420;
+/// The MTU of a leg's route while the path to the peer is not measured,
+/// over IPv4: a subflow's packet fragments never on a path of 1480 bytes
+/// or more (1420 + 32 + 28). Once the path is measured, [`leg_mtu`] takes
+/// what it carries.
+pub const MTU_UNMEASURED: u16 = 1420;
+/// [`MTU_UNMEASURED`] over IPv6: a path of 1488 or more (1408 + 32 + 48),
+/// as one of PPPoE.
+pub const MTU_UNMEASURED_V6: u16 = 1408;
+/// The MTU of a leg's route at least.
+pub const MTU_MIN: u16 = 576;
+/// The MSS a leg's SYN announces (the `advmss` of its routes): the most a
+/// packet of the WireGuard device carries, 1514. What each end sends is
+/// bound by its own route's MTU ([`leg_mtu`]), so a leg follows the path
+/// as measured for its whole life: one opened before the first
+/// measurement (at [`MTU_UNMEASURED`]) grows to the path's room once the
+/// route has it, where an MSS of the route's MTU less 40 in its SYN held it
+/// there. A peer of 1.3.27 or older announces its route's (1380 there):
+/// what this box sends to it stays below that.
+pub const LEG_ADVMSS: u16 = mtu::WIREGUARD_MTU - 40;
 /// The path manager's limits while the relay runs: subflows per MPTCP
 /// connection (the three joins of the lane client, and the transient of
 /// the lane server's three, which the join guard resets).
@@ -247,6 +268,35 @@ pub fn switch(value: Option<&str>) -> Result<bool, String> {
         Some("0") => Ok(false),
         Some(v) => Err(format!("{ENV}={v} is neither 1 nor 0")),
     }
+}
+
+/// Whether the legs keep their TCP timestamps ([`TIMESTAMPS_ENV`]; unset:
+/// no).
+pub fn timestamps(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(v) => Err(format!("{TIMESTAMPS_ENV}={v} is neither 1 nor 0")),
+    }
+}
+
+/// Whether a box takes the TCP timestamps out of the SYNs that come to its
+/// leg ports, so that the legs run without them: 12 bytes more payload in
+/// every segment (1360 → 1372 of 1440 on a path of 1500), where nothing
+/// needs them. What they protect against, an old segment of the
+/// connection arriving after its sequence numbers wrapped (PAWS), cannot
+/// come through WireGuard, whose replay window drops a packet that old,
+/// and Linux measures the round trip from when it sent each segment
+/// (RACK, BBR and the retransmission timer go without them; the legs'
+/// receive buffers are fixed, so no autotuning needs them either). Not
+/// where `keep` ([`timestamps`]), and not where the box sends SYN cookies
+/// for every connection (`net.ipv4.tcp_syncookies` = 2, `syncookies`):
+/// a cookie without timestamps cannot carry the window scale, and such a
+/// leg would get a window of 64 KiB. (With the default 1 the kernel sends
+/// cookies only while its queue of handshakes is full, which the relay's
+/// listener, accepting at once, never lets it be.)
+pub fn strips_timestamps(keep: bool, syncookies: Option<&str>) -> bool {
+    !keep && syncookies.map(str::trim) != Some("2")
 }
 
 /// Which relay sockets send at once ([`NODELAY_ENV`]).
@@ -1074,14 +1124,27 @@ pub fn routes(
     out
 }
 
-/// The MTU of a leg's routes over a path of `pmtu` bytes (unknown: 1500;
-/// `v6`: an underlay of IPv6): what WireGuard can carry without a
-/// fragment, padding included (a multiple of 16 below the path less its
-/// headers), at most [`MTU_CAP`].
+/// The MTU of a leg's routes over a path of `pmtu` bytes as the probes
+/// measured it (`v6`: an underlay of IPv6): what WireGuard can carry
+/// without a fragment, padding included: the path less the outer IP and
+/// UDP headers and WireGuard's 32 bytes, at most the MTU of the WireGuard
+/// devices: 1440 on a path of 1500 over IPv4 (1420 over IPv6), 1432 over
+/// PPPoE (1492), 1554 where every frame fits (1614, 1634 over IPv6).
+/// WireGuard pads a packet to a multiple of 16 only up to the MTU of the
+/// route it took (`dst_mtu`, drivers/net/wireguard/device.c), so a segment
+/// of a leg, never larger than its route's MTU, stays within it padded
+/// too; the tunnel's own traffic, whose route is the device's MTU, keeps
+/// a multiple of 16 ([`mtu::Encap::inner_limit`]: up to 15 bytes less).
+/// Not measured yet (`None`): [`MTU_UNMEASURED`], [`MTU_UNMEASURED_V6`].
 pub fn leg_mtu(pmtu: Option<u16>, v6: bool) -> u16 {
-    let headers = if v6 { 80 } else { 60 };
-    let room = pmtu.unwrap_or(1500).saturating_sub(headers);
-    (room / 16 * 16).clamp(576, MTU_CAP)
+    let family = if v6 { mtu::Family::V6 } else { mtu::Family::V4 };
+    match pmtu {
+        Some(pmtu) => pmtu
+            .saturating_sub(family.ip_udp() + mtu::WIREGUARD)
+            .clamp(MTU_MIN, mtu::WIREGUARD_MTU),
+        None if v6 => MTU_UNMEASURED_V6,
+        None => MTU_UNMEASURED,
+    }
 }
 
 // --- nftables -----------------------------------------------------------------
@@ -1103,8 +1166,19 @@ pub const NFT_COMMENT: &str = "wl relay";
 ///   (`clients_of`: their inner addresses) to a lane port of `own` is reset
 ///   (`reject`; else dropped), so that only the lane client's joins
 ///   survive on every leg, one subflow per lane. Without such peers its
-///   chain goes.
-pub fn nft_script(own: Ipv4Addr, clients_of: &BTreeSet<Ipv4Addr>, reject: bool) -> String {
+///   chain goes;
+/// - where `strip` ([`strips_timestamps`]), the TCP timestamps of a SYN
+///   that comes to the leg's ports of `own` through WireGuard are made
+///   NOPs (`reset tcp option timestamp`; every kernel the relay runs on
+///   has it, an nftables too old to write it fails the script, and the
+///   caller tries again without): this box answers without them, and the
+///   subflow, whichever version opened it, runs without them.
+pub fn nft_script(
+    own: Ipv4Addr,
+    clients_of: &BTreeSet<Ipv4Addr>,
+    reject: bool,
+    strip: bool,
+) -> String {
     let t = "ip wanderlan";
     let [pre, out, input] = NFT_CHAINS;
     let ports = format!("{PORT_FIRST}-{PORT_LAST}");
@@ -1137,6 +1211,12 @@ pub fn nft_script(own: Ipv4Addr, clients_of: &BTreeSet<Ipv4Addr>, reject: bool) 
         s,
         "add rule {t} {pre} ip daddr {own} tcp dport {ports} iifname != \"wlg*\" drop comment \"{NFT_COMMENT} in\""
     );
+    if strip {
+        let _ = writeln!(
+            s,
+            "add rule {t} {pre} ip daddr {own} tcp dport {ports} tcp flags & (syn | ack) == syn reset tcp option timestamp comment \"{NFT_COMMENT} ts\""
+        );
+    }
     // (Every packet the box sends passes this chain, those of WireGuard
     // too: what is no TCP leaves it at its first rule.)
     let _ = writeln!(
@@ -1190,6 +1270,19 @@ pub fn nft_delete_script(present: &BTreeSet<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_legs_lose_their_timestamps_unless_kept_or_every_syn_gets_a_cookie() {
+        assert_eq!(timestamps(None), Ok(false));
+        assert_eq!(timestamps(Some(" 0 ")), Ok(false));
+        assert_eq!(timestamps(Some("1")), Ok(true));
+        assert!(timestamps(Some("yes")).is_err());
+        assert!(strips_timestamps(false, Some("1\n")));
+        assert!(strips_timestamps(false, Some("0")));
+        assert!(strips_timestamps(false, None));
+        assert!(!strips_timestamps(false, Some("2\n")));
+        assert!(!strips_timestamps(true, Some("1")));
+    }
 
     #[test]
     fn the_relay_is_on_unless_its_switch_is_0() {
@@ -1562,22 +1655,55 @@ mod tests {
     }
 
     #[test]
-    fn the_mtu_of_a_leg_never_fragments_its_lane() {
+    fn the_mtu_of_a_leg_fills_its_path_and_never_fragments_its_lane() {
+        // Not measured yet: as before (a path of 1480 over IPv4, 1488 over
+        // IPv6).
         assert_eq!(leg_mtu(None, false), 1420);
-        assert_eq!(leg_mtu(Some(1500), false), 1420);
-        // PPPoE: 1432 → 1424 → the cap.
-        assert_eq!(leg_mtu(Some(1492), false), 1420);
-        // An underlay of IPv6: 1420 padded would be 1424 + 80 > 1500.
-        assert_eq!(leg_mtu(Some(1500), true), 1408);
-        assert_eq!(leg_mtu(Some(1400), false), 1328);
-        assert_eq!(leg_mtu(Some(9000), false), 1420);
-        assert_eq!(leg_mtu(Some(100), false), 576);
-        for pmtu in 700..1600u16 {
+        assert_eq!(leg_mtu(None, true), 1408);
+        // A path of 1500 over IPv4: 1440 + 32 + 8 + 20 = 1500, no padding
+        // (1420 left 20 bytes of the path unused).
+        assert_eq!(leg_mtu(Some(1500), false), 1440);
+        // PPPoE: 1424 → 1432, 1492 on the wire (padded to its route's MTU).
+        assert_eq!(leg_mtu(Some(1492), false), 1432);
+        // DS-Lite (1460): 1392 → 1400.
+        assert_eq!(leg_mtu(Some(1460), false), 1400);
+        // An underlay of IPv6: 1408 → 1420 + 80 = 1500.
+        assert_eq!(leg_mtu(Some(1500), true), 1420);
+        assert_eq!(leg_mtu(Some(1400), false), 1340);
+        // Every frame fits (the probes go no higher): the device's MTU.
+        assert_eq!(leg_mtu(Some(1614), false), mtu::WIREGUARD_MTU);
+        assert_eq!(leg_mtu(Some(1634), true), mtu::WIREGUARD_MTU);
+        assert_eq!(leg_mtu(Some(9000), false), mtu::WIREGUARD_MTU);
+        assert_eq!(leg_mtu(Some(100), false), MTU_MIN);
+        // WireGuard's padding: to a multiple of 16, at most the route's MTU.
+        let padded = |len: u16, route: u16| len.next_multiple_of(16).min(route);
+        for pmtu in 700..=1700u16 {
             for v6 in [false, true] {
                 let m = leg_mtu(Some(pmtu), v6);
-                let padded = m.div_ceil(16) * 16;
                 let headers = if v6 { 80 } else { 60 };
-                assert!(padded + headers <= pmtu, "{pmtu} {v6}: {m}");
+                // Every segment up to the route's MTU, padded, fits.
+                for len in m - 40..=m {
+                    assert!(padded(len, m) + headers <= pmtu, "{pmtu} {v6}: {m} {len}");
+                }
+                assert!(m <= mtu::WIREGUARD_MTU, "{pmtu} {v6}: {m}");
+                // Fills the path: a byte more would not fit (or exceed the
+                // device).
+                assert!(
+                    m + 1 + headers > pmtu || m == mtu::WIREGUARD_MTU,
+                    "{pmtu} {v6}: {m}"
+                );
+                // The room the tunnel's own traffic gets (its MSS clamp and
+                // split, rounded down to 16 for a route of the device's
+                // MTU): up to 15 bytes less.
+                let family = if v6 { mtu::Family::V6 } else { mtu::Family::V4 };
+                let encap = mtu::Encap {
+                    family,
+                    wireguard: true,
+                };
+                if let Some(limit) = encap.inner_limit(pmtu) {
+                    let vxlan = limit + mtu::Family::V4.encap();
+                    assert!(vxlan <= m && m - vxlan < 16, "{pmtu} {v6}: {m} {vxlan}");
+                }
             }
         }
     }
@@ -1586,7 +1712,7 @@ mod tests {
     fn the_guards_drop_the_leg_outside_wireguard_and_reset_the_servers_joins() {
         let own = Ipv4Addr::new(241, 1, 2, 3);
         let none = BTreeSet::new();
-        let s = nft_script(own, &none, true);
+        let s = nft_script(own, &none, true, false);
         assert!(s.contains("add chain ip wanderlan relay-pre { type filter hook prerouting priority -300; policy accept; }"));
         assert!(s.contains("add rule ip wanderlan relay-pre ip daddr 241.1.2.3 tcp dport 51824-51827 iifname != \"wlg*\" drop comment \"wl relay in\""));
         let out: Vec<&str> = s
@@ -1613,11 +1739,25 @@ mod tests {
         );
         let servers: BTreeSet<Ipv4Addr> =
             [Ipv4Addr::new(242, 0, 0, 1), Ipv4Addr::new(243, 0, 0, 2)].into();
-        let s = nft_script(own, &servers, true);
+        let s = nft_script(own, &servers, true, false);
         assert!(!s.contains("delete chain"));
         assert!(s.contains("add rule ip wanderlan relay-in ip daddr 241.1.2.3 ip saddr { 242.0.0.1, 243.0.0.2 } tcp dport 51825-51827 tcp flags & (syn | ack) == syn reject with tcp reset comment \"wl relay join\""));
-        let s = nft_script(own, &servers, false);
+        let s = nft_script(own, &servers, false, false);
         assert!(s.contains("== syn drop comment"));
+        assert!(!s.contains("timestamp"));
+        // Taking the timestamps out: SYNs to the leg's ports only, after
+        // the guard (what is left came through WireGuard).
+        let s = nft_script(own, &servers, true, true);
+        let pre: Vec<&str> = s
+            .lines()
+            .filter(|l| l.starts_with("add rule ip wanderlan relay-pre"))
+            .collect();
+        assert_eq!(pre.len(), 2);
+        assert!(pre[0].ends_with("drop comment \"wl relay in\""));
+        assert_eq!(
+            pre[1],
+            "add rule ip wanderlan relay-pre ip daddr 241.1.2.3 tcp dport 51824-51827 tcp flags & (syn | ack) == syn reset tcp option timestamp comment \"wl relay ts\""
+        );
         let present: BTreeSet<String> = ["relay-pre".to_string(), "relay-in".to_string()].into();
         assert_eq!(
             nft_delete_script(&present),

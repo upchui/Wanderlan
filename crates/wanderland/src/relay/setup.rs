@@ -125,10 +125,14 @@ pub struct Setup {
     /// at the next tick).
     applied: Option<Want>,
     checked: Option<Instant>,
-    /// The guards as put (address, peers, rejecting).
-    nft: Option<(Ipv4Addr, BTreeSet<Ipv4Addr>, bool)>,
+    /// The guards as put (address, peers, rejecting, taking the TCP
+    /// timestamps out of the legs' SYNs).
+    nft: Option<(Ipv4Addr, BTreeSet<Ipv4Addr>, bool, bool)>,
     /// The kernel cannot reject (`nft_reject`): the join guard drops.
     drop_joins: bool,
+    /// The legs keep their TCP timestamps: the environment says so
+    /// ([`relay::TIMESTAMPS_ENV`]), or nftables could not take them out.
+    keep_timestamps: bool,
     /// Failures by what failed, as logged (once until they change).
     told: BTreeMap<&'static str, String>,
     /// That the sockets in TIME_WAIT at the lane ports could not be
@@ -145,6 +149,15 @@ pub struct Setup {
 }
 
 impl Setup {
+    /// A setup whose legs keep their TCP timestamps where `timestamps`
+    /// ([`relay::TIMESTAMPS_ENV`]).
+    pub fn new(timestamps: bool) -> Self {
+        Self {
+            keep_timestamps: timestamps,
+            ..Self::default()
+        }
+    }
+
     /// The kernel as `input` wants it (`None`: nothing of the relay but
     /// the limits).
     pub async fn apply(&mut self, net: &Netlink, path: &Path, input: Option<&NetInput>) {
@@ -393,29 +406,57 @@ impl Setup {
             chains.len() == 3
         };
         let reject = !self.drop_joins;
-        if complete && self.nft.as_ref() == Some(&(own, clients.clone(), reject)) {
+        // (Read anew at every comparison: a box that starts sending a
+        // cookie for every SYN gets the timestamps back on its new legs.)
+        let syncookies = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_syncookies").ok();
+        let strip = relay::strips_timestamps(self.keep_timestamps, syncookies.as_deref());
+        if complete && self.nft.as_ref() == Some(&(own, clients.clone(), reject, strip)) {
             return Ok(());
         }
         let what = "put the guards of the lane relay";
-        let mut result = nft_ip::apply_relay(what, &relay::nft_script(own, clients, reject)).await;
-        if result.is_err() && reject && !clients.is_empty() {
-            // (No nft_reject: the joins are dropped, which leaves them
-            // pending at the other end for a while.)
-            warn!(
-                "Lane relay: the join guard cannot reject ({}); it drops",
-                result
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .unwrap_or_default()
-            );
-            self.drop_joins = true;
-            result = nft_ip::apply_relay(what, &relay::nft_script(own, clients, false)).await;
+        // What the kernel or nftables cannot do is left out, the one that
+        // matters least first: the timestamps, then the join guard's reset
+        // (without `nft_reject` the joins are dropped, which leaves them
+        // pending at the other end for a while).
+        let mut tries = vec![(reject, strip)];
+        if strip {
+            tries.push((reject, false));
         }
-        result.map_err(|e| e.to_string())?;
-        debug!("Lane relay: guards for {own}, joins of {clients:?} refused");
-        self.nft = Some((own, clients.clone(), !self.drop_joins));
-        Ok(())
+        if reject && !clients.is_empty() {
+            tries.push((false, strip));
+            if strip {
+                tries.push((false, false));
+            }
+        }
+        let mut first: Option<String> = None;
+        for (rejects, strips) in tries {
+            let script = relay::nft_script(own, clients, rejects, strips);
+            match nft_ip::apply_relay(what, &script).await {
+                Ok(()) => {
+                    let why = first.unwrap_or_default();
+                    if rejects != reject {
+                        warn!("Lane relay: the join guard cannot reject ({why}); it drops");
+                        self.drop_joins = true;
+                    }
+                    if strips != strip {
+                        warn!(
+                            "Lane relay: the TCP timestamps cannot be taken out of the legs' SYNs ({why}); the legs keep them"
+                        );
+                        self.keep_timestamps = true;
+                    }
+                    debug!(
+                        "Lane relay: guards for {own}, joins of {clients:?} refused, TCP timestamps of the legs {}",
+                        if strips { "taken out" } else { "kept" }
+                    );
+                    self.nft = Some((own, clients.clone(), rejects, strips));
+                    return Ok(());
+                }
+                Err(e) => {
+                    first.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+        Err(first.unwrap_or_default())
     }
 
     /// Everything of the relay out of the kernel but the limits: whether
