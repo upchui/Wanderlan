@@ -60,6 +60,16 @@ All notable changes to wanderlan are documented in this file.
   the peer did not answer while it ran (its daemon starting, for one):
   such a box went without the split until the next measurement of the
   path, five minutes later (or `wanderlan probe`).
+- The terminal UI has one place for what a box sets for a tunnel,
+  **Tunnel settings**: the relay queue (`auto`, the default, `off` or a
+  value of your own in ms, with what it trades: rate against ping, for
+  what this box sends), the loss budget, the lanes, the mode and the
+  address. The peer details name it in a row `Settings` at the top, with
+  what holds, and `s` opens it. Before, the relay queue, the loss budget
+  and the lanes were behind `b` and `l` there; `b` opens the new window on
+  the loss budget, `l` and `n` work as before. The relay queue in the form
+  of a site is the same choice. The help of `wanderlan settings
+  relay-queue` and the docs say what each value costs and gives.
 
 ## [1.3.29] - 2026-12-18
 
