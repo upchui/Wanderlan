@@ -262,9 +262,9 @@ Print JSON.
 [\fB\-\-json\fR]
 .YS
 .PP
-Check what this kernel has for wanderlan: the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel.
+Check what this kernel has for wanderlan: whether it is new enough (6.6 or later), the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel.
 .PP
-As root also whether the BPF programs can read the frames directly (without \fBCAP_PERFMON\fR; else they go through helpers), whether they can hang on TCX links (and why not), whether they can give a frame its departure time with its clock (\fBbpf_skb_set_tstamp\fR; for the pacing of the tunnels), whether the programs of the tunnels load with the blocks that measure and steer their TCP for the pacer (and why not: they run without them), and the programs of wanderlan on the interfaces now (TCX or cls_bpf), with what of other software runs before them.
+As root also whether the BPF programs can read the frames directly (without \fBCAP_PERFMON\fR; else they go through helpers), whether they can hang on TCX links (and why not), whether the programs of the tunnels load with the blocks that measure and steer their TCP for the pacer (and why not: they run without them), and the programs of wanderlan on the interfaces now (TCX or cls_bpf), with what of other software runs before them.
 .TP
 \fB\-\-json\fR
 Print JSON.
@@ -1509,6 +1509,15 @@ Before every start and after every end of the service,
 service stops, for whatever reason (a stop, an update, a crash), nothing of
 wanderlan stays, and a start builds it anew.
 systemd restarts it after a crash; an update restarts it too.
+.PP
+It needs Linux 6.6 or later.
+On an older kernel the package refuses an update before anything is stopped
+(the version there and its tunnels go on), and the daemon does not start and
+says why.
+wanderlan 1.3.30 is the last version for such a box:
+\fBsudo apt install wanderlan=1.3.30\fR, then
+\fBsudo apt\-mark hold wanderlan\fR.
+.PP
 Only one daemon runs at a time: started from a shell, \fBwanderland\fR only
 explains that it is the daemon, and a second one next to a running one
 stops at once.
@@ -1743,7 +1752,7 @@ The socket of the daemon (0660, group \fBwanderlan\fR); \fB\-\-socket\fR or
 before every start).
 .TP
 .B /sys/fs/bpf/wanderlan
-The pins of the BPF programs and their TCX links (kernel 6.6 and later),
+The pins of the BPF programs and their TCX links,
 so that they stay while the daemon restarts, and under \fBrelay/\fR those
 of the lane relay; the cleanup removes them.
 .TP
@@ -1776,8 +1785,9 @@ Wrong arguments.
 box does not have, wrong arguments).
 .PP
 \fBwanderland\fR ends with 0 after a stop (SIGTERM, SIGINT), with 1 after an
-error (also when another daemon runs), and with 2 when it is started from a
-terminal without \fB\-\-foreground\fR.
+error (also when another daemon runs), with 2 when it is started from a
+terminal without \fB\-\-foreground\fR, and with 78 on a kernel before 6.6
+(the unit does not start it again then).
 .SH EXAMPLES
 .\" EXAMPLES of man wanderlan.
 Before a box is set up: does its kernel have what wanderlan needs?

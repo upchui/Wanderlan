@@ -1,6 +1,12 @@
 #!/bin/sh
 set -e
 
+# An update that stopped before it was unpacked (preinst refuses a kernel
+# too old; a full disk): prerm stopped nothing, so the daemon still runs, and
+# the restart below would take its tunnels down for nothing. (The line as it
+# is: preinst puts it into the postinst of a version that lacks it.)
+if [ "$1" = "abort-upgrade" ]; then exit 0; fi
+
 if [ "$1" = "configure" ]; then
     # Members of this group may use the wanderlan TUI/CLI without root.
     if ! getent group wanderlan >/dev/null; then

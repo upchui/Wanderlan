@@ -612,6 +612,7 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
             let level = match e.downcast_ref::<ClientError>() {
                 Some(
                     ClientError::NotRunning { .. }
+                    | ClientError::KernelTooOld { .. }
                     | ClientError::Connect { .. }
                     | ClientError::Closed,
                 ) => Level::Critical,

@@ -57,6 +57,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
+use wanderlan_core::kernel;
 use wanderlan_core::sys::{bpf, caps, tcx};
 
 use args::Args;
@@ -71,12 +72,26 @@ The user interface is `wanderlan` (without d).
 To run a daemon in this terminal anyway (for debugging, with the service
 stopped), use `wanderland --foreground`.";
 
+/// The exit code on a kernel too old for wanderlan: the unit does not start
+/// the daemon again then (`RestartPreventExitStatus`), another start would
+/// end the same until the box boots another kernel.
+const KERNEL_TOO_OLD: u8 = 78;
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
     if !args.foreground && !args.cleanup && !under_systemd && std::io::stdin().is_terminal() {
         eprintln!("{TERMINAL_HINT}");
         return ExitCode::from(2);
+    }
+    // First of all: on a kernel too old nothing of the box is touched. (The
+    // cleanup runs on any.)
+    if !args.cleanup
+        && let Some(why) = kernel::too_old()
+    {
+        logging::init();
+        tracing::error!("wanderland does not start: {why}");
+        return ExitCode::from(KERNEL_TOO_OLD);
     }
     // The network namespace of the lane relay (wanderlan_core::sys::relay_net)
     // where it may run (its switch is not 0, the box passes relay::can_try):

@@ -14,6 +14,97 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// The first kernel wanderlan runs on (major, minor): the kernel counts,
+/// not the distribution. The package refuses an update on a box that runs
+/// an older one (`packaging/debian/preinst`, which has both of these too).
+pub const KERNEL_MIN: (u32, u32) = (6, 6);
+
+/// The last version of wanderlan for older kernels; it stays in the APT
+/// repository (`scripts/apt-repo.sh`).
+pub const LAST_FOR_OLDER: &str = "1.3.30";
+
+/// The name of the function [`version`] tells about.
+pub const VERSION: &str = "Kernel version";
+
+/// Whether the kernel under `root` (normally `/`) is [`KERNEL_MIN`] or
+/// later, and what to do where it is not. Unknown for a release without
+/// numbers.
+fn version(root: &Path) -> Function {
+    let release = release(root);
+    let (major, minor) = KERNEL_MIN;
+    let (verdict, text) = match version_of(&release) {
+        Some(v) if v >= KERNEL_MIN => {
+            (Verdict::Ok, format!("{release} ({major}.{minor} or later)"))
+        }
+        Some(_) => {
+            let newer = newer_installed(root).map_or_else(
+                || "install a newer kernel and reboot".to_string(),
+                |k| format!("reboot into {k}, which is installed"),
+            );
+            (
+                Verdict::Missing,
+                format!(
+                    "wanderlan needs Linux {major}.{minor} or later, this box runs {release}: {newer}, or go back to wanderlan {LAST_FOR_OLDER}, the last version for older kernels (`sudo apt install wanderlan={LAST_FOR_OLDER}`, then `sudo apt-mark hold wanderlan`)"
+                ),
+            )
+        }
+        None => (
+            Verdict::Unknown,
+            format!("\"{release}\" says no version ({major}.{minor} or later is needed)"),
+        ),
+    };
+    Function {
+        name: VERSION.into(),
+        required: true,
+        verdict,
+        text,
+    }
+}
+
+/// The newest kernel under `root` that is installed and
+/// [`KERNEL_MIN`] or later (`modules.builtin` is of the kernel's own
+/// package: it goes with it).
+fn newer_installed(root: &Path) -> Option<String> {
+    let numbers = |release: &str| -> Vec<u32> {
+        release
+            .split(|c: char| !c.is_ascii_digit())
+            .map_while(|n| n.parse().ok())
+            .collect()
+    };
+    std::fs::read_dir(root.join("lib/modules"))
+        .ok()?
+        .flatten()
+        .filter(|d| d.path().join("modules.builtin").exists())
+        .map(|d| d.file_name().to_string_lossy().into_owned())
+        .filter(|k| version_of(k).is_some_and(|v| v >= KERNEL_MIN))
+        .max_by_key(|k| numbers(k))
+}
+
+/// Why wanderlan does not run on the running kernel where that is older
+/// than [`KERNEL_MIN`], and what to do about it. (As the unit found it with
+/// full rights, [`REPORT_PATH`]: the daemon sees no `/lib/modules`.)
+pub fn too_old() -> Option<String> {
+    let function = std::fs::read_to_string(REPORT_PATH)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Report>(&text).ok())
+        .and_then(|r| r.functions.into_iter().find(|f| f.name == VERSION))
+        .unwrap_or_else(|| version(Path::new("/")));
+    (function.verdict == Verdict::Missing).then_some(function.text)
+}
+
+/// The release of the kernel under `root` (`uname -r`).
+pub(crate) fn release(root: &Path) -> String {
+    std::fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// The version of the running kernel (major, minor).
+pub fn running() -> Option<(u32, u32)> {
+    version_of(&release(Path::new("/")))
+}
+
 /// The name of the function [`access`] tells about.
 pub const ACCESS: &str = "Direct packet access";
 
@@ -453,8 +544,7 @@ fn option(config: &str, name: &str) -> Option<String> {
 /// `/`) was built with (`CONFIG_DEFAULT_TCP_CONG`, e.g. `cubic`), where its
 /// configuration can be read.
 pub fn default_congestion(root: &Path) -> Option<String> {
-    let release = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease")).ok()?;
-    let (_, config) = read_config(root, release.trim())?;
+    let (_, config) = read_config(root, &release(root))?;
     option(&config, "DEFAULT_TCP_CONG")
         .map(|value| value.trim_matches('"').to_string())
         .filter(|value| !value.is_empty())
@@ -476,10 +566,7 @@ pub fn report() -> Report {
 
 /// What the kernel under `root` (normally `/`) has.
 pub fn check(root: &Path) -> Report {
-    let release = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let release = release(root);
     let lines = |path: PathBuf| -> Option<Vec<String>> {
         std::fs::read_to_string(path)
             .ok()
@@ -547,6 +634,7 @@ pub fn check(root: &Path) -> Report {
         hints: dhcpcd_hint(root).into_iter().collect(),
     };
     report.functions = functions(&report);
+    report.functions.insert(0, version(root));
     report
         .functions
         .push(lane_relay(&report, root, std::env::consts::ARCH));
@@ -554,7 +642,7 @@ pub fn check(root: &Path) -> Report {
 }
 
 /// (6, 12) of `6.12.57+deb13-amd64`.
-fn version_of(release: &str) -> Option<(u32, u32)> {
+pub(crate) fn version_of(release: &str) -> Option<(u32, u32)> {
     let mut parts = release.trim().split('.');
     let mut number = || -> Option<u32> {
         let part = parts.next()?;
@@ -1146,22 +1234,29 @@ mod tests {
     const BPF: &str = "BPF programs on the interfaces";
 
     #[test]
+    fn the_version_of_a_release() {
+        assert_eq!(version_of("6.12.57+deb13-amd64\n"), Some((6, 12)));
+        assert_eq!(version_of("7.0-rc3"), Some((7, 0)));
+        assert_eq!(version_of("custom"), None);
+    }
+
+    #[test]
     fn a_vendor_kernel_runs_the_bpf_programs() {
-        let t = Tree::new("vendor", "6.1.99-rockchip");
+        let t = Tree::new("vendor", "6.6.99-rockchip");
         t.write(
             "proc/modules",
             "bridge 311296 0 - Live 0x0\nnf_tables 270336 0 - Live 0x0\n",
         );
         t.write(
-            "lib/modules/6.1.99-rockchip/modules.builtin",
+            "lib/modules/6.6.99-rockchip/modules.builtin",
             "kernel/net/sched/sch_ingress.ko\nkernel/net/sched/cls_bpf.ko\nkernel/drivers/net/veth.ko\n",
         );
         t.write(
-            "lib/modules/6.1.99-rockchip/modules.dep",
+            "lib/modules/6.6.99-rockchip/modules.dep",
             "kernel/drivers/net/vxlan/vxlan.ko.xz: kernel/net/ipv6/ip6_udp_tunnel.ko.xz\nkernel/net/netfilter/nft_ct.ko.xz:\n",
         );
         let r = check(&t.0);
-        assert_eq!(r.release, "6.1.99-rockchip");
+        assert_eq!(r.release, "6.6.99-rockchip");
         assert_eq!(r.have("bridge"), Have::Loaded);
         assert_eq!(r.have("veth"), Have::BuiltIn);
         assert_eq!(r.have("vxlan"), Have::Loadable);
@@ -1182,15 +1277,75 @@ mod tests {
         assert!(r.config.is_none());
     }
 
+    /// The kernel counts, whatever else the box has; what to do is said:
+    /// a newer kernel that is installed already, else the last version for
+    /// the old one.
+    #[test]
+    fn a_kernel_before_6_6_is_too_old() {
+        for release in [
+            "6.6.0",
+            "6.6.20+rpt-rpi-v8",
+            "6.8.12-4-pve",
+            "7.0.0-44-generic",
+        ] {
+            let t = Tree::new("new-enough", release);
+            let f = version(&t.0);
+            assert_eq!(f.verdict, Verdict::Ok, "{release}: {}", f.text);
+        }
+        for release in ["6.5.13-5-pve", "6.1.0-28-amd64", "5.15.84-v8+", "4.19.0"] {
+            let t = Tree::new("too-old", release);
+            let r = check(&t.0);
+            assert!(!r.runs(), "{release}");
+            assert_eq!(r.missing()[0].name, VERSION);
+            let text = &r.missing()[0].text;
+            assert!(
+                text.starts_with(&format!(
+                    "wanderlan needs Linux 6.6 or later, this box runs {release}: install a newer kernel and reboot, or go back to wanderlan 1.3.30"
+                )),
+                "{text}"
+            );
+            // Kernels that are installed: the newest that would do. (Not a
+            // directory that a removed kernel left.)
+            t.write("lib/modules/6.1.0-28-amd64/modules.builtin", "");
+            t.write("lib/modules/6.18.1-left/modules.dep", "");
+            assert_eq!(newer_installed(&t.0), None);
+            t.write("lib/modules/6.6.74+rpt-rpi-v8/modules.builtin", "");
+            t.write("lib/modules/6.12.9+bpo-amd64/modules.builtin", "");
+            let text = version(&t.0).text;
+            assert!(
+                text.contains(": reboot into 6.12.9+bpo-amd64, which is installed, or"),
+                "{text}"
+            );
+        }
+        // Nothing to go by: not refused.
+        let t = Tree::new("no-version", "custom");
+        assert_eq!(version(&t.0).verdict, Verdict::Unknown);
+        assert!(check(&t.0).runs());
+    }
+
+    /// The package refuses the same kernels and names the same last version
+    /// (that it stays in the APT repository: scripts/test-apt-repo.sh).
+    #[test]
+    fn the_package_has_the_same_limit() {
+        let (major, minor) = KERNEL_MIN;
+        let preinst = include_str!("../../../packaging/debian/preinst");
+        for line in [
+            format!("KERNEL_MIN={major}.{minor}"),
+            format!("LAST_FOR_OLDER={LAST_FOR_OLDER}"),
+        ] {
+            assert!(preinst.lines().any(|l| l == line), "preinst: {line}");
+        }
+    }
+
     #[test]
     fn the_configuration_tells_what_no_list_does() {
-        let t = Tree::new("config", "5.15.0-custom");
+        let t = Tree::new("config", "6.8.0-custom");
         t.write(
-            "boot/config-5.15.0-custom",
+            "boot/config-6.8.0-custom",
             "CONFIG_BRIDGE=y\nCONFIG_VXLAN=m\nCONFIG_VETH=y\n# CONFIG_BRIDGE_VLAN_FILTERING is not set\n# CONFIG_BPF_SYSCALL is not set\nCONFIG_NET_CLS_BPF=y\n# CONFIG_NF_TABLES is not set\nCONFIG_DEFAULT_TCP_CONG=\"cubic\"\n",
         );
         let r = check(&t.0);
-        assert_eq!(r.config.as_deref(), Some("/boot/config-5.15.0-custom"));
+        assert_eq!(r.config.as_deref(), Some("/boot/config-6.8.0-custom"));
         assert_eq!(default_congestion(&t.0).as_deref(), Some("cubic"));
         assert_eq!(r.have("bridge"), Have::BuiltIn);
         assert_eq!(r.have("vxlan"), Have::Unknown, "m, but no list of modules");
@@ -1214,9 +1369,9 @@ mod tests {
     #[test]
     fn one_list_of_modules_tells_nothing_of_what_it_lacks() {
         // Only modules.dep: what is not in it may be built in.
-        let t = Tree::new("halflist", "5.15.0-custom");
+        let t = Tree::new("halflist", "6.8.0-custom");
         t.write(
-            "lib/modules/5.15.0-custom/modules.dep",
+            "lib/modules/6.8.0-custom/modules.dep",
             "kernel/drivers/net/vxlan/vxlan.ko:\n",
         );
         let r = check(&t.0);
