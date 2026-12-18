@@ -877,8 +877,6 @@ check "natc1: the route to site2's address in WireGuard has the MTU of the path 
   x natc1 "ip route show $s2 | grep -q ' mtu 1432'"
 check "natc1: fragments to its address in WireGuard only out of WireGuard" \
   x natc1 "nft list chain ip wanderlan wl-fragments | grep -q 'ip daddr $n1 .*iifname != .*wlgx.* drop'"
-check "natc1: the parts of a packet wait 1 s, in more memory" \
-  test "$(x natc1 'cat /proc/sys/net/ipv4/ipfrag_time') $(($(x natc1 'cat /proc/sys/net/ipv4/ipfrag_high_thresh') > 4194304))" = "1 1"
 wait_for 90 "path 1492 (fragments lost): VLAN 20: a full frame passes, whole" \
   x c-natc1 "ping -c 1 -W 2 -s 1472 -M dont 10.20.0.2"
 read -r lost wrong out in sout sin <<<"$(comp_ping96 20 1472 dont)"
@@ -992,8 +990,6 @@ wait_eq 90 "fragments lost, compression off: site2 splits to natc1" true \
 check "fragments lost, split between the boxes off at site2: natc1 splits the frames' packets" \
   test "$(relay_peer96 natc1 site2 '.split_between')" = false
 check "site2 too" test "$(relay_peer96 site2 natc1 '.split_between')" = false
-check "site2: the limits of its reassembly as before" \
-  test "$(x site2 'cat /proc/sys/net/ipv4/ipfrag_time')" = 30
 udp_sizes96 "fragments lost, compression off"
 for s in natc1 site2; do frag_drop96 "$s" delete; done
 xq natc1 "wanderlan probe"

@@ -71,6 +71,14 @@ services:
     # Docker's AppArmor profile forbids (docker exec --privileged keeps it,
     # where the host has AppArmor, as GitHub's Ubuntu runners).
     security_opt: [seccomp=unconfined, apparmor=unconfined]
+    # It puts the tunnel packets its peer splits between the boxes together
+    # (case 96): /proc/sys is read-only here, so the limits of its
+    # reassembly are set as wide as the daemon would set them.
+    sysctls: &reasm
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+      net.ipv4.ipfrag_time: "1"
+      net.ipv4.ipfrag_high_thresh: "67108864"
     environment:
       ROLE: site
       TRUNK_NET: "10.200.31."
@@ -185,6 +193,7 @@ services:
     hostname: site2
     # As natc1 (the lane relay, case 96).
     security_opt: [seccomp=unconfined, apparmor=unconfined]
+    sysctls: *reasm
     environment:
       ROLE: site
       TRUNK_NET: "10.200.2."
