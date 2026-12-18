@@ -203,7 +203,7 @@ mod tests {
         use std::os::fd::OwnedFd;
 
         use super::*;
-        use crate::sys::bpf::{TEST_RUN_HOST, restricted, restricted_perfmon, test_run};
+        use crate::sys::bpf::{TEST_RUN_HOST, restricted, test_run};
 
         /// `__sk_buff.hash`.
         const SKB_HASH: i16 = 68;
@@ -276,13 +276,11 @@ mod tests {
         /// IP options, to either port; over IPv6 where the block looks at
         /// it), any other frame keeps it: one for another host (each way),
         /// UDP to another port, TCP, IPv6 behind an extension header, a
-        /// frame too short. Both variants (the direct one with
-        /// `CAP_PERFMON` where the kernel takes it only so), without and
-        /// with the way of IPv6.
+        /// frame too short. Both variants, without and with the way of
+        /// IPv6.
         #[test]
-        #[ignore = "needs CAP_BPF and CAP_PERFMON"]
+        #[ignore = "needs CAP_BPF"]
         fn tunnel_packets_lose_their_hash() {
-            let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
             let mut tcp = frame(4789, 0, 1400);
             tcp[23] = 6;
             let mut v4_as_v6 = frame(4789, 0, 64);
@@ -348,11 +346,7 @@ mod tests {
                 for v6 in [false, true] {
                     let insns = program(access, v6);
                     let load = || crate::sys::bpf::load(&insns, "test_rehash").unwrap();
-                    let prog: OwnedFd = if access == Access::Direct && !direct_without {
-                        restricted_perfmon(load)
-                    } else {
-                        restricted(load)
-                    };
+                    let prog: OwnedFd = restricted(load);
                     for (what, frame, cleared) in &cases {
                         let what = format!("{access:?}, IPv6 {v6}, {what}");
                         let (hash, out) =

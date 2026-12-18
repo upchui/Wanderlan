@@ -618,24 +618,6 @@ async fn a_bridge_without_vlan_counters_is_built_anew_once() {
     assert!(run(&net, &desired("heim")).await.is_empty(), "only once");
 }
 
-#[tokio::test]
-async fn a_kernel_without_vlan_counters_does_not_rebuild_forever() {
-    let net = fresh();
-    net.without_vlan_stats();
-    let changes = run(&net, &desired("heim")).await;
-    assert!(!changes.is_empty());
-    let br = net.link("br0").unwrap();
-    assert_eq!(
-        br.kind,
-        LinkKind::Bridge(BridgeOptions {
-            vlan_stats: false,
-            ..BRIDGE_OPTIONS
-        })
-    );
-    assert!(!net.vlan_stats_supported());
-    assert!(run(&net, &desired("heim")).await.is_empty(), "stable");
-}
-
 /// The network where buero passes VLANs on: VLAN 40 only on heim - buero
 /// and buero - haus3 (haus2 does not have it), the split horizon for the
 /// other VLANs.

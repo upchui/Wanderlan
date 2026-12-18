@@ -83,10 +83,10 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
             spec.compress = None;
         }
         // (The hold of the ACKs is left out already where the kernel
-        // refused it, [`hooks_of`].) The lanes come second to everything else of a program (a
-        // kernel before 5.7 has no bpf_sk_assign): without them the
-        // tunnels run on lane 0, whose health shows it; the pacer's
-        // blocks then count every connection on lane 0.
+        // refused it, [`hooks_of`].) The lanes come second to everything
+        // else of a program: without them the tunnels run on lane 0, whose
+        // health shows it; the pacer's blocks then count every connection
+        // on lane 0.
         if (spec.steer.is_some() || spec.lanes.is_some() || spec.pacer_lanes.is_some())
             && actual.hooks_refused.contains_key(&spec.hash())
         {

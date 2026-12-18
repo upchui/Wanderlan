@@ -225,12 +225,6 @@ pub fn hold_fq() -> FqOptions {
     }
 }
 
-/// The first kernel whose `bpf_redirect` from the incoming side marks the
-/// frame redirected (`skb_set_redirected_noclear` in `__bpf_tx_skb`,
-/// 6.5): an ifb drops every frame that is not (`rx_dropped`), so before it
-/// each held ACK would be lost and its connection wait for its timeout.
-pub const HOLD_KERNEL_MIN: (u32, u32) = (6, 5);
-
 /// The most a target and a window of [`HOLD_ENV`] may be (ms).
 const HOLD_TARGET_MAX_MS: u32 = 1_000;
 const HOLD_WINDOW_MAX_MS: u64 = 600_000;
@@ -258,21 +252,6 @@ pub fn parse_hold(value: &str) -> Result<(u32, u64, Option<String>), String> {
         .filter(|w| (1..=HOLD_WINDOW_MAX_MS).contains(w))
         .ok_or_else(|| format!("the window {window:?} is not 1 to {HOLD_WINDOW_MAX_MS} ms"))?;
     Ok((target, window, device))
-}
-
-/// Why the hold cannot run on kernel `release` (`major.minor`, `None`
-/// where it could not be read): before [`HOLD_KERNEL_MIN`].
-pub fn hold_kernel(release: Option<(u32, u32)>) -> Result<(), String> {
-    let (major, minor) = HOLD_KERNEL_MIN;
-    match release {
-        Some(v) if v >= HOLD_KERNEL_MIN => Ok(()),
-        Some((a, b)) => Err(format!(
-            "the kernel {a}.{b} drops what a BPF program redirects to an ifb from the incoming side (from {major}.{minor} on it does not)"
-        )),
-        None => Err(format!(
-            "the version of the kernel is not known (it needs {major}.{minor} or later)"
-        )),
-    }
 }
 
 /// The hold the daemon turned on ([`set_hold`]).
@@ -1583,19 +1562,5 @@ mod tests {
         ] {
             assert!(parse_hold(bad).is_err(), "{bad:?}");
         }
-    }
-
-    /// The hold runs from 6.5 on: before, an ifb drops what a BPF program
-    /// redirects to it from the incoming side.
-    #[test]
-    fn the_hold_needs_6_5() {
-        assert!(hold_kernel(Some((6, 5))).is_ok());
-        assert!(hold_kernel(Some((6, 12))).is_ok());
-        assert!(hold_kernel(Some((7, 0))).is_ok());
-        for old in [(6, 1), (6, 4), (5, 18), (4, 19)] {
-            let e = hold_kernel(Some(old)).unwrap_err();
-            assert!(e.contains("drops"), "{e}");
-        }
-        assert!(hold_kernel(None).is_err());
     }
 }

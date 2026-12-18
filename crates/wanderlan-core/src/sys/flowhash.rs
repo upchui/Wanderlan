@@ -320,8 +320,7 @@ mod tests {
         /// does there, and fails only where the program does not help. The
         /// frames come in from a packet socket through a veth pair, without
         /// a hash, as from a card that gives none. All with only the
-        /// capabilities of the service. (Kernels without VLAN filtering in
-        /// the bridge skip it: Raspberry Pi OS 11.)
+        /// capabilities of the service.
         #[test]
         #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
         fn the_frames_of_a_flow_leave_from_one_source_port() {
@@ -382,15 +381,7 @@ mod tests {
                     nf_call: false,
                     vlan_stats: false,
                 };
-                if let Err(e) = net.create_bridge("wlhbr", &options).await {
-                    for link in [vx, a, p0] {
-                        net.delete_link(link).await.unwrap();
-                    }
-                    // The kernels of Raspberry Pi OS 11 have none.
-                    assert!(e.to_string().contains("os error 95"), "{e}");
-                    eprintln!("no VLAN filtering in this kernel: the test skipped");
-                    return;
-                }
+                net.create_bridge("wlhbr", &options).await.unwrap();
                 let bridge = index(&net, "wlhbr").await;
                 for (port, flags) in [(p, VlanFlags::NATIVE), (vx, VlanFlags::TAGGED)] {
                     let update = LinkUpdate {

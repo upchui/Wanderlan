@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 
-use super::bpf::{Access, Stamp};
+use super::bpf::Access;
 use super::tc::{Direction, TcAction, TcRule};
 
 /// tc priority of the programs (that of the VLAN filters of older
@@ -142,11 +142,6 @@ pub struct HookSpec {
     /// the hold at the time the data they ack passed plus the target
     /// ([`super::win`]). `None`: no code of it at all.
     pub pacer_hold: Option<AckHold>,
-    /// How the pacer gives a frame its departure time: the variant the
-    /// daemon decided at its start ([`super::caps::tstamp`]; a store where
-    /// nothing decided it). Not in the name: the code, and with it the
-    /// hash, differs where the program paces.
-    pub stamp: Stamp,
     /// The steering of the flows of the tunnels with WireGuard lanes to
     /// their lanes (outgoing frames of a network's WireGuard device,
     /// [`super::lanes`]).
@@ -794,7 +789,6 @@ impl HookSpec {
             pacer: false,
             pacer_lanes: None,
             pacer_hold: None,
-            stamp: Stamp::decided(),
             steer: None,
             to_base: None,
             to_base_keep: None,

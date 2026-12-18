@@ -122,12 +122,7 @@ fn main() -> ExitCode {
         None
     } else {
         let force = std::env::var(caps::ACCESS_ENV).ok();
-        let access = caps::start(force.as_deref(), bpf::probe, bpf::probe_direct);
-        // How the programs give a frame its departure time (for the
-        // pacing of the tunnels), decided with the capabilities of the
-        // service as well.
-        caps::tstamp(bpf::probe_tstamp);
-        Some(access)
+        Some(caps::start(force.as_deref(), bpf::probe, bpf::probe_direct))
     };
     logging::init();
     log_panics();

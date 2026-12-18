@@ -5832,9 +5832,7 @@ impl Controller {
             .filter(|l| !matches!(l.kind, LinkKind::Bridge(o) if o.vlan_stats))
             .map(|l| l.name.as_str())
             .collect();
-        let note = if !self.sys.vlan_stats_supported() {
-            Some("the kernel has no per-VLAN counters per port".to_string())
-        } else if bridges.is_empty() {
+        let note = if bridges.is_empty() {
             Some("there is no bridge yet".to_string())
         } else if !without.is_empty() {
             Some(format!(

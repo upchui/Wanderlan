@@ -783,21 +783,7 @@ mod tests {
             net.delete_link(a).await.unwrap();
         }
 
-        /// The release of the running kernel, and its major and minor
-        /// version.
-        fn kernel() -> (String, (u32, u32)) {
-            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let mut parts = release.split(|c: char| !c.is_ascii_digit());
-            let mut next = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-            let version = (next(), next());
-            (release, version)
-        }
-
-        /// The programs on TCX links (Linux 6.6 on, a BPF file system at
-        /// /sys/fs/bpf: scripts/kernel-tests.sh and scripts/pi-kernels.sh
+        /// The programs on TCX links (a BPF file system at /sys/fs/bpf: scripts/kernel-tests.sh and scripts/pi-kernels.sh
         /// mount one), with the capabilities of the service: in place
         /// without a qdisc, replaced in place (the same link), before the
         /// filters of tc and after a program put first (as the counter of a
@@ -805,8 +791,7 @@ mod tests {
         /// it does by the file of the names) and replaced from there with
         /// the pinned program as the old one, a pin of an interface that is
         /// gone removed, one of a link of another interface left alone,
-        /// nothing left after the cleanup. Older kernels: the probe of the daemon says why not
-        /// (cls_bpf there). The line `BPF attach on …` says which way the
+        /// nothing left after the cleanup. The line `BPF attach on …` says which way the
         /// daemon takes here (scripts/pi-kernels.sh shows it per kernel).
         #[test]
         #[ignore = "needs CAP_NET_ADMIN and CAP_BPF, and a BPF file system"]
@@ -816,7 +801,6 @@ mod tests {
             use crate::sys::tcx;
             let dir = std::path::PathBuf::from("/sys/fs/bpf/wltest");
             let probe = restricted(|| tcx::probe(&dir));
-            let (release, version) = kernel();
             {
                 // (Past the capture of the test's output.)
                 use std::io::Write as _;
@@ -824,12 +808,8 @@ mod tests {
                     Ok(()) => "TCX links".to_string(),
                     Err(e) => format!("cls_bpf ({e})"),
                 };
+                let release = crate::kernel::release(std::path::Path::new("/"));
                 let _ = writeln!(std::io::stderr(), "BPF attach on {release}: {way}");
-            }
-            if version < (6, 6) {
-                let why = probe.expect_err("TCX before 6.6");
-                assert!(why.contains("no TCX"), "{why}");
-                return;
             }
             probe.unwrap();
             tcx::set_dir(Some(dir.clone()));

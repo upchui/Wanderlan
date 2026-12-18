@@ -80,8 +80,6 @@ pub struct FakeState {
     pub vlan_counters: Vec<VlanCounters>,
     /// Routes for [`ObserveOps::output_interface`]: destination → link name.
     pub routes: BTreeMap<std::net::IpAddr, String>,
-    /// A kernel without per-VLAN counters per port: bridges come without.
-    pub no_vlan_stats: bool,
     /// nftables does not work (no `nft`, no bridge family).
     pub no_nft: bool,
     /// Deleting the nftables table fails (the table stays).
@@ -135,8 +133,6 @@ pub struct FakeState {
     pub wg_roams: BTreeMap<super::WgKey, std::net::SocketAddr>,
     /// The kernel has no WireGuard.
     pub no_wireguard: bool,
-    /// A bridge asked for counters came without them.
-    vlan_stats_missed: bool,
     next_index: u32,
 }
 
@@ -270,11 +266,6 @@ impl FakeNet {
     /// Reading the links fails from now on.
     pub fn fail_links(&self) {
         self.lock().links_fail = true;
-    }
-
-    /// Behaves like a kernel without per-VLAN counters per port.
-    pub fn without_vlan_stats(&self) {
-        self.lock().no_vlan_stats = true;
     }
 
     /// The packets of the WireGuard peer `key` come from `from` from now on
@@ -781,18 +772,13 @@ impl NetOps for FakeNet {
         if s.name_taken(name) {
             return Err(err("create bridge", "File exists"));
         }
-        let mut options = *options;
-        if options.vlan_stats && s.no_vlan_stats {
-            options.vlan_stats = false;
-            s.vlan_stats_missed = true;
-        }
         let index = s.alloc();
         s.links.insert(
             index,
             LinkState {
                 index,
                 name: name.to_string(),
-                kind: LinkKind::Bridge(options),
+                kind: LinkKind::Bridge(*options),
                 link_type: super::ARPHRD_ETHER,
                 alias: None,
                 master: None,
@@ -804,10 +790,6 @@ impl NetOps for FakeNet {
             },
         );
         Ok(())
-    }
-
-    fn vlan_stats_supported(&self) -> bool {
-        !self.lock().vlan_stats_missed
     }
 
     async fn set_bridge_options(

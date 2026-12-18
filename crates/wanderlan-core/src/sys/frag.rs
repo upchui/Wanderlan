@@ -54,9 +54,8 @@
 //! part
 //! (`bpf_skb_adjust_room`); the frame itself loses that part at its end
 //! (`bpf_skb_change_tail`). What is left is the first part. The frame is
-//! only cut at its end and a copy only before its part: kernels before 6.6
-//! (Raspberry Pi OS 11: 5.15, 6.1) cannot cut the end of a frame that lost
-//! bytes before its payload. A copy is told by its fragment offset and by
+//! only cut at its end and a copy only before its part: no byte of it is
+//! moved, and each part takes one cut. A copy is told by its fragment offset and by
 //! what it carries before its part: exactly the payload of the parts
 //! before it (a multiple of the payload of a part). Any other frame longer
 //! than its packet has a trailer (padding, the FCS a card left; a fragment
@@ -99,8 +98,8 @@
 //! a part is made on the stack. Several bytes of
 //! the stack are written with one store of 8 (`st8`), and such a slot is
 //! not written again in parts, not by a helper either, on any way through
-//! the program: the verifier of 5.15 and 6.1 refuses that without
-//! `CAP_PERFMON`.
+//! the program: the verifier of 6.6 before its later stable releases
+//! refuses that without `CAP_PERFMON`.
 
 use super::bpf::*;
 use super::hook::{Count, Detour};
@@ -179,13 +178,13 @@ const S6_PART: i16 = -456;
 const S6_PART_LEN: i32 = 256;
 
 /// Writes `bytes` onto the stack at `at` (a multiple of 8) with one store.
-/// Not with two: the verifier of Debian 12 (6.1 from about 6.1.80 on)
-/// records a narrow store of a constant or bounded value at the start of an
-/// 8-byte slot as a spilled register, and without `CAP_PERFMON` refuses
-/// every narrow store into the rest of that slot after it ("attempt to
-/// corrupt spilled pointer on stack"; later kernels refuse that only for
-/// pointers). This store of a constant is such a spill itself, there and on
-/// 5.15: after it, on no way through the program (the blocks after this
+/// Not with two: the verifier of 6.6 before its later stable releases
+/// (Raspberry Pi OS: 6.6.62 does, 6.6.74 no more) records a narrow store of
+/// a constant or bounded value at the start of an 8-byte slot as a spilled
+/// register, and without `CAP_PERFMON` refuses every narrow store into the
+/// rest of that slot after it ("attempt to corrupt spilled pointer on
+/// stack"; later kernels refuse that only for pointers). This store of a
+/// constant is such a spill itself there: after it, on no way through the program (the blocks after this
 /// one too), may a narrow store or a helper (`bpf_skb_load_bytes`, which
 /// writes byte by byte) write into that slot. The answer below leaves only
 /// to `drop` or its end once it used `st8` (the test
@@ -569,9 +568,7 @@ pub(super) fn emit(
     // The parts from the last to the first: each a copy that leaves at
     // once (it loses the payload before its part, see above), then the
     // frame loses that part at its end. The frame itself is only ever cut
-    // at its end, a copy only before its part: kernels before 6.6 cannot
-    // cut the end of a frame that lost bytes before (its transport header
-    // stays behind).
+    // at its end, a copy only before its part (see the module doc).
     a.bind(split);
     // Its checksum still to be computed (told by the header checksum, which
     // every part gets anew below): not split here (see the module doc).

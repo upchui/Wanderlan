@@ -57,7 +57,7 @@ pub const FLAG_BACKUP: u32 = 4;
 pub const FLAG_IMPLICIT: u32 = 16;
 
 /// The multicast group of the path manager's events (a connection or a
-/// subflow established or closed, an announcement; since Linux 5.12).
+/// subflow established or closed, an announcement).
 const EVENTS_GROUP: &str = "mptcp_pm_events";
 
 /// An endpoint of the path manager.

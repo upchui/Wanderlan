@@ -1133,7 +1133,7 @@ fn free_rate(a: &mut Asm) {
 
 /// The block of the data into a tunnel (outgoing on it), r6 the skb: on to
 /// `next`, always, the frame as it was but for its departure time
-/// ([`departure`], written as `stamp` says). Nothing is left in the
+/// ([`departure`]). Nothing is left in the
 /// registers. With the hold of the ACKs, its data teaches each connection
 /// the sender's clock of timestamps ([`super::win::hold_learn`]).
 ///
@@ -1143,7 +1143,6 @@ fn free_rate(a: &mut Asm) {
 pub(super) fn emit(
     a: &mut Asm,
     access: Access,
-    stamp: Stamp,
     lanes: Option<PacerLanes>,
     hold_acks: Option<AckHold>,
     next: Label,
@@ -1314,7 +1313,7 @@ pub(super) fn emit(
     }
     data(a, lanes, hold_acks.is_some(), depart);
     a.bind(depart);
-    departure(a, stamp, next);
+    departure(a, next);
 
     a.bind(nontcp);
     a.ldx(Size::W, R2, R6, SKB_LEN);
@@ -1541,7 +1540,7 @@ fn data(a: &mut Asm, lanes: Option<PacerLanes>, hold: bool, next: Label) {
 /// into [`tstate::T_HI`] (rounded up: one store per ms at most), the lead
 /// of a frame with payload is counted. The timed segment gets the time it
 /// leaves. r0 to r5 and r9 used.
-fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
+fn departure(a: &mut Asm, next: Label) {
     let plain = a.label();
     let off = a.label();
     let timed = a.label();
@@ -1629,7 +1628,7 @@ fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
     a.jmp(JLE, R2, R1, past);
     a.stx(Size::DW, R8, conn::T_LAST, R2);
     a.jmp(JEQ, R2, R3, stamped);
-    set_time(a, stamp, (R7, scr::T));
+    set_time(a, (R7, scr::T));
     a.ja(stamped);
     // Not ahead: fq sorts the frame by its own time (at most a second
     // ahead), raised to t_last where it would go before what waits
@@ -1648,7 +1647,7 @@ fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
     a.jmpi(JEQ, R5, 0, kept);
     a.jmp(JGE, R3, R4, kept);
     add1(a, stat::STALE, R2);
-    set_time(a, stamp, (R8, conn::T_LAST));
+    set_time(a, (R8, conn::T_LAST));
     a.ja(stamped);
     a.bind(kept);
     a.stx(Size::DW, R8, conn::T_LAST, R3);
@@ -1723,25 +1722,20 @@ fn drain(a: &mut Asm) {
 }
 
 /// The departure time at `at` (a register and an offset: on the stack, in
-/// the connection) into the frame: with the helper (and its clock), the
-/// store where it refuses the frame (counted, [`stat::SETERR`]); or the
-/// store alone ([`Stamp::Store`]). r0 to r5 used.
-fn set_time(a: &mut Asm, stamp: Stamp, (base, off): (u8, i16)) {
+/// the connection) into the frame: with the helper (and its clock), by a
+/// store (the time alone, which fq takes all the same) where it refuses
+/// the frame (counted, [`stat::SETERR`]). r0 to r5 used.
+fn set_time(a: &mut Asm, (base, off): (u8, i16)) {
+    let done = a.label();
     a.ldx(Size::DW, R2, base, off);
-    match stamp {
-        Stamp::Store => a.stx(Size::DW, R6, SKB_TSTAMP, R2),
-        Stamp::Helper => {
-            let done = a.label();
-            a.mov(R1, R6);
-            a.movi(R3, BPF_SKB_CLOCK_MONOTONIC);
-            a.call(SKB_SET_TSTAMP);
-            a.jmpi(JEQ, R0, 0, done);
-            a.ldx(Size::DW, R2, base, off);
-            a.stx(Size::DW, R6, SKB_TSTAMP, R2);
-            add1(a, stat::SETERR, R2);
-            a.bind(done);
-        }
-    }
+    a.mov(R1, R6);
+    a.movi(R3, BPF_SKB_CLOCK_MONOTONIC);
+    a.call(SKB_SET_TSTAMP);
+    a.jmpi(JEQ, R0, 0, done);
+    a.ldx(Size::DW, R2, base, off);
+    a.stx(Size::DW, R6, SKB_TSTAMP, R2);
+    add1(a, stat::SETERR, R2);
+    a.bind(done);
 }
 
 /// The lead of a paced frame with payload (r2, ns): into the sum, and into
@@ -2331,8 +2325,7 @@ mod tests {
 
         /// What a frame of a test run carries besides its bytes: the
         /// interface it came in on (`ingress_ifindex`, 0 for one of the
-        /// box's own; kernels before 6.1 take none), its GSO segments, its
-        /// own departure time (0: none).
+        /// box's own), its GSO segments, its own departure time (0: none).
         #[derive(Debug, Clone, Copy, Default)]
         pub(super) struct Meta {
             iif: u32,
@@ -2608,31 +2601,18 @@ mod tests {
             pub(super) maps: KernelMaps,
             pub(super) egress: OwnedFd,
             pub(super) ingress: OwnedFd,
-            /// Whether the kernel takes the interface a frame came in on in
-            /// a test run (6.1 on).
-            iif: bool,
         }
 
         impl Rig {
-            /// In the variant `access`, every frame tagged with VLAN `vid`
-            /// (the direct variant with `CAP_PERFMON` where the kernel takes
-            /// it only so).
+            /// In the variant `access`, every frame tagged with VLAN `vid`.
             fn new(access: Access, vid: Option<u16>) -> Self {
-                Self::with(access, Stamp::Store, vid)
+                Self::load(access, false, vid).unwrap()
             }
 
-            /// [`Rig::new`], the departure times written as `stamp` says.
-            fn with(access: Access, stamp: Stamp, vid: Option<u16>) -> Self {
-                let perfmon =
-                    access == Access::Direct && restricted(crate::sys::bpf::probe_direct).is_err();
-                Self::load(access, stamp, perfmon, vid).unwrap()
-            }
-
-            /// [`Rig::with`] with the capabilities of the service, and
+            /// [`Rig::new`] with the capabilities of the service, and
             /// `CAP_PERFMON` where `perfmon`: why the kernel refused it.
             pub(super) fn load(
                 access: Access,
-                stamp: Stamp,
                 perfmon: bool,
                 vid: Option<u16>,
             ) -> Result<Self, String> {
@@ -2640,7 +2620,6 @@ mod tests {
                 let load = |direction| {
                     let spec = HookSpec {
                         access,
-                        stamp,
                         ..HookSpec::measuring(direction)
                     };
                     let insns = program(&spec, &maps, vid);
@@ -2654,17 +2633,10 @@ mod tests {
                 };
                 let egress = load(Direction::Egress)?;
                 let ingress = load(Direction::Ingress)?;
-                // (Before the tunnel measures: nothing is counted.)
-                let iif = Meta {
-                    iif: 7,
-                    ..Meta::default()
-                };
-                let iif = test_run_skb(&egress, &udp(10), &skb(iif), 1).is_ok();
                 let rig = Self {
                     maps,
                     egress,
                     ingress,
-                    iif,
                 };
                 rig.set_ctl(|_| {});
                 Ok(rig)
@@ -2781,8 +2753,6 @@ mod tests {
                 crate::sys::bpf::Map::lru_hash(PINS_MAP, PIN_KEY_SIZE, PIN_VALUE_SIZE, 64)
             })
             .unwrap();
-            let perfmon =
-                access == Access::Direct && restricted(crate::sys::bpf::probe_direct).is_err();
             let load = |direction| {
                 let spec = HookSpec {
                     access,
@@ -2791,19 +2761,12 @@ mod tests {
                 };
                 let mut insns = program(&spec, &maps, None);
                 set_maps(&mut insns, &[(MAP_LANES, pins.fd().as_raw_fd())]);
-                let load = || crate::sys::bpf::load(&insns, "test_pacer");
-                if perfmon {
-                    restricted_perfmon(load)
-                } else {
-                    restricted(load)
-                }
-                .unwrap()
+                restricted(|| crate::sys::bpf::load(&insns, "test_pacer")).unwrap()
             };
             let rig = Rig {
                 egress: load(Direction::Egress),
                 ingress: load(Direction::Ingress),
                 maps,
-                iif: false,
             };
             rig.set_ctl(|c| c.lane_live = (1 << lanes.n) - 1);
             (rig, pins)
@@ -3001,53 +2964,27 @@ mod tests {
             }
         }
 
-        /// The release of the running kernel.
-        fn release() -> String {
-            std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .map(|r| r.trim().to_string())
-                .unwrap_or_default()
-        }
-
         /// The verifier of the running kernel takes both blocks (each alone
-        /// in its program) with the capabilities of the service in the
-        /// variant of helpers, in the direct one where the probe of the
-        /// daemon finds it takes that, and with `CAP_PERFMON` in both; the
-        /// block of the data with the departure times stored, and through
-        /// the helper where the kernel has it (5.18 on). The line `BPF pacer
-        /// on …` says what it took and its statistics per program
+        /// in its program) in both variants, with the capabilities of the
+        /// service and with `CAP_PERFMON`. The line `BPF pacer on …` says
+        /// what it took and its statistics per program
         /// (scripts/pi-kernels.sh shows it per kernel).
         #[test]
         #[ignore = "needs CAP_BPF and CAP_PERFMON"]
         fn the_kernel_takes_the_blocks() {
             let maps = restricted(KernelMaps::create).unwrap();
-            let direct = restricted(crate::sys::bpf::probe_direct).is_ok();
-            let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
-            let blocks = [
-                (Direction::Egress, Stamp::Store),
-                (Direction::Egress, Stamp::Helper),
-                (Direction::Ingress, Stamp::Store),
-            ];
-            let blocks = blocks
-                .into_iter()
-                .filter(|&(_, stamp)| stamp == Stamp::Store || helper);
             let mut lines = Vec::new();
             for access in Access::ALL {
                 for perfmon in [false, true] {
-                    for (direction, stamp) in blocks.clone() {
+                    for direction in [Direction::Egress, Direction::Ingress] {
                         let spec = HookSpec {
                             access,
-                            stamp,
                             ..HookSpec::measuring(direction)
                         };
                         let insns = program(&spec, &maps, None);
                         let load = || crate::sys::bpf::load_stats(&insns, "test_pacer");
                         let what = format!(
-                            "{direction:?} {access:?}{}{}",
-                            if stamp == Stamp::Helper {
-                                " (time helper)"
-                            } else {
-                                ""
-                            },
+                            "{direction:?} {access:?}{}",
                             if perfmon { " + CAP_PERFMON" } else { "" }
                         );
                         match if perfmon {
@@ -3056,10 +2993,6 @@ mod tests {
                             restricted(load)
                         } {
                             Ok((_, stats)) => lines.push(format!("{what}: {stats}")),
-                            Err(e) if access == Access::Direct && !perfmon && !direct => {
-                                lines.push(format!("{what}: refused, as every direct program"));
-                                assert!(e.contains("Permission denied"), "{what}: {e}");
-                            }
                             Err(e) => panic!("{what}: {e}"),
                         }
                     }
@@ -3071,7 +3004,7 @@ mod tests {
             let _ = writeln!(
                 std::io::stderr(),
                 "BPF pacer on {}: {}",
-                release(),
+                crate::kernel::release(std::path::Path::new("/")),
                 lines.join("; ")
             );
         }
@@ -3275,8 +3208,7 @@ mod tests {
         /// frames (and those of them with a socket: test runs give every
         /// frame one), what is no TCP, ACKs of connections not tracked; the
         /// interface the daemon names is the box's own too
-        /// (`t_p1_counters`; kernels before 6.1 take no interface a frame
-        /// came in on in a test run: its own frames only).
+        /// (`t_p1_counters`).
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn the_box_s_own_and_forwarded_frames_are_told_apart() {
@@ -3301,9 +3233,6 @@ mod tests {
                     (14 + 20 + 8 + 300, 1, 0)
                 );
                 assert_eq!(rig.conn(own).flags & CN_OWN, CN_OWN);
-                if !rig.iif {
-                    return;
-                }
                 let fwd = Flow {
                     local: SocketAddr::new(Ipv4Addr::new(10, 0, 1, 2).into(), 40108),
                     ..own
@@ -3853,21 +3782,6 @@ mod tests {
             }
         }
 
-        /// `test` on the blocks of each variant, the departure times stored
-        /// and through the helper where the kernel has it (5.18 on).
-        fn stamps(test: impl Fn(&Rig)) {
-            let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
-            for access in Access::ALL {
-                for stamp in Stamp::ALL {
-                    if stamp == Stamp::Helper && !helper {
-                        continue;
-                    }
-                    println!("{access:?} {stamp:?}");
-                    test(&Rig::with(access, stamp, None));
-                }
-            }
-        }
-
         /// Waits until the time `t` passed.
         fn after(t: u64) {
             while crate::sys::pacer::monotonic_ns() <= t {
@@ -3890,7 +3804,7 @@ mod tests {
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn departure_times_are_never_earlier_than_t_last_or_an_own_time() {
-            stamps(|rig| {
+            variants(|rig| {
                 let f = Flow::v4(40200);
                 rig.paced(f, pacing());
                 let now = crate::sys::pacer::monotonic_ns();
@@ -3971,7 +3885,7 @@ mod tests {
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn nothing_is_written_after_the_off_deadline_or_without_pace() {
-            stamps(|rig| {
+            variants(|rig| {
                 for (port, mode) in [(40210, "lease"), (40211, "on"), (40212, "measure")] {
                     let f = Flow::v4(port);
                     rig.paced(f, pacing());
@@ -4553,17 +4467,6 @@ mod tests {
             #[tokio::test]
             #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and the module ifb"]
             async fn held_acks_come_out_after_the_target_in_order() {
-                if crate::sys::bpf::probe_tstamp().is_err() {
-                    println!("no bpf_skb_set_tstamp on this kernel: no hold of the ACKs");
-                    return;
-                }
-                let release = release();
-                let mut numbers = release.split(['.', '-']).map(|n| n.parse::<u32>().ok());
-                let version = numbers.next().flatten().zip(numbers.next().flatten());
-                if let Err(e) = crate::sys::win::hold_kernel(version) {
-                    println!("{release}: {e}: no hold of the ACKs");
-                    return;
-                }
                 let net = Netlink::connect().unwrap();
                 let ifb = crate::sys::hold_dev::ensure(&net, 0)
                     .await
@@ -4591,7 +4494,6 @@ mod tests {
                 for direction in [Direction::Ingress, Direction::Egress] {
                     let spec = HookSpec {
                         pacer_hold: Some(hold),
-                        stamp: Stamp::Helper,
                         ..HookSpec::measuring(direction)
                     };
                     net.set_hook(b, &spec).await.unwrap();
@@ -4782,7 +4684,7 @@ mod tests {
         /// handshake, then [`SINGLE`] new segments, each acked, as many
         /// again, each acked with a SACK block of the one after the next.
         fn column(access: Access, perfmon: bool) -> Option<Vec<String>> {
-            let rig = Rig::load(access, Stamp::Store, perfmon, None).ok()?;
+            let rig = Rig::load(access, perfmon, None).ok()?;
             let insns = crate::sys::hookgen::program(&HookSpec::new(Direction::Egress));
             let load = || crate::sys::bpf::load(&insns, "test_empty").unwrap();
             let empty = if perfmon {
@@ -5018,7 +4920,7 @@ mod tests {
         #[test]
         #[ignore = "a measurement: scripts/bpf-cost.sh --threads"]
         fn contention() {
-            let rig = Rig::load(Access::Helper, Stamp::Store, true, None).unwrap();
+            let rig = Rig::load(Access::Helper, true, None).unwrap();
             let at = |i: u32| S0 + i * MSS;
             let cores = allowed_cores();
             // Each thread's connection: its segment sent again, its ACK.

@@ -2,8 +2,7 @@
 //! ([`reseq::RESEQ_ENV`], off unless set; read at the start, `main`): the
 //! daemon puts the device of the hold in place ([`hold_dev::ensure`], the
 //! one of the hold of the ACKs, [`win::HOLD_DEVICE`]) and gives it to the
-//! programs of the lanes ([`reseq::set_hold`]); where it cannot (no
-//! `bpf_skb_set_tstamp`, a kernel before [`win::HOLD_KERNEL_MIN`], no ifb)
+//! programs of the lanes ([`reseq::set_hold`]); where it cannot (no ifb)
 //! the programs only clear the stamps the other box sends, so that its
 //! packets still arrive. A watch looks at the device every [`CHECK_EVERY`]
 //! (put back where it went, the programs follow with the reconcile it asks
@@ -21,7 +20,7 @@ use tracing::{error, info, warn};
 use wanderlan_core::sys::hold_dev;
 use wanderlan_core::sys::lanes::reseq::{self, ReseqStat};
 use wanderlan_core::sys::netlink::Netlink;
-use wanderlan_core::sys::{NetOps as _, caps, win};
+use wanderlan_core::sys::{NetOps as _, win};
 
 use crate::host::Host;
 
@@ -71,14 +70,6 @@ pub async fn start(net: &Netlink) -> Option<Reseq> {
             state: Arc::new(Mutex::new(State::default())),
         })
     };
-    if !matches!(caps::tstamp_decided(), Some(caps::Tstamp::Helper)) {
-        return only_cleared(
-            "the programs do not set departure times with the helper (bpf_skb_set_tstamp) on this box",
-        );
-    }
-    if let Err(e) = win::hold_kernel(crate::offload::kernel()) {
-        return only_cleared(&e);
-    }
     let device = match hold_dev::ensure(net, 0).await {
         Ok(device) => device,
         Err(e) => return only_cleared(&e),

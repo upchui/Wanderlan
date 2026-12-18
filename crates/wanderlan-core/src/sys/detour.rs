@@ -544,10 +544,10 @@ mod tests {
                     assert_eq!((run.ret, word(&out, SKB_CB0)), (PASSED, 0), "limit {limit}");
                     assert_eq!(run.out, frame);
                 }
-                // One that came back (6.1 on: the interface it came in on).
-                if let Ok((run, _)) = test_run_skb(tunnel, &big, &skb([0; 4], 5, seg, d.back), 1) {
-                    assert_eq!(run.ret, PASSED, "never twice");
-                }
+                // One that came back.
+                let back = skb([0; 4], 5, seg, d.back);
+                let (run, _) = test_run_skb(tunnel, &big, &back, 1).unwrap();
+                assert_eq!(run.ret, PASSED, "never twice");
             }
         }
 

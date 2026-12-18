@@ -433,8 +433,7 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
             // The fast path looks the way back up by the destination and
             // the router as the interface out (no mark, the interface in
             // is the loopback): IPv4 finds it by the interface alone, IPv6
-            // would take the default route of the main table (from 5.19;
-            // before, it finds none).
+            // would take the default route of the main table.
             if has_fastpath(specs) {
                 state.rules.insert(RuleSpec {
                     priority: RULE_PRIORITY,
@@ -855,8 +854,7 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
 /// public address of the box.
 fn forward_nat(out: &mut String, specs: &[BreakoutSpec]) {
     out.push_str("  chain forward_nat {\n");
-    // (dstnat + 10, as a number: the kernels of Raspberry Pi OS 11 come
-    // with an nft that may not know the sum.)
+    // (dstnat + 10, as a number: an nft may not know the sum.)
     out.push_str("    type nat hook prerouting priority -90; policy accept;\n");
     for spec in specs {
         for (f, dev) in spec.forwards_on() {

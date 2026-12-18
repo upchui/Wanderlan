@@ -148,41 +148,6 @@ pub fn access() -> Function {
     }
 }
 
-/// The name of the function [`tstamp`] tells about.
-pub const TSTAMP: &str = "Departure times of frames";
-
-/// How the BPF programs of the daemon would give a frame its departure time
-/// on this kernel (see [`crate::sys::caps::tstamp`]; for the pacing of the
-/// tunnels, [`crate::sys::pace`]): the daemon's probe, in a thread with its
-/// capabilities. Unknown where this process may not load BPF programs
-/// (no root).
-pub fn tstamp() -> Function {
-    use crate::sys::{bpf, caps};
-    let told = caps::with_caps(caps::SERVICE, bpf::probe_tstamp).and_then(caps::Tstamp::of);
-    let (verdict, text) = match told {
-        Ok(caps::Tstamp::Helper) => (
-            Verdict::Ok,
-            "with their clock (bpf_skb_set_tstamp), for the pacing of the tunnels".into(),
-        ),
-        Ok(caps::Tstamp::Store(why)) => (
-            Verdict::Fallback,
-            format!(
-                "without their clock, which fq takes as well: the kernel has no bpf_skb_set_tstamp before 5.18 ({why}); for the pacing of the tunnels"
-            ),
-        ),
-        Err(why) => (
-            Verdict::Unknown,
-            format!("not checked: {why} (the service decides at its start)"),
-        ),
-    };
-    Function {
-        name: TSTAMP.into(),
-        required: false,
-        verdict,
-        text,
-    }
-}
-
 /// The name of the function [`tcx`] tells about.
 pub const TCX: &str = "TCX links";
 
@@ -240,9 +205,8 @@ pub const MEASURING: &str = "Measuring of the tunnels";
 /// Whether the BPF programs of the tunnels can measure their TCP for the
 /// pacer on this kernel ([`crate::sys::pace`], [`crate::sys::win`]): the
 /// blocks of each direction alone, through helpers, with maps of their own,
-/// loaded in a thread with the daemon's capabilities, the departure times
-/// written as the daemon would ([`crate::sys::caps::tstamp`]). Where the
-/// kernel refuses them, the programs of the tunnels run without them
+/// loaded in a thread with the daemon's capabilities. Where the kernel
+/// refuses them, the programs of the tunnels run without them
 /// (`wanderlan status` says it). Unknown where this process may not load
 /// BPF programs (no root).
 pub fn pacer() -> Function {
@@ -253,7 +217,6 @@ pub fn pacer() -> Function {
     // without the blocks (Ok(Err)).
     let load = || -> Result<Result<(), String>, String> {
         bpf::probe().map_err(|e| e.message)?;
-        caps::tstamp(bpf::probe_tstamp);
         let maps = match pacer::KernelMaps::create() {
             Ok(maps) => maps,
             Err(e) => return Ok(Err(format!("{}: {e}", pacer::NO_MAPS))),

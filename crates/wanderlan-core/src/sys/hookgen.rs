@@ -104,13 +104,11 @@
 //!
 //! The programs are loaded with only the capabilities of the service
 //! (`CAP_BPF`, never `CAP_PERFMON`): no variable offsets on the stack or
-//! added to packet pointers, and on 5.15 and early 6.1 (Raspberry Pi OS 11)
-//! no comparison of a packet pointer with `data_end`, so no direct packet
-//! access (the daemon takes the helper variants there); and on 5.15 and 6.1
-//! no narrow store and no write of a helper into an 8-byte slot of the
-//! stack that holds a spilled register: after a store of 8 bytes of a constant or
-//! bounded value, or (Debian 12) a narrow one at its start, also across the
-//! blocks (see `st8` in [`super::frag`]). Up to 6.12 (not 6.18) the
+//! added to packet pointers, and on 6.6 before its later stable releases no
+//! narrow store and no write of a helper into an 8-byte slot of the stack
+//! that holds a spilled register: after a store of 8 bytes of a constant or
+//! bounded value, or a narrow one at its start, also across the blocks (see
+//! `st8` in [`super::frag`]). Up to 6.12 (not 6.18) the
 //! verifier also follows a jump the other way than a constant decides it
 //! (a speculative execution, without `CAP_PERFMON`): on every way through
 //! the program, nothing is read (a register, a byte of the stack) that the
@@ -256,14 +254,7 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     if spec.pacer {
         let next = a.label();
         match spec.direction {
-            Direction::Egress => pace::emit(
-                &mut a,
-                spec.access,
-                spec.stamp,
-                spec.pacer_lanes,
-                hold_acks,
-                next,
-            ),
+            Direction::Egress => pace::emit(&mut a, spec.access, spec.pacer_lanes, hold_acks, next),
             Direction::Ingress => {
                 win::emit(&mut a, spec.access, spec.pacer_lanes, hold_acks, next, drop)
             }
@@ -1368,14 +1359,6 @@ mod tests {
                 ..HookSpec::new(direction)
             });
         }
-        // The departure times through the helper (5.18 on; the kernel
-        // tests load it where the kernel has it).
-        out.push(HookSpec {
-            mss: Some(MSS),
-            pacer: true,
-            stamp: Stamp::Helper,
-            ..HookSpec::new(Direction::Egress)
-        });
         out.push(HookSpec {
             mss: Some(MSS),
             breakout: BreakoutHook {
@@ -1398,10 +1381,10 @@ mod tests {
             pacer: true,
             ..HookSpec::new(Direction::Egress)
         });
-        // The hold of the ACKs (an experiment, with the helper of the
-        // departure times only): with the blocks of a tunnel's programs
-        // both ways (incoming the VLAN rules and the blocks after the
-        // pacer's, before its end), without and with lanes.
+        // The hold of the ACKs (an experiment): with the blocks of a
+        // tunnel's programs both ways (incoming the VLAN rules and the
+        // blocks after the pacer's, before its end), without and with
+        // lanes.
         let hold = AckHold {
             ifindex: 9,
             target_ns: 45_000_000,
@@ -1419,7 +1402,6 @@ mod tests {
                 pacer: true,
                 pacer_lanes,
                 pacer_hold: Some(hold),
-                stamp: Stamp::Helper,
                 ..HookSpec::new(Direction::Ingress)
             });
             out.push(HookSpec {
@@ -1428,7 +1410,6 @@ mod tests {
                 pacer: true,
                 pacer_lanes,
                 pacer_hold: Some(hold),
-                stamp: Stamp::Helper,
                 ..HookSpec::new(Direction::Egress)
             });
         }
@@ -1631,12 +1612,16 @@ mod tests {
     /// 182 more; since the split tells a frame whose checksum is still to
     /// be computed by the kernel's own state, [`crate::sys::frag`], 2 960
     /// fewer; since the split cuts a packet into as many parts as it needs,
-    /// up to the largest IPv4 packet, [`crate::sys::frag`], 330 380 more.)
+    /// up to the largest IPv4 packet, [`crate::sys::frag`], 330 380 more;
+    /// since only the departure times through the helper are left, which
+    /// every box with Linux 5.18 or later had already, two programs fewer,
+    /// the same ones twice: those of commit 7d2033c2 with the helper give
+    /// this digest.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0xc6cb_5ff0, 498, 996_039));
+        assert_eq!(relay_off_digest(), (0x1242_5a68, 496, 987_521));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -1693,7 +1678,6 @@ mod tests {
             let without = HookSpec {
                 mss: Some(MSS),
                 pacer: true,
-                stamp: Stamp::Helper,
                 ..HookSpec::new(direction)
             };
             let with = HookSpec {
@@ -1734,29 +1718,26 @@ mod tests {
 
     /// The programs of the pacer without the hold of the ACKs (the
     /// experiment off, [`crate::sys::win::HOLD_ENV`]), as a tunnel has them
-    /// in each direction, variant, way of the departure times and with
-    /// lanes: their hashes, which name them, from their code.
+    /// in each direction and variant, without and with lanes: their hashes,
+    /// which name them, from their code.
     fn pacer_hashes() -> Vec<u32> {
         let lanes = PACER_LANES;
         let mut out = Vec::new();
         for direction in [Direction::Ingress, Direction::Egress] {
             for access in Access::ALL {
-                for stamp in Stamp::ALL {
-                    for pacer_lanes in [None, Some(lanes)] {
-                        let spec = HookSpec {
-                            mss: Some(MSS),
-                            flow_hash: direction == Direction::Egress,
-                            neigh: (direction == Direction::Ingress)
-                                .then_some(Neigh { untagged_vid: None }),
-                            pacer: true,
-                            pacer_lanes,
-                            access,
-                            stamp,
-                            count: true,
-                            ..HookSpec::new(direction)
-                        };
-                        out.push(spec.hash());
-                    }
+                for pacer_lanes in [None, Some(lanes)] {
+                    let spec = HookSpec {
+                        mss: Some(MSS),
+                        flow_hash: direction == Direction::Egress,
+                        neigh: (direction == Direction::Ingress)
+                            .then_some(Neigh { untagged_vid: None }),
+                        pacer: true,
+                        pacer_lanes,
+                        access,
+                        count: true,
+                        ..HookSpec::new(direction)
+                    };
+                    out.push(spec.hash());
                 }
             }
         }
@@ -1781,18 +1762,10 @@ mod tests {
             [
                 0x1fc6_3608,
                 0x4aef_b9e1,
-                0x1fc6_3608,
-                0x4aef_b9e1,
                 0x5a07_b617,
                 0xb048_f985,
-                0x5a07_b617,
-                0xb048_f985,
-                0xc990_0dff,
-                0x920b_27e3,
                 0x35dc_577e,
                 0x82e5_b1c6,
-                0xd0b9_b6a3,
-                0x04b3_88c8,
                 0x3c9f_b0ee,
                 0xbf29_eb61,
             ]
@@ -2326,8 +2299,8 @@ mod tests {
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
-    /// without `CAP_PERFMON` on 5.15 and 6.1 (6.1.21, 6.1.192): a narrow
-    /// store, or a write of a helper (byte by byte, `bpf_skb_load_bytes`),
+    /// without `CAP_PERFMON` on 6.6 before its later stable releases
+    /// (6.6.62): a narrow store, or a write of a helper (byte by byte, `bpf_skb_load_bytes`),
     /// into an 8-byte slot that may hold a spilled register. A slot holds
     /// one after a store of 8 bytes (a bounded value is spilled; counted
     /// for every store of 8 bytes here) or a narrow one at its start, until
@@ -3048,7 +3021,7 @@ mod tests {
     mod in_kernel {
         use super::*;
 
-        use crate::sys::bpf::{Map, restricted, restricted_perfmon, test_run_from};
+        use crate::sys::bpf::{Map, restricted, test_run_from};
         use crate::sys::hook::{
             COUNT_MAP, COUNT_MAP_SIZE, DHCP_KEY_SIZE, DHCP_MAP, DHCP_MAP_SIZE, DHCP_SCRATCH_MAP,
             DHCP_VALUE_SIZE, LEARN_MAP, LEARN_MAP_SIZE, NEIGH_KEY_SIZE, NEIGH_MAP, NEIGH_MAP_SIZE,
@@ -3156,8 +3129,7 @@ mod tests {
         fn load_all(access: Access) -> Vec<String> {
             let maps = DaemonMaps::new();
             let mut refused = Vec::new();
-            let helper = crate::sys::bpf::probe_tstamp().is_ok();
-            for spec in specs().into_iter().filter(|s| loads_here(s, helper)) {
+            for spec in specs().into_iter().filter(loads_here) {
                 let spec = HookSpec { access, ..spec };
                 let all = Maps {
                     learn: Some(maps.learn[0].fd()),
@@ -3205,99 +3177,48 @@ mod tests {
 
         /// Whether the daemon would load `spec` on the running kernel, as
         /// it decides there (every test that loads the programs of
-        /// [`specs`] skips the others): one that sets departure times
-        /// through `bpf_skb_set_tstamp` (5.18 on) only where its probe
-        /// found the helper (`helper`: [`Stamp::decided`]; the holds of the
-        /// ACKs and of the resequencing only with it, wanderland's
-        /// `ack_hold::start` and `reseq::start`), and the lane relay's
-        /// interception only where the relay runs (wanderland's
-        /// `relay::can_try`, [`crate::kernel::LANE_RELAY_KERNEL`]: on 6.6
-        /// the verifier gives up on some of its programs at a million
-        /// instructions).
-        fn loads_here(spec: &HookSpec, helper: bool) -> bool {
-            let holds =
-                spec.pacer_hold.is_some() || spec.reseq.as_ref().is_some_and(|r| r.hold.is_some());
-            (helper || (spec.stamp != Stamp::Helper && !holds))
-                && (spec.relay.is_none() || relay_kernel())
+        /// [`specs`] skips the others): the lane relay's interception only
+        /// where the relay runs (wanderland's `relay::can_try`,
+        /// [`crate::kernel::LANE_RELAY_KERNEL`]: on 6.6 the verifier gives
+        /// up on some of its programs at a million instructions).
+        fn loads_here(spec: &HookSpec) -> bool {
+            spec.relay.is_none() || relay_kernel()
         }
 
         /// The running kernel is one the lane relay runs on
         /// ([`crate::kernel::LANE_RELAY_KERNEL`] on).
         fn relay_kernel() -> bool {
-            let release = release();
-            let mut v = release
-                .split(|c: char| !c.is_ascii_digit())
-                .filter_map(|n| n.parse::<u32>().ok());
-            (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= crate::kernel::LANE_RELAY_KERNEL
-        }
-
-        /// The release of the running kernel.
-        fn release() -> String {
-            std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .map(|r| r.trim().to_string())
-                .unwrap_or_default()
+            crate::kernel::running() >= Some(crate::kernel::LANE_RELAY_KERNEL)
         }
 
         /// The verifier of the running kernel takes every program the
         /// daemon would load here ([`loads_here`]), also
         /// blocks together that no interface has yet (VLAN rules and
-        /// splitting), in both variants: the helper one with only the
-        /// capabilities of the service (its rules are stricter than for
-        /// root), the direct one so where the probe of the daemon finds the
-        /// kernel takes it (on 5.15 and early 6.1 every program that reads
-        /// directly is refused then: the daemon takes the helpers there),
-        /// and with `CAP_PERFMON` on every kernel (the other tests compare
-        /// both variants everywhere); those of the uplinks with any map of
-        /// the learned endpoints. The line `BPF access on …` says which
-        /// variant the daemon takes here (scripts/pi-kernels.sh shows it per
-        /// kernel).
+        /// splitting), in both variants with only the capabilities of the
+        /// service (the verifier's rules are stricter than for root); those
+        /// of the uplinks with any map of the learned endpoints. The probe
+        /// of the daemon takes the direct variant. The line `BPF access on
+        /// …` says so (scripts/pi-kernels.sh shows it per kernel).
         #[test]
-        #[ignore = "needs CAP_BPF and CAP_PERFMON"]
+        #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_the_programs() {
-            let refused = restricted(|| load_all(Access::Helper));
-            assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
-            let probe = restricted(crate::sys::bpf::probe_direct);
-            let without = restricted(|| load_all(Access::Direct));
-            let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
-            // (Those that load here: on 6.1 and 5.15 not the lane relay's.)
-            let reads: usize = specs()
-                .into_iter()
-                .filter(|spec| loads_here(spec, helper))
-                .map(|spec| {
-                    program(&HookSpec {
-                        access: Access::Direct,
-                        ..spec
-                    })
-                })
-                .filter(|insns| reads_direct(insns))
-                .count();
-            match &probe {
-                Ok(()) => assert!(without.is_empty(), "refused:\n{}", without.join("\n")),
-                // Each with both maps.
-                Err(_) => assert_eq!(without.len(), 2 * reads, "{}", without.join("\n")),
+            for access in Access::ALL {
+                let refused = restricted(|| load_all(access));
+                assert!(
+                    refused.is_empty(),
+                    "{access:?}, refused:\n{}",
+                    refused.join("\n")
+                );
             }
-            let with_probe = restricted_perfmon(crate::sys::bpf::probe_direct);
-            let with = restricted_perfmon(|| load_all(Access::Direct));
-            assert!(
-                with.is_empty(),
-                "refused with CAP_PERFMON:\n{}",
-                with.join("\n")
-            );
-            assert!(with_probe.is_ok(), "{with_probe:?}");
-            let way = match &probe {
-                Ok(()) => "the daemon reads directly".to_string(),
-                Err(e) => format!(
-                    "the daemon takes the helpers: direct only with CAP_PERFMON (without: {})",
-                    e.rsplit("; ").next().unwrap_or(e)
-                ),
-            };
+            let probe = restricted(crate::sys::bpf::probe_direct);
+            assert_eq!(probe, Ok(()), "the daemon would take the helpers");
             // (Past the capture of the test's output: the console of
             // scripts/pi-kernels.sh shows it.)
             use std::io::Write as _;
             let _ = writeln!(
                 std::io::stderr(),
-                "BPF access on {}: helpers ok; {way}; with CAP_PERFMON ok",
-                release()
+                "BPF access on {}: helpers ok; the daemon reads directly",
+                crate::kernel::release(std::path::Path::new("/"))
             );
             // Every program has an id of its own (with the capabilities of
             // the service).
@@ -3558,24 +3479,20 @@ mod tests {
         /// Both variants of every program the daemon would load on this
         /// kernel ([`loads_here`]) give the same verdict and the same
         /// frame for every frame of [`frames`], as forwarded from a trunk
-        /// port, from a port of a breakout and from the box itself (where
-        /// the kernel takes an interface for a test run, 6.1 on). The direct
-        /// variant with `CAP_PERFMON` where the kernel takes it only so (the
-        /// daemon takes the helpers there). The first part of a split
+        /// port, from a port of a breakout and from the box itself. The first
+        /// part of a split
         /// datagram that was no fragment (the frame a test run gives back)
         /// has an ID of its own, random, in each: the same but for the ID
         /// and the header checksum, each ID not 0 and each header checksum
         /// right (one ID in all parts: the tests of [`crate::sys::frag`]).
         #[test]
-        #[ignore = "needs CAP_BPF and CAP_PERFMON"]
+        #[ignore = "needs CAP_BPF"]
         fn both_variants_give_the_same_verdict_and_frame() {
-            let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
-            let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
             let maps = restricted(DaemonMaps::new);
             let frames = frames();
             let mut differ = Vec::new();
             let mut runs = 0;
-            for spec in specs().into_iter().filter(|s| loads_here(s, helper)) {
+            for spec in specs().into_iter().filter(loads_here) {
                 let loaded: Vec<OwnedFd> = Access::ALL
                     .iter()
                     .map(|&access| {
@@ -3583,22 +3500,13 @@ mod tests {
                             access,
                             ..spec.clone()
                         };
-                        let load = || load(&spec, maps.of(&spec, 0)).unwrap();
-                        if access == Access::Direct && !direct_without {
-                            restricted_perfmon(load)
-                        } else {
-                            restricted(load)
-                        }
+                        restricted(|| load(&spec, maps.of(&spec, 0)).unwrap())
                     })
                     .collect();
                 for (what, frame) in &frames {
                     for came_in_on in [7, 21, 0] {
                         let run = |prog: &OwnedFd| test_run_from(prog, frame, came_in_on);
                         let (mut helper, mut direct) = (run(&loaded[0]), run(&loaded[1]));
-                        if came_in_on != 0 && helper.is_err() {
-                            // (Before 6.1: no interface for a test run.)
-                            continue;
-                        }
                         runs += 1;
                         for (variant, result) in [("helper", &mut helper), ("direct", &mut direct)]
                         {
@@ -3997,15 +3905,9 @@ mod tests {
         }
 
         /// Loads `spec` (both maps it may need, made here) with the
-        /// capabilities of the service, the direct variant with
-        /// `CAP_PERFMON` where the kernel takes it only so (the daemon takes
-        /// the helpers there); `None` where it takes it not even then.
-        fn load_measured(spec: &HookSpec, maps: Maps<'_>) -> Option<OwnedFd> {
-            let direct = spec.access == Access::Direct;
-            if !direct || restricted(crate::sys::bpf::probe_direct).is_ok() {
-                return Some(restricted(|| load(spec, maps)).unwrap());
-            }
-            crate::sys::bpf::restricted_perfmon(|| load(spec, maps)).ok()
+        /// capabilities of the service.
+        fn load_measured(spec: &HookSpec, maps: Maps<'_>) -> OwnedFd {
+            restricted(|| load(spec, maps)).unwrap()
         }
 
         /// Only the frames through a veth pair ([`through_veth`]):
@@ -4078,9 +3980,9 @@ mod tests {
                         )
                     })
                 })
-                .filter_map(|(what, spec)| {
-                    let prog = load_measured(&spec, maps)?;
-                    Some((what, spec, prog))
+                .map(|(what, spec)| {
+                    let prog = load_measured(&spec, maps);
+                    (what, spec, prog)
                 })
                 .collect();
             let frames = frames();
@@ -4260,7 +4162,7 @@ mod tests {
             // in both variants.
             let empty = restricted(|| load(&HookSpec::new(Direction::Ingress), *maps)).unwrap();
             let mut progs: Vec<(String, OwnedFd)> = vec![("empty program".into(), empty)];
-            progs.extend(Access::ALL.into_iter().filter_map(|access| {
+            progs.extend(Access::ALL.into_iter().map(|access| {
                 let spec = HookSpec {
                     access,
                     ..spec.clone()
@@ -4269,7 +4171,7 @@ mod tests {
                     Access::Helper => format!("{PROG}, helpers"),
                     Access::Direct => format!("{PROG}, direct"),
                 };
-                Some((what, load_measured(&spec, *maps)?))
+                (what, load_measured(&spec, *maps))
             }));
             let tcx = crate::sys::tcx::kernel_has_tcx();
             let rows = crate::sys::bpf::restricted_async_out(|| async {
