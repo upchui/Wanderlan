@@ -23,6 +23,7 @@ pub mod hookgen;
 pub mod lanes;
 pub mod learn;
 pub mod linux;
+pub mod mptcp_sysctl;
 pub mod mss;
 pub mod nat;
 pub mod neigh;

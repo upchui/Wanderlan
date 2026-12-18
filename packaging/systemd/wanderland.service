@@ -100,9 +100,11 @@ ProtectSystem=strict
 # of the kernel's own default (setting tcp_congestion), the value before
 # back on stop; writing it loads tcp_bbr (the kernel does, for the daemon's
 # CAP_NET_ADMIN). The lane relay's MPTCP resend time of announcements
-# (add_addr_timeout, the value before back on stop; "-": a kernel without
-# MPTCP has none).
-ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf -/proc/sys/net/ipv6/conf /proc/sys/net/ipv4/tcp_congestion_control -/proc/sys/net/mptcp/add_addr_timeout /sys/devices -/sys/fs/bpf/wanderlan
+# (add_addr_timeout) and the time MPTCP stays off after a blackhole
+# (blackhole_timeout, 0 while it runs), the values before back on stop;
+# "-": a kernel without MPTCP has neither, one before 6.12 no
+# blackhole_timeout.
+ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf -/proc/sys/net/ipv6/conf /proc/sys/net/ipv4/tcp_congestion_control -/proc/sys/net/mptcp/add_addr_timeout -/proc/sys/net/mptcp/blackhole_timeout /sys/devices -/sys/fs/bpf/wanderlan
 ReadOnlyPaths=-/sys/devices/system
 ProtectHome=yes
 PrivateTmp=yes

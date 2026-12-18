@@ -222,7 +222,7 @@ fn may_miss(name: &str, e: &io::Error) -> bool {
 /// A mount namespace of this thread's own, with a new `proc` on `/proc`
 /// (that of the relay's network namespace, writable).
 #[allow(unsafe_code)]
-fn own_proc() -> io::Result<()> {
+pub(crate) fn own_proc() -> io::Result<()> {
     let check = |rc: libc::c_int| {
         if rc == 0 {
             Ok(())

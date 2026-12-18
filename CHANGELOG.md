@@ -46,6 +46,20 @@ All notable changes to wanderlan are documented in this file.
   of the relay on an emulated line whose round trip varies.
 - Each box caps what it sends: an upload needs the update at the devices'
   box, a download at the server's.
+- A peer that is away for a few seconds (its daemon restarts, its line
+  drops out) no longer leaves the lane relay of a box with Linux 6.12 or
+  later on one lane for up to an hour (`degraded: lane 2 has no subflow,
+  lane 3 has no subflow, lane 4 has no subflow`): where a connection's
+  first SYNs went unanswered and the next one was, the kernel took the
+  path for one that drops MPTCP and dialed every new connection as plain
+  TCP (`MPTcpExtBlackhole`, `MPTcpExtMPCapableSYNTXDisabled`). While the
+  relay runs, that detection is off (`net.mptcp.blackhole_timeout` at 0,
+  the value before back at the stop): the relay's connections run inside
+  WireGuard, where no middlebox sees their options. It is a setting of the
+  box, so its other programs that dial MPTCP lose the detection too; one
+  whose path really drops MPTCP then waits about 3 s for each connection,
+  which goes on as plain TCP. Each box needs the update for the
+  connections it dials itself.
 
 ## [1.3.27] - 2026-12-17
 

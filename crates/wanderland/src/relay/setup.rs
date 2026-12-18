@@ -1,8 +1,9 @@
 //! What the relay puts into the kernel for the network it serves, compared
 //! with the kernel when that changes and every [`CHECK_EVERY`]:
 //! - the path manager's limits, raised to [`relay::LIMIT_SUBFLOWS`] and
-//!   [`relay::LIMIT_ADD_ADDR_ACCEPTED`] (never lowered), its resend time
-//!   of announcements lowered to [`ADD_ADDR_TIMEOUT`], and its signal
+//!   [`relay::LIMIT_ADD_ADDR_ACCEPTED`] (never lowered), the settings of
+//!   [`MptcpSysctl`] (its resend time of announcements lowered to 1 s, the
+//!   kernel's detection of MPTCP blackholes off), and its signal
 //!   endpoints at the inner address and the ports of lanes 1 to 3 (the
 //!   kernel listens there for joins and announces them on every MPTCP
 //!   connection; before one is added, the sockets in TIME_WAIT there are
@@ -16,9 +17,9 @@
 //!
 //! What it adds to the path manager is in the record ([`super::RECORD`])
 //! before it is added: the cleanup after a run removes it, and puts the
-//! limits back. Without a record the cleanup still removes what can only be
-//! the relay's (the rules and routes of its protocol, signal endpoints at
-//! an inner address and a lane port).
+//! limits and settings back. Without a record the cleanup still removes
+//! what can only be the relay's (the rules and routes of its protocol,
+//! signal endpoints at an inner address and a lane port).
 //!
 //! Once put, the rules, the `unreachable` routes of the lane tables and
 //! the guards stay while a leg's socket may still send ([`Setup::settle`])
@@ -28,7 +29,7 @@
 //! then are unreachable), no claim at all also the endpoints; once no
 //! claim came for [`WITHDRAW_AFTER`] and no leg's socket is left (a reset,
 //! the last tunnel with lanes gone), everything goes as at the stop, the
-//! limits and the resend time back, the record removed.
+//! limits and the settings back, the record removed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -41,6 +42,7 @@ use tracing::{debug, warn};
 use wanderlan_core::relay::{
     self, LIMIT_ADD_ADDR_ACCEPTED, LIMIT_SUBFLOWS, PORTS, RelayRoute, RelayRule, RouteTarget,
 };
+use wanderlan_core::sys::mptcp_sysctl::MptcpSysctl;
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::netlink_mptcp::{FLAG_SIGNAL, PmLimits};
 use wanderlan_core::sys::{NetOps as _, SysError, nft_ip};
@@ -60,22 +62,6 @@ const WITHDRAW_MAX: Duration = Duration::from_secs(30);
 /// After a withdrawal that left something, the next try.
 const WITHDRAW_RETRY: Duration = Duration::from_secs(60);
 
-/// The path manager's resend time of an announcement (ADD_ADDR) that was
-/// not echoed, in seconds, while the relay runs (the kernel's default is
-/// 120). The in-kernel path manager holds one received announcement until
-/// its worker takes it; one that comes while another still waits is
-/// dropped (`MPTcpExtAddAddrDrop`) and not echoed, so the announcer sends
-/// it again only after `net.mptcp.add_addr_timeout`. A leg's three
-/// announcements come within a few milliseconds of each other, and on a
-/// real 6.12 box the last one was dropped for most legs where the lane
-/// client is the MPTCP server: that lane's subflow came two minutes late.
-/// Resent after a second, its join comes within the leg's settle time.
-pub const ADD_ADDR_TIMEOUT: u32 = 1;
-
-/// Where the kernel has it (per network namespace: the legs are in the
-/// box's own).
-const ADD_ADDR_TIMEOUT_PATH: &str = "/proc/sys/net/mptcp/add_addr_timeout";
-
 /// What the relay added to the path manager.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -85,6 +71,10 @@ pub struct Record {
     /// The resend time of announcements before it lowered it (seconds).
     #[serde(default)]
     pub add_addr_timeout: Option<u32>,
+    /// The time the kernel turns MPTCP off for after a blackhole, before it
+    /// set it to 0 (seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackhole_timeout: Option<u32>,
     /// The endpoints it added (address, port).
     #[serde(default)]
     pub endpoints: BTreeSet<(Ipv4Addr, u16)>,
@@ -100,6 +90,14 @@ impl Record {
                 warn!("Lane relay: {}: {e}", path.display());
                 None
             }
+        }
+    }
+
+    /// The value of `s` before the relay changed it.
+    fn before(&mut self, s: MptcpSysctl) -> &mut Option<u32> {
+        match s {
+            MptcpSysctl::AddAddrTimeout => &mut self.add_addr_timeout,
+            MptcpSysctl::BlackholeTimeout => &mut self.blackhole_timeout,
         }
     }
 
@@ -189,10 +187,18 @@ impl Setup {
             Some((own, rp_strict, routes, clients)) => {
                 let r = self.limits(net, path).await;
                 complete &= self.told("limits", r);
-                // (Without it a dropped announcement only comes late: a
-                // failure is told, and does not make every tick compare.)
-                let r = self.add_addr_timeout(path);
-                self.told("announcement resends", r);
+                // (Without them a dropped announcement only comes late,
+                // a leg dialed while the peer was away may turn MPTCP off
+                // for a while: a failure is told, and does not make every
+                // tick compare.)
+                for s in MptcpSysctl::ALL {
+                    let r = self.mptcp_sysctl(path, s);
+                    let what = match s {
+                        MptcpSysctl::AddAddrTimeout => "announcement resends",
+                        MptcpSysctl::BlackholeTimeout => "MPTCP blackhole settings",
+                    };
+                    self.told(what, r);
+                }
                 let r = self.endpoints(net, path, Some(*own)).await;
                 complete &= self.told("endpoints", r);
                 let r = rules(net, *own, *rp_strict).await;
@@ -256,20 +262,35 @@ impl Setup {
         Ok(())
     }
 
-    /// The path manager's resend time of announcements
-    /// [`ADD_ADDR_TIMEOUT`] (the one before in the record first).
-    fn add_addr_timeout(&mut self, path: &Path) -> Result<(), String> {
-        let now = read_add_addr_timeout()?;
-        if now == ADD_ADDR_TIMEOUT {
+    /// The setting `s` at the relay's value (the one before in the record
+    /// first). One the kernel does not have needs nothing.
+    fn mptcp_sysctl(&mut self, path: &Path, s: MptcpSysctl) -> Result<(), String> {
+        let now = match s.read() {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let want = s.relay_value();
+        if now == want {
             return Ok(());
         }
-        if self.record.add_addr_timeout.is_none() {
-            self.record.add_addr_timeout = Some(now);
+        let before = self.record.before(s);
+        if before.is_none() {
+            *before = Some(now);
             self.record.save(path);
         }
-        write_add_addr_timeout(ADD_ADDR_TIMEOUT)?;
+        s.write(want).map_err(|e| e.to_string())?;
+        let why = match s {
+            MptcpSysctl::AddAddrTimeout => {
+                "an announcement the peer's path manager dropped comes again at once"
+            }
+            MptcpSysctl::BlackholeTimeout => {
+                "a leg dialed while the peer was away no longer turns MPTCP off for an hour"
+            }
+        };
         log_change!(
-            "Lane relay: MPTCP add_addr_timeout {ADD_ADDR_TIMEOUT} s (was {now} s): an announcement the peer's path manager dropped comes again at once"
+            "Lane relay: MPTCP {} {want} s (was {now} s): {why}",
+            s.name()
         );
         Ok(())
     }
@@ -446,7 +467,7 @@ impl Setup {
         }
         if self.remove(net, path).await {
             log_change!(
-                "Lane relay: no network has tunnels with lanes: its endpoints, rules, routes and guards are removed, the MPTCP limits and add_addr_timeout back"
+                "Lane relay: no network has tunnels with lanes: its endpoints, rules, routes and guards are removed, the MPTCP limits and settings back"
             );
             self.put = false;
             self.idle_since = None;
@@ -467,10 +488,13 @@ impl Setup {
         }
         let complete = self.withdraw(net, path).await;
         let limits = restore_limits(net, &self.record).await;
-        let resends = restore_add_addr_timeout(&self.record);
+        let mut settings = true;
+        for s in MptcpSysctl::ALL {
+            settings &= restore_mptcp_sysctl(s, *self.record.before(s));
+        }
         self.applied = None;
         self.checked = None;
-        if complete && limits && resends {
+        if complete && limits && settings {
             let _ = std::fs::remove_file(path);
             self.record = Record::default();
             true
@@ -648,20 +672,20 @@ async fn restore_limits(net: &Netlink, record: &Record) -> bool {
     }
 }
 
-/// The resend time of announcements of the record back, where it is still
-/// the relay's (one set since stays): whether nothing of it is left.
-fn restore_add_addr_timeout(record: &Record) -> bool {
-    let Some(before) = record.add_addr_timeout else {
+/// The setting `s` back to `before` (of the record), where it still has the
+/// relay's value (one set since stays): whether nothing of it is left.
+fn restore_mptcp_sysctl(s: MptcpSysctl, before: Option<u32>) -> bool {
+    let Some(before) = before else {
         return true;
     };
-    let r = match read_add_addr_timeout() {
-        Ok(now) if now != ADD_ADDR_TIMEOUT => return true,
-        Ok(_) => write_add_addr_timeout(before),
+    let r = match s.read() {
+        Ok(now) if now != s.relay_value() => return true,
+        Ok(_) => s.write(before),
         Err(e) => Err(e),
     };
     match r {
         Ok(()) => {
-            log_change!("Lane relay: MPTCP add_addr_timeout back to {before} s");
+            log_change!("Lane relay: MPTCP {} back to {before} s", s.name());
             true
         }
         Err(e) => {
@@ -669,19 +693,6 @@ fn restore_add_addr_timeout(record: &Record) -> bool {
             false
         }
     }
-}
-
-fn read_add_addr_timeout() -> Result<u32, String> {
-    let text = std::fs::read_to_string(ADD_ADDR_TIMEOUT_PATH)
-        .map_err(|e| format!("{ADD_ADDR_TIMEOUT_PATH}: {e}"))?;
-    text.trim()
-        .parse()
-        .map_err(|e| format!("{ADD_ADDR_TIMEOUT_PATH}: {e}"))
-}
-
-fn write_add_addr_timeout(seconds: u32) -> Result<(), String> {
-    std::fs::write(ADD_ADDR_TIMEOUT_PATH, seconds.to_string())
-        .map_err(|e| format!("{ADD_ADDR_TIMEOUT_PATH}: {e}"))
 }
 
 /// The cleanup without a record (it was lost, unreadable, or never
@@ -766,6 +777,7 @@ mod tests {
                 subflows: 2,
             }),
             add_addr_timeout: Some(120),
+            blackhole_timeout: Some(3600),
             endpoints: [(Ipv4Addr::new(240, 0, 0, 1), 51825)].into(),
         };
         let text = serde_json::to_string(&record).unwrap();
@@ -774,5 +786,23 @@ mod tests {
             serde_json::from_str::<Record>("{}").unwrap(),
             Record::default()
         );
+        // One of 1.3.27 and before (no blackhole_timeout) reads, and one
+        // without it is written as then.
+        let old = r#"{"limits":null,"add_addr_timeout":120,"endpoints":[]}"#;
+        let read = serde_json::from_str::<Record>(old).unwrap();
+        assert_eq!(
+            (read.add_addr_timeout, read.blackhole_timeout),
+            (Some(120), None)
+        );
+        assert_eq!(serde_json::to_string(&read).unwrap(), old);
+    }
+
+    #[test]
+    fn the_record_keeps_each_setting_before() {
+        let mut record = Record::default();
+        *record.before(MptcpSysctl::BlackholeTimeout) = Some(3600);
+        *record.before(MptcpSysctl::AddAddrTimeout) = Some(120);
+        assert_eq!(record.blackhole_timeout, Some(3600));
+        assert_eq!(record.add_addr_timeout, Some(120));
     }
 }

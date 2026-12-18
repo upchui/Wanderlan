@@ -96,6 +96,8 @@ if [ -r "$boot" ]; then
   [ "$limits" = "$(sed -n 1p "$boot")" ] || echo "relay mptcp limits $limits (at boot: $(sed -n 1p "$boot"))"
   timeout=$(cat /proc/sys/net/mptcp/add_addr_timeout 2>/dev/null)
   [ "$timeout" = "$(sed -n 2p "$boot")" ] || echo "relay mptcp add_addr_timeout $timeout (at boot: $(sed -n 2p "$boot"))"
+  blackhole=$(cat /proc/sys/net/mptcp/blackhole_timeout 2>/dev/null)
+  [ "$blackhole" = "$(sed -n 3p "$boot")" ] || echo "relay mptcp blackhole_timeout $blackhole (at boot: $(sed -n 3p "$boot"))"
 fi
 for file in /run/wanderlan/wanderlan.sock /run/wanderlan/tcx-names /var/lib/wanderlan/breakout-sysctl /var/lib/wanderlan/rps-before \
   /var/lib/wanderlan/tcp-congestion-before /var/lib/wanderlan/clsact /var/lib/wanderlan/relay.json \
