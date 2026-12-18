@@ -29,6 +29,13 @@ All notable changes to wanderlan are documented in this file.
 - A peer's daemon that starts again is seen in its first answer to a
   probe, not up to 10 s later with its requests: the compression to it
   no longer goes off and on again after such a start.
+- A box sets the WireGuard of a peer whose daemon started again anew
+  once more a second later (up to three times) where no handshake
+  followed: the peer learns the box's key from the same probe whose
+  answer tells of its new run, so the first handshake could come too
+  early, and WireGuard tried again only 5 s later. In the test network a
+  restart of a server cut its client's traffic for 1.4 to 6.5 s, 6.4 to
+  11.5 s between two boxes of 1.3.28.
 
 ## [1.3.28] - 2026-12-18
 

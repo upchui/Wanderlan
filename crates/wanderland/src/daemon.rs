@@ -392,6 +392,37 @@ const WG_WATCH_EVERY: Duration = Duration::from_secs(5);
 /// The same where a tunnel has WireGuard lanes: their health
 /// (`crate::lanes`) follows every second.
 const LANE_WATCH_EVERY: Duration = Duration::from_secs(1);
+/// How long after a peer's WireGuard was set anew at its restart a
+/// handshake must have come, else it is set anew once more
+/// ([`Controller::recheck_wireguard_resets`]).
+const WG_RESET_RECHECK: Duration = Duration::from_secs(1);
+/// How often the WireGuard of a peer that started again is set anew at
+/// most (the first included).
+const WG_RESET_TRIES: u8 = 3;
+
+/// What follows a check of a peer whose WireGuard was set anew `tries`
+/// times, the last at `set` (wall clock): `handshake` is its peer in the
+/// device (`None`: not there; `Some(None)`: no handshake yet).
+#[derive(Debug, PartialEq, Eq)]
+enum ResetNext {
+    /// Nothing more: it shook hands since, it is gone, or it was set anew
+    /// often enough.
+    Done,
+    /// Set it anew once more.
+    Again,
+}
+
+fn reset_next(
+    handshake: Option<Option<std::time::SystemTime>>,
+    set: std::time::SystemTime,
+    tries: u8,
+) -> ResetNext {
+    match handshake {
+        Some(None) if tries < WG_RESET_TRIES => ResetNext::Again,
+        Some(Some(at)) if at < set && tries < WG_RESET_TRIES => ResetNext::Again,
+        _ => ResetNext::Done,
+    }
+}
 /// A site that answered probes within this time (three probe rounds)
 /// counts as running: a join does not take over its entry.
 const ALIVE_WINDOW: Duration = Duration::from_secs(15);
@@ -671,6 +702,11 @@ struct Controller {
     /// the network (the status counts the time without a handshake from
     /// there at most).
     wg_set: BTreeMap<SiteId, Instant>,
+    /// The peers whose WireGuard was set anew at their restart and that
+    /// have not shaken hands since: when (monotonic and wall clock, as
+    /// the kernel tells handshakes; taken before, so that a handshake that
+    /// comes while the lanes are set counts), how often so far.
+    wg_reset: BTreeMap<SiteId, (Instant, std::time::SystemTime, u8)>,
     /// Since when each encrypted peer may shake hands with WireGuard: it
     /// answers the probes, its tunnel is up, both run the same network and
     /// no change waits here (as [`Self::watch_wireguard`] saw it last).
@@ -1341,6 +1377,7 @@ impl Controller {
             learn_next: Instant::now(),
             endpoint_seen: BTreeMap::new(),
             wg_set: BTreeMap::new(),
+            wg_reset: BTreeMap::new(),
             wg_ready: BTreeMap::new(),
             moved_at: None,
             wg_watch: crate::wg_watch::WgWatch::default(),
@@ -2851,10 +2888,11 @@ impl Controller {
     /// device of this site is set anew, so that the old session goes and a
     /// handshake follows at once (else the session of this site would wait
     /// for its next rekey). Only where this site knows where the peer is:
-    /// else the peer starts the handshake itself.
-    async fn reset_wireguard_peer(&mut self, peer: SiteId) {
+    /// else the peer starts the handshake itself. True where the peer was
+    /// set anew in the device of the network.
+    async fn reset_wireguard_peer(&mut self, peer: SiteId) -> bool {
         let Some(desired) = self.derived().desired else {
-            return;
+            return false;
         };
         let Some((device, spec)) = desired
             .wireguard
@@ -2862,7 +2900,7 @@ impl Controller {
             .find_map(|w| Some((w, w.peer(peer)?)))
             .filter(|(_, p)| p.set.endpoint.is_some())
         else {
-            return;
+            return false;
         };
         let link = match self.sys.links().await {
             Ok(links) => links
@@ -2870,12 +2908,12 @@ impl Controller {
                 .find(|l| l.name == device.name && desired::is_owner_alias(l.alias.as_deref())),
             Err(e) => {
                 debug!("{e}");
-                return;
+                return false;
             }
         };
-        let Some(link) = link else { return };
+        let Some(link) = link else { return false };
         let set = std::slice::from_ref(&spec.set);
-        match self
+        let done = match self
             .sys
             .set_wg_peers(link.index, &device.name, set, &[spec.set.public_key])
             .await
@@ -2886,9 +2924,13 @@ impl Controller {
                     spec.peer_name
                 );
                 self.wg_set.insert(peer, Instant::now());
+                true
             }
-            Err(e) => warn!("{e}"),
-        }
+            Err(e) => {
+                warn!("{e}");
+                false
+            }
+        };
         // Its lanes alike, right after (where this site knows where they
         // are: the lane client).
         let links = self.sys.links().await.unwrap_or_default();
@@ -2918,6 +2960,76 @@ impl Controller {
                     self.lane_set.insert((peer, lane.lane), put_at);
                 }
                 Err(e) => warn!("{e}"),
+            }
+        }
+        done
+    }
+
+    /// The peers whose WireGuard was set anew at their restart (see
+    /// [`Self::reset_wireguard_peer`]) and that did not shake hands within
+    /// [`WG_RESET_RECHECK`]: set anew once more, up to [`WG_RESET_TRIES`].
+    /// The peer learns this site's key from the same probe whose answer
+    /// told of its restart, so the first handshake may come before the
+    /// peer put this site into its device; WireGuard itself would try
+    /// again only 5 s later.
+    async fn recheck_wireguard_resets(&mut self) {
+        let due: Vec<_> = self
+            .wg_reset
+            .iter()
+            .filter(|(_, (at, ..))| at.elapsed() >= WG_RESET_RECHECK)
+            .map(|(peer, r)| (*peer, *r))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let Some(desired) = self.derived().desired else {
+            self.wg_reset.clear();
+            return;
+        };
+        let links = match self.sys.links().await {
+            Ok(links) => links,
+            Err(e) => {
+                debug!("{e}");
+                return;
+            }
+        };
+        for (peer, (_, wall, tries)) in due {
+            let found = desired
+                .wireguard
+                .iter()
+                .find_map(|w| Some((w, w.peer(peer)?)))
+                .and_then(|(device, spec)| {
+                    let link = links.iter().find(|l| {
+                        l.name == device.name && desired::is_owner_alias(l.alias.as_deref())
+                    })?;
+                    Some((link.index, spec.set.public_key))
+                });
+            let handshake = match found {
+                Some((index, key)) => match self.sys.wireguard(index).await {
+                    Ok(device) => device.and_then(|d| d.peer(&key).map(|p| p.handshake)),
+                    Err(e) => {
+                        debug!("{e}");
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            match reset_next(handshake, wall, tries) {
+                ResetNext::Done => {
+                    self.wg_reset.remove(&peer);
+                }
+                ResetNext::Again => {
+                    debug!(
+                        "\"{}\" shook no hands with WireGuard since it was set anew: set anew again",
+                        self.peer_label(peer)
+                    );
+                    let set = (Instant::now(), std::time::SystemTime::now());
+                    if self.reset_wireguard_peer(peer).await {
+                        self.wg_reset.insert(peer, (set.0, set.1, tries + 1));
+                    } else {
+                        self.wg_reset.remove(&peer);
+                    }
+                }
             }
         }
     }
@@ -3351,7 +3463,11 @@ impl Controller {
                     .table_cmds
                     .send(crate::table::Cmd::Restarted(peer))
                     .await;
-                self.reset_wireguard_peer(peer).await;
+                // (Before: a handshake right after counts.)
+                let set = (Instant::now(), std::time::SystemTime::now());
+                if self.reset_wireguard_peer(peer).await {
+                    self.wg_reset.insert(peer, (set.0, set.1, 1));
+                }
             }
             Input::Probe(ProbeEvent::Endpoint { peer, addr }) => {
                 self.control_endpoints.insert(peer, addr);
@@ -3917,6 +4033,7 @@ impl Controller {
             Err(e) => self.error_once(format!("{e:#}")),
         }
         self.learn_endpoints().await;
+        self.recheck_wireguard_resets().await;
         self.watch_wireguard().await;
         // The names of the devices, for the next start.
         if self.names_at.elapsed() >= NAMES_EVERY {
@@ -6131,6 +6248,28 @@ fn pacer_lanes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer set anew at its restart that has not shaken hands since (its
+    /// first handshake came before it knew this site's key) is set anew
+    /// again, at most `WG_RESET_TRIES` times in all; one that shook hands
+    /// since, or is no longer in the device, is done with.
+    #[test]
+    fn a_peer_set_anew_without_a_handshake_since_is_set_anew_again() {
+        use std::time::SystemTime;
+        let set = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let before = set - Duration::from_secs(30);
+        let after = set + Duration::from_millis(5);
+        assert_eq!(reset_next(Some(None), set, 1), ResetNext::Again);
+        // (A handshake of the session before: none since.)
+        assert_eq!(reset_next(Some(Some(before)), set, 1), ResetNext::Again);
+        assert_eq!(reset_next(Some(Some(after)), set, 1), ResetNext::Done);
+        assert_eq!(reset_next(None, set, 1), ResetNext::Done);
+        assert_eq!(
+            reset_next(Some(None), set, WG_RESET_TRIES - 1),
+            ResetNext::Again
+        );
+        assert_eq!(reset_next(Some(None), set, WG_RESET_TRIES), ResetNext::Done);
+    }
 
     /// Networks that do not end are waited for until one deadline for all,
     /// not one each: the stop stays below systemd's limit.
