@@ -8,9 +8,11 @@
 //! samples: the bytes of the splits are the splice workers' count), and
 //! the lowest round trip each subflow saw (`tcpi_min_rtt`, the kernel's
 //! over its last five minutes), from which the splits take the round trip
-//! floor of each lane for the send caps of the legs ([`floors`]), and the
+//! floor of each lane for the send caps of the legs ([`floors`]), the
 //! smoothed round trip of those that send, from which they take the queue
-//! the legs keep ([`sending`]). Read only.
+//! the legs keep ([`sending`]), and what each peer's subflows carried on
+//! the line since the last sample ([`Carried`]: the bytes that went into a
+//! leg's buffer may wait there for seconds). Read only.
 //!
 //! One thing here does touch sockets: [`clear_time_wait`] destroys
 //! (`SOCK_DESTROY`) the sockets in TIME_WAIT whose local end is the inner
@@ -19,7 +21,7 @@
 //! subflows of the run before would keep it from listening there for up
 //! to a minute.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -71,6 +73,8 @@ pub struct Subflow {
     /// The other box (its inner address).
     pub peer: Ipv4Addr,
     pub lane: u8,
+    /// Its own port and the other end's.
+    pub ports: (u16, u16),
     /// The bytes it sent that were acknowledged, and those it received.
     pub acked: u64,
     pub received: u64,
@@ -282,6 +286,7 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
     let mut s = Subflow {
         peer: dst,
         lane,
+        ports: (sport, dport),
         acked: 0,
         received: 0,
         min_rtt_us: 0,
@@ -493,6 +498,35 @@ pub fn sending(sample: &[Subflow]) -> Rtts {
     out
 }
 
+/// What the subflows of each peer carried on the line between two samples.
+#[derive(Debug, Default)]
+pub struct Carried {
+    /// By subflow (peer, ports): the bytes it sent that were acknowledged,
+    /// and those it received, at the last sample.
+    last: HashMap<(Ipv4Addr, (u16, u16)), (u64, u64)>,
+}
+
+impl Carried {
+    /// Takes a sample: per peer the bytes its subflows sent (acknowledged)
+    /// and received since the last one. (One first seen counts from now on:
+    /// what it carried before may be of any time.)
+    pub fn since(&mut self, sample: &[Subflow]) -> BTreeMap<Ipv4Addr, [u64; 2]> {
+        let mut out: BTreeMap<Ipv4Addr, [u64; 2]> = BTreeMap::new();
+        let mut now = HashMap::with_capacity(sample.len());
+        for s in sample {
+            let key = (s.peer, s.ports);
+            let moved = out.entry(s.peer).or_default();
+            if let Some((acked, received)) = self.last.get(&key) {
+                moved[0] += s.acked.saturating_sub(*acked);
+                moved[1] += s.received.saturating_sub(*received);
+            }
+            now.insert(key, (s.acked, s.received));
+        }
+        self.last = now;
+        out
+    }
+}
+
 /// The subflows of each peer and lane at the last sample.
 #[derive(Debug, Default)]
 pub struct Tally {
@@ -634,6 +668,7 @@ mod tests {
                 Subflow {
                     peer,
                     lane: 2,
+                    ports: (40000, 51826),
                     acked: 1000,
                     received: 50,
                     min_rtt_us: 28_000 + 40000 % 7,
@@ -643,6 +678,7 @@ mod tests {
                 Subflow {
                     peer,
                     lane: 0,
+                    ports: (51824, 40001),
                     acked: 1000,
                     received: 50,
                     min_rtt_us: 28_000 + 51824 % 7,
@@ -843,9 +879,10 @@ mod tests {
     #[test]
     fn the_tally_counts_the_subflows_of_each_lane() {
         let peer = Ipv4Addr::new(240, 0, 0, 2);
-        let s = |lane, acked, received| Subflow {
+        let s = |lane: u8, acked, received| Subflow {
             peer,
             lane,
+            ports: (40000 + u16::from(lane), PORT_FIRST),
             acked,
             received,
             min_rtt_us: 0,
@@ -864,5 +901,29 @@ mod tests {
         );
         t.update(&[]);
         assert_eq!(t.lanes(peer, 1)[0].subflows, 0);
+    }
+
+    #[test]
+    fn what_the_subflows_carried_counts_each_from_its_second_sample() {
+        let peer = Ipv4Addr::new(240, 0, 0, 2);
+        let s = |port, acked, received| Subflow {
+            peer,
+            lane: 0,
+            ports: (port, PORT_FIRST),
+            acked,
+            received,
+            min_rtt_us: 0,
+            rtt_us: 0,
+            sent_ms: 0,
+        };
+        let mut c = Carried::default();
+        // (A start: what they carried before counts for nothing.)
+        assert_eq!(c.since(&[s(1, 9 << 30, 5 << 30)]), [(peer, [0, 0])].into());
+        // One went on, one is new, none went away.
+        let got = c.since(&[s(1, (9 << 30) + 700, (5 << 30) + 30), s(2, 4000, 10)]);
+        assert_eq!(got, [(peer, [700, 30])].into());
+        // The first is gone (its bytes do not count against the others).
+        assert_eq!(c.since(&[s(2, 5000, 10)]), [(peer, [1000, 0])].into());
+        assert_eq!(c.since(&[]), BTreeMap::new());
     }
 }

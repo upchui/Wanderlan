@@ -74,8 +74,8 @@ pub const SECTIONS: &[Section] = &[
                relay queue of the tunnel: auto (the box's default: 10 ms, latency first, \
                unless the daemon's environment sets another), off (the lane relay sends \
                uncapped: throughput first) or 10 ms (a short queue on the path: latency \
-               first, at a cost in rate); it caps what this box sends, so set it at both \
-               ends for both ways. \
+               first, at a small cost in rate); it caps what this box sends, so set it at \
+               both ends for both ways. \
                The rows Open ports show which ports the tunnel needs open, or forwarded \
                with the same numbers by a router in front, at the ends that listen (a \
                client needs none; all lanes arrive at the lane server's WireGuard port): ✓ \

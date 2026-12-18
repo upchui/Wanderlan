@@ -53,7 +53,7 @@ pub const CC_ENV: &str = "WANDERLAN_LANE_RELAY_CC";
 /// ([`ports`]): a comma list, or `all` (the default).
 pub const PORTS_ENV: &str = "WANDERLAN_LANE_RELAY_PORTS";
 /// The queue the legs to a peer may keep at the bottleneck of the path, in
-/// milliseconds ([`queue_ms`], [`leg_cap`]; unset: [`QUEUE_DEFAULT_MS`]);
+/// milliseconds ([`queue_ms`]; unset: [`QUEUE_DEFAULT_MS`]);
 /// `0`: no cap, every leg sends from [`leg_buffers`]. The box's default:
 /// a tunnel's `relay_queue` in `local.toml`
 /// ([`crate::config::RelayQueue`]) wins over it.
@@ -116,7 +116,7 @@ pub const LIMIT_ADD_ADDR_ACCEPTED: u32 = 3;
 /// of round trip. On a real line (a client with 1 Gbit/s, about 30 ms
 /// idle and 60-80 ms under load) one split carried about 72 % of what ten
 /// direct connections did with 2 MiB and about 93 % with 4 MiB (8 MiB
-/// gave no more); the legs' cap ([`leg_cap`]) lowers it to what the path
+/// gave no more); the legs' cap ([`QUEUE_ENV`]) lowers it to what the path
 /// needs, so the larger default costs no queue.
 pub const LEG_SNDBUF: u32 = 4 << 20;
 /// `SO_RCVBUF` of a leg by default ([`RCVBUF_ENV`]; the kernel doubles it,
@@ -317,16 +317,15 @@ pub fn leg_buffers() -> (u32, u32) {
 
 /// The queue allowance of the legs by default (where neither the tunnel's
 /// `relay_queue` nor [`QUEUE_ENV`] sets one, ms): latency first, the legs
-/// keep the round trip of what else crosses the path short. On a real
-/// line (a client of 1 Gbit/s, about 30 ms idle) one split carried 223 to
-/// 263 Mbit/s with this cap, a ping beside it at 42 to 49 ms, and 331 to
-/// 392 Mbit/s uncapped, the ping at 56 to 63 ms: a tunnel that wants the
-/// rate of one connection more than that round trip sets
-/// `relay_queue = "off"` (the box: [`QUEUE_ENV`] `0`).
+/// keep the round trip of what else crosses the path short, at about the
+/// rate of the uncapped ones (the daemon's `relay::cap` says how, and
+/// `docs/how-it-works.md`, *The legs' cap*, what it costs). A tunnel that
+/// wants the last percents of one connection's rate more than that round
+/// trip sets `relay_queue = "off"` (the box: [`QUEUE_ENV`] `0`).
 pub const QUEUE_DEFAULT_MS: u32 = 10;
 /// The queue allowance at most ([`QUEUE_ENV`], ms).
 pub const QUEUE_MAX_MS: u32 = 1000;
-/// The send buffer of a capped leg at least (as set; [`leg_cap`]).
+/// The send buffer of a capped leg at least (as set).
 pub const LEG_CAP_MIN: u32 = 32 << 10;
 
 /// The queue allowance of [`QUEUE_ENV`] (ms; unset or empty:
@@ -341,33 +340,6 @@ pub fn queue_ms(value: Option<&str>) -> Result<u32, String> {
             "{QUEUE_ENV}={v} is no number of milliseconds from 0 to {QUEUE_MAX_MS}"
         )),
     }
-}
-
-/// The send buffer (`SO_SNDBUF` as set; the kernel doubles it) of each of
-/// `legs` legs that share a peer whose legs delivered `rate` bytes per
-/// second over a path with the round trip floor `rtt_us`, so that they
-/// keep about `queue_ms` of queue at its bottleneck (a quarter of the round
-/// trip at least). An MPTCP connection keeps every byte it was given until
-/// the peer acknowledged it at its level, and takes more only below its
-/// send buffer: that bounds what is on the way. How much of the buffer is
-/// on the way is the kernel's: a writer is woken only once a third of it is
-/// free (5/6 of it on average at most), and in the lab one leg kept about
-/// 0.6 of it on the way, four legs about 0.8. So the legs' buffers together
-/// are 3/2 of rate × (RTT + queue) in the kernel's measure (3/4 as set):
-/// one leg on a path with room still grows by 0.9 × (RTT + queue) / RTT
-/// (1.12 at least) where the rate is measured again, and four keep about
-/// 1.25 × (RTT + queue) on the way. At least
-/// [`LEG_CAP_MIN`], at most `max` (the legs' buffer as set, which the cap
-/// only ever lowers: [`LEG_SNDBUF`] stays clear of the other end's window).
-pub fn leg_cap(rate: u64, rtt_us: u32, queue_ms: u32, legs: usize, max: u32) -> u32 {
-    let rtt = u128::from(rtt_us);
-    let time_us = rtt + (u128::from(queue_ms) * 1000).max(rtt / 4);
-    let legs = u128::try_from(legs.max(1)).unwrap_or(u128::MAX);
-    // (Bytes per second × µs × 3/2, halved for the kernel's doubling.)
-    let bytes = u128::from(rate) * time_us * 3 / 4_000_000 / legs;
-    u32::try_from(bytes)
-        .unwrap_or(u32::MAX)
-        .clamp(LEG_CAP_MIN.min(max), max)
 }
 
 /// The warm legs per peer ([`POOL_ENV`]; unset: `None`, each peer's pool
@@ -1293,26 +1265,6 @@ mod tests {
         assert_eq!(queue_ms(Some("15")), Ok(15));
         assert!(queue_ms(Some("1001")).is_err());
         assert!(queue_ms(Some("10ms")).is_err());
-    }
-
-    #[test]
-    fn a_legs_cap_is_its_share_of_rate_times_rtt_and_queue_within_its_buffer() {
-        // 100 Mbit/s, 30 ms, 10 ms of queue: 500 kB on the way, 3/2 of it
-        // in the kernel's measure, half of that set.
-        let rate = 12_500_000;
-        assert_eq!(leg_cap(rate, 30_000, 10, 1, LEG_SNDBUF), 375_000);
-        assert_eq!(leg_cap(rate, 30_000, 10, 2, LEG_SNDBUF), 187_500);
-        // (No legs counts as one.)
-        assert_eq!(leg_cap(rate, 30_000, 10, 0, LEG_SNDBUF), 375_000);
-        // A long round trip has a queue of a quarter of it at least.
-        assert_eq!(leg_cap(rate, 100_000, 10, 1, LEG_SNDBUF), 1_171_875);
-        assert_eq!(leg_cap(rate, 100_000, 0, 1, LEG_SNDBUF), 1_171_875);
-        // Never above the buffer as set, never below the least.
-        assert_eq!(leg_cap(rate * 100, 30_000, 10, 1, LEG_SNDBUF), LEG_SNDBUF);
-        assert_eq!(leg_cap(u64::MAX, u32::MAX, 1000, 1, LEG_SNDBUF), LEG_SNDBUF);
-        assert_eq!(leg_cap(rate, 30_000, 10, 64, LEG_SNDBUF), LEG_CAP_MIN);
-        assert_eq!(leg_cap(0, 0, 0, 1, LEG_SNDBUF), LEG_CAP_MIN);
-        assert_eq!(leg_cap(rate, 30_000, 10, 1, 16 << 10), 16 << 10);
     }
 
     #[test]

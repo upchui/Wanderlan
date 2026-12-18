@@ -139,6 +139,9 @@ pub use intercept::Segment;
 
 /// How often the task applies what the networks fed.
 pub const TICK: Duration = Duration::from_secs(1);
+/// How often the round trip to a peer is measured where the caps of the
+/// legs want it ([`cap`]): while they are busy.
+const SAMPLE: Duration = Duration::from_millis(200);
 /// A network's input that is not fed again within this is gone (its
 /// tunnels went, it stopped). A network feeds every 5 s without lanes,
 /// every second with them: a read of its links that fails now and then
@@ -154,6 +157,9 @@ pub const RECORD: &str = "relay.json";
 /// The MACs the splits of this box went to, kept over a restart (in the
 /// state directory; [`intercept`]).
 pub const DESTINATIONS: &str = "relay-destinations.json";
+/// The file of what the legs' caps learned of each peer, for the start of
+/// the next transfer after a restart ([`cap::Caps::keep_in`]).
+pub const CAPS: &str = "relay-caps.json";
 
 /// What a network gives the relay at every lanes tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +201,11 @@ pub struct PeerInput {
     /// (`relay_queue` in `local.toml`; ms, 0: no cap); `None`: the box's
     /// ([`Settings::queue_ms`]).
     pub queue_ms: Option<u32>,
+    /// The daemon's last probe of the peer that was answered: when, and its
+    /// round trip (for the wait of the path without load, [`cap`]).
+    pub probed: Option<(std::time::Instant, Duration)>,
+    /// Measures the same while the legs are busy.
+    pub round_trips: Option<crate::probe::RoundTrips>,
 }
 
 /// What the splits of one tunnel moved since the start
@@ -339,8 +350,9 @@ struct View {
     /// The peers whose tunnels split into it, and those ready now.
     hooked: BTreeSet<Ipv4Addr>,
     ready: BTreeSet<Ipv4Addr>,
-    /// The subflows of the legs.
+    /// The subflows of the legs, and what they carried.
     subflows: subflows::Tally,
+    carried: subflows::Carried,
     /// Why they are not read (logged once until they are).
     subflows_told: Option<String>,
 }
@@ -537,23 +549,30 @@ impl Relay {
         if let Some(s) = &self.inner.splitter {
             s.tick(input.as_ref());
         }
-        let (floors, rtts) = self.observe(input.as_ref(), peers);
+        let (floors, rtts, carried) = self.observe(input.as_ref(), peers);
         if let Some(s) = &self.inner.splitter {
-            s.steer(&floors, &rtts);
+            s.steer(&floors, &rtts, carried);
         }
     }
 
     /// What the status shows after a tick: the network, the peers, the
     /// subflows of the legs (a sample of the kernel's). Their round trip
-    /// floors per peer and lane (µs) and the round trips of those that send
-    /// (none where they are not read).
+    /// floors per peer and lane (µs), the round trips of those that send,
+    /// and what they carried per peer since the last tick (none where they
+    /// are not read).
+    #[allow(clippy::type_complexity)]
     fn observe(
         &self,
         input: Option<&NetInput>,
         (hooked, ready): (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>),
-    ) -> (BTreeMap<(Ipv4Addr, u8), u32>, subflows::Rtts) {
+    ) -> (
+        BTreeMap<(Ipv4Addr, u8), u32>,
+        subflows::Rtts,
+        Option<BTreeMap<Ipv4Addr, [u64; 2]>>,
+    ) {
         let mut floors = BTreeMap::new();
         let mut rtts = subflows::Rtts::new();
+        let mut carried = None;
         let sample = input.map(|i| subflows::dump(i.own));
         let network = self.inputs().claim.clone();
         let mut v = self.view();
@@ -569,6 +588,7 @@ impl Relay {
                     debug!("Lane relay: the subflows of its legs are read again");
                 }
                 v.subflows.update(&sample);
+                carried = Some(v.carried.since(&sample));
                 floors = subflows::floors(&sample);
                 rtts = subflows::sending(&sample);
             }
@@ -581,7 +601,7 @@ impl Relay {
             }
             None => v.subflows.update(&[]),
         }
-        (floors, rtts)
+        (floors, rtts, carried)
     }
 
     fn view(&self) -> std::sync::MutexGuard<'_, View> {
@@ -707,6 +727,7 @@ impl Relay {
             cap_bytes: caps.map(|c| c.cap),
             rate_bps: caps.map(|c| c.rate.saturating_mul(8)),
             rtt_floor_us: caps.map(|c| u64::from(c.rtt_us)),
+            rtt_aim_us: caps.map(|c| u64::from(c.aim_us)),
             queue_ms: queue.map(|(ms, _)| ms),
             queue_set: queue.is_some_and(|(_, set)| set),
             queue_env: queue.is_some_and(|(_, set)| !set) && self.inner.settings.queue_env,
@@ -827,13 +848,14 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     if let Err(e) = events {
         debug!("Lane relay: no events of the path manager: {e}");
     }
-    let splitter = match split::Splitter::start(&intercept, legs.clone(), settings) {
-        Ok(s) => s,
-        Err(e) => {
-            cleanup(net, state_dir).await;
-            return refuse(format!("no splits: {e}"), false);
-        }
-    };
+    let splitter =
+        match split::Splitter::start(&intercept, legs.clone(), settings, state_dir.join(CAPS)) {
+            Ok(s) => s,
+            Err(e) => {
+                cleanup(net, state_dir).await;
+                return refuse(format!("no splits: {e}"), false);
+            }
+        };
     relay::set_on();
     info!(
         "Lane relay: on: TCP through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, {}, Nagle off on {}, pipes of {} bytes, {})",
@@ -1013,9 +1035,20 @@ pub fn spawn(relay: Relay) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut sample = tokio::time::interval(SAMPLE);
+        sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
-            relay.tick().await;
+            let sampled = relay.inner.splitter.as_ref().filter(|s| s.samples());
+            match sampled {
+                Some(splitter) => tokio::select! {
+                    _ = tick.tick() => relay.tick().await,
+                    _ = sample.tick() => splitter.sample(),
+                },
+                None => {
+                    tick.tick().await;
+                    relay.tick().await;
+                }
+            }
         }
     })
 }
@@ -1045,6 +1078,8 @@ mod tests {
                     mtu: 1420,
                     tunnel: None,
                     queue_ms: None,
+                    probed: None,
+                    round_trips: None,
                 })
                 .collect(),
             segments: BTreeMap::new(),

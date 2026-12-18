@@ -1112,7 +1112,7 @@ pub enum SettingName {
     LossBudget,
     /// The queue the lane relay's connections to a site may keep at the
     /// narrowest point of the path, a trade of rate for round trip:
-    /// `<site> 10ms` (1 to 1000 ms: latency first, at a cost in rate),
+    /// `<site> 10ms` (1 to 1000 ms: latency first, at a small cost in rate),
     /// `<site> off` (no cap: throughput first), `<site> auto` (the box's
     /// default: `WANDERLAN_LANE_RELAY_QUEUE_MS`, else 10 ms, latency
     /// first). It caps what this box sends; set it at both ends for both

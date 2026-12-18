@@ -2,6 +2,51 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.28] - 2026-12-18
+
+- One TCP connection through the lane relay gets about the rate of the
+  line with the default `relay_queue`, on lines whose round trip varies
+  (cable, mobile) too: the cap on the relay's connections took every
+  longer round trip for a queue of its own, lowered itself, then took the
+  lower rate for that of the line, and an upload fell to a third. The cap
+  now goes by what a ping beside the transfer takes, measured five times a
+  second, against what it takes on the idle line, and never shrinks while
+  the rate is below its best. On a line of about 100 Mbit/s down and 70 up
+  with 46 ms of round trip, one connection got about 92 Mbit/s down (TCP
+  outside the tunnel: 92.9) and 64 up, as much as four, and a ping beside
+  it took 16 to 38 ms more than on the idle line, against 90 to 130 ms
+  more without the cap.
+- The idle line is one on which no connection of the relay has a backlog
+  and its subflows carry less than a quarter of what they carried at most
+  lately: a video or a sync of some Mbit/s beside no longer keeps the cap
+  from measuring it, uploads without the cap before no longer make the aim
+  and the ping creep up by 30 ms, and switching `relay_queue` to `off` and
+  back no longer makes it measure anew.
+- A transfer gets the rate of the line within two to three seconds, the
+  first after a start or a long idle too: the window grows with every ping
+  while the round trip stays below the aim, as far as the rate of the
+  connections says, and the median of the last three pings decides, so
+  single longer pings on a line whose ping grows under any load (cable) no
+  longer stop it. After a long idle or a restart it starts from three
+  quarters of the window of the transfers before, kept for a week in
+  `/var/lib/wanderlan/relay-caps.json`: the first download after a restart
+  reaches the full rate within its first 5 seconds, where it got half of
+  it. The first transfer after a start is capped from its first second on;
+  it ran uncapped for two.
+- A transfer whose rate stays low because one of its lanes got stuck (the
+  congestion control took it for next to empty) gets out of it: the relay
+  gives it three times the window for a second, and a longer queue (25 ms
+  at most) for some minutes where the lane gets stuck again. Four
+  connections that only keep less on the way than assumed are no longer
+  taken for such a transfer and cut by a third.
+- Connections whose device takes nothing no longer take a share of the
+  cap from the others.
+- `wanderlan status` says which round trip the cap aims at (`aimed at …`,
+  `rtt_aim_us` in `--json`). `scripts/relay-cap.sh` measures rate and ping
+  of the relay on an emulated line whose round trip varies.
+- Each box caps what it sends: an upload needs the update at the devices'
+  box, a download at the server's.
+
 ## [1.3.27] - 2026-12-17
 
 - Devices that stop taking data (a paused download, a computer that is gone
