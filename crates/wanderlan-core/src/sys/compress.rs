@@ -2326,9 +2326,20 @@ mod tests {
                             (MAP_CT_CNT, t.cnt.as_raw_fd()),
                         ],
                     );
-                    restricted(|| crate::sys::bpf::load(&insns, "test_tab")).unwrap()
+                    restricted(|| crate::sys::bpf::load(&insns, "test_tab"))
                 };
-                let (v1, short) = (both(false), both(true));
+                // Only this test has both blocks in one program, on the same
+                // slots of the stack: Debian 12 refuses that (see `st8` in
+                // `frag`), so there is nothing to measure there. The two as
+                // the daemon loads them are above.
+                let (v1, short) = match (both(false), both(true)) {
+                    (Ok(v1), Ok(short)) => (v1, short),
+                    (Err(e), _) | (_, Err(e)) => {
+                        assert!(e.contains("corrupt spilled pointer"), "{access:?}: {e}");
+                        say!("{access:?}: not measured, both blocks in one program: {e}");
+                        continue;
+                    }
+                };
                 let run = |prog: &std::os::fd::OwnedFd, p: &[u8]| {
                     test_run_repeat(prog, &eth(p), 0, 1_000_000).unwrap().ns
                 };
