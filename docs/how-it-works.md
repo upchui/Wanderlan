@@ -841,8 +841,15 @@ with a lease of 3 s: the programs measure and steer only while it runs, so
 a daemon that hangs or ends leaves them doing nothing after 3 s at the
 most, and a stop clears it at once. Every 5 s it adds up
 the data in flight of all connections it follows and corrects the sum of
-each tunnel by it (connections that ended without the box seeing it, or
-that a full table forgot: it holds 16384, for at most 1024 tunnels). The
+each tunnel and each lane by it (connections that a full table forgot: it
+holds 16384, for at most 1024 tunnels). A connection that sent no segment
+for 3 s (no new data, no retransmission, no FIN) counts nothing in flight
+there: it ended without the box seeing it (its RST lost on a congested
+line, a device gone without a word) or waits out a retransmission
+timeout, and what it had in flight left the network; its next segment
+counts it again. Before, such a connection kept its bytes in the sum of
+its lane until its entry was evicted, and every new connection on that
+lane got the least window of the pacer, 2 segments. The
 maps of the measuring belong to the daemon: made at its start, gone with
 it. The measuring scales with the cores: each core that sends or receives
 through a tunnel counts into a copy of its own (the daemon adds them up

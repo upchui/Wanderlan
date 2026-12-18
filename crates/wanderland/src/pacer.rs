@@ -46,9 +46,11 @@
 //! the windows only.
 //!
 //! Every 5 s, right after a tick, the thread reads all connections at once
-//! and corrects the sum in flight of each tunnel by what evictions took
-//! from it (the bias), forgets the entries of interfaces that are no
-//! tunnel any more and reads the TCP congestion control of the box again.
+//! and corrects the sum in flight of each tunnel and lane by what
+//! evictions took from it and what connections that send no more still
+//! count in it ([`STALE_NS`]: the bias), forgets the entries of interfaces
+//! that are no tunnel any more and reads the TCP congestion control of the
+//! box again.
 //! Every 5 min a thread of its own writes the seeds into their file (two
 //! fsyncs can take longer on an SD card than the lease lasts).
 //!
@@ -77,7 +79,7 @@ use tracing::{debug, info, warn};
 use wanderlan_core::api::{PacerLaneStatus, PacerStatus};
 use wanderlan_core::config::LossBudget;
 use wanderlan_core::sys::pacer::{
-    CF_CUT, CF_MEASURE, CF_ON, CF_PACE, CtlLane, FlyLane, LANES_MAX, PH_MEASURE, PacerMaps,
+    CF_CUT, CF_MEASURE, CF_ON, CF_PACE, Conn, CtlLane, FlyLane, LANES_MAX, PH_MEASURE, PacerMaps,
     TUN_MAP_SIZE, TunCtl, TunStat, missing, monotonic_ns,
 };
 use wanderlan_core::sys::pacer_fq;
@@ -95,6 +97,16 @@ const TICKS_PER_SECOND: u32 = 10;
 const LEASE_NS: u64 = 3_000_000_000;
 /// How often all connections are read (ns).
 const RECONCILE_NS: u64 = 5_000_000_000;
+/// A connection that sent no segment for this long (ns: no new data, no
+/// retransmission, no FIN) counts nothing in flight at the reconcile
+/// ([`counted`]): it is gone or waits out a retransmission timeout, and
+/// what it had in flight left the network. Its entry stays, its next
+/// segment counts it again. One that ended without the box seeing it (its
+/// RST lost on a congested line, a device gone without a word) kept its
+/// bytes in the sums of its tunnel and its lane until its entry was
+/// evicted, which on a box with few connections is never: every new
+/// connection on that lane got the least allowance, 2 segments.
+const STALE_NS: u64 = 3_000_000_000;
 /// A tunnel without TCP for this many ticks is read once a second.
 const IDLE_TICKS: u32 = 10;
 /// A tick this late puts the lease at risk (ns).
@@ -432,7 +444,7 @@ fn run(mut core: Core, feed: &Mutex<Feed>, shown: &RwLock<Shown>, stop: &mpsc::R
         }
         core.tick(now, lag);
         if now >= reconcile_due {
-            core.reconcile();
+            core.reconcile(now);
             core.save_seeds(Some(now));
             reconcile_due = now.saturating_add(RECONCILE_NS);
         }
@@ -764,10 +776,10 @@ impl Core {
     }
 
     /// Every 5 s (`reconcile_once` of the prototype): the sum in flight of
-    /// each tunnel from all its connections, its bias from that; the
-    /// entries of interfaces that are no tunnel forgotten; the TCP of the
-    /// box read again.
-    fn reconcile(&mut self) {
+    /// each tunnel and lane from its connections that still send at `now`
+    /// ([`counted`]), its bias from that; the entries of interfaces that
+    /// are no tunnel forgotten; the TCP of the box read again.
+    fn reconcile(&mut self, now: u64) {
         let started = Instant::now();
         let maps = &*self.maps;
         // (Of the blocks its programs read: a lane that went keeps what its
@@ -788,7 +800,7 @@ impl Core {
                 let mut sums: BTreeMap<u32, i64> = BTreeMap::new();
                 for (key, conn) in &conns {
                     let sum = sums.entry(key.ifindex).or_default();
-                    *sum = sum.saturating_add(i64::from(conn.in_flight()));
+                    *sum = sum.saturating_add(i64::from(counted(conn, now)));
                 }
                 let read: BTreeMap<u32, usize> = self
                     .tunnels
@@ -813,22 +825,22 @@ impl Core {
                     let lane = conn.lane.saturating_sub(1);
                     let lane = if usize::from(lane) < n { lane } else { 0 };
                     let sum = lane_sums.entry((key.ifindex, lane)).or_default();
-                    *sum = sum.saturating_add(i64::from(conn.in_flight()));
+                    *sum = sum.saturating_add(i64::from(counted(conn, now)));
                 }
                 for tunnel in self.tunnels.values_mut() {
                     let ifindex = tunnel.spec.ifindex;
                     for lane in &mut tunnel.lanes {
-                        let now = maps
+                        let inflight = maps
                             .lane_stat(ifindex, u32::from(lane.feed.lane))
                             .ok()
                             .flatten()
                             .map(|s| s.inflight);
-                        if let Some(now) = now {
+                        if let Some(inflight) = inflight {
                             let sum = lane_sums
                                 .get(&(ifindex, lane.feed.lane))
                                 .copied()
                                 .unwrap_or(0);
-                            lane.bias = bias(now, now, sum);
+                            lane.bias = bias(inflight, inflight, sum);
                         }
                     }
                 }
@@ -919,6 +931,18 @@ impl Core {
             std::thread::sleep(Duration::from_nanos(drain));
         }
         self.save_seeds(None);
+    }
+}
+
+/// What `conn` counts in flight at the reconcile at `now`: its bytes in
+/// flight ([`Conn::in_flight`]), none where its last segment left more than
+/// [`STALE_NS`] before (`last_ns`, the programs' clock, `CLOCK_MONOTONIC`
+/// as `now`).
+fn counted(conn: &Conn, now: u64) -> u32 {
+    if now.saturating_sub(conn.last_ns) > STALE_NS {
+        0
+    } else {
+        conn.in_flight()
     }
 }
 
@@ -2744,6 +2768,7 @@ mod tests {
                 snd_nxt,
                 m,
                 state,
+                last_ns: at(0),
                 ..Conn::default()
             };
             maps.put_conn(&key, &value);
@@ -2761,22 +2786,116 @@ mod tests {
                 ..TunStat::default()
             },
         );
-        core.reconcile();
+        core.reconcile(at(0));
         assert_eq!(core.tunnels["v1a2b"].bias, 7000);
         assert!(core.reconcile_ms.is_some());
         core.tick(at(0), 0);
         assert_eq!(maps.ctl(IF).unwrap().bias, 7000);
         // Evicted: its 4000 bytes stay in the sum of the programs.
         maps.evict(&first);
-        core.reconcile();
+        core.reconcile(at(0));
         assert_eq!(core.tunnels["v1a2b"].bias, 11_000);
         // Toward zero, as the prototype's int().
         assert_eq!(bias(3, 0, 5), -3);
         assert_eq!(bias(-3, 0, 0), -1);
         // Without counters a tunnel keeps its bias.
         maps.forget(IF).unwrap();
-        core.reconcile();
+        core.reconcile(at(0));
         assert_eq!(core.tunnels["v1a2b"].bias, 11_000);
+    }
+
+    /// A connection that ended without the box seeing it (its RST lost, a
+    /// device gone without a word: no ACK, no RST) leaves the sums of its
+    /// tunnel and its lane once it sent nothing for [`STALE_NS`]; its next
+    /// segment counts it again. Before, its 627 KB stayed in the sum of
+    /// its lane, and every new connection there got 2 segments (a window
+    /// of 2816 with a scale of 8 and an MSS of 1326).
+    #[test]
+    fn a_connection_that_ended_unseen_leaves_the_sum_in_flight() {
+        let maps = Arc::new(FakeMaps::default());
+        let spec = PacerTunnel {
+            lanes: vec![
+                LaneFeed {
+                    lane: 0,
+                    port: 0,
+                    live: true,
+                },
+                LaneFeed {
+                    lane: 1,
+                    port: 61423,
+                    live: true,
+                },
+            ],
+            ..tunnel("v1lane", IF)
+        };
+        let mut core = core(&maps, &[spec]);
+        let conn = |port, in_flight: u32, last_ns, lane| {
+            let key = ConnKey::new(
+                IF,
+                20,
+                format!("[fd00:20::2]:{port}").parse().unwrap(),
+                "[fd00:20::1]:50000".parse().unwrap(),
+            );
+            maps.put_conn(
+                &key,
+                &Conn {
+                    snd_nxt: 1000 + in_flight,
+                    m: 1000,
+                    state: 1,
+                    last_ns,
+                    lane,
+                    ..Conn::default()
+                },
+            );
+        };
+        // The one whose device vanished 10 s ago (on lane 1), a live one on
+        // each lane (one at the bound).
+        let now = at(200);
+        let gone = at(100);
+        conn(5201, 642_252, gone, 2);
+        conn(5202, 30_000, now - 40_000_000, 2);
+        conn(5203, 20_000, now - STALE_NS, 1);
+        let sums = |tunnel: i64, lane0: i64, lane1: i64| {
+            maps.put_stat(
+                IF,
+                &TunStat {
+                    inflight: tunnel,
+                    ..TunStat::default()
+                },
+            );
+            for (lane, inflight) in [(0, lane0), (1, lane1)] {
+                maps.put_lane_stat(
+                    IF,
+                    lane,
+                    &TunStat {
+                        inflight,
+                        ..TunStat::default()
+                    },
+                );
+            }
+        };
+        sums(692_252, 20_000, 672_252);
+        core.reconcile(now);
+        let tunnel = &core.tunnels["v1lane"];
+        let biases: Vec<i64> = tunnel.lanes.iter().map(|l| l.bias).collect();
+        assert_eq!(
+            (tunnel.bias, biases),
+            (642_252, vec![0, 642_252]),
+            "what it had in flight is out of the sums"
+        );
+        // It sends again (a retransmission): it counts again.
+        conn(5201, 642_252, now + 1, 2);
+        core.reconcile(now);
+        let tunnel = &core.tunnels["v1lane"];
+        let biases: Vec<i64> = tunnel.lanes.iter().map(|l| l.bias).collect();
+        assert_eq!((tunnel.bias, biases), (0, vec![0, 0]));
+        let sent = Conn {
+            snd_nxt: 1000,
+            last_ns: T0,
+            ..Conn::default()
+        };
+        assert_eq!(counted(&sent, T0 + STALE_NS), 1000);
+        assert_eq!(counted(&sent, T0 + STALE_NS + 1), 0);
     }
 
     /// A tunnel made anew starts afresh and its old entries go; one gone
@@ -2805,7 +2924,7 @@ mod tests {
         // Entries the programs made after the feed lost the interface.
         maps.put_stat(8, &TunStat::default());
         core.tick(at(2), 0);
-        core.reconcile();
+        core.reconcile(at(2));
         assert_eq!(maps.interfaces().unwrap(), BTreeSet::from([9]));
         // The budget follows the feed; another network's tunnels count too.
         core.follow(&BTreeMap::from([
@@ -4165,7 +4284,7 @@ mod tests {
         // A reconcile that fails keeps the bias.
         core.tunnels.get_mut("v1a2b").unwrap().bias = 5;
         maps.fail(Some("no"));
-        core.reconcile();
+        core.reconcile(at(0));
         assert_eq!(core.tunnels["v1a2b"].bias, 5);
         assert_eq!(core.reconcile_error.as_deref(), Some("no"));
     }
