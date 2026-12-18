@@ -84,7 +84,7 @@ All notable changes to wanderlan are documented in this file.
   (40 Mbit/s up, 60 down, 42 ms and a wait of up to 70 more, 45 ms more
   under load, a wait of 150 to 500 ms now and then) the later of three
   transfers got 82 to 97 % of the rate without the cap where they got 46
-  to 61 %, the first in each direction learns it within about 10 s, and a
+  to 61 %, the first in each direction learns it within 10 to 15 s, and a
   ping beside them took 60 to 120 ms more than on the idle line (without
   the cap: 130 to 250 ms more; before: 45 to 70 ms more at half the
   rate). On a quiet line no dip comes, and rate and ping stay as they
