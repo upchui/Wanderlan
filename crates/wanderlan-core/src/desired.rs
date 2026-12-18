@@ -12,8 +12,8 @@ use crate::identity::{KEY_LEN, PeerIdentity, SiteId, WgSecret};
 use crate::mtu;
 use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf, nameable};
 use crate::sys::nft::{DhcpRule, MssRule, PortDir, SplitRule};
-use crate::sys::nft_ip::Guard;
 use crate::sys::nft_ip::{FixedRule, LearnRule, LearnTable};
+use crate::sys::nft_ip::{FragGuard, Guard};
 use crate::sys::tc::{Direction, TcAction, TcRule};
 use crate::sys::{BridgeOptions, PortVlans, VlanFlags, VxlanParams, WgKey, WgPeerSet};
 use crate::topology::{self, TunnelKind};
@@ -192,6 +192,12 @@ pub struct WgSpec {
     /// The tunnels with lanes, as the programs of the lanes need them
     /// (in the order of the peers); empty without lanes.
     pub lane_tunnels: Vec<LaneTunnelSpec>,
+    /// The MTU of the route to the inner address of a peer whose tunnel
+    /// splits between the boxes ([`Desired::whole`]): what WireGuard
+    /// carries over the path to it ([`crate::relay::leg_mtu`]), so that the
+    /// kernel fragments a larger VXLAN packet before WireGuard. The routes
+    /// to the other peers have none (the device's).
+    pub route_mtu: BTreeMap<Ipv4Addr, u16>,
     /// The peers whose VXLAN packets are compressed on their way into the
     /// device ([`crate::sys::compress`]): those that said they decode
     /// ([`Runtime::decoders`]), unless this box turned the compression off
@@ -375,6 +381,12 @@ pub struct Desired {
     /// The tunnels whose IPv4 packets this box splits itself, by name, with
     /// the largest IP packet that fits (see [`crate::sys::frag`]).
     pub frag: BTreeMap<String, u16>,
+    /// Of those, the encrypted tunnels to peers that take their tunnel
+    /// packets in parts ([`Runtime::reassemblers`]): a frame of up to a full
+    /// one goes whole, its VXLAN packet split between the two boxes inside
+    /// WireGuard (the route to the peer has the MTU of the path,
+    /// [`WgSpec::route_mtu`]); only a larger one is split by this box.
+    pub whole: BTreeSet<String>,
     /// The programs of the trunk ports and tunnels learn the devices
     /// ([`Runtime::learn_devices`]).
     pub learn_devices: bool,
@@ -410,12 +422,21 @@ impl Desired {
                 *w = w.lanes_below(from);
             }
         }
+        let below = |l: &String| topology::lane_of_name(l).is_some_and(|(_, lane)| lane < from);
         out.learn.guards = std::mem::take(&mut out.learn.guards)
             .into_iter()
             .map(|mut g| {
                 if g.dev == name {
-                    g.lanes
-                        .retain(|l| topology::lane_of_name(l).is_some_and(|(_, lane)| lane < from));
+                    g.lanes.retain(below);
+                }
+                g
+            })
+            .collect();
+        out.learn.frag_guards = std::mem::take(&mut out.learn.frag_guards)
+            .into_iter()
+            .map(|mut g| {
+                if g.dev == name {
+                    g.lanes.retain(below);
                 }
                 g
             })
@@ -602,6 +623,13 @@ pub struct Runtime {
     /// tunnel to them, as their answers to the probes say
     /// ([`crate::mtu::wire::FLAG_DECODES`]).
     pub decoders: BTreeSet<SiteId>,
+    /// The peers that take the VXLAN packets of the encrypted tunnel to
+    /// them in parts and put them together with limits of their own, as
+    /// their answers to the probes say
+    /// ([`crate::mtu::wire::MORE_REASSEMBLES`]): towards them a frame too
+    /// large for the path goes whole, split between the boxes
+    /// ([`Desired::whole`]).
+    pub reassemblers: BTreeSet<SiteId>,
     /// This box compresses nothing and does not say it decodes
     /// ([`crate::sys::compress::ENV`], read at the start); it decodes all
     /// the same.
@@ -1196,6 +1224,20 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         })
         .into_iter()
         .collect();
+    // The fragments to the box's address inside WireGuard, the same: the
+    // tunnel packets split between the boxes come so, and the guard of the
+    // port sees only the first of each.
+    let frag_guards: BTreeSet<FragGuard> = guards
+        .iter()
+        .map(|g| FragGuard {
+            address: inner,
+            dev: g.dev.clone(),
+            lanes: g.lanes.clone(),
+        })
+        .collect();
+    let frag = frag_limits(cfg, &tunnels, runtime);
+    let whole_split = whole_tunnels(&tunnels, &frag, runtime);
+    let whole: BTreeSet<String> = whole_split.keys().cloned().collect();
     let wireguard: Vec<WgSpec> = match &runtime.wg_private {
         Some(private_key) if encrypted => vec![WgSpec {
             name: wg_name,
@@ -1212,6 +1254,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             peers: wg_peers,
             lanes,
             lane_tunnels,
+            route_mtu: whole_split.values().copied().collect(),
             compress: if runtime.compress_off {
                 Vec::new()
             } else {
@@ -1270,11 +1313,13 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             notrack_out6,
             fixed,
             guards,
+            frag_guards,
         },
         bridge_options: BRIDGE_OPTIONS,
         trunks,
         mss: mss_rules(cfg, &tunnels, runtime),
-        frag: frag_limits(cfg, &tunnels, runtime),
+        frag,
+        whole,
         learn_devices: runtime.learn_devices,
         dhcp,
         split: passing
@@ -1939,6 +1984,41 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
 /// Too Big of the path came back (a firewall that drops those, or the
 /// fragments, loses the frames). Inside, the inner IPv4 packets are split
 /// and the senders of IPv6 ones get the Packet Too Big themselves.
+/// The path MTU a tunnel's split counts with: as measured, until then
+/// that of the interface towards the peer, else 1500.
+fn split_pmtu(runtime: &Runtime, peer: SiteId) -> u16 {
+    runtime
+        .pmtu
+        .get(&peer)
+        .or_else(|| runtime.underlay_mtu.get(&peer))
+        .copied()
+        .unwrap_or(1500)
+}
+
+/// The tunnels of `frag` that split between the boxes ([`Desired::whole`]),
+/// with the inner address of the peer and the MTU of the route to it
+/// ([`WgSpec::route_mtu`]): encrypted, to a peer that takes the tunnel
+/// packets in parts.
+fn whole_tunnels(
+    tunnels: &[TunnelSpec],
+    frag: &BTreeMap<String, u16>,
+    runtime: &Runtime,
+) -> BTreeMap<String, (Ipv4Addr, u16)> {
+    tunnels
+        .iter()
+        .filter(|t| t.encap.wireguard && frag.contains_key(&t.name))
+        .filter(|t| runtime.reassemblers.contains(&t.peer))
+        .filter_map(|t| match t.remote {
+            Some(SocketAddr::V4(r)) => {
+                let pmtu = split_pmtu(runtime, t.peer);
+                let mtu = crate::relay::leg_mtu(Some(pmtu), t.encap.family.is_v6());
+                Some((t.name.clone(), (*r.ip(), mtu)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeMap<String, u16> {
     tunnels
         .iter()
@@ -1948,12 +2028,7 @@ fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTree
             Fragments::Outside => false,
         })
         .filter_map(|t| {
-            let pmtu = runtime
-                .pmtu
-                .get(&t.peer)
-                .or_else(|| runtime.underlay_mtu.get(&t.peer))
-                .copied()
-                .unwrap_or(1500);
+            let pmtu = split_pmtu(runtime, t.peer);
             crate::sys::frag::limit_for_pmtu(t.encap, pmtu).map(|limit| (t.name.clone(), limit))
         })
         .collect()
@@ -2301,6 +2376,56 @@ mod tests {
         // outside: never.
         cfg.local.fragments = Fragments::Outside;
         assert!(derive(&cfg, &runtime).frag.is_empty());
+    }
+
+    /// Towards an encrypted peer that reassembles, a frame larger than the
+    /// path goes whole and its tunnel packets are fragmented inside
+    /// WireGuard: the tunnel is marked, the route to the peer's inner
+    /// address gets the MTU of the path through WireGuard, and fragments
+    /// to this box's inner address come in only by its WireGuard device.
+    /// Towards one that does not (an older version), the frames' packets
+    /// are split as before.
+    #[test]
+    fn tunnel_packets_split_between_the_boxes_where_the_peer_reassembles() {
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.heim]\naddress = \"10.8.0.1\"\n\n[site.nat1]\naddress = \"10.8.0.30\"\nserver = \"heim\"\n";
+        let Loaded::Configured(mut cfg) = load(NET, "self = \"heim\"\ntrunk = \"ens19\"\n")
+            .unwrap()
+            .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
+        let nat1 = SiteId::from("nat1");
+        let mut runtime = keyed(&cfg, &Runtime::default());
+        runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+        runtime.wg_keys.insert(nat1, [2; 32]);
+        runtime.wg_psks.insert(nat1, WgSecret::from_bytes([3; 32]));
+        runtime.pmtu.insert(nat1, 1500);
+        runtime.fragments_lost.insert(nat1);
+        let older = derive(&cfg, &runtime);
+        let tunnel = older.tunnels[0].name.clone();
+        assert_eq!(older.frag, [(tunnel.clone(), 1386)].into());
+        assert!(older.whole.is_empty());
+        assert!(older.wireguard[0].route_mtu.is_empty());
+        runtime.reassemblers.insert(nat1);
+        let d = derive(&cfg, &runtime);
+        assert_eq!(d.frag, older.frag, "the same limit");
+        assert_eq!(d.whole, [tunnel].into());
+        let Some(SocketAddr::V4(remote)) = d.tunnels[0].remote else {
+            panic!("an inner address")
+        };
+        assert_eq!(d.wireguard[0].route_mtu, [(*remote.ip(), 1440)].into());
+        let guard = d.learn.frag_guards.first().unwrap();
+        assert_eq!(
+            (guard.address, &guard.dev),
+            (d.wireguard[0].address, &d.wireguard[0].name)
+        );
+        assert_eq!(older.learn.frag_guards, d.learn.frag_guards, "always there");
+        // A path that keeps fragments: nothing split, nothing whole.
+        runtime.fragments_lost.clear();
+        let kept = derive(&cfg, &runtime);
+        assert!(kept.whole.is_empty() && kept.wireguard[0].route_mtu.is_empty());
     }
 
     #[test]
@@ -3091,7 +3216,7 @@ mod tests {
         assert_eq!(device.public_key, Some(wg.public_key));
         assert_eq!(device.peers.len(), 1);
         assert_eq!(device.addresses, [inner("heim")].into());
-        assert_eq!(device.routes, [inner("nat1")].into());
+        assert_eq!(device.routes, [(inner("nat1"), None)].into());
         assert!(net.link(&nat.name).unwrap().admin_up);
         // Applied again: nothing to do.
         let again = crate::reconcile::reconcile(&net, &server, |_| {})

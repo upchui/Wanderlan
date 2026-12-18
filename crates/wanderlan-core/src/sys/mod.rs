@@ -221,8 +221,9 @@ pub struct WgDevice {
     /// The IPv4 addresses on it (the inner address of the site).
     pub addresses: BTreeSet<Ipv4Addr>,
     /// The /32 routes through it in the main table that wanderlan put
-    /// there (to the inner addresses of the peers).
-    pub routes: BTreeSet<Ipv4Addr>,
+    /// there (to the inner addresses of the peers), with their MTU (`None`:
+    /// the device's).
+    pub routes: BTreeMap<Ipv4Addr, Option<u16>>,
 }
 
 impl WgDevice {
@@ -540,14 +541,16 @@ pub trait NetOps: Send + Sync {
         address: Ipv4Addr,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Adds (`add`) or removes the route to `address` (/32) through the
-    /// device `index`, in the main table.
+    /// Adds (`add`, with the MTU `mtu`, `None`: the device's; one there is
+    /// replaced) or removes the route to `address` (/32) through the device
+    /// `index`, in the main table.
     fn set_inner_route(
         &self,
         index: u32,
         name: &str,
         address: Ipv4Addr,
         add: bool,
+        mtu: Option<u16>,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Why this kernel runs no WireGuard device, once that turned out (the

@@ -78,6 +78,11 @@ const NOTRACK_OUT: &str = "wl notrack out ";
 const FIXED_PREFIX: &str = "wl fixed ";
 /// Comment prefix of the guards of the inner ports: port and device.
 const GUARD_PREFIX: &str = "wl guard ";
+/// Name of the chain of the guards of the fragments ([`FragGuard`]): at
+/// prerouting before the defragmenting of connection tracking (-400).
+const FRAG_CHAIN: &str = "frag";
+/// The comment of a guard of the fragments.
+const FRAG_PREFIX: &str = "wl fguard ";
 /// Prefix of the sets of older versions, one per client.
 const SET_PREFIX: &str = "ep-";
 /// How long a learned endpoint stays without a new keepalive.
@@ -176,6 +181,56 @@ impl Guard {
     }
 }
 
+/// The guard of the fragments to an inner address (table `ip wanderlan`,
+/// chain [`FRAG_CHAIN`]): IPv4 fragments to the box's address inside
+/// WireGuard that did not come in by the WireGuard device `dev` or one of
+/// its `lanes` are dropped, before any reassembly. The tunnel packets a
+/// peer splits between the boxes come as fragments; the guard of the inner
+/// port ([`Guard`]) sees the port only in the first of them, and one from
+/// outside could complete a packet that came out of WireGuard.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FragGuard {
+    /// The address of the box inside WireGuard (of a network).
+    pub address: std::net::Ipv4Addr,
+    /// Its WireGuard device.
+    pub dev: String,
+    /// Its lane devices that hand on what they decrypt where it comes in.
+    pub lanes: Vec<String>,
+}
+
+impl FragGuard {
+    /// The guard by the comment of its rule (`wl fguard <address>
+    /// <dev>[,<lane>...]`).
+    fn from_comment(comment: &str) -> Option<Self> {
+        let mut parts = comment.strip_prefix(FRAG_PREFIX)?.split_whitespace();
+        let address = parts.next()?.parse().ok()?;
+        let mut devs = parts.next()?.split(',').map(str::to_string);
+        let dev = devs.next().filter(|d| !d.is_empty())?;
+        let lanes: Vec<String> = devs.collect();
+        (parts.next().is_none() && lanes.iter().all(|l| !l.is_empty())).then_some(Self {
+            address,
+            dev,
+            lanes,
+        })
+    }
+
+    /// The guard of a port with the same devices, for its texts.
+    fn as_port(&self) -> Guard {
+        Guard {
+            port: 0,
+            dev: self.dev.clone(),
+            lanes: self.lanes.clone(),
+        }
+    }
+
+    /// The text of its comment after [`FRAG_PREFIX`].
+    fn label(&self) -> String {
+        let devices = self.as_port().label();
+        let devices = devices.split_once(' ').map_or("", |(_, d)| d);
+        format!("{} {devices}", self.address)
+    }
+}
+
 /// A tunnel through NAT whose packets leave from the tunnel port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FixedRule {
@@ -209,6 +264,8 @@ pub struct LearnTable {
     /// The guards of the inner ports (table `ip wanderlan`, whether
     /// connection tracking is loaded or not).
     pub guards: BTreeSet<Guard>,
+    /// The guards of the fragments to the inner addresses (the same).
+    pub frag_guards: BTreeSet<FragGuard>,
 }
 
 impl LearnTable {
@@ -219,7 +276,10 @@ impl LearnTable {
 
     /// It has rules for the table `ip wanderlan`.
     pub fn has_v4(&self) -> bool {
-        !self.notrack.is_empty() || !self.notrack_out.is_empty() || !self.guards.is_empty()
+        !self.notrack.is_empty()
+            || !self.notrack_out.is_empty()
+            || !self.guards.is_empty()
+            || !self.frag_guards.is_empty()
     }
 
     /// It has rules for the table `ip6 wanderlan`.
@@ -246,6 +306,7 @@ impl LearnTable {
             notrack6: self.notrack6.clone(),
             notrack_out6: self.notrack_out6.clone(),
             guards: self.guards.clone(),
+            frag_guards: self.frag_guards.clone(),
             ..LearnTable::default()
         }
     }
@@ -259,6 +320,7 @@ impl LearnTable {
         self.notrack_out6.extend(other.notrack_out6.iter().copied());
         self.fixed.extend(other.fixed.iter().copied());
         self.guards.extend(other.guards.iter().cloned());
+        self.frag_guards.extend(other.frag_guards.iter().cloned());
     }
 }
 
@@ -279,6 +341,8 @@ pub struct LearnState {
     /// A base chain without rules is there (older versions kept both `pre`
     /// and `out` while the table was there).
     pub empty_chain: bool,
+    /// The chain of the guards of the fragments is there.
+    pub frag_chain: bool,
     /// The table `ip wanderlan` is there.
     pub ip: bool,
     /// The table `ip6 wanderlan` is there.
@@ -291,6 +355,7 @@ impl LearnState {
     pub fn written(table: &LearnTable) -> Self {
         Self {
             table: table.exceptions(),
+            frag_chain: !table.frag_guards.is_empty(),
             ip: table.has_v4(),
             ip6: table.has_v6(),
             ..Self::default()
@@ -317,6 +382,7 @@ impl LearnState {
         self.sets.extend(other.sets);
         self.learn_chain |= other.learn_chain;
         self.empty_chain |= other.empty_chain;
+        self.frag_chain |= other.frag_chain;
         self.ip |= other.ip;
         self.ip6 |= other.ip6;
     }
@@ -403,16 +469,19 @@ pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
     let mut out = String::new();
     if table.has_v4() {
         let (notrack, notrack_out) = (&table.notrack, &table.notrack_out);
-        family_script(&mut out, "ip", notrack, notrack_out, &table.guards, left);
+        let guards = (&table.guards, &table.frag_guards);
+        family_script(&mut out, "ip", notrack, notrack_out, guards, left);
     } else if left.ip {
         let _ = writeln!(out, "delete table ip {TABLE}");
     }
     if table.has_v6() {
         // No guards (the tunnels inside WireGuard run over IPv4); older
         // versions had no chain that learned and no sets there.
-        let (no_guards, none) = (BTreeSet::new(), LearnState::default());
+        let (no_guards, no_frag) = (BTreeSet::new(), BTreeSet::new());
+        let none = LearnState::default();
         let (notrack, notrack_out) = (&table.notrack6, &table.notrack_out6);
-        family_script(&mut out, "ip6", notrack, notrack_out, &no_guards, &none);
+        let guards = (&no_guards, &no_frag);
+        family_script(&mut out, "ip6", notrack, notrack_out, guards, &none);
     } else if left.ip6 {
         let _ = writeln!(out, "delete table ip6 {TABLE}");
     }
@@ -420,7 +489,8 @@ pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
 }
 
 /// The part of [`learn_script`] for the table of `family` (`ip`, `ip6`),
-/// with the guards of the inner ports (only in the table `ip`). A base
+/// with the guards of the inner ports and of the fragments to the inner
+/// addresses (only in the table `ip`). A base
 /// chain hooks every packet, with rules or without: one that gets none
 /// goes in the same transaction, after its flush (the `add` before makes
 /// sure the delete finds it, whether it was there or not).
@@ -429,7 +499,7 @@ fn family_script(
     family: &str,
     notrack: &BTreeSet<u16>,
     notrack_out: &BTreeSet<u16>,
-    guards: &BTreeSet<Guard>,
+    (guards, frag_guards): (&BTreeSet<Guard>, &BTreeSet<FragGuard>),
     left: &LearnState,
 ) {
     let t = format!("{family} {TABLE}");
@@ -444,8 +514,31 @@ fn family_script(
         out,
         "add chain {t} {OUT_CHAIN} {{ type filter hook output priority -300; policy accept; }}"
     );
+    // Before the defragmenting of connection tracking (-400); only where
+    // it is wanted or there (older versions never had it).
+    let frag_chain = !frag_guards.is_empty() || left.frag_chain;
+    if frag_chain {
+        let _ = writeln!(
+            out,
+            "add chain {t} {FRAG_CHAIN} {{ type filter hook prerouting priority -450; policy accept; }}"
+        );
+    }
     for chain in [CHAIN, OUT_CHAIN] {
         let _ = writeln!(out, "flush chain {t} {chain}");
+    }
+    if frag_chain {
+        let _ = writeln!(out, "flush chain {t} {FRAG_CHAIN}");
+    }
+    if frag_chain && frag_guards.is_empty() {
+        let _ = writeln!(out, "delete chain {t} {FRAG_CHAIN}");
+    }
+    for guard in frag_guards {
+        let (address, devices) = (guard.address, guard.as_port().devices());
+        let _ = writeln!(
+            out,
+            "add rule {t} {FRAG_CHAIN} ip daddr {address} ip frag-off & 0x3fff != 0 iifname != {devices} drop comment \"{FRAG_PREFIX}{}\"",
+            guard.label()
+        );
     }
     // Its rules use the sets: emptied first (the gates that jumped there
     // are gone with the flush above).
@@ -617,6 +710,8 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
             let v6 = family(rule) == "ip6";
             if let Some(port) = comment.strip_prefix("wl learn gate ") {
                 state.gates.extend(port.trim().parse::<u16>().ok());
+            } else if let Some(guard) = FragGuard::from_comment(comment) {
+                state.table.frag_guards.insert(guard);
             } else if let Some(guard) = Guard::from_comment(comment) {
                 if v6 {
                     state.gates.insert(guard.port);
@@ -659,6 +754,9 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
         {
             if name == LEARN_CHAIN {
                 state.learn_chain = true;
+            } else if name == FRAG_CHAIN {
+                state.frag_chain = true;
+                base.insert((family(chain), name.to_string()));
             } else if name == CHAIN || name == OUT_CHAIN {
                 base.insert((family(chain), name.to_string()));
             }
@@ -854,6 +952,7 @@ mod tests {
             }]
             .into(),
             guards: BTreeSet::new(),
+            frag_guards: BTreeSet::new(),
         }
     }
 

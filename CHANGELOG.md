@@ -4,6 +4,34 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.3.30] - 2026-12-18
 
+- Encrypted tunnels between two boxes of this version split a frame larger
+  than the path between the boxes instead of splitting its IP packet for
+  the device: the frame goes into the tunnel whole, the kernel fragments
+  its VXLAN packet inside WireGuard (the route to the peer's address in
+  WireGuard has the MTU of the path through it), and the peer puts it
+  together before VXLAN, so that the device behind it gets the frame as it
+  left. Under overload with loss a device's own reassembly (30 s, 4 MB in
+  Linux) filled within seconds with the halves of lost packets, and nearly
+  every split packet was lost until it freed up: full UDP datagrams above
+  the line got 2 of 70 Mbit/s through. The box that reassembles lets the
+  parts of a packet wait 1 s instead of 30, in up to 1/32 of its memory (at
+  most 64 MiB; `net.ipv4.ipfrag_time` and `ipfrag_high_thresh`, only
+  widened, put back when no tunnel is encrypted any more, when the daemon
+  stops, and by the cleanup after a crash), and says so in the answers to
+  its peer's probes; towards a box of a version before, or one that cannot
+  set them, the box splits as before. Fragments to the box's address in
+  WireGuard that did not come out of WireGuard are dropped before any
+  reassembly (nftables, chain `frag`). `wanderlan status` says `frames
+  larger than 1386 bytes go whole, their tunnel packets split between the
+  boxes` (`split_between`); `WANDERLAN_TUNNEL_SPLIT=0` turns it off on a
+  box.
+- Packets that need more than two parts to fit the path are split into as
+  many as they need, up to the largest IPv4 packet (one put together
+  before the box, a jumbo frame): they left whole and were lost where the
+  path loses fragments. So is a UDP datagram that comes as one GSO packet
+  of its fragments (the legacy UFO of a tap or virtio) with fragments
+  larger than the limit: it goes through the detour, where the kernel cuts
+  it into its fragments, and each is split as it comes back.
 - The test whether fragments reach a peer is made again after 30 s where
   the peer did not answer while it ran (its daemon starting, for one):
   such a box went without the split until the next measurement of the

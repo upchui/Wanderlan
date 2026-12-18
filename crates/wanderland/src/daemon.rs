@@ -921,6 +921,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::table::note_start(&args.state_dir);
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
+    crate::reasm::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
     // The hold of the ACKs (an experiment, off unless set), before the
     // networks make the programs of their tunnels.
@@ -1116,6 +1117,8 @@ pub async fn run(args: Args) -> Result<()> {
         }
         crate::tuning::restore_all();
         crate::congestion::restore_all();
+        crate::reasm::restore_all();
+        crate::reasm::restore_all();
         if let Some(task) = connection {
             task.abort();
         }
@@ -1895,6 +1898,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     crate::tuning::set_state_dir(&args.state_dir);
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
+    crate::reasm::restore_recorded();
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
     result
@@ -3455,6 +3459,31 @@ impl Controller {
                         "\"{}\" {} the table of the compression",
                         self.peer_label(peer),
                         if tables { "decodes" } else { "does not decode" }
+                    );
+                    self.reconcile().await;
+                }
+            }
+            Input::Probe(ProbeEvent::Reassembles { peer, reassembles }) => {
+                // (Off here: nothing is sent split between the boxes.)
+                let changed = if reassembles && !crate::reasm::off() {
+                    self.runtime.reassemblers.insert(peer)
+                } else {
+                    self.runtime.reassemblers.remove(&peer)
+                };
+                if changed {
+                    info!(
+                        "\"{}\" {} the tunnel packets split between the boxes: frames larger than the path go to it {}",
+                        self.peer_label(peer),
+                        if reassembles {
+                            "reassembles"
+                        } else {
+                            "no longer reassembles"
+                        },
+                        if reassembles {
+                            "whole"
+                        } else {
+                            "in IP fragments"
+                        }
                     );
                     self.reconcile().await;
                 }

@@ -282,6 +282,12 @@ pub struct ProbeConfig {
     /// it is in place, the table is not off here): every reply to them
     /// says so ([`wire::FLAG_TABLE`]).
     pub tables: BTreeSet<SiteId>,
+    /// The peers whose tunnel packets split between the boxes this box
+    /// reassembles (their tunnels are encrypted, the limits of the
+    /// reassembly are in place, see [`crate::reasm`]): every reply to them
+    /// says so ([`wire::MORE_REASSEMBLES`],
+    /// where the peer reads it).
+    pub reassembles: BTreeSet<SiteId>,
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -568,6 +574,10 @@ pub enum ProbeEvent {
     /// when it changes, `false` also when its daemon started again, until
     /// an answer of the new run says it).
     Decodes { peer: SiteId, decodes: bool },
+    /// Whether a peer reassembles the tunnel packets split between the
+    /// boxes ([`wire::MORE_REASSEMBLES`] in its answers; told like
+    /// [`ProbeEvent::Decodes`]).
+    Reassembles { peer: SiteId, reassembles: bool },
 }
 
 /// A probe waiting for its reply: from where it was sent to, with that
@@ -593,6 +603,7 @@ struct Waiter {
 struct Answer {
     received: u16,
     flags: u8,
+    more: u8,
 }
 
 /// The run of a peer's daemon whose requests count.
@@ -1333,11 +1344,17 @@ fn former_answer(
     } else {
         0
     };
+    let more = wire::reads_more(&request.nonce).then_some(if cfg.reassembles.contains(&peer) {
+        wire::MORE_REASSEMBLES
+    } else {
+        0
+    });
     let reply = reply_packet(
         request.seq,
         request.len,
         &request.nonce,
         flags,
+        more,
         &announce,
         &me.0.id(),
         keys,
@@ -1398,12 +1415,15 @@ fn request_packet(request: &wire::Request, ip_size: u16, keys: &PairKeys) -> Opt
 }
 
 /// The reply of `me` to the request `seq` of `len` bytes of the run with
-/// the nonce `run`, encrypted.
+/// the nonce `run`, encrypted; with `more` a second byte of flags (to a run
+/// that reads it, [`wire::reads_more`]).
+#[allow(clippy::too_many_arguments)]
 fn reply_packet(
     seq: u32,
     len: usize,
     run: &wire::Nonce,
     flags: u8,
+    more: Option<u8>,
     announce: &wire::Announce,
     me: &SiteId,
     keys: &PairKeys,
@@ -1413,6 +1433,7 @@ fn reply_packet(
         len,
         run,
         flags,
+        more,
         announce,
         me,
         keys,
@@ -1446,9 +1467,19 @@ async fn test_socket(avoid: &[u16], local: IpAddr) -> std::io::Result<UdpSocket>
     ))
 }
 
-/// The nonce of a new run. Without random bytes one from the clock: a
-/// fixed one would make the next run's requests copies of this one's.
+/// The nonce of a new run ([`random_nonce`]), marked as that of a run that
+/// reads the second byte of flags of the replies ([`wire::reads_more`]).
 fn new_nonce() -> wire::Nonce {
+    let mut nonce = random_nonce();
+    wire::mark_reads_more(&mut nonce);
+    nonce
+}
+
+/// Random bytes for the nonce of a run. Without them some from the clock:
+/// a fixed nonce would make the next run's requests copies of this one's.
+/// (The mark of [`new_nonce`] takes bytes 1 to 4, which the clock leaves 0
+/// for millennia.)
+fn random_nonce() -> wire::Nonce {
     crate::random::bytes::<{ wire::NONCE_LEN }>().unwrap_or_else(|e| {
         warn!("{e:#}; the probes of this run use a nonce from the clock");
         SystemTime::now()
@@ -1613,7 +1644,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // A request of a peer whose identity is known names it by that
         // (several clients behind one NAT share an address, `keyed`); one of
         // a peer whose identity this site does not know yet by the address.
-        let (peer, announce_self, passive, decodes, tables, me) = {
+        let (peer, announce_self, passive, decodes, tables, reassembles, me) = {
             let cfg = shared.config.borrow();
             let peer = cfg
                 .peer_with(header.sender)
@@ -1625,7 +1656,18 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             let passive = peer.as_ref().is_some_and(|(n, ..)| cfg.passive.contains(n));
             let decodes = peer.as_ref().is_some_and(|(n, ..)| cfg.decodes.contains(n));
             let tables = peer.as_ref().is_some_and(|(n, ..)| cfg.tables.contains(n));
-            (peer, announce, passive, decodes, tables, cfg.me.clone())
+            let reassembles = peer
+                .as_ref()
+                .is_some_and(|(n, ..)| cfg.reassembles.contains(n));
+            (
+                peer,
+                announce,
+                passive,
+                decodes,
+                tables,
+                reassembles,
+                cfg.me.clone(),
+            )
         };
         let Some((peer, direct, keyed)) = peer else {
             debug!("ignoring probe from {from}, not a peer");
@@ -1646,6 +1688,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 header.len,
                 &[0; wire::NONCE_LEN],
                 wire::FLAG_UNVERIFIED,
+                None,
                 &announce_self,
                 &me.0.id(),
                 &keys,
@@ -1665,6 +1708,12 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             0
         } | if tables && keyed { wire::FLAG_TABLE } else { 0 }
             | wire::run_tag_flags(&shared.nonce);
+        // The second byte of flags, to a run that reads it.
+        let more = wire::reads_more(&request.nonce).then_some(if reassembles && keyed {
+            wire::MORE_REASSEMBLES
+        } else {
+            0
+        });
         // A request carries nothing that tells a copy sent again from
         // elsewhere: of a client, what it says (the test of its tunnel, its
         // ports) counts only from the address where it answered a
@@ -1710,6 +1759,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             request.len,
             &request.nonce,
             flags,
+            more,
             &announce_self,
             &me.0.id(),
             &keys,
@@ -1854,6 +1904,7 @@ fn answer(
         let _ = tx.send(Answer {
             received: reply.received,
             flags: reply.flags,
+            more: reply.more,
         });
     }
     let peer = waiter.peer;
@@ -2129,8 +2180,9 @@ fn note_announced(
 /// The outcome of one probe.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Outcome {
-    /// The complete probe arrived and the answer is valid (with its flags).
-    Answered(Duration, u8),
+    /// The complete probe arrived and the answer is valid (with its flags
+    /// and its second byte of flags, 0 where it has none).
+    Answered(Duration, u8, u8),
     /// An answer came, but not from the box with the peer's key.
     WrongKey,
     /// No (complete) answer.
@@ -2143,7 +2195,7 @@ enum Outcome {
 impl Outcome {
     fn rtt(self) -> Option<Duration> {
         match self {
-            Self::Answered(rtt, _) => Some(rtt),
+            Self::Answered(rtt, _, _) => Some(rtt),
             Self::WrongKey | Self::Lost | Self::Refused => None,
         }
     }
@@ -2227,7 +2279,7 @@ async fn probe_seq(
         Err(_) => Outcome::Lost,
         Ok(_) => match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(answer)) if usize::from(answer.received) == packet.len() => {
-                Outcome::Answered(start.elapsed(), answer.flags)
+                Outcome::Answered(start.elapsed(), answer.flags, answer.more)
             }
             _ if wrong.load(Ordering::Relaxed) => Outcome::WrongKey,
             _ => Outcome::Lost,
@@ -2389,6 +2441,9 @@ async fn probe_peer(
     let mut decodes: Option<bool> = None;
     // The same of the table of the compression.
     let mut tables: Option<bool> = None;
+    // Whether it reassembles the tunnel packets split between the boxes,
+    // the same (`ProbeEvent::Reassembles`).
+    let mut reassembles: Option<bool> = None;
     let mut every = shared.config.borrow().mtu_interval;
     let mut generation = shared.config.borrow().generation;
     // At a client, towards its uplink: the test of the tunnel, and the own
@@ -2429,6 +2484,15 @@ async fn probe_peer(
                     .send(ProbeEvent::Tables {
                         peer: name,
                         tables: false,
+                    })
+                    .await;
+            }
+            // Nor anything split between the boxes.
+            if reassembles.take() == Some(true) {
+                let _ = events
+                    .send(ProbeEvent::Reassembles {
+                        peer: name,
+                        reassembles: false,
                     })
                     .await;
             }
@@ -2564,7 +2628,7 @@ async fn probe_peer(
                     None => {}
                 }
             }
-            if let Outcome::Answered(_, reply_flags) = outcome {
+            if let Outcome::Answered(_, reply_flags, _) = outcome {
                 t.answer(reply_flags, now);
             }
             if let Ok(mut table) = table.write() {
@@ -2579,7 +2643,7 @@ async fn probe_peer(
         // seen at once (its requests count only once the run before has
         // been quiet for a while, see `Fresh`); measured again, and what
         // it decodes is what this answer says.
-        if let Outcome::Answered(_, reply_flags) = outcome
+        if let Outcome::Answered(_, reply_flags, _) = outcome
             && let Some(tag) = wire::run_tag_of(reply_flags)
             && answered_by_run(&table, name, tag)
         {
@@ -2592,7 +2656,7 @@ async fn probe_peer(
         }
         // Every valid answer says whether the peer decodes (a lost one
         // changes nothing).
-        if let Outcome::Answered(_, reply_flags) = outcome {
+        if let Outcome::Answered(_, reply_flags, reply_more) = outcome {
             let now = reply_flags & wire::FLAG_DECODES != 0;
             if decodes != Some(now) {
                 decodes = Some(now);
@@ -2610,6 +2674,16 @@ async fn probe_peer(
                     .send(ProbeEvent::Tables {
                         peer: name,
                         tables: now,
+                    })
+                    .await;
+            }
+            let now = reply_more & wire::MORE_REASSEMBLES != 0;
+            if reassembles != Some(now) {
+                reassembles = Some(now);
+                let _ = events
+                    .send(ProbeEvent::Reassembles {
+                        peer: name,
+                        reassembles: now,
                     })
                     .await;
             }
@@ -3501,7 +3575,7 @@ mod tests {
             .await
             .unwrap();
             let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, wait).await;
-            let Outcome::Answered(_, flags) = out else {
+            let Outcome::Answered(_, flags, _) = out else {
                 panic!("{out:?}")
             };
             assert_eq!(flags & wire::FLAG_DECODES != 0, decodes);
@@ -3761,7 +3835,17 @@ mod tests {
         assert_eq!(from, old);
         let reply = |request: &wire::Request| {
             let (nonce, none) = (&request.nonce, wire::Announce::default());
-            reply_packet(request.seq, request.len, nonce, 0, &none, &b.id(), &keys).unwrap()
+            reply_packet(
+                request.seq,
+                request.len,
+                nonce,
+                0,
+                None,
+                &none,
+                &b.id(),
+                &keys,
+            )
+            .unwrap()
         };
         // (It is not asked for its round trip before.)
         let trips = asker.round_trips(OTHER);
@@ -4328,7 +4412,7 @@ mod tests {
     #[test]
     fn a_confirmed_peer_stays_confirmed() {
         let table: ProbeTable = Arc::new(RwLock::new(BTreeMap::new()));
-        let ok = Outcome::Answered(Duration::from_millis(1), 0);
+        let ok = Outcome::Answered(Duration::from_millis(1), 0, 0);
         assert_eq!(
             identity_change(&table, A, true, Outcome::WrongKey),
             Some(PeerIdentity::WrongKey)

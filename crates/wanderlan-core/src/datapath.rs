@@ -527,6 +527,8 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                 .entry((tunnel.name.clone(), Direction::Egress))
                 .or_insert_with(|| HookSpec::new(Direction::Egress));
             spec.frag = Some(*limit);
+            // Split between the boxes, where the peer takes that.
+            spec.whole = desired.whole.contains(&tunnel.name);
             // Through the detour of the daemon where it is in place.
             spec.detour = actual.detour;
         }

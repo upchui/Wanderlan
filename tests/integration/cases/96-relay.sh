@@ -28,10 +28,11 @@
 # where the relay is off, IPv6 passes too. A
 # lane that goes down at natc1: its table leads over another lane at once,
 # a transfer passes, and back once it is up. At a path of 1492, full
-# frames split in two pass compressed, and so does UDP of the devices'
-# sockets (their checksum still to be computed, as from a VM: through the
-# detour of the box) of 1300 to 1472 and 4000 bytes both ways; with the
-# compression off at site2 and fragments lost the same. A restart leaves nothing
+# frames pass whole, their tunnel packets split between the boxes, and so
+# does UDP of the devices' sockets (their checksum still to be computed, as
+# from a VM) of 1300 to 1472 and 4000 bytes both ways; with the
+# compression and the split between the boxes off at site2 and fragments
+# lost the same, through the detour of the box. A restart leaves nothing
 # twice, and the compression runs both ways again. The compression of the
 # VXLAN packets between the WireGuard devices (all but TCP): both boxes
 # say it runs both ways; pings (the ARP of a flushed neighbour first)
@@ -154,15 +155,30 @@ comp_udp96() {
     jq "$UDP_ARRIVED")
   echo "$ok $(comp_seen96)"
 }
-# udp_sizes96 <tag>: UDP of a socket of the devices (their veth leaves the
-# checksum to be computed, as a VM's virtio port does) in datagrams of 1300
-# to 1472 bytes and of 4000 (fragmented by the sender), both ways, 2 s at
-# 2 Mbit/s each: less than 1 % lost. Where fragments are lost, the frames
-# go through the detour of the box first and are split as they come back;
-# the boxes count them.
+# reasm96 <box>: the IPv4 packets its kernel put together (ReasmOKs)
+reasm96() {
+  x "$1" "nstat -az IpReasmOKs | awk '/IpReasmOKs/ { print \$2 }'"
+}
+# udp_sizes96 <tag> [whole]: UDP of a socket of the devices (their veth
+# leaves the checksum to be computed, as a VM's virtio port does) in
+# datagrams of 1300 to 1472 bytes and of 4000 (fragmented by the sender),
+# both ways, 2 s at 2 Mbit/s each: less than 1 % lost. Where fragments are
+# lost, the frames go through the detour of the box first and are split as
+# they come back; the boxes count them. With whole: split between the
+# boxes, the frames go whole (no detour), the boxes put their tunnel
+# packets together, the devices nothing of those up to 1472 bytes.
 udp_sizes96() {
-  local size dir ok from
+  local size dir ok from dev0 box0 dev1 box1
+  dev0=$(($(reasm96 c-natc1) + $(reasm96 c-site2)))
+  box0=$(($(reasm96 natc1) + $(reasm96 site2)))
   for size in 1300 1380 1400 1472 4000; do
+    if [ "$size" = 4000 ] && [ "${2:-}" = whole ]; then
+      dev1=$(($(reasm96 c-natc1) + $(reasm96 c-site2)))
+      box1=$(($(reasm96 natc1) + $(reasm96 site2)))
+      info "$1: 1300 to 1472 bytes: the boxes put $((box1 - box0)) packets together, the devices $((dev1 - dev0))"
+      check "$1: the boxes put the tunnel packets together" test $((box1 - box0)) -gt 0
+      check "$1: the devices put nothing together (the frames came whole)" test $((dev1 - dev0)) -eq 0
+    fi
     for dir in "" -R; do
       from="natc1's client to site2's"
       [ -n "$dir" ] && from="site2's client to natc1's"
@@ -172,13 +188,16 @@ udp_sizes96() {
       check "$1: VLAN 20: UDP in datagrams of $size bytes from $from, less than 1 % lost" test "$ok" = true
     done
   done
+  if [ "${2:-}" = whole ]; then
+    return
+  fi
   check "$1: natc1 sent frames through the detour" \
     test "$(relay_peer96 natc1 site2 '.detoured // 0')" -gt 0
   check "$1: site2 too" test "$(relay_peer96 site2 natc1 '.detoured // 0')" -gt 0
 }
 # comp_pass96 <tag> <how>: pings and UDP of 64 and 1400 bytes pass, none
 # lost; <how> 253: compressed both ways (protocol 253 or 254), else none. (Full frames: at the
-# path of 1492, split by the box. At 1500, where the box leaves them to be
+# path of 1492, split between the boxes. At 1500, where the box leaves them to be
 # fragmented outside, they did not get through here, compressed or not.)
 comp_pass96() {
   local tag=$1 how=$2 lost wrong out in ok size
@@ -829,9 +848,9 @@ relay_fit96 1500 1440 "fragments pass"
 # not its route's MTU less 40), and nothing is fragmented on the way.
 r2=$(x router "ip -o addr show | awk '/10[.]100[.]2[.]254/ {print \$2; exit}'")
 s2ul=$(dev96 site2 10.100.2.254)
-frag_drop96() { # frag_drop96 <box> add|delete: it drops every IPv4 fragment that comes in
+frag_drop96() { # frag_drop96 <box> add|delete: it drops every IPv4 fragment that comes in from the path (not out of WireGuard)
   if [ "$2" = add ]; then
-    x "$1" "nft add table ip frag96 && nft add chain ip frag96 pre '{ type filter hook prerouting priority -450; }' && nft add rule ip frag96 pre 'ip frag-off & 0x3fff != 0' counter drop"
+    x "$1" "nft add table ip frag96 && nft add chain ip frag96 pre '{ type filter hook prerouting priority -500; }' && nft add rule ip frag96 pre 'iifname != \"wlg*\" ip frag-off & 0x3fff != 0' counter drop"
   else
     x "$1" "nft delete table ip frag96"
   fi
@@ -848,14 +867,25 @@ wait_for 90 "path 1492: site2's to natc1 too" \
 relay_fit96 1492 1432 "fragments lost"
 relay_v6pass96 "path 1492 (fragments lost)" 5386
 # (Once the probes found that fragments are lost, both boxes split the
-# frames that do not fit themselves.)
-wait_for 90 "path 1492 (fragments lost): VLAN 20: a full frame passes, split" \
+# frames that do not fit between them: whole into the tunnel, their tunnel
+# packets fragmented inside WireGuard, put together by the other box.)
+wait_eq 90 "path 1492 (fragments lost): natc1 splits to site2 between the boxes" true \
+  relay_peer96 natc1 site2 '.split_between'
+wait_eq 90 "path 1492 (fragments lost): site2 to natc1 too" true \
+  relay_peer96 site2 natc1 '.split_between'
+check "natc1: the route to site2's address in WireGuard has the MTU of the path through it" \
+  x natc1 "ip route show $s2 | grep -q ' mtu 1432'"
+check "natc1: fragments to its address in WireGuard only out of WireGuard" \
+  x natc1 "nft list chain ip wanderlan frag | grep -q 'ip daddr $n1 .*iifname != .*wlgx.* drop'"
+check "natc1: the parts of a packet wait 1 s, in more memory" \
+  test "$(x natc1 'cat /proc/sys/net/ipv4/ipfrag_time') $(($(x natc1 'cat /proc/sys/net/ipv4/ipfrag_high_thresh') > 4194304))" = "1 1"
+wait_for 90 "path 1492 (fragments lost): VLAN 20: a full frame passes, whole" \
   x c-natc1 "ping -c 1 -W 2 -s 1472 -M dont 10.20.0.2"
 read -r lost wrong out in sout sin <<<"$(comp_ping96 20 1472 dont)"
-info "path 1492: 20 full frames split in two: $lost lost; compressed at natc1: $out to site2, $in from it (short: $sout, $sin)"
-check "path 1492 (fragments lost): VLAN 20: 20 pings of full frames, split in two on their way, pass compressed both ways" \
-  test "${lost:-x} ${wrong:-x}" = "0 0" -a "${out:-0}" -ge 40 -a "${in:-0}" -ge 40
-udp_sizes96 "path 1492 (fragments lost), compressed"
+info "path 1492: 20 full frames whole, their tunnel packets split between the boxes: $lost lost; compressed at natc1: $out to site2, $in from it (short: $sout, $sin)"
+check "path 1492 (fragments lost): VLAN 20: 20 pings of full frames, their tunnel packets split between the boxes, pass both ways" \
+  test "${lost:-x} ${wrong:-x}" = "0 0"
+udp_sizes96 "path 1492 (fragments lost), compressed" whole
 for s in natc1 site2; do
   info "$s: fragments that came in and were dropped: $(x "$s" "nft list chain ip frag96 pre | grep -o 'packets [0-9]*'")"
   frag_drop96 "$s" delete
@@ -926,7 +956,9 @@ check "natc1: so do its lanes' on the way out" \
 comp_pass96 "compressed" 253
 # Off at site2 (as an older version there, which does not say it
 # decodes): it compresses nothing, natc1 sends its packets as they are.
-xp site2 "WANDERLAN_COMPRESS=0 $relay_env wl-daemon restart"
+# (The split between the boxes off there too, as with an older version:
+# where fragments are lost below, both boxes split the frames' packets.)
+xp site2 "WANDERLAN_COMPRESS=0 WANDERLAN_TUNNEL_SPLIT=0 $relay_env wl-daemon restart"
 wait_for 30 "site2: the daemon runs again, compression off" x site2 "wanderlan status --json"
 check "site2: its log says it is off" \
   x site2 "grep -q 'WANDERLAN_COMPRESS=0' /var/log/wanderland.log"
@@ -957,6 +989,11 @@ wait_eq 90 "fragments lost, compression off: natc1 splits to site2" true \
   relay_peer96 natc1 site2 '.split_above != null'
 wait_eq 90 "fragments lost, compression off: site2 splits to natc1" true \
   relay_peer96 site2 natc1 '.split_above != null'
+check "fragments lost, split between the boxes off at site2: natc1 splits the frames' packets" \
+  test "$(relay_peer96 natc1 site2 '.split_between')" = false
+check "site2 too" test "$(relay_peer96 site2 natc1 '.split_between')" = false
+check "site2: the limits of its reassembly as before" \
+  test "$(x site2 'cat /proc/sys/net/ipv4/ipfrag_time')" = 30
 udp_sizes96 "fragments lost, compression off"
 for s in natc1 site2; do frag_drop96 "$s" delete; done
 xq natc1 "wanderlan probe"

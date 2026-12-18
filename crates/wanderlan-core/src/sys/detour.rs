@@ -793,6 +793,78 @@ mod tests {
                     (Some(&2), Some(&4))
                 );
 
+                // A datagram of 4000 bytes as one GSO packet of its
+                // fragments (the legacy UFO of a tap or virtio, here from a
+                // packet socket with a virtio header): cut into its three
+                // fragments in the detour, each split in two.
+                let ufo = packets(a);
+                const PACKET_VNET_HDR: i32 = 15;
+                let on: i32 = 1;
+                // SAFETY: `on` lives for the call, with its length.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        ufo.as_raw_fd(),
+                        libc::SOL_PACKET,
+                        PACKET_VNET_HDR,
+                        (&raw const on).cast(),
+                        4,
+                    )
+                };
+                assert_eq!(rc, 0, "PACKET_VNET_HDR");
+                let data: Vec<u8> = (0..4000u32).map(|i| (i % 249) as u8).collect();
+                let src = [10, 98, 0, 1];
+                let udp_len = u16::try_from(8 + data.len()).unwrap();
+                let mut frame = vec![0xff; 6];
+                frame.extend_from_slice(&[2, 0, 0, 0, 0, 1, 8, 0]);
+                let mut ip = vec![0x45, 0];
+                ip.extend_from_slice(&(udp_len + 20).to_be_bytes());
+                ip.extend_from_slice(&[0x77, 0x77, 0, 0, 64, 17, 0, 0]);
+                ip.extend_from_slice(&src);
+                ip.extend_from_slice(&[255; 4]);
+                let c = sum(&ip);
+                ip[10..12].copy_from_slice(&c.to_be_bytes());
+                frame.extend_from_slice(&ip);
+                // The checksum still to be computed: the sum of the pseudo
+                // header in its field.
+                let mut pseudo = src.to_vec();
+                pseudo.extend_from_slice(&[255, 255, 255, 255, 0, 17]);
+                pseudo.extend_from_slice(&udp_len.to_be_bytes());
+                let partial = !sum(&pseudo);
+                frame.extend_from_slice(&[0x30, 0x39, 0x15, 0xb3]);
+                frame.extend_from_slice(&udp_len.to_be_bytes());
+                frame.extend_from_slice(&partial.to_be_bytes());
+                frame.extend_from_slice(&data);
+                // struct virtio_net_hdr: NEEDS_CSUM, GSO_UDP, the headers,
+                // 1480 bytes per fragment, the checksum at 34 + 6.
+                let mut vnet = vec![1u8, 3];
+                for v in [42u16, 1480, 34, 6] {
+                    vnet.extend_from_slice(&v.to_ne_bytes());
+                }
+                let packet = [vnet, frame].concat();
+                // SAFETY: `packet` lives for the call.
+                let n =
+                    unsafe { libc::send(ufo.as_raw_fd(), packet.as_ptr().cast(), packet.len(), 0) };
+                assert_eq!(usize::try_from(n).ok(), Some(packet.len()), "send UFO");
+                let parts = broadcasts(&rx);
+                assert_eq!(
+                    parts.len(),
+                    6,
+                    "{:?}",
+                    parts.iter().map(Vec::len).collect::<Vec<_>>()
+                );
+                let got = datagrams(&parts, 1000);
+                assert_eq!(got.len(), 1, "one datagram");
+                assert_eq!(got[0][8..], data[..]);
+                assert!(checksum_right(&src, &got[0]), "UDP checksum");
+                let counts = net.hook_counts().await.unwrap();
+                assert_eq!(
+                    (
+                        counts.get(&(a, Count::Detoured)),
+                        counts.get(&(a, Count::Split))
+                    ),
+                    (Some(&3), Some(&7))
+                );
+
                 // Without the detour: whole, as before.
                 net.set_hook(
                     a,

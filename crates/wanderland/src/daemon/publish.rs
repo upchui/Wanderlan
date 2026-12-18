@@ -302,6 +302,22 @@ impl Controller {
         // (WireGuard finds its way through NAT itself).
         let encrypted =
             |cfg: &config::Config, peer: SiteId| cfg.network.tunnel_encrypted(cfg.self_id(), peer);
+        let encrypted_peers: BTreeSet<SiteId> =
+            self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
+                peers
+                    .keys()
+                    .filter(|peer| encrypted(cfg, **peer))
+                    .copied()
+                    .collect()
+            });
+        // The encrypted peers may send their tunnel packets split between
+        // the boxes where this box's reassembly can take them
+        // ([`crate::reasm`]).
+        let reassembles = if crate::reasm::want(&self.network, !encrypted_peers.is_empty()) {
+            encrypted_peers.clone()
+        } else {
+            BTreeSet::new()
+        };
         let nat: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             cfg.local
                 .tunnel_modes
@@ -406,21 +422,11 @@ impl Controller {
                 .collect(),
             uplink,
             nat,
-            encrypted: self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
-                peers
-                    .keys()
-                    .filter(|peer| encrypted(cfg, **peer))
-                    .copied()
-                    .collect()
-            }),
+            encrypted: encrypted_peers.clone(),
             no_wireguard: self.runtime.wg_unavailable.is_some(),
             lanes: self.runtime.lane_offers.clone(),
             decodes: match &self.config {
-                Some(cfg) if self.decodes && !self.runtime.compress_off => peers
-                    .keys()
-                    .filter(|peer| encrypted(cfg, **peer))
-                    .copied()
-                    .collect(),
+                Some(_) if self.decodes && !self.runtime.compress_off => encrypted_peers,
                 _ => BTreeSet::new(),
             },
             tables: match &self.config {
@@ -437,6 +443,7 @@ impl Controller {
                 }
                 _ => BTreeSet::new(),
             },
+            reassembles,
         });
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
