@@ -940,7 +940,16 @@ check "natc1: its program of wlgx compresses nothing (it decodes still)" \
   x natc1 "wl-hooks wlgx ingress | grep -q ' decomp' && ! wl-hooks wlgx egress | grep -q ' comp='"
 comp_pass96 "off at site2" none
 # Fragments lost on the path of 1500 with the compression off: both boxes
-# split, UDP of the devices' sockets passes both ways.
+# split, UDP of the devices' sockets passes both ways. (natc1's kernel may
+# still hold the path MTU of 1492 to site2 that the router told it by
+# ICMP in the path of 1492 above, for ten minutes: it would cut the
+# WireGuard packets of 1500 bytes itself, and the drops would lose them;
+# the probes of the daemon ignore it and find 1500. The MTU of its
+# interface down and up again resets it.)
+ul96=$(dev96 natc1 10.100.2.10)
+x natc1 "m=\$(cat /sys/class/net/$ul96/mtu); ip link set dev $ul96 mtu 1280 && ip link set dev $ul96 mtu \$m"
+check "natc1 holds no path MTU below 1500 to site2 (before the drops)" \
+  x natc1 "ip route get 10.100.2.10 | grep -o ' mtu [0-9]*' | awk '\$2 < 1500 { low = 1 } END { exit low }'"
 for s in natc1 site2; do frag_drop96 "$s" add; done
 xq natc1 "wanderlan probe"
 xq site2 "wanderlan probe"
