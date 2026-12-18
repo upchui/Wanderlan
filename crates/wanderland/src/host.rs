@@ -67,6 +67,10 @@ pub struct Applied {
     /// What of the lanes the programs carry now (of the tunnels of the
     /// network; why the box runs none).
     pub lanes: wanderlan_core::datapath::LanesApplied,
+    /// The network's WireGuard device decodes compressed packets now
+    /// ([`wanderlan_core::datapath::decodes`]); `None`: nothing was
+    /// reconciled.
+    pub decodes: Option<bool>,
 }
 
 impl Applied {
@@ -84,6 +88,7 @@ impl Applied {
             shape: None,
             lanes_failed: BTreeMap::new(),
             lanes: wanderlan_core::datapath::LanesApplied::default(),
+            decodes: None,
         }
     }
 
@@ -671,6 +676,13 @@ impl Host {
                         changes,
                         lanes_failed: lanes_of_network(own, &actual.lanes_failed),
                         lanes: lanes_applied(own, &merged.desired, &actual),
+                        decodes: Some(own.is_some_and(|own| {
+                            wanderlan_core::datapath::decodes(
+                                &merged.desired,
+                                &actual,
+                                own.wireguard.iter().map(|w| w.name.as_str()),
+                            )
+                        })),
                         links: Some(Arc::new(by_index(actual.links))),
                         shape: Some(actual.shape),
                         ..Applied::placed(&merged, network, own.is_some() && !left)

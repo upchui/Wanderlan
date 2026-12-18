@@ -1842,6 +1842,96 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10: latency first; `0`: no cap, the legs send from their buffers, throughput first), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
 | `WANDERLAN_LANE_RELAY_TIMESTAMPS` | `1`: the legs keep their TCP timestamps; unset or `0`: the box takes them out of the SYNs that come to its leg ports (not where `net.ipv4.tcp_syncookies` is 2) |
 
+## Compression between the WireGuard devices
+
+Every frame through an encrypted tunnel goes as a VXLAN packet inside
+WireGuard: IPv4 between the inner addresses of the two sites, UDP to the
+port of the tunnels inside, VXLAN, the Ethernet header with the VLAN tag,
+54 bytes before what the frame carries. 14 of them the other end knows or
+can compute itself. From 1.3.28 on a box leaves them out of every such
+packet that is not TCP, towards a peer that says it decodes them; the
+peer writes them back before VXLAN sees the packet. VXLAN itself does not
+change at either end: the tunnel interfaces, the bridges and the trunks
+see the same frames and the same VXLAN packets as before, and only the
+packet WireGuard encrypts is shorter.
+
+**What is left out**: the destination port (the receiver's own port of the
+tunnels inside), the UDP length and checksum (the IP length less 20; none),
+the flags and reserved bytes of VXLAN, the TPID of the tag (`0x8100`), and
+the EtherType of IPv4, IPv6 or ARP, as a code. The IPv4 header stays as it
+was, ECN and TTL included, with the IP protocol 253 (for experiments, RFC
+3692) as the mark and its length and checksum adjusted; after it 18 to 22
+bytes instead of 54:
+
+| Bytes | What |
+|---|---|
+| 2 | the UDP source port (the hash of the flow inside, which the lanes and the receiver's queues go by) |
+| 3 | the VNI |
+| 1 | the kind: the version, whether a VLAN tag follows, the code of the EtherType (IPv4, IPv6, ARP, or another one that follows) |
+| 12 | destination and source MAC |
+| 2 | the tag's TCI (with a tag) |
+| 2 | the EtherType (another one than the three) |
+
+So a frame with a tag (every frame through a tunnel of wanderlan has one)
+loses 14 bytes, without a tag 12, 2 less with another EtherType. Every
+packet decodes by itself: the VNI and the source port travel along, there
+is no table at either end and no state per peer or flow, and a packet lost
+or overtaken changes nothing for the others.
+
+**What is compressed**: UDP, ICMP, ICMPv6, ARP, broadcasts and frames of any
+other protocol, the parts of a frame the box split itself, over IPv4 and
+IPv6 inside, also with IPv6 outside (the packets inside WireGuard are IPv4
+either way). **What is not**: TCP (it leaves in GSO packets of up to 64 KB
+and comes in merged by GRO, which only work on packets of UDP; the lane
+relay's connections are TCP between the boxes, not VXLAN, with savings of
+their own, [MTU and timestamps](#the-lane-relay)), the
+plain tunnels, and every packet to a peer that does not decode.
+
+**Where**: a block of the BPF program on the way out of the network's
+WireGuard device and of each of its lane devices, the last in each (after
+the steering to the lanes), compresses; a block on the way in of the
+network's device and of each lane device that hands on itself, the first,
+decodes. Both run on TCX links, on kernels without TCX on filters of
+cls_bpf, and work with `bpf_skb_adjust_room` right after the IP header,
+which leaves the payload where it is in memory (checked on 5.15, 6.1, 6.12
+and 6.18). A packet of protocol 253 that does not decode cleanly is dropped
+and counted, never passed on half rebuilt; the status shows the count.
+
+**Who decodes**: each box decodes, always, from the moment its program is
+in place; it says so in its answers to the control probes of a peer (a
+bit of the answer, per tunnel). A box compresses towards a peer only once
+that peer's answer said it, and stops when an answer no longer says it or
+the peer started again (until it says it again). A peer of 1.3.27 or older
+never says it and gets its packets as before; a box of 1.3.28 decodes what
+a peer sends either way. Only a peer that goes back to an older version
+can lose a few packets: those its old self gets before the next probe
+(5 s at most), which its kernel drops.
+
+**What it saves** on the path: WireGuard pads what it encrypts to a
+multiple of 16 bytes, so a packet is 16 bytes shorter where the 14 cross
+such a step, and as long as before where they do not; 14 bytes per packet
+on average. That counts where packets are small: a ping of 56 bytes takes
+188 bytes on the path instead of 204, a datagram of 64 bytes (a call, a
+game) 204 instead of 220 (7 % less). A full packet gains nothing: the box
+splits frames at the same size as without the compression (so that a peer
+that stops decoding still gets packets that fit), and WireGuard pads the
+14 bytes back. See [Performance](performance.md#bytes-per-packet). The
+blocks cost about 100 ns per packet, both together (encode on one box,
+decode on the other), on the x86 of the test lab; TCP and the packets of
+the lane relay pass them in a few ns.
+
+**The status**: `wanderlan status` shows per encrypted tunnel
+`compression: both ways (all but TCP)`, `to the peer only`, `from the peer
+only (it does not decode: an older version, or off there)` or `off here
+(WANDERLAN_COMPRESS=0)`, with the packets that did not decode where there
+are any; `--json`: `wireguard.compress` (see [API](api.md)); the terminal
+UI: the row `Compression` of the peer.
+
+**The environment**: `WANDERLAN_COMPRESS=0` (`systemctl edit wanderland`,
+`Environment=…`) turns it off on the box, for a diagnosis: it compresses
+nothing and no longer says it decodes, so its peers send their packets as
+before too; it still decodes what comes. Unset or `1`: on.
+
 ## Loops
 
 The network itself is loop-free: split horizon between the servers, a tree

@@ -192,6 +192,12 @@ pub struct WgSpec {
     /// The tunnels with lanes, as the programs of the lanes need them
     /// (in the order of the peers); empty without lanes.
     pub lane_tunnels: Vec<LaneTunnelSpec>,
+    /// The peers whose VXLAN packets are compressed on their way into the
+    /// device ([`crate::sys::compress`]): those that said they decode
+    /// ([`Runtime::decoders`]), unless this box turned the compression off
+    /// ([`Runtime::compress_off`]); by inner address, with the port of
+    /// their tunnels inside. Every device decodes, whatever it sends.
+    pub compress: Vec<(Ipv4Addr, u16)>,
 }
 
 impl WgSpec {
@@ -582,6 +588,14 @@ pub struct Runtime {
     /// at its start, [`crate::sys::lanes::STRIPE_ENV`]); 0: each flow stays
     /// on its lane.
     pub lane_stripe: u8,
+    /// The peers that decode the compressed VXLAN packets of the encrypted
+    /// tunnel to them, as their answers to the probes say
+    /// ([`crate::mtu::wire::FLAG_DECODES`]).
+    pub decoders: BTreeSet<SiteId>,
+    /// This box compresses nothing and does not say it decodes
+    /// ([`crate::sys::compress::ENV`], read at the start); it decodes all
+    /// the same.
+    pub compress_off: bool,
 }
 
 impl Runtime {
@@ -1178,6 +1192,18 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             peers: wg_peers,
             lanes,
             lane_tunnels,
+            compress: if runtime.compress_off {
+                Vec::new()
+            } else {
+                tunnels
+                    .iter()
+                    .filter(|t| t.encap.wireguard && runtime.decoders.contains(&t.peer))
+                    .filter_map(|t| match t.remote {
+                        Some(SocketAddr::V4(r)) => Some((*r.ip(), r.port())),
+                        _ => None,
+                    })
+                    .collect()
+            },
         }],
         _ => Vec::new(),
     };

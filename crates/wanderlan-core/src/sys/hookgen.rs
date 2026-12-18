@@ -5,6 +5,9 @@
 //! go: the next block, and `drop` (`TC_ACT_SHOT`). Nothing stays in a
 //! register from one block to the next. The blocks, in this order:
 //!
+//! * decoding the compressed VXLAN packets, incoming on a WireGuard device
+//!   ([`super::compress`]): first, so that every later block sees the
+//!   packet as it was sent (the steering of the lanes, the resequencing);
 //! * learning where the clients behind NAT are, incoming on an uplink
 //!   ([`super::learn`]): it never changes a frame;
 //! * clearing the flow hash of the tunnel packets, incoming on an uplink
@@ -58,8 +61,12 @@
 //!   saw a frame after tc ingress, with the VLAN the rules translated it to
 //!   (a frame they drop never gets there);
 //! * learning the IP addresses and DHCP names of the devices, incoming on a
-//!   trunk port and a tunnel ([`super::neigh`]): last, with the VLAN of the
-//!   network; it never changes or drops a frame.
+//!   trunk port and a tunnel ([`super::neigh`]): with the VLAN of the
+//!   network; it never changes or drops a frame;
+//! * compressing the VXLAN packets to the peers that decode, outgoing on a
+//!   WireGuard device ([`super::compress`]): last, after the steering of
+//!   the lanes (which redirects a packet to the lane device, whose program
+//!   compresses it there).
 //!
 //! The programs of an uplink and of the ports of a breakout refer to the
 //! maps of the learned endpoints and of the IPv6 routers, those of a tunnel
@@ -119,8 +126,8 @@ use super::hook::{Count, HookSpec};
 use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, mss, nat, neigh, pace,
-    prio, rehash, relay_hook, split, storm, vlan, win,
+    breakout_hook, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, mss, nat,
+    neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -144,6 +151,16 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     if let Some(base) = spec.to_base {
         lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
         return a;
+    }
+    // A compressed packet is decoded before anything looks at it.
+    if let Some(c) = spec
+        .compress
+        .as_ref()
+        .filter(|_| spec.direction == Direction::Ingress)
+    {
+        let next = a.label();
+        compress::emit_decode(&mut a, spec.access, c, counts(spec), next, drop);
+        a.bind(next);
     }
     // The lane relay's interception comes first: a frame it diverts or
     // hands back meets no other block.
@@ -267,6 +284,16 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         neigh::emit(&mut a, spec.access, n, next);
         a.bind(next);
     }
+    // A packet is compressed after everything else looked at it.
+    if let Some(c) = spec
+        .compress
+        .as_ref()
+        .filter(|_| spec.direction == Direction::Egress)
+    {
+        let next = a.label();
+        compress::emit_encode(&mut a, spec.access, c, counts(spec), next, drop);
+        a.bind(next);
+    }
     // An ACK the hold of the ACKs holds leaves through its device; else
     // nothing (more) to do: on to the filters after ours.
     if let Some(h) = hold_acks
@@ -300,6 +327,10 @@ pub fn counts(spec: &HookSpec) -> bool {
     spec.count
         && (spec.frag.is_some()
             || spec.storm.is_some()
+            || spec
+                .compress
+                .as_ref()
+                .is_some_and(|c| spec.direction == Direction::Ingress || !c.peers.is_empty())
             || spec.vlan.iter().any(|(_, a)| *a == TcAction::Drop)
             || (spec.direction == Direction::Ingress
                 && spec.lanes.as_ref().is_some_and(|l| !l.serve.is_empty())))
@@ -1043,6 +1074,61 @@ mod tests {
                 ..HookSpec::new(Direction::Ingress)
             });
         }
+        // The compression of the VXLAN packets between the WireGuard
+        // devices: outgoing on a lane device (one peer, many), on a
+        // network's device after the steering (also striped and stamped);
+        // incoming alone and before the resequencing.
+        let comp = |n: u8| {
+            Some(crate::sys::hook::Compress {
+                l3: true,
+                port: 51824,
+                peers: (0..n)
+                    .map(|i| {
+                        (
+                            std::net::Ipv4Addr::new(247, 128, 1, 200 + i),
+                            51824 + u16::from(i),
+                        )
+                    })
+                    .collect(),
+            })
+        };
+        for n in [1, 40] {
+            out.push(HookSpec {
+                compress: comp(n),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        let mut stamped = crate::sys::lanes::tests::steer(true);
+        out.push(HookSpec {
+            steer: Some(stamped.clone()),
+            compress: comp(3),
+            ..HookSpec::new(Direction::Egress)
+        });
+        stamped.stamp = true;
+        for p in &mut stamped.peers {
+            p.stripe = 2;
+        }
+        out.push(HookSpec {
+            steer: Some(stamped),
+            compress: comp(3),
+            ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            compress: comp(0),
+            ..HookSpec::new(Direction::Ingress)
+        });
+        for hold in [Some(9), None] {
+            out.push(HookSpec {
+                reseq: Some(crate::sys::hook::Reseq {
+                    port: 51829,
+                    base: 7,
+                    delay_ns: 12_000_000,
+                    hold,
+                }),
+                compress: comp(0),
+                ..HookSpec::new(Direction::Ingress)
+            });
+        }
         // The local breakouts: a trunk port (incoming: after its VLAN
         // rules; with a few exceptions and with the most), a tunnel (in,
         // out), a trunk port (out: one router and many), the port of a
@@ -1394,8 +1480,8 @@ mod tests {
     }
 
     /// FNV-1a over the names and the code of every program of
-    /// [`programs`] whose spec has no lane relay and no breakout check,
-    /// with their number and that of their instructions.
+    /// [`programs`] whose spec has no lane relay, no breakout check and no
+    /// compression, with their number and that of their instructions.
     fn relay_off_digest() -> (u32, usize, usize) {
         let mut h: u32 = 0x811c_9dc5;
         let mut eat = |b: u8| {
@@ -1410,6 +1496,8 @@ mod tests {
                         || t.starts_with("relay=")
                         || t == "bocatch"
                         || t.starts_with("bocheck=")
+                        || t.starts_with("comp=")
+                        || t == "decomp"
                 })
             })
             .collect();

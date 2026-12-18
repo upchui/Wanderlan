@@ -52,6 +52,14 @@
   subflows, are dropped without a sign. Let in `wlg*` (`iifname "wlg*"
   accept`). `wanderlan settings lanes <site> 1` on one box keeps that
   tunnel at one lane meanwhile.
+* **Pings, calls or other packets but TCP through an encrypted tunnel get
+  lost, TCP passes** (since 1.3.28 at both ends): `wanderlan status`
+  shows at the tunnel how its
+  [compression](how-it-works.md#compression-between-the-wireguard-devices)
+  runs and how many packets did not decode (dropped). `WANDERLAN_COMPRESS=0`
+  on one box (`systemctl edit wanderland`, `Environment=…`) turns it off
+  for its tunnels both ways, as its peers then send their packets
+  uncompressed too.
 * <a id="no-handshake"></a>**"no WireGuard handshake with "hq" 45 s
   after it was set, though its control port answers: is UDP 51823
   forwarded to it at the router in front of it, and open?"** (on the

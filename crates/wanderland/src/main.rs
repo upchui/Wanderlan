@@ -143,6 +143,7 @@ fn main() -> ExitCode {
         );
         stripe_lanes();
         reseq_lanes();
+        compress_switch();
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -192,6 +193,20 @@ fn stripe_lanes() {
         tracing::warn!(
             "{STRIPE_ENV}={v} is no number of 1 to 255; each flow stays on its WireGuard lane"
         );
+    }
+}
+
+/// The switch of the compression between the WireGuard devices
+/// ([`wanderlan_core::sys::compress::ENV`]): read once, said once where it
+/// is off (or where its value is none).
+fn compress_switch() {
+    use wanderlan_core::sys::compress::{ENV, start};
+    match start(std::env::var(ENV).ok().as_deref()) {
+        Ok(true) => tracing::info!(
+            "Compression between the WireGuard devices: off ({ENV}=0): this box compresses nothing and tells its peers it does not decode (it still decodes)"
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("{e}; the compression stays on"),
     }
 }
 

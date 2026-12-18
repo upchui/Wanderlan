@@ -66,3 +66,10 @@ The default of the box: a tunnel's \fBrelay_queue\fR in local.toml
 timestamps. Unset or \fB0\fR: the box takes them out of the SYNs that come
 to it, 12 bytes more payload in every packet (not where
 \fBnet.ipv4.tcp_syncookies\fR is 2).
+.TP
+.B WANDERLAN_COMPRESS
+\fB0\fR: the box compresses none of the VXLAN packets of its encrypted
+tunnels and no longer tells its peers that it decodes them, so they send
+theirs uncompressed too; it still decodes what comes. Unset or \fB1\fR: on
+(all but TCP, towards the peers that decode; 14 bytes less in each
+packet WireGuard encrypts).

@@ -459,6 +459,11 @@ pub mod wire {
     /// Flag of a reply of a server to its client: the server runs their
     /// tunnel direct (see [`crate::nat`]).
     pub const FLAG_DIRECT: u8 = 2;
+    /// Flag of a reply: the responder decodes the compressed VXLAN packets
+    /// of the encrypted tunnel to the requester
+    /// ([`crate::sys::compress`]), which may send them so from then on.
+    /// Versions before never set it and ignore it.
+    pub const FLAG_DECODES: u8 = 4;
     /// Flag of a request of a client to its server: send me a test frame
     /// for this request (see [`crate::nat`]).
     pub const FLAG_TEST_ME: u8 = 1;
@@ -555,7 +560,7 @@ pub mod wire {
     pub struct Reply {
         /// Sequence number of the request.
         pub seq: u32,
-        /// Flags ([`FLAG_UNVERIFIED`], [`FLAG_DIRECT`]).
+        /// Flags ([`FLAG_UNVERIFIED`], [`FLAG_DIRECT`], [`FLAG_DECODES`]).
         pub flags: u8,
         /// Payload length of the request as received.
         pub received: u16,

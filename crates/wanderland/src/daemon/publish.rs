@@ -415,6 +415,14 @@ impl Controller {
             }),
             no_wireguard: self.runtime.wg_unavailable.is_some(),
             lanes: self.runtime.lane_offers.clone(),
+            decodes: match &self.config {
+                Some(cfg) if self.decodes && !self.runtime.compress_off => peers
+                    .keys()
+                    .filter(|peer| encrypted(cfg, **peer))
+                    .copied()
+                    .collect(),
+                _ => BTreeSet::new(),
+            },
         });
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())

@@ -324,7 +324,12 @@ cls_bpf and through a TCX link, round by round right after each other
 per frame (`--pacer`: only that).
 `scripts/bench.sh --ref . --ref . --access-a helper` compares the variants
 on one build: A with `WANDERLAN_BPF_ACCESS=helper`, B as the daemon
-decides.
+decides. `scripts/compress-lab.sh` measures the
+[compression](how-it-works.md#compression-between-the-wireguard-devices)
+of an encrypted tunnel on and off (`IMAGE2=…`: an older version at one
+end): per size of UDP datagram the bytes and packets on the path, the
+datagrams a line of `--rate` Mbit/s carries, and the run time of the
+programs of the WireGuard devices per packet.
 
 The programs of every tunnel measure its TCP for the pacer of the
 tunnels, a block each way: the data that leaves into the tunnel and the
@@ -543,11 +548,20 @@ top of all alike):
 | the same with 1.3.27 and older | as above, timestamps 12 | 1340 | 1480 | 90.5 % |
 | TCP the relay does not take (MSS 1346) | IP 20, UDP 8, WireGuard 32; VXLAN inside 54 (IP 20, UDP 8, VXLAN 8, Ethernet 14, VLAN tag 4); IP 20, TCP 20, timestamps 12 | 1334 | 1500 | 88.9 % |
 | UDP in a frame that fits (1404 bytes) | as above, UDP 8 | 1358 | 1500 | 90.5 % |
+| the same [compressed](how-it-works.md#compression-between-the-wireguard-devices) (1.3.28) | VXLAN inside 40 (IP 20, its compressed header 20), UDP 8, WireGuard's padding 14 | 1358 | 1500 | 90.5 % |
+| UDP of 64 bytes (a call, a game) | VXLAN inside 54, IP 20, UDP 8, WireGuard's padding 14 | 64 | 220 | 29.1 % |
+| the same compressed (1.3.28) | VXLAN inside 40, IP 20, UDP 8, padding 12 | 64 | 204 | 31.4 % |
+| a ping of 56 bytes, compressed (1.3.28) | VXLAN inside 40, IP 20, ICMP 8, padding 4 | 56 | 188 (204 without) | 29.8 % |
 | UDP in a full frame (1514), split by the box | two packets as above, each with its own IP header | 1472 | 1500 + 268 | 83.3 % |
 | the same fragmented outside, where fragments pass | one packet of 1614 in two fragments | 1472 | 1500 + 134 | 90.1 % |
 | an ACK of a leg (no SACK) | inside IP 20, TCP 20, MPTCP 12, padding 12 | 0 | 124 | |
 | an ACK of TCP in the VXLAN tunnel | 54 inside, IP 20, TCP 20, timestamps 12, padding 6 | 0 | 172 | |
 
+The compression of the VXLAN packets (all but TCP, between boxes that
+both decode) leaves 14 bytes out of each; WireGuard pads what it encrypts
+to a multiple of 16, so a packet is 16 bytes shorter on the path or as long
+as before, 14 on average, and a full one gains nothing (the box splits at
+the same size, WireGuard pads the 14 back): it counts for small packets.
 Over IPv6 outside every packet through WireGuard carries 20 bytes more of
 header, and a leg segments at 1420 (1352 bytes of payload in 1500; 1.3.27
 took 1328 in 1488). A full frame is

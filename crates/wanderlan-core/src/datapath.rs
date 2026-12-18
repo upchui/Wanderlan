@@ -74,6 +74,12 @@ use crate::topology::is_tunnel_name;
 pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = hooks_of(desired, actual);
     for spec in out.values_mut() {
+        // The compression of the WireGuard devices comes second to all
+        // else of their programs: without it their packets leave as they
+        // are, and the box does not say it decodes ([`decodes`]).
+        if spec.compress.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.compress = None;
+        }
         // (The hold of the ACKs is left out already where the kernel
         // refused it, [`hooks_of`].) The lanes come second to everything else of a program (a
         // kernel before 5.7 has no bpf_sk_assign): without them the
@@ -172,10 +178,18 @@ pub fn lanes_applied(desired: &Desired, actual: &Actual) -> LanesApplied {
     }
     out.judged = true;
     let all = hooks_of(desired, actual);
+    // (A program the kernel refused with the compression is tried without
+    // it first: only that one says something of the lanes.)
     out.refused = all
         .values()
         .filter(|s| s.steer.is_some() || s.lanes.is_some() || s.pacer_lanes.is_some())
-        .find_map(|s| actual.hooks_refused.get(&s.hash()))
+        .find_map(|s| {
+            let without = crate::sys::hook::HookSpec {
+                compress: None,
+                ..s.clone()
+            };
+            actual.hooks_refused.get(&without.hash())
+        })
         .map(|why| LanesRefused::Kernel(why.clone()));
     if out.refused.is_none() && uplinks(desired, actual).is_empty() {
         out.refused = Some(LanesRefused::NoUplink);
@@ -586,6 +600,7 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     }
     lanes_of(desired, actual, &mut out);
     pacer_lanes_of(desired, actual, &mut out);
+    compress_of(desired, actual, &mut out);
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
     // bridge gave it for its port, as the nftables rule of older versions
@@ -695,6 +710,90 @@ fn pacer_lanes_of(
             }
         }
     }
+}
+
+/// The compression of the VXLAN packets between the WireGuard devices
+/// ([`crate::sys::compress`]): every network's device decodes what comes
+/// in, and so does each of its lane devices that hands on itself (one
+/// that hands on to the network's device is decoded there); the packets
+/// to the peers that decode ([`crate::desired::WgSpec::compress`]) are
+/// compressed as they leave the network's device or a lane device.
+fn compress_of(
+    desired: &Desired,
+    actual: &Actual,
+    out: &mut BTreeMap<(String, Direction), HookSpec>,
+) {
+    use crate::sys::hook::Compress;
+    for wg in &desired.wireguard {
+        if !actual.links.contains_key(&wg.name) {
+            continue;
+        }
+        let decode = Compress {
+            l3: true,
+            port: wg.inner_port,
+            peers: Vec::new(),
+        };
+        let local = wg.lanes.iter().filter(|l| l.local).map(|l| &l.name);
+        for name in std::iter::once(&wg.name).chain(local) {
+            if actual.links.contains_key(name) {
+                out.entry((name.clone(), Direction::Ingress))
+                    .or_insert_with(|| HookSpec::new(Direction::Ingress))
+                    .compress = Some(decode.clone());
+            }
+        }
+        if wg.compress.is_empty() {
+            continue;
+        }
+        let encode = Compress {
+            l3: true,
+            port: wg.inner_port,
+            peers: wg.compress.clone(),
+        };
+        let lanes = wg.lanes.iter().map(|l| &l.name);
+        for name in std::iter::once(&wg.name).chain(lanes) {
+            if actual.links.contains_key(name) {
+                out.entry((name.clone(), Direction::Egress))
+                    .or_insert_with(|| HookSpec::new(Direction::Egress))
+                    .compress = Some(encode.clone());
+            }
+        }
+    }
+}
+
+/// True if this box decodes the compressed VXLAN packets that come in on
+/// the WireGuard devices `devices` (the network's devices of `desired`; it
+/// may say so to their peers, [`crate::mtu::wire::FLAG_DECODES`]): there is
+/// one, and the program with the decoder ([`hooks`]: the kernel did not
+/// refuse it) is in place on the ingress of each.
+pub fn decodes<'a>(
+    desired: &Desired,
+    actual: &Actual,
+    devices: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    if actual.bpf_unavailable.is_some() {
+        return false;
+    }
+    let specs = hooks(desired, actual);
+    let mut any = false;
+    devices.into_iter().all(|name| {
+        any = true;
+        let Some(link) = actual.links.get(name) else {
+            return false;
+        };
+        let Some(spec) = specs
+            .get(&(name.to_string(), Direction::Ingress))
+            .filter(|s| s.compress.is_some())
+        else {
+            return false;
+        };
+        let placed = actual.tc.get(&link.index).and_then(|tc| {
+            tc.tcx
+                .get(&Direction::Ingress)
+                .or_else(|| tc.hooks.get(&Direction::Ingress))
+                .and_then(|h| h.hash)
+        });
+        placed == Some(spec.hash())
+    }) && any
 }
 
 fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSpec>) {
@@ -2325,6 +2424,175 @@ mod tests {
         there.hooks_refused = [(with[&out].hash(), "refused".into())].into();
         place(&mut there, &less);
         assert!(relay_attached(&d, &there).is_empty());
+    }
+
+    /// The compression: every WireGuard device decodes on its way in, and
+    /// the lanes that hand on themselves; the network's device and all its
+    /// lanes compress on the way out to the peers that decode, unless the
+    /// box turned it off; a program the kernel refused with it runs without
+    /// it (the lanes stay), and the box decodes where the decoder is in
+    /// place on all its devices.
+    #[test]
+    fn the_compression_goes_to_the_wireguard_devices() {
+        use crate::identity::{SiteId, WgSecret};
+        use crate::lanes::LaneOffer;
+        use crate::sys::hook::Compress;
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.a]\naddress = \"10.8.0.1\"\n\n[site.b]\naddress = \"10.8.0.2\"\n";
+        let Loaded::Configured(mut cfg) = load(NET, "self = \"a\"\ntrunk = \"ens19\"\n")
+            .unwrap()
+            .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("a".into(), "b".into(), true);
+        let mut runtime = crate::desired::keyed(&cfg, &Runtime::default());
+        runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+        let peer = SiteId::from("b");
+        runtime.wg_keys.insert(peer, [2; 32]);
+        runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+        runtime.lane_offers.insert(peer, LaneOffer::new(Some(2), 4));
+        runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+        runtime.lane_ports.insert((peer, 1), 61001);
+        runtime.lanes_live.insert(peer, [1].into());
+        let d = crate::desired::derive(&cfg, &runtime);
+        let wg = d.wireguard[0].clone();
+        assert!(wg.compress.is_empty());
+        assert!(!wg.lanes.is_empty());
+        let mut devices = vec![wg.name.as_str()];
+        devices.extend(wg.lanes.iter().map(|l| l.name.as_str()));
+        let mut there = actual(&d, &devices);
+        let decode = Compress {
+            l3: true,
+            port: wg.inner_port,
+            peers: Vec::new(),
+        };
+        let compress_of = |hooks: &BTreeMap<(String, Direction), HookSpec>, name: &str, dir| {
+            hooks
+                .get(&(name.to_string(), dir))
+                .and_then(|s| s.compress.clone())
+        };
+        // Nobody decodes yet: decoders only.
+        let base = hooks(&d, &there);
+        assert_eq!(
+            compress_of(&base, &wg.name, Direction::Ingress),
+            Some(decode.clone())
+        );
+        for lane in &wg.lanes {
+            let want = lane.local.then(|| decode.clone());
+            assert_eq!(compress_of(&base, &lane.name, Direction::Ingress), want);
+        }
+        for name in &devices {
+            assert_eq!(compress_of(&base, name, Direction::Egress), None, "{name}");
+        }
+        for tunnel in &d.tunnels {
+            for dir in [Direction::Ingress, Direction::Egress] {
+                assert_eq!(compress_of(&base, &tunnel.name, dir), None);
+            }
+        }
+        // The peer decodes: the network's device and every lane compress.
+        runtime.decoders.insert(peer);
+        let to = crate::desired::derive(&cfg, &runtime);
+        let Some(std::net::SocketAddr::V4(remote)) = to.tunnels[0].remote else {
+            panic!("an IPv4 remote")
+        };
+        assert_eq!(
+            to.wireguard[0].compress,
+            vec![(*remote.ip(), remote.port())]
+        );
+        let encode = Compress {
+            peers: to.wireguard[0].compress.clone(),
+            ..decode.clone()
+        };
+        let with = hooks(&to, &there);
+        for name in &devices {
+            assert_eq!(
+                compress_of(&with, name, Direction::Egress),
+                Some(encode.clone()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            compress_of(&with, &wg.name, Direction::Ingress),
+            Some(decode.clone())
+        );
+        // Off here: nothing compressed, decoded all the same.
+        runtime.compress_off = true;
+        let off = crate::desired::derive(&cfg, &runtime);
+        assert!(off.wireguard[0].compress.is_empty());
+        assert_eq!(hooks(&off, &there), base);
+        // Refused with it: without it (the network's device has nothing
+        // else on the way out here), and a program with the lanes keeps
+        // them.
+        let out = (wg.name.clone(), Direction::Egress);
+        there.hooks_refused = [(with[&out].hash(), "refused".into())].into();
+        assert_eq!(hooks(&to, &there).get(&out), base.get(&out));
+        let laned = with
+            .iter()
+            .find(|(k, s)| {
+                k.1 == Direction::Egress
+                    && s.compress.is_some()
+                    && (s.steer.is_some() || s.lanes.is_some() || s.pacer_lanes.is_some())
+            })
+            .map(|(k, _)| k.clone())
+            .expect("a program with the lanes and the compression");
+        there.hooks_refused = [(with[&laned].hash(), "refused".into())].into();
+        assert_eq!(
+            hooks(&to, &there)[&laned],
+            HookSpec {
+                compress: None,
+                ..with[&laned].clone()
+            }
+        );
+        assert!(!matches!(
+            lanes_applied(&to, &there).refused,
+            Some(LanesRefused::Kernel(_))
+        ));
+        let bare = HookSpec {
+            compress: None,
+            ..with[&laned].clone()
+        };
+        there.hooks_refused = [(bare.hash(), "refused".into())].into();
+        assert!(matches!(
+            lanes_applied(&to, &there).refused,
+            Some(LanesRefused::Kernel(_))
+        ));
+        there.hooks_refused.clear();
+
+        // Decodes: where the decoder is in place on every device given.
+        let place = |there: &mut Actual, name: &str, hash| {
+            let index = there.links[name].index;
+            let state = crate::sys::tc::HookState {
+                hash: Some(hash),
+                name: String::new(),
+                own: true,
+                before: Vec::new(),
+            };
+            there
+                .tc
+                .entry(index)
+                .or_default()
+                .tcx
+                .insert(Direction::Ingress, state);
+        };
+        let into = (wg.name.clone(), Direction::Ingress);
+        let one = [wg.name.as_str()];
+        assert!(!decodes(&to, &there, one));
+        place(&mut there, &wg.name, with[&into].hash() ^ 1);
+        assert!(!decodes(&to, &there, one), "another program");
+        place(&mut there, &wg.name, with[&into].hash());
+        assert!(decodes(&to, &there, one));
+        assert!(decodes(&off, &there, one), "decodes while off");
+        assert!(!decodes(&to, &there, []), "no device");
+        assert!(!decodes(&to, &there, ["wlgx-none"]), "no such device");
+        there.bpf_unavailable = Some("no BPF".into());
+        assert!(!decodes(&to, &there, one));
+        there.bpf_unavailable = None;
+        // The kernel refused the decoder: no decoder (the program in place
+        // stays, but the device has nothing else on the way in here).
+        there.hooks_refused = [(with[&into].hash(), "refused".into())].into();
+        assert_eq!(hooks(&to, &there).get(&into), None);
+        assert!(!decodes(&to, &there, one));
     }
 
     #[test]
