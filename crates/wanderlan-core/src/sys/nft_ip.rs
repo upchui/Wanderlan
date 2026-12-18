@@ -80,7 +80,7 @@ const FIXED_PREFIX: &str = "wl fixed ";
 const GUARD_PREFIX: &str = "wl guard ";
 /// Name of the chain of the guards of the fragments ([`FragGuard`]): at
 /// prerouting before the defragmenting of connection tracking (-400).
-const FRAG_CHAIN: &str = "frag";
+const FRAG_CHAIN: &str = "wl-fragments";
 /// The comment of a guard of the fragments.
 const FRAG_PREFIX: &str = "wl fguard ";
 /// Prefix of the sets of older versions, one per client.
@@ -1146,6 +1146,54 @@ mod tests {
             Some(laned)
         );
         assert_eq!(Guard::from_comment("wl guard 51824 wlgx,"), None);
+        // The fragments to the inner address: a chain of their own before
+        // connection tracking's defragmenting, read back by its comment;
+        // it goes with the last of them (one there is flushed first).
+        let port = Guard {
+            port: 51824,
+            dev: "wlgx".into(),
+            lanes: vec!["wlgx1".into()],
+        };
+        let fragments = FragGuard {
+            address: "240.1.2.3".parse().unwrap(),
+            dev: "wlgx".into(),
+            lanes: vec!["wlgx1".into()],
+        };
+        let guarded = LearnTable {
+            guards: [port.clone()].into(),
+            frag_guards: [fragments.clone()].into(),
+            ..LearnTable::default()
+        };
+        let with = learn_script(&guarded, &LearnState::default());
+        assert!(
+            with.contains("add chain ip wanderlan wl-fragments { type filter hook prerouting priority -450; policy accept; }\n"),
+            "{with}"
+        );
+        assert!(
+            with.contains("add rule ip wanderlan wl-fragments ip daddr 240.1.2.3 ip frag-off & 0x3fff != 0 iifname != { \"wlgx\", \"wlgx1\" } drop comment \"wl fguard 240.1.2.3 wlgx,wlgx1\""),
+            "{with}"
+        );
+        assert_eq!(
+            FragGuard::from_comment("wl fguard 240.1.2.3 wlgx,wlgx1"),
+            Some(fragments)
+        );
+        assert_eq!(FragGuard::from_comment("wl fguard wlgx"), None);
+        let written = LearnState::written(&guarded);
+        assert!(written.frag_chain && written.holds(&guarded));
+        let without = learn_script(
+            &LearnTable {
+                guards: [port.clone()].into(),
+                ..LearnTable::default()
+            },
+            &written,
+        );
+        assert!(
+            without.contains(
+                "flush chain ip wanderlan wl-fragments\ndelete chain ip wanderlan wl-fragments\n"
+            ),
+            "{without}"
+        );
+        assert!(!script.contains("wl-fragments"), "never there: {script}");
         // Without connection tracking to skip, the chain out of the table ip
         // gets no rules: it goes in the same transaction (whether it was
         // there or not); the others stay.
