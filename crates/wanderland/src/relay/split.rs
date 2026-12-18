@@ -42,7 +42,7 @@
 //!   says so once a minute at most.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -59,7 +59,8 @@ use wanderlan_core::relay::{
     self, Header, PORT_FIRST, Reply, SplitSocket, Status, Syn, network_id, split_id, split_opts,
 };
 use wanderlan_core::sys::relay_hook::{
-    DivKey, DivValue, FdbKey, Flow, InjKey, InjValue, RelayMaps, now_ns,
+    AnyFlow, DivKey, DivKey6, DivValue, FdbKey, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
+    RelayMaps, now_ns,
 };
 use wanderlan_core::sys::relay_net::{self, RelayNs};
 
@@ -125,19 +126,20 @@ struct Ctx {
     shown: u64,
     peer: Ipv4Addr,
     vlan: u16,
-    device: SocketAddrV4,
-    server: SocketAddrV4,
-    /// The flow into the relay (held), its entries with their times.
-    div: (DivKey, u64),
-    inj: (InjKey, u64),
+    device: SocketAddr,
+    server: SocketAddr,
+    /// The flow into the relay (held), its entries, and their times.
+    keys: FlowKeys,
+    div_t: u64,
+    inj_t: u64,
     began: Instant,
     /// What it moved so far (its worker counts).
     counts: Arc<Counts>,
 }
 
 impl Ctx {
-    fn flow(&self) -> Flow {
-        self.div.0.flow
+    fn flow(&self) -> AnyFlow {
+        self.keys.flow()
     }
 
     /// The split as the log names it.
@@ -161,6 +163,8 @@ pub struct Count {
     /// Those begun since the start, and those of them that failed.
     pub begun: u64,
     pub failed: u64,
+    /// Those begun of IPv6 (of `begun`).
+    pub v6: u64,
     /// The bytes from this box's LAN into the legs, and back.
     pub out: u64,
     pub back: u64,
@@ -179,6 +183,10 @@ struct View {
     own: Option<Ipv4Addr>,
     tunnels: BTreeMap<Ipv4Addr, Option<TunnelPorts>>,
 }
+
+/// A listener of the interception: its network VLAN (bridge, VLAN) and
+/// whether it is that of IPv6.
+type ListenerKey = ((u32, u16), bool);
 
 /// The accept of a listener.
 #[derive(Debug)]
@@ -202,7 +210,8 @@ pub struct Splitter {
     /// Locked before [`Self::splits`] where both are (an ended split
     /// moves its bytes from the one to the other at once).
     counted: Mutex<Counted>,
-    accepts: Mutex<BTreeMap<(u32, u16), Accept>>,
+    /// Per network VLAN (bridge, VLAN) and family (of IPv6 or not).
+    accepts: Mutex<BTreeMap<ListenerKey, Accept>>,
     /// Per peer: its refusals in a row, and until when it takes no new
     /// splits.
     refusals: Mutex<BTreeMap<Ipv4Addr, (u32, Option<Instant>)>>,
@@ -330,35 +339,40 @@ impl Splitter {
                 .filter_map(|p| Some((p.inner, p.round_trips.clone()?)))
                 .collect();
         }
-        let listeners = self.shared.listeners();
+        // (Those of IPv4, and of IPv6 where this box splits it.)
+        let listeners: BTreeMap<ListenerKey, Arc<OwnedFd>> = self
+            .shared
+            .listeners()
+            .into_iter()
+            .flat_map(|(key, v)| {
+                std::iter::once(((key, false), v.listener))
+                    .chain(v.listener6.map(|l| ((key, true), l)))
+            })
+            .collect();
         let mut accepts = lock(&self.accepts);
         accepts.retain(|key, a| {
             let same = listeners
                 .get(key)
-                .is_some_and(|v| Arc::ptr_eq(&v.listener, &a.listener));
+                .is_some_and(|l| Arc::ptr_eq(l, &a.listener));
             if !same {
                 a.task.abort();
             }
             same
         });
-        for (key, veth) in listeners {
-            if accepts.contains_key(&key) {
+        for ((key, v6), listener) in listeners {
+            if accepts.contains_key(&(key, v6)) {
                 continue;
             }
-            match watch(veth.listener.clone()) {
+            match watch(listener.clone()) {
                 Ok(fd) => {
                     let task = tokio::spawn(self.clone().accept(fd, key));
-                    accepts.insert(
-                        key,
-                        Accept {
-                            listener: veth.listener,
-                            task,
-                        },
-                    );
+                    accepts.insert((key, v6), Accept { listener, task });
                 }
                 Err(e) => warn!(
-                    "Lane relay: the listener of VLAN {} of bridge #{} is not watched: {e}",
-                    key.1, key.0
+                    "Lane relay: the listener{} of VLAN {} of bridge #{} is not watched: {e}",
+                    if v6 { " of IPv6" } else { "" },
+                    key.1,
+                    key.0
                 ),
             }
         }
@@ -579,40 +593,75 @@ impl Splitter {
         );
     }
 
+    /// The entries B1 wrote at the SYN of a device's connection from
+    /// `device` to `server` on the network VLAN (`bridge`, `vlan`), of
+    /// either family.
+    fn entries_of(
+        &self,
+        (bridge, vlan): (u32, u16),
+        device: SocketAddr,
+        server: SocketAddr,
+    ) -> Option<(FlowKeys, DivValue, InjValue)> {
+        match (device, server) {
+            (SocketAddr::V4(d), SocketAddr::V4(s)) => {
+                let flow = Flow {
+                    saddr: *d.ip(),
+                    daddr: *s.ip(),
+                    sport: d.port(),
+                    dport: s.port(),
+                };
+                let div_key = DivKey {
+                    net: bridge,
+                    vlan,
+                    flow,
+                };
+                let div = self.maps.div_of(&div_key).ok().flatten()?;
+                let inj_key = InjKey {
+                    wlr: div.wlr,
+                    flow: flow.reversed(),
+                };
+                let inj = self.maps.inj_of(&inj_key).ok().flatten()?;
+                Some((FlowKeys::V4(div_key, inj_key), div, inj))
+            }
+            (SocketAddr::V6(d), SocketAddr::V6(s)) => {
+                let flow = Flow6 {
+                    saddr: *d.ip(),
+                    daddr: *s.ip(),
+                    sport: d.port(),
+                    dport: s.port(),
+                };
+                let div_key = DivKey6 {
+                    net: bridge,
+                    vlan,
+                    flow,
+                };
+                let div = self.maps.div6_of(&div_key).ok().flatten()?;
+                let inj_key = InjKey6 {
+                    wlr: div.wlr,
+                    flow: flow.reversed(),
+                };
+                let inj = self.maps.inj6_of(&inj_key).ok().flatten()?;
+                Some((FlowKeys::V6(div_key, inj_key), div, inj))
+            }
+            _ => None,
+        }
+    }
+
     /// A: the device's connection `conn` of the network VLAN `key`.
     async fn begin_a(self: Arc<Self>, conn: OwnedFd, (bridge, vlan): (u32, u16)) {
         let conn = std::net::TcpStream::from(conn);
-        let (Ok(SocketAddr::V4(server)), Ok(SocketAddr::V4(device))) =
-            (conn.local_addr(), conn.peer_addr())
-        else {
+        let (Ok(server), Ok(device)) = (conn.local_addr(), conn.peer_addr()) else {
             reset(conn);
             return;
         };
-        let flow = Flow {
-            saddr: *device.ip(),
-            daddr: *server.ip(),
-            sport: device.port(),
-            dport: server.port(),
-        };
-        let div_key = DivKey {
-            net: bridge,
-            vlan,
-            flow,
-        };
-        let entries = self.maps.div_of(&div_key).ok().flatten().and_then(|div| {
-            let inj_key = InjKey {
-                wlr: div.wlr,
-                flow: flow.reversed(),
-            };
-            let inj = self.maps.inj_of(&inj_key).ok().flatten()?;
-            Some((div, inj_key, inj))
-        });
-        let Some((div, inj_key, inj)) = entries else {
+        // (Of IPv6 without the scope or flow label the socket names.)
+        let (device, server) = (plain(device), plain(server));
+        let Some((keys, div, inj)) = self.entries_of((bridge, vlan), device, server) else {
             debug!("Lane relay: {device} → {server} (VLAN {vlan}) came without its entries: reset");
             reset(conn);
             return;
         };
-        self.shared.hold(flow);
+        self.shared.hold(keys.flow());
         // The MAC the device's SYN went to (the far router or the server):
         // the mirror keeps it after the bridge forgot it.
         let to = FdbKey {
@@ -628,12 +677,16 @@ impl Splitter {
             vlan,
             device,
             server,
-            div: (div_key, div.t),
-            inj: (inj_key, inj.t),
+            keys,
+            div_t: div.t,
+            inj_t: inj.t,
             began: Instant::now(),
             counts: Arc::default(),
         };
-        self.counted(ctx.peer, |c| c.begun += 1);
+        self.counted(ctx.peer, |c| {
+            c.begun += 1;
+            c.v6 += u64::from(device.is_ipv6());
+        });
         let id = ctx.shown;
         let Some(own) = lock(&self.view).own else {
             reset(conn);
@@ -743,7 +796,18 @@ impl Splitter {
             "split {:x} {device} → {server} (VLAN {vlan}) for {peer}",
             header.split_id
         );
-        self.counted(peer, |c| c.begun += 1);
+        self.counted(peer, |c| {
+            c.begun += 1;
+            c.v6 += u64::from(header.is_ipv6());
+        });
+        // (A box that says it takes no IPv6 gets no splits of it: this one
+        // has none in its relay's namespace now, or it is off here.)
+        if header.is_ipv6() && !self.settings.ipv6 {
+            debug!("Lane relay: {what} refused: this box does not split IPv6");
+            self.counted(peer, |c| c.failed += 1);
+            refuse(stream, Reply::new(Status::Version, header.split_id));
+            return;
+        }
         let tunnel = lock(&self.view).tunnels.get(&peer).cloned().flatten();
         let Some(tunnel) = tunnel.filter(|t| t.vlans.contains(&vlan)) else {
             debug!("Lane relay: {what} refused: its tunnel does not carry the VLAN here");
@@ -764,20 +828,51 @@ impl Splitter {
             return;
         };
         // The server's frames into the relay, the relay's to the server.
-        let flow = Flow {
-            saddr: *server.ip(),
-            daddr: *device.ip(),
-            sport: server.port(),
-            dport: device.port(),
-        };
-        let div_key = DivKey {
-            net: tunnel.bridge,
-            vlan,
-            flow,
-        };
-        let inj_key = InjKey {
-            wlr: veth.wlr,
-            flow: flow.reversed(),
+        let keys = match (server, device) {
+            (SocketAddr::V4(s), SocketAddr::V4(d)) => {
+                let flow = Flow {
+                    saddr: *s.ip(),
+                    daddr: *d.ip(),
+                    sport: s.port(),
+                    dport: d.port(),
+                };
+                FlowKeys::V4(
+                    DivKey {
+                        net: tunnel.bridge,
+                        vlan,
+                        flow,
+                    },
+                    InjKey {
+                        wlr: veth.wlr,
+                        flow: flow.reversed(),
+                    },
+                )
+            }
+            (SocketAddr::V6(s), SocketAddr::V6(d)) => {
+                let flow = Flow6 {
+                    saddr: *s.ip(),
+                    daddr: *d.ip(),
+                    sport: s.port(),
+                    dport: d.port(),
+                };
+                FlowKeys::V6(
+                    DivKey6 {
+                        net: tunnel.bridge,
+                        vlan,
+                        flow,
+                    },
+                    InjKey6 {
+                        wlr: veth.wlr,
+                        flow: flow.reversed(),
+                    },
+                )
+            }
+            _ => {
+                debug!("Lane relay: {what} refused: the addresses are of two families");
+                self.counted(peer, |c| c.failed += 1);
+                refuse(stream, Reply::new(Status::Version, header.split_id));
+                return;
+            }
         };
         let t = now_ns();
         let div = DivValue {
@@ -794,13 +889,13 @@ impl Splitter {
             vx: tunnel.vx,
             t,
         };
-        if let Err(e) = self.maps.add_flow((&div_key, &div), (&inj_key, &inj)) {
+        if let Err(e) = self.maps.add_flow_keys(&keys, &div, &inj) {
             debug!("Lane relay: {what} refused: its entries: {e}");
             self.counted(peer, |c| c.failed += 1);
             refuse(stream, Reply::new(Status::Busy, header.split_id));
             return;
         }
-        self.shared.hold(flow);
+        self.shared.hold(keys.flow());
         let ctx = Ctx {
             side: Side::Server,
             shown: header.split_id,
@@ -808,8 +903,9 @@ impl Splitter {
             vlan,
             device,
             server,
-            div: (div_key, t),
-            inj: (inj_key, t),
+            keys,
+            div_t: t,
+            inj_t: t,
             began: Instant::now(),
             counts: Arc::default(),
         };
@@ -833,7 +929,7 @@ impl Splitter {
             debug!("Lane relay: the MSS of {what}: {e}");
         }
         let socket = TcpSocket::from_std_stream(std::net::TcpStream::from(onward));
-        let connected = timeout(CONNECT_WAIT, socket.connect(server.into())).await;
+        let connected = timeout(CONNECT_WAIT, socket.connect(server)).await;
         let (status, icmp_type, icmp_code) = match &connected {
             Ok(Ok(_)) => (Status::Ok, 0, 0),
             Ok(Err(e)) => relay::connect_status(Some(e.raw_os_error().unwrap_or(libc::EIO))),
@@ -993,7 +1089,7 @@ impl Splitter {
         tokio::spawn(async move {
             tokio::time::sleep(after).await;
             if shared.release(&ctx.flow()) {
-                maps.remove_flow_if(&ctx.div.0, ctx.div.1, &ctx.inj.0, ctx.inj.1);
+                maps.remove_flow_keys_if(&ctx.keys, ctx.div_t, ctx.inj_t);
             }
         });
     }
@@ -1019,6 +1115,15 @@ fn bytes(n: u64) -> String {
         format!("{mib:.1} MiB")
     } else {
         format!("{n} bytes")
+    }
+}
+
+/// An address of a socket as a header carries it: of IPv6 without its
+/// flow label and scope.
+fn plain(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V6(v) => SocketAddr::V6(SocketAddrV6::new(*v.ip(), v.port(), 0, 0)),
+        v4 => v4,
     }
 }
 

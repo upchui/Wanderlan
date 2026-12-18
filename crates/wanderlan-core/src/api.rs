@@ -1816,6 +1816,17 @@ pub struct RelayStatus {
     /// lane (by the port of the lane, 0 the first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lanes: Vec<RelayLaneStatus>,
+    /// The devices' connections of IPv6 are split too (both boxes take
+    /// them: this one's relay namespace has IPv6, the peer's hello said
+    /// so); false: IPv4 only, with why (`ipv6_why`); none from a daemon
+    /// before 1.3.29 (IPv4 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_why: Option<String>,
+    /// Of `splits`, those of IPv6.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ipv6_splits: u64,
 }
 
 /// The subflows of one lane of the lane relay ([`RelayStatus`]).
@@ -1855,8 +1866,15 @@ impl RelayStatus {
             if self.active == 1 { "" } else { "s" },
             self.splits
         ));
+        let mut of = Vec::new();
         if self.failed > 0 {
-            out.push_str(&format!(" ({} failed)", self.failed));
+            of.push(format!("{} failed", self.failed));
+        }
+        if self.ipv6_splits > 0 {
+            of.push(format!("{} of IPv6", self.ipv6_splits));
+        }
+        if !of.is_empty() {
+            out.push_str(&format!(" ({})", of.join(", ")));
         }
         out.push_str(&format!(
             "; {} to the peer, {} from it; {} warm leg{}",
@@ -1897,6 +1915,12 @@ impl RelayStatus {
                 out.push_str(&format!(", aimed at {:.1} ms", aim as f64 / 1000.0));
             }
             out.push(')');
+        }
+        match (self.ipv6, &self.ipv6_why) {
+            (Some(true), _) => out.push_str("; IPv4 and IPv6"),
+            (Some(false), Some(why)) => out.push_str(&format!("; IPv4 only ({why})")),
+            (Some(false), None) => out.push_str("; IPv4 only"),
+            (None, _) => {}
         }
         out
     }
@@ -4231,6 +4255,45 @@ mod tests {
         assert_eq!(
             (old.queue_ms, old.queue_set, old.queue_env),
             (None, false, false)
+        );
+        // IPv6: split too, or IPv4 only with why; nothing from a daemon
+        // before 1.3.29. The splits of IPv6 among those since the start.
+        assert_eq!((old.ipv6, old.ipv6_why, old.ipv6_splits), (None, None, 0));
+        assert!(!on.text().contains("IPv"), "{}", on.text());
+        let both = RelayStatus {
+            ipv6: Some(true),
+            ipv6_splits: 3,
+            ..on.clone()
+        };
+        assert!(
+            both.text()
+                .contains(" since the start (1 failed, 3 of IPv6); "),
+            "{}",
+            both.text()
+        );
+        assert!(both.text().ends_with("; IPv4 and IPv6"), "{}", both.text());
+        let json = serde_json::to_value(&both).unwrap();
+        assert_eq!(
+            (json["ipv6"].clone(), json["ipv6_splits"].clone()),
+            (true.into(), 3.into())
+        );
+        assert!(json.get("ipv6_why").is_none());
+        let only = RelayStatus {
+            ipv6: Some(false),
+            ipv6_why: Some("the peer does not take IPv6".into()),
+            ..on.clone()
+        };
+        assert!(
+            only.text()
+                .ends_with("; IPv4 only (the peer does not take IPv6)"),
+            "{}",
+            only.text()
+        );
+        assert!(
+            serde_json::to_value(&only)
+                .unwrap()
+                .get("ipv6_splits")
+                .is_none()
         );
         let waiting = RelayStatus {
             on: true,

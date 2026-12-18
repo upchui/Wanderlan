@@ -1,8 +1,10 @@
-//! The lane relay's interception at layer 2 ([`crate::relay`]; v0: IPv4,
-//! x86_64 and aarch64 kernels from 6.12 on): a device's TCP
+//! The lane relay's interception at layer 2 ([`crate::relay`]; IPv4 and
+//! IPv6, x86_64 and aarch64 kernels from 6.12 on): a device's TCP
 //! connection through a tunnel with lanes ends in the relay's network
 //! namespace on its box, and the relay's replies go back to the device as
-//! if they came out of the tunnel. Four blocks:
+//! if they came out of the tunnel. Four blocks, each with a way for IPv4
+//! and one for IPv6 (its own maps, [`DIV6_MAP`], [`INJ6_MAP`],
+//! [`READY6_MAP`]: those of IPv4 stay as they were):
 //!
 //! * **B1** ([`emit_divert`]), the first of a tunnel's outgoing program
 //!   ([`super::hookgen::assemble`]): a frame of a flow the relay has
@@ -12,8 +14,12 @@
 //!   breakout check, [`crate::fwcheck::PROBE_MARK`], ports, options,
 //!   [`READY_MAP`] of the peer, its destination MAC behind this tunnel in
 //!   [`FDB_MAP`]: not a copy of a flood) writes the entry of its flow and
-//!   that of the replies ([`INJ_MAP`]) itself and goes the same way. Every
-//!   other frame passes on to the blocks after it.
+//!   that of the replies ([`INJ_MAP`]) itself and goes the same way. Of
+//!   IPv6 the same with its maps, for a packet whose next header is TCP
+//!   (no extension header, so no fragment either) and whose addresses are
+//!   not link-local; a peer is ready for those where its hello said it
+//!   takes them ([`READY6_MAP`]). Every other frame passes on to the blocks
+//!   after it.
 //! * **B2** ([`emit_skip`]), the first of a tunnel's incoming program: a
 //!   frame the relay handed to the tunnel ([`crate::relay::RELAY_MARK`])
 //!   loses the mark and skips the other blocks (the MSS clamping, the
@@ -32,7 +38,7 @@
 //! packet: B1 writes two entries per new split, the counters
 //! ([`CNT_MAP`], per CPU) count only the rare ways.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -104,16 +110,50 @@ const S_CNT: i16 = -176;
 const S_FDB: i16 = -192;
 /// A socket tuple (B4).
 const S_TUP: i16 = -56;
+
+// IPv6: its header (40 bytes) and the TCP header right after it, as read.
+const V6_HDR: i32 = 40;
+const O6_PLEN: i16 = 4;
+const O6_NEXT: i16 = 6;
+const O6_HOPS: i16 = 8 - 1;
+const O6_SADDR: i16 = 8;
+const O6_DADDR: i16 = 24;
+const O6_PORTS: i16 = 40;
+const O6_DPORT: i16 = 42;
+const O6_DOFF: i16 = 52;
+const O6_FLAGS: i16 = 53;
+/// The first two bytes of a link-local address (fe80::/10) as a load of 16
+/// bits reads them, and the mask of the prefix: the relay leaves such
+/// connections alone (their scope is the link; a socket of the relay would
+/// need it).
+const LINK_LOCAL: i32 = 0x80fe;
+const LINK_LOCAL_MASK: i32 = 0xc0ff;
+/// The stack of the ways of IPv6, below those of IPv4 (every field aligned
+/// to 8): the IPv6 and TCP headers (60 bytes), a key of [`DIV6_MAP`] (48),
+/// one of [`INJ6_MAP`] (48); B4's socket tuple of IPv6 (36).
+const S6_IP: i16 = -256;
+const S6_DK: i16 = -304;
+const S6_IK: i16 = -352;
+const S6_TUP: i16 = -304;
 /// The 8-byte slots the divert block stores whole values into (its keys,
-/// values and counter key: scalars only), for the test of spilled slots.
+/// values and counter key: scalars only), for the test of spilled slots:
+/// those of IPv4 (from [`S_FDB`] up) and of IPv6 (from [`S6_IK`] up to
+/// [`S6_IP`]).
 #[cfg(test)]
-pub(super) const SPILLED: [i16; 18] = {
-    let mut slots = [0; 18];
+pub(super) const SPILLED: [i16; 30] = {
+    let mut slots = [0; 30];
     let mut i = 0;
     while i < 18 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         {
             slots[i] = S_FDB + 8 * i as i16;
+        }
+        i += 1;
+    }
+    while i < 30 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        {
+            slots[i] = S6_IK + 8 * (i - 18) as i16;
         }
         i += 1;
     }
@@ -140,6 +180,14 @@ pub const CNT_MAP: &str = "wl_rl_cnt";
 /// daemon mirrors them every second. A SYN whose destination is not there
 /// for its tunnel is a copy of a flood (an unknown destination): no split.
 pub const FDB_MAP: &str = "wl_rl_fdb";
+/// The flows of IPv6 the relay has ([`DivKey6`] → [`DivValue`]), as
+/// [`DIV_MAP`] those of IPv4.
+pub const DIV6_MAP: &str = "wl_rl_div6";
+/// The replies of IPv6 ([`InjKey6`] → [`InjValue`]), as [`INJ_MAP`].
+pub const INJ6_MAP: &str = "wl_rl_inj6";
+/// The peers ready for new splits of IPv6 (those that said in their hello
+/// that they take them), as [`READY_MAP`].
+pub const READY6_MAP: &str = "wl_rl_ready6";
 /// The MACs of [`FDB_MAP`] at most.
 pub const FDB_MAX: u32 = 16_384;
 /// The flows at most (each way of a split one entry).
@@ -173,11 +221,16 @@ pub enum Counter {
     /// A SYN whose destination MAC is not behind its tunnel (a copy of a
     /// flood, or the mirror of the FDB does not have it yet): passed on.
     Flood = 9,
+    /// A SYN of IPv6 split (the others count with those of IPv4).
+    Split6 = 10,
+    /// A SYN of IPv6 while the peer was not ready for those (one that does
+    /// not take them, or not ready at all): passed on.
+    NotReady6 = 11,
 }
 
 impl Counter {
     /// All, in the order of their slots.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Split,
         Self::SynDup,
         Self::Refused,
@@ -188,6 +241,8 @@ impl Counter {
         Self::AssignOk,
         Self::AssignMiss,
         Self::Flood,
+        Self::Split6,
+        Self::NotReady6,
     ];
 
     /// Its name in the log.
@@ -203,6 +258,8 @@ impl Counter {
             Self::AssignOk => "assigned",
             Self::AssignMiss => "assign-miss",
             Self::Flood => "flood",
+            Self::Split6 => "split-v6",
+            Self::NotReady6 => "not-ready-v6",
         }
     }
 }
@@ -459,6 +516,144 @@ impl FdbKey {
     }
 }
 
+/// The 4-tuple of a TCP flow of IPv6, one way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Flow6 {
+    pub saddr: Ipv6Addr,
+    pub daddr: Ipv6Addr,
+    pub sport: u16,
+    pub dport: u16,
+}
+
+impl Flow6 {
+    /// The other way.
+    pub fn reversed(self) -> Self {
+        Self {
+            saddr: self.daddr,
+            daddr: self.saddr,
+            sport: self.dport,
+            dport: self.sport,
+        }
+    }
+
+    /// The 36 bytes of the addresses and ports as in the frame (the
+    /// socket tuple of IPv6 of the helpers).
+    fn bytes(self) -> [u8; 36] {
+        let mut b = [0u8; 36];
+        b[..16].copy_from_slice(&self.saddr.octets());
+        b[16..32].copy_from_slice(&self.daddr.octets());
+        b[32..34].copy_from_slice(&self.sport.to_be_bytes());
+        b[34..36].copy_from_slice(&self.dport.to_be_bytes());
+        b
+    }
+
+    fn of(b: &[u8]) -> Self {
+        let addr = |at: usize| {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&b[at..at + 16]);
+            Ipv6Addr::from(a)
+        };
+        Self {
+            saddr: addr(0),
+            daddr: addr(16),
+            sport: u16::from_be_bytes([b[32], b[33]]),
+            dport: u16::from_be_bytes([b[34], b[35]]),
+        }
+    }
+}
+
+/// A flow of either family (what the splits hold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnyFlow {
+    V4(Flow),
+    V6(Flow6),
+}
+
+impl AnyFlow {
+    /// The other way.
+    pub fn reversed(self) -> Self {
+        match self {
+            Self::V4(f) => Self::V4(f.reversed()),
+            Self::V6(f) => Self::V6(f.reversed()),
+        }
+    }
+}
+
+/// A key of [`DIV6_MAP`] (48 bytes): the network (its bridge's index), the
+/// network VLAN (the first 8 bytes as those of a [`DivKey`]), the flow as
+/// its frames go into the relay, 4 bytes of zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DivKey6 {
+    pub net: u32,
+    pub vlan: u16,
+    pub flow: Flow6,
+}
+
+impl DivKey6 {
+    pub const SIZE: usize = 48;
+
+    pub fn bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[..4].copy_from_slice(&self.net.to_ne_bytes());
+        b[4..6].copy_from_slice(&self.vlan.to_ne_bytes());
+        b[8..44].copy_from_slice(&self.flow.bytes());
+        b
+    }
+
+    pub fn of(b: &[u8]) -> Self {
+        Self {
+            net: u32_at(b, 0),
+            vlan: u16_at(b, 4),
+            flow: Flow6::of(&b[8..44]),
+        }
+    }
+}
+
+/// A key of [`INJ6_MAP`] (48 bytes): the veth the frame comes in on, 4
+/// bytes of zeros, its flow, 4 bytes of zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InjKey6 {
+    pub wlr: u32,
+    pub flow: Flow6,
+}
+
+impl InjKey6 {
+    pub const SIZE: usize = 48;
+
+    pub fn bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[..4].copy_from_slice(&self.wlr.to_ne_bytes());
+        b[8..44].copy_from_slice(&self.flow.bytes());
+        b
+    }
+
+    pub fn of(b: &[u8]) -> Self {
+        Self {
+            wlr: u32_at(b, 0),
+            flow: Flow6::of(&b[8..44]),
+        }
+    }
+}
+
+/// The entries of a flow the relay has, of either family: into the relay
+/// (the key of [`DIV_MAP`] or [`DIV6_MAP`]) and out of it (that of
+/// [`INJ_MAP`] or [`INJ6_MAP`], the flow the other way).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowKeys {
+    V4(DivKey, InjKey),
+    V6(DivKey6, InjKey6),
+}
+
+impl FlowKeys {
+    /// The flow into the relay.
+    pub fn flow(&self) -> AnyFlow {
+        match self {
+            Self::V4(d, _) => AnyFlow::V4(d.flow),
+            Self::V6(d, _) => AnyFlow::V6(d.flow),
+        }
+    }
+}
+
 /// The key of a peer in [`READY_MAP`]: its address as in a frame.
 fn peer_key(peer: Ipv4Addr) -> u32 {
     u32::from_ne_bytes(peer.octets())
@@ -569,10 +764,13 @@ fn store_front(a: &mut Asm, from: i16, len: i32, failed: Label) {
 pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: Label, drop: Label) {
     let miss = a.label();
     let divert = a.label();
-    // A tagged IPv4 packet of TCP, unfragmented, without IP options.
+    let v6 = a.label();
+    // A tagged IPv4 packet of TCP, unfragmented, without IP options (IPv6:
+    // its own way, below).
     a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
     a.jmpi(JEQ, R2, 0, next);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JEQ, R2, be16(0x86dd), v6);
     a.jmpi(JNE, R2, be16(0x0800), next);
     let h = read(a, access, (IP, 40), S_IP, R7, next);
     h.ldx(a, Size::B, R2, 0);
@@ -801,7 +999,10 @@ pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: La
         a.ja(drop);
         a.bind(split);
         count(a, Counter::Split);
+        a.ja(divert);
     }
+    a.bind(v6);
+    emit_divert6(a, access, d, next, drop, divert);
     // Into the relay: untagged, to the MAC of the veth's far end.
     a.bind(divert);
     a.mov(R1, R6);
@@ -812,6 +1013,248 @@ pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: La
     a.movi(R2, 0);
     a.call(REDIRECT);
     a.exit();
+}
+
+/// The 16 bits of the address at `at` of the IPv6 header `h` in r2 are
+/// those of a link-local one (fe80::/10): on to `ll`.
+fn link_local(a: &mut Asm, h: Bytes, at: i16, ll: Label) {
+    h.ldx(a, Size::H, R2, at);
+    a.alui(AND, R2, LINK_LOCAL_MASK);
+    a.jmpi(JEQ, R2, LINK_LOCAL, ll);
+}
+
+/// B1's way of IPv6 (an untagged frame of IPv6, r6 the skb): as that of
+/// IPv4 with the maps of IPv6, on to `divert` with the entry of its flow in
+/// [`S_DV`] (the value as IPv4's), to `next` or `drop` as there.
+fn emit_divert6(
+    a: &mut Asm,
+    access: Access,
+    d: &RelayDivert,
+    next: Label,
+    drop: Label,
+    divert: Label,
+) {
+    let miss = a.label();
+    // A packet of IPv6 whose next header is TCP: no extension header, so
+    // no fragment either.
+    let h = read(a, access, (IP, V6_HDR + 20), S6_IP, R7, next);
+    h.ldx(a, Size::B, R2, 0);
+    a.alui(RSH, R2, 4);
+    a.jmpi(JNE, R2, 6, next);
+    h.ldx(a, Size::B, R2, O6_NEXT);
+    a.jmpi(JNE, R2, PROTO_TCP, next);
+    // Its flow: the network, the VLAN, the addresses and ports.
+    a.ldx(Size::W, R2, R6, SKB_VLAN_TCI);
+    a.alui(AND, R2, 0x0fff);
+    a.alui(LSH, R2, 32);
+    a.alui(OR, R2, i32::try_from(d.net).unwrap_or(0));
+    a.stx(Size::DW, R10, S6_DK, R2);
+    for (i, at) in [O6_SADDR, O6_SADDR + 8, O6_DADDR, O6_DADDR + 8]
+        .into_iter()
+        .enumerate()
+    {
+        h.ldx(a, Size::DW, R2, at);
+        a.stx(Size::DW, R10, S6_DK + 8 + 8 * i as i16, R2);
+    }
+    h.ldx(a, Size::W, R2, O6_PORTS);
+    a.stx(Size::DW, R10, S6_DK + 40, R2);
+    lookup(a, MAP_RL_DIV6, S6_DK);
+    a.jmpi(JEQ, R0, 0, miss);
+    // A flow of the relay: into its namespace, but a copy through another
+    // tunnel (a flood) goes nowhere.
+    let ours = a.label();
+    a.ldx(Size::W, R2, R0, 12);
+    a.ldx(Size::W, R3, R6, SKB_IFINDEX);
+    a.jmp(JEQ, R2, R3, ours);
+    count(a, Counter::OtherVx);
+    a.ja(drop);
+    a.bind(ours);
+    a.ldx(Size::DW, R2, R0, 0);
+    a.stx(Size::DW, R10, S_DV, R2);
+    a.ldx(Size::DW, R2, R0, 8);
+    a.stx(Size::DW, R10, S_DV + 8, R2);
+    a.ja(divert);
+
+    // A new flow: a SYN alone, with a hop limit of TTL_MIN or more, between
+    // addresses that are not link-local, that came in through a trunk port
+    // of the network, to a port the relay takes.
+    a.bind(miss);
+    if d.trunks.is_empty() || d.ports.as_ref().is_some_and(Vec::is_empty) {
+        a.ja(next);
+        return;
+    }
+    h.ldx(a, Size::B, R2, O6_FLAGS);
+    a.alui(AND, R2, FLAGS);
+    a.jmpi(JNE, R2, SYN, next);
+    a.ldx(Size::W, R2, R6, SKB_MARK);
+    a.jmpi(JEQ, R2, PROBE_MARK, next);
+    h.ldx(a, Size::B, R2, O6_HOPS);
+    a.jmpi(JLT, R2, i32::from(TTL_MIN), next);
+    link_local(a, h, O6_SADDR, next);
+    link_local(a, h, O6_DADDR, next);
+    a.ldx(Size::W, R2, R6, SKB_INGRESS_IFINDEX);
+    let trunk = a.label();
+    let trunks: Vec<i32> = d
+        .trunks
+        .iter()
+        .filter_map(|t| i32::try_from(*t).ok())
+        .collect();
+    port_of(a, R2, &trunks, trunk, next);
+    if let Some(ports) = &d.ports {
+        h.ldx(a, Size::H, R2, O6_DPORT);
+        let mut wire: Vec<i32> = ports.iter().map(|p| be16(*p)).collect();
+        wire.sort_unstable();
+        let taken = a.label();
+        port_of(a, R2, &wire, taken, next);
+    }
+    // No payload: the payload length is the TCP header's.
+    h.ldx(a, Size::H, R2, O6_PLEN);
+    a.swap16(R2);
+    h.ldx(a, Size::B, R8, O6_DOFF);
+    a.alui(RSH, R8, 4);
+    a.jmpi(JLT, R8, 5, next);
+    a.alui(LSH, R8, 2);
+    a.jmp(JNE, R2, R8, next);
+    // None of the options of OPT_NOT (the walk as IPv4's).
+    a.alui(ADD, R8, IP + V6_HDR);
+    a.movi(R9, IP + V6_HDR + 20);
+    let opts_ok = a.label();
+    for _ in 0..OPT_STEPS {
+        let step = a.label();
+        a.jmp(JGE, R9, R8, opts_ok);
+        a.mov(R2, R9);
+        load_at(a, S_OPT, 2, opts_ok);
+        a.ldx(Size::B, R2, R10, S_OPT);
+        a.jmpi(JEQ, R2, 0, opts_ok);
+        a.movi(R4, 1);
+        a.jmpi(JEQ, R2, 1, step);
+        for kind in OPT_NOT {
+            a.jmpi(JEQ, R2, kind, next);
+        }
+        a.ldx(Size::B, R4, R10, S_OPT + 1);
+        a.jmpi(JLT, R4, 2, next);
+        a.bind(step);
+        a.alu(ADD, R9, R4);
+    }
+    a.bind(opts_ok);
+    // The peer is ready for new splits of IPv6 (r9: now).
+    let ready = a.label();
+    let not_ready = a.label();
+    a.sti(Size::W, R10, S_PEER, peer_key(d.peer).cast_signed());
+    lookup(a, MAP_RL_READY6, S_PEER);
+    a.jmpi(JEQ, R0, 0, not_ready);
+    a.ldx(Size::DW, R9, R0, 0);
+    a.call(KTIME_GET_NS);
+    a.jmp(JLT, R0, R9, ready);
+    a.bind(not_ready);
+    count(a, Counter::NotReady6);
+    a.ja(next);
+    a.bind(ready);
+    a.mov(R9, R0);
+    // The veth of its VLAN (the key: the first 8 bytes of the flow's).
+    let veth = a.label();
+    lookup(a, MAP_RL_VETH, S6_DK);
+    a.jmpi(JNE, R0, 0, veth);
+    count(a, Counter::NoVeth);
+    a.ja(next);
+    a.bind(veth);
+    // The flow's entry: the veth, the tunnel, the time.
+    a.ldx(Size::DW, R2, R0, 0);
+    a.stx(Size::DW, R10, S_DV, R2);
+    a.ldx(Size::W, R2, R0, 8);
+    a.alui(AND, R2, 0xffff);
+    a.ldx(Size::W, R3, R6, SKB_IFINDEX);
+    a.alui(LSH, R3, 32);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_DV + 8, R2);
+    a.stx(Size::DW, R10, S_DV + 16, R9);
+    // Its destination MAC is behind this tunnel (the FDB's mirror).
+    let behind = a.label();
+    let flood = a.label();
+    let m = read(a, access, (0, 12), S_MAC, R7, next);
+    a.ldx(Size::DW, R2, R10, S6_DK);
+    m.ldx(a, Size::H, R3, 0);
+    a.alui(LSH, R3, 48);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_FDB, R2);
+    m.ldx(a, Size::H, R2, 2);
+    m.ldx(a, Size::H, R3, 4);
+    a.alui(LSH, R3, 16);
+    a.alu(OR, R2, R3);
+    a.stx(Size::W, R10, S_FDB + 8, R2);
+    lookup(a, MAP_RL_FDB, S_FDB);
+    a.jmpi(JEQ, R0, 0, flood);
+    a.ldx(Size::W, R2, R0, 0);
+    a.ldx(Size::W, R3, R6, SKB_IFINDEX);
+    a.jmp(JEQ, R2, R3, behind);
+    a.bind(flood);
+    count(a, Counter::Flood);
+    a.ja(next);
+    a.bind(behind);
+    // That of its replies: the veth and the tuple the other way.
+    a.ldx(Size::W, R2, R10, S_DV);
+    a.stx(Size::DW, R10, S6_IK, R2);
+    // (The destination's 16 bytes, then the source's, from the key.)
+    for (i, from) in [24, 32, 8, 16].into_iter().enumerate() {
+        a.ldx(Size::DW, R2, R10, S6_DK + from);
+        a.stx(Size::DW, R10, S6_IK + 8 + 8 * i as i16, R2);
+    }
+    a.ldx(Size::H, R2, R10, S6_DK + 42);
+    a.ldx(Size::H, R3, R10, S6_DK + 40);
+    a.alui(LSH, R3, 16);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S6_IK + 40, R2);
+    // Its value as IPv4's: the peer and the VLAN, the MACs of the SYN
+    // swapped, the tunnel, the time.
+    a.ldx(Size::W, R2, R10, S6_DK + 4);
+    a.alui(LSH, R2, 32);
+    a.ld_imm64(R3, u64::from(peer_key(d.peer)));
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_IV, R2);
+    let m = read(a, access, (0, 12), S_MAC, R7, next);
+    m.ldx(a, Size::H, R2, 6);
+    m.ldx(a, Size::W, R3, 8);
+    a.alui(LSH, R3, 16);
+    a.alu(OR, R2, R3);
+    m.ldx(a, Size::H, R3, 0);
+    a.alui(LSH, R3, 48);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_IV + 8, R2);
+    m.ldx(a, Size::H, R2, 2);
+    m.ldx(a, Size::H, R3, 4);
+    a.alui(LSH, R3, 16);
+    a.alu(OR, R2, R3);
+    a.ldx(Size::W, R3, R6, SKB_IFINDEX);
+    a.alui(LSH, R3, 32);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_IV + 16, R2);
+    a.stx(Size::DW, R10, S_IV + 24, R9);
+    // The flow's entry first, where none is, then that of the replies (as
+    // IPv4's).
+    let refused = a.label();
+    let dup = a.label();
+    let split = a.label();
+    let written = a.label();
+    update(a, MAP_RL_DIV6, S6_DK, S_DV, NOEXIST);
+    a.jmpi(JEQ, R0, 0, written);
+    a.jmp32i(JEQ, R0, EEXIST, dup);
+    a.ja(refused);
+    a.bind(written);
+    update(a, MAP_RL_INJ6, S6_IK, S_IV, 0);
+    a.jmpi(JEQ, R0, 0, split);
+    a.ld_map_fd(R1, MAP_RL_DIV6);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S6_DK));
+    a.call(MAP_DELETE_ELEM);
+    a.bind(refused);
+    count(a, Counter::Refused);
+    a.ja(next);
+    a.bind(dup);
+    count(a, Counter::SynDup);
+    a.ja(drop);
+    a.bind(split);
+    count(a, Counter::Split6);
+    a.ja(divert);
 }
 
 /// B2, r6 the skb: a frame of the relay ([`RELAY_MARK`]) loses its mark and
@@ -833,8 +1276,10 @@ pub(super) fn emit_skip(a: &mut Asm, next: Label) {
 pub fn inject_program(access: Access) -> Vec<Insn> {
     let mut a = Asm::default();
     let drop = a.label();
+    let v6 = a.label();
     a.mov(R6, R1);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JEQ, R2, be16(0x86dd), v6);
     a.jmpi(JNE, R2, be16(0x0800), drop);
     let h = read(&mut a, access, (IP, 24), S_IP, R7, drop);
     h.ldx(&mut a, Size::B, R2, 0);
@@ -853,6 +1298,30 @@ pub fn inject_program(access: Access) -> Vec<Insn> {
     a.stx(Size::DW, R10, S_IK + 8, R2);
     lookup(&mut a, MAP_RL_INJ, S_IK);
     let hit = a.label();
+    a.jmpi(JNE, R0, 0, hit);
+    count(&mut a, Counter::InjMiss);
+    a.ja(drop);
+    // IPv6 whose next header is TCP: its key in INJ6_MAP (the value as
+    // IPv4's).
+    a.bind(v6);
+    let h = read(&mut a, access, (IP, V6_HDR + 8), S6_IP, R7, drop);
+    h.ldx(&mut a, Size::B, R2, 0);
+    a.alui(RSH, R2, 4);
+    a.jmpi(JNE, R2, 6, drop);
+    h.ldx(&mut a, Size::B, R2, O6_NEXT);
+    a.jmpi(JNE, R2, PROTO_TCP, drop);
+    a.ldx(Size::W, R2, R6, SKB_IFINDEX);
+    a.stx(Size::DW, R10, S6_IK, R2);
+    for (i, at) in [O6_SADDR, O6_SADDR + 8, O6_DADDR, O6_DADDR + 8]
+        .into_iter()
+        .enumerate()
+    {
+        h.ldx(&mut a, Size::DW, R2, at);
+        a.stx(Size::DW, R10, S6_IK + 8 + 8 * i as i16, R2);
+    }
+    h.ldx(&mut a, Size::W, R2, O6_PORTS);
+    a.stx(Size::DW, R10, S6_IK + 40, R2);
+    lookup(&mut a, MAP_RL_INJ6, S6_IK);
     a.jmpi(JNE, R0, 0, hit);
     count(&mut a, Counter::InjMiss);
     a.ja(drop);
@@ -885,17 +1354,20 @@ pub fn inject_program(access: Access) -> Vec<Insn> {
 }
 
 /// B4, the program of every `rv<k>` in the relay's namespace (incoming):
-/// a TCP segment of IPv4 with a socket of its own (its tuple) passes; a
-/// SYN without one goes to the listener of the veth (`port`, bound to the
-/// veth: the lookup takes the device the frame came in on) and passes, or
-/// is dropped where there is none; other segments pass (the stack resets
-/// them). Everything but IPv4 TCP is dropped.
+/// a TCP segment of IPv4 or IPv6 with a socket of its own (its tuple)
+/// passes; a SYN without one goes to the listener of the veth of its family
+/// (`port`, bound to the veth: the lookup takes the device the frame came
+/// in on) and passes, or is dropped where there is none; other segments
+/// pass (the stack resets them). Everything but TCP (of IPv6: right after
+/// its header) is dropped.
 pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
     let mut a = Asm::default();
     let drop = a.label();
     let pass = a.label();
+    let v6 = a.label();
     a.mov(R6, R1);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JEQ, R2, be16(0x86dd), v6);
     a.jmpi(JNE, R2, be16(0x0800), drop);
     let h = read(&mut a, access, (IP, 40), S_IP, R7, drop);
     h.ldx(&mut a, Size::B, R2, 0);
@@ -943,6 +1415,52 @@ pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
     let missed = a.label();
     a.jmpi(JNE, R0, 0, found);
     a.ja(missed);
+    // IPv6 whose next header is TCP: the same with its tuple (36 bytes).
+    a.bind(v6);
+    let h = read(&mut a, access, (IP, V6_HDR + 16), S6_IP, R7, drop);
+    h.ldx(&mut a, Size::B, R2, 0);
+    a.alui(RSH, R2, 4);
+    a.jmpi(JNE, R2, 6, drop);
+    h.ldx(&mut a, Size::B, R2, O6_NEXT);
+    a.jmpi(JNE, R2, PROTO_TCP, drop);
+    h.ldx(&mut a, Size::B, R8, O6_FLAGS);
+    // The word over IP6CB(skb)->flags cleared (`inet6_sdif`).
+    a.movi(R2, 0);
+    a.stx(Size::W, R6, SKB_CB2, R2);
+    for (i, at) in [O6_SADDR, O6_SADDR + 8, O6_DADDR, O6_DADDR + 8]
+        .into_iter()
+        .enumerate()
+    {
+        h.ldx(&mut a, Size::DW, R2, at);
+        a.stx(Size::DW, R10, S6_TUP + 8 * i as i16, R2);
+    }
+    h.ldx(&mut a, Size::W, R2, O6_PORTS);
+    a.stx(Size::DW, R10, S6_TUP + 32, R2);
+    let sk_lookup6 = |a: &mut Asm, helper: i32| {
+        a.mov(R1, R6);
+        a.mov(R2, R10);
+        a.alui(ADD, R2, i32::from(S6_TUP));
+        a.movi(R3, 36);
+        a.movi(R4, CURRENT_NETNS);
+        a.movi(R5, 0);
+        a.call(helper);
+    };
+    a.alui(AND, R8, FLAGS);
+    a.jmpi(JNE, R8, SYN, pass);
+    sk_lookup6(&mut a, SKC_LOOKUP_TCP);
+    let none6 = a.label();
+    a.jmpi(JEQ, R0, 0, none6);
+    a.mov(R1, R0);
+    a.call(SK_RELEASE);
+    a.ja(pass);
+    a.bind(none6);
+    a.ldx(Size::H, R2, R10, S6_TUP + 32);
+    a.ld_imm64(R3, u64::from(u16::from_ne_bytes(port.to_be_bytes())) << 16);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S6_TUP + 32, R2);
+    sk_lookup6(&mut a, SK_LOOKUP_TCP);
+    a.jmpi(JNE, R0, 0, found);
+    a.ja(missed);
     a.bind(found);
     a.mov(R7, R0);
     a.ldx(Size::W, R8, R7, SOCK_STATE);
@@ -984,6 +1502,9 @@ pub struct RelayMaps {
     veth: Map,
     cnt: Map,
     fdb: Map,
+    div6: Map,
+    inj6: Map,
+    ready6: Map,
 }
 
 /// Their descriptors, for [`super::hookgen::load`].
@@ -995,6 +1516,9 @@ pub struct RelayFds<'a> {
     pub veth: BorrowedFd<'a>,
     pub cnt: BorrowedFd<'a>,
     pub fdb: BorrowedFd<'a>,
+    pub div6: BorrowedFd<'a>,
+    pub inj6: BorrowedFd<'a>,
+    pub ready6: BorrowedFd<'a>,
 }
 
 /// The size of a u32 or u64, for the maps.
@@ -1017,6 +1541,19 @@ impl RelayMaps {
             )?,
             cnt: Map::percpu_array(CNT_MAP, 8, size(Counter::ALL.len()))?,
             fdb: Map::hash(FDB_MAP, size(FdbKey::SIZE), 4, FDB_MAX)?,
+            div6: Map::hash(
+                DIV6_MAP,
+                size(DivKey6::SIZE),
+                size(DivValue::SIZE),
+                FLOWS_MAX,
+            )?,
+            inj6: Map::hash(
+                INJ6_MAP,
+                size(InjKey6::SIZE),
+                size(InjValue::SIZE),
+                FLOWS_MAX,
+            )?,
+            ready6: Map::hash(READY6_MAP, 4, 8, PEERS_MAX)?,
         })
     }
 
@@ -1029,11 +1566,14 @@ impl RelayMaps {
             veth: self.veth.fd(),
             cnt: self.cnt.fd(),
             fdb: self.fdb.fd(),
+            div6: self.div6.fd(),
+            inj6: self.inj6.fd(),
+            ready6: self.ready6.fd(),
         }
     }
 
     /// The maps with their names.
-    fn named(&self) -> [(&'static str, &Map); 6] {
+    fn named(&self) -> [(&'static str, &Map); 9] {
         [
             (DIV_MAP, &self.div),
             (INJ_MAP, &self.inj),
@@ -1041,6 +1581,9 @@ impl RelayMaps {
             (VETH_MAP, &self.veth),
             (CNT_MAP, &self.cnt),
             (FDB_MAP, &self.fdb),
+            (DIV6_MAP, &self.div6),
+            (INJ6_MAP, &self.inj6),
+            (READY6_MAP, &self.ready6),
         ]
     }
 
@@ -1071,6 +1614,27 @@ impl RelayMaps {
     pub fn ready_peers(&self) -> Result<Vec<(Ipv4Addr, u64)>, String> {
         Ok(self
             .ready
+            .entries()?
+            .into_iter()
+            .map(|(k, v)| (Ipv4Addr::new(k[0], k[1], k[2], k[3]), u64_at(&v, 0)))
+            .collect())
+    }
+
+    /// The peer `peer` takes new splits of IPv6 until `until`.
+    pub fn set_ready6(&self, peer: Ipv4Addr, until: u64) -> Result<(), String> {
+        self.ready6
+            .update(&peer_key(peer).to_ne_bytes(), &until.to_ne_bytes())
+    }
+
+    /// The peer `peer` takes none of IPv6.
+    pub fn clear_ready6(&self, peer: Ipv4Addr) -> Result<(), String> {
+        self.ready6.delete(&peer_key(peer).to_ne_bytes())
+    }
+
+    /// The peers in the map of IPv6, with their times.
+    pub fn ready6_peers(&self) -> Result<Vec<(Ipv4Addr, u64)>, String> {
+        Ok(self
+            .ready6
             .entries()?
             .into_iter()
             .map(|(k, v)| (Ipv4Addr::new(k[0], k[1], k[2], k[3]), u64_at(&v, 0)))
@@ -1163,6 +1727,81 @@ impl RelayMaps {
         let _ = self.inj.delete(&inj.bytes());
     }
 
+    /// The entry of the replies of a flow of IPv6 (that B1 wrote at a
+    /// split), where there is one.
+    pub fn inj6_of(&self, key: &InjKey6) -> Result<Option<InjValue>, String> {
+        Ok(self.inj6.lookup(&key.bytes())?.map(|v| InjValue::of(&v)))
+    }
+
+    /// The entry of a flow of IPv6 into the relay, where there is one.
+    pub fn div6_of(&self, key: &DivKey6) -> Result<Option<DivValue>, String> {
+        Ok(self.div6.lookup(&key.bytes())?.map(|v| DivValue::of(&v)))
+    }
+
+    /// The entries of a flow of either family the daemon relays on (the
+    /// server's side of a split of the other box).
+    pub fn add_flow_keys(
+        &self,
+        keys: &FlowKeys,
+        div: &DivValue,
+        inj: &InjValue,
+    ) -> Result<(), String> {
+        match keys {
+            FlowKeys::V4(d, i) => self.add_flow((d, div), (i, inj)),
+            FlowKeys::V6(d, i) => {
+                self.inj6.update(&i.bytes(), &inj.bytes())?;
+                self.div6.update(&d.bytes(), &div.bytes())
+            }
+        }
+    }
+
+    /// The entries of a flow of either family gone where they are still
+    /// those written at `div_t` and `inj_t` ([`Self::remove_flow_if`]).
+    pub fn remove_flow_keys_if(&self, keys: &FlowKeys, div_t: u64, inj_t: u64) {
+        match keys {
+            FlowKeys::V4(d, i) => self.remove_flow_if(d, div_t, i, inj_t),
+            FlowKeys::V6(d, i) => {
+                if self.div6_of(d).ok().flatten().is_some_and(|v| v.t == div_t) {
+                    let _ = self.div6.delete(&d.bytes());
+                }
+                if self.inj6_of(i).ok().flatten().is_some_and(|v| v.t == inj_t) {
+                    let _ = self.inj6.delete(&i.bytes());
+                }
+            }
+        }
+    }
+
+    /// The flows of IPv6 into the relay.
+    pub fn flows6(&self) -> Result<Vec<(DivKey6, DivValue)>, String> {
+        Ok(self
+            .div6
+            .lookup_batch()?
+            .into_iter()
+            .map(|(k, v)| (DivKey6::of(&k), DivValue::of(&v)))
+            .collect())
+    }
+
+    /// The flows of IPv6 out of it.
+    pub fn replies6(&self) -> Result<Vec<(InjKey6, InjValue)>, String> {
+        Ok(self
+            .inj6
+            .lookup_batch()?
+            .into_iter()
+            .map(|(k, v)| (InjKey6::of(&k), InjValue::of(&v)))
+            .collect())
+    }
+
+    /// Both entries of a flow of IPv6 gone (either may be missing).
+    pub fn remove_flow6(&self, div: &DivKey6, inj: &InjKey6) {
+        let _ = self.div6.delete(&div.bytes());
+        let _ = self.inj6.delete(&inj.bytes());
+    }
+
+    /// The entry of the replies of a flow of IPv6 gone.
+    pub fn remove_reply6(&self, inj: &InjKey6) {
+        let _ = self.inj6.delete(&inj.bytes());
+    }
+
     /// The flows into the relay.
     pub fn flows(&self) -> Result<Vec<(DivKey, DivValue)>, String> {
         Ok(self
@@ -1184,17 +1823,27 @@ impl RelayMaps {
     }
 
     /// Removes the entries written before `before` ([`now_ns`]) whose flow
-    /// (either way) is not `held`: how many.
-    pub fn sweep(&self, before: u64, held: impl Fn(&Flow) -> bool) -> Result<usize, String> {
-        let kept = |f: &Flow| held(f) || held(&f.reversed());
+    /// (either way) is not `held`, of both families: how many.
+    pub fn sweep(&self, before: u64, held: impl Fn(&AnyFlow) -> bool) -> Result<usize, String> {
+        let kept = |f: AnyFlow| held(&f) || held(&f.reversed());
         let mut n = 0;
         for (k, v) in self.flows()? {
-            if v.t < before && !kept(&k.flow) && self.div.delete(&k.bytes()).is_ok() {
+            if v.t < before && !kept(AnyFlow::V4(k.flow)) && self.div.delete(&k.bytes()).is_ok() {
                 n += 1;
             }
         }
         for (k, v) in self.replies()? {
-            if v.t < before && !kept(&k.flow) && self.inj.delete(&k.bytes()).is_ok() {
+            if v.t < before && !kept(AnyFlow::V4(k.flow)) && self.inj.delete(&k.bytes()).is_ok() {
+                n += 1;
+            }
+        }
+        for (k, v) in self.flows6()? {
+            if v.t < before && !kept(AnyFlow::V6(k.flow)) && self.div6.delete(&k.bytes()).is_ok() {
+                n += 1;
+            }
+        }
+        for (k, v) in self.replies6()? {
+            if v.t < before && !kept(AnyFlow::V6(k.flow)) && self.inj6.delete(&k.bytes()).is_ok() {
                 n += 1;
             }
         }
@@ -1242,6 +1891,9 @@ pub fn clear_pinned(dir: &Path) -> usize {
         (READY_MAP, 4, 8, PEERS_MAX),
         (VETH_MAP, VethKey::SIZE, VethValue::SIZE, VETHS_MAX),
         (FDB_MAP, FdbKey::SIZE, 4, FDB_MAX),
+        (DIV6_MAP, DivKey6::SIZE, DivValue::SIZE, FLOWS_MAX),
+        (INJ6_MAP, InjKey6::SIZE, InjValue::SIZE, FLOWS_MAX),
+        (READY6_MAP, 4, 8, PEERS_MAX),
     ];
     let mut n = 0;
     for (name, key, value, max) in maps {
@@ -1261,7 +1913,9 @@ pub fn clear_pinned(dir: &Path) -> usize {
 /// there were any.
 pub fn remove_pins(dir: &Path) -> bool {
     let mut any = false;
-    for name in [DIV_MAP, INJ_MAP, READY_MAP, VETH_MAP, CNT_MAP, FDB_MAP] {
+    for name in [
+        DIV_MAP, INJ_MAP, READY_MAP, VETH_MAP, CNT_MAP, FDB_MAP, DIV6_MAP, INJ6_MAP, READY6_MAP,
+    ] {
         any |= std::fs::remove_file(dir.join(name)).is_ok();
     }
     let _ = std::fs::remove_dir(dir);
@@ -1284,6 +1938,7 @@ pub fn load_inject(maps: &RelayMaps) -> Result<OwnedFd, LoadError> {
         &mut insns,
         &[
             (MAP_RL_INJ, maps.inj.fd().as_raw_fd()),
+            (MAP_RL_INJ6, maps.inj6.fd().as_raw_fd()),
             (MAP_RL_CNT, maps.cnt.fd().as_raw_fd()),
         ],
     );
@@ -1298,7 +1953,7 @@ pub fn load_assign(maps: &RelayMaps, port: u16) -> Result<OwnedFd, LoadError> {
 }
 
 /// Puts the relay's maps into B1 (those of `fds`).
-pub(super) fn map_fds(fds: RelayFds<'_>) -> [(i32, i32); 6] {
+pub(super) fn map_fds(fds: RelayFds<'_>) -> [(i32, i32); 9] {
     [
         (MAP_RL_FDB, fds.fdb.as_raw_fd()),
         (MAP_RL_DIV, fds.div.as_raw_fd()),
@@ -1306,6 +1961,9 @@ pub(super) fn map_fds(fds: RelayFds<'_>) -> [(i32, i32); 6] {
         (MAP_RL_READY, fds.ready.as_raw_fd()),
         (MAP_RL_VETH, fds.veth.as_raw_fd()),
         (MAP_RL_CNT, fds.cnt.as_raw_fd()),
+        (MAP_RL_DIV6, fds.div6.as_raw_fd()),
+        (MAP_RL_INJ6, fds.inj6.as_raw_fd()),
+        (MAP_RL_READY6, fds.ready6.as_raw_fd()),
     ]
 }
 

@@ -244,6 +244,9 @@ struct Pool {
     told_ready: bool,
     /// The peer answered a hello with OK or busy: it relays.
     capable: bool,
+    /// What the peer's last OK to a hello said of IPv6: it takes the
+    /// splits of IPv6 connections (`None`: no OK yet).
+    ipv6: Option<bool>,
     /// The splits to the peer begun lately: the pool's size where the
     /// environment sets none.
     demand: Demand,
@@ -333,6 +336,7 @@ impl Pool {
             failed: None,
             told_ready: false,
             capable: false,
+            ipv6: None,
             demand: Demand::new(now),
         }
     }
@@ -1082,6 +1086,13 @@ impl Legs {
         self.lock().pools.get(&peer).is_some_and(|p| p.capable)
     }
 
+    /// Whether the peer takes the splits of IPv6 connections, as its last
+    /// OK to a hello said (`None`: none came yet; one of 1.3.28 or older
+    /// says no).
+    pub fn takes_ipv6(&self, peer: Ipv4Addr) -> Option<bool> {
+        self.lock().pools.get(&peer).and_then(|p| p.ipv6)
+    }
+
     /// The peer has a warm leg with its subflows, or a fallback of a
     /// degraded pool (seen within [`READY_HOLD`]).
     pub fn ready(&self, peer: Ipv4Addr) -> bool {
@@ -1309,9 +1320,16 @@ async fn dial(
     changed.notify_waiters();
     let now = Instant::now();
     match result {
-        Ok(stream) => {
+        Ok((stream, ipv6)) => {
             if let Some(why) = pool.failed.take() {
                 info!("Lane relay: {peer} answers again (it did not: {why})");
+            }
+            if pool.ipv6 != Some(ipv6) {
+                info!(
+                    "Lane relay: {peer} {} the splits of IPv6 connections",
+                    if ipv6 { "takes" } else { "does not take" }
+                );
+                pool.ipv6 = Some(ipv6);
             }
             debug!(
                 "Lane relay: a warm leg to {peer} ({:?})",
@@ -1354,8 +1372,13 @@ async fn dial(
     }
 }
 
-/// A leg to `peer` whose hello it answered with OK.
-async fn open(own: Ipv4Addr, peer: Ipv4Addr, settings: Settings) -> Result<TcpStream, DialError> {
+/// A leg to `peer` whose hello it answered with OK, and whether its OK
+/// said that it takes the splits of IPv6 connections.
+async fn open(
+    own: Ipv4Addr,
+    peer: Ipv4Addr,
+    settings: Settings,
+) -> Result<(TcpStream, bool), DialError> {
     let fail = |why: String| DialError { why, busy: false };
     let to = SocketAddrV4::new(peer, PORT_FIRST);
     let mut stream = timeout(CONNECT_WAIT, sock::connect(to, settings.nodelay.msk))
@@ -1394,7 +1417,7 @@ async fn open(own: Ipv4Addr, peer: Ipv4Addr, settings: Settings) -> Result<TcpSt
             busy: reply.version == relay::VERSION && reply.status == Status::Busy,
         });
     }
-    Ok(stream)
+    Ok((stream, reply.takes_ipv6()))
 }
 
 /// The listener's thread: the legs of the relay's peers, each served apart
@@ -1492,7 +1515,9 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
         return;
     }
     let status = hello(state, peer);
-    answer(&mut stream, status, header.split_id).await;
+    // (Whether this box takes the splits of IPv6 connections: in its OK.)
+    let reply = Reply::hello(status, header.split_id, super::splits_ipv6()).encode();
+    let _ = timeout(HEADER_WAIT, stream.write_all(&reply)).await;
     if status != Status::Ok {
         debug!("Lane relay: a hello of {peer} answered {}", status.as_str());
         sock::abort(&stream);

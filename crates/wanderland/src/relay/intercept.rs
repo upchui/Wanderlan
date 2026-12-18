@@ -18,7 +18,9 @@
 //!   peers the splits serve ([`Shared::set_serving`], [`super::split`])
 //!   and that are ready (blocks in place, a warm leg, no run of refusals)
 //!   are ready in [`relay_hook::READY_MAP`] for [`READY_FOR`] (only then
-//!   does B1 split a SYN); the MACs behind their tunnels (the bridges'
+//!   does B1 split a SYN), and those of them whose hello said they take
+//!   IPv6 in [`relay_hook::READY6_MAP`] too, where this box splits IPv6
+//!   (a listener of IPv6 per veth); the MACs behind their tunnels (the bridges'
 //!   FDBs, and for [`REMEMBER`] the destinations of splits the bridge
 //!   forgot that no other port has: [`behind`]) are mirrored into
 //!   [`relay_hook::FDB_MAP`] (B1 splits no copy of a flood); entries of flows no split holds go after [`SWEEP_AGE`]; the
@@ -44,7 +46,7 @@ use wanderlan_core::relay::{self, LISTEN_PORT, VETHS_MAX};
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::observe::{FdbEntry, ObserveOps as _};
 use wanderlan_core::sys::relay_hook::{
-    self, Counter, FdbKey, Flow, InjKey, RelayMaps, VethKey, VethValue, now_ns,
+    self, AnyFlow, Counter, FdbKey, InjKey, InjKey6, RelayMaps, VethKey, VethValue, now_ns,
 };
 use wanderlan_core::sys::relay_net::{self, RelayNs};
 
@@ -96,6 +98,8 @@ pub struct VethInfo {
     pub rv_mac: [u8; 6],
     /// The listener in the relay's namespace, bound to `rv<k>`.
     pub listener: Arc<OwnedFd>,
+    /// That of IPv6, where this box splits IPv6.
+    pub listener6: Option<Arc<OwnedFd>>,
 }
 
 /// The veths by (bridge, network VLAN).
@@ -108,7 +112,7 @@ pub struct Shared {
     serving: Mutex<BTreeSet<Ipv4Addr>>,
     /// The flows the splits hold (either way, with how many hold each):
     /// their entries stay.
-    held: Mutex<BTreeMap<Flow, u32>>,
+    held: Mutex<BTreeMap<AnyFlow, u32>>,
     /// The veths by (bridge, network VLAN).
     listeners: Mutex<Listeners>,
     /// The MACs splits went to since the mirror's last tick (the bridge,
@@ -138,7 +142,7 @@ impl Shared {
     }
 
     /// A flow a split relays (its entries stay until [`Self::release`]).
-    pub fn hold(&self, flow: Flow) {
+    pub fn hold(&self, flow: AnyFlow) {
         *self
             .held
             .lock()
@@ -148,7 +152,7 @@ impl Shared {
     }
 
     /// A split of the flow ended: whether none holds it any more.
-    pub fn release(&self, flow: &Flow) -> bool {
+    pub fn release(&self, flow: &AnyFlow) -> bool {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         match held.get_mut(flow) {
             Some(n) if *n > 1 => {
@@ -186,7 +190,7 @@ impl Shared {
             .clone()
     }
 
-    fn held(&self, flow: &Flow) -> bool {
+    fn held(&self, flow: &AnyFlow) -> bool {
         self.held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -217,8 +221,12 @@ pub struct Intercept {
     told: BTreeMap<(u32, u16), Option<Instant>>,
     /// The peers with B1 (their legs were ready once).
     hooked: BTreeSet<Ipv4Addr>,
-    /// The peers ready for new splits at the last tick.
+    /// The peers ready for new splits at the last tick, and of IPv6.
     ready: BTreeSet<Ipv4Addr>,
+    ready6: BTreeSet<Ipv4Addr>,
+    /// This box splits the devices' connections of IPv6 (a listener of
+    /// IPv6 per veth, the rules and routes of IPv6 in the namespace).
+    ipv6: bool,
     /// The mirror of the FDBs as written ([`relay_hook::FDB_MAP`]), and
     /// why it is not (logged once).
     fdb: BTreeMap<FdbKey, u32>,
@@ -251,8 +259,10 @@ pub struct Intercept {
 
 impl Intercept {
     /// The interception, or why there is none (`net` the box's netlink;
-    /// `seen_path` where the MACs splits went to are kept over a restart).
-    pub async fn start(net: &Netlink, seen_path: &Path) -> Result<Self, String> {
+    /// `seen_path` where the MACs splits went to are kept over a restart;
+    /// `ipv6`: the devices' connections of IPv6 too, where the namespace
+    /// has IPv6).
+    pub async fn start(net: &Netlink, seen_path: &Path, ipv6: bool) -> Result<Self, String> {
         let ns = match relay_net::started() {
             Some(Ok(ns)) => ns,
             Some(Err(e)) => return Err(format!("its network namespace: {e}")),
@@ -275,15 +285,17 @@ impl Intercept {
             .map_err(|e| format!("its program of the veths: {}", e.message))?;
         let assign = relay_hook::load_assign(&maps, LISTEN_PORT)
             .map_err(|e| format!("its program of the namespace: {}", e.message))?;
+        let ipv6 = ipv6 && ns.ipv6();
         let inner = ns.netlink(tokio::runtime::Handle::current())?;
-        relay_net::prepare(&inner).await?;
+        relay_net::prepare(&inner, ipv6).await?;
         // (Veths of a run without its stop or cleanup.)
         let left = relay_net::remove_all(net).await;
         if left > 0 {
             log_change!("Lane relay: removed {left} veths of an earlier run");
         }
         info!(
-            "Lane relay: intercepts the new TCP connections of the trunk ports {} where the relay serves (listeners at port {LISTEN_PORT} in its namespace)",
+            "Lane relay: intercepts the new TCP connections {} of the trunk ports {} where the relay serves (listeners at port {LISTEN_PORT} in its namespace)",
+            if ipv6 { "of IPv4 and IPv6" } else { "of IPv4" },
             match &ports {
                 None => "to every port".to_string(),
                 Some(p) => format!(
@@ -302,6 +314,8 @@ impl Intercept {
             told: BTreeMap::new(),
             hooked: BTreeSet::new(),
             ready: BTreeSet::new(),
+            ready6: BTreeSet::new(),
+            ipv6,
             fdb: BTreeMap::new(),
             seen: BTreeMap::new(),
             seen_path: seen_path.to_path_buf(),
@@ -375,13 +389,15 @@ impl Intercept {
 
     /// One tick (see the module): whether the peers with B1 changed.
     /// `capable`: the peer relays (its tunnel gets B1 and B2); `ready`: it
-    /// takes new splits now (where the splits serve it).
+    /// takes new splits now (where the splits serve it); `ipv6`: those of
+    /// IPv6 too (its hello said so).
     pub async fn tick(
         &mut self,
         net: &Netlink,
         input: Option<&NetInput>,
         capable: impl Fn(Ipv4Addr) -> bool,
         ready: impl Fn(Ipv4Addr) -> bool,
+        ipv6: impl Fn(Ipv4Addr) -> bool,
     ) -> bool {
         if input.is_some() {
             self.pin();
@@ -413,7 +429,7 @@ impl Intercept {
         }
         self.watch_attach();
         self.mirror(net, input).await;
-        self.readiness(&ready);
+        self.readiness(&ready, &ipv6);
         if self.swept.elapsed() >= SWEEP_EVERY {
             self.swept = Instant::now();
             self.sweep();
@@ -620,6 +636,11 @@ impl Intercept {
             let b3 = relay_net::attach_inject(veth.wlr, self.inject.as_fd())?;
             let b4 = relay_net::attach_assign(self.ns, veth.rv, &self.assign)?;
             let listener = relay_net::listen(self.ns, k)?;
+            let listener6 = if self.ipv6 {
+                Some(relay_net::listen6(self.ns, k)?)
+            } else {
+                None
+            };
             self.maps.set_veth(
                 VethKey {
                     net: key.0,
@@ -630,10 +651,10 @@ impl Intercept {
                     rv_mac: veth.rv_mac,
                 },
             )?;
-            Ok::<_, String>((b3, b4, listener))
+            Ok::<_, String>((b3, b4, listener, listener6))
         })();
         match made {
-            Ok((b3, b4, listener)) => {
+            Ok((b3, b4, listener, listener6)) => {
                 self.shared
                     .listeners
                     .lock()
@@ -645,6 +666,7 @@ impl Intercept {
                             wlr: veth.wlr,
                             rv_mac: veth.rv_mac,
                             listener: Arc::new(listener),
+                            listener6: listener6.map(Arc::new),
                         },
                     );
                 log_change!(
@@ -700,11 +722,27 @@ impl Intercept {
                 self.maps.remove_reply(&k);
             }
         }
+        for (k, v) in self.maps.flows6().unwrap_or_default() {
+            if of(v.wlr) {
+                let inj = InjKey6 {
+                    wlr: v.wlr,
+                    flow: k.flow.reversed(),
+                };
+                self.maps.remove_flow6(&k, &inj);
+            }
+        }
+        for (k, _) in self.maps.replies6().unwrap_or_default() {
+            if of(k.wlr) {
+                self.maps.remove_reply6(&k);
+            }
+        }
     }
 
     /// The peers ready for new splits: those with B1 that the splits
     /// serve and whose legs are ready, for [`READY_FOR`]; the others not.
-    fn readiness(&mut self, ready: &impl Fn(Ipv4Addr) -> bool) {
+    /// Of IPv6: those of them that take it (`ipv6`), where this box splits
+    /// IPv6.
+    fn readiness(&mut self, ready: &impl Fn(Ipv4Addr) -> bool, ipv6: &impl Fn(Ipv4Addr) -> bool) {
         let serving = self.shared.serving();
         let now: BTreeSet<Ipv4Addr> = self
             .hooked
@@ -723,7 +761,23 @@ impl Intercept {
                 let _ = self.maps.clear_ready(peer);
             }
         }
+        let now6: BTreeSet<Ipv4Addr> = now
+            .iter()
+            .copied()
+            .filter(|p| self.ipv6 && ipv6(*p))
+            .collect();
+        for peer in &now6 {
+            if let Err(e) = self.maps.set_ready6(*peer, until) {
+                warn!("Lane relay: {peer} not ready for splits of IPv6: {e}");
+            }
+        }
+        for (peer, _) in self.maps.ready6_peers().unwrap_or_default() {
+            if !now6.contains(&peer) {
+                let _ = self.maps.clear_ready6(peer);
+            }
+        }
         self.ready = now;
+        self.ready6 = now6;
     }
 
     /// The entries older than [`SWEEP_AGE`] whose flows nobody holds go.
@@ -761,8 +815,12 @@ impl Intercept {
         relay::set_hooked(None);
         self.hooked.clear();
         self.ready.clear();
+        self.ready6.clear();
         for (peer, _) in self.maps.ready_peers().unwrap_or_default() {
             let _ = self.maps.clear_ready(peer);
+        }
+        for (peer, _) in self.maps.ready6_peers().unwrap_or_default() {
+            let _ = self.maps.clear_ready6(peer);
         }
         for k in std::mem::take(&mut self.fdb).into_keys() {
             let _ = self.maps.remove_fdb(k);

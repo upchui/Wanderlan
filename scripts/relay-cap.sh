@@ -25,7 +25,7 @@
 #          [--vary-on up|down|both] [--fifo MS] [--lane-rates "R R R R"]
 #          [--lane-delays "D D D D"] [--duration S] [--queues "0 10"]
 #          [--dirs "up down"] [--flows "1 4"] [--dead N] [--beside R]
-#          [--reps N] [--name N]
+#          [--reps N] [--family 4|6] [--name N]
 #   --up R           Mbit/s from site1 to site2 (default 52)
 #   --down R         Mbit/s from site2 to site1 (default 111)
 #   --delay D        ms each way (default 18: a round trip of 36 ms)
@@ -46,6 +46,10 @@
 #   --beside R       a stream of R Mbit/s from site2's device to site1's
 #                    beside everything, also while the line is idle, in a
 #                    burst every 2 s (as a video's); default none
+#   --family F       the devices' connections and pings over IPv4 (default)
+#                    or IPv6 (unique local addresses fd00:20::1 and ::2;
+#                    DAEMON_ENV=WANDERLAN_LANE_RELAY_IPV6=0 sends them
+#                    through VXLAN instead of the relay); --dead stays IPv4
 #   --name N         the report: target/bench/N.md (default relay-cap)
 #
 # Output: target/bench/<name>.md (also printed): per run the rate of the
@@ -64,6 +68,7 @@ export LC_ALL=C
 
 UP=52 DOWN=111 DELAY=18 VARY=40 VARY_ON=up KIND=drift EVERY=200 FIFO=200 DURATION=45
 LANE_RATES="" LANE_DELAYS="0 3 1 5" QUEUES="0 10" DIRS="up down" FLOWS="1 4" DEAD=0 BESIDE="" REPS=1
+FAMILY=4
 name=relay-cap
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -84,12 +89,14 @@ while [ $# -gt 0 ]; do
     --dead) DEAD=${2:?}; shift 2 ;;
     --beside) BESIDE=${2:?}; shift 2 ;;
     --reps) REPS=${2:?}; shift 2 ;;
+    --family) FAMILY=${2:?}; shift 2 ;;
     --name) name=${2:?}; shift 2 ;;
     -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
 ((DURATION >= 15)) || { echo "--duration: at least 15 s" >&2; exit 2; }
+case "$FAMILY" in 4) DST=10.20.0.2 ;; 6) DST=fd00:20::2 ;; *) echo "--family: 4 or 6" >&2; exit 2 ;; esac
 
 BENCH_DIR=tests/bench
 PROJECT=${PROJECT:-wanderlan-relay-cap}
@@ -210,6 +217,10 @@ for c in 1 2; do
     ip addr add 10.20.0.$c/24 dev trunk0.20 && ip link set trunk0.20 up"
 done
 wait_until 30 "c-site1 reaches c-site2 in VLAN 20" x c-site1 "ping -c 2 -i 0.2 -W 1 10.20.0.2"
+if [ "$FAMILY" = 6 ]; then
+  for c in 1 2; do x "c-site$c" "ip -6 addr add fd00:20::$c/64 dev trunk0.20 nodad"; done
+  wait_until 30 "c-site1 reaches c-site2 in VLAN 20 over IPv6" x c-site1 "ping -c 2 -i 0.2 -W 1 $DST"
+fi
 
 # The line, in the router's namespace: its interfaces by their addresses.
 dev_of() { x router "ip -o -4 addr show | awk '\$4 ~ /^$1\\./ { print \$2; exit }'"; }
@@ -355,9 +366,9 @@ run() {
   sleep 0.5
   caps "$from" "$p.caps" &
   cj=$!
-  x t-c1 "iperf3 -c 10.20.0.2 -P $n -t $DURATION -J -C cubic --get-server-output $rev" >"$p.iperf.json" 2>&1 &
+  x t-c1 "iperf3 -c $DST -P $n -t $DURATION -J -C cubic --get-server-output $rev" >"$p.iperf.json" 2>&1 &
   job=$!
-  x c-site1 "ping -n -i 0.05 -c $(((DURATION - 1) * 20)) -W 1 10.20.0.2" >"$p.ping" 2>&1 &
+  x c-site1 "ping -n -i 0.05 -c $(((DURATION - 1) * 20)) -W 1 $DST" >"$p.ping" 2>&1 &
   pj=$!
   wait "$pj" || true
   wait "$job" || true
@@ -381,7 +392,7 @@ beside_start() {
   beside_stop
   x t-c2 "iperf3 -s -D -p 5210" >/dev/null 2>&1
   sleep 0.5
-  x t-c1 "iperf3 -c 10.20.0.2 -p 5210 -R -b ${BESIDE}M --pacing-timer 2000000 -t 86400 >/dev/null 2>&1 &"
+  x t-c1 "iperf3 -c $DST -p 5210 -R -b ${BESIDE}M --pacing-timer 2000000 -t 86400 >/dev/null 2>&1 &"
   log "a stream of $BESIDE Mbit/s beside, down"
 }
 
@@ -399,7 +410,7 @@ for q in $QUEUES; do
   for dir in $DIRS; do
     lane_limits "$dir"
     sleep 3
-    x c-site1 "ping -n -i 0.05 -c 200 -W 1 10.20.0.2" >"$RAW/q$q-$dir-idle.ping" 2>&1 || true
+    x c-site1 "ping -n -i 0.05 -c 200 -W 1 $DST" >"$RAW/q$q-$dir-idle.ping" 2>&1 || true
     read -r im _ _ < <(ping_stats <"$RAW/q$q-$dir-idle.ping")
     if ((DEAD > 0)); then dead_start "$dir"; fi
     for rep in $(seq 1 "$REPS"); do
@@ -422,6 +433,7 @@ done
   echo
   echo "- Date: $(date -u '+%Y-%m-%d %H:%M UTC'); host kernel $(uname -r) ($(uname -m))"
   echo "- Line: $said${LANE_RATES:+; each lane $LANE_RATES Mbit/s, + $LANE_DELAYS ms}"
+  echo "- The devices' connections and pings over IPv$FAMILY (to $DST)${DAEMON_ENV:+; the daemons with $DAEMON_ENV}; splits of IPv6 that ended in site1's logs: $(cat "$RAW"/q*-site1.log 2>/dev/null | grep -c 'Lane relay: split .*]:[0-9]* (VLAN 20) over .* ended' || true)"
   if ((DEAD > 0)); then echo "- Beside them $DEAD connections whose device takes nothing"; fi
   if [ -n "$BESIDE" ]; then echo "- Beside everything a stream of $BESIDE Mbit/s down, a burst every 2 s"; fi
   echo "- iperf3 CUBIC, $DURATION s, what the receiver got; ping every 50 ms, from 5 s on"

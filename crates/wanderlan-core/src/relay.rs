@@ -27,7 +27,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::mtu;
@@ -60,6 +60,13 @@ pub const PORTS_ENV: &str = "WANDERLAN_LANE_RELAY_PORTS";
 /// a tunnel's `relay_queue` in `local.toml`
 /// ([`crate::config::RelayQueue`]) wins over it.
 pub const QUEUE_ENV: &str = "WANDERLAN_LANE_RELAY_QUEUE_MS";
+/// The relay's devices' connections of IPv6: unset, empty or `1` split as
+/// those of IPv4 where both boxes can (their relay namespaces have IPv6,
+/// the peer's hello said it takes them); `0`: this box splits none of its
+/// devices' IPv6 connections and takes none of the peer's (its hello says
+/// so, as one of 1.3.28 or older): they go through VXLAN as before, those
+/// of IPv4 through the relay. A switch for a diagnosis ([`ipv6_switch`]).
+pub const IPV6_ENV: &str = "WANDERLAN_LANE_RELAY_IPV6";
 /// `1`: the legs keep their TCP timestamps; unset, empty or `0`: a box
 /// takes them out of the SYNs that come to its leg ports
 /// ([`timestamps`], [`strips_timestamps`], [`nft_script`]).
@@ -267,6 +274,16 @@ pub fn switch(value: Option<&str>) -> Result<bool, String> {
         None | Some("" | "1") => Ok(true),
         Some("0") => Ok(false),
         Some(v) => Err(format!("{ENV}={v} is neither 1 nor 0")),
+    }
+}
+
+/// Whether the relay takes the devices' connections of IPv6 too
+/// ([`IPV6_ENV`]; unset: yes).
+pub fn ipv6_switch(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("" | "1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(v) => Err(format!("{IPV6_ENV}={v} is neither 1 nor 0")),
     }
 }
 
@@ -576,13 +593,16 @@ impl Kind {
 /// | 8 | 8 | split id |
 /// | 16 | 8 | network: the inner addresses of the two boxes ([`network_id`]) |
 /// | 24 | 2 | VLAN (in the network) |
-/// | 26 | 1 | family (4) |
-/// | 27 | 1 | TTL of the SYN |
-/// | 28 | 16 + 16 | device address, server address (IPv4-mapped) |
+/// | 26 | 1 | family of the device's connection: 4, or 6 (1.3.29 on; 1.3.28 and older refuse it with [`Status::Version`], so a box sends it only to a peer whose hello said it takes it, [`Reply::takes_ipv6`]) |
+/// | 27 | 1 | TTL (hop limit) of the SYN |
+/// | 28 | 16 + 16 | device address, server address (IPv4: IPv4-mapped; IPv6: as they are, never IPv4-mapped) |
 /// | 60 | 2 + 2 | device port, server port |
 /// | 64 | 6 + 6 | device MAC (the SYN's source), next hop MAC (its destination) |
-/// | 76 | 2 + 1 + 1 | MSS, window scale, TOS of the SYN |
+/// | 76 | 2 + 1 + 1 | MSS, window scale, TOS (traffic class) of the SYN |
 /// | 80 | 16 | zero |
+///
+/// The device's and the server's addresses are of one family (a hello has
+/// IPv4's unspecified ones).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub kind: Kind,
@@ -591,8 +611,8 @@ pub struct Header {
     pub network: [u8; 8],
     pub vlan: u16,
     pub ttl: u8,
-    pub device: SocketAddrV4,
-    pub server: SocketAddrV4,
+    pub device: SocketAddr,
+    pub server: SocketAddr,
     pub device_mac: [u8; 6],
     pub next_mac: [u8; 6],
     pub mss: u16,
@@ -627,14 +647,30 @@ fn mapped(a: Ipv4Addr) -> [u8; 16] {
 /// The IPv4 address of 16 IPv4-mapped bytes.
 fn unmapped(b: &[u8]) -> Option<Ipv4Addr> {
     let b: [u8; 16] = b.try_into().ok()?;
-    std::net::Ipv6Addr::from(b).to_ipv4_mapped()
+    Ipv6Addr::from(b).to_ipv4_mapped()
+}
+
+/// The family byte of a header for an address, and its 16 bytes.
+fn family_bytes(a: IpAddr) -> (u8, [u8; 16]) {
+    match a {
+        IpAddr::V4(v4) => (4, mapped(v4)),
+        IpAddr::V6(v6) => (6, v6.octets()),
+    }
+}
+
+/// The IPv6 address of 16 bytes that are no IPv4-mapped address (that is
+/// family 4).
+fn v6_of(b: &[u8]) -> Option<Ipv6Addr> {
+    let b: [u8; 16] = b.try_into().ok()?;
+    let a = Ipv6Addr::from(b);
+    a.to_ipv4_mapped().is_none().then_some(a)
 }
 
 impl Header {
     /// A hello with `split_id` (its low 4 bytes come back in the reply) in
     /// the network `network`.
     pub fn hello(split_id: u64, network: [u8; 8]) -> Self {
-        let none = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+        let none = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         Self {
             kind: Kind::Hello,
             syn_flags: 0,
@@ -662,10 +698,12 @@ impl Header {
         b[8..16].copy_from_slice(&self.split_id.to_be_bytes());
         b[16..24].copy_from_slice(&self.network);
         b[24..26].copy_from_slice(&self.vlan.to_be_bytes());
-        b[26] = 4;
+        let (family, device) = family_bytes(self.device.ip());
+        let (_, server) = family_bytes(self.server.ip());
+        b[26] = family;
         b[27] = self.ttl;
-        b[28..44].copy_from_slice(&mapped(*self.device.ip()));
-        b[44..60].copy_from_slice(&mapped(*self.server.ip()));
+        b[28..44].copy_from_slice(&device);
+        b[44..60].copy_from_slice(&server);
         b[60..62].copy_from_slice(&self.device.port().to_be_bytes());
         b[62..64].copy_from_slice(&self.server.port().to_be_bytes());
         b[64..70].copy_from_slice(&self.device_mac);
@@ -676,10 +714,16 @@ impl Header {
         b
     }
 
+    /// Whether it is of IPv6 (a split of a device's IPv6 connection).
+    pub fn is_ipv6(&self) -> bool {
+        self.device.is_ipv6()
+    }
+
     /// The header of `b`, or the status that refuses it: [`Status::Version`]
-    /// for another magic, version, kind or family.
+    /// for another magic, version, kind or family (4 and 6 are known; an
+    /// IPv6 header with an IPv4-mapped address is none).
     pub fn decode(b: &[u8; HEADER_LEN]) -> Result<Self, Status> {
-        if b[0..4] != MAGIC || b[4] != VERSION || b[26] != 4 {
+        if b[0..4] != MAGIC || b[4] != VERSION || !matches!(b[26], 4 | 6) {
             return Err(Status::Version);
         }
         let kind = match b[5] {
@@ -688,9 +732,14 @@ impl Header {
             _ => return Err(Status::Version),
         };
         let u16_at = |at: usize| u16::from_be_bytes([b[at], b[at + 1]]);
-        let addr = |at: usize, port: usize| -> Result<SocketAddrV4, Status> {
-            let ip = unmapped(&b[at..at + 16]).ok_or(Status::Version)?;
-            Ok(SocketAddrV4::new(ip, u16_at(port)))
+        let v6 = b[26] == 6;
+        let addr = |at: usize, port: usize| -> Result<SocketAddr, Status> {
+            let ip = if v6 {
+                IpAddr::V6(v6_of(&b[at..at + 16]).ok_or(Status::Version)?)
+            } else {
+                IpAddr::V4(unmapped(&b[at..at + 16]).ok_or(Status::Version)?)
+            };
+            Ok(SocketAddr::new(ip, u16_at(port)))
         };
         let mut split_id = [0u8; 8];
         split_id.copy_from_slice(&b[8..16]);
@@ -789,8 +838,16 @@ impl Status {
     }
 }
 
+/// What a box says in its OK to a hello beyond that it relays (byte 2 of
+/// the reply, where the reply to a split has the ICMP type): it takes the
+/// splits of IPv6 connections ([`Reply::takes_ipv6`]; 1.3.29 on). Boxes of
+/// 1.3.28 and older write 0 there and never read it in the reply to their
+/// own hello.
+pub const HELLO_IPV6: u8 = 1;
+
 /// The reply to a header: version, status, ICMP type and code (of
-/// [`Status::Unreachable`]), the low 4 bytes of the split id.
+/// [`Status::Unreachable`]; in the OK to a hello, what the box takes:
+/// [`HELLO_IPV6`]), the low 4 bytes of the split id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reply {
     pub version: u8,
@@ -836,11 +893,31 @@ impl Reply {
         }
     }
 
+    /// The answer with `status` to the hello with `split_id` of a box that
+    /// takes the splits of IPv6 connections where `ipv6` (said in an OK
+    /// only).
+    pub fn hello(status: Status, split_id: u64, ipv6: bool) -> Self {
+        Self {
+            icmp_type: if ipv6 && status == Status::Ok {
+                HELLO_IPV6
+            } else {
+                0
+            },
+            ..Self::new(status, split_id)
+        }
+    }
+
     /// It answers the header with `split_id` with OK, in this version.
     pub fn ok_for(&self, split_id: u64) -> bool {
         self.version == VERSION
             && self.status == Status::Ok
             && u64::from(self.id_low) == split_id & 0xffff_ffff
+    }
+
+    /// As the OK to a hello: the box takes the splits of IPv6 connections
+    /// (one of 1.3.28 or older never says so).
+    pub fn takes_ipv6(&self) -> bool {
+        self.version == VERSION && self.status == Status::Ok && self.icmp_type & HELLO_IPV6 != 0
     }
 }
 
@@ -1285,6 +1362,15 @@ mod tests {
     }
 
     #[test]
+    fn the_relay_takes_ipv6_unless_its_switch_is_0() {
+        for on in [None, Some(""), Some("1"), Some(" 1 ")] {
+            assert_eq!(ipv6_switch(on), Ok(true), "{on:?}");
+        }
+        assert_eq!(ipv6_switch(Some("0")), Ok(false));
+        assert!(ipv6_switch(Some("yes")).is_err());
+    }
+
+    #[test]
     fn the_relay_is_on_unless_its_switch_is_0() {
         assert_eq!(switch(None), Ok(true));
         assert_eq!(switch(Some("")), Ok(true));
@@ -1410,8 +1496,8 @@ mod tests {
             network: network_id(Ipv4Addr::new(241, 1, 2, 3), Ipv4Addr::new(242, 4, 5, 6)),
             vlan: 20,
             ttl: 64,
-            device: SocketAddrV4::new(Ipv4Addr::new(10, 20, 0, 31), 40000),
-            server: SocketAddrV4::new(Ipv4Addr::new(10, 20, 0, 11), 5201),
+            device: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 20, 0, 31), 40000)),
+            server: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 20, 0, 11), 5201)),
             device_mac: [2, 0, 0, 0, 0, 1],
             next_mac: [2, 0, 0, 0, 0, 2],
             mss: 1460,
@@ -1447,8 +1533,10 @@ mod tests {
         let hb = hello.encode();
         assert_eq!(hb[5], 1);
         assert_eq!(Header::decode(&hb), Ok(hello));
-        // Another magic, version, kind or family: VERSION.
-        for (at, value) in [(0, b'X'), (4, 2), (5, 3), (26, 6)] {
+        assert!(!h.is_ipv6());
+        // Another magic, version, kind or family: VERSION (family 6 with
+        // IPv4-mapped addresses too: that is family 4).
+        for (at, value) in [(0, b'X'), (4, 2), (5, 3), (26, 5), (26, 6)] {
             let mut bad = b;
             bad[at] = value;
             assert_eq!(Header::decode(&bad), Err(Status::Version), "byte {at}");
@@ -1460,10 +1548,60 @@ mod tests {
         assert!(r.ok_for(h.split_id));
         assert!(!r.ok_for(h.split_id + 1));
         assert!(!Reply::new(Status::Busy, h.split_id).ok_for(h.split_id));
+        // The OK to a hello says whether the box takes IPv6 (byte 2, 0 in
+        // the reply of a box of 1.3.28 or older), which the check of an OK
+        // ignores; only an OK says it.
+        assert!(!r.takes_ipv6());
+        let v6 = Reply::hello(Status::Ok, h.split_id, true);
+        assert_eq!(v6.encode(), [1, 0, 1, 0, 5, 6, 7, 8]);
+        assert!(v6.ok_for(h.split_id) && v6.takes_ipv6());
+        assert_eq!(Reply::hello(Status::Ok, h.split_id, false), r);
+        assert_eq!(
+            Reply::hello(Status::Busy, h.split_id, true),
+            Reply::new(Status::Busy, h.split_id)
+        );
+        assert!(!Reply::decode(&[2, 0, 1, 0, 5, 6, 7, 8]).takes_ipv6());
+        assert!(!Reply::decode(&[1, 5, 1, 0, 5, 6, 7, 8]).takes_ipv6());
         for s in 0..=9u8 {
             assert_eq!(Status::of(s).byte(), s);
         }
         assert_eq!(Status::of(4), Status::NotLocal);
+    }
+
+    #[test]
+    fn a_header_of_ipv6_carries_the_addresses_as_they_are() {
+        let dev: Ipv6Addr = "fd00:20::31".parse().unwrap();
+        let srv: Ipv6Addr = "2001:db8::11".parse().unwrap();
+        let h = Header {
+            kind: Kind::Split,
+            syn_flags: SYN_SACK | SYN_WS | SYN_TS,
+            split_id: 0x0102_0304_0506_0708,
+            network: network_id(Ipv4Addr::new(241, 1, 2, 3), Ipv4Addr::new(242, 4, 5, 6)),
+            vlan: 20,
+            ttl: 0,
+            device: SocketAddr::new(IpAddr::V6(dev), 40000),
+            server: SocketAddr::new(IpAddr::V6(srv), 443),
+            device_mac: [2, 0, 0, 0, 0, 1],
+            next_mac: [2, 0, 0, 0, 0, 2],
+            mss: 1440,
+            wscale: 9,
+            tos: 0,
+        };
+        assert!(h.is_ipv6());
+        let b = h.encode();
+        assert_eq!(b[26], 6);
+        assert_eq!(&b[28..44], &dev.octets());
+        assert_eq!(&b[44..60], &srv.octets());
+        assert_eq!(&b[60..64], &[0x9c, 0x40, 0x01, 0xbb]);
+        assert_eq!(Header::decode(&b), Ok(h));
+        // An IPv4-mapped address in a header of IPv6 is refused, and so
+        // is family 4 with a plain IPv6 address.
+        let mut bad = b;
+        bad[44..60].copy_from_slice(&mapped(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(Header::decode(&bad), Err(Status::Version));
+        let mut bad = b;
+        bad[26] = 4;
+        assert_eq!(Header::decode(&bad), Err(Status::Version));
     }
 
     #[test]

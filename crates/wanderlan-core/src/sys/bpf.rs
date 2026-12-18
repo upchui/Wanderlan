@@ -163,6 +163,13 @@ pub(super) const MAP_RL_VETH: i32 = 23;
 pub(super) const MAP_RL_CNT: i32 = 24;
 /// The mirror of the bridges' FDBs for B1 ([`super::relay_hook::FDB_MAP`]).
 pub(super) const MAP_RL_FDB: i32 = 25;
+/// The lane relay's maps of IPv6: the flows into its namespace and out of
+/// it, the peers ready for new splits of IPv6
+/// ([`super::relay_hook::DIV6_MAP`], [`super::relay_hook::INJ6_MAP`],
+/// [`super::relay_hook::READY6_MAP`]).
+pub(super) const MAP_RL_DIV6: i32 = 34;
+pub(super) const MAP_RL_INJ6: i32 = 35;
+pub(super) const MAP_RL_READY6: i32 = 36;
 /// The maps of the breakout check ([`super::fwcheck_hook`]): the gateways
 /// of the devices ([`crate::fwcheck::GW_MAP`]), the tests waiting for an
 /// answer ([`crate::fwcheck::PROBE_MAP`]) and how many wait
@@ -764,6 +771,10 @@ pub(super) const SKB_PROTOCOL: i16 = 16;
 /// over `IPCB(skb)->flags`, which the socket lookups of the helpers read
 /// (`inet_sdif`) before the IP layer set them ([`super::relay_hook`]).
 pub(super) const SKB_CB3: i16 = 60;
+/// `__sk_buff.cb[2]`: at tc ingress it lies over `IP6CB(skb)->flags`,
+/// which the socket lookups of IPv6 read (`inet6_sdif`) before the IP
+/// layer set them ([`super::relay_hook`]).
+pub(super) const SKB_CB2: i16 = 56;
 /// The VLAN tag in the metadata (outgoing, the bridge's): whether there is
 /// one, its TCI, its protocol (network order).
 pub(super) const SKB_VLAN_PRESENT: i16 = 20;

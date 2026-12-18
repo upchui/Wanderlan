@@ -1521,7 +1521,9 @@ the server (a closed port or a host that does not answer looks open to the
 device at first and is then reset, the latter after about 10 s).
 It runs, on by default, where the box can: x86_64 or aarch64, a kernel of 6.12 or
 later, MPTCP on with the kernel's path manager (\fBwanderlan kernel\fR
-says), IPv4 TCP only, and only the first network by name with encrypted
+says), TCP of IPv4, and of IPv6 where both boxes have 1.3.29 or later
+(not between link-local addresses, not behind an extension header), and
+only the first network by name with encrypted
 tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
 It changes the MPTCP settings of the whole box while it runs (the limits,
 three signal endpoints, \fBnet.mptcp.add_addr_timeout\fR 1 s,
@@ -1609,6 +1611,12 @@ filters of cls_bpf, also where the kernel has TCX links.
 nothing of it is made (no namespace, endpoints, rules or programs); the
 encrypted tunnels set at neither end have one lane.
 Unset or \fB1\fR: on wherever the box can run it (see DAEMON).
+.TP
+.B WANDERLAN_LANE_RELAY_IPV6
+\fB0\fR: the lane relay splits the devices' TCP of IPv4 only; the box
+says so to its peers, which then split none of IPv6 to it either (as to
+a box of 1.3.28), and IPv6 passes through VXLAN.
+Unset or \fB1\fR: IPv6 too, where the relay's namespace has IPv6.
 .TP
 .B WANDERLAN_LANE_RELAY_PORTS
 The destination ports the lane relay splits, a comma list (default: all).

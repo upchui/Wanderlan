@@ -279,8 +279,9 @@
   ends the devices' TCP connections on the box and opens the onward ones
   with a device's address: its listeners take every destination address
   (every address is local there), and its TCP runs without SYN cookies,
-  TIME-WAIT, forwarding and reverse path filtering, with CUBIC and
-  without IPv6. None of that may touch the box's own network, so the
+  TIME-WAIT, forwarding and reverse path filtering, with CUBIC, and with
+  IPv6 but without router advertisements and addresses of its own. None
+  of that may touch the box's own network, so the
   relay has a network namespace of its own, joined to the bridges by a
   veth pair per VLAN. Making it (`unshare(CLONE_NEWNET)`) needs
   `CAP_SYS_ADMIN`, and under the unit's read-only `/proc/sys`

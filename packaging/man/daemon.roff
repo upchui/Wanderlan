@@ -33,7 +33,9 @@ the server (a closed port or a host that does not answer looks open to the
 device at first and is then reset, the latter after about 10 s).
 It runs, on by default, where the box can: x86_64 or aarch64, a kernel of 6.12 or
 later, MPTCP on with the kernel's path manager (\fBwanderlan kernel\fR
-says), IPv4 TCP only, and only the first network by name with encrypted
+says), TCP of IPv4, and of IPv6 where both boxes have 1.3.29 or later
+(not between link-local addresses, not behind an extension header), and
+only the first network by name with encrypted
 tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
 It changes the MPTCP settings of the whole box while it runs (the limits,
 three signal endpoints, \fBnet.mptcp.add_addr_timeout\fR 1 s,
