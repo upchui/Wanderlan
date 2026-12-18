@@ -648,7 +648,7 @@ pub fn apply_relay_queue(
             "The relay queue of the tunnel to {label} is off: the lane relay sends to it uncapped (throughput first)"
         ),
         (RelayQueue::Ms(n), _) => format!(
-            "The relay queue of the tunnel to {label} is {n} ms: the lane relay keeps about that much queue on the path to it (latency first, at a cost in rate); it caps what this box sends, so set it at {label} too for both ways"
+            "The relay queue of the tunnel to {label} is {n} ms: the lane relay keeps about that much queue on the path to it (latency first, at a small cost in rate); it caps what this box sends, so set it at {label} too for both ways"
         ),
     })
 }

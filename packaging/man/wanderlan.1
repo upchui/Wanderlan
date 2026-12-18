@@ -748,7 +748,7 @@ Where this box reaches a site instead of at its address in the network: \fB<site
 The share of retransmitted segments the tunnel to a site may have: \fB<site> 1%\fR (0.1 % to 10 %), \fB<site> auto\fR (1 %), \fB<site> off\fR (only measured). The pacer of the tunnel holds its TCP to it.
 .TP
 \fBrelay\-queue\fR
-The queue the lane relay's connections to a site may keep at the narrowest point of the path, a trade of rate for round trip: \fB<site> 10ms\fR (1 to 1000 ms: latency first, at a cost in rate), \fB<site> off\fR (no cap: throughput first), \fB<site> auto\fR (the box's default: \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR, else 10 ms, latency first). It caps what this box sends; set it at both ends for both ways.
+The queue the lane relay's connections to a site may keep at the narrowest point of the path, a trade of rate for round trip: \fB<site> 10ms\fR (1 to 1000 ms: latency first, at a small cost in rate), \fB<site> off\fR (no cap: throughput first), \fB<site> auto\fR (the box's default: \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR, else 10 ms, latency first). It caps what this box sends; set it at both ends for both ways.
 .TP
 \fBlanes\fR
 The WireGuard lanes of the tunnel to a site: \fB<site> 2\fR to \fB4\fR (extra WireGuard devices of the tunnel, each its own UDP flow on the path), \fB<site> 1\fR (never more than one), \fB<site> default\fR (follow what the other end sets; set at neither end: four where both boxes run the lane relay, else one). The tunnel gets as many as both ends can (encrypted tunnels only).
@@ -1302,7 +1302,7 @@ How the tunnel from this box to that site runs: \fB"auto"\fR direct where the ot
 The share of segments sent again that the tunnel may cost: \fB"0.1%"\fR to \fB"10%"\fR (at most two decimals), \fB"auto"\fR (1 %) or \fB"off"\fR (measure only). The pacer of the tunnel holds the TCP through it to this budget: its window stays a headroom below where more is lost, and fq paces it; the status puts the retransmissions it counts next to the budget. \fBwanderlan settings loss\-budget <site> <percent>|auto|off\fR; \fB"auto"\fR is never written. Older versions refuse a local.toml with it: set it back to auto before a downgrade. Default: \fBauto (1 %)\fR.
 .TP
 \fBrelay_queue\fR = \fI"auto", "off" or milliseconds such as "10ms"\fR
-The queue the lane relay's connections from this box to that site may keep at the narrowest point of the path, rate against round trip: \fB"10ms"\fR (\fB"1ms"\fR to \fB"1000ms"\fR, also \fB"10"\fR) about that much queue, a shorter round trip beside a transfer at a cost in rate (latency first; on a real line 10 ms cost a third of the rate for 15 ms); \fB"off"\fR (also \fB"0"\fR) no cap, the most rate for one connection (throughput first); \fB"auto"\fR the box's \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR (see ENVIRONMENT), else 10 ms. It caps what this box sends, its upload on the tunnel: set it at both ends for both ways. A change holds at once. \fBwanderlan settings relay\-queue <site> <ms>|off|auto\fR; \fB"auto"\fR is never written. Older versions refuse a local.toml with it: set it back to auto before a downgrade. Default: \fBauto (WANDERLAN_LANE_RELAY_QUEUE_MS, else 10 ms)\fR.
+The queue the lane relay's connections from this box to that site may keep at the narrowest point of the path, rate against round trip: \fB"10ms"\fR (\fB"1ms"\fR to \fB"1000ms"\fR, also \fB"10"\fR) about that much queue, a shorter round trip beside a transfer at a small cost in rate (latency first; more queue where the path needs it); \fB"off"\fR (also \fB"0"\fR) no cap, the most rate for one connection (throughput first); \fB"auto"\fR the box's \fBWANDERLAN_LANE_RELAY_QUEUE_MS\fR (see ENVIRONMENT), else 10 ms. It caps what this box sends, its upload on the tunnel: set it at both ends for both ways. A change holds at once. \fBwanderlan settings relay\-queue <site> <ms>|off|auto\fR; \fB"auto"\fR is never written. Older versions refuse a local.toml with it: set it back to auto before a downgrade. Default: \fBauto (WANDERLAN_LANE_RELAY_QUEUE_MS, else 10 ms)\fR.
 .TP
 \fBlanes\fR = \fIinteger, 1 to 4\fR
 The WireGuard lanes of the tunnel to that site: extra WireGuard devices of the tunnel (\fBwlgx1\fR to \fBwlgx3\fR, local UDP ports 51825 to 51827), each its own UDP flow on the path, for paths whose routers spread flows over links of their own; the lane relay carries one TCP connection of a device over all of them (see DAEMON). The tunnel gets as many as both ends can: the smaller of two set counts, the set count where the other end sets none; where neither sets it, 4 where both boxes run the lane relay, else one. \fB1\fR means never more than one, whatever the other end sets (and no split). Only an encrypted tunnel has lanes. Lanes need no port forward and no rule at the router: on the wire they go to the WireGuard port of the tunnel. A firewall on the box that lets in \fBwlgx\fR by its name must let in the lane devices too (\fBwlg*\fR), and inside the tunnel TCP 51824 to 51827 (the lane relay's connections). \fBwanderlan settings lanes <site> <1\-4>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBnone: as the other end; set at neither end, 4 where both boxes run the lane relay, else 1\fR.
@@ -1634,14 +1634,13 @@ a second at most over the last 10 minutes, 2 to 8; 4 at the start).
 .B WANDERLAN_LANE_RELAY_QUEUE_MS
 The queue in milliseconds that the lane relay's connections to a peer may
 keep at the narrowest point of the path (default 10, latency first):
-their send buffers are capped at the rate they delivered times the round
-trip plus that queue, raised where a probe finds the cap holds their
-rate; where it still does at its highest, they send uncapped for five
-minutes.
-\fB0\fR: no cap, they send from the buffers above; that keeps the rate
-of one connection (throughput first), and a ping beside it waits for the
-queue its congestion control keeps (on a real line the cap of 10 ms cost
-a third of the rate for 15 ms less round trip).
+their send buffers are capped so that a probe beside them takes as long as
+on the idle path and that queue; more where the round trip of the path
+varies, or one connection needs it to keep the path busy (about 25 ms at
+most).
+\fB0\fR: no cap, they send from the buffers above; that gives one
+connection the most rate (throughput first), and a ping beside it waits
+for the queue its congestion control keeps.
 The default of the box: a tunnel's \fBrelay_queue\fR in local.toml
 (\fBwanderlan settings relay\-queue\fR) wins over it.
 .SH FILES
@@ -1673,7 +1672,9 @@ they are made with (\fBnetwork\-names\fR), the open invitations
 whom each came), and what is kept for the next start
 (\fBancestry\fR, the networks the confirmed one was made from, which the
 sync merges from, \fBmeasured.json\fR, \fBdirect.json\fR, \fBupnp.json\fR,
-\fBpacer.json\fR, the edges of the laws of the tunnels of the box, and
+\fBpacer.json\fR, the edges of the laws of the tunnels of the box,
+\fBrelay\-caps.json\fR, the window of the lane relay's last transfer to each
+peer and what its connections kept on the way, and
 \fBnames.json\fR, the names of the devices from their DHCP requests).
 A reset removes them.
 What belongs to the box stays over a reset of the default network, among

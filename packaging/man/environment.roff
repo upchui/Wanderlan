@@ -51,13 +51,12 @@ a second at most over the last 10 minutes, 2 to 8; 4 at the start).
 .B WANDERLAN_LANE_RELAY_QUEUE_MS
 The queue in milliseconds that the lane relay's connections to a peer may
 keep at the narrowest point of the path (default 10, latency first):
-their send buffers are capped at the rate they delivered times the round
-trip plus that queue, raised where a probe finds the cap holds their
-rate; where it still does at its highest, they send uncapped for five
-minutes.
-\fB0\fR: no cap, they send from the buffers above; that keeps the rate
-of one connection (throughput first), and a ping beside it waits for the
-queue its congestion control keeps (on a real line the cap of 10 ms cost
-a third of the rate for 15 ms less round trip).
+their send buffers are capped so that a probe beside them takes as long as
+on the idle path and that queue; more where the round trip of the path
+varies, or one connection needs it to keep the path busy (about 25 ms at
+most).
+\fB0\fR: no cap, they send from the buffers above; that gives one
+connection the most rate (throughput first), and a ping beside it waits
+for the queue its congestion control keeps.
 The default of the box: a tunnel's \fBrelay_queue\fR in local.toml
 (\fBwanderlan settings relay\-queue\fR) wins over it.

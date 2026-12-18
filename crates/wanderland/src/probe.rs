@@ -744,6 +744,8 @@ pub struct Asks(mpsc::Receiver<Ask>);
 #[derive(Debug)]
 struct Ask {
     peer: SiteId,
+    /// How often it gets a probe until it answers.
+    probes: u32,
     answer: oneshot::Sender<Option<Duration>>,
 }
 
@@ -761,20 +763,62 @@ impl Asker {
     /// nothing there): the round trip; `None`: no answer within a few
     /// seconds, or it is not probed.
     pub async fn ask(&self, peer: SiteId) -> Option<Duration> {
+        self.probe(peer, ASK_PROBES).await
+    }
+
+    /// [`Self::ask`] with `probes` probes at most, one after the other.
+    async fn probe(&self, peer: SiteId, probes: u32) -> Option<Duration> {
         let (answer, rx) = oneshot::channel();
-        self.0.try_send(Ask { peer, answer }).ok()?;
+        let ask = Ask {
+            peer,
+            probes,
+            answer,
+        };
+        self.0.try_send(ask).ok()?;
         // (The service may wait for its port.)
-        let most = RTT_TIMEOUT * (ASK_PROBES + 1);
+        let most = RTT_TIMEOUT * (probes + 1);
         tokio::time::timeout(most, rx).await.ok()?.ok()?
+    }
+
+    /// The round trips to `peer`, one probe each.
+    pub fn round_trips(&self, peer: SiteId) -> RoundTrips {
+        RoundTrips(self.clone(), peer)
     }
 }
 
+/// What measures the round trip to one peer now ([`Asker::round_trips`]):
+/// with the packets of its prober, so that both measure the same.
+#[derive(Debug, Clone)]
+pub struct RoundTrips(Asker, SiteId);
+
+impl RoundTrips {
+    /// The round trip of one probe; `None`: no answer within a second, or
+    /// the peer is not probed.
+    pub async fn measure(&self) -> Option<Duration> {
+        self.0.probe(self.1, 1).await
+    }
+}
+
+impl PartialEq for RoundTrips {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1 && self.0.0.same_channel(&other.0.0)
+    }
+}
+
+impl Eq for RoundTrips {}
+
 /// Answers one question.
 async fn answer_ask(shared: Arc<Shared>, ask: Ask) {
-    let to = shared.config.borrow().peers.get(&ask.peer).copied();
+    // (A passive peer only where it answered a challenge.)
+    let to = if shared.config.borrow().passive.contains(&ask.peer) {
+        let endpoints = shared.endpoints.lock();
+        endpoints.ok().and_then(|e| e.get(&ask.peer).copied())
+    } else {
+        shared.config.borrow().peers.get(&ask.peer).copied()
+    };
     let mut rtt = None;
     if let Some(to) = to {
-        for _ in 0..ASK_PROBES {
+        for _ in 0..ask.probes {
             rtt = probe_once(&shared, ask.peer, to, RTT_SIZE, RTT_TIMEOUT)
                 .await
                 .rtt();
@@ -3294,7 +3338,7 @@ mod tests {
         };
         let (tx, rx) = watch::channel(config.clone());
         let (events, _events) = mpsc::channel(16);
-        let (_asker, asks) = asker();
+        let (asker, asks) = asker();
         let service = spawn(rx, ProbeTable::default(), events, Arc::default(), asks);
         // The next request of the site to the client, and where from.
         let mut buf = vec![0u8; 2048];
@@ -3332,20 +3376,31 @@ mod tests {
         }
         let (request, from) = challenge.expect("no challenge");
         assert_eq!(from, old);
-        let reply = reply_packet(
-            request.seq,
-            request.len,
-            &request.nonce,
-            0,
-            &wire::Announce::default(),
-            &b.id(),
-            &keys,
-        );
-        client.send_to(&reply.unwrap(), old).await.unwrap();
+        let reply = |request: &wire::Request| {
+            let (nonce, none) = (&request.nonce, wire::Announce::default());
+            reply_packet(request.seq, request.len, nonce, 0, &none, &b.id(), &keys).unwrap()
+        };
+        // (It is not asked for its round trip before.)
+        let trips = asker.round_trips(OTHER);
+        assert_eq!(trips.measure().await, None);
+        client.send_to(&reply(&request), old).await.unwrap();
         // It is probed at once now, and is slow to answer that: its prober
         // waits for the answer when the port changes.
         let (_, from) = asked(Duration::from_secs(5)).await.expect("not probed");
         assert_eq!(from, old);
+        // Its round trip is measured there too.
+        let rtt = tokio::select! {
+            rtt = trips.measure() => rtt,
+            () = async {
+                while let Some((request, from)) = asked(Duration::from_secs(5)).await {
+                    client.send_to(&reply(&request), from).await.unwrap();
+                }
+            } => None,
+        };
+        assert!(
+            rtt.is_some_and(|rtt| rtt < Duration::from_secs(1)),
+            "{rtt:?}"
+        );
         config.bind = Some(new);
         config.ports = Some(ports(new));
         tx.send_replace(config);

@@ -579,8 +579,8 @@ meaning = """
 The queue the lane relay's connections from this box to that site may \
 keep at the narrowest point of the path, rate against round trip: \
 `"10ms"` (`"1ms"` to `"1000ms"`, also `"10"`) about that much queue, a \
-shorter round trip beside a transfer at a cost in rate (latency first; \
-on a real line 10 ms cost a third of the rate for 15 ms); `"off"` (also \
+shorter round trip beside a transfer at a small cost in rate (latency \
+first; more queue where the path needs it); `"off"` (also \
 `"0"`) no cap, the most rate for one connection (throughput first); \
 `"auto"` the box's `WANDERLAN_LANE_RELAY_QUEUE_MS` (see ENVIRONMENT), \
 else 10 ms. It caps what this box sends, its upload on the tunnel: set \

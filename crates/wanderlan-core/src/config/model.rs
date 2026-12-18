@@ -1557,12 +1557,12 @@ impl std::str::FromStr for LossBudget {
 
 /// The queue the lane relay's connections from this box to a peer (its
 /// legs) may keep at the narrowest point of the path (`[tunnels."<id>"]
-/// relay_queue` in `local.toml`; [`crate::relay::leg_cap`]): it caps what
+/// relay_queue` in `local.toml`; [`crate::relay::QUEUE_ENV`]): it caps what
 /// this box sends on that tunnel's splits, its upload, so a short round
 /// trip both ways needs it at both ends. A cap of about 10 ms (the
 /// default, [`crate::relay::QUEUE_DEFAULT_MS`]) keeps a ping beside it
-/// short at a cost in rate; no cap gives one connection the most rate (on a
-/// real line half as much again, for about 15 ms more round trip).
+/// short at a small cost in rate; no cap gives one connection the most rate,
+/// and the ping all the queue the path has.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RelayQueue {
     /// The default (never written): the box's

@@ -1377,7 +1377,7 @@ over four lanes, as over one (ten connections to the other box's address
 outside the tunnel: 317–374), and 86–89 down, the other box's uplink
 (unsplit about 50); a ping beside it had 57–73 ms in the median, 80–116
 at the 90th percentile (33 idle), with the legs uncapped (by default they
-keep about 10 ms of queue for a shorter round trip: see *The legs' cap*).
+keep a short queue for a shorter round trip: see *The legs' cap*).
 
 **What is split.** The first block of the program on the way out of the
 tunnel's VXLAN port (B1) takes a new connection of a device: a SYN alone
@@ -1500,77 +1500,172 @@ two minutes late.
 
 **The legs' cap.** The legs pass by the tunnel's pacer, and a leg's
 congestion control fills the queue at the narrowest point of the path
-as any bulk TCP does: uncapped, a ping beside one split
-on a line of 100 Mbit/s took 35 to 53 ms more. So by default the relay
-caps their queue at about 10 ms (latency first): on a real line (a
-client of 1 Gbit/s, about 30 ms idle) one split carried 223 to 263
-Mbit/s with the cap at 10 ms, a ping beside it at 42 to 49 ms, and 331
-to 392 Mbit/s uncapped, the ping at 56 to 63 ms. The cap keeps the round
-trip of what else crosses the line short and costs a third of one
-connection's rate, so it is a choice per tunnel: `relay_queue` of the
-tunnel in `local.toml` (`wanderlan settings relay-queue <site>
-10ms|off|auto`, `l` in the peer details of the terminal UI; see
-[Configuration](configuration.md)) sets `"off"` (no cap, throughput
-first) or a queue such as `"10ms"` (latency first); `"auto"`, the
-default, takes the box's `WANDERLAN_LANE_RELAY_QUEUE_MS` (unset: 10 ms;
-`0`: no cap). It caps what a box sends on the tunnel's legs, its upload:
-a tunnel that wants the rate of one connection both ways sets `"off"` at
-both ends. A change holds from the relay's next second on, for the
-splits that run too. How the cap works: an MPTCP connection keeps
-each byte it was given in its send buffer until the peer acknowledged it
-at the connection's level, so its send buffer bounds what it has on the
-way (`SO_SNDBUF` on the MPTCP socket reaches every subflow, those that
-join later too; `SO_MAX_PACING_RATE` is refused on it, and
-`TCP_NOTSENT_LOWAT` bounds only what is not sent yet). Once a second the
-relay takes per peer the rate its busy legs delivered while they were
-the limit (the most of the last 10 s; a new transfer starts from the
-most of the last 10 minutes, one without that runs uncapped for its
-first two seconds) and the round trip floor of the lanes (the lowest of
-each lane's subflows over 150 to 300 s, checked once in that window by a
-short drain), and caps the send buffers of the busy legs together at
-3/2 × gain × rate × (floor + queue) in the kernel's measure (it doubles
-what is set), the queue the tunnel's `relay_queue` sets, else
-`WANDERLAN_LANE_RELAY_QUEUE_MS`, else 10 ms (a quarter of the floor at
-least), in equal shares, each between 32 KiB and
-the send buffer set (4 MiB). A second under the cap only ever raises the
-rate: what the legs deliver there is what the cap let through, and a
-rate taken from it lowered the cap, which lowered the rate (on a real
-line from 250 Mbit/s to 10). Their congestion control does not know the
-path's rate under the cap either: Linux 6.12 marks a rate sample
-application-limited only for what `sendmsg` wrote on that socket, never
-on an MPTCP subflow, so BBR's bandwidth of a starved subflow falls with
-the cap. The gain (6/5 a step, at most 3.6) follows probes and the
-queue. A probe gives the legs half again their cap for one second, after
-3 seconds under the cap, then after twice as many up to 24, and only
-where the cap costs: the median of the seconds under it since the probe
-before is 5 % below the rate. Where the probe delivers 15 % more than
-that median, the cap was the limit: the gain rises at once by that much
-(up to the rate) and stays there while the path keeps its rate. Else the
-path is the limit, and the rate is what the probe delivered. That is what
-raises the cap where the floor is far below a ping's round trip (packets
-that wait a varying time: a cable modem's grants; a real line had a floor
-of 16 ms and pings of 28 to 33). The queue the legs keep (their
-subflows' smoothed round trips over the floor) raises the gain a step
-after three seconds in a row below the queue and lowers it a step a
-second above twice the queue, not below what the probes found. Where the
-cap at its highest gain still holds the rate, the legs to that peer send
-uncapped for five minutes. The splits that begin within the same second
-share one cap. The cap only ever lowers the send buffer, never the
-receive buffer. In an emulation (four lanes of their own limits
-and a shared FIFO of 80 ms, one CUBIC connection through a split for
-20 s with a ping every 50 ms beside it):
+as any bulk TCP does: uncapped, a ping beside one transfer waits for that
+queue (on a real line with 200 ms of buffer it took 170 to 230 ms instead
+of 45 to 60). So by default the relay caps what its legs have on the way
+(latency first): about the rate of the uncapped legs, with a ping that
+takes 10 to 30 ms longer than on the idle line (the table below). It is a
+choice per tunnel: `relay_queue` of the tunnel in `local.toml`
+(`wanderlan settings relay-queue <site> 10ms|off|auto`, `l` in the peer
+details of the terminal UI; see [Configuration](configuration.md)) sets
+`"off"` (no cap, throughput first) or a queue such as `"10ms"` (latency
+first); `"auto"`, the default, takes the box's
+`WANDERLAN_LANE_RELAY_QUEUE_MS` (unset: 10 ms; `0`: no cap). It caps what
+a box sends on the tunnel's legs, its upload, so both ends set it for both
+ways. A change holds from the relay's next second on, for the splits that
+run too.
 
-| line | uncapped | the cap before | this cap |
-|---|---|---|---|
-| 100 Mbit/s, 28 ms, up | 87.8 Mbit/s, +38.5 ms | 85.4, +15.5 | 82.9, +7.1 |
-| 100 Mbit/s, 16 ms + 0 to 40 ms varying, up | 87.7, +35.0 | 57.0, +0.8 | 73.6, +6.5 |
-| 100 Mbit/s, 28 ms, down | 88.9, +38.5 | 86.7, +14.8 | 80.9, +5.7 |
-| 100 Mbit/s, 16 ms + 0 to 40 ms varying, down | 88.9, +36.2 | 55.8, +1.2 | 75.6, +5.0 |
-| 400 Mbit/s, 30 ms, up | 352.2, +39.0 | 348.1, +13.8 | 350.4, +12.2 |
-| 400 Mbit/s, 30 ms, down | 351.1, +39.4 | 353.1, +11.7 | 346.6, +9.7 |
+How the cap works: an MPTCP connection keeps each byte it was given in
+its send buffer until the peer acknowledged it, so the send buffers of the
+busy legs together are a window (`SO_SNDBUF`, which holds for the
+subflows that join later too; `SO_MAX_PACING_RATE` is refused on an MPTCP
+socket, and `TCP_NOTSENT_LOWAT` bounds only what is not sent yet). The
+relay steers that window by a round trip, not by a rate:
 
-(Mbit/s from the third second on, the ping's median above an idle one;
-one run each, which differ from run to run by about 5 %.)
+* **The round trip seen** is that of the daemon's own probes of the peer
+  (the packets of its peer probes), one every 200 ms while the legs are
+  busy: just what another packet takes beside them.
+* **The round trip aimed at** is that of the path without load and a
+  queue. Without load: the median of the probes that came while none of
+  the relay's connections to the peer had a backlog (in the last second,
+  and since the probe before: the probes of a transfer's first second,
+  before it was counted as one, took its queue) and their subflows
+  carried next to nothing on the line to it and back (one every 5 s, 120
+  in quick succession at first), not the lowest round trip. Next to nothing
+  is a quarter of the most they carried in a second lately (64 KB at
+  least): a video or a sync beside of some Mbit/s keeps no queue, and on a
+  real line one ran all the time. What the line carried counts (the bytes
+  the kernel saw acknowledged), not what went into the connections'
+  buffers: uncapped ones took 30 MB in the first second of an upload over
+  a line of 60 Mbit/s, a quarter of that was more than a capped transfer
+  moved, its pings counted as ones of the idle line, and the aim crept up
+  from 75 to 105 ms. Until five such probes came (after a start beside such
+  a stream: until a transfer told what the line carries), those that came
+  while none of the relay's connections to the peer had a backlog stand in.
+  What the relay learned of the path holds when `relay_queue` goes to
+  `off` and back. Where packets wait a varying time (a cable modem's
+  grants, a radio) nearly all of them take longer than the lowest without
+  any queue: a real line had a floor of 34 to 42 ms and pings of 45 to
+  60 ms in the median. The queue: that of `relay_queue`, and what the
+  probes without load spread, 25 ms together at most; but at least
+  what keeps the path busy while the writers sleep (the kernel wakes one
+  only once a third of its buffer is free: one connection needs nine
+  tenths of the floor, four a quarter of it).
+* With every probe (five a second) a window that the legs fill grows:
+  in a start while the median of the last three probes took less than
+  aimed at, up to a quarter more than what the rate of the legs since the
+  probe before needs at the aim (up to twice); after it while they took
+  less than half of the queue aimed at (by up to 15 %): one that is a
+  tenth of what the line needs reaches it in about two seconds. The rate,
+  not the round trip, says how far the window of a start is from the line:
+  on a real line whose wait grows by some 15 ms under any load, single
+  probes took 75 to 86 ms where 74 was aimed at, and a window of a fifth
+  of what the line needed stayed for 3 s. In a start the legs fill it where they
+  had a backlog most of the time since the probe before and keep about the
+  most on the way per byte of it that they kept in the start: what they
+  keep per byte is learned later (four connections on a real line kept 0.5
+  to 0.9 per byte of their buffers where 1.7 was assumed: the window of a
+  first download never seemed full and stayed at its start for 5 s), and a
+  lane that is stuck keeps the same on the way, whatever the window. What
+  they keep per byte is learned per peer in the seconds at their best
+  rate, down to 0.3 of what was assumed.
+* Once a second the window goes by (aimed at / seen), damped once the
+  queue is half of the one aimed at, between 32 KiB a leg and the send
+  buffer set (4 MiB); the receive buffer is not
+  touched. It never goes down while the legs deliver less than they did
+  lately: a smaller window takes no queue away then, and costs rate.
+* Where the legs stay 10 % below their best for five seconds, keep clearly
+  less of their window on the way than usual, or no probe told the wait of
+  the path yet, they get three times
+  the window for one second (a **push**). It frees a lane whose BBR takes
+  its bandwidth for next to nothing: with a bounded window such a lane
+  gets one chunk of 64 KB a round trip, which is the bandwidth it then
+  measures, and the whole connection waits for it in order. Where the rate
+  rises with the push and falls again after it, the window was the limit
+  or the lane is stuck again: the aim rises for one to ten minutes, to
+  25 ms over the unloaded round trip at most. Where only the round trip
+  rises the path got slower or the window was more than the legs use, and
+  it may go down again, by what the legs kept per byte; less than that
+  counts as a stuck lane only below four fifths of it (four connections on
+  a real line kept 0.6, each push took them for stuck and a third of their
+  window). Pushes that find nothing come ever less often, every 48 s at
+  last.
+* A leg that moved nothing for three seconds though it had bytes to send
+  (its device at the other end takes nothing) has no share of the window;
+  it gets one again in the second in which it moves.
+* A transfer starts with the window of the one before (kept 10 minutes),
+  the first with three quarters of the window of the transfers before
+  where that is known (kept a week, also over a restart in
+  `/var/lib/wanderlan/relay-caps.json`, with what the legs keep per byte;
+  it grows no further in the start), else with 256 KiB, and grows with the
+  probes until the median of the last five takes as long as aimed at (the
+  first download of four connections after a restart began at 154 KB
+  where the line needed 1.3 MB); the probes of its first one and
+  a half seconds do not count for that, and it grows four times at most in
+  that time (four legs at once had 1.2 MB on the way in their first
+  second, before their caps held: the start ended there, and a download
+  over 95 Mbit/s took ten seconds to get its rate).
+* The lowest round trip of each lane's subflows over 150 to 300 s (the
+  floor) is checked once in that window by a drain of one second; it
+  stands for the round trip without load until five probes told that (and
+  pushes find out whether the aim is too short then).
+
+The cap before this one (up to 1.3.27) was rate × (floor + 10 ms), with the
+rate the legs delivered under it. On a line whose round trip varies that
+window is less than the path itself holds, and one second that found no
+more lowered the rate it was made from, the cap with it, and the rate
+again: on a real line an upload went from 53 to 17 Mbit/s within 30 s.
+
+What that costs and gives on emulated lines (`scripts/relay-cap.sh`, two
+daemons in Docker, four lanes, one line each way with one deep FIFO;
+iperf3 with CUBIC, the mean of two or three runs of 30 to 45 s after each
+other): the rate of the receiver in Mbit/s, its share of the uncapped one,
+and how much longer a ping beside it took in the median than on the idle
+line.
+
+| Line (Mbit/s; round trip) | Way | Connections | No cap | Cap up to 1.3.27 | Cap now |
+|---|---|---:|---:|---:|---:|
+| 52 up, 111 down; 36 ms, up to 40 ms more on the way up | up | 1 | 45, +55 ms | 35 (77 %), +14 ms | 41 (91 %), +32 ms |
+| | up | 4 | 45, +116 ms | 44 (98 %), +15 ms | 46 (103 %), +28 ms |
+| | down | 1 | 96, +64 ms | 93 (97 %), +58 ms | 92 (96 %), +24 ms |
+| | down | 4 | 97, +72 ms | 87 (90 %), +23 ms | 96 (99 %), +22 ms |
+| the same, the wait on the way down | up | 1 | 45, +69 ms | 40 (88 %), +22 ms | 43 (94 %), +29 ms |
+| | up | 4 | 45, +107 ms | 44 (98 %), +25 ms | 46 (101 %), +27 ms |
+| | down | 1 | 96, +54 ms | 94 (98 %), +31 ms | 93 (97 %), +29 ms |
+| | down | 4 | 97, +61 ms | 88 (92 %), +14 ms | 97 (100 %), +29 ms |
+| the same, both ways, the packets in bunches | up | 1 | 45, +72 ms | 28 (62 %), +16 ms | 42 (93 %), +24 ms |
+| | up | 4 | 45, +120 ms | 41 (92 %), +36 ms | 43 (95 %), +20 ms |
+| | down | 1 | 96, +65 ms | 93 (97 %), +34 ms | 91 (95 %), +23 ms |
+| | down | 4 | 96, +86 ms | 95 (98 %), +28 ms | 92 (95 %), +22 ms |
+| 100; 28 ms, lanes of 60 to 120 | up | 1 | 88, +41 ms | 78 (89 %), +15 ms | 84 (96 %), +26 ms |
+| | up | 4 | 88, +58 ms | 89 (101 %), +18 ms | 89 (101 %), +11 ms |
+| | down | 1 | 88, +41 ms | 77 (88 %), +9 ms | 84 (96 %), +28 ms |
+| | down | 4 | 88, +58 ms | 89 (101 %), +21 ms | 89 (101 %), +11 ms |
+| 100; 16 ms, up to 40 ms more on the way up | up | 1 | 87, +37 ms | 79 (92 %), +8 ms | 85 (98 %), +22 ms |
+| | up | 4 | 88, +48 ms | 88 (101 %), +29 ms | 88 (100 %), +26 ms |
+| | down | 1 | 87, +50 ms | 77 (88 %), +10 ms | 87 (99 %), +23 ms |
+| | down | 4 | 88, +63 ms | 88 (101 %), +24 ms | 88 (100 %), +22 ms |
+| 400; 30 ms | up | 1 | 350, +38 ms | 343 (98 %), +16 ms | 345 (98 %), +26 ms |
+| | up | 4 | 352, +39 ms | 299 (85 %), +7 ms | 347 (99 %), +20 ms |
+| | down | 1 | 346, +38 ms | 321 (93 %), +38 ms | 342 (99 %), +28 ms |
+| | down | 4 | 355, +41 ms | 337 (95 %), +28 ms | 345 (97 %), +23 ms |
+| 100; 28 ms, beside 4 connections whose devices take nothing | up | 1 | 88, +37 ms | 75 (86 %), +43 ms | 85 (97 %), +29 ms |
+| | up | 4 | 88, +59 ms | 88 (100 %), +67 ms | 89 (101 %), +12 ms |
+| | down | 1 | 88, +37 ms | 79 (89 %), +37 ms | 84 (95 %), +24 ms |
+| | down | 4 | 88, +55 ms | 88 (100 %), +54 ms | 89 (101 %), +12 ms |
+
+Several connections get the rate of the line. One alone gets 91 to 99 % of
+it: its writer sleeps until a third of its buffer is free, and where the
+wait varies the queue runs dry now and then. With `relay_queue = "40ms"` it
+got 94 to 99 % on the first four lines, and a ping beside it took 40 to
+45 ms longer. With four connections each way at the same time on the first
+line the legs got 37 up and 85 down with the ping at 82 ms (uncapped 42 and
+44 at 150 to 190 ms). With one each way they got 40 up and 49 down at 84 to
+90 ms, uncapped 42 and 71 at 92 to 104 ms: each end sees the other's queue
+in its round trip too.
+
+The cap belongs to the box that sends: a box with this cap and one with an
+older one work together, each way as its sender's version does it.
 
 **Devices that take nothing.** What a device does not take (a paused
 download, a computer that is gone without a word) waits in the receive
@@ -1668,8 +1763,8 @@ published to the APT repository, so unattended upgrades reset them too.
 encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed);
 64.0 MB to the peer, 1.2 MB from it; 4 warm legs; latency first (10 ms
 of queue, set here); legs capped at 302.2 KB (100.0 Mbit/s, round trip
-floor 30.3 ms)`; where nothing sets the queue `…; latency first (10 ms
-of queue, the default)`, where `WANDERLAN_LANE_RELAY_QUEUE_MS` sets it
+floor 30.3 ms, aimed at 45.0 ms)`; where nothing sets the queue
+`…; latency first (10 ms of queue, the default)`, where `WANDERLAN_LANE_RELAY_QUEUE_MS` sets it
 `(…, set by WANDERLAN_LANE_RELAY_QUEUE_MS)`, where the tunnel's
 `relay_queue` is `off` `…; throughput first (legs not capped, set
 here)`; or `off (…)` with why)

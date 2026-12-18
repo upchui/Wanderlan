@@ -1622,9 +1622,8 @@ pub struct RelayStatus {
     #[serde(default)]
     pub replaced: u64,
     /// The send buffers of this box's legs to the peer together (bytes as
-    /// set; the kernel holds twice that): their rate times the round trip
-    /// floor plus the queue allowance, where a recent transfer measured
-    /// the rate (`queue_ms`); none: not capped.
+    /// set; the kernel holds twice that): as much as gives the round trip
+    /// aimed at (`rtt_aim_us`), by a transfer lately; none: not capped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_bytes: Option<u64>,
     /// The queue allowance of this box's legs to the peer (ms): 0 no cap,
@@ -1642,13 +1641,17 @@ pub struct RelayStatus {
     /// ([`crate::relay::QUEUE_DEFAULT_MS`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_env: bool,
-    /// The rate the legs delivered toward the peer where they were the
-    /// limit (the most of the last 10 s), and the round trip floor of the
-    /// lanes, both where the cap holds.
+    /// The rate the legs deliver toward the peer (the mean of the last
+    /// seconds in which they were the limit, else the best of the last
+    /// transfer), the round trip floor of the lanes, and the round trip of a
+    /// ping that the cap aims at while they are busy (none from a daemon
+    /// before 1.3.28); all where the cap holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_bps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_floor_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_aim_us: Option<u64>,
     /// The subflows of the relay's MPTCP connections with the peer, per
     /// lane (by the port of the lane, 0 the first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1724,11 +1727,16 @@ impl RelayStatus {
         {
             #[allow(clippy::cast_precision_loss)]
             out.push_str(&format!(
-                "; legs capped at {} ({:.1} Mbit/s, round trip floor {:.1} ms)",
+                "; legs capped at {} ({:.1} Mbit/s, round trip floor {:.1} ms",
                 bytes_text(cap),
                 rate as f64 / 1e6,
                 rtt as f64 / 1000.0
             ));
+            #[allow(clippy::cast_precision_loss)]
+            if let Some(aim) = self.rtt_aim_us {
+                out.push_str(&format!(", aimed at {:.1} ms", aim as f64 / 1000.0));
+            }
+            out.push(')');
         }
         out
     }
@@ -3905,6 +3913,17 @@ mod tests {
             ),
             "{}",
             capped.text()
+        );
+        let aimed = RelayStatus {
+            rtt_aim_us: Some(45_000),
+            ..capped.clone()
+        };
+        assert!(
+            aimed.text().ends_with(
+                "; legs capped at 302.2 KB (100.0 Mbit/s, round trip floor 30.3 ms, aimed at 45.0 ms)"
+            ),
+            "{}",
+            aimed.text()
         );
         // Throughput or latency first, and where that comes from.
         let latency = RelayStatus {

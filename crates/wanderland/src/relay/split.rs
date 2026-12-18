@@ -44,6 +44,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -67,6 +68,7 @@ use super::intercept::{Intercept, Shared};
 use super::leg::{self, Legs};
 use super::splice::{Counts, End, Engine, How, Job};
 use super::{NetInput, Settings, TunnelPorts, sock};
+use crate::probe::RoundTrips;
 
 /// How long B tries to reach the server. The device's connection is
 /// already accepted (A answered its SYN at once), so the device does not
@@ -208,6 +210,8 @@ pub struct Splitter {
     count: AtomicU32,
     /// The send caps of the legs.
     caps: Mutex<Caps>,
+    /// What measures the round trip to each peer ([`Self::sample`]).
+    round_trips: Mutex<BTreeMap<Ipv4Addr, RoundTrips>>,
     /// The descriptors the process may open.
     nofile: u64,
     /// When an accept failed for lack of descriptors last; when the log
@@ -227,6 +231,7 @@ impl Splitter {
         intercept: &Intercept,
         legs: Arc<Legs>,
         settings: Settings,
+        kept: PathBuf,
     ) -> Result<Arc<Self>, String> {
         let (ns, maps) = intercept.kernel();
         let nofile = raise_nofile();
@@ -259,7 +264,12 @@ impl Splitter {
             refusals: Mutex::default(),
             generation,
             count: AtomicU32::new(0),
-            caps: Mutex::new(Caps::new(settings.queue_ms, relay::leg_buffers().0)),
+            caps: Mutex::new({
+                let mut caps = Caps::new(settings.queue_ms, relay::leg_buffers().0);
+                caps.keep_in(kept);
+                caps
+            }),
+            round_trips: Mutex::default(),
             nofile,
             fds_out: Mutex::default(),
             accept_told: Mutex::default(),
@@ -298,17 +308,28 @@ impl Splitter {
             self.shared
                 .set_serving(v.tunnels.keys().copied().collect::<BTreeSet<_>>());
         }
-        // The queues the tunnels set for their legs (the others the box's).
-        lock(&self.caps).set_queues(
-            input
-                .map(|i| {
-                    i.peers
-                        .iter()
-                        .filter_map(|p| Some((p.inner, p.queue_ms?)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        );
+        // The queues the tunnels set for their legs (the others the box's),
+        // and the daemon's probes of the peers.
+        {
+            let peers = input.map(|i| i.peers.as_slice()).unwrap_or_default();
+            let mut caps = lock(&self.caps);
+            caps.set_queues(
+                peers
+                    .iter()
+                    .filter_map(|p| Some((p.inner, p.queue_ms?)))
+                    .collect(),
+            );
+            caps.probed(
+                &peers
+                    .iter()
+                    .filter_map(|p| Some((p.inner, p.probed?)))
+                    .collect(),
+            );
+            *lock(&self.round_trips) = peers
+                .iter()
+                .filter_map(|p| Some((p.inner, p.round_trips.clone()?)))
+                .collect();
+        }
         let listeners = self.shared.listeners();
         let mut accepts = lock(&self.accepts);
         accepts.retain(|key, a| {
@@ -377,18 +398,59 @@ impl Splitter {
     /// The send caps of the legs after a tick: the round trip floors of the
     /// subflows now (per peer and lane, µs; [`super::subflows::floors`]),
     /// the smoothed round trips of those that send
-    /// ([`super::subflows::sending`]).
-    pub fn steer(&self, floors: &BTreeMap<(Ipv4Addr, u8), u32>, rtts: &super::subflows::Rtts) {
-        let legs: Vec<cap::Leg> = lock(&self.splits)
+    /// ([`super::subflows::sending`]), what they carried per peer since the
+    /// last tick ([`super::subflows::Carried`]; none where not read).
+    pub fn steer(
+        &self,
+        floors: &BTreeMap<(Ipv4Addr, u8), u32>,
+        rtts: &super::subflows::Rtts,
+        carried: Option<BTreeMap<Ipv4Addr, [u64; 2]>>,
+    ) {
+        let legs = self.running();
+        let mut caps = lock(&self.caps);
+        caps.carried(carried);
+        caps.tick(std::time::Instant::now(), floors, rtts, &legs);
+    }
+
+    /// The splits that run, for the caps.
+    fn running(&self) -> Vec<cap::Leg> {
+        lock(&self.splits)
             .iter()
             .map(|(id, c)| (*id, c.peer, c.counts.clone()))
-            .collect();
-        lock(&self.caps).tick(std::time::Instant::now(), floors, rtts, &legs);
+            .collect()
+    }
+
+    /// Whether the caps want the round trip to a peer between the ticks
+    /// ([`Self::sample`]).
+    pub fn samples(&self) -> bool {
+        lock(&self.caps).wanted().next().is_some()
+    }
+
+    /// Measures the round trip to every peer where the caps want it: they
+    /// hear of each answer once it is there.
+    pub fn sample(self: &Arc<Self>) {
+        let wanted: Vec<Ipv4Addr> = lock(&self.caps).wanted().collect();
+        let round_trips = lock(&self.round_trips);
+        for peer in wanted {
+            let Some(to) = round_trips.get(&peer).cloned() else {
+                continue;
+            };
+            let splitter = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let Some(rtt) = to.measure().await else {
+                    return;
+                };
+                if let Some(s) = splitter.upgrade() {
+                    let legs = s.running();
+                    lock(&s.caps).answered(std::time::Instant::now(), peer, rtt, &legs);
+                }
+            });
+        }
     }
 
     /// What the status shows of the caps of the legs to `peer`.
     pub fn caps(&self, peer: Ipv4Addr) -> Option<cap::View> {
-        lock(&self.caps).view(peer, std::time::Instant::now())
+        lock(&self.caps).view(peer)
     }
 
     /// The queue allowance of the legs to `peer` (ms; 0: no cap), and
@@ -842,7 +904,7 @@ impl Splitter {
     fn run(&self, ctx: Ctx, mut job: Job) {
         let id = job.id;
         job.counts = ctx.counts.clone();
-        lock(&self.caps).start(ctx.peer, &job.counts, std::time::Instant::now());
+        lock(&self.caps).start(ctx.peer, &job.counts);
         debug!("Lane relay: {} begins", ctx.name());
         lock(&self.splits).insert(id, ctx);
         if let Err(job) = self.engine.add(job) {

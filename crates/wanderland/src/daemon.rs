@@ -550,6 +550,8 @@ struct Controller {
     flushes: BTreeSet<Instant>,
     probe_config: watch::Sender<ProbeConfig>,
     probes: ProbeTable,
+    /// Measures the round trip to a peer now (for the relay's legs).
+    asker: probe::Asker,
     offer: watch::Sender<Offer>,
     ports: watch::Sender<PortMap>,
     rates: Rates,
@@ -1217,7 +1219,12 @@ impl Controller {
             ),
             (
                 "breakout check",
-                crate::fwcheck::spawn(fwcheck_rx, shared.sys.clone(), probes.clone(), asker),
+                crate::fwcheck::spawn(
+                    fwcheck_rx,
+                    shared.sys.clone(),
+                    probes.clone(),
+                    asker.clone(),
+                ),
             ),
         ]);
         let invites = Invites::load(paths.invites());
@@ -1261,6 +1268,7 @@ impl Controller {
             flushes: BTreeSet::new(),
             probe_config: probe_tx,
             probes,
+            asker,
             offer: offer_tx,
             ports: ports_tx,
             rates: shared.rates.clone(),

@@ -16,113 +16,180 @@
 //! connection has not handed to a subflow yet (`write_seq - snd_nxt`), not
 //! what is on the way.
 //!
-//! So per peer, at every tick of the relay ([`Caps::tick`]):
-//! - its rate B̂: the most its legs delivered per second while backlogged
-//!   over the last [`RATE_HOLD`]. A leg is backlogged while it takes less
-//!   than its pipe holds (its send buffer is full: the path or the cap is
-//!   the limit, not the LAN); what it takes then is what the other box
-//!   acknowledged ([`super::splice::Counts`]). A tick counts where a leg
-//!   was backlogged [`BUSY_MIN`] of it: the bytes of all the peer's legs
-//!   over the longest backlog. A tick under the cap only ever raises B̂:
-//!   what the legs deliver there is what the cap let through, and a rate
-//!   taken from it would lower the cap, which lowers the rate (on a real
-//!   line the legs went from 250 to 10 Mbit/s so). Their congestion
-//!   control does not see it either: the MPTCP sender never marks its
-//!   subflows' samples application-limited (6.12 calls
-//!   `tcp_rate_check_app_limited` only from `tcp_sendmsg`), so BBR's
-//!   bandwidth of a starved subflow falls with the cap as well. B̂ falls
-//!   only by ticks without the cap and by the probes (below). None at all:
-//!   the highest B̂ of the last [`PRIOR_HOLD`] (the path's rate as a
-//!   transfer found it lately; a new transfer starts with it instead of
-//!   filling the queue for its first second), else no cap: the legs send
-//!   from their buffer as made, and a transfer is capped only after its
-//!   second busy tick (its first ends before slow start does, and its rate
-//!   alone is too low a cap to start from).
-//! - its round trip floor R: per lane the lowest of its subflows
-//!   ([`super::subflows::floors`]) over the last 150 to 300 s, the highest
-//!   of the lanes that have subflows.
-//! - the cap: about B̂ × (R + q) on the way together ([`relay::leg_cap`];
-//!   q of the tunnel's `relay_queue` where it has one ([`Caps::set_queues`]),
-//!   else of [`relay::QUEUE_ENV`], else [`relay::QUEUE_DEFAULT_MS`]; a
-//!   quarter of R at least; a peer whose q is 0 is never capped and keeps
-//!   no state here), in equal shares
-//!   to its busy legs (backlogged [`BUSY_MIN`] of the last tick); one that
-//!   is not busy gets the share it would have as one more, and so do the
-//!   splits that began since the tick, all of them together ([`Caps::start`]:
-//!   four at once take the share of four more, not each that of one).
-//! - its gain, which only ever raises the cap. How much of its buffer a
-//!   leg keeps on the way is the kernel's (one leg about 0.6 of it, four
-//!   0.8), and the floor is the lowest round trip of five minutes: on a
-//!   path whose packets wait a varying time (a cable modem's grants, a
-//!   radio) it is far below the round trip of a ping (a real line: 16 ms
-//!   floor, 28 to 33 ms ping), and B̂ × (R + q) is then less than the path
-//!   needs. Two things steer the gain:
-//!   - the probes, which see whether the cap holds the rate: after
-//!     [`PROBE_FIRST`] ticks under the cap, then every twice as many up to
-//!     [`PROBE_MAX`], a busy peer's legs get [`PROBE_GAIN`] of their cap
-//!     for one tick, where the median of the ticks under the cap since the
-//!     probe before is [`PROBE_COST`] percent below B̂ (else the cap costs
-//!     nothing, and the probe is skipped: none adds its queue where the
-//!     cap fits). Where they deliver [`PROBE_RISE`] percent more than that
-//!     median, the cap was the limit: the gain rises by as many
-//!     [`GAIN_STEP`]s as the rise was up to B̂ (at once, not a step a tick;
-//!     a rise above B̂ raises B̂), the next probe comes after
-//!     [`PROBE_FIRST`] again, and the gain never falls below that while the
-//!     path keeps its rate. Else the path is the limit: B̂ is what the legs
-//!     deliver now, and where that is [`PROBE_RISE`] percent less than B̂
-//!     was (the path got slower), the gain the probes found no longer
-//!     holds; the probes come less often. The median, not the most: the
-//!     ticks of a path whose packets wait a varying time differ by a fifth
-//!     and more, and their most is often all a probe can reach. Where the
-//!     gain is at its most and a probe still finds the cap the limit, the
-//!     legs to the peer send uncapped for [`STEP_ASIDE`]: a cap that cannot
-//!     keep their rate is no cap to have. A probe costs a tick with about
-//!     half the queue of q + R more.
-//!   - the queue the legs keep (the median of the smoothed round trips of
-//!     the subflows that send, [`super::subflows::sending`], over their
-//!     lane's floor), in the ticks where they were capped and busy: below
-//!     q in [`QUEUE_LOW`] such ticks in a row one [`GAIN_STEP`] up (a cap
-//!     that costs a tenth of the rate on a clean path keeps little queue,
-//!     and a probe cannot tell that from the ticks' noise), above 2 q one
-//!     down, not below the gain the last probe that found the cap the
-//!     limit set, within [`GAIN_STEPS`]. That round trip carries more than
-//!     the bottleneck's queue (delayed acknowledgements of a leg the cap
-//!     holds back, the wait of a varying path), so it alone is no measure
-//!     to lower the cap by; and one tick of it is no measure to raise it
-//!     by (on a clean path of 400 Mbit/s single ticks below q raised the
-//!     gain to 2, a ping 18 ms more).
+//! So the relay keeps per peer a **window**: the send buffers of its busy
+//! legs together (as set; the kernel doubles it), in equal shares. It is
+//! steered by a round trip, not computed from a rate: bytes on the way are
+//! rate × round trip, so on a path whose queue never runs empty the round
+//! trip follows the window, whatever the path's rate is now, and the window
+//! that gives a round trip is found by asking for it. (The cap before this
+//! one was rate × (floor + queue), with the rate that the legs delivered
+//! under it. One second that found no more set the rate, the cap followed,
+//! the legs delivered less, and so on: on a real line the rate went from 53
+//! to 17 Mbit/s within half a minute.)
+//!
+//! - The round trip **seen** is that of the daemon's own probes of the peer
+//!   (the packets of [`crate::probe`]), one every 200 ms while its legs are
+//!   busy ([`Caps::wanted`], [`Caps::answered`]): just what another packet
+//!   takes beside them. The smoothed round trips of the subflows
+//!   ([`super::subflows::sending`]) read 15 to 20 ms too high with one leg;
+//!   they stand in only where no probe was answered for [`SILENT`].
+//! - The round trip **aimed at** ([`Peer::aim`]) is that of the path without
+//!   load and a queue.
+//!   - Without load ([`Idle`]): the median of the probes that came while no
+//!     leg to the peer was busy (at the ticks, and since the probe before:
+//!     the probes of a transfer's first second came before its tick) and its
+//!     subflows carried next to nothing on
+//!     the line to it and back (one every 5 s, and [`IDLE_WANTED`] of them
+//!     in quick succession at first). Next to nothing is a quarter of the
+//!     most they carried in a tick lately ([`IDLE_PART`]): a stream beside
+//!     of some Mbit/s keeps no queue, and on a real line one ran all the
+//!     time. (What the line carried, not what went into the legs' buffers:
+//!     legs without a cap take tens of MB at the LAN's rate, and a transfer
+//!     with the cap then looked like next to nothing.) On a line whose packets wait a
+//!     varying time (a cable modem's grants, a radio) nearly all of them
+//!     take longer than the lowest round trip without any queue: a real
+//!     line has a floor of 30 to 42 ms and pings of 45 to 60 ms in the
+//!     median, up to 100. A window for the floor and 10 ms is less there
+//!     than the path itself holds. Too few probes: the median of those that
+//!     came while no leg to the peer was busy (a stream beside that never
+//!     stops, from the start on, before a transfer told what the line
+//!     carries), else the floor R, the lowest round trip of the subflows
+//!     ([`super::subflows::floors`]) over the last 150 to 300 s; pushes tell
+//!     whether that is too short.
+//!   - The queue: the allowance q, that of the tunnel's `relay_queue` where
+//!     it has one ([`Caps::set_queues`]), else of [`relay::QUEUE_ENV`], else
+//!     [`relay::QUEUE_DEFAULT_MS`], and what the probes without load spread
+//!     (so that the bottleneck does not run dry where the wait is long),
+//!     [`OVER_MAX`] together at most; but at least what keeps the
+//!     path busy while the writers sleep ([`SWING`]: one connection needs
+//!     the most). A peer whose q is 0 is never capped and keeps nothing of
+//!     its transfers here, but what is known of its path (the floor, the
+//!     probes) holds for when it is capped again. (Runs without the cap in
+//!     turn with runs with it took it, and beside a stream the probes
+//!     without load did not come back: the aim was the floor and 25 ms.)
+//! - Once a tick of the relay ([`Caps::tick`], a second) the window of a
+//!   busy peer goes by (aim / round trip seen) to the power of [`GAIN`]
+//!   (wholly while the queue is less than half of the one aimed at). Up
+//!   only while the window is what bounds the legs: not past [`ROOM`] of
+//!   what their rate needs at that round trip. **Never down while the legs
+//!   deliver less than they can** ([`Peer::short`]): the round trip is above
+//!   the aim there for another reason than their queue (the wait got
+//!   longer, another upload fills the line, a lane is stuck), and a smaller
+//!   window costs rate and takes no queue away.
+//! - With every probe ([`Caps::answered`]) a window that the legs fill grows:
+//!   in a start while the median of the last three took less than aimed at,
+//!   up to [`START_ROOM`] of what the rate of the legs since the probe before
+//!   needs at the aim, by the most they had on the way per byte of it in the
+//!   start ([`START_MAX`] at most); after it while that median and the probe
+//!   took less than half of the queue aimed at, by (aim / median)^[`RAMP`]
+//!   ([`RAMP_MAX`] at most). The rate, not the round trip, says how far the
+//!   window of a start is from what the line needs: on a real line whose
+//!   wait grows by some 15 ms under any load and single probes took 75 to
+//!   86 ms where 74 was aimed at, a step by (aim / round trip)² kept a
+//!   window of a fifth of what the line needed for 3 s. (Once a tick, after
+//!   three, a first download over 95 Mbit/s took ten seconds; by 15 % a
+//!   probe in a start, three to four.) In a start the legs fill it where
+//!   they had a backlog most of the time since the probe before
+//!   ([`BACKLOGGED`]) and about the most on the way per byte of it that they
+//!   had in the start: what they keep per byte is not known yet (0.5 to 0.9
+//!   for four legs on a real line, where 1.7 was assumed, and a first
+//!   download kept its window for 5 s), and a stuck lane keeps the same on
+//!   the way, whatever the window. What legs keep per byte is learned per
+//!   peer in the ticks at their best rate ([`SHARE_MIN`] of [`SHARES`] at
+//!   least).
+//! - **Pushes** free a stuck lane, and say whether the window or the path is
+//!   the limit. BBR may take the bandwidth of one subflow for next to
+//!   nothing once its share of a bounded window was small for a while: it
+//!   gets one chunk of the MPTCP scheduler (64 KB) a round trip then, which
+//!   is just the bandwidth it goes on to measure. What the other lanes
+//!   delivered meanwhile waits for it in order and fills the send buffer,
+//!   and the leg stays at two thirds of its rate for minutes, also on a line
+//!   that never changes. So legs that stay below [`LOW`] of their best, or
+//!   keep less than [`STUCK`] of their window on the way (or less than
+//!   [`NORMAL_PART`] of what they kept where a push found no lane stuck: four
+//!   legs on a real line kept 0.5 to 0.9), or whose path's wait no probe
+//!   told yet, get
+//!   [`PUSH`] times the window for one tick: enough for that lane to measure
+//!   anew, too short for a lasting queue. What they delivered before, with
+//!   and after it tells the rest ([`Peer::judge`]): their rate is back (it
+//!   was a lane); it rose with the push and fell again (a lane is stuck
+//!   still, or the window is the limit: the aim rises for a while,
+//!   [`RAISED_FOR`], to [`OVER_MAX`] over the unloaded round trip at most,
+//!   and the next push comes soon); or only the round trip rose (the path is
+//!   slower now: its rate is the best, and the window may go down again; or
+//!   the window was more than the legs use, and goes down to that, by what
+//!   they kept per byte: by [`STUCK`] that took a third of the rate of four
+//!   legs on a real line). Pushes that find nothing come ever less often
+//!   ([`PUSH_MAX`]).
+//! - A leg whose device at the other end takes nothing counts for nothing
+//!   ([`HELD_TICKS`]): its buffer stays full whatever the window is, and
+//!   with four of them one healthy leg had a fifth of the window, and of
+//!   the rate. It counts again in the first tick in which it moves.
+//! - A transfer starts with the window of the one before
+//!   ([`PRIOR_HOLD`]), converted where the number of legs differs (one leg
+//!   keeps less of its buffer on the way than four do of theirs:
+//!   [`SHARES`], learned per peer), else with a start: from [`SEED_PART`] of
+//!   the window of the transfers before where that is known
+//!   ([`SEED_HOLD`], also over a restart: [`Caps::keep_in`]; it grows no
+//!   further in the start), else from [`START`]; it grows with the probes
+//!   until the median of the last [`RECENT`] takes as long as aimed at (and
+//!   comes down by as much as that was over it). (After a restart the first
+//!   download of four legs on a real line began at 154 KB where the line
+//!   needed 1.3 MB.) The probes
+//!   of its first [`START_BLIND`] do not count for that, and the window
+//!   grows by [`BLIND_GROWTH`] at most in that time: four legs at once had
+//!   1.2 MB on the way in their first second, before their caps held,
+//!   100 ms where the aim was 75, and that ended the start there. (Probes
+//!   that had more on the way than the window lets them by the rate of the
+//!   legs are no sign of that: one leg has up to twice its window on the
+//!   way, longer round trips the more.)
 //! - The queue under the cap stays, and the subflows' lowest round trip
 //!   (the kernel's of its last five minutes) would creep up with it in a
-//!   transfer that never pauses, the cap with it. So where the current half
+//!   transfer that never pauses, the aim with it. So where the current half
 //!   of the floor's window has not seen a lane's floor again (within
 //!   [`FLOOR_SEEN`]), a busy peer's legs drain once in its last
-//!   [`DRAIN_LEAD`]: one tick with about 3/4 of B̂ × R on the way, the
-//!   queue empties, the subflows see the floor (a quarter of a second of
-//!   the rate in five minutes at most). A floor that truly rose (another
-//!   route) is taken then.
+//!   [`DRAIN_LEAD`]: one tick with about 3/4 of what the path holds without
+//!   a queue, the queue empties, the subflows see the floor (a quarter of a
+//!   second of the rate in five minutes at most). A floor that truly rose
+//!   (another route) is taken then.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tracing::{debug, info};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info, trace, warn};
 use wanderlan_core::relay;
 
 use super::splice::Counts;
 use super::subflows::Rtts;
 
-/// How long a rate sample counts.
-pub const RATE_HOLD: Duration = Duration::from_secs(10);
-/// How long the highest B̂ stands in for one where no sample counts (it
-/// holds anew where a later B̂ comes within [`PRIOR_KEEP`] percent of it).
+/// How long what a peer's legs found holds without a busy tick.
 pub const PRIOR_HOLD: Duration = Duration::from_secs(600);
-/// See [`PRIOR_HOLD`].
-const PRIOR_KEEP: u64 = 90;
+/// How long the window of the last transfer seeds the start of a first one
+/// (also over a restart: [`Caps::keep_in`]), and the part of it that start
+/// begins with: on a real line the first download after a restart began
+/// with 154 KB where its line needed 1.3 MB, and got half its rate in its
+/// first 5 s.
+const SEED_HOLD: Duration = Duration::from_secs(7 * 24 * 3600);
+const SEED_PART: f64 = 0.75;
+/// How often the caps write what they keep at most (a transfer ended).
+const KEEP_EVERY: Duration = Duration::from_secs(60);
 /// The backlog of a leg in a tick (of a second) from which it is busy and
 /// the tick's rate counts.
 pub const BUSY_MIN: Duration = Duration::from_millis(250);
+/// The backlog of a tick's busiest leg from which the window may be what
+/// held the legs (else the LAN was, part of the time).
+const FULL_MIN: Duration = Duration::from_millis(700);
+/// The ticks in a row in which a leg was busy and took nothing, or less than
+/// this part of what the busiest of its peer took, until it no longer counts
+/// as busy: its device at the other end takes nothing, no window helps it.
+const HELD_TICKS: u8 = 3;
+const HELD_PART: u64 = 8;
 /// Half the window of the round trip floor.
 pub const FLOOR_HALF: Duration = Duration::from_secs(150);
 /// How long before the end of a half the legs drain where a lane's floor
@@ -132,46 +199,146 @@ pub const DRAIN_LEAD: Duration = Duration::from_secs(10);
 pub const FLOOR_SEEN: u32 = 1000;
 /// How often the log says the caps of a peer (at debug).
 const TELL_EVERY: Duration = Duration::from_secs(10);
-/// A step of the gain: 6/5.
-pub const GAIN_STEP: (u64, u64) = (6, 5);
-/// The most steps of the gain: 6/5 to the power of 7 (3.6).
-pub const GAIN_STEPS: u8 = 7;
-/// The ticks in a row whose queue is below q before the gain rises a step.
-pub const QUEUE_LOW: u8 = 3;
-/// The cap of a probe's tick: 3/2 of the cap.
-pub const PROBE_GAIN: (u64, u64) = (3, 2);
-/// The ticks under the cap before the first probe, and before the next one
-/// after a probe that found the cap the limit.
-pub const PROBE_FIRST: u32 = 3;
-/// The ticks under the cap between two probes at most.
-pub const PROBE_MAX: u32 = 24;
-/// A probe whose legs deliver this much more (percent) than the median of
-/// the ticks under the cap since the probe before found the cap the limit
-/// (and a B̂ that falls by this much a slower path).
-pub const PROBE_RISE: u64 = 15;
-/// A cap whose ticks deliver this much less (percent) than B̂ costs the
-/// legs' rate: where a probe finds it the limit, the gain rises.
-pub const PROBE_COST: u64 = 5;
-/// How long the legs to a peer send uncapped where the cap at its highest
-/// gain still held their rate.
-pub const STEP_ASIDE: Duration = Duration::from_secs(300);
+/// The probes without load kept (one every 5 s: ten minutes of them).
+const IDLE_KEPT: usize = 120;
+/// The fewest of them that tell the wait of the path, and how many the caps
+/// ask for themselves, five a second, until there are as many. (Of 40 on a
+/// line whose wait goes from 0 to 40 ms one median in forty is 7 ms too low
+/// or more, and the legs stay 10 % below the line; of 120 next to none.)
+const IDLE_MIN: usize = 5;
+const IDLE_WANTED: usize = 120;
+/// How long the subflows carried next to nothing to the peer and back, and
+/// no leg was busy, before a probe counts as one without load (the queue of
+/// a transfer is gone).
+pub const IDLE_AFTER: Duration = Duration::from_secs(3);
+/// Next to nothing, each way: what the subflows of a peer carry in a tick
+/// at most for it to be idle (bytes), or this part of the most they carried
+/// that way in a tick lately, where that is more. (A stream beside, a sync,
+/// a call: some Mbit/s in bursts, on a real line all the time. The relay
+/// that waited for 64 KB never had a probe without load there.)
+const IDLE_BYTES: u64 = 64 << 10;
+const IDLE_PART: f64 = 0.25;
+/// What is left of the most a tick moved a tick later (half in an hour).
+const PEAK_KEPT: f64 = 0.999_8;
+/// The wait of the path at most (µs), or the floor where that is more: what
+/// the probes wait beyond is another's queue.
+const WAIT_MAX: f64 = 50_000.0;
+/// The exponent of the window's step, (aim / round trip seen)^GAIN a tick:
+/// where the two are within [`NEAR`] of each other, and beyond. (The probes
+/// of a tick tell the round trip of a line whose wait varies only to some
+/// tenths.)
+const GAIN: (f64, f64) = (0.2, 0.4);
+const NEAR: f64 = 1.25;
+/// The most a tick's step lowers and raises the window.
+const STEP: (f64, f64) = (0.85, 1.25);
+/// The queue is less than half of the one aimed at below this share of it:
+/// the whole step. (Damped, a window of half of what the path needs grew by
+/// some 4 % a tick.)
+const EMPTY: f64 = 0.5;
+/// The window rises only up to this times what the legs' rate needs at the
+/// round trip aimed at (their congestion control or the LAN is the limit
+/// beyond).
+const ROOM: f64 = 1.5;
+/// The window of a first transfer's start (bytes as set, all legs).
+pub const START: u32 = 256 << 10;
+/// The probes of the busy legs whose median ends a start ([`Caps::answered`]),
+/// and those whose median lets the window grow at once.
+const RECENT: usize = 5;
+const RECENT_GROW: usize = 3;
+/// The first time of a start whose round trips end none: the legs had
+/// more on the way than their caps let them before those held (the first
+/// second of four legs at once took 100 ms where the aim was 75, and ended
+/// the start on its window of 256 KB). A probe below the aim grows the
+/// window meanwhile.
+const START_BLIND: Duration = Duration::from_millis(1500);
+/// What the window of a start grows by in that time at most (legs with a
+/// backlog may have a lane stuck): one leg needs 3.5 times [`START`] for
+/// 95 Mbit/s at 75 ms.
+const BLIND_GROWTH: f64 = 4.0;
+/// A window that the legs fill while that median is below the aim (in a
+/// start) or the queue below [`EMPTY`] of the one aimed at (after it) grows
+/// by (aim / median)^RAMP a probe, five a second, and by [`RAMP_MAX`] at
+/// most; in a start by (aim / the longer of the median and the probe)² and
+/// [`START_MAX`] at most (the wait of a line keeps the round trip over the
+/// one without load where the window is far from enough). (Once a tick,
+/// after three ticks, it took ten seconds and more; by 15 % a probe in the
+/// start, three to four on an emulated line.)
+const RAMP: f64 = 0.5;
+const RAMP_MAX: f64 = 1.15;
+const START_MAX: f64 = 2.0;
+/// What the window of a start grows to at most, as a part of what the rate
+/// of the legs needs at the aim, by their most on the way per byte.
+const START_ROOM: f64 = 1.25;
+/// Legs that had a backlog this part of the time since the probe before
+/// fill their window in a start.
+const BACKLOGGED: f64 = 0.5;
+/// What one, two, three, and four legs or more have on the way per byte of
+/// send buffer set, until the peer's own are measured (the kernel doubles
+/// what is set, and wakes a writer only once a third of it is free).
+pub const SHARES: [f64; 4] = [1.0, 1.35, 1.55, 1.7];
+/// The least a peer's own share is, as a part of that one, and how much of
+/// the step to what a tick saw it takes. (A real line: four legs kept 0.5 to
+/// 0.9 per byte, one 0.65 to 1.1.)
+const SHARE_MIN: f64 = 0.3;
+const SHARE_LEARN: f64 = 0.25;
+/// How long no probe was answered before the legs' own smoothed round trips
+/// stand for them.
+const SILENT: Duration = Duration::from_secs(10);
+/// The queue the legs need at least to keep the path busy, as a share of the
+/// round trip floor, by their number: a writer is woken once a third of its
+/// leg's buffer is free, so that one leg has between two thirds of it and all
+/// of it on the way; those of several even out.
+const SWING: [f64; 4] = [0.9, 0.6, 0.4, 0.25];
+/// The ticks whose rate and round trip stand for now, and the fewest of them
+/// before the window goes down.
+const STEADY: usize = 5;
+const SURE: usize = 3;
+/// The share of the best rate that is left of it a tick later.
+const BEST_KEPT: f64 = 0.998;
+/// The legs are short of what they can where the mean of their last ticks
+/// is below this much of the best; a tick below [`LOW`] of it says that the
+/// window went down far enough, and [`STEADY`] of them in the mean that they
+/// need a push.
+const SHORT: f64 = 0.95;
+const LOW: f64 = 0.9;
+/// Below this much on the way per byte of the window ([`SHARES`]), by the
+/// number of legs, what they hold waits for a stuck lane, whatever their
+/// best is: it may be stuck from the start on. (Measured over some hundred
+/// runs, one leg: 0.9 to 1.4 at the rate of the line, 0.6 to 0.85 where a
+/// lane was stuck; four: 1.0 to 1.5, and 0.7 to 1.0.)
+const STUCK: [f64; 4] = [0.85, 0.9, 0.95, 1.0];
+/// A lane is stuck below this part of what the legs kept where a push found
+/// none.
+const NORMAL_PART: f64 = 0.8;
+/// The window of a push, for one tick.
+const PUSH: f64 = 3.0;
+/// The window is the limit where the rate of a push rose by this, and that
+/// took this share of what it put on the way (the rest became queue).
+const PUSH_RISE: f64 = 1.06;
+const PUSH_SHARE: f64 = 0.1;
+const PUSH_GAIN_MAX: f64 = 1.3;
+/// A push helped where the rate after it is this much of the one before.
+const PUSH_LASTS: f64 = 1.05;
+/// The path is the limit for sure where the round trip got this much longer
+/// and the rate rose by less than that.
+const PUSH_LONGER: f64 = 1.15;
+const PUSH_SAME: f64 = 1.02;
+/// The ticks between two pushes: the first, the most, the most while a lane
+/// is stuck.
+const PUSH_FIRST: u32 = 3;
+const PUSH_MAX: u32 = 48;
+const PUSH_STUCK: u32 = 6;
+/// What the aim is over the path's round trip without load at most for its
+/// wait, and where a push raised it (µs): a ping beside a transfer should
+/// take no more than some 30 ms longer.
+const OVER_MAX: f64 = 25_000.0;
+/// How long an aim that a push raised holds, the first time and at most,
+/// and its step down a tick after that.
+const RAISED_FOR: (Duration, Duration) = (Duration::from_secs(60), Duration::from_secs(600));
+const RAISED_STEP: f64 = 0.98;
 
 /// A split as the caps see it: its id, its peer, its counts.
 pub type Leg = (u64, Ipv4Addr, Arc<Counts>);
-
-/// `rate` × the gain of `steps` ([`GAIN_STEP`]).
-fn gained(rate: u64, steps: u8) -> u64 {
-    let (up, down) = GAIN_STEP;
-    (0..steps).fold(rate, |r, _| r.saturating_mul(up) / down)
-}
-
-/// The steps of the gain that raise `from` to `to` at least (1 at least;
-/// one more than [`GAIN_STEPS`] at most).
-fn steps_for(from: u64, to: u64) -> u8 {
-    (1..=GAIN_STEPS)
-        .find(|n| gained(from, *n) >= to)
-        .unwrap_or(GAIN_STEPS + 1)
-}
 
 /// The queue allowance of `peer` (ms; 0: no cap): its own of `queues`,
 /// else the box's `default`.
@@ -179,25 +346,60 @@ fn queue_of(queues: &BTreeMap<Ipv4Addr, u32>, default: u32, peer: Ipv4Addr) -> u
     queues.get(&peer).copied().unwrap_or(default)
 }
 
-/// The median of what `rtts` (lane, µs) are above their lane's floor (µs).
-fn queue(floor: &Floor, rtts: &[(u8, u32)]) -> Option<u32> {
-    let mut over: Vec<u32> = rtts
-        .iter()
+/// The least of what `rtts` (lane, µs) are above their lane's floor (µs):
+/// the smoothed round trips of a leg read higher than a probe's (its
+/// writer's bursts, acknowledgements that wait).
+fn over(floor: &Floor, rtts: &[(u8, u32)]) -> Option<f64> {
+    rtts.iter()
         .filter_map(|(lane, us)| floor.of(*lane).map(|f| us.saturating_sub(f)))
-        .collect();
-    over.sort_unstable();
-    over.get(over.len() / 2).copied()
+        .min()
+        .map(f64::from)
+}
+
+/// What `legs` legs have on the way per byte of send buffer set, by
+/// [`SHARES`].
+fn usual(legs: usize) -> f64 {
+    SHARES[legs.clamp(1, 4) - 1]
+}
+
+/// The mean of `rtts` without the least and the greatest of them, where
+/// there are three at least.
+fn middle(mut rtts: Vec<f64>) -> Option<f64> {
+    rtts.sort_by(f64::total_cmp);
+    match rtts.as_slice() {
+        [_, middle @ .., _] if !middle.is_empty() => mean(middle.iter().copied()),
+        all => mean(all.iter().copied()),
+    }
+}
+
+fn mean(values: impl ExactSizeIterator<Item = f64>) -> Option<f64> {
+    let n = values.len();
+    (n > 0).then(|| values.sum::<f64>() / count(n))
+}
+
+/// The median of `values` (the upper of the two middle ones; infinite where
+/// there are none).
+fn median(values: impl Iterator<Item = f64>) -> f64 {
+    let mut values: Vec<f64> = values.collect();
+    values.sort_by(f64::total_cmp);
+    values
+        .get(values.len() / 2)
+        .copied()
+        .unwrap_or(f64::INFINITY)
 }
 
 /// What the status shows of a peer's caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
-    /// The send buffers of its legs together (as set; [`relay::leg_cap`]).
+    /// The send buffers of its legs together (as set).
     pub cap: u64,
-    /// B̂ (bytes per second).
+    /// What the legs deliver (bytes per second): the mean of the last
+    /// ticks, else the best of the last transfer.
     pub rate: u64,
-    /// R (µs).
+    /// The round trip floor (µs).
     pub rtt_us: u32,
+    /// The round trip aimed at (µs).
+    pub aim_us: u32,
 }
 
 /// The caps of a run.
@@ -210,50 +412,340 @@ pub struct Caps {
     /// The legs' buffer as set: the most a cap gives.
     max: u32,
     peers: BTreeMap<Ipv4Addr, Peer>,
-    /// Per split: its backlog (ns, bytes) at the last tick.
-    seen: HashMap<u64, (u64, u64)>,
+    /// Per split: what it moved by the last tick.
+    seen: HashMap<u64, Moved>,
+    /// Per split: what it moved by the last probe of its peer.
+    sampled: HashMap<u64, Moved>,
+    /// Per split: the ticks in a row in which its device held it
+    /// ([`HELD_TICKS`]).
+    held: HashMap<u64, u8>,
+    /// What the subflows of each peer carried on the line since the last
+    /// tick (sent and acknowledged, received), for the next one; none where
+    /// they were not read (then what the splits moved stands for it).
+    wire: Option<BTreeMap<Ipv4Addr, [u64; 2]>>,
+    /// Where what the caps learned is kept over a restart.
+    keep: Option<Keep>,
+}
+
+/// The file of what the caps learned of each peer, when it was written
+/// last, whether something new waits for it, and the thread that writes it
+/// (an SD card can take a second).
+#[derive(Debug)]
+struct Keep {
+    path: PathBuf,
+    at: Option<Instant>,
+    due: bool,
+    writing: Option<JoinHandle<()>>,
+}
+
+/// What the file keeps of a peer: the window of its last transfer (bytes as
+/// set) for its number of legs, what they have on the way per byte set
+/// ([`SHARES`]), and when (s since 1970).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Kept {
+    window: f64,
+    legs: usize,
+    #[serde(default)]
+    shares: Option<[f64; 4]>,
+    t: f64,
+}
+
+/// The time of the wall clock (s since 1970).
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// What a split moved so far.
+#[derive(Debug, Default, Clone, Copy)]
+struct Moved {
+    /// Its backlog (ns, and the bytes its leg took meanwhile).
+    ns: u64,
+    bytes: u64,
+    /// All it moved to the peer and back.
+    out: u64,
+    back: u64,
+}
+
+impl Moved {
+    fn of(counts: &Counts) -> Self {
+        Self {
+            ns: counts.backlog_ns.load(Ordering::Relaxed),
+            bytes: counts.backlog_bytes.load(Ordering::Relaxed),
+            out: counts.out.load(Ordering::Relaxed),
+            back: counts.back.load(Ordering::Relaxed),
+        }
+    }
+
+    fn since(self, before: Self) -> Self {
+        Self {
+            ns: self.ns.saturating_sub(before.ns),
+            bytes: self.bytes.saturating_sub(before.bytes),
+            out: self.out.saturating_sub(before.out),
+            back: self.back.saturating_sub(before.back),
+        }
+    }
+}
+
+/// What the splits of a peer moved since the last look.
+#[derive(Debug, Default, Clone, Copy)]
+struct Load {
+    /// What their legs took while backlogged, over the longest backlog (ns).
+    bytes: u64,
+    ns: u64,
+    /// The busy legs ([`BUSY_MIN`] of a tick), and those their devices hold.
+    busy: usize,
+    held: usize,
+    /// All they moved to the peer and back.
+    out: u64,
+    back: u64,
+}
+
+impl Load {
+    /// The rate of the legs while they were the limit (bytes per second).
+    #[allow(clippy::cast_precision_loss)]
+    fn rate(&self) -> f64 {
+        if self.ns == 0 {
+            return 0.0;
+        }
+        self.bytes as f64 * 1e9 / self.ns as f64
+    }
+}
+
+/// A count as a number to reckon with.
+fn count(n: usize) -> f64 {
+    u32::try_from(n).map_or(f64::INFINITY, f64::from)
+}
+
+/// `d` in ns.
+fn ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The mean of `ticks`; none without any.
+fn mean_of(ticks: &[Tick]) -> Option<Tick> {
+    Some(Tick {
+        rate: mean(ticks.iter().map(|t| t.rate)).filter(|r| *r > 0.0)?,
+        rtt: mean(ticks.iter().map(|t| t.rtt)).filter(|r| *r > 0.0)?,
+        least: ticks.iter().map(|t| t.least).min_by(f64::total_cmp)?,
+        share: mean(ticks.iter().map(|t| t.share))?,
+    })
+}
+
+/// What the legs of a peer did in a tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Tick {
+    /// Bytes per second.
+    rate: f64,
+    /// The round trip (µs), and the least of its probes.
+    rtt: f64,
+    least: f64,
+    /// What was on the way per byte of the window.
+    share: f64,
+}
+
+/// What the legs of a peer do now.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// A first transfer: the window grows with every probe.
+    #[default]
+    Start,
+    /// The window follows the round trip.
+    Steady,
+    /// The tick after another window: what was on the way beyond it leaves,
+    /// or a larger one fills.
+    Settle,
+    /// A push: a larger window for a tick.
+    Push,
+    /// The legs drain.
+    Drain,
+}
+
+/// A push of the legs: the round trip aimed at (µs), and what they delivered
+/// before and with it.
+#[derive(Debug, Clone, Copy)]
+struct Push {
+    aim: f64,
+    before: Tick,
+    with: Option<Tick>,
+}
+
+/// An aim that a push raised (µs), until when it holds, and for how long
+/// the next one will.
+#[derive(Debug, Clone, Copy)]
+struct Raised {
+    aim: f64,
+    until: Instant,
+    hold: Duration,
+}
+
+/// What is known of one leg, and of several: one connection may reach less,
+/// and needs a longer queue.
+#[derive(Debug, Default, Clone, Copy)]
+struct Known {
+    /// The best mean rate of [`STEADY`] ticks lately ([`BEST_KEPT`]).
+    best: Option<f64>,
+    raised: Option<Raised>,
 }
 
 #[derive(Debug, Default)]
 struct Peer {
-    /// The rate samples of the last [`RATE_HOLD`] (when, bytes per second).
-    rates: VecDeque<(Instant, u64)>,
-    /// The highest B̂ of the last [`PRIOR_HOLD`], with when it held last.
-    prior: Option<(Instant, u64)>,
     floor: Floor,
+    idle: Idle,
+    phase: Phase,
+    /// The window (bytes as set, all legs together), for `legs` busy ones;
+    /// none before the first transfer.
+    window: Option<f64>,
+    legs: usize,
+    /// What the legs have on the way per byte set, by their number
+    /// ([`SHARES`]).
+    shares: Option<[f64; 4]>,
+    /// The window of the last transfer and its legs, where it was
+    /// forgotten ([`SEED_HOLD`]), and until when it holds.
+    seed: Option<(f64, usize, Instant)>,
+    /// What legs kept per byte where a push found no lane stuck, by their
+    /// number ([`Peer::stuck_share`]).
+    normal: [Option<f64>; 4],
+    /// The window of the transfers before that this start began from, and
+    /// its legs: it grows no further.
+    seeded: Option<(f64, usize)>,
     /// Its busy legs at the last tick.
     busy: usize,
-    /// Its legs drain this tick.
-    draining: bool,
-    /// Its legs are capped this tick.
-    capped: bool,
-    /// The steps of its gain ([`GAIN_STEP`]).
-    steps: u8,
-    /// The queue its legs kept at the last tick (µs).
-    queue: Option<u32>,
     /// The counts of its splits that began since the last tick.
     fresh: Vec<Arc<Counts>>,
+    /// The round trips of the probes since the last tick (µs), and when one
+    /// was answered last.
+    rtts: Vec<f64>,
+    answered: Option<Instant>,
+    /// Its last steady ticks, [`STEADY`] at most.
+    ticks: VecDeque<Tick>,
+    /// The push whose outcome is not known yet.
+    push: Option<Push>,
+    /// Of one leg, and of more.
+    known: [Known; 2],
+    /// The last probes while the legs were busy ([`RECENT`]), the oldest
+    /// first; that the start of a first transfer is over, and its window
+    /// was not corrected yet.
+    recent: VecDeque<f64>,
+    first: bool,
+    /// When the start's first probe came while the legs were busy
+    /// ([`START_BLIND`]) and the window then; the most they had on the way
+    /// per byte of window in that time and after it, by a probe below the
+    /// aim.
+    blind: Option<(Instant, f64)>,
+    most: [f64; 2],
+    /// The probes of that first time ([`RECENT_GROW`]).
+    early: VecDeque<f64>,
+    /// The ticks of that start in which the window was the limit.
+    started: usize,
+    /// The ticks until the next push, the interval of the pushes, and those
+    /// in a row that found the path the limit.
+    next_push: u32,
+    interval: u32,
+    full: u8,
+    /// Its last busy tick.
+    used: Option<Instant>,
     /// When the log said its caps last.
     told: Option<Instant>,
-    /// Its legs have the cap of a probe this tick ([`PROBE_GAIN`]).
-    probing: bool,
-    /// This tick follows a probe or the first cap (the legs give back what
-    /// was on the way beyond it): its rate is no rate under the cap.
-    settling: bool,
-    /// What its legs delivered in the ticks under the cap since the last
-    /// probe (bytes per second).
-    under: Vec<u64>,
-    /// The ticks under the cap until the next probe, and the interval of
-    /// the probes now (0: none yet).
-    next_probe: u32,
-    interval: u32,
-    /// The least steps of the gain while the path keeps its rate: those of
-    /// the last probe that found the cap the limit.
-    safe: u8,
-    /// Since when its legs send uncapped ([`STEP_ASIDE`]).
-    aside: Option<Instant>,
-    /// The ticks in a row (capped and busy) whose queue was below q.
-    low: u8,
+}
+
+/// The round trips of the daemon's probes of a peer while the relay moved
+/// nothing to it: what a packet takes on the path without its load.
+#[derive(Debug, Default)]
+struct Idle {
+    /// The last of them (µs), the oldest first.
+    rtts: VecDeque<u32>,
+    /// Those while no leg to the peer was busy, but its splits moved more
+    /// than next to nothing (a stream beside, the peer's transfer): they
+    /// tell the path where too few of the others do. (After a start beside
+    /// a stream that never stops there are none of the others until a
+    /// transfer told what the line carries.)
+    guess: VecDeque<u32>,
+    /// When the last probe seen was answered.
+    at: Option<Instant>,
+    /// Since when the splits of the peer move next to nothing, and since
+    /// when none of its legs is busy.
+    since: Option<Instant>,
+    calm: Option<Instant>,
+    /// The most they moved in a tick lately, to the peer and back
+    /// ([`PEAK_KEPT`]).
+    peak: [f64; 2],
+}
+
+impl Idle {
+    /// A tick in which the peer's subflows carried `bytes` on the line to
+    /// it and back (and one of its legs was `busy`: none is idle then).
+    /// (What came back is measured by the most of either way: the peer may
+    /// never have sent a transfer, and what its legs keep on the way is
+    /// bounded by its own cap. At worst the round trip without load reads
+    /// longer, and the legs keep more queue. What the line carried, not what
+    /// went into the legs' buffers: legs without a cap took 30 MB in the
+    /// first second of an upload over a line of 60 Mbit/s, a quarter of that
+    /// was more than a whole transfer with the cap moved, and the probes
+    /// beside it counted as ones without load.)
+    #[allow(clippy::cast_precision_loss)]
+    fn moved(&mut self, now: Instant, bytes: [u64; 2], busy: bool) {
+        let [out, back] = bytes.map(|b| b as f64);
+        let [to, from] = self.peak;
+        let little = |bytes: f64, peak: f64| bytes <= (peak * IDLE_PART).max(IDLE_BYTES as f64);
+        self.peak = [(to * PEAK_KEPT).max(out), (from * PEAK_KEPT).max(back)];
+        if busy {
+            self.busy();
+            return;
+        }
+        self.calm.get_or_insert(now);
+        if little(out, to) && little(back, to.max(from)) {
+            self.since.get_or_insert(now);
+        } else {
+            self.since = None;
+        }
+    }
+
+    /// A leg is busy: no path without load from here on.
+    fn busy(&mut self) {
+        self.calm = None;
+        self.since = None;
+    }
+
+    /// The last probe answered (when, its round trip): it counts once, where
+    /// the path was without load before it (or no leg was busy).
+    fn probed(&mut self, at: Instant, rtt: Duration) {
+        if self.at.is_some_and(|last| at <= last) {
+            return;
+        }
+        self.at = Some(at);
+        let sent = at.checked_sub(rtt).unwrap_or(at);
+        let after = |since: Option<Instant>| since.is_some_and(|s| sent >= s + IDLE_AFTER);
+        let rtts = if after(self.since) {
+            &mut self.rtts
+        } else if after(self.calm) {
+            &mut self.guess
+        } else {
+            return;
+        };
+        if rtts.len() >= IDLE_KEPT {
+            rtts.pop_front();
+        }
+        rtts.push_back(u32::try_from(rtt.as_micros()).unwrap_or(u32::MAX));
+    }
+
+    /// The round trip of the path without load (µs): the median of the
+    /// probes, and its wait: what is between a tenth of them and nine tenths.
+    /// At most [`WAIT_MAX`] or once more `least` over that (the lowest round
+    /// trip known; more is another's queue). Those while no leg was busy
+    /// where too few of them, none where too few of those.
+    fn rtt(&self, least: Option<f64>) -> Option<(f64, f64)> {
+        let rtts = [&self.rtts, &self.guess]
+            .into_iter()
+            .find(|r| r.len() >= IDLE_MIN)?;
+        let mut rtts: Vec<u32> = rtts.iter().copied().collect();
+        rtts.sort_unstable();
+        let at = |tenths: usize| f64::from(rtts[rtts.len() * tenths / 10]);
+        let least = least.map_or(at(0), |l| l.min(at(0)));
+        let most = least + least.max(WAIT_MAX);
+        Some((at(5).min(most), at(9).min(most) - at(1).min(most)))
+    }
 }
 
 /// The round trip floor of a peer's lanes: the lowest of the current half
@@ -307,9 +799,9 @@ impl Floor {
         }
     }
 
-    /// R: the highest floor of the lanes that count.
+    /// R: the lowest floor of the lanes that count.
     fn rtt(&self) -> Option<u32> {
-        self.counted().into_iter().filter_map(|l| self.of(l)).max()
+        self.counted().into_iter().filter_map(|l| self.of(l)).min()
     }
 
     /// Whether the legs should drain now: the end of the half is near and
@@ -328,148 +820,450 @@ impl Floor {
                 .is_none_or(|c| *c > floor.saturating_add(FLOOR_SEEN))
         })
     }
-
-    fn is_empty(&self) -> bool {
-        self.current.is_empty() && self.before.is_empty()
-    }
 }
 
 impl Peer {
-    /// B̂ (bytes per second): of the samples, else the prior.
-    fn rate(&self, now: Instant) -> Option<u64> {
-        self.sampled().or_else(|| {
-            self.prior
-                .filter(|(at, _)| now.saturating_duration_since(*at) < PRIOR_HOLD)
-                .map(|(_, r)| r)
+    /// What `legs` legs have on the way per byte of send buffer set.
+    fn share(&self, legs: usize) -> f64 {
+        self.shares
+            .map_or(usual(legs), |shares| shares[legs.clamp(1, 4) - 1])
+    }
+
+    /// The window for `legs` legs: the one it has, converted where it is
+    /// for another number.
+    fn window(&self, legs: usize) -> Option<f64> {
+        self.window
+            .map(|w| w * self.share(self.legs) / self.share(legs))
+    }
+
+    /// The window a first transfer of `legs` legs starts with: [`START`],
+    /// or [`SEED_PART`] of the last one where it is known
+    /// ([`SEED_HOLD`]).
+    fn first_window(&mut self, now: Instant, legs: usize) -> f64 {
+        self.seeded = self
+            .seed
+            .filter(|(.., until)| now < *until)
+            .map(|(w, n, _)| (w, n));
+        let seed = self.seeded.map_or(0.0, |(w, n)| {
+            w * self.share(n) / self.share(legs) * SEED_PART
+        });
+        f64::from(START).max(seed)
+    }
+
+    /// What the file keeps of it ([`Caps::keep_in`]): the window of its
+    /// last transfer, else the seed.
+    fn kept(&self, now: Instant) -> Option<Kept> {
+        let (window, legs, left) = match (self.window, self.seed) {
+            (Some(w), _) => (w, self.legs, SEED_HOLD),
+            (None, Some((w, n, until))) => (w, n, until.saturating_duration_since(now)),
+            (None, None) => return None,
+        };
+        Some(Kept {
+            window,
+            legs,
+            shares: self.shares,
+            t: unix_now() - (SEED_HOLD - left).as_secs_f64(),
         })
     }
 
-    /// B̂ of the samples alone.
-    fn sampled(&self) -> Option<u64> {
-        self.rates.iter().map(|(_, r)| *r).max()
+    /// The lowest round trip of the path known (µs).
+    fn least(&self) -> Option<f64> {
+        self.floor.rtt().map(f64::from)
     }
 
-    /// Its legs send uncapped now ([`STEP_ASIDE`]).
-    fn aside(&self, now: Instant) -> bool {
-        self.aside
-            .is_some_and(|at| now.saturating_duration_since(at) < STEP_ASIDE)
+    /// The round trip of the path without load and its wait (µs): those of
+    /// the probes ([`Idle::rtt`]), else the floor of the subflows.
+    fn unloaded(&self) -> Option<(f64, f64)> {
+        let least = self.least();
+        self.idle.rtt(least).or(least.map(|l| (l, 0.0)))
     }
 
-    /// What its legs delivered in a tick where they were backlogged
-    /// [`BUSY_MIN`] of it (bytes per second). Without the cap it is the
-    /// path's rate. Under the cap it only ever raises B̂, which holds
-    /// meanwhile: what the cap let through says nothing of what the path
-    /// gives. A probe's is judged.
-    fn sample(&mut self, now: Instant, rate: u64, peer: Ipv4Addr) {
-        if !self.capped {
-            self.rates.push_back((now, rate));
-        } else if self.probing {
-            self.judge(now, rate, peer);
-        } else {
-            let held = self.rate(now).map_or(rate, |b| b.max(rate));
-            self.rates.push_back((now, held));
-            if !self.draining && !self.settling && self.under.len() < 64 {
-                self.under.push(rate);
-            }
+    /// What is known of `legs` legs.
+    fn known(&self, legs: usize) -> &Known {
+        &self.known[usize::from(legs > 1)]
+    }
+
+    /// The round trip aimed at for `legs` legs (µs), with the queue allowance
+    /// `queue_ms`.
+    fn aim(&self, legs: usize, queue_ms: u32) -> Option<f64> {
+        let (unloaded, wait) = self.unloaded()?;
+        let least = self.least().unwrap_or(unloaded);
+        let queue = f64::from(queue_ms) * 1000.0;
+        let queue = (queue + wait).min(OVER_MAX).max(queue);
+        let swing = least * SWING[legs.clamp(1, 4) - 1];
+        // (On a long path its quarter at least.)
+        let swing = swing.min(OVER_MAX.max(least / 4.0));
+        let raised = self.known(legs).raised.map_or(0.0, |r| r.aim);
+        Some((unloaded + queue.max(swing)).max(raised))
+    }
+
+    /// The round trip of the last tick (µs): the probes', else (none was
+    /// answered for a while) that of the subflows that send.
+    fn seen(&mut self, now: Instant, smoothed: Option<f64>) -> Option<(f64, f64)> {
+        let rtts = std::mem::take(&mut self.rtts);
+        let least = rtts.iter().copied().min_by(f64::total_cmp);
+        if let Some(seen) = middle(rtts).zip(least) {
+            self.answered = Some(now);
+            return Some(seen);
         }
+        let since = *self.answered.get_or_insert(now);
+        if now.saturating_duration_since(since) < SILENT {
+            return None;
+        }
+        let seen = smoothed
+            .zip(self.least())
+            .map(|(over, least)| over + least)?;
+        Some((seen, seen))
     }
 
-    /// Whether the cap costs the legs' rate: the median of the ticks under
-    /// it since the last probe is [`PROBE_COST`] percent below B̂.
-    fn costs(&self, now: Instant) -> bool {
-        let mut under = self.under.clone();
-        under.sort_unstable();
-        let (Some(median), Some(rate)) = (under.get(under.len() / 2), self.rate(now)) else {
+    /// What the last steady ticks delivered (bytes per second), where there
+    /// are `n` at least.
+    fn rate(&self, n: usize) -> Option<f64> {
+        (self.ticks.len() >= n)
+            .then(|| mean(self.ticks.iter().map(|t| t.rate)))
+            .flatten()
+    }
+
+    /// The start of a first transfer is over.
+    fn begun(&mut self) {
+        self.seeded = None;
+        self.phase = Phase::Settle;
+        self.first = true;
+        self.started = 0;
+        self.blind = None;
+        self.most = [0.0; 2];
+        self.early.clear();
+    }
+
+    /// With `share` of the window on the way a lane is stuck ([`STUCK`]).
+    fn stuck(&self, share: f64) -> bool {
+        share < self.stuck_share()
+    }
+
+    /// The share below which a lane is stuck: [`STUCK`], or less where a
+    /// push found none with less ([`NORMAL_PART`] of that): four legs on a
+    /// real line kept 0.5 to 0.9 per byte at the rate of the line.
+    fn stuck_share(&self) -> f64 {
+        let n = self.legs.clamp(1, 4);
+        let normal = self.normal[n - 1].map_or(f64::INFINITY, |s| s * NORMAL_PART);
+        STUCK[n - 1].min(normal)
+    }
+
+    /// The legs deliver less than they did lately.
+    fn short(&self) -> bool {
+        let Some(best) = self.known(self.legs).best else {
             return false;
         };
-        median.saturating_mul(100) < rate.saturating_mul(100 - PROBE_COST)
+        self.rate(SURE).is_some_and(|rate| rate < best * SHORT)
+            || self.ticks.back().is_some_and(|t| t.rate < best * LOW)
     }
 
-    /// The rate of a probe's tick against those under the cap before it:
-    /// whether the cap held the legs' rate.
-    fn judge(&mut self, now: Instant, rate: u64, peer: Ipv4Addr) {
-        self.under.sort_unstable();
-        let Some(base) = self
-            .under
-            .get(self.under.len() / 2)
-            .copied()
-            .filter(|b| *b > 0)
-        else {
+    /// A busy tick: what its legs delivered and the round trip, `full`
+    /// where they were backlogged most of it.
+    fn steer(&mut self, now: Instant, tick: Tick, full: bool, queue_ms: u32, peer: Ipv4Addr) {
+        let Some(aim) = self.aim(self.legs, queue_ms) else {
             return;
         };
-        self.under.clear();
-        let rise = |to: u64| to.saturating_mul(100) >= base.saturating_mul(100 + PROBE_RISE);
-        if rise(rate) {
-            // (Where the probe raises B̂, the cap rises with it: the gain
-            // takes what is left, up to B̂ as it was, where the cap cost
-            // more than PROBE_COST of it.)
-            let held = self.rate(now).unwrap_or(rate);
-            let costs = base.saturating_mul(100) < held.saturating_mul(100 - PROBE_COST);
-            let up = if costs {
-                steps_for(base, rate.min(held))
-            } else {
-                0
-            };
-            if up > 0 && self.steps >= GAIN_STEPS {
-                info!(
-                    "Lane relay: the legs to {peer} send uncapped for {} min: at the highest gain their cap still held them at {:.1} Mbit/s where they delivered {:.1} with more",
-                    STEP_ASIDE.as_secs() / 60,
-                    base as f64 * 8e-6,
-                    rate as f64 * 8e-6
-                );
-                self.aside = Some(now);
-                self.steps = 0;
-                self.safe = 0;
-                self.interval = 0;
-                self.next_probe = 0;
-            } else {
-                if up > 0 {
-                    self.steps = self.steps.saturating_add(up).min(GAIN_STEPS);
-                    self.safe = self.steps;
+        let bucket = usize::from(self.legs > 1);
+        match self.phase {
+            // (Grown by the probes. A start that the LAN holds back goes on;
+            // one that gets no longer round trip ends too: no probe is
+            // answered, or a lane is stuck.)
+            Phase::Start => {
+                self.started += usize::from(full);
+                if self.started >= STEADY {
+                    self.begun();
                 }
-                self.interval = PROBE_FIRST;
-                self.next_probe = PROBE_FIRST;
             }
-            self.rates.push_back((now, held.max(rate)));
-            debug!(
-                "Lane relay: a probe of the legs to {peer} delivered {:.1} Mbit/s, {:.1} under their cap: the gain goes {up} steps up",
-                rate as f64 * 8e-6,
-                base as f64 * 8e-6
-            );
+            Phase::Settle | Phase::Drain => self.phase = Phase::Steady,
+            Phase::Push => {
+                self.phase = Phase::Settle;
+                // (What the legs took in it filled the larger window too,
+                // also where they keep little of it on the way.)
+                let share = self.share(self.legs).max(usual(self.legs));
+                let filled = self.window.unwrap_or(0.0) * (PUSH - 1.0) * share;
+                if let Some(push) = &mut self.push {
+                    push.with = Some(Tick {
+                        rate: (tick.rate - filled).max(0.0),
+                        ..tick
+                    });
+                }
+            }
+            Phase::Steady => {
+                if self.ticks.len() >= STEADY {
+                    self.ticks.pop_front();
+                }
+                self.ticks.push_back(tick);
+                self.follow(tick, aim, full);
+                if self.ticks.len() >= SURE
+                    && let Some(push) = self.push.take()
+                {
+                    self.judge(now, push, peer);
+                }
+                let rate = self.rate(STEADY);
+                let best = &mut self.known[bucket].best;
+                *best = Some((best.unwrap_or(0.0) * BEST_KEPT).max(rate.unwrap_or(0.0)));
+                self.next_push = self.next_push.saturating_sub(1);
+                let low = rate
+                    .zip(*best)
+                    .is_some_and(|(rate, best)| rate < best * LOW);
+                // (Where no probe told the wait of the path the aim may be
+                // short of it: a push tells whether the window is the limit.)
+                let unknown = self.idle.rtts.len() < IDLE_MIN;
+                if self.next_push == 0
+                    && full
+                    && self.ticks.len() >= STEADY
+                    && let Some(before) = mean_of(self.ticks.make_contiguous())
+                    && (low || unknown || self.stuck(before.share))
+                {
+                    self.push = Some(Push {
+                        aim,
+                        before,
+                        with: None,
+                    });
+                    self.ticks.clear();
+                    self.phase = Phase::Push;
+                }
+            }
+        }
+        // (Kept as long again as it held: one raised in that time holds
+        // twice as long.)
+        for known in &mut self.known {
+            known.raised = known.raised.filter(|r| now < r.until + r.hold);
+            if let Some(r) = &mut known.raised
+                && now >= r.until
+            {
+                r.aim *= RAISED_STEP;
+            }
+        }
+    }
+
+    /// The step of the window after a steady tick.
+    fn follow(&mut self, tick: Tick, aim: f64, full: bool) {
+        let Some(window) = self.window else {
+            return;
+        };
+        // (What legs keep at their best: a stuck lane keeps less, and
+        // would let a larger window still look unused.)
+        let best = self.known(self.legs).best.unwrap_or(0.0);
+        if full && tick.share > 0.0 && tick.rate >= best * SHORT {
+            let shares = self.shares.get_or_insert(SHARES);
+            let share = &mut shares[self.legs.clamp(1, 4) - 1];
+            // (What legs keep of a window larger than they use says nothing,
+            // and would allow a larger one still.)
+            let least = usual(self.legs) * SHARE_MIN;
+            *share = (*share + SHARE_LEARN * (tick.share - *share)).clamp(least, 2.0);
+        }
+        if self.first && self.ticks.len() >= SURE {
+            // (That of a first transfer may be far off: all of the step, by
+            // what its first ticks saw.)
+            self.first = false;
+            let rtt = mean(self.ticks.iter().map(|t| t.rtt)).unwrap_or(tick.rtt);
+            // (Down only: the probes grew it while there was room.)
+            self.window = Some(window * (aim / rtt).clamp(0.4, 1.0));
+            self.ticks.clear();
+            return;
+        }
+        let step = aim / tick.rtt;
+        let unloaded = self.unloaded().map_or(aim, |u| u.0);
+        // (Next to no queue: the legs are far from the window they need.)
+        let empty = tick.rtt < unloaded + (aim - unloaded) * EMPTY;
+        let near = (1.0 / NEAR..=NEAR).contains(&step);
+        let step = match (empty, near) {
+            (true, _) => step,
+            (false, true) => step.powf(GAIN.0),
+            (false, false) => step.powf(GAIN.1),
+        };
+        let step = step.clamp(STEP.0, STEP.1);
+        if step < 1.0 {
+            if self.ticks.len() >= SURE && !self.short() {
+                self.window = Some(window * step);
+            }
+        } else if full {
+            let needs = tick.rate * aim / 1e6 / self.share(self.legs);
+            self.window = Some((window * step).min((needs * ROOM).max(window)));
+        }
+    }
+
+    /// The outcome of a push, once the legs had their window again for a few
+    /// ticks.
+    fn judge(&mut self, now: Instant, push: Push, peer: Ipv4Addr) {
+        let (before, after) = (push.before, mean_of(self.ticks.make_contiguous()));
+        let Some((with, after)) = push.with.zip(after) else {
+            return;
+        };
+        let unloaded = self.unloaded().map_or(before.least, |u| u.0);
+        let stuck = self.stuck(before.share);
+        let known = self.idle.rtts.len() >= IDLE_MIN;
+        let over = if known { OVER_MAX } else { WAIT_MAX };
+        // (Legs that are short of their rate and have no stuck lane keep no
+        // queue: the path's round trip without load has grown to that of
+        // the fastest probe. With a stuck lane they may keep one: with that
+        // in it each raise would allow a longer one.)
+        let least = if stuck { unloaded } else { before.least };
+        let most = unloaded.max(least) + over;
+        let known = &mut self.known[usize::from(self.legs > 1)];
+        let best = known.best.unwrap_or(0.0);
+        let rise = with.rate / before.rate;
+        let longer = (with.rtt / before.rtt).max(1.0);
+        let lasts = after.rate >= before.rate * PUSH_LASTS;
+        let what = if lasts && after.rate >= best * SHORT {
+            self.full = 0;
+            self.interval = PUSH_FIRST;
+            "it lasts"
+        } else if rise >= PUSH_RISE
+            && (stuck || rise.ln() >= PUSH_SHARE * (rise.ln() + longer.ln()))
+        {
+            // (Where a lane is stuck the other lanes' queue grows whatever the
+            // push gives.)
+            self.full = 0;
+            let was = known.raised.map_or(before.rtt, |r| r.aim.max(before.rtt));
+            let aim = if stuck {
+                // (All the queue there may be: it keeps the other lanes busy,
+                // and several legs at some 100 Mbit/s their lanes free.)
+                self.interval = (self.interval * 2).clamp(PUSH_FIRST, PUSH_STUCK);
+                most
+            } else {
+                // (The window goes along with the aim, not past it: what the
+                // push found may not last at any window. Also where the aim is
+                // as high as it gets, the next push delivers more itself.)
+                self.interval = PUSH_FIRST;
+                let aim = (before.rtt * rise.min(PUSH_GAIN_MAX)).min(most);
+                self.window = self.window.map(|w| w * (aim / was).max(1.0));
+                aim
+            };
+            let hold = known
+                .raised
+                .map_or(RAISED_FOR.0, |r| (r.hold * 2).min(RAISED_FOR.1));
+            known.raised = Some(Raised {
+                aim: known.raised.map_or(aim, |r| r.aim.max(aim)),
+                until: now + hold,
+                hold,
+            });
+            if stuck {
+                "a lane is stuck still"
+            } else {
+                "their window is the limit"
+            }
         } else {
-            // (The path's rate now, also where it fell.)
-            let was = self.rate(now).unwrap_or(0);
-            let now_rate = rate.max(base);
-            self.rates.clear();
-            self.rates.push_back((now, now_rate));
-            let fell = now_rate.saturating_mul(100 + PROBE_RISE) < was.saturating_mul(100);
-            if fell {
-                self.safe = 0;
+            self.full += 1;
+            if self.full >= 2 || (longer >= PUSH_LONGER && rise < PUSH_SAME) {
+                self.full = 0;
+                known.best = Some(after.rate.max(before.rate));
             }
-            self.interval = self
-                .interval
-                .saturating_mul(2)
-                .clamp(PROBE_FIRST, PROBE_MAX);
-            self.next_probe = self.interval;
+            if stuck {
+                // (No lane is: the window is more than the legs use at their
+                // best. Down to one that does not look like that.)
+                // (What they keep per byte is the path's own, not a lane's
+                // that is stuck: four legs on a real line kept 0.6, and down
+                // to a window for 1.0 took a third of their rate.)
+                let n = self.legs.clamp(1, 4);
+                self.normal[n - 1] = Some(before.share);
+                let share = before.share.max(usual(n) * SHARE_MIN);
+                let uses = best.max(after.rate) * push.aim / 1e6 / share;
+                self.window = self.window.map(|w| w.min(uses.max(w / PUSH)));
+            }
+            self.interval = (self.interval * 2).clamp(PUSH_FIRST, PUSH_MAX);
+            "the path is the limit"
+        };
+        self.next_push = self.interval;
+        debug!(
+            "Lane relay: a push of the legs to {peer}: {:.1} Mbit/s at {:.0} ms before, {:.1} at {:.0} ms with it, {:.1} at {:.0} ms after it: {what}",
+            before.rate * 8e-6,
+            before.rtt / 1000.0,
+            with.rate * 8e-6,
+            with.rtt / 1000.0,
+            after.rate * 8e-6,
+            after.rtt / 1000.0,
+        );
+    }
+
+    /// What the legs may have now: the window as the phase wants it, for
+    /// `legs` legs (bytes as set).
+    fn allowed(&self, legs: usize, queue_ms: u32) -> Option<f64> {
+        let window = self.window(legs)?;
+        let aim = self.aim(legs, queue_ms)?;
+        Some(match self.phase {
+            Phase::Push => window * PUSH,
+            // (3/4 of what the path holds without a queue.)
+            Phase::Drain => window * 0.75 * self.least().map_or(1.0, |l| l / aim),
+            _ => window,
+        })
+    }
+
+    /// Nothing of the last transfer holds any more (the floor and the probes
+    /// go on).
+    fn forget(&mut self) {
+        if let Some(w) = self.window {
+            self.seed = Some((w, self.legs, Instant::now() + SEED_HOLD));
+        }
+        self.window = None;
+        self.phase = Phase::Start;
+        self.known = [Known::default(); 2];
+        self.next_push = 0;
+        self.interval = 0;
+        self.full = 0;
+        self.used = None;
+    }
+
+    /// The log's line of a busy tick (at trace), and of the caps now and
+    /// then (at debug).
+    fn tell(
+        &mut self,
+        now: Instant,
+        load: &Load,
+        seen: Option<f64>,
+        queue_ms: u32,
+        peer: Ipv4Addr,
+    ) {
+        if self.busy == 0 {
+            return;
+        }
+        let ms = |us: Option<f64>| us.unwrap_or(0.0) / 1000.0;
+        let best = self.known(self.legs).best.unwrap_or(0.0) * 8e-6;
+        trace!(
+            "Lane relay: tick {peer}: {:.1} Mbit/s, {} busy, backlog {} ms, round trip {:.1} ms, floor {:.1}, aim {:.1}, window {:.0}, best {best:.1}, {:?}, next push {}, share {:.2}",
+            load.rate() * 8e-6,
+            load.busy,
+            load.ns / 1_000_000,
+            ms(seen),
+            ms(self.least()),
+            ms(self.aim(self.legs, queue_ms)),
+            self.window.unwrap_or(0.0),
+            self.phase,
+            self.next_push,
+            self.share(self.legs),
+        );
+        if self
+            .told
+            .is_none_or(|t| now.saturating_duration_since(t) >= TELL_EVERY)
+        {
+            self.told = Some(now);
             debug!(
-                "Lane relay: a probe of the legs to {peer} delivered {:.1} Mbit/s, {:.1} under their cap: the path is the limit{}",
-                rate as f64 * 8e-6,
-                base as f64 * 8e-6,
-                if fell { ", slower than it was" } else { "" }
+                "Lane relay: the legs to {peer}: {:.1} Mbit/s (best {best:.1}), round trip {:.1} ms, aimed at {:.1} (floor {:.1}, without load {:.1} + {:.1} by {} probes, {} more while no leg was busy), {} busy ({} more wait for their devices), send buffers {:.0} bytes together",
+                self.rate(1).unwrap_or_else(|| load.rate()) * 8e-6,
+                ms(seen),
+                ms(self.aim(self.legs, queue_ms)),
+                ms(self.least()),
+                ms(self.unloaded().map(|u| u.0)),
+                ms(self.unloaded().map(|u| u.1)),
+                self.idle.rtts.len(),
+                self.idle.guess.len(),
+                self.busy,
+                load.held,
+                self.window.unwrap_or(0.0),
             );
         }
     }
 
-    /// The prior after a tick whose samples give `rate`.
-    fn keep(&mut self, now: Instant, rate: u64) {
-        let held = self
-            .prior
-            .filter(|(at, _)| now.saturating_duration_since(*at) < PRIOR_HOLD);
-        self.prior = Some(match held {
-            Some((at, p)) if rate.saturating_mul(100) < p.saturating_mul(PRIOR_KEEP) => (at, p),
-            Some((_, p)) => (now, p.max(rate)),
-            None => (now, rate),
-        });
+    /// Each of `legs` legs' share of what they may have (as set), at most
+    /// `max`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn cap(&self, legs: usize, queue_ms: u32, max: u32) -> Option<u32> {
+        let legs = legs.max(1);
+        let each = self.allowed(legs, queue_ms)? / count(legs);
+        // (A float past a u32 saturates.)
+        Some((each as u32).clamp(relay::LEG_CAP_MIN.min(max), max))
     }
 }
 
@@ -483,7 +1277,89 @@ impl Caps {
             max,
             peers: BTreeMap::new(),
             seen: HashMap::new(),
+            sampled: HashMap::new(),
+            held: HashMap::new(),
+            wire: None,
+            keep: None,
         }
+    }
+
+    /// Keeps what the caps learned of each peer in `path` over a restart
+    /// (the window of its last transfer as the seed of the next start, what
+    /// its legs have on the way per byte), and takes what it kept.
+    pub fn keep_in(&mut self, path: PathBuf) {
+        let kept: BTreeMap<Ipv4Addr, Kept> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let (now, wall) = (Instant::now(), unix_now());
+        for (peer, k) in kept {
+            let age = wall - k.t;
+            let fine = |v: f64| v.is_finite() && v > 0.0;
+            if !(0.0..SEED_HOLD.as_secs_f64()).contains(&age) || !fine(k.window) {
+                continue;
+            }
+            let p = self.peers.entry(peer).or_default();
+            let legs = k.legs.clamp(1, 4);
+            p.seed = Some((
+                k.window,
+                legs,
+                now + SEED_HOLD - Duration::from_secs_f64(age),
+            ));
+            p.shares = k.shares.filter(|shares| {
+                shares
+                    .iter()
+                    .enumerate()
+                    .all(|(i, s)| (usual(i + 1) * SHARE_MIN..=2.0).contains(s))
+            });
+        }
+        self.keep = Some(Keep {
+            path,
+            at: None,
+            due: false,
+            writing: None,
+        });
+    }
+
+    /// Writes what the caps keep, where something new waits for it and the
+    /// last write is [`KEEP_EVERY`] ago (on a thread of its own).
+    fn write_kept(&mut self, now: Instant) {
+        let Some(keep) = &mut self.keep else {
+            return;
+        };
+        if !keep.due
+            || keep
+                .at
+                .is_some_and(|at| now.saturating_duration_since(at) < KEEP_EVERY)
+            || keep.writing.as_ref().is_some_and(|w| !w.is_finished())
+        {
+            return;
+        }
+        let kept: BTreeMap<String, Kept> = self
+            .peers
+            .iter()
+            .filter_map(|(peer, p)| Some((peer.to_string(), p.kept(now)?)))
+            .collect();
+        let Ok(text) = serde_json::to_string_pretty(&kept) else {
+            return;
+        };
+        keep.due = false;
+        keep.at = Some(now);
+        let path = keep.path.clone();
+        keep.writing = Some(std::thread::spawn(move || {
+            if let Err(e) = crate::files::write_atomic(&path, &text) {
+                warn!(
+                    "Lane relay: cannot keep what the caps learned in {}: {e:#}",
+                    path.display()
+                );
+            }
+        }));
+    }
+
+    /// What the subflows of each peer carried on the line since the last
+    /// tick ([`super::subflows::Carried`]), for the next tick.
+    pub fn carried(&mut self, wire: Option<BTreeMap<Ipv4Addr, [u64; 2]>>) {
+        self.wire = wire;
     }
 
     /// The peers' own queue allowances (ms; 0: no cap), from their
@@ -522,6 +1398,258 @@ impl Caps {
         )
     }
 
+    /// The last probe of each peer that was answered (when, its round
+    /// trip).
+    pub fn probed(&mut self, probes: &BTreeMap<Ipv4Addr, (Instant, Duration)>) {
+        for (peer, (at, rtt)) in probes {
+            if let Some(p) = self.peers.get_mut(peer) {
+                p.idle.probed(*at, *rtt);
+            }
+        }
+    }
+
+    /// What each of `legs` moved since `before`, which becomes now.
+    fn moved<'a>(
+        before: &mut HashMap<u64, Moved>,
+        legs: impl Iterator<Item = &'a Leg>,
+    ) -> Vec<(u64, Ipv4Addr, Moved)> {
+        legs.map(|(id, peer, counts)| {
+            let moved = Moved::of(counts);
+            let before = before.insert(*id, moved).unwrap_or_default();
+            (*id, *peer, moved.since(before))
+        })
+        .collect()
+    }
+
+    /// Counts the ticks in which the devices `held` the legs, by what they
+    /// moved in this one.
+    fn hold(held: &mut HashMap<u64, u8>, moved: &[(u64, Ipv4Addr, Moved)]) {
+        let mut most: BTreeMap<Ipv4Addr, u64> = BTreeMap::new();
+        for (_, peer, d) in moved {
+            let most = most.entry(*peer).or_default();
+            *most = d.bytes.max(*most);
+        }
+        for (id, peer, d) in moved {
+            let most = most.get(peer).copied().unwrap_or_default();
+            let little = d.bytes == 0 || d.bytes.saturating_mul(HELD_PART) < most;
+            let ticks = held.entry(*id).or_default();
+            *ticks = if little && d.ns >= ns(BUSY_MIN) {
+                ticks.saturating_add(1)
+            } else {
+                0
+            };
+        }
+    }
+
+    /// Whether the device of a leg holds it ([`HELD_TICKS`]).
+    fn is_held(held: &HashMap<u64, u8>, id: u64) -> bool {
+        held.get(&id).is_some_and(|ticks| *ticks >= HELD_TICKS)
+    }
+
+    /// What the legs of each peer `moved` together, but those their devices
+    /// hold; a leg is busy from a backlog of `busy_ns` on.
+    fn load(
+        held: &HashMap<u64, u8>,
+        moved: &[(u64, Ipv4Addr, Moved)],
+        busy_ns: u64,
+    ) -> BTreeMap<Ipv4Addr, Load> {
+        let mut per: BTreeMap<Ipv4Addr, Load> = BTreeMap::new();
+        for (id, peer, d) in moved {
+            let l = per.entry(*peer).or_default();
+            l.out += d.out;
+            l.back += d.back;
+            if Self::is_held(held, *id) {
+                l.held += 1;
+                continue;
+            }
+            l.bytes += d.bytes;
+            l.ns = l.ns.max(d.ns);
+            l.busy += usize::from(d.ns >= busy_ns);
+        }
+        per
+    }
+
+    /// The peers to which the round trip is wanted now ([`Self::answered`],
+    /// every 200 ms): whose legs were busy at the last tick or began since,
+    /// or of whose path without load too little is known yet.
+    pub fn wanted(&self) -> impl Iterator<Item = Ipv4Addr> {
+        self.peers
+            .iter()
+            .filter(|(peer, _)| self.queue(**peer).0 > 0)
+            .filter(|(_, p)| {
+                // (Of a peer that answered one at all.)
+                let (idle, rtts) = (&p.idle, p.idle.rtts.len());
+                let answers = idle.at.is_some();
+                let unknown = answers && idle.since.is_some() && rtts < IDLE_WANTED;
+                let guess = answers && idle.calm.is_some() && rtts < IDLE_MIN;
+                let guess = guess && idle.guess.len() < IDLE_WANTED;
+                p.busy > 0 || !p.fresh.is_empty() || unknown || guess
+            })
+            .map(|(peer, _)| *peer)
+    }
+
+    /// A probe of `peer` was answered now ([`Self::wanted`]): its round trip.
+    /// `legs` are the splits that run. (Grows a window that the legs fill
+    /// while the path keeps little queue ([`RAMP`]), and ends the start of a
+    /// first transfer.)
+    pub fn answered(&mut self, now: Instant, peer: Ipv4Addr, rtt: Duration, legs: &[Leg]) {
+        let queue_ms = self.queue(peer).0;
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        let last = p.idle.at;
+        let own = legs.iter().filter(|(_, to, _)| *to == peer);
+        let moved = Self::moved(&mut self.sampled, own);
+        let per = Self::load(&self.held, &moved, 1);
+        // (Legs with a backlog since the probe before end the path without
+        // load there, as a busy tick does: the probes of a transfer's first
+        // second, before its tick, took its queue, and counted.)
+        if per.get(&peer).is_some_and(|l| l.ns >= ns(BUSY_MIN) / 5) {
+            p.idle.busy();
+        }
+        p.idle.probed(now, rtt);
+        if queue_ms == 0 {
+            return;
+        }
+        let rtt = rtt.as_secs_f64() * 1e6;
+        p.rtts.push(rtt);
+        let n = p.busy.max(p.fresh.len()).max(1);
+        let (Some(aim), Some(load)) = (p.aim(n, queue_ms), per.get(&peer)) else {
+            return;
+        };
+        if load.ns == 0 || matches!(p.phase, Phase::Push | Phase::Drain) {
+            return;
+        }
+        let start = p.phase == Phase::Start;
+        if start {
+            p.window = p.window(n);
+            p.legs = n;
+        }
+        let Some(w) = p.window else {
+            return;
+        };
+        // (What the window lets the legs have on the way, and what they
+        // have: while their own congestion control still ramps up, or a lane
+        // is stuck, a larger window is of no use to them. In a start, where
+        // what they keep on the way per byte of buffer is not known yet,
+        // legs that had a backlog most of the time since the probe before
+        // fill it while they have about the most per byte of it that they
+        // had in the start: four of them kept 0.5 to 0.9 where 1.7 was
+        // assumed, never seemed to fill it, and the window of a first
+        // download stayed at its start for 5 s.)
+        let room = w * p.share(p.legs);
+        let on_way = load.rate() * rtt / 1e6;
+        let (since, first) = *p.blind.get_or_insert((now, w));
+        let blind = start && now.saturating_duration_since(since) < START_BLIND;
+        let backlogged = last.is_some_and(|at| {
+            load.ns as f64 >= BACKLOGGED * now.saturating_duration_since(at).as_nanos() as f64
+        });
+        let fills = if start {
+            // (What the legs had on the way before their caps held says
+            // nothing of what they have per byte: one probe in that time
+            // had 3 per byte where 0.7 was, and then none filled it.)
+            let per = on_way / w;
+            let most = &mut p.most[usize::from(!blind)];
+            if rtt < aim && per <= usual(p.legs) * ROOM {
+                *most = most.max(per);
+            }
+            backlogged && per * ROOM >= *most && (!blind || w < first * BLIND_GROWTH)
+        } else {
+            on_way * ROOM >= room
+        };
+        let kept = if blind { &mut p.early } else { &mut p.recent };
+        if kept.len() >= RECENT {
+            kept.pop_front();
+        }
+        kept.push_back(rtt);
+        let all = median(p.recent.iter().copied());
+        if start && !blind && p.recent.len() >= RECENT && all >= aim {
+            // (What the start grew while the round trip told it a second
+            // late, down at once.)
+            p.window = Some(w * (aim / all).clamp(0.7, 1.0));
+            trace!(
+                "Lane relay: the legs to {peer} begun at {:.0} bytes, round trip {:.1} ms (aimed at {:.1})",
+                p.window.unwrap_or_default(),
+                all / 1e3,
+                aim / 1e3
+            );
+            p.begun();
+            self.put(legs, None);
+            return;
+        }
+        let kept = if blind { &p.early } else { &p.recent };
+        let last = kept.iter().rev().take(RECENT_GROW).copied();
+        let unloaded = p.unloaded().map_or(aim, |u| u.0);
+        let below = if start {
+            aim
+        } else {
+            unloaded + (aim - unloaded) * EMPTY
+        };
+        let seen = median(last);
+        // (In a start the median of the last probes decides, not each: a
+        // line whose wait is longer under any load, by up to 40 ms in a
+        // probe, kept a window there at a fifth of what the line needed for
+        // 3 s. It grows up to what the rate of the legs needs at the aim,
+        // with their most on the way per byte, and half again.)
+        let most = p.most[usize::from(!blind)];
+        if fills && seen < below && (start || rtt < below) {
+            let step = if start {
+                let needs = load.rate() * aim / 1e6 / most;
+                (needs * START_ROOM / w).clamp(1.0, START_MAX)
+            } else {
+                (aim / seen).powf(RAMP).clamp(1.0, RAMP_MAX)
+            };
+            // (A start from the window of the transfers before ends at it: a
+            // quarter more kept 85 to 95 ms for three seconds where 72 was
+            // aimed at. Past it the round trip says.)
+            let top = if start {
+                p.seeded
+                    .map_or(f64::INFINITY, |(s, n)| s * p.share(n) / p.share(p.legs))
+            } else {
+                f64::INFINITY
+            };
+            let w = (w * step).min(top.max(w));
+            p.window = Some(w);
+            trace!(
+                "Lane relay: the legs to {peer} grow to {:.0} bytes (round trip {:.1} ms, {:.1} of the last, aimed at {:.1}, {:.1} Mbit/s)",
+                w,
+                rtt / 1e3,
+                seen / 1e3,
+                aim / 1e3,
+                load.rate() * 8.0 / 1e6
+            );
+            self.put(legs, None);
+        } else {
+            trace!(
+                "Lane relay: the legs to {peer} keep {w:.0} bytes (round trip {:.1} ms, {:.1} of the last, below {:.1}, filled {:.2})",
+                rtt / 1e3,
+                seen / 1e3,
+                below / 1e3,
+                on_way / room
+            );
+        }
+    }
+
+    /// The caps of `legs` into their counts (`busy`: those that are, at a
+    /// tick).
+    fn put(&self, legs: &[Leg], busy: Option<&BTreeSet<u64>>) {
+        for (id, peer, counts) in legs {
+            let busy = busy.is_none_or(|b| b.contains(id));
+            let queue_ms = self.queue(*peer).0;
+            let cap = self
+                .peers
+                .get(peer)
+                .filter(|_| queue_ms > 0)
+                .and_then(|p| {
+                    let n = p.busy.max(p.fresh.len());
+                    let n = if busy { n.max(1) } else { n + 1 };
+                    p.cap(n, queue_ms, self.max)
+                })
+                .unwrap_or(0);
+            counts.cap.store(cap, Ordering::Relaxed);
+        }
+    }
+
     /// One tick: the round trip floors of the subflows now (per peer and
     /// lane, µs), the smoothed round trips of those that send, the splits
     /// that run; their caps into their counts.
@@ -533,233 +1661,176 @@ impl Caps {
         legs: &[Leg],
     ) {
         let (queues, default) = (&self.queues, self.queue_ms);
-        let capped = |peer: &Ipv4Addr| queue_of(queues, default, *peer) > 0;
         let mut samples: BTreeMap<Ipv4Addr, BTreeMap<u8, u32>> = BTreeMap::new();
-        for ((peer, lane), us) in floors.iter().filter(|((peer, _), _)| capped(peer)) {
+        for ((peer, lane), us) in floors {
             samples.entry(*peer).or_default().insert(*lane, *us);
         }
         for (peer, s) in &samples {
             self.peers.entry(*peer).or_default().floor.see(now, s);
         }
-        // The backlog of each split since the last tick (a new one: since
-        // its start), per capped peer: the bytes, the longest, the busy
-        // legs. (Seen of every split: one whose peer is capped later counts
-        // from then.)
-        let busy_ns = u64::try_from(BUSY_MIN.as_nanos()).unwrap_or(u64::MAX);
-        let mut seen = HashMap::with_capacity(legs.len());
-        let mut per: BTreeMap<Ipv4Addr, (u64, u64, usize)> = BTreeMap::new();
-        let mut busy = HashMap::with_capacity(legs.len());
-        for (id, peer, counts) in legs {
-            let ns = counts.backlog_ns.load(Ordering::Relaxed);
-            let bytes = counts.backlog_bytes.load(Ordering::Relaxed);
-            let (ns0, bytes0) = self.seen.get(id).copied().unwrap_or_default();
-            seen.insert(*id, (ns, bytes));
-            if !capped(peer) {
-                continue;
-            }
-            let dns = ns.saturating_sub(ns0);
-            let e = per.entry(*peer).or_default();
-            e.0 += bytes.saturating_sub(bytes0);
-            e.1 = e.1.max(dns);
-            e.2 += usize::from(dns >= busy_ns);
-            busy.insert(*id, dns >= busy_ns);
+        // (Of every split: one whose peer is capped later counts from
+        // then.)
+        let moved = Self::moved(&mut self.seen, legs.iter());
+        Self::hold(&mut self.held, &moved);
+        let run: BTreeSet<u64> = moved.iter().map(|(id, ..)| *id).collect();
+        self.seen.retain(|id, _| run.contains(id));
+        self.sampled.retain(|id, _| run.contains(id));
+        self.held.retain(|id, _| run.contains(id));
+        let per = Self::load(&self.held, &moved, ns(BUSY_MIN));
+        let busy: BTreeSet<u64> = moved
+            .iter()
+            .filter(|(id, _, d)| d.ns >= ns(BUSY_MIN) && !Self::is_held(&self.held, *id))
+            .map(|(id, ..)| *id)
+            .collect();
+        for peer in per.keys() {
+            self.peers.entry(*peer).or_default();
         }
-        self.seen = seen;
-        for (peer, (bytes, ns, n)) in &per {
-            let p = self.peers.entry(*peer).or_default();
-            if *ns >= busy_ns {
-                let rate = u128::from(*bytes) * 1_000_000_000 / u128::from(*ns);
-                p.sample(now, u64::try_from(rate).unwrap_or(u64::MAX), *peer);
-            }
-            p.busy = *n;
-        }
-        let max = self.max;
+        let max = f64::from(self.max);
+        let wire = self.wire.take();
+        let mut ended = false;
         self.peers.retain(|peer, p| {
             let queue_ms = queue_of(queues, default, *peer);
-            if queue_ms == 0 {
-                return false;
-            }
+            let load = per.get(peer).copied().unwrap_or_default();
             p.fresh.clear();
-            if !per.contains_key(peer) {
+            let carried = wire.as_ref().map_or([load.out, load.back], |w| {
+                w.get(peer).copied().unwrap_or_default()
+            });
+            p.idle.moved(now, carried, load.busy > 0);
+            if queue_ms == 0 {
+                // (Not capped: nothing of its transfers.)
+                if p.window.is_some() {
+                    p.forget();
+                }
                 p.busy = 0;
+                p.ticks.clear();
+                p.rtts.clear();
+                p.recent.clear();
+                p.blind = None;
+                p.most = [0.0; 2];
+                p.early.clear();
+                p.answered = None;
+                p.push = None;
+                return per.contains_key(peer) || samples.contains_key(peer);
             }
-            while p
-                .rates
-                .front()
-                .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= RATE_HOLD)
-            {
-                p.rates.pop_front();
+            if p.busy > 0 && load.busy == 0 && p.window.is_some() {
+                ended = true;
             }
-            if let Some(rate) = p.sampled() {
-                p.keep(now, rate);
-            }
-            let aside = p.aside(now);
-            if !aside {
-                p.aside = None;
-            }
-            // (A transfer without a B̂ of before is capped from its second
-            // busy tick on: its first is its start.)
-            let started = p.capped || p.rates.len() != 1;
-            let estimate = p
-                .rate(now)
-                .zip(p.floor.rtt())
-                .filter(|_| !aside && started);
-            // The gain, where the legs were capped (not drained, probed or
-            // settling) and busy.
-            p.queue = rtts.get(peer).and_then(|r| queue(&p.floor, r));
-            if let Some(((rate, rtt), queue)) = estimate.zip(p.queue)
-                && p.capped
-                && !p.draining
-                && !p.probing
-                && !p.settling
-                && p.busy > 0
-            {
-                let target = (queue_ms.saturating_mul(1000)).max(rtt / 4);
-                let room = relay::leg_cap(gained(rate, p.steps), rtt, queue_ms, 1, u32::MAX)
-                    < max.saturating_mul(u32::try_from(p.busy).unwrap_or(u32::MAX));
-                if queue < target && room {
-                    p.low += 1;
-                    if p.low >= QUEUE_LOW {
-                        p.low = 0;
-                        p.steps = (p.steps + 1).min(GAIN_STEPS);
+            p.busy = load.busy;
+            let seen = if p.busy > 0 {
+                let smoothed = rtts.get(peer).and_then(|r| over(&p.floor, r));
+                p.seen(now, smoothed)
+            } else {
+                p.rtts.clear();
+                p.answered = None;
+                None
+            };
+            if p.busy > 0 {
+                p.used = Some(now);
+                // (A peer without a round trip to aim at is not capped.)
+                if p.window.is_none() && p.aim(p.busy, queue_ms).is_some() {
+                    p.window = Some(p.first_window(now, p.busy));
+                    p.legs = p.busy;
+                    p.phase = Phase::Start;
+                    p.started = 0;
+                }
+                if p.legs != p.busy {
+                    p.window = p.window(p.busy);
+                    if (p.legs > 1) != (p.busy > 1) {
+                        p.ticks.clear();
                     }
-                } else {
-                    p.low = 0;
-                    if queue > target.saturating_mul(2) {
-                        p.steps = p.steps.saturating_sub(1).max(p.safe);
-                    }
+                    p.legs = p.busy;
+                }
+                let full = load.ns >= ns(FULL_MIN);
+                if let Some((rtt, least)) = seen {
+                    let rate = load.rate();
+                    let share = rate * rtt / 1e6 / p.window.unwrap_or(f64::INFINITY);
+                    let tick = Tick {
+                        rate,
+                        rtt,
+                        least,
+                        share,
+                    };
+                    p.steer(now, tick, full, queue_ms, *peer);
+                }
+                let most = max * count(p.legs);
+                let least = (f64::from(relay::LEG_CAP_MIN) * count(p.legs)).min(most);
+                p.window = p.window.map(|w| w.clamp(least, most));
+                if p.phase == Phase::Steady && p.floor.wants_drain(now) {
+                    p.floor.drained = true;
+                    p.phase = Phase::Drain;
+                    debug!(
+                        "Lane relay: the legs to {peer} drain for a tick (the floor of a lane's round trip was not seen again)"
+                    );
+                }
+            } else {
+                // (The next transfer settles first: its slow start says
+                // nothing of the window it has.)
+                p.ticks.clear();
+                p.recent.clear();
+                p.blind = None;
+                p.most = [0.0; 2];
+                p.early.clear();
+                p.push = None;
+                if p.phase != Phase::Start {
+                    p.phase = Phase::Settle;
+                }
+                if p.used
+                    .is_some_and(|at| now.saturating_duration_since(at) >= PRIOR_HOLD)
+                {
+                    p.forget();
                 }
             }
-            // The next tick: settling after a probe or the first cap; a
-            // drain; a probe after so many busy ticks under the cap.
-            let capped = estimate.is_some();
-            let busy = p.busy > 0;
-            p.settling = p.probing || (capped && !p.capped);
-            p.probing = false;
-            p.capped = capped;
-            if !busy {
-                p.under.clear();
-            }
-            p.draining = busy && capped && p.floor.wants_drain(now);
-            if capped && busy && !p.draining && !p.settling {
-                if p.interval == 0 {
-                    p.interval = PROBE_FIRST;
-                    p.next_probe = PROBE_FIRST;
-                }
-                if p.next_probe > 0 {
-                    p.next_probe -= 1;
-                } else if p.costs(now) {
-                    p.probing = true;
-                } else {
-                    p.under.clear();
-                    p.interval = p.interval.saturating_mul(2).clamp(PROBE_FIRST, PROBE_MAX);
-                    p.next_probe = p.interval;
-                }
-            }
-            if p.draining {
-                p.floor.drained = true;
-                debug!(
-                    "Lane relay: the legs to {peer} drain for a tick (the floor of a lane's round trip was not seen again)"
-                );
-            }
-            if let Some((rate, rtt)) = estimate.filter(|_| p.busy > 0)
-                && p.told.is_none_or(|t| now.saturating_duration_since(t) >= TELL_EVERY)
-            {
-                p.told = Some(now);
-                debug!(
-                    "Lane relay: the legs to {peer}: {:.1} Mbit/s, round trip floor {:.1} ms, queue {}, gain {:.2} (at least {:.2}), probes every {} ticks, {} busy, send buffers {} bytes together",
-                    rate as f64 * 8e-6,
-                    f64::from(rtt) / 1000.0,
-                    p.queue
-                        .map_or("unknown".to_string(), |q| format!("{:.1} ms", f64::from(q) / 1000.0)),
-                    gained(1_000_000, p.steps) as f64 / 1e6,
-                    gained(1_000_000, p.safe) as f64 / 1e6,
-                    p.interval,
-                    p.busy,
-                    relay::leg_cap(gained(rate, p.steps), rtt, queue_ms, 1, u32::MAX)
-                );
-            }
+            p.tell(now, &load, seen.map(|s| s.0), queue_ms, *peer);
             per.contains_key(peer)
-                || aside
-                || !p.rates.is_empty()
-                || (!p.floor.is_empty() && samples.contains_key(peer))
-                || p.prior
-                    .is_some_and(|(at, _)| now.saturating_duration_since(at) < PRIOR_HOLD)
+                || p.window.is_some()
+                || p.seed.is_some()
+                || samples.contains_key(peer)
         });
-        for (id, peer, counts) in legs {
-            let cap = self.cap(*peer, busy.get(id).copied().unwrap_or(false), now);
-            counts.cap.store(cap, Ordering::Relaxed);
+        if let Some(keep) = &mut self.keep {
+            keep.due |= ended;
         }
-    }
-
-    /// The cap of a leg to `peer` (as set; 0: none), `busy` or not.
-    fn cap(&self, peer: Ipv4Addr, busy: bool, now: Instant) -> u32 {
-        let queue_ms = self.queue(peer).0;
-        let Some(p) = self
-            .peers
-            .get(&peer)
-            .filter(|p| queue_ms > 0 && p.capped && !p.aside(now))
-        else {
-            return 0;
-        };
-        let Some((rate, rtt)) = p.rate(now).zip(p.floor.rtt()) else {
-            return 0;
-        };
-        let legs = p.busy + usize::from(!busy);
-        let rate = gained(rate, p.steps);
-        if p.draining {
-            relay::leg_cap(rate, rtt / 2, 0, legs, self.max)
-        } else if p.probing {
-            let (up, down) = PROBE_GAIN;
-            let rate = rate.saturating_mul(up) / down;
-            relay::leg_cap(rate, rtt, queue_ms, legs, self.max)
-        } else {
-            relay::leg_cap(rate, rtt, queue_ms, legs, self.max)
-        }
+        self.write_kept(now);
+        self.put(legs, Some(&busy));
     }
 
     /// A new split to `peer` (its `counts`): its cap, and that of the
     /// others that began since the last tick, as shares of one more each.
-    pub fn start(&mut self, peer: Ipv4Addr, counts: &Arc<Counts>, now: Instant) {
+    pub fn start(&mut self, peer: Ipv4Addr, counts: &Arc<Counts>) {
         let (queue_ms, max) = (self.queue(peer).0, self.max);
         let Some(p) = self
             .peers
             .get_mut(&peer)
-            .filter(|p| queue_ms > 0 && p.capped && !p.aside(now))
+            .filter(|p| queue_ms > 0 && p.aim(1, queue_ms).is_some())
         else {
             counts.cap.store(0, Ordering::Relaxed);
             return;
         };
-        let Some((rate, rtt)) = p.rate(now).zip(p.floor.rtt()) else {
-            counts.cap.store(0, Ordering::Relaxed);
-            return;
-        };
+        if p.window.is_none() {
+            p.window = Some(p.first_window(Instant::now(), 1));
+            p.legs = 1;
+            p.phase = Phase::Start;
+            p.started = 0;
+        }
         p.fresh.push(counts.clone());
-        let legs = p.busy + p.fresh.len();
-        let cap = relay::leg_cap(gained(rate, p.steps), rtt, queue_ms, legs, max);
+        let cap = p
+            .cap(p.busy + p.fresh.len(), queue_ms, max)
+            .unwrap_or_default();
         for c in &p.fresh {
             c.cap.store(cap, Ordering::Relaxed);
         }
     }
 
     /// What the status shows of the caps of `peer`: where they hold.
-    pub fn view(&self, peer: Ipv4Addr, now: Instant) -> Option<View> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn view(&self, peer: Ipv4Addr) -> Option<View> {
         let queue_ms = self.queue(peer).0;
-        let p = self
-            .peers
-            .get(&peer)
-            .filter(|p| queue_ms > 0 && p.capped && !p.aside(now))?;
-        let (rate, rtt_us) = p.rate(now).zip(p.floor.rtt())?;
+        let p = self.peers.get(&peer).filter(|_| queue_ms > 0)?;
+        let rate = p.rate(1).or(p.known(p.legs).best).filter(|r| *r > 0.0)?;
         Some(View {
-            cap: u64::from(relay::leg_cap(
-                gained(rate, p.steps),
-                rtt_us,
-                queue_ms,
-                1,
-                u32::MAX,
-            )),
-            rate,
-            rtt_us,
+            cap: p.allowed(p.legs, queue_ms)? as u64,
+            rate: rate as u64,
+            rtt_us: p.floor.rtt()?,
+            aim_us: p.aim(p.legs, queue_ms)? as u32,
         })
     }
 }
@@ -767,9 +1838,9 @@ impl Caps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wanderlan_core::identity::SiteId;
 
     const PEER: Ipv4Addr = Ipv4Addr::new(240, 0, 0, 2);
+    const S: Duration = Duration::from_secs(1);
 
     fn leg(id: u64) -> Leg {
         (id, PEER, Arc::new(Counts::default()))
@@ -781,6 +1852,7 @@ mod tests {
             .backlog_ns
             .fetch_add(ms * 1_000_000, Ordering::Relaxed);
         leg.2.backlog_bytes.fetch_add(bytes, Ordering::Relaxed);
+        leg.2.out.fetch_add(bytes, Ordering::Relaxed);
     }
 
     fn cap(leg: &Leg) -> u32 {
@@ -793,507 +1865,1027 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_busy_leg_is_capped_at_its_rate_times_the_floor_and_queue() {
-        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let t0 = Instant::now();
-        let a = leg(1);
-        // No rate yet: no cap.
-        caps.tick(t0, &floors(30_000), &Rtts::new(), std::slice::from_ref(&a));
-        assert_eq!(cap(&a), 0);
-        let fresh = leg(9);
-        fresh.2.cap.store(7, Ordering::Relaxed);
-        caps.start(PEER, &fresh.2, t0);
-        assert_eq!(cap(&fresh), 0);
-        // 100 Mbit/s for a second: not capped yet (the start of a
-        // transfer); from the second on, at the highest lane's floor, 30.3
-        // ms.
-        backlog(&a, 1000, 12_500_000);
-        caps.tick(
-            t0 + Duration::from_secs(1),
-            &floors(30_000),
-            &Rtts::new(),
-            std::slice::from_ref(&a),
-        );
-        assert_eq!(cap(&a), 0);
-        assert_eq!(caps.view(PEER, t0 + Duration::from_secs(1)), None);
-        backlog(&a, 1000, 12_500_000);
-        let t1 = t0 + Duration::from_secs(2);
-        caps.tick(t1, &floors(30_000), &Rtts::new(), std::slice::from_ref(&a));
-        let one = relay::leg_cap(12_500_000, 30_300, 10, 1, relay::LEG_SNDBUF);
-        assert_eq!(cap(&a), one);
-        assert_eq!(
-            caps.view(PEER, t1),
-            Some(View {
-                cap: u64::from(one),
-                rate: 12_500_000,
-                rtt_us: 30_300
-            })
-        );
-        // A second leg comes: the share of one more; a third in the same
-        // tick: both the share of two more. Once the two are busy, halves
-        // of the same (the lower rate of the tick does not lower B̂).
-        let b = leg(2);
-        caps.start(PEER, &b.2, t1);
-        assert_eq!(cap(&b), one / 2);
-        let c = leg(3);
-        caps.start(PEER, &c.2, t1);
-        assert_eq!((cap(&b), cap(&c)), (one / 3, one / 3));
-        backlog(&a, 1000, 6_000_000);
-        backlog(&b, 1000, 5_000_000);
-        let legs = [a, b];
-        caps.tick(
-            t1 + Duration::from_secs(1),
-            &floors(30_000),
-            &Rtts::new(),
-            &legs,
-        );
-        assert_eq!((cap(&legs[0]), cap(&legs[1])), (one / 2, one / 2));
-        // A leg that is not busy (a short backlog) gets the share of one
-        // more; its bytes count for the rate.
-        backlog(&legs[0], 1000, 11_000_000);
-        backlog(&legs[1], 100, 1_000_000);
-        caps.tick(
-            t1 + Duration::from_secs(2),
-            &floors(30_000),
-            &Rtts::new(),
-            &legs,
-        );
-        assert_eq!((cap(&legs[0]), cap(&legs[1])), (one, one / 2));
-        // Under the cap a lower rate does not lower B̂ (it is what the cap
-        // let through), past the 10 s of a sample too: B̂ holds while the
-        // legs are capped and busy.
-        let t2 = t1 + RATE_HOLD + Duration::from_secs(3);
-        backlog(&legs[0], 1000, 2_000_000);
-        caps.tick(t2, &floors(30_000), &Rtts::new(), &legs);
-        assert_eq!(cap(&legs[0]), one);
-        assert_eq!(caps.view(PEER, t2).unwrap().rate, 12_500_000);
-        // Without a busy tick for 10 s the highest of the last ten minutes
-        // stands in (a new transfer starts with it); then nothing is
-        // capped.
-        caps.tick(t2 + RATE_HOLD, &floors(30_000), &Rtts::new(), &legs);
-        assert_eq!((cap(&legs[0]), cap(&legs[1])), (one, one));
-        let late = t2 + PRIOR_HOLD + Duration::from_secs(1);
-        caps.tick(late, &floors(30_000), &Rtts::new(), &legs);
-        assert_eq!((cap(&legs[0]), cap(&legs[1])), (0, 0));
-        assert_eq!(caps.view(PEER, late), None);
+    fn sending(us: f64) -> Rtts {
+        [(PEER, (0..4).map(|l| (l, us as u32)).collect())].into()
     }
 
-    /// The peers of `caps` probe no more.
-    fn without_probes(caps: &mut Caps) {
-        for p in caps.peers.values_mut() {
-            p.interval = u32::MAX;
-            p.next_probe = u32::MAX;
-        }
+    /// A line as the legs see it: what is on the way beyond what it holds
+    /// waits in its FIFO, what is less leaves it idle.
+    struct Line {
+        /// Bytes per second.
+        rate: f64,
+        /// The round trip without a queue (ms): its least, and how much
+        /// more it may take. The wait changes every 50 to 350 ms.
+        base: f64,
+        wait: f64,
+        /// The FIFO (ms of the rate).
+        fifo: f64,
+        /// What another upload keeps in that FIFO (bytes).
+        other: f64,
+        /// What its wait takes longer while the legs send at all (ms: a
+        /// cable modem's grants).
+        loaded: f64,
+        now: f64,
+        next: f64,
+        random: u64,
     }
 
-    #[test]
-    fn a_rate_under_the_cap_never_lowers_it() {
-        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let t0 = Instant::now();
-        let s = Duration::from_secs(1);
-        let a = leg(1);
-        // 100 Mbit/s without the cap, then ever less under it (a cap that
-        // was too low, a floor far below the round trip): the cap holds.
-        for i in 0..2 {
-            backlog(&a, 1000, 12_500_000);
-            caps.tick(
-                t0 + s * i,
-                &floors(16_000),
-                &Rtts::new(),
-                std::slice::from_ref(&a),
-            );
-        }
-        without_probes(&mut caps);
-        let first = cap(&a);
-        assert_eq!(
-            first,
-            relay::leg_cap(12_500_000, 16_300, 10, 1, relay::LEG_SNDBUF)
-        );
-        let mut rate = 12_500_000;
-        for i in 2..100 {
-            rate = rate * 9 / 10;
-            backlog(&a, 1000, rate);
-            caps.tick(
-                t0 + s * i,
-                &floors(16_000),
-                &Rtts::new(),
-                std::slice::from_ref(&a),
-            );
-            assert!(cap(&a) >= first, "at {i} s: {} < {first}", cap(&a));
-            assert_eq!(caps.view(PEER, t0 + s * i).unwrap().rate, 12_500_000);
-        }
-        // A rate above it raises it at once.
-        backlog(&a, 1000, 15_000_000);
-        caps.tick(
-            t0 + s * 100,
-            &floors(16_000),
-            &Rtts::new(),
-            std::slice::from_ref(&a),
-        );
-        assert_eq!(caps.view(PEER, t0 + s * 100).unwrap().rate, 15_000_000);
-    }
-
-    /// One tick of `caps` for `a` (its peer's lanes at the floor of 30 ms),
-    /// which delivered `rate` in it.
-    fn run(caps: &mut Caps, a: &Leg, at: Instant, rate: u64) -> u32 {
-        backlog(a, 1000, rate);
-        caps.tick(at, &floors(30_000), &Rtts::new(), std::slice::from_ref(a));
-        cap(a)
-    }
-
-    #[test]
-    fn a_probe_that_finds_more_raises_the_gain_and_one_that_does_not_takes_the_paths_rate() {
-        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let start = Instant::now();
-        let s = Duration::from_secs(1);
-        let a = leg(1);
-        assert_eq!(run(&mut caps, &a, start, 12_500_000), 0);
-        let t0 = start + s;
-        let base =
-            |steps| relay::leg_cap(gained(12_500_000, steps), 30_300, 10, 1, relay::LEG_SNDBUF);
-        let probe = |steps| {
-            relay::leg_cap(
-                gained(12_500_000, steps) * 3 / 2,
-                30_300,
-                10,
-                1,
-                relay::LEG_SNDBUF,
-            )
-        };
-        // The path's 100 Mbit/s, then a tick to settle under the cap, three
-        // at 60 Mbit/s under it; then the probe's tick at 3/2 of the cap.
-        assert_eq!(run(&mut caps, &a, t0, 12_500_000), base(0));
-        assert_eq!(run(&mut caps, &a, t0 + s, 9_000_000), base(0));
-        for i in 2..4 {
-            assert_eq!(run(&mut caps, &a, t0 + s * i, 7_500_000), base(0));
-        }
-        assert_eq!(run(&mut caps, &a, t0 + s * 4, 7_500_000), probe(0));
-        // It delivered 90 Mbit/s, half again as much: the cap was the limit.
-        // The gain rises by that (6/5 three times: 1.73) at once.
-        assert_eq!(run(&mut caps, &a, t0 + s * 5, 11_250_000), base(3));
-        assert_eq!(caps.peers[&PEER].safe, 3);
-        // A probe after three ticks more (one settling) that finds no more:
-        // the path is the limit at the rate the legs deliver now, and the
-        // probes come less often. It kept its rate (within 15 %): the gain
-        // the probe before found holds.
-        for i in 6..9 {
-            assert_eq!(run(&mut caps, &a, t0 + s * i, 11_000_000), base(3));
-        }
-        assert_eq!(caps.peers[&PEER].interval, PROBE_FIRST);
-        let at =
-            |rate, steps| relay::leg_cap(gained(rate, steps), 30_300, 10, 1, relay::LEG_SNDBUF);
-        assert_eq!(run(&mut caps, &a, t0 + s * 9, 11_000_000), probe(3));
-        assert_eq!(
-            run(&mut caps, &a, t0 + s * 10, 11_200_000),
-            at(11_200_000, 3)
-        );
-        assert_eq!(caps.view(PEER, t0 + s * 10).unwrap().rate, 11_200_000);
-        assert_eq!(caps.peers[&PEER].interval, 2 * PROBE_FIRST);
-        assert_eq!(caps.peers[&PEER].safe, 3);
-        // The queue the legs keep lowers the gain no further than that.
-        let queue: Rtts = [(PEER, vec![(0, 70_000)])].into();
-        let tick = |caps: &mut Caps, i: u32, rate: u64| {
-            backlog(&a, 1000, rate);
-            caps.tick(
-                t0 + s * i,
-                &floors(30_000),
-                &queue,
-                std::slice::from_ref(&a),
-            );
-            cap(&a)
-        };
-        for i in 11..18 {
-            tick(&mut caps, i, 8_000_000);
-        }
-        assert_eq!(caps.peers[&PEER].steps, 3);
-        assert!(caps.peers[&PEER].probing);
-        // A probe that finds the path slower than B̂ by more than that: the
-        // gain is the queue's to steer again.
-        assert_eq!(tick(&mut caps, 18, 8_100_000), at(8_100_000, 3));
-        assert_eq!(caps.peers[&PEER].safe, 0);
-        for i in 19..23 {
-            tick(&mut caps, i, 8_000_000);
-        }
-        assert_eq!(caps.peers[&PEER].steps, 0);
-    }
-
-    #[test]
-    fn a_cap_that_costs_no_rate_is_not_probed() {
-        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let t0 = Instant::now();
-        let s = Duration::from_secs(1);
-        let a = leg(1);
-        let base = relay::leg_cap(12_500_000, 30_300, 10, 1, relay::LEG_SNDBUF);
-        assert_eq!(run(&mut caps, &a, t0, 12_500_000), 0);
-        // Under the cap 97 % of B̂: no probe, ever less often looked at.
-        for i in 1..60 {
-            assert_eq!(run(&mut caps, &a, t0 + s * i, 12_100_000), base, "at {i} s");
-        }
-        assert_eq!(caps.peers[&PEER].interval, PROBE_MAX);
-        // 80 %: a probe.
-        let probing = (60..90).any(|i| {
-            run(&mut caps, &a, t0 + s * i, 10_000_000);
-            caps.peers[&PEER].probing
-        });
-        assert!(probing);
-    }
-
-    #[test]
-    fn a_cap_that_still_holds_the_rate_at_the_highest_gain_steps_aside() {
-        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let t0 = Instant::now();
-        let s = Duration::from_secs(1);
-        let a = leg(1);
-        // A path whose legs deliver under any cap 60 % of what they would
-        // with it raised by half: every probe finds the cap the limit.
-        let mut t = t0;
-        let mut aside = None;
-        run(&mut caps, &a, t, 12_500_000);
-        for _ in 0..60 {
-            t += s;
-            let probing = caps.peers[&PEER].probing;
-            let c = run(
-                &mut caps,
-                &a,
-                t,
-                if probing { 10_000_000 } else { 6_000_000 },
-            );
-            if c == 0 {
-                aside = Some(t);
-                break;
+    impl Line {
+        fn new(mbit: f64, base: f64, wait: f64) -> Self {
+            Self {
+                rate: mbit * 125_000.0,
+                base,
+                wait,
+                fifo: 200.0,
+                other: 0.0,
+                loaded: 0.0,
+                now: 0.0,
+                next: 0.0,
+                random: 0x9e37_79b9_7f4a_7c15,
             }
         }
-        let at = aside.expect("the cap stepped aside");
-        assert_eq!(caps.view(PEER, at), None);
-        // Uncapped for five minutes (new splits too), then capped again,
-        // from no gain.
-        let fresh = leg(9);
-        caps.start(PEER, &fresh.2, at + s);
-        assert_eq!(cap(&fresh), 0);
-        assert_eq!(run(&mut caps, &a, at + STEP_ASIDE - s, 12_500_000), 0);
-        assert_eq!(
-            run(&mut caps, &a, at + STEP_ASIDE, 12_500_000),
-            relay::leg_cap(12_500_000, 30_300, 10, 1, relay::LEG_SNDBUF)
-        );
+
+        /// From 0 to 1.
+        fn roll(&mut self) -> f64 {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            (self.random >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        /// 10 ms with `bytes` on the way: the round trip (ms) and what it
+        /// delivered.
+        fn step(&mut self, bytes: f64) -> (f64, f64) {
+            self.next -= 10.0;
+            if self.next <= 0.0 {
+                self.next = 50.0 + 300.0 * self.roll();
+                self.now = self.base + self.wait * self.roll();
+            }
+            let all = bytes + self.other;
+            let now = self.now + if bytes > 0.0 { self.loaded } else { 0.0 };
+            let queued = (all - self.rate * now / 1e3).max(0.0);
+            let queue = (queued / self.rate * 1e3).min(self.fifo);
+            let took = (all / (now + queue) * 1e3).min(self.rate);
+            (now + queue, took * bytes / all.max(1.0) / 100.0)
+        }
     }
 
-    /// A path of `rate` (bytes per second) whose round trip is `rtt_us`
-    /// (with `queue_us` of queue per byte on the way beyond its pipe) while
-    /// the legs keep `share` of their send buffers on the way: what they
-    /// deliver in a tick under the cap `cap` (as set; the kernel doubles
-    /// it), and the round trip then (µs).
-    fn path(rate: u64, rtt_us: u32, share: f64, cap: u32) -> (u64, u32) {
-        let on_way = 2.0 * f64::from(cap) * share;
-        let pipe = rate as f64 * f64::from(rtt_us) / 1e6;
-        if cap == 0 || on_way >= pipe {
-            let queue = if cap == 0 { pipe } else { on_way - pipe };
-            (rate, rtt_us + (queue / rate as f64 * 1e6) as u32)
-        } else {
-            ((on_way / f64::from(rtt_us) * 1e6) as u64, rtt_us)
+    /// The legs of a transfer over a line, under the caps.
+    struct Lab {
+        caps: Caps,
+        line: Line,
+        legs: Vec<Leg>,
+        at: Instant,
+        ids: u64,
+        /// What the path keeps on the way per byte of buffer set, and how
+        /// much more than [`SHARES`] it is.
+        share: f64,
+        over: f64,
+        /// The floor of the subflows (ms), where it is not the line's least
+        /// round trip.
+        floor: Option<f64>,
+        /// The probes are answered while the legs are busy.
+        probes: bool,
+        /// A split beside the transfers that brings what its seconds say,
+        /// in turn (bytes).
+        beside: Option<(Leg, &'static [u64])>,
+        ticks: usize,
+        /// What legs without a cap take into their buffers in the first
+        /// second of a transfer beyond what the line carries (bytes), and
+        /// what a transfer has on the way in its first second before the
+        /// caps hold (bytes).
+        fill: f64,
+        burst: f64,
+        /// What the line carried to the peer since the last tick (bytes).
+        wire: f64,
+    }
+
+    /// A second of a transfer: the rate of the line it used, the median
+    /// round trip (ms).
+    #[derive(Debug, Clone, Copy)]
+    struct Second {
+        used: f64,
+        rtt: f64,
+    }
+
+    impl Lab {
+        fn new(line: Line) -> Self {
+            Self {
+                caps: Caps::new(10, relay::LEG_SNDBUF),
+                line,
+                legs: Vec::new(),
+                at: Instant::now(),
+                ids: 0,
+                share: 1.0,
+                over: 1.0,
+                floor: None,
+                probes: true,
+                beside: None,
+                ticks: 0,
+                fill: 0.0,
+                burst: 0.0,
+                wire: 0.0,
+            }
+        }
+
+        /// `n` seconds without a transfer, a probe every 5 s.
+        fn idle(&mut self, n: u32) {
+            self.legs.clear();
+            for i in 0..n {
+                let mut rtt = Duration::ZERO;
+                for j in 1..=100 {
+                    rtt = Duration::from_secs_f64(self.line.step(0.0).0 / 1e3);
+                    if j % 20 == 0 {
+                        self.at += S / 5;
+                        if self.caps.wanted().next().is_some() {
+                            self.caps.answered(self.at, PEER, rtt, &[]);
+                        }
+                    }
+                }
+                if i % 5 == 0 {
+                    self.caps.probed(&[(PEER, (self.at, rtt))].into());
+                }
+                self.tick(&Rtts::new());
+            }
+        }
+
+        fn tick(&mut self, rtts: &Rtts) {
+            let floors = (0..4)
+                .map(|l| {
+                    (
+                        (PEER, l),
+                        (self.floor.unwrap_or(self.line.base) * 1e3) as u32,
+                    )
+                })
+                .collect();
+            let mut legs = self.legs.clone();
+            let mut back = 0;
+            if let Some((leg, seconds)) = &self.beside {
+                back = seconds[self.ticks % seconds.len()];
+                leg.2.back.fetch_add(back, Ordering::Relaxed);
+                legs.push(leg.clone());
+            }
+            self.ticks += 1;
+            let out = std::mem::take(&mut self.wire) as u64;
+            self.caps.carried(Some([(PEER, [out, back])].into()));
+            self.caps.tick(self.at, &floors, rtts, &legs);
+        }
+
+        fn begin(&mut self, legs: usize) {
+            self.share = SHARES[legs.clamp(1, 4) - 1] * self.over;
+            for _ in 0..legs {
+                self.ids += 1;
+                let l = leg(self.ids);
+                self.caps.start(PEER, &l.2);
+                self.legs.push(l);
+            }
+        }
+
+        /// `n` seconds of `legs` connections.
+        fn run(&mut self, legs: usize, n: usize) -> Vec<Second> {
+            self.begin(legs);
+            let legs = std::mem::take(&mut self.legs);
+            self.seconds(legs, n, 20_000.0)
+        }
+
+        /// `n` seconds of `legs`, whose congestion control lets `ramp` on
+        /// the way at first.
+        fn seconds(&mut self, legs: Vec<Leg>, n: usize, mut ramp: f64) -> Vec<Second> {
+            self.legs = legs;
+            let fresh = ramp.is_finite();
+            let mut out = Vec::with_capacity(n);
+            for second in 0..n {
+                let first = fresh && second == 0;
+                let mut rtts = Vec::new();
+                let (mut bytes, mut smooth, mut all) = (0.0, 0.0, 0.0);
+                for i in 1..=100 {
+                    let room: f64 = self
+                        .legs
+                        .iter()
+                        .map(|l| match cap(l) {
+                            0 => f64::from(relay::LEG_SNDBUF),
+                            c => f64::from(c),
+                        })
+                        .sum();
+                    // (A writer is woken in steps: what is on the way
+                    // swings around its share.)
+                    let swing = 0.9 + 0.2 * self.line.roll();
+                    let mut on_way = (room * self.share * swing).min(ramp);
+                    if first {
+                        on_way = on_way.max(self.burst);
+                    }
+                    ramp *= 1.15;
+                    let (rtt, took) = self.line.step(on_way);
+                    rtts.push(rtt);
+                    bytes += took;
+                    all += took;
+                    smooth = if smooth == 0.0 {
+                        rtt
+                    } else {
+                        smooth + (rtt - smooth) / 4.0
+                    };
+                    if i % 20 == 0 {
+                        self.at += S / 5;
+                        self.take(200, bytes);
+                        bytes = 0.0;
+                        if self.probes && self.caps.wanted().next().is_some() {
+                            let rtt = Duration::from_secs_f64(rtt / 1e3);
+                            self.caps.answered(self.at, PEER, rtt, &self.legs);
+                        }
+                    }
+                }
+                if first && self.legs.iter().all(|l| cap(l) == 0) {
+                    let each = self.fill / self.legs.len() as f64;
+                    for l in &self.legs {
+                        l.2.out.fetch_add(each as u64, Ordering::Relaxed);
+                    }
+                }
+                self.wire += all;
+                // (What the kernel smooths reads too high.)
+                self.tick(&sending(smooth * 1e3 + 15_000.0));
+                rtts.sort_by(f64::total_cmp);
+                out.push(Second {
+                    used: all / self.line.rate,
+                    rtt: rtts[rtts.len() / 2],
+                });
+            }
+            out
+        }
+
+        /// `n` seconds more of the same connections, the floor of their
+        /// subflows still `floor` (ms).
+        fn more(&mut self, n: usize, floor: f64) -> Vec<Second> {
+            let legs = std::mem::take(&mut self.legs);
+            let share = self.share;
+            let base = self.floor.replace(floor);
+            let run = self.seconds(legs, n, f64::INFINITY);
+            self.floor = base;
+            self.share = share;
+            run
+        }
+
+        /// A restart of the daemon: what the caps kept goes through their
+        /// file in `dir` into new ones, which measure the line anew
+        /// (`idle` s).
+        fn restart(&mut self, dir: &std::path::Path, idle: u32) {
+            let path = dir.join(super::super::CAPS);
+            self.caps.keep = Some(Keep {
+                path: path.clone(),
+                at: None,
+                due: true,
+                writing: None,
+            });
+            self.caps.write_kept(self.at);
+            if let Some(w) = self.caps.keep.as_mut().and_then(|k| k.writing.take()) {
+                w.join().unwrap();
+            }
+            self.caps = Caps::new(10, relay::LEG_SNDBUF);
+            self.caps.keep_in(path);
+            self.idle(idle);
+        }
+
+        /// The legs took `bytes` together, backlogged `ms`.
+        fn take(&mut self, ms: u64, bytes: f64) {
+            let each = bytes / self.legs.len() as f64;
+            for l in &self.legs {
+                backlog(l, ms, each as u64);
+            }
+        }
+    }
+
+    /// The share of the line used, and the median of the round trips.
+    fn sums(seconds: &[Second]) -> (f64, f64) {
+        let used = seconds.iter().map(|s| s.used).sum::<f64>() / seconds.len() as f64;
+        let mut rtts: Vec<f64> = seconds.iter().map(|s| s.rtt).collect();
+        rtts.sort_by(f64::total_cmp);
+        (used, rtts[rtts.len() / 2])
+    }
+
+    #[test]
+    fn a_line_whose_wait_grows_under_any_load_gets_its_rate_from_the_first_transfer_on() {
+        // A real line (rec5): 33 ms and up to 30 more without load (48 in
+        // the median), 15 more under any load (a cable modem's grants), 90
+        // Mbit/s; four legs keep 0.6 on the way per byte of their buffers,
+        // one 1.0. Single probes of 75 to 86 ms kept the start's window
+        // there at 154 KB to 600 KB for 3 s, as if the queue were full; the
+        // window after it waited for the share of 1.7 that was assumed,
+        // and each push took a third of it (a lane seemed stuck below 1.0):
+        // a first download got 43, 80, 80 and 90 Mbit/s per 5 s. A restart
+        // of the daemons forgot the window of the transfers before, and a
+        // long idle too.
+        let dir = std::env::temp_dir().join(format!("wl-caps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for seed in 1..=8u64 {
+            for (legs, over) in [(4, 0.35), (1, 1.0)] {
+                let mut lab = Lab::new(Line::new(90.0, 33.0, 30.0));
+                lab.line.random = seed * 0x1234_5678_9abc_def1;
+                lab.line.loaded = 15.0;
+                lab.burst = 1.2e6;
+                lab.over = over;
+                lab.idle(70);
+                for after in ["nothing", "a transfer", "a long idle", "a restart"] {
+                    match after {
+                        "a transfer" => lab.idle(10),
+                        "a long idle" => lab.idle(PRIOR_HOLD.as_secs() as u32 + 60),
+                        "a restart" => lab.restart(&dir, 70),
+                        _ => {}
+                    }
+                    let run = lab.run(legs, 20);
+                    let first = sums(&run[..5]).0;
+                    let (used, rtt) = sums(&run);
+                    let idle = lab.caps.peers[&PEER].unloaded().map_or(0.0, |u| u.0) / 1e3;
+                    let what = format!(
+                        "seed {seed}, {legs} legs after {after}: {first:.3} in 5 s, {used:.3}, {rtt:.1} ms (idle {idle:.1}): {:?}",
+                        run.iter()
+                            .map(|s| (s.used * 100.0).round())
+                            .collect::<Vec<_>>()
+                    );
+                    assert!(rtt <= idle + 30.0, "{what}");
+                    // (A peer never seen: its first 5 s are what the
+                    // start finds out, the rest is the line's.)
+                    if after == "nothing" {
+                        assert!(first >= 0.7 && sums(&run[5..]).0 >= 0.95, "{what}");
+                    } else {
+                        // (Nor more ping in them.)
+                        let early = sums(&run[..5]).1;
+                        assert!(
+                            first >= 0.93 && used >= 0.95 && early <= idle + 30.0,
+                            "{what}, {early:.1} ms in 5 s"
+                        );
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_the_caps_kept_holds_a_week_and_only_where_it_makes_sense() {
+        let dir = std::env::temp_dir().join(format!("wl-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(super::super::CAPS);
+        let now = unix_now();
+        let old = now - SEED_HOLD.as_secs_f64() - 60.0;
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"240.0.0.2": {{"window": 1300000.0, "legs": 4, "shares": [1.0, 1.0, 1.0, 0.6], "t": {now}}},
+                    "240.0.0.3": {{"window": 1300000.0, "legs": 4, "t": {old}}},
+                    "240.0.0.4": {{"window": 900000.0, "legs": 9, "shares": [1.0, 1.0, 1.0, 0.1], "t": {now}}},
+                    "240.0.0.5": {{"window": -1.0, "legs": 1, "t": {now}}}}}"#
+            ),
+        )
+        .unwrap();
+        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+        caps.keep_in(path.clone());
+        let peer = |n: u8| caps.peers.get(&Ipv4Addr::new(240, 0, 0, n));
+        let p = peer(2).unwrap();
+        assert_eq!(p.seed.map(|s| (s.0, s.1)), Some((1_300_000.0, 4)));
+        assert_eq!(p.shares, Some([1.0, 1.0, 1.0, 0.6]));
+        // (Three quarters of it, by what four legs keep.)
+        let mut p2 = Peer {
+            seed: p.seed,
+            shares: p.shares,
+            ..Peer::default()
+        };
+        assert!((p2.first_window(Instant::now(), 4) - 975_000.0).abs() < 1.0);
+        assert!(peer(3).is_none() && peer(5).is_none());
+        let p = peer(4).unwrap();
+        assert_eq!(p.seed.map(|s| s.1), Some(4));
+        assert!(p.shares.is_none());
+        // (A file that is no such one: nothing, and the caps run.)
+        std::fs::write(&path, "[1, 2").unwrap();
+        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+        caps.keep_in(path);
+        assert!(caps.peers.is_empty() && caps.keep.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn on_a_line_whose_wait_varies_the_legs_keep_its_rate_and_a_short_round_trip() {
+        // A mobile line: 36 ms and 0 to 40 more (56 in the median), one
+        // connection and four, both its rates, a first transfer and those
+        // after it.
+        for mbit in [46.0, 98.0] {
+            for seed in 1..=8 {
+                let mut lab = Lab::new(Line::new(mbit, 36.0, 40.0));
+                lab.line.random = seed * 0x1234_5678_9abc_def1;
+                lab.idle(300);
+                for legs in [1, 4, 1, 4] {
+                    let run = lab.run(legs, 60);
+                    let (used, rtt) = sums(&run);
+                    let what =
+                        format!("{mbit} Mbit/s, {legs} legs, seed {seed}: {used:.3}, {rtt:.1} ms");
+                    assert!(used >= 0.95, "{what}");
+                    assert!(rtt <= 56.0 + 30.0, "{what}");
+                    for five in run[5..].chunks(5) {
+                        assert!(sums(five).0 >= 0.9, "{what}: {five:?}");
+                    }
+                    lab.idle(5);
+                }
+            }
+        }
+    }
+
+    /// What a stream from the peer brought in the seconds of a real upload
+    /// beside it (bytes; traced on the line of
+    /// [`a_stream_beside_keeps_neither_the_wait_nor_the_rate_from_the_legs`]).
+    const BESIDE: [u64; 22] = [
+        507_000, 3_000, 129_000, 422_000, 127_000, 643_000, 130_000, 430_000, 130_000, 587_000,
+        55_000, 338_000, 257_000, 130_000, 428_000, 130_000, 646_000, 0, 109_000, 612_000, 130_000,
+        428_000,
+    ];
+
+    #[test]
+    fn a_stream_beside_keeps_neither_the_wait_nor_the_rate_from_the_legs() {
+        // A real line: 58 Mbit/s up, a round trip of 30 ms and up to 40 more
+        // (50 in the median), and beside the transfers a stream from the
+        // peer of 2.3 Mbit/s in bursts. Its probes without load were too few
+        // (the relay moved more than next to nothing all the time), the aim
+        // was the floor and 25 ms (and 10 for four legs), and the legs got
+        // half of the line, also after transfers that told what the line
+        // carries.
+        for seed in 1..=8 {
+            let mut lab = Lab::new(Line::new(58.0, 30.0, 40.0));
+            lab.line.random = seed * 0x1234_5678_9abc_def1;
+            lab.beside = Some((leg(1_000), &BESIDE));
+            lab.idle(45);
+            // (The first transfer after the start: nothing tells yet what
+            // the line carries, the probes while no leg was busy the wait.)
+            let (used, rtt) = sums(&lab.run(4, 15)[3..]);
+            let idle = lab.caps.peers[&PEER].unloaded().map_or(0.0, |u| u.0) / 1e3;
+            let what = format!("seed {seed}, the first: {used:.3}, {rtt:.1} ms, {idle:.1}");
+            assert!(used >= 0.95, "{what}");
+            assert!(
+                (45.0..=56.0).contains(&idle) && rtt <= idle + 30.0,
+                "{what}"
+            );
+            for legs in [1, 4, 1] {
+                lab.idle(45);
+                let run = lab.run(legs, 20);
+                let (used, rtt) = sums(&run[3..]);
+                // (The median of the probes without load: about 50 ms.)
+                let p = &lab.caps.peers[&PEER];
+                let idle = p.unloaded().map_or(0.0, |u| u.0) / 1e3;
+                let what = format!("seed {seed}, {legs} legs: {used:.3}, {rtt:.1} ms, {idle:.1}");
+                assert!(used >= 0.95, "{what}");
+                assert!(
+                    (45.0..=56.0).contains(&idle) && rtt <= idle + 30.0,
+                    "{what}"
+                );
+                // (After a transfer the stream is next to nothing.)
+                assert!(p.idle.rtts.len() >= IDLE_MIN, "{what}");
+            }
         }
     }
 
     #[test]
-    fn on_a_path_whose_floor_is_far_below_its_round_trip_the_cap_finds_its_rate() {
-        // A real line: the subflows' floor 16 ms, a ping 30 ms; 0.6 of the
-        // buffers on the way. Under the cap of B̂ × (R + q) the legs
-        // deliver about half the rate; the queue the subflows keep looks
-        // like 14 ms (above q), so that alone never raises the gain.
+    fn a_switch_to_no_cap_and_back_keeps_what_the_relay_knows_of_the_path() {
+        // The real test: runs with the cap and without in turn (the tunnel's
+        // queue off, then back to the default), the stream beside all the
+        // time. Off took the probes without load and the floor with it,
+        // beside the stream they did not come back, and the runs with the
+        // cap after it aimed at the floor and 25 ms: half of the line.
+        for seed in 1..=8 {
+            let mut lab = Lab::new(Line::new(58.0, 30.0, 40.0));
+            lab.line.random = seed * 0x1234_5678_9abc_def1;
+            lab.beside = Some((leg(1_000), &BESIDE));
+            lab.idle(60);
+            lab.run(4, 60);
+            for round in 1..=3 {
+                for legs in [4, 1] {
+                    lab.caps.set_queues([(PEER, 0)].into());
+                    lab.idle(45);
+                    let (off, _) = sums(&lab.run(legs, 15)[3..]);
+                    assert!(lab.caps.view(PEER).is_none() && lab.caps.wanted().count() == 0);
+                    lab.caps.set_queues(BTreeMap::new());
+                    lab.idle(45);
+                    let (used, rtt) = sums(&lab.run(legs, 15)[3..]);
+                    let idle = lab.caps.peers[&PEER].unloaded().map_or(0.0, |u| u.0) / 1e3;
+                    let what = format!(
+                        "seed {seed}, round {round}, {legs} legs: {used:.3} ({off:.3} without), {rtt:.1} ms, {idle:.1}"
+                    );
+                    assert!(used >= 0.95 * off, "{what}");
+                    assert!(
+                        (45.0..=56.0).contains(&idle) && rtt <= idle + 30.0,
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_legs_without_a_cap_took_into_their_buffers_leaves_the_idle_round_trip() {
+        // The real test of an upload over a line of 58 Mbit/s (30 ms and up
+        // to 40 more, 50 in the median): 20 s with the cap and without in
+        // turn, 6 s between. Legs without a cap took 30 MB into their
+        // buffers in the first second while the line carried 60 Mbit/s. A
+        // quarter of that was more than a transfer with the cap moved in a
+        // second: its probes counted as ones without load, the round trip
+        // without load went from 50 to 80 ms, the aim from 75 to 105, the
+        // ping of a single upload to 102-146 ms.
+        for seed in 1..=8 {
+            let mut lab = Lab::new(Line::new(58.0, 30.0, 40.0));
+            lab.line.random = seed * 0x1234_5678_9abc_def1;
+            lab.fill = 30e6;
+            lab.idle(60);
+            for legs in [4, 1] {
+                for (i, capped) in [true, false, false, true, true, false]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let queues = if capped {
+                        BTreeMap::new()
+                    } else {
+                        [(PEER, 0)].into()
+                    };
+                    lab.caps.set_queues(queues);
+                    lab.idle(6);
+                    let run = lab.run(legs, 20);
+                    let (used, rtt) = sums(&run[3..]);
+                    let idle = lab.caps.peers[&PEER].unloaded().map_or(0.0, |u| u.0) / 1e3;
+                    let what = format!(
+                        "seed {seed}, {legs} legs, run {i}: {used:.3}, {rtt:.1} ms, {idle:.1}"
+                    );
+                    assert!((45.0..=56.0).contains(&idle), "{what}");
+                    if capped {
+                        assert!(used >= 0.95 && rtt <= idle + 30.0, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_line_still_carries_from_full_buffers_is_no_idle_line() {
+        // A transfer without a cap ends: its legs move nothing more, and
+        // none is busy, but the line carries what waits in their buffers
+        // for seconds yet, at its rate and with its queue.
         let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let t0 = Instant::now();
-        let s = Duration::from_secs(1);
-        let a = leg(1);
-        let c = 12_500_000;
+        let mut at = Instant::now();
+        let quiet = |caps: &mut Caps, at: &mut Instant, carried: u64, ms: u64| {
+            for i in 1..=5 {
+                let rtt = Duration::from_millis(ms);
+                caps.probed(&[(PEER, (*at + S * i / 5, rtt))].into());
+            }
+            *at += S;
+            caps.carried(Some([(PEER, [carried, 0])].into()));
+            caps.tick(*at, &floors(30_000), &Rtts::new(), &[]);
+        };
+        for _ in 0..30 {
+            quiet(&mut caps, &mut at, 7_000_000, 200);
+        }
+        // (Ten seconds: 35 of the 120 probes kept.)
+        for _ in 0..10 {
+            quiet(&mut caps, &mut at, 0, 50);
+        }
+        let p = &caps.peers[&PEER];
+        assert_eq!(p.unloaded().map(|u| u.0), Some(50_000.0));
+        assert!(
+            p.idle.rtts.iter().all(|r| *r == 50_000),
+            "{:?}",
+            p.idle.rtts
+        );
+        // (Busy legs: never, whatever the line carried.)
+        let mut idle = Idle::default();
+        idle.moved(at, [0, 0], true);
+        assert!(idle.since.is_none() && idle.calm.is_none());
+    }
+
+    #[test]
+    fn a_transfer_gets_the_rate_of_the_line_within_two_seconds_from_the_start_on() {
+        // The first transfer after a start: four legs that had 1.2 MB on the
+        // way before their caps held (100 ms of round trip where the aim was
+        // 75), which ended the start at once; then the window grew once a
+        // tick after three of them, and a download over 95 Mbit/s got 52,
+        // 49, 77 and 91 in its four times 5 s. Also one leg, and after a
+        // long idle that forgot the window. Four legs with 0.4 times what
+        // they were assumed to have on the way (0.5 to 0.9 per byte of
+        // buffer on the real line, where 1.7 was assumed: the window of the
+        // first download stayed at 154 KB for 5 s and got 31, 47, 68 and 79
+        // Mbit/s per 5 s). One leg with 1.6 times its
+        // window on the way (on an emulated line: 1.0 to 1.9 times; the
+        // start took the longer round trips for ones that its window did
+        // not make, dropped them, grew on the short ones and got 44, 66, 80
+        // and 78 Mbit/s in its first seconds of 88). The rate from the
+        // third second on: a start that grew by 15 % a probe at most got a
+        // first download of 31, 47, 68 and 79 Mbit/s on the real line.
+        for (mbit, burst) in [(95.0, 1.2e6), (58.0, 0.8e6)] {
+            for seed in 1..=8 {
+                for (legs, share) in [(4, 1.0), (4, 0.4), (1, 1.0), (1, 1.6)] {
+                    let mut lab = Lab::new(Line::new(mbit, 30.0, 40.0));
+                    lab.line.random = seed * 0x1234_5678_9abc_def1;
+                    lab.burst = burst;
+                    lab.over = share;
+                    lab.idle(60);
+                    for after in ["a start", "a long idle"] {
+                        let run = lab.run(legs, 20);
+                        let (used, rtt) = sums(&run[2..]);
+                        let idle = lab.caps.peers[&PEER].unloaded().map_or(0.0, |u| u.0) / 1e3;
+                        let what = format!(
+                            "{mbit} Mbit/s, seed {seed}, {legs} legs ({share} on the way) after {after}: {used:.3}, {rtt:.1} ms: {:?}",
+                            run.iter()
+                                .map(|s| (s.used * 100.0).round())
+                                .collect::<Vec<_>>()
+                        );
+                        assert!(used >= 0.95 && rtt <= idle + 30.0, "{what}");
+                        // (Most in the third second, all in the
+                        // fourth.)
+                        assert!(run[2].used >= 0.85 && run[3].used >= 0.95, "{what}");
+                        lab.idle(PRIOR_HOLD.as_secs() as u32 + 60);
+                        assert!(lab.caps.peers[&PEER].window.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn on_a_steady_line_the_legs_keep_its_rate_and_about_10_ms_of_queue() {
+        for (mbit, base) in [(100.0, 28.0), (400.0, 30.0), (40.0, 60.0)] {
+            for legs in [1, 4] {
+                let mut lab = Lab::new(Line::new(mbit, base, 0.0));
+                lab.idle(60);
+                let (used, rtt) = sums(&lab.run(legs, 60)[3..]);
+                let what = format!("{mbit} Mbit/s, {base} ms, {legs} legs: {used:.3}, {rtt:.1} ms");
+                assert!(used >= 0.97, "{what}");
+                let queue = rtt - base;
+                let most = (base * SWING[legs - 1]).max(10.0) + 5.0;
+                assert!((3.0..=most).contains(&queue), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn where_no_probe_told_the_wait_the_rate_holds() {
+        // (A daemon that just started: no probe without load yet. Until
+        // there are some, the aim is the floor's.)
+        for seed in 1..=8 {
+            let mut lab = Lab::new(Line::new(46.0, 36.0, 60.0));
+            lab.line.random = seed * 0x1234_5678_9abc_def1;
+            lab.idle(1);
+            let run = lab.run(1, 120);
+            let (used, rtt) = sums(&run[20..]);
+            assert!(used >= 0.75, "seed {seed}: {used:.3}, {rtt:.1} ms");
+        }
+    }
+
+    #[test]
+    fn a_wait_that_grows_in_a_transfer_costs_no_lasting_rate() {
+        // Steady at 36 ms, then every packet takes 60 ms more without any
+        // queue: the window of before holds a third of what the line needs.
+        let mut lab = Lab::new(Line::new(46.0, 36.0, 0.0));
+        lab.idle(60);
+        lab.run(1, 30);
+        lab.line.base = 96.0;
+        // (The floor of five minutes stays at 36 ms.)
         let mut got = Vec::new();
-        let mut capped = 0;
-        for i in 0..60u32 {
-            let (rate, rtt) = path(c, 30_000, 0.6, capped);
-            got.push(rate);
-            backlog(&a, 1000, rate);
-            let queue: Rtts = [(PEER, vec![(0, rtt)])].into();
-            caps.tick(
-                t0 + s * i,
-                &floors(16_000),
-                &queue,
-                std::slice::from_ref(&a),
-            );
-            capped = cap(&a);
+        for _ in 0..60 {
+            got.extend(lab.more(1, 36.0));
         }
-        // Never below what the first cap let through, and from 15 s on
-        // 95 % of the path's rate at least, on average and in every tick.
-        let first = got[2];
-        assert!(first * 100 < c * 85, "{got:?}");
-        assert!(got[2..].iter().all(|r| *r >= first), "{got:?}");
-        let late = &got[15..];
-        assert!(late.iter().all(|r| *r * 100 >= c * 95), "{got:?}");
-        // Where the floor is the round trip, the cap stays at B̂ × (R + q):
-        // no probe finds more.
-        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let mut capped = 0;
-        let mut rtts = Vec::new();
-        for i in 0..60u32 {
-            let (rate, rtt) = path(c, 30_000, 0.6, capped);
-            backlog(&a, 1000, rate);
-            let queue: Rtts = [(PEER, vec![(0, rtt)])].into();
-            caps.tick(
-                t0 + s * i,
-                &floors(30_000),
-                &queue,
-                std::slice::from_ref(&a),
-            );
-            capped = cap(&a);
-            rtts.push(rtt);
-        }
-        assert_eq!(caps.peers[&PEER].safe, 0, "{:?}", caps.peers[&PEER]);
-        let mut late = rtts[20..].to_vec();
-        late.sort_unstable();
-        assert!(late[late.len() / 2] <= 50_000, "{rtts:?}");
+        let (late, _) = sums(&got[30..]);
+        assert!(late >= 0.95, "{late:.3}: {got:?}");
     }
 
     #[test]
-    fn the_queue_the_legs_keep_steers_their_gain() {
-        let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let t0 = Instant::now();
-        let a = leg(1);
-        let s = Duration::from_secs(1);
-        // The queue over lane 0's floor (30 ms), of its subflow that sends,
-        // and of one at lane 2 (30.2 ms).
-        let sending = |ms: u32| -> Rtts {
-            [(PEER, vec![(0, 30_000 + ms * 1000), (2, 30_200 + ms * 1000)])].into()
-        };
-        let at =
-            |steps| relay::leg_cap(gained(12_500_000, steps), 30_300, 10, 1, relay::LEG_SNDBUF);
-        // (The start of the transfer, not capped.)
-        backlog(&a, 1000, 12_500_000);
-        caps.tick(t0, &floors(30_000), &sending(1), std::slice::from_ref(&a));
-        let mut tick = |i: u32, ms: u32| {
-            backlog(&a, 1000, 12_500_000);
-            caps.tick(
-                t0 + s * (i + 1),
-                &floors(30_000),
-                &sending(ms),
-                std::slice::from_ref(&a),
-            );
-            without_probes(&mut caps);
-            cap(&a)
-        };
-        // Not before the legs were capped a tick, and not in the first tick
-        // under the cap (what was on the way beyond it drains). A queue
-        // below q: a step up every three ticks in a row (not one between).
-        assert_eq!(tick(0, 1), at(0));
-        assert_eq!(tick(1, 1), at(0));
-        assert_eq!(tick(2, 1), at(0));
-        assert_eq!(tick(3, 9), at(0));
-        assert_eq!(tick(4, 1), at(1));
-        assert_eq!(tick(5, 10), at(1));
-        // (A gain the probes found, the most.)
-        let p = caps.peers.get_mut(&PEER).unwrap();
-        p.steps = GAIN_STEPS;
-        p.safe = 2;
-        let mut tick = |i: u32, ms: u32| {
-            backlog(&a, 1000, 12_500_000);
-            caps.tick(
-                t0 + s * (i + 1),
-                &floors(30_000),
-                &sending(ms),
-                std::slice::from_ref(&a),
-            );
-            without_probes(&mut caps);
-            cap(&a)
-        };
-        assert!(at(2) > at(1) && at(1) > at(0));
-        // Within 2 q: held; above: a step down a tick, down to what the
-        // probe found.
-        assert_eq!(tick(6, 1), at(GAIN_STEPS));
-        assert_eq!(tick(7, 20), at(GAIN_STEPS));
-        assert_eq!(tick(8, 21), at(GAIN_STEPS - 1));
-        for i in 9..30 {
-            tick(i, 40);
+    fn a_line_that_gets_slower_gets_its_short_round_trip_back() {
+        let mut lab = Lab::new(Line::new(46.0, 36.0, 0.0));
+        lab.idle(60);
+        lab.run(1, 30);
+        lab.line.rate /= 2.0;
+        let mut got = Vec::new();
+        for _ in 0..60 {
+            got.extend(lab.more(1, 36.0));
         }
-        assert_eq!(tick(30, 40), at(2));
-        // No subflow sends: held.
-        backlog(&a, 1000, 12_500_000);
-        caps.tick(
-            t0 + s * 33,
-            &floors(30_000),
-            &Rtts::new(),
-            std::slice::from_ref(&a),
-        );
-        assert_eq!(cap(&a), at(2));
-        assert_eq!(gained(1_000_000, 1), 1_200_000);
-        assert_eq!(gained(1_000_000, 0), 1_000_000);
+        let (used, rtt) = sums(&got[30..]);
+        assert!(used >= 0.97 && rtt <= 66.0, "{used:.3}, {rtt:.1} ms");
+        // And faster again: the rate at once.
+        lab.line.rate *= 3.0;
+        let mut got = Vec::new();
+        for _ in 0..30 {
+            got.extend(lab.more(1, 36.0));
+        }
+        let (used, rtt) = sums(&got[10..]);
+        assert!(used >= 0.97 && rtt <= 66.0, "{used:.3}, {rtt:.1} ms");
     }
 
     #[test]
-    fn a_tick_with_a_short_backlog_gives_no_rate() {
+    fn beside_another_upload_that_fills_the_line_the_legs_keep_a_share() {
+        // Another's bytes wait in the FIFO: the round trip is 100 ms over
+        // the floor whatever the legs do. Going by it alone they would send
+        // next to nothing.
+        let mut lab = Lab::new(Line::new(46.0, 36.0, 0.0));
+        lab.idle(60);
+        lab.run(1, 20);
+        lab.line.other = lab.line.rate * 0.1;
+        let mut got = Vec::new();
+        for _ in 0..90 {
+            got.extend(lab.more(1, 36.0));
+        }
+        let (used, _) = sums(&got[30..]);
+        assert!(used >= 0.25, "{used:.3}");
+    }
+
+    /// A tick of a second after `at`, in which `legs` were backlogged and
+    /// took `rate` bytes together, the floor `floor` (µs).
+    fn second(caps: &mut Caps, at: &mut Instant, legs: &[Leg], rate: u64, floor: u32) {
+        for l in legs {
+            backlog(l, 1000, rate / legs.len() as u64);
+        }
+        *at += S;
+        caps.tick(*at, &floors(floor), &Rtts::new(), legs);
+    }
+
+    #[test]
+    fn the_recorded_seconds_that_the_cap_before_followed_down_leave_the_window() {
+        // What the legs delivered (Mbit/s) and the lowest round trip of
+        // their subflows (ms) in an emulated upload of 46 Mbit/s whose round
+        // trip varies by 40 ms. The cap before took the first second, a probe
+        // that found no more, for the path's rate, and the wait for its
+        // queue: 737 kB to 287 within eight seconds, and the rate after it.
+        const SEEN: [(f64, f64); 24] = [
+            (37.5, 70.0),
+            (38.2, 70.0),
+            (44.3, 75.0),
+            (43.1, 66.0),
+            (38.4, 49.0),
+            (37.2, 74.0),
+            (33.1, 68.0),
+            (30.8, 49.0),
+            (28.4, 56.0),
+            (30.8, 50.0),
+            (30.6, 66.0),
+            (31.1, 37.0),
+            (30.7, 51.0),
+            (26.6, 60.0),
+            (30.5, 64.0),
+            (27.9, 69.0),
+            (31.3, 46.0),
+            (31.4, 52.0),
+            (30.2, 45.0),
+            (19.3, 52.0),
+            (27.4, 64.0),
+            (31.8, 37.0),
+            (34.3, 44.0),
+            (33.0, 60.0),
+        ];
+        let mut lab = Lab::new(Line::new(46.0, 36.0, 40.0));
+        lab.idle(60);
+        lab.run(1, 60);
+        let before = lab.caps.peers[&PEER].window.unwrap();
+        for (i, (mbit, rtt)) in SEEN.into_iter().enumerate() {
+            let legs = lab.legs.clone();
+            for _ in 0..5 {
+                let rtt = Duration::from_secs_f64(rtt / 1e3);
+                lab.caps.answered(lab.at, PEER, rtt, &legs);
+            }
+            let rate = (mbit * 125_000.0) as u64;
+            second(&mut lab.caps, &mut lab.at, &legs, rate, 36_000);
+            let now = lab.caps.peers[&PEER].window.unwrap();
+            assert!(now >= before * 0.95, "{i}: {before:.0} to {now:.0}");
+        }
+    }
+
+    #[test]
+    fn a_lane_that_is_stuck_gets_a_push_and_the_rate_is_back() {
+        // One leg and four on a line of 96 Mbit/s and 30 ms. While a lane is
+        // stuck they deliver two thirds of that, whatever their window is,
+        // until they have more than twice as much for a second: from their
+        // start on, and in the middle of a transfer.
+        for (n, share, ms_stuck) in [(1, 1.0, 45.0), (4, 1.5, 36.0)] {
+            for from in [0, 30] {
+                let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+                let mut at = Instant::now();
+                let legs: Vec<Leg> = (0..n).map(leg).collect();
+                let window = || legs.iter().map(|l| f64::from(cap(l))).sum::<f64>();
+                caps.tick(at, &floors(30_000), &Rtts::new(), &[]);
+                for l in &legs {
+                    caps.start(PEER, &l.2);
+                }
+                let (mut stuck, mut freed, mut last) = (false, None, window());
+                let mut run = Vec::new();
+                for i in 0..60 {
+                    stuck |= i == from;
+                    let push = caps.peers[&PEER].phase == Phase::Push;
+                    if stuck && push && window() > last * 2.0 {
+                        stuck = false;
+                        freed = Some(i);
+                    }
+                    last = window();
+                    let mut took = 0.0;
+                    for _ in 0..5 {
+                        let on_way = window() * share;
+                        let free = (12_000.0, (on_way / 12_000.0).max(30.0));
+                        let (rate, ms) = if stuck { (8_000.0, ms_stuck) } else { free };
+                        let bytes = (rate * 200.0_f64).min(on_way * 200.0 / ms);
+                        for l in &legs {
+                            backlog(l, 200, (bytes / n as f64) as u64);
+                        }
+                        took += bytes / 12_000_000.0;
+                        caps.answered(at, PEER, Duration::from_secs_f64(ms / 1e3), &legs);
+                    }
+                    at += S;
+                    caps.tick(at, &floors(30_000), &Rtts::new(), &legs);
+                    run.push(took);
+                }
+                let what = format!("{n} legs, stuck from {from}, freed {freed:?}: {run:?}");
+                let freed = freed.expect(&what);
+                assert!(freed <= from + 15, "{what}");
+                assert!(run[freed + 3..].iter().all(|used| *used >= 0.95), "{what}");
+                // (A push alone raises no aim.)
+                let known = caps.peers[&PEER].known;
+                assert!(known.iter().all(|k| k.raised.is_none()), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn lanes_that_get_stuck_again_and_again_raise_the_aim_to_its_limit_only() {
+        // One leg and four on a line of 96 Mbit/s and 30 ms that deliver two
+        // thirds of it in every second without a push, for ten minutes.
+        for n in [1, 4] {
+            let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+            let mut at = Instant::now();
+            caps.tick(at, &floors(30_000), &Rtts::new(), &[]);
+            for _ in 0..=IDLE_MIN {
+                at += IDLE_AFTER * 2;
+                caps.tick(at, &floors(30_000), &Rtts::new(), &[]);
+                caps.probed(&[(PEER, (at, S * 3 / 100))].into());
+            }
+            let legs: Vec<Leg> = (0..n).map(leg).collect();
+            for l in &legs {
+                caps.start(PEER, &l.2);
+            }
+            let mut most = 0.0_f64;
+            for i in 0..600 {
+                let push = caps.peers[&PEER].phase == Phase::Push;
+                for _ in 0..5 {
+                    let window = legs.iter().map(|l| f64::from(cap(l))).sum::<f64>();
+                    let ms = (window * 0.8 / 12_000.0).max(30.0);
+                    let rate = if push { 12_000.0 } else { 8_000.0 };
+                    let bytes = (window * 0.8 / ms).min(rate) * 200.0;
+                    for l in &legs {
+                        backlog(l, 200, (bytes / n as f64) as u64);
+                    }
+                    caps.answered(at, PEER, Duration::from_secs_f64(ms / 1e3), &legs);
+                }
+                at += S;
+                caps.tick(at, &floors(30_000), &Rtts::new(), &legs);
+                let aim = caps.view(PEER).map_or(0.0, |v| f64::from(v.aim_us));
+                assert!(aim <= 30_000.0 + OVER_MAX + 1.0, "{n} legs, {i} s: {aim}");
+                most = most.max(aim);
+            }
+            assert!(most >= 30_000.0 + OVER_MAX - 1.0, "{n} legs: {most}");
+        }
+    }
+
+    /// `n` seconds on a line of 96 Mbit/s and 30 ms: `live` legs share what
+    /// their caps let on the way, those of `dead` are full and take nothing.
+    /// What each second took of the line.
+    fn share_of(
+        caps: &mut Caps,
+        at: &mut Instant,
+        (live, dead): (&[Leg], &[Leg]),
+        n: usize,
+    ) -> Vec<f64> {
+        let all: Vec<Leg> = live.iter().chain(dead).cloned().collect();
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let mut took = 0.0;
+            for _ in 0..5 {
+                let window: f64 = live.iter().map(|l| f64::from(cap(l))).sum();
+                let ms = (window / 12_000.0).max(30.0);
+                let bytes = window / ms * 200.0;
+                for l in live {
+                    backlog(l, 200, (bytes / live.len() as f64) as u64);
+                }
+                for l in dead {
+                    backlog(l, 200, 0);
+                }
+                took += bytes;
+                caps.answered(*at, PEER, Duration::from_secs_f64(ms / 1e3), &all);
+            }
+            *at += S;
+            caps.tick(*at, &floors(30_000), &Rtts::new(), &all);
+            out.push(took / 12_000_000.0);
+        }
+        out
+    }
+
+    #[test]
+    fn legs_whose_devices_take_nothing_have_no_share_of_the_window() {
         let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        let t0 = Instant::now();
-        let a = leg(1);
-        // (A burst of 200 ms at 1 Gbit/s: the LAN was the limit else.)
-        backlog(&a, 200, 25_000_000);
-        caps.tick(t0, &floors(30_000), &Rtts::new(), std::slice::from_ref(&a));
-        assert_eq!(cap(&a), 0);
-        // Without a floor no cap either.
-        backlog(&a, 1000, 12_500_000);
+        let mut at = Instant::now();
+        let legs: Vec<Leg> = (0..5).map(leg).collect();
+        let (live, dead) = legs.split_at(1);
+        caps.tick(at, &floors(30_000), &Rtts::new(), &[]);
+        for l in &legs {
+            caps.start(PEER, &l.2);
+        }
+        // One healthy leg beside four dead ones, from their start on: the
+        // rate of the line within some seconds, as alone.
+        let run = share_of(&mut caps, &mut at, (live, dead), 30);
+        assert!(run[8..].iter().all(|used| *used >= 0.97), "{run:?}");
+        assert_eq!(caps.peers[&PEER].busy, 1);
+        let window = caps.peers[&PEER].window.unwrap();
+        assert!(f64::from(cap(&live[0])) >= window * 0.99);
+        // (A dead one is capped as one more leg would be.)
+        assert!(cap(&dead[0]) > 0 && cap(&dead[0]) < cap(&live[0]));
+        // A device takes again: its leg counts from that second on.
+        let (live, dead) = legs.split_at(2);
+        let run = share_of(&mut caps, &mut at, (live, dead), 10);
+        assert!(run.iter().all(|used| *used >= 0.97), "{run:?}");
+        assert_eq!(caps.peers[&PEER].busy, 2);
+        // And it stops in the middle of a transfer.
+        let (live, dead) = legs.split_at(1);
+        let run = share_of(&mut caps, &mut at, (live, dead), 20);
+        assert!(run[8..].iter().all(|used| *used >= 0.97), "{run:?}");
+        // None of them moves: no transfer, so the probes are those of the
+        // path without load.
+        share_of(&mut caps, &mut at, (&[], &legs), 10);
+        assert_eq!(caps.peers[&PEER].busy, 0);
+        assert!(caps.peers[&PEER].idle.since.is_some());
+    }
+
+    #[test]
+    fn where_no_probe_is_answered_the_round_trips_of_the_subflows_steer() {
+        let mut lab = Lab::new(Line::new(100.0, 30.0, 0.0));
+        lab.idle(60);
+        lab.probes = false;
+        let run = lab.run(1, 60);
+        // (They read 15 ms too high: the window stays smaller, the rate
+        // lower, but bounded both ways.)
+        let (used, rtt) = sums(&run[30..]);
+        assert!(used >= 0.9 && rtt <= 60.0, "{used:.3}, {rtt:.1} ms");
+    }
+
+    #[test]
+    fn without_a_round_trip_or_with_a_queue_of_0_there_is_no_cap() {
+        let mut at = Instant::now();
+        let a = [leg(1)];
         let other = [((Ipv4Addr::new(240, 0, 0, 3), 0), 5000)].into();
         let mut caps = Caps::new(10, relay::LEG_SNDBUF);
-        caps.tick(t0, &other, &Rtts::new(), std::slice::from_ref(&a));
-        assert_eq!(cap(&a), 0);
-        // Off: never.
+        caps.start(PEER, &a[0].2);
+        for _ in 0..3 {
+            backlog(&a[0], 1000, 12_500_000);
+            at += S;
+            caps.tick(at, &other, &Rtts::new(), &a);
+            assert_eq!(cap(&a[0]), 0);
+        }
+        // Off: never, and nothing is asked for.
         let mut caps = Caps::new(0, relay::LEG_SNDBUF);
-        backlog(&a, 1000, 12_500_000);
-        caps.tick(t0, &floors(30_000), &Rtts::new(), std::slice::from_ref(&a));
-        caps.tick(
-            t0 + Duration::from_secs(1),
-            &floors(30_000),
-            &Rtts::new(),
-            std::slice::from_ref(&a),
-        );
-        assert_eq!(cap(&a), 0);
-        assert_eq!(caps.view(PEER, t0), None);
+        caps.start(PEER, &a[0].2);
+        for _ in 0..3 {
+            caps.probed(&[(PEER, (at, S / 30))].into());
+            second(&mut caps, &mut at, &a, 12_500_000, 30_000);
+            assert_eq!(cap(&a[0]), 0);
+            assert_eq!(caps.wanted().count(), 0);
+        }
+        assert_eq!(caps.view(PEER), None);
+        // (What is known of the path holds for when it is capped again.)
+        let p = &caps.peers[&PEER];
+        assert!(p.window.is_none() && p.busy == 0 && p.ticks.is_empty());
+        assert_eq!((p.floor.rtt(), p.idle.rtts.len()), (Some(30_000), 0));
     }
 
     #[test]
     fn the_floor_holds_five_minutes_and_a_busy_peer_drains_where_it_was_not_seen_again() {
         let mut caps = Caps::new(10, relay::LEG_SNDBUF);
         let t0 = Instant::now();
-        let a = leg(1);
-        let s = Duration::from_secs(1);
+        let mut at = t0;
+        let a = [leg(1)];
         // The floor of the start, then a queue of 10 ms under the load.
-        caps.tick(t0, &floors(30_000), &Rtts::new(), std::slice::from_ref(&a));
+        caps.tick(at, &floors(30_000), &Rtts::new(), &a);
         let mut drained = Vec::new();
-        for i in 1..=400u32 {
-            let t = t0 + s * i;
-            backlog(&a, 1000, 12_500_000);
+        let mut usual = 0;
+        for i in 1..=400 {
             // (The drain's tick: the floor is seen again.)
-            let seen = if caps.peers[&PEER].draining {
-                30_000
-            } else {
-                40_000
-            };
-            caps.tick(t, &floors(seen), &Rtts::new(), std::slice::from_ref(&a));
-            if caps.peers[&PEER].draining {
-                drained.push(i);
-                assert_eq!(
-                    cap(&a),
-                    relay::leg_cap(12_500_000, 30_300 / 2, 0, 1, relay::LEG_SNDBUF)
-                );
-            } else if i > 1 {
-                assert_eq!(caps.view(PEER, t).unwrap().rtt_us, 30_300, "at {i} s");
+            let drains = caps.peers[&PEER].phase == Phase::Drain;
+            let seen = if drains { 30_000 } else { 40_000 };
+            if !drains {
+                usual = cap(&a[0]);
             }
+            for _ in 0..5 {
+                caps.answered(at, PEER, Duration::from_millis(55), &a);
+            }
+            second(&mut caps, &mut at, &a, 12_500_000, seen);
+            if caps.peers[&PEER].phase == Phase::Drain {
+                drained.push(i);
+                assert!(cap(&a[0]) < usual * 3 / 4, "{usual} {}", cap(&a[0]));
+            }
+            assert_eq!(caps.peers[&PEER].floor.rtt(), Some(30_000), "at {i} s");
         }
         // Not in the first half (the floor of the start is in it); in the
         // second, which has not seen it again, 10 s before its end; not in
-        // the third, which has the drain's sample (and the floor holds
-        // throughout).
+        // the third, which has the drain's sample.
         assert_eq!(drained, vec![290]);
         // Without load no drain: a floor that rose is taken.
         let mut caps = Caps::new(10, relay::LEG_SNDBUF);
         caps.tick(t0, &floors(30_000), &Rtts::new(), &[]);
         caps.tick(t0 + FLOOR_HALF, &floors(40_000), &Rtts::new(), &[]);
         caps.tick(t0 + FLOOR_HALF * 2, &floors(40_000), &Rtts::new(), &[]);
-        assert_eq!(caps.peers[&PEER].floor.rtt(), Some(40_300));
+        assert_eq!(caps.peers[&PEER].floor.rtt(), Some(40_000));
     }
 
     #[test]
@@ -1305,38 +2897,31 @@ mod tests {
         caps.set_queues([(PEER, 10)].into());
         assert_eq!(caps.queue(PEER), (10, true));
         assert_eq!(caps.queue(other), (0, false));
-        let t0 = Instant::now();
-        let a = leg(1);
-        let b: Leg = (2, other, Arc::new(Counts::default()));
-        let mut both = floors(30_000);
-        both.extend((0..4).map(|l| ((other, l), 30_000)));
-        let mut t = t0;
+        let mut at = Instant::now();
+        let both = [leg(1), (2, other, Arc::new(Counts::default()))];
+        let mut lanes = floors(30_000);
+        lanes.extend((0..4).map(|l| ((other, l), 30_000)));
         for _ in 0..3 {
-            backlog(&a, 1000, 12_500_000);
-            backlog(&b, 1000, 12_500_000);
-            t += Duration::from_secs(1);
-            caps.tick(t, &both, &Rtts::new(), &[a.clone(), b.clone()]);
+            for l in &both {
+                backlog(l, 1000, 12_500_000);
+            }
+            at += S;
+            caps.tick(at, &lanes, &Rtts::new(), &both);
         }
-        let one = relay::leg_cap(12_500_000, 30_300, 10, 1, relay::LEG_SNDBUF);
-        assert_eq!((cap(&a), cap(&b)), (one, 0));
+        assert_eq!((cap(&both[0]), cap(&both[1])), (START, 0));
         assert!(
-            !caps.peers.contains_key(&other),
-            "an uncapped peer keeps no state"
+            caps.peers[&other].window.is_none(),
+            "an uncapped peer has no window"
         );
         // Off for that tunnel too, live: its legs get their buffers back at
-        // the next tick, its state goes.
+        // the next tick, its window goes.
         caps.set_queues([(PEER, 0)].into());
         assert_eq!(caps.queue(PEER), (0, true));
-        backlog(&a, 1000, 12_500_000);
-        caps.tick(
-            t + Duration::from_secs(1),
-            &both,
-            &Rtts::new(),
-            std::slice::from_ref(&a),
-        );
-        assert_eq!(cap(&a), 0);
-        assert!(caps.peers.is_empty());
-        assert_eq!(caps.view(PEER, t + Duration::from_secs(1)), None);
+        at += S;
+        caps.tick(at, &lanes, &Rtts::new(), &both);
+        assert_eq!(cap(&both[0]), 0);
+        assert!(caps.peers.values().all(|p| p.window.is_none()));
+        assert_eq!(caps.view(PEER), None);
         // A box with 10 ms whose tunnel says off: not capped.
         let mut caps = Caps::new(10, relay::LEG_SNDBUF);
         caps.set_queues([(PEER, 0)].into());
@@ -1351,37 +2936,39 @@ mod tests {
         // The daemon's settings where its environment sets no queue (or an
         // empty one), and what the network feeds of a tunnel whose
         // local.toml sets no relay_queue (daemon::lanes, split.rs).
-        let settings = super::super::Settings::from_vars(|_| None).unwrap();
+        let of = |value: Option<&str>| {
+            super::super::Settings::from_vars(|name| {
+                value
+                    .filter(|_| name == relay::QUEUE_ENV)
+                    .map(str::to_string)
+            })
+            .unwrap()
+        };
+        let settings = of(None);
         assert_eq!((settings.queue_ms, settings.queue_env), (10, false));
-        let empty = super::super::Settings::from_vars(|name| {
-            (name == relay::QUEUE_ENV).then(|| " ".to_string())
-        })
-        .unwrap();
+        let empty = of(Some(" "));
         assert_eq!((empty.queue_ms, empty.queue_env), (10, false));
         let local = wanderlan_core::config::Local::default();
-        let own = local.relay_queue(SiteId::provisional("lab")).ms();
+        let own = local
+            .relay_queue(wanderlan_core::identity::SiteId::provisional("lab"))
+            .ms();
         assert_eq!(own, None, "auto: the box's");
         let mut caps = Caps::new(settings.queue_ms, relay::LEG_SNDBUF);
         caps.set_queues(own.map(|q| (PEER, q)).into_iter().collect());
         assert_eq!(caps.queue(PEER), (10, false));
-        // A transfer gets the cap of 10 ms of queue from its second busy
-        // tick on.
-        let t0 = Instant::now();
-        let a = leg(1);
-        let mut t = t0;
-        for _ in 0..2 {
-            backlog(&a, 1000, 12_500_000);
-            t += Duration::from_secs(1);
-            caps.tick(t, &floors(30_000), &Rtts::new(), std::slice::from_ref(&a));
+        // A transfer is capped from its begin on, its legs together.
+        let mut at = Instant::now();
+        caps.tick(at, &floors(30_000), &Rtts::new(), &[]);
+        let legs: Vec<Leg> = (0..4).map(leg).collect();
+        for l in &legs {
+            caps.start(PEER, &l.2);
         }
-        let one = relay::leg_cap(12_500_000, 30_300, 10, 1, relay::LEG_SNDBUF);
-        assert_eq!(cap(&a), one);
-        assert!(one < relay::LEG_SNDBUF, "{one}");
+        let together = |legs: &[Leg]| legs.iter().map(cap).sum::<u32>();
+        assert!(together(&legs) <= START && together(&legs) > 0);
+        second(&mut caps, &mut at, &legs, 12_500_000, 30_000);
+        assert!(together(&legs) <= START && together(&legs) > 0);
         // The variable at 0: no cap where a tunnel sets none.
-        let off = super::super::Settings::from_vars(|name| {
-            (name == relay::QUEUE_ENV).then(|| "0".to_string())
-        })
-        .unwrap();
+        let off = of(Some("0"));
         assert_eq!((off.queue_ms, off.queue_env), (0, true));
         assert_eq!(
             Caps::new(off.queue_ms, relay::LEG_SNDBUF).queue(PEER),

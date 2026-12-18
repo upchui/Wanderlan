@@ -15,7 +15,8 @@ scripts/systemd-test.sh       # the daemon under systemd with the hardened unit
 scripts/kernel-tests.sh       # the BPF programs with real frames on this machine's kernel (TCX links too)
 scripts/pi-kernels.sh         # the same on Raspberry Pi OS, Debian and Ubuntu kernels (QEMU, arm64)
 scripts/bench.sh              # throughput, packets per second, CPU and drops of two sites; A/B: --ref A --ref B
-scripts/vm-bench.sh           # the same in VMs on KVM, like Proxmox: where packets are dropped
+scripts/relay-cap.sh          # what the cap of the lane relay costs and gives on an emulated line (rate, ping)
+scripts/vm-bench.sh           # the same as bench.sh in VMs on KVM, like Proxmox: where packets are dropped
 scripts/bpf-cost.sh           # ns per packet of each block of the BPF programs on this machine's kernel
 ```
 
