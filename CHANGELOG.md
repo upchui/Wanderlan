@@ -2,6 +2,34 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.29] - 2026-12-18
+
+- Encrypted tunnels carry everything but TCP in 32 bytes less per packet
+  than plain VXLAN between two boxes of 1.3.29, 18 more than with 1.3.28:
+  the two boxes agree on a short number for each conversation (its VNI,
+  MAC addresses and VLAN tag), and its packets carry that number instead
+  (2 bytes after the IP header, IP protocol 254). A ping of 56 bytes takes
+  172 bytes on the path (188 with 1.3.28, 204 plain), a datagram of 64
+  bytes 188 (204, 220), a frame that fits 1468 instead of 1500; in the
+  lab a line of 20 Mbit/s carried 8 % more datagrams of 64 bytes than
+  with 1.3.28 (16 % more than plain), 5 % more of 200 bytes. A
+  conversation gets its number after 3 packets within a second; its
+  packets go as definitions (which decode by themselves) until the other
+  box confirms exactly what it holds, and only then short. A short packet
+  whose entry the receiver does not hold whole is dropped and counted,
+  never rebuilt from half an entry or another conversation's; the sender
+  hears of it within 50 ms and defines the entry again. After a restart
+  of the receiving daemon its peers define all entries again as soon as
+  they see the new run. A box uses the table only towards a peer that
+  says it decodes it, so a peer of 1.3.28 or older gets its packets as
+  before. `wanderlan status` shows it per tunnel (`table: 12 entries to
+  the peer (0 defining), 9 from it; sent … short …`), with the short
+  packets dropped, if any; `WANDERLAN_COMPRESS_TABLE=0` turns the table
+  off on a box and keeps the compression without it.
+- A peer's daemon that starts again is seen in its first answer to a
+  probe, not up to 10 s later with its requests: the compression to it
+  no longer goes off and on again after such a start.
+
 ## [1.3.28] - 2026-12-18
 
 - One TCP connection through the lane relay gets about the rate of the

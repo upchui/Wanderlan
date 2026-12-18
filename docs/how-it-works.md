@@ -1901,11 +1901,83 @@ and counted, never passed on half rebuilt; the status shows the count.
 in place; it says so in its answers to the control probes of a peer (a
 bit of the answer, per tunnel). A box compresses towards a peer only once
 that peer's answer said it, and stops when an answer no longer says it or
-the peer started again (until it says it again). A peer of 1.3.27 or older
+the peer started again (until it says it again; from 1.3.29 on every
+answer carries a tag of the daemon's run, so a box sees a new run in its
+first answer, not only up to 10 s later in its requests). A peer of 1.3.27 or older
 never says it and gets its packets as before; a box of 1.3.28 decodes what
 a peer sends either way. Only a peer that goes back to an older version
 can lose a few packets: those its old self gets before the next probe
 (5 s at most), which its kernel drops.
+
+### The table
+
+From 1.3.29 on two boxes also agree on short numbers for what repeats in
+every frame of a conversation: the VNI, the destination and source MAC
+and the VLAN tag. A packet of a conversation that has its entry goes with
+2 bytes after the IP header (the IP protocol 254: the kind, the index)
+instead of 18 to 22, so a frame with a tag and IPv4, IPv6 or ARP is 32
+bytes shorter than plain VXLAN (without a tag 28, 2 less with another
+EtherType, which follows). The UDP source port does not travel either: the
+receiver writes its own port of the tunnels inside.
+
+**How an entry comes about**: the program on the way out notes every
+conversation without an entry (at most 1024 of them, an LRU); the daemon
+looks every 100 ms and gives those with 3 packets within a second an
+index, 256 per peer, as long as one is free. The packets of a new entry go
+as *definitions*: everything the stateless compression carries, the index
+and its generation, 1 byte less than without the table. A definition
+decodes by itself, and writes the receiver's entry where it differs. The
+receiver's daemon looks at its entries every 50 ms after definitions came
+and tells the sender exactly what it holds (a message on the control port,
+sealed with the keys of the pair for the sender's run, so a copy from
+before a start opens nowhere); the sender takes an entry as confirmed only
+where that matches what it defined to the last byte, and only then sends
+*short* packets for it. An entry unused for 10 minutes is freed (30 s
+where all 256 are taken and other conversations wait); its index is given
+out again 150 s later, with the other generation.
+
+**Why a short packet never decodes wrong**: the receiver keeps an entry in
+three words of 8 bytes, each written and read with one store and one load
+and each with a version byte; a definition that changes it writes all
+three with the next version. The decoder rebuilds a short packet only from
+an entry whose three versions are the same, which is valid and of the
+packet's generation, and drops (and counts) every other one, so it never
+reads half an entry as a whole one. A short packet only leaves for an
+entry the receiver confirmed with that very content, and a definition of
+other content for the same index and generation cannot be on the way
+then: an index is given out again only 150 s after it was freed (longer
+than WireGuard keeps a packet), with the other generation, and a daemon
+that started again since the boot gives no index for 150 s (its boot id
+in `/var/lib/wanderlan/compress-table`). After a boot the packets of the
+run before are gone, and the new run sends short packets only for what the
+receiver confirmed to it.
+
+**When the receiver lost its entries** (its daemon started again, or a
+short packet overtook its own definition on another lane): it drops the
+short packets without their entry, counts them, notes when, and tells the
+sender within 50 ms, which defines those entries again; a new run of the
+receiver's daemon makes the sender define all of them again, as soon as
+it sees the new run (in the first answer to a probe; its table messages
+carry the new run too). Each box defines towards a peer only where the
+peer says in its answers that it decodes the table (a bit, per tunnel):
+a peer of 1.3.28 or older never says it and gets its packets as before.
+
+**Memory**: per box 128 peers with a table (a peer beyond them is
+compressed without it), 256 entries per peer. The maps take about 1.4 MB
+(the entries on the way in, 32 bytes each, and the states of those on the
+way out), and the hash of the entries on the way out up to 2.6 MB more as
+they are used; they are made only where a program uses them.
+
+**The status**: `wanderlan status` shows per tunnel `table: <n> entries
+to the peer (<m> defining), <k> from it; sent … short, … defining, …
+without; received … short, … defining`, and the short packets dropped
+without their entry where there are any; `--json`:
+`wireguard.compress.table`; the terminal UI: the row `Table` of the peer.
+
+**The environment**: `WANDERLAN_COMPRESS_TABLE=0` turns the table off on
+the box: it defines nothing, keeps no entries and no longer says it
+decodes the table; the compression without it stays. `WANDERLAN_COMPRESS=0`
+turns both off.
 
 **What it saves** on the path: WireGuard pads what it encrypts to a
 multiple of 16 bytes, so a packet is 16 bytes shorter where the 14 cross
@@ -1915,10 +1987,16 @@ on average. That counts where packets are small: a ping of 56 bytes takes
 game) 204 instead of 220 (7 % less). A full packet gains nothing: the box
 splits frames at the same size as without the compression (so that a peer
 that stops decoding still gets packets that fit), and WireGuard pads the
-14 bytes back. See [Performance](performance.md#bytes-per-packet). The
-blocks cost about 100 ns per packet, both together (encode on one box,
-decode on the other), on the x86 of the test lab; TCP and the packets of
-the lane relay pass them in a few ns.
+14 bytes back. With the table a packet is always 32 bytes shorter than
+plain: a ping of 56 bytes 172, a datagram of 64 bytes 188, one of 200
+bytes 316 instead of 348, and a frame that fits 1468 instead of 1500; in
+the lab a line of 20 Mbit/s carried 8 % more datagrams of 64 bytes than
+with the compression without the table, 16 % more than plain, and a
+datagram of 1380 bytes went in one packet instead of two. See
+[Performance](performance.md#bytes-per-packet). The blocks cost about
+100 ns per packet, both together (encode on one box, decode on the other),
+on the x86 of the test lab, the table about 50 ns more; TCP and the
+packets of the lane relay pass them in a few ns.
 
 **The status**: `wanderlan status` shows per encrypted tunnel
 `compression: both ways (all but TCP)`, `to the peer only`, `from the peer

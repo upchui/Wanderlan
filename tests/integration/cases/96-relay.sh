@@ -28,7 +28,15 @@
 # compressed (protocol 253 between the inner addresses), none lost; off
 # at site2 (WANDERLAN_COMPRESS=0, as with an older version there) nothing
 # is compressed either way and all passes, and after site2's next restart
-# both ways again. Started without CAP_SYS_ADMIN (no namespace), the relay is off and
+# both ways again. The table of the compression (protocol 254): both boxes
+# define entries towards each other, pings and UDP go short both ways and
+# no short packet is dropped; with the confirmations lost (the NAT drops
+# the messages of the table) a new conversation goes as definitions,
+# nothing short, none lost; with the definitions lost (a filter at site2)
+# nothing short goes and site2 drops no short packet; once they pass, it
+# goes short. A restart of site2 loses at most 1 s of pings more than
+# without the table at natc1 (WANDERLAN_COMPRESS_TABLE=0, as a peer of
+# 1.3.28 would). Started without CAP_SYS_ADMIN (no namespace), the relay is off and
 # says why, nothing of it is there, the tunnel has one lane, the box with
 # the relay does not relay to it, and TCP passes both ways unsplit, in
 # VXLAN, not compressed; no packet failed to decode. (After
@@ -98,19 +106,26 @@ relay_st96() { # relay_st96 <box> <peer site> <jq expression on its relay status
 comp96() {
   relay_peer96 "$1" "$2" '.wireguard.compress | "\(.sends) \(.peer_decodes) \(.decodes) \(.undecodable) \(.failed)"'
 }
-comp_capture96() { # natc1 captures the packets of protocol 253 on all its devices
-  x natc1 "rm -f /tmp/comp96.txt; (timeout 120 tcpdump -nli any 'ip proto 253' > /tmp/comp96.txt 2>/dev/null &); sleep 1"
+# natc1 captures the compressed packets on all its devices: protocol 253
+# (without the table) and 254 (the table's: short packets and definitions)
+comp_capture96() {
+  x natc1 "rm -f /tmp/comp96.pcap; (timeout 120 tcpdump -nUi any -w /tmp/comp96.pcap 'ip proto 253 or ip proto 254' >/dev/null 2>&1 &); sleep 1"
 }
-# comp_seen96: stops the capture: "<protocol 253 to site2> <from site2>"
-# (one that comes in on a lane that hands it on to wlgx is seen twice).
+# comp_seen96: stops the capture: "<compressed to site2> <from site2>
+# <short ones to site2> <from site2>" (short: protocol 254 without the bit
+# of a definition; one that comes in on a lane that hands it on to wlgx is
+# seen twice).
 comp_seen96() {
   sleep 1
   xq natc1 "pkill -x tcpdump; sleep 0.5"
-  x natc1 "echo \$(grep -c 'IP $n1 > $s2:' /tmp/comp96.txt) \$(grep -c 'IP $s2 > $n1:' /tmp/comp96.txt)"
+  x natc1 "r() { tcpdump -nr /tmp/comp96.pcap \"\$1\" 2>/dev/null | grep -c \"IP \$2 > \$3:\"; }
+    s='ip proto 254 and ip[20] & 0x10 == 0'
+    echo \$(r ip $n1 $s2) \$(r ip $s2 $n1) \$(r \"\$s\" $n1 $s2) \$(r \"\$s\" $s2 $n1)"
 }
 # comp_ping96 <count> <size> [<-M do|dont>]: natc1's client pings site2's
 # (ping checks the data that comes back) while natc1 captures: "<lost>
-# <wrong data> <253 to site2> <from site2>".
+# <wrong data> <compressed to site2> <from site2> <short to site2> <from
+# site2>".
 comp_ping96() {
   local out
   comp_capture96
@@ -119,7 +134,7 @@ comp_ping96() {
 }
 # comp_udp96 <bytes>: 3 s of iperf3 -u at 5 Mbit/s in datagrams of <bytes>
 # from natc1's client to site2's while natc1 captures: "<less than 1 % lost>
-# <253 to site2> <from site2>"
+# <compressed to site2> <from site2> <short to site2> <from site2>"
 comp_udp96() {
   local ok
   comp_capture96
@@ -129,7 +144,7 @@ comp_udp96() {
   echo "$ok $(comp_seen96)"
 }
 # comp_pass96 <tag> <how>: pings and UDP of 64 and 1400 bytes pass, none
-# lost; <how> 253: compressed both ways, else none. (Full frames: at the
+# lost; <how> 253: compressed both ways (protocol 253 or 254), else none. (Full frames: at the
 # path of 1492, split by the box. At 1500, where the box leaves them to be
 # fragmented outside, they did not get through here, compressed or not.)
 comp_pass96() {
@@ -137,8 +152,8 @@ comp_pass96() {
   wait_for 60 "$tag: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
   # (The neighbour flushed: its ARP request, a broadcast, goes first.)
   x c-natc1 "ip neigh flush all"
-  read -r lost wrong out in <<<"$(comp_ping96 50 56)"
-  info "$tag: 50 pings: $lost lost, $wrong with wrong data; protocol 253 at natc1: $out to site2, $in from it"
+  read -r lost wrong out in sout sin <<<"$(comp_ping96 50 56)"
+  info "$tag: 50 pings: $lost lost, $wrong with wrong data; compressed at natc1: $out to site2, $in from it (short: $sout, $sin)"
   check "$tag: VLAN 20: 50 pings from natc1's client to site2's and back, none lost, no wrong data" \
     test "${lost:-x} ${wrong:-x}" = "0 0"
   if [ "$how" = 253 ]; then
@@ -147,8 +162,8 @@ comp_pass96() {
     check "$tag: they went uncompressed, both ways" test "${out:-1}" = 0 -a "${in:-1}" = 0
   fi
   for size in 64 1400; do
-    read -r ok out in <<<"$(comp_udp96 $size)"
-    info "$tag: UDP in datagrams of $size bytes: less than 1 % lost: $ok; protocol 253 at natc1: $out to site2, $in from it"
+    read -r ok out in sout sin <<<"$(comp_udp96 $size)"
+    info "$tag: UDP in datagrams of $size bytes: less than 1 % lost: $ok; compressed at natc1: $out to site2, $in from it (short: $sout, $sin)"
     check "$tag: VLAN 20: 3 s of UDP in datagrams of $size bytes, less than 1 % lost" test "$ok" = true
     if [ "$how" = 253 ]; then
       check "$tag: they went compressed" test "${out:-0}" -ge 1000
@@ -170,7 +185,8 @@ fi
 limits_natc1=$(x natc1 "ip mptcp limits show")
 limits_site2=$(x site2 "ip mptcp limits show")
 # (Each split goes to the log at debug.)
-relay_env="WANDERLAN_LANE_RELAY_POOL=1 RUST_LOG=info,wanderland::relay=debug"
+# (The table of the compression waits 5 s after a start, not 150.)
+relay_env="WANDERLAN_LANE_RELAY_POOL=1 WANDERLAN_COMPRESS_TABLE_HOLD=5 RUST_LOG=info,wanderland::relay=debug"
 xp natc1 "$relay_env wl-daemon restart"
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs" x natc1 "wanderlan status --json"
@@ -618,8 +634,8 @@ relay_fit96 1492 1432 "fragments lost"
 # frames that do not fit themselves.)
 wait_for 90 "path 1492 (fragments lost): VLAN 20: a full frame passes, split" \
   x c-natc1 "ping -c 1 -W 2 -s 1472 -M dont 10.20.0.2"
-read -r lost wrong out in <<<"$(comp_ping96 20 1472 dont)"
-info "path 1492: 20 full frames split in two: $lost lost; protocol 253 at natc1: $out to site2, $in from it"
+read -r lost wrong out in sout sin <<<"$(comp_ping96 20 1472 dont)"
+info "path 1492: 20 full frames split in two: $lost lost; compressed at natc1: $out to site2, $in from it (short: $sout, $sin)"
 check "path 1492 (fragments lost): VLAN 20: 20 pings of full frames, split in two on their way, pass compressed both ways" \
   test "${lost:-x} ${wrong:-x}" = "0 0" -a "${out:-0}" -ge 40 -a "${in:-0}" -ge 40
 for s in natc1 site2; do
@@ -700,6 +716,8 @@ wait_eq 60 "site2: its status says it is off, nothing compressed to natc1" "fals
 wait_eq 60 "natc1: site2 does not decode, nothing compressed to it" "false false true 0 0" comp96 natc1 site2
 check "natc1: wanderlan status says the peer does not decode" \
   x natc1 "wanderlan status | grep -q 'compression: from the peer only (it does not decode'"
+wait_eq 60 "natc1: site2 does not decode the table, nothing defined to it" "false false" \
+  relay_peer96 natc1 site2 '.wireguard.compress.table | "\(.sends) \(.peer_decodes)"'
 check "natc1: its program of wlgx compresses nothing (it decodes still)" \
   x natc1 "wl-hooks wlgx ingress | grep -q ' decomp' && ! wl-hooks wlgx egress | grep -q ' comp='"
 comp_pass96 "off at site2" none
@@ -708,14 +726,180 @@ wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 60 "after site2's restart: natc1 compresses both ways again" "true true true 0 0" comp96 natc1 site2
 wait_eq 60 "site2 too" "true true true 0 0" comp96 site2 natc1
 wait_for 60 "after site2's restart: VLAN 20: pings pass again" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
-read -r lost wrong out in <<<"$(comp_ping96 50 56)"
-info "after site2's restart: 50 pings: $lost lost, $wrong with wrong data; protocol 253 at natc1: $out to site2, $in from it"
-# (natc1 may count site2's new start only with a later request of site2,
-# seconds after an answer of the new run said that it decodes: then it
-# sends uncompressed until the next answer, some ms, which may fall into
-# the pings. Nothing is lost by it.)
-check "after site2's restart: 50 pings pass compressed both ways (natc1's but a few), none lost" \
-  test "${lost:-x} ${wrong:-x}" = "0 0" -a "${out:-0}" -ge 45 -a "${in:-0}" -ge 50
+read -r lost wrong out in sout sin <<<"$(comp_ping96 50 56)"
+info "after site2's restart: 50 pings: $lost lost, $wrong with wrong data; compressed at natc1: $out to site2, $in from it (short: $sout, $sin)"
+check "after site2's restart: 50 pings pass compressed both ways, none lost" \
+  test "${lost:-x} ${wrong:-x}" = "0 0" -a "${out:-0}" -ge 50 -a "${in:-0}" -ge 50
+
+begin "Compression: the table (VNI, MACs and VLAN tag by a short index)"
+
+# tab96 <box> <peer>: "<it defines entries towards the peer> <the peer
+# decodes the table>"; tabn96 <box> <peer> <field>: a field of the table's
+# status (entries, defining, received, sent_short, received_short,
+# dropped, ...).
+tab96() { relay_peer96 "$1" "$2" '.wireguard.compress.table | "\(.sends) \(.peer_decodes)"'; }
+tabn96() { relay_peer96 "$1" "$2" ".wireguard.compress.table.$3"; }
+wait_eq 60 "natc1: it defines entries towards site2, which decodes the table" "true true" tab96 natc1 site2
+wait_eq 60 "site2: towards natc1 too" "true true" tab96 site2 natc1
+check "natc1: the programs of wlgx carry the table both ways" \
+  x natc1 "wl-hooks wlgx egress | grep -q ' tab=' && wl-hooks wlgx ingress | grep -q ' tab='"
+check "natc1: so do its lanes' on the way out" \
+  x natc1 "for d in wlgx1 wlgx2 wlgx3; do wl-hooks \$d egress | grep -q ' tab=' || exit 1; done"
+# (The conversation of the two clients has its entries from the pings
+# before: they go short at once.)
+wait_for 30 "VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
+read -r lost wrong out in sout sin <<<"$(comp_ping96 100 56)"
+info "table: 100 pings: $lost lost, $wrong with wrong data; compressed at natc1: $out to site2, $in from it, short: $sout to site2, $sin from it"
+check "table: VLAN 20: 100 pings, none lost, no wrong data" test "${lost:-x} ${wrong:-x}" = "0 0"
+check "table: they went short both ways (protocol 254, no definition)" \
+  test "${sout:-0}" -ge 95 -a "${sin:-0}" -ge 95
+for size in 64 1400; do
+  read -r ok out in sout sin <<<"$(comp_udp96 $size)"
+  info "table: UDP in datagrams of $size bytes: less than 1 % lost: $ok; compressed at natc1: $out to site2, short: $sout"
+  check "table: VLAN 20: 3 s of UDP in datagrams of $size bytes, less than 1 % lost, short" \
+    test "$ok" = true -a "${sout:-0}" -ge 1000
+done
+for b in natc1:site2 site2:natc1; do
+  info "${b%%:*}: the table with ${b#*:}: $(relay_peer96 "${b%%:*}" "${b#*:}" '.wireguard.compress.table | tostring')"
+done
+check "natc1: entries to site2 in use, site2's kept" \
+  test "$(tabn96 natc1 site2 entries)" -ge 1 -a "$(tabn96 natc1 site2 received)" -ge 1
+check "site2: it decoded short packets of natc1, dropped none" \
+  test "$(tabn96 site2 natc1 received_short)" -gt 0 -a "$(tabn96 site2 natc1 dropped)" = 0
+check "natc1: dropped none of site2's" test "$(tabn96 natc1 site2 dropped)" = 0
+check "wanderlan status says it in the lines of the tunnel" \
+  x natc1 "wanderlan status | grep -q 'table: [0-9]* entries to the peer'"
+
+# The confirmations lost (the NAT drops every message of the table, both
+# ways): a new conversation (natc1's client with another MAC address)
+# goes as definitions, which decode by themselves; nothing short, nothing
+# lost. Once they pass again, it goes short.
+mac96=$(x c-natc1 "cat /sys/class/net/trunk0.20/address")
+newmac96() { # newmac96 <mac>: natc1's client on VLAN 20 with it, ARP anew
+  x c-natc1 "ip link set dev trunk0.20 address $1 && ip neigh flush all"
+  x c-site2 "ip neigh flush all"
+}
+x nat "nft add table ip tab96 && nft add chain ip tab96 f96 '{ type filter hook forward priority -10; }' &&
+  nft add rule ip tab96 f96 udp sport 51821 @th,96,8 5 counter drop &&
+  nft add rule ip tab96 f96 udp dport 51821 @th,96,8 5 counter drop"
+newmac96 02:96:00:00:00:01
+wait_for 30 "confirmations lost: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
+read -r lost wrong out in sout sin <<<"$(comp_ping96 50 56)"
+dropped=$(x nat "nft list table ip tab96 | grep -o 'packets [0-9]*' | awk '{ n += \$2 } END { print n + 0 }'")
+info "confirmations lost: 50 pings: $lost lost, $wrong with wrong data; compressed: $out to site2, $in from it, short: $sout, $sin; messages of the table dropped at the NAT: $dropped"
+check "confirmations lost: 50 pings pass, none lost, no wrong data, none short" \
+  test "${lost:-x} ${wrong:-x} ${sout:-x} ${sin:-x}" = "0 0 0 0"
+check "confirmations lost: the NAT dropped messages of the table" test "${dropped:-0}" -gt 0
+wait_for 5 "confirmations lost: natc1 defines an entry towards site2" \
+  eval '[ "$(tabn96 natc1 site2 defining)" -ge 1 ]'
+x nat "nft delete table ip tab96"
+read -r lost wrong out in sout sin <<<"$(comp_ping96 50 56)"
+info "confirmations pass again: 50 pings: $lost lost, short: $sout to site2, $sin from it"
+check "confirmations pass again: 50 pings, none lost, short both ways" \
+  test "${lost:-x} ${wrong:-x}" = "0 0" -a "${sout:-0}" -ge 40 -a "${sin:-0}" -ge 40
+
+# The definitions of natc1 lost at site2 (a filter before the programs of
+# its WireGuard devices drops them), another new conversation: its first
+# packets pass without an entry, then its definitions are lost (and its
+# pings with them); natc1 sends nothing short without a confirmation, so
+# site2 drops no short packet. Once they pass, it goes short.
+tabdrop96() { # tabdrop96 add|del
+  local d
+  for d in wlgx wlgx1 wlgx2 wlgx3; do
+    if [ "$1" = add ]; then
+      x site2 "tc qdisc add dev $d clsact 2>/dev/null; tc filter add dev $d ingress prio 1 protocol ip u32 match ip protocol 254 0xff match u8 0x10 0x10 at 20 action drop"
+    else
+      x site2 "tc filter del dev $d ingress prio 1"
+    fi
+  done
+}
+before=$(tabn96 site2 natc1 dropped)
+tabdrop96 add
+newmac96 02:96:00:00:00:02
+read -r lost wrong out in sout sin <<<"$(comp_ping96 50 56)"
+info "definitions lost: 50 pings: $lost lost, $wrong with wrong data; short: $sout to site2, $sin from it"
+check "definitions lost: no wrong data, nothing short to site2" test "${wrong:-x} ${sout:-x}" = "0 0"
+check "definitions lost: site2 dropped no short packet of natc1 meanwhile" \
+  test "$(tabn96 site2 natc1 dropped)" = "$before"
+tabdrop96 del
+wait_for 30 "definitions pass again: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
+read -r lost wrong out in sout sin <<<"$(comp_ping96 50 56)"
+info "definitions pass again: 50 pings: $lost lost, short: $sout to site2, $sin from it"
+check "definitions pass again: 50 pings, none lost, short both ways" \
+  test "${lost:-x} ${wrong:-x}" = "0 0" -a "${sout:-0}" -ge 40 -a "${sin:-0}" -ge 40
+
+# short96: 20 pings pass, at least 15 short each way
+short96() {
+  local lost wrong out in sout sin
+  read -r lost wrong out in sout sin <<<"$(comp_ping96 20 56)"
+  [ "${lost:-x} ${wrong:-x}" = "0 0" ] && [ "${sout:-0}" -ge 15 ] && [ "${sin:-0}" -ge 15 ]
+}
+# A restart of the receiver: how long pings (20 ms apart) find no way
+# while site2's daemon starts again, with the table (natc1's short packets
+# would meet empty maps at site2 until natc1 sees the new run) and without
+# it at natc1 (as a peer of 1.3.28: the compression without the table);
+# the daemon alone and as the unit does it (the cleanup between stop and
+# start). Both end when natc1's WireGuard shakes hands with the new run.
+# restart_loss96 <tag> alone|unit: sets out96 (the longest time without a
+# reply, in ms), lost96 (pings lost of 1500) and dropped96 (short packets
+# site2 dropped after its start)
+restart_loss96() {
+  x c-natc1 "rm -f /tmp/rs96.txt; (ping -D -c 1500 -i 0.02 -W 1 10.20.0.2 > /tmp/rs96.txt 2>&1 &); sleep 3"
+  if [ "$2" = unit ]; then
+    xp site2 "wl-daemon stop && wanderland --cleanup >/dev/null 2>&1; $relay_env wl-daemon start"
+  else
+    xp site2 "$relay_env wl-daemon restart"
+  fi
+  wait_for 60 "$1: site2: the daemon runs again" x site2 "wanderlan status --json"
+  wait_for 90 "$1: the pings are through" x c-natc1 "grep -q 'packets transmitted' /tmp/rs96.txt"
+  lost96=$(x c-natc1 "awk '/packets transmitted/ { print \$1 - \$4 }' /tmp/rs96.txt")
+  out96=$(x c-natc1 "awk -F'icmp_seq=' 'NF > 1 { t = substr(\$1, 2, 17) + 0; if (lt && t - lt > m) m = t - lt; lt = t } END { printf \"%d\", m * 1000 }' /tmp/rs96.txt")
+  dropped96=$(tabn96 site2 natc1 dropped)
+  info "$1: ${out96:-?} ms without a reply, ${lost96:-?} of 1500 pings lost, ${dropped96:-?} short packets dropped at site2 after its start"
+}
+wait_for 60 "with the table: pings go short both ways" short96
+restart_loss96 "a restart of site2 with the table, the daemon alone" alone
+out_tab_alone=$out96
+check "a restart of site2 with the table, the daemon alone: site2 dropped no short packet" test "${dropped96:-x}" = 0
+wait_for 90 "after it: pings go short both ways again" short96
+restart_loss96 "a restart of site2 with the table, as the unit" unit
+out_tab_unit=$out96
+check "a restart of site2 with the table, as the unit: site2 dropped no short packet" test "${dropped96:-x}" = 0
+wait_for 120 "after it: pings go short both ways again" short96
+xp natc1 "WANDERLAN_COMPRESS_TABLE=0 $relay_env wl-daemon restart"
+wait_for 30 "natc1: the daemon runs again, the table off" x natc1 "wanderlan status --json"
+check "natc1: its log says the table is off" \
+  x natc1 "grep -q 'WANDERLAN_COMPRESS_TABLE=0' /var/log/wanderland.log"
+wait_eq 60 "natc1: its status says the table is off" true tabn96 natc1 site2 off
+wait_eq 60 "site2: natc1 does not decode the table, nothing defined to it" "false false" tab96 site2 natc1
+wait_eq 60 "natc1 and site2 compress both ways still" "true true true 0 0 true true true 0 0" \
+  eval 'echo $(comp96 natc1 site2) $(comp96 site2 natc1)'
+wait_for 60 "table off at natc1: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
+read -r lost wrong out in sout sin <<<"$(comp_ping96 50 56)"
+info "table off at natc1: 50 pings: $lost lost; compressed: $out to site2, $in from it, short: $sout, $sin"
+check "table off at natc1: 50 pings pass compressed both ways, none short, none lost" \
+  test "${lost:-x} ${wrong:-x} ${sout:-x} ${sin:-x}" = "0 0 0 0" -a "${out:-0}" -ge 50 -a "${in:-0}" -ge 50
+restart_loss96 "a restart of site2 without the table at natc1, the daemon alone" alone
+out_base_alone=$out96
+wait_for 120 "after it: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
+restart_loss96 "a restart of site2 without the table at natc1, as the unit" unit
+out_base_unit=$out96
+info "a restart of site2 (the receiver), ms without a reply: the daemon alone $out_tab_alone with the table, $out_base_alone without; as the unit $out_tab_unit with the table, $out_base_unit without"
+# (One probe of natc1 that comes a little later, one handshake that comes
+# too early and is set anew 1 s later: 3 s more are no fault of the table.)
+check "a restart of site2 as the unit: at most 3 s longer without a reply with the table ($out_tab_unit ms) than without ($out_base_unit ms), at most 10 s" \
+  test "${out_tab_unit:-99999}" -le $((${out_base_unit:-0} + 3000)) -a "${out_tab_unit:-99999}" -le 10000
+check "a restart of the daemon alone: at most 3 s longer without a reply with the table ($out_tab_alone ms) than without ($out_base_alone ms), at most 10 s" \
+  test "${out_tab_alone:-99999}" -le $((${out_base_alone:-0} + 3000)) -a "${out_tab_alone:-99999}" -le 10000
+wait_for 120 "after it: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
+xp natc1 "$relay_env wl-daemon restart"
+wait_for 30 "natc1: the daemon runs again, the table on" x natc1 "wanderlan status --json"
+wait_eq 60 "natc1 and site2 define entries towards each other again" "true true true true" \
+  eval 'echo $(tab96 natc1 site2) $(tab96 site2 natc1)'
+newmac96 "$mac96"
+wait_for 90 "the table on again: pings go short both ways" short96
+check "natc1 and site2: no packet failed to decode or compress" \
+  test "$(comp96 natc1 site2 | cut -d' ' -f4-) $(comp96 site2 natc1 | cut -d' ' -f4-)" = "0 0 0 0"
 
 begin "Lane relay: off where its namespace cannot be made, nothing relayed to a box without it"
 
@@ -782,10 +966,10 @@ comp_capture96
 x c-site2 "(timeout 60 nc -l 5294 > /dev/null) >/dev/null 2>&1 & sleep 1"
 check "VLAN 20: 4 MiB of TCP from natc1's client to site2's, unsplit" \
   x c-natc1 "timeout 60 nc -N 10.20.0.2 5294 < /tmp/tcp96.bin"
-read -r out in <<<"$(comp_seen96)"
+read -r out in _ _ <<<"$(comp_seen96)"
 vx=$(x natc1 "pkill -x tcpdump; sleep 0.5; grep -c . /tmp/vx96.txt || true")
-info "natc1 while 4 MiB of TCP passed: $vx VXLAN packets; protocol 253: $out to site2, $in from it"
-check "natc1: they went in VXLAN, not compressed (protocol 253: a few, other frames)" \
+info "natc1 while 4 MiB of TCP passed: $vx VXLAN packets; compressed: $out to site2, $in from it"
+check "natc1: they went in VXLAN, not compressed (protocol 253 or 254: a few, other frames)" \
   test "${vx:-0}" -ge 2000 -a "${out:-999}" -lt 100 -a "${in:-999}" -lt 100
 check "natc1 and site2: no packet failed to decode or compress" \
   test "$(comp96 natc1 site2 | cut -d' ' -f4-) $(comp96 site2 natc1 | cut -d' ' -f4-)" = "0 0 0 0"

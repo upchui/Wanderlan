@@ -1657,7 +1657,22 @@ to it, 12 bytes more payload in every packet (not where
 tunnels and no longer tells its peers that it decodes them, so they send
 theirs uncompressed too; it still decodes what comes. Unset or \fB1\fR: on
 (all but TCP, towards the peers that decode; 14 bytes less in each
-packet WireGuard encrypts).
+packet WireGuard encrypts). \fB0\fR turns the table of the compression
+off too.
+.TP
+.B WANDERLAN_COMPRESS_TABLE
+\fB0\fR: the box keeps no table of the compression: it defines no
+entries towards its peers, keeps none of theirs and no longer tells them
+that it decodes the table, so they send their packets to it without it
+too; the compression without the table stays. Unset or \fB1\fR: on (a
+conversation's packets carry a short index of its VNI, MAC addresses and
+VLAN tag once the peer confirmed it, 32 bytes less than plain VXLAN in a
+packet with a tag).
+.TP
+.B WANDERLAN_COMPRESS_TABLE_HOLD
+For tests: the seconds an index waits after it was freed, and a start of
+the daemon that is not the first since the boot waits before it gives
+indexes (default 150).
 .SH FILES
 .\" FILES of man wanderlan.
 .TP
@@ -1696,7 +1711,9 @@ What belongs to the box stays over a reset of the default network, among
 it \fBrelay.json\fR (what the lane relay changed on the box, which the
 cleanup takes back) and \fBrelay\-destinations.json\fR (the MACs its
 splits went to); the relay removes both once no network has tunnels with
-lanes.
+lanes. \fBcompress\-table\fR holds the boot of the daemon's last start
+(the kernel's boot id): a start in the same boot waits 150 s before the
+table of the compression gives indexes.
 .TP
 .BI /var/lib/wanderlan/networks/ name /
 The same for a further network.

@@ -2275,5 +2275,105 @@ mod tests {
                 }
             }
         }
+
+        /// What the table costs per packet, as [`cost`] measures it: one
+        /// program that compresses and decodes again, the frame short by
+        /// the table (its entry confirmed at the sender, whole at the
+        /// receiver) against the same program without the table (v1).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn table_cost() {
+            use crate::sys::ctable::{Key, Op, handle, reference as tr};
+            use std::os::fd::AsRawFd as _;
+            for access in [Access::Helper, Access::Direct] {
+                let count = Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap();
+                let table = ctable::TableMaps::create().unwrap();
+                let Ok((enc, dec)) = table_programs(access, &count, &table, SRC) else {
+                    assert_eq!(access, Access::Direct);
+                    continue;
+                };
+                let both = |with: bool| {
+                    let mut a = Asm::default();
+                    let drop = a.label();
+                    let next = a.label();
+                    let end = a.label();
+                    a.mov(R6, R1);
+                    let mut e = spec(Direction::Egress, access).compress.unwrap();
+                    let mut d = spec(Direction::Ingress, access).compress.unwrap();
+                    if with {
+                        e.table = vec![(DST, TX_SLOT)];
+                        d.table = vec![(SRC, RX_SLOT)];
+                    }
+                    emit_encode(&mut a, access, &e, false, next, drop);
+                    a.bind(next);
+                    let next = a.label();
+                    emit_decode(&mut a, access, &d, false, next, drop);
+                    a.bind(next);
+                    a.ja(end);
+                    a.bind(drop);
+                    a.bind(end);
+                    a.movi(R0, TC_ACT_UNSPEC);
+                    a.exit();
+                    let mut insns = a.finish();
+                    let t = table.fds();
+                    crate::sys::bpf::set_maps(
+                        &mut insns,
+                        &[
+                            (MAP_CT_TX, t.tx.as_raw_fd()),
+                            (MAP_CT_ST, t.st.as_raw_fd()),
+                            (MAP_CT_WANT, t.want.as_raw_fd()),
+                            (MAP_CT_RX, t.rx.as_raw_fd()),
+                            (MAP_CT_CNT, t.cnt.as_raw_fd()),
+                        ],
+                    );
+                    restricted(|| crate::sys::bpf::load(&insns, "test_tab")).unwrap()
+                };
+                let (v1, short) = (both(false), both(true));
+                let run = |prog: &std::os::fd::OwnedFd, p: &[u8]| {
+                    test_run_repeat(prog, &eth(p), 0, 1_000_000).unwrap().ns
+                };
+                for (what, len) in [("small", 100), ("large", 1386)] {
+                    let p = vxlan(&frame(Inner::Udp4, Some(20), len, false), 4244, 50002);
+                    // Its entry: defined (the receiver writes it), then
+                    // confirmed.
+                    let (conv, ..) = tr::conv_of(&p);
+                    let key = Key {
+                        slot: TX_SLOT,
+                        conv,
+                    };
+                    let h = handle(TX_SLOT, 0);
+                    table
+                        .apply(&[
+                            Op::Delete { key },
+                            Op::State {
+                                handle: h,
+                                state: ctable::ST_DEFINING,
+                            },
+                            Op::Insert { key, handle: h },
+                        ])
+                        .unwrap();
+                    let (_, d) = test_run(&enc, &eth(&p)).unwrap();
+                    test_run(&dec, &d).unwrap();
+                    table
+                        .apply(&[Op::State {
+                            handle: h,
+                            state: ctable::ST_CONFIRMED,
+                        }])
+                        .unwrap();
+                    let (_, out) = test_run(&short, &eth(&p)).unwrap();
+                    assert_eq!(out, eth(&with_own_port(&p)), "{access:?} {what}: back");
+                    let before =
+                        table.counters(u32::from(RX_SLOT)).unwrap()[ctable::Stat::RxShort as usize];
+                    let ns = run(&short, &p);
+                    let after =
+                        table.counters(u32::from(RX_SLOT)).unwrap()[ctable::Stat::RxShort as usize];
+                    assert_eq!(after - before, 1_000_000, "{access:?} {what}: all short");
+                    say!(
+                        "{access:?}, {what} frame: compressed and decoded {} ns by v1, {ns} ns short by the table",
+                        run(&v1, &p),
+                    );
+                }
+            }
+        }
     }
 }

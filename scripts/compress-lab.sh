@@ -5,8 +5,10 @@
 # (tests/bench/compose.yml, a project of its own): site1 and site2, an
 # encrypted tunnel with its lanes, a device behind each in VLAN 20.
 #
-# Per setting (`on`: as the boxes start; `off`: WANDERLAN_COMPRESS=0 at
-# both) and size of UDP payload: iperf3 -u from site1's device to site2's
+# Per setting (`on`: as the boxes start, with the table of the compression;
+# `stateless`: WANDERLAN_COMPRESS_TABLE=0 at both, the compression without
+# the table, as 1.3.28; `off`: WANDERLAN_COMPRESS=0 at both) and size of UDP
+# payload: iperf3 -u from site1's device to site2's
 # at a rate of datagrams the line carries, and the bytes and packets site1
 # sent on its uplink per datagram (IP and Ethernet; WireGuard, its padding
 # and the split included); then the same at a line of --rate Mbit/s (tbf in
@@ -16,11 +18,11 @@
 # out (the encoder), site2's way in (the decoder).
 #
 # Usage: scripts/compress-lab.sh [--rate R] [--pps N] [--sizes "S ..."]
-#          [--modes "on off"] [--name N]
+#          [--modes "on stateless off"] [--name N]
 #   --rate R    Mbit/s of the line from site1 to site2 (default 20)
 #   --pps N     datagrams per second for the bytes per datagram (default 4000)
 #   --sizes S   UDP payloads in bytes (default "64 200 512 1200 1380")
-#   --modes M   the settings (default "on off")
+#   --modes M   the settings (default "on stateless off")
 #   --name N    the report: target/bench/N.md (default compress-lab)
 #
 #   KEEP=1        keep the containers afterwards
@@ -34,7 +36,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 
-RATE=20 PPS=4000 SIZES="64 200 512 1200 1380" MODES="on off"
+RATE=20 PPS=4000 SIZES="64 200 512 1200 1380" MODES="on stateless off"
 name=compress-lab
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -119,10 +121,17 @@ ready() {
 compress() {
   status "$1" | jq -r '.peers[0].wireguard.compress | if . == null then "null" else "\(.sends) \(.peer_decodes) \(.decodes)" end'
 }
+# table <site>: "<defines entries> <the peer decodes the table>" of its
+# tunnel ("null" without the table)
+table() {
+  status "$1" | jq -r '.peers[0].wireguard.compress.table | if . == null then "null" else "\(.sends) \(.peer_decodes)" end'
+}
 start_daemons() { # start_daemons <env of both>
   local s
+  # (A start after the first since the boot gives the table's indexes
+  # after 2 s here, not 150.)
   for s in site1 site2; do
-    xp "$s" "$1 ${DAEMON_ENV:-} wl-daemon restart"
+    xp "$s" "$1 WANDERLAN_COMPRESS_TABLE_HOLD=2 ${DAEMON_ENV:-} wl-daemon restart"
   done
   for s in site1 site2; do
     wait_until 120 "$s: tunnel up, encrypted" ready "$s" 1
@@ -215,12 +224,16 @@ pings=""
 for mode in $MODES; do
   case "$mode" in
     on) env="" ;;
+    stateless) env="WANDERLAN_COMPRESS_TABLE=0" ;;
     off) env="WANDERLAN_COMPRESS=0" ;;
     *) echo "unknown setting: $mode" >&2; exit 2 ;;
   esac
   start_daemons "$env"
   if [ "$mode" = on ] && [ -z "${IMAGE2:-}" ]; then
     wait_until 60 "on: both compress" eval '[ "$(compress site1) $(compress site2)" = "true true true true true true" ]'
+    wait_until 60 "on: both define entries of the table" eval '[ "$(table site1) $(table site2)" = "true true true true" ]'
+  elif [ "$mode" = stateless ]; then
+    wait_until 60 "stateless: both compress" eval '[ "$(compress site1) $(compress site2)" = "true true true true true true" ]'
   elif [ "$mode" = on ]; then
     wait_until 60 "on, site2 older: site1 compresses nothing, decodes" eval '[ "$(compress site1)" = "false false true" ]'
   else
@@ -229,6 +242,8 @@ for mode in $MODES; do
   log "$mode: site1: $(x site1 "wanderlan status | grep 'compression:' || echo 'compression: (not shown)'")"
   log "$mode: site2: $(x site2 "wanderlan status | grep 'compression:' || echo 'compression: (not shown)'")"
   wait_until 30 "$mode: c-site1 reaches c-site2" x c-site1 "ping -c 2 -i 0.2 -W 1 10.20.0.2"
+  # (The conversation of the two devices gets its entries of the table.)
+  x c-site1 "ping -q -c 20 -i 0.05 10.20.0.2" >/dev/null || true
   for size in $SIZES; do
     x t-router "tc qdisc del dev $TO2 root 2>/dev/null || true"
     read -r b0 p0 <<<"$(uplink)"
@@ -253,6 +268,9 @@ for mode in $MODES; do
   read -r b0 p0 <<<"$(uplink)"
   ping_out=$(x c-site1 "ping -q -c 200 -i 0.005 -s 56 10.20.0.2" || true)
   read -r b1 p1 <<<"$(uplink)"
+  for s in site1 site2; do
+    log "$mode: $s: $(x "$s" "wanderlan status | grep 'table:' || echo 'table: (not shown)'")"
+  done
   pings+="| $mode | $(awk -v b=$((b1 - b0)) -v p=$((p1 - p0)) 'BEGIN { printf "%.1f | %.2f", b / 200, p / 200 }') | $(grep -o '[0-9]*% packet loss' <<<"$ping_out") |"$'\n'
 done
 {

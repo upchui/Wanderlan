@@ -549,9 +549,12 @@ top of all alike):
 | TCP the relay does not take (MSS 1346) | IP 20, UDP 8, WireGuard 32; VXLAN inside 54 (IP 20, UDP 8, VXLAN 8, Ethernet 14, VLAN tag 4); IP 20, TCP 20, timestamps 12 | 1334 | 1500 | 88.9 % |
 | UDP in a frame that fits (1404 bytes) | as above, UDP 8 | 1358 | 1500 | 90.5 % |
 | the same [compressed](how-it-works.md#compression-between-the-wireguard-devices) (1.3.28) | VXLAN inside 40 (IP 20, its compressed header 20), UDP 8, WireGuard's padding 14 | 1358 | 1500 | 90.5 % |
+| the same short, by the [table](how-it-works.md#the-table) (1.3.29) | VXLAN inside 22 (IP 20, kind and index 2), UDP 8, no padding | 1358 | 1468 | 92.5 % |
 | UDP of 64 bytes (a call, a game) | VXLAN inside 54, IP 20, UDP 8, WireGuard's padding 14 | 64 | 220 | 29.1 % |
 | the same compressed (1.3.28) | VXLAN inside 40, IP 20, UDP 8, padding 12 | 64 | 204 | 31.4 % |
+| the same short, by the table (1.3.29) | VXLAN inside 22, IP 20, UDP 8, padding 14 | 64 | 188 | 34.0 % |
 | a ping of 56 bytes, compressed (1.3.28) | VXLAN inside 40, IP 20, ICMP 8, padding 4 | 56 | 188 (204 without) | 29.8 % |
+| the same short, by the table (1.3.29) | VXLAN inside 22, IP 20, ICMP 8, padding 6 | 56 | 172 | 32.6 % |
 | UDP in a full frame (1514), split by the box | two packets as above, each with its own IP header | 1472 | 1500 + 268 | 83.3 % |
 | the same fragmented outside, where fragments pass | one packet of 1614 in two fragments | 1472 | 1500 + 134 | 90.1 % |
 | an ACK of a leg (no SACK) | inside IP 20, TCP 20, MPTCP 12, padding 12 | 0 | 124 | |
@@ -562,6 +565,10 @@ both decode) leaves 14 bytes out of each; WireGuard pads what it encrypts
 to a multiple of 16, so a packet is 16 bytes shorter on the path or as long
 as before, 14 on average, and a full one gains nothing (the box splits at
 the same size, WireGuard pads the 14 back): it counts for small packets.
+With the [table](how-it-works.md#the-table) (1.3.29) a packet of a
+conversation that has its entry leaves 32 bytes out (a frame with a tag):
+two of WireGuard's steps of 16, so it is exactly 32 bytes shorter on the
+path at every size, a frame that fits too.
 Over IPv6 outside every packet through WireGuard carries 20 bytes more of
 header, and a leg segments at 1420 (1352 bytes of payload in 1500; 1.3.27
 took 1328 in 1488). A full frame is
