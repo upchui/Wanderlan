@@ -98,6 +98,13 @@
 //!   the way, whatever the window. What legs keep per byte is learned per
 //!   peer in the ticks at their best rate ([`SHARE_MIN`] of [`SHARES`] at
 //!   least).
+//! - **A line that gets faster**: the queue of the legs is gone, and they
+//!   deliver [`FASTER`] times what they did. The window begins a new start
+//!   from what it is, with the legs' congestion control ([`Peer::faster`]):
+//!   while it grew by [`RAMP_MAX`] a probe, two of four lanes often got next
+//!   to nothing of it, and the connection waited for them in order. (An
+//!   emulated line from 50 to 300 Mbit/s, the first step after 40 s, 16
+//!   times: 90 % of it after 1 s each time, and after 2 to 7 s before.)
 //! - **Pushes** free a stuck lane, and say whether the window or the path is
 //!   the limit. BBR may take the bandwidth of one subflow for next to
 //!   nothing once its share of a bounded window was small for a while: it
@@ -323,6 +330,10 @@ const BLIND_GROWTH: f64 = 4.0;
 const RAMP: f64 = 0.5;
 const RAMP_MAX: f64 = 1.15;
 const START_MAX: f64 = 2.0;
+/// Legs whose probes say that their queue is gone and that deliver this many
+/// times what they did in the ticks before are on a line that got faster: the
+/// window begins a new start there ([`Peer::faster`]).
+const FASTER: f64 = 1.3;
 /// What the window of a start grows to at most, as a part of what the rate
 /// of the legs needs at the aim, by their most on the way per byte.
 const START_ROOM: f64 = 1.25;
@@ -1230,6 +1241,27 @@ impl Peer {
         self.blind = None;
         self.most = [0.0; 2];
         self.early.clear();
+    }
+
+    /// The line got faster: the window begins a new start from what it is
+    /// now, and the congestion control of the legs begins anew with it. (By
+    /// [`RAMP_MAX`] a probe the window took 2 s and more from 50 to 300
+    /// Mbit/s. The scheduler of MPTCP hands a lane a chunk of 64 KB and the
+    /// next once that has left: while the window grew, the lanes that were
+    /// the faster ones took all of it, and the others stayed at 2 to 5 Mbit/s
+    /// for up to half a minute, with the connection waiting for them in
+    /// order. BBR anew alone did not help them.)
+    fn faster(&mut self) {
+        self.phase = Phase::Start;
+        self.started = 0;
+        self.blind = None;
+        self.most = [0.0; 2];
+        self.early.clear();
+        self.recent.clear();
+        self.ticks.clear();
+        self.push = None;
+        self.above = None;
+        self.anew = self.anew.wrapping_add(1);
     }
 
     /// With `share` of the window on the way a lane is stuck ([`STUCK`]).
@@ -2339,6 +2371,17 @@ impl Caps {
         // 3 s. It grows up to what the rate of the legs needs at the aim,
         // with their most on the way per byte, and half again.)
         let most = p.most[usize::from(!blind)];
+        let faster = |p: &Peer| p.rate(SURE).is_some_and(|was| load.rate() > was * FASTER);
+        if fills && !start && seen < below && rtt < below && faster(p) {
+            p.faster();
+            debug!(
+                "Lane relay: the line to {peer} got faster ({:.1} Mbit/s at {:.0} ms): the window of the legs begins a new start",
+                load.rate() * 8e-6,
+                rtt / 1e3
+            );
+            self.put(legs, None);
+            return;
+        }
         if fills && seen < below && (start || rtt < below) {
             let step = if start {
                 let needs = load.rate() * aim / 1e6 / most;
@@ -3499,6 +3542,39 @@ mod tests {
         }
         let (late, _) = sums(&got[30..]);
         assert!(late >= 0.95, "{late:.3}: {got:?}");
+    }
+
+    #[test]
+    fn a_line_that_gets_faster_begins_a_new_start() {
+        // 50, then 300 Mbit/s at 60 ms. By 15 % a probe the window brought 85
+        // % of the line in the second and the third second with one leg, and
+        // 75 % with four.
+        for seed in 1..=8 {
+            for (legs, over, keeps, early) in [(1, 1.28, 2.3, 0.95), (4, 0.6, 2.9, 0.8)] {
+                let mut lab = Lab::new(Line::new(50.0, 60.0, 0.0));
+                lab.line.random = seed * 0x1234_5678_9abc_def1;
+                (lab.over, lab.keeps) = (over, keeps);
+                lab.idle(60);
+                lab.run(legs, 40);
+                let anew = lab.caps.peers[&PEER].anew;
+                lab.line.rate = 300.0 * 125_000.0;
+                let got = lab.more(20, 60.0);
+                assert_eq!(
+                    lab.caps.peers[&PEER].anew,
+                    anew + 1,
+                    "seed {seed}, {legs} legs"
+                );
+                let (first, _) = sums(&got[1..3]);
+                let (used, rtt) = sums(&got[2..]);
+                assert!(
+                    first >= early && used >= 0.95 && rtt <= 60.0 + 45.0,
+                    "seed {seed}, {legs} legs: {first:.3}, then {used:.3} at {rtt:.1} ms: {:?}",
+                    got.iter()
+                        .map(|s| (s.used * 100.0).round())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     #[test]

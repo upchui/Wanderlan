@@ -1711,6 +1711,13 @@ relay steers that window by a round trip, not by a rate:
   lane that is stuck keeps the same on the way, whatever the window. What
   they keep per byte is learned per peer in the seconds at their best
   rate, down to 0.3 of what was assumed.
+* Where the line gets faster in a transfer the queue of the legs is gone and
+  their rate rises by a third or more: the window begins a new start from
+  what it is, and their congestion control begins anew. (While it grew by 15
+  % a probe, the lanes that were the faster ones took all of it, the others
+  stayed at 2 to 5 Mbit/s, and the connection waited for them in order: on
+  an emulated line that went from 50 to 300 Mbit/s one connection took 2 to
+  7 s, sometimes more than 30, for 90 % of it, and takes 1 s now.)
 * Once a second the window goes by (aimed at / seen), damped once the
   queue is half of the one aimed at, between 32 KiB a leg and the send
   buffer set (4 MiB); the receive buffer is not
