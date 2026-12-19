@@ -1655,6 +1655,12 @@ for the queue its congestion control keeps.
 The default of the box: a tunnel's \fBrelay_queue\fR in local.toml
 (\fBwanderlan settings relay\-queue\fR) wins over it.
 .TP
+.B WANDERLAN_LANE_RELAY_HEADERS
+\fB0\fR: the packets of the lane relay's connections between the boxes keep
+their MPTCP option, both ways. Unset or \fB1\fR: they leave it at home
+towards the peers that restore it (1.4.0 on), 28 bytes more payload in
+every packet.
+.TP
 .B WANDERLAN_LANE_RELAY_TIMESTAMPS
 \fB1\fR: the lane relay's connections between the boxes keep their TCP
 timestamps. Unset or \fB0\fR: the box takes them out of the SYNs that come

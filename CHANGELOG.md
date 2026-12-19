@@ -2,6 +2,21 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [Unreleased]
+
+- The packets of the lane relay's connections carry 1400 bytes of data
+  instead of 1372 on a path of 1500, 2 % more through the same line, and
+  their pure ACKs take 92 bytes instead of 124. The MPTCP option of 28
+  bytes in every full segment stays at home: BPF programs of the WireGuard
+  devices take it out on the way out and write it back at the other box,
+  checked against the connection it belongs to; the kernels' MPTCP sees
+  what it always saw. Towards a peer of 1.3.30 or older, and where a box's
+  programs are missing, the packets go as before, also in the middle of a
+  transfer. `wanderlan status` says whether it is in use (`packets without
+  the MPTCP option`, `short` in `--json`), or why not;
+  `WANDERLAN_LANE_RELAY_HEADERS=0` turns it off on a box, for both
+  directions. Encrypted tunnels with the relay only.
+
 ## [1.3.30] - 2026-12-18
 
 - Full frames through an encrypted tunnel whose path loses fragments

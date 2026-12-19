@@ -544,7 +544,8 @@ top of all alike):
 | What | Headers on the path | Payload | On the path | Payload share |
 |------|---------------------|--------:|------------:|--------------:|
 | TCP between the two boxes outside the tunnel (to compare) | IP 20, TCP 20, timestamps 12 | 1448 | 1500 | 96.5 % |
-| TCP through the [lane relay](how-it-works.md#the-lane-relay), a segment of a leg | IP 20, UDP 8, WireGuard 32; inside IP 20, TCP 20, MPTCP 28 (DSS: data ACK, mapping) | 1372 | 1500 | 91.5 % |
+| TCP through the [lane relay](how-it-works.md#the-lane-relay), a segment of a leg between two boxes from 1.4.0 on | IP 20, UDP 8, WireGuard 32; inside IP 20, TCP 20 (the MPTCP option [stays at home](how-it-works.md#the-legs-packets-without-the-mptcp-option)) | 1400 | 1500 | 93.3 % |
+| TCP through the [lane relay](how-it-works.md#the-lane-relay), with a peer of 1.3.30 | IP 20, UDP 8, WireGuard 32; inside IP 20, TCP 20, MPTCP 28 (DSS: data ACK, mapping) | 1372 | 1500 | 91.5 % |
 | the same with 1.3.27 and older | as above, timestamps 12 | 1340 | 1480 | 90.5 % |
 | TCP the relay does not take (MSS 1346) | IP 20, UDP 8, WireGuard 32; VXLAN inside 54 (IP 20, UDP 8, VXLAN 8, Ethernet 14, VLAN tag 4); IP 20, TCP 20, timestamps 12 | 1334 | 1500 | 88.9 % |
 | UDP in a frame that fits (1404 bytes) | as above, UDP 8 | 1358 | 1500 | 90.5 % |

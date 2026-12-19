@@ -508,6 +508,23 @@ devices' TCP connections through it:
   addresses of IPv6 in brackets (`split … [fd00::31]:40000 →
   [fd00::2]:443 (VLAN 20) over …`).
 
+* **`…; packets with the MPTCP option (…)`** at the end of `on`: the
+  packets of the legs are whole, 28 bytes less of data in each, with why:
+  `the peer does not take them: 1.3.30 or older, or off there` (update
+  it, or `WANDERLAN_LANE_RELAY_HEADERS=0` is set there),
+  `WANDERLAN_LANE_RELAY_HEADERS=0 here`, `the kernel of this box refuses
+  the programs: …`; `the programs are not in place yet` and `2 subflows
+  began without it` pass within seconds of a start, or once a long
+  transfer from before it ends; `large packets left with it, tried again
+  in a while`: ten minutes long, the log says when it began. `…; packets
+  without the MPTCP option`: it is in use both ways
+  ([how](how-it-works.md#the-legs-packets-without-the-mptcp-option)). `(5
+  that did not fit dropped)` counts the packets the programs dropped
+  because they did not belong to a subflow as it is now; TCP sends them
+  again. Many of them, or transfers that stall, are worth a report: set
+  `WANDERLAN_LANE_RELAY_HEADERS=0` on one box (`systemctl edit
+  wanderland`, `Environment=…`) and compare.
+
 A connection that breaks off while its device takes nothing (a paused
 download) may have been reset because the box's TCP memory ran short: then
 the log has `Lane relay: the TCP memory of this box is short (…)`. `grep

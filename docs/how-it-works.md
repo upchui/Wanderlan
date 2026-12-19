@@ -1592,8 +1592,9 @@ that sends a SYN cookie for every connection (`net.ipv4.tcp_syncookies`
 does one whose nftables cannot write the rule (the log says so);
 `WANDERLAN_LANE_RELAY_TIMESTAMPS=1` keeps them. On a path of 1500 a
 segment of a leg so carries 1372 bytes of payload in 1500 on the path,
-where it carried 1340 in 1480 (see [Bytes per
-packet](performance.md#bytes-per-packet)). A leg sends with BBR where the kernel has it, else
+and 1400 between two boxes from 1.4.0 on, whose legs leave the MPTCP
+option at home ([below](#the-legs-packets-without-the-mptcp-option); see
+[Bytes per packet](performance.md#bytes-per-packet)). A leg sends with BBR where the kernel has it, else
 CUBIC (set on the MPTCP socket, which gives it to every subflow), from a
 send buffer of 4 MiB into a receive buffer of 32 MiB (on a real line one
 split carried about 72 % of ten direct connections with 2 MiB, about
@@ -1941,6 +1942,61 @@ ends`), and why a tunnel has fewer than four lanes. See
 [Troubleshooting](troubleshooting.md#the-lane-relay) for how to check
 it.
 
+### The legs' packets without the MPTCP option
+
+Every full segment of a leg has an MPTCP option of 28 bytes: which bytes
+of the connection it carries, and up to where the sender got the other
+direction. Between two boxes from 1.4.0 on it stays at home: a BPF program
+on the way out of the WireGuard devices (the network's and each lane's)
+takes it out and puts what it says into fields that are the same in every
+packet of a leg, and a program on the way in at the other box writes it
+back before its kernel sees the packet. The kernels' MPTCP knows nothing
+of it. A packet of 1500 bytes on the path then carries 1400 bytes of data
+instead of 1372, and a pure ACK takes 92 bytes instead of 124 (inside
+WireGuard 32 instead of 64).
+
+These packets have addresses from 248.0.0.0/5, where the inner addresses
+end: 20 bits of each address are data. Each box gives each peer a /12 of
+it, which WireGuard takes from that peer besides its own address (`wg
+show` lists it under the allowed IPs), so that a peer can send as little
+in the name of another as before. The pure ACKs have the IP protocol 252.
+Both are only seen inside WireGuard.
+
+**Who does it.** A box says in its OK to the hello of a leg that it
+restores such packets. Towards a peer that does, a box puts the programs
+and the range of the peer in place, and from then on marks each packet of
+a leg it sends (in TCP's urgent pointer, which without its flag no TCP
+reads). A box sends a leg's packets without the option only once it got a
+marked one on that subflow, and stops at the first that comes without the
+mark. So a peer of an older version gets what it always got, and so does
+one whose programs are gone.
+
+**The MTU.** The routes of the legs get 28 bytes more MTU (1468 on a path
+of 1500, 1452 over PPPoE) so that the kernel fills the packet: only while
+the programs and the ranges are in place here and every established
+subflow to the peer goes without the option both ways. The relay looks at
+that every second, in the table of the programs, and takes the 28 bytes
+back at the first subflow for which it does not hold, also where the
+programs count nothing while the sockets send, and for ten minutes where
+large packets leave with the option all the same. The warm legs that
+stood before the programs were in place are dialed anew.
+
+**What cannot go wrong.** The receiving box knows each subflow from its
+SYN. It checks every restored packet against the first sequence number of
+the subflow, how often its numbers have wrapped and the high half of
+MPTCP's own numbers, which it restores in 64 bits. One that does not fit
+(of an older connection with the same ports, or later than its numbers
+are good for) is dropped and sent again by TCP; it never reaches the
+connection with a guessed place. Every segment sent again carries all it
+says in itself, and after 3 s without an answer it goes whole. Where a box
+lost its table, it answers with an ACK without the mark, and the peer sends whole
+packets. nftables drops what comes out of WireGuard in this format where
+no program restored it (the chain `relay-pre`).
+
+The kernel refuses one of the programs: the box does without all of them
+and tells its peers so. The packets of the tunnels themselves (VXLAN) and
+WireGuard's format stay as they are.
+
 **Not done yet**: legs over IPv6 (the legs are IPv4 between the inner
 addresses, also for the devices' IPv6), the devices' IPv6 behind
 extension headers (they pass unsplit), ICMP of
@@ -1964,6 +2020,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer as many as its splits began within a second at most over the last 10 minutes, 2 to 8; 4 at the start) |
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
 | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10: latency first; `0`: no cap, the legs send from their buffers, throughput first), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
+| `WANDERLAN_LANE_RELAY_HEADERS` | unset or `1`: the legs' packets leave their MPTCP option at home towards the peers that restore it; `0`: they keep it, both ways (this box says so to its peers: as a box of 1.3.30) |
 | `WANDERLAN_LANE_RELAY_TIMESTAMPS` | `1`: the legs keep their TCP timestamps; unset or `0`: the box takes them out of the SYNs that come to its leg ports (not where `net.ipv4.tcp_syncookies` is 2) |
 
 ## Compression between the WireGuard devices
