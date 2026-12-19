@@ -17,7 +17,9 @@ the other site), and the box reaches the devices of the VLAN.
 
 To the network it is one more device of the VLAN, with a MAC address of its
 own. Over which tunnel and which [lane](how-it-works.md#wireguard-lanes)
-its packets go is decided as for every other device.
+its packets go is decided as for every other device. A connection to the
+box uses all lanes where both boxes run the lane relay; a connection the box
+opens itself uses one lane.
 
 ## One in a minute
 

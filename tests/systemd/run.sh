@@ -716,6 +716,42 @@ wait_for 30 "alpha: the same interface with the same MAC after a restart" \
 check "alpha: nothing of it failed" \
   eval '! journal_since alpha "$mark" | grep -iE "error.*(wlh|box interface)"'
 
+begin "Box interfaces: TCP of alpha itself through the tunnel, with the lane relay"
+# The client behind beta gets 100 MB from alpha itself and sends it as many,
+# then alpha opens the connections. (bash and systemd have all it takes: the
+# image has no netcat.) The other box splits the connections to alpha; those
+# alpha opens itself go unsplit.
+check "alpha opens two more ports" \
+  x alpha "wanderlan interface set 20 --allow ssh,ping,tcp/8088-8089 --confirm"
+# serves <host>: port 8088 gives /root/out, 8089 takes 100 MB and answers
+# with their checksum.
+serves() {
+  x "$1" "head -c 100000000 /dev/urandom >/root/out
+    for p in 8088:'cat /root/out' 8089:'head -c 100000000 | sha256sum'; do
+      setsid systemd-socket-activate -l \${p%%:*} --inetd -a sh -c \"\${p#*:}\" >/dev/null 2>&1 </dev/null &
+    done"
+}
+sum_of() { x "$1" "sha256sum </root/out"; }
+gets() { x "$1" "timeout 60 sha256sum </dev/tcp/$2/8088"; } # gets <host> <address>
+sends() { x "$1" "exec 3<>/dev/tcp/$2/8089 && timeout 60 cat /root/out >&3 && timeout 60 cat <&3"; }
+for s in alpha c-beta; do serves "$s"; done
+splits() { x beta "wanderlan status --json" | jq -r '.peers[0].relay.splits // 0'; }
+for s in alpha c-beta; do
+  wait_for 10 "$s serves" x "$s" "ss -Hltn | grep -q ':8088 ' && ss -Hltn | grep -q ':8089 '"
+done
+# (alpha's daemon has just been started again: beta splits only once the
+# relay of both is ready.)
+[ "$RELAY" = 0 ] || wait_for 120 "beta: the lane relay splits toward alpha (ready)" relay_ready beta alpha
+before=$(splits)
+check "the client behind beta gets 100 MB from alpha itself, byte-exact" \
+  test "$(gets c-beta 10.20.0.200)" = "$(sum_of alpha)"
+check "and sends it 100 MB, byte-exact" test "$(sends c-beta 10.20.0.200)" = "$(sum_of c-beta)"
+[ "$RELAY" = 0 ] || check "beta split both for the lane relay" test $(($(splits) - before)) -ge 2
+check "alpha itself gets 100 MB from the client behind beta, byte-exact" \
+  test "$(gets alpha 10.20.0.2)" = "$(sum_of c-beta)"
+check "and sends it 100 MB, byte-exact" test "$(sends alpha 10.20.0.2)" = "$(sum_of alpha)"
+for s in alpha c-beta; do x "$s" "pkill -f systemd-socket-activate; rm -f /root/out; true"; done
+
 begin "Box interfaces next to systemd-networkd, which takes every interface"
 # As images and generators have it: a file for every interface, with DHCP;
 # and one that gives wlh20 an address and a default route. (The transport of
