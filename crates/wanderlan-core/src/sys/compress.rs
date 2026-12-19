@@ -78,7 +78,7 @@
 //! way out shrinks the packet first, so that a helper that fails there
 //! leaves it as it was (it then leaves uncompressed); one that fails after
 //! it drops the packet and counts it ([`Count::CompressFailed`]). The stack
-//! is written in an order that the verifiers of 5.15 and 6.1 take (see
+//! is written in an order that the verifier of every 6.6 takes (see
 //! [`super::hookgen`]): no narrow store at the start of an 8-byte slot
 //! before another one into that slot.
 
@@ -151,7 +151,7 @@ const S_C: i16 = S + 30;
 
 /// `bpf_skb_adjust_room` right after the network header.
 const BPF_ADJ_ROOM_NET: i32 = 0;
-/// `BPF_F_ADJ_ROOM_NO_CSUM_RESET` (5.12 on).
+/// `BPF_F_ADJ_ROOM_NO_CSUM_RESET`.
 const BPF_F_ADJ_ROOM_NO_CSUM_RESET: i32 = 1 << 5;
 /// `bpf_map_update_elem` only where there is no entry.
 const BPF_NOEXIST: i32 = 1;
@@ -2329,8 +2329,8 @@ mod tests {
                     restricted(|| crate::sys::bpf::load(&insns, "test_tab"))
                 };
                 // Only this test has both blocks in one program, on the same
-                // slots of the stack: Debian 12 refuses that (see `st8` in
-                // `frag`), so there is nothing to measure there. The two as
+                // slots of the stack: 6.6 before its later stable
+                // releases refuses that (see `st8` in `frag`), so there is nothing to measure there. The two as
                 // the daemon loads them are above.
                 let (v1, short) = match (both(false), both(true)) {
                     (Ok(v1), Ok(short)) => (v1, short),

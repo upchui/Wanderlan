@@ -603,8 +603,7 @@ mod tests {
         /// members of VLANs 30 and 40, the program on B: a frame from A in
         /// VLAN 30 does not leave B (it still reaches T), one in VLAN 40
         /// does, as do one from T in VLAN 30 and one of the box itself. All
-        /// with only the capabilities of the service. (Kernels without VLAN
-        /// filtering in the bridge skip it: Raspberry Pi OS 11.)
+        /// with only the capabilities of the service.
         #[test]
         #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
         fn frames_from_another_tunnel_of_the_group_are_dropped() {
@@ -626,15 +625,7 @@ mod tests {
                         nf_call: false,
                         vlan_stats: false,
                     };
-                    if let Err(e) = net.create_bridge("wlsbr", &options).await {
-                        for link in [a0, b0, t0] {
-                            net.delete_link(link).await.unwrap();
-                        }
-                        // The kernels of Raspberry Pi OS 11 have none.
-                        assert!(e.to_string().contains("os error 95"), "{e}");
-                        eprintln!("no VLAN filtering in this kernel: the bridge test skipped");
-                        return;
-                    }
+                    net.create_bridge("wlsbr", &options).await.unwrap();
                     let bridge = index(&net, "wlsbr").await;
                     let both = [(30, VlanFlags::TAGGED), (40, VlanFlags::TAGGED)];
                     for port in [a, b, t] {

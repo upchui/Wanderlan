@@ -99,8 +99,7 @@ pub fn tcp_congestion(socket: &impl AsRawFd) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&written[..end]).into_owned())
 }
 
-/// `SO_NETNS_COOKIE` of `asm-generic/socket.h` (Linux 5.14 on; that of x86
-/// and Arm).
+/// `SO_NETNS_COOKIE` of `asm-generic/socket.h` (that of x86 and Arm).
 const SO_NETNS_COOKIE: libc::c_int = 71;
 
 /// The cookie of the network namespace of this process

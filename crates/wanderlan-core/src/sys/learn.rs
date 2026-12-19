@@ -56,9 +56,7 @@
 //! Where it differs, harmless (no keepalive is large enough for fragments):
 //! where connection tracking puts fragments together before prerouting, a
 //! keepalive in fragments counted once whole (here its first fragment
-//! counts); on 5.15 before a later stable release nftables read a later
-//! fragment as if it began with UDP (no such fragment starts with the
-//! headers of a keepalive); a frame longer than 150 bytes (over IPv6 130)
+//! counts); a frame longer than 150 bytes (over IPv6 130)
 //! is not looked at (a keepalive padded beyond that on the way would be
 //! missed; no NAT is known to pad).
 //!
@@ -1458,7 +1456,7 @@ mod tests {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
         use super::*;
-        use crate::sys::bpf::{Map, restricted, restricted_perfmon, test_run};
+        use crate::sys::bpf::{Map, restricted, test_run};
         use crate::sys::hook::{HOOK_HANDLE, HOOK_PRIO, LEARN_KEY_SIZE, LEARN_MAP, LEARN_MAP_SIZE};
         use crate::sys::netlink::Netlink;
         use crate::sys::tc::TcOps as _;
@@ -1489,9 +1487,8 @@ mod tests {
 
         /// The program for `spec` with `map`, a tag of VLAN `vid` put into
         /// the metadata of the frame first (a test run's frame has none),
-        /// with the capabilities of the service (and `CAP_PERFMON` where
-        /// `perfmon`: the direct variant on a kernel that takes it only so).
-        fn tagged_first(spec: &HookSpec, vid: Option<u16>, map: &Map, perfmon: bool) -> OwnedFd {
+        /// with the capabilities of the service.
+        fn tagged_first(spec: &HookSpec, vid: Option<u16>, map: &Map) -> OwnedFd {
             let mut insns = Vec::new();
             if let Some(vid) = vid {
                 let mut a = Asm::default();
@@ -1504,12 +1501,7 @@ mod tests {
             }
             insns.extend(hookgen::program(spec));
             assert_eq!(set_map(&mut insns, map.fd().as_raw_fd()), 1);
-            let load = || crate::sys::bpf::load(&insns, "test_learn").unwrap();
-            if perfmon {
-                restricted_perfmon(load)
-            } else {
-                restricted(load)
-            }
+            restricted(|| crate::sys::bpf::load(&insns, "test_learn").unwrap())
         }
 
         /// Frames through the program (`BPF_PROG_TEST_RUN`), both variants,
@@ -1517,9 +1509,8 @@ mod tests {
         /// learned, with the time, and the keepalives over IPv6 where it
         /// looks at them; the frame passes on as it was.
         #[test]
-        #[ignore = "needs CAP_BPF and CAP_PERFMON"]
+        #[ignore = "needs CAP_BPF"]
         fn the_kernel_learns_as_nftables_did() {
-            let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
             let map = map();
             let check = |what: &str, prog: &OwnedFd, frame: &[u8], want: Option<Vec<u8>>| {
                 clear(&map);
@@ -1540,7 +1531,6 @@ mod tests {
                 }
             };
             for access in Access::ALL {
-                let perfmon = access == Access::Direct && !direct_without;
                 for v6 in [false, true] {
                     let spec = |l3| HookSpec {
                         access,
@@ -1562,7 +1552,7 @@ mod tests {
                     {
                         let prog = progs
                             .entry(vid)
-                            .or_insert_with(|| tagged_first(&spec(false), vid, &map, perfmon));
+                            .or_insert_with(|| tagged_first(&spec(false), vid, &map));
                         let what = format!("{what} ({access:?}, IPv6 {v6})");
                         check(&what, prog, &frame, learned);
                     }
@@ -1570,7 +1560,7 @@ mod tests {
                     // protocol of a test run's frame is read at bytes 12
                     // and 13, here in the source address, and whom it is
                     // for at its first 6 bytes).
-                    let prog = tagged_first(&spec(true), None, &map, perfmon);
+                    let prog = tagged_first(&spec(true), None, &map);
                     let mut ip = Packet::default().ip();
                     ip[12..14].copy_from_slice(&[8, 0]);
                     ip[10..12].copy_from_slice(&[0, 0]);

@@ -173,20 +173,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check what this kernel has for wanderlan: the modules (loaded, built
-    /// in, loadable or missing) and which function works here, and what it
-    /// lacks where it does not. Runs without the daemon, also before setting
-    /// up; exit code 1 if wanderlan cannot run on this kernel.
+    /// Check what this kernel has for wanderlan: whether it is new enough
+    /// (6.6 or later), the modules (loaded, built in, loadable or missing)
+    /// and which function works here, and what it lacks where it does not.
+    /// Runs without the daemon, also before setting up; exit code 1 if
+    /// wanderlan cannot run on this kernel.
     ///
     /// As root also whether the BPF programs can read the frames directly
     /// (without `CAP_PERFMON`; else they go through helpers), whether they
-    /// can hang on TCX links (and why not), whether they can give a frame
-    /// its departure time with its clock (`bpf_skb_set_tstamp`; for the
-    /// pacing of the tunnels), whether the programs of the tunnels load
-    /// with the blocks that measure and steer their TCP for the pacer (and
-    /// why not: they run without them), and the programs of wanderlan on
-    /// the interfaces now (TCX or cls_bpf), with what of other software runs
-    /// before them.
+    /// can hang on TCX links (and why not), whether the programs of the
+    /// tunnels load with the blocks that measure and steer their TCP for the
+    /// pacer (and why not: they run without them), and the programs of
+    /// wanderlan on the interfaces now (TCX or cls_bpf), with what of other
+    /// software runs before them.
     Kernel {
         /// Print JSON.
         #[arg(long)]

@@ -42,14 +42,14 @@
 //! them as wanderlan's, never a trunk.
 //! `wanderland --cleanup` removes them ([`remove`]).
 
-use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::sync::{PoisonError, RwLock};
 
 use super::bpf::*;
 use super::hook::{Count, Detour};
 use super::netlink::Netlink;
-use super::tc::{Direction, TcOps as _};
+use super::netlink_tc::errno;
+use super::tc::{Direction, TcOps};
 use super::{LinkKind, LinkState, LinkUpdate, NetOps as _};
 
 /// The end of the pair the frames leave through, without checksum offload.
@@ -316,7 +316,10 @@ pub(super) async fn up(net: &Netlink, links: [&LinkState; 2]) -> Result<(), Stri
 /// The program `program` loads, named `name`, on the ingress of `link` (an
 /// end of a pair of the daemon), on its
 /// clsact qdisc (made where there is none); left as it is where a filter
-/// with its name is there.
+/// with its name is there. (It looks at this device alone: the watches of
+/// the pairs run beside the reconciliation, and [`TcOps::tc_state`], which
+/// is for that one only, closes the programs no filter uses yet, so also
+/// one that is just being put in place.)
 pub(super) async fn put_program(
     net: &Netlink,
     link: &LinkState,
@@ -324,19 +327,7 @@ pub(super) async fn put_program(
     program: impl FnOnce() -> Result<OwnedFd, String>,
 ) -> Result<(), String> {
     let (index, dev) = (link.index, &link.name);
-    let tc = net
-        .tc_state_in(&BTreeSet::from([index]))
-        .await
-        .map_err(|e| format!("{dev}: {e}"))?;
-    if !tc.get(&index).is_some_and(|t| t.clsact) {
-        net.add_clsact(index)
-            .await
-            .map_err(|e| format!("{dev}: {e}"))?;
-        // (Not in the record of the qdiscs wanderlan added on interfaces of
-        // the box, [`super::clsact`]: this one goes with the device, and the
-        // record would stay in the state directory, also after a reset.)
-        super::clsact::note_removed(index);
-    }
+    // (Without a clsact qdisc: no filters.)
     let filters = net
         .filters(index, Direction::Ingress)
         .await
@@ -346,6 +337,14 @@ pub(super) async fn put_program(
         .any(|(place, n)| *place == (BACK_PRIO, BACK_HANDLE) && n.as_deref() == Some(&name))
     {
         return Ok(());
+    }
+    match net.add_clsact(index).await {
+        // (Not in the record of the qdiscs wanderlan added on interfaces of
+        // the box, [`super::clsact`]: this one goes with the device, and the
+        // record would stay in the state directory, also after a reset.)
+        Ok(()) => super::clsact::note_removed(index),
+        Err(e) if errno(&e) == Some(libc::EEXIST) => {}
+        Err(e) => return Err(format!("{dev}: {e}")),
     }
     let fd = program().map_err(|e| format!("{dev}: {e}"))?;
     net.set_bpf(
@@ -589,10 +588,10 @@ mod tests {
                     assert_eq!((run.ret, word(&out, SKB_CB0)), (PASSED, 0), "limit {limit}");
                     assert_eq!(run.out, frame);
                 }
-                // One that came back (6.1 on: the interface it came in on).
-                if let Ok((run, _)) = test_run_skb(tunnel, &big, &skb([0; 4], 5, seg, d.back), 1) {
-                    assert_eq!(run.ret, PASSED, "never twice");
-                }
+                // One that came back.
+                let back = skb([0; 4], 5, seg, d.back);
+                let (run, _) = test_run_skb(tunnel, &big, &back, 1).unwrap();
+                assert_eq!(run.ret, PASSED, "never twice");
             }
         }
 

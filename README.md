@@ -4,7 +4,7 @@
   <a href="https://github.com/upchui/Wanderlan/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/upchui/Wanderlan/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/upchui/Wanderlan/actions/workflows/publish.yml"><img alt="Publish" src="https://github.com/upchui/Wanderlan/actions/workflows/publish.yml/badge.svg?branch=main"></a>
   <a href="LICENSE.md"><img alt="License: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue"></a>
-  <a href="#requirements"><img alt="Platforms: Debian 13, Ubuntu 24.04, Proxmox VE" src="https://img.shields.io/badge/platforms-Debian%2013%20%C2%B7%20Ubuntu%2024.04%20%C2%B7%20Proxmox%20VE-informational"></a>
+  <a href="#requirements"><img alt="Platforms: Debian 13, Ubuntu 24.04, Proxmox VE 9, Raspberry Pi OS" src="https://img.shields.io/badge/platforms-Debian%2013%20%C2%B7%20Ubuntu%2024.04%20%C2%B7%20Proxmox%20VE%209%20%C2%B7%20Raspberry%20Pi%20OS-informational"></a>
   <a href="#requirements"><img alt="Architectures: amd64, arm64" src="https://img.shields.io/badge/arch-amd64%20%C2%B7%20arm64-informational"></a>
   <a href="#installation"><img alt="APT: stable" src="https://img.shields.io/badge/APT-stable-brightgreen"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.99" src="https://img.shields.io/badge/rust-1.99-orange"></a>
@@ -66,7 +66,7 @@ What that means:
 | [Loop guard](docs/how-it-works.md#loops) | Split horizon and a tree keep the network free of loops; a loop through another path shuts the port down. |
 | [Several networks per box](docs/concepts.md#several-networks-on-one-box) | One daemon, independent networks, each with its own identity, ports and trunk. |
 | [Terminal UI](docs/terminal-ui.md) and [CLI](docs/cli.md) | Keyboard first, over SSH, with live graphs; the same changes on the command line, `--json` for the status and the measurements. |
-| [BPF datapath](docs/design-decisions.md#bpf-datapath) | One small program per interface and direction, assembled by wanderlan itself: the same on every kernel from 5.15 on, Raspberry Pi and vendor kernels too. |
+| [BPF datapath](docs/design-decisions.md#bpf-datapath) | One small program per interface and direction, assembled by wanderlan itself: the same on every kernel from 6.6 on, Raspberry Pi and vendor kernels too. |
 | [Nothing left behind](docs/installation.md#stopping-updating-and-removing) | When the service stops, for whatever reason, everything it set up is removed. |
 | [Every green push in APT](docs/releases.md) | Each push to `main` that passes all tests is published as a version of its own. |
 
@@ -104,8 +104,12 @@ works](docs/how-it-works.md).
 
 ## Requirements
 
-* **Debian 13 (trixie)**; Debian 12, Ubuntu 24.04 and Proxmox VE 8/9 work as
-  well. The binaries are static (musl) for amd64 and arm64.
+* **Linux 6.6 or later** (`uname -r`) with **Debian 13 (trixie)**, Ubuntu
+  24.04, Proxmox VE 9 or Raspberry Pi OS (64-bit, its kernels 6.6, 6.12 and
+  6.18). The binaries are static (musl) for amd64 and arm64. On an older
+  kernel the package does not install, and a box that runs wanderlan there
+  stays on 1.3.31, the last version for it: [Older
+  kernels](docs/installation.md#older-kernels).
 * Per site a VM or small host with a **trunk**: an interface that carries the
   VLANs tagged (and the untagged network) to the switch or hypervisor. It
   must not be part of another bridge or bond. A mini PC with two network
@@ -132,8 +136,8 @@ works](docs/how-it-works.md).
     behind a stateful firewall (see [Clients behind
     NAT](docs/concepts.md#clients-behind-nat)).
 * The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf`,
-  `nf_tables` and `wireguard`, BPF (kernel 5.15 or later; standard,
-  Raspberry Pi and vendor kernels have them); IPv6 is not needed, also
+  `nf_tables` and `wireguard`, and BPF (standard, Raspberry Pi and vendor
+  kernels have them); IPv6 is not needed, also
   not for encrypted tunnels. The [lane
   relay](docs/how-it-works.md#the-lane-relay), which gives one TCP
   connection through an encrypted tunnel all its WireGuard lanes, runs on

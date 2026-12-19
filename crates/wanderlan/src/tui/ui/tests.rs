@@ -1335,7 +1335,7 @@ fn no_traffic_per_vlan_without_counters() {
     key(&mut app, KeyCode::Enter);
     let mut traffic = fixtures::vlan_traffic();
     traffic.available = false;
-    traffic.note = Some("the kernel has no per-VLAN counters per port".into());
+    traffic.note = Some("there is no bridge yet".into());
     vlan_reply(&mut app, traffic);
     assert!(render(&app).contains("No traffic per VLAN"));
 }

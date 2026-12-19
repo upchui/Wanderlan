@@ -80,8 +80,8 @@ const SERVER_PORT: u16 = 67;
 const UDP_CHECK: i32 = 6;
 const BOOTP_FLAGS: i32 = 18;
 /// The broadcast flag, in the order of the frame on the stack: one store of
-/// 8 bytes (a narrow one at the start of a slot is a spill to the verifier
-/// of Debian 12, see `st8` in [`super::frag`]) gives it and 0 after it.
+/// 8 bytes (a narrow one at the start of a slot is a spill to some
+/// verifiers, see `st8` in [`super::frag`]) gives it and 0 after it.
 const BROADCAST: i32 = 0x80;
 
 // The stack (every field aligned to its size).
@@ -657,9 +657,7 @@ mod tests {
         /// and Y (30 untagged), the program on X and Y: a request that came
         /// in on T is rewritten where it leaves tagged (X), not where the
         /// bridge took the tag off (Y); one that came in on another port is
-        /// not. All with only the capabilities of the service. (Kernels
-        /// without VLAN filtering in the bridge skip it: Raspberry Pi OS
-        /// 11.)
+        /// not. All with only the capabilities of the service.
         #[test]
         #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
         fn requests_are_rewritten_where_they_leave_tagged() {
@@ -681,15 +679,7 @@ mod tests {
                         nf_call: false,
                         vlan_stats: false,
                     };
-                    if let Err(e) = net.create_bridge("wldbr", &options).await {
-                        for link in [t0, x0, y0] {
-                            net.delete_link(link).await.unwrap();
-                        }
-                        // The kernels of Raspberry Pi OS 11 have none.
-                        assert!(e.to_string().contains("os error 95"), "{e}");
-                        eprintln!("no VLAN filtering in this kernel: the bridge test skipped");
-                        return;
-                    }
+                    net.create_bridge("wldbr", &options).await.unwrap();
                     let bridge = index(&net, "wldbr").await;
                     for (port, flags) in [
                         (t, VlanFlags::TAGGED),

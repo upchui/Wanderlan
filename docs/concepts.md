@@ -269,7 +269,7 @@ and 30 dropped, incoming 130 becomes 30; egress `wl e… vlan=30>130`). It looks
 the VLAN ID up in a decision tree (a few comparisons also for many
 mappings), rewrites it with its priority bits kept, or drops the frame; a
 trunk without mappings gets none. It runs on standard, Raspberry Pi
-(checked on Pi OS 5.15 to 6.18, `scripts/pi-kernels.sh`) and vendor
+(checked on Pi OS 6.6 to 6.18, `scripts/pi-kernels.sh`) and vendor
 kernels alike. Without BPF there are no mappings (the status and
 `wanderlan kernel` say why). Earlier versions translated in tc (flower and
 the actions `vlan` and `gact`), in nftables, with VLAN interfaces of the

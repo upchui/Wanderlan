@@ -79,7 +79,7 @@ once more before every start in case that could not run):
   on every tunnel the VLANs both ends take part in;
 * on the trunk ports, the tunnels and the uplinks, at most one BPF program
   per interface and direction,
-  on a TCX link (kernel 6.6 and later: called straight from the hook of
+  on a TCX link (called straight from the hook of
   the interface, after the TCX programs of other software there, before
   every filter of tc; the link and its program pinned in
   `/sys/fs/bpf/wanderlan` as `<ifindex>-<i|e>` and `<ifindex>-<i|e>-prog`)
@@ -838,17 +838,14 @@ before, and is not replaced only for that. A frame that fits passes as
 before; a count costs a lookup and an update of a BPF map.
 
 The programs are checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
-2/CM4 and Pi 5; 5.15, 6.1, 6.6, 6.12, 6.18), Debian 12 and 13 and Ubuntu
-24.04 (arm64), each booted in QEMU with its own verifier and JIT, loaded
-with only the capabilities of the service, in both variants (through
-helpers and directly; the direct one without and with `CAP_PERFMON`):
+2/CM4 and Pi 5; 6.6, 6.12, 6.18), Debian 13 and Ubuntu 24.04 (arm64), each
+booted in QEMU with its own verifier and JIT, loaded with only the
+capabilities of the service, in both variants (through helpers and
+directly):
 `scripts/pi-kernels.sh` says per kernel which way the daemon takes there.
 `wanderlan kernel` says it for the kernel of the box (run as root), and
 `wanderlan status` and Settings (`8`) of the terminal UI the way the
-daemon took, why, and the programs that fell back to helpers. (The
-kernels of Raspberry Pi OS 11, 5.15 and 6.1, are built without the VLAN
-filtering of the bridge, which wanderlan needs; there only the programs are
-checked.)
+daemon took, why, and the programs that fell back to helpers.
 
 ### The rest in the next packet
 
@@ -1332,11 +1329,8 @@ removes an ifb named `wlhold` in any case (one of another kind stays).
 The first ifb loads the module `ifb`, which then makes
 `ifb0` and `ifb1` as well (unless `options ifb numifbs=0`).
 
-It needs the helper for departure times (`bpf_skb_set_tstamp`, 5.18 on)
-and a kernel 6.5 or later: before, `bpf_redirect` from the incoming
-side does not mark the frame redirected and the ifb drops it (each held
-ACK would be lost). Where either is missing, the device cannot be put in
-place or the value is not valid, the log says so and nothing is held:
+Where the device cannot be put in place or the value is not valid, the log
+says so and nothing is held:
 the programs are those without the switch, byte for byte (also where the
 kernel refuses a program with the hold: it runs without the hold only).
 (The form of before, `<device>,<target ms>,<window ms>`, is taken too;
@@ -1521,9 +1515,7 @@ came later than that passes at once). They hand it through the ifb
 sorted by that time, and the ifb hands it back to the receive path. So a
 striped flow leaves in the order it was sent, about D after the fastest
 lane could have brought it: D must cover the spread of the lanes' delays
-plus their jitter. The hold needs Linux 6.5 (`bpf_skb_set_tstamp` and an
-ifb that takes a redirect from the incoming side); below that, or without
-the ifb, the stamps are only cleared. The daemon logs per tunnel every
+plus their jitter. Without the ifb the stamps are only cleared. The daemon logs per tunnel every
 10 s: stamped, held (mean, longest), late, only cleared, and how far
 behind the fastest lane they came.
 
@@ -2229,8 +2221,7 @@ the steering to the lanes), compresses; a block on the way in of the
 network's device and of each lane device that hands on itself, the first,
 decodes. Both run on TCX links, on kernels without TCX on filters of
 cls_bpf, and work with `bpf_skb_adjust_room` right after the IP header,
-which leaves the payload where it is in memory (checked on 5.15, 6.1, 6.12
-and 6.18). A packet of protocol 253 that does not decode cleanly is dropped
+which leaves the payload where it is in memory. A packet of protocol 253 that does not decode cleanly is dropped
 and counted, never passed on half rebuilt; the status shows the count.
 
 **Who decodes**: each box decodes, always, from the moment its program is

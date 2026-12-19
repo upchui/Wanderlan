@@ -65,8 +65,6 @@ pub struct Actual {
     /// The nftables table `bridge wanderlan` of older versions, `None` if
     /// there is none (or it could not be read).
     pub nft: Option<NftState>,
-    /// The kernel can count traffic per VLAN and port.
-    pub vlan_stats_supported: bool,
     /// Why that table could not be read (e.g. no `nft`): what is in it
     /// stays.
     pub nft_error: Option<String>,
@@ -244,7 +242,6 @@ impl Actual {
             ipv6,
             tc,
             nft,
-            vlan_stats_supported: net.vlan_stats_supported(),
             nft_error,
             remotes,
             learn,
@@ -983,12 +980,8 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     let mut vlan_adds = Vec::new();
     let mut ups = Vec::new();
 
-    // Bridges: one per trunk (segment). Per-VLAN counters only where the
-    // kernel has them.
-    let options = BridgeOptions {
-        vlan_stats: desired.bridge_options.vlan_stats && actual.vlan_stats_supported,
-        ..desired.bridge_options
-    };
+    // Bridges: one per trunk (segment).
+    let options = desired.bridge_options;
     let wanted_bridges: BTreeSet<&str> = desired.bridges().collect();
     // The bridge of the default trunk (`bridge` in local.toml).
     let default_bridge = desired
@@ -3112,7 +3105,6 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         ipv6: BTreeSet::new(),
         tc,
         nft,
-        vlan_stats_supported: net.vlan_stats_supported(),
         nft_error,
         remotes: BTreeMap::new(),
         learn,

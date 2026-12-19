@@ -389,13 +389,6 @@ pub trait NetOps: Send + Sync {
         options: &BridgeOptions,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// False once the kernel turned out to have no per-VLAN counters per
-    /// port (a bridge created with them came back without); bridges are
-    /// then not rebuilt for them.
-    fn vlan_stats_supported(&self) -> bool {
-        true
-    }
-
     /// Changes the options of an existing bridge (all but the per-port part
     /// of [`BridgeOptions::vlan_stats`], which only a new bridge gets).
     fn set_bridge_options(

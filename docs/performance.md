@@ -177,7 +177,7 @@ box itself:
   uplink: a `pfifo_fast` qdisc there, or an `fq` from kernel 6.7 on (its
   bands), puts all but voice into its last band (`pfifo_fast` sends it
   after the other traffic of the box, `fq` gives it the smallest share);
-  `fq` before 6.7 (5.15, 6.1) and `fq_codel`, the usual default, do not
+  `fq` of 6.6 and `fq_codel`, the usual default, do not
   look at it. `wanderlan settings priority 20 voice`,
   `… 20 default`; in the terminal UI the field Priority of Settings `8`
   (`20=voice, 40=bulk`).

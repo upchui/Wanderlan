@@ -1010,8 +1010,7 @@ mod tests {
                     // program -> wlxd.
                     let (a, b) = pair(&net, "wlxa", "wlxb", 1).await;
                     let (c, d) = pair(&net, "wlxc", "wlxd", 2).await;
-                    // A plain bridge (no VLAN filtering: the kernels of
-                    // Raspberry Pi OS 11 have none).
+                    // A plain bridge (no VLAN filtering).
                     net.handle()
                         .link()
                         .add(LinkBridge::new("wlxbr").build())

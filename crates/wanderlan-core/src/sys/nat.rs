@@ -307,21 +307,6 @@ mod tests {
             f
         }
 
-        /// The kernel version: (major, minor).
-        fn version() -> (u32, u32) {
-            // SAFETY: `uts` is plain old data, filled by the call.
-            let release = unsafe {
-                let mut uts: libc::utsname = std::mem::zeroed();
-                assert_eq!(libc::uname(&raw mut uts), 0);
-                std::ffi::CStr::from_ptr(uts.release.as_ptr())
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let mut parts = release.split(|c: char| !c.is_ascii_digit());
-            let mut next = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-            (next(), next())
-        }
-
         async fn index(net: &Netlink, name: &str) -> u32 {
             net.links()
                 .await
@@ -415,9 +400,9 @@ mod tests {
                     let upper = ports.iter().filter(|p| **p == SPORT + 1).count();
                     eprintln!(
                         "kernel {:?}: without the program {upper} of 64 flows from P+1",
-                        version()
+                        crate::kernel::running()
                     );
-                    if version() >= (7, 1) {
+                    if crate::kernel::running() >= Some((7, 1)) {
                         assert!(upper > 0, "since 7.1 the range has two ports");
                     }
 

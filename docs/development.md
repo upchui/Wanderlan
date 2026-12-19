@@ -30,14 +30,15 @@ twice shows the noise of the box. Besides throughput it reports the CPU of
 every core (softirq, NET_RX) and every drop, error and retransmit in the
 namespaces of the sites, clients and router. Its sites have a BPF file
 system of their own, as the service has, so the programs
-take the way the daemon decides there (TCX from 6.6 on); the report says
+take the way the daemon decides there (TCX links); the report says
 which (`bpf_access`, `bpf_attach`).
 
 `scripts/integration.sh` loads the needed kernel modules into the host kernel
 through a privileged helper container and runs the scenarios in
 `tests/integration/cases` (see [`tests/integration/README.md`](../tests/integration/README.md)).
 `scripts/systemd-test.sh` boots two Debian 13 containers with systemd as
-PID 1 and goes through what users do: the manual (`man wanderlan`, without
+PID 1 and goes through what users do (and what a box with a kernel too old
+for the new version sees: a refused update that leaves its tunnels alone): the manual (`man wanderlan`, without
 warnings of groff) and the completions, a new network, an invitation, a join, a
 mistyped `wanderland`, a deleted socket, a reset, a new network while the old
 one still lists the site, a crash, restart and stop, an update from the

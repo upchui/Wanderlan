@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests scripts/apt-repo.sh in the aptrepo image: dummy packages for commit
 # builds and tagged releases are published in several rounds with a throwaway
-# signing key; the test checks retention, that versions never go back, the
-# indices and the signatures.
+# signing key; the test checks retention, that versions never go back, that
+# the last version for old kernels is there and stays, the indices and the
+# signatures.
 # Usage: scripts/test-apt-repo.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -171,4 +172,31 @@ for arch in amd64 arm64; do
 done
 grep -q "/binary-amd64/by-hash/SHA256/" "$pages/apt/by-hash.replaced" || fail "by-hash.replaced lists nothing"
 echo "by-hash OK: indices by hash, those of the last hour kept, older ones gone"
+
+# The last version for kernels before 6.6: nothing newer is published while
+# it is missing, and it stays forever, tagged or not (KEEP_FOREVER lacks it).
+last=$(sed -n 's/^LAST_FOR_OLDER=//p' scripts/apt-repo.sh)
+[ -n "$last" ] || fail "apt-repo.sh names no last version for old kernels"
+grep -qxF "LAST_FOR_OLDER=$last" packaging/debian/preinst \
+  || fail "the preinst sends boxes with an old kernel to another version than $last"
+before=$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)
+newer=$(mkdeb 1000.0.0 amd64)
+if (cd "$work" && /w/scripts/apt-repo.sh pages "$newer") > "$work/publish.log" 2>&1; then
+  fail "publishing 1000.0.0 without $last succeeded"
+fi
+grep -q "to $last, which is not in the repository" "$work/publish.log" \
+  || { cat "$work/publish.log" >&2; fail "no reason given for the refusal without $last"; }
+[ "$before" = "$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)" ] \
+  || fail "a refused version changed the repository"
+publish "$(mkdeb "$last" amd64)" "$(mkdeb "$last" arm64)"
+for i in $(seq 0 4); do
+  publish "$(mkdeb "1000.0.$i" amd64)" "$(mkdeb "1000.0.$i" arm64)"
+done
+expected=$(printf '%s\n' 0.1.0-1 1.0.5 "$last" 1000.0.2 1000.0.3 1000.0.4 | sort)
+for arch in amd64 arm64; do
+  indexed=$(sed -n 's/^Version: //p' "$rel/main/binary-$arch/Packages" | sort)
+  [ "$indexed" = "$expected" ] || fail "Packages ($arch) lists:"$'\n'"$indexed"$'\n'"expected:"$'\n'"$expected"
+done
+grep -q "wanderlan=$last" "$pages/index.html" || fail "index.html does not name $last"
+echo "old kernels OK: $last must be there and stays"
 echo "apt repository test passed"

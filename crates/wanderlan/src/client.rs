@@ -25,6 +25,12 @@ pub enum ClientError {
         /// Socket path.
         path: PathBuf,
     },
+    /// The socket does not exist: the daemon does not run on this kernel.
+    #[error("the wanderlan daemon is not running: {why}")]
+    KernelTooOld {
+        /// What it needs and what to do.
+        why: String,
+    },
     /// No permission to use the socket.
     #[error(
         "no permission to use {path}; add your user to the group wanderlan (`sudo usermod -aG wanderlan $USER`) and log in again"
@@ -80,7 +86,10 @@ impl Client {
             Ok(s) => s,
             Err(e) => {
                 return Err(match e.kind() {
-                    std::io::ErrorKind::NotFound => ClientError::NotRunning { path: path.into() },
+                    std::io::ErrorKind::NotFound => match wanderlan_core::kernel::too_old() {
+                        Some(why) => ClientError::KernelTooOld { why },
+                        None => ClientError::NotRunning { path: path.into() },
+                    },
                     std::io::ErrorKind::PermissionDenied => {
                         ClientError::PermissionDenied { path: path.into() }
                     }

@@ -4,14 +4,52 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.4.0] - 2026-12-19
 
+- wanderlan needs Linux 6.6 or later; what counts is the kernel that runs
+  (`uname -r`). Supported are Debian 13, Ubuntu 24.04, Proxmox VE 9 and
+  Raspberry Pi OS with its kernels 6.6 (from 6.6.47 on), 6.12 and 6.18.
+  Dropped are Debian 12 with its own kernel 6.1 and Raspberry Pi OS with 6.1
+  or 5.15. Proxmox VE 8 is no longer tested or named as supported, but its
+  kernel 6.8 is new enough: the package installs and updates there as
+  before. A site with 1.3 and one with 1.4 go on talking to each other, so
+  the boxes of a network need not change at the same time.
+- 1.3.31 is the last version for older kernels. It stays in the APT
+  repository for good: `sudo apt install wanderlan=1.3.31`, then `sudo
+  apt-mark hold wanderlan`, so that updates leave it alone (see
+  [Older kernels](docs/installation.md#older-kernels)).
+- On a box that runs an older kernel an update ends before anything is
+  stopped: APT reports an error of wanderlan that names the kernel needed,
+  the one that runs and the last version for it, the version there stays,
+  and its daemon and its tunnels go on without a break. Where a newer
+  kernel is installed and only the reboot is missing, it says that and
+  names the kernel. What else came in the same run of APT is unpacked then,
+  but not set up (APT stops after an error): `sudo apt --fix-broken
+  install` finishes it, as the message says, and is to be run before a
+  reboot into a kernel that came with it. A first installation ends the
+  same way. In a chroot or a container without an init, where images are
+  built, and with `dpkg --root` the package installs on any kernel: the one
+  that runs there is that of the machine that builds.
+- The daemon does not start on an older kernel (a box that updated and
+  then boots an old one): it ends with exit status 78 before it touches
+  the network, says why in the journal, and systemd does not try it again
+  and again. `wanderlan status`, `wanderlan check` and `wanderlan kernel`
+  say the same. `wanderland --cleanup` still works there. After a start on
+  a newer kernel everything is as before.
+- `wanderlan kernel` has a line `Kernel version` and no longer one for the
+  departure times of frames: every kernel from 6.6 on has their clock.
+- What existed only for older kernels is gone: the second way to give a
+  frame its departure time, the probe for it and the choice between the
+  two, the bridge without counters per VLAN, the memory limit for BPF
+  (`LimitMEMLOCK` of the unit), the version checks of the reordering and
+  of the held acknowledgements. On its own this changes nothing on 6.6
+  and later.
 - Full UDP packets go through an encrypted tunnel with nearly as little
-  around them as TCP. A full frame (1500 bytes of IP) does not fit the path inside
-  WireGuard and went as two packets, the second with 60 bytes of headers
+  around them as TCP. A full frame (1500 bytes of IP) does not fit the path
+  inside WireGuard and went as two packets, the second with 60 bytes of headers
   and padding for some 90 of the frame: of what the line carried 86.4 % was
   data. Between two boxes of 1.4.0 the rest of one frame travels in the
   packet of the next one, 16 full frames in 17 packets: 92.5 % (TCP through
-  the lane relay: 93.3 % with this version, see below). On a line of 100 Mbit/s in the lab 91 Mbit/s of
-  data arrived where 83 did. The frame is cut after the compression, so
+  the lane relay: 93.3 % with this version, see below). On a line of 100
+  Mbit/s in the lab 91 Mbit/s of data arrived where 83 did. The frame is cut after the compression, so
   datagrams of up to 1390 bytes go in one packet (1358 before).
   Nothing waits where little goes through: a rest waits for the next frame
   only where large UDP frames come at more than 16 Mbit/s (8 of them more

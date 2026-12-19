@@ -21,6 +21,15 @@ Before every start and after every end of the service,
 service stops, for whatever reason (a stop, an update, a crash), nothing of
 wanderlan stays, and a start builds it anew.
 systemd restarts it after a crash; an update restarts it too.
+.PP
+It needs Linux 6.6 or later.
+On an older kernel the package refuses an update before anything is stopped
+(the version there and its tunnels go on), and the daemon does not start and
+says why.
+wanderlan 1.3.31 is the last version for such a box:
+\fBsudo apt install wanderlan=1.3.31\fR, then
+\fBsudo apt\-mark hold wanderlan\fR.
+.PP
 Only one daemon runs at a time: started from a shell, \fBwanderland\fR only
 explains that it is the daemon, and a second one next to a running one
 stops at once.

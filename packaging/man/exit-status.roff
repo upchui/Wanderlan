@@ -21,5 +21,6 @@ Wrong arguments.
 box does not have, wrong arguments).
 .PP
 \fBwanderland\fR ends with 0 after a stop (SIGTERM, SIGINT), with 1 after an
-error (also when another daemon runs), and with 2 when it is started from a
-terminal without \fB\-\-foreground\fR.
+error (also when another daemon runs), with 2 when it is started from a
+terminal without \fB\-\-foreground\fR, and with 78 on a kernel before 6.6
+(the unit does not start it again then).

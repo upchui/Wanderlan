@@ -47,8 +47,6 @@ pub(super) const DUMP_TRIES: usize = 3;
 pub struct Netlink {
     handle: Handle,
     dump: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// Set once the kernel turned out to have no per-VLAN counters.
-    no_vlan_stats: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The task running the connection, until someone takes it to watch it.
     connection: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// The BPF programs of wanderlan (one per interface and direction), and
@@ -77,7 +75,6 @@ impl Netlink {
         Ok(Self {
             handle,
             dump: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            no_vlan_stats: std::sync::Arc::default(),
             connection: std::sync::Arc::new(std::sync::Mutex::new(Some(task))),
             programs: std::sync::Arc::default(),
             cake_missing: std::sync::Arc::default(),
@@ -114,27 +111,15 @@ impl Netlink {
             .map_err(|e| SysError::new(format!("create ifb {name}"), e))
     }
 
-    /// Remembers that the kernel has no per-VLAN counters per port.
-    fn no_vlan_stats(&self, bridge: &str, why: &str) {
-        if !self
-            .no_vlan_stats
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            tracing::warn!(
-                "bridge {bridge}: the kernel has no per-VLAN counters per port ({why}); traffic per VLAN is not shown"
-            );
-        }
-    }
-
     /// Serialises dumps on this connection.
     pub(crate) async fn dump_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.dump.lock().await
     }
 
     /// Runs the dump `msg` and returns what the kernel sent. Where it says
-    /// that its list changed meanwhile (`NLM_F_DUMP_INTR`: on 5.15 and 6.1
-    /// an interface removed between two parts of a dump makes another one
-    /// skip), the dump runs again, at most [`DUMP_TRIES`] times; the last
+    /// that its list changed meanwhile (`NLM_F_DUMP_INTR`: an interface
+    /// removed between two parts of a dump may make another one skip), the
+    /// dump runs again, at most [`DUMP_TRIES`] times; the last
     /// one counts as it is.
     pub(crate) async fn run_dump(
         &self,
@@ -271,8 +256,7 @@ impl Netlink {
 
     /// Has the kernel ask `address` by ARP out of interface `index` (from
     /// the address of the interface), as it does for traffic; what came of
-    /// it: [`Self::get_neigh`] a moment later. The same on every kernel
-    /// from 5.15 (`neigh_add`):
+    /// it: [`Self::get_neigh`] a moment later (`neigh_add`):
     /// * an entry with a MAC address (REACHABLE, STALE, DELAY, PROBE)
     ///   becomes PROBE: the kernel asks that address at once, unicast, as it
     ///   does itself before it gives up an entry, and keeps sending to it
@@ -738,58 +722,16 @@ impl NetOps for Netlink {
     }
 
     async fn create_bridge(&self, name: &str, options: &BridgeOptions) -> SysResult<()> {
-        let add = |options: BridgeOptions| {
-            let mut builder = LinkBridge::new(name);
-            for info in bridge_info(&options, true) {
-                builder = builder.append_info_data(info);
-            }
-            self.handle.link().add(builder.build()).execute()
-        };
-        let stats = options.vlan_stats && self.vlan_stats_supported();
-        let first = add(BridgeOptions {
-            vlan_stats: stats,
-            ..*options
-        })
-        .await;
-        match first {
-            Ok(()) if stats => {
-                // An old kernel may ignore the attributes it does not know.
-                // (The bridge is there: a failed look is no failed create.)
-                let created = self
-                    .links()
-                    .await
-                    .ok()
-                    .and_then(|links| links.into_iter().find(|l| l.name == name));
-                if let Some(LinkState {
-                    kind: LinkKind::Bridge(got),
-                    ..
-                }) = created
-                    && !got.vlan_stats
-                {
-                    self.no_vlan_stats(name, "the new bridge came back without them");
-                }
-                Ok(())
-            }
-            Ok(()) => Ok(()),
-            Err(e) if stats => {
-                // Without the counters, if that is what the kernel refused.
-                add(BridgeOptions {
-                    vlan_stats: false,
-                    ..*options
-                })
-                .await
-                .map_err(|again| SysError::new(format!("create bridge {name}"), again))?;
-                self.no_vlan_stats(name, &e.to_string());
-                Ok(())
-            }
-            Err(e) => Err(SysError::new(format!("create bridge {name}"), e)),
+        let mut builder = LinkBridge::new(name);
+        for info in bridge_info(options, true) {
+            builder = builder.append_info_data(info);
         }
-    }
-
-    fn vlan_stats_supported(&self) -> bool {
-        !self
-            .no_vlan_stats
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.handle
+            .link()
+            .add(builder.build())
+            .execute()
+            .await
+            .map_err(|e| SysError::new(format!("create bridge {name}"), e))
     }
 
     async fn set_bridge_options(

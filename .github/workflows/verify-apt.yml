@@ -1,9 +1,9 @@
 name: Verify APT repository
 
 # After a publication: waits until GitHub Pages serves the version, installs
-# wanderlan with the README commands on fresh Debian 13, Debian 12 and
-# Ubuntu 24.04, installs exactly the published version and an older one, and
-# runs two hosts with the example configuration.
+# wanderlan with the README commands on fresh Debian 13 and Ubuntu 24.04,
+# installs exactly the published version and an older one, and runs two hosts
+# with the example configuration.
 on:
   workflow_call:
     inputs:
@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        base: ["debian:13", "debian:12", "ubuntu:24.04"]
+        base: ["debian:13", "ubuntu:24.04"]
     steps:
       - uses: actions/checkout@v5
       - name: Install with the README commands
