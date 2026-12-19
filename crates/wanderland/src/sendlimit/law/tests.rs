@@ -15,6 +15,8 @@ enum Wants {
     Steady(f64),
     /// As TCP: more until it loses, then less.
     Tcp,
+    /// As one TCP connection that takes no loss at all, and grows slowly.
+    Weak,
 }
 
 /// The loss in a round trip from which TCP sends less here (the relay's
@@ -151,6 +153,8 @@ impl Path {
                         (s.rate * 0.8).max(5.0 * MBIT)
                     }
                     Wants::Tcp => (s.rate * 1.15).min(limit * 1.2).min(1250.0 * MBIT),
+                    Wants::Weak if s.lost > s.rate * 0.05 * 0.001 => (s.rate * 0.7).max(0.5 * MBIT),
+                    Wants::Weak => (s.rate + 0.7 * MBIT).min(limit * 1.2),
                 };
                 s.lost = 0.0;
             }
@@ -483,6 +487,65 @@ fn a_tunnel_that_just_started_gets_its_share_at_once() {
                     assert!(a / b < 1.7 && b / a < 1.7, "{a}, {b}");
                 }
             }
+        }
+    }
+}
+
+/// Two tunnels with a transfer each keep about the same for as long as both
+/// run: a try of one does not take what the other gives way with.
+#[test]
+fn two_tunnels_keep_their_shares() {
+    for first in [None, Some(1), Some(2)] {
+        for (one, two) in [
+            (Wants::Weak, Wants::Weak),
+            (Wants::Tcp, Wants::Weak),
+            (Wants::Steady(150.0), Wants::Weak),
+            (Wants::Tcp, Wants::Tcp),
+        ] {
+            for pause in [10.0, 10.4, 12.1, 15.3, 17.0] {
+                let mut p = Path::new(99.0, 100e3, 0.0).with(1, one, Some(98.0)).with(
+                    2,
+                    Wants::Steady(0.0),
+                    None,
+                );
+                p.first = first;
+                p.run(pause);
+                p.begin(2, two);
+                p.run(6.0);
+                let (a, b) = (p.senders[&1].got, p.senders[&2].got);
+                p.run(40.0);
+                let a = (p.senders[&1].got - a) / 40.0 / MBIT;
+                let b = (p.senders[&2].got - b) / 40.0 / MBIT;
+                println!("{first:?} {pause}: {a:.1} and {b:.1}: {:?}", p.said);
+                assert!(a + b > 84.0, "{a} + {b}");
+                assert!(a / b < 1.5 && b / a < 1.5, "{a}, {b}");
+            }
+        }
+    }
+}
+
+/// What one tunnel wants no more the other has some seconds later, and a
+/// small steady stream (a call) does not cost the other its rate.
+#[test]
+fn what_one_leaves_the_other_takes() {
+    for wants in [Wants::Steady(3.0), Wants::Steady(0.0), Wants::Steady(30.0)] {
+        for one in [Wants::Steady(150.0), Wants::Tcp] {
+            let Wants::Steady(rate) = wants else { return };
+            let mut p = Path::new(99.0, 100e3, 0.0).with(1, one, Some(98.0)).with(
+                2,
+                Wants::Steady(0.0),
+                None,
+            );
+            p.run(10.0);
+            p.begin(2, Wants::Weak);
+            p.run(20.0);
+            p.senders.get_mut(&2).unwrap().wants = wants;
+            p.run(10.0);
+            let a = p.senders[&1].got;
+            p.run(60.0);
+            let a = (p.senders[&1].got - a) / 60.0 / MBIT;
+            println!("beside {rate}: {a:.1}: {:?}", p.said);
+            assert!(a > 92.0 - rate, "{a}");
         }
     }
 }
