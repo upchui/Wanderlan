@@ -743,7 +743,9 @@ comparison. The status says it at the tunnel (`wanderlan status`, the peer
 details of the terminal UI), and the log when the path heals. The setting
 `fragments` decides it per box (`wanderlan settings fragments …`, Settings
 `8`): `auto` (the default) as described, `inside` towards every peer whose
-path is smaller than a full frame, `outside` never. Over IPv6 no router
+path is smaller than a full frame, `outside` never. A tunnel with several
+[lanes](#wireguard-lanes) splits with each of the three, whatever the test
+found: none of its lanes depends on fragments of the path. Over IPv6 no router
 fragments a tunnel packet, only the box that sends it, and only after an
 ICMPv6 Packet Too Big came back (lost where a firewall drops those or the
 fragments): there `auto` splits inside like `inside`, at the path MTU − 74
@@ -811,7 +813,9 @@ packet that came out of WireGuard. The box itself still splits IPv4 packets
 larger than a full frame, and answers IPv6 ones with a Packet Too Big of
 1500. `wanderlan status` says `frames larger than 1386 bytes go whole, their
 tunnel packets split between the boxes` (`--json`: `split_between`); the
-frames sent so count as split.
+frames sent so count as split. A tunnel with several lanes splits so all the
+time, also where fragments arrive (what that costs:
+[Performance](performance.md#split-between-the-boxes)).
 
 The program counts what it does there, per tunnel: `wanderlan status` shows
 `frames split 12, Packet Too Big sent 3` below the note at the tunnel (the
@@ -1297,7 +1301,21 @@ it keeps its ports, so the firewall and the port forward see only the
 WireGuard port), and its lanes answer from that port. The client's
 uplinks give the answers back the ports its lane device expects. No
 packet waits anywhere for this: each is rewritten in place (its UDP
-checksum with it) as it passes. The lane server skips connection tracking
+checksum with it) as it passes. <a id="lanes-and-fragments"></a>None of it
+depends on fragments of the path: a frame too large for the path is split
+[between the boxes](#mtu-and-mss) or by this box, whatever `fragments` says
+and whether the path carries fragments or not, so every WireGuard packet of
+a lane fits the path. (The mark is in the first bytes of a packet, and a
+socket chosen for a first fragment is lost when the kernel puts the packet
+together. Up to 1.3.30 a tunnel with lanes sent its packets in fragments
+where the path carried them, and the lane server dropped those of lanes 2 to
+4.) Where fragments come all the same (from a lane client of 1.3.30 or
+older, on a path that got smaller since the boxes measured it, of a frame
+no box can split), the lane server gives the first one the port of its
+lane's device as destination (51825 to 51827), and the kernel puts the
+packet together for that device. A firewall on the lane server sees such a
+packet at that port: one that lets in only the WireGuard port drops it, as
+it was lost before. The lane server skips connection tracking
 for its WireGuard port (also where `skip_conntrack` would not, but `off`,
 where it runs one lane), and for its lanes' ports where it is the lane
 server of every tunnel with lanes: for a tracked packet the kernel's NAT
@@ -1310,7 +1328,9 @@ not by the state of a connection.
 **Steering.** A program on the way out of `wlgx` pins each new flow
 inside the tunnel (by the flow hash of its VXLAN packets) to a lane that
 is up, and every later packet of the flow follows its pin, so no flow is
-ever reordered. What a lane decrypts goes to the VXLAN tunnels inside
+ever reordered. The parts of a frame split between the boxes share the hash
+and take the same lane (in 1.3.30 they all took lane 1, past the flow's
+smaller packets). What a lane decrypts goes to the VXLAN tunnels inside
 where it comes in, as what `wlgx` decrypts does (the guard of the inner
 port lets in `wlgx` and its lane devices, each by its name; a firewall on
 the box must let in the lane devices as it does `wlgx`, `wlg*` takes them

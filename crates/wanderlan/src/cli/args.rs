@@ -1067,7 +1067,8 @@ pub enum SettingName {
     /// Where IPv4 packets too large for the path are split: auto (by this
     /// box towards the peers whose path loses fragments, else the tunnel
     /// packets outside; over IPv6 always by this box), inside (by this box
-    /// towards every peer), outside.
+    /// towards every peer), outside. A tunnel with several lanes splits
+    /// them by this box or between the boxes with each of the three.
     Fragments,
     /// A shaper (cake) on every tunnel: off, auto (90 % of what a speed
     /// test or calibration measured towards the peer), or a rate such as

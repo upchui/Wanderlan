@@ -556,6 +556,7 @@ top of all alike):
 | a ping of 56 bytes, compressed (1.3.28) | VXLAN inside 40, IP 20, ICMP 8, padding 4 | 56 | 188 (204 without) | 29.8 % |
 | the same short, by the table (1.3.29) | VXLAN inside 22, IP 20, ICMP 8, padding 6 | 56 | 172 | 32.6 % |
 | UDP in a full frame (1514), split by the box | two packets as above, each with its own IP header | 1472 | 1500 + 268 | 83.3 % |
+| the same [split between the boxes](#split-between-the-boxes) (1.3.30) | the VXLAN packet of 1554 in two parts, an IP header of its own on the second, each a WireGuard packet | 1472 | 1500 + 204 | 86.4 % |
 | the same fragmented outside, where fragments pass | one packet of 1614 in two fragments | 1472 | 1500 + 134 | 90.1 % |
 | an ACK of a leg (no SACK) | inside IP 20, TCP 20, MPTCP 12, padding 12 | 0 | 124 | |
 | an ACK of TCP in the VXLAN tunnel | 54 inside, IP 20, TCP 20, timestamps 12, padding 6 | 0 | 172 | |
@@ -582,6 +583,23 @@ WireGuard's keepalives (60 bytes every 25 s from an idle client), the
 path MTU probes (two every `mtu_probe_interval`) and a header of 96 bytes
 per split of the lane relay: under 15 kbit/s per peer, 0.02 % of a line
 of 100 Mbit/s.
+
+<a id="split-between-the-boxes"></a>**Full frames split between the
+boxes** ([how](how-it-works.md#mtu-and-mss)) are what an encrypted tunnel
+sends where its path loses fragments and, since 1.3.31, all the time where
+it has several lanes: its lanes depend on no fragments of the path
+([why](how-it-works.md#lanes-and-fragments)). Against one WireGuard packet
+in two fragments, on a path that carries those, a full frame costs 70 bytes
+more on the line (1704 for 1634, 4.3 %: the second part has headers of
+WireGuard and IP of its own), and both boxes encrypt, decrypt and pass on
+two packets for one. Between two VMs of 4 vCPUs, one lane, 400 Mbit/s of
+datagrams of 1472 bytes, both ways of it took the same CPU within the
+spread of ten rounds (11 µs per frame at the sender, 22 at the receiver: the
+kernel cuts and puts together once per frame with either). Beyond what the
+VMs carried (2 Gbit/s offered) the sender took about a quarter more, and
+1.55 Gbit/s arrived where 1.75 did in fragments (other work on the same
+computer, so these two are rough). Where a part is lost the frame is lost,
+with either.
 
 **The speed test** measures both: TCP between the boxes over the
 transport network (the line; its bytes go on a connection of their own

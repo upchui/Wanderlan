@@ -3402,7 +3402,9 @@ impl Controller {
                     .config
                     .as_ref()
                     .is_some_and(|c| c.local.fragments == config::Fragments::Outside);
-                if changed && lost == Some(true) && outside {
+                // (A tunnel with lanes splits them all the same.)
+                let one_lane = self.runtime.lanes_agreed(peer) < 2;
+                if changed && lost == Some(true) && outside && one_lane {
                     self.events.warn(format!(
                         "Packets larger than the path to \"{}\" are lost: fragments = \"outside\" (with \"auto\" this box splits the IPv4 packets itself)",
                         self.peer_label(peer)
