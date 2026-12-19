@@ -586,6 +586,22 @@ path MTU probes (two every `mtu_probe_interval`) and a header of 96 bytes
 per split of the lane relay: under 15 kbit/s per peer, 0.02 % of a line
 of 100 Mbit/s.
 
+**What the bundling costs the boxes.** CPU time per datagram of 1472 bytes
+through the tunnel, of the whole box, with [the rest in the next
+packet](how-it-works.md#the-rest-in-the-next-packet) and with the kernel's
+fragments between the boxes (`WANDERLAN_BUNDLE=0`): two virtual machines
+with 4 vCPUs (Debian 13, kernel 6.12) on a laptop, 3 rounds in turn:
+
+| Offered | Sender, bundled | Sender, fragments | Receiver, bundled | Receiver, fragments |
+|---:|---:|---:|---:|---:|
+| 100 Mbit/s | 33 µs | 30 µs | 21 µs | 29 µs |
+| 200 Mbit/s | 23 µs | 23 µs | 16 µs | 27 µs |
+| 400 Mbit/s | 14 µs | 19 µs | 11 µs | 19 µs |
+
+The programs take some 1.4 µs per datagram on either side where the kernel
+fragments outside of them, but WireGuard encrypts, sends and decrypts 17
+packets where it had 32.
+
 **The speed test** measures both: TCP between the boxes over the
 transport network (the line; its bytes go on a connection of their own
 beside the encrypted control channel, so a small box measures

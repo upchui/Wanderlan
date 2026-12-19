@@ -875,7 +875,10 @@ sends it. One that waits leaves with the next large frame, or by a timer
 after 4 times the mean gap of the frames, at least 0.25 and at most 1 ms
 after it was cut. Small packets never wait and are sent as they were; one of
 the very flow whose rest waits is cut itself, takes the rest along and
-leaves at once, so a flow keeps its order. TCP never waits.
+leaves at once, so a flow keeps its order. TCP never waits. (One exception: a
+sender on the box itself, a VM or a container, whose large frames take the
+detour for their checksum. Where it changes its CPU, a small packet may pass
+the large one before it, in the lab up to 4 of 18,800.)
 
 The timer needs no daemon: a packet of a few bytes lies in the `fq` qdisc of
 `wlrest`, one end of a veth pair of the daemon, until the time it was given,
@@ -903,7 +906,8 @@ more than it carries: a queue counted in bytes drops the small second
 packets least, so more frames may arrive with every rest on its own; one
 counted in packets drops all alike, and bundled more arrive. So the receiver
 counts, per peer, the frames it put together and the pieces whose other
-never came. Where more than 25 pieces are lost per 100 frames it has the
+never came. Where more than 25 pieces are lost per 100 frames two seconds in
+a row (in the first the queue of the line may still be filling) it has the
 sender try the other way for a second (a message sealed as those of the
 table), keeps the one that brought more, and tries again after 5 s, then
 less and less often (at most every 40 s) while it lasts. A shaper on the tunnel

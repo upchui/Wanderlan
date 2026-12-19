@@ -1740,6 +1740,10 @@ pub struct Judge {
     skip: u32,
     /// Every rest goes on its own.
     alone: bool,
+    /// The window before lost much already: only then this one tells what
+    /// the way brings. (In the first one the queue of the line was still
+    /// filling, and nearly everything arrived.)
+    lossy: bool,
     /// The frames of a window the way before, while the other is tried.
     trial: Option<u64>,
     /// The windows until the next try, and those between the last two.
@@ -1787,9 +1791,14 @@ impl Judge {
                 TRY_FIRST
             };
             self.wait = self.gap;
-        } else if per_100(LOSSY) && self.wait == 0 {
-            self.trial = Some(whole);
-            self.turn();
+        } else if per_100(LOSSY) {
+            if self.lossy && self.wait == 0 {
+                self.trial = Some(whole);
+                self.turn();
+            }
+            self.lossy = true;
+        } else {
+            self.lossy = false;
         }
         self.alone
     }
@@ -1872,7 +1881,10 @@ mod tests {
         assert!(j.alone, "kept");
         // (After 5, 10, 20 and 40 windows: not more than 5 in 100.)
         let tries = 5;
-        assert!(alone >= 400 - WINDOW - tries * 2 * once, "{alone} of 400");
+        assert!(
+            alone >= 400 - 2 * WINDOW - tries * 2 * once,
+            "{alone} of 400"
+        );
         // The line recovers: bundled again at once.
         assert!(run(&mut j, &mut at, GOOD, 400) <= once);
         assert!(!j.alone);
@@ -1887,6 +1899,13 @@ mod tests {
         let (mut j, mut at) = fresh();
         run(&mut j, &mut at, FULL, 3);
         assert!(run(&mut j, &mut at, [(1500, 900), (1520, 900)], 400) <= tries * 2 * once);
+        // The load begins: while the queue of the line fills nearly all
+        // arrives, so that window brought more than the way does.
+        let (mut j, mut at) = fresh();
+        run(&mut j, &mut at, GOOD, 100 * WINDOW - 1);
+        run(&mut j, &mut at, [(2900, 100); 2], 1);
+        run(&mut j, &mut at, BYTES, 3 * WINDOW + SETTLE);
+        assert!(j.alone && j.trial.is_none(), "the first try counts: {j:?}");
         // Hardly anything comes any more; counters made anew.
         let (mut j, mut at) = fresh();
         run(&mut j, &mut at, BYTES, 60);
