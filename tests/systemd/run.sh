@@ -742,6 +742,9 @@ done
 # (alpha's daemon has just been started again: beta splits only once the
 # relay of both is ready.)
 [ "$RELAY" = 0 ] || wait_for 120 "beta: the lane relay splits toward alpha (ready)" relay_ready beta alpha
+# (Nor does it split to a MAC address it has not learned: the restart made
+# it forget them, and the client still has alpha's in its ARP table.)
+wait_for 30 "beta learns where alpha is" x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
 before=$(splits)
 check "the client behind beta gets 100 MB from alpha itself, byte-exact" \
   test "$(gets c-beta 10.20.0.200)" = "$(sum_of alpha)"
@@ -751,6 +754,17 @@ check "alpha itself gets 100 MB from the client behind beta, byte-exact" \
   test "$(gets alpha 10.20.0.2)" = "$(sum_of c-beta)"
 check "and sends it 100 MB, byte-exact" test "$(sends alpha 10.20.0.2)" = "$(sum_of alpha)"
 for s in alpha c-beta; do x "$s" "pkill -f systemd-socket-activate; rm -f /root/out; true"; done
+
+begin "Box interfaces: alpha restarts as a whole"
+# [state, MAC, address] of alpha's box interface.
+box_20() { x alpha "wanderlan status --json" | jq -c '.box_interfaces[0] | [.state, .mac, .addresses[0].address]'; }
+before=$(box_20)
+check "alpha restarts" "${COMPOSE[@]}" restart -t 10 alpha
+wait_for 120 "alpha: its interface works again" \
+  x alpha "wanderlan status --json | jq -e '.box_interfaces[0].state == \"ok\"'"
+check "alpha: with the MAC and the address it had ($before)" test "$(box_20)" = "$before"
+wait_for 90 "the client behind beta reaches it through the tunnel again" \
+  x c-beta "ping -c 1 -W 1 10.20.0.200"
 
 begin "Box interfaces next to systemd-networkd, which takes every interface"
 # As images and generators have it: a file for every interface, with DHCP;
