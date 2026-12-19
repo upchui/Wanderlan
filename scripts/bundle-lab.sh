@@ -96,7 +96,7 @@ docker build -q -t "$BENCH_TOOLS_IMAGE" "$BENCH_DIR" >/dev/null
 sysctls="" router=""
 if [ -n "$V6" ]; then
   sysctls='net.ipv6.conf.all.disable_ipv6: "0", net.ipv6.conf.default.disable_ipv6: "0"'
-  router="  router: { sysctls: { $sysctls, net.ipv6.conf.all.forwarding: \"1\" } }"
+  router="  router: { security_opt: [systempaths=unconfined], sysctls: { $sysctls, net.ipv6.conf.all.forwarding: \"1\" } }"
   sysctls=", sysctls: { $sysctls }"
 fi
 tool="volumes: [\"$PWD/tests/integration/node/udp-check:/usr/local/bin/udp-check:ro\"]"
@@ -169,6 +169,10 @@ TO1=$(x router "ip -o -4 addr show | awk '\$4 ~ /^$UL\\.1\\./ { print \$2; exit 
 A1=$UL.1.10 A2=$UL.2.10
 if [ -n "$V6" ]; then
   A1=2001:db8:b1::10 A2=2001:db8:b2::10
+  # (Docker turns IPv6 off on every interface of a network without it.)
+  for at in "router $TO1" "router $TO2" "site1 $UPLINK" "site2 $UPLINK2"; do
+    xp "${at% *}" "echo 0 > /proc/sys/net/ipv6/conf/${at#* }/disable_ipv6"
+  done
   x router "ip addr add 2001:db8:b1::fe/64 dev $TO1 nodad && ip addr add 2001:db8:b2::fe/64 dev $TO2 nodad"
   x site1 "ip addr add $A1/64 dev $UPLINK nodad && ip -6 route replace default via 2001:db8:b1::fe"
   x site2 "ip addr add $A2/64 dev $UPLINK2 nodad && ip -6 route replace default via 2001:db8:b2::fe"
