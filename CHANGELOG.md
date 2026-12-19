@@ -2,6 +2,46 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.31] - 2026-12-19
+
+- Full UDP frames arrive on every lane of a tunnel again. **Affected:
+  1.3.0 to 1.3.30**, encrypted tunnels over IPv4 with more than one lane
+  (four are the default) whose path is too small for a full frame (any of
+  1500 bytes) and carries IP fragments, with `fragments` at `auto` or
+  `outside`: UDP datagrams of more than 1358 bytes, and every other IPv4
+  packet of more than 1386 that is not TCP, from the side of the lane
+  client (a box behind NAT, as a rule) to that of the lane server were
+  lost, all of a flow, where the flow was on lane 2, 3 or 4; on lane 1 they
+  arrived. Nothing counted or logged it. The other direction, TCP, frames
+  that fit, plain tunnels and tunnels with one lane were fine, and so were
+  paths that lose fragments, so it could come and go with the path. **Until
+  a box has this version: `wanderlan settings fragments inside` at the lane
+  client** (`wanderlan settings fragments default` takes it back).
+  The cause: such a frame's WireGuard packet went in two fragments, and the
+  lane server tells the lane of a packet by a mark in its first bytes, one
+  packet at a time, before its kernel puts fragments together. It let them
+  pass, and the packet put together, still marked, came to the WireGuard
+  device of lane 1, which dropped it. Now:
+  - A tunnel with several lanes never depends on fragments of the path.
+    Frames too large for it are split between the boxes, or by the box
+    towards one that cannot put them together (1.3.29 or older), whatever
+    the test of the fragments found last and whatever `fragments` says.
+    `outside` so has no effect on such a tunnel, and the command, the
+    terminal UI and `wanderlan status` (`the tunnel has lanes: none depends
+    on fragments of the path`) say so. Where fragments did arrive that is
+    70 bytes more per full frame on the line (1704 for 1634, 4.3 %) and a
+    second packet for WireGuard (no more CPU that could be measured at 400
+    Mbit/s; about a tenth less at the limit of the CPU).
+  - The lane server takes fragments too: it gives the first one the port of
+    the lane's own device, where the kernel delivers what it puts together.
+    So a server with this version gets the full frames of a client of 1.3.30
+    or older, and those of a path that got smaller since it was measured. (A
+    firewall on the lane server that lets in only the WireGuard port, not
+    51825 to 51827, still drops these.)
+  - The parts of a frame split between the boxes take the lane of their
+    flow. In 1.3.30 they all went over lane 1, past the smaller packets of
+    the same flow on its own lane.
+
 ## [1.3.30] - 2026-12-18
 
 - Full frames through an encrypted tunnel whose path loses fragments
