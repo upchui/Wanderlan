@@ -28,7 +28,8 @@
 //!   Mostly one alone loses, though (the even stream of one at its limit
 //!   leaves the bursts of a new one no room). So the greatest of the others
 //!   lends it some ([`Law::lend`]): where the loss goes, they share an
-//!   upload; where it stays, it has that back at once, for long.
+//!   upload; where it stays, it has that back at once, and is
+//!   left alone for a while ([`APART`]).
 //!
 //! * **An outage** (nothing comes back from the peer any more, no answer and
 //!   no packet): where the tunnel was at its limit, or lost before it, that
@@ -123,8 +124,8 @@ const LEAST: f64 = 32_000.0;
 /// when both want more.
 const UNEVEN: f64 = 1.25;
 /// How long two tunnels that turned out to have nothing in common on the
-/// path stay so (s).
-const APART: f64 = 600.0;
+/// path stay so (s). A test costs the other a part of its rate for a second.
+const APART: f64 = 120.0;
 
 /// Nothing came back for this long, and so many questions had no answer: an
 /// outage (s).
@@ -285,7 +286,9 @@ pub struct Tunnel {
     /// The limit was found where none was known, and no try met the edge
     /// yet.
     new: bool,
-    /// What the other tunnels sent when the limit was found.
+    /// What the other tunnels sent when the limit was found, and the most
+    /// they did since.
+    along: f64,
     others: f64,
     /// The first question without an answer since the last one, and how
     /// many there are; how long one takes.
@@ -321,6 +324,7 @@ impl Tunnel {
             next: now + PROBE_MIN,
             every: PROBE_MIN,
             new: false,
+            along: 0.0,
             others: 0.0,
             open: None,
             asks: 0,
@@ -355,6 +359,12 @@ impl Tunnel {
             State::Check { from, .. } => from.or(self.limit),
             State::Hold => self.limit,
         }
+    }
+
+    /// The limit as it stands, also while it is checked.
+    #[cfg(test)]
+    fn learned_now(&self) -> Option<f64> {
+        self.limit
     }
 
     /// The share the path loses whatever the rate.
@@ -973,7 +983,7 @@ impl<K: Ord + Clone> Law<K> {
                 self.keep_lent(key);
                 let others = self.others(key, now);
                 if let Some(t) = self.tunnels.get_mut(key) {
-                    t.others = others;
+                    (t.along, t.others) = (others, others);
                 }
             }
             return;
@@ -1127,7 +1137,15 @@ impl<K: Ord + Clone> Law<K> {
             self.apart.insert(pair, now + APART);
             return false;
         }
-        let total = (carried + sends) * BELOW;
+        // (If they share an upload, it carries what that found, and not what
+        // both seem to get through now: a part of it fills the buffer, and
+        // with more than there is the loss would stay.)
+        let seems = (carried + sends) * BELOW;
+        let total = self
+            .tunnels
+            .get(&by)
+            .and_then(|t| Some(seems.min(t.limit? + t.along)))
+            .unwrap_or(seems);
         let wants = self.tunnels.get(key).map_or(0.0, |t| t.sending(now));
         let gets = (carried * 2.0).max(wants).min(total / 2.0);
         self.split(key, &by, (gets, total - gets), lost, now);
@@ -1147,7 +1165,7 @@ impl<K: Ord + Clone> Law<K> {
             t.new |= t.limit.is_none();
             t.set(Some(limits.1), now);
             t.hold(PROBE_MIN, now);
-            t.others = others;
+            (t.along, t.others) = (limits.0, others);
         }
         if let Some(t) = self.tunnels.get_mut(key) {
             t.cut(limits.0, lost, now);
@@ -1210,7 +1228,7 @@ impl<K: Ord + Clone> Law<K> {
         };
         let others = self.others(&key, now);
         if let Some(t) = self.tunnels.get_mut(&key) {
-            t.others = others;
+            (t.along, t.others) = (others, others);
             let delay = t.queue(now - 0.4, now);
             t.state = State::Probe {
                 from: t.limit.unwrap_or_default(),

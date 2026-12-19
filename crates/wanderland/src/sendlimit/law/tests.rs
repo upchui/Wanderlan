@@ -431,6 +431,37 @@ fn a_new_tunnel_that_loses_alone_gets_its_share() {
     }
 }
 
+/// What a new tunnel gets and what is left to the one that lends it are
+/// together no more than the path carries, however much of its start went
+/// into the buffer: else the loss stays, and they count as apart.
+#[test]
+fn what_is_lent_is_not_more_than_the_path_has() {
+    for buffer in [50e3, 100e3, 200e3, 400e3] {
+        for start in [5.0, 12.0, 30.0, 150.0] {
+            let mut p = Path::new(99.0, buffer, 0.0)
+                .with(1, Wants::Steady(150.0), Some(98.0))
+                .with(2, Wants::Steady(0.0), None);
+            p.first = Some(2);
+            p.run(10.0);
+            p.begin(2, Wants::Steady(start));
+            let mut lent = None;
+            while p.now < 14.0 && lent.is_none() {
+                p.run(0.1);
+                let l = |k: u8| p.law.tunnels[&k].learned_now().unwrap_or(0.0) / MBIT;
+                lent = (l(2) > 0.0).then(|| (l(1), l(2)));
+            }
+            let (a, b) = lent.expect("a limit");
+            println!("{buffer} {start}: {a} + {b} = {}", a + b);
+            assert!(a + b < 99.0 && a < 98.0, "{buffer} {start}: {a} + {b}");
+            p.begin(2, Wants::Steady(150.0));
+            p.run(8.0);
+            let (a, b) = (p.limit(1).unwrap(), p.limit(2).unwrap());
+            println!("   after 8 s: {a} and {b}: {:?}", p.said);
+            assert!(a / b < 1.6 && b / a < 1.6, "{buffer} {start}: {a}, {b}");
+        }
+    }
+}
+
 /// One that loses on a slow line of its own takes nothing of the others for
 /// longer than it takes to see that.
 #[test]

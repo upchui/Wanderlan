@@ -693,7 +693,7 @@ over what it had. Often only a new tunnel loses, as the even stream of the
 one at its limit leaves its bursts no room. Then the one that sends most
 gives it some for a moment: where the loss goes, they share an upload, and
 it stays so; where it does not, that has its limit back at once, and is left
-alone for 10 minutes. **Rates of your own do not know of each other**: keep
+alone for 2 minutes. **Rates of your own do not know of each other**: keep
 their sum below what the upload carries (two tunnels on 100 Mbit/s: 49 each),
 or use `auto`. Other traffic of the box and of the site on the same line is
 in no limit; leave room for it in a rate of your own.
