@@ -47,7 +47,9 @@ All notable changes to wanderlan are documented in this file.
     1.3.30; the unit of systemd lets it write it). Lanes run side by side,
     and with 64 the kernel dropped a few full frames: in the lab 0.02 % of
     800 Mbit/s, up to 0.8 % where 120 flows sent at the same moment. A peer
-    still on 1.3.30 loses that much of what it gets until it is updated.
+    still on 1.3.30 loses that much of what it gets until it is updated;
+    behind one of 1.3.29 or older the devices themselves put the packets
+    together, with the limit of their own kernels, and lose about as much.
 
 ## [1.3.30] - 2026-12-18
 
