@@ -604,6 +604,8 @@ wait_for 30 "beta started again: it splits again (fragments inside)" \
 ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
+wait_for 60 "beta: alpha says again that it puts the tunnel packets together" \
+  eval '[ "$(split_between_of beta alpha)" = true ]'
 check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
 # (A tunnel with lanes splits them whatever is set and the path does with
 # fragments; with one lane beta follows the test of the path again.)
