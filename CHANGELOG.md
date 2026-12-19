@@ -39,11 +39,12 @@ All notable changes to wanderlan are documented in this file.
 - The first transfer on a busy mobile cell after a start of the daemon gets
   most of the line within seconds. Such a cell takes longer under any load,
   which the relay's cap did not know yet: it took that for a queue of its
-  own and kept the window at its first size for 5 to 20 s. Now it tries half
-  as much more window for about a second there, and goes on where that
-  brings more. On an emulated cell of 40 Mbit/s the seconds 3 to 18 of one
-  connection had 30 Mbit/s on average instead of 21, those of four 31
-  instead of 27. A line whose ping does not vary never sees that test.
+  own and kept the window at about its first size until its first check, 8
+  to 16 s later. Now it tries half as much more window for about a second
+  there, and goes on where that brings more. On an emulated cell of 40
+  Mbit/s the seconds 3 to 18 of one connection had 30 Mbit/s on average
+  instead of 21, those of four 31 instead of 27. A line whose ping does not
+  vary never sees that test.
 
 ## [1.3.30] - 2026-12-18
 
