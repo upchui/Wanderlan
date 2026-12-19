@@ -896,7 +896,7 @@ pub fn nft_script(checked: &[(String, u32)]) -> String {
     // with them. (A fragment arrives here put together.)
     let _ = writeln!(
         s,
-        "    meta nfproto ipv6 meta l4proto {{ tcp, udp, ipv6-icmp }} ip6 nexthdr != {{ tcp, udp, ipv6-icmp }} goto cut"
+        "    meta nfproto ipv6 meta l4proto {{ tcp, udp, icmpv6 }} ip6 nexthdr != {{ tcp, udp, icmpv6 }} goto cut"
     );
     for (v, ip, icmp) in [("4", "ip", "icmp"), ("6", "ip6", "icmpv6")] {
         let tuple = format!("{ip} saddr . {}", ports.replace("{d}", ip));
@@ -1288,7 +1288,7 @@ mod tests {
             "iifname \"wlbo44\" meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @block4 update @block4 { ip saddr . meta l4proto . ip daddr . th dport timeout 60s } goto cut",
             "set asked6i { type ipv6_addr . ipv6_addr; size 65536; flags dynamic, timeout; }",
             "iifname \"wlbo44\" meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @block4 ip saddr . meta l4proto . ip daddr . th dport != @asked4 add @asked4 { ip saddr . meta l4proto . ip daddr . th dport timeout 60s } log prefix \"again\" group 22344 snaplen 128\n",
-            "ct state != new accept\n    meta nfproto ipv6 meta l4proto { tcp, udp, ipv6-icmp } ip6 nexthdr != { tcp, udp, ipv6-icmp } goto cut\n",
+            "ct state != new accept\n    meta nfproto ipv6 meta l4proto { tcp, udp, icmpv6 } ip6 nexthdr != { tcp, udp, icmpv6 } goto cut\n",
             "meta nfproto ipv4 meta l4proto { tcp, udp } log group 22344 snaplen 128",
             "icmpv6 type echo-request log group 22344 snaplen 128",
             "meta l4proto tcp reject with tcp reset",

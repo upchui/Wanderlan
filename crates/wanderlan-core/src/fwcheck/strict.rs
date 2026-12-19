@@ -398,10 +398,10 @@ fn router_chains(s: &mut String, r: &Router) {
     // them. (A fragment arrives here put together.)
     let protocol = counter(Counted::Protocol);
     for which in [
-        "meta l4proto != { tcp, udp, icmp, ipv6-icmp }",
-        "meta nfproto ipv4 meta l4proto ipv6-icmp",
+        "meta l4proto != { tcp, udp, icmp, icmpv6 }",
+        "meta nfproto ipv4 meta l4proto icmpv6",
         "meta nfproto ipv6 meta l4proto icmp",
-        "meta nfproto ipv6 ip6 nexthdr != { tcp, udp, ipv6-icmp }",
+        "meta nfproto ipv6 ip6 nexthdr != { tcp, udp, icmpv6 }",
         "icmp type != echo-request",
         "icmpv6 type != echo-request",
     ] {
