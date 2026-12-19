@@ -28,6 +28,12 @@ All notable changes to wanderlan are documented in this file.
   check finds the transfers alone again. After such an upload the ping is
   back within seconds. A busy mobile cell, a line whose ping varies and a
   stuck lane are not taken for one.
+- A line that gets faster in a transfer gives its rate within about a
+  second. On an emulated line that went from 50 to 300 Mbit/s one connection
+  through the relay took 2 to 7 s for 90 % of it, sometimes more than 30:
+  two of its four lanes got next to nothing of the window while it grew, and
+  the connection waited for them. Now the window and the congestion control
+  of the lanes begin a new start there.
 
 ## [1.3.30] - 2026-12-18
 
