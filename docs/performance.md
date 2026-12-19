@@ -718,7 +718,7 @@ below.
 | | `off` | `98mbit` | `auto` |
 |---|---|---|---|
 | one connection | 88, 2.4 %, 28 and 29 ms | 88, 0 %, 20 and 21 ms | 89, 0.1 %, 20 and 28 ms |
-| 60 connections | 74 to 78, 4.0 %, 28 and 29 ms | 60 to 92, 0.1 %, 20 and 27 ms | 77 to 90, 0.1 %, 21 and 28 ms |
+| 60 connections | 74 to 78, 4.0 %, 28 and 29 ms | 89 to 90, 0 %, 21 and 27 ms | 89 to 90, 0.2 %, 21 and 28 ms |
 | one connection, 30 Mbit/s of UDP | 61 + 28, 1.6 % | 59 + 30, 0 % | 57 + 30, 0 % |
 | one connection, 150 Mbit/s of UDP | 0 + 90, 0 % | 44 + 45, 0 % | 44 + 45, 0 % |
 | two tunnels, one connection each | 88 and 1, 4.2 % | 45 and 44, 0 % (49 each) | 45 and 43, 0.1 % |
@@ -728,9 +728,12 @@ Of what was sent the line dropped 13 % (one connection) to 34 % (60) without
 a limit, 0.1 % or nothing at 98 Mbit/s, and 0.2 to 1.6 % with `auto`, most of
 it at the start, while it did not know the limit yet, and in its tries.
 
-With 60 connections the rate differs from run to run (80 in the middle of nine
-at `98mbit`): where much arrives out of order over the lanes, the line is not
-always full. The ping stays short then, too.
+60 connections get what 4 do, in each of ten runs: 89.0 to 90.3 Mbit/s and 88.3
+to 88.9 at `98mbit`, 22.2 to 22.7 and 22.3 to 22.5 at 24.5 Mbit/s on a line of
+25 (with `auto` there 21.8 to 22.2). On that slow line their first 10 s bring
+only half to 70 % of it: the lanes of each connection have to settle first.
+For this the relay's connections hold half a second of the rate at most
+([The legs' cap](how-it-works.md#the-lane-relay)).
 
 `auto` has the limit of a new path after 5 to 15 s of traffic. After the line
 went from 50 to 300 Mbit/s it was there 10 to 25 s later (it waits up to 20 s

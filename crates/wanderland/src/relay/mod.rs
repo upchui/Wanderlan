@@ -203,9 +203,9 @@ pub struct PeerInput {
     /// (`relay_queue` in `local.toml`; ms, 0: no cap); `None`: the box's
     /// ([`Settings::queue_ms`]).
     pub queue_ms: Option<u32>,
-    /// The send limit of the tunnel now (bits/s; [`crate::sendlimit`]),
-    /// where it has one: what the legs hold goes by it
-    /// ([`cap::Caps::set_limits`]).
+    /// The send limit of the tunnel now (bits/s; [`crate::sendlimit`]; 0:
+    /// it knows no rate yet), where it has one: what the legs hold goes by
+    /// it ([`cap::Caps::set_limits`]).
     pub limit_bps: Option<u64>,
     /// The daemon's last probe of the peer that was answered: when, and its
     /// round trip (for the wait of the path without load, [`cap`]).

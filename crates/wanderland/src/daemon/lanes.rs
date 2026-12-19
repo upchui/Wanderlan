@@ -720,8 +720,7 @@ impl Controller {
                     limit_bps: self
                         .limits
                         .status(&self.network, t.peer)
-                        .and_then(|s| s.rate_bps)
-                        .filter(|bps| *bps > 0),
+                        .map(|s| s.rate_bps.unwrap_or(0)),
                     probed: self.probes.read().ok().and_then(|probes| {
                         let p = probes.get(&t.peer)?;
                         let rtt = std::time::Duration::try_from_secs_f64(p.rtt_ms? / 1e3).ok()?;
