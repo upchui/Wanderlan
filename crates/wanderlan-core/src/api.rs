@@ -1314,6 +1314,18 @@ pub struct BundleStatus {
     /// Packets that failed to be cut on those devices, dropped.
     #[serde(default)]
     pub failed: u64,
+    /// Bundles that came from the peer, and those lost on the way, by their
+    /// sequence numbers (one still to come counts until it is here).
+    #[serde(default)]
+    pub came: u64,
+    #[serde(default)]
+    pub missing: u64,
+    /// Of those that came: the ones after a later one, and the most packets
+    /// one was behind.
+    #[serde(default)]
+    pub behind: u64,
+    #[serde(default)]
+    pub behind_most: u64,
 }
 
 impl BundleStatus {

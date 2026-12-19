@@ -840,6 +840,10 @@ impl Controller {
         let eased = inner
             .zip(made_maps())
             .is_some_and(|(inner, maps)| maps.eased(inner));
+        let from = inner
+            .zip(made_maps())
+            .map(|(inner, maps)| maps.arrived(inner))
+            .unwrap_or_default();
         api::BundleStatus {
             sends,
             peer_takes: self.runtime.unbundlers.contains(&id),
@@ -855,6 +859,10 @@ impl Controller {
             eased: sends && eased,
             lost: drops.0,
             failed: drops.1,
+            came: from.came,
+            missing: from.missing(),
+            behind: from.behind,
+            behind_most: from.farthest,
         }
     }
 

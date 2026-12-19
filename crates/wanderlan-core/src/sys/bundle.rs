@@ -29,9 +29,13 @@
 //! frame whose first piece came with the sequence number before.
 //!
 //! **No waiting where little goes through.** A rest waits only where the
-//! next frame is about to come: after [`RUN`] large frames of UDP (what the
-//! compression took) in a row, each at most [`GAP_MAX_NS`] after the one
-//! before, and where the next packet still has room for it. Any other rest
+//! next frame is about to come: where [`RUN`] large frames of UDP (what the
+//! compression took) more came than one per [`GAP_MAX_NS`], and where the
+//! next packet still has room for it. A frame that soon after the one
+//! before counts one up, to [`RUN_MOST`]; a longer pause counts down by one
+//! for each [`GAP_MAX_NS`] of it. (So a sender whose timer wakes it every
+//! 15.6 ms only, for all that its rate owes, is bundled from the first frame
+//! of each turn on.) Any other rest
 //! leaves at once in a packet of its own, as today's split sends it. One
 //! that waits leaves with the next large frame on that device to that peer,
 //! or by the timer: 4 times the mean gap of the frames, at least
@@ -48,10 +52,14 @@
 //!
 //! **Loss, order, restarts.** The first pieces and the rests without one
 //! wait in a ring of their device and peer ([`RX_MAP`]: [`HEADS`] and
-//! [`RESTS`] slots), under the epoch and the sequence number, for at most
-//! [`WAIT_MS`]: a lost packet costs the frames that had a piece in it, the
-//! next packet stands for itself. A sender that starts again has another
-//! epoch; pieces of different frames never meet.
+//! [`RESTS`] sets of [`WAYS`] slots), under the epoch and the sequence
+//! number, for at most [`WAIT_MS`]: a lost packet costs the frames that had
+//! a piece in it, the next packet stands for itself. Nearly every piece
+//! finds its other in the next packet and frees its slot; one whose other is
+//! late keeps its own while the packets after it take the other of the set,
+//! so how late a packet may come is a matter of the time, not of how many
+//! came before it. A sender that starts again has another epoch; pieces of
+//! different frames never meet.
 //!
 //! **A line over its rate.** A packet lost costs both the frames with a
 //! piece in it. Where a line gets far more than it carries, sending the
@@ -110,9 +118,14 @@ pub const ROOM_MAX: u16 = 1552;
 /// The room for one piece.
 const BUF: i32 = 1536;
 
-/// Large frames in a row before a rest waits.
+/// Large frames more than one per [`GAP_MAX_NS`] before a rest waits.
 pub const RUN: i32 = 8;
-/// The longest gap between two of them (ns): 16 Mbit/s of full frames.
+/// The most of them that count: a pause takes one away for each
+/// [`GAP_MAX_NS`] (so 8 are left after one of 18 ms: the timer of a sender
+/// may wake it every 15.6 ms only).
+pub const RUN_MOST: i32 = 32;
+/// The longest gap between two that follow each other (ns): 16 Mbit/s of
+/// full frames.
 pub const GAP_MAX_NS: i32 = 750_000;
 /// How long a rest waits at most (ns), and at least before the timer sends
 /// it.
@@ -132,10 +145,12 @@ const PAUSE: usize = 4;
 /// How long a piece waits for the other at the receiver (in units of
 /// 2^20 ns, about a millisecond).
 pub const WAIT_MS: i32 = 200;
-/// The slots of a ring for first pieces, and for rests that came before
-/// theirs (powers of 2).
+/// The sets of slots of a ring for first pieces, and for rests that came
+/// before theirs (powers of 2), by the low bits of the sequence number; the
+/// slots of a set.
 pub const HEADS: i32 = 64;
-pub const RESTS: i32 = 16;
+pub const RESTS: i32 = 32;
+pub const WAYS: i32 = 2;
 
 /// The devices of the timer: the end the packet waits at (its fq holds it),
 /// and the end it comes in on.
@@ -157,7 +172,7 @@ pub const HOLD_ENV: &str = "WANDERLAN_BUNDLE_HOLD";
 /// [`TX_VALUE`]), by the device's index and the peer's inner address.
 pub const TX_MAP: &str = "wl_bu_tx";
 /// The map of the rings of the receiver (a hash of arrays of
-/// [`HEADS`] + [`RESTS`] values, [`RX_VALUE`]), by the same key.
+/// [`RX_SLOTS`] values, [`RX_VALUE`]), by the same key.
 pub const RX_MAP: &str = "wl_bu_rx";
 /// The flows whose large frames went through the detour last
 /// ([`super::frag`]): by the low bits of their hash, the hash and the time.
@@ -181,7 +196,7 @@ mod tx {
     pub const HALF: i16 = 4;
     /// The length of the rest waiting (0: none).
     pub const REST: i16 = 8;
-    /// Large frames in a row (at most [`super::RUN`]).
+    /// Large frames of late (at most [`super::RUN_MOST`]).
     pub const RUN: i16 = 12;
     /// The mean gap between them (ns).
     pub const GAP: i16 = 16;
@@ -226,13 +241,30 @@ mod rx {
     pub const META: i16 = 12;
     pub const DATA: i16 = 16;
 }
-/// The last value of a ring holds no piece but what the receiver counted
+/// The value after the slots holds no piece but what the receiver counted
 /// (u64 each).
-const TALLY: i32 = HEADS + RESTS;
+const TALLY: i32 = (HEADS + RESTS) * WAYS;
 /// Frames put together.
 const TALLY_WHOLE: i16 = 0;
 /// Pieces whose other never came.
 const TALLY_LOST: i16 = 8;
+/// Bundles that came.
+const TALLY_CAME: i16 = 16;
+/// How far their sequence numbers went on: those that came and those lost
+/// on the way.
+const TALLY_SENT: i16 = 24;
+/// Bundles that came after a later one, and the most packets one was behind.
+const TALLY_BEHIND: i16 = 32;
+const TALLY_FARTHEST: i16 = 40;
+/// The latest sequence number, and its epoch with bit 8 set (0: none yet).
+const TALLY_LATEST: i16 = 48;
+const TALLY_EPOCH: i16 = 52;
+/// The last value: the rest of a packet that ends two frames, while the
+/// later of them leaves. (A slot of its own: in one of the ring it would
+/// take the place of a rest that waits.)
+const PARK: i32 = TALLY + 1;
+/// The values of a ring.
+pub const RX_SLOTS: u32 = PARK as u32 + 1;
 /// The size of a value of a ring.
 pub const RX_VALUE: u32 = 16 + BUF as u32;
 
@@ -265,6 +297,7 @@ const S_NLEN: i16 = -104;
 const S_NMETA: i16 = -112;
 const S_OWN: i16 = -120;
 const S_LOST: i16 = -128;
+const S_TALLY: i16 = -152;
 
 const BPF_ADJ_ROOM_NET: i32 = 0;
 const BPF_F_ADJ_ROOM_NO_CSUM_RESET: i32 = 1 << 5;
@@ -546,15 +579,16 @@ pub(super) fn emit_out(
     let bad = a.label();
     a.call(KTIME_GET_NS);
     a.stx(Size::DW, R10, S_NOW, R0);
-    // Large frames in a row, and the mean gap between them.
+    // Large frames of late, and the mean gap between those that follow each
+    // other.
     let counted = a.label();
+    let pause = a.label();
     let broken = a.label();
-    let full = a.label();
     a.jmpi(JGE, R8, SMALL, counted);
     a.ldx(Size::DW, R1, R9, tx::LAST);
     a.stx(Size::DW, R9, tx::LAST, R0);
     a.alu(SUB, R0, R1);
-    a.jmpi(JGT, R0, GAP_MAX_NS, broken);
+    a.jmpi(JGT, R0, GAP_MAX_NS, pause);
     a.ldx(Size::W, R2, R9, tx::GAP);
     a.mov(R3, R2);
     a.alui(RSH, R3, 3);
@@ -563,10 +597,16 @@ pub(super) fn emit_out(
     a.alu(ADD, R2, R0);
     a.stx(Size::W, R9, tx::GAP, R2);
     a.ldx(Size::W, R2, R9, tx::RUN);
-    a.jmpi(JGE, R2, RUN, full);
+    a.jmpi(JGE, R2, RUN_MOST, counted);
     a.alui(ADD, R2, 1);
     a.stx(Size::W, R9, tx::RUN, R2);
-    a.bind(full);
+    a.ja(counted);
+    a.bind(pause);
+    a.ldx(Size::W, R2, R9, tx::RUN);
+    a.alui(DIV, R0, GAP_MAX_NS);
+    a.jmp(JGE, R0, R2, broken);
+    a.alu(SUB, R2, R0);
+    a.stx(Size::W, R9, tx::RUN, R2);
     a.ja(counted);
     a.bind(broken);
     a.sti(Size::W, R9, tx::RUN, 0);
@@ -938,21 +978,24 @@ fn tag(a: &mut Asm, dst: u8, tmp: u8, d: i32) {
     a.alui(OR, dst, 1);
 }
 
-/// r0 = the slot of the packet `d` after this one, for its first piece or
-/// (`rests`) its rest, of the ring in r9.
-fn slot(a: &mut Asm, d: i32, rests: bool, none: Label) {
+/// r0 = slot `way` of the set of the packet `d` after this one, for its
+/// first piece or (`rests`) its rest, of the ring in r9.
+fn slot(a: &mut Asm, d: i32, rests: bool, way: i32, none: Label) {
     a.ldx(Size::H, R1, R10, S_HDR + 4);
     a.swap16(R1);
     if d != 0 {
         a.alui(ADD, R1, d);
     }
-    if rests {
-        a.alui(AND, R1, RESTS - 1);
-        a.alui(ADD, R1, HEADS);
-    } else {
-        a.alui(AND, R1, HEADS - 1);
-    }
+    let (sets, first) = if rests { (RESTS, HEADS) } else { (HEADS, 0) };
+    a.alui(AND, R1, sets - 1);
+    a.alui(MUL, R1, WAYS);
+    a.alui(ADD, R1, first * WAYS + way);
     a.stx(Size::DW, R10, S_IDX, R1);
+    value(a, none);
+}
+
+/// r0 = the value of the ring in r9 at the index on the stack at [`S_IDX`].
+fn value(a: &mut Asm, none: Label) {
     a.mov(R1, R9);
     a.mov(R2, R10);
     a.alui(ADD, R2, i32::from(S_IDX));
@@ -964,14 +1007,23 @@ fn slot(a: &mut Asm, d: i32, rests: bool, none: Label) {
 /// slot, length and meta onto the stack (`to`); on to `none` where it is
 /// not there (or too old).
 fn claim(a: &mut Asm, d: i32, rests: bool, to: (i16, i16, i16), none: Label) {
-    slot(a, d, rests, none);
-    tag(a, R1, R2, d);
-    a.ldx(Size::W, R2, R0, rx::TAG);
-    a.jmp(JNE, R1, R2, none);
-    a.ldx(Size::DW, R1, R10, S_NOW);
-    a.ldx(Size::W, R2, R0, rx::TIME);
-    a.alu32(SUB, R1, R2);
-    a.jmpi(JGT, R1, WAIT_MS, none);
+    let found = a.label();
+    for way in 0..WAYS {
+        let other = a.label();
+        slot(a, d, rests, way, none);
+        tag(a, R1, R2, d);
+        a.ldx(Size::W, R2, R0, rx::TAG);
+        a.jmp(JNE, R1, R2, other);
+        // (One too old is of the time before the sequence numbers came
+        // round: the one looked for may be beside it.)
+        a.ldx(Size::DW, R1, R10, S_NOW);
+        a.ldx(Size::W, R2, R0, rx::TIME);
+        a.alu32(SUB, R1, R2);
+        a.jmpi(JLE, R1, WAIT_MS, found);
+        a.bind(other);
+    }
+    a.ja(none);
+    a.bind(found);
     a.sti(Size::W, R0, rx::TAG, 0);
     a.ldx(Size::W, R1, R0, rx::LEN);
     a.stx(Size::DW, R10, to.1, R1);
@@ -980,21 +1032,39 @@ fn claim(a: &mut Asm, d: i32, rests: bool, to: (i16, i16, i16), none: Label) {
     a.stx(Size::DW, R10, to.0, R0);
 }
 
-/// Keeps a piece of this packet in its slot (at [`S_OWN`]): the first (r7
-/// its length) or (`rests`) its rest (r8), to be found by the packet of the
-/// other where `open`. A piece there before that never found its other is
-/// counted as lost.
-fn keep(a: &mut Asm, off: i32, rests: bool, open: bool, count: bool, bad: Label) {
-    slot(a, 0, rests, bad);
-    a.stx(Size::DW, R10, S_OWN, R0);
-    a.ldx(Size::W, R1, R0, rx::TAG);
-    a.stx(Size::DW, R10, S_LOST, R1);
-    if open {
-        tag(a, R1, R2, 0);
-        a.stx(Size::W, R0, rx::TAG, R1);
-    } else {
-        a.sti(Size::W, R0, rx::TAG, 0);
+/// Keeps a piece of this packet, the first (r7 its length) or (`rests`) its
+/// rest (r8), to be found by the packet of the other: in the first slot of
+/// its set that is free or holds one too old, else in that of the older
+/// piece. The one that was there never found its other: it is counted as
+/// lost.
+fn keep(a: &mut Asm, off: i32, rests: bool, count: bool, bad: Label) {
+    let free = a.label();
+    let take = a.label();
+    // (S_LOST: 0, or how long the older one waited so far and 1 more.)
+    a.sti(Size::DW, R10, S_LOST, 0);
+    for way in 0..WAYS {
+        let younger = a.label();
+        slot(a, 0, rests, way, bad);
+        a.ldx(Size::W, R1, R0, rx::TAG);
+        a.jmpi(JEQ, R1, 0, free);
+        a.ldx(Size::DW, R1, R10, S_NOW);
+        a.ldx(Size::W, R2, R0, rx::TIME);
+        a.alu32(SUB, R1, R2);
+        a.alui(ADD, R1, 1);
+        a.ldx(Size::DW, R2, R10, S_LOST);
+        a.jmp(JLE, R1, R2, younger);
+        a.stx(Size::DW, R10, S_LOST, R1);
+        a.stx(Size::DW, R10, S_OWN, R0);
+        a.jmpi(JGT, R1, WAIT_MS + 1, take);
+        a.bind(younger);
     }
+    a.ldx(Size::DW, R0, R10, S_OWN);
+    a.ja(take);
+    a.bind(free);
+    a.sti(Size::DW, R10, S_LOST, 0);
+    a.bind(take);
+    tag(a, R1, R2, 0);
+    a.stx(Size::W, R0, rx::TAG, R1);
     a.ldx(Size::DW, R1, R10, S_NOW);
     a.stx(Size::W, R0, rx::TIME, R1);
     // The TOS, and what the frame was.
@@ -1004,6 +1074,20 @@ fn keep(a: &mut Asm, off: i32, rests: bool, open: bool, count: bool, bad: Label)
     a.ldx(Size::B, R2, R10, S_HDR + 1);
     a.alu(OR, R1, R2);
     a.stx(Size::W, R0, rx::META, R1);
+    copy_out(a, off, rests, bad);
+    let none = a.label();
+    a.ldx(Size::DW, R1, R10, S_LOST);
+    a.jmpi(JEQ, R1, 0, none);
+    tally(a, TALLY_LOST);
+    if count {
+        super::hookgen::count(a, Count::BundleLost);
+    }
+    a.bind(none);
+}
+
+/// The first piece of this packet (r7 its length) or (`rests`) its rest
+/// (r8) into the slot in r0, with its length.
+fn copy_out(a: &mut Asm, off: i32, rests: bool, bad: Label) {
     let len = if rests { R8 } else { R7 };
     a.mov(R4, len);
     within(a, R4, 1, BUF, bad);
@@ -1017,28 +1101,59 @@ fn keep(a: &mut Asm, off: i32, rests: bool, open: bool, count: bool, bad: Label)
     a.alui(ADD, R3, i32::from(rx::DATA));
     a.call(SKB_LOAD_BYTES);
     a.jmpi(JNE, R0, 0, bad);
-    let free = a.label();
-    a.ldx(Size::DW, R1, R10, S_LOST);
-    a.jmpi(JEQ, R1, 0, free);
-    tally(a, TALLY_LOST);
-    if count {
-        super::hookgen::count(a, Count::BundleLost);
-    }
-    a.bind(free);
 }
 
-/// One more in the counter at `at` of the ring in r9 ([`TALLY`]).
+/// One more in the counter at `at` of the ring ([`TALLY`], its value at
+/// [`S_TALLY`]; r0 and r1 used).
 fn tally(a: &mut Asm, at: i16) {
-    let none = a.label();
-    a.sti(Size::DW, R10, S_IDX, TALLY);
-    a.mov(R1, R9);
-    a.mov(R2, R10);
-    a.alui(ADD, R2, i32::from(S_IDX));
-    a.call(MAP_LOOKUP_ELEM);
-    a.jmpi(JEQ, R0, 0, none);
+    a.ldx(Size::DW, R0, R10, S_TALLY);
     a.movi(R1, 1);
     a.atomic_add(Size::DW, R0, at, R1);
-    a.bind(none);
+}
+
+/// Counts the bundle whose header is at [`S_HDR`]: that it came, how far the
+/// sequence numbers went on with it, or how far behind the latest it is. Its
+/// ring in r9, the counters of that onto the stack at [`S_TALLY`]. (One CPU
+/// at a time: nothing here is atomic but what [`tally`] counts.)
+fn follow(a: &mut Asm, bad: Label) {
+    let start = a.label();
+    let latest = a.label();
+    let done = a.label();
+    a.sti(Size::DW, R10, S_IDX, TALLY);
+    value(a, bad);
+    a.stx(Size::DW, R10, S_TALLY, R0);
+    tally(a, TALLY_CAME);
+    a.ldx(Size::H, R1, R10, S_HDR + 4);
+    a.swap16(R1);
+    a.ldx(Size::B, R2, R10, S_HDR + 21);
+    a.alui(OR, R2, 0x100);
+    a.ldx(Size::W, R3, R0, TALLY_EPOCH);
+    a.jmp(JNE, R2, R3, start);
+    a.mov(R2, R1);
+    a.ldx(Size::W, R3, R0, TALLY_LATEST);
+    a.alu(SUB, R2, R3);
+    a.alui(AND, R2, 0xffff);
+    a.jmpi(JLT, R2, 0x8000, latest);
+    // After a later one.
+    a.movi(R3, 0x1_0000);
+    a.alu(SUB, R3, R2);
+    a.ldx(Size::DW, R2, R0, TALLY_BEHIND);
+    a.alui(ADD, R2, 1);
+    a.stx(Size::DW, R0, TALLY_BEHIND, R2);
+    a.ldx(Size::DW, R2, R0, TALLY_FARTHEST);
+    a.jmp(JLE, R3, R2, done);
+    a.stx(Size::DW, R0, TALLY_FARTHEST, R3);
+    a.ja(done);
+    a.bind(start);
+    // (The first of this run of the sender.)
+    a.stx(Size::W, R0, TALLY_EPOCH, R2);
+    a.movi(R2, 1);
+    a.bind(latest);
+    a.stx(Size::W, R0, TALLY_LATEST, R1);
+    a.ldx(Size::DW, R1, R0, TALLY_SENT);
+    a.alu(ADD, R1, R2);
+    a.stx(Size::DW, R0, TALLY_SENT, R1);
+    a.bind(done);
 }
 
 /// The IP header of a frame put together: the length in r2 (host order),
@@ -1177,6 +1292,7 @@ pub(super) fn emit_in(
     a.call(MAP_LOOKUP_ELEM);
     a.jmpi(JEQ, R0, 0, bad);
     a.mov(R9, R0);
+    follow(a, bad);
     const PREV: (i16, i16, i16) = (S_PREV, S_PLEN, S_PMETA);
     const NEXT: (i16, i16, i16) = (S_NEXT, S_NLEN, S_NMETA);
     let no_prev = a.label();
@@ -1190,7 +1306,10 @@ pub(super) fn emit_in(
     // Both its pieces find their other (this packet came late): the later
     // frame leaves as a copy, back into this device; then the earlier one,
     // from the ring.
-    keep(a, off, true, false, count, bad);
+    a.sti(Size::DW, R10, S_IDX, PARK);
+    value(a, bad);
+    a.stx(Size::DW, R10, S_OWN, R0);
+    copy_out(a, off, true, bad);
     whole_with_next(a, off, bad);
     a.mov(R1, R6);
     a.ldx(Size::W, R2, R6, SKB_IFINDEX);
@@ -1218,7 +1337,7 @@ pub(super) fn emit_in(
     // The way of nearly every packet: its first piece waits, its rest ends
     // the frame before, whose first piece goes in front of it.
     a.bind(in_order);
-    keep(a, off, false, true, count, bad);
+    keep(a, off, false, count, bad);
     a.bind(join);
     let same = a.label();
     a.ldx(Size::DW, R2, R10, S_PLEN);
@@ -1246,16 +1365,16 @@ pub(super) fn emit_in(
     let late = a.label();
     claim(a, 1, true, NEXT, wait);
     a.jmpi(JEQ, R8, 0, late);
-    keep(a, off, true, true, count, bad);
+    keep(a, off, true, count, bad);
     a.bind(late);
     whole_with_next(a, off, bad);
     tally(a, TALLY_WHOLE);
     a.ja(next);
     a.bind(wait);
-    keep(a, off, false, true, count, bad);
+    keep(a, off, false, count, bad);
     a.jmpi(JEQ, R8, 0, drop);
     a.bind(alone);
-    keep(a, off, true, true, count, bad);
+    keep(a, off, true, count, bad);
     a.ja(drop);
     a.bind(bad);
     if count {
@@ -1504,11 +1623,7 @@ fn tx_inner() -> Result<Map, String> {
 }
 
 fn rx_inner() -> Result<Map, String> {
-    Map::array(
-        RX_MAP,
-        RX_VALUE,
-        u32::try_from(TALLY + 1).unwrap_or_default(),
-    )
+    Map::array(RX_MAP, RX_VALUE, RX_SLOTS)
 }
 
 impl BundleMaps {
@@ -1623,6 +1738,10 @@ impl BundleMaps {
             };
             out.whole = out.whole.wrapping_add(at(TALLY_WHOLE));
             out.lost = out.lost.wrapping_add(at(TALLY_LOST));
+            out.came = out.came.wrapping_add(at(TALLY_CAME));
+            out.sent = out.sent.wrapping_add(at(TALLY_SENT));
+            out.behind = out.behind.wrapping_add(at(TALLY_BEHIND));
+            out.farthest = out.farthest.max(at(TALLY_FARTHEST));
         }
         out
     }
@@ -1695,6 +1814,21 @@ pub struct Arrived {
     pub whole: u64,
     /// Pieces whose other never came.
     pub lost: u64,
+    /// Bundles that came.
+    pub came: u64,
+    /// Those and the ones lost on the way, by their sequence numbers.
+    pub sent: u64,
+    /// Bundles that came after a later one, and the most packets one was
+    /// behind.
+    pub behind: u64,
+    pub farthest: u64,
+}
+
+impl Arrived {
+    /// Bundles lost on the way (one still to come counts until it is here).
+    pub fn missing(&self) -> u64 {
+        self.sent.saturating_sub(self.came)
+    }
 }
 
 /// How long a [`LossNote`] holds at the sender; the receiver says it again
@@ -1870,6 +2004,7 @@ mod tests {
                 Arrived {
                     whole: 5000,
                     lost: 70,
+                    ..Arrived::default()
                 },
             )
         };
@@ -1958,6 +2093,11 @@ mod tests {
         assert_eq!(i32::from(tx::B) + BUF, TX_VALUE as i32);
         assert_eq!(i32::from(rx::DATA) + BUF, RX_VALUE as i32);
         const { assert!(HEADS & (HEADS - 1) == 0 && RESTS & (RESTS - 1) == 0) };
+        // 194 slots of 1552 bytes: 301 KB per device and peer.
+        assert_eq!((RX_SLOTS, RX_SLOTS * RX_VALUE), (194, 301_088));
+        // Enough frames count for a sender that its timer wakes every
+        // 15.6 ms.
+        const { assert!(RUN_MOST - 15_600_000 / GAP_MAX_NS >= RUN) };
         const { assert!(FLOWS & (FLOWS - 1) == 0) };
         const { assert!(ROOM_MAX as i32 - HDR <= BUF) };
         // Two pieces carry a full frame on the smallest path taken.
@@ -2498,11 +2638,13 @@ mod tests {
                 let set: BTreeSet<Vec<u8>> = frames.iter().map(|f| plain(f)).collect();
                 let out = lab.cut(&frames, gap);
                 assert_eq!(reference(&out).len(), frames.len());
+                let mut first = true;
                 for (what, loss, reach) in [
                     ("1 % lost", 10, 0u32),
                     ("5 % lost", 50, 0),
                     ("swapped", 0, 1),
                     ("reordered by up to 12", 0, 12),
+                    ("reordered by up to 60", 0, 60),
                     ("5 % lost and reordered", 50, 6),
                 ] {
                     // (Each way its own rows of the ring: after a pause.)
@@ -2536,6 +2678,29 @@ mod tests {
                     // (A piece is counted as lost when its slot is taken
                     // again: those of the last packets later.)
                     say!("{what}: {} pieces counted as lost", now.lost - before.lost);
+                    // What the sequence numbers say of the way: what came,
+                    // what is missing between the first and the latest,
+                    // which came after a later one. (From one way to the
+                    // next the numbers go back: those that start again
+                    // below the latest count as behind it.)
+                    let seqs: Vec<u16> = way
+                        .iter()
+                        .filter(|b| is_bundle(b))
+                        .map(|b| pieces(b).0)
+                        .collect();
+                    assert_eq!(now.came - before.came, seqs.len() as u64, "{what}: came");
+                    if first {
+                        first = false;
+                        let at = |s: &u16| s.wrapping_sub(seqs[0]);
+                        let span = u64::from(seqs.iter().map(at).max().unwrap()) + 1;
+                        assert_eq!(now.sent - before.sent, span, "{what}: sent");
+                        assert_eq!(
+                            now.missing() - before.missing(),
+                            span - seqs.len() as u64,
+                            "{what}: missing"
+                        );
+                        assert_eq!((now.behind, now.farthest), (0, 0), "{what}");
+                    }
                     assert!(
                         got.iter().all(|f| set.contains(f)),
                         "{what}: a foreign frame"
@@ -2546,6 +2711,39 @@ mod tests {
                     want.sort();
                     got.sort();
                     same(&got, &want, what);
+                }
+                // The sequence numbers come round (here at once, the same
+                // packets again): a piece left of the time before hides
+                // none of now.
+                for lost in [10usize, 11, 12] {
+                    std::thread::sleep(std::time::Duration::from_millis(260));
+                    let mut way = out[..100].to_vec();
+                    way.remove(lost);
+                    let want = reference(&way);
+                    same(&lab.join(&way), &want, "come round");
+                }
+                // One that ends two frames at once takes no place from a rest
+                // that waits for its first piece (of the packet 2, the place
+                // of 18 and of 34).
+                for late in [18usize, 34] {
+                    std::thread::sleep(std::time::Duration::from_millis(260));
+                    let before = maps.arrived(SRC.into());
+                    let mut order: Vec<usize> =
+                        (0..60).filter(|n| ![1, late].contains(n)).collect();
+                    let at = order.iter().position(|n| *n == late + 1).unwrap() + 1;
+                    order.insert(at, late);
+                    order.push(1);
+                    let way: Vec<Vec<u8>> = order.iter().map(|n| out[*n].clone()).collect();
+                    let mut want = reference(&way);
+                    let mut got = lab.join(&way);
+                    want.sort();
+                    got.sort();
+                    same(&got, &want, "two at once");
+                    let now = maps.arrived(SRC.into());
+                    assert!(
+                        now.behind >= before.behind + 2 && now.farthest >= 58,
+                        "{now:?}"
+                    );
                 }
                 // Its receiver gets more without: every rest on its own,
                 // until it says otherwise.
@@ -2676,6 +2874,66 @@ mod tests {
                     got.sort();
                     same(&got, &want, "several CPUs");
                 }
+                lab.end().await;
+            });
+        }
+
+        /// A sender whose timer wakes it now and then only, for all that its
+        /// rate owes: from the second turn on the first frames of a turn are
+        /// bundled too. A pause for longer than the frames before it count,
+        /// and a few frames now and then: as before, nothing waits.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn a_pause_between_many_frames_costs_no_new_run() {
+            restricted_async(|| async {
+                let lab = Lab::new(Access::Helper, Some(HOLD_NS)).await;
+                let ms = std::time::Duration::from_millis;
+                // `turns` times `each` frames in a row, `every` so often:
+                // what became of their rests, and how often the test itself
+                // stood still or came too late.
+                let run = |turns: u32, each: u32, every: std::time::Duration| {
+                    all(&lab.bundles);
+                    let before = lab.stats();
+                    let frames: Vec<Vec<u8>> = (0..each).map(|n| packet(1522, 254, n)).collect();
+                    let (start, mut slow) = (std::time::Instant::now(), 0u64);
+                    for turn in 0..turns {
+                        while start.elapsed() < every * turn {}
+                        let mut last = std::time::Instant::now();
+                        slow += u64::from(last.duration_since(start) > every * turn + ms(1));
+                        for f in &frames {
+                            send(&lab.to, f);
+                            slow += u64::from(last.elapsed() > STALL);
+                            last = std::time::Instant::now();
+                        }
+                    }
+                    let out = all(&lab.bundles);
+                    let s = lab.stats();
+                    let n = u64::from(turns * each);
+                    assert_eq!(s.frames - before.frames, n);
+                    assert_eq!(reference(&out).len() as u64, n);
+                    let got = (
+                        s.joined - before.joined,
+                        s.alone - before.alone,
+                        s.late - before.late,
+                    );
+                    say!(
+                        "{turns} times {each} frames, every {every:?}: {got:?} joined, alone, late; {slow} slow"
+                    );
+                    (got, slow * (u64::try_from(RUN).unwrap() + 1))
+                };
+                // 8 at first, then one of 16 and the last of each turn.
+                let ((joined, alone, late), spare) = run(8, 80, ms(15));
+                assert!(alone <= 8 + 8 * 6 + spare, "{alone} alone");
+                assert!(late <= 8 + spare, "{late} late");
+                assert!(joined + spare >= 8 * 73, "{joined} joined");
+                // Each time from anew after 60 ms.
+                std::thread::sleep(ms(60));
+                let ((_, alone, _), _) = run(4, 40, ms(60));
+                assert!(alone >= 4 * 8, "{alone} alone");
+                // Nothing waits for what is not to come.
+                std::thread::sleep(ms(60));
+                let ((joined, _, late), _) = run(8, 6, ms(16));
+                assert_eq!((joined, late), (0, 0));
                 lab.end().await;
             });
         }
