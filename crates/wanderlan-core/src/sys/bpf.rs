@@ -842,10 +842,7 @@ pub(super) const SET_HASH_INVALID: i32 = 41;
 /// frame as its MAC header (an IP packet of a WireGuard device on its way
 /// to a device of Ethernet, the ifb of the resequencing).
 pub(super) const SKB_CHANGE_HEAD: i32 = 43;
-/// A TCP socket by its addresses and ports, with a reference to it that
-/// [`SK_RELEASE`] gives back; its TCP state ([`super::resume`]).
-pub(super) const SK_LOOKUP_TCP: i32 = 84;
-pub(super) const SK_RELEASE: i32 = 86;
+/// `bpf_tcp_sock(sk)`: the TCP state of a socket ([`super::resume`]).
 pub(super) const TCP_SOCK: i32 = 96;
 pub(super) const SET_HASH: i32 = 48;
 pub(super) const SKB_ADJUST_ROOM: i32 = 50;

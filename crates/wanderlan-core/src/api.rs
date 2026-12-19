@@ -1841,6 +1841,13 @@ pub struct RelayStatus {
     /// Of `splits`, those of IPv6.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ipv6_splits: u64,
+    /// The outages of the path to the peer since the start after which the
+    /// legs' subflows that waited here went on at once
+    /// ([`crate::sys::resume`]), and how long the last one took (ms).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub outages: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outage_ms: Option<u64>,
 }
 
 /// The subflows of one lane of the lane relay ([`RelayStatus`]).
@@ -1935,6 +1942,17 @@ impl RelayStatus {
             (Some(false), Some(why)) => out.push_str(&format!("; IPv4 only ({why})")),
             (Some(false), None) => out.push_str("; IPv4 only"),
             (None, _) => {}
+        }
+        if self.outages > 0 {
+            out.push_str(&format!(
+                "; went on at once after {} outage{} of the path",
+                self.outages,
+                if self.outages == 1 { "" } else { "s" }
+            ));
+            #[allow(clippy::cast_precision_loss)]
+            if let Some(ms) = self.outage_ms {
+                out.push_str(&format!(" (the last {:.1} s)", ms as f64 / 1000.0));
+            }
         }
         out
     }
@@ -4317,6 +4335,33 @@ mod tests {
             (true.into(), 3.into())
         );
         assert!(json.get("ipv6_why").is_none());
+        // The outages after which the legs went on at once: only where there
+        // were some (none from a daemon before it counts them).
+        assert!(!both.text().contains("outage"), "{}", both.text());
+        assert!(json.get("outages").is_none() && json.get("outage_ms").is_none());
+        let back = RelayStatus {
+            outages: 2,
+            outage_ms: Some(3210),
+            ..both.clone()
+        };
+        assert!(
+            back.text().ends_with(
+                "; IPv4 and IPv6; went on at once after 2 outages of the path (the last 3.2 s)"
+            ),
+            "{}",
+            back.text()
+        );
+        let once = RelayStatus {
+            outages: 1,
+            outage_ms: None,
+            ..both.clone()
+        };
+        assert!(
+            once.text()
+                .ends_with("; went on at once after 1 outage of the path"),
+            "{}",
+            once.text()
+        );
         let only = RelayStatus {
             ipv6: Some(false),
             ipv6_why: Some("the peer does not take IPv6".into()),

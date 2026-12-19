@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -67,7 +67,7 @@ use wanderlan_core::sys::relay_net::{self, RelayNs};
 use super::cap::{self, Caps};
 use super::intercept::{Intercept, Shared};
 use super::leg::{self, Legs};
-use super::resume::{self, Answer, Paths};
+use super::resume::{self, Answer, Outages, Paths, Tried};
 use super::splice::{Counts, End, Engine, How, Job};
 use super::{NetInput, Settings, TunnelPorts, sock};
 use crate::probe::RoundTrips;
@@ -226,6 +226,10 @@ pub struct Splitter {
     /// on once one is back ([`resume`]; `None`: off, or the kernel refuses).
     paths: Mutex<Paths>,
     resume: Option<wanderlan_core::sys::resume::Resume>,
+    /// Per peer: the outages after which its subflows went on at once; and
+    /// whether the log said that the box drops the messages for that.
+    outages: Mutex<BTreeMap<Ipv4Addr, Outages>>,
+    dropped_told: AtomicBool,
     /// The descriptors the process may open.
     nofile: u64,
     /// When an accept failed for lack of descriptors last; when the log
@@ -296,6 +300,8 @@ impl Splitter {
             round_trips: Mutex::default(),
             paths: Mutex::default(),
             resume: settings.resume.then(resume_kernel).flatten(),
+            outages: Mutex::default(),
+            dropped_told: AtomicBool::new(false),
             nofile,
             fds_out: Mutex::default(),
             accept_told: Mutex::default(),
@@ -491,42 +497,106 @@ impl Splitter {
                 let Some(rtt) = to.measure().await else {
                     return;
                 };
-                if let Some(s) = splitter.upgrade() {
-                    s.path_answered(peer, sent);
-                    if capped {
-                        let legs = s.running();
-                        lock(&s.caps).answered(std::time::Instant::now(), peer, rtt, &legs);
-                    }
+                let Some(s) = splitter.upgrade() else {
+                    return;
+                };
+                let tried = s.path_answered(peer, sent);
+                if capped {
+                    let legs = s.running();
+                    lock(&s.caps).answered(std::time::Instant::now(), peer, rtt, &legs);
+                }
+                if let Some(tried) = tried {
+                    tokio::time::sleep(resume::HEARD_AFTER).await;
+                    s.path_back(&tried);
                 }
             });
         }
     }
 
     /// The probe of `peer` sent at `sent` was answered: where that says that
-    /// the path is back, the subflows to it that wait try again.
-    fn path_answered(&self, peer: Ipv4Addr, sent: std::time::Instant) {
-        let Some(kernel) = &self.resume else {
-            return;
-        };
+    /// the path is back, the subflows to it that wait try again. What was
+    /// tried at the first answer ([`Self::path_back`]).
+    fn path_answered(&self, peer: Ipv4Addr, sent: std::time::Instant) -> Option<Tried> {
+        let kernel = self.resume.as_ref()?;
         let answer = lock(&self.paths).answered(std::time::Instant::now(), peer, sent);
         if answer == Answer::Goes {
-            return;
+            return None;
         }
-        let Some(own) = lock(&self.view).own else {
-            return;
+        let own = lock(&self.view).own?;
+        let before = match answer {
+            Answer::Back(_) => wanderlan_core::sys::resume::taken(),
+            _ => None,
         };
         let resumed = super::subflows::dump(own)
-            .map_err(|e| e.to_string())
             .and_then(|sample| resume::resume(kernel, own, peer, &sample));
         match (answer, resumed) {
-            (Answer::Back(gone), Ok(n)) => debug!(
-                "Lane relay: {peer} answers again after {:.1} s: {n} waiting subflows try again",
+            (Answer::Back(gone), Ok(0)) => debug!(
+                "Lane relay: {peer} answers again after {:.1} s: no subflow waited",
                 gone.as_secs_f64()
             ),
+            (Answer::Back(gone), Ok(subflows)) => {
+                return Some(Tried {
+                    peer,
+                    gone,
+                    subflows,
+                    before,
+                });
+            }
             (_, Ok(0)) => {}
             (_, Ok(n)) => debug!("Lane relay: {n} waiting subflows to {peer} try once more"),
+            (_, Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                self.not_resumed("the send is refused");
+            }
             (_, Err(e)) => debug!("Lane relay: the subflows to {peer} wait on: {e}"),
         }
+        None
+    }
+
+    /// A moment after the subflows were made to try again ([`Tried`]): the
+    /// kernel heard it, and the log and the status say that they went on;
+    /// or a firewall of the box dropped it.
+    fn path_back(&self, tried: &Tried) {
+        if !tried.heard(wanderlan_core::sys::resume::taken()) {
+            self.not_resumed("the kernel got none of them");
+            return;
+        }
+        let said = format!(
+            "Lane relay: the path to {} is back after {:.1} s: {} waiting subflow{} went on at once",
+            tried.peer,
+            tried.gone.as_secs_f64(),
+            tried.subflows,
+            if tried.subflows == 1 { "" } else { "s" }
+        );
+        let tell = lock(&self.outages)
+            .entry(tried.peer)
+            .or_default()
+            .over(std::time::Instant::now(), tried.gone);
+        if tell {
+            info!("{said}");
+        } else {
+            debug!("{said}");
+        }
+    }
+
+    /// The messages that make waiting subflows try again did not reach the
+    /// kernel, for `why`: said once (they wait for their timers then, as
+    /// without this).
+    fn not_resumed(&self, why: &str) {
+        if self.dropped_told.swap(true, Ordering::Relaxed) {
+            debug!("Lane relay: the waiting subflows wait on: {why}");
+            return;
+        }
+        warn!(
+            "Lane relay: after an outage its subflows wait for their timers, up to some seconds: \
+             this box drops the ICMP messages \"destination unreachable\" it sends itself for them \
+             ({why}); a firewall on it should let ICMP on lo through"
+        );
+    }
+
+    /// The outages of the path to `peer` after which its subflows went on
+    /// at once, since the start.
+    pub fn outages(&self, peer: Ipv4Addr) -> Outages {
+        lock(&self.outages).get(&peer).copied().unwrap_or_default()
     }
 
     /// What the status shows of the caps of the legs to `peer`.

@@ -32,6 +32,9 @@
 //! (`CAP_BPF`, `CAP_NET_ADMIN`) and `CAP_NET_RAW` for the raw socket.
 //! A connection that went on meanwhile has another `snd_una`: the kernel
 //! ignores the message.
+//!
+//! A firewall of the box may drop the messages on their way: going out, the
+//! send fails; coming in, the kernel does not count them ([`taken`]).
 
 use std::io;
 use std::net::SocketAddrV4;
@@ -39,8 +42,10 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
 use super::bpf::{
     Asm, ETH, Insn, JEQ, JNE, LoadError, R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10,
-    SK_LOOKUP_TCP, SK_RELEASE, SKB_STORE_BYTES, Size, TCP_SOCK, load_bytes, load_program, run_once,
+    SKB_STORE_BYTES, Size, TCP_SOCK, load_bytes, load_program, run_once,
 };
+use super::lanes::SK_RELEASE;
+use super::relay_hook::SK_LOOKUP_TCP;
 
 /// The question to the program, behind an Ethernet header: `struct
 /// bpf_sock_tuple` of IPv4 as a packet from the peer has it (the peer's
@@ -165,6 +170,30 @@ fn unreachable(own: SocketAddrV4, peer: SocketAddrV4, seq: u32) -> [u8; 36] {
     b
 }
 
+/// The messages "destination unreachable" that the kernel took in this
+/// network namespace so far, behind its firewall (`Icmp: InDestUnreachs` of
+/// `/proc/net/snmp`); `None`: not to be read. Those of [`Resume::resume`]
+/// count among them, so a number that stays after it says that a firewall
+/// dropped them.
+pub fn taken() -> Option<u64> {
+    // (The namespace of this thread, not of the first one.)
+    taken_in(&std::fs::read_to_string("/proc/thread-self/net/snmp").ok()?)
+}
+
+/// [`taken`] in the text of `/proc/net/snmp`: a line of names, then one of
+/// values.
+fn taken_in(snmp: &str) -> Option<u64> {
+    let mut lines = snmp.lines().filter(|l| l.starts_with("Icmp: "));
+    let (names, values) = (lines.next()?, lines.next()?);
+    names
+        .split_whitespace()
+        .zip(values.split_whitespace())
+        .find(|(name, _)| *name == "InDestUnreachs")?
+        .1
+        .parse()
+        .ok()
+}
+
 /// What it takes to make connections send at once (see the module).
 #[derive(Debug)]
 pub struct Resume {
@@ -223,15 +252,11 @@ impl Resume {
     /// Takes back `doublings` of the RTO of the connection from `own` to
     /// `peer`: where the RTO left ran out since the last try, its first
     /// segment goes out again at once, else when it has. Whether there was
-    /// such a connection.
+    /// such a connection. `PermissionDenied`: a firewall of the box drops
+    /// the messages as they leave.
     #[allow(unsafe_code)]
-    pub fn resume(
-        &self,
-        own: SocketAddrV4,
-        peer: SocketAddrV4,
-        doublings: u8,
-    ) -> Result<bool, String> {
-        let Some(seq) = self.snd_una(own, peer)? else {
+    pub fn resume(&self, own: SocketAddrV4, peer: SocketAddrV4, doublings: u8) -> io::Result<bool> {
+        let Some(seq) = self.snd_una(own, peer).map_err(io::Error::other)? else {
             return Ok(false);
         };
         let message = unreachable(own, peer, seq);
@@ -257,7 +282,7 @@ impl Resume {
                 )
             };
             if sent < 0 {
-                return Err(format!("send to itself: {}", io::Error::last_os_error()));
+                return Err(io::Error::last_os_error());
             }
         }
         Ok(true)
@@ -287,6 +312,18 @@ mod tests {
         assert_eq!(m[28..30], OWN.port().to_be_bytes());
         assert_eq!(m[30..32], PEER.port().to_be_bytes());
         assert_eq!(m[32..36], [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_messages_taken_are_read_by_their_name() {
+        let snmp = "Ip: Forwarding DefaultTTL\nIp: 1 64\n\
+             Icmp: InMsgs InErrors InCsumErrors InDestUnreachs InTimeExcds\n\
+             Icmp: 317 1 0 316 0\n\
+             IcmpMsg: InType3\nIcmpMsg: 317\n";
+        assert_eq!(taken_in(snmp), Some(316));
+        assert_eq!(taken_in("Ip: Forwarding\nIp: 1\n"), None);
+        assert_eq!(taken_in("Icmp: InMsgs\nIcmp: 3\n"), None);
+        assert_eq!(taken_in("Icmp: InMsgs InDestUnreachs\n"), None);
     }
 
     #[test]
@@ -416,7 +453,13 @@ mod tests {
             let back = Instant::now();
             if let Some(r) = resume {
                 assert_eq!(r.snd_una(own, peer).unwrap(), before, "not acknowledged");
+                let counted = taken().expect("the kernel's counters");
                 assert!(r.resume(own, peer, doublings).unwrap());
+                // (The kernel counts each, here on the way back from the send
+                // or a moment later.)
+                while taken() != Some(counted + u64::from(doublings)) {
+                    assert!(back.elapsed() < Duration::from_secs(1), "{:?}", taken());
+                }
             }
             server.read_exact(&mut b).unwrap();
             assert_eq!(&b, b"b");

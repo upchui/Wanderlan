@@ -2,6 +2,31 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.31] - 2026-12-19
+
+- A transfer through the lane relay goes on as soon as the path is back
+  after an outage. Where the internet connection of a box was gone for
+  some seconds, all four subflows of a connection between the boxes waited
+  for their retransmission timers, which had doubled with every try
+  meanwhile: the next one came seconds after the path was back. Now the
+  box that sends makes them try again once the peer answers its probes
+  (five a second while a transfer runs). In the lab (kernels 6.12 and
+  6.18) a transfer stood for 0.3 s after an outage of 3 s instead of about
+  2 s, and for at most 0.9 s after one of 10 s instead of up to 10 s. A
+  congested path gets no more load: each subflow sends one segment, none
+  sooner than its plain timer allows, and with 1 % loss or less it never
+  steps in. The log says `Lane relay: the path to … is back after 3.2 s: 4
+  waiting subflows went on at once` (once a minute per peer at most), and
+  the line `lane relay:` of `wanderlan status` counts it (`went on at once
+  after 2 outages of the path (the last 3.2 s)`; `outages`, `outage_ms`).
+  Each box does this for what it sends. Where a firewall of the box drops
+  the ICMP messages the box sends itself for that, all is as before, and
+  the log says so once. `WANDERLAN_LANE_RELAY_RESUME=0` turns it off.
+- A server that lost a client for about 10 s noticed only with the
+  client's next request, up to 5 s after the path was back, that it
+  answers again. The round trips the lane relay measures beside a transfer
+  now still go to where the client was, for a minute.
+
 ## [1.3.30] - 2026-12-18
 
 - Full frames through an encrypted tunnel whose path loses fragments

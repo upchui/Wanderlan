@@ -753,6 +753,12 @@ impl Relay {
             .unwrap_or_default();
         let caps = self.inner.splitter.as_ref().and_then(|s| s.caps(peer));
         let queue = self.inner.splitter.as_ref().map(|s| s.queue(peer));
+        let outages = self
+            .inner
+            .splitter
+            .as_ref()
+            .map(|s| s.outages(peer))
+            .unwrap_or_default();
         // IPv6: where this box splits it and the peer's hello said whether
         // it takes it.
         let (ipv6, ipv6_why) = match IPV6_OFF.get() {
@@ -788,6 +794,9 @@ impl Relay {
             ipv6,
             ipv6_why,
             ipv6_splits: count.v6,
+            outages: outages.count,
+            outage_ms: (outages.count > 0)
+                .then(|| u64::try_from(outages.last.as_millis()).unwrap_or(u64::MAX)),
         }
     }
 

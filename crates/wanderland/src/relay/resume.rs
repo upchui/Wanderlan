@@ -21,6 +21,12 @@
 //! the probes come through. Random loss takes three of them in a row very
 //! rarely, and what follows then is one segment per waiting subflow, none
 //! sooner than its plain timer lets it.
+//!
+//! What makes them try again is a message of the box to itself, which a
+//! firewall of the box may drop. Then they wait for their timers, as without
+//! all this: the kernel does not count the messages as taken
+//! ([`wanderlan_core::sys::resume::taken`]), the log says so once, and the
+//! outage does not count in the status ([`Outages`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -42,6 +48,12 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// The probes without an answer kept per peer (a minute of them; of more the
 /// oldest stays, which tells how long the path was gone).
 const ASKED_MAX: usize = 300;
+/// How long after the messages the kernel surely has them.
+pub const HEARD_AFTER: Duration = Duration::from_millis(50);
+/// The log tells of the outages of the path to a peer this often at most
+/// (the others at debug): a path that loses a third of its packets looks
+/// gone now and then.
+const TELL: Duration = Duration::from_secs(60);
 /// A leg backlogged this long in a tick (of a second) is busy: its peer is
 /// probed.
 const BUSY: Duration = Duration::from_millis(100);
@@ -146,6 +158,57 @@ impl Paths {
     }
 }
 
+/// What the resume did to the subflows to one peer since the start.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Outages {
+    /// The outages after which waiting subflows went on at once.
+    pub count: u64,
+    /// How long the last of them took.
+    pub last: Duration,
+    /// When the log told of one last.
+    told: Option<Instant>,
+}
+
+impl Outages {
+    /// After an outage of `gone` the waiting subflows went on, now: whether
+    /// the log tells of it.
+    pub fn over(&mut self, now: Instant, gone: Duration) -> bool {
+        self.count += 1;
+        self.last = gone;
+        let tell = self
+            .told
+            .is_none_or(|told| now.saturating_duration_since(told) >= TELL);
+        if tell {
+            self.told = Some(now);
+        }
+        tell
+    }
+}
+
+/// The subflows that were made to try again as the path came back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tried {
+    pub peer: Ipv4Addr,
+    /// How long the path was gone.
+    pub gone: Duration,
+    /// How many subflows.
+    pub subflows: usize,
+    /// What the kernel had taken before
+    /// ([`wanderlan_core::sys::resume::taken`]).
+    pub before: Option<u64>,
+}
+
+impl Tried {
+    /// Whether the kernel took a message since, where it has taken `now` in
+    /// all by then (where that is not to be read: it did).
+    pub fn heard(&self, now: Option<u64>) -> bool {
+        match (self.before, now) {
+            (Some(before), Some(now)) => now > before,
+            _ => true,
+        }
+    }
+}
+
 /// The peers with a subflow of `sample` that waits with a doubled timer.
 pub fn waiting(sample: &[Subflow]) -> BTreeSet<Ipv4Addr> {
     sample
@@ -156,13 +219,14 @@ pub fn waiting(sample: &[Subflow]) -> BTreeSet<Ipv4Addr> {
 }
 
 /// The subflows from `own` to `peer` in `sample` that wait with a doubled
-/// timer try again: how many. An error where the kernel refuses.
+/// timer try again: how many. An error where the kernel refuses, or a
+/// firewall (`PermissionDenied`).
 pub fn resume(
     kernel: &Resume,
     own: Ipv4Addr,
     peer: Ipv4Addr,
     sample: &[Subflow],
-) -> Result<usize, String> {
+) -> std::io::Result<usize> {
     let mut n = 0;
     for s in sample.iter().filter(|s| s.peer == peer && s.doublings > 0) {
         let (from, to) = (
@@ -253,6 +317,32 @@ mod tests {
     fn a_long_outage_keeps_its_first_probe() {
         let got = run(300_000, 60, |t| !(1000..200_000).contains(&t));
         assert_eq!(got[0], (200_000, Answer::Back(ms(199_000))));
+    }
+
+    #[test]
+    fn the_log_tells_of_an_outage_a_minute_at_most() {
+        let t0 = Instant::now();
+        let mut o = Outages::default();
+        assert!(o.over(t0, ms(3000)));
+        assert!(!o.over(t0 + ms(59_000), ms(1000)));
+        assert!(o.over(t0 + ms(60_000), ms(2000)));
+        // (Every one counts.)
+        assert_eq!((o.count, o.last), (3, ms(2000)));
+    }
+
+    #[test]
+    fn messages_the_kernel_did_not_count_were_dropped() {
+        let t = Tried {
+            peer: PEER,
+            gone: ms(3000),
+            subflows: 4,
+            before: Some(7),
+        };
+        assert!(t.heard(Some(8)));
+        assert!(!t.heard(Some(7)));
+        // (Not to be read: nothing is claimed.)
+        assert!(t.heard(None));
+        assert!(Tried { before: None, ..t }.heard(Some(7)));
     }
 
     #[test]
