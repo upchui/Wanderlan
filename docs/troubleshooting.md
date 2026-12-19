@@ -403,6 +403,19 @@ slower with the steering than without, compare `wanderlan speedtest` both
 ways and say so in a report, with `wanderlan support` (the log has the
 phases, edges and probes of the law at the debug level).
 
+### The tunnel is dead for seconds under full load
+
+While a transfer runs at the full rate of the line, everything to the other
+site stops for about three seconds and comes back by itself; before it, a
+ping to the provider's router loses some packets. The line drops what is too
+much instead of queueing it, and at some point it lets nothing through.
+Sending a little less avoids that, see
+[The send limit](performance.md#the-send-limit): `wanderlan settings shape
+<site> auto` on the box that sends, or a rate a little below what the line
+carries. `wanderlan status` shows at the tunnel what holds (`shaper: send
+limit …`), the log what `auto` found (`journalctl -u wanderland | grep "send
+limit"`).
+
 ### Fewer WireGuard lanes than set
 
 `wanderlan status` (a line `lanes:` at the tunnel), the row `Lanes` in the peer

@@ -546,7 +546,11 @@ fn a_silent_daemon_is_no_outage_and_an_outage_alone_no_limit() {
     p.run(20.0);
     p.dead = p.now + 3.0;
     p.run(3.0);
-    assert!(p.law.tunnels[&1].limit(p.now).is_some_and(|l| l < 15.0 * MBIT));
+    assert!(
+        p.law.tunnels[&1]
+            .limit(p.now)
+            .is_some_and(|l| l < 15.0 * MBIT)
+    );
     p.run(6.0);
     println!("{:?}", p.said);
     assert_eq!(p.law.tunnels[&1].limit(p.now), None);

@@ -428,8 +428,8 @@ impl Tunnel {
     /// when it is back.
     fn died(&mut self, now: f64) {
         let lost = self.lost();
-        let of_rate = self.overload(&lost, 0.5).is_some()
-            || self.fell.is_some_and(|fell| now - fell < AGAIN);
+        let of_rate =
+            self.overload(&lost, 0.5).is_some() || self.fell.is_some_and(|fell| now - fell < AGAIN);
         let (sent, arrived) = self.busiest();
         let known = self.learned();
         let limit = match known {
@@ -475,9 +475,7 @@ impl Tunnel {
             }
             if let Some(b) = self.samples.range(i..).find(|b| b.sent - a.sent >= 0.45) {
                 most.0 = most.0.max((b.path - a.path) / (b.sent - a.sent));
-                most.1 = most
-                    .1
-                    .max((b.rx - a.rx) / (b.at - a.at).max(0.1) * ratio);
+                most.1 = most.1.max((b.rx - a.rx) / (b.at - a.at).max(0.1) * ratio);
             }
         }
         most
@@ -658,8 +656,7 @@ impl Tunnel {
         let newest = lost.last()?.0.sent;
         let gone = |i: usize| i > 0 && lost[i].1 - lost[i - 1].1 > LOST_MIN * PACKET / 2.0;
         let first = (0..lost.len()).find(|i| gone(*i));
-        let young =
-            self.limit.is_none() && first.is_some_and(|i| newest - lost[i].0.sent < YOUNG);
+        let young = self.limit.is_none() && first.is_some_and(|i| newest - lost[i].0.sent < YOUNG);
         let mut best: Option<f64> = None;
         for (i, (a, lost_a)) in lost.iter().enumerate() {
             if newest - a.sent > within || (young && !gone(i)) {
@@ -1189,11 +1186,7 @@ impl<K: Ord + Clone> Law<K> {
             let Some(limit) = t.limit else {
                 continue;
             };
-            if t.trying()
-                || t.outage.is_some()
-                || now < t.since + 0.5
-                || !t.at_limit(now)
-            {
+            if t.trying() || t.outage.is_some() || now < t.since + 0.5 || !t.at_limit(now) {
                 continue;
             }
             // What others sent when the limit was found, and no longer do.
@@ -1294,8 +1287,8 @@ impl<K: Ord + Clone> Law<K> {
             let lost = o.lost();
             let same = o.overload(&lost, 0.5).is_some()
                 || o.queue(now - 0.3, now)
-                        .zip(o.queue(began - 0.4, began))
-                        .is_some_and(|(q, b)| q - b > QUEUE_PROBE.max(3.0 * o.jitter) * 0.7);
+                    .zip(o.queue(began - 0.4, began))
+                    .is_some_and(|(q, b)| q - b > QUEUE_PROBE.max(3.0 * o.jitter) * 0.7);
             let apart = self.apart.get(&(key.clone(), k.clone()));
             if rate > 0.0
                 && (same || apart.is_none_or(|until| now >= *until))
