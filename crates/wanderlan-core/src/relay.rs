@@ -1224,30 +1224,6 @@ pub fn leg_mtu(pmtu: Option<u16>, v6: bool) -> u16 {
     }
 }
 
-/// PROTOTYPE (prototypes/relay-headers): `1`: the routes of the legs are
-/// [`HEADERS_ROOM`] larger than what the path carries, as a BPF program on
-/// the lanes takes the MPTCP option out of every full segment and the
-/// peer's writes it back. Only for the lab: in the product the peer's hello
-/// decides it.
-pub const HEADERS_ENV: &str = "WANDERLAN_LANE_RELAY_HEADERS";
-
-/// PROTOTYPE: whether [`HEADERS_ENV`] is set (read once).
-pub fn headers_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var(HEADERS_ENV).is_ok_and(|v| v == "1"))
-}
-/// The MPTCP option (DSS) of a data segment with 32-bit numbers for the ACK
-/// and 64-bit ones for the mapping, padded.
-pub const HEADERS_ROOM: u16 = 24;
-
-/// PROTOTYPE: the MTU of a leg's routes where its packets lose
-/// [`HEADERS_ROOM`] bytes on the way out: WireGuard pads up to the route's
-/// MTU, which is larger than the path here, so what is left must be a
-/// multiple of 16 itself.
-pub fn leg_mtu_headers(mtu: u16) -> u16 {
-    mtu / 16 * 16 + HEADERS_ROOM
-}
-
 // --- nftables -----------------------------------------------------------------
 
 /// The base chains of the relay in the table `ip wanderlan` (beside the

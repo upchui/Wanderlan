@@ -1935,11 +1935,7 @@ fn foreign_lanes(desired: &Desired, actual: &Actual) -> Vec<(String, (char, u8))
 fn peer_holds(have: &WgPeerState, want: &WgPeerSet) -> bool {
     have.psk == want.psk
         && have.keepalive == want.keepalive
-        && {
-            let mut have = have.allowed.clone();
-            have.sort_by_key(|(_, cidr)| std::cmp::Reverse(*cidr));
-            have == crate::sys::netlink_wg::allowed_of(want.inner)
-        }
+        && have.allowed == [(IpAddr::V4(want.inner), 32)]
         && want.endpoint.is_none_or(|e| endpoint_holds(have, e))
 }
 

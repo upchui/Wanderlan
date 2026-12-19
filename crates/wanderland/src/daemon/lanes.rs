@@ -709,19 +709,10 @@ impl Controller {
                     role: t.role,
                     lanes: t.lanes,
                     live: t.live.clone(),
-                    mtu: {
-                        let mtu = wanderlan_core::relay::leg_mtu(
-                            self.runtime.pmtu.get(&t.peer).copied(),
-                            v6,
-                        );
-                        // PROTOTYPE (prototypes/relay-headers).
-                        let on = std::env::var(wanderlan_core::relay::HEADERS_ENV);
-                        if on.as_deref() == Ok("1") {
-                            wanderlan_core::relay::leg_mtu_headers(mtu)
-                        } else {
-                            mtu
-                        }
-                    },
+                    mtu: wanderlan_core::relay::leg_mtu(
+                        self.runtime.pmtu.get(&t.peer).copied(),
+                        v6,
+                    ),
                     // (Read anew at every lanes tick: a change of
                     // local.toml holds without a restart.)
                     queue_ms: cfg.local.relay_queue(t.peer).ms(),
