@@ -197,9 +197,10 @@ wait_eq 60 "site2: the same" "up up up" lanes98 site2 natc1
 
 begin "Full frames on every lane: a path smaller than the boxes measured it"
 
-# Neither box measures again for a while (an hour), and the router takes
+# Neither box measures again for a while (an hour), and the router sends
 # 1492 bytes towards both from now on: it makes fragments of every full
-# WireGuard packet.
+# WireGuard packet. (By the MTU of its routes. With that of its interfaces
+# their veth would drop what comes in larger: no path that fragments.)
 for s in natc1 site2; do
   check "$s measures the path every hour" x "$s" "wanderlan settings mtu-check 1h --confirm"
 done
@@ -213,13 +214,23 @@ wait_for 40 "site2 measured that to natc1" eval '[ "$(put98 natc1)" -gt "$put" ]
 sleep 2
 check "they found 1500 bytes" \
   test "$(peer98 natc1 site2 .pmtu) $(peer98 site2 natc1 .pmtu)" = "1500 1500"
-r2=$(x router "ip -o addr show | awk '/10[.]100[.]2[.]254/ {print \$2; exit}'")
-rn=$(x router "ip -o addr show | awk '/10[.]100[.]20[.]254/ {print \$2; exit}'")
-for d in "$r2" "$rn"; do x router "ip link set dev $d mtu 1492"; done
+# path98 <mtu>: that of the router's routes to site2 and to the NAT (0: the interface's)
+path98() {
+  local net r
+  for net in 10.100.2.0/24 10.100.20.0/24; do
+    r=$(x router "ip -4 route show $net | sed 's/ mtu [0-9]*//'")
+    x router "ip route change $r$([ "$1" = 0 ] || echo " mtu $1")"
+  done
+}
+cuts=$(cut98 router)
+path98 1492
 full98 "a path of 1492 that the boxes take for 1500"
+info "the router made $(($(cut98 router) - cuts)) fragments"
+check "the router made fragments of the full WireGuard packets" \
+  test $(($(cut98 router) - cuts)) -ge 3000
 check "they still take it for 1500" \
   test "$(peer98 natc1 site2 .pmtu) $(peer98 site2 natc1 .pmtu)" = "1500 1500"
-for d in "$r2" "$rn"; do x router "ip link set dev $d mtu 1500"; done
+path98 0
 for s in natc1 site2; do
   check "$s measures the path as before" x "$s" "wanderlan settings mtu-check default --confirm"
 done
