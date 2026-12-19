@@ -10,8 +10,11 @@
 # the split between the boxes off at site2 (as a box of 1.3.28 or older)
 # both split the frames' packets themselves. A path that gets smaller than
 # the boxes measured it makes fragments of the WireGuard packets of every
-# lane: site2 takes them too. With one lane all is as before: split only
-# where fragments are lost. (1.3.0 to 1.3.30: where the path carried
+# lane: site2 takes them too. Both boxes bundle (docs/how-it-works.md): their
+# programs cut the frames, and their kernels have nothing to put together;
+# with the bundling off at site2, as towards a box of 1.3.31, the kernels do
+# it, on every lane too. With one lane the boxes cut where they bundle, and
+# else only where fragments are lost. (1.3.0 to 1.3.30: where the path carried
 # fragments, the full frames of natc1 on lanes 1 to 3 never arrived: site2
 # cannot tell the lane of a packet its kernel put together.) (After 10;
 # natc1 leaves site2 again at the end.)
@@ -25,6 +28,16 @@ state98() {
 lanes98() { peer98 "$1" "$2" '[.wireguard.lanes.lanes[]?.state] | join(" ")'; }
 # How a box sends full frames to its peer: "<split above> <between the boxes>"
 split98() { peer98 "$1" "$2" '"\(.split_above) \(.split_between)"'; }
+# The same, and whether it bundles them.
+how98() { peer98 "$1" "$2" '"\(.split_above) \(.split_between) \(.bundled // false)"'; }
+# up98 <how natc1 and site2 send them>: after a restart both send full
+# frames so, and the lanes are up
+up98() {
+  wait_eq 90 "natc1 sends full frames to site2 so: $1 (limit, between the boxes, bundled)" "$1" how98 natc1 site2
+  wait_eq 60 "site2 to natc1 too" "$1" how98 site2 natc1
+  wait_eq 120 "natc1: its lanes are up" "up up up" lanes98 natc1 site2
+  wait_eq 60 "site2: the same" "up up up" lanes98 site2 natc1
+}
 # drop98 <box> add|delete: the path to the box loses every IPv4 fragment
 # (not those that come out of WireGuard)
 drop98() {
@@ -72,7 +85,7 @@ share98() {
 # what the devices of the box that sends took, those of the other gave. And
 # the kernel of the box that gets them puts (nearly) all together: the lanes
 # run side by side, and with the kernel's own net.ipv4.ipfrag_max_dist (64)
-# it gives up on 5 to 16 of 2000.
+# it gives up on 5 to 16 of 2000. (Those the boxes bundle it never sees.)
 full98() {
   local tag=$1 least=${2:-99} dir from to out sent got bad a b c d e f i tx rx kib put lost
   warm98
@@ -135,6 +148,7 @@ expect_ping c-natc1 10.20.0.2 "VLAN 20: natc1 reaches site2's client through the
 
 begin "Full frames on every lane: a path that carries fragments, and one that loses them"
 
+up98 "1386 true true"
 for s in natc1 site2; do xq "$s" "wanderlan probe"; done
 wait_eq 60 "natc1: the path to site2 is 1500 bytes and carries fragments" "1500 false" \
   peer98 natc1 site2 '"\(.pmtu) \(.fragments_lost)"'
@@ -200,12 +214,23 @@ wait_eq 60 "site2: the same" "up up up" lanes98 site2 natc1
 # (The clients put the packets together themselves, with the 64 of their own
 # kernels: they give up on 10 to 20 of 1560.)
 full98 "site2 puts nothing together" 97
+
+begin "Full frames on every lane: the bundling off at site2, as towards a box of 1.3.31"
+
+x site2 "WANDERLAN_BUNDLE=0 wl-daemon restart"
+wait_for 30 "site2: the daemon runs again, without the bundling" x site2 "wanderlan status --json"
+up98 "1386 true false"
+full98 "no bundling, fragments arrive"
+for s in natc1 site2; do drop98 "$s" add; xq "$s" "wanderlan probe"; done
+wait_eq 60 "natc1: fragments to site2 are lost" true peer98 natc1 site2 '.fragments_lost'
+wait_eq 60 "site2: fragments to natc1 too" true peer98 site2 natc1 '.fragments_lost'
+full98 "no bundling, fragments are lost"
+for s in natc1 site2; do drop98 "$s" delete; xq "$s" "wanderlan probe"; done
+wait_eq 60 "natc1: fragments to site2 arrive again" false peer98 natc1 site2 '.fragments_lost'
+wait_eq 60 "site2: fragments to natc1 too" false peer98 site2 natc1 '.fragments_lost'
 x site2 "wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
-wait_eq 90 "natc1 splits between the boxes again" "1386 true" split98 natc1 site2
-wait_eq 60 "site2 to natc1 too" "1386 true" split98 site2 natc1
-wait_eq 120 "natc1: its lanes are up" "up up up" lanes98 natc1 site2
-wait_eq 60 "site2: the same" "up up up" lanes98 site2 natc1
+up98 "1386 true true"
 
 begin "Full frames on every lane: a path smaller than the boxes measured it"
 
@@ -247,10 +272,23 @@ for s in natc1 site2; do
   check "$s measures the path as before" x "$s" "wanderlan settings mtu-check default --confirm"
 done
 
-begin "Full frames on one lane: split between the boxes only where fragments are lost"
+begin "Full frames on one lane: cut where the boxes bundle, else only where fragments are lost"
 
 check "natc1 sets one lane for its tunnel to site2" x natc1 "wanderlan settings lanes site2 1 --confirm"
 wait_eq 60 "natc1 and site2 agree on one lane" 1 peer98 natc1 site2 '.wireguard.lanes.agreed // 1'
+wait_eq 60 "natc1 bundles to site2 on one lane too" "1386 true true" how98 natc1 site2
+wait_eq 60 "site2 to natc1 too" "1386 true true" how98 site2 natc1
+# (For two or three seconds after a change to fewer lanes site2 still sends
+# on those that are gone, with or without the bundling; iperf3 waits for
+# good where the first packet of one of its flows is lost.)
+sleep 6
+out=$(udp98 3 "" 5294)
+read -r sent got bad <<<"$(share98 "$out")"
+check "one lane: the full datagrams arrive bundled ($got of $sent)" \
+  test "${sent:-0}" -gt 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 99))
+x site2 "WANDERLAN_BUNDLE=0 wl-daemon restart"
+wait_for 30 "site2: the daemon runs again, without the bundling" x site2 "wanderlan status --json"
+wait_eq 90 "natc1 no longer bundles to site2" false peer98 natc1 site2 '.bundled // false'
 for s in natc1 site2; do xq "$s" "wanderlan probe"; done
 wait_eq 60 "natc1: fragments arrive: it splits nothing, the tunnel packets go in fragments" \
   "null false" split98 natc1 site2
@@ -266,6 +304,8 @@ wait_eq 60 "natc1: fragments are lost: it splits between the boxes" "1386 true" 
 wait_eq 60 "site2 to natc1 too" "1386 true" split98 site2 natc1
 for s in natc1 site2; do drop98 "$s" delete; done
 
+x site2 "wl-daemon restart"
+wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 xq natc1 "wanderlan reset --yes"
 check "site2 removes natc1" x site2 "wanderlan site remove natc1 --confirm"
 wait_eq 60 "site2 has no tunnel to natc1 any more" "" eval "x site2 'tun natc1'"
