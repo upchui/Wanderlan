@@ -1765,7 +1765,11 @@ relay steers that window by a round trip, not by a rate:
   it finds the queue the legs' own, the window goes at once to what their
   rate of now needs at the aim, and the next seconds tell their best rate
   anew. Where the rate fell by less than half a push checks once that no
-  stuck lane was it; below a quarter the window follows as ever.
+  stuck lane was it; below a quarter the window follows as ever. A line
+  that gets slower in the second of a dip or a push shows in the first
+  second after it, against the ones before: such a dip has told nothing,
+  and another one asks. After a new start (above) what the line carried
+  counts as the best rate until steady seconds tell it.
 * Where another upload fills the line beside the legs, its queue stays
   whatever they do, and their part of the line is their part of that queue:
   a cap gives the rate away there and takes nothing off the ping. So where

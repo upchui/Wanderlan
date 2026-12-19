@@ -154,7 +154,9 @@
 //!   ticks before do not count any more ([`SLOWER`]), a dip comes before
 //!   any push, as long as their buffers take to drain ([`DIP_TICKS`]), and
 //!   where it finds their queue, the window goes at once to what the rate of
-//!   now needs ([`Peer::dipped`]).
+//!   now needs ([`Peer::dipped`]). A fall in the second of a dip or a push
+//!   shows against the ticks before it, and the dip that met it has told
+//!   nothing.
 //!   (Before, the window stayed on an emulated line that went from 300 to 50
 //!   Mbit/s: not down, for the best of 270 fell by 0.2 % a tick; the push
 //!   took its "before" from ticks of both rates and called 158 to 204
@@ -435,6 +437,9 @@ const DIP_MAX: u32 = 60;
 /// the legs' own queue for the line under load. Less than all of it costs
 /// rate in every dip.)
 const DRAINS: f64 = 0.75;
+/// What the legs deliver of what the line carries to the peer, at least (the
+/// rest is what the lanes put around it).
+const CARRIES: f64 = 0.9;
 /// Where the legs fell below this part of their best, a dip asks at once
 /// whose queue it is, however long ago the last one was. (A stuck lane
 /// leaves them two thirds.)
@@ -873,6 +878,10 @@ struct Peer {
     dip_part: f64,
     /// Its ticks left ([`DIP_TICKS`]).
     dip_ticks: u8,
+    /// What the legs did before the last dip or push, and what dips had found
+    /// of the line under load then: the first steady tick after it is
+    /// compared with that ([`Peer::steer`]).
+    prior: Option<(Tick, Option<Loaded>)>,
     /// A dip told whose queue it is since the round trip went over the aim,
     /// or the rate fell ([`SLOWER`]): pushes come again.
     asked: bool,
@@ -1316,6 +1325,14 @@ impl Peer {
         if self.back_again(tick, aim, peer) {
             return;
         }
+        // (The line got faster: what it carries tells the best until steady
+        // ticks do. With that of the line before, one that went from 50 to
+        // 300 Mbit/s and back within 10 s did not look slower, and its queue
+        // stayed for half a minute.)
+        if self.outdated && !matches!(self.phase, Phase::Dip | Phase::Push) {
+            let best = &mut self.known[usize::from(self.legs > 1)].best;
+            *best = Some(best.unwrap_or(0.0).max(tick.wire * CARRIES));
+        }
         match self.phase {
             // (Grown by the probes. A start that the LAN holds back goes on;
             // one that gets no longer round trip ends too: no probe is
@@ -1350,7 +1367,21 @@ impl Peer {
                 }
             }
             Phase::Steady => {
+                // (After a dip or a push no tick is left to tell a fall: what
+                // the legs did before it does. A line that got slower in the
+                // second of a dip was taken for one that takes that long
+                // under load, no other dip asked, and a push made its rate
+                // the best: 200 ms for half a minute where 80 were aimed at.)
+                let prior = self.prior.take().filter(|_| self.ticks.is_empty());
                 let was = mean(self.ticks.iter().map(|t| t.rate));
+                let was = was.or(prior.map(|(before, _)| before.rate));
+                let mut aim = aim;
+                if let Some((before, loaded)) = prior
+                    && tick.wire < before.wire * FELL
+                {
+                    self.loaded = loaded;
+                    aim = self.aim(self.legs, queue_ms).unwrap_or(aim);
+                }
                 if tick.rtt > aim && was.is_some_and(|was| tick.rate < was * SLOWER) {
                     self.ticks.clear();
                     self.asked = false;
@@ -1375,6 +1406,7 @@ impl Peer {
                         || far && full && self.push.is_none())
                 {
                     self.dip = before;
+                    self.prior = before.map(|b| (b, self.loaded));
                     (self.dip_part, self.dip_ticks) =
                         before.map_or((DIP, 1), |b| self.sized(b.rate));
                     self.ticks.clear();
@@ -1415,8 +1447,11 @@ impl Peer {
             self.judge(now, push, peer);
         }
         let rate = self.rate(STEADY);
-        self.outdated &= rate.is_none();
         let best = &mut self.known[bucket].best;
+        if self.outdated && rate.is_some() {
+            self.outdated = false;
+            *best = None;
+        }
         *best = Some((best.unwrap_or(0.0) * BEST_KEPT).max(rate.unwrap_or(0.0)));
         self.next_push = self.next_push.saturating_sub(1);
         let low = rate
@@ -1442,6 +1477,7 @@ impl Peer {
                 before,
                 with: None,
             });
+            self.prior = Some((before, self.loaded));
             self.ticks.clear();
             self.phase = Phase::Push;
         }
@@ -2529,6 +2565,7 @@ impl Caps {
                 p.answered = None;
                 p.push = None;
                 p.dip = None;
+                p.prior = None;
                 p.above = None;
                 p.beside = None;
                 p.freed = None;
@@ -2609,6 +2646,7 @@ impl Caps {
                 p.early.clear();
                 p.push = None;
                 p.dip = None;
+                p.prior = None;
                 p.above = None;
                 if p.phase != Phase::Start {
                     p.phase = Phase::Settle;
@@ -2767,6 +2805,8 @@ mod tests {
         /// How often a wait is one of 150 to 500 ms instead (a mobile
         /// cell's: a ping of 829 ms where the median was 77).
         spike: f64,
+        /// In how many ms it gets another rate, and which.
+        change: Option<(f64, f64)>,
         now: f64,
         next: f64,
         random: u64,
@@ -2783,6 +2823,7 @@ mod tests {
                 rival: None,
                 loaded: 0.0,
                 spike: 0.0,
+                change: None,
                 now: 0.0,
                 next: 0.0,
                 random: 0x9e37_79b9_7f4a_7c15,
@@ -2800,6 +2841,13 @@ mod tests {
         /// 10 ms with `bytes` on the way: the round trip (ms) and what it
         /// delivered.
         fn step(&mut self, bytes: f64) -> (f64, f64) {
+            if let Some((ms, rate)) = &mut self.change {
+                *ms -= 10.0;
+                if *ms <= 0.0 {
+                    self.rate = *rate;
+                    self.change = None;
+                }
+            }
             self.next -= 10.0;
             if self.next <= 0.0 {
                 self.next = 50.0 + 300.0 * self.roll();
@@ -3625,6 +3673,83 @@ mod tests {
                         .map(|s| (s.used * 100.0).round())
                         .collect::<Vec<_>>()
                 );
+            }
+        }
+    }
+
+    /// The second from which the round trip is `most` ms at most for three.
+    fn back_after(got: &[Second], most: f64) -> usize {
+        (0..got.len() - 2)
+            .find(|&i| got[i..i + 3].iter().all(|s| s.rtt <= most))
+            .unwrap_or(got.len())
+    }
+
+    #[test]
+    fn a_line_that_gets_slower_around_a_dip_or_a_push_is_seen_at_once() {
+        // 300, then 50 Mbit/s at 60 ms, from 300 ms before a dip or a push
+        // begins to 2 s after it. (12 s in the second of a dip: no other
+        // dip asked.)
+        for what in [Phase::Dip, Phase::Push] {
+            for (legs, over, keeps, most) in [(1, 1.28, 2.3, 110.0), (4, 0.6, 2.9, 95.0)] {
+                for ms in (-3..=20).map(|i| f64::from(i) * 100.0) {
+                    let mut lab = Lab::new(Line::new(300.0, 60.0, 0.0));
+                    (lab.over, lab.keeps) = (over, keeps);
+                    lab.idle(60);
+                    lab.run(legs, 21);
+                    for _ in 0..30 {
+                        let now = lab.at;
+                        let p = lab.caps.peers.get_mut(&PEER).unwrap();
+                        if what == Phase::Dip {
+                            // (What a dip found is checked after a minute.)
+                            p.loaded = Some(Loaded {
+                                rtt: 75_000.0,
+                                at: now - DIP_CHECK,
+                            });
+                        } else {
+                            (p.next_push, p.check) = (0, true);
+                        }
+                        if ms < 0.0 {
+                            lab.line.change = Some((1010.0 + ms, 50.0 * 125_000.0));
+                        }
+                        lab.more(1, 60.0);
+                        if ms < 0.0 || lab.caps.peers[&PEER].phase == what {
+                            break;
+                        }
+                    }
+                    if ms >= 0.0 {
+                        assert_eq!(lab.caps.peers[&PEER].phase, what, "{legs} legs");
+                        lab.line.change = Some((10.0 + ms, 50.0 * 125_000.0));
+                    }
+                    let back = back_after(&lab.more(40, 60.0), most);
+                    assert!(
+                        back <= 6,
+                        "{ms} ms after a {what:?} began, {legs} legs: back after {back} s"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_gets_slower_soon_after_it_got_faster_is_seen_at_once() {
+        // 50, 300 for 2 to 13 s, 50 Mbit/s again. (The best rate was still
+        // that of the slow line for 8 s: up to a minute.)
+        for (legs, over, keeps, most) in [(1, 1.28, 2.3, 110.0), (4, 0.6, 2.9, 95.0)] {
+            for n in 2..=13 {
+                for ms in [10.0, 340.0, 670.0] {
+                    let mut lab = Lab::new(Line::new(50.0, 60.0, 0.0));
+                    (lab.over, lab.keeps) = (over, keeps);
+                    lab.idle(60);
+                    lab.run(legs, 30);
+                    lab.line.rate = 300.0 * 125_000.0;
+                    lab.more(n, 60.0);
+                    lab.line.change = Some((ms, 50.0 * 125_000.0));
+                    let back = back_after(&lab.more(40, 60.0), most);
+                    assert!(
+                        back <= 6,
+                        "after {n} s and {ms} ms, {legs} legs: back after {back} s"
+                    );
+                }
             }
         }
     }
