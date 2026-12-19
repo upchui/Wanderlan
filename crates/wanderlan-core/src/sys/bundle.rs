@@ -94,8 +94,8 @@ use super::{compress, ctable, detour};
 /// another version in its first byte (bits 7 and 6).
 pub const PROTO: u8 = ctable::PROTO;
 /// The version of a bundle in its first byte, and its bits.
-const VERSION: i32 = 0x40;
-const VERSION_BITS: i32 = 0xc0;
+pub(super) const VERSION: i32 = 0x40;
+pub(super) const VERSION_BITS: i32 = 0xc0;
 /// What the frame was before (bits 5 and 4 of the first byte): a plain
 /// VXLAN packet, one compressed without the table, one by the table; 3
 /// where the packet has no first piece, only a rest.
@@ -2564,9 +2564,20 @@ mod tests {
             }
 
             async fn sender(&self, access: Access, hold: Option<BundleHold>) {
+                self.limited(access, hold, None).await;
+            }
+
+            /// The sender's program, with a send limit behind the bundling.
+            async fn limited(
+                &self,
+                access: Access,
+                hold: Option<BundleHold>,
+                limit: Option<crate::sys::limit::Limit>,
+            ) {
                 let spec = HookSpec {
                     access,
                     count: true,
+                    limit,
                     bundle: Some(Bundle {
                         l3: false,
                         peers: vec![BundlePeer {
@@ -2720,6 +2731,138 @@ mod tests {
                     let out = lab.cut(&tcp, gap);
                     assert_eq!(out.len(), 2);
                     assert_eq!(lab.join(&out), [plain(&tcp[0])]);
+                    for what in [Count::BundleFailed, Count::BundleLost, Count::Undecodable] {
+                        assert_eq!(lab.count(what).await, 0, "{access:?}: {what:?}");
+                    }
+                    lab.end().await;
+                });
+            }
+        }
+
+        /// With a send limit behind it ([`limit`]): every packet that leaves
+        /// is counted once, with its size on the line, whoever sent it (the
+        /// frame itself, a copy, the timer); and where frames come faster
+        /// than the limit lets them go, whole ones are left out and never a
+        /// part, so that every frame taken arrives. A frame of another flow
+        /// still goes meanwhile.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn a_send_limit_counts_every_packet_once_and_leaves_out_whole_frames() {
+            use crate::sys::limit::{self, Counters, Ctl, Limit, LimitPeer, OVER_V4};
+            const SLOT: u8 = 41;
+            const RATE: u64 = 20_000_000;
+            /// `f` into the device: whether the program took it.
+            fn offer(fd: &OwnedFd, f: &[u8]) -> bool {
+                // SAFETY: `f` lives for the call, with its length.
+                let n = unsafe { libc::send(fd.as_raw_fd(), f.as_ptr().cast(), f.len(), 0) };
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    assert_eq!(e.raw_os_error(), Some(libc::ENOBUFS), "{e}");
+                }
+                n >= 0
+            }
+            /// What `frames` take on the line inside WireGuard.
+            fn line(frames: &[Vec<u8>]) -> u64 {
+                let of = |f: &Vec<u8>| (f.len() - 14).next_multiple_of(16) + usize::from(OVER_V4);
+                frames.iter().map(|f| of(f) as u64).sum()
+            }
+            for access in [Access::Helper, Access::Direct] {
+                restricted_async(move || async move {
+                    let gap = std::time::Duration::from_micros(60);
+                    let lab = Lab::new(access, Some(HOLD_NS)).await;
+                    lab.limited(
+                        access,
+                        Some(BundleHold {
+                            to: ensure(&lab.net).await.unwrap().0,
+                            ns: HOLD_NS,
+                        }),
+                        Some(Limit {
+                            l3: false,
+                            peers: vec![LimitPeer {
+                                inner: DST.into(),
+                                slot: SLOT,
+                                over: OVER_V4,
+                            }],
+                        }),
+                    )
+                    .await;
+                    let maps = limit::made_limit_maps().unwrap();
+                    maps.set(SLOT, Ctl::default()).unwrap();
+                    let counted = |before: Counters| {
+                        let c = maps.counters(SLOT).unwrap();
+                        (c.packets - before.packets, c.bytes - before.bytes)
+                    };
+                    // Without a rate: counted as it leaves, cut in all ways.
+                    let sizes = [1522, 80, 1522, 1554, 1441, 300, 1500, 1440, 46, 1522];
+                    let mixed: Vec<Vec<u8>> = (0..400u32)
+                        .map(|n| packet(sizes[n as usize % sizes.len()], 254, n))
+                        .collect();
+                    let full: Vec<Vec<u8>> = (0..256).map(|n| packet(1522, 254, n)).collect();
+                    let alone = vec![packet(1554, 17, 9)];
+                    for frames in [&mixed, &full, &alone] {
+                        let (before, s) = (maps.counters(SLOT).unwrap(), lab.stats());
+                        let out = lab.cut(frames, gap);
+                        assert!(out.iter().any(|f| is_bundle(f)));
+                        assert_eq!(
+                            counted(before),
+                            (out.len() as u64, line(&out)),
+                            "{access:?}"
+                        );
+                        let want: Vec<Vec<u8>> = frames.iter().map(|f| plain(f)).collect();
+                        same(&lab.join(&out), &want, "counted");
+                        if frames.len() > 1 {
+                            assert!(lab.stats().late > s.late, "none by the timer");
+                        }
+                    }
+                    // At a rate, with far more than it: what was taken is
+                    // there, all of it, and it is no more than the rate.
+                    maps.set(SLOT, Ctl::new(RATE, u64::MAX)).unwrap();
+                    all(&lab.bundles);
+                    let before = maps.counters(SLOT).unwrap();
+                    let start = std::time::Instant::now();
+                    let (mut taken, mut n) = (Vec::new(), 0);
+                    while start.elapsed().as_millis() < 120 {
+                        n += 1;
+                        let f = packet(1522, 254, n);
+                        if offer(&lab.to, &f) {
+                            taken.push(plain(&f));
+                        }
+                    }
+                    let other = packet(1522, 253, 7);
+                    assert!(offer(&lab.to, &other), "{access:?}: another flow");
+                    let took = u64::try_from(start.elapsed().as_nanos()).unwrap();
+                    let out = all(&lab.bundles);
+                    let c = maps.counters(SLOT).unwrap();
+                    say!(
+                        "{access:?}: at a limit {} of {n} frames in {} packets, {} bytes in {} ms",
+                        taken.len(),
+                        out.len(),
+                        c.bytes - before.bytes,
+                        took / 1_000_000
+                    );
+                    assert_eq!(
+                        counted(before),
+                        (out.len() as u64, line(&out)),
+                        "{access:?}"
+                    );
+                    assert_eq!(
+                        c.dropped - before.dropped,
+                        u64::from(n) - taken.len() as u64
+                    );
+                    assert!(
+                        taken.len() > 60 && (taken.len() as u32) < n / 2,
+                        "{n} offered"
+                    );
+                    let time = (c.bytes - before.bytes) * 8 * 1_000_000_000 / RATE;
+                    let most = took + limit::WAIT_REST_NS + 5_000_000;
+                    assert!(time <= most, "{time} ns of packets in {took}");
+                    let got = lab.join(&out);
+                    let flow = |p: u8| -> Vec<Vec<u8>> {
+                        got.iter().filter(|f| f[23] == p).cloned().collect()
+                    };
+                    same(&flow(254), &taken, "at a limit");
+                    same(&flow(253), &[plain(&other)], "the other flow");
+                    maps.set(SLOT, Ctl::default()).unwrap();
                     for what in [Count::BundleFailed, Count::BundleLost, Count::Undecodable] {
                         assert_eq!(lab.count(what).await, 0, "{access:?}: {what:?}");
                     }

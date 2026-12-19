@@ -846,20 +846,28 @@ impl std::str::FromStr for TcpCongestion {
     }
 }
 
-/// A shaper on each tunnel of this site (`shape`): a `cake` qdisc slightly
-/// below the tunnel's capacity keeps the queue in this box, where it drops
-/// (or marks with ECN) early and fairly per flow, instead of a buffer on
-/// the way that overflows (see [`crate::sys::shape`]).
+/// What this box sends into a tunnel at most (`shape`, of the box and of
+/// single tunnels, `[tunnels."<id>"] shape`): slightly below what the path
+/// carries, so that the queue is in this box and not in a buffer on the way
+/// that overflows.
+///
+/// * An encrypted tunnel has the send limit ([`crate::sys::limit`]): over
+///   all its lanes and everything in it, the connections of the lane relay
+///   too.
+/// * A plain one (and an encrypted one where VLANs have a class,
+///   `[priority]`) has a `cake` qdisc ([`crate::sys::shape`]), which drops
+///   (or marks with ECN) early and fairly per flow.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Shape {
-    /// No shaper (the queue is wherever the path has it).
+    /// No limit (the queue is wherever the path has it).
     #[default]
     Off,
-    /// [`SHAPE_AUTO_PERCENT`] of what was measured through each tunnel
-    /// towards its peer (a speed test, a calibration); a tunnel not measured
-    /// yet has none.
+    /// An encrypted tunnel: just below the rate above which the path drops,
+    /// learned in running traffic; none until it is known. A plain one:
+    /// [`SHAPE_AUTO_PERCENT`] of what was measured through it towards its
+    /// peer (a speed test, a calibration); one not measured yet has none.
     Auto,
-    /// The same rate on every tunnel, in bit/s of the frames in it.
+    /// This rate, in bit/s of the IP packets on the path.
     Rate(u64),
 }
 
@@ -869,11 +877,12 @@ pub const SHAPE_AUTO_PERCENT: u64 = 90;
 pub const SHAPE_MIN: u64 = 1000;
 
 impl Shape {
-    /// For displays.
+    /// For displays: the setting of the box, which holds for every tunnel
+    /// without one of its own.
     pub fn label(self) -> String {
         match self {
             Self::Off => "off".into(),
-            Self::Auto => format!("auto ({SHAPE_AUTO_PERCENT} % of the measured rate)"),
+            Self::Auto => "auto (just below what the path carries)".into(),
             Self::Rate(bps) => format!("{} (every tunnel)", format_rate(bps)),
         }
     }
@@ -1759,6 +1768,11 @@ pub struct Local {
     /// its setting here); every other tunnel has [`RelayQueue::Auto`],
     /// which is never kept here.
     pub relay_queues: BTreeMap<SiteId, RelayQueue>,
+    /// What the box sends into single tunnels at most (peer site → its
+    /// setting here); every other tunnel has that of the box
+    /// ([`Local::shape`], no entry). `off` is kept: it is not the same as
+    /// following the box.
+    pub shapes: BTreeMap<SiteId, Shape>,
     /// The WireGuard lanes of single tunnels (peer site → 1 to
     /// [`crate::lanes::LANES_MAX`]), as set here; every other tunnel
     /// follows what its other end sets (no entry). `1` is kept: it means
@@ -1789,7 +1803,8 @@ pub struct Local {
     pub skip_conntrack: ConntrackSkip,
     /// Where packets too large for the path are split.
     pub fragments: Fragments,
-    /// The shaper on the tunnels.
+    /// What the box sends into each tunnel at most, where the tunnel has
+    /// no setting of its own ([`Local::shapes`]).
     pub shape: Shape,
     /// The fast path of the local breakouts (only in `local.toml`: older
     /// sites refuse a key they do not know in the network).
@@ -1914,6 +1929,27 @@ impl Local {
         }
     }
 
+    /// What the box sends into the tunnel to `peer` at most: its setting
+    /// here, else that of the box.
+    pub fn shape_of(&self, peer: SiteId) -> Shape {
+        self.shapes.get(&peer).copied().unwrap_or(self.shape)
+    }
+
+    /// A tunnel of the box may have a limit: its setting, or one of a
+    /// tunnel's own, is not `off`.
+    pub fn shapes_any(&self) -> bool {
+        self.shape != Shape::Off || self.shapes.values().any(|s| *s != Shape::Off)
+    }
+
+    /// Sets what the box sends into the tunnel to `peer` at most (`None`:
+    /// as the box, no entry).
+    pub fn set_shape(&mut self, peer: SiteId, shape: Option<Shape>) {
+        match shape {
+            Some(shape) => self.shapes.insert(peer, shape),
+            None => self.shapes.remove(&peer),
+        };
+    }
+
     /// The WireGuard lanes of the tunnel to `peer`, as set here (`None`:
     /// it follows the other end).
     pub fn lanes(&self, peer: SiteId) -> Option<u8> {
@@ -1957,7 +1993,7 @@ impl Local {
 
     /// Follows a site that got another identity ([`Network::rekey`]): this
     /// site itself, or the trunk, the mode, the loss budget, the relay
-    /// queue, the lanes and the address of the tunnel to it.
+    /// queue, the shape, the lanes and the address of the tunnel to it.
     pub fn rekey(&mut self, old: SiteId, new: SiteId) {
         if self.self_id == Some(old) {
             self.self_id = Some(new);
@@ -1973,6 +2009,9 @@ impl Local {
         }
         if let Some(queue) = self.relay_queues.remove(&old) {
             self.relay_queues.insert(new, queue);
+        }
+        if let Some(shape) = self.shapes.remove(&old) {
+            self.shapes.insert(new, shape);
         }
         if let Some(lanes) = self.lanes.remove(&old) {
             self.lanes.insert(new, lanes);

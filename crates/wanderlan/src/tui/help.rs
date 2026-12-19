@@ -73,7 +73,9 @@ pub const SECTIONS: &[Section] = &[
                path, 10 ms unless the daemon's environment sets another, at a small cost in \
                rate), off (the lane relay sends uncapped, a ping beside a transfer waits) or \
                a value of your own in ms; set it at both ends for both ways; l switches it \
-               without the window (auto, off, 10 ms). The loss \
+               without the window (auto, off, 10 ms). The shape is the most this box \
+               sends into the tunnel: off, auto (learned: just below the rate above which \
+               the path drops) or a rate of your own. The loss \
                budget is the share of retransmitted segments the tunnel may have (auto: 1 %; \
                0.1 % to 10 %; or off: only measured), which the pacer holds its TCP to; b \
                opens the window there. Beside them the lanes, the mode and, for a server, \

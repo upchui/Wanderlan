@@ -63,6 +63,8 @@ const MIN_RTT_AT: usize = 148;
 const SENT_AT: usize = 44;
 /// `tcpi_pmtu`.
 const PMTU_AT: usize = 60;
+/// `tcpi_backoff`.
+const BACKOFF_AT: usize = 4;
 /// A subflow that sent data this recently sends ([`sending`]; ms).
 const SENDING_MS: u32 = 500;
 
@@ -90,6 +92,9 @@ pub struct Subflow {
     /// The path MTU it counts with: that of its route when it last sent
     /// (0: not told).
     pub pmtu: u32,
+    /// How often its retransmission timer doubled since the peer last
+    /// acknowledged something new (0: it does not wait for one).
+    pub doublings: u8,
 }
 
 /// An operation of the bytecode: its code, where to jump when true and
@@ -298,6 +303,7 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
         rtt_us: 0,
         sent_ms: u32::MAX,
         pmtu: 0,
+        doublings: 0,
     };
     let mut at = DIAG_MSG;
     while at + 4 <= msg.len() {
@@ -315,6 +321,7 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
             s.rtt_us = rtt(RTT_AT).unwrap_or(0);
             s.sent_ms = u32_at(info, SENT_AT).unwrap_or(u32::MAX);
             s.pmtu = u32_at(info, PMTU_AT).unwrap_or(0);
+            s.doublings = info.get(BACKOFF_AT).copied().unwrap_or(0);
         }
         at += len.next_multiple_of(4);
     }
@@ -658,6 +665,7 @@ mod tests {
         m[8..12].copy_from_slice(&src);
         m[24..28].copy_from_slice(&dst);
         let mut info = vec![0u8; 232];
+        info[BACKOFF_AT] = 3;
         info[ACKED_AT..ACKED_AT + 8].copy_from_slice(&1000u64.to_ne_bytes());
         info[RECEIVED_AT..RECEIVED_AT + 8].copy_from_slice(&50u64.to_ne_bytes());
         info[RTT_AT..RTT_AT + 4].copy_from_slice(&31_000u32.to_ne_bytes());
@@ -703,6 +711,7 @@ mod tests {
                     rtt_us: 31_000,
                     sent_ms: 518,
                     pmtu: 1468,
+                    doublings: 3,
                 },
                 Subflow {
                     peer,
@@ -714,6 +723,7 @@ mod tests {
                     rtt_us: 31_000,
                     sent_ms: 400,
                     pmtu: 1468,
+                    doublings: 3,
                 },
             ]
         );
@@ -919,6 +929,7 @@ mod tests {
             rtt_us: 0,
             sent_ms: 0,
             pmtu: 0,
+            doublings: 0,
         };
         let mut t = Tally::default();
         t.update(&[s(0, 100, 10), s(1, 200, 20)]);
@@ -947,6 +958,7 @@ mod tests {
             rtt_us: 0,
             sent_ms: 0,
             pmtu: 0,
+            doublings: 0,
         };
         let mut c = Carried::default();
         // (A start: what they carried before counts for nothing.)

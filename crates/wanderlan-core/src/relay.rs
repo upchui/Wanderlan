@@ -67,6 +67,11 @@ pub const QUEUE_ENV: &str = "WANDERLAN_LANE_RELAY_QUEUE_MS";
 /// so, as one of 1.3.28 or older): they go through VXLAN as before, those
 /// of IPv4 through the relay. A switch for a diagnosis ([`ipv6_switch`]).
 pub const IPV6_ENV: &str = "WANDERLAN_LANE_RELAY_IPV6";
+/// After a short outage of the path the legs go on at once (unset, empty or
+/// `1`; [`crate::sys::resume`]); `0`: when the kernel's retransmission
+/// timers run out, up to some seconds later. A switch for a diagnosis
+/// ([`resume_switch`]).
+pub const RESUME_ENV: &str = "WANDERLAN_LANE_RELAY_RESUME";
 /// `1`: the legs keep their TCP timestamps; unset, empty or `0`: a box
 /// takes them out of the SYNs that come to its leg ports
 /// ([`timestamps`], [`strips_timestamps`], [`nft_script`]).
@@ -293,6 +298,16 @@ pub fn ipv6_switch(value: Option<&str>) -> Result<bool, String> {
         None | Some("" | "1") => Ok(true),
         Some("0") => Ok(false),
         Some(v) => Err(format!("{IPV6_ENV}={v} is neither 1 nor 0")),
+    }
+}
+
+/// Whether the legs go on at once after an outage ([`RESUME_ENV`]; unset:
+/// yes).
+pub fn resume_switch(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("" | "1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(v) => Err(format!("{RESUME_ENV}={v} is neither 1 nor 0")),
     }
 }
 
@@ -1414,6 +1429,15 @@ mod tests {
         assert!(strips_timestamps(false, None));
         assert!(!strips_timestamps(false, Some("2\n")));
         assert!(!strips_timestamps(true, Some("1")));
+    }
+
+    #[test]
+    fn the_legs_go_on_at_once_unless_the_switch_is_0() {
+        for on in [None, Some(""), Some(" 1 ")] {
+            assert_eq!(resume_switch(on), Ok(true));
+        }
+        assert_eq!(resume_switch(Some("0")), Ok(false));
+        assert!(resume_switch(Some("no")).is_err());
     }
 
     #[test]

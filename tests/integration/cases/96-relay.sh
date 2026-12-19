@@ -18,6 +18,8 @@
 # status of both boxes shows the relay on and ready, the splits and their
 # bytes, and subflows on every lane that carried bytes. The other way
 # (site2's client to natc1's, site2 splits) the same, also with iperf3. A
+# send limit (shape) of 20 Mbit/s for the tunnel holds the relay's TCP
+# without a drop, the relay and the lanes stay, and it goes again.
 # The devices' IPv6 (unique local addresses on VLAN 20, both boxes take
 # it): their connections are split as those of IPv4, both ways, 16 MiB
 # each way byte-exact; between link-local addresses they are not; with
@@ -30,7 +32,13 @@
 # the programs of one box taken away while a transfer runs (whole packets
 # of today's size at once), and with it off at one box. A
 # lane that goes down at natc1: its table leads over another lane at once,
-# a transfer passes, and back once it is up. At a path of 1492, full
+# a transfer passes, and back once it is up. The path is gone for 4 s while
+# a transfer runs: natc1 makes the waiting subflows go on at once as site2
+# answers again, its log and its status say so; where a firewall of natc1
+# drops the ICMP it sends itself for that, the transfer goes on by the
+# kernel's timers, and the log says why, once. Both boxes restarted
+# together, with the pools as they are by default, are ready again within
+# seconds of the later one's listener. At a path of 1492, full
 # frames pass whole, their tunnel packets split between the boxes, and so
 # does UDP of the devices' sockets (their checksum still to be computed, as
 # from a VM) of 1300 to 1472 and 4000 bytes both ways; with the
@@ -600,6 +608,35 @@ check "site2: the 16 MiB went to natc1 through its splits" \
 check "natc1: and the 16 MiB back to the device" \
   test "$(relay_count96 natc1 ":5297 \\(VLAN 20\\) for $s2 ended: 0 bytes to the server, 16.0 MiB to the device")" -gt 0
 
+begin "Lane relay: a send limit for the tunnel (shape), beside the relay"
+
+# limit96 <jq expression>: on what site2's status says of its limit to natc1
+limit96() { relay_peer96 site2 natc1 ".shaper | $1"; }
+check "site2: no limit set, no code of one on its WireGuard device" \
+  x site2 "! wl-hooks wlgx egress | grep -q limit="
+check "site2: shape natc1 20mbit" x site2 "wanderlan settings shape natc1 20mbit --confirm"
+wait_eq 30 "site2: its status shows the send limit of 20 Mbit/s" "true 20000000" \
+  limit96 '"\(.limit) \(.rate_bps)"'
+check "site2: only in the tunnel to natc1" \
+  test "$(relay_peer96 site2 site1 '.shaper')" = null
+check "site2: the relay to natc1 stays ready, with four lanes" \
+  test "$(relay_st96 site2 natc1 .ready) $(relay_peer96 site2 natc1 '.wireguard.lanes.agreed')" = "true 4"
+check "site2: every lane's device has it" \
+  x site2 "for d in wlgx wlgx1 wlgx2 wlgx3; do wl-hooks \$d egress | grep -q limit= || exit 1; done"
+before_a=$(relay_st96 site2 natc1 '.splits')
+up=$(relay_iperf96 5310 "")
+info "iperf3 through the relay at a limit of 20 Mbit/s: ${up:-?} Mbit/s; site2: $(limit96 '"\(.drops) dropped, the relay waited \(.wait_relay_us) µs at most"')"
+# (18 over a longer time; the first seconds carry less.)
+check "VLAN 20: TCP through the relay keeps to it (5 to 20 Mbit/s of data)" \
+  test "${up:-0}" -ge 5 -a "${up:-0}" -le 20
+check "site2: the relay split it" test "$(relay_st96 site2 natc1 '.splits')" -gt "$before_a"
+check "site2: nothing of it was dropped" test "$(limit96 '.drops // 0')" = 0
+check "site2: shape natc1 default" x site2 "wanderlan settings shape natc1 default --confirm"
+wait_eq 30 "site2: no limit any more" null limit96 .
+check "site2: and no code of it" x site2 "! wl-hooks wlgx egress | grep -q limit="
+up=$(relay_iperf96 5311 "")
+check "VLAN 20: TCP goes as fast as before (${up:-?} Mbit/s)" test "${up:-0}" -gt 25
+
 begin "Lane relay: the devices' IPv6, split as IPv4"
 
 # Unique local addresses of the clients on VLAN 20, and a link-local one
@@ -720,7 +757,10 @@ check "natc1 and site2 split neither (through VXLAN)" \
 wait_for 60 "VLAN 20: IPv4 is still split by natc1" relay_once96
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
-wait_eq 90 "natc1: site2 takes the splits of IPv6 again" true relay_st96 natc1 site2 '.ipv6'
+# (Ready too: it says that it takes them up to 2 s before it has a leg for
+# them, and a connection that begins in between is not split.)
+wait_eq 90 "natc1: site2 takes the splits of IPv6 again, and is ready" true \
+  relay_st96 natc1 site2 '.ready and .ipv6'
 
 begin "Lane relay: a restart of either box while a transfer of IPv6 runs"
 
@@ -741,7 +781,8 @@ relay_v6restart96() {
   xq c-natc1 "pkill -x iperf3 || true"
   xq c-site2 "pkill -x iperf3 || true"
   wait_for 30 "$box: the daemon runs again" x "$box" "wanderlan status --json"
-  wait_eq 90 "after $box's restart: natc1 takes site2 for IPv6 again" true relay_st96 natc1 site2 '.ipv6'
+  wait_eq 90 "after $box's restart: natc1 takes site2 for IPv6 again, and is ready" true \
+    relay_st96 natc1 site2 '.ready and .ipv6'
   wait_for 60 "after $box's restart: natc1 splits a connection of IPv6 again" \
     relay_v6once96 c-natc1 $d6s c-site2 5383 natc1 "$s2"
 }
@@ -1154,6 +1195,82 @@ check "natc1: the split went through the relay" \
 x natc1 "rm -f /tmp/ld96.hold; sleep 0.3; ip link set wlgx2 up"
 wait_for 120 "natc1: lane 2 is back, its table leads over wlgx2 again" \
   x natc1 "ip route show table 1464270850 | grep -q '^$s2 dev wlgx2 '"
+
+begin "Lane relay: an outage of the path, its subflows go on at once"
+
+# outage96: a transfer of 14 s from natc1's client to site2's, and after
+# 3 s nothing passes the NAT for 4 s, either way: whether the transfer
+# ended well.
+outage96() {
+  local client
+  x c-site2 "(timeout 60 iperf3 -s -1 -p 5181 >/dev/null 2>&1 &); sleep 1"
+  x c-natc1 "timeout 60 iperf3 -c 10.20.0.2 -p 5181 -t 14 -b 50M >/dev/null 2>&1" &
+  client=$!
+  sleep 3
+  x nat "nft add table ip away96 && nft add chain ip away96 f96 '{ type filter hook forward priority -10; }' &&
+    nft add rule ip away96 f96 counter drop; sleep 4; nft delete table ip away96"
+  wait "$client"
+}
+before=$(relay_st96 natc1 site2 '.outages // 0')
+check "VLAN 20: a transfer from natc1's client survives 4 s without the path" outage96
+wait_for 5 "natc1: its log says that the waiting subflows went on at once" \
+  x natc1 "grep -qE 'Lane relay: the path to $s2 is back after [3-6][.][0-9] s: [0-9]+ waiting subflows? went on at once' /var/log/wanderland.log"
+outages=$(relay_st96 natc1 site2 '.outages // 0')
+info "natc1: $(relay_st96 natc1 site2 '"outages \(.outages // 0), the last \(.outage_ms // 0) ms"')"
+check "natc1: its status counts it" test "${outages:-0}" -gt "${before:-0}"
+check "natc1: wanderlan status says it in the line of the relay" \
+  x natc1 "wanderlan status | grep -q 'lane relay: .*; went on at once after [0-9]* outages* of the path (the last'"
+check "natc1: its log does not say that a firewall drops them" \
+  test "$(relay_count96 natc1 'this box drops the ICMP messages')" = 0
+x natc1 "nft add table ip deaf96 && nft add chain ip deaf96 i96 '{ type filter hook input priority -10; }' &&
+  nft add rule ip deaf96 i96 iifname lo ip protocol icmp counter drop"
+check "VLAN 20: so it does where natc1's firewall drops the ICMP it sends itself" outage96
+info "natc1: its firewall dropped $(x natc1 "nft list chain ip deaf96 i96 | grep -o 'packets [0-9]*'")"
+x natc1 "nft delete table ip deaf96"
+check "natc1: its log says that its firewall drops them, once" \
+  test "$(relay_count96 natc1 'this box drops the ICMP messages')" = 1
+check "natc1: its status does not count that outage" \
+  test "$(relay_st96 natc1 site2 '.outages // 0')" = "$outages"
+
+begin "Lane relay: both boxes restarted together are ready again soon"
+
+# The pools as they are by default, four legs: the box that listens first
+# dials all it lacks while the other takes none yet. (Each of the four
+# failures doubled the wait once: the next try came 40 s later, and until
+# then it answered the other's hellos with busy.)
+# since96 <box> <text>: when its log last said so (ms since the epoch)
+since96() {
+  local t
+  t=$(x "$1" "grep -a '$2' /var/log/wanderland.log | tail -n 1 | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z' | head -n 1")
+  date -d "${t:-1970-01-01T00:00:00Z}" +%s%3N
+}
+pools96=${relay_env/WANDERLAN_LANE_RELAY_POOL=1 /}
+restarted=$(x natc1 "date +%s%3N")
+xp natc1 "$pools96 wl-daemon restart" &
+other=$!
+xp site2 "$pools96 wl-daemon restart"
+wait "$other"
+for s in natc1 site2; do
+  wait_for 30 "$s: the daemon runs again" x "$s" "wanderlan status --json"
+done
+wait_eq 90 "natc1: site2 is ready for the relay again" true relay_st96 natc1 site2 '.ready'
+wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
+listens=0 ready=0
+for s in natc1 site2; do
+  t=$(since96 "$s" 'Lane relay: legs are taken at')
+  [ "$t" -gt "$listens" ] && listens=$t
+  t=$(since96 "$s" 'Lane relay: .* is ready (')
+  [ "$t" -gt "$ready" ] && ready=$t
+done
+info "legs taken on both $((listens - restarted)) ms after the restart, both ready $((ready - listens)) ms after that"
+check "both were ready within 25 s once both took legs" \
+  test "$listens" -gt "$restarted" -a "$ready" -gt "$listens" -a $((ready - listens)) -le 25000
+# (Their pools of one leg again, for what follows; natc1's with the next
+# restart.)
+xp site2 "$relay_env wl-daemon restart"
+wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
+wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
+wait_eq 90 "natc1: site2 is ready for the relay again" true relay_st96 natc1 site2 '.ready'
 
 begin "Lane relay: a restart leaves nothing twice"
 

@@ -75,9 +75,16 @@
 //!   the lanes (which redirects a packet to the lane device, whose program
 //!   compresses it there);
 //! * cutting the packets too large for the path and bundling their rests,
-//!   outgoing on a WireGuard device ([`super::bundle`]): last, so that it
+//!   outgoing on a WireGuard device ([`super::bundle`]): after it, so that it
 //!   sees the packet as it leaves; its other side comes first of all on the
-//!   way in, before the decoder.
+//!   way in, before the decoder;
+//! * the send limit of the tunnels, outgoing on a WireGuard device
+//!   ([`super::limit`]): last, where every packet passes once, with the size
+//!   it leaves with. The legs' packets without their option go there at
+//!   once. The copies the bundling sends leave through the device and so
+//!   through the whole program again: each meets the limit as the packet it
+//!   is on the line, and this run goes on with the other half of the frame.
+//!   Only whether a frame may go at all is asked before it is cut.
 //!
 //! The programs of an uplink and of the ports of a breakout refer to the
 //! maps of the learned endpoints and of the IPv6 routers, those of a tunnel
@@ -136,7 +143,7 @@ use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
     breakout_hook, bundle, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, headers, lanes,
-    learn, mss, nat, neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
+    learn, limit, mss, nat, neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -156,6 +163,8 @@ pub(super) fn program(spec: &HookSpec) -> Vec<Insn> {
 pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let mut a = Asm::default();
     let drop = a.label();
+    let limited = spec.limit.as_ref().filter(|_| uses_limit(spec));
+    let leg = a.label();
     a.mov(R6, R1);
     // The pieces of a bundle are put together first: compressed frames
     // (also where a lane hands on to the network's device: its sequence
@@ -179,7 +188,9 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
                 headers::emit_in(&mut a, spec.access, h, counts(spec), next, drop)
             }
             Direction::Egress => {
-                headers::emit_out(&mut a, spec.access, h, counts(spec), next, drop)
+                // (With a send limit a packet without its option goes there.)
+                let limit = limited.map(|_| leg);
+                headers::emit_out(&mut a, spec.access, h, counts(spec), limit, next, drop)
             }
         }
         a.bind(next);
@@ -336,14 +347,30 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         compress::emit_encode(&mut a, spec.access, c, counts(spec), next, drop);
         a.bind(next);
     }
-    // What is still too large for the path then is cut.
+    // What is still too large for the path then is cut: where the send
+    // limit lets it go (a part dropped later would cost two frames).
     if let Some(b) = spec
         .bundle
         .as_ref()
         .filter(|_| spec.direction == Direction::Egress)
     {
+        if let Some(l) = limited {
+            let next = a.label();
+            limit::admit(&mut a, spec.access, l, b, next, drop);
+            a.bind(next);
+        }
         let next = a.label();
         bundle::emit_out(&mut a, spec.access, b, counts(spec), next, drop);
+        a.bind(next);
+    }
+    if let Some(l) = limited {
+        a.bind(leg);
+        let next = a.label();
+        let beside = limit::Beside {
+            short: spec.headers.as_ref().map_or(&[], |h| &h.peers),
+            cuts: spec.bundle.as_ref().is_some_and(|b| !b.peers.is_empty()),
+        };
+        limit::emit(&mut a, spec.access, l, beside, next, drop);
         a.bind(next);
     }
     // An ACK the hold of the ACKs holds leaves through its device; else
@@ -427,6 +454,12 @@ pub fn uses_table(spec: &HookSpec) -> bool {
 pub fn uses_bundle(spec: &HookSpec) -> bool {
     spec.bundle.as_ref().is_some_and(|b| !b.peers.is_empty())
         || (spec.frag.is_some() && frag::remembers(spec.whole, spec.cut_later, spec.detour))
+}
+
+/// True if the program for `spec` uses the maps of the send limit of the
+/// tunnels ([`super::limit`]): it has peers with one.
+pub fn uses_limit(spec: &HookSpec) -> bool {
+    spec.direction == Direction::Egress && spec.limit.as_ref().is_some_and(|l| !l.peers.is_empty())
 }
 
 /// True if the program for `spec` uses the maps of the lane relay
@@ -521,6 +554,8 @@ pub struct Maps<'a> {
     pub headers: Option<headers::HeaderFds<'a>>,
     /// The maps of the bundling ([`super::bundle`]).
     pub bundle: Option<bundle::BundleFds<'a>>,
+    /// The maps of the send limit of the tunnels ([`super::limit`]).
+    pub limit: Option<limit::LimitFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -680,6 +715,18 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_BU_FLOW, m.flow.as_raw_fd()));
         fds.push((MAP_BU_EASE, m.ease.as_raw_fd()));
         fds.push((MAP_BU_CUT, m.cut.as_raw_fd()));
+    }
+    if uses_limit(spec) {
+        let Some(m) = maps.limit else {
+            return Err(LoadError::other(
+                "load the BPF program: it limits what a tunnel sends, but has no maps for that"
+                    .into(),
+            ));
+        };
+        fds.push((MAP_LIM_CTL, m.ctl.as_raw_fd()));
+        fds.push((MAP_LIM_CLOCK, m.clock.as_raw_fd()));
+        fds.push((MAP_LIM_FLOW, m.flow.as_raw_fd()));
+        fds.push((MAP_LIM_CNT, m.count.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -1305,6 +1352,37 @@ mod tests {
                 c
             })
         };
+        // With the send limit: alone (one peer, many), after the compression
+        // and the steering.
+        let limit = |n: u8| {
+            Some(limit::Limit {
+                l3: true,
+                peers: (0..n)
+                    .map(|i| limit::LimitPeer {
+                        inner: std::net::Ipv4Addr::new(247, 128, 1, 200 + i),
+                        slot: i,
+                        over: if i % 2 == 0 {
+                            limit::OVER_V4
+                        } else {
+                            limit::OVER_V6
+                        },
+                    })
+                    .collect(),
+            })
+        };
+        for n in [1, 40] {
+            out.push(HookSpec {
+                limit: limit(n),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        out.push(HookSpec {
+            steer: Some(crate::sys::lanes::tests::steer(true)),
+            compress: tab(3, 3),
+            limit: limit(3),
+            count: true,
+            ..HookSpec::new(Direction::Egress)
+        });
         for (n, of) in [(1, 1), (40, 30)] {
             out.push(HookSpec {
                 compress: tab(n, of),
@@ -1691,6 +1769,19 @@ mod tests {
                 ..HookSpec::new(Direction::Ingress)
             });
         }
+        // With the send limit too, every part to the same peers: what a box
+        // with one has on a network's device and on a lane device; and each
+        // of the two without the other.
+        for n in [1, 3] {
+            let lane = together(n, true, true, true);
+            out.push(HookSpec {
+                steer: Some(crate::sys::lanes::tests::steer(n > 1)),
+                ..lane.clone()
+            });
+            out.push(lane);
+            out.push(together(n, false, true, true));
+            out.push(together(n, true, false, true));
+        }
         for direction in [Direction::Egress, Direction::Ingress] {
             out.push(HookSpec {
                 bundle: bundle(2, direction == Direction::Egress)
@@ -1720,6 +1811,53 @@ mod tests {
             .collect();
         out.extend(counting);
         out
+    }
+
+    /// The way out of a lane device with `n` peers that take all of it: the
+    /// compression with its table, the legs' packets without the MPTCP
+    /// option, the bundling, a send limit each; each of the first 22 over a
+    /// path of another size.
+    fn together(n: u8, headers: bool, cut: bool, limited: bool) -> HookSpec {
+        let inner = |i: u8| std::net::Ipv4Addr::new(247, 128, 1, 100 + i);
+        HookSpec {
+            headers: headers.then(|| crate::sys::hook::Headers {
+                l3: true,
+                own: std::net::Ipv4Addr::new(247, 128, 0, 1),
+                peers: (0..n).map(|i| (inner(i), i)).collect(),
+            }),
+            compress: Some(crate::sys::hook::Compress {
+                l3: true,
+                port: 51824,
+                peers: (0..n).map(|i| (inner(i), 51824 + u16::from(i))).collect(),
+                table: (0..n).map(|i| (inner(i), i)).collect(),
+            }),
+            bundle: cut.then(|| crate::sys::hook::Bundle {
+                l3: true,
+                peers: (0..n)
+                    .map(|i| crate::sys::hook::BundlePeer {
+                        inner: inner(i),
+                        port: 51823,
+                        room: 1440 - 16 * u16::from(i % 22),
+                    })
+                    .collect(),
+                hold: Some(crate::sys::hook::BundleHold {
+                    to: 92,
+                    ns: bundle::HOLD_NS,
+                }),
+            }),
+            limit: limited.then(|| limit::Limit {
+                l3: true,
+                peers: (0..n)
+                    .map(|i| limit::LimitPeer {
+                        inner: inner(i),
+                        slot: i,
+                        over: [limit::OVER_V4, limit::OVER_V6][usize::from(i % 2)],
+                    })
+                    .collect(),
+            }),
+            count: true,
+            ..HookSpec::new(Direction::Egress)
+        }
     }
 
     /// Every program of [`specs`] with its name, the counter of a speed
@@ -1788,8 +1926,8 @@ mod tests {
 
     /// FNV-1a over the names and the code of every program of
     /// [`programs`] whose spec has no lane relay, no breakout check, no
-    /// compression, no bundling and no detour, with their number and that of
-    /// their instructions.
+    /// compression, no bundling, no detour and no send limit, with their
+    /// number and that of their instructions.
     fn relay_off_digest() -> (u32, usize, usize) {
         let mut h: u32 = 0x811c_9dc5;
         let mut eat = |b: u8| {
@@ -1810,6 +1948,7 @@ mod tests {
                         || t == "unbundle"
                         || t == "detour"
                         || t.starts_with("hdr=")
+                        || t.starts_with("limit=")
                 })
             })
             .collect();
@@ -2219,16 +2358,20 @@ mod tests {
         // The registers, then the slots of the stack that hold such a value:
         // the shared sums of the pacer ([`super::pace::S_FLY`],
         // [`super::pace::S_LFLY`]), the counters of the bundles and the
-        // older piece of a set ([`bundle::S_TALLY`], [`bundle::S_OWN`]).
-        const SLOTS: [i16; 4] = [
+        // older piece of a set ([`bundle::S_TALLY`], [`bundle::S_OWN`]), the
+        // counters of the send limit and its cell ([`limit::SPILLS`]).
+        const SLOTS: [i16; 6] = [
             super::pace::S_FLY,
             super::pace::S_LFLY,
             bundle::S_TALLY,
             bundle::S_OWN,
+            limit::SPILLS[0],
+            limit::SPILLS[1],
         ];
+        const REGS: usize = 11 + SLOTS.len();
         let slot = |off: i16| SLOTS.iter().position(|s| *s == off).map(|k| 11 + k);
-        let mut states: Vec<Option<[Ptr; 15]>> = vec![None; insns.len() + 1];
-        states[0] = Some([Ptr::Other; 15]);
+        let mut states: Vec<Option<[Ptr; REGS]>> = vec![None; insns.len() + 1];
+        states[0] = Some([Ptr::Other; REGS]);
         let mut out = Vec::new();
         for at in 0..insns.len() {
             let Some(mut regs) = states[at].take() else {
@@ -2239,7 +2382,7 @@ mod tests {
             let (class, op) = (i.code & 0x07, i.code & 0xf0);
             let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
             // Where to go on, with the registers there.
-            let next: Vec<(usize, [Ptr; 15])> = match class {
+            let next: Vec<(usize, [Ptr; REGS])> = match class {
                 // The priority of the frame, into the skb (r6, from a
                 // register: the classes in the shaper); its departure time
                 // (the pacer of the tunnels); its mark and the words over
@@ -2271,6 +2414,11 @@ mod tests {
                         } else {
                             Ptr::Other
                         };
+                    }
+                    // (An atomic operation that gives the value before it:
+                    // in its register, the exchange in r0.)
+                    if i.code & 0xe0 == ATOMIC && i.imm & 1 != 0 {
+                        regs[if i.imm == 1 { src } else { 0 }] = Ptr::Other;
                     }
                     vec![(at + 1, regs)]
                 }
@@ -3151,6 +3299,9 @@ mod tests {
                             (headers::KEY_LEN as i64, headers::VALUE_LEN as i64)
                         }
                         Some(Reg::Map(MAP_HDR_MSS)) => (4, 0),
+                        Some(Reg::Map(
+                            MAP_LIM_CTL | MAP_LIM_CLOCK | MAP_LIM_FLOW | MAP_LIM_CNT,
+                        )) => (4, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
@@ -3346,6 +3497,7 @@ mod tests {
             table: [crate::sys::ctable::TableMaps; 2],
             headers: [headers::HeaderMaps; 2],
             bundle: [bundle::BundleMaps; 2],
+            limit: [limit::LimitMaps; 2],
         }
 
         impl DaemonMaps {
@@ -3393,6 +3545,7 @@ mod tests {
                     table: [(), ()].map(|()| crate::sys::ctable::TableMaps::create().unwrap()),
                     headers: [(), ()].map(|()| headers::HeaderMaps::create().unwrap()),
                     bundle: [(), ()].map(|()| bundle::BundleMaps::create().unwrap()),
+                    limit: [(), ()].map(|()| limit::LimitMaps::create().unwrap()),
                 }
             }
 
@@ -3423,6 +3576,7 @@ mod tests {
                     table: uses_table(spec).then(|| self.table[k].fds()),
                     headers: uses_headers(spec).then(|| self.headers[k].fds()),
                     bundle: uses_bundle(spec).then(|| self.bundle[k].fds()),
+                    limit: uses_limit(spec).then(|| self.limit[k].fds()),
                 }
             }
         }
@@ -3450,6 +3604,7 @@ mod tests {
                     table: Some(maps.table[0].fds()),
                     headers: Some(maps.headers[0].fds()),
                     bundle: Some(maps.bundle[0].fds()),
+                    limit: Some(maps.limit[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -3471,6 +3626,7 @@ mod tests {
                         headers: None,
                         ..all
                     }),
+                    needs.limit.map(|_| Maps { limit: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -4244,6 +4400,7 @@ mod tests {
                 table: None,
                 headers: None,
                 bundle: None,
+                limit: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -4278,6 +4435,7 @@ mod tests {
                 table: None,
                 headers: None,
                 bundle: None,
+                limit: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

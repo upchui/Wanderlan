@@ -74,6 +74,8 @@ pub(super) const ATOMIC: u8 = 0xc0;
 const FETCH: i32 = 0x01;
 /// `BPF_XCHG` (with `BPF_FETCH`), the immediate of [`Asm::atomic_xchg`].
 pub(super) const XCHG: i32 = 0xe0 | 0x01;
+/// The atomic compare and exchange (it always gives the value before).
+const CMPXCHG: i32 = 0xf0 | FETCH;
 pub(super) const K: u8 = 0x00;
 pub(super) const X: u8 = 0x08;
 pub(super) const ADD: u8 = 0x00;
@@ -213,6 +215,14 @@ pub(super) const MAP_BU_CUT: i32 = 43;
 /// ([`super::headers::MSS_MAP`]).
 pub(super) const MAP_HDR: i32 = 41;
 pub(super) const MAP_HDR_MSS: i32 = 42;
+/// The maps of the send limit of the encrypted tunnels ([`super::limit`]):
+/// what the daemon says ([`super::limit::CTL_MAP`]), the clocks
+/// ([`super::limit::CLOCK_MAP`]), the flows ([`super::limit::FLOW_MAP`]),
+/// the counters ([`super::limit::COUNT_MAP`]).
+pub(super) const MAP_LIM_CTL: i32 = 50;
+pub(super) const MAP_LIM_CLOCK: i32 = 51;
+pub(super) const MAP_LIM_FLOW: i32 = 52;
+pub(super) const MAP_LIM_CNT: i32 = 53;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -376,6 +386,12 @@ impl Asm {
             "an atomic exchange is of 32 or 64 bits"
         );
         self.push(STX | ATOMIC | size as u8, dst, src, off, XCHG);
+    }
+
+    /// `r0 = cmpxchg((u64 *)(dst + off), r0, src)`: `src` goes there where
+    /// it holds what r0 does; r0 gets what it held (`BPF_CMPXCHG`).
+    pub(super) fn cmpxchg(&mut self, dst: u8, off: i16, src: u8) {
+        self.push(STX | ATOMIC | Size::DW as u8, dst, src, off, CMPXCHG);
     }
 
     pub(super) fn jmpi(&mut self, op: u8, dst: u8, imm: i32, to: Label) {
@@ -847,6 +863,8 @@ pub(super) const SET_HASH_INVALID: i32 = 41;
 /// frame as its MAC header (an IP packet of a WireGuard device on its way
 /// to a device of Ethernet, the ifb of the resequencing).
 pub(super) const SKB_CHANGE_HEAD: i32 = 43;
+/// `bpf_tcp_sock(sk)`: the TCP state of a socket ([`super::resume`]).
+pub(super) const TCP_SOCK: i32 = 96;
 pub(super) const SET_HASH: i32 = 48;
 pub(super) const SKB_ADJUST_ROOM: i32 = 50;
 /// `bpf_skb_set_tstamp(skb, time, clock)`: the departure time of the frame
@@ -1749,8 +1767,7 @@ pub(super) fn test_run_from(
     test_run_repeat(prog, frame, came_in_on, 1).map(|run| (run.ret, run.out))
 }
 
-/// What [`test_run_repeat`] saw.
-#[cfg(test)]
+/// What a run of a program ([`test_run_ctx`]) gave.
 #[derive(Debug)]
 pub(super) struct TestRun {
     /// What the last run returned.
@@ -1759,7 +1776,16 @@ pub(super) struct TestRun {
     pub out: Vec<u8>,
     /// The mean time of a run in ns, as the kernel measured it
     /// (`duration`: the runs and its loop around them, not the call).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ns: u32,
+}
+
+/// Runs the program `prog` once on `frame` in the network namespace of this
+/// thread, at no device and for no packet: what it returned, and the frame
+/// as it left. For a program that answers a question of the daemon
+/// ([`super::resume`]).
+pub(super) fn run_once(prog: &OwnedFd, frame: &[u8]) -> Result<(u32, Vec<u8>), String> {
+    test_run_ctx(prog, frame, None, None, 1).map(|run| (run.ret, run.out))
 }
 
 /// [`test_run_from`] `repeat` times in one call. The kernel runs the
@@ -1809,7 +1835,6 @@ pub(super) fn test_run_skb(
 
 /// `BPF_PROG_TEST_RUN` of `prog` on `frame`, `repeat` times, with the
 /// context `ctx_in` and its state after into `ctx_out`.
-#[cfg(test)]
 #[allow(unsafe_code)]
 fn test_run_ctx(
     prog: &OwnedFd,

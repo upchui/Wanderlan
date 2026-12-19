@@ -1258,6 +1258,7 @@ impl Validator {
                     .keys()
                     .map(|id| (id, "relay_queue", "relay queue")),
             )
+            .chain(local.shapes.keys().map(|id| (id, "shape", "shape")))
             .chain(local.lanes.keys().map(|id| (id, "lanes", "lanes setting")));
         for (id, key, what) in per_tunnel {
             let is_peer = me.is_some_and(|me| {
@@ -1320,7 +1321,7 @@ impl Validator {
             };
             unused.push((format!("tunnels.{id}.address"), msg));
         }
-        if !local.priority.is_empty() && local.shape == super::Shape::Off {
+        if !local.priority.is_empty() && !local.shapes_any() {
             unused.push((
                 "priority".to_string(),
                 "the classes of VLANs act in the shaper of the tunnels only, and shape is off; they have no effect (`wanderlan settings shape`)".to_string(),

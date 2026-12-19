@@ -387,7 +387,7 @@ tunnel](how-it-works.md#pacing-and-windows-in-the-tunnel).
   min`**: a tunnel in a LAN; nothing to do: the next loss over the
   budget or the next queue makes it act. The law of any other tunnel
   does not step aside.
-* **`off: shape is set: the shaper paces it`**, **`off: a speed test
+* **`off: shape is set: the shaper paces it`** (a plain tunnel), **`off: a speed test
   runs`**: the law only measures meanwhile.
 * **`off: no TCP through it yet`**: its law starts with the first
   connection.
@@ -403,6 +403,19 @@ slower with the steering than without, compare `wanderlan speedtest` both
 ways and say so in a report, with `wanderlan support` (the log has the
 phases, edges and probes of the law at the debug level).
 
+### The tunnel is dead for seconds under full load
+
+While a transfer runs at the full rate of the line, everything to the other
+site stops for about three seconds and comes back by itself; before it, a
+ping to the provider's router loses some packets. The line drops what is too
+much instead of queueing it, and at some point it lets nothing through.
+Sending a little less avoids that, see
+[The send limit](performance.md#the-send-limit): `wanderlan settings shape
+<site> auto` on the box that sends, or a rate a little below what the line
+carries. `wanderlan status` shows at the tunnel what holds (`shaper: send
+limit …`), the log what `auto` found (`journalctl -u wanderland | grep "send
+limit"`).
+
 ### Fewer WireGuard lanes than set
 
 `wanderlan status` (a line `lanes:` at the tunnel), the row `Lanes` in the peer
@@ -416,8 +429,8 @@ lanes](how-it-works.md#wireguard-lanes)):
   …`), **`the peer runs no lane relay on the tunnel`**: set at neither
   end, a tunnel has four lanes only where both boxes run the [lane
   relay](how-it-works.md#the-lane-relay) on it; see [The lane
-  relay](#the-lane-relay) below. A box that shapes its tunnels (`shape`)
-  offers none, and only the first network by name of a box with
+  relay](#the-lane-relay) below. A box with `shape` and classes for VLANs
+  (`[priority]`) offers none, and only the first network by name of a box with
   encrypted tunnels has it. `wanderlan settings lanes <site> <n>` sets a
   number at either end anyway (without the relay, a flow still stays on
   its lane).
@@ -483,9 +496,9 @@ devices' TCP connections through it:
   of a box relays, the first by name of those with encrypted tunnels.
 * **`off (the tunnel has one lane)`**: nothing is split on a tunnel with
   one lane; the line `lanes:` says why it has one.
-* **`off (this box shapes its tunnels …)`**, **`off (the peer runs no
+* **`off (this box shapes the tunnel with classes for VLANs …)`**, **`off (the peer runs no
   lane relay on the tunnel)`**: the tunnel has lanes because `lanes` is
-  set, but nothing is split on it: `shape` is set here, or the other box
+  set, but nothing is split on it: `shape` and `[priority]` are set here, or the other box
   does not run the relay on the tunnel (its own status says why).
 * **`on, not ready (…)`**: the relay runs at both ends but splits
   nothing now: `no leg to the peer: …` (the peer does not answer its
@@ -495,6 +508,9 @@ devices' TCP connections through it:
   through: its firewall drops TCP 51825 to 51827 on `wlg*`, or the lane
   is down), `the peer refused the last splits: none for a while` (three
   in a row: 30 s unsplit), `the tunnel's programs are not in place yet`.
+  After a restart of one or both boxes this lasts some seconds (up to
+  1.3.30 often 50 to 60 s); a connection opened meanwhile stays unsplit
+  for as long as it lives.
 * **`…; IPv4 only (…)`** at the end of `on`: the devices' connections of
   IPv6 pass unsplit through VXLAN, with why: `the peer does not take
   IPv6: 1.3.28 or older, or off there` (update it, or
@@ -524,6 +540,24 @@ devices' TCP connections through it:
   again. Many of them, or transfers that stall, are worth a report: set
   `WANDERLAN_LANE_RELAY_HEADERS=0` on one box (`systemctl edit
   wanderland`, `Environment=…`) and compare.
+
+A transfer that stands for some seconds each time the internet connection
+of a box was gone for a moment: from 1.4.0 the box that sends goes on as
+soon as the peer answers again (see *An outage of the path* in [The lane
+relay](how-it-works.md#the-lane-relay)). Its log says `Lane relay: the path
+to … is back after 3.2 s: 4 waiting subflows went on at once`, and its line
+`lane relay:` ends with `went on at once after 1 outage of the path (the
+last 3.2 s)`. If neither is there after an outage longer than half a second
+in the middle of a transfer, look in the log for the reason:
+
+* `Lane relay: after an outage its subflows wait for their timers, up to
+  some seconds: this box drops the ICMP messages …`: a firewall on the box
+  drops ICMP that the box sends to itself. Let ICMP on `lo` through.
+* `Lane relay: after an outage its subflows wait for their timers: …`: the
+  kernel refused the BPF program or the raw socket, with why.
+* Nothing at all: the transfer did not go through the lane relay (its line
+  says whether it splits), `WANDERLAN_LANE_RELAY_RESUME=0` is set, or the
+  box that sends runs an older version: the other box cannot do it for it.
 
 A connection that breaks off while its device takes nothing (a paused
 download) may have been reset because the box's TCP memory ran short: then

@@ -262,6 +262,7 @@ impl Tunnel {
                     .map(|bps| format!("{SHAPE_AUTO_PERCENT} % of {} measured", format_rate(bps))),
                 drops: Some(root.counts.drops),
                 ecn_marks: root.counts.ecn_marks,
+                ..ShaperStatus::default()
             },
             (None, _) if self.lifted => note("lifted while the tunnel is measured".into()),
             (None, _) if state.unavailable.is_some() => note(format!(

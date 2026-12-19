@@ -2795,16 +2795,17 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
                 // The kernel refused the program of a tunnel with the
                 // measuring of the pacer (or there are no maps for it), or
                 // one with the learning of the devices, or that of a
-                // WireGuard device with the bundling or the packets of the
-                // legs without their option: the next round puts it in
-                // place without that (`datapath::hooks`), all else of it
-                // stays.
+                // WireGuard device with the bundling, the packets of the
+                // legs without their option or the send limit: the next
+                // round puts it in place without that (`datapath::hooks`),
+                // all else of it stays.
                 Err(e)
                     if matches!(failing, Change::SetHook { spec, .. }
                         if spec.pacer
                             || spec.neigh.is_some()
                             || spec.bundle.is_some()
-                            || spec.headers.is_some())
+                            || spec.headers.is_some()
+                            || spec.limit.is_some())
                         && net.hooks_refused() != actual.hooks_refused =>
                 {
                     tracing::warn!("{e}");

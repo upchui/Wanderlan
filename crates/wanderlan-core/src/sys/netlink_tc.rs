@@ -179,6 +179,9 @@ struct Uses {
     headers: bool,
     /// Those of the bundling ([`super::bundle::kernel_maps`]).
     bundle: bool,
+    /// Those of the send limit of the tunnels
+    /// ([`super::limit::limit_maps`]).
+    limit: bool,
 }
 
 impl Uses {
@@ -197,6 +200,7 @@ impl Uses {
             table: hookgen::uses_table(spec),
             headers: hookgen::uses_headers(spec),
             bundle: hookgen::uses_bundle(spec),
+            limit: hookgen::uses_limit(spec),
         }
     }
 
@@ -214,6 +218,7 @@ impl Uses {
             || self.table
             || self.headers
             || self.bundle
+            || self.limit
     }
 }
 
@@ -425,6 +430,11 @@ impl Programs {
         } else {
             None
         };
+        let limit_maps = if uses.limit {
+            Some(super::limit::limit_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -450,6 +460,7 @@ impl Programs {
                 table: table_maps.as_ref().map(|m| m.fds()),
                 headers: header_maps.as_ref().map(|m| m.fds()),
                 bundle: bundle_maps.as_ref().map(|m| m.fds()),
+                limit: limit_maps.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -1800,6 +1811,7 @@ mod tests {
             table: true,
             headers: true,
             bundle: true,
+            limit: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")).map(drop),

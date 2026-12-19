@@ -664,10 +664,16 @@ fn offset(h: &Headers) -> i32 {
     if h.l3 { 0 } else { ETH }
 }
 
-/// Done with the packet: on to the filters after ours. A packet of a leg
-/// meets no other block of the program: all of them are for the tunnel
-/// packets, and the redirect of a lane device leaves the legs' alone.
-fn pass(a: &mut Asm) {
+/// Done with the packet: on to the send limit of its tunnel (`limit`,
+/// [`super::limit`]: it counts what leaves), else to the filters after ours.
+/// A packet of a leg meets no other block of the program: all of them are
+/// for the tunnel packets, and the redirect of a lane device leaves the
+/// legs' alone.
+fn pass(a: &mut Asm, limit: Option<Label>) {
+    if let Some(limit) = limit {
+        a.ja(limit);
+        return;
+    }
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
 }
@@ -942,13 +948,14 @@ fn put_mapping(a: &mut Asm, off: i32, done: Label) {
 /// The way out (r6 the skb): first in the program of a network's WireGuard
 /// device and of its lane devices. Packets of no leg go on to `next`; those
 /// of a leg leave from here, without the option, or stamped, or as they
-/// are; one half rewritten goes to `drop` (counted with `count`). No code
-/// without peers.
+/// are, on to `limit` where there is one; one half rewritten goes to `drop`
+/// (counted with `count`). No code without peers.
 pub(super) fn emit_out(
     a: &mut Asm,
     access: Access,
     h: &Headers,
     count: bool,
+    limit: Option<Label>,
     next: Label,
     drop: Label,
 ) {
@@ -1286,7 +1293,7 @@ pub(super) fn emit_out(
         a.jmpi(JNE, R2, COMPRESSED, done);
         bump(a, E_N_OUT_SELF);
         a.bind(done);
-        pass(a);
+        pass(a, limit);
     }
 
     // A pure ACK: nothing but the data ACK, and SACK before it.
@@ -1399,7 +1406,7 @@ pub(super) fn emit_out(
     }
     a.bind(sent);
     bump(a, E_N_OUT_ACK);
-    pass(a);
+    pass(a, limit);
 
     // A SYN: a new entry, or (again) the one it has.
     a.bind(syn);
@@ -1483,7 +1490,7 @@ pub(super) fn emit_out(
     a.stx(Size::H, R10, S_K, R7);
     store(a, off + 38, S_K, 2, as_is);
     a.bind(as_is);
-    pass(a);
+    pass(a, limit);
 
     a.bind(failed);
     if count {
@@ -1588,7 +1595,7 @@ pub(super) fn emit_in(
         a.bind(short);
         ack_in(a, off, own, up, bad);
         a.bind(up);
-        pass(a);
+        pass(a, None);
     }
     a.bind(bad);
     if count {

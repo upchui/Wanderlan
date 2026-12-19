@@ -22,6 +22,11 @@
 //! lets fq drain and withdraws its wish, and the next reconcile puts the
 //! cake in its place.
 //!
+//! The WireGuard device of a network with a send limit, and each of its
+//! lane devices, has wanderlan's fq as well ([`crate::sys::limit`]: the
+//! departure times its program writes), as long as a tunnel of the network
+//! has one.
+//!
 //! What the root qdisc of a tunnel is to be, and whose the one there is
 //! ([`crate::sys::shape::Owner`]), is decided in one place
 //! ([`root_change`]): one of wanderlan's (its cake, its fq) takes the place
@@ -33,7 +38,7 @@ use super::{Actual, Change, is_owned};
 use crate::desired::Desired;
 use crate::sys::shape::{FqOptions, Owner, RootQdisc, ShapeState, cake_rate, diffserv_mode};
 use crate::sys::tc::Direction;
-use crate::topology::is_tunnel_name;
+use crate::topology::{is_tunnel_name, is_wg_device};
 
 /// The root qdisc a tunnel is to have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +81,28 @@ pub(super) fn shape_changes(
     } else {
         BTreeSet::new()
     };
+    let limited: BTreeSet<&str> = desired
+        .wireguard
+        .iter()
+        .filter(|w| !w.limit.is_empty())
+        .flat_map(crate::desired::WgSpec::devices)
+        .collect();
     let mut out = Vec::new();
     for link in actual.links.values() {
-        if going.contains(&link.name) || !is_owned(link) || !is_tunnel_name(&link.name) {
+        if going.contains(&link.name) || !is_owned(link) {
+            continue;
+        }
+        if is_wg_device(&link.name) {
+            let want = if limited.contains(link.name.as_str()) {
+                Root::Fq(FqOptions::default())
+            } else {
+                Root::Default
+            };
+            let have = state.roots.get(&link.index);
+            out.extend(root_change(&link.name, want, have, state));
+            continue;
+        }
+        if !is_tunnel_name(&link.name) {
             continue;
         }
         let tunnel = desired.tunnels.iter().find(|t| t.name == link.name);

@@ -386,6 +386,11 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
         if spec.bundle.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.bundle = None;
         }
+        // (The send limit after the bundling and before the compression:
+        // without it the tunnel runs unlimited, and the status says so.)
+        if spec.limit.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.limit = None;
+        }
         if spec.cut_later && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.cut_later = false;
         }
@@ -471,7 +476,7 @@ fn headers_of(
         if peers.is_empty() {
             continue;
         }
-        for name in header_devices(wg, actual) {
+        for name in wg_devices(wg, actual) {
             for direction in [Direction::Ingress, Direction::Egress] {
                 out.entry((name.to_string(), direction))
                     .or_insert_with(|| HookSpec::new(direction))
@@ -493,16 +498,6 @@ fn header_peers(wg: &crate::desired::WgSpec, actual: &Actual) -> Vec<(std::net::
         .collect()
 }
 
-/// The devices of `wg` that are there: its own, those of its lanes.
-fn header_devices<'a>(
-    wg: &'a crate::desired::WgSpec,
-    actual: &'a Actual,
-) -> impl Iterator<Item = &'a str> {
-    std::iter::once(wg.name.as_str())
-        .chain(wg.lanes.iter().map(|l| l.name.as_str()))
-        .filter(|n| actual.links.contains_key(*n))
-}
-
 /// Why the kernel refused a program of `specs` (those of [`specs_of`]) for
 /// the packets of the legs on a device of `wg`.
 fn headers_refused_on<'a>(
@@ -510,7 +505,7 @@ fn headers_refused_on<'a>(
     actual: &'a Actual,
     specs: &BTreeMap<(String, Direction), HookSpec>,
 ) -> Option<&'a String> {
-    header_devices(wg, actual)
+    wg_devices(wg, actual)
         .flat_map(|name| [Direction::Ingress, Direction::Egress].map(|d| (name.to_string(), d)))
         .filter_map(|key| specs.get(&key))
         .filter(|s| s.headers.is_some())
@@ -530,7 +525,7 @@ fn headers_whole_or_none(
         if headers_refused_on(wg, actual, out).is_none() {
             continue;
         }
-        for name in header_devices(wg, actual) {
+        for name in wg_devices(wg, actual) {
             for direction in [Direction::Ingress, Direction::Egress] {
                 if let Some(spec) = out.get_mut(&(name.to_string(), direction)) {
                     spec.headers = None;
@@ -802,6 +797,7 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     compress_of(desired, actual, &mut out);
     headers_of(desired, actual, &mut out);
     bundle_of(desired, actual, &mut out);
+    limits_of(desired, actual, &mut out);
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
     // bridge gave it for its port, as the nftables rule of older versions
@@ -865,8 +861,33 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     for spec in out.values_mut() {
         spec.count = true;
     }
+    limit_refused(actual, &mut out);
     bundling_refused(actual, &mut out);
     out
+}
+
+/// A program of a WireGuard device the kernel refused with the send limit
+/// and with neither the bundling nor the packets of the legs without their
+/// option goes without the limit from the start: those two would go for a
+/// fault that is not theirs. A limit the user set goes last of the three,
+/// so any of them that is at fault goes alone.
+fn limit_refused(actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSpec>) {
+    if actual.hooks_refused.is_empty() {
+        return;
+    }
+    for spec in out
+        .values_mut()
+        .filter(|s| s.limit.is_some() && (s.bundle.is_some() || s.headers.is_some()))
+    {
+        let alone = HookSpec {
+            headers: None,
+            bundle: None,
+            ..spec.clone()
+        };
+        if actual.hooks_refused.contains_key(&alone.hash()) {
+            spec.limit = None;
+        }
+    }
 }
 
 /// A program of a WireGuard device the kernel refused with the bundling and
@@ -1030,10 +1051,7 @@ fn wg_devices<'a>(
     wg: &'a crate::desired::WgSpec,
     actual: &'a Actual,
 ) -> impl Iterator<Item = &'a str> {
-    std::iter::once(&wg.name)
-        .chain(wg.lanes.iter().map(|l| &l.name))
-        .filter(|name| actual.links.contains_key(*name))
-        .map(String::as_str)
+    wg.devices().filter(|name| actual.links.contains_key(*name))
 }
 
 /// Whether the program `specs` ([`hooks`]) asks for on `name` and
@@ -1136,6 +1154,76 @@ pub fn unbundles(desired: &Desired, actual: &Actual, wg: &crate::desired::WgSpec
             .is_some_and(|s| s.bundle.is_some())
             && in_place(&specs, actual, name, Direction::Ingress)
     })
+}
+
+/// The send limit of the tunnels ([`crate::sys::limit`]): on the way out of
+/// the network's device and of each of its lane devices, for the tunnels
+/// with one ([`crate::desired::WgSpec::limit`]).
+fn limits_of(
+    desired: &Desired,
+    actual: &Actual,
+    out: &mut BTreeMap<(String, Direction), HookSpec>,
+) {
+    for wg in desired.wireguard.iter().filter(|w| !w.limit.is_empty()) {
+        for name in wg_devices(wg, actual) {
+            out.entry((name.to_string(), Direction::Egress))
+                .or_insert_with(|| HookSpec::new(Direction::Egress))
+                .limit = Some(crate::sys::limit::Limit {
+                l3: true,
+                peers: wg.limit.clone(),
+            });
+        }
+    }
+}
+
+/// Why the send limits of the WireGuard device `wg` cannot hold, in the
+/// state `actual` the reconcile left; `None`: they can. They need the
+/// programs with them on the device and on each of its lanes, and
+/// wanderlan's fq there, which keeps a packet until its time (without it
+/// the packets would leave at once, and only drops hold a rate).
+pub fn limit_missing(
+    desired: &Desired,
+    actual: &Actual,
+    wg: &crate::desired::WgSpec,
+) -> Option<String> {
+    use crate::sys::shape::{Owner, RootQdisc};
+    if let Some(why) = &actual.bpf_unavailable {
+        return Some(format!("no BPF programs on this kernel: {why}"));
+    }
+    if let Some(why) = &actual.shape.fq_unavailable {
+        return Some(why.clone());
+    }
+    let specs = hooks(desired, actual);
+    for name in wg.devices() {
+        let Some(link) = actual.links.get(name) else {
+            return Some(format!("{name} is not there"));
+        };
+        let Some(spec) = specs
+            .get(&(name.to_string(), Direction::Egress))
+            .filter(|s| s.limit.is_some())
+        else {
+            return Some(format!("the kernel refused the program of {name} with it"));
+        };
+        let placed = actual.tc.get(&link.index).and_then(|tc| {
+            tc.tcx
+                .get(&Direction::Egress)
+                .or_else(|| tc.hooks.get(&Direction::Egress))
+                .and_then(|h| h.hash)
+        });
+        if placed != Some(spec.hash()) {
+            return Some(format!("the program of {name} is not in place"));
+        }
+        match actual.shape.roots.get(&link.index).map(RootQdisc::owner) {
+            Some(Owner::Fq) => {}
+            Some(Owner::Foreign) => {
+                return Some(format!(
+                    "a root qdisc of someone else is on {name}: wanderlan leaves it alone"
+                ));
+            }
+            _ => return Some(format!("{name} has no fq")),
+        }
+    }
+    None
 }
 
 /// True if this box decodes the compressed VXLAN packets that come in on
@@ -2925,6 +3013,122 @@ mod tests {
             }
             assert_eq!(range(&there), None);
         }
+    }
+
+    /// The send limit beside the bundling and the legs' packets without the
+    /// MPTCP option, on the way out of the same devices: whichever of them
+    /// the kernel does not take goes alone, the other two stay.
+    #[test]
+    fn the_part_at_fault_goes_alone_with_a_send_limit_too() {
+        use crate::identity::{SiteId, WgSecret};
+        use crate::lanes::LaneOffer;
+        use crate::sys::hook::{BundleHold, Detour};
+        use crate::sys::limit::{LimitPeer, OVER_V4};
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.a]\naddress = \"10.8.0.1\"\n\n[site.b]\naddress = \"10.8.0.2\"\n";
+        let Loaded::Configured(mut cfg) = load(NET, "self = \"a\"\ntrunk = \"ens19\"\n")
+            .unwrap()
+            .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("a".into(), "b".into(), true);
+        let mut runtime = crate::desired::keyed(&cfg, &Runtime::default());
+        runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+        let peer = SiteId::from("b");
+        runtime.wg_keys.insert(peer, [2; 32]);
+        runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+        runtime.lane_offers.insert(peer, LaneOffer::new(Some(2), 4));
+        runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+        runtime.lane_ports.insert((peer, 1), 61001);
+        runtime.lanes_live.insert(peer, [1].into());
+        runtime.pmtu.insert(peer, 1500);
+        runtime.reassemblers.insert(peer);
+        runtime.unbundlers.insert(peer);
+        let mut d = crate::desired::derive(&cfg, &runtime);
+        let inner = d.wireguard[0].lane_tunnels[0].inner;
+        d.wireguard[0].limit = vec![LimitPeer {
+            inner,
+            slot: 2,
+            over: OVER_V4,
+        }];
+        let devices: Vec<String> = d.wireguard[0].devices().map(str::to_string).collect();
+        assert!(devices.len() > 1);
+        let mut there = actual(&d, &devices.iter().map(String::as_str).collect::<Vec<_>>());
+        there.detour = Some(Detour { to: 90, back: 91 });
+        there.bundle = Some(BundleHold {
+            to: 77,
+            ns: 1_000_000,
+        });
+        there.headers = [(inner, 5)].into();
+        let out = |name: &String| (name.clone(), Direction::Egress);
+        let parts = |s: &HookSpec| [s.headers.is_some(), s.bundle.is_some(), s.limit.is_some()];
+        // A kernel that takes no program with all of `faults` in it: what
+        // each device has once nothing more is refused, and after how many
+        // rounds.
+        let settle = |faults: &[[bool; 3]]| {
+            let mut there = there.clone();
+            for round in 0.. {
+                // (Each device: every program with any of the three, once.)
+                assert!(round <= 7 * devices.len(), "{faults:?}");
+                let specs = hooks(&d, &there);
+                // (A device with none of them may have no program at all.)
+                let bad = devices.iter().filter_map(|n| specs.get(&out(n))).find(|s| {
+                    let has = parts(s);
+                    faults
+                        .iter()
+                        .any(|f| f.iter().zip(has).all(|(f, has)| !f || has))
+                });
+                let Some(bad) = bad else {
+                    let all: BTreeSet<_> = devices
+                        .iter()
+                        .map(|n| specs.get(&out(n)).map_or([false; 3], parts))
+                        .collect();
+                    assert_eq!(all.len(), 1, "{faults:?}: {all:?}");
+                    return (all.into_iter().next().unwrap(), round);
+                };
+                assert!(
+                    there
+                        .hooks_refused
+                        .insert(bad.hash(), "refused".into())
+                        .is_none(),
+                    "{faults:?}: one program tried again"
+                );
+            }
+            unreachable!()
+        };
+        const H: [bool; 3] = [true, false, false];
+        const B: [bool; 3] = [false, true, false];
+        const L: [bool; 3] = [false, false, true];
+        assert_eq!(settle(&[]), ([true, true, true], 0));
+        // One of them at fault: that one.
+        assert_eq!(settle(&[H]).0, [false, true, true]);
+        assert_eq!(settle(&[B]).0, [true, false, true]);
+        assert_eq!(settle(&[L]).0, [true, true, false]);
+        // Two: both, the third stays.
+        assert_eq!(settle(&[H, B]).0, [false, false, true]);
+        assert_eq!(settle(&[H, L]).0, [false, true, false]);
+        assert_eq!(settle(&[B, L]).0, [true, false, false]);
+        assert_eq!(settle(&[H, B, L]).0, [false, false, false]);
+        // Too much together: the limit the user set stays.
+        assert_eq!(settle(&[[true, true, true]]).0, [false, true, true]);
+        assert_eq!(settle(&[[false, true, true]]).0, [true, false, true]);
+        assert_eq!(settle(&[[true, false, true]]).0, [false, true, true]);
+        // Where it went the status says so.
+        let specs = hooks(&d, &there);
+        assert!(devices.iter().all(|n| specs[&out(n)].limit.is_some()));
+        // Without the other two it goes as before.
+        there.headers.clear();
+        there.bundle = None;
+        let bare = hooks(&d, &there)[&out(&devices[0])].clone();
+        assert_eq!(parts(&bare), L);
+        there.hooks_refused = [(bare.hash(), "refused".into())].into();
+        assert!(
+            hooks(&d, &there)
+                .get(&out(&devices[0]))
+                .is_none_or(|s| s.limit.is_none())
+        );
+        assert!(limit_missing(&d, &there, &d.wireguard[0]).is_some());
     }
 
     /// The legs' packets without the MPTCP option: both ways on the

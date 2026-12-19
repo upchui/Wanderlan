@@ -112,7 +112,7 @@ pub const ROWS: [SettingRow; 19] = [
         key: "shape",
         label: "Shape",
         scope: Scope::Local,
-        help: "A shaper (cake) on every tunnel, slightly below what the tunnel carries: the queue is then in this box, where cake drops early and per flow (or marks with ECN where both ends of a connection use it), instead of a buffer on the way that overflows (TCP retransmits in bursts, e.g. VMs on a busy host). off. auto: 90 % of what a speed test measured towards each peer (S on a peer in the overview; an optimization, t, measures it too where RPS is auto), kept across restarts; a tunnel not measured yet has none. Or a rate like 500mbit for every tunnel. It costs a little of the peak throughput.",
+        help: "The most this box sends into each of its tunnels, counted as IP packets on the path: the queue is then in this box, where a ping or a call passes the bulk, instead of a buffer on the way that overflows. Every tunnel without a shape of its own has it (overview, Enter on a peer, s). Encrypted tunnels: over all lanes and for everything in them, the lane relay too; TCP of the relay waits, nothing of it is lost. off: no limit. auto: learned in running traffic, just below the rate above which the path drops; no limit until it is known, kept across restarts. Or a rate like 90mbit. Plain tunnels (and encrypted ones where VLANs have a class, Priority) have a shaper instead (cake, which drops early and per flow); auto there is 90 % of what a speed test measured towards the peer (S on a peer in the overview; an optimization, t, measures it too where RPS is auto), none before. Tunnels on one upload: keep the sum of rates of your own below it.",
     },
     SettingRow {
         key: "breakout_fastpath",
@@ -211,6 +211,12 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
         if old.local.relay_queue(site.id) != new.local.relay_queue(site.id) {
             let queue = new.local.relay_queue(site.id).label();
             out.push(format!("the relay queue of the tunnel to {name} {queue}"));
+        }
+        if old.local.shapes.get(&site.id) != new.local.shapes.get(&site.id) {
+            out.push(match new.local.shapes.get(&site.id) {
+                Some(shape) => format!("the shape of the tunnel to {name} {shape}"),
+                None => format!("the shape of the tunnel to {name} as the box"),
+            });
         }
         if old.local.lanes(site.id) != new.local.lanes(site.id) {
             out.push(match new.local.lanes(site.id) {
@@ -399,7 +405,7 @@ fn help_text(draft: &Draft, setting: Option<Setting>) -> String {
                 ""
             };
             format!(
-                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {overview}) before and after.{both}{encrypted} The tunnel's other settings (relay queue, loss budget, lanes): {overview}, Enter on {name}, s.",
+                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {overview}) before and after.{both}{encrypted} The tunnel's other settings (relay queue, shape, loss budget, lanes): {overview}, Enter on {name}, s.",
                 overview = View::Overview.key()
             )
         }

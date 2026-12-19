@@ -62,11 +62,13 @@ once more before every start in case that could not run):
   one draws the endpoint back there. So it is set once more three seconds
   later, where it is the one it was before.) A peer whose probes say
   it restarted is set anew at once (no wait for the next handshake), and
-  again a second later, up to three times, where no handshake followed:
-  the peer learns this site's key from the same probe whose answer tells
-  of its new run, so the first handshake may come before it put this site
-  into its device, and WireGuard itself would try again only 5 s later. A device
-  of the run before is taken over as it is, its sessions kept. A rule in
+  again every second for 10 s, where no handshake followed: the peer
+  learns this site's key from the same probe whose answer tells of its new
+  run, so the first handshake may come before it put this site into its
+  device, and WireGuard itself would try again only 5 s later. (Where the
+  round trip is more than half a second, twice that apart: set anew, the
+  peer drops the answer on its way.) A device of the run before is taken
+  over as it is, its sessions kept. A rule in
   the chain `pre` of the nftables table `ip wanderlan` drops UDP to the
   tunnel port + 2 that did not come in at the device or, with
   [lanes](#wireguard-lanes), at one of its lane devices that takes in what
@@ -274,8 +276,23 @@ What it does is constants in
   an empty one). What 1.1.x had there besides (the rules `wl learn` with their sets
   `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
   next reconcile, after the programs that do it now are in place;
-* with `shape` (see [Performance](performance.md)): a `cake` root qdisc on
-  each tunnel interface, handle `574c:` (`tc qdisc show dev <tunnel>`:
+* with `shape` on an encrypted tunnel (see [The send
+  limit](performance.md#the-send-limit)): a block at the end of the program
+  on the way out of the network's WireGuard device and of each of its lane
+  devices (`limit=<slots>` in the name of the program), and an `fq` root
+  qdisc on them, handle `5746:`, which keeps each packet until the time
+  the block gave it. Both go with the setting. It comes last, so it counts
+  what the line carries: the legs' packets after their MPTCP option is out,
+  a frame that was cut as the packets its parts travel in. The copies and
+  the timer of the [bundling](#the-rest-in-the-next-packet) send through the
+  same program again, so each of their packets meets it once. Only whether
+  a large frame may go at all is asked before the cut: dropped whole it
+  costs one frame, a part dropped later two. Where the kernel refuses the
+  program, the part it does not take goes alone (tried without are first
+  the packets without the option, then the bundling, then the limit);
+* with `shape` on a plain tunnel, and on an encrypted one where VLANs have
+  a class (see [Performance](performance.md)): a `cake` root qdisc on
+  the tunnel interface, handle `574c:` (`tc qdisc show dev <tunnel>`:
   `qdisc cake 574c: root … bandwidth … besteffort … nonat`). It goes with
   the tunnel, and with `shape = "off"`; a root qdisc with another handle
   is someone else's and is never replaced or removed (but an `fq` with
@@ -933,9 +950,10 @@ never came. Where more than 25 pieces are lost per 100 frames two seconds in
 a row (in the first the queue of the line may still be filling) it has the
 sender try the other way for a second (a message sealed as those of the
 table), keeps the one that brought more, and tries again after 5 s, then
-less and less often (at most every 40 s) while it lasts. A shaper on the tunnel
-([`shape`](performance.md)) drops whole frames before they are cut: with it
-the line carries full frames at any overload.
+less and less often (at most every 40 s) while it lasts. A [send
+limit](performance.md#the-send-limit) on the tunnel drops whole frames before
+they are cut, as a shaper does: with it the line carries full frames at any
+overload.
 
 **When.** Towards a peer that says in the answers to its probes that it
 takes bundles and reassembles, wherever a full frame does not fit the path
@@ -1266,10 +1284,11 @@ congestion control: the window of the tunnel does not bound it.
   the kernel has no `sch_fq` (`wanderlan kernel`, "Pacing of the
   tunnels"), or where a root qdisc of someone else is on the tunnel, the
   law sets the windows only.
-* **Only measured**: where the loss budget is `off`, where `shape` is
-  set (the shaper paces the tunnel: its cake stays, and takes the place
+* **Only measured**: where the loss budget is `off`, where the tunnel has
+  a shaper (`shape` on a plain tunnel: its cake stays, and takes the place
   of fq once that drained), and while a speed test or calibration runs
-  through the tunnel.
+  through the tunnel. (A [send limit](performance.md#the-send-limit) is no
+  shaper: the law takes it for the line.)
 
 `wanderlan status` says at each tunnel what the pacer does, in a line
 `steering:` (`--json`: `steering`, `paced`, `why_not`, `phase`,
@@ -1369,8 +1388,10 @@ can where both send the relay bit (four where nothing keeps them from
 it), else one; and one where the other end says nothing (an older
 version, which also ignores the relay bit). A box sends the relay bit
 for the tunnels of the network its relay serves (the first by name of
-those with encrypted tunnels) and only where it shapes no tunnel
-(`shape`: the relay's connections would pass by cake). The lane client
+those with encrypted tunnels), but not for one with a shaper (`shape` on a
+box where VLANs have a class: the relay's connections would pass by cake;
+the send limit, what `shape` is else on an encrypted tunnel, has them in
+it). The lane client
 (the client of a client tunnel; of two servers the one with the smaller
 identity) sends to its lane server; the server answers where the packets
 come from.
@@ -1602,7 +1623,7 @@ Everything else passes as before: IPv6 to a peer that does not take it
 (1.3.28 and older; see *IPv6*), UDP, the box's own TCP, what goes from
 one tunnel to another, connections open before the relay was ready, and
 every connection of a tunnel with one lane or of one where an end sends
-no relay bit (such as a box with `shape`), whatever lanes are set
+no relay bit (such as a box with `shape` and `[priority]`), whatever lanes are set
 there.
 
 **A split.** The box on the device's side (A) diverts the SYN into the
@@ -1757,7 +1778,16 @@ once it has every lane, since the lane client's kernel may fail to join
 the announcements of a leg it has not accepted yet
 (`MPTcpExtMPJoinSynTxCreatSkErr`), and such a leg would ride fewer
 lanes for its life. The listener of the legs is a thread of its own
-that accepts a leg at once. While the relay runs, the path manager sends an
+that accepts a leg at once. A peer that takes no legs is tried again after
+5 s, then after 10, 20, 40 and at most 60 s, with one leg and not the
+whole pool. Two signs of the peer end that wait, and the box tries again
+within a second: the peer's own hello (both boxes restarted, and the one
+that was up first found no listener at the other), and an answer to the
+daemon's probes after at least two in a row went unanswered (the path is
+back). A peer that answers "busy" relays but does not have its tunnel's
+programs in place yet: it is asked again every second. A box puts them in
+place once the peer answered a hello or sent one. While the relay runs,
+the path manager sends an
 announcement again after 1 s (`net.mptcp.add_addr_timeout`, 120 s by
 default): a kernel drops an announcement that comes while it still
 handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came
@@ -1796,6 +1826,19 @@ first); `"auto"`, the default, takes the box's
 a box sends on the tunnel's legs, its upload, so both ends set it for both
 ways. A change holds from the relay's next second on, for the splits that
 run too.
+
+Where the tunnel has a [send limit](performance.md#the-send-limit), its rate
+bounds the legs' buffers as well, with `relay_queue` at `"off"` too: together
+they hold what leaves at that rate in half a second and two round trips, each
+busy leg its share (16 KB at least). The limit paces what leaves, not what
+MPTCP has given to a lane before. Without this bound 60 legs had some 3 MB
+each waiting on single lanes, the lanes of a connection ran seconds apart,
+and the line was full of data that could only wait at the other end for what
+came before it. A leg has its share from its first byte on. While `auto`
+knows no rate yet, the legs together hold what one leg may, or what the most
+that the tunnel carried lately takes in that time. Connections that send
+nothing count for a quarter, but fully in their first 10 s, as a program may
+open all of them before it sends on any.
 
 How the cap works: an MPTCP connection keeps each byte it was given in
 its send buffer until the peer acknowledged it, so the send buffers of the
@@ -2001,7 +2044,7 @@ box at the server.
 
 **When a peer is ready.** A tunnel relays only where both ends send the
 relay bit for it (see [WireGuard lanes](#wireguard-lanes)), also where
-`lanes` is set; where one end stops sending it (`shape` is set there),
+`lanes` is set; where one end stops sending it (its tunnel gets a shaper),
 both ends reset the tunnel's splits, and its new connections pass
 unsplit. A box splits toward a peer only while the peer
 answered a hello with OK, the relay's blocks are
@@ -2056,6 +2099,40 @@ are free. A device that floods SYNs through a ready tunnel fills the
 relay listener's queue of its VLAN (no SYN cookies there) for up to half
 a minute.
 
+**An outage of the path.** Where the internet connection of one of the
+boxes is gone for some seconds, all four subflows of a leg lose the path
+at once. Each sends its first segment again after its retransmission
+timeout (200 to 300 ms), then after twice that, four times, and so on, so
+after an outage of 3 s the next try may be 4 s away though the path is
+back; and MPTCP moves nothing to another subflow while each has data of
+its own on the way. So the daemon tells the subflows. While legs are busy
+it probes the peer five times a second; once a probe is answered after
+three or more in a row were not, every subflow to that peer that waits
+with a doubled timer tries again at once. It takes the kernel's own way
+for that (RFC 6069): an ICMP "host unreachable" for the first segment not
+acknowledged says that it was lost to a path that was gone, not to
+congestion, and takes one doubling back. The daemon sends these messages
+to its own address; a small BPF program that hangs on no device reads the
+sequence number each needs. What goes out is one segment per subflow, none
+sooner than its plain timer allows, so a congested path gets no more load.
+
+In the lab (kernels 6.12 and 6.18, 30 ms each way, 100 and 50 Mbit/s) a
+transfer stood for 0.3 s after an outage of 3 s instead of about 2 s, and
+for 0.4 s after one of 10 s instead of 5 to 8 s (the medians; at most 0.9 s
+instead of 10). After one of 1 s there is little to gain. With 1 % loss or
+less it never stepped in; at 30 % and more it did now and then. A server
+probes a client that stopped answering where it was for a minute still, for
+this alone. Each box does this for what it sends, so for both ways it takes
+the version on both.
+
+The log says it (`Lane relay: the path to 240.0.0.2 is back after 3.2 s: 4
+waiting subflows went on at once`, once a minute per peer at most), and the
+line `lane relay:` of the status counts it (`…; went on at once after 2
+outages of the path (the last 3.2 s)`). Where a firewall of the box drops
+the messages (they come in on `lo`), the subflows wait for their timers, as
+before 1.4.0, and the log says so once. `WANDERLAN_LANE_RELAY_RESUME=0`
+turns it off.
+
 **A restart resets the splits.** The splits end with the daemon: a
 restart or an update resets every split connection on both boxes (an
 SSH session through the tunnel, a download). Every push to `main` is
@@ -2067,7 +2144,9 @@ encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed,
 first (10 ms of queue, set here); legs capped at 302.2 KB
 (100.0 Mbit/s, round trip floor 30.3 ms, aimed at 45.0 ms); IPv4 and
 IPv6`, or at the end `IPv4 only (…)` with why: `the peer does not take
-IPv6: 1.3.28 or older, or off there`, or this box's reason); where nothing sets the queue
+IPv6: 1.3.28 or older, or off there`, or this box's reason), and after an
+outage of the path `went on at once after 1 outage of the path (the last
+3.2 s)`; where nothing sets the queue
 `…; latency first (10 ms of queue, the default)`, where `WANDERLAN_LANE_RELAY_QUEUE_MS` sets it
 `(…, set by WANDERLAN_LANE_RELAY_QUEUE_MS)`, where the tunnel's
 `relay_queue` is `off` `…; throughput first (legs not capped, set
@@ -2172,6 +2251,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
 | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10: latency first; `0`: no cap, the legs send from their buffers, throughput first), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
 | `WANDERLAN_LANE_RELAY_HEADERS` | unset or `1`: the legs' packets leave their MPTCP option at home towards the peers that restore it; `0`: they keep it, both ways (this box says so to its peers: as a box of 1.3.31) |
+| `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after an outage of the path the legs go on as soon as the peer answers again; `0`: when the kernel's retransmission timers run out, up to some seconds later |
 | `WANDERLAN_LANE_RELAY_TIMESTAMPS` | `1`: the legs keep their TCP timestamps; unset or `0`: the box takes them out of the SYNs that come to its leg ports (not where `net.ipv4.tcp_syncookies` is 2) |
 
 ## Compression between the WireGuard devices

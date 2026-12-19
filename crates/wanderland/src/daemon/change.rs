@@ -1637,12 +1637,13 @@ mod tests {
             let sys = LinuxSystem::connect().unwrap();
             let shared = Shared {
                 host: Host::new(sys.clone(), vec![api::DEFAULT_NETWORK.into()]),
-                sys,
+                sys: sys.clone(),
                 rates: Rates::default(),
                 vlan_rates: VlanRates::default(),
                 history: SharedHistory::default(),
                 reconcile_interval: 30,
                 pacer: crate::pacer::spawn(Err("a test".into()), None),
+                limits: crate::sendlimit::spawn(sys.net.clone(), None),
                 relay: None,
                 upnp_claims: crate::upnp::Claims::default(),
             };

@@ -92,6 +92,80 @@ All notable changes to wanderlan are documented in this file.
   their network, and the box on the server's side could not open the
   connection on as the device. The box on the server's side needs the
   update.
+- A limit for what a box sends into an encrypted tunnel, for lines that
+  drop what is too much instead of queueing it: `shape`, which now works
+  together with the lane relay and the lanes. It counts everything in the
+  tunnel over all its lanes together, as IP packets on the path: the
+  relay's connections, UDP, TCP that is not split, small packets with their
+  overhead. What takes little (a ping, a call, the start of a connection)
+  goes first; the relay's connections are held back in their sockets, so
+  their TCP loses nothing at the limit. However many they are, they hold
+  half a second of the rate at most, so that the lanes of each stay close
+  together. It is `off` by default, and then nothing of it is loaded.
+- `shape` can be set per tunnel: `wanderlan settings shape <site>
+  off|auto|<rate>|default`, "Shape" in the **Tunnel settings** of the
+  terminal UI, `shape` in `[tunnels."<identity>"]` of `local.toml`. The value
+  of the box holds for the tunnels without one. It limits what this box
+  sends; set it at both ends for both ways. Older versions refuse a
+  `local.toml` with a value per tunnel: set it back to `default` before a
+  downgrade.
+- `auto` learns the limit of an encrypted tunnel by itself, in running
+  traffic and without a speed test: just below the rate above which the
+  path drops. It tells that from loss that does not come from the rate (a
+  mobile cell), follows a line that gets faster or slower, shares the
+  upload between tunnels that lose together, and keeps what it learned for
+  the next start (7 days). An outage under load counts as too high a rate
+  too, and after any outage the tunnel starts gently: 70 % of the last good
+  rate, all of it after 4 s. Both ends need this version; with an older peer
+  `auto` sets no limit, and the status says so.
+- **What changes for a box that has `shape` set already**: its plain
+  tunnels keep the shaper (cake) as it was. Its encrypted tunnels get the
+  send limit instead of cake: a rate means the same (IP packets on the
+  path), but it now holds for all lanes together, and the box offers the
+  lane relay and four lanes again, which it did not with `shape`. `auto`
+  there no longer takes 90 % of the last speed test; it has no limit until
+  it has learned one. Where VLANs have a class (`[priority]`) an encrypted
+  tunnel keeps cake, and goes without the relay, as before.
+- A transfer through the lane relay goes on as soon as the path is back
+  after an outage. Where the internet connection of a box was gone for
+  some seconds, all four subflows of a connection between the boxes waited
+  for their retransmission timers, which had doubled with every try
+  meanwhile: the next one came seconds after the path was back. Now the
+  box that sends makes them try again once the peer answers its probes
+  (five a second while a transfer runs). In the lab (kernels 6.12 and
+  6.18) a transfer stood for 0.3 s after an outage of 3 s instead of about
+  2 s, and for at most 0.9 s after one of 10 s instead of up to 10 s. A
+  congested path gets no more load: each subflow sends one segment, none
+  sooner than its plain timer allows, and with 1 % loss or less it never
+  steps in. The log says `Lane relay: the path to … is back after 3.2 s: 4
+  waiting subflows went on at once` (once a minute per peer at most), and
+  the line `lane relay:` of `wanderlan status` counts it (`went on at once
+  after 2 outages of the path (the last 3.2 s)`; `outages`, `outage_ms`).
+  Each box does this for what it sends. Where a firewall of the box drops
+  the ICMP messages the box sends itself for that, all is as before, and
+  the log says so once. `WANDERLAN_LANE_RELAY_RESUME=0` turns it off.
+- A server that lost a client for about 10 s noticed only with the
+  client's next request, up to 5 s after the path was back, that it
+  answers again. The round trips the lane relay measures beside a transfer
+  now still go to where the client was, for a minute.
+- After a restart of one box its tunnel is back sooner where the box is
+  busy. The other box sets the WireGuard of the peer anew every second for
+  10 s until it shakes hands. Before it did so three times; where the peer
+  needed some seconds to start, traffic stood until WireGuard's own retry
+  5 s later (8.2 to 8.5 s in the test network).
+- After a restart of both boxes (as an update does it) the lane relay is
+  ready again within seconds, not after 50 to 60 s. TCP connections opened
+  in that time were not split and stayed slow for as long as they lived.
+  The box that was up first dialed its four legs while the other did not
+  listen yet, and each of the four failures doubled the wait: the next try
+  came 40 s later, not after the 5 s the log names. Until then it answered
+  the other box "busy" as well. Now the failures of one round count as one,
+  and the peer's own hello ends the wait, as does an answer to the daemon's
+  probes after the path was gone (there the relay took up to a minute). And
+  a box that answers "busy" no longer resets the leg right behind the
+  answer, which could overtake it and cost another 5 s. A
+  peer that stays away is tried with one leg at a time instead of the whole
+  pool, so it costs less than before.
 
 ## [1.3.31] - 2026-12-19
 

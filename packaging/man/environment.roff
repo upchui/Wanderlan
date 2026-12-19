@@ -73,6 +73,11 @@ The default of the box: a tunnel's \fBrelay_queue\fR in local.toml
 their MPTCP option, both ways. Unset or \fB1\fR: they leave it at home
 towards the peers that restore it (1.4.0 on), 28 bytes more payload in
 every packet.
+.B WANDERLAN_LANE_RELAY_RESUME
+\fB0\fR: after a short outage of the path the lane relay's connections
+between the boxes go on when the kernel's retransmission timers run out,
+up to some seconds after the path is back.
+Unset or \fB1\fR: as soon as the other box answers the probes again.
 .TP
 .B WANDERLAN_LANE_RELAY_TIMESTAMPS
 \fB1\fR: the lane relay's connections between the boxes keep their TCP

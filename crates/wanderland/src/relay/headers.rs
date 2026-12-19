@@ -494,6 +494,7 @@ mod tests {
             rtt_us: 0,
             sent_ms: 0,
             pmtu: SHORT.into(),
+            doublings: 0,
         }
     }
 

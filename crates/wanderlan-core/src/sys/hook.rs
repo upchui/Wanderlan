@@ -195,6 +195,10 @@ pub struct HookSpec {
     /// decoder, from the peers that may send them. `None`: no code of it at
     /// all.
     pub bundle: Option<Bundle>,
+    /// The send limit of the tunnels inside WireGuard ([`super::limit`]):
+    /// outgoing on a network's WireGuard device and its lane devices, last
+    /// of all, as it counts what leaves. `None`: no code of it at all.
+    pub limit: Option<super::limit::Limit>,
 }
 
 /// The peers whose legs go without the MPTCP option ([`super::headers`]).
@@ -885,6 +889,7 @@ impl HookSpec {
             compress: None,
             headers: None,
             bundle: None,
+            limit: None,
         }
     }
 
@@ -927,6 +932,7 @@ impl HookSpec {
                 .as_ref()
                 .is_none_or(|c| self.direction == Direction::Egress && c.peers.is_empty())
             && self.bundle.as_ref().is_none_or(|b| b.peers.is_empty())
+            && self.limit.as_ref().is_none_or(|l| l.peers.is_empty())
             && self
                 .lanes
                 .as_ref()
@@ -1141,6 +1147,10 @@ impl HookSpec {
                 }
                 Direction::Ingress => "unbundle".into(),
             });
+        }
+        if let Some(limit) = &self.limit {
+            let slots: Vec<String> = limit.peers.iter().map(|p| p.slot.to_string()).collect();
+            rest.push(format!("limit={}", slots.join(",")));
         }
         if let Some(lanes) = &self.lanes {
             if !lanes.serve.is_empty() {
@@ -1459,6 +1469,13 @@ impl HookSpec {
                     ),
                 });
             }
+        }
+        if let Some(l) = &self.limit {
+            let peers: Vec<String> = l.peers.iter().map(|p| p.inner.to_string()).collect();
+            parts.push(format!(
+                "everything to {} is counted, and leaves at the send limit of its tunnel",
+                peers.join(", ")
+            ));
         }
         if let Some(lanes) = &self.lanes {
             for s in &lanes.serve {

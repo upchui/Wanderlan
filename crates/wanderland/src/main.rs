@@ -39,6 +39,7 @@ mod relay;
 mod reseq;
 mod revisions;
 mod secure;
+mod sendlimit;
 mod shaping;
 mod shared_switch;
 mod sockopt;

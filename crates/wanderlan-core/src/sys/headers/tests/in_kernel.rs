@@ -1,9 +1,10 @@
 use std::os::fd::OwnedFd;
 
 use super::super::*;
-use crate::sys::bpf::{TC_ACT_SHOT, TEST_RUN_HOST, restricted, test_run};
+use crate::sys::bpf::{SKB_SIZE, TC_ACT_SHOT, TEST_RUN_HOST, restricted, test_run, test_run_skb};
 use crate::sys::hook::{COUNT_MAP, COUNT_MAP_SIZE, HookSpec};
 use crate::sys::hookgen::{self, Maps};
+use crate::sys::limit::{Counters, Ctl, Limit, LimitMaps, LimitPeer, OVER_V4};
 use crate::sys::tc::Direction;
 
 /// A line past the capture of the test's output.
@@ -51,6 +52,17 @@ fn inner(k: u8) -> Ipv4Addr {
 
 /// The box `me`, which gave the peers `peers` these indexes.
 fn box_of(me: u8, peers: &[(u8, u8)], access: Access) -> Result<BoxOf, String> {
+    limited_box(me, peers, access, None)
+}
+
+/// [`box_of`], where `limits` is there with a send limit of each tunnel
+/// behind it, in the slot of its peer's number.
+fn limited_box(
+    me: u8,
+    peers: &[(u8, u8)],
+    access: Access,
+    limits: Option<&LimitMaps>,
+) -> Result<BoxOf, String> {
     let maps = HeaderMaps::create()?;
     let count = Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE)?;
     for (p, _) in peers {
@@ -66,9 +78,22 @@ fn box_of(me: u8, peers: &[(u8, u8)], access: Access) -> Result<BoxOf, String> {
                 own: inner(me),
                 peers: peers.iter().map(|(p, i)| (inner(*p), *i)).collect(),
             });
+            let out = direction == Direction::Egress;
+            spec.limit = limits.filter(|_| out).map(|_| Limit {
+                l3: false,
+                peers: peers
+                    .iter()
+                    .map(|(p, _)| LimitPeer {
+                        inner: inner(*p),
+                        slot: *p,
+                        over: OVER_V4,
+                    })
+                    .collect(),
+            });
             let maps = Maps {
                 count: Some(count.fd()),
                 headers: Some(maps.fds()),
+                limit: limits.filter(|_| out).map(LimitMaps::fds),
                 ..Maps::default()
             };
             hookgen::load(&spec, maps).map_err(|e| e.message)
@@ -842,6 +867,117 @@ fn a_subflow_goes_without_the_option() {
             boxes[k].maps.forget(key_of(&e, k)).unwrap();
             assert!(boxes[k].maps.subflows().unwrap().is_empty());
         }
+    }
+}
+
+/// With a send limit in the same program: every packet of a leg counts with
+/// the size it leaves with, with the option and without it, the ACKs too,
+/// and a block not yet cut into segments as these; what goes without the
+/// option is still the relay's: what would wait too long its TCP keeps for
+/// later, nothing is lost on the way.
+#[test]
+#[ignore = "needs CAP_BPF"]
+fn a_send_limit_counts_a_leg_as_it_leaves() {
+    for access in Access::ALL {
+        let limits = LimitMaps::create().unwrap();
+        let two = || {
+            Ok::<_, String>([
+                limited_box(0, &[(7, 0), (1, 5), (8, 126)], access, Some(&limits))?,
+                limited_box(1, &[(0, 93), (9, 94)], access, Some(&limits))?,
+            ])
+        };
+        let boxes = match two() {
+            Ok(b) => b,
+            Err(e) if access == Access::Direct => {
+                say!("with a limit the direct variant is refused here ({e})");
+                continue;
+            }
+            Err(e) => panic!("{access:?}: {e}"),
+        };
+        // What box `from` counted to the other one since `before`.
+        let counted = |from: usize, before: Counters| {
+            let c = limits.counters(1 - from as u8).unwrap();
+            (c.packets - before.packets, c.bytes - before.bytes)
+        };
+        let line = |len: usize| (len.next_multiple_of(16) + usize::from(OVER_V4)) as u64;
+        let mut rng = Rng(4711);
+        let mut e = ends(&mut rng);
+        handshake(&boxes, &e, None, false, &mut rng);
+        // (Either end may open it: two packets of that one, one back.)
+        let mut there = [0, 1].map(|slot| limits.counters(slot).unwrap().packets);
+        there.sort_unstable();
+        assert_eq!(there, [1, 2], "the handshake");
+        // (A small one first: whole, with the option.)
+        let mut short = 0;
+        for (from, len) in [
+            (0, 96),
+            (0, 1400),
+            (1, 1400),
+            (0, 1400),
+            (0, 5),
+            (1, 0),
+            (0, 0),
+            (0, 777),
+        ] {
+            let p = if len == 0 {
+                pure_ack(&e, from, &mut rng)
+            } else {
+                data(&mut e, from, len, &mut rng)
+            };
+            let before = limits.counters(1 - from as u8).unwrap();
+            let (w, _) = over(&boxes, from, &p);
+            short += usize::from(w.len() < p.len());
+            assert_eq!(
+                counted(from, before),
+                (1, line(w.len())),
+                "{access:?}: {len} bytes of {from}, {} on the way",
+                w.len()
+            );
+        }
+        assert!(short >= 6, "{short} without the option");
+        // A block of three segments, the last one not full: the headers go
+        // with each. (In a test run the kernel's helper takes no option out
+        // of a block, so it goes whole; one that has none is made from a
+        // packet that left without. The kernel knows no number of segments
+        // of such a one.)
+        let p = data(&mut e, 0, 1400, &mut rng);
+        let mut bare = run(&boxes[0].out, &p).unwrap();
+        assert!(compressed(&bare) && bare.len() == 1440);
+        bare.resize(40 + 2 * 1400 + 600, 7);
+        set_len(&mut bare);
+        let whole = data(&mut e, 0, 2 * 1400 + 600, &mut rng);
+        for (p, segs, headers) in [(&whole, 3u32, 68), (&whole, 0, 68), (&bare, 0, 40)] {
+            let mut f = TEST_RUN_HOST.to_vec();
+            f.extend_from_slice(&[2, 0, 0, 0, 0, 1, 8, 0]);
+            f.extend_from_slice(p);
+            let mut skb = [0u8; SKB_SIZE];
+            skb[164..168].copy_from_slice(&segs.to_ne_bytes());
+            skb[176..180].copy_from_slice(&1400u32.to_ne_bytes());
+            let before = limits.counters(1).unwrap();
+            let (run, _) = test_run_skb(&boxes[0].out, &f, &skb, 1).unwrap();
+            assert_eq!(run.ret, u32::MAX);
+            let want = 2 * 1400 + 600 + 3 * (headers + u64::from(OVER_V4));
+            assert_eq!(
+                counted(0, before),
+                (1, want),
+                "{access:?}: {segs} segments, headers of {headers}"
+            );
+        }
+        // At a rate: in their turn up to the longest wait, then kept.
+        limits.set(1, Ctl::new(1_000_000, u64::MAX)).unwrap();
+        let before = limits.counters(1).unwrap();
+        let mut sent = 0;
+        let held = loop {
+            let p = data(&mut e, 0, 1400, &mut rng);
+            if run(&boxes[0].out, &p).is_none() {
+                break limits.counters(1).unwrap();
+            }
+            sent += 1;
+            assert!(sent < 200, "nothing is held back");
+        };
+        assert_eq!((held.held - before.held, held.dropped), (1, 0));
+        assert!(sent > 10 && held.max_tcp > 0 && held.max_rest == 0);
+        assert_eq!(counted(0, before).0, sent);
     }
 }
 

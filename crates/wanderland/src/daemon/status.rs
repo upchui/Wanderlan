@@ -390,9 +390,21 @@ impl Controller {
                         .and(link)
                         .and_then(|l| counted(l.index, Direction::Egress, what))
                 };
-                let shaper = shapes
-                    .as_ref()
-                    .map(|state| self.shaper_of(cfg, t).status(state, link.map(|l| l.index)));
+                // (A plain tunnel without the setting has none of either.)
+                let shaper = if desired::limited(cfg, id) {
+                    Some(self.limits.status(&self.network, id).unwrap_or_else(|| {
+                        api::ShaperStatus {
+                            limit: true,
+                            note: Some("not in place yet".into()),
+                            ..api::ShaperStatus::default()
+                        }
+                    }))
+                } else {
+                    shapes
+                        .as_ref()
+                        .filter(|_| cfg.local.shape_of(id) != config::Shape::Off)
+                        .map(|state| self.shaper_of(cfg, t).status(state, link.map(|l| l.index)))
+                };
                 // The broadcasts dropped beyond the limits, where this daemon
                 // put the program of the tunnel in place.
                 let limited = desired
