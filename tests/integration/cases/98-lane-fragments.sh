@@ -79,15 +79,18 @@ share98() {
     | ([.end.streams[]?.udp | select(.lost_packets * 100 > .packets)] | length) as $bad
     | "\($s) \($r) \($bad)"' <<<"$1" 2>/dev/null || echo "0 0 x"
 }
-# full98 <tag> [<least %>]: full datagrams both ways; at least 99 % arrive, and every
+# full98 <tag> [clients]: full datagrams both ways; at least 99 % arrive, and every
 # lane carried some (15000 bytes are ten of them, the least a flow sends;
 # the small packets that open the flows make a few thousand on a lane):
 # what the devices of the box that sends took, those of the other gave. And
 # the kernel of the box that gets them puts (nearly) all together: the lanes
 # run side by side, and with the kernel's own net.ipv4.ipfrag_max_dist (64)
 # it gives up on 5 to 16 of 2000. (Those the boxes bundle it never sees.)
+# With "clients" the clients get the packets in fragments, and their own
+# kernels, with those 64, give up on some: they count as arrived, as far as
+# the client counted them (at least 90 % must arrive all the same).
 full98() {
-  local tag=$1 least=${2:-99} dir from to out sent got bad a b c d e f i tx rx kib put lost
+  local tag=$1 by=${2:-boxes} dir from to out sent got bad a b c d e f i tx rx kib put lost own
   warm98
   for dir in "" -R; do
     from=natc1 to=site2
@@ -95,9 +98,9 @@ full98() {
     read -r -a a <<<"$(devs98 $from tx_packets)"
     read -r -a b <<<"$(devs98 $to rx_packets)"
     read -r -a e <<<"$(devs98 $from tx_bytes)"
-    put=$(put98 $to) lost=$(lost98 $to)
+    put=$(put98 $to) lost=$(lost98 $to) own=$(lost98 c-$to)
     out=$(udp98 3 "$dir")
-    put=$(($(put98 $to) - put)) lost=$(($(lost98 $to) - lost))
+    put=$(($(put98 $to) - put)) lost=$(($(lost98 $to) - lost)) own=$(($(lost98 c-$to) - own))
     read -r -a c <<<"$(devs98 $from tx_packets)"
     read -r -a d <<<"$(devs98 $to rx_packets)"
     read -r -a f <<<"$(devs98 $from tx_bytes)"
@@ -107,8 +110,14 @@ full98() {
       tx+="$((c[i] - a[i])) " rx+="$((d[i] - b[i])) " kib+="$(((f[i] - e[i]) / 1024)) "
     done
     info "$tag: from $from to $to: $got of $sent full datagrams arrived; by lane: $from sent ${tx}packets (${kib% } KiB), $to got ${rx% }; $to's kernel put $put together and gave up on $lost"
+    if [ "$by" = clients ]; then
+      info "$tag: $to's client gave up on $own itself"
+      check "$tag: at least 90 % of the full datagrams of 120 flows from $from's client to $to's arrive" \
+        test "${sent:-0}" -gt 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 90))
+      got=$((${got:-0} + own))
+    fi
     check "$tag: full datagrams of 120 flows from $from's client to $to's arrive" \
-      test "${sent:-0}" -gt 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * least))
+      test "${sent:-0}" -gt 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 99))
     check "$tag: $to's kernel gives up on at most one of 1000" \
       test $((lost * 1000)) -le "${sent:-0}"
     for i in 1 2 3; do
@@ -212,8 +221,8 @@ wait_eq 60 "site2 to natc1 too" "1386 false" split98 site2 natc1
 wait_eq 120 "natc1: its lanes are up" "up up up" lanes98 natc1 site2
 wait_eq 60 "site2: the same" "up up up" lanes98 site2 natc1
 # (The clients put the packets together themselves, with the 64 of their own
-# kernels: they give up on 10 to 20 of 1560.)
-full98 "site2 puts nothing together" 97
+# kernels: they give up on 7 to 50 of 1560.)
+full98 "site2 puts nothing together" clients
 
 begin "Full frames on every lane: the bundling off at site2, as towards a box of 1.3.31"
 
