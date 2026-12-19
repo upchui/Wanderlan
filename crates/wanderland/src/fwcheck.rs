@@ -43,14 +43,13 @@ use crate::logging::log_change;
 use crate::probe::{Asker, ProbeTable};
 use crate::rawframe;
 
+mod share;
+
 /// How often the answers of waiting tests are read.
 const POLL: Duration = Duration::from_millis(5);
 /// A test goes out a second time this long after the first, unless an
 /// answer came: one lost packet makes no verdict.
 const RESEND_AFTER: Duration = Duration::from_millis(300);
-/// The most tests per second and breakout (more connections pass
-/// unchecked).
-const RATE: u32 = 500;
 /// How long the NFLOG thread waits for packets before it looks whether it
 /// should stop.
 const NFLOG_WAIT: Duration = Duration::from_millis(500);
@@ -412,8 +411,8 @@ struct Check {
     recent: Recent,
     /// Interface index → router.
     routers: HashMap<u32, String>,
-    /// Tests per breakout in the current second.
-    rate: HashMap<String, (u64, u32)>,
+    /// The tests of the current second, by router.
+    rate: HashMap<String, share::Rate>,
 }
 
 impl Check {
@@ -729,14 +728,14 @@ impl Check {
             unchecked();
             return;
         }
-        if self.pending.len() >= PROBE_MAP_SIZE as usize || !self.take_rate(&router) {
-            unchecked();
-            return;
-        }
         let Some(device_mac) = logged.hwaddr else {
             unchecked();
             return;
         };
+        if !self.take_rate(&router, device_mac) || !self.has_place(device_mac) {
+            unchecked();
+            return;
+        }
         let gw_key = GwKey {
             id: target.id,
             family: flow.key.family,
@@ -827,19 +826,27 @@ impl Check {
         }
     }
 
-    /// Takes one test of the rate of `router`; false: none left this
-    /// second.
-    fn take_rate(&mut self, router: &str) -> bool {
+    /// Takes one test of the rate of `router` for `device`; false: none left
+    /// for it this second.
+    fn take_rate(&mut self, router: &str, device: [u8; 6]) -> bool {
         let second = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let (at, used) = self.rate.entry(router.to_string()).or_insert((second, 0));
-        if *at != second {
-            *at = second;
-            *used = 0;
-        }
-        *used += 1;
-        *used <= RATE
+        self.rate
+            .entry(router.to_string())
+            .or_default()
+            .take(device, second)
+    }
+
+    /// Whether one more test of `device` may wait for its answer.
+    fn has_place(&self, device: [u8; 6]) -> bool {
+        let own = || {
+            self.pending
+                .values()
+                .filter(|p| p.device_mac == device)
+                .count()
+        };
+        share::waits(self.pending.len(), PROBE_MAP_SIZE as usize, own)
     }
 
     /// Reads the answers of the waiting tests; makes the verdicts of those

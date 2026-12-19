@@ -315,7 +315,8 @@ Limits:
   `nfnetlink_log`, `nft_reject_inet`, `nf_reject_ipv6`). They also pass
   untested (counted as that) while the gateway MAC of their device is not
   learned yet, and while too many tests run at once (4096 waiting, 500 a
-  second).
+  second). A device that opens very many connections gets no more than four
+  fifths of them: the rest is for devices that need few.
 * That the server answers is all the client can ask: where the server is
   there but the firewall behind it is down (it restarts), a test without
   an answer counts as `check_silent` says.
