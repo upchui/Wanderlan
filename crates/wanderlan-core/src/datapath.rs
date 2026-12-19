@@ -865,7 +865,30 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     for spec in out.values_mut() {
         spec.count = true;
     }
+    bundling_refused(actual, &mut out);
     out
+}
+
+/// A program of a WireGuard device the kernel refused with the bundling and
+/// without the packets of the legs goes without the bundling from the start:
+/// else it would be refused with both, and those packets
+/// ([`headers_whole_or_none`]) would go for a fault that is not theirs.
+fn bundling_refused(actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSpec>) {
+    if actual.hooks_refused.is_empty() {
+        return;
+    }
+    for spec in out
+        .values_mut()
+        .filter(|s| s.bundle.is_some() && s.headers.is_some())
+    {
+        let alone = HookSpec {
+            headers: None,
+            ..spec.clone()
+        };
+        if actual.hooks_refused.contains_key(&alone.hash()) {
+            spec.bundle = None;
+        }
+    }
 }
 
 /// The programs of the WireGuard lanes ([`crate::sys::lanes`]): on the
@@ -2798,6 +2821,110 @@ mod tests {
         there.hooks_refused = [(with[&out].hash(), "refused".into())].into();
         place(&mut there, &less);
         assert!(relay_attached(&d, &there).is_empty());
+    }
+
+    /// The bundling and the legs' packets without the MPTCP option on the
+    /// same devices: each is there with and without the other, and where the
+    /// kernel refuses a program, only the one it does not take goes.
+    #[test]
+    fn the_bundling_and_the_legs_packets_share_the_wireguard_devices() {
+        use crate::identity::{SiteId, WgSecret};
+        use crate::lanes::LaneOffer;
+        use crate::sys::hook::{BundleHold, Detour};
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.a]\naddress = \"10.8.0.1\"\n\n[site.b]\naddress = \"10.8.0.2\"\n";
+        let Loaded::Configured(mut cfg) = load(NET, "self = \"a\"\ntrunk = \"ens19\"\n")
+            .unwrap()
+            .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("a".into(), "b".into(), true);
+        let mut runtime = crate::desired::keyed(&cfg, &Runtime::default());
+        runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+        let peer = SiteId::from("b");
+        runtime.wg_keys.insert(peer, [2; 32]);
+        runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+        runtime.lane_offers.insert(peer, LaneOffer::new(Some(2), 4));
+        runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+        runtime.lane_ports.insert((peer, 1), 61001);
+        runtime.lanes_live.insert(peer, [1].into());
+        runtime.pmtu.insert(peer, 1500);
+        runtime.reassemblers.insert(peer);
+        runtime.unbundlers.insert(peer);
+        let d = crate::desired::derive(&cfg, &runtime);
+        let wg = d.wireguard[0].clone();
+        let inner = wg.lane_tunnels[0].inner;
+        let mut devices = vec![wg.name.as_str()];
+        devices.extend(wg.lanes.iter().map(|l| l.name.as_str()));
+        assert!(devices.len() > 1);
+        let mut there = actual(&d, &devices);
+        there.detour = Some(Detour { to: 90, back: 91 });
+        there.bundle = Some(BundleHold {
+            to: 77,
+            ns: 1_000_000,
+        });
+        let keys: Vec<(String, Direction)> = devices
+            .iter()
+            .flat_map(|n| {
+                [Direction::Ingress, Direction::Egress].map(|dir| ((*n).to_string(), dir))
+            })
+            .collect();
+        // What each device has of the two, as (headers, bundle).
+        let parts = |there: &Actual| -> Vec<(bool, bool)> {
+            let specs = hooks(&d, there);
+            keys.iter()
+                .map(|k| {
+                    specs.get(k).map_or((false, false), |s| {
+                        (s.headers.is_some(), s.bundle.is_some())
+                    })
+                })
+                .collect()
+        };
+        let range = |there: &Actual| with_ranges(&d, there)[0].peers[0].set.range;
+        // The peer has only the bundling, only the other, both.
+        assert!(parts(&there).iter().all(|p| *p == (false, true)));
+        there.headers = [(inner, 5)].into();
+        assert!(parts(&there).iter().all(|p| *p == (true, true)));
+        let both = hooks(&d, &there);
+        let bundle = there.bundle.take();
+        let less = parts(&there);
+        for (k, p) in keys.iter().zip(&less) {
+            // (Without the timer this box cuts none, and takes them still.)
+            assert_eq!(*p, (true, k.1 == Direction::Ingress), "{k:?}");
+        }
+        there.bundle = bundle;
+        for key in &keys {
+            // Refused with both: the packets of the legs go, everywhere.
+            let full = both[key].hash();
+            // (Devices with the same program share its fate.)
+            let same = |k: usize| both[&keys[k]].hash() == full;
+            there.hooks_refused = [(full, "refused".into())].into();
+            assert!(parts(&there).iter().all(|p| *p == (false, true)), "{key:?}");
+            assert_eq!(range(&there), None);
+            // With the bundling alone too: it is that one, so they come back,
+            // and it goes from this program.
+            let alone = hooks(&d, &there)[key].hash();
+            assert_ne!(alone, full);
+            there.hooks_refused.insert(alone, "refused".into());
+            for (k, p) in parts(&there).iter().enumerate() {
+                assert_eq!(*p, (true, !same(k)), "{key:?}, {:?}", keys[k]);
+            }
+            assert_eq!(range(&there), Some(5));
+            assert_eq!(headers_refused(&d, &there), None);
+            if key.1 == Direction::Egress {
+                assert!(bundling(&d, &there, &wg).is_empty());
+            } else {
+                assert!(!unbundles(&d, &there, &wg));
+            }
+            // Nor without it: none of the two there.
+            let neither = hooks(&d, &there)[key].hash();
+            there.hooks_refused.insert(neither, "refused".into());
+            for (k, p) in parts(&there).iter().enumerate() {
+                assert_eq!(*p, (false, !same(k)), "{key:?}, {:?}", keys[k]);
+            }
+            assert_eq!(range(&there), None);
+        }
     }
 
     /// The legs' packets without the MPTCP option: both ways on the
