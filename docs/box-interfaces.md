@@ -94,9 +94,10 @@ subnet only`, or `… its own subnet and 198.51.100.0/24`.
 ## The uplink keeps its routes
 
 A route or a gateway from a VLAN can never take the box its uplink, and
-with it the tunnel. The main routing table of the box does not change at
-all. Each box interface has a routing table of its own, and rules decide
-what goes there:
+with it the tunnel. The main routing table of the box does not change (but
+for the link-local network `fe80::/64` the kernel gives every interface
+where IPv6 is on). Each box interface has a routing table of its own, and
+rules decide what goes there:
 
 * what has the address of the interface, or is bound to it (`ping -I
   wlh10 …`);
@@ -259,6 +260,9 @@ Names that begin with `wlh` and a number belong to wanderlan; an interface
 of that name made by somebody else is left alone, and the box interface says
 that it is in the way. NetworkManager and systemd-networkd leave them alone
 ([drop-ins](installation.md#networkmanager-systemd-networkd-and-dhcpcd)).
+A dhcpcd that runs for all interfaces takes them, with an address and a
+default route of its own: wanderlan takes both away again and says so, and
+`wanderlan kernel` names the `denyinterfaces` line that keeps dhcpcd off.
 systemd-networkd removes routing rules and routes it does not know when it
 restarts; wanderlan puts its own back within 30 s
 (`ManageForeignRoutingPolicyRules=no` and `ManageForeignRoutes=no` in the

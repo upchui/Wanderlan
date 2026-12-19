@@ -715,6 +715,57 @@ wait_for 30 "alpha: the same interface with the same MAC after a restart" \
   x alpha "wanderlan status --json | jq -e '.box_interfaces[0] | .state == \"ok\" and .mac == \"$mac\"'"
 check "alpha: nothing of it failed" \
   eval '! journal_since alpha "$mark" | grep -iE "error.*(wlh|box interface)"'
+
+begin "Box interfaces next to systemd-networkd, which takes every interface"
+# As images and generators have it: a file for every interface, with DHCP;
+# and one that gives wlh20 an address and a default route. (The transport of
+# the containers stays Docker's. With a writable /sys networkd waits for
+# udev, which is not here; the daemon has a view of its own.)
+transport=$(x alpha "ip -o -4 addr show to 10.8.0.0/24 | awk '{print \$2; exit}'")
+x alpha "mkdir -p /etc/systemd/network
+  printf '[Match]\nName=$transport lo\n[Link]\nUnmanaged=yes\n' >/etc/systemd/network/05-transport.network
+  printf '[Match]\nName=*\n[Network]\nDHCP=ipv4\nLinkLocalAddressing=no\nIPv6AcceptRA=no\n' >/etc/systemd/network/50-all.network
+  printf '[Match]\nName=wlh20\n[Network]\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nAddress=10.20.0.77/24\nGateway=10.20.0.2\n' >/etc/systemd/network/40-address.network
+  mount -o remount,bind,ro /sys"
+# box_state: what of the box interface is on alpha.
+box_state() { x alpha "wl-state | grep -E '^(link wlh|box |nft .*wanderlan-box)'; ip -o -4 addr show dev wlh20 | awk '{print \$4}'"; }
+# setup_of <interface>: what networkd does with it.
+setup_of() { x alpha "networkctl list --no-legend --no-pager '$1' | awk '{print \$NF}'"; }
+box_has() { x alpha "wanderlan status --json" | jq -e ".box_interfaces[0] | $1" >/dev/null; }
+box_before=$(box_state)
+# (Where it runs already it is to read all that.)
+networkd_was=$(x alpha "systemctl is-active systemd-networkd")
+check "alpha: systemd-networkd starts" x alpha "systemctl restart systemd-networkd"
+wait_for 20 "networkd took the trunk" eval '[[ "$(setup_of trunk0)" =~ ^(configur|routable|degraded) ]]'
+check "with the file of the package it leaves wlh20 alone" test "$(setup_of wlh20)" = unmanaged
+check "and wlhp20" test "$(setup_of wlhp20)" = unmanaged
+# It removes every rule and route it does not know when it starts.
+wait_for 45 "alpha: addresses, rules, routes and filter are as before networkd started" \
+  eval '[ "$(box_state)" = "$box_before" ]'
+wait_for 15 "the client behind beta reaches alpha itself" x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
+# With one that does not name them (of an older version, say) it configures
+# wlh20: an address and a default route. (Not without any: networkd gives up
+# on all interfaces once it fails at a WireGuard device.)
+x alpha "sed 's/ wlh\[0-9\]\* wlhp\[0-9\]\*//' /usr/lib/systemd/network/10-wanderlan.network >/etc/systemd/network/10-wanderlan.network"
+check "a file of the package without the box interfaces" \
+  x alpha "grep -q '^Name=.* wlbp' /etc/systemd/network/10-wanderlan.network && ! grep -q '^Name=.* wlh' /etc/systemd/network/10-wanderlan.network && networkctl reload"
+wait_for 40 "with that networkd configures wlh20, and the status says so" \
+  box_has '([.reason // empty] + .notes | join(" ")) | test("another program configure")'
+wait_for 40 "alpha: no address or default route of networkd stays on wlh20" \
+  x alpha "! ip -4 addr show dev wlh20 | grep -q 10.20.0.77 && ! ip -4 route show table main default | grep -q wlh20"
+check "the way to beta is the transport" x alpha "ip route get 10.8.0.2 | grep -q ' dev $transport '"
+wait_for 20 "VLAN 20: the clients still reach each other" ping_ok
+x alpha "rm /etc/systemd/network/10-wanderlan.network; networkctl reload"
+wait_for 20 "with the file of the package again networkd lets go of wlh20" eval '[ "$(setup_of wlh20)" = unmanaged ]'
+wait_for 45 "alpha: everything is as before" eval '[ "$(box_state)" = "$box_before" ]'
+x alpha "systemctl stop systemd-networkd.socket systemd-networkd
+  rm -r /etc/systemd/network/05-transport.network /etc/systemd/network/40-address.network \
+    /etc/systemd/network/50-all.network
+  mount -o remount,bind,rw /sys
+  [ '$networkd_was' != active ] || systemctl start systemd-networkd"
+wait_for 45 "alpha: everything is as before without those files" eval '[ "$(box_state)" = "$box_before" ]'
+wait_for 15 "the client behind beta reaches alpha itself" x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
+
 check "alpha gives the address up" x alpha "wanderlan interface remove 20 --confirm"
 wait_for 10 "alpha: no interface, filter, rule or route of it is left" \
   eval '! x alpha wl-state | grep -E "^(link wlh|box |nft .*wanderlan-box)"'
