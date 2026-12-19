@@ -222,7 +222,8 @@ that firewall decide on the connections of the breakout too, with nothing
 changed at the server:
 
 * every new connection that leaves through the breakout passes at once:
-  the device waits for nothing;
+  the device waits for nothing (so in fast mode, the default; in [strict
+  mode](#strict-mode) it waits for the verdict);
 * in the same moment the client sends a test packet of the same device
   (its MAC and address) to the same destination (protocol and port)
   into its tunnel to the server, to the MAC of the device's gateway
@@ -249,15 +250,17 @@ the tunnels, of other sites or of the box itself, and nothing at a server
 The keys sit in the entry of the VLAN in `breakout`, e.g.
 `breakout = { 20 = { check = "firewall" } }`; in the terminal UI the form of
 the breakout (Breakout `4`, "Breakout check" and below it); on the command
-line `wanderlan breakout <site> <vlan> on --check firewall` (`--check-silent`,
-`--check-remember`, `--check-wait`, `--check-gateway`; what is not given
-stays):
+line `wanderlan breakout <site> <vlan> on --check firewall` (`--check-mode`,
+`--check-silent`, `--check-remember`, `--check-outage`, `--check-wait`,
+`--check-gateway`; what is not given stays):
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `check` | `"off"` | Where the test packet ends: `"firewall"` (TTL 1), `"behind"` (TTL 2), `"destination"`, or `"off"`; `"on"` is `"firewall"`. See below. |
+| `check_mode` | `"fast"` | `"fast"`: a new connection passes at once and is cut when the firewall refuses it. `"strict"`: it waits in the client until the firewall let its test through. See [Strict mode](#strict-mode). |
 | `check_silent` | `"block"` | What a test without an answer within `check_wait` means: `"block"` refused (a Block rule of pfSense drops silently), `"allow"` passed (only an answer that refuses cuts). Either way only while the server answers: see below. |
 | `check_remember` | `60` | Seconds a verdict holds for new connections of the same device, protocol, destination and port (1 to 86400). |
+| `check_outage` | as `check_remember` | Only with strict: seconds after its last test a target the firewall let through still works while the server does not answer (0 to 86400; 0: nothing new leaves any more). |
 | `check_wait` | `1000` | Milliseconds a test waits for an answer (100 to 10000). |
 | `check_gateway` | the gateway each device uses | The gateway of the VLAN at the server site whose firewall decides, e.g. `"10.20.0.1"`, or several (at most 8). See below. |
 
@@ -309,7 +312,8 @@ the test waits `check_wait` for nothing, and no answer can also be a lost
 packet or a router that limits its answers. `wanderlan breakout` and the
 Breakout view give this advice where tests got no answer.
 
-Limits:
+Limits (the first and the third in fast mode only; what strict mode does
+instead is [below](#strict-mode)):
 
 * The connection runs until the verdict: about one round trip through the
   tunnel with a Reject rule, up to `check_wait` with a silent Block rule.
@@ -321,8 +325,8 @@ Limits:
   never sees the test.
 * A cut connection notices at its next packet; one on the fast path up
   to about a second later.
-* The check pauses, and new connections pass untested (the status says
-  why), while the tunnel to the server is down or the server does not
+* In fast mode the check pauses, and new connections pass untested (the
+  status says why), while the tunnel to the server is down or the server does not
   answer, and where the box lacks a kernel module (`nft_log` or
   `nfnetlink_log`, `nft_reject_inet`, `nf_reject_ipv6`). They also pass
   untested (counted as that) while the gateway MAC of their device is not
@@ -332,7 +336,7 @@ Limits:
 * That the server answers is all the client can ask: where the server is
   there but the firewall behind it is down (it restarts), a test without
   an answer counts as `check_silent` says.
-* Other protocols than TCP, UDP and ICMP pass untested. A new TCP, UDP or
+* Other protocols than TCP, UDP and ICMP pass untested in fast mode. A new TCP, UDP or
   ICMPv6 connection whose first packet has IPv6 extension headers (hardly
   any has) is refused: the test has none, so its verdict would not be about
   that packet.
@@ -347,3 +351,104 @@ connections it cut (device, protocol, destination, the answer); a server
 shows what its clients report. In Breakout (`4`) the column `CHECK` and the
 lines below the table show the same; `--json`: `check` of each breakout
 (see [API](api.md#breakout-check)).
+
+### Strict mode
+
+`check_mode = "fast"` (the default) costs no connection any time, and lets
+each run until the verdict. `check_mode = "strict"` turns that around:
+**without a verdict nothing leaves.**
+
+| | `fast` | `strict` |
+|--|--------|----------|
+| A new connection to a target without a verdict | passes at once | its first packet waits in the client, about one round trip through the tunnel |
+| The firewall lets it out | goes on | the packet leaves, the connection runs |
+| The firewall refuses it | is cut at its next packet | is refused at once (TCP reset, ICMP "administratively prohibited"); no packet of it left |
+| No answer within `check_wait` | as `check_silent` says | refused |
+| A target with a verdict (`check_remember`) | passes or is refused at once | the same, without waiting |
+| The server, or the gateway that decides, does not answer | passes untested | the breakout is **closed** for new connections |
+| Running connections | never tested again | never tested again, also while it is closed |
+
+```toml
+breakout = { 20 = { check = "firewall", check_mode = "strict", check_gateway = "10.20.0.1" } }
+```
+
+```sh
+wanderlan breakout office 20 on --check firewall --check-mode strict --check-gateway 10.20.0.1
+```
+
+In the terminal UI: Breakout `4`, `Enter`, "Check mode".
+
+What it needs:
+
+* **`check_gateway`**: only the gateway named there may say that a
+  connection passes.
+* **Neither UPnP nor NAT-PMP** on that VLAN: what comes in through a port a
+  device opened never meets the firewall at the server site. [Port
+  forwards](port-forwards.md) of your own stay possible: they are your
+  decision.
+* **Neither `check_silent = "allow"`**: without an answer nothing leaves.
+* **Version 1.4.0 on every site**, as for every key an older version does
+  not know. `wanderlan breakout` and the terminal UI refuse it while a
+  neighbour runs an older one.
+* **Reject instead of Block** in the rules of the firewall. A Block rule
+  drops silently, so every refused connection waits the whole `check_wait`
+  (a second) first. The status says so where it sees that.
+
+`firewall` (pfSense, OPNsense) is the way for it. With `behind` routers
+limit the answers it needs, with `destination` a connection waits for its
+destination too and most UDP is refused: allowed connections can fail.
+
+**While the server does not answer** the breakout is closed for new
+connections: they are refused at once, and the status says why and since
+when. Running ones go on. What the firewall let through shortly before still
+works: a target counts `check_outage` seconds from its last test, by default
+as long as `check_remember`. `check_outage = 0` ends that: as soon as the
+server counts as away (after a few seconds without an answer), everything new
+is refused. A long time (it may be longer than `check_remember`) keeps the
+targets of every day working through an outage, also those the firewall has
+forbidden in the meantime. As soon as the server answers, only
+`check_remember` counts again: what is older is tested at its next connection.
+
+**After a change at the firewall** a target once let through stays open until
+its verdict ends. `wanderlan breakout --forget 20` (or `all`) on the client
+makes it test every device anew at once; with `--cut` the running
+connections end too.
+
+**A box for itself.** `wanderlan settings breakout-check-mode strict` makes
+every check of one box strict, whatever the network says, and
+`breakout-check-outage` shortens `check_outage` there. A box can only be
+stricter than the network.
+
+**Who may end it.** A client that may change its own tunnel (`changes =
+"client"` or `"both"`) can also switch its strict mode off. Where the server
+is to decide alone, set `changes = "server"`; the status says so at both
+ends. And whoever is root at the client's box can do anything there: strict
+mode binds the devices behind the box, not its owner.
+
+More to know:
+
+* A connection to a new target waits one round trip of the tunnel. With many
+  targets at once (a web page) they wait side by side, not one after the
+  other.
+* Several UDP datagrams sent before the answer wait together and leave in
+  their order (up to 16 of a connection, 64 KB). Of a ping one packet waits.
+* Other protocols than TCP, UDP and ICMP, and IPv6 packets with extension
+  headers, are refused: no test stands for them. A destination in `except`
+  takes the tunnel instead, with every protocol.
+* Where the firewall answers itself for a destination (a DNS redirect, a
+  proxy), the answer does not say that the connection may leave: it is
+  refused. Such destinations belong into `except`.
+* A device that opens very many connections to new targets (more than 50 a
+  second for a while) is refused beyond that; the others keep their share.
+* A connection that started in fast mode is not stopped by the switch to
+  strict (`--forget <vlan> --cut` does).
+* While the daemon is stopped or restarts, new connections to targets
+  without a verdict wait in vain; running ones go on. The same where
+  someone deletes the rules: nothing passes until they are back.
+* It needs the kernel modules `nft_queue` and `nfnetlink_queue` besides
+  those above. Without them the VLAN does not break out: it stays in the
+  tunnel, and the status says why.
+
+`wanderlan breakout` shows with strict also how many connections wait, how
+long they waited on average and at most, and what was refused without a
+verdict and why; the column `CHECK` says `strict`, `fast` or `CLOSED`.

@@ -79,7 +79,9 @@ The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
 `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
 have them; the service loads them when it starts); for encrypted tunnels
 `wireguard` (part of the kernel since 5.6); for a local breakout
-also the NAT modules of nftables, for the setting `shape` the module
+also the NAT modules of nftables (for its check in [strict
+mode](local-breakout.md#strict-mode) `nft_queue` and `nfnetlink_queue`), for
+the setting `shape` the module
 `sch_cake`, and for the TCP of the box itself `tcp_bbr` (setting
 `tcp_congestion`; without it the box keeps its own), which the kernel loads
 by itself. The service also loads `sch_fq`, for the pacing of the tunnels

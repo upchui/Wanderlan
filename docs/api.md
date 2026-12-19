@@ -123,6 +123,7 @@ Parameters marked `?` are optional. The results are the types of
 | `add_network` | `name` | `NetworkInfo`: the new network, unconfigured |
 | `remove_network` | `name` | `ResetReport`: the network is reset and removed (not the default network) |
 | `upnp_close` | `router` (the router end of the breakout, `wlbo44`), and `port` (`["tcp",18080]`) or `device` (its address) | `UpnpClosed`: the ports closed |
+| `breakout_forget` | `vlans?` (the VLANs in the network, e.g. `[20,30]`; none: all), `cut?` (`true`: their running connections end too) | `BreakoutForgotten`: `vlans`, the breakouts of this box whose [check](local-breakout.md#breakout-check) forgot its verdicts, and `cut`, how many connections ended |
 | `changes` | | `[ChangeEntry]`: the confirmed revisions of the network this site keeps (the last 100), the newest first: when, how it came (`source`, `via`, `user`), the sites that signed it, the lines changed |
 | `change_diff` | `revision` | `RevisionDiff`: what a kept revision changed against the one kept before it (unified diff of `network.toml`) |
 | `revision_text` | `revision` | `KeptRevision`: `network.toml` of a kept revision, its signatures as header lines |
@@ -163,6 +164,7 @@ An example request of each:
 {"id":29,"method":"revision_text","params":{"revision":42}}
 {"id":30,"method":"backup"}
 {"id":31,"method":"restore","params":{"identity":"…","network":"[network]\nrevision = 3\n","local":"","trunk":"ens19"}}
+{"id":32,"method":"breakout_forget","params":{"vlans":[20],"cut":false}}
 ```
 
 ## Breakout check
@@ -175,13 +177,28 @@ daemon is older): `mode` (`firewall`, `behind`, `destination`), `silent`
 (`block`, `allow`), `remember_secs`, `wait_ms`, `gateways` (those of
 `check_gateway`, each with `gateway` as configured and `mac`; `mac` missing:
 it does not answer), `paused` (why new
-connections pass untested now; missing: the check runs), the counters since
-the start `checked`, `passed`, `refused`, `unanswered` (of those tested:
+connections pass untested now; missing: the check runs; never with strict),
+the counters since the start `checked`, `passed`, `refused`, `unanswered` (of those tested:
 without an answer), `unchecked` (passed without a test) and `cut`, and
 `recent`, the last connections it cut, the newest first (at most 8): `at`
 (seconds since the epoch), `device` (its address), `proto` (`tcp`, `udp`,
 `icmp`, `icmpv6`), `destination` (`203.0.113.5:25`, `[2001:db8::5]:25`)
 and `answer` (`tcp reset`, `icmp unreachable <type>/<code>`, `no answer`).
+
+`check_mode` is `fast` or `strict` (missing: a daemon before 1.4.0, which
+knows only the first). With [strict](local-breakout.md#strict-mode) there
+are besides: `outage_secs` (`check_outage`), `closed` while the breakout is
+closed for new connections (`reason`: `server_away`, `no_gateway` or
+`not_ready`; `text`, the reason in words; `since`, seconds since the epoch;
+`remembered`, how many targets still work, and `remembered_secs`, the last of
+them so long), `held` (`now` and `total`: the connections that wait and
+waited; `wait_mean_ms` and `wait_max_ms`, how long in the last ten minutes;
+missing: none did), `refused_closed` (new connections refused without a
+verdict, by their reason: `server_away`, `no_gateway`, `too_many`,
+`protocol`, `not_syn`) and `silent_firewall` (`true`: the firewall drops in
+silence, every refused connection waits `wait_ms`). `notes` of a breakout
+says what to know of its settings: that the client may switch strict mode
+off by itself, or (at its server) that it still runs fast.
 The connections cut lately:
 
 ```sh
