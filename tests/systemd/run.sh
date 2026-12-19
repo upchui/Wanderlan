@@ -603,10 +603,23 @@ ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
 check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
+# (A tunnel with lanes splits them whatever is set and the path does with
+# fragments; with one lane beta follows the test of the path again.)
+if [ "$RELAY" = 1 ]; then
+  sleep 3
+  check "beta still splits them between the boxes: its tunnel to alpha has lanes" \
+    eval '[ "$(split_between_of beta alpha)" = true ]'
+  check "beta: one lane to alpha" x beta "wanderlan settings lanes alpha 1 --confirm"
+fi
 wait_for 30 "beta no longer splits them (the path keeps the fragments; its program only clamps the MSS)" \
   x beta "! wl-hooks \$(tun alpha) egress | grep -q 'frag=' && wl-hooks \$(tun alpha) egress | grep -q ' mss='"
 wait_for 30 "the program is released while beta runs on" released "$ids"
 wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
+if [ "$RELAY" = 1 ]; then
+  check "beta: the lanes of its tunnel to alpha as before" \
+    x beta "wanderlan settings lanes alpha default --confirm"
+  with_lanes beta alpha
+fi
 healthy
 
 begin "Local breakout under the hardened unit: sysctls written and put back"
