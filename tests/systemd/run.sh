@@ -568,6 +568,14 @@ begin "Splitting packets under the hardened unit (CAP_BPF, the call bpf), and ta
 # id any more (it never uses an id again).
 split_ids() { x beta "wl-state --ids \$(tun alpha) egress"; }
 released() { [ -n "$1" ] && ! x beta "bpftool prog show id $1" >/dev/null 2>&1; }
+# The kernel has the program of that filter: its id in $ids. Read and looked
+# up again until both fit: in the first seconds after a start beta changes
+# the program several times (what it learns of alpha, the lanes, the relay),
+# so also between the two.
+split_loaded() {
+  ids=$(split_ids)
+  [ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q 'name wl_e_'"
+}
 check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
 # 1386: a path of 1500 less the outer headers and WireGuard's (60), rounded
 # down to a multiple of 16 (1440, what WireGuard encrypts), less the VXLAN
@@ -588,9 +596,7 @@ wait_for 60 "beta: alpha puts the tunnel packets together, the frames to it go w
   eval '[ "$(split_between_of beta alpha)" = true ]'
 check "beta: on a TCX link, no filter of tc" \
   x beta "wl-hooks --attach \$(tun alpha) egress | grep -q '^tcx wl e' && [ -z \"\$(tc filter show dev \$(tun alpha) egress)\" ]"
-ids=$(split_ids)
-check "the kernel has the program of the filter (id ${ids:-none})" \
-  eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
+wait_for 15 "the kernel has the program of the filter" split_loaded
 wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
 x beta "systemctl stop wanderland"
 check "beta stopped: its reassembly as before, the record gone" \
@@ -601,9 +607,7 @@ nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta started again: it splits again (fragments inside)" \
   x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(pace (planes=[0-9]+ )?(hold )?)?(nat=[0-9]+ |hash )?frag=1386( |$)'"
-ids=$(split_ids)
-check "the kernel has the program of the filter (id ${ids:-none})" \
-  eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
+wait_for 15 "the kernel has the program of the filter" split_loaded
 wait_for 60 "beta: alpha says again that it puts the tunnel packets together" \
   eval '[ "$(split_between_of beta alpha)" = true ]'
 check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
