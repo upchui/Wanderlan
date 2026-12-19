@@ -287,7 +287,10 @@ impl Controller {
             _ => super::lanes::LaneDevices::new(),
         };
         // What the compression dropped on the network's WireGuard devices
-        // (all their tunnels), where the programs are this daemon's.
+        // (all their tunnels), where the programs are this daemon's; and
+        // what the programs dropped of the legs' packets without the MPTCP
+        // option.
+        let mut short_drops = 0;
         let compress_drops = wg_spec.map_or((0, 0), |spec| {
             let mut drops = (0, 0);
             let devices = std::iter::once(&spec.name).chain(spec.lanes.iter().map(|l| &l.name));
@@ -299,8 +302,14 @@ impl Controller {
                     {
                         let n = |what| view.counts.get(&(link.index, what)).copied().unwrap_or(0);
                         match direction {
-                            Direction::Ingress => drops.0 += n(hook::Count::Undecodable),
-                            Direction::Egress => drops.1 += n(hook::Count::CompressFailed),
+                            Direction::Ingress => {
+                                drops.0 += n(hook::Count::Undecodable);
+                                short_drops += n(hook::Count::HeadersRefused);
+                            }
+                            Direction::Egress => {
+                                drops.1 += n(hook::Count::CompressFailed);
+                                short_drops += n(hook::Count::HeadersFailed);
+                            }
                         }
                     }
                 }
@@ -418,7 +427,11 @@ impl Controller {
                             .map(|l| l.inner);
                         crate::relay::status(self.relay.as_ref(), &self.network, inner)
                     })
-                    .flatten();
+                    .flatten()
+                    .map(|status| wanderlan_core::api::RelayStatus {
+                        short_drops,
+                        ..status
+                    });
                 PeerStatus {
                     shaper,
                     pacer,

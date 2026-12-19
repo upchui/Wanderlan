@@ -106,6 +106,7 @@
 //! switch it off there); a setting per tunnel.
 
 mod cap;
+mod headers;
 mod intercept;
 pub mod leg;
 mod memory;
@@ -349,6 +350,8 @@ struct Inner {
     /// How often the peers with B1 changed: a network whose tunnels have
     /// lanes reconciles when it sees a new count.
     hooks: AtomicU64,
+    /// The legs' packets without the MPTCP option ([`headers`]).
+    follow: Mutex<headers::Follow>,
     /// What the status shows, as the last tick left it.
     view: Mutex<View>,
 }
@@ -520,7 +523,8 @@ impl Relay {
     /// and without legs, nothing of it stays in the kernel
     /// ([`setup::Setup::settle`], [`intercept::Intercept::withdraw`]).
     async fn tick(&self) {
-        let input = self.claimed();
+        let mut input = self.claimed();
+        self.headers(input.as_mut());
         let mut setup = self.inner.setup.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
@@ -582,6 +586,86 @@ impl Relay {
         if let Some(s) = &self.inner.splitter {
             s.steer(&floors, &rtts, carried);
         }
+    }
+
+    /// The legs' packets without the MPTCP option ([`headers`]): the peers
+    /// that take them to the reconcile, the MTU of the routes to each of
+    /// `input` as their subflows are now, the warm legs from before it
+    /// closed, the entries of closed subflows out of the table.
+    fn headers(&self, input: Option<&mut NetInput>) {
+        use wanderlan_core::sys::headers as core;
+        let mut follow = self.follow();
+        let missing = core::missing();
+        let legs = &self.inner.legs;
+        let asked: BTreeMap<Ipv4Addr, headers::Asked> = input
+            .as_ref()
+            .map(|i| {
+                let asked = |p: &PeerInput| headers::Asked {
+                    mtu: p.mtu,
+                    takes: legs.takes_headers(p.inner),
+                };
+                i.peers.iter().map(|p| (p.inner, asked(p))).collect()
+            })
+            .unwrap_or_default();
+        // (A peer that has not answered since the claim is not asked for
+        // yet, one whose daemon started anew is until its answer: the
+        // programs stay, its subflows say what they do.)
+        let peers: BTreeSet<Ipv4Addr> = asked
+            .iter()
+            .filter(|(_, a)| missing.is_none() && a.takes == Some(true))
+            .map(|(p, _)| *p)
+            .collect();
+        if core::set_peers(&peers) {
+            self.inner.hooks.fetch_add(1, Ordering::SeqCst);
+        }
+        let now = std::time::Instant::now();
+        let maps = core::made_header_maps();
+        let sample = match &input {
+            Some(i) => follow.sample(i.own),
+            None => headers::Sample::default(),
+        };
+        let set_mss = |peer, mss| {
+            maps.as_ref().is_some_and(|m| match m.set_mss(peer, mss) {
+                Ok(()) => true,
+                Err(e) => {
+                    debug!("Lane relay: the MSS of {peer} for the programs: {e}");
+                    false
+                }
+            })
+        };
+        let mtus = follow.tick(
+            now,
+            &asked,
+            &core::in_place(),
+            missing.as_deref(),
+            &sample,
+            set_mss,
+        );
+        let stale = follow.stale(now, &sample);
+        if !stale.is_empty() {
+            legs.renew(&stale);
+        }
+        let Some(input) = input else {
+            return;
+        };
+        for p in &mut input.peers {
+            if let Some(mtu) = mtus.get(&p.inner) {
+                p.mtu = *mtu;
+            }
+        }
+        let own = input.own;
+        for key in follow.sweep(now, sample.table.as_ref(), || subflows::any(own)) {
+            if let Some(Err(e)) = maps.as_ref().map(|m| m.forget(key)) {
+                debug!("Lane relay: an entry of the programs' table stays: {e}");
+            }
+        }
+    }
+
+    fn follow(&self) -> std::sync::MutexGuard<'_, headers::Follow> {
+        self.inner
+            .follow
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What the status shows after a tick: the network, the peers, the
@@ -755,7 +839,16 @@ impl Relay {
                 None => (None, None),
             },
         };
+        let (short, short_why) = match self.follow().state(peer) {
+            Some(Ok(())) => (Some(true), None),
+            Some(Err(why)) => (Some(false), Some(why.to_string())),
+            None => (None, None),
+        };
         RelayStatus {
+            short,
+            short_why,
+            // (The network's: the status of the tunnels adds them.)
+            short_drops: 0,
             on,
             ready,
             why,
@@ -792,7 +885,10 @@ impl Relay {
     pub async fn stop(&self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
         // (After a tick that runs.) Every socket of a leg reset while its
-        // routes and guards are there, then they go.
+        // routes and guards are there, then they go. (No peer sends packets
+        // without the MPTCP option after that: their ranges and the programs
+        // go at the next reconcile, of this daemon or the next.)
+        wanderlan_core::sys::headers::set_peers(&BTreeSet::new());
         let mut setup = self.inner.setup.lock().await;
         if let Some(s) = &self.inner.splitter {
             s.prune(None).await;
@@ -964,6 +1060,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             stopped: AtomicBool::new(false),
             intercept: tokio::sync::Mutex::new(Some(intercept)),
             hooks: AtomicU64::new(0),
+            follow: Mutex::default(),
             view: Mutex::default(),
         }),
     })

@@ -113,7 +113,7 @@ use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
 use wanderlan_core::lanes::Role;
 use wanderlan_core::relay::{
-    self, HEADER_LEN, Header, Kind, PORT_FIRST, REPLY_LEN, Reply, Status, network_id,
+    self, HEADER_LEN, Header, Kind, PORT_FIRST, REPLY_LEN, Reply, Status, Takes, network_id,
 };
 
 use super::split::Splitter;
@@ -244,9 +244,9 @@ struct Pool {
     told_ready: bool,
     /// The peer answered a hello with OK or busy: it relays.
     capable: bool,
-    /// What the peer's last OK to a hello said of IPv6: it takes the
-    /// splits of IPv6 connections (`None`: no OK yet).
-    ipv6: Option<bool>,
+    /// What the peer takes, as its last OK to a hello said (`None`: no OK
+    /// yet).
+    takes: Option<Takes>,
     /// The splits to the peer begun lately: the pool's size where the
     /// environment sets none.
     demand: Demand,
@@ -336,7 +336,7 @@ impl Pool {
             failed: None,
             told_ready: false,
             capable: false,
-            ipv6: None,
+            takes: None,
             demand: Demand::new(now),
         }
     }
@@ -1090,7 +1090,45 @@ impl Legs {
     /// OK to a hello said (`None`: none came yet; one of 1.3.28 or older
     /// says no).
     pub fn takes_ipv6(&self, peer: Ipv4Addr) -> Option<bool> {
-        self.lock().pools.get(&peer).and_then(|p| p.ipv6)
+        self.takes(peer).map(|t| t.ipv6)
+    }
+
+    /// Whether the peer restores the packets of the legs without their
+    /// MPTCP option, as its last OK to a hello said (`None`: none came yet;
+    /// one of 1.3.30 or older says no).
+    pub fn takes_headers(&self, peer: Ipv4Addr) -> Option<bool> {
+        self.takes(peer).map(|t| t.headers)
+    }
+
+    fn takes(&self, peer: Ipv4Addr) -> Option<Takes> {
+        self.lock().pools.get(&peer).and_then(|p| p.takes)
+    }
+
+    /// Closes the warm legs to the peers with a subflow of `stale` (by its
+    /// port here and at the peer; [`super::headers::Follow::stale`]): the
+    /// pool dials them anew.
+    pub fn renew(&self, stale: &BTreeMap<Ipv4Addr, BTreeSet<(u16, u16)>>) {
+        let mut s = self.lock();
+        for (peer, ports) in stale {
+            let Some(pool) = s.pools.get_mut(peer) else {
+                continue;
+            };
+            let before = pool.legs.len();
+            pool.legs.retain(|l| {
+                let stays = !sock::subflows(&l.stream)
+                    .is_some_and(|all| all.iter().any(|f| ports.contains(&(f.local, f.remote))));
+                if !stays {
+                    sock::abort(&l.stream);
+                }
+                stays
+            });
+            let closed = before - pool.legs.len();
+            if closed > 0 {
+                debug!(
+                    "Lane relay: {closed} warm legs to {peer} began before its packets went without the MPTCP option: dialed anew"
+                );
+            }
+        }
     }
 
     /// The peer has a warm leg with its subflows, or a fallback of a
@@ -1320,17 +1358,27 @@ async fn dial(
     changed.notify_waiters();
     let now = Instant::now();
     match result {
-        Ok((stream, ipv6)) => {
+        Ok((stream, takes)) => {
             if let Some(why) = pool.failed.take() {
                 info!("Lane relay: {peer} answers again (it did not: {why})");
             }
-            if pool.ipv6 != Some(ipv6) {
+            if pool.takes.map(|t| t.ipv6) != Some(takes.ipv6) {
                 info!(
                     "Lane relay: {peer} {} the splits of IPv6 connections",
-                    if ipv6 { "takes" } else { "does not take" }
+                    if takes.ipv6 { "takes" } else { "does not take" }
                 );
-                pool.ipv6 = Some(ipv6);
             }
+            if pool.takes.map(|t| t.headers) != Some(takes.headers) {
+                info!(
+                    "Lane relay: {peer} {} the legs' packets without the MPTCP option",
+                    if takes.headers {
+                        "takes"
+                    } else {
+                        "does not take"
+                    }
+                );
+            }
+            pool.takes = Some(takes);
             debug!(
                 "Lane relay: a warm leg to {peer} ({:?})",
                 sock::info(&stream)
@@ -1372,13 +1420,13 @@ async fn dial(
     }
 }
 
-/// A leg to `peer` whose hello it answered with OK, and whether its OK
-/// said that it takes the splits of IPv6 connections.
+/// A leg to `peer` whose hello it answered with OK, and what its OK said it
+/// takes.
 async fn open(
     own: Ipv4Addr,
     peer: Ipv4Addr,
     settings: Settings,
-) -> Result<(TcpStream, bool), DialError> {
+) -> Result<(TcpStream, Takes), DialError> {
     let fail = |why: String| DialError { why, busy: false };
     let to = SocketAddrV4::new(peer, PORT_FIRST);
     let mut stream = timeout(CONNECT_WAIT, sock::connect(to, settings.nodelay.msk))
@@ -1417,7 +1465,7 @@ async fn open(
             busy: reply.version == relay::VERSION && reply.status == Status::Busy,
         });
     }
-    Ok((stream, reply.takes_ipv6()))
+    Ok((stream, reply.takes()))
 }
 
 /// The listener's thread: the legs of the relay's peers, each served apart
@@ -1515,8 +1563,12 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
         return;
     }
     let status = hello(state, peer);
-    // (Whether this box takes the splits of IPv6 connections: in its OK.)
-    let reply = Reply::hello(status, header.split_id, super::splits_ipv6()).encode();
+    // (What this box takes: in its OK.)
+    let takes = Takes {
+        ipv6: super::splits_ipv6(),
+        headers: wanderlan_core::sys::headers::missing().is_none(),
+    };
+    let reply = Reply::hello(status, header.split_id, takes).encode();
     let _ = timeout(HEADER_WAIT, stream.write_all(&reply)).await;
     if status != Status::Ok {
         debug!("Lane relay: a hello of {peer} answered {}", status.as_str());

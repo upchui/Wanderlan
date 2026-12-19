@@ -1841,6 +1841,18 @@ pub struct RelayStatus {
     /// Of `splits`, those of IPv6.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ipv6_splits: u64,
+    /// The packets of the legs go without the MPTCP option both ways, each
+    /// with 28 bytes more of data (both boxes take them so); false: with it,
+    /// with why (`short_why`); none from a daemon before 1.4.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_why: Option<String>,
+    /// The packets of the legs that the programs dropped since they were put
+    /// in place because they did not fit their subflow (of the network's
+    /// WireGuard devices, all its tunnels).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub short_drops: u64,
 }
 
 /// The subflows of one lane of the lane relay ([`RelayStatus`]).
@@ -1935,6 +1947,17 @@ impl RelayStatus {
             (Some(false), Some(why)) => out.push_str(&format!("; IPv4 only ({why})")),
             (Some(false), None) => out.push_str("; IPv4 only"),
             (None, _) => {}
+        }
+        match (self.short, &self.short_why) {
+            (Some(true), _) => out.push_str("; packets without the MPTCP option"),
+            (Some(false), Some(why)) => {
+                out.push_str(&format!("; packets with the MPTCP option ({why})"));
+            }
+            (Some(false), None) => out.push_str("; packets with the MPTCP option"),
+            (None, _) => {}
+        }
+        if self.short_drops > 0 {
+            out.push_str(&format!(" ({} that did not fit dropped)", self.short_drops));
         }
         out
     }

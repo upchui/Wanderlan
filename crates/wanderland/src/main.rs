@@ -147,6 +147,7 @@ fn main() -> ExitCode {
         stripe_lanes();
         reseq_lanes();
         compress_switch();
+        headers_switch();
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -219,6 +220,20 @@ fn compress_switch() {
         ),
         Ok(false) => {}
         Err(e) => tracing::warn!("{e}; the table of the compression stays on"),
+    }
+}
+
+/// The switch of the legs' packets without the MPTCP option
+/// ([`wanderlan_core::sys::headers::ENV`]): read once, said once where it is
+/// off (or where its value is none).
+fn headers_switch() {
+    use wanderlan_core::sys::headers::{ENV, start};
+    match start(std::env::var(ENV).ok().as_deref()) {
+        Ok(true) => tracing::info!(
+            "Lane relay: the packets of the legs keep their MPTCP option, both ways ({ENV}=0)"
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("{e}; the packets of the legs go without the MPTCP option"),
     }
 }
 

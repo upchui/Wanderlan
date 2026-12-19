@@ -667,6 +667,13 @@ impl Host {
                             wanderlan_core::datapath::relay_attached(&merged.desired, &actual),
                         );
                     }
+                    // (The legs' packets without the MPTCP option: for whom
+                    // everything is in place; nothing without it.)
+                    if !actual.headers.is_empty() {
+                        use wanderlan_core::{datapath, sys::headers};
+                        headers::set_refused(datapath::headers_refused(&merged.desired, &actual));
+                        headers::set_in_place(datapath::headers_in_place(&merged.desired, &actual));
+                    }
                     self.applied.send_modify(|g| *g += 1);
                     if let Some(e) = own_error {
                         return Err(ReconcileError::Plan(e));

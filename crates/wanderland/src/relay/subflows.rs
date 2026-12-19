@@ -442,6 +442,26 @@ pub fn legs_left(own: Ipv4Addr) -> io::Result<usize> {
     Ok(n)
 }
 
+/// The sockets of legs at the box's inner address `own` in any state but
+/// closed, those in TIME_WAIT (which still answer) too: the peer, the port
+/// here and there. An entry of the programs without one is nobody's
+/// ([`super::headers::Follow::sweep`]).
+pub fn any(own: Ipv4Addr) -> io::Result<std::collections::BTreeSet<(Ipv4Addr, u16, u16)>> {
+    let req = diag_request(
+        1,
+        (SOCK_DIAG_BY_FAMILY, DUMP),
+        0,
+        SENDING | 1 << TIME_WAIT,
+        &[0; 48],
+        &bytecode(),
+    );
+    let mut out = std::collections::BTreeSet::new();
+    Diag::open()?.dump(&req, |msg| {
+        out.extend(subflow(msg, own).map(|s| (s.peer, s.ports.0, s.ports.1)));
+    })?;
+    Ok(out)
+}
+
 /// The ids of the sockets in TIME_WAIT at `own` and the port of lane 1 to
 /// 3 now.
 fn time_wait_dump(diag: &mut Diag, own: Ipv4Addr) -> io::Result<Vec<[u8; 48]>> {
