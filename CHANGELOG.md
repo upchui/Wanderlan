@@ -44,32 +44,32 @@ All notable changes to wanderlan are documented in this file.
   and later.
 - Full UDP packets go through an encrypted tunnel with nearly as little
   around them as TCP. A full frame (1500 bytes of IP) does not fit the path
-  inside WireGuard and went as two packets, the second with 60 bytes of headers
-  and padding for some 90 of the frame: of what the line carried 86.4 % was
-  data. Between two boxes of 1.4.0 the rest of one frame travels in the
-  packet of the next one, 16 full frames in 17 packets: 92.5 % (TCP through
-  the lane relay: 93.3 % with this version, see below). On a line of 100
-  Mbit/s in the lab 91 Mbit/s of data arrived where 83 did. The frame is cut after the compression, so
-  datagrams of up to 1390 bytes go in one packet (1358 before).
+  inside WireGuard and went as two packets, the second with 60 bytes of
+  headers and padding for some 90 of the frame: of what the line carried
+  86.4 % was data. Between two boxes of 1.4.0 the rest of one frame travels
+  in the packet of the next one, 16 full frames in 17 packets: 92.5 % (TCP
+  through the lane relay: 93.3 % with this version, see below). On a line of
+  100 Mbit/s in the lab 91 Mbit/s of data arrived where 83 did. The frame is
+  cut after the compression, so datagrams of up to 1390 bytes go in one
+  packet (1358 before).
   Nothing waits where little goes through: a rest waits for the next frame
   only where large UDP frames come at more than 16 Mbit/s (8 of them more
   than one every 0.75 ms), and then at most 1 ms; every other leaves at once,
   as before. TCP and small packets never wait, and a flow keeps its order. A
   lost packet costs the one or two frames with a part in it, as before, and
   one that comes late, on a line that reorders, none: its frames are put
-  together up to 0.2 s later. Where a line
-  gets far more than it carries, the peer counts which way brings more
-  frames through, bundled or not, and has the box take that one. The BPF
-  programs of the WireGuard devices do it all, nothing passes the daemon; a
-  timer needs a veth pair of the daemon (`wlrest`, `wlrestb`), which goes
-  when it stops. It does not ask whether the path loses fragments: the bytes
-  are saved on any. Towards a box of 1.3.31 or older the split stays as it was,
-  and `WANDERLAN_BUNDLE=0` turns the bundling off on a box
-  (`WANDERLAN_BUNDLE_HOLD=0`: no rest waits). `wanderlan status` says
-  `bundling: both ways; 16000 packets cut, the rest of 15000 in the next
-  one (waited 0.1 ms, at most 1.0 ms)` (`bundled`, `wireguard.bundle`; there
-  also how many of the peer's packets the line lost, and how many came late:
-  `missing`, `behind`, `behind_most`).
+  together up to 0.2 s later. Where a line gets far more than it carries,
+  the peer counts which way brings more frames through, bundled or not, and
+  has the box take that one. The BPF programs of the WireGuard devices do it
+  all, nothing passes the daemon; a timer needs a veth pair of the daemon
+  (`wlrest`, `wlrestb`), which goes when it stops. It does not ask whether
+  the path loses fragments: the bytes are saved on any. Towards a box of
+  1.3.31 or older the split stays as it was, and `WANDERLAN_BUNDLE=0` turns
+  the bundling off on a box (`WANDERLAN_BUNDLE_HOLD=0`: no rest waits).
+  `wanderlan status` says `bundling: both ways; 16000 packets cut, the rest
+  of 15000 in the next one (waited 0.1 ms, at most 1.0 ms)` (`bundled`,
+  `wireguard.bundle`; there also how many of the peer's packets the line
+  lost, and how many came late: `missing`, `behind`, `behind_most`).
 - Where the path to a peer gets smaller under the lane relay's connections,
   the box no longer keeps that size for ten minutes for everything else it
   sends to the peer through WireGuard: the MTU of their routes is locked
@@ -81,7 +81,7 @@ All notable changes to wanderlan are documented in this file.
   bytes in every full segment stays at home: BPF programs of the WireGuard
   devices take it out on the way out and write it back at the other box,
   checked against the connection it belongs to; the kernels' MPTCP sees
-  what it always saw. Towards a peer of 1.3.30 or older, and where a box's
+  what it always saw. Towards a peer of 1.3.31 or older, and where a box's
   programs are missing, the packets go as before, also in the middle of a
   transfer. `wanderlan status` says whether it is in use (`packets without
   the MPTCP option`, `short` in `--json`), or why not;

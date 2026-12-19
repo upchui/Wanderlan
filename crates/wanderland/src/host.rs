@@ -128,11 +128,6 @@ impl Applied {
     }
 }
 
-/// What of the lanes the programs carry (`all` the merged desired state,
-/// `actual` after the reconcile), for the network with the desired state
-/// `own`: its tunnels' marks and pacers. Where it has no tunnel with lanes
-/// nothing of them is judged (`judged` false: the lanes of the other
-/// networks are theirs).
 /// What the programs of the network's WireGuard devices (`own`, its part of
 /// `desired`) bundle: whether they put the bundles of their peers together
 /// ([`wanderlan_core::datapath::unbundles`]), and the peers whose tunnel
@@ -154,6 +149,11 @@ fn bundles_of(
     (takes, sends)
 }
 
+/// What of the lanes the programs carry (`all` the merged desired state,
+/// `actual` after the reconcile), for the network with the desired state
+/// `own`: its tunnels' marks and pacers. Where it has no tunnel with lanes
+/// nothing of them is judged (`judged` false: the lanes of the other
+/// networks are theirs).
 fn lanes_applied(
     own: Option<&Desired>,
     all: &Desired,
