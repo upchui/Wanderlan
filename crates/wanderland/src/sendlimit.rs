@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 use wanderlan_core::api::ShaperStatus;
 use wanderlan_core::config::{Shape, format_rate};
 use wanderlan_core::identity::SiteId;
@@ -689,17 +689,26 @@ impl Core {
             t.restart(asked.at);
         }
         #[allow(clippy::cast_precision_loss)]
-        t.sample(
-            Sample {
-                sent: asked.at,
-                tx: asked.tx as f64,
-                path: asked.path as f64,
-                rx: a.rx as f64,
-                came: secs(a.came),
-                at: secs(a.counted.max(a.came)),
-            },
-            now,
+        let sample = Sample {
+            sent: asked.at,
+            tx: asked.tx as f64,
+            path: asked.path as f64,
+            rx: a.rx as f64,
+            came: secs(a.came),
+            at: secs(a.counted.max(a.came)),
+        };
+        trace!(
+            "send limit to \"{}\": asked {:.4} sent {} path {} got {} came {:.4} counted {:.4} answered {now:.4} limit {:?}",
+            live.fed.name,
+            sample.sent,
+            asked.tx,
+            asked.path,
+            a.rx,
+            sample.came,
+            sample.at,
+            t.limit(now).map(bits)
         );
+        t.sample(sample, now);
     }
 
     /// Every [`TICK`]: the law, the limits, the next questions.

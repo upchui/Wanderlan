@@ -74,6 +74,10 @@ const HEAVY: f64 = 0.05;
 /// The first step of a try, and the most (shares of the limit).
 const STEP: f64 = 0.02;
 const STEP_MAX: f64 = 0.32;
+/// ... and the first one after a limit was found where none was known: the
+/// bursts a transfer starts with overflow a small buffer before the path is
+/// full, so it may be far too low.
+const STEP_NEW: f64 = 0.08;
 /// How long a step is looked at (s), and how long it may take to get the
 /// traffic for it.
 const STEP_SPAN: f64 = 0.6;
@@ -206,6 +210,8 @@ pub struct Tunnel {
     /// When the next try is due, and the time between two.
     next: f64,
     every: f64,
+    /// The limit was found just now, where none was known.
+    new: bool,
     /// What the other tunnels sent when the limit was found.
     others: f64,
     /// When the limit was last seen to hold.
@@ -227,6 +233,7 @@ impl Tunnel {
             drain: 0.0,
             next: now + PROBE_MIN,
             every: PROBE_MIN,
+            new: false,
             others: 0.0,
             seen: now,
             said: Vec::new(),
@@ -556,6 +563,7 @@ impl Tunnel {
             });
             self.hold(PROBE_MIN, now);
             self.next = now + PROBE_FIRST;
+            self.new = from.is_none();
             return false;
         }
         let enough = if before > HEAVY {
@@ -801,7 +809,8 @@ impl<K: Ord + Clone> Law<K> {
                 continue;
             }
             if best.as_ref().is_none_or(|(_, l, _)| limit < *l) {
-                best = Some((key.clone(), limit, step.max(STEP)));
+                let least = if t.new { STEP_NEW } else { STEP };
+                best = Some((key.clone(), limit, step.max(least)));
             }
         }
         let Some((key, _, step)) = best else {
@@ -810,6 +819,7 @@ impl<K: Ord + Clone> Law<K> {
         let others = self.others(&key, now);
         if let Some(t) = self.tunnels.get_mut(&key) {
             t.others = others;
+            t.new = false;
             let delay = t.queue(now - 0.4, now);
             t.state = State::Probe {
                 from: t.limit.unwrap_or_default(),
@@ -874,8 +884,13 @@ impl<K: Ord + Clone> Law<K> {
         if more {
             t.said.push(Said::Raised { from, limit });
         }
-        let every = if more { PROBE_MIN } else { t.every * 2.0 };
-        t.hold(every, now);
+        if rate > 0.0 {
+            t.hold(if more { PROBE_MIN } else { t.every * 2.0 }, now);
+        } else {
+            // (Nothing was lost on it: again soon, the traffic may grow.)
+            t.hold(t.every, now);
+            t.next = now + PROBE_FIRST;
+        }
         // The others at their limit that lost with it have the same path.
         let since = t.since;
         let mut partner: Option<(K, f64)> = None;
