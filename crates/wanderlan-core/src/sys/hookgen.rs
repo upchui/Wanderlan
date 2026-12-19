@@ -1631,12 +1631,14 @@ mod tests {
     /// 182 more; since the split tells a frame whose checksum is still to
     /// be computed by the kernel's own state, [`crate::sys::frag`], 2 960
     /// fewer; since the split cuts a packet into as many parts as it needs,
-    /// up to the largest IPv4 packet, [`crate::sys::frag`], 330 380 more.)
+    /// up to the largest IPv4 packet, [`crate::sys::frag`], 330 380 more;
+    /// since the lanes take the fragments of a packet, both the steering
+    /// and the mux of the lane server, [`crate::sys::lanes`], 10 560 more.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0xc6cb_5ff0, 498, 996_039));
+        assert_eq!(relay_off_digest(), (0x16bb_4a9c, 498, 1_006_599));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -1837,19 +1839,20 @@ mod tests {
 
     /// Without the resequencing the programs of the lanes are those of
     /// before it came (with the striping of commit feaa6be), byte for
-    /// byte: the same hashes, the same names.
+    /// byte: the same hashes, the same names. (The steering with one change
+    /// since: it takes the fragments of a packet too.)
     #[test]
     fn without_the_resequencing_the_lanes_stay_as_they_were() {
         assert_eq!(
             lane_hashes(),
             [
-                0x2dd5_cd65,
-                0xdb7e_6c1c,
-                0xff71_0aeb,
+                0xcc38_1bfd,
+                0x72f7_da93,
+                0x97fa_1b1b,
                 0xf7ef_f1ae,
-                0xf736_470a,
-                0xf0a5_14ff,
-                0x9e62_e506,
+                0x73df_a922,
+                0xfe67_0df0,
+                0x9e41_643a,
                 0xf7ef_f1ae,
             ]
         );
