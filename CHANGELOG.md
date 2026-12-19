@@ -4,7 +4,7 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.3.31] - 2026-12-19
 
-- Full UDP frames arrive on every lane of a tunnel again. **Affected:
+- Full UDP frames arrive on every lane of a tunnel. **Affected:
   1.3.0 to 1.3.30**, encrypted tunnels over IPv4 with more than one lane
   (four are the default) whose path is too small for a full frame (any of
   1500 bytes) and carries IP fragments, with `fragments` at `auto` or
