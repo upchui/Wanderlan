@@ -557,6 +557,8 @@ top of all alike):
 | the same short, by the table (1.3.29) | VXLAN inside 22, IP 20, ICMP 8, padding 6 | 56 | 172 | 32.6 % |
 | UDP in a full frame (1514), split by the box | two packets as above, each with its own IP header | 1472 | 1500 + 268 | 83.3 % |
 | the same fragmented outside, where fragments pass | one packet of 1614 in two fragments | 1472 | 1500 + 134 | 90.1 % |
+| the same split between the boxes (1.3.30) | its VXLAN packet of 1554 in two, each in a packet of WireGuard | 1472 | 1500 + 204 | 86.4 % |
+| the same with [the rest in the next packet](how-it-works.md#the-rest-in-the-next-packet) (1.3.31), under load | 16 frames in 17 packets of WireGuard; VXLAN inside 22 per frame, 24 per packet (IP 20, bundle 4) | 1472 | 1592 on average | 92.5 % |
 | an ACK of a leg (no SACK) | inside IP 20, TCP 20, MPTCP 12, padding 12 | 0 | 124 | |
 | an ACK of TCP in the VXLAN tunnel | 54 inside, IP 20, TCP 20, timestamps 12, padding 6 | 0 | 172 | |
 
@@ -575,7 +577,8 @@ took 1328 in 1488). A full frame is
 the costly case for UDP that the devices send at 1500 (TCP is clamped to
 fit): beyond the second packet's 268 bytes, each frame is two packets for
 WireGuard to encrypt and the line to carry, and is lost where either is
-lost. What the boxes send themselves is next to nothing beside that: the
+lost (between two boxes of 1.3.31 a stream of them is 17 packets for 16
+frames). What the boxes send themselves is next to nothing beside that: the
 control probes (a request of about 210 bytes and its reply of 122, every
 5 s per peer, up to five a second while the lane relay's cap measures),
 WireGuard's keepalives (60 bytes every 25 s from an idle client), the

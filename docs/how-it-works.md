@@ -863,6 +863,9 @@ fill them and leave 86; the next one has 1330 left beside these and leaves
 172, and so on: after 16 frames the rest is as large as a packet can take,
 and it goes on its own. 16 full frames go in 17 packets, 23,552 bytes of
 data in 25,468 on the path: 92.5 %. (TCP through the lane relay has 91.5 %.)
+The packets are a multiple of 16 bytes, as WireGuard pads them: 1424 on a
+path of 1492 (PPPoE), 92.5 % there too, and 1408 on one of 1500 over IPv6,
+91.2 %.
 
 **Nothing waits where little goes through.** A rest waits only where the next
 frame is about to come: after 8 large UDP frames in a row to that peer on

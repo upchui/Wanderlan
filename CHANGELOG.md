@@ -2,6 +2,32 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.31] - 2026-12-19
+
+- Full UDP packets go through an encrypted tunnel with as little around them
+  as TCP. A full frame (1500 bytes of IP) does not fit the path inside
+  WireGuard and went as two packets, the second with 60 bytes of headers
+  and padding for some 90 of the frame: of what the line carried 86.4 % was
+  data. Between two boxes of 1.3.31 the rest of one frame travels in the
+  packet of the next one, 16 full frames in 17 packets: 92.5 % (TCP through
+  the lane relay: 91.5 %). On a line of 100 Mbit/s in the lab 91 Mbit/s of
+  data arrived where 83 did. The frame is cut after the compression, so
+  datagrams of up to 1390 bytes go in one packet (1358 before).
+  Nothing waits where little goes through: a rest waits for the next frame
+  only after 8 large UDP frames in a row, each at most 0.75 ms after the one
+  before, and then at most 1 ms; every other leaves at once, as before. TCP
+  and small packets never wait, and a flow keeps its order. A lost packet
+  costs the one or two frames with a part in it, as before. Where a line
+  gets far more than it carries, the peer counts which way brings more
+  frames through, bundled or not, and has the box take that one. The BPF
+  programs of the WireGuard devices do it all, nothing passes the daemon; a
+  timer needs a veth pair of the daemon (`wlrest`, `wlrestb`), which goes
+  when it stops. Towards a box of 1.3.30 or older the split stays as it was,
+  and `WANDERLAN_BUNDLE=0` turns the bundling off on a box
+  (`WANDERLAN_BUNDLE_HOLD=0`: no rest waits). `wanderlan status` says
+  `bundling: both ways; 16000 packets cut, the rest of 15000 in the next
+  one (waited 0.1 ms, at most 1.0 ms)` (`bundled`, `wireguard.bundle`).
+
 ## [1.3.30] - 2026-12-18
 
 - Full frames through an encrypted tunnel whose path loses fragments

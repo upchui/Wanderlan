@@ -943,5 +943,100 @@ mod tests {
                 assert!(!remove(&net).await.unwrap());
             });
         }
+
+        /// Where the tunnel packets are cut on the WireGuard device
+        /// (`cut_later`): the large datagrams of a socket go whole, but
+        /// through the detour first, so that their checksum is computed
+        /// before anything is cut; the small ones of their flow follow them
+        /// there, and none passes another.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn a_flow_cut_later_keeps_its_order_through_the_detour() {
+            restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let _ = remove(&net).await;
+                net.create_veth("wldta", "wldtb", [2, 0, 0, 0, 0, 1])
+                    .await
+                    .unwrap();
+                let links = net.links().await.unwrap();
+                let index = |n: &str| links.iter().find(|l| l.name == n).unwrap().index;
+                let (a, b) = (index("wldta"), index("wldtb"));
+                for i in [a, b] {
+                    let up = LinkUpdate {
+                        up: Some(true),
+                        ..LinkUpdate::default()
+                    };
+                    net.update_link(i, &up).await.unwrap();
+                }
+                net.add_clsact(a).await.unwrap();
+                let devices = ensure(&net).await.unwrap();
+                let spec = HookSpec {
+                    frag: Some(1386),
+                    whole: true,
+                    cut_later: true,
+                    detour: Some(devices.detour),
+                    count: true,
+                    ..HookSpec::new(Direction::Egress)
+                };
+                net.set_hook(a, &spec).await.unwrap();
+                let rx = packets(b);
+                broadcasts(&rx);
+                let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+                tx.set_broadcast(true).unwrap();
+                let dev = b"wldta\0";
+                // SAFETY: `dev` lives for the call, with its length.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        tx.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_BINDTODEVICE,
+                        dev.as_ptr().cast(),
+                        u32::try_from(dev.len()).unwrap(),
+                    )
+                };
+                assert_eq!(rc, 0, "SO_BINDTODEVICE");
+                let sent: Vec<Vec<u8>> = (0..120u32)
+                    .map(|n| {
+                        let size = [1472, 60, 700][n as usize % 3];
+                        let mut d = n.to_be_bytes().to_vec();
+                        d.extend((4..size).map(|i| (i * 7 + n) as u8));
+                        d
+                    })
+                    .collect();
+                // (As many at a time as the buffer of the reader takes.)
+                let mut got = Vec::new();
+                for some in sent.chunks(30) {
+                    for d in some {
+                        tx.send_to(d, "255.255.255.255:5555").unwrap();
+                    }
+                    got.extend(broadcasts(&rx));
+                }
+                assert_eq!(
+                    got.iter()
+                        .map(|f| u32::from_be_bytes(f[42..46].try_into().unwrap()))
+                        .collect::<Vec<_>>(),
+                    (0..120).collect::<Vec<_>>(),
+                    "in their order"
+                );
+                for (f, d) in got.iter().zip(&sent) {
+                    let udp = &f[34..42 + d.len()];
+                    assert_eq!(udp[8..], d[..]);
+                    // (The small ones that went round have theirs computed
+                    // as well.)
+                    assert!(checksum_right(&f[26..30], udp), "UDP checksum");
+                }
+                let counts = net.hook_counts().await.unwrap();
+                assert_eq!(
+                    (
+                        counts.get(&(a, Count::Detoured)),
+                        counts.get(&(a, Count::Split))
+                    ),
+                    (Some(&40), None),
+                    "the large ones only"
+                );
+                net.delete_link(a).await.unwrap();
+                assert!(remove(&net).await.unwrap());
+            });
+        }
     }
 }

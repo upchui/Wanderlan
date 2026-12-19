@@ -19,7 +19,11 @@
 #     line with a queue counted in bytes and one counted in packets (only
 #     with --parts sweep);
 #   - the round trips of small packets beside such a stream, and of full
-#     frames one at a time (no stream).
+#     frames one at a time (no stream);
+#   - datagrams of mixed sizes in two VLANs, over IPv4 and IPv6, both ways
+#     at once, each with its content, order and sender checked (udp-check of
+#     tests/integration/node): as it is, with loss and reordering, and while
+#     either box restarts (only with --parts check).
 #
 # Usage: scripts/bundle-lab.sh [--rate R] [--mbit M] [--secs S]
 #          [--sizes "S ..."] [--modes "on off"] [--parts "P ..."] [--name N]
@@ -28,10 +32,13 @@
 #   --secs S    seconds per run (default 5)
 #   --sizes S   UDP payloads in bytes (default "1472 1400 1300")
 #   --modes M   the settings (default "on off")
-#   --parts P   of "cost line loss both ping" (the default) and "sweep"
+#   --parts P   of "cost line loss both ping" (the default), "sweep" and
+#               "check"
 #   --offers O  percent of the line offered in the sweep (default "80 85 90
 #               95 100 110 130 150")
 #   --shape R   a shaper on the tunnels of both boxes (`shape`, e.g. 95mbit)
+#   --path N    the MTU of the path at site2 (e.g. 1492; default 1500)
+#   --v6        the underlay over IPv6
 #   --name N    the report: target/bench/N.md (default bundle-lab)
 #
 #   KEEP=1        keep the containers afterwards
@@ -43,7 +50,7 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 
 RATE=100 MBIT=80 SECS=5 SIZES="1472 1400 1300" MODES="on off" PARTS="cost line loss both ping"
-OFFERS="80 85 90 95 100 110 130 150" SHAPE=""
+OFFERS="80 85 90 95 100 110 130 150" SHAPE="" PMTU=1500 V6=""
 name=bundle-lab
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -55,6 +62,8 @@ while [ $# -gt 0 ]; do
     --parts) PARTS=${2:?}; shift 2 ;;
     --offers) OFFERS=${2:?}; shift 2 ;;
     --shape) SHAPE=${2:?}; shift 2 ;;
+    --path) PMTU=${2:?}; shift 2 ;;
+    --v6) V6=1; shift ;;
     --name) name=${2:?}; shift 2 ;;
     -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
@@ -84,10 +93,20 @@ docker build -q -t "$BENCH_TOOLS_IMAGE" "$BENCH_DIR" >/dev/null
 
 # (/proc/sys writable, as for the service: the split between the boxes needs
 # the limits of the reassembly.)
-cat >"$RAW/override.yml" <<'EOF'
+sysctls="" router=""
+if [ -n "$V6" ]; then
+  sysctls='net.ipv6.conf.all.disable_ipv6: "0", net.ipv6.conf.default.disable_ipv6: "0"'
+  router="  router: { sysctls: { $sysctls, net.ipv6.conf.all.forwarding: \"1\" } }"
+  sysctls=", sysctls: { $sysctls }"
+fi
+tool="volumes: [\"$PWD/tests/integration/node/udp-check:/usr/local/bin/udp-check:ro\"]"
+cat >"$RAW/override.yml" <<EOF
 services:
-  site1: { security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined] }
-  site2: { security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined] }
+$router
+  site1: { security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined]$sysctls }
+  site2: { security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined]$sysctls }
+  c-site1: { $tool }
+  c-site2: { $tool }
 EOF
 dc() {
   BENCH_IMAGE=$IMAGE BENCH_UL=$UL BENCH_TR=$TR \
@@ -141,17 +160,34 @@ dc up -d --pull never >&2
 for svc in router site1 c-site1 site2 c-site2; do
   wait_until 30 "$svc ready" x "$svc" "test -f /run/node-ready"
 done
+UPLINK=$(x site1 "ip -o -4 addr show | awk '\$4 ~ /^$UL\\.1\\.10\\// { print \$2; exit }'")
+UPLINK2=$(x site2 "ip -o -4 addr show | awk '\$4 ~ /^$UL\\.2\\.10\\// { print \$2; exit }'")
+TO2=$(x router "ip -o -4 addr show | awk '\$4 ~ /^$UL\\.2\\./ { print \$2; exit }'")
+TO1=$(x router "ip -o -4 addr show | awk '\$4 ~ /^$UL\\.1\\./ { print \$2; exit }'")
+[ -n "$UPLINK" ] && [ -n "$UPLINK2" ] && [ -n "$TO2" ] && [ -n "$TO1" ] ||
+  { echo "no uplink of a site or interface of the router found" >&2; exit 1; }
+A1=$UL.1.10 A2=$UL.2.10
+if [ -n "$V6" ]; then
+  A1=2001:db8:b1::10 A2=2001:db8:b2::10
+  x router "ip addr add 2001:db8:b1::fe/64 dev $TO1 nodad && ip addr add 2001:db8:b2::fe/64 dev $TO2 nodad"
+  x site1 "ip addr add $A1/64 dev $UPLINK nodad && ip -6 route replace default via 2001:db8:b1::fe"
+  x site2 "ip addr add $A2/64 dev $UPLINK2 nodad && ip -6 route replace default via 2001:db8:b2::fe"
+fi
+if [ "$PMTU" != 1500 ]; then
+  x router "ip link set dev $TO2 mtu $PMTU"
+  x site2 "ip link set dev $UPLINK2 mtu $PMTU"
+fi
 network="[network]
 revision = 1
-vlans = \"20\"
+vlans = \"20,30\"
 
 [[site]]
 name = \"site1\"
-address = \"$UL.1.10\"
+address = \"$A1\"
 
 [[site]]
 name = \"site2\"
-address = \"$UL.2.10\"
+address = \"$A2\"
 "
 for s in site1 site2; do
   printf '%s' "$network" | put "$s" /etc/wanderlan/network.toml
@@ -168,13 +204,12 @@ for s in site1 site2; do
 done
 for c in 1 2; do
   x "c-site$c" "ip link add link trunk0 name trunk0.20 type vlan id 20 &&
-    ip addr add 10.20.0.$c/24 dev trunk0.20 && ip link set trunk0.20 up"
+    ip addr add 10.20.0.$c/24 dev trunk0.20 && ip addr add fd20::$c/64 dev trunk0.20 nodad &&
+    ip link set trunk0.20 up &&
+    ip link add link trunk0 name trunk0.30 type vlan id 30 &&
+    ip addr add 10.30.0.$c/24 dev trunk0.30 && ip link set trunk0.30 up"
 done
 wait_until 30 "c-site1 reaches c-site2 in VLAN 20" x c-site1 "ping -c 2 -i 0.2 -W 1 10.20.0.2"
-UPLINK=$(x site1 "ip -o -4 addr show | awk '\$4 ~ /^$UL\\.1\\.10\\// { print \$2; exit }'")
-TO2=$(x router "ip -o -4 addr show | awk '\$4 ~ /^$UL\\.2\\./ { print \$2; exit }'")
-TO1=$(x router "ip -o -4 addr show | awk '\$4 ~ /^$UL\\.1\\./ { print \$2; exit }'")
-[ -n "$UPLINK" ] && [ -n "$TO2" ] && [ -n "$TO1" ] || { echo "no uplink of site1 or interface of the router found" >&2; exit 1; }
 stats_before=$(x t-site1 "cat /proc/sys/kernel/bpf_stats_enabled")
 xp t-site1 "sysctl -qw kernel.bpf_stats_enabled=1"
 
@@ -208,11 +243,50 @@ iperf() {
   after=$(x c-site2 "cat /sys/class/net/trunk0.20/statistics/rx_packets")
   echo "$sent $((after - before))"
 }
+# check_flows <what> [<command>]: for 6 s the devices send each other
+# datagrams of mixed sizes, some 30 Mbit/s a flow: in VLAN 20 over IPv4 and
+# IPv6 and in VLAN 30, both ways at once; after 2 s the command runs. A row
+# per flow.
+check_flows() {
+  local c o dst port who pids=() run
+  for c in 1 2; do
+    x "c-site$c" "rm -f /tmp/check.*; for p in 5311 5312 5313; do
+      (timeout 120 udp-check recv \$p 8 >/tmp/check.\$p 2>&1 &); done; sleep 0.3"
+  done
+  for c in 1 2; do
+    o=$((3 - c))
+    for run in "10.20.0.$o 5311" "fd20::$o 5312" "10.30.0.$o 5313"; do
+      read -r dst port <<<"$run"
+      x "c-site$c" "udp-check send $dst $port 6 2 500 1472 60 1452 1400 700 1472 1300 200 | sed 's/^/$c $port /'" \
+        >"$RAW/sent.$c.$port" &
+      pids+=($!)
+    done
+  done
+  if [ $# -gt 1 ]; then
+    sleep 2
+    eval "$2"
+  fi
+  wait "${pids[@]}"
+  for c in 1 2; do
+    x "c-site$c" "for p in 5311 5312 5313; do for i in \$(seq 200); do [ -s /tmp/check.\$p ] && break; sleep 0.1; done; done"
+  done
+  for c in 1 2; do
+    o=$((3 - c))
+    for run in "5311 VLAN 20, IPv4" "5312 VLAN 20, IPv6" "5313 VLAN 30, IPv4"; do
+      port=${run%% *}
+      who="site$c's to site$o's, ${run#* }"
+      echo "$who|$1|$(cut -d' ' -f3 <"$RAW/sent.$c.$port")|$(x "c-site$o" "cat /tmp/check.$port" | tr ' ' '|')" |
+        awk -F'|' '{ printf "| %s | %s | %d | %d | %.2f %% | %d | %d | %d | %d | %s |\n", $2, $1, $3, $4,
+          100 * ($3 - $4) / $3, $5, $6, $7, $8, $9 }' >>"$OUT"
+      log "$mode: $(tail -n 1 "$OUT")"
+    done
+  done
+}
 bundling() { status "$1" | jq -c '.peers[0].wireguard.bundle'; }
 {
   echo "# The bundling between the WireGuard devices"
   echo
-  echo "Image: $IMAGE; kernel $(uname -r)${DAEMON_ENV:+; $DAEMON_ENV}; $SECS s per run."
+  echo "Image: $IMAGE; kernel $(uname -r)${DAEMON_ENV:+; $DAEMON_ENV}; $SECS s per run; the path $PMTU${V6:+, IPv6}."
   echo
 } >"$OUT"
 for mode in $MODES; do
@@ -294,6 +368,17 @@ loss 5%
 delay 2ms reorder 5% 25%
 EOF
     line
+  fi
+  if part check; then
+    printf '\n| The path | Flow | Sent | Arrived | Lost | Wrong | Behind a later one | Twice | Longest without (ms) | From |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---|\n' >>"$OUT"
+    check_flows "as it is"
+    line root netem limit 20000 loss 1% delay 2ms reorder 5% 25%
+    check_flows "1 % lost, 5 % early"
+    line
+    for s in site1 site2; do
+      check_flows "restart of $s" "xp $s '$env WANDERLAN_COMPRESS_TABLE_HOLD=2 ${DAEMON_ENV:-} wl-daemon restart'"
+      wait_until 60 "$mode: $s: split between the boxes, bundled: $want" splits "$s" "$want"
+    done
   fi
   if part both; then
     x t-c1 "(timeout 60 iperf3 -s -1 -p 5302 >/tmp/back.json 2>/dev/null -J &)

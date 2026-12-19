@@ -390,6 +390,11 @@ fn bundle_header(a: &mut Asm) {
 fn store_piece(a: &mut Asm, from: i16, skip: i32, len: i16, bad: Label) {
     a.ldx(Size::DW, R4, R10, len);
     within(a, R4, 1, BUF, bad);
+    store(a, from, skip, bad);
+}
+
+/// The same with the length in r4.
+fn store(a: &mut Asm, from: i16, skip: i32, bad: Label) {
     a.mov(R1, R6);
     a.ldx(Size::DW, R3, R10, from);
     if skip != 0 {
@@ -663,11 +668,17 @@ pub(super) fn emit_out(
     a.alu(ADD, R2, R3);
     a.alui(ADD, R2, off + IP);
     tail(a, bad);
+    // (r4 is not read from the stack again after the branch: where no rest
+    // waited that is a 0 the verifier knows. Without CAP_PERFMON it follows
+    // the branch not taken too, as a CPU may ahead of time, with any value
+    // in r4 but the 0 still on the stack, and before 6.17 it takes no call
+    // there with a length it knows is out of bounds.)
     a.ldx(Size::DW, R4, R10, S_R);
     a.jmpi(JEQ, R4, 0, none);
+    within(a, R4, 1, BUF, bad);
     a.ldx(Size::DW, R2, R10, S_H);
     a.alui(ADD, R2, off + IP);
-    store_piece(a, S_CUR, 0, S_R, bad);
+    store(a, S_CUR, 0, bad);
     waited(a);
     more(a, tx::JOINED);
     a.bind(none);
@@ -1128,11 +1139,14 @@ pub(super) fn emit_in(
     a.alu(SUB, R7, R8);
     let with_piece = a.label();
     let shape = a.label();
+    // (Nothing empty: checked while the verifier does not know the lengths,
+    // see [`emit_out`] where the rest that waited is stored.)
     a.jmpi(JNE, R3, VERSION | BARE << 4, with_piece);
     a.jmpi(JNE, R7, 0, bad);
+    a.jmpi(JLT, R8, 1, bad);
     a.ja(shape);
     a.bind(with_piece);
-    a.jmpi(JEQ, R7, 0, bad);
+    a.jmpi(JLT, R7, 1, bad);
     a.bind(shape);
     h.ldx(a, Size::W, R2, 12);
     for p in &b.peers {
@@ -1379,8 +1393,15 @@ pub fn hold_ns() -> u32 {
 /// What a path of `pmtu` bytes carries inside WireGuard for the bundling
 /// (the inner packet, [`crate::relay::leg_mtu`]'s `inner`): `None` where it
 /// is too small for two pieces per frame, or large enough for every frame.
+/// Whole steps of WireGuard's padding: it pads up to the MTU of the route to
+/// the peer, which has none here (with one the kernel would fragment the
+/// frames before they are cut), so a packet of 1432 bytes would leave as one
+/// of 1440 (a path of 1492 carries 1432).
 pub fn room_of(inner: u16) -> Option<u16> {
-    (ROOM_MIN..=ROOM_MAX).contains(&inner).then_some(inner)
+    (ROOM_MIN..=ROOM_MAX)
+        .contains(&inner)
+        .then_some(inner & !(crate::mtu::WIREGUARD_PADDING_MULTIPLE - 1))
+        .filter(|room| *room >= ROOM_MIN)
 }
 
 // --- The maps -------------------------------------------------------------
@@ -1918,6 +1939,9 @@ mod tests {
         // Two pieces carry a full frame on the smallest path taken.
         const { assert!(2 * (ROOM_MIN as i32 - HDR) > LEN_MAX - IP) };
         assert_eq!(room_of(1440), Some(1440));
+        // (Paths of 1492 over IPv4, of 1500 over IPv6.)
+        assert_eq!((room_of(1432), room_of(1420)), (Some(1424), Some(1408)));
+        assert_eq!((room_of(1552), room_of(ROOM_MIN)), (Some(1552), None));
         assert_eq!((room_of(1000), room_of(1554)), (None, None));
     }
 
@@ -2177,7 +2201,13 @@ mod tests {
             feed: OwnedFd,
             out: OwnedFd,
             links: Vec<u32>,
+            /// See [`Lab::spare`].
+            stalls: std::cell::Cell<usize>,
         }
+
+        /// A pause between two frames of 60 µs after which the rest of the
+        /// first no longer waits (due after 250).
+        const STALL: std::time::Duration = std::time::Duration::from_micros(200);
 
         impl Lab {
             async fn new(access: Access, hold: Option<u32>) -> Self {
@@ -2235,6 +2265,7 @@ mod tests {
                     a,
                     d,
                     links: vec![a, index("wlbuc"), index("wlbue"), bridge],
+                    stalls: std::cell::Cell::default(),
                     net,
                 };
                 lab.sender(access, hold).await;
@@ -2304,12 +2335,23 @@ mod tests {
             /// that left.
             fn cut(&self, frames: &[Vec<u8>], gap: std::time::Duration) -> Vec<Vec<u8>> {
                 all(&self.bundles);
+                let mut stalls = 0;
                 for f in frames {
                     let t = std::time::Instant::now();
                     send(&self.to, f);
                     while t.elapsed() < gap {}
+                    stalls += usize::from(t.elapsed() > STALL);
                 }
+                self.stalls.set(stalls);
                 all(&self.bundles)
+            }
+
+            /// How many more rests may have left on their own in the last
+            /// [`Lab::cut`]: each time the test itself stood still (a
+            /// loaded computer, an emulated one), the rest that waited and
+            /// those of a new run.
+            fn spare(&self) -> usize {
+                self.stalls.get() * (RUN as usize + 1)
             }
 
             /// `bundles` through the receiver: the frames it let pass.
@@ -2362,13 +2404,16 @@ mod tests {
                     let want: Vec<Vec<u8>> = many.iter().map(|f| plain(f)).collect();
                     same(&reference(&out), &want, "the reference");
                     same(&lab.join(&out), &want, "the program");
+                    let spare = lab.spare();
                     say!(
-                        "{access:?}: 256 full frames in {} packets, {s:?}",
-                        out.len()
+                        "{access:?}: 256 full frames in {} packets ({} pauses), {s:?}",
+                        out.len(),
+                        lab.stalls.get()
                     );
-                    assert!(out.len() < 256 + 48, "{} packets", out.len());
+                    assert!(out.len() < 256 + 48 + spare, "{} packets", out.len());
                     assert_eq!(s.joined + s.late + s.alone, s.frames);
-                    assert!(s.joined > 200 && s.late >= 1, "{s:?}");
+                    assert!(s.joined + spare as u64 > 200, "{s:?}");
+                    assert!(s.joined > 0 && s.late >= 1, "{s:?}");
                     // Sizes mixed, one flow (by its hash).
                     let sizes = [1522, 80, 1522, 1554, 1441, 300, 1500, 1440, 46, 1522];
                     let mixed: Vec<Vec<u8>> = (0..400u32)
@@ -2490,9 +2535,11 @@ mod tests {
                 );
                 maps.ease(peer, None).unwrap();
                 assert!(!maps.eased(peer));
-                assert!(lab.cut(&frames, gap).len() < 350, "bundled again");
+                let again = lab.cut(&frames, gap).len();
+                assert!(again < 350 + lab.spare(), "bundled again: {again}");
                 maps.ease(peer, Some(std::time::Duration::ZERO)).unwrap();
-                assert!(lab.cut(&frames, gap).len() < 350, "the time is over");
+                let over = lab.cut(&frames, gap).len();
+                assert!(over < 350 + lab.spare(), "the time is over: {over}");
                 // The sender starts again (its epoch another): the packets
                 // of both runs mixed.
                 maps.prepare(lab.a, Direction::Egress, &BTreeSet::new())
