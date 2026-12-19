@@ -5,6 +5,7 @@
 //! numbers), then [`validate`] checks the semantic rules. [`load`] combines
 //! both and attaches line numbers to all diagnostics.
 
+mod box_interface;
 mod diag;
 mod limits;
 mod model;
@@ -14,6 +15,7 @@ pub mod settings;
 mod validate;
 mod vlan;
 
+pub use box_interface::*;
 pub use diag::{ConfigFile, Diagnostic, FieldPath, LineIndex, Severity, SpanMap, has_errors};
 pub use limits::{Limits, MAX_ENTRIES, MAX_SITES};
 pub use model::*;

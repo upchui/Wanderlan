@@ -41,6 +41,8 @@ use super::model::{
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
 
+mod box_interfaces;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNetworkFile {
@@ -268,6 +270,8 @@ struct RawLocal {
     storm_vlans: Option<Spanned<Ordered<Spanned<RawLimit>>>>,
     /// VLAN ID (key) = its class in the shaper.
     priority: Option<Spanned<Ordered<Spanned<String>>>>,
+    /// VLAN ID (key) = the address of the box there.
+    interfaces: Option<box_interfaces::RawBoxInterfaces>,
 }
 
 /// A limit: a number, or a word (`off`).
@@ -289,6 +293,7 @@ struct RawLocalTunnel {
     shape: Option<Spanned<String>>,
     lanes: Option<Spanned<i64>>,
     address: Option<Spanned<String>>,
+    interfaces: Option<box_interfaces::RawBoxInterfaces>,
 }
 
 /// One interface or a list of them.
@@ -1884,6 +1889,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let mut shapes = std::collections::BTreeMap::new();
     let mut lanes = std::collections::BTreeMap::new();
     let mut tunnel_addresses = std::collections::BTreeMap::new();
+    let mut tunnel_interfaces = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
         // (The first key of the table names it in an error.)
         let key = [
@@ -1894,6 +1900,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             (tunnel.shape.is_some(), "shape"),
             (tunnel.lanes.is_some(), "lanes"),
             (tunnel.address.is_some(), "address"),
+            (tunnel.interfaces.is_some(), "interfaces"),
         ]
         .into_iter()
         .find(|(there, _)| *there)
@@ -2011,6 +2018,12 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                 ),
             }
         }
+        // The addresses of this box in VLANs of its trunk.
+        let table = format!("tunnels.{id}.interfaces");
+        let own = box_interfaces::lower(&mut lw, &table, tunnel.interfaces);
+        if !own.is_empty() && tunnel_interfaces.insert(id, own).is_some() {
+            twice(&mut lw, FieldPath::local(&table));
+        }
     }
     let path = FieldPath::local("commit_timeout");
     let commit_timeout = lw
@@ -2118,6 +2131,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             }
         }
     }
+    let interfaces = box_interfaces::lower(&mut lw, "interfaces", raw.interfaces);
     let local = Local {
         self_id,
         trunk,
@@ -2143,6 +2157,8 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         storm,
         storm_vlans,
         priority,
+        interfaces,
+        tunnel_interfaces,
     };
     if lw.diags.is_empty() {
         Ok(ParsedLocal {

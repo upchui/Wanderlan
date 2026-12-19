@@ -1726,13 +1726,15 @@ fn is_own_interface(name: &str, bridge: &str) -> bool {
 }
 
 /// True for the interfaces wanderlan makes itself whose name tells it: the
-/// bridges of the other trunks, the tunnels, the breakouts (the bridge of
-/// the default trunk can have any name; its alias tells it).
+/// bridges of the other trunks, the tunnels, the breakouts, the box
+/// interfaces (the bridge of the default trunk can have any name; its alias
+/// tells it).
 pub fn is_own_name(name: &str) -> bool {
     name.starts_with(SEGMENT_PREFIX)
         || topology::is_tunnel_name(name)
         || topology::is_wg_device(name)
         || crate::breakout::is_breakout_name(name)
+        || crate::boxif::is_box_name(name)
 }
 
 /// How one family leaves: by the default route (`uplink` `None`) or out of
