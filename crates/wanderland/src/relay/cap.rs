@@ -444,6 +444,11 @@ const DIP_CUT: f64 = 0.8;
 /// A dip whose probes take this many times what they did before it tells not
 /// whose queue that is ([`Peer::dipped`]).
 const DIP_ROSE: f64 = 1.25;
+/// Legs that carry this part of what they did before in a dip, while the
+/// round trip falls to the second of [`ALONE`], fill the line alone. (After
+/// a drop of an emulated line they carried 0.82 to 1.14 of it; beside
+/// another's upload 0.3 to 0.8, or the round trip stayed.)
+const DIP_ALONE: f64 = 0.8;
 /// The ticks between two dips: after one that found the line slower under
 /// load, and the most (after each that found the queue the legs' own, twice
 /// as many).
@@ -904,6 +909,8 @@ struct Peer {
     /// of the line under load then: the first steady tick after it is
     /// compared with that ([`Peer::steer`]).
     prior: Option<(Tick, Option<Loaded>)>,
+    /// What the legs carried in the last tick before the dip that runs.
+    dip_last: f64,
     /// A dip told whose queue it is since the round trip went over the aim,
     /// or the rate fell ([`SLOWER`]): pushes come again.
     asked: bool,
@@ -1325,6 +1332,9 @@ impl Peer {
         self.ticks.clear();
         self.push = None;
         self.above = None;
+        // (What they had beside another's upload was the line before: back at
+        // it, a fall looked like the other's return, with no check for 30 s.)
+        self.freed = None;
         self.outdated = true;
         self.anew = self.anew.wrapping_add(1);
     }
@@ -1390,7 +1400,7 @@ impl Peer {
                 if self.beside.is_some() {
                     self.checked(now, tick, queue_ms, peer);
                 } else {
-                    self.dipped(now, queue_ms, peer);
+                    self.dipped(now, tick, queue_ms, peer);
                 }
             }
             Phase::Push => {
@@ -1453,6 +1463,7 @@ impl Peer {
                 {
                     self.dip = before;
                     self.prior = before.map(|b| (b, self.loaded));
+                    self.dip_last = tick.wire;
                     (self.dip_part, self.dip_ticks) = before.map_or((DIP, 1), |b| self.sized(b));
                     self.ticks.clear();
                     self.above = None;
@@ -1851,7 +1862,7 @@ impl Peer {
     /// minutes, as if there were no cap. Where they fell by less than half, a
     /// stuck lane may look the same: a push checks it once they have that
     /// window.)
-    fn dipped(&mut self, now: Instant, queue_ms: u32, peer: Ipv4Addr) {
+    fn dipped(&mut self, now: Instant, tick: Tick, queue_ms: u32, peer: Ipv4Addr) {
         let (Some(before), Some(late), Some((unloaded, queue))) = (
             self.dip.take(),
             self.late,
@@ -1860,7 +1871,12 @@ impl Peer {
             return;
         };
         self.asked = true;
-        let theirs = before.rtt - late >= (before.rtt - unloaded) * DIP_FALL;
+        // (With less on the way they carry as much, and the round trip falls:
+        // the queue is theirs, whatever is left of it. Four legs kept twice on
+        // the way per byte what they had on the faster line before, the dip
+        // left 95 to 148 ms of 219, and that counted as another's queue.)
+        let alone = tick.wire >= self.dip_last * DIP_ALONE && late <= before.rtt * ALONE.1;
+        let theirs = alone || before.rtt - late >= (before.rtt - unloaded) * DIP_FALL;
         let slower = late >= unloaded + queue * EMPTY;
         // (What the dip let them have on the way takes that long at the rate
         // before it.)
@@ -1875,14 +1891,19 @@ impl Peer {
         let stays = !theirs || late >= own.max(unloaded + queue) * DIP_CLEAR;
         let wait = self.unloaded().map_or(0.0, |u| u.1);
         let stays = stays && late > unloaded + wait * TRIAL_WAIT;
-        let trial =
-            slower && stays && before.rate < best * SLOWER && self.tried.is_none_or(|t| now >= t);
+        let trial = slower
+            && stays
+            && !alone
+            && before.rate < best * SLOWER
+            && self.tried.is_none_or(|t| now >= t);
         let other = trial || !theirs && self.late_least.min(before.rtt) > self.limit();
-        // (With less on the way the round trip does not rise, unless the line
-        // got slower just then: four legs took 106 ms, and 169 in the dip.
-        // That looked like another's queue, and the first check came 8 s
-        // later. Another dip tells.)
-        let what = if other && late >= before.rtt * DIP_ROSE {
+        // (Where the line gets slower just then the round trip rises, as it
+        // does beside another that fills what they leave: four legs took 106
+        // ms, and 169 in the dip, and the first check came 8 s later. But
+        // beside another they had a third of their best before it. Another dip
+        // tells.)
+        let rose = late >= before.rtt * DIP_ROSE && before.rate >= best * FELL;
+        let what = if other && rose {
             self.asked = false;
             self.dip_every = DIP_FIRST;
             "it rose in it, which tells nothing"
@@ -1932,7 +1953,14 @@ impl Peer {
         if fell {
             let longer = if slower { late + queue } else { 0.0 };
             let aim = self.aim(self.legs, queue_ms).unwrap_or(0.0).max(longer);
-            let needs = before.rate * aim / 1e6 / share;
+            // (Alone in the dip they carried what the line does; the ticks
+            // before it may be of both lines.)
+            let rate = if alone {
+                tick.wire.max(self.dip_last).min(before.rate)
+            } else {
+                before.rate
+            };
+            let needs = rate * aim / 1e6 / share;
             self.window = self.window.map(|w| w.min(needs));
             // (What they keep per byte was learned on the faster line: the
             // first ticks correct the window at once, as after a start.)
@@ -3518,24 +3546,63 @@ mod tests {
     }
 
     #[test]
-    fn a_dip_in_which_the_round_trip_rises_opens_the_legs_to_no_other() {
-        for (before, late, opens) in [(150.0, 148.0, true), (106.0, 169.0, false)] {
+    fn a_drop_around_a_dip_opens_the_legs_to_no_other() {
+        // What the probes took before and in the dip, and the part of their
+        // rate the legs had in it: another's upload; a drop in the dip; a drop
+        // before it, whose queue did not leave in it.
+        for (before, late, part, opens, asked) in [
+            (150.0, 148.0, 0.5, true, true),
+            (106.0, 169.0, 0.5, false, false),
+            (219.0, 148.0, 0.9, false, true),
+        ] {
             let mut lab = Lab::new(Line::new(300.0, 60.0, 0.0));
             lab.idle(60);
             lab.run(4, 20);
             let now = lab.at;
             let p = lab.caps.peers.get_mut(&PEER).unwrap();
             // (They deliver far less than their best, as beside another.)
-            p.dip = Some(Tick {
+            let dip = Tick {
                 rate: p.known(4).best.unwrap() * 0.6,
                 rtt: before * 1e3,
                 least: before * 1e3,
                 ..p.ticks.back().copied().unwrap()
-            });
+            };
+            (p.dip, p.dip_last) = (Some(dip), dip.rate);
             (p.late, p.late_least) = (Some(late * 1e3), late * 1e3);
-            p.dipped(now, 10, PEER);
+            let wire = dip.rate * part;
+            p.dipped(now, Tick { wire, ..dip }, 10, PEER);
             assert_eq!(p.beside.is_some(), opens, "{before} ms, {late} in the dip");
-            assert_eq!(p.asked, opens);
+            assert_eq!(p.asked, asked);
+        }
+    }
+
+    #[test]
+    fn a_line_that_got_faster_forgets_the_upload_that_may_come_back() {
+        // A check found the legs alone at 49 Mbit/s; 38 at 190 ms look like
+        // the other's return, but not after the line was faster meanwhile.
+        for faster in [false, true] {
+            let mut lab = Lab::new(Line::new(50.0, 60.0, 0.0));
+            lab.idle(60);
+            lab.run(4, 20);
+            let p = lab.caps.peers.get_mut(&PEER).unwrap();
+            p.freed = Some(Freed {
+                left: FREE_TICKS,
+                wire: 49.0 * 125_000.0,
+                every: BESIDE_NEXT,
+            });
+            if faster {
+                p.faster();
+            }
+            let fall = Tick {
+                rate: 38.0 * 125_000.0,
+                rtt: 190_000.0,
+                least: 190_000.0,
+                share: 1.0,
+                wire: 38.0 * 125_000.0,
+            };
+            p.phase = Phase::Steady;
+            p.ticks = [fall].into();
+            assert_eq!(p.back_again(fall, 75_000.0, PEER), !faster);
         }
     }
 
@@ -4106,13 +4173,19 @@ mod tests {
                         wire: rate * 125_000.0,
                     }),
                     dip_part: 0.3,
+                    dip_last: rate * 125_000.0,
                     late: Some(late * 1e3),
                     late_least: late * 1e3,
                     ..Peer::default()
                 };
                 p.idle.rtts = idle.iter().copied().collect();
                 p.known[0].best = Some(best * 125_000.0);
-                p.dipped(now, 10, PEER);
+                // (With a third on the way they carry half.)
+                let tick = Tick {
+                    wire: rate * 62_500.0,
+                    ..p.dip.unwrap()
+                };
+                p.dipped(now, tick, 10, PEER);
                 assert_eq!(
                     p.beside.is_some(),
                     opens,
