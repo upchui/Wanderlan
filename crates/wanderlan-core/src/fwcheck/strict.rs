@@ -28,9 +28,10 @@
 //! in the sets `away…` passes then (a remembered "allowed" counts there
 //! `check_outage` seconds from its last test), everything else is refused
 //! at once. An element of `closed` lasts [`CLOSED_SECS`] and the daemon
-//! renews it; when the server answers it goes. So a verdict older than
-//! `check_remember` never counts while the server is there, also where the
-//! daemon stops in between.
+//! renews it; with the first answer of the server it goes. So a verdict
+//! older than `check_remember` does not count once the server has answered.
+//! Where the daemon dies while the server is away, the element ends by
+//! itself: at most [`CLOSED_SECS`] later.
 
 use std::fmt::Write as _;
 
