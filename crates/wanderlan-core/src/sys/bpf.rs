@@ -69,6 +69,9 @@ pub(super) const MEM: u8 = 0x60;
 /// The mode of an atomic operation on memory, the operation in the
 /// immediate ([`Asm::atomic_add`]).
 pub(super) const ATOMIC: u8 = 0xc0;
+/// `BPF_FETCH`: the atomic gives the value there before
+/// ([`Asm::atomic_fetch_add`]).
+const FETCH: i32 = 0x01;
 /// `BPF_XCHG` (with `BPF_FETCH`), the immediate of [`Asm::atomic_xchg`].
 pub(super) const XCHG: i32 = 0xe0 | 0x01;
 pub(super) const K: u8 = 0x00;
@@ -194,11 +197,14 @@ pub(super) const MAP_CT_CNT: i32 = 33;
 /// rests waiting per WireGuard device and peer ([`super::bundle::TX_MAP`]),
 /// the parts waiting for their other one ([`super::bundle::RX_MAP`]), the
 /// flows sent through the detour last ([`super::bundle::FLOW_MAP`]), the
-/// peers nothing is bundled to for now ([`super::bundle::EASE_MAP`]).
+/// peers nothing is bundled to for now ([`super::bundle::EASE_MAP`]), the
+/// room of each CPU for the rest of a frame it cuts on its own
+/// ([`super::bundle::CUT_MAP`]). (41 and 42 are taken by work to come.)
 pub(super) const MAP_BU_TX: i32 = 37;
 pub(super) const MAP_BU_RX: i32 = 38;
 pub(super) const MAP_BU_FLOW: i32 = 39;
 pub(super) const MAP_BU_EASE: i32 = 40;
+pub(super) const MAP_BU_CUT: i32 = 43;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -341,6 +347,17 @@ impl Asm {
             "an atomic add is of 32 or 64 bits"
         );
         self.push(STX | ATOMIC | size as u8, dst, src, off, i32::from(ADD));
+    }
+
+    /// [`Asm::atomic_add`] that gives the value there before, into `src`
+    /// (`BPF_FETCH`; the kernels that take [`Asm::atomic_xchg`] take it).
+    pub(super) fn atomic_fetch_add(&mut self, size: Size, dst: u8, off: i16, src: u8) {
+        debug_assert!(
+            matches!(size, Size::W | Size::DW),
+            "an atomic add is of 32 or 64 bits"
+        );
+        let op = i32::from(ADD) | FETCH;
+        self.push(STX | ATOMIC | size as u8, dst, src, off, op);
     }
 
     /// `src = xchg(*(size *)(dst + off), src)`, of 32 bits ([`Size::W`]) or

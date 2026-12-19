@@ -639,6 +639,7 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_BU_RX, m.rx.as_raw_fd()));
         fds.push((MAP_BU_FLOW, m.flow.as_raw_fd()));
         fds.push((MAP_BU_EASE, m.ease.as_raw_fd()));
+        fds.push((MAP_BU_CUT, m.cut.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -3028,9 +3029,9 @@ mod tests {
                         }
                         // (The bundling: by device and peer, then the
                         // slot; the flows of the detour; the peers
-                        // nothing is bundled to.)
+                        // nothing is bundled to; the room of a CPU.)
                         Some(Reg::Map(MAP_BU_TX | MAP_BU_RX)) => (8, 0),
-                        Some(Reg::Map(BU_INNER | MAP_BU_FLOW | MAP_BU_EASE)) => (4, 0),
+                        Some(Reg::Map(BU_INNER | MAP_BU_FLOW | MAP_BU_EASE | MAP_BU_CUT)) => (4, 0),
                         // (Its key: the ifindex and the lane.)
                         Some(Reg::Map(MAP_TUN_STAT)) => (8, 0),
                         Some(Reg::Map(MAP_LANES)) => (i64::from(lanes::PIN_KEY_SIZE), 8),
@@ -3093,7 +3094,7 @@ mod tests {
                         (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_BU_TX | MAP_BU_RX))) => {
                             Reg::Map(BU_INNER)
                         }
-                        (MAP_LOOKUP_ELEM, Some(Reg::Map(BU_INNER))) => Reg::Value,
+                        (MAP_LOOKUP_ELEM, Some(Reg::Map(BU_INNER | MAP_BU_CUT))) => Reg::Value,
                         (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_TUN_STAT))) => {
                             st.scr[1] = [false; SCR];
                             Reg::Stat(1, 0)

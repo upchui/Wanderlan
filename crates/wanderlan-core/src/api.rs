@@ -1300,9 +1300,10 @@ pub struct BundleStatus {
     pub wait_mean_us: u64,
     #[serde(default)]
     pub wait_max_us: u64,
-    /// Packets that went on uncut (another CPU was at it).
+    /// Of `frames`, those cut on their own (their rests in `alone`), because
+    /// another CPU was at it.
     #[serde(default)]
-    pub uncut: u64,
+    pub apart: u64,
     /// Nothing is bundled to the peer for now: much is lost on the way (the
     /// line gets more than it carries), and more arrives so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

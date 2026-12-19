@@ -855,7 +855,7 @@ impl Controller {
             late: t.late,
             wait_mean_us: t.held_ns.checked_div(waited).unwrap_or(0) / 1000,
             wait_max_us: t.held_max_ns / 1000,
-            uncut: t.busy,
+            apart: t.apart,
             eased: sends && eased,
             lost: drops.0,
             failed: drops.1,

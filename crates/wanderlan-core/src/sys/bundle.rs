@@ -72,8 +72,10 @@
 //!
 //! WireGuard hands the packets of a peer on from one CPU at a time, so a
 //! ring has one writer. The sender's side may run on several CPUs at once:
-//! it holds a lock for the few copies ([`TRIES`]); where it does not get
-//! it, the packet goes on as it is (WireGuard's packet is fragmented).
+//! it holds a lock for the few copies ([`TRIES`]). A frame that does not get
+//! it is cut by its CPU on its own ([`cut_apart`]): a packet with its first
+//! piece and one with its rest, numbered apart from the others ([`APART`]).
+//! So no full frame depends on fragments of WireGuard's packets.
 
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher as _, Hasher as _};
@@ -145,6 +147,10 @@ const PAUSE: usize = 4;
 /// How long a piece waits for the other at the receiver (in units of
 /// 2^20 ns, about a millisecond).
 pub const WAIT_MS: i32 = 200;
+/// The bit of the epoch that says the packet is one of a frame cut on its own
+/// ([`cut_apart`]): the two packets of each have numbers of their own, which
+/// say nothing of what was lost on the way ([`follow`]).
+pub const APART: i32 = 0x80;
 /// The sets of slots of a ring for first pieces, and for rests that came
 /// before theirs (powers of 2), by the low bits of the sequence number; the
 /// slots of a set.
@@ -181,6 +187,9 @@ pub const FLOW_MAP: &str = "wl_bu_flow";
 /// inner address,
 /// until when every rest goes on its own (ns of `CLOCK_MONOTONIC`).
 pub const EASE_MAP: &str = "wl_bu_ease";
+/// The room of each CPU for the rest of a frame it cuts on its own
+/// ([`cut_apart`]).
+pub const CUT_MAP: &str = "wl_bu_cut";
 /// The slots of [`FLOW_MAP`] (a power of 2), and one more for the latest of
 /// all flows.
 pub(super) const FLOWS: i32 = 256;
@@ -202,7 +211,8 @@ mod tx {
     pub const GAP: i16 = 16;
     /// The next sequence number (its low 16 bits).
     pub const SEQ: i16 = 20;
-    /// The epoch (1 byte; random for each value made).
+    /// The epoch (1 byte, without [`super::APART`]; random for each value
+    /// made).
     pub const EPOCH: i16 = 24;
     /// The hash of the flow of the rest waiting.
     pub const FLOW: i16 = 28;
@@ -215,6 +225,9 @@ mod tx {
     pub const PENDING: i16 = 56;
     /// The TOS for a packet the timer sends.
     pub const TOS: i16 = 64;
+    /// The next number of the packets of frames cut on their own (its low
+    /// 16 bits; counted without the lock).
+    pub const APART: i16 = 72;
     /// The counters, in the order of [`super::TxStats`].
     pub const FRAMES: i16 = 80;
     pub const JOINED: i16 = 88;
@@ -286,6 +299,8 @@ const S_NEW: i16 = -120;
 const S_HASH: i16 = -128;
 const S_FLUSH: i16 = -152;
 const S_TS: i16 = -160;
+/// (In the same slot: a frame cut on its own sets no timer.)
+const S_SEQ: i16 = S_TS;
 const S_MARK: i16 = -168;
 const S_PROBE: i16 = -176;
 // Those of the receiver, the same slots.
@@ -405,22 +420,117 @@ fn put_header(a: &mut Asm, off: i32, len: i32, bad: Label) {
     a.jmpi(JNE, R0, 0, bad);
 }
 
+/// Where a packet takes its sequence number from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// The value in r9, under its lock.
+    Shared,
+    /// The stack at [`S_SEQ`]: of a frame cut on its own ([`APART`]).
+    Apart,
+}
+
 /// The header of a bundle at [`S_HDR`]: its sequence number (the next of
-/// the value in r9, counted on), the protocol, the first byte from r3, the
-/// epoch, the length of its rest from r4 (host order). r1 and r2 used.
-fn bundle_header(a: &mut Asm) {
-    a.ldx(Size::W, R1, R9, tx::SEQ);
+/// `row`, counted on), the protocol, the first byte from r3, the epoch, the
+/// length of its rest from r4 (host order). r1 and r2 used.
+fn bundle_header(a: &mut Asm, row: Row) {
+    let (size, at, off) = match row {
+        Row::Shared => (Size::W, R9, tx::SEQ),
+        Row::Apart => (Size::DW, R10, S_SEQ),
+    };
+    a.ldx(size, R1, at, off);
     a.mov(R2, R1);
     a.alui(ADD, R2, 1);
-    a.stx(Size::W, R9, tx::SEQ, R2);
+    a.stx(size, at, off, R2);
     a.swap16(R1);
     a.stx(Size::H, R10, S_HDR + 4, R1);
     a.sti(Size::B, R10, S_HDR + 9, i32::from(PROTO));
     a.ldx(Size::W, R1, R9, tx::EPOCH);
+    if row == Row::Apart {
+        a.alui(OR, R1, APART);
+    }
     a.stx(Size::B, R10, S_HDR + 21, R1);
     a.swap16(R4);
     a.stx(Size::H, R10, S_HDR + 22, R4);
     a.stx(Size::B, R10, S_HDR + 20, R3);
+}
+
+/// The packet, cut and with its header, leaves as a copy; this one becomes
+/// the packet of its rest ([`S_NEW`], [`S_REST`]), of the same `row`.
+fn rest_behind(a: &mut Asm, off: i32, row: Row, bad: Label) {
+    a.mov(R1, R6);
+    a.ldx(Size::W, R2, R6, SKB_IFINDEX);
+    a.movi(R3, 0);
+    a.call(CLONE_REDIRECT);
+    a.ldx(Size::DW, R2, R10, S_REST);
+    a.alui(ADD, R2, off + HDR);
+    tail(a, bad);
+    a.movi(R2, off + HDR);
+    store_piece(a, S_NEW, 0, S_REST, bad);
+    a.movi(R3, VERSION | BARE << 4);
+    a.ldx(Size::DW, R4, R10, S_REST);
+    bundle_header(a, row);
+    a.ldx(Size::DW, R2, R10, S_REST);
+    a.alui(ADD, R2, HDR);
+    put_header(a, off, HDR, bad);
+}
+
+/// Cuts a large frame (r7 its length, r8 what it is, r9 the value of its
+/// peer, whose lock another CPU has) on its own: on to `next` with the packet
+/// of its rest, the one of its first piece left before. Nothing of the value
+/// is written but two counters, atomically; the rest waits nowhere but in the
+/// room of this CPU ([`CUT_MAP`]: these programs run with the softirqs off,
+/// and the copy that leaves meets this block as a bundle, which it passes).
+/// To `bad` where it was half rewritten, to `next` untouched where it cannot
+/// be cut.
+fn cut_apart(a: &mut Asm, off: i32, next: Label, bad: Label) {
+    a.ld_map_fd(R1, MAP_BU_CUT);
+    a.sti(Size::DW, R10, S_IDX, 0);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_IDX));
+    a.call(MAP_LOOKUP_ELEM);
+    a.jmpi(JEQ, R0, 0, next);
+    a.stx(Size::DW, R10, S_NEW, R0);
+    // Its first piece: all the room; r5 its rest.
+    a.ldx(Size::DW, R3, R10, S_ROOM);
+    within(a, R3, i32::from(ROOM_MIN), i32::from(ROOM_MAX), next);
+    a.alui(ADD, R3, -HDR);
+    a.mov(R5, R7);
+    a.alui(ADD, R5, -IP);
+    a.jmp(JLE, R5, R3, next);
+    a.alu(SUB, R5, R3);
+    a.jmp(JGT, R5, R3, next);
+    within(a, R5, 1, BUF, next);
+    a.stx(Size::DW, R10, S_H, R3);
+    a.stx(Size::DW, R10, S_REST, R5);
+    a.mov(R1, R6);
+    a.mov(R2, R3);
+    a.alui(ADD, R2, off + IP);
+    a.mov(R3, R0);
+    a.mov(R4, R5);
+    a.call(SKB_LOAD_BYTES);
+    a.jmpi(JNE, R0, 0, next);
+    // Its two numbers, one after the other.
+    a.movi(R1, 2);
+    a.atomic_fetch_add(Size::W, R9, tx::APART, R1);
+    a.stx(Size::DW, R10, S_SEQ, R1);
+    a.movi(R1, 1);
+    a.atomic_add(Size::DW, R9, tx::BUSY, R1);
+    a.ldx(Size::DW, R2, R10, S_H);
+    a.alui(ADD, R2, off + IP);
+    tail(a, bad);
+    a.movi(R2, HEADER);
+    room(a, bad);
+    a.mov(R3, R8);
+    a.alui(AND, R3, 3);
+    a.alui(LSH, R3, 4);
+    a.alui(OR, R3, VERSION);
+    a.movi(R4, 0);
+    bundle_header(a, Row::Apart);
+    a.ldx(Size::DW, R2, R10, S_H);
+    a.alui(ADD, R2, HDR);
+    put_header(a, off, HDR, bad);
+    rest_behind(a, off, Row::Apart, bad);
+    a.ja(next);
 }
 
 /// `bpf_skb_store_bytes` of the bytes at the pointer on the stack at `from`
@@ -571,9 +681,10 @@ pub(super) fn emit_out(
     }
     let locked = a.label();
     lock(a, locked);
-    a.movi(R1, 1);
-    a.atomic_add(Size::DW, R9, tx::BUSY, R1);
-    a.ja(next);
+    // (A small one as it is.)
+    let half = a.label();
+    a.jmpi(JGE, R8, SMALL, next);
+    cut_apart(a, off, next, half);
     a.bind(locked);
     let skip = a.label();
     let bad = a.label();
@@ -734,7 +845,7 @@ pub(super) fn emit_out(
     a.alui(LSH, R3, 4);
     a.alui(OR, R3, VERSION);
     a.ldx(Size::DW, R4, R10, S_R);
-    bundle_header(a);
+    bundle_header(a, Row::Shared);
     a.ldx(Size::DW, R2, R10, S_H);
     a.ldx(Size::DW, R3, R10, S_R);
     a.alu(ADD, R2, R3);
@@ -748,30 +859,16 @@ pub(super) fn emit_out(
         emit_hold(a, off, b.l3, hold.to, hold.ns, next, drop);
         a.bind(at_once);
     }
-    // The rest at once: the packet leaves as a copy, then this one becomes
-    // the packet of the rest.
+    // The rest at once.
     a.sti(Size::W, R9, tx::REST, 0);
-    a.mov(R1, R6);
-    a.ldx(Size::W, R2, R6, SKB_IFINDEX);
-    a.movi(R3, 0);
-    a.call(CLONE_REDIRECT);
-    a.ldx(Size::DW, R2, R10, S_REST);
-    a.alui(ADD, R2, off + HDR);
-    tail(a, bad);
-    a.movi(R2, off + HDR);
-    store_piece(a, S_NEW, 0, S_REST, bad);
-    a.movi(R3, VERSION | BARE << 4);
-    a.ldx(Size::DW, R4, R10, S_REST);
-    bundle_header(a);
-    a.ldx(Size::DW, R2, R10, S_REST);
-    a.alui(ADD, R2, HDR);
-    put_header(a, off, HDR, bad);
+    rest_behind(a, off, Row::Shared, bad);
     more(a, tx::ALONE);
     a.bind(skip);
     unlock(a);
     a.ja(next);
     a.bind(bad);
     unlock(a);
+    a.bind(half);
     if count {
         super::hookgen::count(a, Count::BundleFailed);
     }
@@ -942,7 +1039,7 @@ pub fn back_program(to: u32) -> Vec<Insn> {
     a.stx(Size::B, R10, S_HDR + 1, R1);
     a.movi(R3, VERSION | BARE << 4);
     a.mov(R4, R7);
-    bundle_header(a);
+    bundle_header(a, Row::Shared);
     a.mov(R2, R7);
     a.alui(ADD, R2, HDR);
     put_header(a, ETH, HDR, end);
@@ -1117,7 +1214,9 @@ fn tally(a: &mut Asm, at: i16) {
 /// Counts the bundle whose header is at [`S_HDR`]: that it came, how far the
 /// sequence numbers went on with it, or how far behind the latest it is. Its
 /// ring in r9, the counters of that onto the stack at [`S_TALLY`]. (One CPU
-/// at a time: nothing here is atomic but what [`tally`] counts.)
+/// at a time: nothing here is atomic but what [`tally`] counts.) The packets
+/// of frames cut on their own count nothing here: their numbers are not in
+/// the row of the others ([`APART`]).
 fn follow(a: &mut Asm, bad: Label) {
     let start = a.label();
     let latest = a.label();
@@ -1125,6 +1224,9 @@ fn follow(a: &mut Asm, bad: Label) {
     a.sti(Size::DW, R10, S_IDX, TALLY);
     value(a, bad);
     a.stx(Size::DW, R10, S_TALLY, R0);
+    a.ldx(Size::B, R1, R10, S_HDR + 21);
+    a.alui(AND, R1, APART);
+    a.jmpi(JNE, R1, 0, done);
     tally(a, TALLY_CAME);
     a.ldx(Size::H, R1, R10, S_HDR + 4);
     a.swap16(R1);
@@ -1548,8 +1650,9 @@ pub struct TxStats {
     /// the longest (ns).
     pub held_ns: u64,
     pub held_max_ns: u64,
-    /// Packets that went on uncut because another CPU had the lock.
-    pub busy: u64,
+    /// Frames cut on their own because another CPU had the lock (in
+    /// `frames`, their rests in `alone`).
+    pub apart: u64,
     /// How often the packet of the timer came round.
     pub turns: u64,
 }
@@ -1564,14 +1667,15 @@ impl TxStats {
                 .and_then(|b| b.try_into().ok())
                 .map_or(0, u64::from_ne_bytes)
         };
+        let apart = at(tx::BUSY);
         Self {
-            frames: at(tx::FRAMES),
+            frames: at(tx::FRAMES).saturating_add(apart),
             joined: at(tx::JOINED),
-            alone: at(tx::ALONE),
+            alone: at(tx::ALONE).saturating_add(apart),
             late: at(tx::LATE),
             held_ns: at(tx::HELD_NS),
             held_max_ns: at(tx::HELD_MAX),
-            busy: at(tx::BUSY),
+            apart,
             turns: at(tx::TURNS),
         }
     }
@@ -1585,7 +1689,7 @@ impl TxStats {
             late: self.late.saturating_add(o.late),
             held_ns: self.held_ns.saturating_add(o.held_ns),
             held_max_ns: self.held_max_ns.max(o.held_max_ns),
-            busy: self.busy.saturating_add(o.busy),
+            apart: self.apart.saturating_add(o.apart),
             turns: self.turns.saturating_add(o.turns),
         }
     }
@@ -1598,6 +1702,7 @@ pub struct BundleFds<'a> {
     pub rx: std::os::fd::BorrowedFd<'a>,
     pub flow: std::os::fd::BorrowedFd<'a>,
     pub ease: std::os::fd::BorrowedFd<'a>,
+    pub cut: std::os::fd::BorrowedFd<'a>,
 }
 
 /// A device's index and a peer's inner address.
@@ -1611,6 +1716,7 @@ pub struct BundleMaps {
     rx: Map,
     flow: Map,
     ease: Map,
+    cut: Map,
     inner: Mutex<std::collections::BTreeMap<(Direction, Place), Map>>,
 }
 
@@ -1636,6 +1742,7 @@ impl BundleMaps {
             rx: Map::hash_of_maps(RX_MAP, KEY_LEN, &rx_inner()?, MAPS_MAX)?,
             flow: Map::array(FLOW_MAP, 8, u32::try_from(FLOWS + 1).unwrap_or_default())?,
             ease: Map::hash(EASE_MAP, 4, 8, MAPS_MAX)?,
+            cut: Map::percpu_array(CUT_MAP, BUF as u32, 1)?,
             inner: Mutex::new(std::collections::BTreeMap::new()),
         })
     }
@@ -1646,6 +1753,7 @@ impl BundleMaps {
             rx: self.rx.fd(),
             flow: self.flow.fd(),
             ease: self.ease.fd(),
+            cut: self.cut.fd(),
         }
     }
 
@@ -1689,7 +1797,7 @@ impl BundleMaps {
                         .to_ne_bytes();
                     let mut v = vec![0u8; TX_VALUE as usize];
                     let at = usize::try_from(tx::EPOCH).unwrap_or(0);
-                    v[at] = random[0];
+                    v[at] = random[0] & !(APART as u8);
                     let at = usize::try_from(tx::SEQ).unwrap_or(0);
                     v[at..at + 2].copy_from_slice(&random[1..3]);
                     map.update(&0u32.to_ne_bytes(), &v)?;
@@ -2298,6 +2406,11 @@ mod tests {
             f[23] == PROTO && f[34] & 0xc0 == 0x40
         }
 
+        /// One of the two packets of a frame cut on its own.
+        fn is_apart(f: &[u8]) -> bool {
+            is_bundle(f) && i32::from(f[35]) & APART != 0
+        }
+
         /// The sequence number, the first piece and the rest of a bundle.
         fn pieces(f: &[u8]) -> (u16, Vec<u8>, Vec<u8>) {
             let r = usize::from(u16::from_be_bytes([f[36], f[37]]));
@@ -2670,12 +2783,10 @@ mod tests {
                     let mut got = lab.join(&way);
                     say!("{what}: {} of {} frames arrive", got.len(), frames.len());
                     let now = maps.arrived(SRC.into());
-                    // (One that left as it was, its lock held by the timer
-                    // on another CPU, is none of them.)
-                    let uncut = way.iter().filter(|b| !is_bundle(b)).count();
+                    assert!(way.iter().all(|b| is_bundle(b)), "{what}: one uncut");
                     assert_eq!(
                         now.whole - before.whole,
-                        (got.len() - uncut) as u64,
+                        got.len() as u64,
                         "{what}: counted as put together"
                     );
                     // (A piece is counted as lost when its slot is taken
@@ -2685,10 +2796,12 @@ mod tests {
                     // what is missing between the first and the latest,
                     // which came after a later one. (From one way to the
                     // next the numbers go back: those that start again
-                    // below the latest count as behind it.)
+                    // below the latest count as behind it. One cut on its
+                    // own, its lock held by the timer on another CPU, is in
+                    // another row.)
                     let seqs: Vec<u16> = way
                         .iter()
-                        .filter(|b| is_bundle(b))
+                        .filter(|b| !is_apart(b))
                         .map(|b| pieces(b).0)
                         .collect();
                     assert_eq!(now.came - before.came, seqs.len() as u64, "{what}: came");
@@ -2832,8 +2945,8 @@ mod tests {
         }
 
         /// Several CPUs send to the same peer at once: every frame arrives
-        /// as it was, and the lock is waited for long enough that (nearly)
-        /// none leaves uncut.
+        /// as it was, and none leaves uncut; where the lock was held for too
+        /// long it was cut on its own.
         #[test]
         #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
         fn several_cpus_share_a_peer() {
@@ -2841,7 +2954,7 @@ mod tests {
             restricted_async(|| async {
                 let lab = Lab::new(Access::Helper, Some(HOLD_NS)).await;
                 for cpus in [2u32, 4] {
-                    let before = lab.stats().busy;
+                    let before = lab.stats().apart;
                     all(&lab.bundles);
                     let start = std::sync::Barrier::new(cpus as usize);
                     std::thread::scope(|s| {
@@ -2865,20 +2978,110 @@ mod tests {
                         .map(|n| plain(&packet(1522, 254, n)))
                         .collect();
                     let mut got = lab.join(&out);
-                    let uncut = out.iter().filter(|b| !is_bundle(b)).count();
-                    let busy = lab.stats().busy - before;
+                    let apart = lab.stats().apart - before;
                     say!(
-                        "{cpus} CPUs: {} frames in {} packets, {uncut} uncut",
+                        "{cpus} CPUs: {} frames in {} packets, {apart} cut on their own",
                         want.len(),
                         out.len()
                     );
-                    assert_eq!(uncut as u64, busy);
+                    assert!(out.iter().all(|b| is_bundle(b)), "one uncut");
+                    let packets = out.iter().filter(|b| is_apart(b)).count();
+                    assert_eq!(packets as u64, 2 * apart);
                     want.sort();
                     got.sort();
                     same(&got, &want, "several CPUs");
                 }
                 lab.end().await;
             });
+        }
+
+        /// Another CPU has the lock and keeps it: every large frame is cut on
+        /// its own, whatever the sizes and the rests that wait, none leaves
+        /// larger than the path, and each arrives as it was, also where its
+        /// two packets change places and where others of the normal row come
+        /// between them; the counters of what the line lost see none of
+        /// them.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn a_frame_that_finds_the_lock_held_is_cut_on_its_own() {
+            for access in [Access::Helper, Access::Direct] {
+                restricted_async(move || async move {
+                    let lab = Lab::new(access, Some(HOLD_NS)).await;
+                    let gap = std::time::Duration::from_micros(60);
+                    let maps = made_maps().unwrap();
+                    let held = |on: u32| {
+                        let inner = maps.inner.lock().unwrap();
+                        let map = &inner[&(Direction::Egress, (lab.a, DST.into()))];
+                        let key = 0u32.to_ne_bytes();
+                        let mut v = map.lookup(&key).unwrap().unwrap();
+                        v[..4].copy_from_slice(&on.to_ne_bytes());
+                        map.update(&key, &v).unwrap();
+                    };
+                    // (The table and the first version of the compression, a
+                    // plain one.)
+                    let of = |from: u32| -> Vec<Vec<u8>> {
+                        (from..from + 200)
+                            .map(|n| {
+                                let len = [1522, 1441, 1554, 1500, 1523][n as usize % 5];
+                                packet(len, [254, 253, 17][n as usize % 3], n)
+                            })
+                            .collect()
+                    };
+                    // A run before, so that a rest waits or just went.
+                    let normal = lab.cut(&of(1000), gap);
+                    held(1);
+                    let before = (lab.stats(), maps.arrived(SRC.into()));
+                    let frames = of(0);
+                    let small = packet(300, 254, 7);
+                    let mut sent = frames.clone();
+                    sent.push(small.clone());
+                    let out = lab.cut(&sent, gap);
+                    held(0);
+                    let s = lab.stats();
+                    assert_eq!(s.apart - before.0.apart, 200);
+                    assert_eq!(s.frames - before.0.frames, 200);
+                    assert_eq!(s.alone - before.0.alone, 200);
+                    assert_eq!(out.len(), 401, "two packets each");
+                    assert_eq!(plain(&out[400]), plain(&small), "as it is");
+                    let out = &out[..400];
+                    assert!(out.iter().all(|f| is_apart(f) && f.len() <= 14 + 1440));
+                    let want: Vec<Vec<u8>> = frames.iter().map(|f| plain(f)).collect();
+                    same(&reference(out), &want, "the reference");
+                    same(&lab.join(out), &want, "the program");
+                    std::thread::sleep(std::time::Duration::from_millis(260));
+                    let turned: Vec<Vec<u8>> = out
+                        .chunks(2)
+                        .flat_map(|two| [two[1].clone(), two[0].clone()])
+                        .collect();
+                    same(&lab.join(&turned), &want, "the rest first");
+                    let now = maps.arrived(SRC.into());
+                    assert_eq!(now.whole - before.1.whole, 400);
+                    assert_eq!(
+                        (now.came, now.sent, now.behind),
+                        (before.1.came, before.1.sent, before.1.behind),
+                        "another row"
+                    );
+                    // Those of the normal row between them.
+                    std::thread::sleep(std::time::Duration::from_millis(260));
+                    let mut mixed = Vec::new();
+                    let mut others = normal.iter();
+                    for p in out {
+                        mixed.push(p.clone());
+                        mixed.extend(others.next().cloned());
+                    }
+                    mixed.extend(others.cloned());
+                    let mut all_of = reference(&mixed);
+                    let mut got = lab.join(&mixed);
+                    assert_eq!(got.len(), 400, "nothing lost");
+                    all_of.sort();
+                    got.sort();
+                    same(&got, &all_of, "both rows");
+                    for what in [Count::BundleFailed, Count::BundleLost, Count::Undecodable] {
+                        assert_eq!(lab.count(what).await, 0, "{access:?}: {what:?}");
+                    }
+                    lab.end().await;
+                });
+            }
         }
 
         /// A sender whose timer wakes it now and then only, for all that its

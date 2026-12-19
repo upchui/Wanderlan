@@ -951,8 +951,10 @@ The route to the peer's address in WireGuard loses the MTU of the
 path only once the programs of all its devices are in place, and gets it
 back before one goes. `WANDERLAN_BUNDLE=0` turns it off on a box, both ways.
 Frames that several cores send to one peer on one lane at once wait for each
-other, some 10 to 20 µs at most (a lock per lane and peer); one that waited
-that long goes as it is, fragmented outside (`uncut` in the status).
+other, some 10 to 20 µs at most (a lock per lane and peer). One that waited
+that long is cut by its core on its own, its rest in a packet right behind
+(`apart` in the status; those have sequence numbers of their own): no full
+frame leaves uncut, so none depends on fragments of the path.
 `wanderlan status` shows `bundling: both ways; 16000 packets cut, the rest of
 15000 in the next one (waited 0.1 ms, at most 1.0 ms)` at the tunnel (the
 peer details of the terminal UI: `Bundling`; `--json`:
