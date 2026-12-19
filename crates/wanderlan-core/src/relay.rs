@@ -856,7 +856,7 @@ pub const HELLO_IPV6: u8 = 1;
 
 /// The same: it restores the packets of the legs that leave their MPTCP
 /// option at home ([`crate::sys::headers`], [`Takes::headers`]). Boxes
-/// of 1.3.30 and older never say so, and do not look at it.
+/// of 1.3.31 and older never say so, and do not look at it.
 pub const HELLO_HEADERS: u8 = 2;
 
 /// What a box takes, as it says in its OK to a hello.

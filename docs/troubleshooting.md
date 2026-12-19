@@ -510,7 +510,7 @@ devices' TCP connections through it:
 
 * **`…; packets with the MPTCP option (…)`** at the end of `on`: the
   packets of the legs are whole, 28 bytes less of data in each, with why:
-  `the peer does not take them: 1.3.30 or older, or off there` (update
+  `the peer does not take them: 1.3.31 or older, or off there` (update
   it, or `WANDERLAN_LANE_RELAY_HEADERS=0` is set there),
   `WANDERLAN_LANE_RELAY_HEADERS=0 here`, `the kernel of this box refuses
   the programs: …`; `the programs are not in place yet` and `2 subflows

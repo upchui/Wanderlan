@@ -1099,7 +1099,7 @@ impl Legs {
 
     /// Whether the peer restores the packets of the legs without their
     /// MPTCP option, as its last OK to a hello said (`None`: none came yet;
-    /// one of 1.3.30 or older says no).
+    /// one of 1.3.31 or older says no).
     pub fn takes_headers(&self, peer: Ipv4Addr) -> Option<bool> {
         self.takes(peer).map(|t| t.headers)
     }

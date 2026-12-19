@@ -87,7 +87,7 @@ impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Here(why) => f.write_str(why),
-            Self::Peer => f.write_str("the peer does not take them: 1.3.30 or older, or off there"),
+            Self::Peer => f.write_str("the peer does not take them: 1.3.31 or older, or off there"),
             Self::Unasked => f.write_str("the peer has not answered yet"),
             Self::NotInPlace => f.write_str("the programs are not in place yet"),
             Self::NoSubflow => f.write_str("no leg yet"),

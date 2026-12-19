@@ -793,7 +793,7 @@ info "natc1's WireGuard devices meanwhile: $short packets without the option, $w
 check "they went without it (the large packets with it: 1 % at most)" \
   test "${short:-0}" -ge 500 -a "$((${whole:-9999} * 100))" -le "${short:-0}"
 # A device that takes the port of the relay's own listeners as its source
-# port (until 1.3.30 the other box reset its connection).
+# port (until 1.3.31 the other box reset its connection).
 splits96=$(relay_st96 site2 natc1 '.splits') failed96=$(relay_st96 site2 natc1 '.failed')
 rc=0
 out=$(x c-natc1 "timeout 60 wl-xfer 10.20.0.2 5400 1000000 1 1 51830") || rc=$?
@@ -862,7 +862,7 @@ wait_for 90 "the programs are back at site2: MTU 1468 again" \
   eval "x natc1 \"ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu lock 1468 '\" && x site2 \"ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu lock 1468 '\""
 xfer96 "the programs back" 8 2
 
-# Off at site2 (as 1.3.30 and older there): both boxes send whole packets
+# Off at site2 (as 1.3.31 and older there): both boxes send whole packets
 # of today's size, nothing of it is left at natc1, all passes also with
 # losses (a larger MTU would stall there).
 xp site2 "WANDERLAN_LANE_RELAY_HEADERS=0 $relay_env wl-daemon restart"
