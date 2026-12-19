@@ -5,6 +5,13 @@
 //! go: the next block, and `drop` (`TC_ACT_SHOT`). Nothing stays in a
 //! register from one block to the next. The blocks, in this order:
 //!
+//! * the packets of the lane relay's legs without the MPTCP option, on a
+//!   network's WireGuard device and its lane devices ([`super::headers`]):
+//!   incoming the option comes back before anything looks at the packet,
+//!   also before the redirect of a lane device under strict reverse path
+//!   filtering (which keeps the legs' packets by their ports, and those are
+//!   back only then); outgoing it goes first as well, because a packet of a
+//!   leg is none of the packets of the other blocks and leaves from there;
 //! * decoding the compressed VXLAN packets, incoming on a WireGuard device
 //!   ([`super::compress`]): first, so that every later block sees the
 //!   packet as it was sent (the steering of the lanes, the resequencing);
@@ -126,8 +133,8 @@ use super::hook::{Count, HookSpec};
 use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, lanes, learn, mss, nat,
-    neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
+    breakout_hook, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, headers, lanes, learn, mss,
+    nat, neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -148,8 +155,21 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let mut a = Asm::default();
     let drop = a.label();
     a.mov(R6, R1);
+    if let Some(h) = &spec.headers {
+        let next = a.label();
+        match spec.direction {
+            Direction::Ingress => {
+                headers::emit_in(&mut a, spec.access, h, counts(spec), next, drop)
+            }
+            Direction::Egress => {
+                headers::emit_out(&mut a, spec.access, h, counts(spec), next, drop)
+            }
+        }
+        a.bind(next);
+    }
     if let Some(base) = spec.to_base {
         lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
+        emit_drop(&mut a, drop);
         return a;
     }
     // A compressed packet is decoded before anything looks at it.
@@ -311,14 +331,18 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     }
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
-    // (Only where a block drops: the verifier takes no code that is never
-    // reached.)
+    emit_drop(&mut a, drop);
+    a
+}
+
+/// The end of the program for the packets a block drops (only where one
+/// does: the verifier takes no code that is never reached).
+fn emit_drop(a: &mut Asm, drop: Label) {
     if a.is_used(drop) {
         a.bind(drop);
         a.movi(R0, TC_ACT_SHOT);
         a.exit();
     }
-    a
 }
 
 /// Where [`count`] puts the key and the value of the map: below where the
@@ -340,6 +364,10 @@ pub fn counts(spec: &HookSpec) -> bool {
                 .as_ref()
                 .is_some_and(|c| spec.direction == Direction::Ingress || !c.peers.is_empty())
             || spec.vlan.iter().any(|(_, a)| *a == TcAction::Drop)
+            || spec
+                .headers
+                .as_ref()
+                .is_some_and(|h| spec.direction == Direction::Ingress || !h.peers.is_empty())
             || (spec.direction == Direction::Ingress
                 && spec.lanes.as_ref().is_some_and(|l| !l.serve.is_empty())))
 }
@@ -374,6 +402,12 @@ pub fn uses_table(spec: &HookSpec) -> bool {
 pub fn uses_relay(spec: &HookSpec) -> bool {
     spec.direction == Direction::Egress
         && matches!(spec.relay, Some(relay_hook::RelayHook::Divert(_)))
+}
+
+/// True if the program for `spec` uses the maps of the legs' packets
+/// without the MPTCP option ([`headers::HeaderMaps`]).
+pub fn uses_headers(spec: &HookSpec) -> bool {
+    spec.headers.as_ref().is_some_and(|h| !h.peers.is_empty())
 }
 
 /// One more in the counter `what` of the interface the program runs on
@@ -449,6 +483,9 @@ pub struct Maps<'a> {
     pub check: Option<fwcheck_hook::CheckFds<'a>>,
     /// The maps of the table of the compression ([`super::ctable`]).
     pub table: Option<super::ctable::TableFds<'a>>,
+    /// The maps of the legs' packets without the MPTCP option
+    /// ([`super::headers`]).
+    pub headers: Option<headers::HeaderFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -585,6 +622,16 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_CT_WANT, m.want.as_raw_fd()));
         fds.push((MAP_CT_RX, m.rx.as_raw_fd()));
         fds.push((MAP_CT_CNT, m.cnt.as_raw_fd()));
+    }
+    if uses_headers(spec) {
+        let Some(m) = maps.headers else {
+            return Err(LoadError::other(
+                "load the BPF program: it restores the packets of the legs, but has no maps for that"
+                    .into(),
+            ));
+        };
+        fds.push((MAP_HDR, m.subflows.as_raw_fd()));
+        fds.push((MAP_HDR_MSS, m.mss.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -1128,6 +1175,33 @@ mod tests {
                 ..HookSpec::new(Direction::Ingress)
             });
         }
+        // The legs' packets without the MPTCP option: alone (a lane
+        // device), before the redirect of one, before the steering and the
+        // compression (a network's device); to one peer, to the most.
+        let hdr = |n: u8| {
+            Some(crate::sys::hook::Headers {
+                l3: true,
+                own: std::net::Ipv4Addr::new(247, 128, 0, 1),
+                peers: (0..n)
+                    .map(|i| (std::net::Ipv4Addr::new(247, 128, 1, i), i))
+                    .collect(),
+            })
+        };
+        for n in [1, 127] {
+            for direction in [Direction::Ingress, Direction::Egress] {
+                out.push(HookSpec {
+                    headers: hdr(n),
+                    count: true,
+                    ..HookSpec::new(direction)
+                });
+            }
+            out.push(HookSpec {
+                headers: hdr(n),
+                to_base: Some(7),
+                to_base_keep: Some((51824, 51827)),
+                ..HookSpec::new(Direction::Ingress)
+            });
+        }
         // The compression of the VXLAN packets between the WireGuard
         // devices: outgoing on a lane device (one peer, many), on a
         // network's device after the steering (also striped and stamped);
@@ -1193,6 +1267,17 @@ mod tests {
             steer: Some(crate::sys::lanes::tests::steer(true)),
             compress: tab(3, 2),
             ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            headers: hdr(3),
+            steer: Some(crate::sys::lanes::tests::steer(true)),
+            compress: tab(3, 2),
+            ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            headers: hdr(3),
+            compress: tab(0, 1),
+            ..HookSpec::new(Direction::Ingress)
         });
         for of in [1, 128] {
             out.push(HookSpec {
@@ -1601,6 +1686,7 @@ mod tests {
                         || t.starts_with("comp=")
                         || t == "decomp"
                         || t == "detour"
+                        || t.starts_with("hdr=")
                 })
             })
             .collect();
@@ -2641,9 +2727,14 @@ mod tests {
         // (its keys and values) into its own slots, and the relay loads on
         // 6.12 and later only (its gates), whose verifier refuses a narrow
         // write into a spilled pointer only: the blocks after it may write
-        // into those slots there (only there).
+        // into those slots there (only there). The same holds for the
+        // legs' packets without the MPTCP option ([`headers`]), which
+        // spill scalars only and end where they wrote any.
         let own = relay_hook::SPILLED;
-        for (what, insns) in programs() {
+        for (what, insns) in programs()
+            .into_iter()
+            .filter(|(what, _)| !what.contains(" hdr="))
+        {
             let conflicts: Vec<String> = spill_conflicts(&insns)
                 .into_iter()
                 .filter(|c| {
@@ -2885,6 +2976,10 @@ mod tests {
                             (i64::from(crate::fwcheck::PROBE_KEY_SIZE), 0)
                         }
                         Some(Reg::Map(MAP_FW_PEND)) => (4, 0),
+                        Some(Reg::Map(MAP_HDR)) => {
+                            (headers::KEY_LEN as i64, headers::VALUE_LEN as i64)
+                        }
+                        Some(Reg::Map(MAP_HDR_MSS)) => (4, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
@@ -3072,6 +3167,7 @@ mod tests {
             relay: [relay_hook::RelayMaps; 2],
             check: [fwcheck_hook::CheckMaps; 2],
             table: [crate::sys::ctable::TableMaps; 2],
+            headers: [headers::HeaderMaps; 2],
         }
 
         impl DaemonMaps {
@@ -3117,6 +3213,7 @@ mod tests {
                     relay: [(), ()].map(|()| relay_hook::RelayMaps::create().unwrap()),
                     check: [(), ()].map(|()| fwcheck_hook::CheckMaps::create().unwrap()),
                     table: [(), ()].map(|()| crate::sys::ctable::TableMaps::create().unwrap()),
+                    headers: [(), ()].map(|()| headers::HeaderMaps::create().unwrap()),
                 }
             }
 
@@ -3145,6 +3242,7 @@ mod tests {
                     relay: uses_relay(spec).then(|| self.relay[k].fds()),
                     check: fwcheck_hook::uses_maps(&spec.breakout).then(|| self.check[k].fds()),
                     table: uses_table(spec).then(|| self.table[k].fds()),
+                    headers: uses_headers(spec).then(|| self.headers[k].fds()),
                 }
             }
         }
@@ -3171,6 +3269,7 @@ mod tests {
                     relay: Some(maps.relay[0].fds()),
                     check: Some(maps.check[0].fds()),
                     table: Some(maps.table[0].fds()),
+                    headers: Some(maps.headers[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -3188,6 +3287,10 @@ mod tests {
                     needs.relay.map(|_| Maps { relay: None, ..all }),
                     needs.check.map(|_| Maps { check: None, ..all }),
                     needs.table.map(|_| Maps { table: None, ..all }),
+                    needs.headers.map(|_| Maps {
+                        headers: None,
+                        ..all
+                    }),
                 ]
                 .into_iter()
                 .flatten()
@@ -3218,7 +3321,7 @@ mod tests {
             let holds =
                 spec.pacer_hold.is_some() || spec.reseq.as_ref().is_some_and(|r| r.hold.is_some());
             (helper || (spec.stamp != Stamp::Helper && !holds))
-                && (spec.relay.is_none() || relay_kernel())
+                && ((spec.relay.is_none() && spec.headers.is_none()) || relay_kernel())
         }
 
         /// The running kernel is one the lane relay runs on
@@ -4028,6 +4131,7 @@ mod tests {
                 relay: None,
                 check: None,
                 table: None,
+                headers: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -4060,6 +4164,7 @@ mod tests {
                 relay: None,
                 check: None,
                 table: None,
+                headers: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

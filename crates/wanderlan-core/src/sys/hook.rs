@@ -183,6 +183,25 @@ pub struct HookSpec {
     /// themselves, first, every compressed packet decoded (or dropped).
     /// `None`: no code of it at all.
     pub compress: Option<Compress>,
+    /// The packets of the lane relay's legs without the MPTCP option
+    /// ([`super::headers`]): first in the programs of a network's WireGuard
+    /// device and of its lane devices, also of those that redirect
+    /// ([`Self::to_base`]), in both directions. `None`: no code of it at
+    /// all.
+    pub headers: Option<Headers>,
+}
+
+/// The peers whose legs go without the MPTCP option ([`super::headers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Headers {
+    /// The packets are IP packets (a WireGuard device); else they come
+    /// after an Ethernet header (the test runs).
+    pub l3: bool,
+    /// This box's inner address.
+    pub own: std::net::Ipv4Addr,
+    /// The peers, by their inner address, each with the index this box gave
+    /// it ([`super::headers::assign`]).
+    pub peers: Vec<(std::net::Ipv4Addr, u8)>,
 }
 
 /// The compression of the VXLAN packets of a network's WireGuard device
@@ -618,6 +637,13 @@ pub enum Count {
     /// segments are too large (outgoing frames of a tunnel,
     /// [`super::detour`]).
     Detoured,
+    /// A packet of a leg without its MPTCP option that cannot be restored,
+    /// dropped (incoming frames of a WireGuard device,
+    /// [`super::headers`]).
+    HeadersRefused,
+    /// One whose headers were rewritten only halfway, dropped (outgoing
+    /// frames of a WireGuard device, [`super::headers`]).
+    HeadersFailed,
 }
 
 impl Count {
@@ -635,6 +661,9 @@ impl Count {
             Self::CompressFailed => 8,
             Self::TableMiss => 9,
             Self::Detoured => 10,
+            // (11 and 12: the bundles of the packets.)
+            Self::HeadersRefused => 13,
+            Self::HeadersFailed => 14,
         }
     }
 
@@ -653,6 +682,8 @@ impl Count {
             Self::CompressFailed,
             Self::TableMiss,
             Self::Detoured,
+            Self::HeadersRefused,
+            Self::HeadersFailed,
         ]
         .into_iter()
         .find(|c| c.code() == kind)
@@ -802,6 +833,7 @@ impl HookSpec {
             reseq: None,
             relay: None,
             compress: None,
+            headers: None,
         }
     }
 
@@ -838,6 +870,7 @@ impl HookSpec {
             && self.to_base.is_none()
             && self.reseq.is_none()
             && self.relay.is_none()
+            && self.headers.is_none()
             && self
                 .compress
                 .as_ref()
@@ -1041,6 +1074,9 @@ impl HookSpec {
                 let slots: Vec<String> = c.table.iter().map(|(_, s)| s.to_string()).collect();
                 rest.push(format!("tab={}", slots.join(",")));
             }
+        }
+        if let Some(h) = &self.headers {
+            rest.push(format!("hdr={}", h.peers.len()));
         }
         if let Some(lanes) = &self.lanes {
             if !lanes.serve.is_empty() {

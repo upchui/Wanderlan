@@ -174,6 +174,9 @@ struct Uses {
     /// Those of the table of the compression
     /// ([`super::ctable::table_maps`]).
     table: bool,
+    /// Those of the legs' packets without the MPTCP option
+    /// ([`super::headers::header_maps`]).
+    headers: bool,
 }
 
 impl Uses {
@@ -190,6 +193,7 @@ impl Uses {
             relay: hookgen::uses_relay(spec),
             check: super::fwcheck_hook::uses_maps(&spec.breakout),
             table: hookgen::uses_table(spec),
+            headers: hookgen::uses_headers(spec),
         }
     }
 
@@ -205,6 +209,7 @@ impl Uses {
             || self.relay
             || self.check
             || self.table
+            || self.headers
     }
 }
 
@@ -403,6 +408,11 @@ impl Programs {
         } else {
             None
         };
+        let header_maps = if uses.headers {
+            Some(super::headers::header_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -426,6 +436,7 @@ impl Programs {
                 relay: relay_maps.as_ref().map(|m| m.fds()),
                 check: check_maps.as_ref().map(|m| m.fds()),
                 table: table_maps.as_ref().map(|m| m.fds()),
+                headers: header_maps.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -1742,6 +1753,7 @@ mod tests {
             relay: true,
             check: true,
             table: true,
+            headers: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),

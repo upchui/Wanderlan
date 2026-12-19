@@ -87,6 +87,8 @@ pub(super) const RSH: u8 = 0x70;
 pub(super) const MOD: u8 = 0x90;
 pub(super) const XOR: u8 = 0xa0;
 pub(super) const MOV: u8 = 0xb0;
+/// A right shift that keeps the sign.
+pub(super) const ARSH: u8 = 0xc0;
 pub(super) const END: u8 = 0xd0;
 pub(super) const TO_BE: u8 = 0x08;
 pub(super) const JA: u8 = 0x00;
@@ -188,6 +190,12 @@ pub(super) const MAP_CT_ST: i32 = 30;
 pub(super) const MAP_CT_WANT: i32 = 31;
 pub(super) const MAP_CT_RX: i32 = 32;
 pub(super) const MAP_CT_CNT: i32 = 33;
+/// The maps of the legs' packets without the MPTCP option
+/// ([`super::headers`]): the subflows
+/// ([`super::headers::SUBFLOW_MAP`]), the MSS of the peers
+/// ([`super::headers::MSS_MAP`]). (37 to 40: the bundles of the packets.)
+pub(super) const MAP_HDR: i32 = 41;
+pub(super) const MAP_HDR_MSS: i32 = 42;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
