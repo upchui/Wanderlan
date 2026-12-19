@@ -35,6 +35,7 @@ pub mod mss;
 pub mod nat;
 pub mod neigh;
 pub mod netlink;
+mod netlink_box;
 mod netlink_breakout;
 pub mod netlink_mptcp;
 mod netlink_observe;

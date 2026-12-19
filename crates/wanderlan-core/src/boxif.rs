@@ -38,6 +38,7 @@ pub mod arp;
 pub mod dhcp;
 pub mod filter;
 pub mod hardware;
+pub mod plan;
 pub mod route;
 pub mod slaac;
 
