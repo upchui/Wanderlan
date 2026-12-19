@@ -135,6 +135,8 @@ const STEADY: f64 = 2.0;
 /// they send next to nothing a moment does.
 const FREE: f64 = 4.0;
 const FREE_QUIET: f64 = 1.0;
+/// What arrives of what is sent into a path that is just full, at least.
+const ARRIVES: f64 = 0.97;
 /// Two tunnels whose limits differ by more than this share theirs anew
 /// when both want more.
 const UNEVEN: f64 = 1.25;
@@ -301,12 +303,15 @@ pub struct Tunnel {
     /// The limit was found where none was known, and no try met the edge
     /// yet.
     new: bool,
-    /// What the path carried beside this limit, for the other tunnels, and
-    /// since when they leave a part of that.
-    along: f64,
+    /// What the path carried beside this limit, for the other tunnels
+    /// (`None`: not known, the limit is from an earlier run), and since when
+    /// they leave a part of that.
+    along: Option<f64>,
     free: Option<f64>,
-    /// What it sent while it had room and lost nothing: what it wants.
+    /// What it sent while it had room and lost nothing: what it wants; and
+    /// the most it sent since another gave it some.
     used: Option<f64>,
+    most: f64,
     /// The first question without an answer since the last one, and how
     /// many there are; how long one takes.
     open: Option<f64>,
@@ -341,9 +346,10 @@ impl Tunnel {
             next: now + PROBE_MIN,
             every: PROBE_MIN,
             new: false,
-            along: 0.0,
+            along: None,
             free: None,
             used: None,
+            most: 0.0,
             open: None,
             asks: 0,
             trip: 0.0,
@@ -757,12 +763,12 @@ impl Tunnel {
             .is_some_and(|l| self.sending(now) >= l * least)
     }
 
-    /// The most it wants of what the path has: twice what it sent while it
-    /// had room. Nothing says so where it did not, or sends more by now (a
+    /// The most it wants of what the path has: a little more than it sent
+    /// while it had room. Nothing says so where it did not, or sends more by now (a
     /// connection that loses sends less than it wants).
     fn wants(&self, now: f64) -> f64 {
         match self.used {
-            Some(used) if !self.at_limit(now) && self.sending(now) < used * 1.3 => used * 2.0,
+            Some(used) if !self.at_limit(now) && self.sending(now) < used * 1.3 => used * 1.5,
             _ => f64::INFINITY,
         }
     }
@@ -775,6 +781,7 @@ impl Tunnel {
 
     /// Notes what it sends while it has room: here, and on the path.
     fn note_use(&mut self, full: bool, now: f64) {
+        self.most = self.most.max(self.sending(now));
         if self.sending(now) <= 0.0 || self.at_limit(now) {
             self.used = None;
         } else if full {
@@ -1022,13 +1029,40 @@ impl<K: Ord + Clone> Law<K> {
             .sum()
     }
 
+    /// What arrives of the tunnels but `key` since then: what a try pushes
+    /// out of the buffer may well be theirs.
+    fn others_get(&self, key: &K, since: f64, now: f64) -> f64 {
+        self.tunnels
+            .iter()
+            .filter(|(k, _)| *k != key)
+            .map(|(_, t)| {
+                let sends = t.sending(now).min(t.limit.unwrap_or(f64::INFINITY));
+                t.arrived(since).map_or(sends, |got| got.min(sends))
+            })
+            .sum()
+    }
+
     /// Notes since when the others leave a part of what the path has beside
     /// each.
     fn note_free(&mut self, keys: &[K], now: f64) {
         for key in keys {
             let others = self.others(key, now);
             if let Some(t) = self.tunnels.get_mut(key) {
-                let free = t.limit.is_some_and(|l| t.along - others > l * 0.1);
+                // (At the limit without a queue or loss: the path carries
+                // what the others send, too.)
+                if t.state == State::Hold
+                    && now > t.since + 0.5
+                    && t.at_limit(now)
+                    && t.queue(now - 0.3, now)
+                        .is_some_and(|q| q < QUEUE_PROBE.max(3.0 * t.jitter))
+                    && t.overload(&t.lost(), 1.0).is_none()
+                {
+                    t.along = Some(t.along.map_or(others, |a| a.max(others)));
+                }
+                let free = t
+                    .limit
+                    .zip(t.along)
+                    .is_some_and(|(l, along)| along - others > l * 0.1);
                 t.free = t.free.or(Some(now)).filter(|_| free && !t.trying());
             }
         }
@@ -1052,7 +1086,7 @@ impl<K: Ord + Clone> Law<K> {
                 self.keep_lent(key);
                 let others = self.others(key, now);
                 if let Some(t) = self.tunnels.get_mut(key) {
-                    t.along = t.along.max(others);
+                    t.along = Some(t.along.map_or(others, |a| a.max(others)));
                 }
             }
             return;
@@ -1105,7 +1139,7 @@ impl<K: Ord + Clone> Law<K> {
                 && let (State::Check { share, .. }, Some(limit)) = (t.state, t.limit)
                 && t.sending(now) > 0.0
             {
-                most = most.min(limit + t.along);
+                most = t.along.map_or(most, |along| most.min(limit + along));
                 got.push((k.clone(), limit / BELOW, share, t.wants(now)));
                 continue;
             }
@@ -1118,7 +1152,7 @@ impl<K: Ord + Clone> Law<K> {
             let (Some(span), Some(carried)) = (span, t.carried(&lost, 1.5)) else {
                 continue;
             };
-            most = t.limit.map_or(most, |l| most.min(l + t.along));
+            most = t.limit.zip(t.along).map_or(most, |(l, a)| most.min(l + a));
             got.push((k.clone(), carried, span.lost, t.wants(now)));
         }
         let total = most.min(got.iter().map(|(_, c, ..)| c).sum::<f64>() * BELOW);
@@ -1144,7 +1178,7 @@ impl<K: Ord + Clone> Law<K> {
             n -= 1;
             if let Some(t) = self.tunnels.get_mut(&k) {
                 t.cut(gets, lost, now);
-                t.along = total - gets;
+                t.along = Some(total - gets);
             }
         }
     }
@@ -1186,21 +1220,27 @@ impl<K: Ord + Clone> Law<K> {
             return false;
         };
         let rest = self.others(key, now) - small;
+        // (What both send now arrives, but for the little that shows as a
+        // queue.)
         let has = t
             .limit
-            .map_or(sends * BELOW, |l| l + (t.along - rest).max(0.0));
+            .zip(t.along)
+            .map_or(0.0, |(l, along)| l + (along - rest).max(0.0))
+            .max((sends + small) * ARRIVES);
         let pair = (other.clone(), key.clone());
         let before = self.lends.insert(pair.clone(), (now, small));
-        if before.is_some_and(|(t, c)| now - t < APART && small < c * 1.1) {
+        let took = self.tunnels.get(&other).map_or(0.0, |o| o.most);
+        if before.is_some_and(|(t, c)| now - t < APART && took < c * 1.5) {
             self.apart.insert(pair, now + APART);
             return false;
         }
         for k in [key, &other] {
             if let Some(t) = self.tunnels.get_mut(k) {
+                t.most = 0.0;
                 t.new |= t.limit.is_none();
                 t.set(Some(has / 2.0), now);
                 t.hold(PROBE_MIN, now);
-                t.along = has / 2.0 + rest;
+                t.along = Some(has / 2.0 + rest);
                 t.said.push(Said::Shared { limit: has / 2.0 });
             }
         }
@@ -1217,7 +1257,7 @@ impl<K: Ord + Clone> Law<K> {
                 t.carried(&lost, 1.5),
             ) {
                 t.cut(carried * BELOW, span.lost, now);
-                t.along = others;
+                t.along = Some(others);
             }
         }
     }
@@ -1277,7 +1317,7 @@ impl<K: Ord + Clone> Law<K> {
         let total = self
             .tunnels
             .get(&by)
-            .and_then(|t| Some(seems.min(t.limit? + t.along)))
+            .and_then(|t| Some(seems.min(t.limit? + t.along?)))
             .unwrap_or(seems);
         let wants = self.tunnels.get(key).map_or(0.0, |t| t.wants(now));
         let gets = wants.min(total / 2.0);
@@ -1290,7 +1330,7 @@ impl<K: Ord + Clone> Law<K> {
     fn split(&mut self, key: &K, by: &K, limits: (f64, f64), lost: f64, now: f64) {
         if let Some(t) = self.tunnels.get_mut(key) {
             t.cut(limits.0, lost, now);
-            t.along = limits.1;
+            t.along = Some(limits.1);
         }
         if let Some(t) = self.tunnels.get_mut(by) {
             self.lent = Some(Lent {
@@ -1301,7 +1341,7 @@ impl<K: Ord + Clone> Law<K> {
             t.new |= t.limit.is_none();
             t.set(Some(limits.1), now);
             t.hold(PROBE_MIN, now);
-            t.along = limits.0;
+            t.along = Some(limits.0);
         }
     }
 
@@ -1343,16 +1383,15 @@ impl<K: Ord + Clone> Law<K> {
             // What the others leave: it is free after a while, until then
             // they may come back for it.
             let mut step = 0.0;
-            if let Some(since) = t.free {
-                let quiet = others < t.along * 0.1;
+            if let (Some(since), Some(along)) = (t.free, t.along) {
+                let quiet = others < along * 0.1;
                 if now - since < if quiet { FREE_QUIET } else { FREE } {
                     continue;
                 }
-                step = (t.along - others) / limit;
+                step = (along - others) / limit;
             } else if now < t.next {
                 continue;
             }
-            t.along = t.along.max(others);
             if best.as_ref().is_none_or(|(_, l, _)| limit < *l) {
                 let least = if t.new { STEP_NEW } else { STEP };
                 best = Some((key.clone(), limit, step.max(least)));
@@ -1363,7 +1402,7 @@ impl<K: Ord + Clone> Law<K> {
         };
         let others = self.others(&key, now);
         if let Some(t) = self.tunnels.get_mut(&key) {
-            t.along = others;
+            t.along = Some(others);
             let delay = t.queue(now - 0.4, now);
             t.state = State::Probe {
                 from: t.limit.unwrap_or_default(),
@@ -1377,7 +1416,8 @@ impl<K: Ord + Clone> Law<K> {
 
     /// The try of `key` goes on, or is over.
     fn try_goes_on(&mut self, key: &K, now: f64) {
-        let others = self.others(key, now);
+        let since = self.tunnels.get(key).map_or(now, |t| t.since);
+        let others = self.others_get(key, since, now);
         let Some(t) = self.tunnels.get_mut(key) else {
             return;
         };
@@ -1394,14 +1434,10 @@ impl<K: Ord + Clone> Law<K> {
         let Some((whole, rate)) = t.step(now).or(gone.then_some((false, 0.0))) else {
             return;
         };
-        // The others gave way to it: the path carries no more than before.
-        let gave = t.along - others;
-        if whole && gave > ((rate - from) * 0.5).max(t.along * 0.05) {
-            t.set(Some(from), now);
-            t.hold(t.every, now);
-            return;
-        }
-        if whole {
+        // Others that give way to it say that the path is full, too.
+        let had = t.along.unwrap_or(others);
+        let gave = had - others > (had * 0.05).max((rate - from) * 0.1);
+        if whole && !gave {
             t.limit = Some(rate);
             t.state = State::Probe {
                 from,
@@ -1415,8 +1451,12 @@ impl<K: Ord + Clone> Law<K> {
         }
         let before = t.limit.unwrap_or_default();
         if rate > 0.0 {
-            // It was full: what arrived is what it carries.
-            let limit = (rate * BELOW).clamp(from.min(before) * 0.97, before * (1.0 + step));
+            // It was full: what arrived is what it carries, and what the
+            // others gave way with is theirs.
+            let all = (rate + others) * BELOW;
+            let limit = (rate * BELOW)
+                .min((all - had).max(from))
+                .clamp(from.min(before) * 0.97, before * (1.0 + step));
             t.set(Some(limit), now);
         } else {
             // The traffic did not take the step.
