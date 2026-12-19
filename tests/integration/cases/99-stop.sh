@@ -22,6 +22,8 @@ for s in site1 site2 site3 site4 site5 natc1 natc2 v6s1 v6s2 v6c; do
     x "$s" "! ip link show wlrest 2>/dev/null && ! ip link show wlrestb 2>/dev/null"
   check "$s: no breakout interfaces, tables or routing rules" \
     x "$s" "[ -z \"\$(ip -o link show | grep -E ' wlb[op][0-9]')\" ] && ! nft list table inet wanderlan-breakout 2>/dev/null && ! ip rule show | grep -q 'proto 87'"
+  check "$s: no box interfaces, their filter or routing rules" \
+    x "$s" "[ -z \"\$(ip -o link show | grep -E ' wlhp?[0-9]')\" ] && ! nft list tables 2>/dev/null | grep -q wanderlan-box && ! ip rule show | grep -q 'proto 89'"
   check "$s: no tc filters on trunk0" \
     x "$s" "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(tc filter show dev trunk0 egress 2>/dev/null)\" ]"
   check "$s: no filter of wanderlan on any interface (the uplinks too)" \

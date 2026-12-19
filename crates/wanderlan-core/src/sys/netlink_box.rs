@@ -606,7 +606,14 @@ impl BoxOps for LinuxSystem {
                 apply_script(&format!("apply nftables table arp {TABLE}"), script).await
             }
             Step::Sysctl(path, value) => {
-                match std::fs::write(format!("{SYSCTLS}/{path}"), value) {
+                let file = format!("{SYSCTLS}/{path}");
+                match std::fs::write(&file, value) {
+                    // Read-only (a container), but as it is to be.
+                    Err(_)
+                        if std::fs::read_to_string(&file).is_ok_and(|has| has.trim() == *value) =>
+                    {
+                        Ok(())
+                    }
                     // A kernel without IPv6: nothing to switch off.
                     Err(e)
                         if e.kind() == std::io::ErrorKind::NotFound

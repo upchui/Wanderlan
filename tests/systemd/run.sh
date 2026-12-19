@@ -689,6 +689,38 @@ x beta "ip route del default via 10.8.0.254"
 wait_for 30 "VLAN 20: the clients still reach each other" ping_ok
 healthy
 
+begin "Box interfaces under the hardened unit: alpha itself in VLAN 20"
+mark=$(journal_cursor alpha)
+check "alpha gets an address in VLAN 20" \
+  x alpha "wanderlan interface add 20 --ipv4 10.20.0.200/24 --confirm"
+wait_for 30 "alpha: it has it (the sysctls of the interface written under ProtectKernelTunables)" \
+  x alpha "wanderlan status --json | jq -e '.box_interfaces[0] | .state == \"ok\" and .addresses[0].address == \"10.20.0.200/24\"'"
+check "alpha: it answers ARP only for itself" \
+  test "$(x alpha "cat /proc/sys/net/ipv4/conf/wlh20/arp_ignore /proc/sys/net/ipv4/conf/wlh20/arp_announce" | tr -d '\n')" = 12
+wait_for 15 "the client behind beta reaches alpha itself through the tunnel" \
+  x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
+# The unit hides neither the machine id nor the serial numbers: what the
+# daemon names is what root reads here.
+parts=$(x alpha "wanderlan status --json | jq -r '.box_interfaces[0].mac_parts | join(\", \")'")
+serial=$(x alpha "tr -d '\\0' </proc/device-tree/serial-number 2>/dev/null || cat /sys/class/dmi/id/product_uuid 2>/dev/null")
+echo "  info  alpha: the derived MAC is made from: $parts"
+case "$serial" in
+  "" | *[!0-9a-fA-F-]* | 0000* | ffff* | FFFF*) check "alpha: the machine id is in the MAC" grep -q 'machine id' <<<"$parts" ;;
+  *) check "alpha: the machine id and the serial number are in the MAC" \
+    grep -qE 'machine id, (serial number of the board|product UUID)' <<<"$parts" ;;
+esac
+mac=$(x alpha "cat /sys/class/net/wlh20/address")
+x alpha "systemctl restart wanderland"
+wait_for 30 "alpha: the same interface with the same MAC after a restart" \
+  x alpha "wanderlan status --json | jq -e '.box_interfaces[0] | .state == \"ok\" and .mac == \"$mac\"'"
+check "alpha: nothing of it failed" \
+  eval '! journal_since alpha "$mark" | grep -iE "error.*(wlh|box interface)"'
+check "alpha gives the address up" x alpha "wanderlan interface remove 20 --confirm"
+wait_for 10 "alpha: no interface, filter, rule or route of it is left" \
+  eval '! x alpha wl-state | grep -E "^(link wlh|box |nft .*wanderlan-box)"'
+wait_for 30 "VLAN 20: the clients still reach each other" ping_ok
+healthy
+
 DEBS=/var/cache/wanderlan-test
 new_ver=$(x beta "dpkg-deb -f $DEBS/wanderlan.deb Version")
 prev_ver=$(x beta "dpkg-deb -f $DEBS/prev.deb Version")

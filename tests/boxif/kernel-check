@@ -69,12 +69,16 @@ if [ -d /proc/sys/net/ipv6 ]; then
   vlan ip -6 addr add 2001:db8:10::1/64 dev d10 nodad
 fi
 
-T=1464860682 # 0x5750_000a
+# The rules and routes as wanderlan sets them (crates/wanderlan-core/src/
+# boxif/route.rs): 1110 what has the address of the interface, 1111 what
+# never goes there, 1112 the main table but its default route, from 1113 on
+# the networks, the longest prefix first.
+T=1468141578 # 0x5782100a: the first network, VLAN 10
 box ip link set wlh10 up
 box ip rule add priority 1110 from 192.0.2.57 lookup $T protocol 89
 box ip rule add priority 1110 oif wlh10 lookup $T protocol 89
 box ip rule add priority 1112 from 0.0.0.0/32 to 192.0.2.0/24 lookup main suppress_prefixlength 0 protocol 89
-box ip rule add priority 1113 from 0.0.0.0/32 to 192.0.2.0/24 lookup $T protocol 89
+box ip rule add priority 1121 from 0.0.0.0/32 to 192.0.2.0/24 lookup $T protocol 89
 box ip route add unreachable default table $T metric 4294967295 proto 89
 box ip addr add 192.0.2.57/24 dev wlh10 noprefixroute
 box ip route add 192.0.2.0/24 dev wlh10 table $T src 192.0.2.57 proto 89
@@ -83,7 +87,7 @@ box ip route add 192.0.2.0/24 dev wlh10 table $T src 192.0.2.57 proto 89
 more() {
   box ip route "$1" 198.18.5.0/24 via 192.0.2.1 dev wlh10 table $T src 192.0.2.57 proto 89
   box ip rule "$1" priority 1112 from 0.0.0.0/32 to 198.18.5.0/24 lookup main suppress_prefixlength 0 protocol 89
-  box ip rule "$1" priority 1113 from 0.0.0.0/32 to 198.18.5.0/24 lookup $T protocol 89
+  box ip rule "$1" priority 1121 from 0.0.0.0/32 to 198.18.5.0/24 lookup $T protocol 89
 }
 
 # leaves <device> <ip route get arguments>...
@@ -108,18 +112,41 @@ more del
 box ip route add 192.0.2.0/25 dev eth0
 expect "a route of the main table goes first" leaves eth0 route get 192.0.2.1
 box ip route del 192.0.2.0/25 dev eth0
+# The default route through the interface: the rules come before the main
+# table, a peer and WireGuard's own packets stay on the uplink.
+box ip route add default via 192.0.2.1 dev wlh10 table $T src 192.0.2.57 proto 89
+box ip rule add priority 1111 to 203.0.113.5 lookup main protocol 89
+box ip rule add priority 32700 iif lo ipproto udp sport 51823 lookup main protocol 89
+box ip rule add priority 32701 from 0.0.0.0/32 lookup main suppress_prefixlength 0 protocol 89
+box ip rule add priority 32702 from 0.0.0.0/32 lookup $T protocol 89
+expect "with the default route a new connection to elsewhere leaves by the interface" leaves wlh10 route get 203.0.113.77
+expect "a peer stays on the uplink" leaves eth0 route get 203.0.113.5
+expect "a device of the uplink's subnet stays on the uplink" leaves eth0 route get 198.51.100.1
+expect "what has the uplink's address too" leaves eth0 route get 203.0.113.77 from 198.51.100.20
+expect "and WireGuard by its source port" leaves eth0 route get 203.0.113.77 ipproto udp sport 51823
+box ip rule del priority 32702
+box ip rule del priority 32701
+box ip rule del priority 32700
+box ip rule del priority 1111
+box ip route del default via 192.0.2.1 dev wlh10 table $T
+expect "without it elsewhere is the uplink's again" leaves eth0 route get 203.0.113.77
 
 if [ $v6 = yes ]; then
   echo "== K2: IPv6 rules once a source is chosen"
   box ip -6 rule add priority 1110 from 2001:db8:10::57 lookup $T protocol 89
-  box ip -6 rule add priority 1112 from 2000::/3 to 2001:db8:10::/64 lookup main protocol 89
-  box ip -6 rule add priority 1112 to 2001:db8:10::/64 lookup main suppress_prefixlength 0 protocol 89
-  box ip -6 rule add priority 1113 to 2001:db8:10::/64 lookup $T protocol 89
+  box ip -6 rule add priority 1110 oif wlh10 lookup $T protocol 89
+  box ip -6 rule add priority 1111 from 2000::/3 to 2001:db8:10::/64 lookup main protocol 89
+  box ip -6 rule add priority 1111 from fc00::/7 to 2001:db8:10::/64 lookup main protocol 89
+  box ip -6 rule add priority 1112 iif lo to 2001:db8:10::/64 lookup main suppress_prefixlength 0 protocol 89
+  box ip -6 rule add priority 1177 iif lo to 2001:db8:10::/64 lookup $T protocol 89
+  # (A metric of its own: IPv6 keeps one default route per metric.)
+  box ip -6 route add unreachable default table $T metric 4278198272 proto 89
   box ip -6 addr add 2001:db8:10::57/64 dev wlh10 noprefixroute nodad
   box ip -6 route add 2001:db8:10::/64 dev wlh10 table $T proto 89
   expect "a new connection to the subnet leaves by the interface" leaves wlh10 -6 route get 2001:db8:10::1
   expect "a packet with the uplink's address stays on the uplink" leaves eth0 -6 route get 2001:db8:10::1 from 2001:db8:1::20
   expect "an answer leaves by the interface" leaves wlh10 -6 route get 2001:db8:10::1 from 2001:db8:10::57
+  refuse "an answer to another subnet goes nowhere" box ip -6 route get 2001:db8:20::5 from 2001:db8:10::57
   refuse "the main table has no route of the interface" sh -c 'ip netns exec kc-box ip -6 route show | grep -v fe80 | grep wlh10'
 else
   echo "== K2: left out (no IPv6)"
@@ -195,6 +222,7 @@ echo "== K4, K10: the filter on the device, without connection tracking"
 loaded() { grep -q '^nf_conntrack ' /proc/modules; }
 was_loaded=no
 loaded && was_loaded=yes
+# (The text is that of crates/wanderlan-core/src/boxif/filter.rs.)
 cat >/tmp/kc.nft <<'NFT'
 add table netdev wanderlan-box
 delete table netdev wanderlan-box
@@ -229,9 +257,12 @@ table netdev wanderlan-box {
     tcp flags & (syn | ack) != syn accept
     ip saddr . udp sport . udp dport @asked4_wlh10 accept
     ip6 saddr . udp sport . udp dport @asked6_wlh10 accept
-    icmp type echo-request accept
-    icmpv6 type echo-request accept
-    tcp dport { 22 } accept
+    tcp dport { 51821, 51822 } drop
+    udp dport { 51821, 51822 } drop
+    meta protocol ip icmp type echo-request accept
+    meta protocol ip tcp dport { 22 } accept
+    meta protocol ip6 icmpv6 type echo-request accept
+    meta protocol ip6 tcp dport { 22 } accept
   }
   chain out_wlh10 {
     type filter hook egress device "wlh10" priority 0; policy accept;
@@ -242,11 +273,10 @@ table netdev wanderlan-box {
 NFT
 cat >/tmp/kc2.nft <<'NFT'
 table inet wanderlan-box {
-  set box { type ifname; elements = { "wlh10" } }
   chain forward {
     type filter hook forward priority filter - 10; policy accept;
-    iifname @box drop
-    oifname @box drop
+    iifname { "wlh10" } drop
+    oifname { "wlh10" } drop
   }
 }
 NFT

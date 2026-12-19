@@ -44,6 +44,11 @@ natc1). Invitations make encrypted tunnels; the cases that check the
 mechanics of plain tunnels (92, 93, the tunnel modes of 85) invite with
 `--plain`.
 
+In case 57 (addresses of the box itself in VLANs) site2 is the box and
+c-site1 the DHCP server, the gateway and the SSH client of the VLANs. Box
+interfaces need sysctls of their own: the case makes `/proc/sys` of site2
+writable and read-only again at its end.
+
 v6s1, v6s2 and v6c form a network of their own over IPv6 (case 93): the
 tunnels run over IPv6; v6c sits behind fw6, which lets in only the answers
 to its flows (and what goes to the ports of its set `open`), so v6s1 reaches

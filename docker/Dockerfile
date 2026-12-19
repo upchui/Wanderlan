@@ -124,6 +124,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       iproute2 nftables iptables iputils-ping tcpdump netcat-openbsd jq procps conntrack \
       ethtool iperf3 miniupnpc natpmpc bpftool busybox strace \
+      dnsmasq-base openssh-server openssh-client \
  && rm -rf /var/lib/apt/lists/*
 # The .deb mounted, not copied (no layer keeps it); its only dependency,
 # nftables, is there, so no index is fetched again.
