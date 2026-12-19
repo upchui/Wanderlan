@@ -1,0 +1,136 @@
+#!/usr/bin/perl
+# Checked transfers (tests only). Every byte of a connection is known from its
+# place, both ways at once, and each end tells the other what it got: a byte
+# that is wrong, lost, repeated or moved is seen where it is, and so is a
+# connection that ends early with no error. (netcat does not do: its listener
+# stops sending once the other side is done, and it says 0 after a reset.)
+#
+#   wl-xfer -s <port>                                          the server
+#   wl-xfer <address> <port> <bytes each way> [connections] [rounds]
+#
+# Exit: 0 everything arrived; 2 a wrong byte or an early end without an error
+# (CORRUPT, SHORT); 3 connections reset, refused or stalled, what came right.
+use strict;
+use warnings;
+use Errno qw(EAGAIN EINTR EWOULDBLOCK);
+use IO::Select;
+use IO::Socket::INET;
+use Socket qw(SOL_SOCKET SO_LINGER SHUT_WR);
+
+use constant { MAGIC => 0x574c5846, PERIOD => 1048573, CHUNK => 262144 };
+$| = 1;
+$SIG{PIPE} = 'IGNORE';
+
+# The stream of a seed: a random block again and again, of a prime length, so
+# that bytes that moved by any round number do not fit.
+sub stream {
+    srand($_[0]);
+    my $b = substr(pack('N*', map { int(rand(4294967296)) } 1 .. PERIOD / 4 + 1), 0, PERIOD);
+    $b .= substr($b, 0, CHUNK);
+    return sub { substr($b, $_[0] % PERIOD, $_[1]) };
+}
+
+# Only a transfer that is complete ends with a clean close; every other end
+# here is a reset, so a clean early end can only come from in between.
+sub hard {
+    my ($s, $rc, $say) = @_;
+    setsockopt($s, SOL_SOCKET, SO_LINGER, pack('ii', 1, 0));
+    close $s;
+    print "$say\n";
+    return $rc;
+}
+
+# Sends and takes $n bytes at once, then what it got each way.
+sub run {
+    my ($s, $who, $out, $in, $n) = @_;
+    my ($sent, $got, $tail, $theirs, $shut) = (0, 0, pack('NN', MAGIC, $n), '', 0);
+    my $sel = IO::Select->new($s);
+    $s->blocking(0);
+    while (1) {
+        my $all = $sent == $n && $got == $n;
+        my $w = $sent < $n || ($all && length $tail) ? $sel : undef;
+        my ($r, $wr) = IO::Select->select($sel, $w, undef, 120);
+        return hard($s, 3, "$who STALL: sent $sent, got $got of $n") unless $r;
+        if (@$r) {
+            my $k = sysread($s, my $b, $got < $n ? ($n - $got < CHUNK ? $n - $got : CHUNK) : 16);
+            if (!defined $k) {
+                return hard($s, 3, "$who cut: $!, sent $sent, got $got of $n, all right")
+                  unless $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};
+            } elsif ($got < $n) {
+                return hard($s, 2, "$who SHORT: a clean end after $got of $n") if $k == 0;
+                my $want = $in->($got, $k);
+                if ($b ne $want) {
+                    my ($i) = (($b ^ $want) =~ /^(\0*)/);
+                    return hard($s, 2, "$who CORRUPT at byte " . ($got + length $i) . " of $n");
+                }
+                $got += $k;
+            } elsif ($k) {
+                $theirs .= $b;
+                return hard($s, 2, "$who CORRUPT: the other end got something else")
+                  if $theirs ne substr(pack('NN', MAGIC, $n), 0, length $theirs);
+            } else {
+                return hard($s, 2, "$who SHORT: no word of what the other end got")
+                  if length $theirs < 8;
+                return 0 if $shut;
+            }
+        }
+        next unless @{ $wr // [] };
+        my $k =
+          $sent < $n
+          ? syswrite($s, $out->($sent, $n - $sent < CHUNK ? $n - $sent : CHUNK))
+          : syswrite($s, $tail);
+        if (!defined $k) {
+            return hard($s, 3, "$who cut: $!, sent $sent, got $got of $n, all right")
+              unless $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};
+        } elsif ($sent < $n) {
+            $sent += $k;
+        } else {
+            substr($tail, 0, $k) = '';
+            ($shut = 1, shutdown($s, SHUT_WR)) unless length $tail;
+        }
+    }
+}
+
+if (($ARGV[0] // '') eq '-s') {
+    my $l = IO::Socket::INET->new(
+        LocalPort => $ARGV[1],
+        Listen    => 128,
+        ReuseAddr => 1
+    ) or die "port $ARGV[1]: $!\n";
+    $SIG{CHLD} = 'IGNORE';
+    while (1) {
+        my $s = $l->accept or next;
+        defined(my $pid = fork) or die "fork: $!\n";
+        if ($pid) { close $s; next }
+        close $l;
+        my $who = 'server ' . ($s->peerport // '?');
+        my $h = '';
+        while (length $h < 12) {
+            sysread($s, $h, 12 - length $h, length $h)
+              or exit hard($s, 3, "$who: no header: " . ($! || 'a clean end'));
+        }
+        my ($magic, $seed, $n) = unpack('NNN', $h);
+        exit hard($s, 2, "$who CORRUPT header") if $magic != MAGIC;
+        exit run($s, $who, stream($seed + 1), stream($seed), $n);
+    }
+}
+
+my ($addr, $port, $n, $conns, $rounds) = @ARGV;
+die "usage: wl-xfer -s <port> | <address> <port> <bytes each way> [connections] [rounds]\n"
+  unless $n;
+my %end = (0 => 0, 2 => 0, 3 => 0);
+for my $round (1 .. $rounds // 1) {
+    for my $c (1 .. $conns // 1) {
+        my $seed = ($$ * 7919 + $round * 613 + $c * 2) & 0x7fffffff;
+        defined(my $pid = fork) or die "fork: $!\n";
+        next if $pid;
+        my ($out, $in) = (stream($seed), stream($seed + 1));
+        my $s = IO::Socket::INET->new(PeerAddr => $addr, PeerPort => $port, Timeout => 30)
+          or do { print "client: not connected: $@\n"; exit 3 };
+        syswrite($s, pack('NNN', MAGIC, $seed, $n));
+        exit run($s, 'client ' . $s->sockport, $out, $in, $n);
+    }
+    while ((my $pid = wait) > 0) { $end{ $? >> 8 || ($? ? 3 : 0) }++ }
+}
+print "$end{0} right, $end{2} wrong or short, $end{3} cut\n";
+exit($end{2} ? 2 : $end{3} ? 3 : 0);

@@ -25,7 +25,10 @@
 # 1.3.28 there) natc1 says so and IPv6 passes unsplit both ways, IPv4 is
 # still split; a restart of either box while a transfer of IPv6 runs
 # resets it, and the next one is split again. At a path of 1492 and
-# where the relay is off, IPv6 passes too. A
+# where the relay is off, IPv6 passes too. The legs' packets leave their
+# MPTCP option at home: 28 bytes more of MTU, byte-exact with losses, with
+# the programs of one box taken away while a transfer runs (whole packets
+# of today's size at once), and with it off at one box. A
 # lane that goes down at natc1: its table leads over another lane at once,
 # a transfer passes, and back once it is up. At a path of 1492, full
 # frames pass whole, their tunnel packets split between the boxes, and so
@@ -305,9 +308,10 @@ for s in natc1 site2; do
 done
 # (The relay's tick after the lanes take flows routes them: within a second.)
 # (MTU 1440: the room of the path of 1500 through WireGuard, once measured;
-# 1420 before that.)
-wait_for 60 "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1440" \
-  x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*src $n1 .*mtu 1440 advmss 1514'"
+# 1420 before that. 28 bytes more once every subflow leaves its MPTCP option
+# at home: the warm legs from before that are dialed anew within seconds.)
+wait_for 90 "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1468" \
+  x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*src $n1 .*mtu 1468 advmss 1514'"
 check "natc1: the join guard refuses site2's joins (natc1 is the lane client)" \
   x natc1 "nft list chain ip wanderlan relay-in | grep -q 'ip saddr $s2 tcp dport 51825-51827'"
 check "site2: no join guard (it is no lane client)" \
@@ -749,6 +753,120 @@ relay_legdiag96() {
 wait_eq 90 "natc1: one leg each way again" "$want" relay_legs96 natc1 || relay_legdiag96
 wait_eq 30 "site2: the same legs" "$want" relay_legs96 site2 || relay_legdiag96
 
+# (Before the path of 1492 below: the kernel keeps a smaller path MTU it once
+# learned for 10 minutes, and fragments every full tunnel packet meanwhile.)
+begin "Lane relay: the legs' packets leave their MPTCP option at home"
+
+check "natc1: the programs of every WireGuard device take them, both ways" \
+  x natc1 "for d in wlgx wlgx1 wlgx2 wlgx3; do for w in ingress egress; do wl-hooks \$d \$w | grep -q ' hdr=1' || exit 1; done; done"
+check "wanderlan status says it in the lines of the tunnel" \
+  x natc1 "wanderlan status | grep 'lane relay: on' | grep -q '; packets without the MPTCP option'"
+xq c-site2 "(wl-xfer -s 5400 > /tmp/xs96.log 2>&1 &); for i in \$(seq 50); do ss -tlnH | grep -q ':5400 ' && break; sleep 0.1; done"
+# xfer96 <tag> <MB> <n> [rounds]: n connections at once of as many MB each
+# way at once, again as many times: every byte is right, none ends early or
+# with a reset (wl-xfer).
+xfer96() {
+  local tag=$1 mb=$2 n=$3 rounds=${4:-1} out rc=0
+  out=$(x c-natc1 "timeout 300 wl-xfer 10.20.0.2 5400 $((mb * 1000000)) $n $rounds") || rc=$?
+  check "$tag: VLAN 20: $n connections at once, $mb MB each way$([ "$rounds" = 1 ] || echo ", $rounds times"): all bytes right" \
+    test "$rc" = 0
+  [ "$rc" = 0 ] || info "$(tail -5 <<<"$out")"
+}
+# What passes natc1's WireGuard devices meanwhile: the packets of the legs
+# without the option (248.0.0.0/5), and those with data that have it.
+x natc1 "rm -f /tmp/short96.*; for d in wlgx wlgx1 wlgx2 wlgx3; do
+  (timeout 120 tcpdump -nli \$d 'src net 248.0.0.0/5' > /tmp/short96.s.\$d 2>/dev/null &)
+  (timeout 120 tcpdump -nli \$d 'src net 240.0.0.0/5 and tcp and portrange 51824-51827 and greater 500' > /tmp/short96.w.\$d 2>/dev/null &); done; sleep 1"
+xfer96 "no losses" 16 2
+read -r short whole <<<"$(x natc1 "pkill -x tcpdump; sleep 0.5; echo \$(cat /tmp/short96.s.* | grep -c .) \$(cat /tmp/short96.w.* | grep -c .)")"
+info "natc1's WireGuard devices meanwhile: $short packets without the option, $whole with data and the option"
+check "they went without it (the large packets with it: 1 % at most)" \
+  test "${short:-0}" -ge 500 -a "$((${whole:-9999} * 100))" -le "${short:-0}"
+# Losses both ways at the router, whatever the devices' TCP does.
+loss96() { # loss96 <netem arguments> | off
+  local d
+  for d in $(x router "ip -o addr show | awk '/10[.]100[.](2|20)[.]254/ {print \$2}'"); do
+    x router "tc qdisc del dev $d root 2>/dev/null; [ '$1' = off ] || tc qdisc add dev $d root netem $1"
+  done
+}
+# mptcp_bad96 <node>: how often its kernel found a packet whose mapping is
+# not the one it has, which resets the subflow. mptcp_plain96 <node>: how
+# often it took a connection for plain TCP (a leg that became one is not
+# used).
+mptcp_bad96() {
+  x "$1" "nstat -asz" | awk '/^MPTcpExt(DSSNotMatching|DssReset|DSSCorruption.*|DssFallback|FallbackFailed|InfiniteMap.*) / { s += $2 } END { print s + 0 }'
+}
+mptcp_plain96() {
+  x "$1" "nstat -asz" | awk '/^MPTcpExtMPCapable.*Fallback.* / { s += $2 } END { print s + 0 }'
+}
+bad_n=$(mptcp_bad96 natc1) bad_s=$(mptcp_bad96 site2)
+plain_n=$(mptcp_plain96 natc1) plain_s=$(mptcp_plain96 site2)
+# (The last ones: more connections at once than there are warm legs, the
+# splits dial their own, on lossy lines and where packets overtake each
+# other too.)
+loss96 "loss 1%"
+xfer96 "1 % lost each way" 4 4
+loss96 "loss 5%"
+xfer96 "5 % lost each way" 4 4
+xfer96 "5 % lost each way, more than there are warm legs" 1 12 5
+loss96 "delay 10ms 3ms loss 1%"
+xfer96 "out of order, 1 % lost each way, more than there are warm legs" 1 12 5
+loss96 off
+# (The larger MTU may go for half a minute where a subflow got no answer for
+# a second.)
+wait_eq 60 "losses: natc1's packets still go without it" true relay_st96 natc1 site2 '.short'
+info "became plain TCP: $(($(mptcp_plain96 natc1) - plain_n)) at natc1, $(($(mptcp_plain96 site2) - plain_s)) at site2"
+for s in natc1:$bad_n site2:$bad_s; do
+  check "losses: ${s%%:*}'s kernel found no mapping that does not match" \
+    test "$(mptcp_bad96 "${s%%:*}")" = "${s#*:}"
+done
+for s in natc1:site2 site2:natc1; do
+  check "${s%%:*}: the programs dropped no packet that did not fit" \
+    test "$(relay_st96 "${s%%:*}" "${s#*:}" '.short_drops // 0')" -le 50
+done
+
+# The programs of site2's WireGuard devices taken away (and again whenever
+# the daemon puts them back) while a transfer runs: it goes on with whole
+# packets, natc1's larger MTU goes, and both come back.
+loss96 "delay 2ms rate 100mbit"
+x c-natc1 "rm -f /tmp/gone96.rc; (timeout 180 wl-xfer 10.20.0.2 5400 60000000 2 > /tmp/gone96.out 2>&1; echo \$? > /tmp/gone96.rc) >/dev/null 2>&1 & sleep 2"
+x site2 "touch /tmp/gone96.hold; (while [ -e /tmp/gone96.hold ]; do for d in wlgx wlgx1 wlgx2 wlgx3; do
+    tc filter del dev \$d ingress 2>/dev/null; tc filter del dev \$d egress 2>/dev/null; done; sleep 0.05; done) >/dev/null 2>&1 &"
+wait_for 15 "programs gone at site2: natc1's lane tables have MTU 1440 again" \
+  x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu 1440 '"
+wait_eq 60 "programs gone at site2: the transfers end in order, all bytes right" 0 \
+  x c-natc1 "cat /tmp/gone96.rc"
+info "$(x c-natc1 "tail -3 /tmp/gone96.out")"
+x site2 "rm -f /tmp/gone96.hold"
+loss96 off
+wait_for 90 "the programs are back at site2: MTU 1468 again" \
+  eval "x natc1 \"ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu 1468 '\" && x site2 \"ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu 1468 '\""
+xfer96 "the programs back" 8 2
+
+# Off at site2 (as 1.3.30 and older there): both boxes send whole packets
+# of today's size, nothing of it is left at natc1, all passes also with
+# losses (a larger MTU would stall there).
+xp site2 "WANDERLAN_LANE_RELAY_HEADERS=0 $relay_env wl-daemon restart"
+wait_for 30 "site2: the daemon runs again, the option stays" x site2 "wanderlan status --json"
+check "site2: its log says it" \
+  x site2 "grep -q 'keep their MPTCP option, both ways (WANDERLAN_LANE_RELAY_HEADERS=0)' /var/log/wanderland.log"
+wait_eq 90 "natc1: site2 is ready for the relay again" true relay_st96 natc1 site2 '.ready'
+wait_eq 30 "natc1: site2 does not take them (its status)" "false true" \
+  relay_st96 natc1 site2 '"\(.short) \(.short_why | contains("the peer does not take them"))"'
+wait_for 30 "natc1: MTU 1440, nothing of it left in the programs" \
+  x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu 1440 ' &&
+    for d in wlgx wlgx1 wlgx2 wlgx3; do for w in ingress egress; do ! wl-hooks \$d \$w | grep -q ' hdr=' || exit 1; done; done"
+loss96 "loss 5%"
+xfer96 "off at site2, 5 % lost each way" 4 2
+loss96 off
+xp site2 "$relay_env wl-daemon restart"
+wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
+wait_eq 120 "natc1: the packets go without the option again" true relay_st96 natc1 site2 '.short'
+wait_eq 60 "site2: too" true relay_st96 site2 natc1 '.short'
+xfer96 "on again" 8 2
+check "site2's client saw nothing wrong in any of them either" \
+  x c-site2 "pkill -x wl-xfer; ! grep -E 'CORRUPT|SHORT' /tmp/xs96.log"
+
 begin "Lane relay: the legs fill the measured path, without TCP timestamps"
 
 # relay_subflows96 <box>: of the subflows of its legs, how many, how many
@@ -777,13 +895,18 @@ dev96() { # dev96 <box> <address>: the interface it reaches the address by
 }
 # relay_fit96 <path MTU> <leg MTU> <tag>: both boxes' legs carry no
 # timestamps; 16 MiB each way through the splits arrive byte-exact; on the
-# path the largest packet of the legs each way is the leg MTU and the
-# headers of WireGuard and UDP/IPv4 (60), most are that large, and no box
-# on the way made a fragment (the path loses them where <tag> says so).
+# path the largest packet of the legs each way is the leg MTU (what is left
+# of a packet without its MPTCP option) and the headers of WireGuard and
+# UDP/IPv4 (60), most are that large, and no box on the way made a fragment
+# (the path loses them where <tag> says so).
 # (The subflows' own path MTU, as ss shows it, changes only when they next
 # send: their packets on the path tell it.)
 relay_fit96() {
   local pmtu=$1 mtu=$2 tag=$3 s n none ts mtus before after dev sizes up down me
+  for s in natc1:site2 site2:natc1; do
+    wait_eq 60 "path $pmtu: ${s%%:*}: the legs' packets go without the MPTCP option" true \
+      relay_st96 "${s%%:*}" "${s#*:}" '.short'
+  done
   for s in natc1 site2; do
     read -r n none ts mtus <<<"$(relay_subflows96 "$s")"
     info "path $pmtu: $s: its legs' subflows: $n, $none without timestamps (MSS = path MTU - 40), $ts with them (- 52), path MTU $mtus"
@@ -842,9 +965,9 @@ relay_fit96() {
 relay_fit96 1500 1440 "fragments pass"
 
 # A path of 1492 (PPPoE) between site2 and the router, which loses every
-# fragment: the legs of both ends follow the measurement to 1432 (1.3.27
-# took 1420; WireGuard pads a segment of 1432 to no more than its route's
-# MTU, so 1492 on the path), the warm legs too (a leg's SYN announced 1514,
+# fragment: the legs of both ends follow the measurement to 1432, and 1424
+# without the MPTCP option (WireGuard pads to a multiple of 16: 1484 on the
+# path; the routes say 1452, the option included), the warm legs too (a leg's SYN announced 1514,
 # not its route's MTU less 40), and nothing is fragmented on the way.
 r2=$(x router "ip -o addr show | awk '/10[.]100[.]2[.]254/ {print \$2; exit}'")
 s2ul=$(dev96 site2 10.100.2.254)
@@ -860,11 +983,11 @@ x site2 "ip link set dev $s2ul mtu 1492"
 for s in natc1 site2; do frag_drop96 "$s" add; done
 xq natc1 "wanderlan probe"
 xq site2 "wanderlan probe"
-wait_for 90 "path 1492: natc1's lane tables lead to site2 with MTU 1432" \
-  x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu 1432 '"
+wait_for 90 "path 1492: natc1's lane tables lead to site2 with MTU 1452" \
+  x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu 1452 '"
 wait_for 90 "path 1492: site2's to natc1 too" \
-  x site2 "ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu 1432 '"
-relay_fit96 1492 1432 "fragments lost"
+  x site2 "ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu 1452 '"
+relay_fit96 1492 1424 "fragments lost"
 relay_v6pass96 "path 1492 (fragments lost)" 5386
 # (Once the probes found that fragments are lost, both boxes split the
 # frames that do not fit between them: whole into the tunnel, their tunnel
@@ -892,8 +1015,8 @@ x router "ip link set dev $r2 mtu 1500"
 x site2 "ip link set dev $s2ul mtu 1500"
 xq natc1 "wanderlan probe"
 xq site2 "wanderlan probe"
-wait_for 90 "path 1500 again: the lane tables lead with MTU 1440 again" \
-  eval "x natc1 \"ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu 1440 '\" && x site2 \"ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu 1440 '\""
+wait_for 90 "path 1500 again: the lane tables lead with MTU 1468 again" \
+  eval "x natc1 \"ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu 1468 '\" && x site2 \"ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu 1468 '\""
 
 begin "Lane relay: a lane that goes down, its subflows ride another"
 
