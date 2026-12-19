@@ -700,6 +700,15 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
             "    ct mark and 0x{MARK_MASK:08x} == 0x{REFLECT_MARK_BASE:08x} accept"
         );
     }
+    // What connection tracking took away from its connection, or never had
+    // one, has no address translation either: it would leave with the
+    // address of the device. Only such packets: a packet of a running
+    // connection that comes late or twice keeps its connection (the kernel
+    // passes it as it is: `NFCT_TCP_IGNORE`, 6.6 to 6.18), and one of a
+    // connection that was on the fast path too (its window is not looked
+    // at). Left without one are a wrong checksum, impossible flags, and
+    // what lies beyond the window the other end opened.
+    out.push_str("    ct state invalid,untracked iifname @routers drop\n");
     out.push_str("    iifname @routers oifname @routers drop\n");
     // Only to the public destinations: a device of the VLAN never reaches
     // the networks of the box this way.
@@ -2173,6 +2182,21 @@ mod tests {
             delete_script(false),
             "table inet wanderlan-breakout\ndelete table inet wanderlan-breakout\n"
         );
+    }
+
+    /// What has no connection gets no address translation: it does not
+    /// leave. Only what comes from a router is looked at, after the port
+    /// forwards (by their connection mark) and before every rule that goes
+    /// by the connection.
+    #[test]
+    fn a_packet_without_a_connection_does_not_leave() {
+        let body = nft_body(&[spec(10)]);
+        let rule = "    ct state invalid,untracked iifname @routers drop\n";
+        assert_eq!(body.matches(rule).count(), 1, "{body}");
+        let forward = body.find("chain forward {").unwrap();
+        let at = body.find(rule).unwrap();
+        assert!(forward < at);
+        assert!(at < body.find("iifname @routers oifname @routers drop").unwrap());
     }
 
     #[test]

@@ -72,6 +72,17 @@ check "the program of trunk0 sends VLAN 44 to its router, no table of the bridge
   x site3 "wl-hooks trunk0 ingress | grep -q ' bo=44' && ! nft list table bridge wanderlan-breakout 2>/dev/null"
 check "the internet sees site3's uplink address, nothing unmasked" \
   eval '[ "$(seen uplink)" -gt 0 ] && [ "$(seen unmasked)" = 0 ]'
+# Packets that belong to no connection (a reset and an answer to nothing,
+# flags no TCP sends) have no address translation: they do not leave. A
+# ping goes between them, so the counter saw what came.
+wan=$(x c-site2 "cat /sys/class/net/trunk0.44/address")
+dev=$(x c-site3 "cat /sys/class/net/trunk0.44/address")
+for flags in R SF SA; do
+  x c-site3 "wl-frame trunk0.44 from=$dev to=$wan src=10.44.0.3 dst=203.0.113.1 dport=80 flags=$flags count=5"
+done
+expect_ping c-site3 203.0.113.1 "VLAN 44: IPv4 to the internet after packets without a connection"
+check "packets without a connection do not leave (unmasked: $(seen unmasked))" \
+  eval '[ "$(seen unmasked)" = 0 ]'
 # IPv6 breaks out by the router of the VLAN, learned from its neighbour
 # advertisement (asked for anew here).
 x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
