@@ -462,6 +462,45 @@ fn what_is_lent_is_not_more_than_the_path_has() {
     }
 }
 
+/// A tunnel that just started, and loses together with the one that was
+/// there, or alone: its share within seconds, not twice of what it got
+/// through in its first moment. (What it wants is not known yet.)
+#[test]
+fn a_tunnel_that_just_started_gets_its_share_at_once() {
+    for first in [None, Some(2)] {
+        for known in [None, Some(49.0)] {
+            for wants in [Wants::Steady(150.0), Wants::Tcp] {
+                for pause in [10.0, 10.3, 10.7, 13.0] {
+                    let mut p = Path::new(99.0, 100e3, 0.0)
+                        .with(1, Wants::Steady(150.0), Some(98.0))
+                        .with(2, Wants::Steady(0.0), known);
+                    p.first = first;
+                    p.run(pause);
+                    p.begin(2, wants);
+                    p.run(4.0);
+                    let (a, b) = (p.limit(1).unwrap(), p.limit(2).unwrap());
+                    println!("{first:?} {known:?} {pause}: {a} and {b}: {:?}", p.said);
+                    assert!(a / b < 1.7 && b / a < 1.7, "{a}, {b}");
+                }
+            }
+        }
+    }
+}
+
+/// At a limit so low that a few packets are all of it, the rate seen is
+/// coarse: that packets wait says that the tunnel is at it.
+#[test]
+fn packets_that_wait_say_that_a_tunnel_is_at_its_limit() {
+    let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(1.6), Some(2.0));
+    p.run(3.0);
+    let now = p.now;
+    let t = p.law.tunnels.get_mut(&1).unwrap();
+    t.waits(0.0);
+    assert!(!t.at_limit(now));
+    t.waits(0.1);
+    assert!(t.at_limit(now));
+}
+
 /// One that loses on a slow line of its own takes nothing of the others for
 /// longer than it takes to see that.
 #[test]
