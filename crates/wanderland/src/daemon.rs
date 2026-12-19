@@ -6333,6 +6333,21 @@ impl Controller {
                 }
             })
             .collect();
+        // The box itself, at the ports of its own interfaces.
+        let boxes = self.box_status();
+        for e in &mut out {
+            if let Some(i) = boxes
+                .iter()
+                .find(|i| i.port == e.port && i.mac.as_ref() == Some(&e.mac))
+            {
+                e.name = Some("this box".into());
+                e.ips = i
+                    .addresses
+                    .iter()
+                    .map(|a| a.address.addr().to_string())
+                    .collect();
+            }
+        }
         out.sort_by(|a, b| a.port.cmp(&b.port).then(a.mac.cmp(&b.mac)));
         Ok(out)
     }

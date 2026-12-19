@@ -349,6 +349,7 @@ async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError
         r @ (Request::Rollback
         | Request::Unblock(_)
         | Request::ProbeNow
+        | Request::RenewBoxInterface(_)
         | Request::DeleteInvite(_)) => {
             let _: api::Done = client.call(r).await?;
             Reply::Done

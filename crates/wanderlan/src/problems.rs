@@ -2,6 +2,7 @@
 //! terminal UI and `wanderlan check` say it in the same words.
 
 use wanderlan_core::api::{ChangeSource, PortState, SiteState, Status, WgPeerStatus};
+use wanderlan_core::boxif::status::BoxHealth;
 
 /// How bad a problem is (the levels of a monitoring check).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -125,6 +126,22 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             format!(
                 "DHCP lost in a switch network shared with a peer: {}",
                 lost.join("; ")
+            ),
+        ));
+    }
+    let boxes: Vec<String> = status
+        .box_interfaces
+        .iter()
+        .filter(|i| i.state == BoxHealth::Error)
+        .map(|i| format!("{}: {}", i.name, i.reason.as_deref().unwrap_or("unknown")))
+        .collect();
+    if !boxes.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} box interface", boxes.len()),
+            format!(
+                "the address of this box in a VLAN does not work: {}",
+                boxes.join("; ")
             ),
         ));
     }

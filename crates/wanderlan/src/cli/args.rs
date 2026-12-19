@@ -575,6 +575,15 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<ForwardAction>,
     },
+    /// Addresses of this box itself in VLANs of the network: an interface
+    /// per VLAN, reached through the tunnels and from the trunk like any
+    /// device there (SSH and ping, unless set otherwise). Only its own
+    /// subnet, until --routes or --default-route name more. Without
+    /// arguments: the interfaces of this box.
+    Interface {
+        #[command(subcommand)]
+        action: Option<InterfaceAction>,
+    },
     /// The changes of the network this site kept (its last 100 revisions):
     /// when each was confirmed here, how it came (made here and by whom,
     /// via a peer, a join, the files), which sites signed it and how many
@@ -808,6 +817,139 @@ pub enum ForwardAction {
         #[command(flatten)]
         change: ChangeArgs,
     },
+}
+
+/// What `wanderlan interface` does.
+#[derive(Debug, Subcommand)]
+pub enum InterfaceAction {
+    /// List the interfaces with their addresses and how they are (the
+    /// default).
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give this box an address in a VLAN, e.g. `wanderlan interface add
+    /// 10` (DHCP), `wanderlan interface add 20 --ipv4 192.0.2.57/24`.
+    Add {
+        /// The VLAN (in the network), or "native".
+        vlan: String,
+        /// The site whose tunnel has a trunk of its own: the VLAN of that
+        /// trunk.
+        #[arg(long, value_name = "SITE")]
+        tunnel: Option<String>,
+        #[command(flatten)]
+        settings: InterfaceArgs,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+    /// Change an interface; what is not given stays as it is. E.g.
+    /// `wanderlan interface set 10 --allow ssh,ping,https`.
+    Set {
+        /// The VLAN (in the network), or "native".
+        vlan: String,
+        /// The site whose tunnel has a trunk of its own.
+        #[arg(long, value_name = "SITE")]
+        tunnel: Option<String>,
+        #[command(flatten)]
+        settings: InterfaceArgs,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+    /// Ask the DHCP server or the router of the VLAN for an address now.
+    Renew {
+        /// The VLAN (in the network), or "native".
+        vlan: String,
+        /// The site whose tunnel has a trunk of its own.
+        #[arg(long, value_name = "SITE")]
+        tunnel: Option<String>,
+    },
+    /// Remove an interface with its address.
+    Remove {
+        /// The VLAN (in the network), or "native".
+        vlan: String,
+        /// The site whose tunnel has a trunk of its own.
+        #[arg(long, value_name = "SITE")]
+        tunnel: Option<String>,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+}
+
+/// The settings of an interface of this box; each one left out stays as it
+/// is (with `add`: the default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct InterfaceArgs {
+    /// Its MAC address: "derived" (the default: computed from this box,
+    /// the network and the VLAN, the same after a reinstallation),
+    /// "random" (drawn once and kept) or an address of your own.
+    #[arg(long)]
+    pub mac: Option<String>,
+    /// "dhcp" (the default), an address with its prefix such as
+    /// 192.0.2.57/24, or "off".
+    #[arg(long)]
+    pub ipv4: Option<String>,
+    /// The gateway of the VLAN, "auto": the one DHCP names. Used only for
+    /// --routes and --default-route.
+    #[arg(long)]
+    pub gateway: Option<String>,
+    /// "off" (the default), "slaac" (from the router of the VLAN), or an
+    /// address with its prefix.
+    #[arg(long)]
+    pub ipv6: Option<String>,
+    /// As --gateway, "auto": the router that advertises itself.
+    #[arg(long)]
+    pub gateway6: Option<String>,
+    /// Networks behind the gateway that this box reaches through it and
+    /// that reach this box, e.g. 198.51.100.0/24; "none" (the default): only
+    /// the subnet of the VLAN.
+    #[arg(long)]
+    pub routes: Option<String>,
+    /// New connections of this box to everywhere else leave through the
+    /// gateway too ("on") or by the uplink as before ("off", the default).
+    /// The tunnels always stay on the uplink.
+    #[arg(long, value_parser = ["on", "off"])]
+    pub default_route: Option<String>,
+    /// DNS servers for --dns-domains; "none": those of DHCP.
+    #[arg(long)]
+    pub dns: Option<String>,
+    /// The domains these DNS servers are asked for (needs
+    /// systemd-resolved); "none" (the default): they are only shown.
+    #[arg(long)]
+    pub dns_domains: Option<String>,
+    /// What the VLAN reaches on this box: ssh, ping, http, https, snmp, or
+    /// ports such as tcp/8443 or udp/5000-5010; "none": nothing. Default:
+    /// ssh,ping.
+    #[arg(long)]
+    pub allow: Option<String>,
+    /// Only from these addresses or networks; "none" (the default): from
+    /// everyone this box answers.
+    #[arg(long)]
+    pub allow_from: Option<String>,
+}
+
+impl InterfaceArgs {
+    /// What was given, by its key in `local.toml`.
+    pub fn given(&self) -> Vec<(&'static str, &str)> {
+        let all = [
+            &self.mac,
+            &self.ipv4,
+            &self.gateway,
+            &self.ipv6,
+            &self.gateway6,
+            &self.routes,
+            &self.default_route,
+            &self.dns,
+            &self.dns_domains,
+            &self.allow,
+            &self.allow_from,
+        ];
+        wanderlan_core::config::BOX_KEYS
+            .into_iter()
+            .zip(all)
+            .filter_map(|(key, text)| Some((key, text.as_deref()?)))
+            .collect()
+    }
 }
 
 /// What `wanderlan upnp` does.
@@ -1252,6 +1394,11 @@ mod tests {
             Some(Command::Breakout { json: true, .. })
         ));
         assert!(matches!(
+            parse(&["interface", "set", "10", "--default-route", "on", "--allow", "ssh"]),
+            Some(Command::Interface { action: Some(InterfaceAction::Set { settings, .. }) })
+                if settings.given() == [("default_route", "on"), ("allow", "ssh")]
+        ));
+        assert!(matches!(
             parse(&[
                 "breakout", "office", "20", "on", "--check", "behind", "--check-silent", "allow",
                 "--check-remember", "300", "--check-wait", "2000"
@@ -1294,6 +1441,8 @@ mod tests {
             &["settings", "--json", "--dry-run"],
             &["encrypt"],
             &["encrypt", "a", "b", "c", "on"],
+            &["interface", "add"],
+            &["interface", "set", "10", "--default-route", "yes"],
         ] {
             assert!(
                 Args::try_parse_from(std::iter::once("wanderlan").chain(wrong.iter().copied()))

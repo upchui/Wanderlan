@@ -403,7 +403,81 @@ pub fn show_list<T: fmt::Display>(list: impl IntoIterator<Item = T>) -> String {
     }
 }
 
+/// The keys of a box interface in `local.toml`, as [`BoxInterface::set`]
+/// and [`BoxInterface::show`] take them.
+pub const BOX_KEYS: [&str; 11] = [
+    "mac",
+    "ipv4",
+    "gateway",
+    "ipv6",
+    "gateway6",
+    "routes",
+    "default_route",
+    "dns",
+    "dns_domains",
+    "allow",
+    "allow_from",
+];
+
+/// Reads a gateway; empty, `auto` or `none`: the one of DHCP or of the
+/// router, if there is one.
+fn parse_gateway<T: FromStr>(text: &str, family: &str) -> Result<Option<T>, String> {
+    match text.trim() {
+        "" | "auto" | "none" => Ok(None),
+        text => text
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("\"{text}\" is not an {family} address")),
+    }
+}
+
 impl BoxInterface {
+    /// Sets one of [`BOX_KEYS`] from its text, as a command or a form takes
+    /// it: lists separated by commas or spaces (`none`: empty), yes or no as
+    /// `on` and `off`.
+    pub fn set(&mut self, key: &str, text: &str) -> Result<(), String> {
+        match key {
+            "mac" => self.mac = text.parse()?,
+            "ipv4" => self.ipv4 = text.parse()?,
+            "gateway" => self.gateway = parse_gateway(text, "IPv4")?,
+            "ipv6" => self.ipv6 = text.parse()?,
+            "gateway6" => self.gateway6 = parse_gateway(text, "IPv6")?,
+            "routes" => self.routes = parse_networks(text)?,
+            "default_route" => {
+                self.default_route = match text.trim() {
+                    "on" => true,
+                    "off" => false,
+                    text => return Err(format!("\"{text}\" is neither on nor off")),
+                }
+            }
+            "dns" => self.dns = parse_servers(text)?,
+            "dns_domains" => self.dns_domains = parse_domains(text)?,
+            "allow" => self.allow = parse_services(text)?,
+            "allow_from" => self.allow_from = parse_networks(text)?,
+            _ => return Err(format!("a box interface has no setting {key}")),
+        }
+        Ok(())
+    }
+
+    /// One of [`BOX_KEYS`] as [`Self::set`] takes it.
+    pub fn show(&self, key: &str) -> String {
+        let gateway = |g: Option<String>| g.unwrap_or_else(|| "auto".into());
+        match key {
+            "mac" => self.mac.to_string(),
+            "ipv4" => self.ipv4.to_string(),
+            "gateway" => gateway(self.gateway.map(|g| g.to_string())),
+            "ipv6" => self.ipv6.to_string(),
+            "gateway6" => gateway(self.gateway6.map(|g| g.to_string())),
+            "routes" => show_list(&self.routes),
+            "default_route" => if self.default_route { "on" } else { "off" }.into(),
+            "dns" => show_list(&self.dns),
+            "dns_domains" => show_list(&self.dns_domains),
+            "allow" => show_list(&self.allow),
+            "allow_from" => show_list(&self.allow_from),
+            _ => String::new(),
+        }
+    }
+
     /// What is open without a word about it: SSH and ping.
     pub fn default_allow() -> BTreeSet<BoxService> {
         BTreeSet::from([BoxService::Ssh, BoxService::Ping])
@@ -630,6 +704,36 @@ mod tests {
             "192.0.2.57/24".parse::<BoxIpv4>().unwrap().to_string(),
             "192.0.2.57/24"
         );
+    }
+
+    #[test]
+    fn every_key_is_set_from_the_text_it_shows() {
+        let mut i = BoxInterface::default();
+        for (key, text) in BOX_KEYS.iter().zip([
+            "02:00:5e:00:53:1e",
+            "192.0.2.57/24",
+            "192.0.2.1",
+            "2001:db8::57/64",
+            "fe80::1",
+            "198.51.100.0/24",
+            "on",
+            "192.0.2.53",
+            "corp.example",
+            "ssh,tcp/8443",
+            "192.0.2.0/25",
+        ]) {
+            assert_ne!(i.show(key), text, "{key}");
+            i.set(key, text).unwrap();
+            assert_eq!(i.show(key), text, "{key}");
+            assert!(i.set(key, "wrong!").is_err(), "{key}");
+        }
+        assert_eq!(i.problems(), []);
+        let default = BoxInterface::default();
+        for key in BOX_KEYS {
+            i.set(key, &default.show(key)).unwrap();
+        }
+        assert_eq!(i, default);
+        assert!(i.set("vlan", "10").is_err());
     }
 
     #[test]
