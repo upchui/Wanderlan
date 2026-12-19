@@ -6,6 +6,7 @@
 //! or timer ticks in one select loop.
 
 mod backup;
+mod box_interfaces;
 mod calibration;
 mod change;
 mod join;
@@ -740,6 +741,8 @@ struct Controller {
     wg_watch: crate::wg_watch::WgWatch,
     /// When to look at WireGuard next.
     wg_watch_next: Instant,
+    /// When [`Self::refresh_carrying`] looks next.
+    carrying_next: Instant,
     /// The lowest WireGuard lane of the network that failed in a reconcile,
     /// with the error: this box offers fewer lanes from then on, until its
     /// daemon starts again (see `daemon/lanes.rs`).
@@ -926,7 +929,11 @@ impl Shared {
     fn for_tests() -> Self {
         let sys = LinuxSystem::connect().unwrap();
         Self {
-            host: Host::new(sys.clone(), vec![api::DEFAULT_NETWORK.into()]),
+            host: Host::new(
+                sys.clone(),
+                vec![api::DEFAULT_NETWORK.into()],
+                std::path::Path::new("/nonexistent/wl"),
+            ),
             sys: sys.clone(),
             rates: Rates::default(),
             vlan_rates: VlanRates::default(),
@@ -1005,7 +1012,7 @@ pub async fn run(args: Args) -> Result<()> {
         warn!("{problem}");
     }
     let names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
-    let host = Host::new(sys.clone(), names);
+    let host = Host::new(sys.clone(), names, &args.state_dir);
     // In the status of every network too.
     host.set_file_problems(problems);
     // One for the box: a new uplink makes every network reconcile.
@@ -1364,6 +1371,7 @@ impl Controller {
         let runtime = Runtime {
             measured_up: crate::shaping::load(&paths.measured()),
             server_ports: crate::former::load(&paths.server_ports()),
+            hardware: wanderlan_core::boxif::hardware::Hardware::read(std::path::Path::new("/")),
             ..runtime()
         };
         let ctl = Controller {
@@ -1456,6 +1464,7 @@ impl Controller {
             moved_at: None,
             wg_watch: crate::wg_watch::WgWatch::default(),
             wg_watch_next: Instant::now(),
+            carrying_next: Instant::now(),
             lane_failure: None,
             lanes_refused: None,
             lanes_again: false,
@@ -1883,6 +1892,23 @@ const NAMES_EVERY: Duration = Duration::from_secs(300);
 /// removed, so nothing stays behind. Does nothing if nothing is there.
 pub async fn cleanup(args: &Args) -> Result<()> {
     let sys = LinuxSystem::connect().context("Cleanup failed: cannot open a netlink connection")?;
+    // The box interfaces first: what they have besides their links (rules,
+    // tables) is none of the teardown's. One that stays fails the cleanup.
+    let boxes = match tokio::time::timeout(CLEANUP_TIMEOUT, crate::boxif::remove_all(&sys)).await {
+        Ok(Ok(done)) => {
+            for step in done {
+                log_change!("Cleanup: {}", step.what());
+            }
+            Ok(())
+        }
+        Ok(Err(e)) => Err(anyhow::anyhow!(
+            "Cleanup failed: the box interfaces are not removed entirely: {e:#}"
+        )),
+        Err(_) => Err(anyhow::anyhow!(
+            "Cleanup failed: the box interfaces are not removed within {} s",
+            CLEANUP_TIMEOUT.as_secs()
+        )),
+    };
     let result = match tokio::time::timeout(
         CLEANUP_TIMEOUT,
         reconcile::teardown(&sys, |c| log_change!("Cleanup: {c}")),
@@ -1988,7 +2014,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     crate::reasm::restore_recorded();
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
-    result
+    result.and(boxes)
 }
 
 /// A warning if br_netfilter sends bridged frames through iptables (Docker
@@ -2715,7 +2741,8 @@ impl Controller {
                             .info("This site is not configured yet; run `wanderlan` to set it up");
                         None
                     }
-                    Loaded::Configured(cfg) => {
+                    Loaded::Configured(mut cfg) => {
+                        box_interfaces::draw_macs(&mut cfg);
                         self.events.info(format!(
                             "Loaded configuration: site \"{}\", {} sites, VLANs {}, trunk {}, network revision {}",
                             cfg.self_name(),
@@ -4217,6 +4244,7 @@ impl Controller {
         self.learn_endpoints().await;
         self.recheck_wireguard_resets().await;
         self.watch_wireguard().await;
+        self.refresh_carrying().await;
         // The names of the devices, for the next start.
         if self.names_at.elapsed() >= NAMES_EVERY {
             let _ = self.mac_table().await;
@@ -4425,6 +4453,7 @@ impl Controller {
             | Request::Tune(_)
             | Request::Apply(_) => Err(ApiError::new("handled separately")),
             Request::UpnpClose(params) => to_value(&self.upnp_close(params).await?),
+            Request::RenewBoxInterface(params) => to_value(&self.renew_box_interface(&params)?),
             Request::Reset => to_value(&self.reset().await?),
             Request::Backup => to_value(&self.backup()?),
             Request::Restore(params) => to_value(&self.restore(params).await?),
@@ -4703,6 +4732,7 @@ impl Controller {
             self.publish();
         }
         self.refresh_breakout(&cfg).await;
+        self.refresh_box_addresses();
         // A trunk port with the box's address, default route or tunnel
         // packets, seen before it is attached: once per text (again when it
         // comes back after being gone). Not one attached already (as the
@@ -6678,7 +6708,11 @@ mod tests {
     async fn stopped_in_a_removal(answers: bool) {
         let sys = LinuxSystem::connect().unwrap();
         let shared = Shared {
-            host: Host::new(sys.clone(), vec!["lab".into()]),
+            host: Host::new(
+                sys.clone(),
+                vec!["lab".into()],
+                std::path::Path::new("/nonexistent/wl"),
+            ),
             sys: sys.clone(),
             rates: Rates::default(),
             vlan_rates: VlanRates::default(),

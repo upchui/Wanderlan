@@ -720,6 +720,7 @@ impl Controller {
                 .await
                 .map_err(ApiError::new)?;
         }
+        box_interfaces::draw_macs(&mut cfg);
         let mut warnings: Vec<Diagnostic> = config::validate(&cfg.network, Some(&cfg.local))
             .into_iter()
             .filter(|d| !d.is_error())
@@ -1636,7 +1637,11 @@ mod tests {
             paths.write_confirmed(&old).unwrap();
             let sys = LinuxSystem::connect().unwrap();
             let shared = Shared {
-                host: Host::new(sys.clone(), vec![api::DEFAULT_NETWORK.into()]),
+                host: Host::new(
+                    sys.clone(),
+                    vec![api::DEFAULT_NETWORK.into()],
+                    &dir.join("state"),
+                ),
                 sys: sys.clone(),
                 rates: Rates::default(),
                 vlan_rates: VlanRates::default(),

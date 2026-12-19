@@ -700,6 +700,9 @@ pub struct Runtime {
     /// and of an encrypted tunnel WireGuard shook hands a while ago at most
     /// (kept only while there are box interfaces).
     pub carrying: BTreeSet<SiteId>,
+    /// The public addresses the box itself has in VLANs of its networks:
+    /// no breakout takes what goes there.
+    pub box_addresses: BTreeSet<IpAddr>,
 }
 
 impl Runtime {
@@ -1710,7 +1713,9 @@ fn breakouts(
                 port,
                 trunks: ports.clone(),
                 untagged,
-                except: b.map(|b| b.except.clone()).unwrap_or_default(),
+                except: b
+                    .map(|b| excepted(&b.except, &runtime.box_addresses))
+                    .unwrap_or_default(),
                 v4,
                 v6,
                 sysctls,
@@ -1730,6 +1735,18 @@ fn breakouts(
         }
     }
     out
+}
+
+/// What a breakout leaves to the tunnel: the exceptions of its VLAN, and
+/// the addresses `own` of the box itself (as many as there is room for).
+fn excepted(except: &BTreeSet<IpNet>, own: &BTreeSet<IpAddr>) -> BTreeSet<IpNet> {
+    let room = crate::breakout::MAX_EXCEPT.saturating_sub(except.len());
+    let own = own
+        .iter()
+        .filter(|a| !except.iter().any(|net| net.contains(*a)))
+        .map(|a| IpNet::from(*a))
+        .take(room);
+    except.iter().copied().chain(own).collect()
 }
 
 /// True for the interfaces wanderlan makes itself, `bridge` the bridge of
