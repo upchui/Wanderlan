@@ -6,7 +6,7 @@ hexip() { printf '%02x %02x %02x %02x' $(echo "$1" | tr . ' '); }
 case $1 in
   base | hdr)
     mkdir -p /etc/systemd/system/wanderland.service.d
-    { echo '[Service]'; echo "Environment=WANDERLAN_LANE_RELAY_QUEUE_MS=$2"; [ "$1" = hdr ] && echo 'Environment=WANDERLAN_LANE_RELAY_HEADERS=1'; } >/etc/systemd/system/wanderland.service.d/hdr.conf
+    { echo '[Service]'; [ "$2" = default ] || echo "Environment=WANDERLAN_LANE_RELAY_QUEUE_MS=$2"; [ "$1" = hdr ] && echo 'Environment=WANDERLAN_LANE_RELAY_HEADERS=1'; } >/etc/systemd/system/wanderland.service.d/hdr.conf
     for d in $(ls /sys/class/net | grep '^wlg'); do for w in egress ingress; do tc filter del dev $d $w prio 60000 2>/dev/null; done; done
     rm -rf $M; systemctl daemon-reload; systemctl restart wanderland ;;
   attach)
