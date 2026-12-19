@@ -726,7 +726,7 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     out.push_str("  chain forward {\n");
     out.push_str("    type filter hook forward priority filter; policy accept;\n");
     for spec in specs.iter().filter(|s| s.strict()) {
-        out.push_str(&strict::gate_unmark(&spec.router));
+        out.push_str(&strict::gate_unmark(&spec.router, spec.id));
     }
     // The connections of the port forwards pass the rules below (to private
     // senders, from a router to itself), after their MSS.
@@ -894,6 +894,9 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     out.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
     if forwards {
         forward_snat(&mut out, specs);
+    }
+    if specs.iter().any(BreakoutSpec::strict) {
+        out.push_str(&strict::gate_postrouting());
     }
     let _ = writeln!(
         out,
@@ -2279,6 +2282,9 @@ mod tests {
         assert!(gate < at("flow add"));
         assert!(at("ct state related ct mark 0x574a000a meta mark set 0x5742000a") > gate);
         assert!(!body.contains("wlbo20\" ct mark !="), "fast has no gate");
+        // Datagrams that waited keep the port of their connection.
+        assert!(at("masquerade to :udp sport") < at("oifname != @routers masquerade"));
+        assert!(!nft_body(std::slice::from_ref(&fast)).contains("masquerade to"));
         // No route without the mark, for both families, only for strict.
         let state = wanted(&[strict.clone(), fast]);
         let drops: Vec<&RuleSpec> = state.rules.iter().filter(|r| r.drops()).collect();

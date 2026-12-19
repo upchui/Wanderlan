@@ -66,6 +66,9 @@ pub const SNAPLEN: u32 = NFLOG_SNAPLEN;
 pub const RELEASED: u32 = 0x5748_0002;
 /// Packet mark of a verdict: the packet is refused.
 pub const REFUSED: u32 = 0x5748_0003;
+/// Packet mark of a verdict: the connection passes, and this is a further
+/// datagram of it ([`gate_postrouting`]).
+pub const FOLLOWS: u32 = 0x5748_0004;
 
 /// How long an element of `closed` lasts (seconds); the daemon renews it
 /// every [`CLOSED_RENEW_SECS`] while the server is away.
@@ -109,8 +112,28 @@ pub fn gate_prerouting(router: &str, id: u16) -> String {
 /// At the top of its forward chain: the route is found, the packet mark
 /// has done its work (other rules of the box and the fast path see the
 /// packet as without strict mode).
-pub fn gate_unmark(router: &str) -> String {
-    format!("    iifname \"{router}\" meta mark set 0x00000000\n")
+pub fn gate_unmark(router: &str, id: u16) -> String {
+    format!(
+        "    iifname \"{router}\" meta mark 0x{:08x} meta mark set 0x00000000\n",
+        GUARD_MARK_BASE | u32::from(id)
+    )
+}
+
+/// Before the masquerade of the breakout: the datagrams that waited behind
+/// the first one of their connection.
+///
+/// Each came before connection tracking knew the first, so each has an
+/// entry of its own there. When they leave, the entry of the first has its
+/// port at the uplink: the address translation would give the others
+/// another port, and the far end would see one connection from several
+/// ports. With the port said here (the one the device uses, which the first
+/// one kept) their entries are the same as that of the first, and the
+/// kernel puts them together (`nf_ct_match`). Where the first one could not
+/// keep its port, they are dropped, and the device sends them again.
+pub fn gate_postrouting() -> String {
+    format!(
+        "    meta mark 0x{FOLLOWS:08x} meta l4proto udp ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} masquerade to :udp sport\n"
+    )
 }
 
 /// The gate itself, after the rules that let the port forwards through and
@@ -304,6 +327,12 @@ pub fn script(routers: &[Router], remembered: &[(Target, Put)], closed: &[&str])
     let _ = writeln!(s, "    meta mark set 0x00000000");
     let _ = writeln!(s, "    accept");
     let _ = writeln!(s, "  }}");
+    // A further datagram of one: its packet mark stays until its address
+    // translation ([`gate_postrouting`]).
+    let _ = writeln!(s, "  chain follow {{");
+    let _ = writeln!(s, "    ct mark set ct mark and 0x{:08x}", !HELD_BIT);
+    let _ = writeln!(s, "    accept");
+    let _ = writeln!(s, "  }}");
     let _ = writeln!(s, "  chain cut {{");
     let _ = writeln!(
         s,
@@ -353,6 +382,7 @@ fn router_chains(s: &mut String, r: &Router) {
     let _ = writeln!(s, "  chain new_{id} {{");
     // The verdict of the daemon: the packet comes again from the queue.
     let _ = writeln!(s, "    meta mark 0x{RELEASED:08x} goto release");
+    let _ = writeln!(s, "    meta mark 0x{FOLLOWS:08x} goto follow");
     let _ = writeln!(s, "    meta mark 0x{REFUSED:08x} goto cut");
     // No connection: nothing to let through or to answer. A late or double
     // packet of a running connection keeps its connection and never gets
@@ -482,9 +512,9 @@ pub fn forget_script() -> String {
     s
 }
 
-/// A script that asks the kernel for everything strict mode needs (the
-/// queue, the refusals, limits per device) in a table of its own that it
-/// removes again.
+/// A script that asks the kernel and nft for everything strict mode needs
+/// (the queue, the refusals, limits per device, [`gate_postrouting`]) in a
+/// table of its own that it removes again.
 pub fn probe_script() -> String {
     let probe = "wanderlan-strict-probe";
     let router = Router {
@@ -493,8 +523,9 @@ pub fn probe_script() -> String {
     };
     let script = script(std::slice::from_ref(&router), &[], &[]);
     format!(
-        "{}delete table inet {probe}\n",
-        script.replace(&format!("inet {TABLE}"), &format!("inet {probe}"))
+        "{}table inet {probe} {{\n  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n{}  }}\n}}\ndelete table inet {probe}\n",
+        script.replace(&format!("inet {TABLE}"), &format!("inet {probe}")),
+        gate_postrouting()
     )
 }
 
@@ -621,6 +652,18 @@ mod tests {
             ]
         );
         assert_eq!((HELD_MARK_BASE | 20) & 0xfff7_ffff, MARK_BASE | 20);
+        // A further datagram keeps its packet mark until its address
+        // translation, where it gets the port of the first one.
+        assert_eq!(
+            chain(&s, "follow"),
+            ["ct mark set ct mark and 0xfff7ffff", "accept"]
+        );
+        assert!(chain(&s, "new_20").contains(&"meta mark 0x57480004 goto follow"));
+        assert_eq!(
+            gate_postrouting().trim(),
+            "meta mark 0x57480004 meta l4proto udp ct mark and 0xffff0000 == 0x57420000 masquerade to :udp sport"
+        );
+        assert!(!gate_unmark("wlbo20", 20).contains("57480004"));
     }
 
     #[test]

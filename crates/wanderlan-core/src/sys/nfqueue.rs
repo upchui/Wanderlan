@@ -21,7 +21,7 @@ use super::fwcheck::{
     NLM_F_ACK, NLM_F_REQUEST, acknowledged, attr, attrs, header, hwaddr, messages, open, recv,
     send,
 };
-use crate::fwcheck::strict::{REFUSED, RELEASED};
+use crate::fwcheck::strict::{FOLLOWS, REFUSED, RELEASED};
 
 /// The subsystem of NFQUEUE in nfnetlink, and its messages.
 const NFNL_SUBSYS_QUEUE: u16 = 3;
@@ -70,6 +70,9 @@ pub struct Held {
 pub enum Verdict {
     /// Its connection passes.
     Release,
+    /// So does this further datagram of a connection whose first one was
+    /// released before it.
+    Follow,
     /// It is refused: its sender gets a reset or an ICMP message.
     Refuse,
     /// It goes without an answer.
@@ -186,6 +189,7 @@ pub fn taken(e: &io::Error) -> bool {
 fn verdict_message(queue: u16, id: u32, verdict: Verdict) -> Vec<u8> {
     let (what, mark) = match verdict {
         Verdict::Release => (NF_REPEAT, Some(RELEASED)),
+        Verdict::Follow => (NF_REPEAT, Some(FOLLOWS)),
         Verdict::Refuse => (NF_REPEAT, Some(REFUSED)),
         Verdict::Drop => (NF_DROP, None),
     };
@@ -290,6 +294,10 @@ mod tests {
         assert_eq!(
             parts(Verdict::Release),
             (repeat.clone(), Some(RELEASED.to_be_bytes().to_vec()))
+        );
+        assert_eq!(
+            parts(Verdict::Follow),
+            (repeat.clone(), Some(FOLLOWS.to_be_bytes().to_vec()))
         );
         assert_eq!(
             parts(Verdict::Refuse),
