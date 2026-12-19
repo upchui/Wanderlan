@@ -225,11 +225,39 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
             });
         }
     }
+    out.extend(box_interfaces_changed(old, new));
     match out.len() {
         0 => "a setting of this host".to_string(),
         1 | 2 => out.join(", "),
         n => format!("{} and {} more", out[0], n - 1),
     }
+}
+
+/// The addresses of this box in VLANs that changed, in words.
+fn box_interfaces_changed(old: &Draft, new: &Draft) -> Vec<String> {
+    let places: std::collections::BTreeSet<_> = old
+        .local
+        .box_interfaces()
+        .chain(new.local.box_interfaces())
+        .map(|(tunnel, vid, _)| (tunnel, vid))
+        .collect();
+    places
+        .into_iter()
+        .filter_map(|(tunnel, vid)| {
+            let vlan = format::vlan_id(vid);
+            match (
+                old.local.box_interface(tunnel, vid),
+                new.local.box_interface(tunnel, vid),
+            ) {
+                (None, Some(_)) => Some(format!("an address of this box in VLAN {vlan}")),
+                (Some(_), None) => Some(format!("no address of this box in VLAN {vlan}")),
+                (Some(a), Some(b)) if a != b => {
+                    Some(format!("the address of this box in VLAN {vlan}"))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// The role of this site, who manages it, which sites it manages and which

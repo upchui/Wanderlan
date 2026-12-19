@@ -26,6 +26,8 @@ enum ListId {
     VlanPorts,
     /// The ports the devices opened at a breakout.
     UpnpPorts,
+    /// The addresses of this box in VLANs.
+    BoxInterfaces,
 }
 
 /// The key a label of the help bar stands for; `None` for labels that
@@ -143,6 +145,9 @@ impl App {
             (Some(Modal::UpnpPorts { .. }), _) => {
                 vec![(ListId::UpnpPorts, &self.scrolls.upnp_ports)]
             }
+            (Some(Modal::BoxInterfaces { .. }), _) => {
+                vec![(ListId::BoxInterfaces, &self.scrolls.box_interfaces)]
+            }
             (Some(Modal::Ports(_)), _) => vec![(ListId::Ports, &self.scrolls.ports)],
             (Some(Modal::Uplinks(_)), _) => vec![(ListId::Uplinks, &self.scrolls.uplinks)],
             (Some(Modal::Peer { .. }), _) => vec![(ListId::PeerVlans, &self.scrolls.peer_vlans)],
@@ -252,6 +257,19 @@ impl App {
                     *selected = index;
                 }
                 false
+            }
+            // A click chooses one, a second one opens its form.
+            ListId::BoxInterfaces => {
+                let rows = self.box_rows();
+                let Some(&place) = rows.get(index) else {
+                    return;
+                };
+                let Some(Modal::BoxInterfaces { at }) = &mut self.modal else {
+                    return;
+                };
+                let before = at.filter(|p| rows.contains(p)).or(rows.first().copied());
+                *at = Some(place);
+                before == Some(place)
             }
             // A click on a VLAN chooses it, a second one opens it.
             ListId::PeerVlans => {

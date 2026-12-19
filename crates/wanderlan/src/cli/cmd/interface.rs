@@ -323,33 +323,14 @@ fn table(list: &[BoxInterfaceStatus]) -> Vec<String> {
 
 /// What the table leaves out of one interface.
 fn details(i: &BoxInterfaceStatus) -> Vec<String> {
-    let list = |items: Vec<String>| items.join(", ");
-    let mut out = vec![format!("{}: {}", i.name, i.reachable())];
-    if !i.mac_parts.is_empty() {
-        out.push(format!("  MAC address from: {}", i.mac_parts.join(" and ")));
-    }
-    if !i.gateways.is_empty() {
-        let used = match (i.default_route, i.routes.is_empty()) {
-            (true, _) => "for everything (default route)".to_string(),
-            (false, false) => {
-                let nets = i.routes.iter().map(ToString::to_string).collect();
-                format!("for {}", list(nets))
-            }
-            (false, true) => "not used (--routes or --default-route use it)".into(),
-        };
-        let gateways = i.gateways.iter().map(ToString::to_string).collect();
-        out.push(format!("  gateway {}: {used}", list(gateways)));
-    }
-    if !i.dns.is_empty() {
-        let servers = list(i.dns.iter().map(ToString::to_string).collect());
-        out.push(if i.dns_domains.is_empty() {
-            format!("  DNS {servers}: not used (--dns-domains names the domains they are asked for)")
-        } else {
-            format!("  DNS {servers}: for {}", i.dns_domains.join(", "))
-        });
-    }
-    out.extend(i.notes.iter().map(|n| format!("  note: {n}")));
-    out
+    i.details()
+        .iter()
+        .enumerate()
+        .map(|(n, line)| match n {
+            0 => format!("{}: {line}", i.name),
+            _ => format!("  {line}"),
+        })
+        .collect()
 }
 
 /// The box interfaces in `wanderlan status`: one line for each.
@@ -426,7 +407,7 @@ mod tests {
             details(&gateway),
             [
                 "wlh10: ssh reachable from its own subnet only.",
-                "  gateway 192.0.2.1: not used (--routes or --default-route use it)",
+                "  gateway 192.0.2.1: not used (the settings routes and default_route use it)",
             ]
         );
     }

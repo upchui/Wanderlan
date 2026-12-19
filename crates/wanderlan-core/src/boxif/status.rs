@@ -216,6 +216,36 @@ impl BoxInterfaceStatus {
         }
     }
 
+    /// What a table leaves out of it, a line each: from where it is
+    /// reached, what its MAC address was computed from, its gateway and DNS
+    /// servers with whether they are used, the notes.
+    pub fn details(&self) -> Vec<String> {
+        let mut out = vec![self.reachable()];
+        if !self.mac_parts.is_empty() {
+            out.push(format!("MAC address from: {}", self.mac_parts.join(" and ")));
+        }
+        if !self.gateways.is_empty() {
+            let used = if self.default_route {
+                "for everything (default route)".to_string()
+            } else if self.routes.is_empty() {
+                "not used (the settings routes and default_route use it)".into()
+            } else {
+                format!("for {}", words(&self.routes))
+            };
+            out.push(format!("gateway {}: {used}", words(&self.gateways)));
+        }
+        if !self.dns.is_empty() {
+            let used = if self.dns_domains.is_empty() {
+                "not used (the setting dns_domains names the domains they are asked for)".into()
+            } else {
+                format!("for {}", words(&self.dns_domains))
+            };
+            out.push(format!("DNS {}: {used}", words(&self.dns)));
+        }
+        out.extend(self.notes.iter().map(|n| format!("note: {n}")));
+        out
+    }
+
     /// The addresses, or `-`.
     pub fn address_text(&self) -> String {
         if self.addresses.is_empty() {

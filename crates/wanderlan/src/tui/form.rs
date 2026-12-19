@@ -6,6 +6,8 @@
 //! points at one of the form's fields are shown next to that field; other
 //! new problems the edit would cause are listed as notes.
 
+mod box_interface;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr as _;
 
@@ -23,6 +25,8 @@ use wanderlan_core::{policy, topology};
 use super::draft::{Draft, is_within};
 use super::format;
 use super::input::{Outcome, TextInput};
+
+pub use box_interface::{BoxForm, BoxPlace};
 
 /// What a form edits, by name (or content): a sync or a rollback may
 /// replace the draft while the form is open, the entry is found again.
@@ -56,6 +60,8 @@ pub enum FormKind {
     /// The settings of the tunnel of this box to a site (local.toml): its
     /// relay queue, shape, loss budget, lanes, mode and address.
     Tunnel(SiteId),
+    /// An address of this box in a VLAN (local.toml).
+    BoxInterface(BoxForm),
 }
 
 /// The editable value of a field.
@@ -1132,6 +1138,7 @@ impl Form {
     /// and the rate of a shape only with a value of one's own, NAT-PMP of a breakout only with
     /// UPnP on, the settings of its breakout check only with the check on.
     fn update_enabled(&mut self) {
+        self.update_box_interface();
         if matches!(self.kind, FormKind::Forward(_)) {
             // A range keeps its numbers.
             let range = PortRange::parse(&self.value("port")).is_ok_and(PortRange::is_range);
@@ -1300,11 +1307,17 @@ impl Form {
                         .unwrap_or(draft.network.tunnels.len()),
                 )
             }
-            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) => None,
+            FormKind::Vlans
+            | FormKind::Local
+            | FormKind::Tunnel(_)
+            | FormKind::BoxInterface(_) => None,
         }
     }
 
     fn entity_path(&self, draft: &Draft) -> Option<FieldPath> {
+        if matches!(self.kind, FormKind::BoxInterface(_)) {
+            return Some(self.box_path("", draft));
+        }
         let i = self.index(draft)?;
         match &self.kind {
             FormKind::Site(_)
@@ -1319,7 +1332,10 @@ impl Form {
                 i,
                 &format!("forward.{}", self.forward_index(draft)),
             )),
-            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) => None,
+            FormKind::Vlans
+            | FormKind::Local
+            | FormKind::Tunnel(_)
+            | FormKind::BoxInterface(_) => None,
         }
     }
 
@@ -1390,6 +1406,7 @@ impl Form {
             }
             FormKind::Vlans => FieldPath::network(key),
             FormKind::Local | FormKind::Tunnel(_) => FieldPath::local(key),
+            FormKind::BoxInterface(_) => self.box_path(key, draft),
         }
     }
 
@@ -1677,6 +1694,9 @@ impl Form {
                     return self.gone(&format!("Site {}", draft.network.label(id)));
                 };
                 self.tunnel_from_here(draft, &mut candidate, id, address)?;
+            }
+            FormKind::BoxInterface(form) => {
+                self.build_box_interface(&form, draft, &mut candidate)?;
             }
             FormKind::Breakout(old) => {
                 if let Some((site, vid)) = &old {

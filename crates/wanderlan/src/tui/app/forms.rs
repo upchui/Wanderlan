@@ -14,19 +14,29 @@ use crate::tui::ports::{PortPicker, PortTarget};
 use crate::tui::uplinks::UplinkPicker;
 
 /// The forms of the settings of this host (local.toml, its own ports, those
-/// of a tunnel): they are applied when saved, not kept in the
-/// draft.
+/// of a tunnel, its addresses in VLANs): they are applied when saved, not
+/// kept in the draft.
 fn applies_at_once(kind: &FormKind) -> bool {
     matches!(
         kind,
-        FormKind::Local | FormKind::OwnPorts(_) | FormKind::Tunnel(_)
+        FormKind::Local
+            | FormKind::OwnPorts(_)
+            | FormKind::Tunnel(_)
+            | FormKind::BoxInterface(_)
     )
 }
 
 impl App {
     /// Where a form goes once closed: the settings of a tunnel back to the
-    /// details of its peer (`s` there), the others to the view.
+    /// details of its peer (`s` there), an address of this box to their
+    /// list, the others to the view.
     fn form_closed(&self, form: &Form) -> Option<Modal> {
+        if let FormKind::BoxInterface(_) = &form.kind {
+            let running = self.running.as_ref().and_then(Draft::from_running)?;
+            return Some(Modal::BoxInterfaces {
+                at: form.box_place(&running),
+            });
+        }
         let FormKind::Tunnel(site) = &form.kind else {
             return None;
         };

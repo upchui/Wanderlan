@@ -12,7 +12,7 @@ use wanderlan_core::config::{LocalVid, Network, Site, wireguard_port_for};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
 
-use super::{health_style, list, port_state, titled, wrapped_rows};
+use super::{box_interfaces, health_style, list, port_state, titled, wrapped_rows};
 use crate::tui::app::{App, View};
 use crate::tui::{format, theme, traffic};
 
@@ -111,7 +111,12 @@ fn peer_vlans(frame: &mut Frame, app: &App, peer: &str, vlan: Option<u16>, area:
         .map(|p| {
             let idle = p.rx_bps == 0 && p.tx_bps == 0;
             Row::new(vec![
-                Cell::from(p.vid.to_string()),
+                // (Marked where this box has an address itself.)
+                Cell::from(if app.box_in_vlan(p.vid) {
+                    format!("{}{}", p.vid, box_interfaces::MARK)
+                } else {
+                    p.vid.to_string()
+                }),
                 Cell::from(format::rate(p.rx_bps)),
                 Cell::from(format::rate(p.tx_bps)),
             ])

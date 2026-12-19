@@ -10,7 +10,7 @@ use wanderlan_core::config::{LocalVid, NATIVE_VID, Network};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{forwarding, topology};
 
-use super::{list, titled};
+use super::{box_interfaces, list, titled};
 use crate::tui::app::App;
 use crate::tui::{format, theme, traffic};
 
@@ -83,7 +83,7 @@ pub fn draw(frame: &mut Frame, app: &App, vid: u16, back: Option<&str>, area: Re
     frame.render_widget(Clear, area);
     let esc = if back.is_some() { "back" } else { "close" };
     let block = titled(format!(
-        " VLAN {vid} live   Up/Down: other VLAN  m: MACs  Esc: {esc} "
+        " VLAN {vid} live   Up/Down: other VLAN  m: MACs  b: this box  Esc: {esc} "
     ));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -94,6 +94,7 @@ pub fn draw(frame: &mut Frame, app: &App, vid: u16, back: Option<&str>, area: Re
         .and_then(|r| r.network.as_ref().zip(r.local.self_id))
         .map(|(network, me)| facts(network, me, vid))
         .unwrap_or_default();
+    lines.extend(box_interfaces::in_vlan(app, vid));
     let ports = app
         .vlan_traffic
         .as_ref()

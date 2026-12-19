@@ -779,7 +779,7 @@ fn peer_details_limited() {
     insta::assert_snapshot!(render(&app));
 }
 
-fn render_size(app: &App, width: u16, height: u16) -> String {
+pub(super) fn render_size(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     terminal.draw(|f| draw(f, app)).expect("draw");
     terminal.backend().to_string()

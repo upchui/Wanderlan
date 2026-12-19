@@ -1,4 +1,5 @@
-//! Keys of view 3: the VLAN mappings, or (`t`) the tunnels.
+//! Keys of view 3: the VLAN mappings, or (`t`) the tunnels; `b` the
+//! addresses of this box in VLANs.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::identity::SiteId;
@@ -8,6 +9,10 @@ use crate::tui::form::Form;
 
 impl App {
     pub(in crate::tui::app) fn on_vlans_key(&mut self, key: &KeyEvent) {
+        if key.code == KeyCode::Char('b') {
+            self.show_box_interfaces(None);
+            return;
+        }
         if key.code == KeyCode::Char('t') {
             self.vlans_tunnels = !self.vlans_tunnels;
             self.clamp_selection();

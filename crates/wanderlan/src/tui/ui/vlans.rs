@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 use wanderlan_core::config::{FieldPath, Severity, VlanSet};
 
-use super::{diagnostic_line, list, not_configured, severity_style, titled};
+use super::{box_interfaces, diagnostic_line, list, not_configured, severity_style, titled};
 use crate::tui::app::{App, Grouped};
 use crate::tui::draft::Draft;
 use crate::tui::{format, theme};
@@ -19,12 +19,12 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let [vlans, table, detail] = Layout::vertical([
-        Constraint::Length(5),
+        Constraint::Length(6),
         Constraint::Min(4),
         Constraint::Length(3),
     ])
     .areas(area);
-    draw_vlans(frame, draft, app.restricted_by().as_deref(), vlans);
+    draw_vlans(frame, app, draft, vlans);
     if app.vlans_tunnels {
         draw_tunnels(frame, app, draft, table, detail);
         return;
@@ -53,7 +53,9 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), detail);
 }
 
-fn draw_vlans(frame: &mut Frame, draft: &Draft, restricted_by: Option<&str>, area: Rect) {
+fn draw_vlans(frame: &mut Frame, app: &App, draft: &Draft, area: Rect) {
+    let restricted_by = app.restricted_by();
+    let restricted_by = restricted_by.as_deref();
     let path = FieldPath::network("vlans");
     let vlans = &draft.network.vlans;
     let mut lines = vec![Line::from(vec![
@@ -98,6 +100,7 @@ fn draw_vlans(frame: &mut Frame, draft: &Draft, restricted_by: Option<&str>, are
         Span::styled(own, theme::bold()),
         Span::styled(format!("  trunk and own clients only{up}"), theme::dim()),
     ]));
+    lines.push(box_interfaces::summary(app));
     let title = if restricted_by.is_some() {
         " VLANs of the network (read only) "
     } else {
