@@ -618,6 +618,15 @@ mod in_kernel {
                         assert_eq!(ret, UNSPEC, "{what}");
                         assert_eq!(ports(&got), (w.remote, w.local), "{what}");
                         assert!(checksum_holds(&got), "{what}: checksum");
+                        if !v6 {
+                            // A first fragment too (the kernel puts the
+                            // packet together for the lane's device).
+                            let mut f = f.clone();
+                            f[14 + 6] = 0x20;
+                            let (ret, got) = test_run(&prog, &f).unwrap();
+                            assert_eq!((ret, ports(&got)), (UNSPEC, (w.remote, w.local)));
+                            assert!(checksum_holds(&got), "{what}: a first fragment");
+                        }
                     }
                 }
                 // From another port of the server: untouched.
@@ -635,10 +644,12 @@ mod in_kernel {
 
     /// The lane server's blocks: a marked message to the WireGuard port
     /// loses its mark (checksum right) and goes to the socket of its
-    /// lane's device, which a test run cannot assign (dropped); a lane-0
-    /// message, a reserved byte of another tag and a first fragment pass
-    /// untouched; a lane the network does not have is dropped. Its
-    /// replies leave from the WireGuard port.
+    /// lane's device, which a test run cannot assign (dropped); a first
+    /// fragment of one loses its mark and gets the port of that device
+    /// (the sum of the whole packet right with it), the later ones pass; a
+    /// lane-0 message, in fragments too, and a reserved byte of another tag
+    /// pass untouched; a lane the network does not have is dropped. Its
+    /// replies leave from the WireGuard port, their first fragments too.
     #[test]
     #[ignore = "needs CAP_BPF"]
     fn the_lane_server_muxes_and_unmuxes() {
@@ -673,9 +684,43 @@ mod in_kernel {
                     frame((c, 61001), (s, 51822), [4, 0xa1, 0, 0], 148, false),
                 ];
                 if !v6 {
-                    let mut f = frame((c, 61001), (s, 51821), [4, 0xa1, 0, 0], 148, false);
-                    f[14 + 6] = 0x20;
-                    pass.push(f);
+                    // `frame` as a first fragment, or one at offset 1480.
+                    let fragment = |mut f: Vec<u8>, at: u8| {
+                        f[14 + 6] = if at == 0 { 0x20 } else { 0 };
+                        f[14 + 7] = at;
+                        f
+                    };
+                    let to = |head| frame((c, 61001), (s, 51821), head, 148, false);
+                    for lane in 1..=3u8 {
+                        for zero in [false, true] {
+                            let head4 = [4, MARK | lane, 0, 0];
+                            let f = frame((c, 61001), (s, 51821), head4, 148, zero);
+                            let f = fragment(f, 0);
+                            let (ret, got) = test_run(&prog, &f).unwrap();
+                            assert_eq!(ret, UNSPEC, "{what}: lane {lane}");
+                            assert_eq!(head(&got), [4, 0, 0, 0], "{what}: lane {lane}");
+                            let port = 51824 + u16::from(lane);
+                            assert_eq!(ports(&got), (61001, port), "{what}");
+                            // (The sum is that of all fragments: here the
+                            // first is all of the packet.)
+                            assert!(checksum_holds(&got), "{what}: lane {lane}");
+                            assert_eq!(got[14 + 26] == 0 && got[14 + 27] == 0, zero);
+                            // All else as it was.
+                            let mut same = got.clone();
+                            same[14 + 22..14 + 28].copy_from_slice(&f[14 + 22..14 + 28]);
+                            same[14 + 29] = f[14 + 29];
+                            assert_eq!(same, f, "{what}: lane {lane}");
+                        }
+                    }
+                    let f = fragment(to([4, MARK | 5, 0, 0]), 0);
+                    assert_eq!(test_run(&prog, &f).unwrap().0, SHOT, "{what}");
+                    pass.extend([
+                        fragment(to([4, MARK | 1, 0, 0]), 185),
+                        fragment(to([4, 0, 0, 0]), 0),
+                        fragment(to([4, 0x31, 0, 0]), 0),
+                        fragment(to([TRIAL, MARK | 1, 0, 0]), 0),
+                        fragment(to([PING, MARK | 1, 0, 0]), 0),
+                    ]);
                 }
                 for f in pass {
                     assert_eq!(test_run(&prog, &f).unwrap(), (UNSPEC, f.clone()), "{what}");
@@ -701,6 +746,13 @@ mod in_kernel {
                 }
                 let f = frame((s, 51821), (c, 61001), [4, 0, 0, 0], 92, false);
                 assert_eq!(test_run(&prog, &f).unwrap(), (UNSPEC, f.clone()), "{what}");
+                if !v6 {
+                    let mut f = frame((s, 51826), (c, 61001), [4, 0, 0, 0], 92, false);
+                    f[14 + 6] = 0x20;
+                    let (ret, got) = test_run(&prog, &f).unwrap();
+                    assert_eq!((ret, ports(&got)), (UNSPEC, (51821, 61001)), "{what}");
+                    assert!(checksum_holds(&got), "{what}: a first fragment");
+                }
             }
         }
     }
@@ -984,6 +1036,70 @@ mod in_kernel {
                 assert_eq!(test_run(&prog, &f).unwrap(), (UNSPEC, f.clone()));
             }
             assert_eq!(pin(base + 41), None);
+        }
+    }
+
+    /// The fragments of a VXLAN packet (the split between the boxes) take
+    /// the lane of their flow, as its whole packets do: the first by its
+    /// port, the later ones, which have none, by the hash they share with
+    /// it; one that opens a flow pins it. To another port a first fragment
+    /// passes, and to another host each. With the stamps every fragment
+    /// stays on lane 0.
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn the_fragments_of_a_packet_take_the_lane_of_its_flow() {
+        let maps = maps();
+        let peer = Ipv4Addr::new(10, 99, 0, 3);
+        let fragment = |mut f: Vec<u8>, offset: u16, more: bool| {
+            let field = (offset / 8) | if more { 0x2000 } else { 0 };
+            f[6..8].copy_from_slice(&field.to_be_bytes());
+            f
+        };
+        for access in Access::ALL {
+            for stamp in [false, true] {
+                let steer = Steer {
+                    stamp,
+                    ..steer(true)
+                };
+                // (The hash is that of the bytes where the source port of a
+                // whole packet is: the same for all of a packet here, as the
+                // kernel's fragments share theirs.)
+                let prog = steering(&maps, &steer, access, true);
+                let base = 3000 + 1000 * (access as u16 + 1) + 200 * u16::from(stamp);
+                let lane = |f: &[u8]| lane_of(test_run(&prog, f).unwrap().0);
+                for sport in base..base + 8 {
+                    let w = Weights {
+                        generation: u32::from(sport),
+                        score: [10, 20, 30, 40],
+                        step: [1; 4],
+                        ..Weights::default()
+                    };
+                    restricted(|| maps.set_weights(1, peer, &w)).unwrap();
+                    let f = packet(peer, sport, 51829, 17);
+                    let parts = [
+                        fragment(f.clone(), 0, true),
+                        // (Whatever is where a port would be.)
+                        fragment(packet(peer, sport, 7, 17), 1416, true),
+                        fragment(packet(peer, sport, 7, 17), 2832, false),
+                    ];
+                    let want = if stamp { 0 } else { 3 };
+                    for part in &parts {
+                        assert_eq!(lane(part), want, "{access:?}, stamp {stamp}");
+                    }
+                    assert_eq!(lane(&f), 3, "{access:?}: the whole packet");
+                }
+                for f in [
+                    fragment(packet(peer, base + 40, 51828, 17), 0, true),
+                    fragment(packet(peer, base + 41, 51829, 6), 1416, false),
+                    fragment(
+                        packet(Ipv4Addr::new(10, 99, 0, 9), base + 42, 51829, 17),
+                        1416,
+                        false,
+                    ),
+                ] {
+                    assert_eq!(test_run(&prog, &f).unwrap(), (UNSPEC, f.clone()));
+                }
+            }
         }
     }
 

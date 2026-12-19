@@ -975,7 +975,7 @@ impl Form {
             setting_choice(
                 Setting::Fragments,
                 "Fragments",
-                "packets too large for the path: auto (split here where fragments are lost), inside, outside",
+                "packets too large for the path: auto (split here where fragments are lost), inside, outside; with lanes always split here",
                 l.fragments.as_str(),
             ),
             Field::text(

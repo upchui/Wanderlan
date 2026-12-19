@@ -690,7 +690,9 @@ impl std::str::FromStr for ConntrackSkip {
 /// Where an IPv4 packet too large for the path to a peer is split: the
 /// tunnel packet outside (fragmented on the way, put together by the peer),
 /// or the packet itself by this box (where fragments are lost on the way;
-/// see [`crate::sys::frag`]).
+/// see [`crate::sys::frag`]). A tunnel with several WireGuard lanes always
+/// splits by this box, or between the boxes ([`crate::desired::Desired::whole`]):
+/// no lane depends on fragments of the path.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -703,7 +705,7 @@ pub enum Fragments {
     Auto,
     /// Inside towards every peer whose path is too small for a full frame.
     Inside,
-    /// Always outside.
+    /// Always outside (but in a tunnel with several lanes).
     Outside,
 }
 

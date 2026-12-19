@@ -9,7 +9,7 @@
 //! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: room per lane, less a step per new flow), and redirects it to that lane's device; where the weights stripe the flows ([`Weights::stripe`], an experiment, [`STRIPE_ENV`]; before there are weights, the program's own stripe, [`SteerPeer::stripe`]) the later packets of a pinned flow go round the live lanes instead, `stripe` skbs on each |
 //! | [`emit_to_base`] | ingress of `wlg<t>L`, only under strict reverse path filtering ([`rp_strict`]) | redirects everything to the ingress of `wlg<t>`, where the source address of the peer has its route |
 //! | [`reseq::emit_receive`] | ingress of `wlg<t>` and of each `wlg<t>L` without [`emit_to_base`], only with the resequencing (an experiment, [`reseq::RESEQ_ENV`]) | a VXLAN packet the steering of the other side stamped ([`reseq::emit_stamp`], with the striping) loses its stamp and waits in the device of the hold until the time it left plus `D` on this box's clock, so that the striped flows come out in the order they were sent |
-//! | [`emit_ingress`] (mux, trials, pings) | ingress of every uplink, lane server | a marked WireGuard message to its WireGuard port: the mark cleared, the packet handed to the socket of its lane's device (`bpf_sk_assign`; it keeps its ports, so the host's firewall sees only the WireGuard port); a trial packet counted ([`TRIAL_MAP`]) and dropped; a ping with an armed token reflected as a pong |
+//! | [`emit_ingress`] (mux, trials, pings) | ingress of every uplink, lane server | a marked WireGuard message to its WireGuard port: the mark cleared, the packet handed to the socket of its lane's device (`bpf_sk_assign`; it keeps its ports, so the host's firewall sees only the WireGuard port; a first fragment gets the port of that device instead); a trial packet counted ([`TRIAL_MAP`]) and dropped; a ping with an armed token reflected as a pong |
 //! | [`emit_ingress`] (unmark) | ingress of every uplink, lane client | a reply from the server's WireGuard port to a lane's port on the wire: its ports back to what the lane device's peer expects (the server's lane device, the lane's own port) |
 //! | [`emit_egress`] (mark) | egress of every uplink, lane client | a packet of a lane device to the server: source port the lane's port on the wire, destination the server's WireGuard port, the lane in reserved byte 1 of the WireGuard header |
 //! | [`emit_egress`] (unmux) | egress of every uplink, lane server | a packet from a lane device's port: source port the WireGuard port |
@@ -50,12 +50,19 @@
 //! zero. The reflection of a ping swaps addresses and ports, which changes
 //! no sum, and only the type through the helper.
 //!
-//! Fragments: a fragment with an offset has no UDP header, so every block
-//! passes it untouched; the mux also passes a first fragment (its
-//! prefetched socket does not survive the reassembly). The packet then
-//! stays marked and lane 0's WireGuard drops it: a lane whose packets
-//! fragment stalls, and the daemon takes it as a lane failure. IPv4 with
-//! options and IPv6 with extension headers pass untouched too (WireGuard
+//! Fragments: a tunnel with lanes makes its WireGuard packets small enough
+//! for the path as the boxes measured it ([`crate::desired`]), whether the
+//! path carries fragments or not; fragments come where it got smaller
+//! since, from a lane client of 1.3.30 or older, and of the frames a box
+//! cannot split. A fragment with an offset has no UDP header, so the blocks
+//! of the uplinks pass it untouched, and do their work on the first one:
+//! the kernel puts the packet together by the addresses and the ID, which
+//! none of them changes. For the mux that means another way to the lane's
+//! device ([`mux_fragment`]: a socket chosen before the reassembly does not
+//! survive it): the port of the device as the destination. (Up to 1.3.30 it
+//! passed a first fragment as it was: the packet stayed marked, and lane
+//! 0's WireGuard dropped it without a count.) IPv4 with options and IPv6
+//! with extension headers (its fragments too) pass untouched (WireGuard
 //! sends neither).
 //!
 //! Each block ends the program where it acts (the other blocks of an uplink
@@ -458,15 +465,27 @@ fn addr_is(a: &mut Asm, h: Bytes, at: i16, f: Fam, addr: IpAddr, miss: Label) {
 /// offset (`first_too`: none at all), IPv4 without options; else on to
 /// `next`. r2 used.
 fn plain_udp(a: &mut Asm, h: Bytes, f: Fam, first_too: bool, next: Label) {
+    ip_udp(a, h, f, if first_too { 0x3fff } else { 0x1fff }, next, next);
+}
+
+/// [`plain_udp`], a first fragment too, where one with an offset goes on to
+/// `later`.
+fn plain_udp_or(a: &mut Asm, h: Bytes, f: Fam, later: Label, next: Label) {
+    ip_udp(a, h, f, 0x1fff, later, next);
+}
+
+/// An IP header of `f` with UDP behind it, IPv4 without options; else on to
+/// `next`. Where its fragment field has any bit of `mask`: on to `fragment`.
+/// r2 used.
+fn ip_udp(a: &mut Asm, h: Bytes, f: Fam, mask: u16, fragment: Label, next: Label) {
     h.ldx(a, Size::B, R2, f.proto());
     a.jmpi(JNE, R2, PROTO_UDP, next);
     if !f.v6 {
         h.ldx(a, Size::B, R2, 0);
         a.jmpi(JNE, R2, 0x45, next);
         h.ldx(a, Size::H, R2, 6);
-        let mask = if first_too { 0x3fff } else { 0x1fff };
         a.alui(AND, R2, be16(mask));
-        a.jmpi(JNE, R2, 0, next);
+        a.jmpi(JNE, R2, 0, fragment);
     }
 }
 
@@ -554,12 +573,21 @@ fn pass(a: &mut Asm) {
 // --- The steering ------------------------------------------------------------
 
 /// The block of the egress of a network's WireGuard device: each new flow
-/// to a peer with lanes (UDP of IPv4 to the inner port of VXLAN, no
-/// fragment) is pinned to one of its live lanes ([`Steer`]), every later
-/// packet goes where its pin says (one hash read and one lookup), or,
-/// where its pin has a stripe ([`stripe_word`]), to the live lane its
-/// count says ([`striped`]); a lane other than 0 by a redirect to its
-/// device. Everything else, and a packet for lane 0, on to `next`.
+/// to a peer with lanes (UDP of IPv4 to the inner port of VXLAN) is pinned
+/// to one of its live lanes ([`Steer`]), every later packet goes where its
+/// pin says (one hash read and one lookup), or, where its pin has a stripe
+/// ([`stripe_word`]), to the live lane its count says ([`striped`]); a lane
+/// other than 0 by a redirect to its device. Everything else, and a packet
+/// for lane 0, on to `next`.
+///
+/// A VXLAN packet the kernel split for the route to the peer (the split
+/// between the boxes, [`crate::desired::Desired::whole`]) comes as its
+/// fragments: each keeps the hash of the packet (`ip_copy_metadata`, since
+/// Linux 4.18), so all of them take the lane of the flow's whole packets,
+/// and the flow keeps its order. A later one has no port to tell it by: it
+/// is taken for one of VXLAN (nothing else of the box sends the peer's
+/// inner address UDP of that size). With the stamps of the resequencing (an
+/// experiment) fragments stay on lane 0, unstamped.
 pub(super) fn emit_steer(a: &mut Asm, access: Access, steer: &Steer, next: Label) {
     if steer.peers.is_empty() {
         return;
@@ -569,12 +597,18 @@ pub(super) fn emit_steer(a: &mut Asm, access: Access, steer: &Steer, next: Label
     // (With the stamps of the resequencing, the VXLAN header too.)
     let len = if steer.stamp { reseq::HDR_LEN } else { 28 };
     let h = read(a, access, (0, len), S_HDR, R5, next);
-    plain_udp(a, h, Fam { v6: false }, true, next);
+    let later = a.label();
+    if steer.stamp {
+        plain_udp(a, h, Fam { v6: false }, true, next);
+    } else {
+        plain_udp_or(a, h, Fam { v6: false }, later, next);
+    }
     h.ldx(a, Size::H, R2, 22);
     a.jmpi(JNE, R2, port16(steer.port), next);
     if steer.stamp {
         reseq::emit_check(a, h);
     }
+    a.bind(later);
     h.ldx(a, Size::W, R9, 16);
     let labels: Vec<Label> = steer.peers.iter().map(|_| a.label()).collect();
     for (p, l) in steer.peers.iter().zip(&labels) {
@@ -1002,7 +1036,8 @@ fn ingress_of(
     a.ja(next);
 }
 
-/// The mux of one network: a packet to its WireGuard port `s.port`.
+/// The mux of one network: a packet to its WireGuard port `s.port` (whole,
+/// or a first fragment, [`mux_fragment`]).
 fn mux(
     a: &mut Asm,
     h: Bytes,
@@ -1013,11 +1048,12 @@ fn mux(
 ) {
     let trial = a.label();
     let ping = a.label();
+    let fragment = a.label();
     if !f.v6 {
-        // A first fragment too (more fragments follow).
+        // A first fragment (more fragments follow).
         h.ldx(a, Size::H, R2, 6);
         a.alui(AND, R2, be16(0x2000));
-        a.jmpi(JNE, R2, 0, next);
+        a.jmpi(JNE, R2, 0, fragment);
     }
     h.ldx(a, Size::B, R3, f.pay() + 1);
     a.mov(R2, R3);
@@ -1048,6 +1084,57 @@ fn mux(
     count_trial(a, h, f);
     a.bind(ping);
     reflect(a, h, f, off, shot);
+    if !f.v6 {
+        a.bind(fragment);
+        mux_fragment(a, h, f, off, s, (next, shot));
+    }
+}
+
+/// A first fragment to the WireGuard port of `s`, over IPv4 (the others
+/// have no header to tell the lane by, and need none: the kernel puts the
+/// packet together by the addresses and the ID). A socket chosen here would
+/// not survive the reassembly, so a marked message gets the port of its
+/// lane's device as its destination, and its mark cleared: the packet, put
+/// together, finds the socket by its port. A firewall of the box then sees
+/// that port, and not the WireGuard port, for such a packet. On to `next`
+/// with anything not marked, or no message of WireGuard.
+fn mux_fragment(
+    a: &mut Asm,
+    h: Bytes,
+    f: Fam,
+    off: i32,
+    s: &LaneServe,
+    (next, shot): (Label, Label),
+) {
+    h.ldx(a, Size::B, R3, f.pay() + 1);
+    a.mov(R2, R3);
+    a.alui(AND, R2, 0xf0);
+    a.jmpi(JNE, R2, i32::from(MARK), next);
+    h.ldx(a, Size::B, R2, f.pay());
+    a.alui(SUB, R2, 1);
+    a.jmpi(JGT, R2, 3, next);
+    a.alui(AND, R3, 0x0f);
+    // (Read before the helpers change the frame: r9 the first two bytes of
+    // the message.)
+    h.ldx(a, Size::H, R9, f.pay());
+    let write = a.label();
+    for (i, port) in s.lanes.iter().enumerate() {
+        let other = a.label();
+        a.jmpi(JNE, R3, i32::try_from(i + 1).unwrap_or(0), other);
+        a.movi(R8, port16(*port));
+        a.ja(write);
+        a.bind(other);
+    }
+    a.ja(shot);
+    a.bind(write);
+    let udp = off + i32::from(f.udp());
+    a.movi(R7, port16(s.port));
+    rewrite(a, udp + 2, udp + 6, 2, shot);
+    a.mov(R7, R9);
+    a.mov(R8, R9);
+    a.alui(AND, R8, 0xff);
+    rewrite(a, udp + 8, udp + 6, 2, shot);
+    pass(a);
 }
 
 /// A marked message of the lane whose device listens on `port`: the mark

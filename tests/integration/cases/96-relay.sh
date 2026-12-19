@@ -205,10 +205,10 @@ udp_sizes96() {
     test "$(relay_peer96 natc1 site2 '.detoured // 0')" -gt 0
   check "$1: site2 too" test "$(relay_peer96 site2 natc1 '.detoured // 0')" -gt 0
 }
-# comp_pass96 <tag> <how>: pings and UDP of 64 and 1400 bytes pass, none
-# lost; <how> 253: compressed both ways (protocol 253 or 254), else none. (Full frames: at the
-# path of 1492, split between the boxes. At 1500, where the box leaves them to be
-# fragmented outside, they did not get through here, compressed or not.)
+# comp_pass96 <tag> <how>: pings and UDP of 64 and 1350 bytes pass, none
+# lost; <how> 253: compressed both ways (protocol 253 or 254), else none.
+# (Larger datagrams than 1358 bytes are split between the boxes, whose
+# parts are not compressed: at the path of 1492 above, and case 98.)
 comp_pass96() {
   local tag=$1 how=$2 lost wrong out in ok size
   wait_for 60 "$tag: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
@@ -223,7 +223,7 @@ comp_pass96() {
   else
     check "$tag: they went uncompressed, both ways" test "${out:-1}" = 0 -a "${in:-1}" = 0
   fi
-  for size in 64 1400; do
+  for size in 64 1350; do
     read -r ok out in sout sin <<<"$(comp_udp96 $size)"
     info "$tag: UDP in datagrams of $size bytes: less than 1 % lost: $ok; compressed at natc1: $out to site2, $in from it (short: $sout, $sin)"
     check "$tag: VLAN 20: 3 s of UDP in datagrams of $size bytes, less than 1 % lost" test "$ok" = true
@@ -1091,10 +1091,10 @@ check "natc1 holds no path MTU below 1500 to site2 (before the drops)" \
 for s in natc1 site2; do frag_drop96 "$s" add; done
 xq natc1 "wanderlan probe"
 xq site2 "wanderlan probe"
-wait_eq 90 "fragments lost, compression off: natc1 splits to site2" true \
-  relay_peer96 natc1 site2 '.split_above != null'
-wait_eq 90 "fragments lost, compression off: site2 splits to natc1" true \
-  relay_peer96 site2 natc1 '.split_above != null'
+wait_eq 90 "fragments lost, compression off: natc1 splits to site2" "true true" \
+  relay_peer96 natc1 site2 '"\(.fragments_lost) \(.split_above != null)"'
+wait_eq 90 "fragments lost, compression off: site2 splits to natc1" "true true" \
+  relay_peer96 site2 natc1 '"\(.fragments_lost) \(.split_above != null)"'
 check "fragments lost, split between the boxes off at site2: natc1 splits the frames' packets" \
   test "$(relay_peer96 natc1 site2 '.split_between')" = false
 check "site2 too" test "$(relay_peer96 site2 natc1 '.split_between')" = false
@@ -1102,10 +1102,11 @@ udp_sizes96 "fragments lost, compression off"
 for s in natc1 site2; do frag_drop96 "$s" delete; done
 xq natc1 "wanderlan probe"
 xq site2 "wanderlan probe"
-wait_eq 90 "fragments pass again: natc1 no longer splits to site2" true \
-  relay_peer96 natc1 site2 '.split_above == null'
-wait_eq 90 "fragments pass again: site2 no longer splits to natc1" true \
-  relay_peer96 site2 natc1 '.split_above == null'
+# (A tunnel with lanes splits where fragments pass too: case 98.)
+wait_eq 90 "fragments pass again: natc1 splits to site2 all the same" "false true" \
+  relay_peer96 natc1 site2 '"\(.fragments_lost) \(.split_above != null)"'
+wait_eq 90 "fragments pass again: site2 to natc1 too" "false true" \
+  relay_peer96 site2 natc1 '"\(.fragments_lost) \(.split_above != null)"'
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 60 "after site2's restart: natc1 compresses both ways again" "true true true 0 0" comp96 natc1 site2
@@ -1138,7 +1139,7 @@ info "table: 100 pings: $lost lost, $wrong with wrong data; compressed at natc1:
 check "table: VLAN 20: 100 pings, none lost, no wrong data" test "${lost:-x} ${wrong:-x}" = "0 0"
 check "table: they went short both ways (protocol 254, no definition)" \
   test "${sout:-0}" -ge 95 -a "${sin:-0}" -ge 95
-for size in 64 1400; do
+for size in 64 1350; do
   read -r ok out in sout sin <<<"$(comp_udp96 $size)"
   info "table: UDP in datagrams of $size bytes: less than 1 % lost: $ok; compressed at natc1: $out to site2, short: $sout"
   check "table: VLAN 20: 3 s of UDP in datagrams of $size bytes, less than 1 % lost, short" \
@@ -1268,6 +1269,11 @@ check "natc1: its log says the table is off" \
   x natc1 "grep -q 'WANDERLAN_COMPRESS_TABLE=0' /var/log/wanderland.log"
 wait_eq 60 "natc1: its status says the table is off" true tabn96 natc1 site2 off
 wait_eq 60 "site2: natc1 does not decode the table, nothing defined to it" "false false" tab96 site2 natc1
+# (5 s after its start natc1 takes site2 for one that started again, and
+# compresses nothing to it until its next answer, some 70 ms: before its lanes
+# come up.)
+wait_eq 60 "natc1: its lanes to site2 are up again" "up up up" \
+  relay_peer96 natc1 site2 '[.wireguard.lanes.lanes[]?.state] | join(" ")'
 wait_eq 60 "natc1 and site2 compress both ways still" "true true true 0 0 true true true 0 0" \
   eval 'echo $(comp96 natc1 site2) $(comp96 site2 natc1)'
 wait_for 60 "table off at natc1: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"

@@ -15,6 +15,16 @@
 //! up to 1/32 of the memory (at most [`HIGH_MAX`]): enough for a second of
 //! what a line of a gigabit brings.
 //!
+//! A third limit, `ipfrag_max_dist` (64): where more fragments of the same
+//! sender came in between, the kernel takes the parts of a packet it has for
+//! those of an older one with the same ID and drops them. Over one lane the
+//! parts of a packet come one after the other; over several the cores take
+//! the lanes at the same time, and a burst on the others puts more than 64
+//! between two parts (up to 0.8 % of the full frames of 120 flows that send
+//! at once were lost so, 0.02 % of 800 Mbit/s). Here [`DIST_PARTS`], more
+//! than the other lanes can hold back. It is a help, no condition: where it
+//! cannot be set, this box reassembles all the same.
+//!
 //! The limits are those of the daemon's network namespace: every IPv4
 //! reassembly there (the box's own packets, and conntrack's defragmenting
 //! of what it forwards) has them. A fragment of the same packet comes
@@ -22,9 +32,9 @@
 //! lost either way on a line that loses its predecessor.
 //!
 //! Set only while a network of the box has an encrypted tunnel, and only
-//! where it makes the limits wider: a shorter `ipfrag_time` or a larger
-//! `ipfrag_high_thresh` someone chose stays. The values before are written
-//! down first ([`RECORD`] in the state directory, with the boot and the
+//! where it makes the limits wider: a shorter `ipfrag_time`, a larger
+//! `ipfrag_high_thresh` or `ipfrag_max_dist` (0: none) someone chose stays.
+//! The values before are written down first ([`RECORD`] in the state directory, with the boot and the
 //! network namespace; where that cannot be, nothing is set) and come back
 //! when no network has an encrypted tunnel any more, when the daemon stops,
 //! and after a crash or a kill by the cleanup and the next start; each one
@@ -48,12 +58,19 @@ const TIME: &str = "/proc/sys/net/ipv4/ipfrag_time";
 /// The memory of the reassembly (bytes): beyond it, every new fragment is
 /// dropped.
 const HIGH: &str = "/proc/sys/net/ipv4/ipfrag_high_thresh";
+/// How many fragments of the same sender may come in between those of a
+/// packet (0: any number).
+const DIST: &str = "/proc/sys/net/ipv4/ipfrag_max_dist";
 /// The memory of the box.
 const MEMINFO: &str = "/proc/meminfo";
 /// What wanderlan sets for [`TIME`]: the shortest the kernel takes.
 const KEEP_S: u64 = 1;
 /// The most wanderlan sets for [`HIGH`].
 const HIGH_MAX: u64 = 64 << 20;
+/// What wanderlan sets for [`DIST`]: above what the WireGuard devices of the
+/// three other lanes keep waiting (1024 packets each), far below the 65536
+/// packets after which an ID comes again.
+const DIST_PARTS: u64 = 4096;
 /// The values before and wanderlan's own, in the state directory (see
 /// [`crate::tuning::state_file`]).
 const RECORD: &str = "ipfrag-before";
@@ -67,19 +84,22 @@ pub fn off() -> bool {
     *OFF.get_or_init(|| std::env::var(ENV).is_ok_and(|v| v.trim() == "0"))
 }
 
-/// The two limits.
+/// The limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Limits {
     /// [`TIME`], seconds.
     time: u64,
     /// [`HIGH`], bytes.
     high: u64,
+    /// [`DIST`], fragments (`None`: not read, or a record of 1.3.30).
+    #[serde(default)]
+    dist: Option<u64>,
 }
 
 /// The limits of the box: the sysctls, or a test's.
 trait Knob {
     fn read(&self) -> std::io::Result<Limits>;
-    /// Writes one of them ([`TIME`] or [`HIGH`]).
+    /// Writes one of them ([`TIME`], [`HIGH`] or [`DIST`]).
     fn write(&self, which: &str, value: u64) -> std::io::Result<()>;
     /// The memory of the box (bytes), where it can be read.
     fn memory(&self) -> Option<u64>;
@@ -100,6 +120,7 @@ impl Knob for Sysctl {
         Ok(Limits {
             time: read_number(TIME)?,
             high: read_number(HIGH)?,
+            dist: read_number(DIST).ok(),
         })
     }
 
@@ -125,6 +146,7 @@ fn target(now: Limits, memory: Option<u64>) -> Limits {
     Limits {
         time: now.time.min(KEEP_S),
         high: now.high.max(high),
+        dist: now.dist.map(|d| if d == 0 { 0 } else { d.max(DIST_PARTS) }),
     }
 }
 
@@ -220,7 +242,7 @@ impl State {
             self.outcome = Outcome::Already;
             return None;
         }
-        let new = Record {
+        let mut new = Record {
             boot_id: crate::tuning::boot_id(),
             netns: netns(),
             before: now,
@@ -248,9 +270,35 @@ impl State {
             self.outcome = Outcome::Cannot(why(&e));
             return Some(cannot(&why(&e)));
         }
-        self.outcome = Outcome::Set(new);
+        let mut dist = String::new();
+        if let (Some(from), Some(to)) = (now.dist, want.dist)
+            && from != to
+        {
+            match knob.write(DIST, to) {
+                Ok(()) => {
+                    dist = format!(
+                        ", with up to {to} others of the same sender in between instead of {from}"
+                    );
+                }
+                Err(e) => {
+                    new.set.dist = now.dist;
+                    dist = format!(
+                        ", with up to {from} others of the same sender in between, where a burst over several lanes may have more (ipfrag_max_dist cannot be set: {})",
+                        why(&e)
+                    );
+                }
+            }
+        }
+        // Nothing set after all: the two others are as wide already.
+        if new.set == new.before {
+            let _ = save(record, None);
+            self.outcome = Outcome::Already;
+        } else {
+            let _ = save(record, Some(&new));
+            self.outcome = Outcome::Set(new);
+        }
         Some(format!(
-            "IPv4 reassembly of this box: the parts of a packet wait {} s instead of {} s, up to {} MiB instead of {} MiB, for the tunnel packets the encrypted peers split between the boxes (back when no tunnel is encrypted or wanderland stops)",
+            "IPv4 reassembly of this box: the parts of a packet wait {} s instead of {} s, up to {} MiB instead of {} MiB{dist}, for the tunnel packets the encrypted peers split between the boxes (back when no tunnel is encrypted or wanderland stops)",
             want.time,
             now.time,
             want.high >> 20,
@@ -304,16 +352,24 @@ fn put_back(knob: &impl Knob, r: &Record, earlier: bool) -> (String, bool) {
     };
     let mut back = Vec::new();
     let mut failed = None;
-    for (which, set, before, current) in [
+    let mut values = vec![
         (TIME, r.set.time, r.before.time, now.time),
         (HIGH, r.set.high, r.before.high, now.high),
-    ] {
+    ];
+    if let (Some(set), Some(before), Some(current)) = (r.set.dist, r.before.dist, now.dist) {
+        values.push((DIST, set, before, current));
+    }
+    for (which, set, before, current) in values {
         // Changed since: someone's, it stays.
         if set == before || current != set {
             continue;
         }
         match knob.write(which, before) {
-            Ok(()) => back.push(which.rsplit('/').next().unwrap_or(which)),
+            Ok(()) => back.push(match which {
+                TIME => format!("ipfrag_time back to {before} s"),
+                HIGH => format!("ipfrag_high_thresh back to {} MiB", before >> 20),
+                _ => format!("ipfrag_max_dist back to {before}"),
+            }),
             Err(e) => failed = Some(why(&e)),
         }
     }
@@ -324,12 +380,7 @@ fn put_back(knob: &impl Knob, r: &Record, earlier: bool) -> (String, bool) {
         (None, true) => format!(
             "IPv4 reassembly of this box: its limits were changed since wanderlan set them; they stay{from}"
         ),
-        (None, false) => format!(
-            "IPv4 reassembly of this box: {} back to {} s and {} MiB{from}",
-            back.join(" and "),
-            r.before.time,
-            r.before.high >> 20
-        ),
+        (None, false) => format!("IPv4 reassembly of this box: {}{from}", back.join(", ")),
     };
     (said, failed.is_none())
 }
@@ -442,15 +493,18 @@ mod tests {
         now: RefCell<Limits>,
         memory: Option<u64>,
         errno: Option<i32>,
+        /// [`DIST`] alone cannot be written.
+        dist_errno: Option<i32>,
         record: Option<PathBuf>,
     }
 
     impl Fake {
         fn new(time: u64, high: u64) -> Self {
             Self {
-                now: RefCell::new(Limits { time, high }),
+                now: RefCell::new(limits(time, high, 64)),
                 memory: Some(4 << 30),
                 errno: None,
+                dist_errno: None,
                 record: None,
             }
         }
@@ -469,6 +523,9 @@ mod tests {
             if let Some(errno) = self.errno {
                 return Err(std::io::Error::from_raw_os_error(errno));
             }
+            if let Some(errno) = self.dist_errno.filter(|_| which == DIST) {
+                return Err(std::io::Error::from_raw_os_error(errno));
+            }
             if let Some(record) = &self.record {
                 assert!(record.exists(), "the values before are written down first");
             }
@@ -476,6 +533,7 @@ mod tests {
             match which {
                 TIME => now.time = value,
                 HIGH => now.high = value,
+                DIST => now.dist = Some(value),
                 _ => panic!("{which}"),
             }
             Ok(())
@@ -497,30 +555,29 @@ mod tests {
 
     const MIB4: u64 = 4 << 20;
 
+    const fn limits(time: u64, high: u64, dist: u64) -> Limits {
+        Limits {
+            time,
+            high,
+            dist: Some(dist),
+        }
+    }
+
     /// The kernel's defaults widen to a second and 1/32 of the memory (at
     /// most 64 MiB); a value someone chose that is wider stays.
     #[test]
     fn the_limits_only_widen() {
-        let own = Limits {
-            time: 30,
-            high: MIB4,
-        };
-        assert_eq!(
-            target(own, Some(4 << 30)),
-            Limits {
-                time: 1,
-                high: HIGH_MAX
-            }
-        );
+        let own = limits(30, MIB4, 64);
+        assert_eq!(target(own, Some(4 << 30)), limits(1, HIGH_MAX, DIST_PARTS));
         // A box of 512 MiB: 16 MiB.
         assert_eq!(target(own, Some(512 << 20)).high, 16 << 20);
         // A small box keeps the kernel's own memory, never less.
         assert_eq!(target(own, Some(64 << 20)).high, MIB4);
-        let chosen = Limits {
-            time: 1,
-            high: 256 << 20,
-        };
-        assert_eq!(target(chosen, Some(4 << 30)), chosen);
+        // (0: no limit of the distance.)
+        for dist in [0, 10_000] {
+            let chosen = limits(1, 256 << 20, dist);
+            assert_eq!(target(chosen, Some(4 << 30)), chosen);
+        }
     }
 
     /// Set when the first network wants them, written down first, and put
@@ -533,28 +590,23 @@ mod tests {
         let mut state = State::default();
         let said = state.want("a", true, &knob, &record).unwrap();
         assert!(said.contains("1 s instead of 30 s"), "{said}");
-        assert!(state.in_place());
-        assert_eq!(
-            knob.now(),
-            Limits {
-                time: 1,
-                high: HIGH_MAX
-            }
+        assert!(
+            said.contains("4096 others of the same sender in between instead of 64"),
+            "{said}"
         );
+        assert!(state.in_place());
+        assert_eq!(knob.now(), limits(1, HIGH_MAX, DIST_PARTS));
         assert!(record.exists());
         // A second network changes nothing; the first leaving neither.
         assert_eq!(state.want("b", true, &knob, &record), None);
         assert_eq!(state.want("a", false, &knob, &record), None);
         assert!(state.in_place());
         let said = state.want("b", false, &knob, &record).unwrap();
-        assert!(said.contains("back to 30 s and 4 MiB"), "{said}");
-        assert_eq!(
-            knob.now(),
-            Limits {
-                time: 30,
-                high: MIB4
-            }
+        assert!(
+            said.ends_with("ipfrag_time back to 30 s, ipfrag_high_thresh back to 4 MiB, ipfrag_max_dist back to 64"),
+            "{said}"
         );
+        assert_eq!(knob.now(), limits(30, MIB4, 64));
         assert!(!record.exists());
         assert!(!state.in_place());
     }
@@ -569,13 +621,7 @@ mod tests {
         state.want("a", true, &knob, &record);
         knob.now.borrow_mut().time = 5;
         state.want("a", false, &knob, &record);
-        assert_eq!(
-            knob.now(),
-            Limits {
-                time: 5,
-                high: MIB4
-            }
-        );
+        assert_eq!(knob.now(), limits(5, MIB4, 64));
     }
 
     /// Limits that are wide already: in place, nothing written down.
@@ -583,6 +629,7 @@ mod tests {
     fn wide_already() {
         let record = record_path("already");
         let knob = Fake::new(1, 128 << 20);
+        knob.now.borrow_mut().dist = Some(0);
         let mut state = State::default();
         assert_eq!(state.want("a", true, &knob, &record), None);
         assert!(state.in_place());
@@ -601,13 +648,57 @@ mod tests {
         let said = state.want("a", true, &knob, &record).unwrap();
         assert!(said.contains("read-only"), "{said}");
         assert!(!state.in_place());
+        assert_eq!(knob.now(), limits(30, MIB4, 64));
+    }
+
+    /// The distance is a help: where it alone cannot be set, the box
+    /// reassembles all the same, and only what was set goes back; where the
+    /// two others are wide already (a container whose /proc/sys is
+    /// read-only), nothing is written down.
+    #[test]
+    fn without_the_distance() {
+        let record = record_path("distance");
+        let mut knob = Fake::new(30, MIB4);
+        knob.dist_errno = Some(libc::EROFS);
+        let mut state = State::default();
+        let said = state.want("a", true, &knob, &record).unwrap();
+        assert!(said.contains("ipfrag_max_dist cannot be set"), "{said}");
+        assert!(state.in_place() && record.exists());
+        assert_eq!(knob.now(), limits(1, HIGH_MAX, 64));
+        let said = state.want("a", false, &knob, &record).unwrap();
+        assert!(!said.contains("ipfrag_max_dist"), "{said}");
+        assert_eq!(knob.now(), limits(30, MIB4, 64));
+        let mut knob = Fake::new(1, HIGH_MAX);
+        knob.errno = Some(libc::EROFS);
+        assert!(state.want("a", true, &knob, &record).is_some());
+        assert!(state.in_place() && !record.exists());
+        assert_eq!(state.want("a", false, &knob, &record), None);
+    }
+
+    /// A record of 1.3.30, which knew no distance, is read and put back.
+    #[test]
+    fn a_record_without_the_distance() {
+        let r: Limits = serde_json::from_str(r#"{"time":30,"high":4194304}"#).unwrap();
         assert_eq!(
-            knob.now(),
+            r,
             Limits {
-                time: 30,
-                high: MIB4
+                dist: None,
+                ..limits(30, MIB4, 64)
             }
         );
+        let knob = Fake::new(1, HIGH_MAX);
+        let record = Record {
+            boot_id: String::new(),
+            netns: None,
+            before: r,
+            set: Limits {
+                time: 1,
+                high: HIGH_MAX,
+                dist: None,
+            },
+        };
+        assert!(put_back(&knob, &record, true).1);
+        assert_eq!(knob.now(), limits(30, MIB4, 64));
     }
 
     /// What an earlier run left goes back at the next start where the
@@ -616,43 +707,27 @@ mod tests {
     fn an_earlier_run_is_put_back() {
         let record = record_path("earlier");
         let knob = Fake::new(1, HIGH_MAX);
+        knob.now.borrow_mut().dist = Some(DIST_PARTS);
         let r = Record {
             boot_id: crate::tuning::boot_id(),
             netns: netns(),
-            before: Limits {
-                time: 30,
-                high: MIB4,
-            },
-            set: Limits {
-                time: 1,
-                high: HIGH_MAX,
-            },
+            before: limits(30, MIB4, 64),
+            set: limits(1, HIGH_MAX, DIST_PARTS),
         };
         save(&record, Some(&r)).unwrap();
         let (said, kept) = restore_from(&knob, &record);
         assert!(said.unwrap().contains("earlier run"));
         assert_eq!(kept, None);
-        assert_eq!(
-            knob.now(),
-            Limits {
-                time: 30,
-                high: MIB4
-            }
-        );
+        assert_eq!(knob.now(), limits(30, MIB4, 64));
         assert!(!record.exists());
         let other = Record {
             boot_id: "another boot".into(),
             ..r
         };
         let knob = Fake::new(1, HIGH_MAX);
+        knob.now.borrow_mut().dist = Some(DIST_PARTS);
         save(&record, Some(&other)).unwrap();
         assert_eq!(restore_from(&knob, &record), (None, None));
-        assert_eq!(
-            knob.now(),
-            Limits {
-                time: 1,
-                high: HIGH_MAX
-            }
-        );
+        assert_eq!(knob.now(), limits(1, HIGH_MAX, DIST_PARTS));
     }
 }

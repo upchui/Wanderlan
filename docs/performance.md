@@ -556,9 +556,9 @@ top of all alike):
 | a ping of 56 bytes, compressed (1.3.28) | VXLAN inside 40, IP 20, ICMP 8, padding 4 | 56 | 188 (204 without) | 29.8 % |
 | the same short, by the table (1.3.29) | VXLAN inside 22, IP 20, ICMP 8, padding 6 | 56 | 172 | 32.6 % |
 | UDP in a full frame (1514), split by the box | two packets as above, each with its own IP header | 1472 | 1500 + 268 | 83.3 % |
+| the same [split between the boxes](#split-between-the-boxes) (1.3.30) | the VXLAN packet of 1554 in two parts, an IP header of its own on the second, each a WireGuard packet | 1472 | 1500 + 204 | 86.4 % |
 | the same fragmented outside, where fragments pass | one packet of 1614 in two fragments | 1472 | 1500 + 134 | 90.1 % |
-| the same split between the boxes (1.3.30) | its VXLAN packet of 1554 in two, each in a packet of WireGuard | 1472 | 1500 + 204 | 86.4 % |
-| the same with [the rest in the next packet](how-it-works.md#the-rest-in-the-next-packet) (1.3.31), under load | 16 frames in 17 packets of WireGuard; VXLAN inside 22 per frame, 24 per packet (IP 20, bundle 4) | 1472 | 1592 on average | 92.5 % |
+| the same with [the rest in the next packet](how-it-works.md#the-rest-in-the-next-packet) (1.3.32), under load | 16 frames in 17 packets of WireGuard; VXLAN inside 22 per frame, 24 per packet (IP 20, bundle 4) | 1472 | 1592 on average | 92.5 % |
 | an ACK of a leg (no SACK) | inside IP 20, TCP 20, MPTCP 12, padding 12 | 0 | 124 | |
 | an ACK of TCP in the VXLAN tunnel | 54 inside, IP 20, TCP 20, timestamps 12, padding 6 | 0 | 172 | |
 
@@ -577,7 +577,7 @@ took 1328 in 1488). A full frame is
 the costly case for UDP that the devices send at 1500 (TCP is clamped to
 fit): beyond the second packet's 268 bytes, each frame is two packets for
 WireGuard to encrypt and the line to carry, and is lost where either is
-lost (between two boxes of 1.3.31 a stream of them is 17 packets for 16
+lost (between two boxes of 1.3.32 a stream of them is 17 packets for 16
 frames). What the boxes send themselves is next to nothing beside that: the
 control probes (a request of about 210 bytes and its reply of 122, every
 5 s per peer, up to five a second while the lane relay's cap measures),
@@ -625,6 +625,29 @@ sender woken every 15.6 ms):
 Ethernet header), and 71 split. The bundled ones that were lost had a packet
 lost on the line, every one of them; the split ones on the lines that reorder
 all arrived and were given up by the kernel (more than 64 fragments later).
+**A known limit:** where the rate of a line falls far below what is sent for
+a moment (the last two rows), bundling loses somewhat more than the split
+does. The queue that runs full drops whole packets, and one of a bundle
+holds parts of two frames. Nothing in the boxes makes up for it; a shaper
+([`shape`](configuration.md)) below the rate the line keeps avoids the drops.
+
+<a id="split-between-the-boxes"></a>**Full frames split between the
+boxes** ([how](how-it-works.md#mtu-and-mss)) are what an encrypted tunnel
+sends where its path loses fragments and, since 1.3.31, all the time where
+it has several lanes: its lanes depend on no fragments of the path
+([why](how-it-works.md#lanes-and-fragments)). (Between two boxes of 1.3.32
+they go with the rest in the next packet instead, above.) Against one
+WireGuard packet in two fragments, on a path that carries those, a full
+frame costs 70 bytes more on the line (1704 for 1634, 4.3 %: the second part
+has headers of WireGuard and IP of its own), and both boxes encrypt, decrypt
+and pass on two packets for one. Between two VMs of 4 vCPUs, one lane, 400 Mbit/s of
+datagrams of 1472 bytes, both ways of it took the same CPU within the
+spread of ten rounds (11 µs per frame at the sender, 22 at the receiver: the
+kernel cuts and puts together once per frame with either). Beyond what the
+VMs carried (2 Gbit/s offered) the sender took about a quarter more, and
+1.55 Gbit/s arrived where 1.75 did in fragments (other work on the same
+computer, so these two are rough). Where a part is lost the frame is lost,
+with either.
 
 **The speed test** measures both: TCP between the boxes over the
 transport network (the line; its bytes go on a connection of their own

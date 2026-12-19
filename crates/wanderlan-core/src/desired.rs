@@ -2021,6 +2021,13 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
 /// every one whose path is too small for a full frame (`"inside"`). A path
 /// not measured yet counts as large as the interface towards the peer.
 ///
+/// A tunnel with lanes splits them whatever `fragments` says and the test
+/// of the fragments found: the lane server tells the lane of a packet by a
+/// mark in its first bytes, which only a packet (and a first fragment) has
+/// ([`crate::sys::lanes`]), and one of 1.3.30 or older loses what comes in
+/// fragments on lanes 1 to 3. So no lane depends on them, and nothing
+/// changes when the path begins or stops losing them.
+///
 /// A tunnel over IPv6 splits inside also with `auto`: no router on the way
 /// fragments an IPv6 packet, only this box would, and only after a Packet
 /// Too Big of the path came back (a firewall that drops those, or the
@@ -2093,20 +2100,25 @@ fn bundle_tunnels(
 }
 
 /// The tunnels that split frames larger than their path, with the limit.
-/// With `auto` those whose path loses fragments, and, whatever the test of
-/// the fragments says, those that bundle ([`bundle_room`]): that saves bytes
-/// on any path.
+/// Those with lanes always (no lane depends on fragments of the path); of
+/// the others, with `auto`, those whose path loses fragments, and, whatever
+/// the test of the fragments says, those that bundle ([`bundle_room`]): that
+/// saves bytes on any path.
 fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeMap<String, u16> {
     tunnels
         .iter()
-        .filter(|t| match cfg.local.fragments {
-            Fragments::Auto => {
-                t.encap.family.is_v6()
-                    || runtime.fragments_lost.contains(&t.peer)
-                    || bundle_room(t, runtime).is_some()
-            }
-            Fragments::Inside => true,
-            Fragments::Outside => false,
+        .filter(|t| {
+            let lanes = t.encap.wireguard && runtime.lanes_agreed(t.peer) > 1;
+            lanes
+                || match cfg.local.fragments {
+                    Fragments::Auto => {
+                        t.encap.family.is_v6()
+                            || runtime.fragments_lost.contains(&t.peer)
+                            || bundle_room(t, runtime).is_some()
+                    }
+                    Fragments::Inside => true,
+                    Fragments::Outside => false,
+                }
         })
         .filter_map(|t| {
             let pmtu = split_pmtu(runtime, t.peer);
@@ -2550,6 +2562,8 @@ mod tests {
         runtime.reassemblers.clear();
         assert!(derive(&cfg, &runtime).frag.is_empty());
         runtime.reassemblers.insert(nat1);
+        // (One lane: the setting holds. With several, see
+        // [`a_tunnel_with_lanes_depends_on_no_fragments_of_the_path`].)
         cfg.local.fragments = Fragments::Outside;
         let outside = derive(&cfg, &runtime);
         assert!(outside.frag.is_empty() && outside.wireguard[0].bundle.is_empty());
@@ -2557,6 +2571,81 @@ mod tests {
         runtime.unbundlers.clear();
         let kept = derive(&cfg, &runtime);
         assert!(kept.whole.is_empty() && kept.wireguard[0].route_mtu.is_empty());
+    }
+
+    /// A tunnel with lanes never sends a frame too large for the path in
+    /// fragments outside, whatever the test of the fragments found and
+    /// `fragments` says: between the boxes where the peer reassembles, else
+    /// by this box. At both ends; a tunnel with one lane, or whose peer
+    /// takes no lanes, follows the setting as before, and a path that takes
+    /// a full frame needs no split.
+    #[test]
+    fn a_tunnel_with_lanes_depends_on_no_fragments_of_the_path() {
+        use crate::lanes::LaneOffer;
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.heim]\naddress = \"10.8.0.1\"\n\n[site.nat1]\naddress = \"10.8.0.30\"\nserver = \"heim\"\n";
+        for (me, peer) in [("heim", "nat1"), ("nat1", "heim")] {
+            let local = format!("self = \"{me}\"\ntrunk = \"ens19\"\n");
+            let Loaded::Configured(mut cfg) = load(NET, &local).unwrap().loaded else {
+                panic!("configured")
+            };
+            cfg.network
+                .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
+            let peer = SiteId::from(peer);
+            let mut runtime = keyed(&cfg, &Runtime::default());
+            runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+            runtime.wg_keys.insert(peer, [2; 32]);
+            runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+            runtime.pmtu.insert(peer, 1500);
+            runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+            // (The test of the fragments found that they arrive.)
+            for fragments in Fragments::ALL {
+                cfg.local.fragments = fragments;
+                let what = format!("{me}, {fragments:?}");
+                for one in [None, Some(LaneOffer::ONE)] {
+                    match one {
+                        Some(offer) => runtime.lane_offers.insert(peer, offer),
+                        None => runtime.lane_offers.remove(&peer),
+                    };
+                    let d = derive(&cfg, &runtime);
+                    assert_eq!(
+                        d.frag.is_empty(),
+                        fragments != Fragments::Inside,
+                        "{what}: one lane"
+                    );
+                }
+                runtime.lane_offers.insert(peer, LaneOffer::new(Some(4), 4));
+                runtime.reassemblers.clear();
+                let older = derive(&cfg, &runtime);
+                let tunnel = older.tunnels[0].name.clone();
+                assert_eq!(older.wireguard[0].lane_tunnels[0].lanes, 4, "{what}");
+                assert_eq!(older.frag, [(tunnel.clone(), 1386)].into(), "{what}");
+                assert!(older.whole.is_empty(), "{what}");
+                runtime.reassemblers.insert(peer);
+                let d = derive(&cfg, &runtime);
+                assert_eq!(d.frag, older.frag, "{what}");
+                assert_eq!(d.whole, [tunnel].into(), "{what}");
+                assert_eq!(d.wireguard[0].route_mtu.len(), 1, "{what}");
+                // The path begins to lose fragments: nothing changes.
+                runtime.fragments_lost.insert(peer);
+                assert_eq!(derive(&cfg, &runtime), d, "{what}");
+                runtime.fragments_lost.clear();
+                // A peer that puts bundles together: its lanes bundle, with
+                // the same split to fall back to, whatever the setting says.
+                assert!(d.bundled.is_empty(), "{what}");
+                runtime.unbundlers.insert(peer);
+                let b = derive(&cfg, &runtime);
+                assert_eq!((&b.frag, &b.whole), (&d.frag, &d.whole), "{what}");
+                assert_eq!(b.bundled, d.whole, "{what}");
+                assert_eq!(b.wireguard[0].bundle.len(), 1, "{what}");
+                assert_eq!(b.wireguard[0].route_mtu, d.wireguard[0].route_mtu);
+                // A path that takes a full frame.
+                runtime.pmtu.insert(peer, 1614);
+                assert!(derive(&cfg, &runtime).frag.is_empty(), "{what}");
+                assert!(derive(&cfg, &runtime).bundled.is_empty(), "{what}");
+                runtime.unbundlers.clear();
+                runtime.pmtu.insert(peer, 1500);
+            }
+        }
     }
 
     #[test]
