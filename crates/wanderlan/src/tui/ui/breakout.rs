@@ -500,6 +500,7 @@ fn as_status(b: &ReportedBreakout) -> BreakoutStatus {
         routers6: Vec::new(),
         fastpath: None,
         check: b.check.clone(),
+        notes: b.notes.clone(),
     }
 }
 

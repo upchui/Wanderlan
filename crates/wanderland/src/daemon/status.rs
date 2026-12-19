@@ -1165,6 +1165,7 @@ impl Controller {
                         cfg.local.breakout_fastpath,
                     )),
                     check: runs.then(|| crate::fwcheck::status(&b.router)).flatten(),
+                    notes: me.and_then(|s| b.check.left_to(s)).into_iter().collect(),
                 }
             })
             .collect()

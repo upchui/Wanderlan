@@ -3312,6 +3312,10 @@ pub struct BreakoutStatus {
     /// Its breakout check, where it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<BreakoutCheckStatus>,
+    /// What to know of its settings: the site may switch strict mode off by
+    /// itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// The breakout check of one VLAN (see `wanderlan_core::fwcheck`): whether
@@ -3378,6 +3382,54 @@ pub struct BreakoutCheckStatus {
     /// [`BreakoutCheckStatus::RECENT`]).
     #[serde(default)]
     pub recent: Vec<CheckedFlow>,
+}
+
+impl Status {
+    /// The peers that run a version of wanderlan before `least`, each with
+    /// it (`site3 runs 1.3.30 (c463aa1)`): they refuse a network with keys
+    /// of that release. A peer whose version is not known is not among them.
+    pub fn before_release(&self, least: (u32, u32, u32)) -> Vec<String> {
+        self.peers
+            .iter()
+            .filter_map(|p| {
+                let version = p.version.as_deref()?;
+                if crate::at_least(version, least) {
+                    return None;
+                }
+                Some(if version.is_empty() {
+                    format!("{} runs an older version", p.name)
+                } else {
+                    format!("{} runs {version}", p.name)
+                })
+            })
+            .collect()
+    }
+
+    /// Why a network with `new` breakout checks is not to be applied yet,
+    /// where that `running` has none with the keys of release
+    /// [`crate::config::BreakoutCheck::KEYS_SINCE`]: the peers that cannot
+    /// read them.
+    pub fn strict_check_too_new(
+        &self,
+        running: &crate::config::Network,
+        new: &crate::config::Network,
+    ) -> Option<String> {
+        let has = |n: &crate::config::Network| {
+            n.sites
+                .iter()
+                .any(|s| s.breakout.values().any(|b| b.check.has_new_keys()))
+        };
+        if has(running) || !has(new) {
+            return None;
+        }
+        let old = self.before_release(crate::config::BreakoutCheck::KEYS_SINCE);
+        (!old.is_empty()).then(|| {
+            format!(
+                "{}, which cannot read check_mode, check_gateway and check_outage and would refuse the whole network: update it first",
+                old.join(", ")
+            )
+        })
+    }
 }
 
 impl BreakoutCheckStatus {
@@ -3510,6 +3562,11 @@ pub struct ReportedBreakout {
     /// Its breakout check ([`BreakoutStatus::check`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<BreakoutCheckStatus>,
+    /// What this site (the server) has to say of it: the client runs fast
+    /// where the network says strict, or may switch strict mode off by
+    /// itself. (Not from the client: it reports none.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl ReportedBreakout {
@@ -3524,6 +3581,7 @@ impl ReportedBreakout {
             ready: b.ready,
             blocked: b.blocked.clone(),
             check: b.check.clone(),
+            notes: Vec::new(),
         }
     }
 }

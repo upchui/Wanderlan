@@ -195,6 +195,17 @@ impl BreakoutCheck {
         })
     }
 
+    /// The first release that reads `check_mode`, `check_gateway` and
+    /// `check_outage`: an older site refuses a network with them and goes on
+    /// with the one it has.
+    pub const KEYS_SINCE: (u32, u32, u32) = (1, 4, 0);
+
+    /// Whether it says something an older version cannot read
+    /// ([`Self::KEYS_SINCE`]).
+    pub fn has_new_keys(&self) -> bool {
+        self.pace != CheckPace::Fast || self.gateway.is_set() || self.outage_secs.is_some()
+    }
+
     /// For strict mode at a client that may change its own tunnel: that it
     /// can end strict mode by itself. Said wherever the breakout is shown,
     /// at the client and at its server.
@@ -315,6 +326,25 @@ mod tests {
             let check = check.on_box(OwnPace::Network, OwnOutage(own));
             assert_eq!(check.outage(), runs, "{network:?} {own:?}");
         }
+    }
+
+    #[test]
+    fn older_versions_read_a_check_without_the_new_keys() {
+        let plain = BreakoutCheck {
+            mode: CheckMode::Firewall,
+            remember_secs: 300,
+            ..BreakoutCheck::default()
+        };
+        assert!(!plain.has_new_keys() && strict().has_new_keys());
+        let outage = BreakoutCheck {
+            outage_secs: Some(0),
+            ..plain
+        };
+        let gateway = BreakoutCheck {
+            gateway: strict().gateway,
+            ..plain
+        };
+        assert!(outage.has_new_keys() && gateway.has_new_keys());
     }
 
     #[test]

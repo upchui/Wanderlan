@@ -1401,6 +1401,7 @@ pub(super) fn with_breakouts() -> App {
             }],
             fastpath: Some("on".into()),
             check: None,
+            notes: Vec::new(),
         },
         BreakoutStatus {
             vid: 20,
@@ -1425,6 +1426,7 @@ pub(super) fn with_breakouts() -> App {
             routers6: Vec::new(),
             fastpath: Some("on".into()),
             check: None,
+            notes: Vec::new(),
         },
     ];
     // shop, a client of hq, reports its breakout.
@@ -1446,6 +1448,7 @@ pub(super) fn with_breakouts() -> App {
                 "table ip filter chain FORWARD drops forwarded packets (its policy): it must accept those of wlbo30".into(),
             ),
             check: None,
+            notes: Vec::new(),
         }],
     }];
     status.uplinks = vec![
@@ -1697,6 +1700,7 @@ fn a_breakout_check_is_shown_and_kept() {
         remember_secs: 300,
         wait_ms: 2000,
         gateway: CheckGateway::parse("10.20.0.1, 10.20.0.2").unwrap(),
+        ..BreakoutCheck::default()
     };
     let mut texts = fixtures::config_texts();
     let mut network = app.draft.as_ref().unwrap().network.clone();
@@ -1738,6 +1742,7 @@ fn a_breakout_check_is_shown_and_kept() {
                 destination: "203.0.113.5:25".into(),
                 answer: "tcp reset".into(),
             }],
+            ..BreakoutCheckStatus::default()
         });
     }
     key(&mut app, KeyCode::Char(View::Breakout.key()));
