@@ -2822,12 +2822,23 @@ mod tests {
                     }
                     // At a rate, with far more than it: what was taken is
                     // there, all of it, and it is no more than the rate.
-                    maps.set(SLOT, Ctl::new(RATE, u64::MAX)).unwrap();
+                    // (A quarter of what this machine offers, if that is less: an
+                    // emulated one is slow.)
+                    let start = std::time::Instant::now();
+                    for n in 0..60 {
+                        assert!(offer(&lab.to, &packet(1522, 254, n)));
+                    }
+                    let offers = 60 * 1522 * 8 * 1_000_000_000
+                        / u64::try_from(start.elapsed().as_nanos()).unwrap().max(1);
+                    let rate = RATE.min(offers / 4);
+                    maps.set(SLOT, Ctl::new(rate, u64::MAX)).unwrap();
                     all(&lab.bundles);
                     let before = maps.counters(SLOT).unwrap();
                     let start = std::time::Instant::now();
                     let (mut taken, mut n) = (Vec::new(), 0);
-                    while start.elapsed().as_millis() < 120 {
+                    while start.elapsed().as_millis() < 120
+                        || taken.len() <= 60 && start.elapsed().as_secs() < 5
+                    {
                         n += 1;
                         let f = packet(1522, 254, n);
                         if offer(&lab.to, &f) {
@@ -2859,7 +2870,7 @@ mod tests {
                         taken.len() > 60 && (taken.len() as u32) < n / 2,
                         "{n} offered"
                     );
-                    let time = (c.bytes - before.bytes) * 8 * 1_000_000_000 / RATE;
+                    let time = (c.bytes - before.bytes) * 8 * 1_000_000_000 / rate;
                     let most = took + limit::WAIT_REST_NS + 5_000_000;
                     assert!(time <= most, "{time} ns of packets in {took}");
                     let got = lab.join(&out);
