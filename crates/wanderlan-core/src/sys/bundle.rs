@@ -1040,8 +1040,7 @@ fn claim(a: &mut Asm, d: i32, rests: bool, to: (i16, i16, i16), none: Label) {
 fn keep(a: &mut Asm, off: i32, rests: bool, count: bool, bad: Label) {
     let free = a.label();
     let take = a.label();
-    // (S_LOST: 0, or how long the older one waited so far and 1 more.)
-    a.sti(Size::DW, R10, S_LOST, 0);
+    // S_OWN and S_LOST: the older one so far, how long it waited and 1 more.
     for way in 0..WAYS {
         let younger = a.label();
         slot(a, 0, rests, way, bad);
@@ -1051,8 +1050,12 @@ fn keep(a: &mut Asm, off: i32, rests: bool, count: bool, bad: Label) {
         a.ldx(Size::W, R2, R0, rx::TIME);
         a.alu32(SUB, R1, R2);
         a.alui(ADD, R1, 1);
-        a.ldx(Size::DW, R2, R10, S_LOST);
-        a.jmp(JLE, R1, R2, younger);
+        // (The first without a look at S_LOST: before 6.18 the verifier does
+        // not know that it is 0 there, and S_OWN would not be written yet.)
+        if way > 0 {
+            a.ldx(Size::DW, R2, R10, S_LOST);
+            a.jmp(JLE, R1, R2, younger);
+        }
         a.stx(Size::DW, R10, S_LOST, R1);
         a.stx(Size::DW, R10, S_OWN, R0);
         a.jmpi(JGT, R1, WAIT_MS + 1, take);

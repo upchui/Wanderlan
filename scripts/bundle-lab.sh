@@ -13,7 +13,8 @@
 #     run time of the BPF programs per datagram (kernel.bpf_stats_enabled,
 #     set back afterwards) with the CPU of the box (/proc/stat);
 #   - the goodput at a line of --rate Mbit/s (tbf in the router), over it;
-#   - with loss and reordering (netem in the router): the datagrams lost;
+#   - with loss and reordering (netem in the router; the last: one packet in
+#     ten 4 to 12 ms late): the datagrams lost;
 #   - both directions at once;
 #   - full frames offered from below the line's rate to far above it, the
 #     line with a queue counted in bytes and one counted in packets (only
@@ -151,7 +152,7 @@ ready() {
 # splits <site> <bundled>: its tunnel splits between the boxes, bundled or
 # not, and the table of the compression has entries to give
 splits() {
-  [ "$(status "$1" | jq -r '.peers[0] | "\(.split_between) \(.bundled) \(.wireguard.compress.sends)"')" = "true $2 true" ]
+  [ "$(status "$1" | jq -r '.peers[0] | "\(.split_between) \(.bundled // false) \(.wireguard.compress.sends)"')" = "true $2 true" ]
 }
 
 log "Starting the topology $PROJECT ($IMAGE)"
@@ -379,6 +380,7 @@ for mode in $MODES; do
 loss 1%
 loss 5%
 delay 2ms reorder 5% 25%
+delay 8ms 4ms reorder 90%
 EOF
     line
   fi

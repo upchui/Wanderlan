@@ -868,10 +868,13 @@ path of 1492 (PPPoE), 13 frames in 14 packets, 92.4 %, and 1408 on one of
 1500 over IPv6, 11 in 12, 91.1 %.
 
 **Nothing waits where little goes through.** A rest waits only where the next
-frame is about to come: after 8 large UDP frames in a row to that peer on
-that lane, each at most 0.75 ms after the one before (16 Mbit/s of full
-frames). Any other rest leaves at once in a packet of its own, as the kernel
-sends it. One that waits leaves with the next large frame, or by a timer
+frame is about to come: where 8 large UDP frames more came to that peer on
+that lane than one every 0.75 ms (16 Mbit/s of full frames). Each that comes
+sooner after the one before counts one up, to 32 at most; a longer pause
+takes one away for every 0.75 ms. So a flow has to start with 8 of them, and
+a sender whose timer wakes it only every 15.6 ms (Windows), for all that its
+rate owes, is bundled from the first frame of each turn. Any other rest
+leaves at once in a packet of its own, as the kernel sends it. One that waits leaves with the next large frame, or by a timer
 after 4 times the mean gap of the frames, at least 0.25 and at most 1 ms
 after it was cut. Small packets never wait and are sent as they were; one of
 the very flow whose rest waits is cut itself, takes the rest along and
@@ -892,9 +895,13 @@ stops, and `wanderland --cleanup` removes it after every end of the service.
 sequence number per lane and peer, 4 bytes say what the frame was, the epoch
 of the sender and the length of the rest; then the first piece of one
 frame, then the rest of the one whose first piece came in the packet with
-the number before. The peer keeps the first pieces in a ring of 64 slots per
-lane and peer (and 16 for rests that overtook theirs, 124 KB in all) for at
-most 0.2 s. What it puts together is the packet as it was cut, compressed as
+the number before. The peer keeps the first pieces, and the rests that
+overtook theirs, for at most 0.2 s in a ring per lane and peer (64 and 32
+pairs of slots, 301 KB in all). Nearly every piece finds its other in the next
+packet; one whose other is late keeps its slot, and the packets after it take
+the other of the pair. So a packet may come late by that time, however many
+overtook it. (The kernel gives a fragment up once 64 others of the same
+sender came after it, some 6 ms at 60 Mbit/s.) What it puts together is the packet as it was cut, compressed as
 it was, so the rules of the table hold for it as for any other: one frame
 never gets to the device or VLAN of another. A box that starts again has
 another epoch, and pieces of two runs never meet.
