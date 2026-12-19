@@ -1,0 +1,14 @@
+Acquire-By-Hash: yes
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Sat, 19 Dec 2026 00:36:16 +0000
+Description: wanderlan APT repository
+Label: wanderlan
+Origin: wanderlan
+Suite: stable
+SHA256:
+ cfe8c92348acb0dd3d645e913efa0640e69fb44a51eaabcca70da00ad11f6fa4            26160 main/binary-amd64/Packages
+ 469d837117d79f4e238dd9a7a73364bbedb52c2b5c39a49f0a44d22f46706c7b             4497 main/binary-amd64/Packages.gz
+ 767745c1fb2f6b376fd7b9d4b36fa16483a6c70f985d5db78b6061f253068a31            26160 main/binary-arm64/Packages
+ 0cb990150f5058297777fb62190e4aab4d5d8dcb1506ae4e2a0acc294f46848c             4492 main/binary-arm64/Packages.gz

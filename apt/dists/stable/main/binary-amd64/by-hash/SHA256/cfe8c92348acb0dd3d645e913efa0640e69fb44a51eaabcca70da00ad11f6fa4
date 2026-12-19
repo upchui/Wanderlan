@@ -1,0 +1,520 @@
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.11
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29518
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.11_amd64.deb
+Size: 8814432
+MD5sum: aa542f6f4db1f931645ad51ab36dc5b3
+SHA1: 3016d6d83424e4a3697fa92aa16643f4b7d2baad
+SHA256: 89360989ec24f17a7909c215fa445532eb4544052a212907647c9cb5825d5aff
+SHA512: c9b9836523b4707d079a94e61d4ec8154dec1635c1d021d74cda2f329d3cc72e7ea33922fb3e37567dab69a348e6e87e380b94b2c4e5454d43af09280c0ba45e
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.12
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29577
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.12_amd64.deb
+Size: 8825528
+MD5sum: a4fadac421b9afe48b852cdc9feca4e9
+SHA1: 02cf8fafe888a257c0fd74716107617bfbe4550c
+SHA256: cef1841a079151b39cb386308296a5e72403d389a9597d3a722b56a8c518d1fb
+SHA512: eed84dbb6c78e2115a48c66da036b3124d514ec4bea58db44145860dec22d6dd2c2b662435ac468ca2ebb21dbb0229eb42437119ded3b6d3e0eb8e81e8b8d434
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.13
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29584
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.13_amd64.deb
+Size: 8827244
+MD5sum: c4d36f048a1e0800df125d4be154aedf
+SHA1: 70d33ccc7a5e7fec399e693230786b414df44487
+SHA256: 2bdef55cdce552337acc7e61900a97e5619e9e54f7e08384e8337ca4d81b4375
+SHA512: 3253530ac64c30c023ead22d26cd6714c59522287d1c596643b4517318ae7040aff8053af1cbbd98ef608703294cd6a647ab54d01e6626e4494f0da97b3ae063
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.14
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29590
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.14_amd64.deb
+Size: 8831112
+MD5sum: f2bf26a9a7c037453f173c8bc152c13c
+SHA1: 4459000053a100c8ae656b570e3c74d03a0f278f
+SHA256: 71be419ad8b195c4530436b94698512bec81cee99ed50b624b697aa1a5e24d6c
+SHA512: 6b6fd4eaf145ff31714d5f8239e74bacece9098ace0352fafe0146bb43e06d86bdccc43642dc762a41d2cfc74b98b4bd54b91b64a6a90d093a16dd56800e4b11
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.15
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29601
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.15_amd64.deb
+Size: 8828316
+MD5sum: 0002fb3b577d07d5bea2c35ba3dabcd6
+SHA1: 3a04cb0e9fb3c375be6355d0dc389e020ac02b69
+SHA256: 9cb6732fb8b1055a7436b979cfe3620159376ce176d9c7ace29e8f45a5becf96
+SHA512: 84a14759821b875760973ce49bf0a4fd7cf75f752d10cbc1c1039dd57476409ac9a40d442953974f7cfb389d4738b192a9d781193cd52a9207ea4048e4d1eaa4
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.16
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29617
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.16_amd64.deb
+Size: 8832680
+MD5sum: 5ee6eecb24f749acb28808f1b0766e9d
+SHA1: 1e0f61860b5314939ad38cee518dd2470e9ae479
+SHA256: 4c601c86c9a9177a1609eee01abe849ae9fc91874b29b7ea4929a25dba9a1032
+SHA512: 32397beb1ff56e11322435ed968a07dcea65ec7c58f52232ff666d319c68e1058a1b877f41f7686a9e69c69d19144bde418d4a5181354b85672b24aae5574123
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.17
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29646
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.17_amd64.deb
+Size: 8837296
+MD5sum: 6d166349141280e90911a6fea06f63c9
+SHA1: ab6bd651a00bf7f5a007ee9c774b1913144a2293
+SHA256: aae5c0f492336664a830a62679db9b87a57a2aaf424e561f3643ad820d4cc3d5
+SHA512: 1d0bedaf44c5a9da615dc06a287cea595e9d8051cfee9bf4019c5e9d8ed062f75c7209178650c12ff0dd12b2e8b06e5268d746f8d34e1de1c6030270274e3e99
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.18
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29666
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.18_amd64.deb
+Size: 8848208
+MD5sum: 30020a88bd55426dfaedef4743003b43
+SHA1: 15a624e9782f569027aad7f1084b0db4998138af
+SHA256: 6ab69e6392ef108fefbd47f2d3fae70515cf70274c6058794d6846af4d6045e3
+SHA512: 2281cdb8057a2e6e8ef8bb88146e6a99cce07690a4b6ad76cfaae5d428ed07d8591c7332272ed6cf85ebd6c3ebf7c65cccaffc85b39c3e7c24bfc97dcddf38bb
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.19
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29677
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.19_amd64.deb
+Size: 8853652
+MD5sum: 13fb8930a103c5695d5b28092a0b7704
+SHA1: f677294e4aed508cb2d9c6e25dbeaa110f515b30
+SHA256: 77120b361575780f0abd6b29f714d2e386f636566f8f5a1409e704c95d2b7c93
+SHA512: 9053e5f27a91d89ab536839a315cbccaf286a69a8655b8ca7161f7f3dd3122355d65987e7606c0f2ea4ad1f30351cfbce5900b1e0c865da794ed117251ea4b86
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.20
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29697
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.20_amd64.deb
+Size: 8861784
+MD5sum: 477a0de6873cd4af6d13645313e0d74a
+SHA1: 274e19310c8fd6d00ba8c2c415103366c05d9ce5
+SHA256: eabded1ad11dce5e8868e87917e06c31d1c6ef0c1b818059021db4dd2f30b990
+SHA512: de41a7e2ef59e048973506054b446251bc8d5e8cff6785ff9d3933414139d011c30bd9379e97f23be47c00e2092e1eede55a45ae816026515a87f23cb6cc023b
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.21
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29748
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.21_amd64.deb
+Size: 8875840
+MD5sum: 78bc2cdf079ffc9d89c0b7f77a5a934c
+SHA1: 93cac4ea60bc2bb9db0a4078818f909fe1b3fa23
+SHA256: 0222dba4275326fad8c8db7c50bd13811eb12d68e82bb76cdc15e3e95822275e
+SHA512: bfa031d178303d86cdacf28f04e4ac964a6b2e10c2c97474503cbc36e71fc8c004c3ecdb3ef8cff318f8de9f1059b2ee3b5e9856f6a514854130c3bd9a76b2ca
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.22
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29764
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.22_amd64.deb
+Size: 8882808
+MD5sum: 4bf6b21140604df5dac1c64c6737070e
+SHA1: 1a98b867d41025ba7f8078dd63e5529af41d2e99
+SHA256: e8a7750c37228f5f38cf013c93837e64c2dc7e5fb8fe1f79e015a1212ac62ea5
+SHA512: 18c14bc7345f2be7759caa72c7a99ff1d84b6d7a37c9228ab8552b5436f071c407250aeda005520aeb87aedcb01480f1806bd6356498e29c60f45353d33140af
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.23
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29782
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.23_amd64.deb
+Size: 8891944
+MD5sum: b3b0cf6599728e87185524fda4980f6e
+SHA1: 5671775bfedf6f360545191bab48aa4fdf4bdc9b
+SHA256: 8a2f0236c985e7e49a252b6b948303b236c0043defb677c013637772b490ab4a
+SHA512: 79d2323abbbd26fd93889e529f743ff442b7b48974ae43e13a2a160dd68fcf47e50ebdc22692f73b494a975714463517b864a8d9b8884f1863dd7f5aebfb31b3
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.24
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29784
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.24_amd64.deb
+Size: 8890948
+MD5sum: 42c391fd74066e4bbd15e6ad7671c9b6
+SHA1: 06b8b97d84be7ddcf90562cfdbdc18b9e6dd0003
+SHA256: cd2cdb0207693e53853a559f3986342edcf6f8252636a51b44a5f990ff2a681e
+SHA512: 203364b2f04ef7c3645478dcafe1f3c8cf3a804a34faf9a14476775667d8381151408117c4bb0f39864250b55b9f05cc335ef0bbbda11303d2cc0b0ae3a2434c
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.25
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29793
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.25_amd64.deb
+Size: 8895040
+MD5sum: 544579c487b2957ac0deea54b5a88cd3
+SHA1: b1d17a30a3316535b5a0d9da817ce87f138dd515
+SHA256: 4a07ba61ab23887003423fcc440bd621affa0cc96e1d22644acad7c1d592c9ba
+SHA512: b04fbdd1efcfa4213520bc7242817fab7e71a80fecd738d3a3cd5a268846dc9052fd02bc38ec442b44c4f57003bb06649c382294c4aa5a47f9b437bfaf412d6d
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.26
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29799
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.26_amd64.deb
+Size: 8898244
+MD5sum: c56d6220fc288bd1d1825b89ccafe93a
+SHA1: aa4900c1c4bf4fbd1d916127719b8c18736bb476
+SHA256: 0479db2a97b5bf658319ccbfb872a7edb4d1e6817ff1f8c6d385695bfe2020cb
+SHA512: cfe840ebd4e67afe4d6197369537506dd0680e7f8a26ce42346ba82f6eee0b1ed2ef787aa0bd7ce247964deb857076450de650fd10f93fecb72fff6aec3ef361
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.27
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 29809
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.27_amd64.deb
+Size: 8901624
+MD5sum: 4a449d77719072b5b28c7762e3630123
+SHA1: 316d6b4a5e27d12593a508aafa188bc7afac9bfa
+SHA256: 8bc599d3c6111e70a3cd9a0950a2a9e68374bf9fde08e97c8dba62cd00c30b4e
+SHA512: d2ee557003877b4a71dda08677f325b5c917b25490dafd480b1e58bf5c18af60b8fd20839e6aa07f08f8e979f199899848adc2a3d134ec8f8941dc49eb1a5fa6
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.28
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 30026
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.28_amd64.deb
+Size: 8972796
+MD5sum: 221865b839d56773225a733e7c2cab03
+SHA1: a284a7d709d8c8e99397b5d566aba92dcd69fc49
+SHA256: 5acf8c515c88b324b72c0d61375514c9b152d72363949638a4ad9e3214637e4c
+SHA512: 4e106b88d366877f95e1a6048b5b5d0478bc1269d9056730dcfa53fa750f0901abe34350043a3c8d2d8d3f81fac1a0ca111b373928d6c13bec7904e5a31240e8
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.29
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 30398
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.29_amd64.deb
+Size: 9121836
+MD5sum: 2b478a6cd3372652bbbf11638142461c
+SHA1: 0616ef862f8872278b0fbe4e4c7f9ea527f486cc
+SHA256: 9e3d2ec2464221c1d49d825c6bebe2a6414aaf34e2cccda80752569fc91fd6d7
+SHA512: 75efbf1d13d5f7de9950281ea79d3cdd3432933b028f737e018bdbc4c3082f9a32490a858975d55bdf402932c294004d06f428dde475afd381a73a1a6c47caa8
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
+Package: wanderlan
+Architecture: amd64
+Version: 1.3.30
+Priority: optional
+Section: net
+Maintainer: wanderlan maintainers <upchui@users.noreply.github.com>
+Installed-Size: 30572
+Depends: nftables
+Recommends: ieee-data
+Filename: pool/main/w/wanderlan/wanderlan_1.3.30_amd64.deb
+Size: 9179868
+MD5sum: 9f7bff431a99bb4ed9635b283f7b6742
+SHA1: 9bb8695212b2982451eb049bf9ccf5d60f4b5f6f
+SHA256: f1da5b7f4f43beb63af8cfdee2a10b751e51da2d365c379e6e60ec31bad97aa9
+SHA512: c50425ebcc233cb94a8293479717ed142d2b171640e4d292bd6973aed9c5a6069434d4769ebceabeb5bbbe7d687437761e6cbb4b23992d10022e3453ba17791e
+Homepage: https://github.com/upchui/Wanderlan
+Description: Your LAN at other sites, as if a long network cable ran there: layer 2 over an
+ existing connection (VXLAN, VLAN-aware bridge)
+ wanderlan puts other sites into your network, as if a long network cable ran
+ there: the devices at a second office, a second apartment or a holiday house
+ are in the LAN of the main office or of your home, with its DHCP, gateway and
+ VLANs. One VXLAN tunnel per peer site, through WireGuard in the kernel (or
+ plain, in a LAN), a Linux bridge with VLAN filtering, VLAN mappings, MSS
+ clamping and loop protection. The sites reach each other over the internet, a
+ VPN or a LAN; the control traffic between them is always encrypted.
+
