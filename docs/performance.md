@@ -708,6 +708,33 @@ the relay does not split, and takes the limit for the line.
 **If the daemon ends** or hangs, the limit ends with it, after 3 s at the
 latest.
 
+**Measured** in the lab: an upload of 100 Mbit/s that drops what does not fit
+100 KB, a round trip of 20 ms, four lanes, the lane relay on. Each cell:
+Mbit/s of data, pings lost beside it, the median ping and the one 99 % stay
+below.
+
+| | `off` | `98mbit` | `auto` |
+|---|---|---|---|
+| one connection | 88, 2.4 %, 28 and 29 ms | 88, 0 %, 20 and 21 ms | 89, 0.1 %, 20 and 28 ms |
+| 60 connections | 74, 4.0 %, 28 and 29 ms | 88, 0.1 %, 20 and 26 ms | 90, 0.1 %, 21 and 28 ms |
+| one connection, 30 Mbit/s of UDP | 61 + 28, 1.6 % | 59 + 30, 0 % | 57 + 30, 0 % |
+| one connection, 150 Mbit/s of UDP | 0 + 90, 0 % | 44 + 45, 0 % | 44 + 45, 0 % |
+| two tunnels, one connection each | 88 and 1, 4.2 % | 44 and 44, 0 % (49 each) | 45 and 44, 0.1 % |
+| one connection, 1 % lost by chance | 89 | 87 | 87 |
+
+Of what was sent the line dropped 13 % (one connection) to 34 % (60) without
+a limit, 0.1 % or nothing at 98 Mbit/s, and 0.2 to 1.6 % with `auto`, most of
+it at the start, while it did not know the limit yet, and in its tries.
+
+`auto` has the limit of a new path after 5 to 15 s of traffic. After the line
+went from 50 to 300 Mbit/s it was there 25 s later (it waits up to 20 s for
+the next try), after the way back within 2 s.
+
+**What it costs.** About half a microsecond for each packet handed to
+WireGuard (one of up to 64 KB for TCP) on a desktop CPU: at 1 Gbit/s 1.3 %
+of a core. The receiving box's relay gets its data in smaller pieces, which
+took 6 % of a core more there. Without a limit set nothing of it is loaded.
+
 `wanderlan status` says what holds (`shaper: send limit 98mbit (learned:
 just below what the path carries); 0 packets dropped; the longest wait: the
 relay's connections 15 ms`), the log what `auto` found.
