@@ -19,10 +19,7 @@ use crate::tui::uplinks::UplinkPicker;
 fn applies_at_once(kind: &FormKind) -> bool {
     matches!(
         kind,
-        FormKind::Local
-            | FormKind::OwnPorts(_)
-            | FormKind::Tunnel(_)
-            | FormKind::BoxInterface(_)
+        FormKind::Local | FormKind::OwnPorts(_) | FormKind::Tunnel(_) | FormKind::BoxInterface(_)
     )
 }
 

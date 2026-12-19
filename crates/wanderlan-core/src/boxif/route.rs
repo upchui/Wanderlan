@@ -375,7 +375,11 @@ pub(super) mod tests {
     }
 
     fn texts(spec: &BoxSpec, live: &Live) -> Vec<String> {
-        rules(&[(spec, live)], &common()).0.iter().map(text).collect()
+        rules(&[(spec, live)], &common())
+            .0
+            .iter()
+            .map(text)
+            .collect()
     }
 
     fn route_texts(spec: &BoxSpec, live: &Live) -> Vec<String> {
@@ -497,11 +501,7 @@ pub(super) mod tests {
         };
         let (rules, doubled) = rules(&[(&first, &live()), (&second, &other)], &common());
         assert_eq!(doubled, [("wlh20".into(), "192.0.2.0/24".parse().unwrap())]);
-        let to_second: Vec<String> = rules
-            .iter()
-            .filter(|r| r.table == 2000)
-            .map(text)
-            .collect();
+        let to_second: Vec<String> = rules.iter().filter(|r| r.table == 2000).map(text).collect();
         assert_eq!(
             to_second,
             [

@@ -334,11 +334,9 @@ impl Netlink {
         let name_of = |i: Option<u32>| i.and_then(|i| links.get(&i)).map(|(n, ..)| n.clone());
         // A box interface with the default route of the box is no uplink:
         // behind it is one.
-        let auto = |found: Option<u32>, main: Option<(u32, u32)>| {
-            match name_of(found) {
-                Some(name) if crate::boxif::is_box_name(&name) => name_of(main.map(|(_, oif)| oif)),
-                other => other,
-            }
+        let auto = |found: Option<u32>, main: Option<(u32, u32)>| match name_of(found) {
+            Some(name) if crate::boxif::is_box_name(&name) => name_of(main.map(|(_, oif)| oif)),
+            other => other,
         };
         let auto4 = auto(self.route_to(IpAddr::V4(PROBE4)).await, main[0]);
         let auto6 = auto(self.route_to(IpAddr::V6(PROBE6)).await, main[1]);

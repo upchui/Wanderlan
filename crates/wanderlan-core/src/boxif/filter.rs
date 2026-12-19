@@ -393,10 +393,7 @@ mod tests {
             ..BoxInterface::default()
         };
         let rules = chain(&spec, &live());
-        assert!(
-            !rules.iter().any(|r| r.contains("saddr !=")),
-            "{rules:#?}"
-        );
+        assert!(!rules.iter().any(|r| r.contains("saddr !=")), "{rules:#?}");
         assert_eq!(rules.last().unwrap(), "udp dport { 51821, 51822 } drop");
     }
 
@@ -424,13 +421,18 @@ mod tests {
         let of = |spec: &BoxSpec| filter(&[(spec, &live())], &common());
         let one = of(&spec);
         assert_eq!(one, of(&spec));
-        assert!(one.script.contains(&format!("\"wanderlan box {}\"", one.hash)));
+        assert!(
+            one.script
+                .contains(&format!("\"wanderlan box {}\"", one.hash))
+        );
         let mut other = spec.clone();
         other.settings.allow = BTreeSet::new();
         assert_ne!(one.hash, of(&other).hash);
-        assert!(one.arp_script.contains(
-            "iifname != \"wlh10\" arp operation request arp daddr ip 192.0.2.57 drop"
-        ));
+        assert!(
+            one.arp_script.contains(
+                "iifname != \"wlh10\" arp operation request arp daddr ip 192.0.2.57 drop"
+            )
+        );
         assert!(filter(&[], &common()).hash.is_empty());
     }
 }

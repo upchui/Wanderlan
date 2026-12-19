@@ -553,10 +553,18 @@ pub async fn put_in_place<S: BoxOps>(
 mod tests {
     use std::sync::Mutex;
 
-    use super::super::route::tests::{common, live, spec};
+    use super::super::route::tests::{self as samples, common, live};
     use super::*;
     use crate::config::{BoxInterface, BoxIpv6};
     use crate::sys::SysError;
+
+    /// `wlh10` with a table that is wanderlan's: it removes no others.
+    fn spec(settings: BoxInterface) -> BoxSpec {
+        BoxSpec {
+            table: super::super::TABLE_BASE + 10,
+            ..samples::spec(settings)
+        }
+    }
 
     /// A kernel as far as the steps go.
     #[derive(Debug, Default)]
@@ -767,7 +775,9 @@ mod tests {
         assert_eq!(sys.state().addresses.len(), 2);
 
         // Nothing is left.
-        let out = put_in_place(&sys, &[], &Common::default(), false).await.unwrap();
+        let out = put_in_place(&sys, &[], &Common::default(), false)
+            .await
+            .unwrap();
         assert!(out.failed.is_empty() && out.notes.is_empty(), "{out:?}");
         let mut left = sys.state();
         left.sysctls.clear();

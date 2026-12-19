@@ -176,9 +176,21 @@ impl Reply {
         Some(out)
     }
 
-    fn options(&mut self, mut rest: &[u8], kind: &mut Option<Kind>, overload: &mut u8) -> Option<()> {
+    fn options(
+        &mut self,
+        mut rest: &[u8],
+        kind: &mut Option<Kind>,
+        overload: &mut u8,
+    ) -> Option<()> {
         let seconds = |value: &[u8]| <[u8; 4]>::try_from(value).ok().map(u32::from_be_bytes);
-        let addresses = |value: &[u8]| value.chunks_exact(4).filter_map(ipv4).collect();
+        let addresses = |value: &[u8]| {
+            value
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|a| Ipv4Addr::from(*a))
+                .collect()
+        };
         loop {
             match *rest {
                 [] | [255, ..] => return Some(()),
@@ -216,7 +228,9 @@ impl Reply {
 
     /// The lease it gives from `now` on, or why it cannot be used.
     fn lease(&self, now: Instant) -> Result<Lease, String> {
-        let server = self.server.ok_or("the DHCP server does not say who it is")?;
+        let server = self
+            .server
+            .ok_or("the DHCP server does not say who it is")?;
         let mask = self.mask.ok_or("the DHCP server names no subnet mask")?;
         let a = self.address;
         let address = Ipv4Net::with_netmask(a, mask)
@@ -327,14 +341,7 @@ impl Message<'_> {
         let mut udp = vec![0, 68, 0, 67];
         udp.extend(udp_len);
         udp.extend([0, 0]);
-        let sum = checksum(&[
-            &from.octets(),
-            &to.octets(),
-            &[0, 17],
-            &udp_len,
-            &udp,
-            &m,
-        ]);
+        let sum = checksum(&[&from.octets(), &to.octets(), &[0, 17], &udp_len, &udp, &m]);
         udp[6..8].copy_from_slice(&if sum == 0 { 0xffff } else { sum }.to_be_bytes());
         let mut ip = vec![0x45, 0];
         ip.extend(len(28 + m.len()));
@@ -527,7 +534,9 @@ impl Client {
             State::Bound(lease) if now >= lease.until => {
                 self.since = now;
                 self.discover(now);
-                let mut out = vec![Action::Lost("the DHCP server did not renew the lease".into())];
+                let mut out = vec![Action::Lost(
+                    "the DHCP server did not renew the lease".into(),
+                )];
                 out.extend(self.step(now));
                 out
             }

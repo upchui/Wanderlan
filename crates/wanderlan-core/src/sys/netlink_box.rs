@@ -257,7 +257,7 @@ fn main_net(msg: &RouteMessage, v6: bool) -> Option<IpNet> {
         && msg.header.kind == RouteType::Unicast
         && route.to.prefix_len() > 0
         && !of_every_link(&route.to))
-        .then_some(route.to)
+    .then_some(route.to)
 }
 
 /// A link with the name of a box interface.
@@ -501,8 +501,7 @@ impl Netlink {
             let RouteNetlinkMessage::NewAddress(m) = m else {
                 continue;
             };
-            if let (Some(name), Some((net, failed))) =
-                (hosts.get(&m.header.index), address_of(&m))
+            if let (Some(name), Some((net, failed))) = (hosts.get(&m.header.index), address_of(&m))
             {
                 state.addresses.insert(((*name).clone(), net), failed);
             }
@@ -769,7 +768,10 @@ mod tests {
             to: "0.0.0.0/0".parse().unwrap(),
             ..main.clone()
         };
-        assert_eq!(main_net(&route_message(&default, Some(3), true), false), None);
+        assert_eq!(
+            main_net(&route_message(&default, Some(3), true), false),
+            None
+        );
         let link_local = BoxRoute {
             to: "fe80::/64".parse().unwrap(),
             src: None,

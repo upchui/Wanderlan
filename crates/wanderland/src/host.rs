@@ -803,7 +803,10 @@ impl Host {
         let start = Instant::now();
         // The box interfaces first, while their bridges are there; none
         // comes up again.
-        if tokio::time::timeout(limit, self.boxes.stop()).await.is_err() {
+        if tokio::time::timeout(limit, self.boxes.stop())
+            .await
+            .is_err()
+        {
             tracing::warn!("The box interfaces did not go in time");
         }
         let mut state = self.state.lock().await;

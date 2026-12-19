@@ -332,9 +332,9 @@ pub fn derive(
             Some((peer, label)) if !neighbours.iter().any(|t| t.peer.id == peer) => {
                 Some(format!("there is no tunnel to \"{label}\""))
             }
-            Some((peer, label)) if !cfg.local.tunnel_trunks.contains_key(&peer) => Some(format!(
-                "the tunnel to \"{label}\" has no trunk of its own"
-            )),
+            Some((peer, label)) if !cfg.local.tunnel_trunks.contains_key(&peer) => {
+                Some(format!("the tunnel to \"{label}\" has no trunk of its own"))
+            }
             // (A trunk of its own is there with its tunnel.)
             Some((_, label)) if !trunks.iter().any(|t| t.bridge == bridge) => {
                 Some(format!("the tunnel to \"{label}\" is not there yet"))

@@ -36,7 +36,10 @@ pub(crate) async fn interface(socket: &Path, action: Option<InterfaceAction>) ->
                 }
                 let new = with(BoxInterface::default(), &settings)?;
                 let how = how(&new);
-                Ok((Some(new), format!("This box has an address in {what} ({how})")))
+                Ok((
+                    Some(new),
+                    format!("This box has an address in {what} ({how})"),
+                ))
             })
             .await
         }
@@ -227,7 +230,10 @@ async fn connected(client: &Client, vid: u16, tunnel: Option<&str>) -> BTreeMap<
     find(&st, vid, tunnel)
         .into_iter()
         .filter_map(|i| {
-            let address = i.addresses.iter().find(|a| used.contains(&a.address.addr()))?;
+            let address = i
+                .addresses
+                .iter()
+                .find(|a| used.contains(&a.address.addr()))?;
             Some((
                 i.name.clone(),
                 format!(
@@ -269,8 +275,8 @@ fn proc_address(hex: &str) -> Option<IpAddr> {
         8 => Some(IpAddr::V4(Ipv4Addr::from(word(0)?))),
         32 => {
             let mut bytes = [0u8; 16];
-            for (at, part) in bytes.chunks_exact_mut(4).enumerate() {
-                part.copy_from_slice(&word(at)?);
+            for (at, part) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *part = word(at)?;
             }
             // (An IPv4 connection of a socket for both.)
             Some(IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical())

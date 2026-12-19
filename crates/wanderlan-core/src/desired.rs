@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use crate::boxif::IpNet;
 use crate::config::{
     Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT,
     SHAPE_MIN, Shape, TunnelMode, control_ports_needing,

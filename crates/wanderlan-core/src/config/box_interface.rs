@@ -208,7 +208,9 @@ pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
 /// Why `mac` cannot be the address of a device, if it cannot.
 fn mac_error(mac: [u8; 6]) -> Option<&'static str> {
     if mac[0] & 1 != 0 {
-        Some("is a group address (the last bit of its first byte is set); a device has a unicast one")
+        Some(
+            "is a group address (the last bit of its first byte is set); a device has a unicast one",
+        )
     } else if mac == [0; 6] {
         Some("is no address")
     } else if mac.starts_with(&crate::boxif::RESERVED_MACS) {
@@ -301,7 +303,9 @@ impl FromStr for BoxIpv4 {
             ));
         }
         text.parse().map(Self::Static).map_err(|_| {
-            format!("\"{text}\" is not dhcp, off or an address with its prefix such as 192.0.2.57/24")
+            format!(
+                "\"{text}\" is not dhcp, off or an address with its prefix such as 192.0.2.57/24"
+            )
         })
     }
 }
@@ -509,7 +513,10 @@ impl BoxInterface {
             if a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast() {
                 say("ipv4", format!("{a} is not an address of a device"));
             } else if net.prefix_len() < 8 {
-                say("ipv4", format!("/{} is no subnet of a VLAN", net.prefix_len()));
+                say(
+                    "ipv4",
+                    format!("/{} is no subnet of a VLAN", net.prefix_len()),
+                );
             } else if net.prefix_len() < 31 && (a == net.network() || a == net.broadcast()) {
                 say(
                     "ipv4",
@@ -518,7 +525,10 @@ impl BoxInterface {
             }
             if let Some(gateway) = self.gateway {
                 if gateway == a {
-                    say("gateway", format!("{gateway} is the address of the interface itself"));
+                    say(
+                        "gateway",
+                        format!("{gateway} is the address of the interface itself"),
+                    );
                 } else if !net.contains(&gateway) {
                     say(
                         "gateway",
@@ -540,13 +550,22 @@ impl BoxInterface {
                     format!("{a} is a link-local address; the interface has one of its own anyway"),
                 );
             } else if a.to_ipv4_mapped().is_some() {
-                say("ipv6", format!("{a} is an IPv4-mapped address: write it as ipv4"));
+                say(
+                    "ipv6",
+                    format!("{a} is an IPv4-mapped address: write it as ipv4"),
+                );
             } else if net.prefix_len() < 16 {
-                say("ipv6", format!("/{} is no subnet of a VLAN", net.prefix_len()));
+                say(
+                    "ipv6",
+                    format!("/{} is no subnet of a VLAN", net.prefix_len()),
+                );
             }
             if let Some(gateway) = self.gateway6 {
                 if gateway == a {
-                    say("gateway6", format!("{gateway} is the address of the interface itself"));
+                    say(
+                        "gateway6",
+                        format!("{gateway} is the address of the interface itself"),
+                    );
                 } else if !gateway.is_unicast_link_local() && !net.contains(&gateway) {
                     say(
                         "gateway6",
@@ -563,7 +582,11 @@ impl BoxInterface {
         }
         for net in &self.routes {
             let v6 = net.network().is_ipv6();
-            let (family, key) = if v6 { ("IPv6", "gateway6") } else { ("IPv4", "gateway") };
+            let (family, key) = if v6 {
+                ("IPv6", "gateway6")
+            } else {
+                ("IPv4", "gateway")
+            };
             let off = if v6 {
                 self.ipv6 == BoxIpv6::Off
             } else {
@@ -572,9 +595,15 @@ impl BoxInterface {
             if net.prefix_len() == 0 {
                 say("routes", format!("{net} is everything: use default_route"));
             } else if off {
-                say("routes", format!("{net}: the interface has no {family} address"));
+                say(
+                    "routes",
+                    format!("{net}: the interface has no {family} address"),
+                );
             } else if !self.may_have_gateway(v6) {
-                say("routes", format!("{net} is reached through the gateway: {key} is missing"));
+                say(
+                    "routes",
+                    format!("{net} is reached through the gateway: {key} is missing"),
+                );
             }
         }
         if self.default_route && !self.may_have_gateway(false) && !self.may_have_gateway(true) {
@@ -584,7 +613,10 @@ impl BoxInterface {
             );
         }
         if !self.dns_domains.is_empty() && self.dns.is_empty() && self.ipv4 != BoxIpv4::Dhcp {
-            say("dns_domains", "there is no DNS server to ask for them: dns is missing".into());
+            say(
+                "dns_domains",
+                "there is no DNS server to ask for them: dns is missing".into(),
+            );
         }
         for (key, len) in [
             ("routes", self.routes.len()),

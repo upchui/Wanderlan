@@ -505,9 +505,7 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         .copied()
         .collect();
     if !local.interfaces.is_empty() {
-        out.push_str(
-            "\n# Addresses of this box in VLANs of the network (wanderlan interface).\n",
-        );
+        out.push_str("\n# Addresses of this box in VLANs of the network (wanderlan interface).\n");
         box_interfaces(&mut out, "interfaces", &local.interfaces);
     }
     for site in sites {

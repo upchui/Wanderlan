@@ -1,7 +1,6 @@
 //! The box interfaces of `local.toml`: `[interfaces.<VLAN>]` and
 //! `[tunnels.<site>.interfaces.<VLAN>]`.
 
-use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use serde::Deserialize;
@@ -63,7 +62,11 @@ fn vlan(text: &str) -> Option<u16> {
 
 /// Reads the box interfaces of one segment; `table` is their path
 /// (`interfaces`, `tunnels.<identity>.interfaces`).
-pub(super) fn lower(lw: &mut Lowering, table: &str, raw: Option<RawBoxInterfaces>) -> BoxInterfaces {
+pub(super) fn lower(
+    lw: &mut Lowering,
+    table: &str,
+    raw: Option<RawBoxInterfaces>,
+) -> BoxInterfaces {
     let mut out = BoxInterfaces::new();
     let Some(raw) = lw.take(&FieldPath::local(table), raw) else {
         return out;
@@ -106,7 +109,7 @@ fn interface(lw: &mut Lowering, path: &str, vid: u16, raw: RawBoxInterface) -> B
         gateway6: read.address("gateway6", raw.gateway6, "IPv6"),
         routes: read
             .list("routes", raw.routes, box_interface::parse_networks)
-            .unwrap_or_else(BTreeSet::new),
+            .unwrap_or_default(),
         default_route: read
             .lw
             .take(
@@ -258,7 +261,7 @@ allow = []
         assert_eq!(own.ipv6, BoxIpv6::Slaac);
         assert!(own.allow.is_empty(), "an empty list opens nothing");
 
-        let written = crate::config::render_local(&read);
+        let written = crate::config::render_local(&read, None);
         assert_eq!(local(&written), read, "{written}");
         assert_eq!(
             read.box_interfaces()
@@ -290,7 +293,7 @@ allow = []
         assert!(read.draw_macs(draw));
         assert!(!read.draw_macs(draw));
         assert_eq!(read.interfaces[&20].mac, BoxMac::Derived);
-        let written = crate::config::render_local(&read);
+        let written = crate::config::render_local(&read, None);
         assert!(
             written.contains("mac = \"random:da:01:02:03:04:05\""),
             "{written}"

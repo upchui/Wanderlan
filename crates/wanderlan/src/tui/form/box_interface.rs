@@ -157,12 +157,7 @@ impl Form {
                 ipv6,
             ),
             Field::text("address6", "IPv6 address", "", address6),
-            Field::text(
-                "gateway6",
-                "IPv6 gateway",
-                "",
-                gateway_text(&i, "gateway6"),
-            ),
+            Field::text("gateway6", "IPv6 gateway", "", gateway_text(&i, "gateway6")),
             Field::text("routes", "Other networks", "", list_text(&i, "routes")),
             Field::choice(
                 "default_route",
@@ -321,7 +316,14 @@ impl Form {
              gateway that are to reach it too, e.g. 198.51.100.0/24"
         };
         let only = |on: bool, hint: &str, why: &str| {
-            (on, if on { hint.to_string() } else { why.to_string() })
+            (
+                on,
+                if on {
+                    hint.to_string()
+                } else {
+                    why.to_string()
+                },
+            )
         };
         let set = [
             ("vlan", (true, place)),

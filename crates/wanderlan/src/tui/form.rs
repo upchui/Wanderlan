@@ -1307,10 +1307,9 @@ impl Form {
                         .unwrap_or(draft.network.tunnels.len()),
                 )
             }
-            FormKind::Vlans
-            | FormKind::Local
-            | FormKind::Tunnel(_)
-            | FormKind::BoxInterface(_) => None,
+            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) | FormKind::BoxInterface(_) => {
+                None
+            }
         }
     }
 
@@ -1332,10 +1331,9 @@ impl Form {
                 i,
                 &format!("forward.{}", self.forward_index(draft)),
             )),
-            FormKind::Vlans
-            | FormKind::Local
-            | FormKind::Tunnel(_)
-            | FormKind::BoxInterface(_) => None,
+            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) | FormKind::BoxInterface(_) => {
+                None
+            }
         }
     }
 

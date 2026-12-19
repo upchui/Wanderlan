@@ -223,7 +223,10 @@ impl BoxInterfaceStatus {
     pub fn details(&self) -> Vec<String> {
         let mut out = vec![self.reachable()];
         if !self.mac_parts.is_empty() {
-            out.push(format!("MAC address from: {}", self.mac_parts.join(" and ")));
+            out.push(format!(
+                "MAC address from: {}",
+                self.mac_parts.join(" and ")
+            ));
         }
         if !self.gateways.is_empty() {
             let used = if self.default_route {

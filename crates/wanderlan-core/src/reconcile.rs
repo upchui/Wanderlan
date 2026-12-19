@@ -2169,9 +2169,9 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
             }
             // (Those of the box interfaces are gone before, but where that
             // failed.)
-            Change::DeleteLink { name, .. } if crate::boxif::is_port_name(name) => !actual
-                .links
-                .contains_key(&crate::boxif::peer_name(name)),
+            Change::DeleteLink { name, .. } if crate::boxif::is_port_name(name) => {
+                !actual.links.contains_key(&crate::boxif::peer_name(name))
+            }
             _ => true,
         })
         .collect();

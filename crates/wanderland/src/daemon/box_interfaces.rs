@@ -139,10 +139,7 @@ impl Controller {
             Some(why) if found.state == wanderlan_core::boxif::status::BoxHealth::Idle => {
                 format!("{} is not there: {why}", found.name)
             }
-            _ => format!(
-                "{} asks nobody for its address: it was entered",
-                found.name
-            ),
+            _ => format!("{} asks nobody for its address: it was entered", found.name),
         }))
     }
 }
