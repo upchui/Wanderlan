@@ -743,7 +743,10 @@ check "natc1 and site2 split neither (through VXLAN)" \
 wait_for 60 "VLAN 20: IPv4 is still split by natc1" relay_once96
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
-wait_eq 90 "natc1: site2 takes the splits of IPv6 again" true relay_st96 natc1 site2 '.ipv6'
+# (Ready too: it says that it takes them up to 2 s before it has a leg for
+# them, and a connection that begins in between is not split.)
+wait_eq 90 "natc1: site2 takes the splits of IPv6 again, and is ready" true \
+  relay_st96 natc1 site2 '.ready and .ipv6'
 
 begin "Lane relay: a restart of either box while a transfer of IPv6 runs"
 
@@ -764,7 +767,8 @@ relay_v6restart96() {
   xq c-natc1 "pkill -x iperf3 || true"
   xq c-site2 "pkill -x iperf3 || true"
   wait_for 30 "$box: the daemon runs again" x "$box" "wanderlan status --json"
-  wait_eq 90 "after $box's restart: natc1 takes site2 for IPv6 again" true relay_st96 natc1 site2 '.ipv6'
+  wait_eq 90 "after $box's restart: natc1 takes site2 for IPv6 again, and is ready" true \
+    relay_st96 natc1 site2 '.ready and .ipv6'
   wait_for 60 "after $box's restart: natc1 splits a connection of IPv6 again" \
     relay_v6once96 c-natc1 $d6s c-site2 5383 natc1 "$s2"
 }
