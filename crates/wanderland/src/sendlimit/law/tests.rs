@@ -17,6 +17,8 @@ enum Wants {
     Tcp,
     /// As one TCP connection that takes no loss at all, and grows slowly.
     Weak,
+    /// The same, and it gives way to a queue too.
+    Shy,
 }
 
 /// The loss in a round trip from which TCP sends less here (the relay's
@@ -153,8 +155,11 @@ impl Path {
                         (s.rate * 0.8).max(5.0 * MBIT)
                     }
                     Wants::Tcp => (s.rate * 1.15).min(limit * 1.2).min(1250.0 * MBIT),
-                    Wants::Weak if s.lost > s.rate * 0.05 * 0.001 => (s.rate * 0.7).max(0.5 * MBIT),
-                    Wants::Weak => (s.rate + 0.7 * MBIT).min(limit * 1.2),
+                    Wants::Weak | Wants::Shy if s.lost > s.rate * 0.05 * 0.001 => {
+                        (s.rate * 0.7).max(0.5 * MBIT)
+                    }
+                    Wants::Shy if self.queue > self.buffer * 0.4 => (s.rate * 0.97).max(0.5 * MBIT),
+                    Wants::Weak | Wants::Shy => (s.rate + 0.7 * MBIT).min(limit * 1.2),
                 };
                 s.lost = 0.0;
             }
@@ -501,6 +506,8 @@ fn two_tunnels_keep_their_shares() {
             (Wants::Tcp, Wants::Weak),
             (Wants::Steady(150.0), Wants::Weak),
             (Wants::Tcp, Wants::Tcp),
+            (Wants::Tcp, Wants::Shy),
+            (Wants::Steady(150.0), Wants::Shy),
         ] {
             for pause in [10.0, 10.4, 12.1, 15.3, 17.0] {
                 let mut p = Path::new(99.0, 100e3, 0.0).with(1, one, Some(98.0)).with(
@@ -522,6 +529,31 @@ fn two_tunnels_keep_their_shares() {
             }
         }
     }
+}
+
+/// What the other gives way with to a try is not more of the path.
+#[test]
+fn a_try_does_not_take_what_the_other_gives_way_with() {
+    let mut worst = 0.0_f64;
+    for one in [Wants::Steady(150.0), Wants::Tcp] {
+        for rate in [94.0, 97.0, 100.0, 103.0] {
+            for buffer in [60e3, 100e3, 200e3] {
+                let mut p = Path::new(rate, buffer, 0.0).with(1, one, Some(44.9)).with(
+                    2,
+                    Wants::Shy,
+                    Some(44.9),
+                );
+                p.law.tunnels.get_mut(&1).unwrap().new = true;
+                p.first = Some(2);
+                for _ in 0..400 {
+                    p.run(0.1);
+                    worst = worst.max(p.limit(1).unwrap() / rate);
+                }
+                println!("{rate} {buffer}: {worst:.2} {:?}", p.said);
+            }
+        }
+    }
+    assert!(worst < 0.66, "{worst}");
 }
 
 /// What one tunnel wants no more the other has some seconds later, and a
