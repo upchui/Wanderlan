@@ -198,7 +198,7 @@ verdict, by their reason: `server_away`, `no_gateway`, `too_many`,
 `protocol`, `not_syn`) and `silent_firewall` (`true`: the firewall drops in
 silence, every refused connection waits `wait_ms`). `notes` of a breakout
 says what to know of its settings: that the client may switch strict mode
-off by itself, or (at its server) that it still runs fast.
+off by itself, or (at its server) that it still runs fast or without the check.
 The connections cut lately:
 
 ```sh

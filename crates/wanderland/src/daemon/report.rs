@@ -246,27 +246,32 @@ impl Controller {
 }
 
 /// What a server says of a breakout its client `site` (which runs
-/// `version`) reported: that it runs fast where the network says strict,
-/// and that the client may switch strict mode off by itself.
+/// `version`) reported: that it runs fast, or without the check, where the
+/// network says strict, and that the client may switch strict mode off by
+/// itself.
 fn notes(site: &config::Site, version: Option<&str>, b: &ReportedBreakout) -> Vec<String> {
     let Some(wanted) = site.breakout.get(&b.vid).map(|w| w.check) else {
         return Vec::new();
     };
     let mut notes = Vec::new();
-    let fast = b.check.as_ref().is_some_and(|c| !c.strict());
-    if wanted.strict() && fast {
+    // (What has no way out yet, or none any more, lets nothing out.)
+    let runs = match &b.check {
+        Some(c) if c.strict() => None,
+        Some(_) => Some("runs fast"),
+        None => b.ready.then_some("runs without the check"),
+    };
+    if let Some(runs) = runs.filter(|_| wanted.strict()) {
         let old = version
             .is_some_and(|v| !wanderlan_core::at_least(v, config::BreakoutCheck::KEYS_SINCE));
         notes.push(match version {
             Some("") if old => {
-                "it runs fast: its version of wanderlan does not know strict".to_string()
+                format!("it {runs}: its version of wanderlan does not know strict")
             }
             Some(v) if old => format!(
-                "it runs fast: {} does not know strict",
+                "it {runs}: {} does not know strict",
                 wanderlan_core::release(v)
             ),
-            _ => "it still runs fast: it has not taken over the network with strict yet"
-                .to_string(),
+            _ => format!("it still {runs}: it has not taken over the network with strict yet"),
         });
     }
     notes.extend(wanted.left_to(site));
@@ -304,10 +309,25 @@ mod tests {
         assert_eq!(old, ["it runs fast: 1.3.30 does not know strict"]);
         assert!(said(&site, Some(""), None)[0].contains("does not know strict"));
         assert!(said(&site, Some("1.4.0"), Some("fast"))[0].contains("not taken over"));
+        // Without any check, where it lets something out.
+        let mut none = ReportedBreakout {
+            ready: true,
+            ..reported(None)
+        };
+        none.check = None;
+        assert_eq!(
+            notes(&site, Some("1.3.30 (c463aa1)"), &none),
+            ["it runs without the check: 1.3.30 does not know strict"]
+        );
+        none.ready = false;
+        assert!(notes(&site, Some("1.3.30"), &none).is_empty());
         // It may change its own tunnel.
         site.changes = config::Changes::Both;
         let left = said(&site, Some("1.4.0"), Some("strict"));
-        assert!(left.len() == 1 && left[0].contains("changes = \"server\""), "{left:?}");
+        assert!(
+            left.len() == 1 && left[0].contains("changes = \"server\""),
+            "{left:?}"
+        );
         // Not where the network says fast.
         check.pace = config::CheckPace::Fast;
         site.breakout.entry(20).or_default().check = check;
