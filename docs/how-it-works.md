@@ -797,15 +797,19 @@ the device that got them, in Linux for 30 s in at most 4 MB: under overload
 with loss that memory fills within seconds, and from then on nearly every
 split packet is lost. The box that reassembles has its own limits: the parts
 of a packet wait 1 s instead of 30, in up to 1/32 of the memory (at most
-64 MiB) instead of 4 MB (`net.ipv4.ipfrag_time` and `ipfrag_high_thresh` of
-its network namespace, so for every IPv4 reassembly there, also connection
-tracking's; only widened, the values before written down in the state
-directory first and put back when no tunnel is encrypted any more, when the
-daemon stops, and by `wanderland --cleanup` after a crash). It says so in
-the answers to its peer's probes; a box of a version before, one that cannot
-set its limits (a read-only `/proc/sys`) and one with
-`WANDERLAN_TUNNEL_SPLIT=0` do not, and their peers split the IP packets as
-described above. Fragments to the box's address in WireGuard that did not
+64 MiB) instead of 4 MB, and up to 4096 other fragments of the same sender
+may come in between them instead of 64 (beyond that the kernel takes the
+first part for one of an older packet with the same ID and drops it: over
+several lanes, which the cores serve at the same time, a burst has more than
+64). These are `net.ipv4.ipfrag_time`, `ipfrag_high_thresh` and
+`ipfrag_max_dist` of its network namespace, so for every IPv4 reassembly
+there, also connection tracking's (only widened, the values before written
+down in the state directory first and put back when no tunnel is encrypted
+any more, when the daemon stops, and by `wanderland --cleanup` after a
+crash). It says so in the answers to its peer's probes; a box of a version
+before, one that cannot set the first two (a read-only `/proc/sys`) and one
+with `WANDERLAN_TUNNEL_SPLIT=0` do not, and their peers split the IP packets
+as described above. Fragments to the box's address in WireGuard that did not
 come out of the WireGuard device are dropped before any reassembly (the
 chain `wl-fragments` of the nftables table `ip wanderlan`, before the defragmenting
 of connection tracking): one from outside could otherwise complete a tunnel

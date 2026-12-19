@@ -47,6 +47,8 @@ warm98() {
 }
 # put98 <box>: the IPv4 packets its kernel put together
 put98() { x "$1" "nstat -az IpReasmOKs | awk '/IpReasmOKs/ { print \$2 }'"; }
+# lost98 <box>: how often it gave up on one of which it had a part
+lost98() { x "$1" "nstat -az IpReasmFails | awk '/IpReasmFails/ { print \$2 }'"; }
 # cut98 <box>: the fragments it made
 cut98() { x "$1" "nstat -az IpFragCreates | awk '/IpFragCreates/ { print \$2 }'"; }
 # udp98 <seconds> <-R or nothing> [<port>]: full datagrams of 120 flows from
@@ -57,17 +59,22 @@ udp98() {
   x c-natc1 "timeout $(($1 + 20)) iperf3 -u -c 10.20.0.2 -p $port -t $1 -b 50K -l 1472 -P 120 $2 -J"
 }
 # share98 <iperf3's JSON>: "<sent> <arrived> <flows of which 1 % or more is missing>"
+# (Its "packets" of the receiver count the gaps in a flow too.)
 share98() {
-  jq -r '(.end.sum_sent.packets // 0) as $s | (.end.sum_received.packets // 0) as $r
+  jq -r '(.end.sum_sent.packets // 0) as $s
+    | ((.end.sum_received.packets // 0) - (.end.sum_received.lost_packets // 0)) as $r
     | ([.end.streams[]?.udp | select(.lost_packets * 100 > .packets)] | length) as $bad
     | "\($s) \($r) \($bad)"' <<<"$1" 2>/dev/null || echo "0 0 x"
 }
 # full98 <tag>: full datagrams both ways; at least 99 % arrive, and every
 # lane carried some (15000 bytes are ten of them, the least a flow sends;
 # the small packets that open the flows make a few thousand on a lane):
-# what the devices of the box that sends took, those of the other gave.
+# what the devices of the box that sends took, those of the other gave. And
+# the kernel of the box that gets them puts (nearly) all together: the lanes
+# run side by side, and with the kernel's own net.ipv4.ipfrag_max_dist (64)
+# it gives up on 5 to 16 of 2000.
 full98() {
-  local tag=$1 dir from to out sent got bad a b c d e f i tx rx kib put
+  local tag=$1 dir from to out sent got bad a b c d e f i tx rx kib put lost
   warm98
   for dir in "" -R; do
     from=natc1 to=site2
@@ -75,8 +82,9 @@ full98() {
     read -r -a a <<<"$(devs98 $from tx_packets)"
     read -r -a b <<<"$(devs98 $to rx_packets)"
     read -r -a e <<<"$(devs98 $from tx_bytes)"
-    put=$(put98 $to)
+    put=$(put98 $to) lost=$(lost98 $to)
     out=$(udp98 3 "$dir")
+    put=$(($(put98 $to) - put)) lost=$(($(lost98 $to) - lost))
     read -r -a c <<<"$(devs98 $from tx_packets)"
     read -r -a d <<<"$(devs98 $to rx_packets)"
     read -r -a f <<<"$(devs98 $from tx_bytes)"
@@ -85,9 +93,11 @@ full98() {
     for i in 0 1 2 3; do
       tx+="$((c[i] - a[i])) " rx+="$((d[i] - b[i])) " kib+="$(((f[i] - e[i]) / 1024)) "
     done
-    info "$tag: from $from to $to: $got of $sent full datagrams arrived; by lane: $from sent ${tx}packets (${kib% } KiB), $to got ${rx% }; $to's kernel put $(($(put98 $to) - put)) together"
+    info "$tag: from $from to $to: $got of $sent full datagrams arrived; by lane: $from sent ${tx}packets (${kib% } KiB), $to got ${rx% }; $to's kernel put $put together and gave up on $lost"
     check "$tag: full datagrams of 120 flows from $from's client to $to's arrive" \
       test "${sent:-0}" -gt 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 99))
+    check "$tag: $to's kernel gives up on at most one of 1000" \
+      test $((lost * 1000)) -le "${sent:-0}"
     for i in 1 2 3; do
       check "$tag: $from sent some on lane $i, and $to got them" \
         test $((f[i] - e[i])) -ge 15000 -a $((d[i] - b[i])) -ge $(((c[i] - a[i]) * 95 / 100))
