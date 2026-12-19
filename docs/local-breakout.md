@@ -389,7 +389,11 @@ What it needs:
 * **Neither `check_silent = "allow"`**: without an answer nothing leaves.
 * **Version 1.4.0 on every site**, as for every key an older version does
   not know. `wanderlan breakout` and the terminal UI refuse it while a
-  neighbour runs an older one.
+  neighbour runs an older one. Where a file sets it all the same, that
+  neighbour goes on with the network it has, and `wanderlan breakout` on the
+  server says that it runs fast or without the check. Before a box goes back
+  to 1.3 these settings must go (see
+  [Versions and updates](installation.md#versions-and-updates)).
 * **Reject instead of Block** in the rules of the firewall. A Block rule
   drops silently, so every refused connection waits the whole `check_wait`
   (a second) first. The status says so where it sees that.

@@ -221,6 +221,25 @@ the network stay plain after the update; `wanderlan encrypt --all on
 --all off --confirm` first (1.1 does not read a network with encrypted
 tunnels), then downgrade every site together.
 
+**Back from 1.4 to 1.3**, take these settings of the
+[breakout check](local-breakout.md) back first, while every site still
+runs 1.4: 1.3 does not read `check_mode`, `check_gateway` and
+`check_outage` of a breakout, nor `breakout_check_mode` and
+`breakout_check_outage` of a box. A box that goes back with one of them has
+no configuration it can read: it carries no tunnel and breaks out nothing,
+and its journal names the setting.
+
+1. On a server, for each client that has them (`wanderlan breakout` shows
+   them): `wanderlan breakout <site> <vlans> on --check-mode fast
+   --check-gateway none --check-outage default --confirm`.
+2. On each box that set them for itself: `wanderlan settings
+   breakout-check-mode default --confirm` and `wanderlan settings
+   breakout-check-outage default --confirm`.
+3. Once `wanderlan status` shows every site in sync, downgrade.
+
+The check then runs fast, as 1.3 knows it, and asks the gateway each device
+uses. A box that went back too early works again after an update to 1.4.
+
 ## What the package installs
 
 The package installs the daemon `wanderland` (systemd service, enabled and
