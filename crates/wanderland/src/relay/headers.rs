@@ -20,6 +20,14 @@
 //!   gets no answer (those of the peer may be gone: what is sent again goes
 //!   whole, and has to fit); and large packets that leave whole all the
 //!   same take the larger MTU away for [`HOLD_LARGE`].
+//! - **A path that gets smaller.** A subflow learns the MTU of its route
+//!   only as it sends: its next packets are still as large as the old one
+//!   allowed, and the kernel fragments them to the new one (it is locked).
+//!   A fragment keeps the option. So the routes have the MTU without the
+//!   room for it first, for [`HOLD`], to which a fragment fits the path;
+//!   the warm legs, which may not send before that ends, are dialed anew.
+//!   (A leg of a connection that is silent for as long loses its first
+//!   packets once, where the path loses fragments.)
 //! - **The warm legs** that stood before the programs were in place at both
 //!   ends are closed and dialed anew, so that the next splits get legs the
 //!   programs know ([`Follow::stale`]); seldom, and less often the less it
@@ -79,6 +87,8 @@ pub enum Why {
     Silent(usize),
     /// Large packets left whole: not before a while.
     Large,
+    /// The path just got smaller.
+    Smaller,
     /// The table was not read.
     Table,
 }
@@ -103,6 +113,7 @@ impl std::fmt::Display for Why {
                 if *n == 1 { "" } else { "s" }
             ),
             Self::Large => f.write_str("large packets left with it, tried again in a while"),
+            Self::Smaller => f.write_str("the path just got smaller"),
             Self::Table => f.write_str("the table of the programs cannot be read"),
         }
     }
@@ -117,6 +128,8 @@ type Moved = (u64, u64);
 struct Peer {
     /// Its routes have the larger MTU.
     raised: bool,
+    /// The MTU without that, as asked for at the last tick.
+    mtu: Option<u16>,
     /// Not before this.
     hold: Option<Instant>,
     /// The last hold is one of [`HOLD_LARGE`].
@@ -232,11 +245,16 @@ impl Follow {
                 p.placed = Some(now);
                 p.renew = Some((now + RENEW_MIN, RENEW_MIN * 4));
             }
+            let smaller = p.mtu.replace(want.mtu).is_some_and(|m| want.mtu < m);
+            if smaller && placed {
+                p.renew = Some((now, RENEW_MIN * 4));
+            }
             let mut why = match (missing, want.takes, &found) {
                 (Some(m), _, _) => Some(Why::Here(m.to_string())),
                 (_, None, _) => Some(Why::Unasked),
                 (_, Some(false), _) => Some(Why::Peer),
                 _ if !placed => Some(Why::NotInPlace),
+                _ if smaller => Some(Why::Smaller),
                 (_, _, None) => Some(Why::Table),
                 (_, _, Some(f)) if f.unseen > 0 => Some(Why::Unseen),
                 (_, _, Some(f)) if f.whole > 0 => Some(Why::Whole(f.whole)),
@@ -268,6 +286,9 @@ impl Follow {
                     );
                 }
             }
+            if smaller {
+                p.hold = p.hold.max(Some(now + HOLD));
+            }
             if why.is_none() && p.hold.is_some_and(|until| until > now) {
                 why = Some(if p.large { Why::Large } else { Why::NotInPlace });
             }
@@ -298,9 +319,9 @@ impl Follow {
     }
 
     /// The warm legs (dialed here) to close, by their peer, so that they are
-    /// dialed anew: those with one of `sample`'s subflows that go whole,
-    /// given back as that subflow's own port; only while all is in place,
-    /// and not too often.
+    /// dialed anew: those with one of `sample`'s subflows that go whole, or
+    /// count with a larger MTU than the path has now, given back as that
+    /// subflow's own port; only while all is in place, and not too often.
     pub fn stale(
         &mut self,
         now: Instant,
@@ -314,9 +335,10 @@ impl Follow {
             let Some((at, wait)) = p.renew.filter(|(at, _)| *at <= now) else {
                 continue;
             };
+            let most = p.mtu.map_or(u32::MAX, |m| relay::leg_mtu_short(m).into());
             let ports: BTreeSet<(u16, u16)> = sockets
                 .iter()
-                .filter(|s| s.peer == *peer && !goes_short(table, s))
+                .filter(|s| s.peer == *peer && (!goes_short(table, s) || s.pmtu > most))
                 .map(|s| s.ports)
                 .collect();
             if ports.is_empty() {
@@ -466,6 +488,7 @@ mod tests {
             min_rtt_us: 0,
             rtt_us: 0,
             sent_ms: 0,
+            pmtu: SHORT.into(),
         }
     }
 
@@ -496,6 +519,7 @@ mod tests {
         takes: Option<bool>,
         placed: bool,
         missing: Option<&'static str>,
+        mtu: u16,
         mss: Vec<u16>,
     }
 
@@ -507,6 +531,7 @@ mod tests {
                 takes: Some(true),
                 placed: true,
                 missing: None,
+                mtu: MTU,
                 mss: Vec::new(),
             }
         }
@@ -517,7 +542,7 @@ mod tests {
             let asked = [(
                 PEER,
                 Asked {
-                    mtu: MTU,
+                    mtu: self.mtu,
                     takes: self.takes,
                 },
             )]
@@ -668,6 +693,44 @@ mod tests {
             r.tick(&s);
             assert!(r.follow.stale(r.now, &s).is_empty());
         }
+    }
+
+    /// The path gets smaller: what a subflow sends next is fragmented, and
+    /// a fragment keeps the option. The plain MTU first, then the larger
+    /// one; the legs that count with the old one are dialed anew at once.
+    #[test]
+    fn a_smaller_path_gets_the_plain_mtu_first() {
+        const LESS: u16 = 1432;
+        let short = relay::leg_mtu_short(LESS);
+        let mut s = sample(&[
+            (1, 0, Some(entry(true, true, 10, 0))),
+            (2, 0, Some(entry(true, true, 10, 0))),
+        ]);
+        s.sockets.as_mut().unwrap()[1].pmtu = short.into();
+        let mut r = Run::new();
+        assert_eq!(r.tick(&s), SHORT);
+        assert!(r.follow.stale(r.now, &s).is_empty());
+        r.mtu = LESS;
+        assert_eq!(r.tick(&s), LESS);
+        assert_eq!(r.why(), Some(Why::Smaller));
+        let old: BTreeSet<_> = [(1, relay::PORT_FIRST)].into();
+        assert_eq!(r.follow.stale(r.now, &s), [(PEER, old)].into());
+        assert_eq!(r.tick(&s), LESS);
+        assert!(r.follow.stale(r.now, &s).is_empty(), "not at every tick");
+        r.now += HOLD;
+        assert_eq!(r.tick(&s), short);
+        assert_eq!(r.why(), None);
+        // Larger again: nothing is too large for it.
+        r.mtu = MTU;
+        assert_eq!(r.tick(&s), SHORT);
+        // While the MTU is the plain one anyway, it stays so for as long.
+        let mut r = Run::new();
+        assert_eq!(r.tick(&sample(&[])), MTU);
+        r.mtu = LESS;
+        assert_eq!(r.tick(&s), LESS);
+        assert_eq!(r.tick(&s), LESS);
+        r.now += HOLD;
+        assert_eq!(r.tick(&s), short);
     }
 
     #[test]

@@ -2123,6 +2123,10 @@ programs count nothing while the sockets send, for half a minute where
 the data of a subflow got no answer for a second, and for ten minutes
 where large packets leave with the option all the same. The warm legs that
 stood before the programs were in place are dialed anew.
+Where the path gets smaller, the routes have the MTU without the 28 bytes
+for the first five seconds and the warm legs from before are dialed anew:
+a subflow learns of it only as it sends, the kernel fragments what it
+sends first, and a fragment keeps the option.
 
 **What keeps it right.** The receiving box knows each subflow from its
 SYN. It checks every restored packet against the first sequence number of

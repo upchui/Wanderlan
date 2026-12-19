@@ -1129,7 +1129,7 @@ impl Legs {
             let closed = before - pool.legs.len();
             if closed > 0 {
                 debug!(
-                    "Lane relay: {closed} warm legs to {peer} began before its packets went without the MPTCP option: dialed anew"
+                    "Lane relay: {closed} warm legs to {peer} began before its packets went without the MPTCP option, or before the path got smaller: dialed anew"
                 );
             }
         }
