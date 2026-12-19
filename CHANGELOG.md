@@ -15,7 +15,9 @@ All notable changes to wanderlan are documented in this file.
   rate of now, and lasts until what was written before has left; where it
   finds the queue the relay's own, the window goes down at once. What the
   line did before it got slower no longer counts, and no push comes before
-  that check.
+  that check. That also holds where the line gets slower in the very second
+  of such a check, or seconds after it got faster: both hid it, and the ping
+  then came back late or, in some runs, not at all.
 - Beside another upload that fills the line the relay's transfers compete
   for it as without a cap. The cap (`relay-queue`, `auto` by default) aimed
   at a short ping there that the other's queue does not allow, and gave the
@@ -34,6 +36,14 @@ All notable changes to wanderlan are documented in this file.
   two of its four lanes got next to nothing of the window while it grew, and
   the connection waited for them. Now the window and the congestion control
   of the lanes begin a new start there.
+- The first transfer on a busy mobile cell after a start of the daemon gets
+  most of the line within seconds. Such a cell takes longer under any load,
+  which the relay's cap did not know yet: it took that for a queue of its
+  own and kept the window at its first size for 5 to 20 s. Now it tries half
+  as much more window for about a second there, and goes on where that
+  brings more. On an emulated cell of 40 Mbit/s the seconds 3 to 18 of one
+  connection had 30 Mbit/s on average instead of 21, those of four 31
+  instead of 27. A line whose ping does not vary never sees that test.
 
 ## [1.3.30] - 2026-12-18
 
