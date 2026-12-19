@@ -2652,6 +2652,40 @@ async fn devices_swap_their_ports_in_a_ring() {
     assert_eq!(udp_ports(&net)["wlgx"], 51825);
 }
 
+/// The route to a peer whose tunnel packets are split between the boxes
+/// has the MTU of the path until the programs that cut them instead are in
+/// place, and again before they go; while one is put in place anew it
+/// stays as it is.
+#[tokio::test]
+async fn the_route_loses_its_mtu_once_the_programs_cut() {
+    let net = fresh();
+    let mut d = at_port(51821, 4);
+    let inner = d.wireguard[0].peers[0].set.inner;
+    d.wireguard[0].route_mtu.insert(inner, 1440);
+    run(&net, &d).await;
+    let spec = &d.wireguard[0];
+    let link = net.link(&spec.name).unwrap();
+    let mut device = net.state().wireguard[&link.index].0.clone();
+    assert_eq!(device.routes.get(&inner), Some(&Some(1440)));
+    let mut route = |have: Option<u16>, how: Option<Bundling>| {
+        device.routes.insert(inner, have);
+        let how = how.map(|h| (inner, h)).into_iter().collect();
+        let changes = wireguard_changes(spec, &link, &device, &how);
+        changes.iter().find_map(|c| match c {
+            Change::AddInnerRoute { address, mtu, .. } if *address == inner => Some(*mtu),
+            _ => None,
+        })
+    };
+    let (with, without) = (Some(1440), None);
+    // Nothing to do, and the two ways of the change.
+    assert_eq!(route(with, None), None);
+    assert_eq!(route(without, None), Some(with));
+    assert_eq!(route(with, Some(Bundling::Coming)), None);
+    assert_eq!(route(with, Some(Bundling::Runs)), Some(without));
+    assert_eq!(route(without, Some(Bundling::Runs)), None);
+    assert_eq!(route(without, Some(Bundling::Coming)), None);
+}
+
 /// A server whose packets come from another port than its own (a NAT in
 /// front of it): WireGuard sends there, and the reconcile leaves it so as
 /// long as the session lives, also where the kernel moves it with every

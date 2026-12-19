@@ -71,9 +71,13 @@
 //!   trunk port and a tunnel ([`super::neigh`]): with the VLAN of the
 //!   network; it never changes or drops a frame;
 //! * compressing the VXLAN packets to the peers that decode, outgoing on a
-//!   WireGuard device ([`super::compress`]): last, after the steering of
+//!   WireGuard device ([`super::compress`]): after the steering of
 //!   the lanes (which redirects a packet to the lane device, whose program
-//!   compresses it there).
+//!   compresses it there);
+//! * cutting the packets too large for the path and bundling their rests,
+//!   outgoing on a WireGuard device ([`super::bundle`]): last, so that it
+//!   sees the packet as it leaves; its other side comes first of all on the
+//!   way in, before the decoder.
 //!
 //! The programs of an uplink and of the ports of a breakout refer to the
 //! maps of the learned endpoints and of the IPv6 routers, those of a tunnel
@@ -133,8 +137,8 @@ use super::hook::{Count, HookSpec};
 use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, headers, lanes, learn, mss,
-    nat, neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
+    breakout_hook, bundle, compress, dhcp, ecn, flowhash, frag, fwcheck_hook, headers, lanes,
+    learn, mss, nat, neigh, pace, prio, rehash, relay_hook, split, storm, vlan, win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -155,6 +159,21 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let mut a = Asm::default();
     let drop = a.label();
     a.mov(R6, R1);
+    // The pieces of a bundle are put together first: compressed frames
+    // (also where a lane hands on to the network's device: its sequence
+    // numbers are those of the lane).
+    if let Some(b) = spec
+        .bundle
+        .as_ref()
+        .filter(|_| spec.direction == Direction::Ingress)
+    {
+        let next = a.label();
+        bundle::emit_in(&mut a, spec.access, b, counts(spec), next, drop);
+        a.bind(next);
+    }
+    // Then the legs' packets get their MPTCP option back, before they go on
+    // to another device or anything looks at them; outgoing they lose it
+    // first of all.
     if let Some(h) = &spec.headers {
         let next = a.label();
         match spec.direction {
@@ -169,7 +188,11 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     }
     if let Some(base) = spec.to_base {
         lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
-        emit_drop(&mut a, drop);
+        if a.is_used(drop) {
+            a.bind(drop);
+            a.movi(R0, TC_ACT_SHOT);
+            a.exit();
+        }
         return a;
     }
     // A compressed packet is decoded before anything looks at it.
@@ -253,7 +276,7 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         frag::emit(
             &mut a,
             limit,
-            spec.whole,
+            (spec.whole, spec.cut_later),
             spec.count,
             spec.detour,
             next,
@@ -322,6 +345,16 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         compress::emit_encode(&mut a, spec.access, c, counts(spec), next, drop);
         a.bind(next);
     }
+    // What is still too large for the path then is cut.
+    if let Some(b) = spec
+        .bundle
+        .as_ref()
+        .filter(|_| spec.direction == Direction::Egress)
+    {
+        let next = a.label();
+        bundle::emit_out(&mut a, spec.access, b, counts(spec), next, drop);
+        a.bind(next);
+    }
     // An ACK the hold of the ACKs holds leaves through its device; else
     // nothing (more) to do: on to the filters after ours.
     if let Some(h) = hold_acks
@@ -363,6 +396,7 @@ pub fn counts(spec: &HookSpec) -> bool {
                 .compress
                 .as_ref()
                 .is_some_and(|c| spec.direction == Direction::Ingress || !c.peers.is_empty())
+            || spec.bundle.as_ref().is_some_and(|b| !b.peers.is_empty())
             || spec.vlan.iter().any(|(_, a)| *a == TcAction::Drop)
             || spec
                 .headers
@@ -394,6 +428,14 @@ pub fn uses_reseq(spec: &HookSpec) -> bool {
 /// compression ([`super::ctable`]): it has peers of the table.
 pub fn uses_table(spec: &HookSpec) -> bool {
     spec.compress.as_ref().is_some_and(|c| !c.table.is_empty())
+}
+
+/// True if the program for `spec` uses the maps of the bundling
+/// ([`bundle::kernel_maps`]): on a WireGuard device with peers, and on a
+/// tunnel that remembers the flows of the detour for it.
+pub fn uses_bundle(spec: &HookSpec) -> bool {
+    spec.bundle.as_ref().is_some_and(|b| !b.peers.is_empty())
+        || (spec.frag.is_some() && frag::remembers(spec.whole, spec.cut_later, spec.detour))
 }
 
 /// True if the program for `spec` uses the maps of the lane relay
@@ -486,6 +528,8 @@ pub struct Maps<'a> {
     /// The maps of the legs' packets without the MPTCP option
     /// ([`super::headers`]).
     pub headers: Option<headers::HeaderFds<'a>>,
+    /// The maps of the bundling ([`super::bundle`]).
+    pub bundle: Option<bundle::BundleFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -632,6 +676,19 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         };
         fds.push((MAP_HDR, m.subflows.as_raw_fd()));
         fds.push((MAP_HDR_MSS, m.mss.as_raw_fd()));
+    }
+    if uses_bundle(spec) {
+        let Some(m) = maps.bundle else {
+            return Err(LoadError::other(
+                "load the BPF program: it bundles split tunnel packets, but has no maps for that"
+                    .into(),
+            ));
+        };
+        fds.push((MAP_BU_TX, m.tx.as_raw_fd()));
+        fds.push((MAP_BU_RX, m.rx.as_raw_fd()));
+        fds.push((MAP_BU_FLOW, m.flow.as_raw_fd()));
+        fds.push((MAP_BU_EASE, m.ease.as_raw_fd()));
+        fds.push((MAP_BU_CUT, m.cut.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -1587,6 +1644,89 @@ mod tests {
             pacer_lanes: Some(PACER_LANES),
             ..HookSpec::new(Direction::Ingress)
         });
+        // The bundling: on a WireGuard device alone and with the steering
+        // and the compression, one peer and several, with the timer and
+        // without; the other side; a tunnel whose packets are cut later.
+        let bundle = |n: u8, hold: bool| {
+            Some(crate::sys::hook::Bundle {
+                l3: true,
+                peers: (0..n)
+                    .map(|k| crate::sys::hook::BundlePeer {
+                        inner: [10, 99, 0, 2 + k].into(),
+                        port: 51823,
+                        room: 1440 - 16 * u16::from(k),
+                    })
+                    .collect(),
+                hold: hold.then_some(crate::sys::hook::BundleHold {
+                    to: 92,
+                    ns: bundle::HOLD_NS,
+                }),
+            })
+        };
+        let carried: Vec<HookSpec> = out
+            .iter()
+            .filter(|s| s.compress.is_some())
+            .cloned()
+            .collect();
+        for spec in carried {
+            for (n, hold) in [(1, true), (3, true), (3, false)] {
+                if spec.direction == Direction::Egress || hold {
+                    out.push(HookSpec {
+                        bundle: bundle(n, hold && spec.direction == Direction::Egress),
+                        ..spec.clone()
+                    });
+                }
+            }
+        }
+        // What a box of this version has on a WireGuard device: the bundling
+        // and the legs' packets without the MPTCP option in one program,
+        // with the steering and the compression, and before the redirect of
+        // a lane device.
+        let both: Vec<HookSpec> = out.iter().filter(|s| s.bundle.is_some()).cloned().collect();
+        for spec in both {
+            for n in [1, 3] {
+                out.push(HookSpec {
+                    headers: hdr(n),
+                    ..spec.clone()
+                });
+            }
+        }
+        for keep in [None, Some((51824, 51827))] {
+            out.push(HookSpec {
+                headers: hdr(3),
+                to_base: Some(7),
+                to_base_keep: keep,
+                bundle: bundle(2, false),
+                ..HookSpec::new(Direction::Ingress)
+            });
+        }
+        // A lane device that hands on to the network's device puts the
+        // bundles of its lane together first.
+        for keep in [None, Some((47000, 47007))] {
+            out.push(HookSpec {
+                to_base: Some(7),
+                to_base_keep: keep,
+                bundle: bundle(2, false),
+                ..HookSpec::new(Direction::Ingress)
+            });
+        }
+        for direction in [Direction::Egress, Direction::Ingress] {
+            out.push(HookSpec {
+                bundle: bundle(2, direction == Direction::Egress)
+                    .map(|b| crate::sys::hook::Bundle { l3: false, ..b }),
+                ..HookSpec::new(direction)
+            });
+        }
+        out.push(HookSpec {
+            frag: Some(1386),
+            whole: true,
+            detour: Some(crate::sys::hook::Detour { to: 90, back: 91 }),
+            cut_later: true,
+            mss: Some(MSS),
+            pacer: true,
+            flow_hash: true,
+            ..HookSpec::new(Direction::Egress)
+        });
         // Those that split or drop for the VLAN rules, counting as the
         // programs of the daemon do.
         let counting: Vec<HookSpec> = out
@@ -1667,8 +1807,8 @@ mod tests {
 
     /// FNV-1a over the names and the code of every program of
     /// [`programs`] whose spec has no lane relay, no breakout check, no
-    /// compression and no detour, with their number and that of their
-    /// instructions.
+    /// compression, no bundling and no detour, with their number and that of
+    /// their instructions.
     fn relay_off_digest() -> (u32, usize, usize) {
         let mut h: u32 = 0x811c_9dc5;
         let mut eat = |b: u8| {
@@ -1685,6 +1825,8 @@ mod tests {
                         || t.starts_with("bocheck=")
                         || t.starts_with("comp=")
                         || t == "decomp"
+                        || t.starts_with("bundle=")
+                        || t == "unbundle"
                         || t == "detour"
                         || t.starts_with("hdr=")
                 })
@@ -1717,12 +1859,14 @@ mod tests {
     /// 182 more; since the split tells a frame whose checksum is still to
     /// be computed by the kernel's own state, [`crate::sys::frag`], 2 960
     /// fewer; since the split cuts a packet into as many parts as it needs,
-    /// up to the largest IPv4 packet, [`crate::sys::frag`], 330 380 more.)
+    /// up to the largest IPv4 packet, [`crate::sys::frag`], 330 380 more;
+    /// since the lanes take the fragments of a packet, both the steering
+    /// and the mux of the lane server, [`crate::sys::lanes`], 10 560 more.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0xc6cb_5ff0, 498, 996_039));
+        assert_eq!(relay_off_digest(), (0x16bb_4a9c, 498, 1_006_599));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -1923,19 +2067,20 @@ mod tests {
 
     /// Without the resequencing the programs of the lanes are those of
     /// before it came (with the striping of commit feaa6be), byte for
-    /// byte: the same hashes, the same names.
+    /// byte: the same hashes, the same names. (The steering with one change
+    /// since: it takes the fragments of a packet too.)
     #[test]
     fn without_the_resequencing_the_lanes_stay_as_they_were() {
         assert_eq!(
             lane_hashes(),
             [
-                0x2dd5_cd65,
-                0xdb7e_6c1c,
-                0xff71_0aeb,
+                0xcc38_1bfd,
+                0x72f7_da93,
+                0x97fa_1b1b,
                 0xf7ef_f1ae,
-                0xf736_470a,
-                0xf0a5_14ff,
-                0x9e62_e506,
+                0x73df_a922,
+                0xfe67_0df0,
+                0x9e41_643a,
                 0xf7ef_f1ae,
             ]
         );
@@ -2098,12 +2243,19 @@ mod tests {
     /// `bpf_map_lookup_elem` returned (or a copy), on the way where a
     /// comparison found it not 0. On every way through the program.
     fn stray_stores(insns: &[Insn]) -> Vec<String> {
-        // The registers, then the slots of the stack the pacer spills its
-        // shared sums into ([`super::pace::S_FLY`], [`super::pace::S_LFLY`]).
-        const SLOTS: [i16; 2] = [super::pace::S_FLY, super::pace::S_LFLY];
+        // The registers, then the slots of the stack that hold such a value:
+        // the shared sums of the pacer ([`super::pace::S_FLY`],
+        // [`super::pace::S_LFLY`]), the counters of the bundles and the
+        // older piece of a set ([`bundle::S_TALLY`], [`bundle::S_OWN`]).
+        const SLOTS: [i16; 4] = [
+            super::pace::S_FLY,
+            super::pace::S_LFLY,
+            bundle::S_TALLY,
+            bundle::S_OWN,
+        ];
         let slot = |off: i16| SLOTS.iter().position(|s| *s == off).map(|k| 11 + k);
-        let mut states: Vec<Option<[Ptr; 13]>> = vec![None; insns.len() + 1];
-        states[0] = Some([Ptr::Other; 13]);
+        let mut states: Vec<Option<[Ptr; 15]>> = vec![None; insns.len() + 1];
+        states[0] = Some([Ptr::Other; 15]);
         let mut out = Vec::new();
         for at in 0..insns.len() {
             let Some(mut regs) = states[at].take() else {
@@ -2114,7 +2266,7 @@ mod tests {
             let (class, op) = (i.code & 0x07, i.code & 0xf0);
             let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
             // Where to go on, with the registers there.
-            let next: Vec<(usize, [Ptr; 13])> = match class {
+            let next: Vec<(usize, [Ptr; 15])> = match class {
                 // The priority of the frame, into the skb (r6, from a
                 // register: the classes in the shaper); its departure time
                 // (the pacer of the tunnels); its mark and the words over
@@ -2380,6 +2532,29 @@ mod tests {
         a.exit();
         let stray = stray_stores(&a.finish());
         assert_eq!(stray.len(), 3, "{stray:?}");
+        // Through a slot of the stack: found where it holds the skb on one of
+        // the ways there, not where it holds the value.
+        let mut a = Asm::default();
+        let done = a.label();
+        let other = a.label();
+        a.mov(R6, R1);
+        a.ld_map_fd(R1, MAP_COUNT);
+        a.mov(R2, R10);
+        a.call(MAP_LOOKUP_ELEM);
+        a.jmpi(JEQ, R0, 0, done);
+        a.stx(Size::DW, R10, bundle::S_TALLY, R0);
+        a.ldx(Size::DW, R1, R10, bundle::S_TALLY);
+        a.sti(Size::DW, R1, 0, 1);
+        a.ldx(Size::DW, R2, R1, 0);
+        a.jmpi(JEQ, R2, 0, other);
+        a.stx(Size::DW, R10, bundle::S_TALLY, R6);
+        a.bind(other);
+        a.ldx(Size::DW, R1, R10, bundle::S_TALLY);
+        a.sti(Size::DW, R1, 0, 1);
+        a.bind(done);
+        a.exit();
+        let stray = stray_stores(&a.finish());
+        assert_eq!(stray.len(), 1, "{stray:?}");
     }
 
     /// What [`spill_conflicts`] knows of a register: a place on the stack
@@ -2406,9 +2581,9 @@ mod tests {
     /// get hash, change tail, clear the hash, set hash, adjust room, l3
     /// checksum, set the departure time, change head, the lookups of
     /// sockets.
-    const READ_ONLY: [i32; 25] = [
-        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 43, 48, 50, 84, 85, 86, 99, 124,
-        192,
+    const READ_ONLY: [i32; 26] = [
+        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 32, 34, 38, 41, 43, 48, 50, 84, 85, 86, 99,
+        124, 192,
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
@@ -2783,6 +2958,9 @@ mod tests {
         Const(i64),
         Map(i32),
         Stat(usize, i64),
+        /// A place in a value of a map of the bundling (whole, all zero
+        /// when it is made).
+        Value,
         Unknown,
     }
 
@@ -2792,6 +2970,8 @@ mod tests {
     /// The placeholder the checker gives a tunnel's own hash of its control
     /// (found in the outer map, no descriptor of its own).
     const CTL_INNER: i32 = -7;
+    /// The same for an inner map of the bundling.
+    const BU_INNER: i32 = -8;
 
     /// The reads of registers or bytes of the stack that nothing wrote, on
     /// any way through the program, every jump taken and not taken. The
@@ -2805,6 +2985,8 @@ mod tests {
             regs: [Option<Reg>; 11],
             stack: [bool; 512],
             scr: [[bool; SCR]; 2],
+            /// The slots of the stack that hold a pointer into a value.
+            spilled: BTreeMap<i16, Reg>,
         }
         let mut states: Vec<Option<State>> = vec![None; insns.len() + 1];
         let mut regs = [None; 11];
@@ -2814,6 +2996,7 @@ mod tests {
             regs,
             stack: [false; 512],
             scr: [[false; SCR]; 2],
+            spilled: BTreeMap::new(),
         });
         let mut out = Vec::new();
         for at in 0..insns.len() {
@@ -2883,12 +3066,21 @@ mod tests {
                             format!("at {at}: scratch {} read before it is written", r.1)
                         });
                     }
-                    st.regs[dst] = Some(Reg::Unknown);
+                    st.regs[dst] = Some(match st.spilled.get(&i.off) {
+                        Some(v) if src == usize::from(R10) && bytes(i.code) == 8 => *v,
+                        _ => Reg::Unknown,
+                    });
                 }
                 ST | STX => {
                     need(&st, dst, &mut out);
                     if class == STX {
                         need(&st, src, &mut out);
+                    }
+                    if dst == usize::from(R10) {
+                        st.spilled.remove(&(i.off & !7));
+                        if class == STX && bytes(i.code) == 8 && st.regs[src] == Some(Reg::Value) {
+                            st.spilled.insert(i.off, Reg::Value);
+                        }
                     }
                     if let Some(r) = range(&st, dst, i64::from(i.off), bytes(i.code)) {
                         write(&mut st, r);
@@ -2908,6 +3100,7 @@ mod tests {
                             Some(Reg::Stack(o)) => Reg::Stack(o + i64::from(i.imm)),
                             Some(Reg::Const(c)) => Reg::Const(c + i64::from(i.imm)),
                             Some(Reg::Stat(k, o)) => Reg::Stat(k, o + i64::from(i.imm)),
+                            Some(Reg::Value) => Reg::Value,
                             _ => Reg::Unknown,
                         },
                         _ => Reg::Unknown,
@@ -2949,6 +3142,11 @@ mod tests {
                         Some(Reg::Map(MAP_TUN_CTL | CTL_INNER | MAP_TUN_ZEROS | MAP_TUN_FLY)) => {
                             (4, 0)
                         }
+                        // (The bundling: by device and peer, then the
+                        // slot; the flows of the detour; the peers
+                        // nothing is bundled to; the room of a CPU.)
+                        Some(Reg::Map(MAP_BU_TX | MAP_BU_RX)) => (8, 0),
+                        Some(Reg::Map(BU_INNER | MAP_BU_FLOW | MAP_BU_EASE | MAP_BU_CUT)) => (4, 0),
                         // (Its key: the ifindex and the lane.)
                         Some(Reg::Map(MAP_TUN_STAT)) => (8, 0),
                         Some(Reg::Map(MAP_LANES)) => (i64::from(lanes::PIN_KEY_SIZE), 8),
@@ -2994,6 +3192,7 @@ mod tests {
                     };
                     for (r, n) in reads {
                         match range(&st, r, 0, n) {
+                            _ if st.regs[r] == Some(Reg::Value) => {}
                             Some(r) if written(&st, r) => {}
                             _ => out.push(format!(
                                 "at {at}: helper {} reads what is not written",
@@ -3011,6 +3210,10 @@ mod tests {
                     // counters a value with a scratch not yet written.)
                     st.regs[0] = Some(match (i.imm, st.regs[1]) {
                         (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_TUN_CTL))) => Reg::Map(CTL_INNER),
+                        (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_BU_TX | MAP_BU_RX))) => {
+                            Reg::Map(BU_INNER)
+                        }
+                        (MAP_LOOKUP_ELEM, Some(Reg::Map(BU_INNER | MAP_BU_CUT))) => Reg::Value,
                         (MAP_LOOKUP_ELEM, Some(Reg::Map(MAP_TUN_STAT))) => {
                             st.scr[1] = [false; SCR];
                             Reg::Stat(1, 0)
@@ -3044,6 +3247,7 @@ mod tests {
                                 _ => None,
                             };
                         }
+                        there.spilled.retain(|k, v| st.spilled.get(k) == Some(v));
                         for (a, b) in there.stack.iter_mut().zip(st.stack) {
                             *a &= b;
                         }
@@ -3168,6 +3372,7 @@ mod tests {
             check: [fwcheck_hook::CheckMaps; 2],
             table: [crate::sys::ctable::TableMaps; 2],
             headers: [headers::HeaderMaps; 2],
+            bundle: [bundle::BundleMaps; 2],
         }
 
         impl DaemonMaps {
@@ -3214,6 +3419,7 @@ mod tests {
                     check: [(), ()].map(|()| fwcheck_hook::CheckMaps::create().unwrap()),
                     table: [(), ()].map(|()| crate::sys::ctable::TableMaps::create().unwrap()),
                     headers: [(), ()].map(|()| headers::HeaderMaps::create().unwrap()),
+                    bundle: [(), ()].map(|()| bundle::BundleMaps::create().unwrap()),
                 }
             }
 
@@ -3243,6 +3449,7 @@ mod tests {
                     check: fwcheck_hook::uses_maps(&spec.breakout).then(|| self.check[k].fds()),
                     table: uses_table(spec).then(|| self.table[k].fds()),
                     headers: uses_headers(spec).then(|| self.headers[k].fds()),
+                    bundle: uses_bundle(spec).then(|| self.bundle[k].fds()),
                 }
             }
         }
@@ -3270,6 +3477,7 @@ mod tests {
                     check: Some(maps.check[0].fds()),
                     table: Some(maps.table[0].fds()),
                     headers: Some(maps.headers[0].fds()),
+                    bundle: Some(maps.bundle[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -4132,6 +4340,7 @@ mod tests {
                 check: None,
                 table: None,
                 headers: None,
+                bundle: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -4165,6 +4374,7 @@ mod tests {
                 check: None,
                 table: None,
                 headers: None,
+                bundle: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

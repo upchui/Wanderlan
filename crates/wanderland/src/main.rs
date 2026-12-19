@@ -9,6 +9,7 @@
 mod ack_hold;
 mod api_server;
 mod args;
+mod bundle;
 mod congestion;
 mod daemon;
 mod detour;
@@ -148,6 +149,7 @@ fn main() -> ExitCode {
         reseq_lanes();
         compress_switch();
         headers_switch();
+        bundle_switch();
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -234,6 +236,35 @@ fn headers_switch() {
         ),
         Ok(false) => {}
         Err(e) => tracing::warn!("{e}; the packets of the legs go without the MPTCP option"),
+    }
+}
+
+/// The switches of the bundling between the WireGuard devices
+/// ([`wanderlan_core::sys::bundle::ENV`] and its longest wait): read once,
+/// said once where one is set (or its value is none).
+fn bundle_switch() {
+    use wanderlan_core::sys::bundle::{ENV, HOLD_ENV, HOLD_NS, start};
+    let (off, hold) = start(
+        std::env::var(ENV).ok().as_deref(),
+        std::env::var(HOLD_ENV).ok().as_deref(),
+    );
+    match off {
+        Ok(true) => tracing::info!(
+            "The bundling between the WireGuard devices: off ({ENV}=0): this box sends no bundles and tells its peers it takes none"
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("{e}; the bundling stays on"),
+    }
+    match hold {
+        Ok(HOLD_NS) => {}
+        Ok(0) => tracing::info!(
+            "The bundling between the WireGuard devices: no rest waits for the next frame ({HOLD_ENV}=0)"
+        ),
+        Ok(ns) => tracing::info!(
+            "The bundling between the WireGuard devices: a rest waits at most {} µs ({HOLD_ENV})",
+            ns / 1000
+        ),
+        Err(e) => tracing::warn!("{e}; a rest waits at most {} µs", HOLD_NS / 1000),
     }
 }
 

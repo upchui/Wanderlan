@@ -557,7 +557,9 @@ top of all alike):
 | a ping of 56 bytes, compressed (1.3.28) | VXLAN inside 40, IP 20, ICMP 8, padding 4 | 56 | 188 (204 without) | 29.8 % |
 | the same short, by the table (1.3.29) | VXLAN inside 22, IP 20, ICMP 8, padding 6 | 56 | 172 | 32.6 % |
 | UDP in a full frame (1514), split by the box | two packets as above, each with its own IP header | 1472 | 1500 + 268 | 83.3 % |
+| the same [split between the boxes](#split-between-the-boxes) (1.3.30) | the VXLAN packet of 1554 in two parts, an IP header of its own on the second, each a WireGuard packet | 1472 | 1500 + 204 | 86.4 % |
 | the same fragmented outside, where fragments pass | one packet of 1614 in two fragments | 1472 | 1500 + 134 | 90.1 % |
+| the same with [the rest in the next packet](how-it-works.md#the-rest-in-the-next-packet) (1.4.0), under load | 16 frames in 17 packets of WireGuard; VXLAN inside 22 per frame, 24 per packet (IP 20, bundle 4) | 1472 | 1592 on average | 92.5 % |
 | an ACK of a leg (no SACK) | inside IP 20, TCP 20, MPTCP 12, padding 12 | 0 | 124 | |
 | an ACK of TCP in the VXLAN tunnel | 54 inside, IP 20, TCP 20, timestamps 12, padding 6 | 0 | 172 | |
 
@@ -576,13 +578,77 @@ took 1328 in 1488). A full frame is
 the costly case for UDP that the devices send at 1500 (TCP is clamped to
 fit): beyond the second packet's 268 bytes, each frame is two packets for
 WireGuard to encrypt and the line to carry, and is lost where either is
-lost. What the boxes send themselves is next to nothing beside that: the
+lost (between two boxes of 1.4.0 a stream of them is 17 packets for 16
+frames). What the boxes send themselves is next to nothing beside that: the
 control probes (a request of about 210 bytes and its reply of 122, every
 5 s per peer, up to five a second while the lane relay's cap measures),
 WireGuard's keepalives (60 bytes every 25 s from an idle client), the
 path MTU probes (two every `mtu_probe_interval`) and a header of 96 bytes
 per split of the lane relay: under 15 kbit/s per peer, 0.02 % of a line
 of 100 Mbit/s.
+
+**What the bundling costs the boxes.** CPU time per datagram of 1472 bytes
+through the tunnel, of the whole box, with [the rest in the next
+packet](how-it-works.md#the-rest-in-the-next-packet) and with the kernel's
+fragments between the boxes (`WANDERLAN_BUNDLE=0`): two virtual machines
+with 4 vCPUs (Debian 13, kernel 6.12) on a laptop, 3 rounds in turn:
+
+| Offered | Sender, bundled | Sender, fragments | Receiver, bundled | Receiver, fragments |
+|---:|---:|---:|---:|---:|
+| 100 Mbit/s | 33 µs | 30 µs | 21 µs | 29 µs |
+| 200 Mbit/s | 23 µs | 23 µs | 16 µs | 27 µs |
+| 400 Mbit/s | 14 µs | 19 µs | 11 µs | 19 µs |
+
+The programs take some 1.4 µs per datagram on either side where the kernel
+fragments outside of them, but WireGuard encrypts, sends and decrypts 17
+packets where it had 32.
+
+**On a line like the uplink of a mobile cell** the datagrams of one flow that
+were lost, bundled and with the split of 1.3.30, both at once on the same
+line in the lab: 60 to 70 Mbit/s (another rate every 0.2 s), 25 to 28 ms, the
+data handed on in blocks of 1 ms, every tenth of them sent again 8 ms later
+but where the table says otherwise; the mean of 3 runs of 10 s (2 for the
+sender woken every 15.6 ms):
+
+| The line | Offered | Bundled | 1.3.30 |
+|---|---:|---:|---:|
+| in order | 40, 50, 55 Mbit/s | 0.00 % | 0.00 % |
+| in order, no block sent again, a sender woken every 15.6 ms | 60 Mbit/s | 0.00 % | 5.24 % |
+| the late blocks out of order | 40 Mbit/s | 0.00 % | 0.05 % |
+| | 55 Mbit/s | 0.00 % | 1.33 % |
+| no block sent again, every tenth packet up to 8 ms late | 40 Mbit/s | 0.00 % | 0.00 % |
+| | 55 Mbit/s | 0.00 % | 2.54 % |
+| 0.2 % of the packets lost | 55 Mbit/s | 0.39 % | 0.40 % |
+| 20 Mbit/s for 0.3 s, every 2 s on average | 40 Mbit/s | 4.66 % | 4.01 % |
+| | 55 Mbit/s | 7.46 % | 7.21 % |
+
+60 Mbit/s of such datagrams need 66 Mbit/s of the line bundled (with the
+Ethernet header), and 71 split. The bundled ones that were lost had a packet
+lost on the line, every one of them; the split ones on the lines that reorder
+all arrived and were given up by the kernel (more than 64 fragments later).
+**A known limit:** where the rate of a line falls far below what is sent for
+a moment (the last two rows), bundling loses somewhat more than the split
+does. The queue that runs full drops whole packets, and one of a bundle
+holds parts of two frames. Nothing in the boxes makes up for it; a shaper
+([`shape`](configuration.md)) below the rate the line keeps avoids the drops.
+
+<a id="split-between-the-boxes"></a>**Full frames split between the
+boxes** ([how](how-it-works.md#mtu-and-mss)) are what an encrypted tunnel
+sends where its path loses fragments and, since 1.3.31, all the time where
+it has several lanes: its lanes depend on no fragments of the path
+([why](how-it-works.md#lanes-and-fragments)). (Between two boxes of 1.4.0
+they go with the rest in the next packet instead, above.) Against one
+WireGuard packet in two fragments, on a path that carries those, a full
+frame costs 70 bytes more on the line (1704 for 1634, 4.3 %: the second part
+has headers of WireGuard and IP of its own), and both boxes encrypt, decrypt
+and pass on two packets for one. Between two VMs of 4 vCPUs, one lane, 400 Mbit/s of
+datagrams of 1472 bytes, both ways of it took the same CPU within the
+spread of ten rounds (11 µs per frame at the sender, 22 at the receiver: the
+kernel cuts and puts together once per frame with either). Beyond what the
+VMs carried (2 Gbit/s offered) the sender took about a quarter more, and
+1.55 Gbit/s arrived where 1.75 did in fragments (other work on the same
+computer, so these two are rough). Where a part is lost the frame is lost,
+with either.
 
 **The speed test** measures both: TCP between the boxes over the
 transport network (the line; its bytes go on a connection of their own

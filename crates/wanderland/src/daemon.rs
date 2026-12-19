@@ -565,6 +565,13 @@ struct Controller {
     /// the answers to the probes of its encrypted peers say so, unless the
     /// compression is off here.
     decodes: bool,
+    /// The network's WireGuard devices put the bundles of their peers
+    /// together, the same way ([`wanderlan_core::datapath::unbundles`]).
+    unbundles: bool,
+    /// The peers (inner addresses) whose tunnel packets the programs cut
+    /// and bundle, as the last reconcile found
+    /// ([`wanderlan_core::datapath::bundling`]).
+    bundling: BTreeSet<std::net::Ipv4Addr>,
     paths: Paths,
     /// What ran direct before this start, until the first configuration
     /// takes it ([`Self::seed_direct`]).
@@ -591,6 +598,8 @@ struct Controller {
     /// The table of the compression ([`crate::table`]): what it is told,
     /// what it stands at, and the peers it was told last.
     table_cmds: mpsc::Sender<crate::table::Cmd>,
+    /// The peers whose bundles this box takes ([`crate::bundle::judge`]).
+    bundle_peers: watch::Sender<crate::bundle::Peers>,
     table_status: watch::Receiver<crate::table::Status>,
     table_told: Option<BTreeMap<SiteId, crate::table::Peer>>,
     offer: watch::Sender<Offer>,
@@ -928,6 +937,8 @@ pub async fn run(args: Args) -> Result<()> {
     let ack_hold = crate::ack_hold::start(&sys.net).await;
     // The detour of the frames the split cannot cut as they are, the same.
     let detour = crate::detour::start(&sys.net).await;
+    // The timer of the bundling between the WireGuard devices, the same.
+    let bundle = crate::bundle::start(&sys.net).await;
     // The resequencing of striped lanes (an experiment, off unless set),
     // its device the same.
     let reseq = crate::reseq::start(&sys.net).await;
@@ -988,6 +999,12 @@ pub async fn run(args: Args) -> Result<()> {
         "detour of the split",
         crate::detour::spawn(sys.net.clone(), host.clone(), detour),
     ));
+    if let Some(b) = bundle {
+        tasks.push((
+            "timer of the bundling",
+            crate::bundle::spawn(sys.net.clone(), host.clone(), b),
+        ));
+    }
     if let Some(r) = &reseq {
         tasks.push((
             "lane resequencing",
@@ -1130,6 +1147,7 @@ pub async fn run(args: Args) -> Result<()> {
         crate::ack_hold::stop(&shared.sys.net, hold).await;
     }
     crate::detour::stop(&shared.sys.net).await;
+    crate::bundle::stop(&shared.sys.net).await;
     if let Some(r) = &reseq {
         crate::reseq::stop(&shared.sys.net, r).await;
     }
@@ -1248,6 +1266,7 @@ impl Controller {
         let (asker, asks) = probe::asker();
         let (teller, tells) = probe::teller();
         let (table_cmds, table_rx) = mpsc::channel(256);
+        let (bundle_peers, bundle_peers_rx) = watch::channel(crate::bundle::Peers::new());
         let (table_status_tx, table_status) = watch::channel(crate::table::Status::default());
         let services = Services(vec![
             (
@@ -1260,6 +1279,10 @@ impl Controller {
                     asks,
                     tells,
                 ),
+            ),
+            (
+                "loss of the bundles",
+                crate::bundle::judge(bundle_peers_rx, teller.clone()),
             ),
             (
                 "compression table",
@@ -1319,6 +1342,8 @@ impl Controller {
             waiting: false,
             has_ports: true,
             decodes: false,
+            unbundles: false,
+            bundling: BTreeSet::new(),
             direct_before: Some(crate::direct::load(&paths.direct())),
             direct_kept: crate::direct::Direct::default(),
             former_before: Some(crate::former::load(&paths.former())),
@@ -1338,6 +1363,7 @@ impl Controller {
             probes,
             asker,
             table_cmds,
+            bundle_peers,
             table_status,
             table_told: None,
             offer: offer_tx,
@@ -1761,12 +1787,14 @@ fn interface_list(
             mtu: l.mtu,
             // Its bridges, tunnels and breakouts, the lane relay's veths
             // wlr<k> (the way of a VLAN's devices into the relay's
-            // namespace) and the detour of the split (wlsum, wlsumb):
+            // namespace), the detour of the split (wlsum, wlsumb) and the
+            // timer of the bundling (wlrest, wlrestb):
             // never a trunk; the alias of these is another, so that the
             // reconcile leaves them alone.
             managed: desired::is_owner_alias(l.alias.as_deref())
                 || l.alias.as_deref() == Some(wanderlan_core::relay::VETH_ALIAS)
-                || l.alias.as_deref() == Some(wanderlan_core::sys::detour::ALIAS),
+                || l.alias.as_deref() == Some(wanderlan_core::sys::detour::ALIAS)
+                || l.alias.as_deref() == Some(wanderlan_core::sys::bundle::ALIAS),
             carries: carries.get(&l.index).cloned().unwrap_or_default(),
         })
         .collect()
@@ -1864,6 +1892,24 @@ pub async fn cleanup(args: &Args) -> Result<()> {
         match tokio::time::timeout(
             HOLD_CLEANUP_TIMEOUT,
             wanderlan_core::sys::detour::remove(&sys.net),
+        )
+        .await
+        {
+            Ok(Ok(true)) => log_change!("Cleanup: removed {device}"),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!("Cleanup: {e}"),
+            Err(_) => warn!(
+                "Cleanup: {device} not removed within {} s",
+                HOLD_CLEANUP_TIMEOUT.as_secs()
+            ),
+        }
+    }
+    // That of the timer of the bundling, the same.
+    if result.is_ok() {
+        let device = wanderlan_core::sys::bundle::SEND_DEVICE;
+        match tokio::time::timeout(
+            HOLD_CLEANUP_TIMEOUT,
+            wanderlan_core::sys::bundle::remove(&sys.net),
         )
         .await
         {
@@ -2010,13 +2056,15 @@ async fn sleep_until_opt(at: Option<Instant>) {
 /// [`wanderlan_core::sys::lanes::STRIPE_ENV`]); the compression between
 /// the WireGuard devices is off where it said so
 /// ([`wanderlan_core::sys::compress::ENV`]), its table where that or its
-/// own switch said so ([`wanderlan_core::sys::ctable::ENV`]).
+/// own switch said so ([`wanderlan_core::sys::ctable::ENV`]); the bundling
+/// the same ([`wanderlan_core::sys::bundle::ENV`]).
 fn runtime() -> Runtime {
     Runtime {
         learn_devices: true,
         lane_stripe: wanderlan_core::sys::lanes::stripe(),
         compress_off: wanderlan_core::sys::compress::off(),
         table_off: wanderlan_core::sys::compress::off() || wanderlan_core::sys::ctable::off(),
+        bundle_off: wanderlan_core::sys::bundle::off(),
         ..Runtime::default()
     }
 }
@@ -3402,7 +3450,9 @@ impl Controller {
                     .config
                     .as_ref()
                     .is_some_and(|c| c.local.fragments == config::Fragments::Outside);
-                if changed && lost == Some(true) && outside {
+                // (A tunnel with lanes splits them all the same.)
+                let one_lane = self.runtime.lanes_agreed(peer) < 2;
+                if changed && lost == Some(true) && outside && one_lane {
                     self.events.warn(format!(
                         "Packets larger than the path to \"{}\" are lost: fragments = \"outside\" (with \"auto\" this box splits the IPv4 packets itself)",
                         self.peer_label(peer)
@@ -3488,8 +3538,36 @@ impl Controller {
                     self.reconcile().await;
                 }
             }
+            Input::Probe(ProbeEvent::Unbundles { peer, unbundles }) => {
+                // (Off here: this box sends none.)
+                let changed = if unbundles && !self.runtime.bundle_off {
+                    self.runtime.unbundlers.insert(peer)
+                } else {
+                    self.runtime.unbundlers.remove(&peer)
+                };
+                if changed {
+                    info!(
+                        "\"{}\" {} bundles: the rest of a tunnel packet too large for the path goes to it {}",
+                        self.peer_label(peer),
+                        if unbundles {
+                            "takes"
+                        } else {
+                            "no longer takes"
+                        },
+                        if unbundles {
+                            "in the packet of the next one, where one follows"
+                        } else {
+                            "in a packet of its own"
+                        }
+                    );
+                    self.reconcile().await;
+                }
+            }
             Input::Probe(ProbeEvent::Table { peer, plain }) => {
-                if self
+                // (Not one of the table: what the peer says of the bundles.)
+                if let Some(note) = wanderlan_core::sys::bundle::LossNote::decode(&plain) {
+                    crate::bundle::heard(topology::inner_address(&peer), note);
+                } else if self
                     .table_cmds
                     .try_send(crate::table::Cmd::Message { peer, plain })
                     .is_err()
@@ -4373,6 +4451,7 @@ impl Controller {
             self.update_port_map().await;
         }
         self.tell_table().await;
+        self.tell_bundles();
         self.watch_storms().await;
         if let Err(e) = result {
             let msg = e.to_string();
@@ -4448,6 +4527,27 @@ impl Controller {
         {
             self.table_told = Some(peers);
         }
+    }
+
+    /// Tells the watch of the loss of the bundles the peers this box takes
+    /// them from.
+    fn tell_bundles(&self) {
+        let peers: crate::bundle::Peers = match &self.config {
+            Some(cfg) if self.unbundles && !self.runtime.bundle_off => {
+                topology::tunnels_for(&cfg.network, cfg.self_id())
+                    .into_iter()
+                    .map(|t| t.peer.id)
+                    .filter(|peer| cfg.network.tunnel_encrypted(cfg.self_id(), *peer))
+                    .map(|peer| (peer, topology::inner_address(&peer)))
+                    .collect()
+            }
+            _ => crate::bundle::Peers::new(),
+        };
+        self.bundle_peers.send_if_modified(|p| {
+            let changed = *p != peers;
+            *p = peers;
+            changed
+        });
     }
 
     /// What this network wants of the TCP congestion control of the box
@@ -4619,6 +4719,20 @@ impl Controller {
         );
         self.lanes_failed(&applied.lanes_failed);
         self.lanes_applied(applied.lanes);
+        if let Some((unbundles, bundling)) = applied.bundles {
+            if bundling != self.bundling {
+                debug!("The tunnel packets to {bundling:?} are cut and bundled by the programs");
+                self.bundling = bundling;
+            }
+            if unbundles != self.unbundles {
+                self.unbundles = unbundles;
+                debug!(
+                    "The WireGuard devices {} bundles",
+                    if unbundles { "take" } else { "take no" }
+                );
+                self.publish();
+            }
+        }
         if let Some(decodes) = applied.decodes
             && decodes != self.decodes
         {
@@ -6352,6 +6466,7 @@ mod tests {
             link(3, "wlsum", detour),
             link(4, "wlsumb", detour),
             link(5, "wlr1", Some(wanderlan_core::relay::VETH_ALIAS)),
+            link(6, "wlrest", Some(wanderlan_core::sys::bundle::ALIAS)),
         ];
         let list = interface_list(&links, &BTreeMap::new());
         let managed: Vec<_> = list
@@ -6359,7 +6474,7 @@ mod tests {
             .filter(|i| i.managed)
             .map(|i| i.name.as_str())
             .collect();
-        assert_eq!(managed, ["wlsum", "wlsumb", "wlr1"]);
+        assert_eq!(managed, ["wlsum", "wlsumb", "wlr1", "wlrest"]);
         assert!(
             list.iter()
                 .filter(|i| i.is_trunk_candidate(&list))

@@ -2,8 +2,41 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [Unreleased]
+## [1.4.0] - 2026-12-19
 
+- Full UDP packets go through an encrypted tunnel with nearly as little
+  around them as TCP. A full frame (1500 bytes of IP) does not fit the path inside
+  WireGuard and went as two packets, the second with 60 bytes of headers
+  and padding for some 90 of the frame: of what the line carried 86.4 % was
+  data. Between two boxes of 1.4.0 the rest of one frame travels in the
+  packet of the next one, 16 full frames in 17 packets: 92.5 % (TCP through
+  the lane relay: 93.3 % with this version, see below). On a line of 100 Mbit/s in the lab 91 Mbit/s of
+  data arrived where 83 did. The frame is cut after the compression, so
+  datagrams of up to 1390 bytes go in one packet (1358 before).
+  Nothing waits where little goes through: a rest waits for the next frame
+  only where large UDP frames come at more than 16 Mbit/s (8 of them more
+  than one every 0.75 ms), and then at most 1 ms; every other leaves at once,
+  as before. TCP and small packets never wait, and a flow keeps its order. A
+  lost packet costs the one or two frames with a part in it, as before, and
+  one that comes late, on a line that reorders, none: its frames are put
+  together up to 0.2 s later. Where a line
+  gets far more than it carries, the peer counts which way brings more
+  frames through, bundled or not, and has the box take that one. The BPF
+  programs of the WireGuard devices do it all, nothing passes the daemon; a
+  timer needs a veth pair of the daemon (`wlrest`, `wlrestb`), which goes
+  when it stops. It does not ask whether the path loses fragments: the bytes
+  are saved on any. Towards a box of 1.3.31 or older the split stays as it was,
+  and `WANDERLAN_BUNDLE=0` turns the bundling off on a box
+  (`WANDERLAN_BUNDLE_HOLD=0`: no rest waits). `wanderlan status` says
+  `bundling: both ways; 16000 packets cut, the rest of 15000 in the next
+  one (waited 0.1 ms, at most 1.0 ms)` (`bundled`, `wireguard.bundle`; there
+  also how many of the peer's packets the line lost, and how many came late:
+  `missing`, `behind`, `behind_most`).
+- Where the path to a peer gets smaller under the lane relay's connections,
+  the box no longer keeps that size for ten minutes for everything else it
+  sends to the peer through WireGuard: the MTU of their routes is locked
+  (`mtu lock`), so the packets on their way are fragmented once instead of
+  answered by the box's own ICMP.
 - The packets of the lane relay's connections carry 1400 bytes of data
   instead of 1372 on a path of 1500, 2 % more through the same line, and
   their pure ACKs take 92 bytes instead of 124. The MPTCP option of 28
@@ -21,6 +54,69 @@ All notable changes to wanderlan are documented in this file.
   their network, and the box on the server's side could not open the
   connection on as the device. The box on the server's side needs the
   update.
+
+## [1.3.31] - 2026-12-19
+
+- **Update both boxes of a tunnel.** Each may come first, and a tunnel
+  works while only one has this version, but one thing gets a little worse
+  until the other has it too: a box with this version sends its full UDP
+  frames over all lanes, and one still on 1.3.30 lost 0.3 % of them where
+  very many flows started at once (209 of 62,400; at most 11 of 1,560 in
+  one burst; 5 of 940,000 of steady flows). Between two boxes of 1.3.30 on
+  a path that loses fragments these arrived, as they all went over lane 1.
+  With this version at both ends none of 1.6 million was lost. The kernel
+  of a box of 1.3.30 gives a packet up where more than 64 other fragments
+  come in between its parts, as four lanes side by side bring them (below).
+- This is the last version for kernels older than Linux 6.6: the next ones
+  need 6.6 or later. A box that stays on an older kernel keeps this one
+  (`sudo apt-mark hold wanderlan`).
+- Full UDP frames arrive on every lane of a tunnel. **Affected:
+  1.3.0 to 1.3.30**, encrypted tunnels over IPv4 with more than one lane
+  (four are the default) whose path is too small for a full frame (any of
+  1500 bytes) and carries IP fragments, with `fragments` at `auto` or
+  `outside`: UDP datagrams of more than 1358 bytes, and every other IPv4
+  packet of more than 1386 that is not TCP, from the side of the lane
+  client (a box behind NAT, as a rule) to that of the lane server were
+  lost, all of a flow, where the flow was on lane 2, 3 or 4; on lane 1 they
+  arrived. Nothing counted or logged it. The other direction, TCP, frames
+  that fit, plain tunnels and tunnels with one lane were fine, and so were
+  paths that lose fragments, so it could come and go with the path. **Until
+  a box has this version: `wanderlan settings fragments inside` at the lane
+  client** (`wanderlan settings fragments default` takes it back).
+  The cause: such a frame's WireGuard packet went in two fragments, and the
+  lane server tells the lane of a packet by a mark in its first bytes, one
+  packet at a time, before its kernel puts fragments together. It let them
+  pass, and the packet put together, still marked, came to the WireGuard
+  device of lane 1, which dropped it. Now:
+  - A tunnel with several lanes never depends on fragments of the path.
+    Frames too large for it are split between the boxes, or by the box
+    towards one that cannot put them together (1.3.29 or older), whatever
+    the test of the fragments found last and whatever `fragments` says.
+    `outside` so has no effect on such a tunnel, and the command, the
+    terminal UI and `wanderlan status` (`the tunnel has lanes: none depends
+    on fragments of the path`) say so. Where fragments did arrive that is
+    70 bytes more per full frame on the line (1704 for 1634, 4.3 %) and a
+    second packet for WireGuard (no more CPU that could be measured at 400
+    Mbit/s; about a tenth less at the limit of the CPU).
+  - The lane server takes fragments too: it gives the first one the port of
+    the lane's own device, where the kernel delivers what it puts together.
+    So a server with this version gets the full frames of a client of 1.3.30
+    or older, and those of a path that got smaller since it was measured. (A
+    firewall on the lane server that lets in only the WireGuard port, not
+    51825 to 51827, still drops these.)
+  - The parts of a frame split between the boxes take the lane of their
+    flow. In 1.3.30 they all went over lane 1, past the smaller packets of
+    the same flow on its own lane.
+  - The box that puts them together lets up to 4096 other fragments of its
+    peer come in between the parts of a packet, instead of 64
+    (`net.ipv4.ipfrag_max_dist`, widened and put back as the two limits of
+    1.3.30; the unit of systemd lets it write it). Lanes run side by side,
+    and with 64 the kernel dropped a few full frames: in the lab 0.02 % of
+    800 Mbit/s, up to 0.8 % where 120 flows sent at the same moment. A peer
+    still on 1.3.30 loses some of what it gets until it is updated (see
+    above); behind one of 1.3.29 or older the devices themselves put the
+    packets together, with the limit of their own kernels, and lose about
+    as much.
 - A connection that finds no warm connection of the lane relay no longer
   runs over one that became plain TCP. The relay dialed one and sent the
   device's data at once; where the last packet of the handshake and the
@@ -32,6 +128,12 @@ All notable changes to wanderlan are documented in this file.
   6.18 that was not seen. The relay now sends the data once the other box
   answered its hello (a round trip more for the first byte of such a
   connection), and dials anew what became plain TCP all the same.
+- A change of the settings, such as another control port, no longer fails
+  now and then with "put the BPF program for … frames in place: … Bad file
+  descriptor" and goes back to the state before. It could happen where the
+  programs do not hang on TCX links, as in a container without a BPF file
+  system: the watch of the detour, which runs every 5 seconds, closed a
+  program that was just being put in place.
 
 ## [1.3.30] - 2026-12-18
 

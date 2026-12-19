@@ -743,7 +743,9 @@ comparison. The status says it at the tunnel (`wanderlan status`, the peer
 details of the terminal UI), and the log when the path heals. The setting
 `fragments` decides it per box (`wanderlan settings fragments …`, Settings
 `8`): `auto` (the default) as described, `inside` towards every peer whose
-path is smaller than a full frame, `outside` never. Over IPv6 no router
+path is smaller than a full frame, `outside` never. A tunnel with several
+[lanes](#wireguard-lanes) splits with each of the three, whatever the test
+found: none of its lanes depends on fragments of the path. Over IPv6 no router
 fragments a tunnel packet, only the box that sends it, and only after an
 ICMPv6 Packet Too Big came back (lost where a firewall drops those or the
 fragments): there `auto` splits inside like `inside`, at the path MTU − 74
@@ -795,15 +797,19 @@ the device that got them, in Linux for 30 s in at most 4 MB: under overload
 with loss that memory fills within seconds, and from then on nearly every
 split packet is lost. The box that reassembles has its own limits: the parts
 of a packet wait 1 s instead of 30, in up to 1/32 of the memory (at most
-64 MiB) instead of 4 MB (`net.ipv4.ipfrag_time` and `ipfrag_high_thresh` of
-its network namespace, so for every IPv4 reassembly there, also connection
-tracking's; only widened, the values before written down in the state
-directory first and put back when no tunnel is encrypted any more, when the
-daemon stops, and by `wanderland --cleanup` after a crash). It says so in
-the answers to its peer's probes; a box of a version before, one that cannot
-set its limits (a read-only `/proc/sys`) and one with
-`WANDERLAN_TUNNEL_SPLIT=0` do not, and their peers split the IP packets as
-described above. Fragments to the box's address in WireGuard that did not
+64 MiB) instead of 4 MB, and up to 4096 other fragments of the same sender
+may come in between them instead of 64 (beyond that the kernel takes the
+first part for one of an older packet with the same ID and drops it: over
+several lanes, which the cores serve at the same time, a burst has more than
+64). These are `net.ipv4.ipfrag_time`, `ipfrag_high_thresh` and
+`ipfrag_max_dist` of its network namespace, so for every IPv4 reassembly
+there, also connection tracking's (only widened, the values before written
+down in the state directory first and put back when no tunnel is encrypted
+any more, when the daemon stops, and by `wanderland --cleanup` after a
+crash). It says so in the answers to its peer's probes; a box of a version
+before, one that cannot set the first two (a read-only `/proc/sys`) and one
+with `WANDERLAN_TUNNEL_SPLIT=0` do not, and their peers split the IP packets
+as described above. Fragments to the box's address in WireGuard that did not
 come out of the WireGuard device are dropped before any reassembly (the
 chain `wl-fragments` of the nftables table `ip wanderlan`, before the defragmenting
 of connection tracking): one from outside could otherwise complete a tunnel
@@ -811,7 +817,13 @@ packet that came out of WireGuard. The box itself still splits IPv4 packets
 larger than a full frame, and answers IPv6 ones with a Packet Too Big of
 1500. `wanderlan status` says `frames larger than 1386 bytes go whole, their
 tunnel packets split between the boxes` (`--json`: `split_between`); the
-frames sent so count as split.
+frames sent so count as split. A tunnel with several lanes splits so all the
+time, also where fragments arrive (what that costs:
+[Performance](performance.md#split-between-the-boxes)).
+
+Two boxes of 1.4.0 on go a step further and send the rest of such a
+tunnel packet in the packet of the next one: see [The rest in the next
+packet](#the-rest-in-the-next-packet).
 
 The program counts what it does there, per tunnel: `wanderlan status` shows
 `frames split 12, Packet Too Big sent 3` below the note at the tunnel (the
@@ -837,6 +849,117 @@ daemon took, why, and the programs that fell back to helpers. (The
 kernels of Raspberry Pi OS 11, 5.15 and 6.1, are built without the VLAN
 filtering of the bridge, which wanderlan needs; there only the programs are
 checked.)
+
+### The rest in the next packet
+
+A full frame of a device (1500 bytes of IP) is 1554 bytes as a VXLAN packet,
+and WireGuard carries 1440 over a path of 1500. Fragmented by the kernel it
+goes as 1436 and 138 bytes, which are 1500 and 204 on the path: 1472 bytes
+of data in 1704 (86.4 %). The second packet costs 60 bytes of headers and
+padding for some 90 of the frame. Between two boxes of 1.4.0 on that packet
+is saved: the BPF programs of the network's WireGuard device and its lanes
+cut the tunnel packet themselves, and its rest travels at the end of the
+packet of the next one (the principle of the AGGFRAG payload of RFC 9347,
+with at most two pieces in a packet).
+
+**The bytes.** The programs cut after the
+[compression](#compression-between-the-wireguard-devices), so a full frame
+is 1522 bytes by the table, not 1554, and an inner packet of up to 1418
+bytes goes whole (1386 before). Of the 1440 bytes 20 are the IP header, 4
+the bundle's, 1416 carry pieces. The frame's 1502 (without its IP header)
+fill them and leave 86; the next one has 1330 left beside these and leaves
+172, and so on: after 16 frames the rest is as large as a packet can take,
+and it goes on its own. 16 full frames go in 17 packets, 23,552 bytes of
+data in 25,468 on the path: 92.5 %. (TCP through the lane relay has 93.3 %.)
+The packets are a multiple of 16 bytes, as WireGuard pads them: 1424 on a
+path of 1492 (PPPoE), 13 frames in 14 packets, 92.4 %, and 1408 on one of
+1500 over IPv6, 11 in 12, 91.1 %.
+
+**Nothing waits where little goes through.** A rest waits only where the next
+frame is about to come: where 8 large UDP frames more came to that peer on
+that lane than one every 0.75 ms (16 Mbit/s of full frames). Each that comes
+sooner after the one before counts one up, to 32 at most; a longer pause
+takes one away for every 0.75 ms. So a flow has to start with 8 of them, and
+a sender whose timer wakes it only every 15.6 ms (Windows), for all that its
+rate owes, is bundled from the first frame of each turn. Any other rest
+leaves at once in a packet of its own, as the kernel sends it. One that waits leaves with the next large frame, or by a timer
+after 4 times the mean gap of the frames, at least 0.25 and at most 1 ms
+after it was cut. Small packets never wait and are sent as they were; one of
+the very flow whose rest waits is cut itself, takes the rest along and
+leaves at once, so a flow keeps its order. TCP never waits. (One exception: a
+sender on the box itself, a VM or a container, whose large frames take the
+detour for their checksum. Where it changes its CPU, a small packet may pass
+the large one before it, in the lab up to 4 of 18,800.)
+
+The timer needs no daemon: a packet of a few bytes lies in the `fq` qdisc of
+`wlrest`, one end of a veth pair of the daemon, until the time it was given,
+and comes in on the other end, `wlrestb`, whose program sends the rest. The
+daemon makes the pair at its start and puts it back where it went; while it
+is not in place the kernel fragments as before. It goes when the daemon
+stops, and `wanderland --cleanup` removes it after every end of the service.
+
+**The packets.** Inside WireGuard a bundle is an IP packet of protocol 254
+(that of the table, whose decoders drop this version of it): its ID is a
+sequence number per lane and peer, 4 bytes say what the frame was, the epoch
+of the sender and the length of the rest; then the first piece of one
+frame, then the rest of the one whose first piece came in the packet with
+the number before. The peer keeps the first pieces, and the rests that
+overtook theirs, for at most 0.2 s in a ring per lane and peer (64 and 32
+pairs of slots, 301 KB in all). Nearly every piece finds its other in the next
+packet; one whose other is late keeps its slot, and the packets after it take
+the other of the pair. So a packet may come late by that time, however many
+overtook it. (The kernel gives a fragment up once 64 others of the same
+sender came after it, some 6 ms at 60 Mbit/s, where the box did not widen
+that, as it does since 1.3.31.) What it puts together is the packet as it was cut, compressed as
+it was, so the rules of the table hold for it as for any other: one frame
+never gets to the device or VLAN of another. A box that starts again has
+another epoch, and pieces of two runs never meet.
+
+**Loss.** A lost packet costs the frames that had a piece in it, two at most;
+the next packet stands for itself. Of packets lost at random that is as many
+as with the kernel's fragments, whose loss costs the frame too. It differs
+where the queue of a line runs full: the kernel's second packets are small,
+and what is dropped is mostly two packets of one frame, where a bundle takes
+two frames with it. On a line that falls from 65 to 20 Mbit/s for 0.3 s now
+and then 4.7 % of the frames were lost in the lab, and 4.0 % as fragments;
+where the line only just carries the flow, the bytes saved count for more
+([performance](performance.md)). The status tells the two apart
+(`wireguard.bundle` in `--json`): `missing` counts the bundles the line lost,
+`lost` the pieces whose other never came, `behind` the bundles that came after
+a later one, `behind_most` by how many packets at most.
+Where a line gets far
+more than it carries, a queue counted in bytes drops the small second
+packets least, so more frames may arrive with every rest on its own; one
+counted in packets drops all alike, and bundled more arrive. So the receiver
+counts, per peer, the frames it put together and the pieces whose other
+never came. Where more than 25 pieces are lost per 100 frames two seconds in
+a row (in the first the queue of the line may still be filling) it has the
+sender try the other way for a second (a message sealed as those of the
+table), keeps the one that brought more, and tries again after 5 s, then
+less and less often (at most every 40 s) while it lasts. A shaper on the tunnel
+([`shape`](performance.md)) drops whole frames before they are cut: with it
+the line carries full frames at any overload.
+
+**When.** Towards a peer that says in the answers to its probes that it
+takes bundles and reassembles, wherever a full frame does not fit the path
+and the path carries 1100 bytes or more inside WireGuard, also where it
+carries fragments (the bytes are saved there too). With `fragments =
+"outside"` only a tunnel with several lanes does it, which depends on no
+fragments of the path whatever the setting says. To any other peer, and while a program is not in place, the
+tunnel packets go as described above.
+The route to the peer's address in WireGuard loses the MTU of the
+path only once the programs of all its devices are in place, and gets it
+back before one goes. `WANDERLAN_BUNDLE=0` turns it off on a box, both ways.
+Frames that several cores send to one peer on one lane at once wait for each
+other, some 10 to 20 µs at most (a lock per lane and peer). One that waited
+that long is cut by its core on its own, its rest in a packet right behind
+(`apart` in the status; those have sequence numbers of their own): no full
+frame leaves uncut, so none depends on fragments of the path.
+`wanderlan status` shows `bundling: both ways; 16000 packets cut, the rest of
+15000 in the next one (waited 0.1 ms, at most 1.0 ms)` at the tunnel (the
+peer details of the terminal UI: `Bundling`; `--json`:
+`wireguard.bundle`, and `bundled` beside `split_between`).
+`scripts/bundle-lab.sh` measures it against the kernel's fragments.
 
 ## What the box measures in each tunnel
 
@@ -1297,7 +1420,21 @@ it keeps its ports, so the firewall and the port forward see only the
 WireGuard port), and its lanes answer from that port. The client's
 uplinks give the answers back the ports its lane device expects. No
 packet waits anywhere for this: each is rewritten in place (its UDP
-checksum with it) as it passes. The lane server skips connection tracking
+checksum with it) as it passes. <a id="lanes-and-fragments"></a>None of it
+depends on fragments of the path: a frame too large for the path is split
+[between the boxes](#mtu-and-mss) or by this box, whatever `fragments` says
+and whether the path carries fragments or not, so every WireGuard packet of
+a lane fits the path. (The mark is in the first bytes of a packet, and a
+socket chosen for a first fragment is lost when the kernel puts the packet
+together. Up to 1.3.30 a tunnel with lanes sent its packets in fragments
+where the path carried them, and the lane server dropped those of lanes 2 to
+4.) Where fragments come all the same (from a lane client of 1.3.30 or
+older, on a path that got smaller since the boxes measured it, of a frame
+no box can split), the lane server gives the first one the port of its
+lane's device as destination (51825 to 51827), and the kernel puts the
+packet together for that device. A firewall on the lane server sees such a
+packet at that port: one that lets in only the WireGuard port drops it, as
+it was lost before. The lane server skips connection tracking
 for its WireGuard port (also where `skip_conntrack` would not, but `off`,
 where it runs one lane), and for its lanes' ports where it is the lane
 server of every tunnel with lanes: for a tracked packet the kernel's NAT
@@ -1310,7 +1447,9 @@ not by the state of a connection.
 **Steering.** A program on the way out of `wlgx` pins each new flow
 inside the tunnel (by the flow hash of its VXLAN packets) to a lane that
 is up, and every later packet of the flow follows its pin, so no flow is
-ever reordered. What a lane decrypts goes to the VXLAN tunnels inside
+ever reordered. The parts of a frame split between the boxes share the hash
+and take the same lane (in 1.3.30 they all took lane 1, past the flow's
+smaller packets). What a lane decrypts goes to the VXLAN tunnels inside
 where it comes in, as what `wlgx` decrypts does (the guard of the inner
 port lets in `wlgx` and its lane devices, each by its name; a firewall on
 the box must let in the lane devices as it does `wlgx`, `wlg*` takes them
@@ -1579,7 +1718,12 @@ the route it took, so a segment of a leg stays within the path padded
 too; the tunnel's own traffic, routed at the device's MTU, keeps a
 multiple of 16 (up to 15 bytes less). Its SYNs announce an MSS of
 1514 (what the WireGuard device carries), so each end sends what its own
-route allows and a leg follows the measured path for its whole life. Each
+route allows and a leg follows the measured path for its whole life. The
+MTU of these routes is locked (`mtu lock`): the segments go without DF, so
+where the path gets smaller under a leg the few that are on their way are
+fragmented once. With DF the box answered itself by ICMP, and its kernel
+kept that MTU for ten minutes for everything to the peer's address in
+WireGuard. Each
 box takes the TCP timestamps out of the SYNs that come to its leg ports
 through WireGuard (`reset tcp option timestamp`, comment `wl relay ts` in
 the chain `relay-pre`) and answers without them, so the legs run without

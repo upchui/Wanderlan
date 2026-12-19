@@ -32,7 +32,9 @@ trunk interface is renamed to `trunk0`. Clients add VLAN subinterfaces
 natc1 and natc2 reach the others through the NAT, nobody reaches them; they
 join site1 in case 92 (clients behind NAT, plain VXLAN in `nat` mode) and
 site3 in case 94 (encrypted tunnels: WireGuard through the NAT; the case
-watches the NAT and the control port with tcpdump).
+watches the NAT and the control port with tcpdump). natc1 joins site2 in
+case 98 (full frames on each of four WireGuard lanes, on paths that carry
+fragments, lose them and change under the traffic).
 
 The sites of the networks over IPv4 but site3 (IPv6 for its breakout)
 have IPv6 off (Docker's default, `net.ipv6.conf.{all,default}.disable_ipv6

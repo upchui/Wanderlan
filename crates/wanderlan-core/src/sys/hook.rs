@@ -103,6 +103,11 @@ pub struct HookSpec {
     /// the daemon's detour first, which completes it ([`super::detour`]),
     /// and is split as it comes back.
     pub detour: Option<Detour>,
+    /// With [`Self::whole`] and [`Self::detour`]: the tunnel packets are cut
+    /// on the WireGuard device ([`super::bundle`]), not by the kernel, so a
+    /// frame whose checksum is still to be computed goes through the detour
+    /// before, and the smaller ones of its flow after it.
+    pub cut_later: bool,
     /// Limit the broadcast and multicast frames per VLAN (outgoing frames
     /// of a tunnel, [`super::storm`]).
     pub storm: Option<super::storm::StormLimits>,
@@ -189,6 +194,12 @@ pub struct HookSpec {
     /// ([`Self::to_base`]), in both directions. `None`: no code of it at
     /// all.
     pub headers: Option<Headers>,
+    /// The bundling of the tunnel packets too large for the path
+    /// ([`super::bundle`]), on the same devices: outgoing after the
+    /// compression, to the peers that take bundles; incoming before the
+    /// decoder, from the peers that may send them. `None`: no code of it at
+    /// all.
+    pub bundle: Option<Bundle>,
 }
 
 /// The peers whose legs go without the MPTCP option ([`super::headers`]).
@@ -202,6 +213,41 @@ pub struct Headers {
     /// The peers, by their inner address, each with the index this box gave
     /// it ([`super::headers::set_peers`]).
     pub peers: Vec<(std::net::Ipv4Addr, u8)>,
+}
+
+/// The bundling of a network's WireGuard device ([`super::bundle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bundle {
+    /// The packets are IP packets (a WireGuard device); else they come
+    /// after an Ethernet header (the tests).
+    pub l3: bool,
+    /// The peers: outgoing those that take bundles, incoming those whose
+    /// bundles are taken.
+    pub peers: Vec<BundlePeer>,
+    /// Outgoing: the device of the timer, where a rest may wait for the next
+    /// frame ([`super::bundle::SEND_DEVICE`]); `None`: every rest leaves at
+    /// once.
+    pub hold: Option<BundleHold>,
+}
+
+/// A peer of the bundling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundlePeer {
+    /// Its inner address.
+    pub inner: std::net::Ipv4Addr,
+    /// The UDP port of its VXLAN tunnels inside (outgoing).
+    pub port: u16,
+    /// The largest inner packet the path to it carries (outgoing).
+    pub room: u16,
+}
+
+/// Where a rest waits, and how long at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleHold {
+    /// The index of [`super::bundle::SEND_DEVICE`].
+    pub to: u32,
+    /// The longest wait (ns).
+    pub ns: u32,
 }
 
 /// The compression of the VXLAN packets of a network's WireGuard device
@@ -637,6 +683,12 @@ pub enum Count {
     /// segments are too large (outgoing frames of a tunnel,
     /// [`super::detour`]).
     Detoured,
+    /// A packet the bundling had half rewritten when a helper failed,
+    /// dropped (outgoing frames of a WireGuard device, [`super::bundle`]).
+    BundleFailed,
+    /// A piece of a frame whose other one never came (incoming frames of a
+    /// WireGuard device, [`super::bundle`]).
+    BundleLost,
     /// A packet of a leg without its MPTCP option that cannot be restored,
     /// dropped (incoming frames of a WireGuard device,
     /// [`super::headers`]).
@@ -661,7 +713,8 @@ impl Count {
             Self::CompressFailed => 8,
             Self::TableMiss => 9,
             Self::Detoured => 10,
-            // (11 and 12: the bundles of the packets.)
+            Self::BundleFailed => 11,
+            Self::BundleLost => 12,
             Self::HeadersRefused => 13,
             Self::HeadersFailed => 14,
         }
@@ -682,6 +735,8 @@ impl Count {
             Self::CompressFailed,
             Self::TableMiss,
             Self::Detoured,
+            Self::BundleFailed,
+            Self::BundleLost,
             Self::HeadersRefused,
             Self::HeadersFailed,
         ]
@@ -817,6 +872,7 @@ impl HookSpec {
             frag: None,
             whole: false,
             detour: None,
+            cut_later: false,
             storm: None,
             prio: Vec::new(),
             count: false,
@@ -834,6 +890,7 @@ impl HookSpec {
             relay: None,
             compress: None,
             headers: None,
+            bundle: None,
         }
     }
 
@@ -875,6 +932,7 @@ impl HookSpec {
                 .compress
                 .as_ref()
                 .is_none_or(|c| self.direction == Direction::Egress && c.peers.is_empty())
+            && self.bundle.as_ref().is_none_or(|b| b.peers.is_empty())
             && self
                 .lanes
                 .as_ref()
@@ -1026,6 +1084,9 @@ impl HookSpec {
             if self.detour.is_some() {
                 rest.push("detour".into());
             }
+            if self.cut_later {
+                rest.push("later".into());
+            }
         }
         if let Some(storm) = &self.storm {
             rest.push(storm.token());
@@ -1077,6 +1138,15 @@ impl HookSpec {
         }
         if let Some(h) = &self.headers {
             rest.push(format!("hdr={}", h.peers.len()));
+        }
+        if let Some(b) = &self.bundle {
+            rest.push(match self.direction {
+                Direction::Egress => {
+                    let rooms: Vec<String> = b.peers.iter().map(|p| p.room.to_string()).collect();
+                    format!("bundle={}", rooms.join(","))
+                }
+                Direction::Ingress => "unbundle".into(),
+            });
         }
         if let Some(lanes) = &self.lanes {
             if !lanes.serve.is_empty() {
@@ -1356,6 +1426,19 @@ impl HookSpec {
         }
         if let Some(relay) = &self.relay {
             parts.push(relay.describe());
+        }
+        if let Some(b) = self.bundle.as_ref().filter(|b| !b.peers.is_empty()) {
+            let peers: Vec<String> = b.peers.iter().map(|p| p.inner.to_string()).collect();
+            parts.push(match self.direction {
+                Direction::Egress => format!(
+                    "the tunnel packets to {} too large for the path are cut and bundled",
+                    peers.join(", ")
+                ),
+                Direction::Ingress => format!(
+                    "the bundled tunnel packets of {} are put together",
+                    peers.join(", ")
+                ),
+            });
         }
         if let Some(c) = &self.compress {
             match self.direction {

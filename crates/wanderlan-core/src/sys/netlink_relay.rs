@@ -72,9 +72,19 @@ fn rule_of(msg: &RuleMessage) -> Option<Option<RelayRule>> {
     Some((tcp && !other_iif).then_some(rule))
 }
 
+/// The metrics of a leg's route that stay as they are: its MTU
+/// (`RTAX_LOCK`, a bit per metric). Its segments then go without DF. With
+/// it one larger than a route whose MTU just fell was answered by this box
+/// itself (ICMP "fragmentation needed"), and the kernel kept that MTU for
+/// 10 minutes for the peer's inner address in the main table: it
+/// fragmented the tunnel's packets there before the bundling got them
+/// ([`super::bundle`]).
+const MTU_LOCKED: u32 = 1 << 2;
+
 /// The relay's route of `msg` (by its protocol, in a lane table), with
 /// the names of the interfaces by index; one it cannot read as such is
-/// `None` in the pair.
+/// `None` in the pair. An MTU that is not locked ([`MTU_LOCKED`]) is read
+/// as 0, which no route wanted has: it is replaced in its place.
 fn route_of(msg: &RouteMessage, names: &BTreeMap<u32, String>) -> Option<Option<RelayRoute>> {
     if msg.header.protocol != RouteProtocol::Other(RT_PROTOCOL) {
         return None;
@@ -84,6 +94,7 @@ fn route_of(msg: &RouteMessage, names: &BTreeMap<u32, String>) -> Option<Option<
     let mut oif = None;
     let mut src = None;
     let mut mtu = None;
+    let mut locked = false;
     for a in &msg.attributes {
         match a {
             RouteAttribute::Table(t) => table = *t,
@@ -95,6 +106,7 @@ fn route_of(msg: &RouteMessage, names: &BTreeMap<u32, String>) -> Option<Option<
                     RouteMetric::Mtu(v) => u16::try_from(*v).ok(),
                     _ => None,
                 });
+                locked = m.contains(&RouteMetric::Lock(MTU_LOCKED));
             }
             _ => {}
         }
@@ -116,7 +128,7 @@ fn route_of(msg: &RouteMessage, names: &BTreeMap<u32, String>) -> Option<Option<
             RouteTarget::Dev {
                 dev: dev.clone(),
                 src,
-                mtu,
+                mtu: if locked { mtu } else { 0 },
             }
         }
         _ => return Some(None),
@@ -233,6 +245,7 @@ impl Netlink {
                     .scope(RouteScope::Link)
                     .pref_source(*src);
                 metrics = Some(vec![
+                    RouteMetric::Lock(MTU_LOCKED),
                     RouteMetric::Mtu(u32::from(*mtu)),
                     RouteMetric::Advmss(u32::from(LEG_ADVMSS)),
                 ]);
@@ -302,22 +315,31 @@ mod tests {
             .output_interface(5)
             .pref_source(Ipv4Addr::new(241, 1, 2, 3))
             .build();
-        msg.attributes.push(RouteAttribute::Metrics(vec![
-            RouteMetric::Mtu(1420),
-            RouteMetric::Advmss(1380),
-        ]));
-        assert_eq!(
-            route_of(&msg, &names),
+        let route = |mtu| {
             Some(Some(RelayRoute {
                 table: TABLE_BASE + 1,
                 dst: (Ipv4Addr::new(242, 0, 0, 1), 32),
                 target: RouteTarget::Dev {
                     dev: "wlgx1".into(),
                     src: Ipv4Addr::new(241, 1, 2, 3),
-                    mtu: 1420,
+                    mtu,
                 },
             }))
-        );
+        };
+        msg.attributes.push(RouteAttribute::Metrics(vec![
+            RouteMetric::Lock(MTU_LOCKED),
+            RouteMetric::Mtu(1420),
+            RouteMetric::Advmss(1380),
+        ]));
+        assert_eq!(route_of(&msg, &names), route(1420));
+        // One of a version that did not lock the MTU: another than wanted,
+        // to the same destination.
+        msg.attributes.pop();
+        msg.attributes.push(RouteAttribute::Metrics(vec![
+            RouteMetric::Mtu(1420),
+            RouteMetric::Advmss(1380),
+        ]));
+        assert_eq!(route_of(&msg, &names), route(0));
         let unreachable = RouteMessageBuilder::<Ipv4Addr>::new()
             .table_id(TABLE_BASE + 3)
             .destination_prefix(Ipv4Addr::new(240, 0, 0, 0), 5)

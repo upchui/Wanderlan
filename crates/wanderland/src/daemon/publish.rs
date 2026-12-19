@@ -318,6 +318,7 @@ impl Controller {
         } else {
             BTreeSet::new()
         };
+        let takes_bundles = encrypted_peers.clone();
         let nat: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             cfg.local
                 .tunnel_modes
@@ -444,6 +445,11 @@ impl Controller {
                 _ => BTreeSet::new(),
             },
             reassembles,
+            unbundles: if self.unbundles && !self.runtime.bundle_off {
+                takes_bundles
+            } else {
+                BTreeSet::new()
+            },
         });
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())

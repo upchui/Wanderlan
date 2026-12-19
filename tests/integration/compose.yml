@@ -79,6 +79,7 @@ services:
       net.ipv6.conf.default.disable_ipv6: "1"
       net.ipv4.ipfrag_time: "1"
       net.ipv4.ipfrag_high_thresh: "67108864"
+      net.ipv4.ipfrag_max_dist: "4096"
     environment:
       ROLE: site
       TRUNK_NET: "10.200.31."

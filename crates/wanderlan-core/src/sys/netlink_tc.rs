@@ -177,6 +177,8 @@ struct Uses {
     /// Those of the legs' packets without the MPTCP option
     /// ([`super::headers::header_maps`]).
     headers: bool,
+    /// Those of the bundling ([`super::bundle::kernel_maps`]).
+    bundle: bool,
 }
 
 impl Uses {
@@ -194,6 +196,7 @@ impl Uses {
             check: super::fwcheck_hook::uses_maps(&spec.breakout),
             table: hookgen::uses_table(spec),
             headers: hookgen::uses_headers(spec),
+            bundle: hookgen::uses_bundle(spec),
         }
     }
 
@@ -210,6 +213,7 @@ impl Uses {
             || self.check
             || self.table
             || self.headers
+            || self.bundle
     }
 }
 
@@ -413,6 +417,11 @@ impl Programs {
         } else {
             None
         };
+        let bundle_maps = if uses.bundle {
+            Some(super::bundle::kernel_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -437,6 +446,7 @@ impl Programs {
                 check: check_maps.as_ref().map(|m| m.fds()),
                 table: table_maps.as_ref().map(|m| m.fds()),
                 headers: header_maps.as_ref().map(|m| m.fds()),
+                bundle: bundle_maps.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -670,6 +680,25 @@ impl Programs {
             }
         }
     }
+}
+
+/// Room in the maps of the bundling for the peers of `spec` on interface
+/// `index`, before its program goes there ([`super::bundle`]).
+fn bundle_room(index: u32, spec: &HookSpec) -> Result<(), String> {
+    let peers: BTreeSet<_> = spec
+        .bundle
+        .iter()
+        .flat_map(|b| b.peers.iter().map(|p| p.inner))
+        .collect();
+    let maps = if peers.is_empty() {
+        match super::bundle::made_maps() {
+            Some(maps) => maps,
+            None => return Ok(()),
+        }
+    } else {
+        super::bundle::kernel_maps()?
+    };
+    maps.prepare(index, spec.direction, &peers)
 }
 
 /// The interface and what of a key of the map of the counters (as the
@@ -1385,6 +1414,9 @@ impl Netlink {
             .map(|(index, _)| *index)
             .collect();
         self.programs().prune_counts(&counting);
+        if let Some(maps) = super::bundle::made_maps() {
+            maps.prune(&counting);
+        }
         Ok(out)
     }
 }
@@ -1486,6 +1518,7 @@ impl TcOps for Netlink {
             spec.direction.frames()
         );
         let (fd, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
+        bundle_room(index, spec).map_err(|e| SysError::new(&op, e))?;
         self.set_bpf(
             &op,
             index,
@@ -1509,6 +1542,7 @@ impl TcOps for Netlink {
             spec.direction.frames()
         );
         let (_, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
+        bundle_room(index, spec).map_err(|e| SysError::new(&op, e))?;
         let fd = self
             .programs()
             .fd_of(loaded.hash())
@@ -1670,7 +1704,25 @@ mod tests {
             count_key(&((10_u64 << 32) | 7).to_ne_bytes()),
             Some((7, Count::Detoured))
         );
-        assert_eq!(count_key(&((11_u64 << 32) | 7).to_ne_bytes()), None);
+        assert_eq!(
+            count_key(&((12_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::BundleLost))
+        );
+        assert_eq!(
+            count_key(&((13_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::HeadersRefused))
+        );
+        assert_eq!(
+            count_key(&((14_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::HeadersFailed))
+        );
+        assert_eq!(count_key(&((15_u64 << 32) | 7).to_ne_bytes()), None);
+        // No two of them share a number.
+        let all: BTreeSet<Count> = (0..256_u64)
+            .filter_map(|n| count_key(&((n << 32) | 7).to_ne_bytes()))
+            .map(|(_, count)| count)
+            .collect();
+        assert_eq!(all.len(), 14);
     }
 
     /// A reconcile reads the filters of every interface now and then, else
@@ -1754,6 +1806,7 @@ mod tests {
             check: true,
             table: true,
             headers: true,
+            bundle: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),

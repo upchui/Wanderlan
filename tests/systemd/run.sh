@@ -163,8 +163,9 @@ relay_ready() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] 
 legs_short() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] | select(.name == $p) | .relay.short == true' >/dev/null; }
 # relay_left <box>: what of the lane relay is on the box (wl-state: its
 # rules, routes, MPTCP endpoints, limits, resend time and blackhole_timeout
-# other than at boot, its record, its veths, its pins).
-relay_left() { x "$1" wl-state | grep -E '^(relay |link wlr|pin relay|file /var/lib/wanderlan/relay)'; }
+# other than at boot, its record, its veths, its pins). (wlr1 and so on are
+# its veths; wlrest is that of the bundling, there while the daemon runs.)
+relay_left() { x "$1" wl-state | grep -E '^(relay |link wlr[0-9]|pin relay|file /var/lib/wanderlan/relay)'; }
 # lanes_four <box> <peer>: its tunnel to the peer has four WireGuard lanes.
 lanes_four() {
   [ "$(x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .wireguard.lanes.agreed // 1')" = 4 ]
@@ -588,6 +589,8 @@ wait_for 30 "beta splits IPv4 packets larger than 1386 bytes on its tunnel to al
 # limits of the reassembly widened under the hardened unit (ReadWritePaths).
 check "beta: the parts of a packet wait 1 s in its reassembly (ReadWritePaths)" \
   test "$(x beta 'cat /proc/sys/net/ipv4/ipfrag_time')" = 1
+check "beta: up to 4096 others may come between them (ReadWritePaths)" \
+  test "$(x beta 'cat /proc/sys/net/ipv4/ipfrag_max_dist')" = 4096
 split_between_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .split_between'; }
 wait_for 60 "beta: alpha puts the tunnel packets together, the frames to it go whole" \
   eval '[ "$(split_between_of beta alpha)" = true ]'
@@ -599,7 +602,7 @@ check "the kernel has the program of the filter (id ${ids:-none})" \
 wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
 x beta "systemctl stop wanderland"
 check "beta stopped: its reassembly as before, the record gone" \
-  eval '[ "$(x beta "cat /proc/sys/net/ipv4/ipfrag_time")" = 30 ] && x beta "[ ! -e /var/lib/wanderlan/ipfrag-before ]"'
+  eval '[ "$(x beta "cat /proc/sys/net/ipv4/ipfrag_time /proc/sys/net/ipv4/ipfrag_max_dist" | xargs)" = "30 64" ] && x beta "[ ! -e /var/lib/wanderlan/ipfrag-before ]"'
 check "beta stopped: no tunnel left, its program released" \
   eval '[ -z "$(x beta "ip -o link show type vxlan")" ] && released "$ids"'
 nothing_left "beta stopped: nothing of wanderlan left" beta alpha
@@ -609,11 +612,39 @@ wait_for 30 "beta started again: it splits again (fragments inside)" \
 ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
+wait_for 60 "beta: alpha says again that it puts the tunnel packets together" \
+  eval '[ "$(split_between_of beta alpha)" = true ]'
 check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
-wait_for 30 "beta no longer splits them (the path keeps the fragments; its program only clamps the MSS)" \
+# (A tunnel with lanes splits them whatever is set and the path does with
+# fragments. With one lane beta follows the test of the path again, where
+# the boxes do not bundle: those that do cut the frames on any path.)
+if [ "$RELAY" = 1 ]; then
+  sleep 3
+  check "beta still splits them between the boxes: its tunnel to alpha has lanes" \
+    eval '[ "$(split_between_of beta alpha)" = true ]'
+  check "beta: one lane to alpha" x beta "wanderlan settings lanes alpha 1 --confirm"
+  wait_for 60 "beta: one lane to alpha now" eval '! lanes_four beta alpha'
+fi
+bundled_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | "\(.split_above) \(.bundled // false)"'; }
+wait_for 60 "beta cuts them still, though the path keeps the fragments: it bundles to alpha" \
+  eval '[ "$(bundled_of beta alpha)" = "1386 true" ]'
+# The bundling off at alpha: beta's frames to it go as to a box of before.
+drop_in=/run/systemd/system/wanderland.service.d
+check "alpha: the bundling off (WANDERLAN_BUNDLE=0)" \
+  x alpha "mkdir -p $drop_in && printf '[Service]\nEnvironment=WANDERLAN_BUNDLE=0\n' > $drop_in/bundle.conf && systemctl daemon-reload && systemctl restart wanderland"
+wait_for 60 "beta no longer splits them (the path keeps the fragments; its program only clamps the MSS)" \
   x beta "! wl-hooks \$(tun alpha) egress | grep -q 'frag=' && wl-hooks \$(tun alpha) egress | grep -q ' mss='"
 wait_for 30 "the program is released while beta runs on" released "$ids"
 wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
+check "alpha: the bundling on again" \
+  x alpha "rm $drop_in/bundle.conf && rmdir $drop_in && systemctl daemon-reload && systemctl restart wanderland"
+wait_for 90 "beta bundles to alpha again" eval '[ "$(bundled_of beta alpha)" = "1386 true" ]'
+wait_for 30 "VLAN 20: the clients reach each other with the bundling" ping_ok
+if [ "$RELAY" = 1 ]; then
+  check "beta: the lanes of its tunnel to alpha as before" \
+    x beta "wanderlan settings lanes alpha default --confirm"
+  with_lanes beta alpha
+fi
 healthy
 
 begin "Local breakout under the hardened unit: sysctls written and put back"
