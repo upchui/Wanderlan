@@ -30,7 +30,7 @@ set -euo pipefail
 
 # As in packaging/debian/preinst (compared by scripts/test-apt-repo.sh) and
 # crates/wanderlan-core/src/kernel.rs (its test compares it with preinst).
-LAST_FOR_OLDER=1.3.30
+LAST_FOR_OLDER=1.3.31
 
 pages="${1:?usage: apt-repo.sh <pages-dir> <deb>...}"
 shift

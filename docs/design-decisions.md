@@ -412,7 +412,7 @@
   daemon only reads counters and writes one control per tunnel every
   100 ms, with a lease of 3 s: a daemon that hangs or ends leaves the
   tunnels as they would be without it.
-* <a id="kernel-6-6"></a>**Linux 6.6 is the oldest kernel.** Until 1.3.30
+* <a id="kernel-6-6"></a>**Linux 6.6 is the oldest kernel.** Until 1.3.31
   wanderlan ran from 5.15 on. What that cost: a second way to give a frame
   its departure time, a hold of ACKs that had to ask for the version, tests
   that skipped what old kernels cannot do, and four old kernels in every

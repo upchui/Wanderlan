@@ -108,7 +108,7 @@ works](docs/how-it-works.md).
   24.04, Proxmox VE 9 or Raspberry Pi OS (64-bit, its kernels 6.6, 6.12 and
   6.18). The binaries are static (musl) for amd64 and arm64. On an older
   kernel the package does not install, and a box that runs wanderlan there
-  stays on 1.3.30, the last version for it: [Older
+  stays on 1.3.31, the last version for it: [Older
   kernels](docs/installation.md#older-kernels).
 * Per site a VM or small host with a **trunk**: an interface that carries the
   VLANs tagged (and the untagged network) to the switch or hypervisor. It

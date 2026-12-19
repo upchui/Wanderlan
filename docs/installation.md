@@ -17,7 +17,7 @@ and 6.18. Another system with such a kernel is not refused (Proxmox VE 8
 with its 6.8 or Debian 12 with a kernel of its backports, say), but it is
 neither supported nor tested any more.
 
-**1.3.30 is the last version for older kernels**: Debian 12 with its own
+**1.3.31 is the last version for older kernels**: Debian 12 with its own
 6.1, Raspberry Pi OS with 6.1 or 5.15. It stays in the APT repository for
 good, but gets no changes any more.
 
@@ -27,7 +27,7 @@ version there stays, and its daemon and its tunnels go on without a break:
 
 ```
 wanderlan 1.4.0 needs Linux 6.6 or later, and this box runs 6.1.0-28-amd64.
-It was not updated: wanderlan 1.3.30 stays, its daemon and its tunnels go on.
+It was not updated: wanderlan 1.3.31 stays, its daemon and its tunnels go on.
 
   First finish what else this update brought, if anything (a new kernel, say):
     sudo apt --fix-broken install
@@ -35,7 +35,7 @@ It was not updated: wanderlan 1.3.30 stays, its daemon and its tunnels go on.
   For new versions: install a newer kernel, reboot the box and run
   `sudo apt upgrade` again.
 
-  To stay on this kernel: wanderlan 1.3.30 is the last version for it.
+  To stay on this kernel: wanderlan 1.3.31 is the last version for it.
     sudo apt-mark hold wanderlan       (updates leave it alone from then on)
 ```
 
@@ -52,10 +52,10 @@ Then choose one of the two:
   `bookworm-backports`, or an upgrade to Debian 13. Reboot, then run `sudo apt
   upgrade` again. Where a newer kernel is installed already and only the
   reboot is missing, the message says so and names it.
-* **Stay on 1.3.30.**
+* **Stay on 1.3.31.**
 
   ```sh
-  sudo apt install wanderlan=1.3.30     # with an older version on the box
+  sudo apt install wanderlan=1.3.31     # with an older version on the box
   sudo apt-mark hold wanderlan          # updates leave it alone from then on
   ```
 
@@ -196,7 +196,7 @@ its own: 1.3.0, 1.3.1, 1.3.2 and so on (one version per push, however many
 commits it brings); the package is named exactly like the version, and
 `wanderlan --version` also names the commit (`wanderlan 1.3.2 (c463aa1)`),
 so `sudo apt upgrade` always brings the newest one (on a kernel before 6.6
-none after 1.3.30, see [Older kernels](#older-kernels)). The last 20 versions and
+none after 1.3.31, see [Older kernels](#older-kernels)). The last 20 versions and
 every tagged release stay in the repository: `apt-cache madison wanderlan`
 lists them, `sudo apt install wanderlan=<version>` goes back. Update all
 sites to the same version. An update restarts the daemon, which resets

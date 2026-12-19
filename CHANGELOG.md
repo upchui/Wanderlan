@@ -12,8 +12,8 @@ All notable changes to wanderlan are documented in this file.
   kernel 6.8 is new enough: the package installs and updates there as
   before. A site with 1.3 and one with 1.4 go on talking to each other, so
   the boxes of a network need not change at the same time.
-- 1.3.30 is the last version for older kernels. It stays in the APT
-  repository for good: `sudo apt install wanderlan=1.3.30`, then `sudo
+- 1.3.31 is the last version for older kernels. It stays in the APT
+  repository for good: `sudo apt install wanderlan=1.3.31`, then `sudo
   apt-mark hold wanderlan`, so that updates leave it alone (see
   [Older kernels](docs/installation.md#older-kernels)).
 - On a box that runs an older kernel an update ends before anything is

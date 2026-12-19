@@ -861,10 +861,10 @@ says="wanderlan $new_ver needs Linux 6.6 or later, and this box runs $OLD_RELEAS
 It was not updated: wanderlan $prev_ver stays, its daemon and its tunnels go on.
 sudo apt --fix-broken install
 For new versions: install a newer kernel, reboot the box and run
-wanderlan 1.3.30 is the last version for it.
+wanderlan 1.3.31 is the last version for it.
 sudo apt-mark hold wanderlan"
 # (Not where that is the version on the box.)
-[ "$prev_ver" = 1.3.30 ] || says+=$'\nsudo apt install wanderlan=1.3.30'
+[ "$prev_ver" = 1.3.31 ] || says+=$'\nsudo apt install wanderlan=1.3.31'
 for try in 1 2; do
   refused "beta, kernel 6.1, try $try" beta "$says"
 done

@@ -21,7 +21,7 @@ pub const KERNEL_MIN: (u32, u32) = (6, 6);
 
 /// The last version of wanderlan for older kernels; it stays in the APT
 /// repository (`scripts/apt-repo.sh`).
-pub const LAST_FOR_OLDER: &str = "1.3.30";
+pub const LAST_FOR_OLDER: &str = "1.3.31";
 
 /// The name of the function [`version`] tells about.
 pub const VERSION: &str = "Kernel version";
@@ -1263,7 +1263,7 @@ mod tests {
             let text = &r.missing()[0].text;
             assert!(
                 text.starts_with(&format!(
-                    "wanderlan needs Linux 6.6 or later, this box runs {release}: install a newer kernel and reboot, or go back to wanderlan 1.3.30"
+                    "wanderlan needs Linux 6.6 or later, this box runs {release}: install a newer kernel and reboot, or go back to wanderlan 1.3.31"
                 )),
                 "{text}"
             );

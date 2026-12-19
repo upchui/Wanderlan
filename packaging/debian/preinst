@@ -9,7 +9,7 @@ set -e
 KERNEL_MIN=6.6
 # The last version for older kernels; it stays in the APT repository
 # (scripts/apt-repo.sh).
-LAST_FOR_OLDER=1.3.30
+LAST_FOR_OLDER=1.3.31
 
 # The numbers a kernel release starts with: 6.6.51 of 6.6.51+rpt-rpi-v8.
 number() {
@@ -48,7 +48,7 @@ newer_installed() {
 }
 
 # After this script failed, dpkg runs the postinst of the version that is
-# installed with abort-upgrade, and up to 1.3.30 that restarts the daemon:
+# installed with abort-upgrade, and up to 1.3.31 that restarts the daemon:
 # its tunnels would go down for nothing, with unattended upgrades every day.
 # Nothing was stopped, so nothing is to be started: that postinst ends at
 # once then, as the one of this version does.
