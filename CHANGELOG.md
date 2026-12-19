@@ -50,6 +50,12 @@ All notable changes to wanderlan are documented in this file.
     still on 1.3.30 loses that much of what it gets until it is updated;
     behind one of 1.3.29 or older the devices themselves put the packets
     together, with the limit of their own kernels, and lose about as much.
+- A change of the settings, such as another control port, no longer fails
+  now and then with "put the BPF program for … frames in place: … Bad file
+  descriptor" and goes back to the state before. It could happen where the
+  programs do not hang on TCX links, as in a container without a BPF file
+  system: the watch of the detour, which runs every 5 seconds, closed a
+  program that was just being put in place.
 
 ## [1.3.30] - 2026-12-18
 

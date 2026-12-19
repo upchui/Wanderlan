@@ -42,14 +42,14 @@
 //! them as wanderlan's, never a trunk.
 //! `wanderland --cleanup` removes them ([`remove`]).
 
-use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::sync::{PoisonError, RwLock};
 
 use super::bpf::*;
 use super::hook::{Count, Detour};
 use super::netlink::Netlink;
-use super::tc::{Direction, TcOps as _};
+use super::netlink_tc::errno;
+use super::tc::{Direction, TcOps};
 use super::{LinkKind, LinkState, LinkUpdate, NetOps as _};
 
 /// The end of the pair the frames leave through, without checksum offload.
@@ -280,22 +280,13 @@ pub async fn ensure(net: &Netlink) -> Result<DetourDevices, String> {
 
 /// The program of [`BACK_DEVICE`] (interface `index`) in place, on its
 /// clsact qdisc (made where there is none); left as it is where a filter
-/// with its name is there.
+/// with its name is there. (It looks at this device alone: the watch runs
+/// beside the reconciliation, and [`TcOps::tc_state`], which is for that
+/// one only, closes the programs no filter uses yet, so also one that is
+/// just being put in place.)
 async fn put_back_program(net: &Netlink, index: u32) -> Result<(), String> {
     let name = back_name();
-    let tc = net
-        .tc_state_in(&BTreeSet::from([index]))
-        .await
-        .map_err(|e| format!("{BACK_DEVICE}: {e}"))?;
-    if !tc.get(&index).is_some_and(|t| t.clsact) {
-        net.add_clsact(index)
-            .await
-            .map_err(|e| format!("{BACK_DEVICE}: {e}"))?;
-        // (Not in the record of the qdiscs wanderlan added on interfaces of
-        // the box, [`super::clsact`]: this one goes with the device, and the
-        // record would stay in the state directory, also after a reset.)
-        super::clsact::note_removed(index);
-    }
+    // (Without a clsact qdisc: no filters.)
     let filters = net
         .filters(index, Direction::Ingress)
         .await
@@ -305,6 +296,14 @@ async fn put_back_program(net: &Netlink, index: u32) -> Result<(), String> {
         .any(|(place, n)| *place == (BACK_PRIO, BACK_HANDLE) && n.as_deref() == Some(&name))
     {
         return Ok(());
+    }
+    match net.add_clsact(index).await {
+        // (Not in the record of the qdiscs wanderlan added on interfaces of
+        // the box, [`super::clsact`]: this one goes with the device, and the
+        // record would stay in the state directory, also after a reset.)
+        Ok(()) => super::clsact::note_removed(index),
+        Err(e) if errno(&e) == Some(libc::EEXIST) => {}
+        Err(e) => return Err(format!("{BACK_DEVICE}: {e}")),
     }
     let fd = load(&back_program(), "wl_detour").map_err(|e| format!("{BACK_DEVICE}: {e}"))?;
     net.set_bpf(
