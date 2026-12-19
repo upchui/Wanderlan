@@ -33,6 +33,18 @@ refuse() {
     sed 's/^/     | /' /tmp/kc-out
   else ok "$what"; fi
 }
+# until_true <what> <command>...: waits for it, up to 20 s (an emulated
+# kernel is slow). What is not there by then would let a refusal pass.
+until_true() {
+  what="$1"
+  shift
+  for _ in $(seq 200); do
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  bad "$what"
+  return 1
+}
 box() { ip netns exec kc-box "$@"; }
 vlan() { ip netns exec kc-vlan "$@"; }
 up() { ip netns exec kc-up "$@"; }
@@ -45,6 +57,8 @@ trap clean EXIT
 clean
 
 ip netns add kc-box && ip netns add kc-vlan && ip netns add kc-up || exit 1
+# (Where this does not work, every refusal below would pass.)
+box true || { echo "ip netns exec does not work here: nothing is checked"; exit 1; }
 ip link add eth0 netns kc-box type veth peer name u0 netns kc-up
 box ip link add wlh10 address 0a:5e:21:9c:44:b7 type veth peer name d10 netns kc-vlan
 for n in kc-box kc-vlan kc-up; do
@@ -153,8 +167,10 @@ else
 fi
 
 cat >/tmp/kc.py <<'PY'
-import socket, struct, sys, time
+import os, socket, struct, sys, time
 what, *args = sys.argv[1:]
+def ready():                   # from now on it hears: the file KC_READY
+    if "KC_READY" in os.environ: open(os.environ["KC_READY"], "w").close()
 fam = lambda a: socket.AF_INET6 if ":" in a else socket.AF_INET
 if what == "serve":            # serve <port>: accepts and echoes, TCP and UDP
     port = int(args[0])
@@ -162,6 +178,7 @@ if what == "serve":            # serve <port>: accepts and echoes, TCP and UDP
     t.bind(("0.0.0.0", port)); t.listen()
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("0.0.0.0", port))
     import select
+    ready()
     while True:
         for s in select.select([t, u], [], [])[0]:
             if s is t:
@@ -185,9 +202,11 @@ elif what == "stray":          # stray <from> <from port> <to> <port>: one datag
     s.sendto(b"stray", (args[2], int(args[3])))
 elif what == "listen":         # listen <port> <secs>: 0 if a datagram comes
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", int(args[0])))
+    ready()
     s.settimeout(float(args[1])); s.recv(100)
 elif what == "tap":            # tap <dev> <udp port> <secs>: 0 if a packet socket sees one
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)); s.bind((args[0], 3))
+    ready()
     end = time.time() + float(args[2])
     while time.time() < end:
         s.settimeout(max(0.01, end - time.time()))
@@ -199,21 +218,50 @@ PY
 
 echo "== K3: reverse path filtering, strict on every interface"
 box sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.wlh10.rp_filter=1 net.ipv4.conf.eth0.rp_filter=1
-box python3 /tmp/kc.py serve 22 &
+rm -f /tmp/kc-ready.*
+KC_READY=/tmp/kc-ready.1 box python3 /tmp/kc.py serve 22 &
 pids="$pids $!"
-box python3 /tmp/kc.py serve 23 &
+KC_READY=/tmp/kc-ready.2 box python3 /tmp/kc.py serve 23 &
 pids="$pids $!"
-vlan python3 /tmp/kc.py serve 53 &
+KC_READY=/tmp/kc-ready.3 vlan python3 /tmp/kc.py serve 53 &
 pids="$pids $!"
-up python3 /tmp/kc.py serve 53 &
+KC_READY=/tmp/kc-ready.4 up python3 /tmp/kc.py serve 53 &
 pids="$pids $!"
-sleep 1
+for n in 1 2 3 4; do until_true "server $n listens" test -e /tmp/kc-ready.$n; done
 expect "a device of the subnet reaches the box" vlan python3 /tmp/kc.py tcp 192.0.2.1 192.0.2.57 22
-before=$(up cat /sys/class/net/u0/statistics/rx_packets)
+# (Only what has the address of the interface: the box sends other things by
+# the uplink at any time, router solicitations say.)
+up nft -f - <<'NFT' || bad "cannot count what leaves by the uplink"
+table ip kc {
+  chain in { type filter hook prerouting priority -300; ip saddr 192.0.2.57 counter; }
+}
+table arp kc {
+  chain in { type filter hook input priority 0; arp saddr ip 192.0.2.57 counter; }
+}
+NFT
 refuse "one of another subnet does not" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
-if [ "$(up cat /sys/class/net/u0/statistics/rx_packets)" = "$before" ]; then
+# counted: the packets of both counters, one per line.
+counted() { up nft list ruleset | sed -n 's/.*counter packets \([0-9]*\).*/\1/p'; }
+if [ "$(counted | tr '\n' ' ')" = "0 0 " ]; then
   ok "and nothing of it left by the uplink"
-else bad "something of it left by the uplink"; fi
+else
+  bad "something of it left by the uplink"
+  up nft list ruleset | sed 's/^/     | /'
+fi
+# (It does count: a packet with that address, sent there on purpose. The
+# uplink's router does not answer ARP requests of that address.)
+box ip neigh replace 198.51.100.1 lladdr "$(up cat /sys/class/net/u0/address)" dev eth0
+box ip route add 198.51.100.1/32 dev eth0 src 192.0.2.57 table 99
+box ip rule add priority 1 to 198.51.100.1 lookup 99
+box ping -c 1 -W 1 198.51.100.1 >/dev/null 2>&1
+box ip rule del priority 1
+box ip route flush table 99
+box ip neigh del 198.51.100.1 dev eth0
+if [ "$(counted | head -n 1)" != 0 ]; then
+  ok "(one sent there on purpose is counted)"
+else bad "the counter at the uplink counts nothing"; fi
+up nft delete table ip kc
+up nft delete table arp kc
 more add
 expect "with its subnet in routes it does, strict" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
 expect "the uplink still answers" up python3 /tmp/kc.py tcp 198.51.100.1 198.51.100.20 22
@@ -303,9 +351,9 @@ expect "the box's own TCP connection into the VLAN" box python3 /tmp/kc.py tcp -
 expect "the answer to its UDP request" box python3 /tmp/kc.py udp - 192.0.2.1 53
 expect "an answer in fragments (4000 bytes)" box python3 /tmp/kc.py udp - 192.0.2.1 53 4000
 expect "the answer to its ping" box ping -c 1 -W 2 192.0.2.1
-box python3 /tmp/kc.py listen 40000 2 &
+KC_READY=/tmp/kc-ready.5 box python3 /tmp/kc.py listen 40000 2 &
 l=$!
-sleep 0.5
+until_true "a listener at port 40000" test -e /tmp/kc-ready.5
 vlan python3 /tmp/kc.py stray 192.0.2.1 5000 192.0.2.57 40000
 if wait $l 2>/dev/null; then bad "an unasked datagram to a high port is dropped"; else ok "an unasked datagram to a high port is dropped"; fi
 if [ $was_loaded = no ]; then
@@ -317,9 +365,9 @@ expect "no connection is tracked in the namespace" sh -c \
   '! [ -e /proc/net/nf_conntrack ] || [ "$(ip netns exec kc-box cat /proc/net/nf_conntrack | wc -l)" = 0 ]'
 
 echo "== K5: a packet socket sees what the filter drops"
-box python3 /tmp/kc.py tap wlh10 68 2 &
+KC_READY=/tmp/kc-ready.6 box python3 /tmp/kc.py tap wlh10 68 2 &
 l=$!
-sleep 0.5
+until_true "a packet socket" test -e /tmp/kc-ready.6
 vlan python3 /tmp/kc.py stray 192.0.2.1 67 192.0.2.57 68
 if wait $l; then ok "an answer to port 68 reaches it"; else bad "an answer to port 68 reaches it"; fi
 
@@ -340,23 +388,27 @@ if box ip link add wgkc type wireguard 2>/tmp/kc-out; then
   box wg set wgkc listen-port 51823 private-key /tmp/kc-key \
     peer "$(wg genkey | wg pubkey)" endpoint 198.18.5.5:51823 allowed-ips 0.0.0.0/0 persistent-keepalive 1
   box ip rule add priority 1114 iif lo ipproto udp sport 51823 lookup $T protocol 89
-  before=$(box cat /proc/net/dev | awk '$1 == "wlh10:" { print $11 }')
+  # (Counted behind the interface by what it is: other packets leave too.)
+  vlan nft 'add table ip kc9; add chain ip kc9 in { type filter hook prerouting priority -300; }; add rule ip kc9 in udp sport 51823 counter'
+  handshakes() { vlan nft list table ip kc9 | grep -qE 'counter packets [1-9]'; }
   box ip link set wgkc up
-  sleep 7
-  after=$(box cat /proc/net/dev | awk '$1 == "wlh10:" { print $11 }')
-  if [ "${after:-0}" -gt "${before:-0}" ]; then ok "its handshakes follow the rule"; else bad "its handshakes do not follow the rule ($before, $after)"; fi
+  if until_true "its handshakes do not follow the rule" handshakes; then ok "its handshakes follow the rule"; fi
+  vlan nft delete table ip kc9
   box ip link del wgkc
 else
   bad "no WireGuard device: $(cat /tmp/kc-out)"
 fi
 
 echo "== K11: the events of a flushed ruleset"
-box sh -c 'timeout 4 nft monitor tables >/tmp/kc-mon 2>&1' &
+box sh -c 'timeout 30 nft monitor tables >/tmp/kc-mon 2>&1' &
 m=$!
-sleep 1
+# (It hears once it tells of a table that comes and goes.)
+hears() { box nft 'add table ip kcm; delete table ip kcm'; grep -q kcm /tmp/kc-mon; }
+until_true "nft monitor hears" hears
 box nft flush ruleset
-wait $m 2>/dev/null
-expect "the kernel tells of the deleted table" grep -q "delete table netdev wanderlan-box" /tmp/kc-mon
+told() { grep -q "delete table netdev wanderlan-box" /tmp/kc-mon; }
+if until_true "the kernel tells nothing of the deleted table" told; then ok "the kernel tells of the deleted table"; fi
+kill $m 2>/dev/null
 
 echo "== K12: the filter goes with its device, the rest stays usable"
 box nft -f /tmp/kc.nft

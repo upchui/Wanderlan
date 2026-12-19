@@ -265,8 +265,10 @@ for m in $(cat /modules/order); do
 done
 echo "IN-KERNEL $(uname -r) $(uname -m)$([ -d /proc/sys/net/ipv6 ] || echo ' (no IPv6)')"
 if [ -d /tools ]; then
-  # (A root of its own for the tools. Merged /usr: what the packages put
+  # (A root of its own for the tools, and a mount of its own: `ip netns
+  # exec` changes the propagation of /. Merged /usr: what the packages put
   # below /usr is found at the old places too.)
+  mount -o bind /tools /tools
   for d in bin sbin lib; do
     [ -e "/tools/$d" ] || ln -s "usr/$d" "/tools/$d"
   done
