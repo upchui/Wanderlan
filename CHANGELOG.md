@@ -16,6 +16,18 @@ All notable changes to wanderlan are documented in this file.
   finds the queue the relay's own, the window goes down at once. What the
   line did before it got slower no longer counts, and no push comes before
   that check.
+- Beside another upload that fills the line the relay's transfers compete
+  for it as without a cap. The cap (`relay-queue`, `auto` by default) aimed
+  at a short ping there that the other's queue does not allow, and gave the
+  rate away for nothing: on an emulated line of 50 Mbit/s with 200 ms of
+  buffer one connection got 4 and four got 9 beside an upload that ran
+  before them, where 19 and 36 were without a cap, at the same ping of about
+  200 ms. Now they get 17 and 31. The check of whose queue it is (a dip)
+  tells it: where the ping stays far above that of the idle line although
+  the relay holds back, the queue is another's, and there is no cap until a
+  check finds the transfers alone again. After such an upload the ping is
+  back within seconds. A busy mobile cell, a line whose ping varies and a
+  stuck lane are not taken for one.
 
 ## [1.3.30] - 2026-12-18
 
