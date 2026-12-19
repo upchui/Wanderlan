@@ -1775,7 +1775,8 @@ relay steers that window by a round trip, not by a rate:
   stuck lane was it; below a quarter the window follows as ever. A line
   that gets slower in the second of a dip or a push shows in the first
   second after it, against the ones before: such a dip has told nothing,
-  and another one asks. After a new start (above) what the line carried
+  and another one asks. So does one whose probes took longer than before
+  it, though the legs had less on the way. After a new start (above) what the line carried
   counts as the best rate until steady seconds tell it.
 * Where another upload fills the line beside the legs, its queue stays
   whatever they do, and their part of the line is their part of that queue:

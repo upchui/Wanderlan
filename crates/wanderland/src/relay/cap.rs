@@ -441,6 +441,9 @@ const DIP_CLEAR: f64 = 1.2;
 /// the probes went above the aim, and they stayed there (or where it may not
 /// go down: [`Peer::short`]).
 const DIP_CUT: f64 = 0.8;
+/// A dip whose probes take this many times what they did before it tells not
+/// whose queue that is ([`Peer::dipped`]).
+const DIP_ROSE: f64 = 1.25;
 /// The ticks between two dips: after one that found the line slower under
 /// load, and the most (after each that found the queue the legs' own, twice
 /// as many).
@@ -725,13 +728,15 @@ fn ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The ticks of a dip to `part` of a window whose bytes take `takes` (s):
-/// the probes after the first [`DIP_SKIP`] of the last one find nothing of
-/// what the legs wrote before.
+/// The ticks of a dip to `part` of a window whose bytes take `takes` (s),
+/// where a probe takes `rtt` (µs): the probes after the first [`DIP_SKIP`]
+/// of the last one were sent once what the legs wrote before had left. (A
+/// probe is told of when its answer comes: 112 ms were the queue of a second
+/// before, where the line was empty at 60, and counted as another's.)
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn drains(takes: f64, part: f64) -> u8 {
+fn drains(takes: f64, part: f64, rtt: f64) -> u8 {
     let first = DIP_SKIP as f64 / 5.0;
-    let more = (takes * (1.0 - part) - first).max(0.0).ceil();
+    let more = (takes * (1.0 - part) + rtt / 1e6 - first).max(0.0).ceil();
     (1.0 + more).min(f64::from(DIP_TICKS)) as u8
 }
 
@@ -1417,6 +1422,12 @@ impl Peer {
                     self.loaded = loaded;
                     aim = self.aim(self.legs, queue_ms).unwrap_or(aim);
                 }
+                // (The first may be of both lines. Once there are two of the
+                // slower one they stay, however uneven they are: one
+                // connection's went from 60 to 40 Mbit/s and back, and the
+                // dip came after 7 s.)
+                let best = self.known(self.legs).best.unwrap_or(0.0);
+                let was = was.filter(|was| self.ticks.len() < 2 || *was >= best * FELL);
                 if tick.rtt > aim && was.is_some_and(|was| tick.rate < was * SLOWER) {
                     self.ticks.clear();
                     self.asked = false;
@@ -1442,8 +1453,7 @@ impl Peer {
                 {
                     self.dip = before;
                     self.prior = before.map(|b| (b, self.loaded));
-                    (self.dip_part, self.dip_ticks) =
-                        before.map_or((DIP, 1), |b| self.sized(b.rate));
+                    (self.dip_part, self.dip_ticks) = before.map_or((DIP, 1), |b| self.sized(b));
                     self.ticks.clear();
                     self.above = None;
                     self.retry = std::mem::take(&mut self.again);
@@ -1611,6 +1621,7 @@ impl Peer {
         self.phase = Phase::Settle;
         self.push = None;
         self.dip = None;
+        self.prior = None;
         self.above = None;
         self.first = false;
         self.seeded = None;
@@ -1702,7 +1713,7 @@ impl Peer {
             let holds = window * share;
             let part = (now.wire * now.rtt / 1e6 * CHECK / holds).min(1.0);
             self.dip = Some(now);
-            (self.dip_part, self.dip_ticks) = (part, drains(holds / now.wire, part));
+            (self.dip_part, self.dip_ticks) = (part, drains(holds / now.wire, part, now.rtt));
             self.ticks.clear();
             self.phase = Phase::Dip;
         }
@@ -1754,18 +1765,18 @@ impl Peer {
         );
     }
 
-    /// The window of a dip of legs with `rate`, as a part of theirs: [`DIP`],
+    /// The window of a dip of legs that did `before`, as a part of theirs: [`DIP`],
     /// or what the path holds without a queue where that is less; and its
     /// ticks: the probes after the first [`DIP_SKIP`] of the last one find
     /// what the legs wrote before on the line no more.
-    fn sized(&self, rate: f64) -> (f64, u8) {
+    fn sized(&self, before: Tick) -> (f64, u8) {
         let Some((window, (unloaded, _))) = self.window.zip(self.unloaded()) else {
             return (DIP, 1);
         };
         // (How long all of it takes at that rate, s.)
-        let takes = window * self.share(self.legs) / rate;
+        let takes = window * self.share(self.legs) / before.rate;
         let part = DIP.min(unloaded / 1e6 / takes);
-        (part, drains(takes, part))
+        (part, drains(takes, part, before.rtt))
     }
 
     /// Whether the probes of the last [`SURE`] steady ticks took longer than
@@ -1866,7 +1877,16 @@ impl Peer {
         let stays = stays && late > unloaded + wait * TRIAL_WAIT;
         let trial =
             slower && stays && before.rate < best * SLOWER && self.tried.is_none_or(|t| now >= t);
-        let what = if trial || !theirs && self.late_least.min(before.rtt) > self.limit() {
+        let other = trial || !theirs && self.late_least.min(before.rtt) > self.limit();
+        // (With less on the way the round trip does not rise, unless the line
+        // got slower just then: four legs took 106 ms, and 169 in the dip.
+        // That looked like another's queue, and the first check came 8 s
+        // later. Another dip tells.)
+        let what = if other && late >= before.rtt * DIP_ROSE {
+            self.asked = false;
+            self.dip_every = DIP_FIRST;
+            "it rose in it, which tells nothing"
+        } else if other {
             // (A buffer of megabytes per leg would fill at the LAN's rate, and
             // take seconds to leave.)
             let needs = before.rtt / 1e6 / self.share(self.legs);
@@ -1914,6 +1934,9 @@ impl Peer {
             let aim = self.aim(self.legs, queue_ms).unwrap_or(0.0).max(longer);
             let needs = before.rate * aim / 1e6 / share;
             self.window = self.window.map(|w| w.min(needs));
+            // (What they keep per byte was learned on the faster line: the
+            // first ticks correct the window at once, as after a start.)
+            self.first = true;
             self.known[usize::from(self.legs > 1)].best = None;
             self.check = before.rate >= best * FELL;
             if self.check {
@@ -3480,6 +3503,39 @@ mod tests {
                 // (After a transfer the stream is next to nothing.)
                 assert!(p.idle.rtts.len() >= IDLE_MIN, "{what}");
             }
+        }
+    }
+
+    #[test]
+    fn a_dip_lasts_until_its_probes_see_what_the_legs_wrote_before_gone() {
+        // 2.7 MB at 52 Mbit/s (410 ms), probes of 212 ms: in a dip of one
+        // second those of its second half still had 112 ms where the line
+        // was empty at 60.
+        assert_eq!(drains(0.41, 0.147, 212_000.0), 2);
+        assert_eq!(drains(0.41, 0.147, 0.0), 1);
+        // (A busy cell's: one, as before.)
+        assert_eq!(drains(0.154, 0.5, 150_000.0), 1);
+    }
+
+    #[test]
+    fn a_dip_in_which_the_round_trip_rises_opens_the_legs_to_no_other() {
+        for (before, late, opens) in [(150.0, 148.0, true), (106.0, 169.0, false)] {
+            let mut lab = Lab::new(Line::new(300.0, 60.0, 0.0));
+            lab.idle(60);
+            lab.run(4, 20);
+            let now = lab.at;
+            let p = lab.caps.peers.get_mut(&PEER).unwrap();
+            // (They deliver far less than their best, as beside another.)
+            p.dip = Some(Tick {
+                rate: p.known(4).best.unwrap() * 0.6,
+                rtt: before * 1e3,
+                least: before * 1e3,
+                ..p.ticks.back().copied().unwrap()
+            });
+            (p.late, p.late_least) = (Some(late * 1e3), late * 1e3);
+            p.dipped(now, 10, PEER);
+            assert_eq!(p.beside.is_some(), opens, "{before} ms, {late} in the dip");
+            assert_eq!(p.asked, opens);
         }
     }
 
