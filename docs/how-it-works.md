@@ -62,11 +62,13 @@ once more before every start in case that could not run):
   one draws the endpoint back there. So it is set once more three seconds
   later, where it is the one it was before.) A peer whose probes say
   it restarted is set anew at once (no wait for the next handshake), and
-  again a second later, up to three times, where no handshake followed:
-  the peer learns this site's key from the same probe whose answer tells
-  of its new run, so the first handshake may come before it put this site
-  into its device, and WireGuard itself would try again only 5 s later. A device
-  of the run before is taken over as it is, its sessions kept. A rule in
+  again every second for 10 s, where no handshake followed: the peer
+  learns this site's key from the same probe whose answer tells of its new
+  run, so the first handshake may come before it put this site into its
+  device, and WireGuard itself would try again only 5 s later. (Where the
+  round trip is more than half a second, twice that apart: set anew, the
+  peer drops the answer on its way.) A device of the run before is taken
+  over as it is, its sessions kept. A rule in
   the chain `pre` of the nftables table `ip wanderlan` drops UDP to the
   tunnel port + 2 that did not come in at the device or, with
   [lanes](#wireguard-lanes), at one of its lane devices that takes in what

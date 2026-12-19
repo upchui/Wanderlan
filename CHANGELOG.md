@@ -60,6 +60,11 @@ All notable changes to wanderlan are documented in this file.
   client's next request, up to 5 s after the path was back, that it
   answers again. The round trips the lane relay measures beside a transfer
   now still go to where the client was, for a minute.
+- After a restart of one box its tunnel is back sooner where the box is
+  busy. The other box sets the WireGuard of the peer anew every second for
+  10 s until it shakes hands. Before it did so three times; where the peer
+  needed some seconds to start, traffic stood until WireGuard's own retry
+  5 s later (8.2 to 8.5 s in the test network).
 - After a restart of both boxes (as an update does it) the lane relay is
   ready again within seconds, not after 50 to 60 s. TCP connections opened
   in that time were not split and stayed slow for as long as they lived.

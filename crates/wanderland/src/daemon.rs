@@ -394,19 +394,32 @@ const WG_WATCH_EVERY: Duration = Duration::from_secs(5);
 const LANE_WATCH_EVERY: Duration = Duration::from_secs(1);
 /// How long after a peer's WireGuard was set anew at its restart a
 /// handshake must have come, else it is set anew once more
-/// ([`Controller::recheck_wireguard_resets`]).
-const WG_RESET_RECHECK: Duration = Duration::from_secs(1);
-/// How often the WireGuard of a peer that started again is set anew at
-/// most (the first included).
-const WG_RESET_TRIES: u8 = 3;
+/// ([`Controller::recheck_wireguard_resets`]): once a second, as the daemon
+/// looks every second (a little less, so that a look that comes a moment
+/// early does not leave a round out). On a slow path [`reset_wait`].
+const WG_RESET_RECHECK: Duration = Duration::from_millis(900);
+/// How long the WireGuard of a peer that started again is set anew that
+/// way, from the first time on. A daemon that starts on a busy box may need
+/// some seconds until it puts this site into its device.
+const WG_RESET_FOR: Duration = Duration::from_secs(10);
 
-/// What follows a check of a peer whose WireGuard was set anew `tries`
-/// times, the last at `set` (wall clock): `handshake` is its peer in the
-/// device (`None`: not there; `Some(None)`: no handshake yet).
+/// How long a handshake may take before the peer is set anew once more:
+/// [`WG_RESET_RECHECK`], or twice the round trip of the path where that is
+/// more. Set anew, the peer drops the answer that is still on its way.
+fn reset_wait(rtt_ms: Option<f64>) -> Duration {
+    let trips = rtt_ms
+        .and_then(|ms| Duration::try_from_secs_f64(2.0 * ms / 1e3).ok())
+        .unwrap_or_default();
+    WG_RESET_RECHECK.max(trips)
+}
+
+/// What follows a check of a peer whose WireGuard was set anew, first
+/// `since` ago and last at `set` (wall clock): `handshake` is its peer in
+/// the device (`None`: not there; `Some(None)`: no handshake yet).
 #[derive(Debug, PartialEq, Eq)]
 enum ResetNext {
     /// Nothing more: it shook hands since, it is gone, or it was set anew
-    /// often enough.
+    /// for long enough.
     Done,
     /// Set it anew once more.
     Again,
@@ -415,11 +428,11 @@ enum ResetNext {
 fn reset_next(
     handshake: Option<Option<std::time::SystemTime>>,
     set: std::time::SystemTime,
-    tries: u8,
+    since: Duration,
 ) -> ResetNext {
     match handshake {
-        Some(None) if tries < WG_RESET_TRIES => ResetNext::Again,
-        Some(Some(at)) if at < set && tries < WG_RESET_TRIES => ResetNext::Again,
+        Some(None) if since < WG_RESET_FOR => ResetNext::Again,
+        Some(Some(at)) if at < set && since < WG_RESET_FOR => ResetNext::Again,
         _ => ResetNext::Done,
     }
 }
@@ -705,8 +718,8 @@ struct Controller {
     /// The peers whose WireGuard was set anew at their restart and that
     /// have not shaken hands since: when (monotonic and wall clock, as
     /// the kernel tells handshakes; taken before, so that a handshake that
-    /// comes while the lanes are set counts), how often so far.
-    wg_reset: BTreeMap<SiteId, (Instant, std::time::SystemTime, u8)>,
+    /// comes while the lanes are set counts), and the first time.
+    wg_reset: BTreeMap<SiteId, (Instant, std::time::SystemTime, Instant)>,
     /// Since when each encrypted peer may shake hands with WireGuard: it
     /// answers the probes, its tunnel is up, both run the same network and
     /// no change waits here (as [`Self::watch_wireguard`] saw it last).
@@ -3028,18 +3041,23 @@ impl Controller {
 
     /// The peers whose WireGuard was set anew at their restart (see
     /// [`Self::reset_wireguard_peer`]) and that did not shake hands within
-    /// [`WG_RESET_RECHECK`]: set anew once more, up to [`WG_RESET_TRIES`].
-    /// The peer learns this site's key from the same probe whose answer
-    /// told of its restart, so the first handshake may come before the
-    /// peer put this site into its device; WireGuard itself would try
-    /// again only 5 s later.
+    /// [`reset_wait`]: set anew once more, for [`WG_RESET_FOR`]. The peer
+    /// learns this site's key from the same probe whose answer told of its
+    /// restart, so the first handshake comes before the peer put this site
+    /// into its device; WireGuard itself would try again only 5 s later.
     async fn recheck_wireguard_resets(&mut self) {
-        let due: Vec<_> = self
-            .wg_reset
-            .iter()
-            .filter(|(_, (at, ..))| at.elapsed() >= WG_RESET_RECHECK)
-            .map(|(peer, r)| (*peer, *r))
-            .collect();
+        if self.wg_reset.is_empty() {
+            return;
+        }
+        let due: Vec<_> = {
+            let probes = self.probes.read().ok();
+            let rtt = |peer| Some(probes.as_ref()?.get(peer)?.rtt_stats()?.avg_ms);
+            self.wg_reset
+                .iter()
+                .filter(|(peer, (at, ..))| at.elapsed() >= reset_wait(rtt(peer)))
+                .map(|(peer, r)| (*peer, *r))
+                .collect()
+        };
         if due.is_empty() {
             return;
         }
@@ -3054,7 +3072,7 @@ impl Controller {
                 return;
             }
         };
-        for (peer, (_, wall, tries)) in due {
+        for (peer, (_, wall, first)) in due {
             let found = desired
                 .wireguard
                 .iter()
@@ -3075,7 +3093,7 @@ impl Controller {
                 },
                 None => None,
             };
-            match reset_next(handshake, wall, tries) {
+            match reset_next(handshake, wall, first.elapsed()) {
                 ResetNext::Done => {
                     self.wg_reset.remove(&peer);
                 }
@@ -3086,7 +3104,7 @@ impl Controller {
                     );
                     let set = (Instant::now(), std::time::SystemTime::now());
                     if self.reset_wireguard_peer(peer).await {
-                        self.wg_reset.insert(peer, (set.0, set.1, tries + 1));
+                        self.wg_reset.insert(peer, (set.0, set.1, first));
                     } else {
                         self.wg_reset.remove(&peer);
                     }
@@ -3552,7 +3570,7 @@ impl Controller {
                 // (Before: a handshake right after counts.)
                 let set = (Instant::now(), std::time::SystemTime::now());
                 if self.reset_wireguard_peer(peer).await {
-                    self.wg_reset.insert(peer, (set.0, set.1, 1));
+                    self.wg_reset.insert(peer, (set.0, set.1, set.0));
                 }
             }
             Input::Probe(ProbeEvent::Endpoint { peer, addr }) => {
@@ -6413,24 +6431,35 @@ mod tests {
 
     /// A peer set anew at its restart that has not shaken hands since (its
     /// first handshake came before it knew this site's key) is set anew
-    /// again, at most `WG_RESET_TRIES` times in all; one that shook hands
-    /// since, or is no longer in the device, is done with.
+    /// again for `WG_RESET_FOR`; one that shook hands since, or is no longer
+    /// in the device, is done with.
     #[test]
     fn a_peer_set_anew_without_a_handshake_since_is_set_anew_again() {
         use std::time::SystemTime;
         let set = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let before = set - Duration::from_secs(30);
         let after = set + Duration::from_millis(5);
-        assert_eq!(reset_next(Some(None), set, 1), ResetNext::Again);
+        let soon = Duration::from_secs(1);
+        assert_eq!(reset_next(Some(None), set, soon), ResetNext::Again);
         // (A handshake of the session before: none since.)
-        assert_eq!(reset_next(Some(Some(before)), set, 1), ResetNext::Again);
-        assert_eq!(reset_next(Some(Some(after)), set, 1), ResetNext::Done);
-        assert_eq!(reset_next(None, set, 1), ResetNext::Done);
-        assert_eq!(
-            reset_next(Some(None), set, WG_RESET_TRIES - 1),
-            ResetNext::Again
-        );
-        assert_eq!(reset_next(Some(None), set, WG_RESET_TRIES), ResetNext::Done);
+        assert_eq!(reset_next(Some(Some(before)), set, soon), ResetNext::Again);
+        assert_eq!(reset_next(Some(Some(after)), set, soon), ResetNext::Done);
+        assert_eq!(reset_next(None, set, soon), ResetNext::Done);
+        // (A box that needs 4.5 s to put this site into its device: without
+        // another try WireGuard's own came 5 s after the last.)
+        let late = Duration::from_secs(9);
+        assert_eq!(reset_next(Some(None), set, late), ResetNext::Again);
+        assert_eq!(reset_next(Some(None), set, WG_RESET_FOR), ResetNext::Done);
+    }
+
+    /// A peer is set anew about once a second, but not before the answer to
+    /// its handshake can be there.
+    #[test]
+    fn a_peer_is_not_set_anew_while_its_answer_may_be_on_its_way() {
+        assert_eq!(reset_wait(None), WG_RESET_RECHECK);
+        assert_eq!(reset_wait(Some(20.0)), WG_RESET_RECHECK);
+        assert_eq!(reset_wait(Some(1_200.0)), Duration::from_millis(2_400));
+        assert_eq!(reset_wait(Some(f64::NAN)), WG_RESET_RECHECK);
     }
 
     /// The veths of the lane relay and of the detour of the split are
