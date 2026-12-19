@@ -158,9 +158,7 @@ impl BoxIfs {
     /// none, or one that has nothing to ask.
     pub fn renew(&self, name: &str) -> bool {
         let there = self.shown().interfaces.iter().any(|(_, i)| {
-            i.name == name
-                && i.state != BoxHealth::Idle
-                && (i.ipv4 == "dhcp" || i.ipv6 == "slaac")
+            i.name == name && i.state != BoxHealth::Idle && (i.ipv4 == "dhcp" || i.ipv6 == "slaac")
         });
         if there {
             self.send(Order::Renew(name.to_string()));
@@ -198,9 +196,7 @@ impl BoxIfs {
             return;
         };
         let (done, ended) = oneshot::channel();
-        if tx.send(Order::Stop(done)).is_ok()
-            && tokio::time::timeout(STOP, ended).await.is_err()
-        {
+        if tx.send(Order::Stop(done)).is_ok() && tokio::time::timeout(STOP, ended).await.is_err() {
             warn!("The box interfaces did not go in time; the cleanup removes the rest");
         }
     }
@@ -370,7 +366,11 @@ impl Task {
                 }
             }
             Order::Renew(name) => {
-                if let Some(e) = self.entries.iter_mut().find(|e| e.iface.spec().name == name) {
+                if let Some(e) = self
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.iface.spec().name == name)
+                {
                     info!("{name} asks for its address now");
                     e.iface.ask(now);
                 }
@@ -527,11 +527,12 @@ impl Task {
                 entry.resolver = None;
             }
             // (Not what is found on one at the first look: a run before.)
-            if !made && entry.tap.is_some() {
-                for what in meddled(&name, &entry.iface, out) {
-                    warn!("Another program configured {name} ({what}); taken away");
-                    entry.iface.meddled(what, now);
-                }
+            if !made
+                && entry.tap.is_some()
+                && let Some(what) = meddled(&name, &entry.iface, out)
+            {
+                warn!("Another program configured {name} ({what}); taken away");
+                entry.iface.meddled(what, now);
             }
             if entry.tap.is_none() && failed.is_none() {
                 match self.open(&name, entry.iface.mac()) {
@@ -686,20 +687,19 @@ impl Task {
                         if status.dns.is_empty() && !status.dns_domains.is_empty() {
                             status.notes.push("no DNS server is known".into());
                         }
-                        status
-                            .notes
-                            .extend(entry.resolver_problem.iter().map(|why| {
-                                format!("its DNS servers are not asked: {why}")
-                            }));
+                        status.notes.extend(
+                            entry
+                                .resolver_problem
+                                .iter()
+                                .map(|why| format!("its DNS servers are not asked: {why}")),
+                        );
                         status
                     }
                     None => BoxInterfaceStatus {
                         state: BoxHealth::Idle,
-                        reason: Some(
-                            spec.idle
-                                .clone()
-                                .unwrap_or_else(|| "its MAC address is drawn with the next change".into()),
-                        ),
+                        reason: Some(spec.idle.clone().unwrap_or_else(|| {
+                            "its MAC address is drawn with the next change".into()
+                        })),
                         ..BoxInterfaceStatus::of(spec, &Live::default())
                     },
                 };
@@ -739,9 +739,12 @@ fn send(name: &str, frames: &[Vec<u8>]) {
 }
 
 /// What other programs did to the interface `name`, which the round took
-/// away: an address it was never given, a route outside its own table.
-fn meddled(name: &str, iface: &Iface, out: &Outcome) -> Vec<String> {
-    out.done
+/// away: an address it was never given, a route outside its own table. All
+/// of a round together: an address comes with its routes, and that is one
+/// time, not "again and again".
+fn meddled(name: &str, iface: &Iface, out: &Outcome) -> Option<String> {
+    let what: Vec<String> = out
+        .done
         .iter()
         .filter_map(|step| match step {
             Step::DelAddress(n, net) if n == name && !iface.had(*net) => {
@@ -750,16 +753,12 @@ fn meddled(name: &str, iface: &Iface, out: &Outcome) -> Vec<String> {
             Step::DelRoute(route) if route.dev.as_deref() == Some(name) => foreign_route(route),
             _ => None,
         })
-        .collect()
+        .collect();
+    (!what.is_empty()).then(|| what.join(", "))
 }
 
 /// What is to be known of the interface `name` with `live` after a round.
-fn notes(
-    name: &str,
-    live: &Live,
-    out: &Outcome,
-    doubled: &[(String, IpNet)],
-) -> Vec<String> {
+fn notes(name: &str, live: &Live, out: &Outcome, doubled: &[(String, IpNet)]) -> Vec<String> {
     let mut notes = Vec::new();
     for net in [false, true].into_iter().filter_map(|v6| live.address(v6)) {
         let net = net.trunc();
@@ -886,7 +885,8 @@ mod tests {
         assert!(notes("wlh10", &live(), &out, &[]).is_empty());
         out.state.main.insert("192.0.2.0/23".parse().unwrap());
         out.state.drops.insert("inet filter input".into());
-        out.notes.push("cannot put the ARP table in place: no".into());
+        out.notes
+            .push("cannot put the ARP table in place: no".into());
         let doubled = [
             ("wlh10".to_string(), "192.0.2.0/24".parse().unwrap()),
             ("wlh20".to_string(), "203.0.113.0/24".parse().unwrap()),
@@ -940,8 +940,9 @@ mod tests {
             ..Outcome::default()
         };
         assert_eq!(
-            meddled("wlh10", &iface, &out),
-            ["the address 203.0.113.9/24", "a route to 0.0.0.0/0"]
+            meddled("wlh10", &iface, &out).as_deref(),
+            Some("the address 203.0.113.9/24, a route to 0.0.0.0/0")
         );
+        assert_eq!(meddled("wlh10", &iface, &Outcome::default()), None);
     }
 }

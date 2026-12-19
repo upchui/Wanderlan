@@ -22,6 +22,9 @@ const TAKEN_AGAIN: Duration = Duration::from_secs(60);
 /// How long something seen on the network (another device with the MAC or
 /// the address) is named after it was seen last.
 const SEEN: Duration = Duration::from_secs(600);
+/// What another program does within this time is one time: a DHCP client
+/// sets an address, then the routes.
+const ONCE: Duration = Duration::from_secs(5);
 /// The gap between two answers to a device that claims the address.
 const DEFEND_GAP: Duration = Duration::from_secs(10);
 
@@ -265,15 +268,23 @@ impl Iface {
     /// Another program gave it an address or led a route out of it, which
     /// the daemon took away.
     pub fn meddled(&mut self, what: String, now: Instant) {
-        let times = self
+        let before = self
             .foreign
-            .as_ref()
-            .filter(|f| now.saturating_duration_since(f.last) < SEEN)
-            .map_or(0, |f| f.times);
-        self.foreign = Some(Foreign {
-            what,
-            times: times + 1,
-            last: now,
+            .take()
+            .filter(|f| now.saturating_duration_since(f.last) < SEEN);
+        self.foreign = Some(match before {
+            // (`last` stays: who goes on for longer does it again.)
+            Some(mut f) if now.saturating_duration_since(f.last) < ONCE => {
+                if !f.what.contains(&what) {
+                    f.what = format!("{}, {what}", f.what);
+                }
+                f
+            }
+            before => Foreign {
+                what,
+                times: before.map_or(0, |f| f.times) + 1,
+                last: now,
+            },
         });
     }
 
@@ -680,11 +691,7 @@ mod tests {
         // In place: told to the VLAN, once.
         let told = iface.placed(live.clone(), None, None, Vec::new(), true);
         assert_eq!(told.len(), 1);
-        assert!(
-            iface
-                .placed(live, None, None, Vec::new(), true)
-                .is_empty()
-        );
+        assert!(iface.placed(live, None, None, Vec::new(), true).is_empty());
         let status = iface.status(now);
         assert_eq!(status.state, BoxHealth::Ok);
         assert_eq!(status.address_text(), "192.0.2.57/24");
@@ -803,8 +810,19 @@ mod tests {
             "{:?}",
             status.notes
         );
-        iface.meddled(what, now + secs(30));
-        assert_eq!(iface.status(now + secs(30)).state, BoxHealth::Error);
+        // The rest of the same, a moment later.
+        iface.meddled("the address 192.0.2.99/24".into(), now + secs(1));
+        iface.meddled(what.clone(), now + secs(2));
+        let status = iface.status(now + secs(2));
+        assert_eq!(status.state, BoxHealth::Ok);
+        assert!(
+            status.notes[0].contains("a route to 0.0.0.0/0, the address 192.0.2.99/24)"),
+            "{:?}",
+            status.notes
+        );
+        // It goes on.
+        iface.meddled(what, now + secs(5));
+        assert_eq!(iface.status(now + secs(5)).state, BoxHealth::Error);
         let own = BoxRoute {
             table: super::super::TABLE_BASE + 10,
             ..stray
