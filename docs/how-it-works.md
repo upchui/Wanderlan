@@ -1674,9 +1674,11 @@ busy leg its share (16 KB at least). The limit paces what leaves, not what
 MPTCP has given to a lane before. Without this bound 60 legs had some 3 MB
 each waiting on single lanes, the lanes of a connection ran seconds apart,
 and the line was full of data that could only wait at the other end for what
-came before it. A leg has its share from its first byte on. Connections that
-are open and send nothing count for a quarter, as a program may open all of
-them before it sends on any.
+came before it. A leg has its share from its first byte on. While `auto`
+knows no rate yet, the legs together hold what one leg may, or what the most
+that the tunnel carried lately takes in that time. Connections that send
+nothing count for a quarter, but fully in their first 10 s, as a program may
+open all of them before it sends on any.
 
 How the cap works: an MPTCP connection keeps each byte it was given in
 its send buffer until the peer acknowledged it, so the send buffers of the

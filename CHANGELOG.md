@@ -11,8 +11,9 @@ All notable changes to wanderlan are documented in this file.
   relay's connections, UDP, TCP that is not split, small packets with their
   overhead. What takes little (a ping, a call, the start of a connection)
   goes first; the relay's connections are held back in their sockets, so
-  their TCP loses nothing at the limit. It is `off` by default, and then
-  nothing of it is loaded.
+  their TCP loses nothing at the limit. However many they are, they hold
+  half a second of the rate at most, so that the lanes of each stay close
+  together. It is `off` by default, and then nothing of it is loaded.
 - `shape` can be set per tunnel: `wanderlan settings shape <site>
   off|auto|<rate>|default`, "Shape" in the **Tunnel settings** of the
   terminal UI, `shape` in `[tunnels."<identity>"]` of `local.toml`. The value
