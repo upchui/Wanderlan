@@ -580,6 +580,181 @@ which the new box cannot prevent from the other end.
 7. Nothing stands still: a long transfer and a ping beside it for some
    minutes, also while the mobile line changes cells.
 
+## The merge for 1.4.0
+
+`upchui/next-1.4.0`: first the port of the findings above, then
+`upchui/relay-bundle` (with `upchui/relay-lanefrag` in it), then
+`upchui/kernel-6.6`, each as a merge commit.
+
+### The port 51830
+
+The relay's two listeners were bound to every address of their namespace, so
+the box on the server's side could not bind the device's address with that
+port for the connection to the server. They are bound to the loopback
+addresses now, where nothing else comes; the BPF program that hands them the
+connections looks them up there. A connection from port 51830, IPv4 and
+IPv6, is in the in-kernel tests (both fail with the listeners as they were:
+`Address already in use`) and one in case 96. The box on the server's side
+needs the update.
+
+### What was read together
+
+**Both programs on one device.** The order is the one above. In the built
+program it is checked by a test of the instructions, and the kernel takes
+the combined programs in both ways to read a packet, also without
+CAP_PERFMON. Each looks at packets the other never takes: the IP protocols
+differ (252 the short ACKs, 253 compressed, 254 table and bundle), and the
+bundling takes only what goes to the tunnel port.
+
+- *Found*: where the kernel refuses a program, the daemon leaves parts out
+  and tries again. With both in one program it left out the short packets
+  first, and then, if that was refused too, the bundling, and the short
+  packets did not come back although only the bundling was at fault. Fixed
+  (`bundling_refused` in `datapath.rs`), with a test.
+- *Found*: the error `Bad file descriptor`, which 1.3.31 fixes for the watch
+  of the detour, was open for the timer of the bundling too: it puts its
+  program in place the same way. Both use the one fixed function now.
+
+**The numbers git does not compare.** All 44 map placeholders differ: 37 to
+40 and 43 the bundling, 41 and 42 the headers. The two counters that had the
+same numbers on both sides are 11 and 12 (bundling), 13 and 14 (headers); a
+test says that all 14 kinds differ.
+
+**The MTU of the legs beside the bundling.** Both count from the same
+function (`relay::leg_mtu`: 1440 at 1500, 1432 at 1492). The bundling takes
+the MTU off the main route to the peer once its programs run; the legs have
+routes of their own in the table of the lanes, with the MTU locked, so the
+one does not reach the other. The 28 bytes of the headers come on top:
+1468 and 1452. Locked means that the kernel sends the legs without DF; the
+programs of the headers write DF and the ID themselves.
+
+- *Found by case 96*, and in neither branch alone: a path that gets
+  smaller. A subflow learns the MTU of its route only as it sends, so a warm
+  leg's first packets are still as large as the old route allowed. With the
+  MTU locked the kernel fragments them to the new one. Without the headers
+  such a fragment fits the path. With them it was 1452 bytes, kept its
+  option (a fragment cannot leave it at home) and left with 1512 on a path of
+  1492: 30 packets, lost where fragments are lost, and sent again. The routes
+  now have the plain MTU for the first five seconds, and the warm legs from
+  before are dialed anew. What stays: a connection that is silent for these
+  five seconds loses its first packets once.
+
+**After a restart of one box.** The short packets come back only when both
+ends know of each other again. In the VMs that took 14 to 106 s after the
+daemon of the lane client started again, for two reasons in a row:
+
+- *Today's behaviour, not touched here*: after a restart the other box dials
+  four legs at once, all four are refused, and each doubles the wait: the
+  log says `tried again in 5 s`, the next try comes after 40 to 60 s. Until
+  then it relays nothing to that box.
+  `upchui/relay-sendlimit-resume` counts such a round once and dials as soon
+  as the peer is heard.
+- *Fixed here*: the warm legs from before the peer restored such packets
+  were dialed anew at 3, 15, 39 and 87 s. Now it happens at once when the
+  first subflow goes without the option both ways.
+
+**One box with only one of the two.** Each is announced on its own: the
+bundling by a bit in the answers to the probes, the headers by one in the OK
+to the relay's hello. Either works without the other, in both directions.
+
+**A box that changes between this version and 1.3.30.** 1.3.30 takes a
+locked route with the MTU it wants for its own and replaces the others; the
+wider ranges of the allowed IPs and the programs it replaces as well; the
+pair of the timer (`wlrest`) goes when the daemon stops. The other box falls
+back by itself.
+
+**Kernels below 6.6.** Neither the bundling nor the headers carry anything
+that is only for them. The notes `before 6.17` and `before 6.18` in
+`bundle.rs` stay: 6.6 and 6.12 are supported.
+
+### What was tested on the merged tree
+
+| Test | Result |
+|---|---|
+| fmt, clippy, all unit tests | pass |
+| integration, all cases | 1985 checks pass, one fails: the look for BPF programs left in the kernel, see below. The fix for the waits after a restart came after it; the relay cases were run again with it: 492 pass, none fails |
+| case 96 at a path of 1492 | passes, full frames too; the first run found the fault with the smaller path |
+| systemd, with the update from 1.3.30 and back | 520 pass, none fails |
+| in-kernel tests on arm64: Raspberry Pi OS 6.6, 6.12 and 6.18 (both builds), Debian 13, Ubuntu 24.04 | pass; two that depend on the time failed once each (6.6 and 6.18) and passed alone, three times of three |
+| VMs, 6.12 and 6.18, full UDP frames both ways beside the transfers, 1 and 5 % loss, packets out of order | 896 connections with 12.8 GB, 5.8 million datagrams: every byte right, none reset, no fallback to plain TCP |
+
+The VMs went through: both programs on; the headers off at either box, and
+on again; the bundling at one box and the headers at the other; the headers
+alone; one box as 1.3.30, and back. In all of them both programs were busy
+on the same devices (some 2000 full frames a second each way, 9 of 10 rests
+in the packet of the next frame), and the bundling failed to cut none.
+
+**The programs left in the kernel** are not of the run. All containers share
+the kernel of this computer (7.3), and it keeps the network namespaces of
+containers that are gone: about 1000, the oldest five days old, with what hung
+on their devices. Where a lab beside ends during a run, its programs count
+as left. In a short run of its own the case listed nine, all loaded ten
+minutes before it began. On 6.12 and 6.18 nothing stays: the count was
+the same after eight restarts and two kills of the daemon, half of them
+during transfers.
+
+**A warning of the kernel 6.18**, once per boot as the programs of the relay
+are loaded: `verifier bug: REG INVARIANTS VIOLATION (true_reg2)`, with a
+trace. The program loads and works. It is there with the headers and the
+bundling off too, and with 1.3.30; not on 6.12, not with the relay off. Not
+looked into further.
+
+### The switch under the systemd unit
+
+On **one** box, either one; it holds for both directions. Only this box's
+daemon is restarted, the other follows by itself. The restart ends the
+connections that run through the relay.
+
+Off:
+
+```
+sudo mkdir -p /etc/systemd/system/wanderland.service.d
+printf '[Service]\nEnvironment=WANDERLAN_LANE_RELAY_HEADERS=0\n' |
+  sudo tee /etc/systemd/system/wanderland.service.d/headers.conf
+sudo systemctl daemon-reload
+sudo systemctl restart wanderland
+```
+
+On again:
+
+```
+sudo rm /etc/systemd/system/wanderland.service.d/headers.conf
+sudo systemctl daemon-reload
+sudo systemctl restart wanderland
+```
+
+Then wait, on both boxes, until `wanderlan status` says in the line of the
+lane relay `on, ready` and `packets with the MPTCP option (…)` after
+switching off, `packets without the MPTCP option` after switching on. It took
+up to 75 s in the VMs, most of it the wait of the other box's pool (above). A
+measurement before that runs without the relay or with the other format.
+
+### For the branches that come later
+
+Tried without a commit, against this head:
+
+- `upchui/release-1.3.31`: five places in `detour.rs`, `netlink_tc.rs` and
+  `leg.rs`. In all of them this branch's side is the right one: it has what
+  1.3.31 has, and what came since. The changelog's section 1.3.31 is the same
+  word for word.
+- `upchui/relay-sendlimit-resume`: 17 files, 17 of the places in
+  `hookgen.rs`. Nearly all are two additions at one place, and both stay.
+  Where that is not enough:
+  - `FETCH` is defined in `bpf.rs` by both: one of them goes.
+  - Both collect the WireGuard devices for their programs, each in a list of
+    its own: one list is enough.
+  - The order on the way out: the limit has to count **after** the option is
+    taken out and **before** the bundling. A cut frame leaves the program in
+    the bundling's block (a redirect, a clone), so what stands behind it does
+    not see every packet.
+  - Where the kernel refuses a program: the limit needs its place in the
+    order in which parts are left out, and `bundling_refused` compares with
+    the program without the headers as it is then.
+  - The numbers do not clash: its maps are 50 to 53, its bit in the OK to the
+    hello is another. The digest and the lengths of the programs in the tests
+    of `hookgen.rs` have to be taken anew.
+- `upchui/relay-cap-beside`: the changelog and one place in case 96.
+
 ## To run it
 
 `build.sh`; then `lab.sh up`, `lab.sh mode hdr`, `proof.sh` (containers);
