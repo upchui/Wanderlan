@@ -782,6 +782,15 @@ read -r short whole <<<"$(x natc1 "pkill -x tcpdump; sleep 0.5; echo \$(cat /tmp
 info "natc1's WireGuard devices meanwhile: $short packets without the option, $whole with data and the option"
 check "they went without it (the large packets with it: 1 % at most)" \
   test "${short:-0}" -ge 500 -a "$((${whole:-9999} * 100))" -le "${short:-0}"
+# A device that takes the port of the relay's own listeners as its source
+# port (until 1.3.30 the other box reset its connection).
+splits96=$(relay_st96 site2 natc1 '.splits') failed96=$(relay_st96 site2 natc1 '.failed')
+rc=0
+out=$(x c-natc1 "timeout 60 wl-xfer 10.20.0.2 5400 1000000 1 1 51830") || rc=$?
+check "VLAN 20: a connection from source port 51830, the port of the relay's listeners: all bytes right" test "$rc" = 0
+[ "$rc" = 0 ] || info "$out"
+wait_for 10 "site2: it went through the relay, and none failed" \
+  eval "test \"\$(relay_st96 site2 natc1 '\"\\(.splits > $splits96) \\(.failed == $failed96)\"')\" = 'true true'"
 # Losses both ways at the router, whatever the devices' TCP does.
 loss96() { # loss96 <netem arguments> | off
   local d

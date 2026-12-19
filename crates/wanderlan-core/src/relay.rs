@@ -195,6 +195,15 @@ pub const RELAY_MARK: u32 = 0x5747_0052;
 /// to the listener of its VLAN whatever its destination port
 /// ([`crate::sys::relay_hook`], B4).
 pub const LISTEN_PORT: u16 = 51830;
+/// The address of those listeners of IPv4: one no device can have, not the
+/// wildcard. A listener of the wildcard would hold [`LISTEN_PORT`] for every
+/// address on its veth, and the onward socket of a device whose source port
+/// is that one could not be bound (its connection was reset). The program
+/// looks the listener up by this address ([`crate::sys::relay_hook`], B4);
+/// what it takes is for any address all the same.
+pub const LISTEN_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
+/// The address of those listeners of IPv6, as [`LISTEN_V4`].
+pub const LISTEN_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::LOCALHOST;
 /// The veth pairs of the relay at most (one per VLAN of the network it
 /// serves): `wlr<k>` in the box's namespace, `rv<k>` in the relay's.
 pub const VETHS_MAX: u8 = 64;

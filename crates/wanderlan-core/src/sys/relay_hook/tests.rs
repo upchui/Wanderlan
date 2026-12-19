@@ -897,7 +897,8 @@ mod in_kernel {
     /// tunnel as they were. The server's side of a split (the daemon's
     /// entries, an onward socket as the device): its SYN leaves through
     /// the trunk port as the device's, and the server's SYN-ACK comes back
-    /// to the socket, which connects.
+    /// to the socket, which connects. The listener's own port is in the way
+    /// of neither side: not as the port of the device, not as the server's.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_SYS_ADMIN"]
     fn a_device_s_connection_ends_in_the_relay_and_the_rest_passes() {
@@ -1121,8 +1122,27 @@ mod in_kernel {
             assert_eq!(delta(&before_rest, &now, Counter::Flood), 1, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::Split), 0, "{now:?}");
 
-            // The server's side: the daemon's entries, the onward socket.
-            let (d2, s2) = (at(DEV2, 40100), at(SRV2, 8080));
+            // A device's SYN to the port the listener itself has: as any
+            // other.
+            let (d1, s1) = (at(DEV, 40007), at(SRV, LISTEN_PORT));
+            send(
+                &dev,
+                &frame(&Seg {
+                    from: d1,
+                    to: s1,
+                    ..syn.clone()
+                }),
+            );
+            let own = segs(&received(&dev), s1, d1);
+            assert!(
+                own.iter().any(|(a, _)| a.flags == SYN_F | ACK_F),
+                "a SYN-ACK from port {LISTEN_PORT}: {own:?}"
+            );
+
+            // The server's side: the daemon's entries, the onward socket; the
+            // device's port is the one the listener has, which is in the way
+            // of no device.
+            let (d2, s2) = (at(DEV2, LISTEN_PORT), at(SRV2, 8080));
             let t = now_ns();
             maps.add_flow(
                 (
@@ -1133,7 +1153,7 @@ mod in_kernel {
                             saddr: SRV2,
                             daddr: DEV2,
                             sport: 8080,
-                            dport: 40100,
+                            dport: LISTEN_PORT,
                         },
                     },
                     &DivValue {
@@ -1149,7 +1169,7 @@ mod in_kernel {
                         flow: Flow {
                             saddr: DEV2,
                             daddr: SRV2,
-                            sport: 40100,
+                            sport: LISTEN_PORT,
                             dport: 8080,
                         },
                     },
@@ -1440,14 +1460,31 @@ mod in_kernel {
             assert_eq!(delta(&before_rest, &now, Counter::NotReady), 0, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::Split6), 0, "{now:?}");
 
-            // The server's side: the daemon's entries, the onward socket.
-            let (d2, s2) = (at(DEV6_2, 41100), at(SRV6_2, 8080));
+            // A device's SYN to the port the listener itself has.
+            let (d1, s1) = (at(DEV6, 41007), at(SRV6, LISTEN_PORT));
+            send(
+                &dev,
+                &frame(&Seg {
+                    from: d1,
+                    to: s1,
+                    ..syn.clone()
+                }),
+            );
+            let own = segs(&received(&dev), s1, d1);
+            assert!(
+                own.iter().any(|(a, _)| a.flags == SYN_F | ACK_F),
+                "a SYN-ACK from port {LISTEN_PORT}: {own:?}"
+            );
+
+            // The server's side: the daemon's entries, the onward socket, from
+            // the port of the listener.
+            let (d2, s2) = (at(DEV6_2, LISTEN_PORT), at(SRV6_2, 8080));
             let t = now_ns();
             let flow2 = Flow6 {
                 saddr: SRV6_2,
                 daddr: DEV6_2,
                 sport: 8080,
-                dport: 41100,
+                dport: LISTEN_PORT,
             };
             maps.add_flow_keys(
                 &FlowKeys::V6(

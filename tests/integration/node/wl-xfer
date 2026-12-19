@@ -6,7 +6,7 @@
 # stops sending once the other side is done, and it says 0 after a reset.)
 #
 #   wl-xfer -s <port>                                          the server
-#   wl-xfer <address> <port> <bytes each way> [connections] [rounds]
+#   wl-xfer <address> <port> <bytes each way> [connections] [rounds] [source port]
 #
 # Exit: 0 everything arrived; 2 a wrong byte or an early end without an error
 # (CORRUPT, SHORT); 3 connections reset, refused or stalled, what came right.
@@ -115,8 +115,8 @@ if (($ARGV[0] // '') eq '-s') {
     }
 }
 
-my ($addr, $port, $n, $conns, $rounds) = @ARGV;
-die "usage: wl-xfer -s <port> | <address> <port> <bytes each way> [connections] [rounds]\n"
+my ($addr, $port, $n, $conns, $rounds, $from) = @ARGV;
+die "usage: wl-xfer -s <port> | <address> <port> <bytes each way> [connections] [rounds] [source port]\n"
   unless $n;
 my %end = (0 => 0, 2 => 0, 3 => 0);
 for my $round (1 .. $rounds // 1) {
@@ -125,7 +125,8 @@ for my $round (1 .. $rounds // 1) {
         defined(my $pid = fork) or die "fork: $!\n";
         next if $pid;
         my ($out, $in) = (stream($seed), stream($seed + 1));
-        my $s = IO::Socket::INET->new(PeerAddr => $addr, PeerPort => $port, Timeout => 30)
+        my @from = $from ? (LocalPort => $from, ReuseAddr => 1) : ();
+        my $s = IO::Socket::INET->new(PeerAddr => $addr, PeerPort => $port, Timeout => 30, @from)
           or do { print "client: not connected: $@\n"; exit 3 };
         syswrite($s, pack('NNN', MAGIC, $seed, $n));
         exit run($s, 'client ' . $s->sockport, $out, $in, $n);

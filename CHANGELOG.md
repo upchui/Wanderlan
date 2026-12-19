@@ -16,6 +16,11 @@ All notable changes to wanderlan are documented in this file.
   the MPTCP option`, `short` in `--json`), or why not;
   `WANDERLAN_LANE_RELAY_HEADERS=0` turns it off on a box, for both
   directions. Encrypted tunnels with the relay only.
+- A device's connection from source port 51830 is no longer reset by the
+  lane relay. The relay's own listeners had that port for every address of
+  their network, and the box on the server's side could not open the
+  connection on as the device. The box on the server's side needs the
+  update.
 - A connection that finds no warm connection of the lane relay no longer
   runs over one that became plain TCP. The relay dialed one and sent the
   device's data at once; where the last packet of the handshake and the
