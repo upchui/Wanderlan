@@ -1243,6 +1243,16 @@ impl Peer {
         self.early.clear();
     }
 
+    /// `rate` (bytes per second) is that of a line that got faster
+    /// ([`FASTER`]). Where the last steady ticks are too few the best rate
+    /// tells. (A line that went from 50 to 300 Mbit/s in the second of a push
+    /// was missed: one connection stayed at 200 for 20 s.)
+    fn got_faster(&self, rate: f64) -> bool {
+        self.rate(SURE)
+            .or(self.known(self.legs).best)
+            .is_some_and(|was| was > 0.0 && rate > was * FASTER)
+    }
+
     /// The line got faster: the window begins a new start from what it is
     /// now, and the congestion control of the legs begins anew with it. (By
     /// [`RAMP_MAX`] a probe the window took 2 s and more from 50 to 300
@@ -2371,8 +2381,7 @@ impl Caps {
         // 3 s. It grows up to what the rate of the legs needs at the aim,
         // with their most on the way per byte, and half again.)
         let most = p.most[usize::from(!blind)];
-        let faster = |p: &Peer| p.rate(SURE).is_some_and(|was| load.rate() > was * FASTER);
-        if fills && !start && seen < below && rtt < below && faster(p) {
+        if fills && !start && seen < below && rtt < below && p.got_faster(load.rate()) {
             p.faster();
             debug!(
                 "Lane relay: the line to {peer} got faster ({:.1} Mbit/s at {:.0} ms): the window of the legs begins a new start",
@@ -3569,6 +3578,42 @@ mod tests {
                 assert!(
                     first >= early && used >= 0.95 && rtt <= 60.0 + 45.0,
                     "seed {seed}, {legs} legs: {first:.3}, then {used:.3} at {rtt:.1} ms: {:?}",
+                    got.iter()
+                        .map(|s| (s.used * 100.0).round())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_gets_faster_in_a_push_begins_a_new_start_too() {
+        for seed in 1..=8 {
+            for (legs, over, keeps) in [(1, 1.28, 2.3), (4, 0.6, 2.9)] {
+                let mut lab = Lab::new(Line::new(50.0, 60.0, 0.0));
+                lab.line.random = seed * 0x1234_5678_9abc_def1;
+                (lab.over, lab.keeps) = (over, keeps);
+                lab.idle(60);
+                lab.run(legs, 30);
+                // A push as for a stuck lane.
+                let mut pushed = false;
+                for _ in 0..30 {
+                    let p = lab.caps.peers.get_mut(&PEER).unwrap();
+                    (p.next_push, p.check) = (0, true);
+                    lab.more(1, 60.0);
+                    pushed = lab.caps.peers[&PEER].phase == Phase::Push;
+                    if pushed {
+                        break;
+                    }
+                }
+                assert!(pushed, "seed {seed}, {legs} legs: no push");
+                let anew = lab.caps.peers[&PEER].anew;
+                lab.line.rate = 300.0 * 125_000.0;
+                let got = lab.more(4, 60.0);
+                assert_eq!(
+                    lab.caps.peers[&PEER].anew,
+                    anew + 1,
+                    "seed {seed}, {legs} legs: {:?}",
                     got.iter()
                         .map(|s| (s.used * 100.0).round())
                         .collect::<Vec<_>>()
