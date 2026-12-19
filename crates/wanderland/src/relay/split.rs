@@ -328,6 +328,12 @@ impl Splitter {
                     .filter_map(|p| Some((p.inner, p.queue_ms?)))
                     .collect(),
             );
+            caps.set_limits(
+                peers
+                    .iter()
+                    .filter_map(|p| Some((p.inner, p.limit_bps?)))
+                    .collect(),
+            );
             caps.probed(
                 &peers
                     .iter()
