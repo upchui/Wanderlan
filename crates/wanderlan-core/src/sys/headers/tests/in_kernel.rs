@@ -4,7 +4,7 @@ use super::super::*;
 use crate::sys::bpf::{SKB_SIZE, TC_ACT_SHOT, TEST_RUN_HOST, restricted, test_run, test_run_skb};
 use crate::sys::hook::{COUNT_MAP, COUNT_MAP_SIZE, HookSpec};
 use crate::sys::hookgen::{self, Maps};
-use crate::sys::limit::{Counters, Ctl, Limit, LimitMaps, LimitPeer, OVER_V4};
+use crate::sys::limit::{Counters, Ctl, Limit, LimitMaps, LimitPeer, OVER_V4, ROUNDS};
 use crate::sys::tc::Direction;
 
 /// A line past the capture of the test's output.
@@ -17,10 +17,10 @@ macro_rules! say {
 
 const MSS: u16 = 1400;
 
-struct Rng(u64);
+pub(in crate::sys) struct Rng(pub(in crate::sys) u64);
 
 impl Rng {
-    fn next(&mut self) -> u32 {
+    pub(in crate::sys) fn next(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -28,7 +28,7 @@ impl Rng {
     }
 
     /// Below `n`.
-    fn upto(&mut self, n: u32) -> u32 {
+    pub(in crate::sys) fn upto(&mut self, n: u32) -> u32 {
         ((u64::from(self.next()) * u64::from(n.max(1))) >> 32) as u32
     }
 
@@ -46,17 +46,13 @@ struct BoxOf {
 }
 
 /// The inner address of box `k`.
-fn inner(k: u8) -> Ipv4Addr {
+pub(in crate::sys) fn inner(k: u8) -> Ipv4Addr {
     Ipv4Addr::new(241, 77, k, 9)
 }
 
-/// The box `me`, which gave the peers `peers` these indexes.
-fn box_of(me: u8, peers: &[(u8, u8)], access: Access) -> Result<BoxOf, String> {
-    limited_box(me, peers, access, None)
-}
-
-/// [`box_of`], where `limits` is there with a send limit of each tunnel
-/// behind it, in the slot of its peer's number.
+/// The box `me`, which gave the peers `peers` these indexes; where `limits`
+/// is there with a send limit of each tunnel behind it, in the slot of its peer's number, and before it the count of
+/// what arrives ([`arrives`]).
 fn limited_box(
     me: u8,
     peers: &[(u8, u8)],
@@ -79,13 +75,13 @@ fn limited_box(
                 peers: peers.iter().map(|(p, i)| (inner(*p), *i)).collect(),
             });
             let out = direction == Direction::Egress;
-            spec.limit = limits.filter(|_| out).map(|_| Limit {
+            spec.limit = limits.map(|_| Limit {
                 l3: false,
                 peers: peers
                     .iter()
                     .map(|(p, _)| LimitPeer {
                         inner: inner(*p),
-                        slot: *p,
+                        slot: if out { *p } else { arrives(*p) },
                         over: OVER_V4,
                     })
                     .collect(),
@@ -93,7 +89,7 @@ fn limited_box(
             let maps = Maps {
                 count: Some(count.fd()),
                 headers: Some(maps.fds()),
-                limit: limits.filter(|_| out).map(LimitMaps::fds),
+                limit: limits.map(LimitMaps::fds),
                 ..Maps::default()
             };
             hookgen::load(&spec, maps).map_err(|e| e.message)
@@ -111,10 +107,15 @@ fn limited_box(
 /// Both variants of two boxes that know more peers than each other, or
 /// `None` where this kernel takes only the helper one.
 fn boxes(access: Access) -> Option<[BoxOf; 2]> {
+    limited_boxes(access, None)
+}
+
+/// [`boxes`], both with the send limit ([`limited_box`]).
+fn limited_boxes(access: Access, limits: Option<&LimitMaps>) -> Option<[BoxOf; 2]> {
     let two = || {
         Ok::<_, String>([
-            box_of(0, &[(7, 0), (1, 5), (8, 126)], access)?,
-            box_of(1, &[(0, 93), (9, 94)], access)?,
+            limited_box(0, &[(7, 0), (1, 5), (8, 126)], access, limits)?,
+            limited_box(1, &[(0, 93), (9, 94)], access, limits)?,
         ])
     };
     match two() {
@@ -171,39 +172,61 @@ fn set_len(p: &mut [u8]) {
     p[10..12].copy_from_slice(&c.to_be_bytes());
 }
 
-fn compressed(p: &[u8]) -> bool {
+pub(in crate::sys) fn compressed(p: &[u8]) -> bool {
     p[16] >= 0xf8
+}
+
+/// Whether a compressed data packet has its data ACK.
+fn with_ack(p: &[u8]) -> bool {
+    p[4] & 0x10 != 0
+}
+
+/// The number of the round of a packet on the way.
+pub(in crate::sys) fn round(p: &[u8]) -> usize {
+    usize::from(if compressed(p) { p[21] & 31 } else { p[4] >> 3 })
+}
+
+/// Where the tests count what arrives from box `k`.
+fn arrives(k: u8) -> u8 {
+    50 + k
 }
 
 /// One end of a subflow.
 #[derive(Clone)]
-struct End {
-    addr: Ipv4Addr,
-    port: u16,
-    isn: u32,
+pub(in crate::sys) struct End {
+    pub addr: Ipv4Addr,
+    pub port: u16,
+    pub isn: u32,
     /// The next offset in the subflow (1: the first byte), the next byte of
     /// the connection.
-    rel: u64,
-    dsn: u64,
+    pub rel: u64,
+    pub dsn: u64,
     /// What was sent: offset, length, data sequence number.
-    sent: Vec<(u64, usize, u64)>,
+    pub sent: Vec<(u64, usize, u64)>,
 }
 
 impl End {
-    fn seq(&self, rel: u64) -> u32 {
+    pub(in crate::sys) fn seq(&self, rel: u64) -> u32 {
         self.isn.wrapping_add(rel as u32)
     }
 }
 
 #[derive(Clone, Copy, Default)]
-struct Tcp {
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    tos: u8,
+pub(in crate::sys) struct Tcp {
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub tos: u8,
 }
 
-fn packet(from: &End, to: &End, t: Tcp, opts: &[u8], payload: &[u8], rng: &mut Rng) -> Vec<u8> {
+pub(in crate::sys) fn packet(
+    from: &End,
+    to: &End,
+    t: Tcp,
+    opts: &[u8],
+    payload: &[u8],
+    rng: &mut Rng,
+) -> Vec<u8> {
     assert_eq!(opts.len() % 4, 0);
     let mut p = vec![0x45, t.tos, 0, 0];
     p.extend_from_slice(&(rng.next() as u16).to_be_bytes());
@@ -225,11 +248,22 @@ fn packet(from: &End, to: &End, t: Tcp, opts: &[u8], payload: &[u8], rng: &mut R
 }
 
 /// The packet as it was, but for the stamp.
-fn unstamped(p: &[u8]) -> Vec<u8> {
+pub(in crate::sys) fn unstamped(p: &[u8]) -> Vec<u8> {
     let mut p = p.to_vec();
     p[38] = 0;
     p[39] = 0;
     p
+}
+
+/// The packet `w` on the way without the stamp and with the ID of `p`, which
+/// may have the number of its round there.
+fn as_sent(w: &[u8], p: &[u8]) -> Vec<u8> {
+    let mut w = unstamped(w);
+    if w[6..8] == p[6..8] && !compressed(&w) {
+        w[4..6].copy_from_slice(&p[4..6]);
+        set_len(&mut w);
+    }
+    w
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -298,7 +332,7 @@ fn options(p: &[u8]) -> Result<(Option<Dss>, Vec<u8>), String> {
 /// past) and with the mapping of its own bytes, whatever that of the sender
 /// covered. (Without the first the kernel takes the connection for plain
 /// TCP, with two mappings for a byte it resets the subflow.)
-fn differs(sent: &[u8], got: &[u8], isn: u32) -> Result<(), String> {
+pub(in crate::sys) fn differs(sent: &[u8], got: &[u8], isn: u32) -> Result<(), String> {
     let (hs, hg) = (
         20 + usize::from(sent[32] >> 4) * 4,
         20 + usize::from(got[32] >> 4) * 4,
@@ -311,7 +345,7 @@ fn differs(sent: &[u8], got: &[u8], isn: u32) -> Result<(), String> {
     check(got[32] & 0x0f == 0, "reserved bits")?;
     check(sent[33..36] == got[33..36], "flags or window")?;
     check(got[38..40] == [0, 0], "urgent pointer")?;
-    check(sent[1] & 3 == got[1], "ECN")?;
+    check(sent[1] == got[1], "DSCP or ECN")?;
     check(got[6..8] == [0x40, 0], "fragment")?;
     check(sent[hs..] == got[hg..], "payload")?;
     let ((a, sa), (b, sb)) = (options(sent)?, options(got)?);
@@ -352,7 +386,14 @@ fn differs(sent: &[u8], got: &[u8], isn: u32) -> Result<(), String> {
 }
 
 /// The option of a data segment as the kernel writes it.
-fn dss(ack: u64, wide: bool, dsn: u64, ssn: u32, len: u16, fin: bool) -> Vec<u8> {
+pub(in crate::sys) fn dss(
+    ack: u64,
+    wide: bool,
+    dsn: u64,
+    ssn: u32,
+    len: u16,
+    fin: bool,
+) -> Vec<u8> {
     let f = if wide { 0x0f } else { 0x0d } | if fin { 0x10 } else { 0 };
     let mut o = vec![30, if wide { 26 } else { 22 }, 0x20, f];
     if wide {
@@ -386,7 +427,7 @@ fn sack(n: u32, rng: &mut Rng) -> Vec<u8> {
 
 /// The two ends of a new subflow: box 0 and box 1, one of them at the port
 /// of a lane, with numbers often short of where they wrap.
-fn ends(rng: &mut Rng) -> [End; 2] {
+pub(in crate::sys) fn ends(rng: &mut Rng) -> [End; 2] {
     let server = rng.upto(2) as usize;
     let lane = PORT_FIRST + rng.upto(4) as u16;
     let other = 32768 + rng.upto(28000) as u16;
@@ -413,7 +454,7 @@ fn ends(rng: &mut Rng) -> [End; 2] {
 }
 
 /// The options of a SYN as the kernel writes them.
-fn syn_options(mss: u16, timestamps: bool) -> Vec<u8> {
+pub(in crate::sys) fn syn_options(mss: u16, timestamps: bool) -> Vec<u8> {
     let mut o = vec![2, 4];
     o.extend_from_slice(&mss.to_be_bytes());
     if timestamps {
@@ -460,7 +501,7 @@ fn handshake(
         } else {
             run(&boxes[from].out, &p).expect("the handshake")
         };
-        assert_eq!(unstamped(&w), p, "a SYN goes as it is");
+        assert_eq!(as_sent(&w, &p), p, "a SYN goes as it is");
         let r = if old == Some(to) {
             w
         } else {
@@ -505,7 +546,8 @@ fn next_packet(e: &mut [End; 2], from: usize, rng: &mut Rng, seen: &mut Seen) ->
         o.extend_from_slice(&ack_option(dack));
         return packet(&e[from], &e[to], t, &o, &[], rng);
     }
-    t.tos = rng.upto(4) as u8;
+    // (One with a DSCP goes whole, and comes out with it.)
+    t.tos = rng.next() as u8 & if rng.one_in(40) { 0xff } else { 3 };
     let payload: Vec<u8> = {
         let n = if rng.one_in(4) {
             1 + rng.upto(1400)
@@ -598,8 +640,16 @@ fn cut_front(p: &[u8], by: usize) -> Vec<u8> {
 }
 
 /// Random packets of `flows` subflows: what comes in order is always
-/// restored, and nothing is ever restored to something else.
-fn fuzz(access: Access, flows: u32, steps: u32, seed: u64) -> Option<Seen> {
+/// restored, and nothing is ever restored to something else. With `limits`
+/// both boxes have the send limit and the count of what arrives, and the
+/// packets the numbers of their rounds where the slots say so: each counts
+/// to its own at both ends, whatever its headers carry.
+fn fuzz(
+    access: Access,
+    (flows, steps): (u32, u32),
+    seed: u64,
+    limits: Option<&LimitMaps>,
+) -> Option<Seen> {
     struct Late {
         sent: Vec<u8>,
         wire: Vec<u8>,
@@ -607,25 +657,46 @@ fn fuzz(access: Access, flows: u32, steps: u32, seed: u64) -> Option<Seen> {
         isn: u32,
         rel: u64,
     }
-    let boxes = boxes(access)?;
+    let boxes = limited_boxes(access, limits)?;
     let mut rng = Rng(seed | 1);
     let mut seen = Seen::default();
+    // What was counted of the packets to each box: as they left, as they came.
+    let counted = || {
+        [0u8, 1].map(|to| {
+            limits.map_or(([0; ROUNDS], [0; ROUNDS]), |l| {
+                let sent = l.sent(to).unwrap().map(|s| s.packets);
+                (sent, l.got(arrives(1 - to)).unwrap())
+            })
+        })
+    };
+    let numbered = limits.is_some_and(|l| l.stamps(0) && l.stamps(1));
     for flow in 0..flows {
         let mut e = ends(&mut rng);
         handshake(&boxes, &e, None, false, &mut rng);
         let mut late: Vec<Late> = Vec::new();
+        let begun = counted();
+        let was = std::cell::RefCell::new([([0u64; ROUNDS], [0u64; ROUNDS]); 2]);
+        let send = |from: usize, p: &[u8]| {
+            let w = run(&boxes[from].out, p)?;
+            was.borrow_mut()[1 - from].0[round(&w)] += u64::from(numbered);
+            Some(w)
+        };
+        let receive = |to: usize, w: &[u8]| {
+            was.borrow_mut()[to].1[round(w)] += u64::from(limits.is_some());
+            run(&boxes[to].input, w)
+        };
         'subflow: for step in 0..steps {
             let from = rng.upto(2) as usize;
             let to = 1 - from;
             let isn = e[from].isn;
             let rel = e[from].rel;
             let mut p = next_packet(&mut e, from, &mut rng, &mut seen);
-            let mut w = run(&boxes[from].out, &p)
-                .unwrap_or_else(|| panic!("{flow}/{step}: dropped on the way out"));
+            let mut w =
+                send(from, &p).unwrap_or_else(|| panic!("{flow}/{step}: dropped on the way out"));
             seen.packets += 1;
             let what = if !compressed(&w) {
                 // (As it is, or with the mapping of its own bytes.)
-                if unstamped(&w) != p {
+                if as_sent(&w, &p) != p {
                     differs(&p, &unstamped(&w), isn)
                         .unwrap_or_else(|e| panic!("{flow}/{step}: whole, sent: {e}"));
                 }
@@ -636,7 +707,7 @@ fn fuzz(access: Access, flows: u32, steps: u32, seed: u64) -> Option<Seen> {
                 assert_eq!(w.len() + if p.len() > 52 { 24 } else { 20 }, p.len());
                 seen.acks += 1;
                 "a pure ACK"
-            } else if w[32] & 4 != 0 {
+            } else if with_ack(&w) {
                 seen.with_ack += 1;
                 "with its data ACK"
             } else {
@@ -668,30 +739,38 @@ fn fuzz(access: Access, flows: u32, steps: u32, seed: u64) -> Option<Seen> {
                 });
                 continue;
             }
-            let g = run(&boxes[to].input, &w).or_else(|| {
+            let g = receive(to, &w).or_else(|| {
                 // (The peer missed the packet that told it a high half that
                 // looks like the one before by its low two bits.)
-                assert!(
-                    w[32] & 4 != 0,
-                    "{flow}/{step}: {what}: dropped on the way in"
-                );
+                assert!(with_ack(&w), "{flow}/{step}: {what}: dropped on the way in");
                 seen.missed += 1;
-                w = run(&boxes[from].out, &p).expect("sent again");
-                run(&boxes[to].input, &w)
+                w = send(from, &p).expect("sent again");
+                receive(to, &w)
             });
             let g = g.unwrap_or_else(|| panic!("{flow}/{step}: {what}: dropped when sent again"));
             differs(&unstamped(&p), &unstamped(&g), isn)
                 .unwrap_or_else(|e| panic!("{flow}/{step}: {what}: {e}\n{p:02x?}\n{g:02x?}"));
-            // One that comes late, maybe twice: right, or not at all.
+            // One that comes late, maybe twice: right, or not at all. (None from
+            // 2 GB ago and more, which the numbers of TCP cannot tell from one
+            // to come: a whole one puts the count of the subflow forward, and
+            // it goes on without the format.)
+            late.retain(|l| e[1 - l.to].rel - l.rel < 1 << 30);
             if !late.is_empty() && rng.one_in(3) {
                 let k = rng.upto(late.len() as u32) as usize;
                 let l = &late[k];
-                match run(&boxes[l.to].input, &l.wire) {
+                match receive(l.to, &l.wire) {
                     None => seen.late_lost += 1,
                     // (One from more than 2 GB ago: it looks as if this
                     // box had the subflow wrong, so that goes on as today.)
                     Some(g) if g.len() == 40 && l.sent.len() > 40 => {
-                        assert!(e[1 - l.to].rel - l.rel > 1 << 30, "{flow}/{step}: cut");
+                        let now = e[1 - l.to].rel;
+                        assert!(
+                            now - l.rel > 1 << 30,
+                            "{flow}/{step}: cut, offset {:#x} of {now:#x}, numbers from {:#x}: {:02x?}",
+                            l.rel,
+                            l.isn,
+                            &l.wire[..40]
+                        );
                         seen.cut += 1;
                         break 'subflow;
                     }
@@ -703,6 +782,16 @@ fn fuzz(access: Access, flows: u32, steps: u32, seed: u64) -> Option<Seen> {
                 }
             }
         }
+        let now = counted();
+        for (to, (sent, got)) in was.into_inner().into_iter().enumerate() {
+            let since = |now: [u64; ROUNDS], then: [u64; ROUNDS]| {
+                let mut d = now;
+                d.iter_mut().zip(then).for_each(|(d, t)| *d -= t);
+                d
+            };
+            assert_eq!(since(now[to].0, begun[to].0), sent, "{flow}: what left");
+            assert_eq!(since(now[to].1, begun[to].1), got, "{flow}: what came");
+        }
     }
     Some(seen)
 }
@@ -712,10 +801,10 @@ fn fuzz(access: Access, flows: u32, steps: u32, seed: u64) -> Option<Seen> {
 #[ignore = "needs CAP_BPF"]
 fn what_comes_out_is_what_went_in() {
     for access in Access::ALL {
-        let runs = [(400, 150, 7), (60, 2000, 1234)];
+        let runs = [(400, 150, 7), (60, 2000, 1234), (30, 1500, 4321)];
         let seen: Vec<Seen> = runs
             .into_iter()
-            .filter_map(|(flows, steps, seed)| fuzz(access, flows, steps, seed))
+            .filter_map(|(flows, steps, seed)| fuzz(access, (flows, steps), seed, None))
             .collect();
         for s in &seen {
             say!("{access:?}: {s:?}");
@@ -728,8 +817,36 @@ fn what_comes_out_is_what_went_in() {
     }
 }
 
+/// The same with the send limit and the count of what arrives in the same
+/// programs, the packets with the numbers of their rounds and without.
+#[test]
+#[ignore = "needs CAP_BPF"]
+fn the_numbers_of_the_rounds_change_nothing_else() {
+    for access in Access::ALL {
+        for stamp in [true, false] {
+            let limits = LimitMaps::create().unwrap();
+            for slot in [0, 1] {
+                let ctl = Ctl {
+                    stamp,
+                    ..Ctl::default()
+                };
+                limits.set(slot, ctl).unwrap();
+            }
+            for (flows, steps, seed) in [(200, 150, 5), (30, 1500, 4321)] {
+                let Some(s) = fuzz(access, (flows, steps), seed, Some(&limits)) else {
+                    continue;
+                };
+                say!("{access:?}, numbers {stamp}: {s:?}");
+                assert!(s.with_ack * 4 > s.packets && s.acks * 4 > s.packets);
+                assert!(s.by_itself > 0 && s.whole > 0 && s.again > 0);
+                assert!(s.late_lost * 50 < s.packets && s.missed * 500 < s.packets);
+            }
+        }
+    }
+}
+
 /// A large data packet of `from`, the next one in order, with a data ACK.
-fn data(e: &mut [End; 2], from: usize, len: usize, rng: &mut Rng) -> Vec<u8> {
+pub(in crate::sys) fn data(e: &mut [End; 2], from: usize, len: usize, rng: &mut Rng) -> Vec<u8> {
     let to = 1 - from;
     let t = Tcp {
         seq: e[from].seq(e[from].rel),
@@ -754,7 +871,7 @@ fn data(e: &mut [End; 2], from: usize, len: usize, rng: &mut Rng) -> Vec<u8> {
 }
 
 /// A pure ACK of `from`.
-fn pure_ack(e: &[End; 2], from: usize, rng: &mut Rng) -> Vec<u8> {
+pub(in crate::sys) fn pure_ack(e: &[End; 2], from: usize, rng: &mut Rng) -> Vec<u8> {
     let t = Tcp {
         seq: e[from].seq(e[from].rel),
         ack: e[1 - from].seq(e[1 - from].rel),
@@ -806,7 +923,7 @@ fn a_subflow_goes_without_the_option() {
         assert_eq!(unstamped(&g), p);
         let p = data(&mut e, 0, 1400, &mut rng);
         let (w, g) = over(&boxes, 0, &p);
-        assert!(compressed(&w) && w[32] & 4 == 0, "by itself");
+        assert!(compressed(&w) && !with_ack(&w), "by itself");
         assert_eq!(w.len() + 28, p.len());
         assert_eq!(differs(&p, &unstamped(&g), e[0].isn), Ok(()));
         assert_eq!(
@@ -826,7 +943,7 @@ fn a_subflow_goes_without_the_option() {
         for _ in 0..3 {
             let p = data(&mut e, 0, 1400, &mut rng);
             let (w, g) = over(&boxes, 0, &p);
-            assert!(compressed(&w) && w[32] & 4 != 0, "with its data ACK");
+            assert!(compressed(&w) && with_ack(&w), "with its data ACK");
             assert_eq!(w.len(), 1440);
             let (p, g) = (unstamped(&p), unstamped(&g));
             assert_eq!(g[16..], p[16..], "to the byte");
@@ -880,19 +997,8 @@ fn a_subflow_goes_without_the_option() {
 fn a_send_limit_counts_a_leg_as_it_leaves() {
     for access in Access::ALL {
         let limits = LimitMaps::create().unwrap();
-        let two = || {
-            Ok::<_, String>([
-                limited_box(0, &[(7, 0), (1, 5), (8, 126)], access, Some(&limits))?,
-                limited_box(1, &[(0, 93), (9, 94)], access, Some(&limits))?,
-            ])
-        };
-        let boxes = match two() {
-            Ok(b) => b,
-            Err(e) if access == Access::Direct => {
-                say!("with a limit the direct variant is refused here ({e})");
-                continue;
-            }
-            Err(e) => panic!("{access:?}: {e}"),
+        let Some(boxes) = limited_boxes(access, Some(&limits)) else {
+            continue;
         };
         // What box `from` counted to the other one since `before`.
         let counted = |from: usize, before: Counters| {
@@ -1194,7 +1300,7 @@ fn what_goes_missing_ends_it() {
     e[0].dsn = e[0].dsn.wrapping_sub(1400);
     let again = data(&mut e, 0, 1400, &mut rng);
     let w = run(&boxes[0].out, &again).unwrap();
-    assert!(compressed(&w) && w[32] & 4 == 0);
+    assert!(compressed(&w) && !with_ack(&w));
     assert_eq!(run(&boxes[1].input, &w).unwrap().len(), 40);
     let s = boxes[1].maps.subflows().unwrap()[&key_of(&e, 1)];
     assert!(!s.ready, "left alone from now on: {s:?}");
@@ -1302,8 +1408,6 @@ fn the_rest_is_untouched_and_the_unknown_is_dropped() {
             edit(&good, &|p| p[9] = 253),
             edit(&good, &|p| p[0] = 0x46),
             edit(&good, &|p| p[6] = 0),
-            edit(&good, &|p| p[32] &= 0xf0),
-            edit(&good, &|p| p[32] |= 1),
             edit(&good, &|p| p[32] = 0x9c),
             edit(&good, &|p| p.truncate(40)),
             edit(&good, &|p| p.truncate(39)),

@@ -84,8 +84,9 @@ const WAY: u32 = 2;
 /// The first byte of a question and of an answer: no message of the table
 /// of the compression begins with it ([`wanderlan_core::sys::ctable`]).
 const MARK: u8 = 0x4c;
-const ASK: u8 = 1;
-const ANSWER: u8 = 2;
+/// (1 and 2, test builds only: another place for the numbers of the rounds.)
+const ASK: u8 = 3;
+const ANSWER: u8 = 4;
 
 /// A message between two boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,8 +421,9 @@ struct Asked {
 struct Live {
     fed: Fed,
     limit: FedLimit,
-    /// What was written last: the rate (bit/s, 0: none) and when (ns).
-    written: Option<(u64, u64)>,
+    /// What was written last: the rate (bit/s, 0: none), whether the packets
+    /// have the number of their round, and when (ns).
+    written: Option<((u64, bool), u64)>,
     counts: Counters,
     /// What had left, over the last moments (s, bytes).
     path: VecDeque<(f64, u64)>,
@@ -435,8 +437,8 @@ struct Live {
     /// What the peer counted of the rounds of each number: with which
     /// counters, as they were last, and all of it.
     got: Option<(u32, [u32; ROUNDS], [f64; ROUNDS])>,
-    /// The peer says that it does not count.
-    uncounted: bool,
+    /// Whether the peer counts, once it has said so.
+    counts_there: Option<bool>,
     /// What the log said last of its limit (bytes/s).
     told: Option<f64>,
 }
@@ -455,7 +457,7 @@ impl Live {
             answered: None,
             set: None,
             got: None,
-            uncounted: false,
+            counts_there: None,
             told: None,
         }
     }
@@ -787,7 +789,7 @@ impl Core {
             live.set = Some((a.set, here));
             t.restart(asked.at);
         }
-        live.uncounted = a.rounds.is_none();
+        live.counts_there = Some(a.rounds.is_some());
         let Some((which, got)) = a.rounds else {
             return;
         };
@@ -870,7 +872,7 @@ impl Core {
             Shape::Off => None,
             #[allow(clippy::cast_precision_loss)]
             Shape::Rate(bps) => Some(bps as f64 / 8.0),
-            Shape::Auto if live.mute(now) || live.uncounted => None,
+            Shape::Auto if live.mute(now) || live.counts_there == Some(false) => None,
             Shape::Auto => self.law.tunnels.get(key).and_then(|t| t.limit(now)),
         }
     }
@@ -893,19 +895,24 @@ impl Core {
             let Some(live) = self.live.get_mut(&key) else {
                 continue;
             };
-            let due = live
-                .written
-                .is_none_or(|(old, at)| old != rate || now_ns.saturating_sub(at) >= RENEW_NS);
+            // (The packets have the number of their round where the peer said
+            // that it counts them: no other box gets one in a bundle.)
+            let stamp = live.limit.setting == Shape::Auto
+                && live.limit.holds()
+                && !live.mute(now)
+                && live.counts_there == Some(true);
+            let due = live.written.is_none_or(|(old, at)| {
+                old != (rate, stamp) || now_ns.saturating_sub(at) >= RENEW_NS
+            });
             if !due {
                 continue;
             }
-            // (Its packets say their round as long as the peer may count.)
             let ctl = Ctl {
-                stamp: live.limit.setting == Shape::Auto && live.limit.holds() && !live.uncounted,
+                stamp,
                 ..Ctl::new(rate, now_ns + LEASE_NS)
             };
             match maps.set(live.limit.slot, ctl) {
-                Ok(()) => live.written = Some((rate, now_ns)),
+                Ok(()) => live.written = Some(((rate, stamp), now_ns)),
                 Err(e) => warn!("The send limit to \"{}\": {e}", live.fed.name),
             }
         }
@@ -1187,7 +1194,7 @@ fn note(live: &Live, law: Option<&Tunnel>, now: f64) -> Option<String> {
             live.fed.name
         ));
     }
-    if live.uncounted {
+    if live.counts_there == Some(false) {
         return Some(format!(
             "\"{}\" does not count what arrives there (its kernel refused the program): auto learns nothing",
             live.fed.name

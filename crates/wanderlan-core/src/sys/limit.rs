@@ -44,12 +44,15 @@
 //!   many connections leave a ping its place.
 //!
 //! **What arrives.** Where the limit is learned every packet carries the
-//! number of its round, the [`ROUND_NS`] it left the block in, in the DSCP
-//! bits of the IP header inside WireGuard ([`stamp`]; nobody else reads
-//! them there: WireGuard copies only the ECN bits out). The box at the
+//! number of its round, the [`ROUND_NS`] it left the block in, where nothing
+//! else of its headers is ([`stamp`]; which place that is for which kind of
+//! packet, and who has the bits around it: [`super::inner`]). The box at the
 //! other end counts the packets of each round as they come in
-//! ([`emit_count`]), first of all in its programs, and takes the number
-//! off. So both ends count the same packets: what is missing of a round
+//! ([`emit_count`]), first of all in its programs, and changes nothing. (The
+//! fragments of a packet larger than the device takes have no number and
+//! count at neither end; a box whose packets carry none counts them all the
+//! same, and nobody asks for it.)
+//! So both ends count the same packets: what is missing of a round
 //! once everything had the time to arrive is lost, and nothing else. A
 //! packet that comes late, on another lane or behind others is counted to
 //! its own round whenever it comes, up to [`ROUNDS`] of them later. (Two
@@ -68,6 +71,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::bpf::*;
 use super::hook::Bundle;
+use super::inner::{self, Place};
 use super::{bundle, headers};
 use crate::identity::SiteId;
 
@@ -102,11 +106,9 @@ pub const ROUNDS: usize = 32;
 /// A round is 2^27 ns of the monotonic clock of the box that sends.
 pub const ROUND_SHIFT: u32 = 27;
 pub const ROUND_NS: u64 = 1 << ROUND_SHIFT;
-/// The TOS byte of a packet with a round: this bit, the number in the five
-/// below it, then the two of ECN as they were.
-const STAMPED: i32 = 0x80;
-const ROUND_AT: i32 = 2;
-const ECN: i32 = 3;
+/// In `skb->tc_index` of a packet that was counted as it arrived and goes
+/// through the program of a device of the network once more.
+pub(super) const COUNTED: i32 = 0x774c;
 /// The sizes of the values of the two.
 const SENT_SIZE: u32 = 16;
 const GOT_SIZE: u32 = 8;
@@ -227,6 +229,8 @@ const S_COUNT: i16 = -176;
 const S_LEASE: i16 = -168;
 const S_WAIT: i16 = -160;
 const S_AT: i16 = -152;
+/// Whether it is a packet of a leg without its option ([`inner::SHORT`]).
+const S_SHORT: i16 = -144;
 /// Those that hold a pointer to a value of a map (the checks of the tests
 /// follow them).
 #[cfg(test)]
@@ -503,12 +507,14 @@ pub(super) fn emit(
         a.movi(R7, PARTS);
         a.bind(whole);
     }
+    a.sti(Size::DW, R10, S_SHORT, 0);
     by_address(a, &limit.peers, beside.short, peer, |a, p, short| {
         a.movi(R8, i32::from(p.slot));
         a.movi(R9, i32::from(p.over));
         // (Its pure ACKs have a protocol of their own.)
         if short {
             a.movi(R7, PROTO_TCP);
+            a.sti(Size::DW, R10, S_SHORT, 1);
         }
     });
     a.ja(next);
@@ -570,29 +576,74 @@ pub(super) fn emit(
 }
 
 /// Counts the packet to the round that runs, and writes the number of that
-/// into its IP header. Every register but r6 used.
+/// where this kind of packet has room for it ([`inner`]). Every register but
+/// r6 used.
 fn stamp(a: &mut Asm, off: i32, next: Label) {
     a.call(KTIME_GET_NS);
     a.mov(R9, R0);
     a.alui(RSH, R9, ROUND_SHIFT as i32);
     a.alui(AND, R9, ROUNDS as i32 - 1);
-    a.ldx(Size::DW, R1, R10, S_SLOT);
-    of_round(a, MAP_LIM_SENT, R9, next);
-    for (at, what) in [(0, S_SEGS), (8, S_BYTES)] {
-        a.ldx(Size::DW, R2, R10, what);
-        a.ldx(Size::DW, R1, R0, at);
-        a.alu(ADD, R1, R2);
-        a.stx(Size::DW, R0, at, R1);
+    load_bytes(a, off, inner::READ, S_H, next);
+    let short = a.label();
+    let bundle = a.label();
+    let written = a.label();
+    let count = |a: &mut Asm| {
+        a.ldx(Size::DW, R1, R10, S_SLOT);
+        of_round(a, MAP_LIM_SENT, R9, next);
+        for (at, what) in [(0, S_SEGS), (8, S_BYTES)] {
+            a.ldx(Size::DW, R2, R10, what);
+            a.ldx(Size::DW, R1, R0, at);
+            a.alu(ADD, R1, R2);
+            a.stx(Size::DW, R0, at, R1);
+        }
+    };
+    // r9: the byte with the number in it.
+    let put = |a: &mut Asm, place: Place, clear: i32| {
+        a.alui(LSH, R9, place.up);
+        a.ldx(Size::B, R1, R10, S_H + place.byte);
+        a.alui(AND, R1, place.rest() & !clear);
+        a.alu(OR, R9, R1);
+    };
+    let write = |a: &mut Asm, place: Place| {
+        a.stx(Size::DW, R10, S_KEY, R9);
+        a.mov(R1, R6);
+        a.movi(R2, off + i32::from(place.byte));
+        a.mov(R3, R10);
+        a.alui(ADD, R3, i32::from(S_KEY));
+        a.movi(R4, 1);
+        a.movi(R5, 0);
+        a.call(SKB_STORE_BYTES);
+        a.ja(written);
+    };
+    a.ldx(Size::DW, R1, R10, S_SHORT);
+    a.jmpi(JNE, R1, 0, short);
+    a.ldx(Size::DW, R1, R10, S_PROTO);
+    a.jmpi(JEQ, R1, PARTS, bundle);
+    // The ID, with the checksum of the header. (A fragment needs its own.)
+    a.ldx(Size::H, R1, R10, S_H + 6);
+    a.alui(AND, R1, be16(0x3fff));
+    a.jmpi(JNE, R1, 0, next);
+    count(a);
+    a.ldx(Size::B, R7, R10, S_H + inner::PLAIN.byte);
+    put(a, inner::PLAIN, inner::PLAIN_CARRY);
+    a.ldx(Size::B, R8, R10, S_H + inner::PLAIN.byte + 1);
+    a.alui(LSH, R8, 8);
+    a.mov(R1, R6);
+    a.movi(R2, off + 10);
+    a.mov(R3, R7);
+    a.alu(OR, R3, R8);
+    a.mov(R4, R9);
+    a.alu(OR, R4, R8);
+    a.movi(R5, 2);
+    a.call(L3_CSUM_REPLACE);
+    write(a, inner::PLAIN);
+    for (label, place) in [(short, inner::SHORT), (bundle, inner::BUNDLE)] {
+        a.bind(label);
+        count(a);
+        put(a, place, 0);
+        write(a, place);
     }
-    load_bytes(a, off, 2, S_H, next);
-    a.ldx(Size::B, R7, R10, S_H + 1);
-    a.ldx(Size::B, R8, R10, S_H);
-    a.alui(LSH, R9, ROUND_AT);
-    a.alui(OR, R9, STAMPED);
-    a.mov(R1, R7);
-    a.alui(AND, R1, ECN);
-    a.alu(OR, R9, R1);
-    write_tos(a, off);
+    a.bind(written);
 }
 
 /// r0 = what is counted in `map` of the slot in r1 and the round in `round`;
@@ -607,36 +658,11 @@ fn of_round(a: &mut Asm, map: i32, round: u8, next: Label) {
     lookup(a, map, S_KEY, next);
 }
 
-/// Writes r9 as the TOS byte of the IP header, where r7 is the one it has
-/// and r8 the byte before it, with the checksum.
-fn write_tos(a: &mut Asm, off: i32) {
-    a.stx(Size::DW, R10, S_AT, R9);
-    // (The checksum first: it can fail only where the other does too.)
-    a.mov(R1, R6);
-    a.movi(R2, off + 10);
-    a.mov(R3, R7);
-    a.alui(LSH, R3, 8);
-    a.alu(OR, R3, R8);
-    a.mov(R4, R9);
-    a.alui(LSH, R4, 8);
-    a.alu(OR, R4, R8);
-    a.movi(R5, 2);
-    a.call(L3_CSUM_REPLACE);
-    a.mov(R1, R6);
-    a.movi(R2, off + 1);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(S_AT));
-    a.movi(R4, 1);
-    a.movi(R5, 0);
-    a.call(SKB_STORE_BYTES);
-}
-
-/// Counts what arrives from the peers of `count` with the number of a round
-/// ([`stamp`]), and takes the number off: the packets a block behind this
-/// one hands to another device of the network count once. (Packets the
-/// kernel put together carry the same number, and say how many they are.)
-/// `short` as in [`Beside`]: without their option they come from the
-/// range. On to `next` always. r6 the skb; every other register used.
+/// Counts what arrives from the peers of `count` to the round it carries the
+/// number of ([`stamp`]); the packet stays as it is. (Packets the kernel put
+/// together carry the same number, and say how many they are.) `short` as in
+/// [`Beside`]: without their option they come from the range. On to `next`
+/// always. r6 the skb; every other register used.
 pub(super) fn emit_count(
     a: &mut Asm,
     access: Access,
@@ -646,25 +672,45 @@ pub(super) fn emit_count(
 ) {
     let off = if count.l3 { 0 } else { ETH };
     let peer = a.label();
+    let fresh = a.label();
+    let numbered = a.label();
+    let plain = a.label();
+    // One that a program before this one counted ([`counted`]).
+    a.ldx(Size::W, R2, R6, SKB_TC_INDEX);
+    a.jmpi(JNE, R2, COUNTED, fresh);
+    counted(a, false);
+    a.ja(next);
+    a.bind(fresh);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JNE, R2, be16(0x0800), next);
-    let h = read(a, access, (off, 20), S_H, R5, next);
-    h.ldx(a, Size::B, R7, 1);
-    a.mov(R2, R7);
-    a.alui(AND, R2, STAMPED);
-    a.jmpi(JEQ, R2, 0, next);
-    h.ldx(a, Size::B, R8, 0);
+    let h = read(a, access, (off, inner::READ), S_H, R5, next);
+    h.ldx(a, Size::B, R7, inner::SHORT.byte);
+    a.alui(AND, R7, ROUNDS as i32 - 1);
     h.ldx(a, Size::W, R2, 12);
-    by_address(a, &count.peers, short, peer, |a, p, _| {
+    by_address(a, &count.peers, short, peer, |a, p, short| {
         a.movi(R9, i32::from(p.slot));
+        a.movi(R8, i32::from(short));
     });
     a.ja(next);
     a.bind(peer);
+    a.jmpi(JNE, R8, 0, numbered);
+    h.ldx(a, Size::B, R2, 9);
+    a.jmpi(JNE, R2, i32::from(bundle::PROTO), plain);
+    h.ldx(a, Size::B, R2, 20);
+    a.alui(AND, R2, bundle::VERSION_BITS);
+    a.jmpi(JNE, R2, bundle::VERSION, plain);
+    h.ldx(a, Size::B, R7, inner::BUNDLE.byte);
+    a.alui(RSH, R7, inner::BUNDLE.up);
+    a.ja(numbered);
+    a.bind(plain);
+    h.ldx(a, Size::H, R2, 6);
+    a.alui(AND, R2, be16(0x3fff));
+    a.jmpi(JNE, R2, 0, next);
+    h.ldx(a, Size::B, R7, inner::PLAIN.byte);
+    a.alui(RSH, R7, inner::PLAIN.up);
+    a.bind(numbered);
     a.mov(R1, R9);
-    a.mov(R9, R7);
-    a.alui(RSH, R9, ROUND_AT);
-    a.alui(AND, R9, ROUNDS as i32 - 1);
-    of_round(a, MAP_LIM_GOT, R9, next);
+    of_round(a, MAP_LIM_GOT, R7, next);
     let one = a.label();
     a.ldx(Size::W, R2, R6, SKB_GSO_SEGS);
     a.jmpi(JNE, R2, 0, one);
@@ -673,9 +719,13 @@ pub(super) fn emit_count(
     a.ldx(Size::DW, R1, R0, 0);
     a.alu(ADD, R1, R2);
     a.stx(Size::DW, R0, 0, R1);
-    a.mov(R9, R7);
-    a.alui(AND, R9, ECN);
-    write_tos(a, off);
+}
+
+/// Says of the packet (or no longer) that [`emit_count`] has counted it: right
+/// before a program hands it to one that would do so again. r2 used.
+pub(super) fn counted(a: &mut Asm, yes: bool) {
+    a.movi(R2, if yes { COUNTED } else { 0 });
+    a.stx(Size::W, R6, SKB_TC_INDEX, R2);
 }
 
 /// The epoch (r8 now, r7 the clocks): a new one starts from nothing (and
@@ -1222,6 +1272,13 @@ impl LimitMaps {
             .map_err(|e| format!("{CTL_MAP}: {e}"))
     }
 
+    /// Whether the packets to the peer of `slot` carry numbers (the tests).
+    #[cfg(test)]
+    pub(super) fn stamps(&self, slot: u8) -> bool {
+        let v = self.ctl.lookup(&u32::from(slot).to_ne_bytes()).unwrap();
+        v.is_some_and(|v| u64_at(&v, usize::try_from(ctl::STAMP).unwrap()) != 0)
+    }
+
     /// What was counted of `slot`.
     pub fn counters(&self, slot: u8) -> Result<Counters, String> {
         let mut out = Counters::default();
@@ -1550,13 +1607,19 @@ mod tests {
             skb
         }
 
-        /// Where a rate is learned a packet says the round it leaves in, the
-        /// bits of ECN as they were, and the round counts it; the other end
-        /// counts it to the same one and takes the number off. A GSO packet
-        /// is as many as its segments at both ends.
+        /// Where a rate is learned a packet says the round it leaves in, and
+        /// the round counts it; the other end counts it to the same one. But
+        /// for the number in its ID (or beside the length of the rest of a
+        /// bundle) it stays as it is, whatever its DSCP and its ECN are. A GSO
+        /// packet is as many as its segments at both ends. A fragment has no
+        /// number and counts at neither.
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn both_ends_count_the_packets_of_a_round() {
+            let total = |s: [Sent; ROUNDS]| {
+                let of = |f: fn(&Sent) -> u64| s.iter().map(f).sum::<u64>();
+                (of(|s| s.packets), of(|s| s.bytes))
+            };
             for access in Access::ALL {
                 restricted(|| {
                     let maps = LimitMaps::create().unwrap();
@@ -1569,60 +1632,69 @@ mod tests {
                     };
                     let (out, back) = (load(&spec(access)), load(&takes(access, false)));
                     // Without the word of the daemon they stay as they are.
-                    let plain = summed(frame(17, 9, 1401), 0);
+                    let plain = summed(frame(17, 9, 1401), 0xff);
                     assert_eq!(sum(&plain), 0xffff);
                     assert_eq!(test_run(&out, &plain).unwrap(), (PASS, plain.clone()));
                     assert_eq!(maps.sent(SLOT).unwrap(), [Sent::default(); ROUNDS]);
-                    for (rate, lease) in [(0, 0), (RATE, u64::MAX)] {
+                    let (mut id, mut seen) = (0u16, [false; ROUNDS]);
+                    for (rate, lease) in [(0, 0), (100 * RATE, u64::MAX)] {
                         let ctl = Ctl {
                             stamp: true,
                             ..Ctl::new(rate, lease)
                         };
                         maps.set(SLOT, ctl).unwrap();
-                        for (proto, segments) in [(17, 0), (6, 0), (17, 3)] {
-                            for ecn in 0..4 {
-                                let f = summed(frame(proto, 9, 1401), ecn);
-                                let count = |s: [Sent; ROUNDS]| {
-                                    let of = |f: fn(&Sent) -> u64| s.iter().map(f).sum::<u64>();
-                                    (of(|s| s.packets), of(|s| s.bytes))
-                                };
-                                let sent = maps.sent(SLOT).unwrap();
-                                let bytes = maps.counters(SLOT).unwrap().bytes;
-                                let begun = round_at(crate::sys::pacer::monotonic_ns());
-                                let (run, _) =
-                                    test_run_skb(&out, &f, &skb_of(segments), 1).unwrap();
-                                let over = round_at(crate::sys::pacer::monotonic_ns());
-                                assert_eq!(run.ret, PASS);
-                                let tos = run.out[15];
-                                assert_eq!((tos & 0x80, tos & 3), (0x80, ecn));
-                                let n = u64::from(tos >> 2 & 31);
-                                let rounds: Vec<u64> =
-                                    (begun..=over).map(|r| r % ROUNDS as u64).collect();
-                                assert!(rounds.contains(&n), "{n} of {rounds:?}");
-                                assert_eq!(run.out, summed(f.clone(), tos), "nothing else");
-                                let now = maps.sent(SLOT).unwrap();
-                                let packets = u64::from(segments.max(1));
-                                assert_eq!(
-                                    (count(now).0 - count(sent).0, count(now).1 - count(sent).1),
-                                    (packets, maps.counters(SLOT).unwrap().bytes - bytes)
-                                );
-                                let n = usize::try_from(n).unwrap();
-                                assert_eq!(now[n].packets - sent[n].packets, packets);
-
-                                let got = maps.got(100).unwrap();
-                                let (run, _) =
-                                    test_run_skb(&back, &run.out, &skb_of(segments), 1).unwrap();
-                                assert_eq!((run.ret, &run.out), (PASS, &f), "{access:?}");
-                                let mut want = got;
-                                want[n] += packets;
-                                assert_eq!(maps.got(100).unwrap(), want);
-                                // Once more through a program of the network's
-                                // other device: counted already.
-                                assert_eq!(test_run(&back, &run.out).unwrap(), (PASS, f));
-                                assert_eq!(maps.got(100).unwrap(), want);
-                            }
+                        for (proto, segments, tos) in [(17, 0), (6, 0), (17, 3), (253, 0), (1, 0)]
+                            .into_iter()
+                            .flat_map(|(p, s)| (0..=255).map(move |tos| (p, s, tos)))
+                        {
+                            let mut f = frame(proto, 9, 1401);
+                            id = id.wrapping_mul(25_173).wrapping_add(13_849);
+                            f[18..20].copy_from_slice(&id.to_be_bytes());
+                            let f = summed(f, tos);
+                            let sent = maps.sent(SLOT).unwrap();
+                            let bytes = maps.counters(SLOT).unwrap().bytes;
+                            let begun = round_at(crate::sys::pacer::monotonic_ns());
+                            let (run, _) = test_run_skb(&out, &f, &skb_of(segments), 1).unwrap();
+                            let over = round_at(crate::sys::pacer::monotonic_ns());
+                            assert_eq!(run.ret, PASS);
+                            let left = u16::from_be_bytes([run.out[18], run.out[19]]);
+                            let n = u64::from(left >> 11);
+                            let rounds: Vec<u64> =
+                                (begun..=over).map(|r| r % ROUNDS as u64).collect();
+                            assert!(rounds.contains(&n), "{n} of {rounds:?}");
+                            // (Room for what GSO counts on: never into the number.)
+                            assert_eq!(left & 0x7ff, id & 0x3ff);
+                            let mut want = f.clone();
+                            want[18..20].copy_from_slice(&left.to_be_bytes());
+                            assert_eq!(run.out, summed(want, tos), "nothing else");
+                            let now = maps.sent(SLOT).unwrap();
+                            let packets = u64::from(segments.max(1));
+                            assert_eq!(
+                                (total(now).0 - total(sent).0, total(now).1 - total(sent).1),
+                                (packets, maps.counters(SLOT).unwrap().bytes - bytes)
+                            );
+                            let n = usize::try_from(n).unwrap();
+                            seen[n] = true;
+                            assert_eq!(now[n].packets - sent[n].packets, packets);
+                            let mut want = maps.got(100).unwrap();
+                            want[n] += packets;
+                            let (back, _) =
+                                test_run_skb(&back, &run.out, &skb_of(segments), 1).unwrap();
+                            assert_eq!((back.ret, &back.out), (PASS, &run.out), "{access:?}");
+                            assert_eq!(maps.got(100).unwrap(), want);
+                        }
+                        for flags in [[0x20, 0], [0x20, 5], [0, 185]] {
+                            let mut f = frame(17, 9, 600);
+                            f[20..22].copy_from_slice(&flags);
+                            let f = summed(f, 0);
+                            let before = (maps.sent(SLOT).unwrap(), maps.got(100).unwrap());
+                            assert_eq!(test_run(&out, &f).unwrap(), (PASS, f.clone()));
+                            assert_eq!(test_run(&back, &f).unwrap(), (PASS, f));
+                            let now = (maps.sent(SLOT).unwrap(), maps.got(100).unwrap());
+                            assert_eq!(now, before, "{flags:?}");
                         }
                     }
+                    assert!(seen.iter().filter(|s| **s).count() > 1, "one round only");
                 });
             }
         }
@@ -1655,7 +1727,11 @@ mod tests {
                             let before = maps.got(100).unwrap();
                             let mut f = frame(17, 9, 200);
                             f[26..30].copy_from_slice(&from.octets());
-                            let f = summed(f, 0x80 | 7 << 2);
+                            // (The number in either place; the DSCP says
+                            // nothing.)
+                            f[18] = 7 << 3;
+                            f[14 + 21] = f[14 + 21] & 0xe0 | 7;
+                            let f = summed(f, 0xb8);
                             let _ = test_run(&prog, &f).unwrap();
                             let now = maps.got(100).unwrap();
                             assert!((0..ROUNDS).all(|n| n == 7 || now[n] == before[n]));

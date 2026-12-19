@@ -726,8 +726,9 @@ limit, each gets half. The longest waits at the limit:
 that long.)
 
 **How `auto` learns.** Every packet into the tunnel carries the number of the
-134 ms it left in (in the DSCP bits of the IP header inside WireGuard, where
-nobody else sees it), and the peer counts what arrives of each number. While
+134 ms it left in (inside WireGuard, in bits of the headers that nothing else
+uses: the DSCP of a packet stays as it is), and the peer counts what arrives of
+each number. While
 a tunnel is busy, the box asks the peer ten times a second for those counts.
 What is missing of a number once everything had the time to arrive was lost,
 and nothing else: a packet that comes late, on another lane or behind others,

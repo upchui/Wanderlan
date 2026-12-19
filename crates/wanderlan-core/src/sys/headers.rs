@@ -56,15 +56,19 @@
 //! | Field | Carries |
 //! |---|---|
 //! | source address, low 20 bits | `delta` bits 31 to 12 |
-//! | source port | direction (1), lane (2), `delta` bits 11 to 0, 0 |
+//! | source port | direction (1), lane (2), `delta` bits 11 to 4, the number of a round (5) |
+//! | reserved bits of TCP | `delta` bits 3 to 0 |
 //! | destination port | the port of the subflow that is no lane's |
 //! | destination address, low 20 bits; TTL; DSCP, high 4 bits | `x` (32 bits) |
 //! | DSCP, low 2 bits | PSH was set, DATA_FIN |
-//! | IP ID | token (3), `y` (7), 0 (6: GSO counts the segments there) |
+//! | IP ID | token (3), layout (1: with the data ACK), `y` (6), 0 (6: GSO counts the segments there) |
 //! | urgent pointer | a check ([`check`]) |
-//! | reserved bits of TCP | 8: compressed, 4: `x` and `y` are the data ACK |
 //!
-//! Two layouts: with the data ACK (its low 39 bits in `y` and `x`; the
+//! The number of a round is not of this format: the send limit writes it
+//! there and counts by it ([`super::limit`]), it says nothing here. Which bits
+//! of the packets inside WireGuard belong to whom: [`super::inner`].
+//!
+//! Two layouts: with the data ACK (its low 38 bits in `y` and `x`; the
 //! receiver knows the rest, it is near the data it sent itself), where the
 //! peer is known to know the high half of `delta`; else by itself, with the
 //! high half of `delta` in `x`, in `y` whether the sender's block goes past
@@ -111,9 +115,10 @@
 //! 32 bytes and 8 per block of SACK (up to three): the IP header with the
 //! sequence number in the ID and fragment fields, the window in the
 //! checksum, the version, direction and lane in the TTL, the token in the
-//! DSCP and the high half of the data ACK in the addresses; then 16 bits of
-//! 0, the port, the ACK, the low half of the data ACK and the blocks. It
-//! needs no state to be restored, and is restored to what it was.
+//! DSCP and the high half of the data ACK in the addresses; then 11 bits of
+//! 0, the number of a round (5, as above), the port, the ACK, the low half of
+//! the data ACK and the blocks. It needs no state to be restored, and is
+//! restored to what it was.
 //!
 //! # What is kept
 //!
@@ -147,7 +152,7 @@ pub const ENV: &str = "WANDERLAN_LANE_RELAY_HEADERS";
 pub const ACK_PROTO: u8 = 252;
 /// The version of the format, in the stamps and the pure ACKs. Another one
 /// is "not this format": whole packets.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 /// What the option of a full data segment takes: the kernel's data ACK and
 /// data sequence number of 64 bits each. The MTU of a leg's route grows by
 /// this much.
@@ -235,9 +240,18 @@ const ACK: i32 = 0x10;
 const URG: i32 = 0x20;
 const ECE_CWR: i32 = 0xc0;
 
-/// The reserved bits of TCP of a compressed data packet.
-const COMPRESSED: i32 = 8;
-const WITH_ACK: i32 = 4;
+/// The layout of a data packet, a bit of its ID: `x` and `y` are the data ACK.
+const WITH_ACK: i32 = 1;
+const LAYOUT_AT: i32 = 12;
+/// The bits of `y` where it is a part of the data ACK, and of that all.
+const Y_BITS: i32 = 6;
+const ACK_BITS: i32 = 32 + Y_BITS;
+/// The bits of `delta` in the reserved bits of TCP, those before them in the
+/// source port, and where they are there (below them the number of a round,
+/// [`super::inner::SHORT`]).
+const DELTA_TCP: i32 = 4;
+const DELTA_PORT: i32 = 8;
+const DELTA_AT: i32 = 5;
 
 /// `0xf8000000`, the first address of [`NET`].
 const NET_BITS: u32 = 0xf800_0000;
@@ -1169,16 +1183,16 @@ pub(super) fn emit_out(
     a.swap64(R2);
     a.mov(R3, R2);
     a.alui(RSH, R3, 32);
-    a.alui(AND, R3, 0x7f);
+    a.alui(AND, R3, (1 << Y_BITS) - 1);
     a.stx(Size::DW, R10, S_Y, R3);
     a.zext32(R2);
     a.stx(Size::DW, R10, S_X, R2);
-    a.movi(R2, COMPRESSED | WITH_ACK);
+    a.movi(R2, WITH_ACK);
     a.stx(Size::DW, R10, S_LAY, R2);
     a.ja(build);
     a.bind(by_itself);
     a.stx(Size::DW, R10, S_X, R2);
-    a.movi(R2, COMPRESSED);
+    a.movi(R2, 0);
     a.stx(Size::DW, R10, S_LAY, R2);
     let large = a.label();
     a.ldx(Size::W, R3, R6, SKB_GSO_SIZE);
@@ -1214,8 +1228,9 @@ pub(super) fn emit_out(
     a.ldx(Size::H, R3, R10, S_H + 20);
     a.bind(other);
     a.stx(Size::H, R10, S_H + 22, R3);
-    a.alui(AND, R2, 0xfff);
-    a.alui(LSH, R2, 1);
+    a.alui(RSH, R2, DELTA_TCP);
+    a.alui(AND, R2, (1 << DELTA_PORT) - 1);
+    a.alui(LSH, R2, DELTA_AT);
     a.mov(R4, R8);
     a.alui(LSH, R4, 13);
     a.alu(OR, R2, R4);
@@ -1246,6 +1261,9 @@ pub(super) fn emit_out(
     a.stx(Size::B, R10, S_H + 1, R2);
     token(a, R2);
     a.alui(LSH, R2, 13);
+    a.ldx(Size::DW, R3, R10, S_LAY);
+    a.alui(LSH, R3, LAYOUT_AT);
+    a.alu(OR, R2, R3);
     a.ldx(Size::DW, R3, R10, S_Y);
     a.alui(LSH, R3, 6);
     a.alu(OR, R2, R3);
@@ -1262,7 +1280,8 @@ pub(super) fn emit_out(
     a.stx(Size::H, R10, S_H + 2, R3);
     a.alui(ADD, R2, -20);
     a.alui(LSH, R2, 2);
-    a.ldx(Size::DW, R3, R10, S_LAY);
+    a.ldx(Size::DW, R3, R10, S_DELTA);
+    a.alui(AND, R3, (1 << DELTA_TCP) - 1);
     a.alu(OR, R2, R3);
     a.stx(Size::B, R10, S_H + 32, R2);
     a.ldx(Size::W, R2, R9, E_OWN);
@@ -1290,7 +1309,7 @@ pub(super) fn emit_out(
         let done = a.label();
         bump(a, E_N_OUT);
         a.ldx(Size::DW, R2, R10, S_LAY);
-        a.jmpi(JNE, R2, COMPRESSED, done);
+        a.jmpi(JNE, R2, 0, done);
         bump(a, E_N_OUT_SELF);
         a.bind(done);
         pass(a, limit);
@@ -1796,13 +1815,12 @@ fn data_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
     load_bytes(a, off, 40, S_H, bad);
     a.ldx(Size::H, R2, R10, S_H + 6);
     a.jmpi(JNE, R2, be16(0x4000), bad);
-    a.ldx(Size::B, R2, R10, S_H + 32);
-    a.mov(R3, R2);
-    a.alui(AND, R3, 0x0f & !WITH_ACK);
-    a.jmpi(JNE, R3, COMPRESSED, bad);
-    a.mov(R3, R2);
+    a.ldx(Size::H, R3, R10, S_H + 4);
+    a.swap16(R3);
+    a.alui(RSH, R3, LAYOUT_AT);
     a.alui(AND, R3, WITH_ACK);
     a.stx(Size::DW, R10, S_LAY, R3);
+    a.ldx(Size::B, R2, R10, S_H + 32);
     a.alui(RSH, R2, 4);
     a.alui(LSH, R2, 2);
     a.alui(ADD, R2, 20);
@@ -1818,8 +1836,12 @@ fn data_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
     a.ldx(Size::H, R4, R10, S_H + 20);
     a.swap16(R4);
     a.mov(R2, R4);
-    a.alui(RSH, R2, 1);
-    a.alui(AND, R2, 0xfff);
+    a.alui(RSH, R2, DELTA_AT);
+    a.alui(AND, R2, (1 << DELTA_PORT) - 1);
+    a.alui(LSH, R2, DELTA_TCP);
+    a.ldx(Size::B, R3, R10, S_H + 32);
+    a.alui(AND, R3, (1 << DELTA_TCP) - 1);
+    a.alu(OR, R2, R3);
     a.ldx(Size::W, R3, R10, S_H + 12);
     a.swap32(R3);
     a.alui(AND, R3, 0xf_ffff);
@@ -1938,13 +1960,13 @@ fn data_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
     a.ldx(Size::H, R2, R10, S_H + 4);
     a.swap16(R2);
     a.alui(RSH, R2, 6);
-    a.alui(AND, R2, 0x7f);
+    a.alui(AND, R2, (1 << Y_BITS) - 1);
     a.alui(LSH, R2, 32);
     a.ldx(Size::DW, R3, R10, S_X);
     a.alu(OR, R2, R3);
     a.alu(SUB, R2, R4);
-    a.alui(LSH, R2, 25);
-    a.alui(ARSH, R2, 25);
+    a.alui(LSH, R2, 64 - ACK_BITS);
+    a.alui(ARSH, R2, 64 - ACK_BITS);
     a.alu(ADD, R2, R4);
     a.ja(acked);
     a.bind(past);
@@ -2155,7 +2177,7 @@ fn ack_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2264,5 +2286,5 @@ mod tests {
     /// [`crate::sys::frag`]): the programs of two boxes on random packets
     /// of many subflows, what comes out of one way in compared with what
     /// went into the other way out.
-    mod in_kernel;
+    pub(in crate::sys) mod in_kernel;
 }
