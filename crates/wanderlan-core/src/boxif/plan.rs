@@ -69,6 +69,11 @@ pub struct BoxState {
     pub filtered: BTreeSet<String>,
     /// The hash of the ARP table, where it is there.
     pub arp: Option<String>,
+    /// The networks the main table knows (not its default route).
+    pub main: BTreeSet<IpNet>,
+    /// The chains of other programs that drop what they do not accept of
+    /// what comes to the box (ufw, the Proxmox firewall).
+    pub drops: BTreeSet<String>,
 }
 
 /// One step.
@@ -208,12 +213,14 @@ pub fn sysctl_paths(name: &str) -> Vec<String> {
     let spec = BoxSpec {
         network: None,
         tunnel: None,
+        tunnel_name: None,
         vid: 0,
         name: name.to_string(),
         port: peer_name(name),
         bridge: String::new(),
         table: 0,
         mac: None,
+        mac_parts: Vec::new(),
         settings: crate::config::BoxInterface {
             ipv6: crate::config::BoxIpv6::Slaac,
             ..Default::default()
@@ -470,13 +477,20 @@ pub struct Outcome {
 /// Puts `boxes` in place (none: removes every box interface with all that
 /// belongs to it). A failure at one interface leaves the others alone; one
 /// at the filter or the rules, which are for all, keeps every interface
-/// that is not up yet down and without an address.
+/// that is not up yet down and without an address. `anew`: another program
+/// changed the filter, so it is written again whatever its hash says.
 pub async fn put_in_place<S: BoxOps>(
     sys: &S,
     boxes: &[(&BoxSpec, &Live)],
     common: &Common,
+    anew: bool,
 ) -> SysResult<Outcome> {
-    let state = sys.box_state().await?;
+    let mut state = sys.box_state().await?;
+    if anew {
+        for hash in [&mut state.filter, &mut state.arp].into_iter().flatten() {
+            *hash = "?".into();
+        }
+    }
     let (steps, failed) = plan(boxes, common, &state);
     let mut out = Outcome {
         failed,
@@ -694,7 +708,7 @@ mod tests {
         });
         // Before DHCP answers: there, up, closed, without an address.
         let none = Live::default();
-        let out = put_in_place(&sys, &[(&spec, &none)], &common())
+        let out = put_in_place(&sys, &[(&spec, &none)], &common(), false)
             .await
             .unwrap();
         assert!(out.failed.is_empty() && out.notes.is_empty(), "{out:?}");
@@ -710,12 +724,19 @@ mod tests {
         };
         sys.log();
         let boxes = [(&spec, &live)];
-        put_in_place(&sys, &boxes, &common()).await.unwrap();
+        put_in_place(&sys, &boxes, &common(), false).await.unwrap();
         let log = sys.log();
         assert!(log[0].starts_with("put the filter"), "{log:?}");
         assert_eq!(sys.state().addresses.len(), 2);
-        let out = put_in_place(&sys, &boxes, &common()).await.unwrap();
+        let out = put_in_place(&sys, &boxes, &common(), false).await.unwrap();
         assert_eq!(out.done, []);
+        // Unless somebody was at the filter.
+        let out = put_in_place(&sys, &boxes, &common(), true).await.unwrap();
+        assert!(
+            matches!(out.done[..], [Step::Filter(_), Step::Arp(_)]),
+            "{:?}",
+            out.done
+        );
 
         // Another address: the old one goes first.
         let moved = Live {
@@ -723,7 +744,7 @@ mod tests {
             ..live.clone()
         };
         sys.log();
-        put_in_place(&sys, &[(&spec, &moved)], &common())
+        put_in_place(&sys, &[(&spec, &moved)], &common(), false)
             .await
             .unwrap();
         let log = sys.log();
@@ -739,14 +760,14 @@ mod tests {
             mac: Some([2, 0, 0, 0, 0, 9]),
             ..spec.clone()
         };
-        put_in_place(&sys, &[(&other, &moved)], &common())
+        put_in_place(&sys, &[(&other, &moved)], &common(), false)
             .await
             .unwrap();
         assert_eq!(sys.state().links["wlh10"].mac, [2, 0, 0, 0, 0, 9]);
         assert_eq!(sys.state().addresses.len(), 2);
 
         // Nothing is left.
-        let out = put_in_place(&sys, &[], &Common::default()).await.unwrap();
+        let out = put_in_place(&sys, &[], &Common::default(), false).await.unwrap();
         assert!(out.failed.is_empty() && out.notes.is_empty(), "{out:?}");
         let mut left = sys.state();
         left.sysctls.clear();
@@ -759,14 +780,14 @@ mod tests {
         let live = live();
         let boxes = [(&spec, &live)];
         let sys = Fake::new(Some("put the filter"));
-        let out = put_in_place(&sys, &boxes, &common()).await.unwrap();
+        let out = put_in_place(&sys, &boxes, &common(), false).await.unwrap();
         assert!(out.failed["wlh10"].starts_with("cannot put the filter in place"));
         assert!(!sys.state().links["wlh10"].up);
         assert!(sys.state().addresses.is_empty());
 
         // Somebody flushed the ruleset and it cannot be put back: down.
         let sys = Fake::new(None);
-        put_in_place(&sys, &boxes, &common()).await.unwrap();
+        put_in_place(&sys, &boxes, &common(), false).await.unwrap();
         {
             let mut state = sys.state.lock().unwrap();
             state.filter = None;
@@ -776,7 +797,7 @@ mod tests {
             fails: Some("put the filter"),
             ..sys
         };
-        let out = put_in_place(&sys, &boxes, &common()).await.unwrap();
+        let out = put_in_place(&sys, &boxes, &common(), false).await.unwrap();
         assert!(out.failed.contains_key("wlh10"));
         assert!(!sys.state().links["wlh10"].up);
     }
@@ -787,7 +808,7 @@ mod tests {
         let live = live();
         for fails in ["add a routing rule", "add the route to 0.0.0.0/0"] {
             let sys = Fake::new(Some(fails));
-            let out = put_in_place(&sys, &[(&spec, &live)], &common())
+            let out = put_in_place(&sys, &[(&spec, &live)], &common(), false)
                 .await
                 .unwrap();
             assert!(out.failed["wlh10"].contains(fails), "{out:?}");
@@ -801,7 +822,7 @@ mod tests {
         let spec = spec(BoxInterface::default());
         let live = live();
         let boxes = [(&spec, &live)];
-        put_in_place(&sys, &boxes, &common()).await.unwrap();
+        put_in_place(&sys, &boxes, &common(), false).await.unwrap();
         let stray = BoxRoute {
             table: super::super::route::MAIN,
             to: "0.0.0.0/0".parse().unwrap(),
@@ -817,7 +838,7 @@ mod tests {
                 false,
             );
         }
-        let out = put_in_place(&sys, &boxes, &common()).await.unwrap();
+        let out = put_in_place(&sys, &boxes, &common(), false).await.unwrap();
         assert_eq!(out.done.len(), 2, "{:?}", out.done);
         assert!(!sys.state().routes.contains(&stray));
         assert_eq!(sys.state().addresses.len(), 1);

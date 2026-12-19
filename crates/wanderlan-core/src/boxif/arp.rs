@@ -101,6 +101,11 @@ impl Check {
         self.address
     }
 
+    /// When [`Self::step`] is due next.
+    pub fn wake(&self) -> Instant {
+        self.next
+    }
+
     /// What to do at `now`.
     pub fn step(&mut self, now: Instant) -> CheckStep {
         if now < self.next {

@@ -21,9 +21,9 @@ use super::nft_ip::{apply_script, list_tables, nft_json};
 use super::{LinkUpdate, NetOps as _, SysError, SysResult, VlanFlags};
 use crate::boxif::filter::{COMMENT_PREFIX, TABLE, chain_in};
 use crate::boxif::plan::{BoxLink, BoxOps, BoxState, Step, sysctl_paths};
-use crate::boxif::route::{BoxRoute, BoxRule, RT_PROTOCOL};
+use crate::boxif::route::{BoxRoute, BoxRule, MAIN, RT_PROTOCOL};
 use crate::boxif::{MTU, is_box_name, is_port_name, is_table};
-use crate::desired::OWNER_ALIAS;
+use crate::desired::{OWNER_ALIAS, is_owner_alias};
 
 /// Where the sysctls are.
 const SYSCTLS: &str = "/proc/sys/net";
@@ -188,6 +188,36 @@ fn route_message(route: &BoxRoute, dev: Option<u32>, add: bool) -> RouteMessage 
 /// The route of `msg`: one in the table of a box interface, or one in
 /// another table that leads out of one ([`BoxState::routes`]).
 fn route_of(msg: &RouteMessage, v6: bool, links: &BTreeMap<u32, String>) -> Option<BoxRoute> {
+    let mut route = route_of_table(msg, v6)?;
+    let dev = msg.attributes.iter().find_map(|a| match a {
+        RouteAttribute::Oif(i) => Some(*i),
+        _ => None,
+    });
+    if route.table == LOCAL {
+        return None;
+    }
+    let link = dev.and_then(|i| links.get(&i));
+    if msg.header.kind == RouteType::Unicast {
+        // (Another interface in our table: without a name of ours it is
+        // like none of those wanted, and goes.)
+        route.dev = Some(link.cloned().unwrap_or_default());
+    }
+    if is_table(route.table) {
+        return Some(route);
+    }
+    (link.is_some_and(|l| !is_port_name(l)) && !of_every_link(&route.to)).then_some(route)
+}
+
+/// True for the networks the kernel itself needs on every link with IPv6.
+fn of_every_link(net: &IpNet) -> bool {
+    match net {
+        IpNet::V6(net) => net.network().is_unicast_link_local() || net.network().is_multicast(),
+        IpNet::V4(_) => false,
+    }
+}
+
+/// What a route of any table says, but for its interface.
+fn route_of_table(msg: &RouteMessage, v6: bool) -> Option<BoxRoute> {
     let mut route = BoxRoute {
         table: u32::from(msg.header.table),
         to: if v6 {
@@ -199,7 +229,6 @@ fn route_of(msg: &RouteMessage, v6: bool, links: &BTreeMap<u32, String>) -> Opti
         gateway: None,
         src: None,
     };
-    let mut dev = None;
     for a in &msg.attributes {
         match a {
             RouteAttribute::Table(t) => route.table = *t,
@@ -214,28 +243,21 @@ fn route_of(msg: &RouteMessage, v6: bool, links: &BTreeMap<u32, String>) -> Opti
                 route.gateway = Some(IpAddr::V6(*g));
             }
             RouteAttribute::PrefSource(RouteAddress::Inet(s)) => route.src = Some(*s),
-            RouteAttribute::Oif(i) => dev = Some(*i),
             _ => {}
         }
     }
-    if route.table == LOCAL {
-        return None;
-    }
-    let link = dev.and_then(|i| links.get(&i));
-    if msg.header.kind == RouteType::Unicast {
-        // (Another interface in our table: without a name of ours it is
-        // like none of those wanted, and goes.)
-        route.dev = Some(link.cloned().unwrap_or_default());
-    }
-    if is_table(route.table) {
-        return Some(route);
-    }
-    // What the kernel itself needs on the link of an interface with IPv6.
-    let own = match route.to {
-        IpNet::V6(net) => net.network().is_unicast_link_local() || net.network().is_multicast(),
-        IpNet::V4(_) => false,
-    };
-    (link.is_some_and(|l| !is_port_name(l)) && !own).then_some(route)
+    Some(route)
+}
+
+/// The network of a route of the main table, but the default one and those
+/// the kernel has on every link.
+fn main_net(msg: &RouteMessage, v6: bool) -> Option<IpNet> {
+    let route = route_of_table(msg, v6)?;
+    (route.table == MAIN
+        && msg.header.kind == RouteType::Unicast
+        && route.to.prefix_len() > 0
+        && !of_every_link(&route.to))
+        .then_some(route.to)
 }
 
 /// A link with the name of a box interface.
@@ -261,7 +283,7 @@ fn link_of(msg: &LinkMessage) -> Option<(String, BoxLink)> {
             LinkAttribute::Mtu(mtu) => link.mtu = *mtu,
             LinkAttribute::Link(peer) => link.peer = Some(*peer),
             LinkAttribute::Controller(master) => link.master = Some(*master),
-            LinkAttribute::IfAlias(alias) => link.owned = alias == OWNER_ALIAS,
+            LinkAttribute::IfAlias(alias) => link.owned = is_owner_alias(Some(alias)),
             LinkAttribute::LinkInfo(infos) => {
                 veth = infos.contains(&LinkInfo::Kind(InfoKind::Veth));
             }
@@ -326,11 +348,13 @@ fn table_hashes(json: &str) -> SysResult<(Option<String>, Option<String>)> {
     Ok((filter, arp))
 }
 
-/// The interfaces whose chain of what comes in is there, from `nft -j list
-/// chains netdev`.
-fn filtered(json: &str) -> SysResult<BTreeSet<String>> {
+/// From `nft -j list chains`: the interfaces whose chain of what comes in
+/// is there, and the chains of others that drop what they do not accept of
+/// what comes to the box ([`BoxState::drops`]).
+fn chains(json: &str) -> SysResult<(BTreeSet<String>, BTreeSet<String>)> {
     let value = super::nft::read_json("list nftables chains", json)?;
-    let mut out = BTreeSet::new();
+    let mut filtered = BTreeSet::new();
+    let mut drops = BTreeSet::new();
     for object in value
         .get("nftables")
         .and_then(|v| v.as_array())
@@ -341,6 +365,10 @@ fn filtered(json: &str) -> SysResult<BTreeSet<String>> {
             continue;
         };
         let text = |key: &str| chain.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+        if text("table") != TABLE && text("hook") == "input" && text("policy") == "drop" {
+            let chain = format!("{} {} {}", text("family"), text("table"), text("name"));
+            drops.insert(chain);
+        }
         if text("table") != TABLE || text("family") != "netdev" {
             continue;
         }
@@ -353,9 +381,9 @@ fn filtered(json: &str) -> SysResult<BTreeSet<String>> {
                 .collect(),
             _ => Vec::new(),
         };
-        out.extend(devices.into_iter().filter(|d| chain_in(d) == text("name")));
+        filtered.extend(devices.into_iter().filter(|d| chain_in(d) == text("name")));
     }
-    Ok(out)
+    Ok((filtered, drops))
 }
 
 /// The MAC address of the bridge port of an interface with `mac`: high, so
@@ -445,10 +473,16 @@ impl Netlink {
         let routes = self
             .run_dump("list routes", RouteNetlinkMessage::GetRoute(get))
             .await?;
-        state.routes.extend(routes.iter().filter_map(|m| match m {
-            RouteNetlinkMessage::NewRoute(m) => route_of(m, v6, &links),
-            _ => None,
-        }));
+        for m in &routes {
+            let RouteNetlinkMessage::NewRoute(m) = m else {
+                continue;
+            };
+            if let Some(route) = route_of(m, v6, &links) {
+                state.routes.insert(route);
+            } else {
+                state.main.extend(main_net(m, v6));
+            }
+        }
         Ok(())
     }
 
@@ -500,8 +534,8 @@ impl BoxOps for LinuxSystem {
         }
         let (filter, arp) = table_hashes(&list_tables().await?)?;
         if filter.is_some() && !state.links.is_empty() {
-            let json = nft_json("list nftables chains", &["list", "chains", "netdev"]).await?;
-            state.filtered = filtered(&json)?;
+            let json = nft_json("list nftables chains", &["list", "chains"]).await?;
+            (state.filtered, state.drops) = chains(&json)?;
         }
         state.filter = filter;
         state.arp = arp;
@@ -721,10 +755,14 @@ mod tests {
         };
         let msg = route_message(&main, Some(7), true);
         assert_eq!(route_of(&msg, false, &links), Some(main.clone()));
-        assert_eq!(
-            route_of(&route_message(&main, Some(3), true), false, &links),
-            None
-        );
+        let msg = route_message(&main, Some(3), true);
+        assert_eq!(route_of(&msg, false, &links), None);
+        assert_eq!(main_net(&msg, false), Some(main.to));
+        let default = BoxRoute {
+            to: "0.0.0.0/0".parse().unwrap(),
+            ..main.clone()
+        };
+        assert_eq!(main_net(&route_message(&default, Some(3), true), false), None);
         let link_local = BoxRoute {
             to: "fe80::/64".parse().unwrap(),
             src: None,
@@ -750,17 +788,21 @@ mod tests {
         // Half of it is not the filter.
         let half = json.replace("\"inet\"", "\"bridge\"");
         assert_eq!(table_hashes(&half).unwrap().0, Some("?".into()));
-        let chains = r#"{"nftables": [
+        let json = r#"{"nftables": [
             {"chain": {"family": "netdev", "table": "wanderlan-box", "name": "in_wlh10", "handle": 1, "dev": "wlh10", "type": "filter", "hook": "ingress", "prio": 0, "policy": "drop"}},
             {"chain": {"family": "netdev", "table": "wanderlan-box", "name": "out_wlh10", "handle": 2, "dev": "wlh10", "type": "filter", "hook": "egress", "prio": 0, "policy": "accept"}},
             {"chain": {"family": "netdev", "table": "wanderlan-box", "name": "in_wlh20_a", "handle": 3, "dev": ["wlh20-a"], "type": "filter", "hook": "ingress", "prio": 0, "policy": "drop"}},
             {"chain": {"family": "netdev", "table": "wanderlan-box", "name": "in_wlh30", "handle": 4}},
-            {"chain": {"family": "netdev", "table": "other", "name": "in_wlh40", "handle": 1, "dev": "wlh40"}}
+            {"chain": {"family": "netdev", "table": "other", "name": "in_wlh40", "handle": 1, "dev": "wlh40"}},
+            {"chain": {"family": "inet", "table": "filter", "name": "input", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
+            {"chain": {"family": "inet", "table": "filter", "name": "output", "handle": 2, "type": "filter", "hook": "output", "prio": 0, "policy": "accept"}}
         ]}"#;
+        let (filtered, drops) = chains(json).unwrap();
         assert_eq!(
-            filtered(chains).unwrap(),
+            filtered,
             ["wlh10".to_string(), "wlh20-a".to_string()].into()
         );
+        assert_eq!(drops, ["inet filter input".to_string()].into());
     }
 
     #[test]

@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
+pub use ipnet::IpNet;
 use sha2::Sha256;
 
 use crate::config::{BoxInterface, BoxMac, Config, Network, PortUse, ports_for};
@@ -38,9 +39,11 @@ pub mod arp;
 pub mod dhcp;
 pub mod filter;
 pub mod hardware;
+pub mod iface;
 pub mod plan;
 pub mod route;
 pub mod slaac;
+pub mod status;
 
 /// Prefix of the end in the IP stack of the box.
 pub const HOST_PREFIX: &str = "wlh";
@@ -226,6 +229,8 @@ pub struct BoxSpec {
     pub network: Option<String>,
     /// The peer whose tunnel has the trunk of its own it is at.
     pub tunnel: Option<SiteId>,
+    /// How that peer is called.
+    pub tunnel_name: Option<String>,
     /// Its VLAN in the network.
     pub vid: u16,
     /// The end in the IP stack ([`names`]).
@@ -238,6 +243,8 @@ pub struct BoxSpec {
     pub table: u32,
     /// Its MAC address; `None`: a random one not drawn yet.
     pub mac: Option<[u8; 6]>,
+    /// What a derived one was computed from, for the status.
+    pub mac_parts: Vec<&'static str>,
     /// What `local.toml` says of it.
     pub settings: BoxInterface,
     /// Why it is not there (the VLAN is not at this site, belongs to
@@ -358,6 +365,7 @@ pub fn derive(
         BoxSpec {
             network: scope.name.clone(),
             tunnel,
+            tunnel_name: tunnel.map(|peer| network.label(peer)),
             vid,
             name,
             port,
@@ -370,6 +378,7 @@ pub fn derive(
             bridge,
             table: table.unwrap_or_default(),
             mac,
+            mac_parts: runtime.hardware.parts(),
             settings: settings.clone(),
             idle,
         }
