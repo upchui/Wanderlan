@@ -899,6 +899,9 @@ struct Peer {
     /// How often the congestion control of the legs was to begin anew
     /// ([`Counts::anew`]).
     anew: u32,
+    /// The best rate is that of the line before it got faster: no steady
+    /// ticks have told the one of now yet.
+    outdated: bool,
     /// Of one leg, and of more.
     known: [Known; 2],
     /// The last probes while the legs were busy ([`RECENT`]), the oldest
@@ -1245,11 +1248,13 @@ impl Peer {
 
     /// `rate` (bytes per second) is that of a line that got faster
     /// ([`FASTER`]). Where the last steady ticks are too few the best rate
-    /// tells. (A line that went from 50 to 300 Mbit/s in the second of a push
-    /// was missed: one connection stayed at 200 for 20 s.)
+    /// tells, unless it is that of the line before. (A line that went from 50
+    /// to 300 Mbit/s in the second of a push was missed: one connection
+    /// stayed at 200 for 20 s. With the best of the line before, one step was
+    /// up to five new starts.)
     fn got_faster(&self, rate: f64) -> bool {
         self.rate(SURE)
-            .or(self.known(self.legs).best)
+            .or(self.known(self.legs).best.filter(|_| !self.outdated))
             .is_some_and(|was| was > 0.0 && rate > was * FASTER)
     }
 
@@ -1271,6 +1276,7 @@ impl Peer {
         self.ticks.clear();
         self.push = None;
         self.above = None;
+        self.outdated = true;
         self.anew = self.anew.wrapping_add(1);
     }
 
@@ -1409,6 +1415,7 @@ impl Peer {
             self.judge(now, push, peer);
         }
         let rate = self.rate(STEADY);
+        self.outdated &= rate.is_none();
         let best = &mut self.known[bucket].best;
         *best = Some((best.unwrap_or(0.0) * BEST_KEPT).max(rate.unwrap_or(0.0)));
         self.next_push = self.next_push.saturating_sub(1);
@@ -3609,7 +3616,7 @@ mod tests {
                 assert!(pushed, "seed {seed}, {legs} legs: no push");
                 let anew = lab.caps.peers[&PEER].anew;
                 lab.line.rate = 300.0 * 125_000.0;
-                let got = lab.more(4, 60.0);
+                let got = lab.more(20, 60.0);
                 assert_eq!(
                     lab.caps.peers[&PEER].anew,
                     anew + 1,
