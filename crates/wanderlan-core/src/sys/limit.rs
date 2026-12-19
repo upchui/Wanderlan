@@ -32,6 +32,8 @@
 //!   waits, and its time goes onto both clocks: the bulk gives way. What a
 //!   flow took is kept by its hash in two rows of cells (the lesser one
 //!   counts: only a flow that meets a large one in both is taken for one).
+//!   One that has a packet waiting stays a large one until that has left, so
+//!   no packet overtakes another of its flow.
 //!   What goes first takes at most half the rate, and a quarter more where
 //!   it is the relay's: a flood of small flows waits as the bulk does, and
 //!   many connections leave a ping its place.
@@ -549,6 +551,7 @@ fn flow(a: &mut Asm, express: Label, passed: Label) {
     a.jmpi(JLE, R2, FLOW_LARGE_NS, below);
     a.movi(R2, FLOW_LARGE_NS);
     a.bind(below);
+    a.stx(Size::DW, R10, S_KEY, R2);
     let large = a.label();
     let small = a.label();
     let full = a.label();
@@ -589,7 +592,34 @@ fn flow(a: &mut Asm, express: Label, passed: Label) {
     a.jmp(JLE, R1, R3, written);
     a.mov(R1, R3);
     a.bind(written);
+    // A large one stays one until this packet has left (as the clock of its
+    // kind stands, and the time it takes): the next one would go first, and
+    // overtake it.
+    let first = a.label();
+    let longer = a.label();
+    a.jmpi(JEQ, R2, 1, first);
+    by_kind(a, |a, relay| {
+        a.ldx(Size::DW, R3, R7, [clock::R, clock::M][relay]);
+    });
+    a.alu(ADD, R3, R9);
+    a.ldx(Size::DW, R2, R10, S_KEY);
+    a.alu(ADD, R3, R2);
+    a.movi(R2, 0);
+    a.jmp(JGE, R1, R3, longer);
+    a.mov(R1, R3);
+    a.bind(longer);
+    a.bind(first);
+    // (Never back: the cell may be that of a larger flow too.)
+    let less = a.label();
+    let more = a.label();
+    a.ldx(Size::DW, R3, R5, 0);
+    a.jmp(JGE, R3, R1, less);
     a.stx(Size::DW, R5, 0, R1);
+    a.bind(less);
+    a.ldx(Size::DW, R3, R4, 0);
+    a.jmp(JGE, R1, R3, more);
+    a.mov(R1, R3);
+    a.bind(more);
     a.alui(RSH, R1, 8);
     a.alui(LSH, R1, 8);
     a.ldx(Size::DW, R3, R10, S_EPOCH);
@@ -1141,6 +1171,39 @@ mod tests {
                     // (The clocks and the flow run out before the next.)
                     std::thread::sleep(std::time::Duration::from_millis(400));
                 }
+            });
+        }
+
+        /// A connection whose packets wait does not go first after a pause:
+        /// the next packet would overtake them, and TCP would take them
+        /// for lost. Once they have left it is a small one again.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_flow_does_not_overtake_itself() {
+            both(|prog, maps| {
+                maps.set(SLOT, Ctl::new(RATE, u64::MAX)).unwrap();
+                let start = Instant::now();
+                for _ in 0..4 {
+                    for port in 0..240 {
+                        test_run(prog, &frame(6, 1000 + port, 1400)).unwrap();
+                    }
+                }
+                // They wait for about 100 ms; looked at after 70.
+                let sent = maps.counters(SLOT).unwrap();
+                let waits = sent.max_tcp;
+                assert!(waits > 95_000_000, "{sent:?}");
+                let pause = std::time::Duration::from_millis(70);
+                std::thread::sleep(pause.saturating_sub(start.elapsed()));
+                for port in 0..10 {
+                    test_run(prog, &frame(6, 1000 + port, 1400)).unwrap();
+                }
+                let c = maps.counters(SLOT).unwrap();
+                if start.elapsed().as_nanos() < u128::from(waits) {
+                    assert_eq!(c.first, sent.first, "{c:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                test_run(prog, &frame(6, 1000, 1400)).unwrap();
+                assert_eq!(maps.counters(SLOT).unwrap().first, c.first + 1);
             });
         }
 
