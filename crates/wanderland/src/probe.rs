@@ -131,6 +131,11 @@ const MTU_RECHECK: Duration = Duration::from_secs(30);
 const MTU_ATTEMPTS: usize = 3;
 /// Consecutive lost probes after which a peer counts as unreachable.
 const LOST_LIMIT: u32 = 3;
+/// How long the round trips to a client that stopped answering
+/// ([`RoundTrips`]) are still asked for where it was. Its own next request
+/// says where it is now, but comes up to [`RTT_INTERVAL`] after the path is
+/// back.
+const LEFT: Duration = Duration::from_secs(60);
 /// Probes kept for the round-trip statistics (5 minutes at 5 s).
 const RTT_WINDOW: usize = 60;
 /// Size of reachability probes (IP packet over IPv4): a request with the
@@ -719,6 +724,9 @@ struct Shared {
     claimed: Mutex<HashMap<SiteId, Option<Arc<PairKeys>>>>,
     /// Where the passive peers are probed (confirmed by a challenge).
     endpoints: Mutex<HashMap<SiteId, SocketAddr>>,
+    /// Where a passive peer was that does not answer any more, and since
+    /// when (see [`LEFT`]).
+    left: Mutex<HashMap<SiteId, (SocketAddr, Instant)>>,
     /// Where authenticated requests of passive peers came from lately, to be
     /// confirmed by a challenge.
     candidates: Mutex<HashMap<SiteId, SocketAddr>>,
@@ -744,6 +752,9 @@ impl Shared {
         if let Ok(mut m) = self.endpoints.lock() {
             m.retain(|n, _| keep(n));
         }
+        if let Ok(mut m) = self.left.lock() {
+            m.retain(|n, _| keep(n));
+        }
         if let Ok(mut m) = self.candidates.lock() {
             m.retain(|n, _| keep(n));
         }
@@ -755,6 +766,31 @@ impl Shared {
         }
         if let Ok(mut m) = self.fresh.lock() {
             m.retain(|n, _| keep(n));
+        }
+    }
+
+    /// Where `peer` is asked: a passive one where it answered a challenge,
+    /// with `left` also where it did until a moment ago ([`LEFT`]).
+    fn place(&self, peer: SiteId, left: bool) -> Option<SocketAddr> {
+        let config = self.config.borrow();
+        if !config.passive.contains(&peer) {
+            return config.peers.get(&peer).copied();
+        }
+        let at = self.endpoints.lock().ok()?.get(&peer).copied();
+        let before = || {
+            let m = self.left.lock().ok()?;
+            let (at, since) = m.get(&peer)?;
+            (since.elapsed() < LEFT).then_some(*at)
+        };
+        at.or_else(|| left.then(before).flatten())
+    }
+
+    /// The passive `peer` does not answer any more: no longer probed where
+    /// it was.
+    fn lost_place(&self, peer: SiteId) {
+        let was = self.endpoints.lock().ok().and_then(|mut e| e.remove(&peer));
+        if let (Some(at), Ok(mut m)) = (was, self.left.lock()) {
+            m.insert(peer, (at, Instant::now()));
         }
     }
 
@@ -796,6 +832,9 @@ struct Ask {
     peer: SiteId,
     /// How often it gets a probe until it answers.
     probes: u32,
+    /// Whether a passive peer is also asked where it was until a moment ago
+    /// ([`LEFT`]).
+    left: bool,
     answer: oneshot::Sender<Option<Duration>>,
 }
 
@@ -911,15 +950,17 @@ impl Asker {
     /// nothing there): the round trip; `None`: no answer within a few
     /// seconds, or it is not probed.
     pub async fn ask(&self, peer: SiteId) -> Option<Duration> {
-        self.probe(peer, ASK_PROBES).await
+        self.probe(peer, ASK_PROBES, false).await
     }
 
-    /// [`Self::ask`] with `probes` probes at most, one after the other.
-    async fn probe(&self, peer: SiteId, probes: u32) -> Option<Duration> {
+    /// [`Self::ask`] with `probes` probes at most, one after the other;
+    /// `left`: see [`Ask::left`].
+    async fn probe(&self, peer: SiteId, probes: u32, left: bool) -> Option<Duration> {
         let (answer, rx) = oneshot::channel();
         let ask = Ask {
             peer,
             probes,
+            left,
             answer,
         };
         self.0.try_send(ask).ok()?;
@@ -941,9 +982,11 @@ pub struct RoundTrips(Asker, SiteId);
 
 impl RoundTrips {
     /// The round trip of one probe; `None`: no answer within a second, or
-    /// the peer is not probed.
+    /// the peer is not probed. (A client that stopped answering is asked
+    /// where it was for a moment still, [`LEFT`]: its legs want to know when
+    /// the path is back.)
     pub async fn measure(&self) -> Option<Duration> {
-        self.0.probe(self.1, 1).await
+        self.0.probe(self.1, 1, true).await
     }
 }
 
@@ -957,13 +1000,7 @@ impl Eq for RoundTrips {}
 
 /// Answers one question.
 async fn answer_ask(shared: Arc<Shared>, ask: Ask) {
-    // (A passive peer only where it answered a challenge.)
-    let to = if shared.config.borrow().passive.contains(&ask.peer) {
-        let endpoints = shared.endpoints.lock();
-        endpoints.ok().and_then(|e| e.get(&ask.peer).copied())
-    } else {
-        shared.config.borrow().peers.get(&ask.peer).copied()
-    };
+    let to = shared.place(ask.peer, ask.left);
     let mut rtt = None;
     if let Some(to) = to {
         for _ in 0..ask.probes {
@@ -1084,6 +1121,7 @@ async fn run(
             began,
             claimed: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
+            left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
             test_socket,
             tests: Mutex::new(HashMap::new()),
@@ -2749,9 +2787,7 @@ async fn probe_peer(
         if passive && lost_in_row >= LOST_LIMIT {
             place = None;
             lost_in_row = 0;
-            if let Ok(mut e) = shared.endpoints.lock() {
-                e.remove(&name);
-            }
+            shared.lost_place(name);
         }
         let became_reachable = update_reachability(&table, name, &label(&shared, name), rtt);
         // For the graphs (kept apart from the table, which is copied often).
@@ -3500,6 +3536,7 @@ mod tests {
             began: Instant::now(),
             claimed: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
+            left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
             test_socket: None,
             tests: Mutex::new(HashMap::new()),
@@ -3741,6 +3778,50 @@ mod tests {
         let out = probe_seq(&sb, OTHER, port(&sa), RTT_SIZE, wait, 0, 2, false).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
         assert_eq!(reported(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stopped_answering_is_asked_where_it_was_for_a_moment() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        // b is a client of a.
+        let (sa, _, _events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |cfg| {
+            cfg.passive.insert(OTHER);
+        })
+        .await
+        .unwrap();
+        let (sb, _) = service(&b, Some(a.id())).await;
+        let at = port(&sb);
+        let asked = async |left| {
+            let (answer, rx) = oneshot::channel();
+            let ask = Ask {
+                peer: OTHER,
+                probes: 1,
+                left,
+                answer,
+            };
+            answer_ask(sa.clone(), ask).await;
+            rx.await.unwrap().is_some()
+        };
+        // Never heard of: nothing is sent to it.
+        assert!(!asked(true).await);
+        sa.endpoints.lock().unwrap().insert(OTHER, at);
+        assert!(asked(false).await && asked(true).await);
+        // It stopped answering: only the round trips still go there,
+        sa.lost_place(OTHER);
+        assert!(!asked(false).await && asked(true).await);
+        // for a moment.
+        let Some(long_ago) = Instant::now().checked_sub(LEFT) else {
+            return; // (The machine started just now.)
+        };
+        sa.left.lock().unwrap().insert(OTHER, (at, long_ago));
+        assert!(!asked(true).await);
+        // Where it is now wins over where it was.
+        sa.lost_place(OTHER);
+        sa.endpoints.lock().unwrap().insert(OTHER, at);
+        assert_eq!(sa.place(OTHER, true), Some(at));
+        // A peer that is no client has its address.
+        assert_eq!(sb.place(OTHER, false), sb.place(OTHER, true));
     }
 
     #[test]

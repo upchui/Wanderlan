@@ -508,6 +508,24 @@ devices' TCP connections through it:
   addresses of IPv6 in brackets (`split … [fd00::31]:40000 →
   [fd00::2]:443 (VLAN 20) over …`).
 
+A transfer that stands for some seconds each time the internet connection
+of a box was gone for a moment: from 1.3.31 the box that sends goes on as
+soon as the peer answers again (see *An outage of the path* in [The lane
+relay](how-it-works.md#the-lane-relay)). Its log says `Lane relay: the path
+to … is back after 3.2 s: 4 waiting subflows went on at once`, and its line
+`lane relay:` ends with `went on at once after 1 outage of the path (the
+last 3.2 s)`. If neither is there after an outage longer than half a second
+in the middle of a transfer, look in the log for the reason:
+
+* `Lane relay: after an outage its subflows wait for their timers, up to
+  some seconds: this box drops the ICMP messages …`: a firewall on the box
+  drops ICMP that the box sends to itself. Let ICMP on `lo` through.
+* `Lane relay: after an outage its subflows wait for their timers: …`: the
+  kernel refused the BPF program or the raw socket, with why.
+* Nothing at all: the transfer did not go through the lane relay (its line
+  says whether it splits), `WANDERLAN_LANE_RELAY_RESUME=0` is set, or the
+  box that sends runs an older version: the other box cannot do it for it.
+
 A connection that breaks off while its device takes nothing (a paused
 download) may have been reset because the box's TCP memory ran short: then
 the log has `Lane relay: the TCP memory of this box is short (…)`. `grep

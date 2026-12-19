@@ -27,7 +27,11 @@
 # resets it, and the next one is split again. At a path of 1492 and
 # where the relay is off, IPv6 passes too. A
 # lane that goes down at natc1: its table leads over another lane at once,
-# a transfer passes, and back once it is up. At a path of 1492, full
+# a transfer passes, and back once it is up. The path is gone for 4 s while
+# a transfer runs: natc1 makes the waiting subflows go on at once as site2
+# answers again, its log and its status say so; where a firewall of natc1
+# drops the ICMP it sends itself for that, the transfer goes on by the
+# kernel's timers, and the log says why, once. At a path of 1492, full
 # frames pass whole, their tunnel packets split between the boxes, and so
 # does UDP of the devices' sockets (their checksum still to be computed, as
 # from a VM) of 1300 to 1472 and 4000 bytes both ways; with the
@@ -914,6 +918,42 @@ check "natc1: the split went through the relay" \
 x natc1 "rm -f /tmp/ld96.hold; sleep 0.3; ip link set wlgx2 up"
 wait_for 120 "natc1: lane 2 is back, its table leads over wlgx2 again" \
   x natc1 "ip route show table 1464270850 | grep -q '^$s2 dev wlgx2 '"
+
+begin "Lane relay: an outage of the path, its subflows go on at once"
+
+# outage96: a transfer of 14 s from natc1's client to site2's, and after
+# 3 s nothing passes the NAT for 4 s, either way: whether the transfer
+# ended well.
+outage96() {
+  local client
+  x c-site2 "(timeout 60 iperf3 -s -1 -p 5181 >/dev/null 2>&1 &); sleep 1"
+  x c-natc1 "timeout 60 iperf3 -c 10.20.0.2 -p 5181 -t 14 -b 50M >/dev/null 2>&1" &
+  client=$!
+  sleep 3
+  x nat "nft add table ip away96 && nft add chain ip away96 f96 '{ type filter hook forward priority -10; }' &&
+    nft add rule ip away96 f96 counter drop; sleep 4; nft delete table ip away96"
+  wait "$client"
+}
+before=$(relay_st96 natc1 site2 '.outages // 0')
+check "VLAN 20: a transfer from natc1's client survives 4 s without the path" outage96
+wait_for 5 "natc1: its log says that the waiting subflows went on at once" \
+  x natc1 "grep -qE 'Lane relay: the path to $s2 is back after [3-6][.][0-9] s: [0-9]+ waiting subflows? went on at once' /var/log/wanderland.log"
+outages=$(relay_st96 natc1 site2 '.outages // 0')
+info "natc1: $(relay_st96 natc1 site2 '"outages \(.outages // 0), the last \(.outage_ms // 0) ms"')"
+check "natc1: its status counts it" test "${outages:-0}" -gt "${before:-0}"
+check "natc1: wanderlan status says it in the line of the relay" \
+  x natc1 "wanderlan status | grep -q 'lane relay: .*; went on at once after [0-9]* outages* of the path (the last'"
+check "natc1: its log does not say that a firewall drops them" \
+  test "$(relay_count96 natc1 'this box drops the ICMP messages')" = 0
+x natc1 "nft add table ip deaf96 && nft add chain ip deaf96 i96 '{ type filter hook input priority -10; }' &&
+  nft add rule ip deaf96 i96 iifname lo ip protocol icmp counter drop"
+check "VLAN 20: so it does where natc1's firewall drops the ICMP it sends itself" outage96
+info "natc1: its firewall dropped $(x natc1 "nft list chain ip deaf96 i96 | grep -o 'packets [0-9]*'")"
+x natc1 "nft delete table ip deaf96"
+check "natc1: its log says that its firewall drops them, once" \
+  test "$(relay_count96 natc1 'this box drops the ICMP messages')" = 1
+check "natc1: its status does not count that outage" \
+  test "$(relay_st96 natc1 site2 '.outages // 0')" = "$outages"
 
 begin "Lane relay: a restart leaves nothing twice"
 

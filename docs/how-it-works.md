@@ -1926,6 +1926,40 @@ are free. A device that floods SYNs through a ready tunnel fills the
 relay listener's queue of its VLAN (no SYN cookies there) for up to half
 a minute.
 
+**An outage of the path.** Where the internet connection of one of the
+boxes is gone for some seconds, all four subflows of a leg lose the path
+at once. Each sends its first segment again after its retransmission
+timeout (200 to 300 ms), then after twice that, four times, and so on, so
+after an outage of 3 s the next try may be 4 s away though the path is
+back; and MPTCP moves nothing to another subflow while each has data of
+its own on the way. So the daemon tells the subflows. While legs are busy
+it probes the peer five times a second; once a probe is answered after
+three or more in a row were not, every subflow to that peer that waits
+with a doubled timer tries again at once. It takes the kernel's own way
+for that (RFC 6069): an ICMP "host unreachable" for the first segment not
+acknowledged says that it was lost to a path that was gone, not to
+congestion, and takes one doubling back. The daemon sends these messages
+to its own address; a small BPF program that hangs on no device reads the
+sequence number each needs. What goes out is one segment per subflow, none
+sooner than its plain timer allows, so a congested path gets no more load.
+
+In the lab (kernels 6.12 and 6.18, 30 ms each way, 100 and 50 Mbit/s) a
+transfer stood for 0.3 s after an outage of 3 s instead of about 2 s, and
+for 0.4 s after one of 10 s instead of 5 to 8 s (the medians; at most 0.9 s
+instead of 10). After one of 1 s there is little to gain. With 1 % loss or
+less it never stepped in; at 30 % and more it did now and then. A server
+probes a client that stopped answering where it was for a minute still, for
+this alone. Each box does this for what it sends, so for both ways it takes
+the version on both.
+
+The log says it (`Lane relay: the path to 240.0.0.2 is back after 3.2 s: 4
+waiting subflows went on at once`, once a minute per peer at most), and the
+line `lane relay:` of the status counts it (`…; went on at once after 2
+outages of the path (the last 3.2 s)`). Where a firewall of the box drops
+the messages (they come in on `lo`), the subflows wait for their timers, as
+before 1.3.31, and the log says so once. `WANDERLAN_LANE_RELAY_RESUME=0`
+turns it off.
+
 **A restart resets the splits.** The splits end with the daemon: a
 restart or an update resets every split connection on both boxes (an
 SSH session through the tunnel, a download). Every push to `main` is
@@ -1937,7 +1971,9 @@ encrypted tunnel (`on, ready; 1 split now, 7 since the start (1 failed,
 first (10 ms of queue, set here); legs capped at 302.2 KB
 (100.0 Mbit/s, round trip floor 30.3 ms, aimed at 45.0 ms); IPv4 and
 IPv6`, or at the end `IPv4 only (…)` with why: `the peer does not take
-IPv6: 1.3.28 or older, or off there`, or this box's reason); where nothing sets the queue
+IPv6: 1.3.28 or older, or off there`, or this box's reason), and after an
+outage of the path `went on at once after 1 outage of the path (the last
+3.2 s)`; where nothing sets the queue
 `…; latency first (10 ms of queue, the default)`, where `WANDERLAN_LANE_RELAY_QUEUE_MS` sets it
 `(…, set by WANDERLAN_LANE_RELAY_QUEUE_MS)`, where the tunnel's
 `relay_queue` is `off` `…; throughput first (legs not capped, set
@@ -1974,6 +2010,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer as many as its splits began within a second at most over the last 10 minutes, 2 to 8; 4 at the start) |
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
 | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10: latency first; `0`: no cap, the legs send from their buffers, throughput first), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
+| `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after an outage of the path the legs go on as soon as the peer answers again; `0`: when the kernel's retransmission timers run out, up to some seconds later |
 | `WANDERLAN_LANE_RELAY_TIMESTAMPS` | `1`: the legs keep their TCP timestamps; unset or `0`: the box takes them out of the SYNs that come to its leg ports (not where `net.ipv4.tcp_syncookies` is 2) |
 
 ## Compression between the WireGuard devices
