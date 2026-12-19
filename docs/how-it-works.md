@@ -1759,6 +1759,19 @@ relay steers that window by a round trip, not by a rate:
   rate of now needs at the aim, and the next seconds tell their best rate
   anew. Where the rate fell by less than half a push checks once that no
   stuck lane was it; below a quarter the window follows as ever.
+* Where another upload fills the line beside the legs, its queue stays
+  whatever they do, and their part of the line is their part of that queue:
+  a cap gives the rate away there and takes nothing off the ping. So where
+  a dip leaves the probes more than 75 ms over the idle line (further than
+  any aim goes), or (a smaller buffer, on a line whose ping varies little)
+  leaves a queue that the legs' own bytes do not explain while they are far
+  below their best rate, the legs send without a cap, and their congestion
+  control begins anew. Once a while, and at once where the
+  round trip falls by itself, a check of one second leaves them half of what
+  they had on the way: alone on the line they deliver as much with it and the
+  round trip falls, and the cap holds again; beside the other their rate
+  falls and its queue stays. A busy cell is not taken for another upload: it
+  takes less than that longer under load, and its ping varies more.
 * A leg that moved nothing for three seconds though it had bytes to send
   (its device at the other end takes nothing) has no share of the window;
   it gets one again in the second in which it moves.
