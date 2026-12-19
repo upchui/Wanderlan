@@ -1157,6 +1157,11 @@ wait_eq 90 "site2 not to natc1, and it says so" "false false false" \
 wait_eq 90 "natc1 splits between the boxes all the same" true relay_peer96 natc1 site2 '.split_between'
 wait_for 30 "natc1: the route to site2's address in WireGuard has its MTU again" \
   x natc1 "ip route show $s2 | grep -q ' mtu 1432'"
+# (All of that is there within two seconds, the tunnel passes after up to six:
+# WireGuard's handshake. The receivers wait for two.)
+for c in "c-natc1 10.20.0.2" "c-site2 10.20.0.31"; do
+  wait_for 60 "bundling off at site2: pings pass from ${c% *}" x "${c% *}" "ping -c 3 -i 0.2 -W 1 ${c#* }"
+done
 BEHIND=1 bundle_check96 "bundling off at site2" 4 2 1
 udp_sizes96 "bundling off at site2, compressed" whole
 xp site2 "$relay_env wl-daemon restart"
