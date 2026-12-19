@@ -46,7 +46,8 @@ Two things below were wrong, and five more faults were found on the way
    outages.
 
 What was built differs in more points; the module `sys/headers.rs` describes
-the format as it is. The measurements below are those of the prototype.
+the format as it is. The measurements from here on are those of the
+prototype; those of what was built are in the section of phase 2.
 
 ## The byte budget
 
@@ -485,6 +486,99 @@ Two more, not fixed here:
   first fragment and leaves its port); the legs are another symptom of it.
   With the packets of this phase it stands still for one to three seconds,
   then the MTU falls.
+
+### The numbers
+
+The same package in both columns, with the switch off and on in turn. Four
+VMs as in phase 1, one site on kernel 6.12 and the other on 6.18; others
+used 2 to 4 CPUs of the computer meanwhile.
+
+**On the wire**: 1.0724 bytes of IP per byte of data that arrived instead of
+1.0943, as calculated (1400 and 1372 bytes in 1500). What goes back during a
+transfer: 24 to 28 % fewer bytes at 100 Mbit/s, 32 to 35 % at full speed.
+
+**Rates**, 100 Mbit/s and 20 ms, 3 rounds each, the cap as the product has
+it:
+
+| Test | No loss: off | on | 1 % loss: off | on | 5 % loss: off | on |
+|---|---|---|---|---|---|---|
+| 1 connection, down | 87.4 | +2.2 % | 86.2 | +2.8 % | 86.9 | +1.2 % |
+| 1 connection, up | 88.3 | +1.0 % | 86.4 | +1.1 % | 86.0 | +3.4 % |
+| 4 connections, down | 88.6 | +2.7 % | 88.2 | +1.1 % | 82.0 | +5.9 % |
+| 4 connections, up | 89.6 | +2.0 % | 87.2 | +3.1 % | 84.5 | +3.2 % |
+| mean | | **+2.0 %** | | **+2.0 %** | | **+3.4 %** |
+
+At 5 % loss single runs of one mode lie up to 12 Mbit/s apart: that the gain
+is there too is shown, how large it is not. In phase 1 it was lost there,
+when ACKs with SACK blocks still travelled whole.
+
+**CPU** (1e9 instructions per Gbit of data in the VM of the site), at full
+speed:
+
+| Test | Sender off | on | Receiver off | on |
+|---|---|---|---|---|
+| 1 connection, down | 1.81 | +1.6 % | 2.78 | -1.6 % |
+| 1 connection, up | 1.82 | +1.1 % | 2.58 | -2.1 % |
+| 4 connections, down | 1.96 | +1.2 % | 2.86 | -1.9 % |
+| 4 connections, up | 1.91 | +0.3 % | 2.63 | -2.8 % |
+
+At 100 Mbit/s the sender took -0.2 to +2.9 % and the receiver -0.6 to
++2.3 %. **Pings** while four connections run, 100 Mbit/s: median 21.1 ms off
+and 21.0 ms on, 95 % below 22.4 in both. The first second of a download:
+10.2 MB in both.
+
+### What was tested
+
+| Test | Result |
+|---|---|
+| checked transfers with the kernel of this computer, 5 and 10 % loss each way and packets out of order, 12 connections at once | 160 rounds, 1920 connections: every byte right, none reset (the same for 430 rounds with the programs before their last change, the rules for programs that vanish) |
+| the same between 6.12 and 6.18 in VMs, from both sides | 608 connections: every byte right, no fallback, no mapping that does not match |
+| one box becomes the real 1.3.30 and comes back while transfers run, each of the two | what ran ends with a reset, as with every restart of the daemon; nothing wrong; whole packets of today's size until both are new |
+| the programs of one box taken away during transfers, at either box, with 0, 1 and 5 % loss and out of order | all end in order, all bytes right; MTU back within 0.5 to 1.3 s |
+| random packets through both programs in the kernel | 180,000 on both ways to read a packet |
+| the in-kernel tests on arm64: Raspberry Pi OS 6.6, 6.12 and 6.18 (both builds), Debian 13, Ubuntu 24.04 | those of this phase pass on all; two others that depend on the time failed once each under load and passed alone |
+| integration, all cases; systemd with the update from 1.3.30 and back; `check.sh` | pass, but for what the next paragraph says |
+
+Case 96 still fails its six checks of full frames at a path of 1492: that is
+what `upchui/relay-lanefrag` fixes. In one run three more failed because the
+client's port was 51830 (see the findings above).
+
+With the real 1.3.30 at the dialing box, one connection had a wrong byte on
+this computer's kernel (7.3): the plain TCP of the findings above,
+which the new box cannot prevent from the other end.
+
+### What is left open
+
+- **Programs taken away while packets are lost** may cost subflows: 1 to 6 of
+  16 were reset then, none without losses. The connection goes on over the others. It takes
+  somebody who deletes the filters by hand; a restart of the daemon resets
+  the splits anyway.
+- **After that the MTU takes a while to come back**: 20 to 30 s, up to some
+  minutes when it happens again and again (the warm legs are renewed less
+  and less often).
+- **Not tested**: the real line, Raspberry Pi hardware (its kernels only),
+  more than two peers with the relay at once in an integration case (only in
+  the kernel, with three).
+- **The merge**: `WANDERLAN_LANE_RELAY_HEADERS` has to be off and on once on
+  a tree with the bundling, with both programs on one device.
+
+### What to look at on the real line
+
+1. `wanderlan status` on both boxes: `packets without the MPTCP option` in
+   the line of the lane relay, a few seconds after both run the version.
+2. `ip route show table 1464270849`: MTU 1468 on a path of 1500, 1452 at
+   1492.
+3. The rate with the switch off and on in the same hour, each way, with one
+   and with four connections: about 2 % more. Single runs differ by more than
+   that, so several in turn.
+4. Both ways at once and the upload during a download: the ACKs take a
+   quarter less.
+5. `nstat -asz | grep MPTcpExt` before and after: `DSSNotMatching`,
+   `DssReset` and `MPCapable…Fallback` stay where they were.
+6. `wanderlan status --json`: `relay.short_drops` stays away or small;
+   `short_why` says why where it is not in use.
+7. Nothing stands still: a long transfer and a ping beside it for some
+   minutes, also while the mobile line changes cells.
 
 ## To run it
 
