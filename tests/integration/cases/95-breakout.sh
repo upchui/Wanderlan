@@ -432,6 +432,17 @@ x c-site3 "for i in 1 2 3 4 5 6 7 8 9 10; do echo u\$i; sleep 0.2; done | timeou
 after=$(jqs site3 '.breakout[0].check | "\(.checked) \(.cut)"')
 check "a UDP stream is checked once and passes (checked $before, then $after)" \
   eval 'got 8084 u10 && [ "${after% *}" = $((before + 1)) ] && [ "${after#* }" -ge 2 ]'
+# IPv6 with an extension header in front of UDP opens no connection (the
+# same without one does).
+x router "nft 'add rule inet bo in udp dport 8086 counter comment \"headers\"'"
+for ext in 1 0; do
+  x c-site3 "wl-frame trunk0.44 from=$dev to=$wan src=2001:db8:44::3 dst=2001:db8:ffff::1 proto=udp sport=4008$ext dport=8086 ext=$ext count=3"
+  sleep 1
+  [ "$ext" = 1 ] && before=$(seen headers)
+done
+after=$(seen headers)
+check "IPv6 with extension headers opens no connection ($before, without them $after)" \
+  eval '[ "$before" = 0 ] && [ "$after" -gt 0 ]'
 # No answer to a test means nothing while the server is gone (here: nothing
 # of it arrives for a while).
 check "a verdict holds for 3 s only" x site3 "wanderlan breakout site3 44 on --check-remember 3 --confirm"

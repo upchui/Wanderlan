@@ -317,7 +317,10 @@ Limits:
 * That the server answers is all the client can ask: where the server is
   there but the firewall behind it is down (it restarts), a test without
   an answer counts as `check_silent` says.
-* Other protocols than TCP, UDP and ICMP pass untested.
+* Other protocols than TCP, UDP and ICMP pass untested. A new TCP, UDP or
+  ICMPv6 connection whose first packet has IPv6 extension headers (hardly
+  any has) is refused: the test has none, so its verdict would not be about
+  that packet.
 * No change at the server site is needed, but all sites must be updated
   before a network uses these keys: older sites do not read a network with
   them (as with `natpmp = false`).
