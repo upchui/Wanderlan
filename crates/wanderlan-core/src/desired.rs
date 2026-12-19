@@ -425,6 +425,10 @@ pub struct Desired {
     /// The WireGuard devices of the encrypted tunnels: one per network
     /// with such a tunnel (the box puts the networks together).
     pub wireguard: Vec<WgSpec>,
+    /// The addresses of this box in VLANs of the network. Not part of the
+    /// reconcile: the daemon puts them in place beside it, so a failure of
+    /// one never stops a tunnel.
+    pub boxes: crate::boxif::Boxes,
 }
 
 impl Desired {
@@ -689,6 +693,13 @@ pub struct Runtime {
     /// ([`crate::sys::limit::assign_got`]) by the peer it comes from: every
     /// encrypted one, as far as slots last.
     pub got_slots: BTreeMap<SiteId, u8>,
+    /// The machine id and the serial number of the box, for the derived
+    /// MAC addresses of the box interfaces.
+    pub hardware: crate::boxif::hardware::Hardware,
+    /// The peers whose tunnel passes packets now: they answer the probes,
+    /// and of an encrypted tunnel WireGuard shook hands a while ago at most
+    /// (kept only while there are box interfaces).
+    pub carrying: BTreeSet<SiteId>,
 }
 
 impl Runtime {
@@ -1348,6 +1359,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         _ => Vec::new(),
     };
     let breakout = breakouts(cfg, runtime, &trunks, &tunnels);
+    let boxes = crate::boxif::derive(scope, cfg, runtime, &trunks, &tunnels);
     let fixed = tunnels
         .iter()
         .filter(|t| t.params.source_port.is_some())
@@ -1405,6 +1417,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         local_address,
         breakout,
         wireguard,
+        boxes,
     }
 }
 

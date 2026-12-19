@@ -29,11 +29,17 @@ use std::net::IpAddr;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 
-use crate::config::{BoxInterface, Network, ports_for};
+use crate::config::{BoxInterface, BoxMac, Config, Network, PortUse, ports_for};
+use crate::desired::{Runtime, Scope, TrunkSpec, TunnelSpec};
 use crate::identity::{IFNAME_PART_LEN, SiteId};
 use crate::topology::{DEFAULT_TAG, is_tag};
 
+pub mod arp;
+pub mod dhcp;
+pub mod filter;
 pub mod hardware;
+pub mod route;
+pub mod slaac;
 
 /// Prefix of the end in the IP stack of the box.
 pub const HOST_PREFIX: &str = "wlh";
@@ -215,8 +221,8 @@ pub fn own_ports(network: &Network, site: SiteId) -> BTreeSet<u16> {
 /// One box interface as it is to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxSpec {
-    /// The network it belongs to (`default` or its name).
-    pub network: String,
+    /// The network it belongs to (`None`: the default one).
+    pub network: Option<String>,
     /// The peer whose tunnel has the trunk of its own it is at.
     pub tunnel: Option<SiteId>,
     /// Its VLAN in the network.
@@ -236,18 +242,141 @@ pub struct BoxSpec {
     /// Why it is not there (the VLAN is not at this site, belongs to
     /// another network on the box, ...); `None`: it is.
     pub idle: Option<String>,
-    /// Where the tunnels of the network go (and may go): never through a
-    /// box interface.
+    /// A tunnel with the VLAN passes packets now: without one, new
+    /// connections of the box do not take a default route here.
+    pub carried: bool,
+}
+
+/// What the box interfaces leave alone: what wanderlan itself needs, of
+/// every network of the box.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Common {
+    /// Where the tunnels go (and may go): never through a box interface.
     pub peers: BTreeSet<IpAddr>,
-    /// The ports of wanderlan itself: never open here, whatever `allow`
-    /// says.
+    /// The ports of wanderlan: never open in a VLAN, whatever `allow` says.
     pub own_ports: BTreeSet<u16>,
-    /// The UDP ports wanderlan's own packets outside the tunnels come from:
+    /// The UDP ports wanderlan's packets outside the tunnels come from:
     /// they leave by the uplink also with a default route here.
     pub uplink_ports: BTreeSet<u16>,
-    /// A tunnel with the VLAN is up: with none, new connections of the box
-    /// do not take a default route here.
-    pub carried: bool,
+}
+
+/// The box interfaces of one network, or of the box.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Boxes {
+    /// What they leave alone (also of a network without one).
+    pub common: Common,
+    /// The interfaces, in the order of `local.toml`; of the box: the
+    /// networks in theirs.
+    pub interfaces: Vec<BoxSpec>,
+}
+
+impl Boxes {
+    /// Puts those of a later network of the box behind these.
+    pub fn extend(&mut self, later: Self) {
+        self.common.peers.extend(later.common.peers);
+        self.common.own_ports.extend(later.common.own_ports);
+        self.common.uplink_ports.extend(later.common.uplink_ports);
+        self.interfaces.extend(later.interfaces);
+    }
+}
+
+/// The box interfaces of the network `scope`, given what else it wants.
+pub fn derive(
+    scope: &Scope,
+    cfg: &Config,
+    runtime: &Runtime,
+    trunks: &[TrunkSpec],
+    tunnels: &[TunnelSpec],
+) -> Boxes {
+    let me = cfg.self_id();
+    let network = &cfg.network;
+    let neighbours = crate::topology::tunnels_for(network, me);
+    let peers = neighbours
+        .iter()
+        .flat_map(|t| [t.peer.address, cfg.reach(t.peer)])
+        .chain(runtime.endpoints.values().map(std::net::SocketAddr::ip))
+        .chain(runtime.direct.values().copied())
+        .map(|a| a.to_canonical())
+        .filter(|a| !a.is_unspecified())
+        .collect();
+    let ports = || ports_for(cfg.control_port(), cfg.tunnel_port());
+    let common = Common {
+        peers,
+        own_ports: own_ports(network, me),
+        uplink_ports: ports()
+            .filter(|(what, _)| *what != PortUse::Inner)
+            .map(|(_, port)| port)
+            .collect(),
+    };
+    let default_trunk = if scope.tag == DEFAULT_TAG {
+        cfg.trunk()
+    } else {
+        ""
+    };
+    let own_trunks: Vec<SiteId> = cfg.local.tunnel_interfaces.keys().copied().collect();
+    let interfaces = cfg.local.box_interfaces().map(|(tunnel, vid, settings)| {
+        let (name, port) = names(scope.tag, tunnel, vid);
+        let trunk = tunnel.map_or(cfg.trunk(), |peer| cfg.trunk_for(peer));
+        let bridge = crate::desired::bridge_for(trunk, default_trunk, cfg.local.bridge());
+        let position = tunnel.and_then(|peer| own_trunks.iter().position(|p| *p == peer));
+        let table = table(scope.tag, position, vid);
+        let idle = match tunnel.map(|peer| (peer, network.label(peer))) {
+            Some((peer, label)) if !neighbours.iter().any(|t| t.peer.id == peer) => {
+                Some(format!("there is no tunnel to \"{label}\""))
+            }
+            Some((peer, label)) if !cfg.local.tunnel_trunks.contains_key(&peer) => Some(format!(
+                "the tunnel to \"{label}\" has no trunk of its own"
+            )),
+            // (A trunk of its own is there with its tunnel.)
+            Some((_, label)) if !trunks.iter().any(|t| t.bridge == bridge) => {
+                Some(format!("the tunnel to \"{label}\" is not there yet"))
+            }
+            _ if !trunks
+                .iter()
+                .any(|t| t.bridge == bridge && t.vlans.contains_key(&vid)) =>
+            {
+                Some(format!("this site has no VLAN {vid}"))
+            }
+            _ if table.is_none() => Some(format!(
+                "more than {MAX_OWN_TRUNKS} tunnels with a trunk of their own have box interfaces"
+            )),
+            _ => None,
+        };
+        let mac = match settings.mac {
+            BoxMac::Derived => Some(derived_mac(
+                &runtime.hardware,
+                MacPlace {
+                    network: scope.name.as_deref().unwrap_or_default(),
+                    trunk: tunnel.map(|_| trunk),
+                    vid,
+                    site: me,
+                },
+            )),
+            other => other.address(),
+        };
+        BoxSpec {
+            network: scope.name.clone(),
+            tunnel,
+            vid,
+            name,
+            port,
+            carried: tunnels.iter().any(|t| {
+                t.bridge == bridge
+                    && t.enabled
+                    && t.vlans.contains_key(&vid)
+                    && runtime.carrying.contains(&t.peer)
+            }),
+            bridge,
+            table: table.unwrap_or_default(),
+            mac,
+            settings: settings.clone(),
+            idle,
+        }
+    });
+    Boxes {
+        common,
+        interfaces: interfaces.collect(),
+    }
 }
 
 #[cfg(test)]
@@ -348,6 +477,87 @@ mod tests {
         // Without a usable serial number the identity tells boxes apart.
         let bare = hardware("0123", None);
         assert_ne!(derived_mac(&bare, place), derived_mac(&bare, joined));
+    }
+
+    /// The site `home` with interfaces in VLANs 10 and 30, and in VLAN 10 at
+    /// the trunk of its own of the tunnel to `hq`.
+    fn derived(runtime: &Runtime) -> Boxes {
+        let text = r#"
+[network]
+vlans = "10,20"
+[site.hq]
+address = "203.0.113.1"
+[site.home]
+address = "203.0.113.2"
+"#;
+        let local = r#"
+self = "home"
+trunk = "eth1"
+[interfaces.10]
+[interfaces.30]
+[tunnels.hq]
+trunk = "eth2"
+[tunnels.hq.interfaces.10]
+mac = "02:00:5e:00:53:01"
+"#;
+        let crate::config::Loaded::Configured(cfg) =
+            crate::config::load(text, local).unwrap().loaded
+        else {
+            panic!()
+        };
+        crate::desired::derive(&cfg, runtime).boxes
+    }
+
+    #[test]
+    fn the_interfaces_follow_from_the_configuration() {
+        let hq = SiteId::from("hq");
+        let boxes = derived(&Runtime {
+            hardware: hardware("0123", Some("10000000abcd")),
+            endpoints: [(hq, "198.51.100.9:51822".parse().unwrap())].into(),
+            vnis: [(hq, 4711)].into(),
+            ..Runtime::default()
+        });
+        let part: String = hq.ifname_part().chars().take(4).collect();
+        let found: Vec<(String, String, Option<&str>)> = boxes
+            .interfaces
+            .iter()
+            .map(|i| (i.name.clone(), i.bridge.clone(), i.idle.as_deref()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("wlh10".into(), "br0".into(), None),
+                (
+                    "wlh30".into(),
+                    "br0".into(),
+                    Some("this site has no VLAN 30")
+                ),
+                (format!("wlh10-{part}"), "wl-eth2".into(), None),
+            ]
+        );
+        assert!(!boxes.interfaces[0].carried, "no tunnel is up");
+        // A trunk of its own is there with its tunnel.
+        let none = derived(&Runtime::default());
+        assert_eq!(none.interfaces[0].idle, None);
+        assert_eq!(
+            none.interfaces[2].idle.as_deref(),
+            Some("the tunnel to \"hq\" is not there yet")
+        );
+        assert_ne!(boxes.interfaces[0].mac, boxes.interfaces[1].mac);
+        assert_eq!(boxes.interfaces[2].mac, Some([2, 0, 0x5e, 0, 0x53, 1]));
+        // The address in the network and the one it was seen at.
+        assert_eq!(
+            boxes.common.peers,
+            [
+                "198.51.100.9".parse().unwrap(),
+                "203.0.113.1".parse().unwrap()
+            ]
+            .into()
+        );
+        // 51823: WireGuard; 51824: VXLAN inside it, which never leaves.
+        assert!(boxes.common.uplink_ports.contains(&51823));
+        assert!(!boxes.common.uplink_ports.contains(&51824));
+        assert!(boxes.common.own_ports.contains(&51824));
     }
 
     #[test]
