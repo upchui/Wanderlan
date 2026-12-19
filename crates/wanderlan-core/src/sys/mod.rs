@@ -45,6 +45,7 @@ mod netlink_tc;
 mod netlink_wg;
 pub mod nft;
 pub mod nft_ip;
+pub mod nft_watch;
 pub mod observe;
 pub mod pace;
 pub mod pacer;
