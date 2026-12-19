@@ -7,16 +7,6 @@
 # box_of <site> <vid> <filter>: of its interface in that VLAN, as the
 # status says.
 box_of() { jqs "$1" ".box_interfaces[] | select(.vid == $2) | $3"; }
-# takes_boxes <site>: its daemon writes /proc/sys, as on a box (read-only
-# in the containers), and has a machine id of its own (one image and one
-# host for all sites).
-takes_boxes() {
-  xp "$1" "mount -o remount,rw /proc/sys"
-  x "$1" "tr -d - </proc/sys/kernel/random/uuid >/etc/machine-id; wl-daemon restart"
-  wait_for 60 "$1 runs with a machine id of its own" \
-    x "$1" "wanderlan status --json | jq -e '.state == \"running\"'"
-  keyed "$1"
-}
 
 # One address "in the internet", 203.0.113.1, at two places: the router has
 # it (the way of the uplinks), and a device behind the gateway of a VLAN.

@@ -7,14 +7,7 @@
 
 begin "Box interfaces: site2 gets addresses in VLANs from a DHCP server at site1"
 
-# /proc/sys is read-only in the containers, a box writes it. (site2 may:
-# see compose.yml.)
-xp site2 "mount -o remount,rw /proc/sys"
-# One image and one host for all sites: the machine id tells them apart.
-x site2 "tr -d - </proc/sys/kernel/random/uuid >/etc/machine-id; wl-daemon restart"
-wait_for 60 "site2 runs with a machine id of its own" \
-  x site2 "wanderlan status --json | jq -e '.state == \"running\"'"
-keyed site2
+takes_boxes site2
 main_before=$(x site2 "ip route show table main; ip rule show | grep -v 'proto 89'")
 
 for vid in 35 36 37; do

@@ -16,9 +16,7 @@ all_stay() { # all_stay <seconds>
   lost=$(peers_stay "$1")
   check "every peer stays reachable for $1 s${lost:+ (not: ${lost//$'\n'/, })}" test -z "$lost"
 }
-wait_for 60 "site2 runs" x site2 "wanderlan status --json | jq -e '.state == \"running\"'"
-xp site2 "mount -o remount,rw /proc/sys"
-keyed site2
+takes_boxes site2
 uplink=$(x site2 "ip -4 route show default table main | awk '{print \$5; exit}'")
 
 begin "Box interfaces: the subnet of the uplink is in a VLAN too"
@@ -63,7 +61,7 @@ client_vlan_del c-site1 46
 
 begin "Box interfaces: two boxes with one MAC address"
 
-xp site3 "mount -o remount,rw /proc/sys"
+takes_boxes site3
 mac=02:00:5e:00:53:47
 for s in site2 site3; do
   check "$s gets an address in VLAN 47 with the MAC $mac" \

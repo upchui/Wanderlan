@@ -436,6 +436,18 @@ bpf_left() {
     "${TESTNODE_IMAGE:-wanderlan-testnode}" $pids 2>&1 | grep -vxFf "$RUN_DIR/bpf-before"
 }
 
+# takes_boxes <site>: for box interfaces. Its daemon writes /proc/sys, as on
+# a box (read-only in the containers; which sites may: compose.yml), and it
+# has a machine id of its own: the sites are one image on one host, so they
+# would all derive the same MAC address.
+takes_boxes() {
+  xp "$1" "mount -o remount,rw /proc/sys"
+  x "$1" "tr -d - </proc/sys/kernel/random/uuid >/etc/machine-id; wl-daemon restart"
+  wait_for 60 "$1 runs with a machine id of its own" \
+    x "$1" "wanderlan status --json | jq -e '.state == \"running\"'"
+  keyed "$1"
+}
+
 dump_logs() {
   local svc
   for svc in "$@"; do
