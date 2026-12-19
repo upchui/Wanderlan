@@ -1161,6 +1161,11 @@ check "natc1: its log says the table is off" \
   x natc1 "grep -q 'WANDERLAN_COMPRESS_TABLE=0' /var/log/wanderland.log"
 wait_eq 60 "natc1: its status says the table is off" true tabn96 natc1 site2 off
 wait_eq 60 "site2: natc1 does not decode the table, nothing defined to it" "false false" tab96 site2 natc1
+# (5 s after its start natc1 takes site2 for one that started again, and
+# compresses nothing to it until its next answer, some 70 ms: before its lanes
+# come up.)
+wait_eq 60 "natc1: its lanes to site2 are up again" "up up up" \
+  relay_peer96 natc1 site2 '[.wireguard.lanes.lanes[]?.state] | join(" ")'
 wait_eq 60 "natc1 and site2 compress both ways still" "true true true 0 0 true true true 0 0" \
   eval 'echo $(comp96 natc1 site2) $(comp96 site2 natc1)'
 wait_for 60 "table off at natc1: VLAN 20: pings pass" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"

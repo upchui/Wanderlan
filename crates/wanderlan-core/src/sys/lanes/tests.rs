@@ -1051,7 +1051,7 @@ mod in_kernel {
         let maps = maps();
         let peer = Ipv4Addr::new(10, 99, 0, 3);
         let fragment = |mut f: Vec<u8>, offset: u16, more: bool| {
-            let field = offset / 8 | if more { 0x2000 } else { 0 };
+            let field = (offset / 8) | if more { 0x2000 } else { 0 };
             f[6..8].copy_from_slice(&field.to_be_bytes());
             f
         };
