@@ -794,6 +794,26 @@ mod tests {
                 let device = net.wireguard(index).await.unwrap().unwrap();
                 assert_eq!(device.routes, BTreeMap::from([(other, None)]));
 
+                // With the range of the lane relay's packets, read back as
+                // set; and without again.
+                for range in [Some(5), None] {
+                    let ranged = WgPeerSet {
+                        range,
+                        ..set.clone()
+                    };
+                    net.set_wg_peers(index, name, std::slice::from_ref(&ranged), &[])
+                        .await
+                        .unwrap();
+                    let device = net.wireguard(index).await.unwrap().unwrap();
+                    let peer = device.peer(&set.public_key).unwrap();
+                    assert!(
+                        crate::reconcile::allows(peer, &ranged),
+                        "{:?}",
+                        peer.allowed
+                    );
+                    assert_eq!(peer.allowed.len(), 1 + usize::from(range.is_some()));
+                }
+
                 // Without an endpoint the one there stays.
                 let again = WgPeerSet {
                     endpoint: None,
