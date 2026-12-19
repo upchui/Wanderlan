@@ -421,6 +421,9 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                         theme::warn(),
                     ));
                 }
+                if let Some(gateways) = format::check_gateways(c) {
+                    checked.push(Line::styled(format!("{at} {gateways}"), theme::dim()));
+                }
                 checked.push(Line::styled(
                     format!("{at} {}", format::check_counters(c)),
                     theme::dim(),

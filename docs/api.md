@@ -172,7 +172,9 @@ check](local-breakout.md#breakout-check) on has `check`
 (`BreakoutCheckStatus`), and so has each one a client reports to its
 server (`client_breakouts[].breakouts[]`; missing: the check is off, or the
 daemon is older): `mode` (`firewall`, `behind`, `destination`), `silent`
-(`block`, `allow`), `remember_secs`, `wait_ms`, `paused` (why new
+(`block`, `allow`), `remember_secs`, `wait_ms`, `gateways` (those of
+`check_gateway`, each with `gateway` as configured and `mac`; `mac` missing:
+it does not answer), `paused` (why new
 connections pass untested now; missing: the check runs), the counters since
 the start `checked`, `passed`, `refused`, `unanswered` (of those tested:
 without an answer), `unchecked` (passed without a test) and `cut`, and

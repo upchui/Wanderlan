@@ -54,7 +54,10 @@ pub(crate) async fn breakout(
         })
         .transpose()?;
     // The settings of the check given, not whether it runs.
-    let tuned = silent.is_some() || check.check_remember.is_some() || check.check_wait.is_some();
+    let tuned = silent.is_some()
+        || check.check_remember.is_some()
+        || check.check_wait.is_some()
+        || check.check_gateway.is_some();
     // Half a command does not fall back to showing them.
     let (Some(site), Some(vlans), Some(state)) = (site, vlans, state) else {
         bail!("give the site, the VLANs and on or off, e.g. `wanderlan breakout office 10,20 on`");
@@ -105,6 +108,9 @@ pub(crate) async fn breakout(
             }
             if let Some(ms) = check.check_wait {
                 b.check.wait_ms = ms;
+            }
+            if let Some(gateway) = check.check_gateway {
+                b.check.gateway = gateway;
             }
         }
         if entry.breakout == before {

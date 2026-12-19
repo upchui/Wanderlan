@@ -295,6 +295,19 @@ type = "integer, 100 to 10000 (milliseconds)"
 default = "1000"
 meaning = "How long a test of the breakout check waits for an answer."
 
+[[table.key]]
+key = "check_gateway"
+type = "address or MAC address, or array of them"
+default = "the gateway each device uses"
+meaning = """
+The gateways of the VLAN at the server site whose firewall the breakout check \
+asks, at most 8, e.g. `"10.20.0.1"`; of a pair of firewalls the shared \
+address, then those of both: `["10.20.0.1", "10.20.0.2", "10.20.0.3"]`. The \
+tests go to the first one, and only they answer. The box asks for the MAC \
+address of an address through the tunnel to the server; one named by its MAC \
+address needs no question. Older sites do not read a network with it: update \
+all sites first."""
+
 [[table]]
 file = "network.toml"
 path = "site.forward"

@@ -239,6 +239,24 @@ pub fn check_setting(mode: &str, silent: &str, remember_secs: u32, wait_ms: u32)
     format!("{mode}: no answer in {wait_ms} ms {silent}, verdicts hold {remember_secs} s")
 }
 
+/// The gateways a breakout check asks, where they are set: `gateway
+/// 10.20.0.1 (02:00:5e:00:01:0a), 10.20.0.2 (does not answer)`.
+pub fn check_gateways(c: &wanderlan_core::api::BreakoutCheckStatus) -> Option<String> {
+    if c.gateways.is_empty() {
+        return None;
+    }
+    let each: Vec<String> = c
+        .gateways
+        .iter()
+        .map(|g| match &g.mac {
+            Some(mac) if *mac == g.gateway => mac.clone(),
+            Some(mac) => format!("{} ({mac})", g.gateway),
+            None => format!("{} (does not answer)", g.gateway),
+        })
+        .collect();
+    Some(format!("gateway {}", each.join(", ")))
+}
+
 /// The counters of a breakout check: `40 tested (35 passed, 3 refused, 2
 /// without an answer), 1 untested, 3 cut`.
 pub fn check_counters(c: &wanderlan_core::api::BreakoutCheckStatus) -> String {
@@ -269,6 +287,7 @@ pub fn check_lines(c: &wanderlan_core::api::BreakoutCheckStatus, now: u64) -> Ve
         "breakout check {}",
         check_setting(&c.mode, &c.silent, c.remember_secs, c.wait_ms)
     )];
+    out.extend(check_gateways(c).map(|g| format!("  {g}")));
     if let Some(why) = &c.paused {
         out.push(format!("  paused: {why} (new connections pass untested)"));
     }

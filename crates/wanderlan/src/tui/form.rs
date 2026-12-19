@@ -13,7 +13,8 @@ use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
-    BreakoutCheck, Changes, CheckMode, CheckSilent, Diagnostic, FieldPath, Forward, ForwardProto,
+    BreakoutCheck, Changes, CheckGateway, CheckMode, CheckSilent, Diagnostic, FieldPath, Forward,
+    ForwardProto,
     Local, LocalVid, LossBudget, Network, PortRange, RelayQueue, Severity, Shape, Site, TunnelPin,
     VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
 };
@@ -627,6 +628,12 @@ impl Form {
                 CHECK_WAIT_HINT,
                 check.wait_ms.to_string(),
             ),
+            Field::text(
+                "check_gateway",
+                "Gateway asked",
+                CHECK_GATEWAY_HINT,
+                check.gateway.to_string(),
+            ),
         ];
         Self::new(FormKind::Breakout(existing), title, fields, draft)
     }
@@ -1183,6 +1190,7 @@ impl Form {
                 ("check_silent", CHECK_SILENT_HINT),
                 ("check_remember", CHECK_REMEMBER_HINT),
                 ("check_wait", CHECK_WAIT_HINT),
+                ("check_gateway", CHECK_GATEWAY_HINT),
             ] {
                 if let Some(field) = self.field_mut(key) {
                     field.enabled = check;
@@ -1892,6 +1900,14 @@ impl Form {
         if let Some(v) = wait.ok()? {
             check.wait_ms = v;
         }
+        match CheckGateway::parse(&self.value("check_gateway")) {
+            Ok(gateway) => check.gateway = gateway,
+            Err(_) if !on => {}
+            Err(why) => {
+                self.set_error("check_gateway", why);
+                return None;
+            }
+        }
         Some(check)
     }
 
@@ -2582,6 +2598,12 @@ const CHECK_REMEMBER_HINT: &str = "seconds a verdict holds for new connections o
 /// How long a test of the breakout check waits.
 const CHECK_WAIT_HINT: &str = "milliseconds a test waits for an answer (100 to 10000; \
     default 1000)";
+
+/// Whose firewall the breakout check asks.
+const CHECK_GATEWAY_HINT: &str = "empty: the gateway each device uses; else the gateway of \
+    the VLAN at the server site, by its address or MAC address (with commas: of a pair of \
+    firewalls the shared address, then those of both): the tests go to the first, and only \
+    they answer";
 
 /// What NAT-PMP of a breakout does.
 const NATPMP_HINT: &str = "on: devices may also ask by NAT-PMP (Apple devices, many torrent \

@@ -250,7 +250,8 @@ The keys sit in the entry of the VLAN in `breakout`, e.g.
 `breakout = { 20 = { check = "firewall" } }`; in the terminal UI the form of
 the breakout (Breakout `4`, "Breakout check" and below it); on the command
 line `wanderlan breakout <site> <vlan> on --check firewall` (`--check-silent`,
-`--check-remember`, `--check-wait`; what is not given stays):
+`--check-remember`, `--check-wait`, `--check-gateway`; what is not given
+stays):
 
 | Key | Default | Meaning |
 |-----|---------|---------|
@@ -258,6 +259,7 @@ line `wanderlan breakout <site> <vlan> on --check firewall` (`--check-silent`,
 | `check_silent` | `"block"` | What a test without an answer within `check_wait` means: `"block"` refused (a Block rule of pfSense drops silently), `"allow"` passed (only an answer that refuses cuts). Either way only while the server answers: see below. |
 | `check_remember` | `60` | Seconds a verdict holds for new connections of the same device, protocol, destination and port (1 to 86400). |
 | `check_wait` | `1000` | Milliseconds a test waits for an answer (100 to 10000). |
+| `check_gateway` | the gateway each device uses | The gateway of the VLAN at the server site whose firewall decides, e.g. `"10.20.0.1"`, or several (at most 8). See below. |
 
 Which way:
 
@@ -276,6 +278,16 @@ Which way:
   request, an empty UDP datagram), closed again with a reset; the
   destination sees it. An empty UDP datagram often gets no answer: then
   `check_silent` decides.
+
+**Which firewall decides.** A test goes to the gateway the device itself
+uses. With `check_gateway` the network says which one: the tests of every
+device go to the first gateway named there, and only those named answer. An
+address is enough (the client asks for its MAC address through the tunnel,
+every 30 seconds); a MAC address needs no question. Two firewalls that share an
+address (CARP, VRRP) answer with the addresses of their own: name the shared one
+first, then both, e.g. `["10.20.0.1", "10.20.0.2", "10.20.0.3"]`. One address
+serves IPv4 and IPv6. The status shows the MAC address of each; while none
+answers, the check pauses.
 
 How an answer is judged (an answer to the test itself: it comes back through
 the tunnel the test went into, and to a TCP test with its sequence number;

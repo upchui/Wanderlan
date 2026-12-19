@@ -909,6 +909,9 @@ pub(crate) fn parse_report(
         check
             .recent
             .truncate(wanderlan_core::api::BreakoutCheckStatus::RECENT);
+        check
+            .gateways
+            .truncate(wanderlan_core::config::CheckGateway::MAX);
     }
     Ok(breakouts)
 }

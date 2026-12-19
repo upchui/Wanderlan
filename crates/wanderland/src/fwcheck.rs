@@ -5,6 +5,9 @@
 //! programs caught, and puts the verdicts into the table: a refused
 //! connection is cut.
 //!
+//! The test goes to the gateway the device uses, or to that of
+//! `check_gateway` ([`gateway`]), which is then the only one that answers.
+//!
 //! Nothing waits on a test: the connection runs meanwhile, as the breakout
 //! always let it. A connection gets no test (it passes, counted as
 //! unchecked) where the check cannot make one: the tunnel to the server is
@@ -19,7 +22,8 @@
 //! ([`crate::probe::Asker`]): where it does not, the test says nothing and
 //! the connection passes (unchecked).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,7 +32,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use wanderlan_core::api::{BreakoutCheckStatus, CheckedFlow};
-use wanderlan_core::config::{BreakoutCheck, CheckMode, CheckSilent};
+use wanderlan_core::config::{BreakoutCheck, CheckGateway, CheckMode, CheckSilent};
 use wanderlan_core::fwcheck::{
     self, Flow, GwKey, NFLOG_GROUP, NFLOG_SNAPLEN, PROBE_MAP_SIZE, PROBE_MARK, ProbeAnswer,
     ProbeKey, Put, VERDICTS_MAX, Verdict, VerdictKey,
@@ -43,6 +47,7 @@ use crate::logging::log_change;
 use crate::probe::{Asker, ProbeTable};
 use crate::rawframe;
 
+mod gateway;
 mod share;
 
 /// How often the answers of waiting tests are read.
@@ -86,6 +91,9 @@ pub struct Target {
     /// The tunnel of its segment to the server that carries the VLAN;
     /// `None`: there is none (enabled).
     pub way: Option<Way>,
+    /// The MAC address this box asks for the gateways from
+    /// (`check_gateway`).
+    pub source: [u8; 6],
     /// The setting.
     pub check: BreakoutCheck,
 }
@@ -240,6 +248,14 @@ impl Stage {
 
 /// The answer of a server: its round trip, `None`: none came.
 type Heard = (SiteId, Option<Duration>);
+
+/// Who answered for the gateways of a breakout (its router, the setting
+/// they are from): by address; `None`: they could not be asked.
+type Found = (
+    String,
+    CheckGateway,
+    Option<BTreeMap<IpAddr, BTreeSet<[u8; 6]>>>,
+);
 
 /// The NFLOG thread.
 struct Reader {
@@ -416,6 +432,10 @@ struct Check {
     routers: HashMap<u32, String>,
     /// The tests of the current second, by router.
     rate: HashMap<String, share::Rate>,
+    /// The gateways of `check_gateway`, by router (those with one).
+    gateways: HashMap<String, gateway::Gateways>,
+    found: mpsc::UnboundedSender<Found>,
+    founds: Option<mpsc::UnboundedReceiver<Found>>,
 }
 
 impl Check {
@@ -426,7 +446,11 @@ impl Check {
         heard: mpsc::UnboundedSender<Heard>,
         wanted: watch::Receiver<Targets>,
     ) -> Self {
+        let (found, founds) = mpsc::unbounded_channel();
         Self {
+            gateways: HashMap::new(),
+            found,
+            founds: Some(founds),
             sys,
             probes,
             asker,
@@ -460,12 +484,15 @@ impl Check {
         // When the waiting tests are read next (`None`: none waits): that
         // moment stays, however many connections are reported before it.
         let mut next: Option<Instant> = None;
+        let mut founds = self.founds.take();
         loop {
             next = match next {
                 _ if self.pending.is_empty() => None,
                 None => Some(Instant::now() + POLL),
                 at => at,
             };
+            let now = Instant::now();
+            let ask = self.gateways.values().filter_map(|g| g.next(now)).min();
             tokio::select! {
                 changed = targets.changed() => {
                     if changed.is_err() {
@@ -486,6 +513,8 @@ impl Check {
                     }
                 }
                 Some((server, rtt)) = heard.recv() => self.heard(server, rtt).await,
+                Some(found) = recv_found(&mut founds) => self.gateways_heard(found),
+                () = sleep_until(ask) => self.ask_gateways(),
                 () = sleep_until(next) => {
                     next = None;
                     self.poll().await;
@@ -570,6 +599,7 @@ impl Check {
             }
         }
         self.targets = list.into_iter().filter(|t| t.check.on()).collect();
+        self.follow_gateways();
         self.routers.clear();
         for t in &self.targets {
             if let Ok(index) = index_of(&t.router) {
@@ -663,8 +693,79 @@ impl Check {
                     .is_none()
                     .then(|| "no tunnel to the server carries the VLAN".to_string())
             });
+            let reason = reason.or_else(|| self.gateways.get(&t.router)?.missing());
             with_status(&t.router, |s| s.paused = reason);
         }
+    }
+
+    /// The gateways of `check_gateway` as the targets have them: those of a
+    /// breakout whose setting stayed keep what is known of them.
+    fn follow_gateways(&mut self) {
+        let targets = &self.targets;
+        self.gateways.retain(|router, g| {
+            (targets.iter()).any(|t| t.router == *router && t.check.gateway == g.setting())
+        });
+        for t in targets {
+            if t.check.gateway.is_set() {
+                self.gateways
+                    .entry(t.router.clone())
+                    .or_insert_with(|| gateway::Gateways::new(t.check.gateway));
+            }
+            let known = self.gateways.get(&t.router).map(gateway::Gateways::status);
+            with_status(&t.router, |s| s.gateways = known.unwrap_or_default());
+        }
+    }
+
+    /// Asks for the gateways whose turn it is, where the server is there.
+    fn ask_gateways(&mut self) {
+        let now = Instant::now();
+        for t in &self.targets {
+            let there = (t.way.as_ref()).is_some_and(|w| self.reachable(w.server));
+            let Some(g) = self.gateways.get_mut(&t.router) else {
+                continue;
+            };
+            if g.next(now).is_none_or(|at| at > now) {
+                continue;
+            }
+            let addresses = g.ask();
+            let Some(way) = t.way.clone().filter(|_| there) else {
+                g.heard(None, now);
+                continue;
+            };
+            let (router, setting, found) = (t.router.clone(), g.setting(), self.found.clone());
+            let (vid, source) = (t.vid, t.source);
+            tokio::task::spawn_blocking(move || {
+                let heard = gateway::ask_for(&way.tunnel, vid, source, &addresses)
+                    .inspect_err(|e| debug!("breakout check: the gateways of {router}: {e}"))
+                    .ok();
+                let _ = found.send((router, setting, heard));
+            });
+        }
+    }
+
+    /// Who answered for the gateways of a breakout.
+    fn gateways_heard(&mut self, (router, setting, heard): Found) {
+        let Some(g) = self.gateways.get_mut(&router) else {
+            return;
+        };
+        if g.setting() != setting {
+            return;
+        }
+        let before = g.missing();
+        if !g.heard(heard.as_ref(), Instant::now()) {
+            return;
+        }
+        let (missing, known) = (g.missing(), g.status());
+        if let Some(why) = missing.as_ref().filter(|_| before.is_none()) {
+            warn!("breakout check: {router}: {why}");
+        }
+        with_status(&router, |s| {
+            s.gateways = known;
+            // (Another reason stays.)
+            if s.paused.is_none() || s.paused == before {
+                s.paused = missing;
+            }
+        });
     }
 
     /// A new connection the table reported, or one packet to a destination
@@ -742,13 +843,25 @@ impl Check {
             unchecked();
             return;
         }
+        // The gateway of `check_gateway`, else the one the device uses.
+        let set = self.gateways.get(&router);
         let gw_key = GwKey {
             id: target.id,
             family: flow.key.family,
             device: device_mac,
         };
-        let gateway = match self.sys.check_gateway(&gw_key) {
+        let learned = match set {
+            Some(set) => Ok(set.target(flow.key.family)),
+            None => self.sys.check_gateway(&gw_key),
+        };
+        let gateway = match learned {
             Ok(Some(mac)) => mac,
+            Ok(None) if set.is_some() => {
+                let why = set.and_then(gateway::Gateways::missing);
+                with_status(&router, |s| s.paused = why);
+                unchecked();
+                return;
+            }
             Ok(None) => {
                 debug!(
                     "breakout check: no gateway learned yet for {} in VLAN {}",
@@ -866,8 +979,10 @@ impl Check {
             let Some(p) = self.pending.get_mut(&vk) else {
                 continue;
             };
+            // With `check_gateway` only they answer.
+            let judge = |mac| self.gateways.get(&p.router).is_none_or(|g| g.is_one(mac));
             match self.sys.check_probe_answer(&p.key) {
-                Ok(Some(answer)) if p.answered_by(&answer) => {
+                Ok(Some(answer)) if p.answered_by(&answer) && judge(answer.mac) => {
                     done.push((vk, fwcheck::verdict(p.mode, &p.key, &answer)));
                     continue;
                 }
@@ -907,6 +1022,11 @@ impl Check {
                 continue;
             };
             let _ = self.sys.check_probe_remove(&p.key);
+            if verdict == Verdict::Unanswered
+                && let Some(g) = self.gateways.get_mut(&p.router)
+            {
+                g.doubt(now);
+            }
             if p.mode == CheckMode::Destination && p.key.proto == fwcheck::PROTO_TCP {
                 let reset = fwcheck::reset_frame(&p.flow, p.device_mac, p.gateway, p.vid, p.isn);
                 let _ = rawframe::send_marked(&p.way.tunnel, &reset, PROBE_MARK);
@@ -1205,6 +1325,13 @@ async fn recv(rx: &mut Option<mpsc::Receiver<Logged>>) -> Option<Logged> {
     }
 }
 
+async fn recv_found(rx: &mut Option<mpsc::UnboundedReceiver<Found>>) -> Option<Found> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn sleep_until(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -1413,6 +1540,7 @@ mod tests {
             vid: 20,
             router: router.into(),
             way: None,
+            source: [2, 0, 0, 0, 0, 9],
             check: BreakoutCheck {
                 mode,
                 ..BreakoutCheck::default()

@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
-use wanderlan_core::api::{BreakoutCheckStatus, BreakoutFamily, CheckedFlow, ReportedBreakout};
+use wanderlan_core::api::{
+    BreakoutCheckStatus, BreakoutFamily, CheckedFlow, CheckedGateway, ReportedBreakout,
+};
 use wanderlan_core::text::shown_as_is;
 
 /// A text with what a terminal acts on (an escape sequence, its start as
@@ -34,6 +36,10 @@ fn status() -> Value {
     let check = || BreakoutCheckStatus {
         mode: text.clone(),
         silent: text.clone(),
+        gateways: vec![CheckedGateway {
+            gateway: text.clone(),
+            mac: Some(text.clone()),
+        }],
         paused: Some(text.clone()),
         cut: 1,
         recent: vec![CheckedFlow {

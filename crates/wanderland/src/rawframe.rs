@@ -387,6 +387,23 @@ fn natpmp_program() -> Vec<libc::sock_filter> {
     ])
 }
 
+/// Neighbour advertisements (IPv6 without extension headers) tagged with
+/// VLAN `vid`, their first 128 bytes.
+fn advert_program(vid: u16) -> Vec<libc::sock_filter> {
+    use wanderlan_core::fwcheck::{PROTO_ICMPV6, ask::ADVERT};
+    let mut program = vlan_check(Some(vid));
+    program.extend([
+        op(bpf::LD_H_ABS, 12),
+        op(bpf::JEQ_K, 0x86dd),
+        op(bpf::LD_B_ABS, 20),
+        op(bpf::JEQ_K, u32::from(PROTO_ICMPV6)),
+        op(bpf::LD_B_ABS, 54),
+        op(bpf::JEQ_K, u32::from(ADVERT)),
+        op(bpf::RET_K, 128),
+    ]);
+    with_reject(program)
+}
+
 /// The UDP port of the test frames of a speed test (discard).
 pub const TEST_PORT: u16 = wanderlan_core::sys::speed::TEST_PORT;
 
@@ -462,6 +479,12 @@ impl Tap {
     /// check cannot watch them.
     pub fn open_dhcp(ifname: &str, vid: Option<u16>) -> io::Result<Self> {
         Self::open_with(ifname, dhcp_program(vid))
+    }
+
+    /// Opens the tap on `ifname` for the neighbour advertisements that
+    /// arrive in VLAN `vid`.
+    pub fn open_adverts(ifname: &str, vid: u16) -> io::Result<Self> {
+        Self::open_with(ifname, advert_program(vid))
     }
 
     /// Opens the tap on `ifname` for the NAT-PMP requests that come in
@@ -683,6 +706,7 @@ mod tests {
             dhcp_program(Some(30)),
             test_program(*b"wlst"),
             natpmp_program(),
+            advert_program(30),
         ];
         for program in programs {
             let last = program.len() - 1;

@@ -1219,7 +1219,8 @@ impl Breakout {
 }
 
 /// The breakout check of one VLAN (`check`, `check_silent`,
-/// `check_remember`, `check_wait` in its entry of `breakout`): every new
+/// `check_remember`, `check_wait`, `check_gateway` in its entry of
+/// `breakout`): every new
 /// connection that leaves through the breakout passes at once; the client
 /// sends a test packet of the same device to the same destination into its
 /// tunnel, through the gateway of the VLAN at the server site, and cuts the
@@ -1235,6 +1236,9 @@ pub struct BreakoutCheck {
     pub remember_secs: u32,
     /// How long a test waits for an answer (milliseconds).
     pub wait_ms: u32,
+    /// The gateways of the VLAN at the server site that decide; none: the
+    /// gateway each device uses.
+    pub gateway: super::CheckGateway,
 }
 
 impl BreakoutCheck {
@@ -1265,6 +1269,7 @@ impl Default for BreakoutCheck {
             silent: CheckSilent::Block,
             remember_secs: Self::REMEMBER_SECS,
             wait_ms: Self::WAIT_MS,
+            gateway: super::CheckGateway::default(),
         }
     }
 }

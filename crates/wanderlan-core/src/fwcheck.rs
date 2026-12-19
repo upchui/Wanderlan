@@ -45,6 +45,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+pub mod ask;
+
 /// The mark of the test packets (`SO_MARK` of the socket that sends them):
 /// the divert of the lane relay on the tunnel (block B1, see
 /// [`crate::sys::relay_hook`]) leaves frames with it alone, so a test SYN

@@ -1687,8 +1687,8 @@ fn breakout_form() {
 /// that edits its breakout keeps it.
 #[test]
 fn a_breakout_check_is_shown_and_kept() {
-    use wanderlan_core::api::{BreakoutCheckStatus, CheckedFlow};
-    use wanderlan_core::config::{BreakoutCheck, CheckMode, CheckSilent};
+    use wanderlan_core::api::{BreakoutCheckStatus, CheckedFlow, CheckedGateway};
+    use wanderlan_core::config::{BreakoutCheck, CheckGateway, CheckMode, CheckSilent};
     let mut app = with_breakouts();
     let hq = id("hq");
     let check = BreakoutCheck {
@@ -1696,6 +1696,7 @@ fn a_breakout_check_is_shown_and_kept() {
         silent: CheckSilent::Allow,
         remember_secs: 300,
         wait_ms: 2000,
+        gateway: CheckGateway::parse("10.20.0.1, 10.20.0.2").unwrap(),
     };
     let mut texts = fixtures::config_texts();
     let mut network = app.draft.as_ref().unwrap().network.clone();
@@ -1713,6 +1714,16 @@ fn a_breakout_check_is_shown_and_kept() {
             silent: "allow".into(),
             remember_secs: 300,
             wait_ms: 2000,
+            gateways: vec![
+                CheckedGateway {
+                    gateway: "10.20.0.1".into(),
+                    mac: Some("02:00:5e:00:01:0a".into()),
+                },
+                CheckedGateway {
+                    gateway: "10.20.0.2".into(),
+                    mac: None,
+                },
+            ],
             paused: None,
             checked: 40,
             passed: 35,

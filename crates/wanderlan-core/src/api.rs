@@ -3299,6 +3299,10 @@ pub struct BreakoutCheckStatus {
     pub remember_secs: u32,
     /// How long a test waits for an answer (milliseconds).
     pub wait_ms: u32,
+    /// The gateways of the server site that decide (`check_gateway`), in
+    /// their order; empty: the gateway each device uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<CheckedGateway>,
     /// Why new connections pass without a test right now (the tunnel to
     /// the server is down, the box lacks a kernel module, ...); `None`:
     /// the check runs.
@@ -3326,6 +3330,16 @@ pub struct BreakoutCheckStatus {
 impl BreakoutCheckStatus {
     /// The most connections in `recent`.
     pub const RECENT: usize = 8;
+}
+
+/// A gateway the breakout check asks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckedGateway {
+    /// As configured: its address, or its MAC address.
+    pub gateway: String,
+    /// Its MAC address; `None`: it does not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 /// A connection the breakout check cut.

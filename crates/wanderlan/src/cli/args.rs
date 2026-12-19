@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use wanderlan_core::api::{self, SiteRules};
-use wanderlan_core::config::BreakoutCheck;
+use wanderlan_core::config::{BreakoutCheck, CheckGateway};
 
 /// Environment variable that chooses the network ([`Args::net`]).
 const NET_ENV: &str = "WANDERLAN_NET";
@@ -366,7 +366,7 @@ pub enum Command {
             long,
             conflicts_with_all = [
                 "site", "uplink", "except", "upnp", "natpmp", "check", "check_silent",
-                "check_remember", "check_wait", "confirm", "dry_run", "timeout"
+                "check_remember", "check_wait", "check_gateway", "confirm", "dry_run", "timeout"
             ]
         )]
         json: bool,
@@ -717,6 +717,13 @@ pub struct CheckArgs {
         value_parser = clap::value_parser!(u32).range(wide(BreakoutCheck::WAIT_RANGE))
     )]
     pub check_wait: Option<u32>,
+    /// The gateways of the VLAN at the server site whose firewall decides,
+    /// with commas: addresses in the VLAN or MAC addresses, e.g. 10.20.0.1
+    /// or, for a pair of firewalls, the shared address and those of both.
+    /// The tests go to the first one, and only they answer. "none": the
+    /// gateway each device uses (the default).
+    #[arg(long, value_name = "GATEWAYS", value_parser = CheckGateway::parse)]
+    pub check_gateway: Option<CheckGateway>,
 }
 
 impl CheckArgs {
@@ -1254,13 +1261,15 @@ mod tests {
         assert!(matches!(
             parse(&[
                 "breakout", "office", "20", "on", "--check", "behind", "--check-silent", "allow",
-                "--check-remember", "300", "--check-wait", "2000"
+                "--check-remember", "300", "--check-wait", "2000", "--check-gateway",
+                "10.20.0.1,fe80::1"
             ]),
             Some(Command::Breakout { check, .. }) if check == CheckArgs {
                 check: Some("behind".into()),
                 check_silent: Some("allow".into()),
                 check_remember: Some(300),
                 check_wait: Some(2000),
+                check_gateway: CheckGateway::parse("10.20.0.1, fe80::1").ok(),
             }
         ));
         assert!(matches!(

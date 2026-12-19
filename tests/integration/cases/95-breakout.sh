@@ -480,6 +480,26 @@ check "it stays blocked while it keeps sending ($before, then $after)" test "$af
 x c-site2 "nft flush chain ip pf pre"
 later() { [ "$(seen late)" -gt "$after" ]; }
 wait_for 10 "the firewall lets it out now: the block goes though it keeps sending" later
+# With check_gateway the tests go to the gateway set, also for a device that
+# has another one for a destination (c-site1), and that one's answer counts.
+x c-site2 "nft add rule ip pf pre tcp dport 8089 reject with tcp reset"
+x router "(timeout 60 nc -lk 8089 >/tmp/got8089.txt) >/dev/null 2>&1 & sleep 1"
+check "the gateway of the check: 10.44.0.1" \
+  x site3 "wanderlan breakout site3 44 on --check-gateway 10.44.0.1 --confirm"
+wait_eq 30 "site3 asked for its MAC address through the tunnel" "10.44.0.1 $wan" \
+  jqs site3 '.breakout[0].check.gateways[0] | "\(.gateway) \(.mac)"'
+x c-site3 "ip route replace 203.0.113.1/32 via 10.44.0.11 dev trunk0.44"
+talk 8089 1
+check "the gateway set refuses TCP 8089: the connection is cut" eval '! got 8089 two'
+wait_eq 10 "by its answer" "203.0.113.1:8089 tcp reset" \
+  jqs site3 '.breakout[0].check.recent[0] | "\(.destination) \(.answer)"'
+x c-site3 "ip route del 203.0.113.1/32"
+check "a gateway nobody has" \
+  x site3 "wanderlan breakout site3 44 on --check-gateway 10.44.0.77 --confirm"
+wait_for 30 "site3 says that it does not answer" \
+  x site3 "wanderlan breakout --json | jq -e '.breakout[0].check | .gateways[0].mac == null and (.paused | contains(\"10.44.0.77 does not answer\"))'"
+check "the gateway each device uses again" \
+  x site3 "wanderlan breakout site3 44 on --check-gateway none --confirm"
 # The rules of someone else written anew take the table away.
 x site3 "nft delete table inet wanderlan-fwcheck"
 wait_for 45 "the table of the check comes back" x site3 "nft list table inet wanderlan-fwcheck"

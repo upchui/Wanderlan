@@ -2197,7 +2197,7 @@ breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = "ens20", exce
 
 #[test]
 fn the_breakout_check_is_read_written_and_checked() {
-    use crate::config::{BreakoutCheck, CheckMode, CheckSilent};
+    use crate::config::{BreakoutCheck, CheckGateway, CheckMode, CheckSilent};
     let text = r#"
 [network]
 vlans = "native,10-20"
@@ -2208,7 +2208,7 @@ address = "10.13.0.103"
 [site.site2]
 address = "10.13.0.104"
 server = "alex"
-breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent = "allow", check_remember = 300, check_wait = 2000 } }
+breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent = "allow", check_remember = 300, check_wait = 2000, check_gateway = ["10.20.0.1", "fe80::1"] }, 11 = { check_gateway = "02-00-5E-00-01-0A" } }
 "#;
     let network = parse_network(text).unwrap().network.unwrap();
     let site2 = network.by_name("site2").unwrap();
@@ -2227,13 +2227,18 @@ breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent =
             silent: CheckSilent::Allow,
             remember_secs: 300,
             wait_ms: 2000,
+            gateway: CheckGateway::parse("10.20.0.1, fe80::1").unwrap(),
         }
+    );
+    assert_eq!(
+        site2.breakout[&11].check.gateway.to_string(),
+        "02:00:5e:00:01:0a"
     );
     // Written back only where it differs from the default, and read back
     // the same.
     let rendered = render_network(&network);
     assert!(
-        rendered.contains("10 = { check = \"firewall\" }, 20 = { check = \"destination\", check_silent = \"allow\", check_remember = 300, check_wait = 2000 }"),
+        rendered.contains("10 = { check = \"firewall\" }, 11 = { check_gateway = \"02:00:5e:00:01:0a\" }, 20 = { check = \"destination\", check_silent = \"allow\", check_remember = 300, check_wait = 2000, check_gateway = [\"10.20.0.1\", \"fe80::1\"] }"),
         "{rendered}"
     );
     assert_eq!(
@@ -2261,6 +2266,11 @@ breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent =
             "check_wait = 2000",
             "check_wait = 20000",
             "breakout 20: check_wait 20000 is not between 100 and 10000 milliseconds",
+        ),
+        (
+            "[\"10.20.0.1\", \"fe80::1\"]",
+            "[\"10.20.0.1\", \"pfsense\"]",
+            "breakout 20: check_gateway: \"pfsense\" is neither an address nor a MAC address",
         ),
     ] {
         let err = single_error(&text.replace(from, to), local);

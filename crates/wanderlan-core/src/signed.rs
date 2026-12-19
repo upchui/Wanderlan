@@ -300,6 +300,11 @@ fn breakouts(breakout: &Breakouts) -> String {
                     b.check.remember_secs,
                     b.check.wait_ms
                 ));
+                // (Only where set: a breakout without it is signed as
+                // before.)
+                if b.check.gateway.is_set() {
+                    part.push_str(&format!(",{}", quoted(&b.check.gateway.to_string())));
+                }
             }
             part
         })

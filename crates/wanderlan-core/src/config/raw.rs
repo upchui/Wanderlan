@@ -29,6 +29,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_spanned::Spanned;
 
+use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::limits::{Limits, forwards};
 use super::model::{
@@ -121,8 +122,8 @@ struct RawMap {
 
 /// One VLAN of `breakout = { <VLAN> = { uplink = "ens20", except = [..],
 /// upnp = true, natpmp = false, check = "firewall", check_silent = "allow",
-/// check_remember = 300, check_wait = 2000 } }` (`natpmp`: on unless
-/// `false`; the check: off unless `check` is set, see
+/// check_remember = 300, check_wait = 2000, check_gateway = "10.20.0.1" } }`
+/// (`natpmp`: on unless `false`; the check: off unless `check` is set, see
 /// [`super::BreakoutCheck`]).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,6 +137,15 @@ struct RawBreakout {
     check_silent: Option<Spanned<String>>,
     check_remember: Option<Spanned<i64>>,
     check_wait: Option<Spanned<i64>>,
+    check_gateway: Option<Spanned<RawWords>>,
+}
+
+/// One word, or a list of them.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawWords {
+    One(String),
+    Many(Vec<String>),
 }
 
 /// One port forward of `forward = [{ vlan = 20, proto = "tcp", port = 443,
@@ -1491,6 +1501,7 @@ fn lower_breakout(
             entry.check_silent,
             entry.check_remember,
             entry.check_wait,
+            entry.check_gateway,
         );
         breakouts.insert(
             vid,
@@ -1518,6 +1529,7 @@ fn lower_check(
     silent: Option<Spanned<String>>,
     remember: Option<Spanned<i64>>,
     wait: Option<Spanned<i64>>,
+    gateway: Option<Spanned<RawWords>>,
 ) -> BreakoutCheck {
     let mut check = BreakoutCheck::default();
     let field = |name: &str| FieldPath::site_field(i, &format!("breakout.{vid}.{name}"));
@@ -1582,6 +1594,19 @@ fn lower_check(
         "milliseconds",
     ) {
         check.wait_ms = v;
+    }
+    if let Some(words) = lw.take(&field("check_gateway"), gateway) {
+        let read = match &words {
+            RawWords::One(text) => CheckGateway::parse(text),
+            RawWords::Many(list) => CheckGateway::from_words(list.iter().map(String::as_str)),
+        };
+        match read {
+            Ok(gateway) => check.gateway = gateway,
+            Err(why) => lw.error(
+                field("check_gateway"),
+                format!("{label}: breakout {vid}: check_gateway: {why}"),
+            ),
+        }
     }
     check
 }

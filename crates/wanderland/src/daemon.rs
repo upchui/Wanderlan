@@ -5117,6 +5117,9 @@ impl Controller {
     /// run on the box (the table of the check is that of the network whose
     /// do).
     fn update_fwcheck(&mut self, desired: &desired::Desired, running: &BTreeSet<u16>) {
+        // (An address of its own, not that of the switch check.)
+        let site = self.own_id().map(|id| id.to_string()).unwrap_or_default();
+        let source = crate::shared_switch::marker_source(&format!("{site} breakout check"));
         let list: Vec<crate::fwcheck::Target> = desired
             .breakout
             .iter()
@@ -5135,6 +5138,7 @@ impl Controller {
                         tunnel: t.name.clone(),
                         server: t.peer,
                     }),
+                source,
                 check: b.check,
             })
             .collect();
