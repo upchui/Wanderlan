@@ -2,6 +2,21 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.31] - 2026-12-19
+
+- A line that gets slower in a transfer gets its short ping back within
+  seconds. The relay's cap (`relay-queue`, `auto` by default) kept the
+  window of the faster line: on an emulated line that went from 50 to 300
+  Mbit/s and back to 50, the ping beside one connection stayed at about
+  138 ms and beside four at 175, as without a cap, for more than three
+  minutes, where 95 to 103 and 82 to 97 were before. Now it is back after
+  4 to 7 s, at 80 to 92 ms. The check of whose queue it is (a dip) now
+  leaves no more on the way than the line holds without a queue at its
+  rate of now, and lasts until what was written before has left; where it
+  finds the queue the relay's own, the window goes down at once. What the
+  line did before it got slower no longer counts, and no push comes before
+  that check.
+
 ## [1.3.30] - 2026-12-18
 
 - Full frames through an encrypted tunnel whose path loses fragments
