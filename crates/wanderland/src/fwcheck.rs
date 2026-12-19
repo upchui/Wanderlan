@@ -135,9 +135,12 @@ fn with_status(router: &str, f: impl FnOnce(&mut BreakoutCheckStatus)) {
     }
 }
 
-/// Starts the service. `probes` and `asker`: whether the server answers.
+/// Starts the service. `taken`: the breakouts it has taken up (their table
+/// is written, or cannot be); `probes` and `asker`: whether the server
+/// answers.
 pub fn spawn(
     targets: watch::Receiver<Targets>,
+    taken: watch::Sender<Targets>,
     sys: LinuxSystem,
     probes: ProbeTable,
     asker: Asker,
@@ -145,7 +148,7 @@ pub fn spawn(
     tokio::spawn(async move {
         let (heard_tx, heard) = mpsc::unbounded_channel();
         let mut check = Check::new(sys, probes, asker, heard_tx, targets.clone());
-        check.run(targets, heard).await;
+        check.run(targets, &taken, heard).await;
         check.stop().await;
     })
 }
@@ -446,10 +449,12 @@ impl Check {
     async fn run(
         &mut self,
         mut targets: watch::Receiver<Targets>,
+        taken: &watch::Sender<Targets>,
         mut heard: mpsc::UnboundedReceiver<Heard>,
     ) {
         let first = targets.borrow_and_update().clone();
-        self.update(first).await;
+        self.update(first.clone()).await;
+        taken.send_replace(first);
         let mut look = tokio::time::interval_at(tokio::time::Instant::now() + LOOK, LOOK);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // When the waiting tests are read next (`None`: none waits): that
@@ -467,7 +472,8 @@ impl Check {
                         return;
                     }
                     let list = targets.borrow_and_update().clone();
-                    self.update(list).await;
+                    self.update(list.clone()).await;
+                    taken.send_replace(list);
                 }
                 Some(p) = recv(&mut self.logged) => {
                     self.reported(p).await;

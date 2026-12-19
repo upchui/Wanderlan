@@ -507,6 +507,16 @@ impl Host {
             .is_empty()
     }
 
+    /// True if no network of the box but `network` breaks out or forwards
+    /// ports (as configured): its breakouts will run, nobody has them now.
+    pub fn no_other_breaks_out(&self, network: &str) -> bool {
+        self.breakouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .all(|n| n == network)
+    }
+
     /// A network put the rules of the breakouts into Docker's chain (or
     /// tried to: also half of them stay): they go with the last network of
     /// the box that breaks out or forwards ports. Noted after they went

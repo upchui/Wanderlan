@@ -392,6 +392,9 @@ const WG_WATCH_EVERY: Duration = Duration::from_secs(5);
 /// The same where a tunnel has WireGuard lanes: their health
 /// (`crate::lanes`) follows every second.
 const LANE_WATCH_EVERY: Duration = Duration::from_secs(1);
+/// The most a reconcile with a new breakout waits for the breakout check to
+/// take it up (a call of nft).
+const FWCHECK_READY: Duration = Duration::from_secs(2);
 /// How long after a peer's WireGuard was set anew at its restart a
 /// handshake must have come, else it is set anew once more
 /// ([`Controller::recheck_wireguard_resets`]): once a second, as the daemon
@@ -793,6 +796,8 @@ struct Controller {
     upnp: watch::Sender<crate::upnp::Targets>,
     /// The breakouts with the breakout check.
     fwcheck: watch::Sender<crate::fwcheck::Targets>,
+    /// Those its service has taken up.
+    fwcheck_taken: watch::Receiver<crate::fwcheck::Targets>,
     /// The state of their gateways, by router end.
     upnp_status: BTreeMap<String, api::UpnpStatus>,
     /// Ports to close by hand, to the gateways.
@@ -1295,6 +1300,7 @@ impl Controller {
         let (switch_tx, switch_rx) = watch::channel(shared_switch::Targets::default());
         let (upnp_tx, upnp_rx) = watch::channel(crate::upnp::Targets::default());
         let (fwcheck_tx, fwcheck_rx) = watch::channel(crate::fwcheck::Targets::default());
+        let (taken_tx, fwcheck_taken) = watch::channel(crate::fwcheck::Targets::default());
         let (upnp_closes, upnp_closes_rx) = mpsc::channel(8);
         let (asker, asks) = probe::asker();
         let (teller, tells) = probe::teller(Some(shared.limits.inbox(&name)));
@@ -1349,6 +1355,7 @@ impl Controller {
                 "breakout check",
                 crate::fwcheck::spawn(
                     fwcheck_rx,
+                    taken_tx,
                     shared.sys.clone(),
                     probes.clone(),
                     asker.clone(),
@@ -1476,6 +1483,7 @@ impl Controller {
             switch_check: switch_tx,
             upnp: upnp_tx,
             fwcheck: fwcheck_tx,
+            fwcheck_taken,
             upnp_status: BTreeMap::new(),
             upnp_closes,
             upnp_saved,
@@ -4747,6 +4755,7 @@ impl Controller {
         // that while admits the lane (`step` in `crate::lanes` takes one
         // after this time only).
         let put_at = Instant::now();
+        self.ready_fwcheck(&desired).await;
         // (Before the links are read: a change of an interface meanwhile
         // makes the links the round leaves old.)
         let generation = self.host.link_generation();
@@ -5074,6 +5083,32 @@ impl Controller {
                 .collect()
         };
         self.pacer.feed(&self.network, tunnels);
+    }
+
+    /// Breakouts with the breakout check that are new in `desired`: its
+    /// service has them before they run, so that it hears of their first
+    /// connections. Waits until it took them up, a moment at most. (Where
+    /// another network of the box breaks out too, only the reconcile says
+    /// whose run: they follow then, [`Self::update_fwcheck`].)
+    async fn ready_fwcheck(&mut self, desired: &desired::Desired) {
+        let mut ids: BTreeSet<u16> = self.fwcheck.borrow().list.iter().map(|t| t.id).collect();
+        let before = ids.len();
+        ids.extend(
+            desired
+                .breakout
+                .iter()
+                .filter(|b| b.public && b.check.on())
+                .map(|b| b.id),
+        );
+        if ids.len() == before || !self.host.no_other_breaks_out(&self.network) {
+            return;
+        }
+        self.update_fwcheck(desired, &ids);
+        let wanted = self.fwcheck.borrow().clone();
+        let taken = self.fwcheck_taken.wait_for(|t| *t == wanted);
+        if tokio::time::timeout(FWCHECK_READY, taken).await.is_err() {
+            warn!("The breakout check is not ready yet: the breakouts run before it");
+        }
     }
 
     /// The breakouts with the breakout check whose router end is in place,
@@ -7138,6 +7173,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(checked, [60], "the breakout check");
         assert_eq!(upnp, [60], "UPnP");
+    }
+
+    /// The service of the breakout check has a new breakout before the
+    /// reconcile makes it, and has taken it up when that begins; not where
+    /// another network of the box breaks out too (whose run, the reconcile
+    /// says).
+    #[tokio::test]
+    async fn the_breakout_check_is_ready_before_a_new_breakout() {
+        let mut home = derived_on_trunk0(api::DEFAULT_NETWORK, topology::DEFAULT_TAG, "20", 51820);
+        home.breakout = vec![breakout_spec(&home.trunks[0].bridge, 20)];
+        let dir = std::env::temp_dir().join(format!("wl-check-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.join("etc"), dir.join("state"));
+        let shared = Shared::for_tests();
+        let (mut ctl, ..) = Controller::new(
+            api::DEFAULT_NETWORK.into(),
+            topology::DEFAULT_TAG,
+            paths,
+            &shared,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let ids = |t: &crate::fwcheck::Targets| t.list.iter().map(|t| t.id).collect::<Vec<_>>();
+        shared.host.note_breakout("lab", true);
+        ctl.ready_fwcheck(&home).await;
+        assert!(ids(&ctl.fwcheck.borrow()).is_empty(), "lab breaks out");
+        shared.host.note_breakout("lab", false);
+        ctl.ready_fwcheck(&home).await;
+        assert_eq!(ids(&ctl.fwcheck.borrow()), [20]);
+        assert_eq!(ids(&ctl.fwcheck_taken.borrow()), [20], "taken up");
     }
 
     /// The default network and lab break out VLAN 20 of trunks of their
