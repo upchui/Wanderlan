@@ -158,6 +158,9 @@ relay_kernel() {
 }
 # relay_ready <box> <peer>: its lane relay splits toward the peer now.
 relay_ready() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] | select(.name == $p) | .relay.ready == true' >/dev/null; }
+# legs_short <box> <peer>: its legs' packets to the peer go without the
+# MPTCP option now.
+legs_short() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] | select(.name == $p) | .relay.short == true' >/dev/null; }
 # relay_left <box>: what of the lane relay is on the box (wl-state: its
 # rules, routes, MPTCP endpoints, limits, resend time and blackhole_timeout
 # other than at boot, its record, its veths, its pins).
@@ -364,6 +367,10 @@ if [ "$RELAY" = 1 ]; then
   with_lanes alpha beta
   wait_for 120 "alpha: the lane relay splits toward beta (ready)" relay_ready alpha beta
   wait_for 60 "beta: the lane relay splits toward alpha (ready)" relay_ready beta alpha
+  # (The kernel takes the programs of it under the unit's few capabilities.)
+  for s in alpha:beta beta:alpha; do
+    wait_for 60 "${s%:*}: the packets of the legs to ${s#*:} go without the MPTCP option" legs_short "${s%:*}" "${s#*:}"
+  done
   # (Not "out": check has a local of that name, which eval would read.)
   relay_out=$(relay_left alpha)
   echo "  info  what of the lane relay is on alpha (and $(grep -c '^link wlr' <<<"$relay_out") veths wlr<k>):"
