@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use wanderlan_core::api::{self, Request, Status};
 use wanderlan_core::config;
 
-use crate::cli::args::{ChangeArgs, CheckArgs, UpnpAction};
+use crate::cli::args::{ChangeArgs, CheckArgs, ForgetArgs, UpnpAction};
 use crate::cli::connect;
 use crate::cli::edit::{Edit, edit_network};
 use crate::report::format_rate;
@@ -26,9 +26,13 @@ pub(crate) async fn breakout(
     upnp: Option<String>,
     natpmp: Option<String>,
     check: CheckArgs,
+    forget: ForgetArgs,
     json: bool,
     change: ChangeArgs,
 ) -> Result<ExitCode> {
+    if let Some(vlans) = forget.forget {
+        return forget_verdicts(socket, &vlans, forget.cut).await;
+    }
     if site.is_none()
         && uplink.is_none()
         && except.is_none()
@@ -53,9 +57,16 @@ pub(crate) async fn breakout(
             config::CheckSilent::parse(s).ok_or_else(|| anyhow!("--check-silent {s}: unknown"))
         })
         .transpose()?;
+    let pace = check
+        .check_mode
+        .as_deref()
+        .map(|p| config::CheckPace::parse(p).ok_or_else(|| anyhow!("--check-mode {p}: unknown")))
+        .transpose()?;
     // The settings of the check given, not whether it runs.
     let tuned = silent.is_some()
+        || pace.is_some()
         || check.check_remember.is_some()
+        || check.check_outage.is_some()
         || check.check_wait.is_some()
         || check.check_gateway.is_some();
     // Half a command does not fall back to showing them.
@@ -71,8 +82,17 @@ pub(crate) async fn breakout(
         let u = u.trim().to_string();
         (!u.is_empty() && u != "auto").then_some(u)
     });
+    // Settings an older version does not know: whether one runs among the
+    // peers.
+    let status: Option<Status> =
+        if pace.is_some() || check.check_outage.is_some() || check.check_gateway.is_some() {
+            Some(connect(socket).await?.call(Request::Status).await?)
+        } else {
+            None
+        };
     edit_network(socket, change, |network, known| {
         let id = known.find(&site)?;
+        let running = network.clone();
         let Some(entry) = network.site_mut(id) else {
             bail!("there is no site \"{site}\"");
         };
@@ -112,6 +132,12 @@ pub(crate) async fn breakout(
             if let Some(gateway) = check.check_gateway {
                 b.check.gateway = gateway;
             }
+            if let Some(pace) = pace {
+                b.check.pace = pace;
+            }
+            if let Some(outage) = check.check_outage {
+                b.check.outage_secs = outage.0;
+            }
         }
         if entry.breakout == before {
             return Ok(Edit::Nothing(format!(
@@ -119,7 +145,7 @@ pub(crate) async fn breakout(
                 entry.name
             )));
         }
-        Ok(Edit::Done(if entry.breakout.is_empty() {
+        let done = if entry.breakout.is_empty() {
             format!("{} has no local breakout", entry.name)
         } else {
             let list: config::VlanSet = entry.breakout.keys().copied().collect();
@@ -133,9 +159,52 @@ pub(crate) async fn breakout(
                 "{} breaks out VLANs {list} to the internet through its own uplink{ports}{checks}",
                 entry.name
             )
-        }))
+        };
+        if let Some(why) = status
+            .as_ref()
+            .and_then(|st| st.strict_check_too_new(&running, network))
+        {
+            bail!("{why}");
+        }
+        Ok(Edit::Done(done))
     })
     .await
+}
+
+/// `wanderlan breakout --forget`: the breakout checks of `vlans` ("all":
+/// every one) of this site forget their verdicts, and with `cut` their
+/// running connections end.
+async fn forget_verdicts(socket: &Path, vlans: &config::VlanSet, cut: bool) -> Result<ExitCode> {
+    let vlans = if vlans.is_all() {
+        std::collections::BTreeSet::new()
+    } else {
+        vlans.iter().collect()
+    };
+    let client = connect(socket).await?;
+    let done: api::BreakoutForgotten = client
+        .call(Request::BreakoutForget(api::BreakoutForgetParams {
+            vlans,
+            cut,
+        }))
+        .await?;
+    if done.vlans.is_empty() {
+        println!("No breakout of this site has the breakout check: nothing to forget.");
+        return Ok(ExitCode::FAILURE);
+    }
+    let vlans: config::VlanSet = done.vlans.into_iter().collect();
+    let ended = if cut {
+        format!(
+            "; {} running connection{} ended",
+            done.cut,
+            if done.cut == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    println!(
+        "The breakout check of VLANs {vlans} forgot its verdicts: every device is tested anew at its next connection{ended}."
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The options `--upnp` and `--natpmp` of `wanderlan breakout` (`None`: not
@@ -179,6 +248,16 @@ fn checks_said(breakouts: &config::Breakouts, vlans: &config::VlanSet, tuned: bo
             "; the breakout check tests the new connections of VLANs {checked} against the firewall of its server"
         )
     };
+    let strict: config::VlanSet = breakouts
+        .iter()
+        .filter(|(_, b)| b.check.strict())
+        .map(|(vid, _)| *vid)
+        .collect();
+    if !strict.is_empty() {
+        said.push_str(&format!(
+            ", those of VLANs {strict} wait for its verdict (strict: while the server does not answer, nothing new leaves)"
+        ));
+    }
     let idle: config::VlanSet = vlans
         .iter()
         .filter(|vid| breakouts.get(vid).is_some_and(|b| !b.check.on()))
@@ -336,6 +415,9 @@ pub(crate) fn print_breakouts(st: &Status) {
         if let Some(why) = &b.blocked {
             println!("    WARNING: {why}");
         }
+        for note in &b.notes {
+            println!("    WARNING: {note}");
+        }
         if let Some(fastpath) = &b.fastpath {
             println!("    fast path: {fastpath}");
         }
@@ -355,9 +437,9 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The breakout check of a breakout, where it is on: its setting, why it
-/// pauses, its counters, the connections it cut lately, and where tests got
-/// no answer the advice to reject.
+/// The breakout check of a breakout, where it is on: its setting, why it is
+/// closed or pauses, its counters, the connections it cut lately, and where
+/// tests got no answer the advice to reject.
 fn print_check(check: Option<&api::BreakoutCheckStatus>, indent: &str) {
     let Some(check) = check else { return };
     for line in crate::tui::format::check_lines(check, now()) {
@@ -397,6 +479,9 @@ fn print_client_breakouts(st: &Status) {
             }
             if let Some(why) = &b.blocked {
                 println!("      WARNING: {why}");
+            }
+            for note in &b.notes {
+                println!("      WARNING: {note}");
             }
             print_check(b.check.as_ref(), "      ");
         }
@@ -493,6 +578,29 @@ mod tests {
         // Switched off, or not named: nothing of it changes.
         assert_eq!(after(true, true, Some(false), None), (false, true));
         assert_eq!(after(false, true, None, None), (false, true));
+    }
+
+    #[test]
+    fn it_says_which_connections_wait() {
+        let check = config::BreakoutCheck {
+            mode: config::CheckMode::Firewall,
+            ..config::BreakoutCheck::default()
+        };
+        let strict = config::BreakoutCheck {
+            pace: config::CheckPace::Strict,
+            ..check
+        };
+        let breakout = |check| config::Breakout {
+            check,
+            ..config::Breakout::default()
+        };
+        let all = config::Breakouts::from([(20, breakout(strict)), (30, breakout(check))]);
+        let said = checks_said(&all, &[20].into_iter().collect(), true);
+        assert!(said.contains("connections of VLANs 20,30 against"), "{said}");
+        assert!(said.contains("those of VLANs 20 wait for its verdict"), "{said}");
+        let fast = config::Breakouts::from([(30, breakout(check))]);
+        let said = checks_said(&fast, &[30].into_iter().collect(), false);
+        assert!(!said.contains("wait"), "{said}");
     }
 
     #[test]

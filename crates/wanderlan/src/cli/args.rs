@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use wanderlan_core::api::{self, SiteRules};
-use wanderlan_core::config::{BreakoutCheck, CheckGateway};
+use wanderlan_core::config::{BreakoutCheck, CheckGateway, VlanSet};
 
 /// Environment variable that chooses the network ([`Args::net`]).
 const NET_ENV: &str = "WANDERLAN_NET";
@@ -332,7 +332,8 @@ pub enum Command {
     ///
     /// Examples: `wanderlan breakout office 10,20 on`,
     /// `wanderlan breakout office 20 on --uplink ens20 --except 203.0.113.0/24`,
-    /// `wanderlan breakout office 20 off`.
+    /// `wanderlan breakout office 20 off`,
+    /// `wanderlan breakout --forget 20`.
     Breakout {
         /// The site (none: show the breakouts of this site).
         site: Option<String>,
@@ -361,12 +362,15 @@ pub enum Command {
         natpmp: Option<String>,
         #[command(flatten)]
         check: CheckArgs,
+        #[command(flatten)]
+        forget: ForgetArgs,
         /// Print the breakouts of this site as JSON (without arguments).
         #[arg(
             long,
             conflicts_with_all = [
-                "site", "uplink", "except", "upnp", "natpmp", "check", "check_silent",
-                "check_remember", "check_wait", "check_gateway", "confirm", "dry_run", "timeout"
+                "site", "uplink", "except", "upnp", "natpmp", "check", "check_mode",
+                "check_silent", "check_remember", "check_outage", "check_wait", "check_gateway",
+                "forget", "confirm", "dry_run", "timeout"
             ]
         )]
         json: bool,
@@ -696,6 +700,16 @@ pub struct CheckArgs {
     /// refuses, and wanderlan sees a refusal at once and unambiguously.
     #[arg(long, value_parser = ["firewall", "behind", "destination", "off"])]
     pub check: Option<String>,
+    /// What a new connection does until the firewall has answered: "fast"
+    /// (it passes at once and is cut shortly after when the firewall
+    /// refuses it; while the server does not answer, everything passes
+    /// untested; the default) or "strict" (its first packet waits in the
+    /// box, one round through the tunnel; without a verdict nothing leaves,
+    /// and while the server does not answer the breakout is closed for new
+    /// connections). "strict" needs --check-gateway and goes neither with
+    /// --upnp on nor with --check-silent allow.
+    #[arg(long, value_parser = ["fast", "strict"])]
+    pub check_mode: Option<String>,
     /// What a test without an answer means: "block" (refused, as a Block
     /// rule drops silently; the default) or "allow" (only an answer that
     /// refuses cuts).
@@ -709,6 +723,13 @@ pub struct CheckArgs {
         value_parser = clap::value_parser!(u32).range(wide(BreakoutCheck::REMEMBER_RANGE))
     )]
     pub check_remember: Option<u32>,
+    /// With --check-mode strict: how long after its last test a target the
+    /// firewall let through still works while the server does not answer, 0
+    /// to 86400 seconds (0: nothing new leaves any more as soon as it is
+    /// away), or "default" (as long as --check-remember). As soon as the
+    /// server answers again only --check-remember counts.
+    #[arg(long, value_name = "SECONDS")]
+    pub check_outage: Option<Outage>,
     /// How long a test waits for an answer, 100 to 10000 milliseconds
     /// (default 1000).
     #[arg(
@@ -731,6 +752,52 @@ impl CheckArgs {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// `--check-outage`: seconds, or `default` (as `--check-remember`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outage(pub Option<u32>);
+
+impl std::str::FromStr for Outage {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "default" {
+            return Ok(Self(None));
+        }
+        let range = BreakoutCheck::OUTAGE_RANGE;
+        match text.parse::<u32>() {
+            Ok(secs) if range.contains(&secs) => Ok(Self(Some(secs))),
+            _ => Err(format!(
+                "neither \"default\" nor seconds from {} to {}",
+                range.start(),
+                range.end()
+            )),
+        }
+    }
+}
+
+/// `wanderlan breakout --forget`: what the breakout checks of this box
+/// remember.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct ForgetArgs {
+    /// The breakout checks of these VLANs of this site forget their
+    /// verdicts now, e.g. 20,30 or "all": after a change at the firewall,
+    /// the next connection of every device is tested anew.
+    #[arg(
+        long,
+        value_name = "VLANS",
+        conflicts_with_all = [
+            "site", "uplink", "except", "upnp", "natpmp", "check", "check_mode", "check_silent",
+            "check_remember", "check_outage", "check_wait", "check_gateway", "confirm", "dry_run",
+            "timeout"
+        ]
+    )]
+    pub forget: Option<VlanSet>,
+    /// With --forget: end the connections that run through these breakouts
+    /// too (the devices open them again, then tested).
+    #[arg(long, requires = "forget")]
+    pub cut: bool,
 }
 
 /// A range of the configuration as clap's ranged parsers take it.
@@ -1282,7 +1349,29 @@ mod tests {
                 check_remember: Some(300),
                 check_wait: Some(2000),
                 check_gateway: CheckGateway::parse("10.20.0.1, fe80::1").ok(),
+                ..CheckArgs::default()
             }
+        ));
+        for (text, secs) in [("0", Some(0)), ("600", Some(600)), ("default", None)] {
+            assert!(matches!(
+                parse(&[
+                    "breakout", "office", "20", "on", "--check-mode", "strict", "--check-outage",
+                    text
+                ]),
+                Some(Command::Breakout { check, .. })
+                    if check.check_mode.as_deref() == Some("strict")
+                        && check.check_outage == Some(Outage(secs))
+            ));
+        }
+        assert!(matches!(
+            parse(&["breakout", "--forget", "20,30"]),
+            Some(Command::Breakout { forget, .. })
+                if !forget.cut && forget.forget.as_ref().is_some_and(|v| v.contains(30))
+        ));
+        assert!(matches!(
+            parse(&["breakout", "--forget", "all", "--cut"]),
+            Some(Command::Breakout { forget, .. })
+                if forget.cut && forget.forget.as_ref().is_some_and(VlanSet::is_all)
         ));
         assert!(matches!(
             parse(&["encrypt", "natc1", "site3", "on", "--confirm"]),
@@ -1312,6 +1401,13 @@ mod tests {
             &["breakout", "office", "20", "on", "--check-silent", "drop"],
             &["breakout", "office", "20", "on", "--check-remember", "0"],
             &["breakout", "office", "20", "on", "--check-wait", "99"],
+            &["breakout", "office", "20", "on", "--check-mode", "slow"],
+            &["breakout", "office", "20", "on", "--check-outage", "86401"],
+            // --forget changes no setting, and --cut belongs to it.
+            &["breakout", "office", "20", "on", "--forget", "20"],
+            &["breakout", "--forget", "20", "--check-mode", "strict"],
+            &["breakout", "--forget", "20", "--json"],
+            &["breakout", "--cut"],
             &["settings", "--json", "--dry-run"],
             &["encrypt"],
             &["encrypt", "a", "b", "c", "on"],

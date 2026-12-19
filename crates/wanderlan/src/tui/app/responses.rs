@@ -227,6 +227,7 @@ impl App {
             Request::Subscribe => "log subscription",
             Request::Unblock(_) => "unblock",
             Request::UpnpClose(_) => "closing a port",
+            Request::BreakoutForget(_) => "forgetting the verdicts of the breakout check",
             Request::Backup | Request::Restore(_) => "backup",
             Request::ProbeNow => "MTU probe",
             Request::Perf(_) | Request::Speedtest(_) => {

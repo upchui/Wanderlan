@@ -225,11 +225,35 @@ pub const CHECK_REJECT_TIP: &str =
 /// Which way of the breakout check suits which firewall.
 pub const CHECK_MODE_HINT: &str = "firewall (TTL 1) is right only for pfSense/OPNsense; for Linux firewalls use behind or destination";
 
+/// [`CHECK_REJECT_TIP`] for strict mode, where a Block rule costs time.
+pub fn check_strict_tip(wait_ms: u32) -> String {
+    format!(
+        "Tip: the firewall has Block rules: every refused connection waits {wait_ms} ms. Switch them to Reject"
+    )
+}
+
 /// The breakout check as set: `firewall: no answer in 1000 ms is refused,
-/// verdicts hold 60 s`.
-pub fn check_setting(mode: &str, silent: &str, remember_secs: u32, wait_ms: u32) -> String {
+/// verdicts hold 60 s`; in strict mode (`outage`: how long an "allowed"
+/// holds while the server is away) `strict, firewall: …`.
+pub fn check_setting(
+    mode: &str,
+    silent: &str,
+    remember_secs: u32,
+    wait_ms: u32,
+    outage: Option<u32>,
+) -> String {
     if mode == "off" {
         return "off".into();
+    }
+    if let Some(outage) = outage {
+        let away = match outage {
+            0 => ", none while the server is away".to_string(),
+            secs if secs == remember_secs => String::new(),
+            secs => format!(", an allowed one {secs} s while the server is away"),
+        };
+        return format!(
+            "strict, {mode}: no answer in {wait_ms} ms is refused, verdicts hold {remember_secs} s{away}"
+        );
     }
     let silent = if silent == "allow" {
         "passes"
@@ -258,19 +282,80 @@ pub fn check_gateways(c: &wanderlan_core::api::BreakoutCheckStatus) -> Option<St
 }
 
 /// The counters of a breakout check: `40 tested (35 passed, 3 refused, 2
-/// without an answer), 1 untested, 3 cut`.
+/// without an answer), 1 untested, 3 cut`; in strict mode nothing passes
+/// untested and nothing is cut.
 pub fn check_counters(c: &wanderlan_core::api::BreakoutCheckStatus) -> String {
-    format!(
-        "{} tested ({} passed, {} refused, {} without an answer), {} untested, {} cut",
-        c.checked, c.passed, c.refused, c.unanswered, c.unchecked, c.cut
-    )
+    let tested = format!(
+        "{} tested ({} passed, {} refused, {} without an answer)",
+        c.checked, c.passed, c.refused, c.unanswered
+    );
+    if c.strict() {
+        return tested;
+    }
+    format!("{tested}, {} untested, {} cut", c.unchecked, c.cut)
+}
+
+/// A strict breakout that is closed for new connections (`now`: seconds
+/// since the epoch): since when and why, and how long what was let through
+/// before still works.
+pub fn check_closed(c: &wanderlan_core::api::BreakoutCheckStatus, now: u64) -> Option<String> {
+    let closed = c.closed.as_ref()?;
+    let rest = if closed.remembered == 0 {
+        "no remembered target works any more".to_string()
+    } else {
+        format!(
+            "{} remembered target{} still work{} for up to {}",
+            closed.remembered,
+            if closed.remembered == 1 { "" } else { "s" },
+            if closed.remembered == 1 { "s" } else { "" },
+            age(closed.remembered_secs.into())
+        )
+    };
+    Some(format!(
+        "CLOSED for new connections for {}: {}. Running connections go on; {rest}",
+        age(now.saturating_sub(closed.since)),
+        closed.text
+    ))
+}
+
+/// The connections that wait at a strict breakout: `held: 3 now, 412 in
+/// total; wait 14 ms on average, 61 ms at most (last 10 minutes)`.
+pub fn check_held(c: &wanderlan_core::api::BreakoutCheckStatus) -> Option<String> {
+    let held = c.held.as_ref()?;
+    let wait = match (held.wait_mean_ms, held.wait_max_ms) {
+        (Some(mean), Some(most)) => {
+            format!("; wait {mean} ms on average, {most} ms at most (last 10 minutes)")
+        }
+        _ => String::new(),
+    };
+    Some(format!(
+        "held: {} now, {} in total{wait}",
+        held.now, held.total
+    ))
+}
+
+/// What a strict breakout refused without a verdict: `refused without a
+/// verdict: 5 (server away 4, too many 1)`.
+pub fn check_refusals(c: &wanderlan_core::api::BreakoutCheckStatus) -> Option<String> {
+    let reasons = c.refused_closed.as_ref()?.reasons();
+    if reasons.is_empty() {
+        return None;
+    }
+    let all: u64 = reasons.iter().map(|(_, n)| n).sum();
+    let each: Vec<String> = reasons.iter().map(|(why, n)| format!("{why} {n}")).collect();
+    Some(format!(
+        "refused without a verdict: {all} ({})",
+        each.join(", ")
+    ))
 }
 
 /// A connection the breakout check cut (`now`: seconds since the epoch):
-/// `cut 2m ago: 10.20.0.5 → tcp 203.0.113.5:25 (tcp reset)`.
-pub fn check_cut(f: &wanderlan_core::api::CheckedFlow, now: u64) -> String {
+/// `cut 2m ago: 10.20.0.5 → tcp 203.0.113.5:25 (tcp reset)`; in `strict`
+/// mode it was refused and never ran.
+pub fn check_cut(f: &wanderlan_core::api::CheckedFlow, strict: bool, now: u64) -> String {
     format!(
-        "cut {} ago: {} → {} {} ({})",
+        "{} {} ago: {} → {} {} ({})",
+        if strict { "refused" } else { "cut" },
         age(now.saturating_sub(f.at)),
         f.device,
         f.proto,
@@ -279,21 +364,40 @@ pub fn check_cut(f: &wanderlan_core::api::CheckedFlow, now: u64) -> String {
     )
 }
 
+/// The setting a breakout check runs with ([`check_setting`]).
+pub fn check_runs(c: &wanderlan_core::api::BreakoutCheckStatus) -> String {
+    let outage = c
+        .strict()
+        .then(|| c.outage_secs.unwrap_or(c.remember_secs));
+    check_setting(&c.mode, &c.silent, c.remember_secs, c.wait_ms, outage)
+}
+
 /// The breakout check of a breakout as lines (`now`: seconds since the
-/// epoch): the setting, why it pauses, the counters, the connections it
-/// cut lately, and where tests got no answer, the advice to reject.
+/// epoch): the setting, why it pauses or is closed, the counters, the
+/// connections it cut lately, and where tests got no answer, the advice to
+/// reject.
 pub fn check_lines(c: &wanderlan_core::api::BreakoutCheckStatus, now: u64) -> Vec<String> {
-    let mut out = vec![format!(
-        "breakout check {}",
-        check_setting(&c.mode, &c.silent, c.remember_secs, c.wait_ms)
-    )];
+    let strict = c.strict();
+    let mut out = vec![format!("breakout check {}", check_runs(c))];
+    out.extend(check_closed(c, now).map(|l| format!("  {l}")));
     out.extend(check_gateways(c).map(|g| format!("  {g}")));
     if let Some(why) = &c.paused {
         out.push(format!("  paused: {why} (new connections pass untested)"));
     }
     out.push(format!("  {}", check_counters(c)));
-    out.extend(c.recent.iter().map(|f| format!("  {}", check_cut(f, now))));
-    if c.unanswered > 0 {
+    out.extend(check_held(c).map(|l| format!("  {l}")));
+    out.extend(check_refusals(c).map(|l| format!("  {l}")));
+    out.extend(
+        c.recent
+            .iter()
+            .map(|f| format!("  {}", check_cut(f, strict, now))),
+    );
+    if strict {
+        out.extend(
+            c.silent_firewall
+                .then(|| format!("  {}", check_strict_tip(c.wait_ms))),
+        );
+    } else if c.unanswered > 0 {
         out.push(format!("  {CHECK_REJECT_HINT}"));
     }
     out
