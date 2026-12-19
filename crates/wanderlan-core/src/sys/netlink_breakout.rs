@@ -31,6 +31,7 @@ use super::netlink::Netlink;
 use super::nft_ip::{apply_script, list_tables, nft_json};
 use super::{SysError, SysResult};
 use crate::breakout::{ROUTER_ADDRESS, RT_PROTOCOL, is_breakout_name};
+use crate::fwcheck::strict::GUARD_BIT;
 
 /// Any public address: where the default routes lead (never contacted).
 const PROBE4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -353,10 +354,17 @@ impl Netlink {
                 if !ours {
                     continue;
                 }
-                let fwmark = msg.attributes.iter().find_map(|a| match a {
-                    RuleAttribute::FwMark(m) => Some(*m),
-                    _ => None,
-                });
+                // (The kernel leaves out a mark of 0: what has its bit of
+                // the mask alone is the rule of strict mode.)
+                let unguarded = msg.attributes.contains(&RuleAttribute::FwMask(GUARD_BIT));
+                let fwmark = msg
+                    .attributes
+                    .iter()
+                    .find_map(|a| match a {
+                        RuleAttribute::FwMark(m) => Some(*m),
+                        _ => None,
+                    })
+                    .or(unguarded.then_some(0));
                 let iif = msg.attributes.iter().find_map(|a| match a {
                     RuleAttribute::Iifname(n) => Some(n.clone()),
                     _ => None,
@@ -508,7 +516,12 @@ impl Netlink {
             .table_id(rule.table)
             .priority(rule.priority)
             .action(RuleAction::ToTable);
-        if let Some(mark) = rule.fwmark {
+        if rule.drops() {
+            req = req.action(RuleAction::Blackhole);
+            let attributes = &mut req.message_mut().attributes;
+            attributes.push(RuleAttribute::FwMark(0));
+            attributes.push(RuleAttribute::FwMask(GUARD_BIT));
+        } else if let Some(mark) = rule.fwmark {
             req = req.fw_mark(mark);
         }
         if let Some(iif) = &rule.iif {
@@ -794,10 +807,14 @@ impl BreakoutOps for LinuxSystem {
         {
             errors.push(e.to_string());
         }
-        // The table of the breakout check (also when there is none).
+        // The tables of the breakout check (also when there are none).
         if let Err(e) = apply_script(
-            "delete the nftables table of the breakout check",
-            &crate::fwcheck::delete_script(),
+            "delete the nftables tables of the breakout check",
+            &format!(
+                "{}{}",
+                crate::fwcheck::delete_script(),
+                crate::fwcheck::strict::delete_script()
+            ),
         )
         .await
         {

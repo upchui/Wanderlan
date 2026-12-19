@@ -61,6 +61,7 @@ use crate::breakout::{
     BACK_TABLE_BASE, FWD_MARK_BASE, MARK_BASE, MARK_MASK, OUT_TABLE_BASE, REFLECT_MARK_BASE,
     ROUTER_ADDRESS, ROUTER_PREFIX, RULE_PRIORITY, not_public_v4, not_public_v6,
 };
+use crate::fwcheck::strict;
 
 /// Priority of the routing rule of the way back of NAT reflection: before
 /// the rule that sends what comes from a router out of a fixed uplink.
@@ -203,6 +204,12 @@ impl BreakoutSpec {
         self.upnp_uplink().is_some() && self.natpmp
     }
 
+    /// Its new connections wait for the verdict of the breakout check
+    /// (see [`crate::fwcheck::strict`]).
+    pub fn strict(&self) -> bool {
+        self.public && self.check.strict()
+    }
+
     /// True if at least one family breaks out.
     pub fn active(&self) -> bool {
         self.v4.is_ok() || self.v6.is_ok()
@@ -264,7 +271,9 @@ pub struct RuleSpec {
     pub priority: u32,
     /// IPv6 instead of IPv4.
     pub v6: bool,
-    /// Packets with this mark (the answers of a breakout).
+    /// Packets with this mark (the answers of a breakout); 0, with the
+    /// table 0: those without [`strict::GUARD_BIT`], which go nowhere
+    /// ([`RuleSpec::unguarded`]).
     pub fwmark: Option<u32>,
     /// Packets from this interface (a router with a fixed uplink).
     pub iif: Option<String>,
@@ -273,6 +282,26 @@ pub struct RuleSpec {
     pub oif: Option<String>,
     /// The table they are looked up in.
     pub table: u32,
+}
+
+impl RuleSpec {
+    /// What comes from a router in strict mode without the mark of our
+    /// rules has no route: the kernel drops it where the table is gone.
+    fn unguarded(router: &str, v6: bool) -> Self {
+        Self {
+            priority: REFLECT_PRIORITY,
+            v6,
+            fwmark: Some(0),
+            iif: Some(router.to_string()),
+            oif: None,
+            table: 0,
+        }
+    }
+
+    /// True for [`RuleSpec::unguarded`].
+    pub fn drops(&self) -> bool {
+        self.fwmark == Some(0) && self.table == 0
+    }
 }
 
 /// A default route of the breakout.
@@ -413,6 +442,11 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
             vid: spec.vid,
         });
         state.sysctls.extend(spec.sysctls.clone());
+        if spec.strict() {
+            for v6 in [false, true] {
+                state.rules.insert(RuleSpec::unguarded(&spec.router, v6));
+            }
+        }
         for (v6, egress) in [(false, &spec.v4), (true, &spec.v6)] {
             let Ok(egress) = egress else { continue };
             let back = BACK_TABLE_BASE | u32::from(spec.id);
@@ -645,6 +679,10 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     out.push_str("  chain prerouting {\n");
     out.push_str("    type filter hook prerouting priority mangle; policy accept;\n");
     for spec in specs {
+        if spec.strict() {
+            out.push_str(&strict::gate_prerouting(&spec.router, spec.id));
+            continue;
+        }
         let _ = writeln!(
             out,
             "    iifname \"{}\" ct state new ct mark set 0x{:08x}",
@@ -687,6 +725,9 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     let mss = "    iifname @routers tcp flags syn tcp option maxseg size set rt mtu\n    oifname @routers tcp flags syn tcp option maxseg size set rt mtu\n";
     out.push_str("  chain forward {\n");
     out.push_str("    type filter hook forward priority filter; policy accept;\n");
+    for spec in specs.iter().filter(|s| s.strict()) {
+        out.push_str(&strict::gate_unmark(&spec.router));
+    }
     // The connections of the port forwards pass the rules below (to private
     // senders, from a router to itself), after their MSS.
     if forwards {
@@ -709,6 +750,9 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     // at). Left without one are a wrong checksum, impossible flags, and
     // what lies beyond the window the other end opened.
     out.push_str("    ct state invalid,untracked iifname @routers drop\n");
+    for spec in specs.iter().filter(|s| s.strict()) {
+        out.push_str(&strict::gate_forward(&spec.router, spec.id));
+    }
     out.push_str("    iifname @routers oifname @routers drop\n");
     // Only to the public destinations: a device of the VLAN never reaches
     // the networks of the box this way.
@@ -788,6 +832,9 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
         out,
         "    ct state related ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} meta mark set ct mark"
     );
+    for spec in specs.iter().filter(|s| s.strict()) {
+        out.push_str(&strict::gate_output(spec.id));
+    }
     out.push_str("  }\n");
     // The box itself is not reachable from the VLAN (only its neighbour
     // discovery answers).
@@ -2197,6 +2244,54 @@ mod tests {
         let at = body.find(rule).unwrap();
         assert!(forward < at);
         assert!(at < body.find("iifname @routers oifname @routers drop").unwrap());
+    }
+
+    /// A strict breakout lets out only connections with the mark of the
+    /// breakout, which its prerouting chain no longer gives; without our
+    /// rules nothing of it has a route.
+    #[test]
+    fn a_strict_breakout_is_closed_by_its_own_table() {
+        use crate::config::{BreakoutCheck, CheckGateway, CheckMode, CheckPace};
+        let mut strict = spec(10);
+        strict.fastpath = true;
+        strict.check = BreakoutCheck {
+            mode: CheckMode::Firewall,
+            pace: CheckPace::Strict,
+            gateway: CheckGateway::parse("10.10.0.1").unwrap(),
+            ..BreakoutCheck::default()
+        };
+        assert!(strict.strict());
+        let fast = spec(20);
+        let body = nft_body(&[strict.clone(), fast.clone()]);
+        assert!(!body.contains("ct mark set 0x5742000a"), "{body}");
+        assert!(body.contains("iifname \"wlbo20\" ct state new ct mark set 0x57420014"));
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{needle}\n{body}"))
+        };
+        // Held, and marked for its route, before it is routed.
+        assert!(at("iifname \"wlbo10\" meta mark set 0x574b000a") < at("chain forward {"));
+        assert!(at("ct mark set 0x574a000a") < at("chain forward {"));
+        // The gate in the forward chain, before every rule that lets pass.
+        let gate = at("iifname \"wlbo10\" ct mark != 0x5742000a drop");
+        assert!(at("ct state invalid,untracked iifname @routers drop") < gate);
+        assert!(gate < at("iifname @routers oifname @routers drop"));
+        assert!(gate < at("flow add"));
+        assert!(at("ct state related ct mark 0x574a000a meta mark set 0x5742000a") > gate);
+        assert!(!body.contains("wlbo20\" ct mark !="), "fast has no gate");
+        // No route without the mark, for both families, only for strict.
+        let state = wanted(&[strict.clone(), fast]);
+        let drops: Vec<&RuleSpec> = state.rules.iter().filter(|r| r.drops()).collect();
+        assert_eq!(drops.len(), 2, "{drops:?}");
+        assert!(drops.iter().all(|r| r.iif.as_deref() == Some("wlbo10")));
+        // They are part of what must be there before frames go to it.
+        let mut without = state.clone();
+        without.rules.retain(|r| !r.drops());
+        assert!(state.holds(&strict) && !without.holds(&strict));
+        // A router only for port forwards has none of it.
+        let mut only = strict;
+        only.public = false;
+        assert!(!only.strict());
     }
 
     #[test]
