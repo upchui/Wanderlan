@@ -67,6 +67,7 @@ use wanderlan_core::sys::relay_net::{self, RelayNs};
 use super::cap::{self, Caps};
 use super::intercept::{Intercept, Shared};
 use super::leg::{self, Legs};
+use super::resume::{self, Answer, Paths};
 use super::splice::{Counts, End, Engine, How, Job};
 use super::{NetInput, Settings, TunnelPorts, sock};
 use crate::probe::RoundTrips;
@@ -221,6 +222,10 @@ pub struct Splitter {
     caps: Mutex<Caps>,
     /// What measures the round trip to each peer ([`Self::sample`]).
     round_trips: Mutex<BTreeMap<Ipv4Addr, RoundTrips>>,
+    /// What those probes tell of the paths, and what makes the subflows go
+    /// on once one is back ([`resume`]; `None`: off, or the kernel refuses).
+    paths: Mutex<Paths>,
+    resume: Option<wanderlan_core::sys::resume::Resume>,
     /// The descriptors the process may open.
     nofile: u64,
     /// When an accept failed for lack of descriptors last; when the log
@@ -231,6 +236,16 @@ pub struct Splitter {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What makes waiting subflows try again; `None` where the kernel refuses
+/// it (they then wait for their timers, as before).
+fn resume_kernel() -> Option<wanderlan_core::sys::resume::Resume> {
+    wanderlan_core::sys::resume::Resume::new()
+        .inspect_err(|e| {
+            info!("Lane relay: after an outage its subflows wait for their timers: {e}");
+        })
+        .ok()
 }
 
 impl Splitter {
@@ -279,6 +294,8 @@ impl Splitter {
                 caps
             }),
             round_trips: Mutex::default(),
+            paths: Mutex::default(),
+            resume: settings.resume.then(resume_kernel).flatten(),
             nofile,
             fds_out: Mutex::default(),
             accept_told: Mutex::default(),
@@ -413,14 +430,24 @@ impl Splitter {
     /// subflows now (per peer and lane, µs; [`super::subflows::floors`]),
     /// the smoothed round trips of those that send
     /// ([`super::subflows::sending`]), what they carried per peer since the
-    /// last tick ([`super::subflows::Carried`]; none where not read).
+    /// last tick ([`super::subflows::Carried`]; none where not read), the
+    /// peers with a subflow that waits with a doubled timer
+    /// ([`resume::waiting`]).
     pub fn steer(
         &self,
         floors: &BTreeMap<(Ipv4Addr, u8), u32>,
         rtts: &super::subflows::Rtts,
         carried: Option<BTreeMap<Ipv4Addr, [u64; 2]>>,
+        waiting: BTreeSet<Ipv4Addr>,
     ) {
         let legs = self.running();
+        if self.resume.is_some() {
+            lock(&self.paths).tick(
+                legs.iter()
+                    .map(|(id, peer, c)| (*id, *peer, c.backlog_ns.load(Ordering::Relaxed))),
+                waiting,
+            );
+        }
         let mut caps = lock(&self.caps);
         caps.carried(carried);
         caps.tick(std::time::Instant::now(), floors, rtts, &legs);
@@ -434,31 +461,71 @@ impl Splitter {
             .collect()
     }
 
-    /// Whether the caps want the round trip to a peer between the ticks
-    /// ([`Self::sample`]).
+    /// Whether the caps want the round trip to a peer between the ticks, or
+    /// a path is watched ([`Self::sample`]).
     pub fn samples(&self) -> bool {
-        lock(&self.caps).wanted().next().is_some()
+        lock(&self.caps).wanted().next().is_some() || lock(&self.paths).watched().next().is_some()
     }
 
-    /// Measures the round trip to every peer where the caps want it: they
-    /// hear of each answer once it is there.
+    /// Measures the round trip to every peer where the caps want it (they
+    /// hear of each answer once it is there) or whose path is watched: where
+    /// it is back after an outage its subflows go on ([`resume`]).
     pub fn sample(self: &Arc<Self>) {
-        let wanted: Vec<Ipv4Addr> = lock(&self.caps).wanted().collect();
+        let wanted: BTreeSet<Ipv4Addr> = lock(&self.caps).wanted().collect();
+        let sent = std::time::Instant::now();
         let round_trips = lock(&self.round_trips);
-        for peer in wanted {
+        let mut peers = wanted.clone();
+        if self.resume.is_some() {
+            let mut paths = lock(&self.paths);
+            peers.extend(paths.watched());
+            peers.retain(|p| round_trips.contains_key(p));
+            paths.asked(sent, &peers);
+        }
+        for peer in peers {
             let Some(to) = round_trips.get(&peer).cloned() else {
                 continue;
             };
+            let capped = wanted.contains(&peer);
             let splitter = Arc::downgrade(self);
             tokio::spawn(async move {
                 let Some(rtt) = to.measure().await else {
                     return;
                 };
                 if let Some(s) = splitter.upgrade() {
-                    let legs = s.running();
-                    lock(&s.caps).answered(std::time::Instant::now(), peer, rtt, &legs);
+                    s.path_answered(peer, sent);
+                    if capped {
+                        let legs = s.running();
+                        lock(&s.caps).answered(std::time::Instant::now(), peer, rtt, &legs);
+                    }
                 }
             });
+        }
+    }
+
+    /// The probe of `peer` sent at `sent` was answered: where that says that
+    /// the path is back, the subflows to it that wait try again.
+    fn path_answered(&self, peer: Ipv4Addr, sent: std::time::Instant) {
+        let Some(kernel) = &self.resume else {
+            return;
+        };
+        let answer = lock(&self.paths).answered(std::time::Instant::now(), peer, sent);
+        if answer == Answer::Goes {
+            return;
+        }
+        let Some(own) = lock(&self.view).own else {
+            return;
+        };
+        let resumed = super::subflows::dump(own)
+            .map_err(|e| e.to_string())
+            .and_then(|sample| resume::resume(kernel, own, peer, &sample));
+        match (answer, resumed) {
+            (Answer::Back(gone), Ok(n)) => debug!(
+                "Lane relay: {peer} answers again after {:.1} s: {n} waiting subflows try again",
+                gone.as_secs_f64()
+            ),
+            (_, Ok(0)) => {}
+            (_, Ok(n)) => debug!("Lane relay: {n} waiting subflows to {peer} try once more"),
+            (_, Err(e)) => debug!("Lane relay: the subflows to {peer} wait on: {e}"),
         }
     }
 
