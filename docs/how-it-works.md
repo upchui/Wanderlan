@@ -289,7 +289,13 @@ What it does is constants in
   a large frame may go at all is asked before the cut: dropped whole it
   costs one frame, a part dropped later two. Where the kernel refuses the
   program, the part it does not take goes alone (tried without are first
-  the packets without the option, then the bundling, then the limit);
+  the packets without the option, then the bundling, then the limit). The
+  other end of a tunnel whose limit is learned counts what arrives: first
+  of all in the program on the way in of the same devices
+  (`got=<slots>`), for every encrypted tunnel, whatever is set at this end.
+  It also takes the number of the round out of the packet again, so a
+  packet a lane device hands on counts once. A kernel that refuses the
+  program with it runs it without, and says so to the peer that asks;
 * with `shape` on a plain tunnel, and on an encrypted one where VLANs have
   a class (see [Performance](performance.md)): a `cake` root qdisc on
   the tunnel interface, handle `574c:` (`tc qdisc show dev <tunnel>`:

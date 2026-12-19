@@ -725,23 +725,36 @@ limit, each gets half. The longest waits at the limit:
 (Below about 9 Mbit/s a few packets take longer than 15 ms, and may wait
 that long.)
 
-**How `auto` learns.** While a tunnel is busy, the box asks the peer ten
-times a second what arrived. The question travels with the traffic, so what
-was sent before it and is not there when it arrives was lost. From that:
+**How `auto` learns.** Every packet into the tunnel carries the number of the
+134 ms it left in (in the DSCP bits of the IP header inside WireGuard, where
+nobody else sees it), and the peer counts what arrives of each number. While
+a tunnel is busy, the box asks the peer ten times a second for those counts.
+What is missing of a number once everything had the time to arrive was lost,
+and nothing else: a packet that comes late, on another lane or behind others,
+is counted to its own number whenever it comes. How long that may take is
+learned too (0.3 s at least, 1.6 s at most). From that:
 
-* Loss means too much was sent, until shown otherwise. The limit becomes
-  1 % less than what arrived while the path dropped. (What is missing can
-  never get less: where it seems to, the box was held up between counting
-  and asking, and loss has to be that much more to count.)
+* Loss that goes on means too much was sent, until shown otherwise. The limit
+  becomes 1 % less than what arrived while the path dropped. Where what was
+  missing comes after all, the limit goes back at once.
 * Then it looks whether the loss went. If it did, that is the limit. If as
   much is lost at a lower rate, the rate was not the reason (a mobile cell
   loses some packets at any rate): the limit goes back to what it was, and
   that share counts as the path's own from then on.
+* Loss that comes and goes by itself looks as if a lower limit had helped.
+  Nothing is done for a loss that ended while the tunnel sent as much as
+  before, and where it comes back at the limits found for it, after the
+  third time the limit goes back to what it was before the first.
 * At the limit and without loss it tries a little more, 2 % first and twice
   that with each step that arrives whole: 5 s after the last change, up to
   20 s apart once it keeps finding the same edge. So it follows a line that
   gets faster. One that gets slower drops, and the limit follows within a
   second or two.
+* Far below what the path has carried before, or at a limit it only knows
+  from an earlier run, the tries come every 2 s and grow faster, until a loss
+  shows that the path carries no more.
+* A longer delay alone makes no limit. It ends a try, or lowers a limit, only
+  where it grows by more than it does anyway on this path.
 * An outage (no answer and no packet comes back from the peer): where the
   tunnel was at its limit, or lost before it, that was too much as well, and
   the limit is 5 % less until a try shows more. After any outage the tunnel
@@ -750,10 +763,12 @@ was sent before it and is not there when it arrives was lost. From that:
   is set while the path is still dead. A rate of your own is not lowered; it
   holds from the first packet after an outage too.
 * While it knows nothing there is no limit. What it learned is kept for the
-  next start, for 7 days (`send-limits.json` in the state directory).
+  next start, for 7 days (`send-limits.json` in the state directory; what a
+version learned another way is not used).
 
-It needs the peer's answers: one of an older version gives none, and the
-tunnel then has no limit (the status says so). During a speed test or a
+It needs the peer's answers: one of an older version gives none, and one whose
+kernel refuses the program that counts says so. The tunnel then has no limit
+(the status says why). During a speed test or a
 calibration through the tunnel there is none either.
 
 **Several tunnels on one upload.** Two tunnels, each below its own limit,

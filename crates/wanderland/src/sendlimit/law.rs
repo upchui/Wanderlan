@@ -2,12 +2,17 @@
 //! running traffic and without a speed test: the rate just below the one
 //! above which the path drops.
 //!
-//! While a tunnel is busy the daemon asks the peer every 100 ms what its
-//! WireGuard devices got from here. The question travels the path of the
-//! packets: what was sent into the tunnel before it and is not there when
-//! it arrives is lost ([`Sample`]), the time it took says how long the
-//! queue on the way is, and what arrives per second is what the path
-//! carries. From that:
+//! Every packet into the tunnel carries the number of its round, the 134 ms
+//! it left in, and the peer counts what arrives of each
+//! ([`wanderlan_core::sys::limit`]). While a tunnel is busy the daemon asks
+//! the peer for those counts every 100 ms ([`Sample`]). What is missing of
+//! a round once everything had the time to arrive ([`Tunnel::late`]) is
+//! lost, however the path delays and reorders; what comes after that still
+//! counts as arrived, and a cut made for it is taken back
+//! ([`Tunnel::mistaken`]). (The question itself says nothing about what is
+//! missing: it passes packets that wait on another lane or in a mobile
+//! cell. The time it took says how long the queue on the way is.) From
+//! that:
 //!
 //! * **Nothing known**: no limit. Loss over the one the path always has
 //!   ([`SPANS`]) is an overload until shown otherwise: the limit becomes
@@ -17,11 +22,22 @@
 //!   does not come from the rate (a mobile cell): the limit goes back to
 //!   what it was, and that loss counts as the path's own from then on.
 //!   Where most of it stays, the path carries still less: once more.
+//! * **Loss that comes and goes** ends by itself, and a cut made for it seems
+//!   to have helped. So nothing is cut for a loss that ended while the
+//!   tunnel sent as much as before ([`Tunnel::goes_on`]), and where it comes
+//!   back at a limit that was found for it, after [`TIMES`] of them, the
+//!   limit goes back to what it was before the first. Loss of that size is
+//!   the path's own then ([`Tunnel::own`]).
 //! * **Holding**: at the limit and without loss for a while, the tunnel
 //!   tries a little more ([`State::Probe`]): 2 %, then twice that with
 //!   every step that arrives whole. The step that does not says what the
 //!   path carries now, exactly, as it was full. At the edge the tries get
 //!   rare (from [`PROBE_MIN`] to [`PROBE_MAX`] apart).
+//! * **Far below** what the path has shown to carry ([`Tunnel::shown`]), or
+//!   at a limit that is only known from an earlier run, nothing is taken for
+//!   granted: the tries come soon after each other and grow fast
+//!   ([`PROBE_LOW`]), until one shows by a loss that the path carries no
+//!   more.
 //! * **Several tunnels** on one upload: what they got through together is
 //!   shared out, the same to each that wants it, and one of them tries at a
 //!   time. A step of it that the others gave way to found nothing: it is
@@ -46,7 +62,9 @@
 //! The delay alone never makes a limit (a deep buffer is for
 //! `relay-queue`, which holds the relay's connections to a short queue).
 //! It only counts against a try, and against a limit that is there: a
-//! queue that stands at the limit says the path carries less than it.
+//! queue that stands at the limit says the path carries less than it. Both
+//! only beyond what the delay does without a reason ([`Tunnel::sways`]), and
+//! what it says is no proof: the tries after it come as soon as before.
 //!
 //! Nothing here knows the time, the maps or the peer: [`super`] calls it,
 //! the tests run it against a path they make up. Rates are bytes per
@@ -54,31 +72,32 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use wanderlan_core::sys::limit;
+
 /// The limit, as a share of what the path carried while it dropped.
 pub const BELOW: f64 = 0.99;
+/// A round (s), and how many there are until a number comes again.
+pub const ROUND: f64 = limit::ROUND_NS as f64 / 1e9;
+const NUMBERS: u64 = limit::ROUNDS as u64;
+/// The counts of a number are read for its next round up to this many
+/// rounds before that: until then packets of the last one may arrive.
+const AHEAD: u64 = 5;
 /// The loss over what the path always loses that is an overload, by how
 /// long it is looked at (s, share): much at once, little over longer.
-const SPANS: [(f64, f64); 3] = [(0.3, 0.02), (1.0, 0.006), (3.0, 0.002)];
-/// What two counters that are not read at the same moment may differ by (s
-/// of the rate).
-const SLACK: f64 = 0.003;
-/// ... and at most what is made good where a box was held up between its
-/// counter and the question (s): a sample with more says nothing.
-const LATE: f64 = 0.06;
-/// What is left of that shows, as what is missing never gets less: this
-/// much of the greatest step back counts with every sample after it.
-const FADES: f64 = 0.98;
-/// A full packet on the path, and the least number of them that is loss.
-const PACKET: f64 = 1500.0;
+const SPANS: [(f64, f64); 3] = [(0.25, 0.02), (1.0, 0.006), (3.0, 0.002)];
+/// The least number of packets that is loss.
 const LOST_MIN: f64 = 8.0;
+/// How long after a round its packets may take longer than a question does,
+/// before those missing are lost (s): at the start, at least and at most;
+/// in between a little more than was seen lately ([`Tunnel::late`]).
+const LATE_FIRST: f64 = 0.25;
+const LATE_MIN: f64 = 0.3;
+const LATE_MAX: f64 = 1.6;
+/// What was seen of that counts this much less each second.
+const LATE_FADES: f64 = 0.99;
 /// After a change of the limit: how long what left before it may still
 /// wait in fq, and on the way, at least ([`Tunnel::settles`]).
 const SETTLE: f64 = 0.15;
-/// The shortest span a rate is read over (s): two questions. One over more
-/// would have the start of a transfer in it, before the path was full.
-const RATE_SPAN: f64 = 0.18;
-/// How long after its first loss a path only just began to drop (s).
-const YOUNG: f64 = 0.45;
 /// A gap between two answers longer than this: the path was dead, nothing
 /// is made of it (s).
 const GAP: f64 = 2.0;
@@ -88,13 +107,29 @@ const QUIET: f64 = 1.0;
 const KEEP: f64 = 4.0;
 /// A tunnel is at its limit from this share of it on.
 const AT_LIMIT: f64 = 0.9;
+/// ... and uses it, so that another can have some of it.
+const USES: f64 = 0.7;
 /// The share of the loss before that says it did not go.
 const STAYS: f64 = 0.6;
 /// Cuts after which loss that stays is the path's own: light, heavy loss
 /// (a path that fell to a fraction takes a few cuts).
 const CUTS_LIGHT: u32 = 2;
-const CUTS_HEAVY: u32 = 5;
+const CUTS_HEAVY: u32 = 3;
 const HEAVY: f64 = 0.05;
+/// Loss in so many rounds one after the other goes on ([`Tunnel::goes_on`]).
+const GOES_ON: usize = 3;
+/// So many cuts that seemed to help, with the loss back within this time
+/// (s), say that the loss is the path's own. Where the path then showed at
+/// once that it is not ([`REFUTED`], s), twice as many the next time, at
+/// most.
+const TIMES: u32 = 3;
+const TIMES_MAX: u32 = 12;
+const BACK: f64 = 30.0;
+const REFUTED: f64 = 10.0;
+/// Of loss that is the path's own this many times as much is an overload. It
+/// counts half as much after this time without any (s).
+const OWN_TIMES: f64 = 1.5;
+const OWN_FADES: f64 = 60.0;
 /// The first step of a try, and the most (shares of the limit).
 const STEP: f64 = 0.02;
 const STEP_MAX: f64 = 0.32;
@@ -102,20 +137,32 @@ const STEP_MAX: f64 = 0.32;
 /// bursts a transfer starts with overflow a small buffer before the path is
 /// full, so it may be far too low.
 const STEP_NEW: f64 = 0.08;
+/// A limit below this share of what the path has shown to carry is far too
+/// low until it is proven: the greatest step from there, and the time
+/// between two tries (s).
+const LOW: f64 = 0.9;
+const STEP_LOW_MAX: f64 = 1.0;
+const PROBE_LOW: f64 = 2.0;
+/// The time what the path carries is shown over (s).
+const SHOWN_SPAN: f64 = 1.0;
 /// How long a step is looked at (s), and how long it may take to get the
 /// traffic for it.
-const STEP_SPAN: f64 = 0.6;
+const STEP_SPAN: f64 = 0.5;
 const STEP_LONGEST: f64 = 2.0;
 /// The time between two tries (s).
 pub const PROBE_MIN: f64 = 5.0;
-/// ... and after a limit was found (it may be a little low).
+/// ... and after a limit was found (it may be a little low), or where it
+/// is only known from an earlier run.
 const PROBE_FIRST: f64 = 1.5;
 pub const PROBE_MAX: f64 = 20.0;
 /// The queue of a try that grows (s), at least.
 const QUEUE_PROBE: f64 = 0.003;
 /// The queue that stands at a limit (s) and says it is too high: well above
-/// the one `relay-queue` aims at (30 ms).
+/// the one `relay-queue` aims at (30 ms), and for how long (s).
 const QUEUE_STANDS: f64 = 0.08;
+const STANDS_FOR: f64 = 1.2;
+/// What a delay fell by without a reason counts this much less each second.
+const SWAY_FADES: f64 = 0.98;
 /// While a queue drains the limit is this share of itself, at most as long
 /// as that (s).
 const DRAIN: f64 = 0.85;
@@ -181,46 +228,128 @@ impl Outage {
     }
 }
 
+/// What left in the rounds of one number.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Left {
+    pub packets: f64,
+    /// IP packets on the path.
+    pub bytes: f64,
+}
+
 /// What one question and its answer say.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Sample {
     /// When it was asked, here.
     pub sent: f64,
-    /// What WireGuard had sent into the tunnel (its bytes), and the programs
-    /// (IP packets on the path), when that was read, a little earlier.
-    pub tx: f64,
+    /// What the programs had sent into the tunnel (IP packets on the path,
+    /// bytes), when that was read, a little earlier.
     pub path: f64,
     pub read: f64,
-    /// What the peer's WireGuard had got when it counted.
-    pub rx: f64,
-    /// When the question arrived there, and when it counted, by the clock
-    /// of the peer.
+    /// When the question arrived there, and when the peer counted, by the
+    /// clock of the peer.
     pub came: f64,
     pub at: f64,
+    /// What left in the rounds of each number, and the round that ran when
+    /// that was read (after the answer came).
+    pub left: [Left; limit::ROUNDS],
+    pub round: u64,
+    /// The packets the peer had got of the rounds of each number.
+    pub got: [f64; limit::ROUNDS],
 }
 
-/// What a span of samples says.
+/// What left in one round, and what arrived of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Round {
+    n: u64,
+    packets: f64,
+    bytes: f64,
+    got: f64,
+    /// How long its packets may have waited here for their time (s).
+    waits: f64,
+}
+
+impl Round {
+    fn began(&self) -> f64 {
+        self.n as f64 * ROUND
+    }
+
+    /// When the last of it left.
+    fn gone(&self) -> f64 {
+        self.began() + ROUND + self.waits
+    }
+
+    fn lost(&self) -> f64 {
+        (self.packets - self.got).max(0.0)
+    }
+
+    /// The bytes that arrived.
+    fn arrived(&self) -> f64 {
+        self.bytes * self.got / self.packets.max(1.0)
+    }
+}
+
+/// What a span of rounds says.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Span {
-    /// Its length (s, here) and what was sent in it (IP bytes).
+    /// Its length (s) and what was sent in it (packets, and their bytes).
     secs: f64,
-    sent: f64,
-    /// The share of it that was lost.
+    packets: f64,
+    bytes: f64,
+    /// The share of the packets that was lost.
     lost: f64,
-    /// What its counters may be off by (s of its rate).
-    slack: f64,
 }
 
 impl Span {
-    fn rate(&self) -> f64 {
-        self.sent / self.secs.max(1e-3)
+    fn of(rounds: &[Round]) -> Option<Self> {
+        let (first, last) = (rounds.first()?, rounds.last()?);
+        let sum = |f: fn(&Round) -> f64| rounds.iter().map(f).sum::<f64>();
+        let packets = sum(|r| r.packets);
+        (packets > 0.0).then(|| Self {
+            secs: last.began() - first.began() + ROUND,
+            packets,
+            bytes: sum(|r| r.bytes),
+            lost: sum(Round::lost) / packets,
+        })
     }
 
-    /// The least share lost that is loss at all in this span: the counters
-    /// are not read at one moment, and a few packets are none.
-    fn blur(&self) -> f64 {
-        (self.slack / self.secs.max(1e-3)).max(LOST_MIN * PACKET / self.sent.max(1.0))
+    fn rate(&self) -> f64 {
+        self.bytes / self.secs.max(1e-3)
     }
+
+    /// The least share lost that is loss at all in this span: a few packets
+    /// are none.
+    fn blur(&self) -> f64 {
+        LOST_MIN / self.packets.max(1.0)
+    }
+}
+
+/// The bytes per second that arrived of `rounds`.
+fn arrives(rounds: &[Round]) -> f64 {
+    let secs = rounds
+        .first()
+        .zip(rounds.last())
+        .map_or(0.0, |(a, b)| b.began() - a.began() + ROUND);
+    rounds.iter().map(Round::arrived).sum::<f64>() / secs.max(1e-3)
+}
+
+/// Why a limit was cut: the limit before, and the rounds that lost, with
+/// the share of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cause {
+    from: Option<f64>,
+    rounds: (u64, u64),
+    share: f64,
+}
+
+/// Cuts that seemed to help, one after the other, though nothing proves that
+/// the loss came of the rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Series {
+    /// The limit before the first, how many there were, and when the last
+    /// was.
+    top: Option<f64>,
+    cuts: u32,
+    last: f64,
 }
 
 /// What a tunnel is at.
@@ -243,6 +372,16 @@ enum State {
         began: f64,
         delay: Option<f64>,
     },
+}
+
+/// What a step of a try showed: it arrived whole, the path lost a part of
+/// it, a queue grew, or the traffic did not take it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Whole,
+    Lost,
+    Queues,
+    NotTaken,
 }
 
 /// What a tunnel keeps for the next start.
@@ -268,6 +407,8 @@ pub enum Said {
     Raised { from: f64, limit: f64 },
     /// It shares the upload with another: the limit is `limit`.
     Shared { limit: f64 },
+    /// What was taken for lost came late: the limit is what it was.
+    Late { by: f64, limit: Option<f64> },
     /// The path was dead: it starts again at `gently`, and the limit is
     /// `limit` then.
     Outage { gently: f64, limit: Option<f64> },
@@ -277,12 +418,16 @@ pub enum Said {
 #[derive(Debug, Clone)]
 pub struct Tunnel {
     samples: VecDeque<Sample>,
-    /// The last sample as it came, and what the counters were off by lately
-    /// (s of the rate).
-    raw: Option<Sample>,
-    off: f64,
-    /// Samples sent before this do not count.
+    /// The last rounds, and the counts of each number before its next round
+    /// (which one that is, what had left and arrived).
+    rounds: VecDeque<Round>,
+    before: [Option<(u64, Left, f64)>; limit::ROUNDS],
+    /// How much later than a question the packets came lately (s).
+    late: f64,
+    /// Rounds that began before this do not count.
     since: f64,
+    /// Why the limit was cut last.
+    cause: Option<Cause>,
     limit: Option<f64>,
     state: State,
     /// The share the path loses whatever the rate, and how much that
@@ -293,6 +438,8 @@ pub struct Tunnel {
     /// much one differs from the next.
     floor: Option<(f64, f64)>,
     jitter: f64,
+    /// How far the delay falls by itself (s): so far it rose by itself, too.
+    sways: f64,
     /// How long the packets wait for their time here now (s).
     waits: f64,
     /// Until when a queue drains.
@@ -303,6 +450,26 @@ pub struct Tunnel {
     /// The limit was found where none was known, and no try met the edge
     /// yet.
     new: bool,
+    /// The traffic did not take the last try.
+    idle_try: bool,
+    /// The limit is only known from an earlier run.
+    told: bool,
+    /// What the path has shown to carry (bytes/s), as far as no loss showed
+    /// since that it carries less.
+    shown: f64,
+    /// The most the path lost by itself over each of [`SPANS`], beyond
+    /// `base`, and when it last lost about that much.
+    own: [f64; SPANS.len()],
+    own_seen: f64,
+    /// The loss came back at a limit found for it, how often that may be, and
+    /// when it was said last that the loss is the path's own.
+    series: Option<Series>,
+    times: u32,
+    /// The last loss that ended by itself: its last round, and when it was.
+    burst: Option<(u64, f64)>,
+    own_said: f64,
+    /// When the limit was cut last.
+    cut_at: f64,
     /// What the path carried beside this limit, for the other tunnels
     /// (`None`: not known, the limit is from an earlier run), and since when
     /// they leave a part of that.
@@ -332,20 +499,38 @@ impl Tunnel {
     pub fn new(learned: Option<Learned>, now: f64) -> Self {
         Self {
             samples: VecDeque::new(),
-            raw: None,
-            off: 0.0,
+            rounds: VecDeque::new(),
+            before: [None; limit::ROUNDS],
+            late: LATE_FIRST,
             since: now,
+            cause: None,
             limit: learned.map(|l| l.rate.max(LEAST)),
             state: State::Hold,
             base: learned.map_or(0.0, |l| l.loss.clamp(0.0, 0.5)),
             blur: 0.0,
             floor: None,
             jitter: 0.0,
+            sways: 0.0,
             waits: 0.0,
             drain: 0.0,
-            next: now + PROBE_MIN,
+            next: now
+                + if learned.is_some() {
+                    PROBE_FIRST
+                } else {
+                    PROBE_MIN
+                },
             every: PROBE_MIN,
             new: false,
+            idle_try: false,
+            told: learned.is_some(),
+            shown: 0.0,
+            own: [0.0; SPANS.len()],
+            own_seen: now,
+            series: None,
+            times: TIMES,
+            burst: None,
+            own_said: f64::NEG_INFINITY,
+            cut_at: now,
             along: None,
             free: None,
             used: None,
@@ -475,7 +660,7 @@ impl Tunnel {
         self.state = State::Hold;
         self.limit = limit.map(|l| l.max(LEAST));
         self.drain = 0.0;
-        self.samples.clear();
+        self.forget();
         self.since = now;
         self.fell = Some(now);
         let good = self.limit.unwrap_or(arrived);
@@ -498,19 +683,15 @@ impl Tunnel {
     /// The most that was sent and that arrived per second over half a
     /// second of the last ones.
     fn busiest(&self) -> (f64, f64) {
-        let Some(newest) = self.samples.back().map(|s| s.sent) else {
-            return (0.0, 0.0);
-        };
-        let ratio = self.ratio();
+        let rounds: Vec<Round> = self.rounds.iter().copied().collect();
+        let newest = rounds.last().map_or(0, |r| r.n);
         let mut most = (0.0_f64, 0.0_f64);
-        for (i, a) in self.samples.iter().enumerate() {
-            if newest - a.sent > 2.0 {
-                continue;
-            }
-            if let Some(b) = self.samples.range(i..).find(|b| b.sent - a.sent >= 0.45) {
-                most.0 = most.0.max((b.path - a.path) / (b.sent - a.sent));
-                most.1 = most.1.max((b.rx - a.rx) / (b.at - a.at).max(0.1) * ratio);
-            }
+        for w in rounds
+            .windows(rounds.len().clamp(1, 4))
+            .filter(|w| newest - w[0].n < 19)
+        {
+            most.0 = most.0.max(Span::of(w).map_or(0.0, |s| s.rate()));
+            most.1 = most.1.max(arrives(w));
         }
         most
     }
@@ -534,7 +715,7 @@ impl Tunnel {
     /// Nothing of before counts any more (the tunnel was measured, the
     /// counters began anew, the path was dead): what it learned stays.
     pub fn restart(&mut self, now: f64) {
-        self.samples.clear();
+        self.forget();
         self.since = now;
         self.drain = 0.0;
         match self.state {
@@ -546,17 +727,28 @@ impl Tunnel {
         self.next = self.next.max(now + 1.0);
     }
 
+    /// What was counted so far says nothing about what is counted next.
+    fn forget(&mut self) {
+        self.samples.clear();
+        self.rounds.clear();
+        self.before = [None; limit::ROUNDS];
+        self.cause = None;
+    }
+
     /// Takes the answer to a question.
     pub fn sample(&mut self, s: Sample, now: f64) {
         self.open = None;
         self.asks = 0;
         self.heard = now;
         self.trip = (now - s.sent).clamp(0.0, 2.0);
-        if let Some(last) = self.raw {
+        if let Some(last) = self.samples.back().copied() {
             if s.sent <= last.sent {
                 return;
             }
-            if s.tx < last.tx || s.path < last.path || s.rx < last.rx || s.at <= last.at {
+            if s.path < last.path
+                || s.at <= last.at
+                || s.got.iter().zip(last.got).any(|(a, b)| *a < b)
+            {
                 // (A device made anew, a box started again.)
                 self.floor = None;
                 self.restart(now);
@@ -569,40 +761,14 @@ impl Tunnel {
                 }
             }
         }
-        self.raw = Some(s);
-        if s.sent - s.read > LATE || s.at - s.came > LATE {
-            return;
-        }
-        // Both counters as of the question itself: what left between the
-        // reading and it was sent before it, what came until the peer
-        // counted after it.
-        let mut s = s;
-        if let Some(l) = self.samples.back() {
-            if s.read > l.sent {
-                let late = (s.sent - s.read).max(0.0) / (s.read - l.sent);
-                s.tx += (s.tx - l.tx).max(0.0) * late;
-                s.path += (s.path - l.path).max(0.0) * late;
-            }
-            if s.came <= l.at {
-                return;
-            }
-            let late = (s.at - s.came).max(0.0) / (s.at - l.at);
-            s.rx -= (s.rx - l.rx).max(0.0) * late;
-            s.at = s.came;
-            (s.tx, s.path, s.rx) = (s.tx.max(l.tx), s.path.max(l.path), s.rx.max(l.rx));
-            let back = (l.tx - l.rx) - (s.tx - s.rx);
-            let rate = (s.tx - l.tx) / (s.sent - l.sent);
-            let off = if rate > 0.0 {
-                (back / rate).clamp(0.0, LATE)
-            } else {
-                0.0
-            };
-            self.off = (self.off * FADES).max(off);
-        }
+        self.count(&s);
         let delay = s.came - s.sent;
-        let last = self.samples.back().map(|l| l.came - l.sent);
-        if let Some(last) = last {
-            self.jitter += ((delay - last).abs().min(0.05) - self.jitter) * 0.1;
+        // (What it differs from the two before: a queue that grows or drains
+        // evenly is none.)
+        let mut before = self.samples.iter().rev().map(|l| l.came - l.sent);
+        if let (Some(last), Some(one)) = (before.next(), before.next()) {
+            let off = (delay - 2.0 * last + one).abs() / 2.0;
+            self.jitter += (off.min(0.05) - self.jitter) * 0.1;
         }
         self.floor = Some(match self.floor {
             Some((floor, t)) => {
@@ -617,105 +783,274 @@ impl Tunnel {
         }
     }
 
-    /// The samples that count, with what was lost up to each: the least of
-    /// what was missing then and later (what only came late is not lost).
-    fn lost(&self) -> Vec<(Sample, f64)> {
-        let mut least = f64::INFINITY;
-        let mut out: Vec<(Sample, f64)> = self
-            .samples
-            .iter()
-            .rev()
-            .take_while(|s| s.sent >= self.since)
-            .map(|s| {
-                least = least.min(s.tx - s.rx);
-                (*s, least)
-            })
-            .collect();
-        out.reverse();
-        out
+    /// Takes the counts of a sample: what left and arrived of the rounds.
+    fn count(&mut self, s: &Sample) {
+        let asked = self.samples.back().map(|l| l.sent);
+        if let Some(asked) = asked {
+            self.late *= LATE_FADES.powf((s.sent - asked).max(0.0));
+        }
+        let oldest = (s.round + AHEAD + 1).saturating_sub(NUMBERS);
+        while self.rounds.front().is_some_and(|r| r.n < oldest) {
+            self.rounds.pop_front();
+        }
+        let waits = self.waits * 1.5;
+        for n in oldest..=s.round {
+            let at = usize::try_from(n % NUMBERS).unwrap_or(0);
+            let Some((_, left, got)) = self.before[at].filter(|(of, ..)| *of == n) else {
+                continue;
+            };
+            let packets = s.left[at].packets - left.packets;
+            if packets <= 0.0 {
+                continue;
+            }
+            let mut round = Round {
+                n,
+                packets,
+                bytes: s.left[at].bytes - left.bytes,
+                got: (s.got[at] - got).min(packets),
+                waits,
+            };
+            let place = self.rounds.iter().position(|r| r.n >= n);
+            match place.filter(|i| self.rounds[*i].n == n) {
+                Some(i) => {
+                    let old = self.rounds[i];
+                    // (While it runs, and what waits of it leaves.)
+                    round.waits = if n + 2 > s.round {
+                        old.waits.max(waits)
+                    } else {
+                        old.waits
+                    };
+                    // Some of it was not there when the question before this
+                    // one was: so much later it came.
+                    if round.got - old.got > (packets * 0.001).max(1.5)
+                        && let Some(asked) = asked
+                    {
+                        self.late = self.late.max((asked - old.gone()).min(LATE_MAX));
+                    }
+                    self.rounds[i] = round;
+                }
+                None => self
+                    .rounds
+                    .insert(place.unwrap_or(self.rounds.len()), round),
+            }
+        }
+        // The next rounds: what the last ones with their numbers had.
+        for n in s.round + 1..=s.round + AHEAD {
+            let at = usize::try_from(n % NUMBERS).unwrap_or(0);
+            self.before[at] = Some((n, s.left[at], s.got[at]));
+        }
     }
 
-    /// IP bytes on the path per byte of WireGuard.
-    fn ratio(&self) -> f64 {
-        match (self.samples.front(), self.samples.back()) {
-            (Some(a), Some(b)) if b.tx - a.tx > 20.0 * PACKET => {
-                ((b.path - a.path) / (b.tx - a.tx)).clamp(1.0, 2.0)
-            }
-            _ => 1.02,
-        }
+    /// How long after a question the packets that left before it may still
+    /// come (s).
+    fn lag(&self) -> f64 {
+        (self.late * 1.3 + 0.1).clamp(LATE_MIN, LATE_MAX)
+    }
+
+    /// The rounds that count and had their time to arrive, as the last
+    /// question tells: what is missing of them is lost.
+    fn lost(&self) -> Vec<Round> {
+        let Some(asked) = self.samples.back().map(|s| s.sent) else {
+            return Vec::new();
+        };
+        let lag = self.lag();
+        self.rounds
+            .iter()
+            .filter(|r| r.began() >= self.since && r.gone() + lag <= asked)
+            .copied()
+            .collect()
     }
 
     /// The last `secs` of what counts (`None`: not that much yet).
-    fn span(&self, lost: &[(Sample, f64)], secs: f64) -> Option<Span> {
-        let (b, lost_b) = lost.last()?;
-        let (a, lost_a) = lost
+    fn span(&self, rounds: &[Round], secs: f64) -> Option<Span> {
+        let last = rounds.last()?.n;
+        let from = rounds
             .iter()
-            .rev()
-            .find(|(s, _)| b.sent - s.sent >= secs * 0.95)?;
-        let tx = b.tx - a.tx;
-        if tx <= 0.0 {
-            return None;
-        }
-        Some(Span {
-            secs: b.sent - a.sent,
-            sent: tx * self.ratio(),
-            lost: ((lost_b - lost_a) / tx).clamp(0.0, 1.0),
-            slack: self.off.max(SLACK),
-        })
+            .rposition(|r| (last - r.n + 1) as f64 * ROUND >= secs)?;
+        Span::of(&rounds[from..])
     }
 
     /// The share of `span` lost beyond what the path always loses, where it
     /// is an overload at the threshold `least`.
     fn excess(&self, span: &Span, least: f64) -> Option<f64> {
-        let packets = (span.sent / PACKET).max(1.0);
-        let usual = 4.0 * (self.base * (1.0 - self.base) / packets).sqrt() + 2.0 * self.blur;
+        let usual = 4.0 * (self.base * (1.0 - self.base) / span.packets).sqrt() + 2.0 * self.blur;
+        let own = OWN_TIMES * self.own_over(span.secs);
         let over = span.lost - self.base;
-        (over > least.max(span.blur()).max(usual)).then_some(over)
+        (over > least.max(span.blur()).max(usual).max(own)).then_some(over)
+    }
+
+    /// The most the path lost by itself over `secs`, as the spans that were
+    /// seen tell: no more than over a shorter one, nor than all of a longer
+    /// one.
+    fn own_over(&self, secs: f64) -> f64 {
+        SPANS
+            .iter()
+            .zip(self.own)
+            .map(|((of, _), own)| own * (of / secs.max(1e-3)).max(1.0))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The most that was lost over each of [`SPANS`] lately, whatever was
+    /// made of it.
+    fn peaks(&self) -> [f64; SPANS.len()] {
+        let rounds: Vec<Round> = self.rounds.iter().copied().collect();
+        let asked = self.samples.back().map_or(0.0, |s| s.sent - self.lag());
+        let known = &rounds[..rounds.partition_point(|r| r.gone() <= asked)];
+        SPANS.map(|(secs, _)| {
+            let n = known
+                .iter()
+                .take_while(|r| (r.n - known[0].n + 1) as f64 * ROUND < secs);
+            known
+                .windows((n.count() + 1).min(known.len()).max(1))
+                .filter_map(Span::of)
+                .map(|s| s.lost)
+                .fold(0.0, f64::max)
+        })
+    }
+
+    /// A loss ended by itself. The second one within [`BACK`] says that it is
+    /// the path's own.
+    fn ended(&mut self, rounds: &[Round], now: f64) {
+        let Some(last) = rounds.iter().rfind(|r| self.lossy(r)).map(|r| r.n) else {
+            return;
+        };
+        match self.burst {
+            Some((n, at)) if last > n + 2 => {
+                if now - at < BACK {
+                    self.is_own(now);
+                }
+                self.burst = Some((last, now));
+            }
+            Some(_) => {}
+            None => self.burst = Some((last, now)),
+        }
+    }
+
+    /// The loss that was seen is the path's own: as much of it is none from
+    /// here on.
+    fn is_own(&mut self, now: f64) {
+        let peaks = self.peaks();
+        for ((own, peak), (_, least)) in self.own.iter_mut().zip(peaks).zip(SPANS) {
+            *own = own.max(peak - self.base).max(least);
+        }
+        (self.own_seen, self.own_said) = (now, now);
     }
 
     /// What is lost now beyond the usual, at `part` of the thresholds.
-    fn overload(&self, lost: &[(Sample, f64)], part: f64) -> Option<Span> {
+    fn overload(&self, rounds: &[Round], part: f64) -> Option<Span> {
         SPANS.iter().find_map(|(secs, least)| {
-            let span = self.span(lost, *secs)?;
+            let span = self.span(rounds, *secs)?;
             self.excess(&span, least * part).map(|_| span)
         })
     }
 
-    /// What the path carried while it dropped: the most that arrived per
-    /// second over a short span with loss in it (`None`: no such span yet).
-    /// Where nothing is known yet, a path that only just began to drop is
-    /// full from the first loss on: a span that began before has the start
-    /// of the transfer in it.
-    fn carried(&self, lost: &[(Sample, f64)], within: f64) -> Option<f64> {
-        let newest = lost.last()?.0.sent;
-        let gone = |i: usize| i > 0 && lost[i].1 - lost[i - 1].1 > LOST_MIN * PACKET / 2.0;
-        let first = (0..lost.len()).find(|i| gone(*i));
-        let young = self.limit.is_none() && first.is_some_and(|i| newest - lost[i].0.sent < YOUNG);
-        let mut best: Option<f64> = None;
-        for (i, (a, lost_a)) in lost.iter().enumerate() {
-            if newest - a.sent > within || (young && !gone(i)) {
-                continue;
-            }
-            let least = if young { RATE_SPAN / 2.0 } else { RATE_SPAN };
-            let to = |secs: f64| lost[i..].iter().find(|(s, _)| s.at - a.at >= secs);
-            let Some((b, lost_b)) = to(RATE_SPAN).or_else(|| to(least)) else {
-                break;
-            };
-            if lost_b > lost_a {
-                let rate = (b.rx - a.rx) / (b.at - a.at);
-                best = Some(best.map_or(rate, |r: f64| r.max(rate)));
-            }
-        }
-        // (Over so short a span the clocks' jitter counts.)
-        let sure = if young { 0.98 } else { 1.0 };
-        best.map(|r| r * self.ratio() * sure)
+    /// A round lost more than the path always does.
+    fn lossy(&self, r: &Round) -> bool {
+        r.lost() > (r.packets * (self.base + 0.002)).max(1.5)
     }
 
-    /// What arrived per second since `from` (a time here).
+    /// Whether the loss of `rounds` goes on. `Some(false)`: it ended, though
+    /// the tunnel sent as much as before; `None`: that shows with the next
+    /// rounds.
+    fn goes_on(&self, rounds: &[Round]) -> Option<bool> {
+        let last = rounds.iter().rposition(|r| self.lossy(r))?;
+        let after = &rounds[last + 1..];
+        let full = |r: &&Round| r.bytes > rounds[last].bytes * 0.9;
+        match after.len() {
+            // (It sent less since: nothing says that it ended by itself.)
+            n if n > after.iter().filter(full).count() => Some(true),
+            0 | 1 => {
+                let from = rounds[..=last].iter().rposition(|r| !self.lossy(r));
+                let n = last - from.map_or(0, |i| i + 1) + 1;
+                // (The first ones that are known: a transfer that just began.)
+                (n >= GOES_ON || from.is_none() && n >= 2).then_some(true)
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// What the path carried while it dropped: the most that arrived per
+    /// second of two rounds with loss in them (`None`: none yet). Not of
+    /// the first one where there are others: it filled the buffer.
+    fn carried(&self, rounds: &[Round], within: f64) -> Option<f64> {
+        let newest = rounds.last()?.began();
+        let lossy = |r: &Round| self.lossy(r);
+        let pairs: Vec<&[Round]> = rounds
+            .windows(2)
+            .filter(|w| newest - w[0].began() <= within && w[1].n == w[0].n + 1)
+            .filter(|w| w.iter().any(lossy))
+            // (Not the round a transfer began in, as long as the loss goes on
+            // and there will be others.)
+            .filter(|w| {
+                let (a, b) = (w[0].bytes, w[1].bytes);
+                a.min(b) > a.max(b) * 0.7
+                    || newest - w[0].began() > 0.8
+                    || !rounds.last().is_some_and(lossy)
+            })
+            .collect();
+        let full: Vec<&[Round]> = pairs.iter().filter(|w| lossy(&w[0])).copied().collect();
+        let of = match full.len() {
+            0 => &pairs[..],
+            1 => &full[..],
+            _ => &full[1..],
+        };
+        let most = of.iter().map(|w| arrives(w)).reduce(f64::max)?;
+        // (Where a deep buffer took a part of it, less came out at the other
+        // end: more less than the delay makes by itself.)
+        let out = self
+            .comes_out(1.0)
+            .filter(|out| *out < most * (0.95 - 1.5 * self.sways));
+        Some(out.unwrap_or(most))
+    }
+
+    /// What the path carried of a step it did not carry whole.
+    fn carried_of(&self, rounds: &[Round]) -> Option<f64> {
+        self.carried(rounds, f64::INFINITY)
+            .or_else(|| self.arrived(self.since))
+    }
+
+    /// What arrived per second of what left since `from` (a time here).
     fn arrived(&self, from: f64) -> Option<f64> {
+        let rounds = self.lost();
+        let first = rounds.iter().position(|r| r.began() >= from)?;
+        (rounds.len() - first >= 2).then(|| arrives(&rounds[first..]))
+    }
+
+    /// ... of the last two rounds of them.
+    fn arrived_lately(&self, from: f64) -> Option<f64> {
+        let rounds = self.lost();
+        let last = &rounds[rounds.len().checked_sub(2)?..];
+        (last[0].began() >= from).then(|| arrives(last))
+    }
+
+    /// What came out of the path per second over the last `secs` (a queue
+    /// that grows takes the rest): over less than a second the delay that
+    /// changes counts more than that.
+    fn comes_out(&self, secs: f64) -> Option<f64> {
         let b = self.samples.back()?;
-        let a = self.samples.iter().find(|s| s.sent >= from)?;
-        (b.at - a.at >= RATE_SPAN * 0.9).then(|| (b.rx - a.rx) / (b.at - a.at) * self.ratio())
+        let a = self.samples.iter().rev().find(|s| b.at - s.at >= secs)?;
+        let got = |s: &Sample| s.got.iter().sum::<f64>();
+        let span = Span::of(&self.rounds.iter().copied().collect::<Vec<_>>())?;
+        Some((got(b) - got(a)) / (b.at - a.at) * span.bytes / span.packets)
+    }
+
+    /// The change of the delay that says something about the queue (s): more
+    /// than it does by itself.
+    fn noise(&self) -> f64 {
+        QUEUE_PROBE.max(3.0 * self.jitter).max(1.5 * self.sways)
+    }
+
+    /// Notes how far the delay fell while nothing changed here.
+    fn note_sway(&mut self, now: f64) {
+        self.sways *= SWAY_FADES.powf(0.1);
+        if self.state != State::Hold || now < self.since + 1.2 || self.outage.is_some() {
+            return;
+        }
+        if let (Some(before), Some(after)) =
+            (self.queue(now - 1.2, now - 0.8), self.queue(now - 0.4, now))
+        {
+            self.sways = self.sways.max(before - after);
+        }
     }
 
     /// The mean delay over the least one of the samples between two times.
@@ -753,7 +1088,7 @@ impl Tunnel {
         let Some(a) = self.samples.iter().rev().find(|s| b.sent - s.sent >= 0.45) else {
             return 0.0;
         };
-        (b.path - a.path) / (b.sent - a.sent).max(1e-3)
+        (b.path - a.path) / (b.read - a.read).max(1e-3)
     }
 
     /// It sends as much as its limit lets it.
@@ -775,8 +1110,7 @@ impl Tunnel {
 
     /// A queue stands on its path: that is full.
     fn path_is_full(&self, now: f64) -> bool {
-        self.stands(now - 1.0)
-            .is_some_and(|q| q > QUEUE_PROBE.max(3.0 * self.jitter))
+        self.stands(now - 1.0).is_some_and(|q| q > self.noise())
     }
 
     /// Notes what it sends while it has room: here, and on the path.
@@ -799,7 +1133,7 @@ impl Tunnel {
         // a hundred times as long as it is.
         let queue = self.queue(now - 0.35, now).unwrap_or(0.0);
         self.limit = limit.map(|l| l.max(LEAST));
-        self.drain = if limit.is_some() && queue > QUEUE_PROBE.max(3.0 * self.jitter) {
+        self.drain = if limit.is_some() && queue > self.noise() {
             now + (queue / (1.0 - DRAIN)).min(DRAIN_MAX)
         } else {
             0.0
@@ -808,8 +1142,79 @@ impl Tunnel {
         self.free = None;
     }
 
+    /// Notes what the path shows to carry.
+    fn note_shown(&mut self) {
+        let rounds = self.lost();
+        let Some(last) = rounds.last().map(|r| r.n) else {
+            return;
+        };
+        let from = rounds
+            .iter()
+            .rposition(|r| (last - r.n + 1) as f64 * ROUND >= SHOWN_SPAN);
+        if let Some(from) = from {
+            self.shown = self.shown.max(arrives(&rounds[from..]));
+        }
+    }
+
+    /// A loss showed that the path carries only `carries` now. (Once says
+    /// little about what it carries in a while: most of the way there.)
+    fn shows(&mut self, carries: f64) {
+        if carries < self.shown {
+            self.shown = carries + (self.shown - carries) * 0.25;
+        }
+        self.told = false;
+    }
+
+    /// The limit is far below what the path has shown, or nothing of this
+    /// run says that it is right.
+    fn low(&self) -> bool {
+        self.told || self.limit.is_some_and(|l| l < self.shown * LOW)
+    }
+
+    /// What the limit was cut for arrived after all: it is what it was
+    /// before.
+    fn mistaken(&mut self, now: f64) {
+        let Some(cause) = self.cause else { return };
+        let (first, last) = cause.rounds;
+        let rounds: Vec<Round> = self
+            .rounds
+            .iter()
+            .filter(|r| (first..=last).contains(&r.n))
+            .copied()
+            .collect();
+        let Some(span) = Span::of(&rounds).filter(|_| rounds[0].n == first) else {
+            // (Too long ago.)
+            self.cause = None;
+            return;
+        };
+        if span.lost < cause.share * 0.4 && self.excess(&span, SPANS[1].1).is_none() {
+            self.cause = None;
+            self.state = State::Hold;
+            self.limit = cause.from;
+            self.new &= cause.from.is_some();
+            self.drain = 0.0;
+            self.since = now;
+            self.next = now + PROBE_FIRST;
+            self.said.push(Said::Late {
+                by: self.late,
+                limit: cause.from,
+            });
+        }
+    }
+
     /// Cuts the limit to `limit` for the loss `share`.
     fn cut(&mut self, limit: f64, share: f64, now: f64) {
+        if !matches!(self.state, State::Check { cuts: 1.., .. }) {
+            self.cut_at = now;
+            let rounds = self.lost();
+            let newest = rounds.last().map_or(0, |r| r.n);
+            let lately: Vec<Round> = rounds.into_iter().filter(|r| newest - r.n < 11).collect();
+            self.cause = Span::of(&lately).map(|span| Cause {
+                from: self.learned(),
+                rounds: (lately[0].n, newest),
+                share: span.lost,
+            });
+        }
         let (from, cuts, share) = match self.state {
             State::Check { from, cuts, .. } => (from, cuts + 1, share),
             State::Probe { from, .. } => (Some(from), 1, share),
@@ -820,10 +1225,71 @@ impl Tunnel {
         self.set(Some(limit), now);
     }
 
+    /// Whether the loss of the rounds `of` went on until the limit was cut for
+    /// it. `Some(false)`: it ended while the tunnel sent as much as before,
+    /// so that the cut did not end it; `None`: it sent less by then (TCP), so
+    /// nothing is known.
+    fn lasted(&self, of: (u64, u64)) -> Option<bool> {
+        let last = self
+            .rounds
+            .iter()
+            .filter(|r| (of.0..=of.1).contains(&r.n))
+            .rfind(|r| self.lossy(r))?;
+        // (What left until the new limit held: the rate was the old one.)
+        let after: Vec<Round> = self
+            .rounds
+            .iter()
+            .filter(|r| r.n > last.n && r.began() + ROUND < self.cut_at)
+            .copied()
+            .collect();
+        let full = after
+            .iter()
+            .filter(|r| r.bytes > last.bytes * 0.9)
+            .copied()
+            .collect::<Vec<_>>();
+        if after.is_empty() || after.iter().any(|r| self.lossy(r)) {
+            return Some(true);
+        }
+        (full.len() >= 2).then_some(false)
+    }
+
+    /// A cut seems to have helped. Whether the loss is the path's own all the
+    /// same, as it keeps coming back: then the limit before the first of these
+    /// cuts.
+    fn comes_back(&mut self, from: Option<f64>, cuts: u32, now: f64) -> Option<Option<f64>> {
+        let lasted = || self.cause.and_then(|c| self.lasted(c.rounds));
+        if cuts > 1 || lasted() == Some(true) {
+            // (The path really carries no more.)
+            if now - self.own_said < REFUTED {
+                self.times = (self.times * 2).min(TIMES_MAX);
+            }
+            self.series = None;
+            return None;
+        }
+        let series = match self.series.filter(|s| now - s.last < BACK) {
+            Some(s) => Series {
+                cuts: s.cuts + 1,
+                last: now,
+                ..s
+            },
+            None => Series {
+                top: from,
+                cuts: 1,
+                last: now,
+            },
+        };
+        self.series = Some(series);
+        (series.cuts >= self.times).then_some(series.top)
+    }
+
     /// The limit it has holds: the next try in `every`.
     fn hold(&mut self, every: f64, now: f64) {
         self.state = State::Hold;
-        self.every = every.clamp(PROBE_MIN, PROBE_MAX);
+        self.every = if self.low() {
+            PROBE_LOW
+        } else {
+            every.clamp(PROBE_MIN, PROBE_MAX)
+        };
         self.next = now + self.every;
         self.seen = now;
     }
@@ -834,26 +1300,20 @@ impl Tunnel {
         let State::Check { from, share, cuts } = self.state else {
             return false;
         };
-        let lost = self.lost();
-        let (Some((first, _)), Some((last, _))) = (lost.first(), lost.last()) else {
-            return false;
-        };
-        let secs = last.sent - first.sent;
-        let Some(span) = self.span(&lost, secs) else {
+        let Some(span) = Span::of(&self.lost()) else {
             return false;
         };
         let before = share.max(1e-4);
         // Much is still lost: at once.
-        if span.secs >= 0.28
+        if span.secs >= 0.25
             && span.lost > HEAVY.max(span.blur())
             && span.lost > self.base * 1.5
             && cuts < CUTS_HEAVY
+            && self.goes_on(&self.lost()) == Some(true)
         {
             return true;
         }
-        let packets = span.sent / PACKET;
-        let need = (4.0 * self.off.max(SLACK) / before).clamp(0.5, 3.5);
-        if span.secs < need || (packets * before < 25.0 && span.secs < 3.5) {
+        if span.secs < 0.5 || (span.packets * before < 25.0 && span.secs < 3.0) {
             return false;
         }
         if span.lost < before * STAYS || span.lost <= span.blur() {
@@ -867,8 +1327,15 @@ impl Tunnel {
                 };
                 return true;
             }
+            if let Some(top) = self.comes_back(from, cuts, now) {
+                self.is_own(now);
+                self.series = None;
+                self.random(before, top, now);
+                return false;
+            }
             self.base = self.base.min(span.lost);
             let limit = self.limit.unwrap_or_default();
+            self.shows(limit / BELOW);
             self.said.push(Said::Cut {
                 carries: limit / BELOW,
                 lost: before,
@@ -889,37 +1356,48 @@ impl Tunnel {
         // The same at any rate.
         self.blur = (span.lost - before).abs().max(span.lost * 0.15);
         self.base = span.lost;
-        self.said.push(Said::Random {
-            lost: span.lost,
-            limit: from,
-        });
+        self.is_own(now);
+        self.random(span.lost, from, now);
+        false
+    }
+
+    /// The loss is the path's own: the limit is `limit` again, what it was
+    /// before it was cut for that.
+    fn random(&mut self, lost: f64, limit: Option<f64>, now: f64) {
+        self.said.push(Said::Random { lost, limit });
         self.state = State::Hold;
-        self.set(from, now);
+        self.cause = None;
+        self.set(limit, now);
         self.drain = 0.0;
         self.hold(PROBE_MIN, now);
         if self.new {
             self.next = now + PROBE_FIRST;
         }
-        false
     }
 
     /// The loss the path has anyway goes down with what is seen (up it only
     /// goes with a check).
-    fn settle_base(&mut self, lost: &[(Sample, f64)], now: f64) {
+    fn settle_base(&mut self, lost: &[Round], now: f64) {
         let Some(span) = self.span(lost, 3.0) else {
             return;
         };
         if self.base > 0.0 && span.lost < self.base {
             self.base += (span.lost - self.base) * 0.02;
         }
-        if span.sent > 100.0 * PACKET {
+        if span.packets > 100.0 {
             self.seen = now;
+        }
+        if span.lost - self.base > self.own[SPANS.len() - 1] * 0.5 {
+            self.own_seen = now;
+        } else if now - self.own_seen > OWN_FADES {
+            self.own = self.own.map(|own| own / 2.0);
+            self.own_seen = now;
         }
     }
 
-    /// The step of a try: what it says once it is seen. `Some(true)`: it
-    /// arrived whole, `Some(false)`: it did not.
-    fn step(&self, now: f64) -> Option<(bool, f64)> {
+    /// The step of a try: what it says once it is seen, and the rate the path
+    /// carries by that (0: the traffic did not take the step).
+    fn step(&self, now: f64) -> Option<(Step, f64)> {
         let State::Probe {
             step, began, delay, ..
         } = self.state
@@ -929,27 +1407,41 @@ impl Tunnel {
         let lost = self.lost();
         let rate = self.limit.unwrap_or_default() * (1.0 + step);
         let over = |span: &Span, least: f64| self.excess(span, least).is_some();
-        // What came of a step too far is seen at once.
-        if let Some(span) = self.span(&lost, 0.28)
+        // What came of a step too far is seen at once. (Where it is not known
+        // yet whether the loss goes on, the next rounds say it.)
+        let goes_on = self.goes_on(&lost);
+        if let Some(span) = self.span(&lost, 0.25)
             && over(&span, 0.02)
+            && goes_on != Some(false)
         {
-            return Some((false, self.arrived(self.since).unwrap_or(rate)));
+            goes_on?;
+            return Some((Step::Lost, self.carried_of(&lost).unwrap_or(rate)));
         }
         let span = self.span(&lost, STEP_SPAN)?;
         let from = self.since + STEP_SPAN * 0.5;
+        // (Far below what the path showed, a little more of a delay ends no
+        // try.)
+        let least = if self.low() { QUEUE_STANDS } else { 0.0 };
         if let (Some(before), Some(queue)) = (delay, self.queue(from, now))
-            && queue - before > QUEUE_PROBE.max(3.0 * self.jitter)
+            && queue - before > self.noise().max(least)
         {
-            return Some((false, self.arrived(self.since).unwrap_or(rate)));
+            // (What fills the buffer arrives too, but the path does not carry
+            // it.)
+            let out = self.comes_out(STEP_SPAN * 0.8).unwrap_or(rate);
+            return Some((
+                Step::Queues,
+                self.arrived(self.since).unwrap_or(rate).min(out),
+            ));
         }
-        if over(&span, 0.004) {
-            return Some((false, self.arrived(self.since).unwrap_or(rate)));
+        if over(&span, 0.004) && goes_on != Some(false) {
+            goes_on?;
+            return Some((Step::Lost, self.carried_of(&lost).unwrap_or(rate)));
         }
         // Only where the traffic took the step.
         if span.rate() >= rate / (1.0 + step) * (1.0 + step * 0.4) || self.waits > WAITS {
-            return Some((true, rate));
+            return Some((Step::Whole, rate));
         }
-        (now - began > STEP_LONGEST).then_some((false, 0.0))
+        (now - began > STEP_LONGEST + self.lag() + self.trip).then_some((Step::NotTaken, 0.0))
     }
 }
 
@@ -990,6 +1482,9 @@ impl<K: Ord + Clone> Law<K> {
         let keys: Vec<K> = self.tunnels.keys().cloned().collect();
         for t in self.tunnels.values_mut() {
             t.follow(now);
+            t.mistaken(now);
+            t.note_shown();
+            t.note_sway(now);
         }
         let full = self.tunnels.values().any(|t| t.path_is_full(now));
         for t in self.tunnels.values_mut() {
@@ -997,6 +1492,7 @@ impl<K: Ord + Clone> Law<K> {
         }
         self.note_free(&keys, now);
         let trying = keys.iter().find(|k| self.tunnels[*k].trying()).cloned();
+        let trying = trying.filter(|key| !self.ends_try(key, now));
         if let Some(key) = &trying {
             self.try_goes_on(key, now);
         } else {
@@ -1019,6 +1515,30 @@ impl<K: Ord + Clone> Law<K> {
             .collect()
     }
 
+    /// Ends the try of `key` where another tunnel loses far more than the try
+    /// adds: that comes first.
+    fn ends_try(&mut self, key: &K, now: f64) -> bool {
+        let Some(t) = self.tunnels.get(key) else {
+            return false;
+        };
+        let State::Probe { step, .. } = t.state else {
+            return false;
+        };
+        let added = t.limit.unwrap_or_default() * step;
+        let other = self.tunnels.iter().any(|(k, o)| {
+            let lost = o.lost();
+            k != key
+                && o.overload(&lost, 1.0)
+                    .is_some_and(|s| s.lost * s.rate() > added * 2.0)
+                && o.goes_on(&lost) == Some(true)
+        });
+        if other && let Some(t) = self.tunnels.get_mut(key) {
+            t.set(t.limit, now);
+            t.hold(PROBE_MIN, now);
+        }
+        other
+    }
+
     /// What the tunnels but `key` send now, as far as their limits let them
     /// (one that was cut a moment ago sent more, and that is not free now).
     fn others(&self, key: &K, now: f64) -> f64 {
@@ -1037,7 +1557,7 @@ impl<K: Ord + Clone> Law<K> {
             .filter(|(k, _)| *k != key)
             .map(|(_, t)| {
                 let sends = t.sending(now).min(t.limit.unwrap_or(f64::INFINITY));
-                t.arrived(since).map_or(sends, |got| got.min(sends))
+                t.arrived_lately(since).map_or(sends, |got| got.min(sends))
             })
             .sum()
     }
@@ -1047,17 +1567,24 @@ impl<K: Ord + Clone> Law<K> {
     fn note_free(&mut self, keys: &[K], now: f64) {
         for key in keys {
             let others = self.others(key, now);
+            // (As far as it is known that all of it arrived.)
+            let beside: f64 = self
+                .tunnels
+                .iter()
+                .filter(|(k, t)| *k != key && t.sending(now) > 0.0)
+                .filter_map(|(_, t)| t.arrived_lately(0.0))
+                .sum();
             if let Some(t) = self.tunnels.get_mut(key) {
                 // (At the limit without a queue or loss: the path carries
                 // what the others send, too.)
                 if t.state == State::Hold
                     && now > t.since + 0.5
                     && t.at_limit(now)
-                    && t.queue(now - 0.3, now)
-                        .is_some_and(|q| q < QUEUE_PROBE.max(3.0 * t.jitter))
+                    && t.queue(now - 0.3, now).is_some_and(|q| q < t.noise())
                     && t.overload(&t.lost(), 1.0).is_none()
                 {
-                    t.along = Some(t.along.map_or(others, |a| a.max(others)));
+                    let beside = beside.min(others);
+                    t.along = Some(t.along.map_or(beside, |a| a.max(beside)));
                 }
                 let free = t
                     .limit
@@ -1093,17 +1620,22 @@ impl<K: Ord + Clone> Law<K> {
         }
         let lost = t.lost();
         if t.overload(&lost, 1.0).is_some() {
-            self.share(key, now);
+            match t.goes_on(&lost) {
+                Some(true) => self.share(key, now),
+                Some(false) => t.ended(&lost, now),
+                None => {}
+            }
             return;
         }
         t.settle_base(&lost, now);
         // A queue that stands at the limit: the path carries less.
         if t.limit.is_some()
-            && now - t.since > 0.6
+            && now - t.since > STANDS_FOR
             && t.at_limit(now)
-            && t.stands(now - 0.6).is_some_and(|q| q > QUEUE_STANDS)
+            && t.stands(now - STANDS_FOR)
+                .is_some_and(|q| q > QUEUE_STANDS.max(1.5 * t.sways))
         {
-            let carries = t.arrived(now - 1.2).unwrap_or_default();
+            let carries = t.comes_out(1.0).unwrap_or_default();
             if carries > 0.0 && t.limit.is_some_and(|l| carries < l) {
                 t.said.push(Said::Cut {
                     carries,
@@ -1145,7 +1677,7 @@ impl<K: Ord + Clone> Law<K> {
             }
             let lost = t.lost();
             let span = if k == key {
-                t.overload(&lost, 1.0).or_else(|| t.span(&lost, 0.28))
+                t.overload(&lost, 1.0).or_else(|| t.span(&lost, 0.25))
             } else {
                 t.overload(&lost, 0.5)
             };
@@ -1220,13 +1752,17 @@ impl<K: Ord + Clone> Law<K> {
             return false;
         };
         let rest = self.others(key, now) - small;
-        // (What both send now arrives, but for the little that shows as a
+        // (What arrives of both now, but for the little that shows as a
         // queue.)
+        let gets = |k: &K| self.tunnels.get(k).and_then(|t| t.arrived_lately(0.0));
+        let (Some(a), Some(b)) = (gets(key), gets(&other)) else {
+            return false;
+        };
         let has = t
             .limit
             .zip(t.along)
-            .map_or(0.0, |(l, along)| l + (along - rest).max(0.0))
-            .max((sends + small) * ARRIVES);
+            .map_or(0.0, |(l, along)| (l + (along - rest).max(0.0)) * BELOW)
+            .max((a.min(sends) + b.min(small)) * ARRIVES);
         let pair = (other.clone(), key.clone());
         let before = self.lends.insert(pair.clone(), (now, small));
         let took = self.tunnels.get(&other).map_or(0.0, |o| o.most);
@@ -1253,7 +1789,7 @@ impl<K: Ord + Clone> Law<K> {
         if let Some(t) = self.tunnels.get_mut(key) {
             let lost = t.lost();
             if let (Some(span), Some(carried)) = (
-                t.overload(&lost, 1.0).or_else(|| t.span(&lost, 0.28)),
+                t.overload(&lost, 1.0).or_else(|| t.span(&lost, 0.25)),
                 t.carried(&lost, 1.5),
             ) {
                 t.cut(carried * BELOW, span.lost, now);
@@ -1280,10 +1816,12 @@ impl<K: Ord + Clone> Law<K> {
     /// of both. False:
     /// there is none, or it was tried and changed nothing.
     fn lend(&mut self, key: &K, carried: f64, lost: f64, now: f64) -> bool {
+        // (A loss below the limit that is checked does not come of its own
+        // rate.)
         if self
             .tunnels
             .get(key)
-            .is_none_or(|t| matches!(t.state, State::Check { cuts: 1.., .. }))
+            .is_none_or(|t| matches!(t.state, State::Check { cuts: 1.., .. }) && t.at_limit(now))
         {
             return false;
         }
@@ -1294,7 +1832,8 @@ impl<K: Ord + Clone> Law<K> {
             .filter(|(k, t)| {
                 *k != key
                     && !t.checking()
-                    && (t.limit.is_none() || t.at_limit(now))
+                    // (One connection that loses at times uses most of it.)
+                    && t.limit.is_none_or(|l| t.at_limit(now) || t.sending(now) > l * USES)
                     && !self.apart.contains_key(&(key.clone(), (*k).clone()))
             })
             .map(|(k, t)| (k.clone(), t.sending(now)))
@@ -1314,11 +1853,11 @@ impl<K: Ord + Clone> Law<K> {
         // both seem to get through now: a part of it fills the buffer, and
         // with more than there is the loss would stay.)
         let seems = (carried + sends) * BELOW;
-        let total = self
-            .tunnels
-            .get(&by)
-            .and_then(|t| Some(seems.min(t.limit? + t.along?)))
-            .unwrap_or(seems);
+        let total = [key, &by]
+            .iter()
+            .filter_map(|k| self.tunnels.get(*k))
+            .filter_map(|t| Some(t.limit? + t.along?))
+            .fold(seems, f64::min);
         let wants = self.tunnels.get(key).map_or(0.0, |t| t.wants(now));
         let gets = wants.min(total / 2.0);
         self.split(key, &by, (gets, total - gets), lost, now);
@@ -1380,6 +1919,13 @@ impl<K: Ord + Clone> Law<K> {
             if t.trying() || t.outage.is_some() || now < t.since + 0.5 || !t.at_limit(now) {
                 continue;
             }
+            // (What the limit itself loses is not for a try to find.)
+            let lost = t.lost();
+            if t.span(&lost, STEP_SPAN)
+                .is_none_or(|span| t.excess(&span, 0.004).is_some())
+            {
+                continue;
+            }
             // What the others leave: it is free after a while, until then
             // they may come back for it.
             let mut step = 0.0;
@@ -1430,18 +1976,23 @@ impl<K: Ord + Clone> Law<K> {
         else {
             return;
         };
-        let gone = now - began > STEP_LONGEST + 1.0;
-        let Some((whole, rate)) = t.step(now).or(gone.then_some((false, 0.0))) else {
+        let gone = now - began > STEP_LONGEST + t.lag() + t.trip + 1.0;
+        let Some((step_was, rate)) = t.step(now).or(gone.then_some((Step::NotTaken, 0.0))) else {
             return;
         };
         // Others that give way to it say that the path is full, too.
         let had = t.along.unwrap_or(others);
         let gave = had - others > (had * 0.05).max((rate - from) * 0.1);
-        if whole && !gave {
+        if step_was == Step::Whole && !gave {
             t.limit = Some(rate);
+            let (times, most) = if t.low() && step >= STEP_NEW {
+                (3.0, STEP_LOW_MAX)
+            } else {
+                (2.0, STEP_MAX)
+            };
             t.state = State::Probe {
                 from,
-                step: (step * 2.0).clamp(STEP, STEP_MAX),
+                step: (step * times).clamp(STEP, most),
                 began: now,
                 delay,
             };
@@ -1450,7 +2001,11 @@ impl<K: Ord + Clone> Law<K> {
             return;
         }
         let before = t.limit.unwrap_or_default();
-        if rate > 0.0 {
+        if gave {
+            // (How much of it is theirs shows only later. The step before
+            // took nothing of them.)
+            t.set(Some(before), now);
+        } else if rate > 0.0 {
             // It was full: what arrived is what it carries, and what the
             // others gave way with is theirs.
             let all = (rate + others) * BELOW;
@@ -1467,19 +2022,30 @@ impl<K: Ord + Clone> Law<K> {
         if more {
             t.said.push(Said::Raised { from, limit });
         }
-        if rate > 0.0 {
+        if step_was == Step::Queues && t.low() {
+            // (No proof of an edge that far below what the path showed.)
+            t.hold(PROBE_MIN, now);
+        } else if rate > 0.0 {
             // (The edge: from here on a little at a time.)
             t.new = false;
+            if step_was == Step::Lost {
+                t.shows(rate);
+            }
             t.hold(if more { PROBE_MIN } else { t.every * 2.0 }, now);
         } else {
-            // (Nothing was lost on it: again soon, the traffic may grow.)
+            // (Nothing was lost on it: again soon, the traffic may grow. Not
+            // over and over: the others are not looked at meanwhile.)
             t.hold(t.every, now);
-            t.next = now + PROBE_FIRST;
+            if !t.idle_try {
+                t.next = now + PROBE_FIRST;
+            }
         }
+        t.idle_try = step_was == Step::NotTaken;
         // The others at their limit that lost with it have the same path;
         // whether one that sends more and did not has it too, shows.
         let since = t.since;
-        let lost = t.span(&t.lost(), 0.28).map_or(0.0, |s| s.lost);
+        let lost = t.span(&t.lost(), 0.25).map_or(0.0, |s| s.lost);
+        let added = before * step;
         let mut partner: Option<(K, f64, bool)> = None;
         for (k, o) in &mut self.tunnels {
             if k == key {
@@ -1489,7 +2055,7 @@ impl<K: Ord + Clone> Law<K> {
             let same = o.overload(&lost, 0.5).is_some()
                 || o.queue(now - 0.3, now)
                     .zip(o.queue(began - 0.4, began))
-                    .is_some_and(|(q, b)| q - b > QUEUE_PROBE.max(3.0 * o.jitter) * 0.7);
+                    .is_some_and(|(q, b)| q - b > o.noise() * 0.7);
             let apart = self.apart.get(&(key.clone(), k.clone()));
             if rate > 0.0
                 && (same || apart.is_none_or(|until| now >= *until))
@@ -1500,8 +2066,12 @@ impl<K: Ord + Clone> Law<K> {
             {
                 partner = Some((k.clone(), l, same));
             }
-            // What they lost came of the try.
-            o.since = o.since.max(since);
+            // What they lost came of the try, unless it is far more than that
+            // added.
+            let theirs = o.span(&lost, 0.25).map_or(0.0, |s| s.lost * s.rate());
+            if theirs < added * 2.0 {
+                o.since = o.since.max(since);
+            }
         }
         if let Some((k, l, same)) = partner {
             let each = f64::midpoint(l, limit);

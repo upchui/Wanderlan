@@ -871,6 +871,8 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
 /// option goes without the limit from the start: those two would go for a
 /// fault that is not theirs. A limit the user set goes last of the three,
 /// so any of them that is at fault goes alone.
+/// On the way in it is the count of what arrives, for a limit the peer
+/// learns: that goes first, where the program loads without it.
 fn limit_refused(actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSpec>) {
     if actual.hooks_refused.is_empty() {
         return;
@@ -886,6 +888,20 @@ fn limit_refused(actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSp
         };
         if actual.hooks_refused.contains_key(&alone.hash()) {
             spec.limit = None;
+        }
+    }
+    for spec in out
+        .values_mut()
+        .filter(|s| s.limit.is_some() && s.direction == Direction::Ingress)
+    {
+        let without = HookSpec {
+            limit: None,
+            ..spec.clone()
+        };
+        if actual.hooks_refused.contains_key(&spec.hash())
+            && !actual.hooks_refused.contains_key(&without.hash())
+        {
+            *spec = without;
         }
     }
 }
@@ -1158,22 +1174,48 @@ pub fn unbundles(desired: &Desired, actual: &Actual, wg: &crate::desired::WgSpec
 
 /// The send limit of the tunnels ([`crate::sys::limit`]): on the way out of
 /// the network's device and of each of its lane devices, for the tunnels
-/// with one ([`crate::desired::WgSpec::limit`]).
+/// with one ([`crate::desired::WgSpec::limit`]); and the count of what
+/// arrives on them, for the limits the peers learn
+/// ([`crate::desired::WgSpec::counted`]).
 fn limits_of(
     desired: &Desired,
     actual: &Actual,
     out: &mut BTreeMap<(String, Direction), HookSpec>,
 ) {
-    for wg in desired.wireguard.iter().filter(|w| !w.limit.is_empty()) {
-        for name in wg_devices(wg, actual) {
-            out.entry((name.to_string(), Direction::Egress))
-                .or_insert_with(|| HookSpec::new(Direction::Egress))
-                .limit = Some(crate::sys::limit::Limit {
-                l3: true,
-                peers: wg.limit.clone(),
-            });
+    for wg in &desired.wireguard {
+        for (direction, peers) in [
+            (Direction::Egress, &wg.limit),
+            (Direction::Ingress, &wg.counted),
+        ] {
+            if peers.is_empty() {
+                continue;
+            }
+            for name in wg_devices(wg, actual) {
+                out.entry((name.to_string(), direction))
+                    .or_insert_with(|| HookSpec::new(direction))
+                    .limit = Some(crate::sys::limit::Limit {
+                    l3: true,
+                    peers: peers.clone(),
+                });
+            }
         }
     }
+}
+
+/// True if this box counts what arrives on the WireGuard device `wg` and
+/// its lanes round by round ([`crate::sys::limit::emit_count`]; it may say
+/// so to a peer that asks): the program that does it is in place on each.
+pub fn counts_rounds(desired: &Desired, actual: &Actual, wg: &crate::desired::WgSpec) -> bool {
+    if wg.counted.is_empty() || actual.bpf_unavailable.is_some() {
+        return false;
+    }
+    let specs = hooks(desired, actual);
+    wg.devices().all(|name| {
+        specs
+            .get(&(name.to_string(), Direction::Ingress))
+            .is_some_and(|s| s.limit.is_some())
+            && in_place(&specs, actual, name, Direction::Ingress)
+    })
 }
 
 /// Why the send limits of the WireGuard device `wg` cannot hold, in the

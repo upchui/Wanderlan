@@ -43,6 +43,19 @@
 //!   it is the relay's: a flood of small flows waits as the bulk does, and
 //!   many connections leave a ping its place.
 //!
+//! **What arrives.** Where the limit is learned every packet carries the
+//! number of its round, the [`ROUND_NS`] it left the block in, in the DSCP
+//! bits of the IP header inside WireGuard ([`stamp`]; nobody else reads
+//! them there: WireGuard copies only the ECN bits out). The box at the
+//! other end counts the packets of each round as they come in
+//! ([`emit_count`]), first of all in its programs, and takes the number
+//! off. So both ends count the same packets: what is missing of a round
+//! once everything had the time to arrive is lost, and nothing else. A
+//! packet that comes late, on another lane or behind others is counted to
+//! its own round whenever it comes, up to [`ROUNDS`] of them later. (Two
+//! counters read at one moment cannot tell a packet that is late from one
+//! that is lost.)
+//!
 //! The daemon writes the rate ([`Ctl`]) with a lease: where it hangs or
 //! ends, the limit ends with the lease, and everything passes as without
 //! one. Without a rate the block only counts (what `shape = "auto"`
@@ -75,6 +88,28 @@ pub const CLOCK_MAP: &str = "wl_lim_clock";
 pub const FLOW_MAP: &str = "wl_lim_flow";
 /// The map of the counters of the slots ([`Counters`], per CPU).
 pub const COUNT_MAP: &str = "wl_lim_cnt";
+
+/// The map of what left ([`Sent`], per CPU; [`ROUNDS`] of them per slot).
+pub const SENT_MAP: &str = "wl_lim_sent";
+/// The map of what arrived (packets, per CPU; [`ROUNDS`] of them per slot).
+pub const GOT_MAP: &str = "wl_lim_got";
+
+/// The tunnels of the box whose packets can be counted as they arrive
+/// ([`assign_got`]).
+pub const GOT_SLOTS: u32 = 128;
+/// The numbers a round can have: each comes again after 4.3 s.
+pub const ROUNDS: usize = 32;
+/// A round is 2^27 ns of the monotonic clock of the box that sends.
+pub const ROUND_SHIFT: u32 = 27;
+pub const ROUND_NS: u64 = 1 << ROUND_SHIFT;
+/// The TOS byte of a packet with a round: this bit, the number in the five
+/// below it, then the two of ECN as they were.
+const STAMPED: i32 = 0x80;
+const ROUND_AT: i32 = 2;
+const ECN: i32 = 3;
+/// The sizes of the values of the two.
+const SENT_SIZE: u32 = 16;
+const GOT_SIZE: u32 = 8;
 
 /// What the IP packets of WireGuard add to a packet inside: the outer IPv4
 /// or IPv6 header, UDP, the header and the tag of WireGuard.
@@ -114,7 +149,8 @@ mod ctl {
     pub const LEASE: i16 = 8;
     pub const WAIT_REST: i16 = 16;
     pub const WAIT_TCP: i16 = 24;
-    pub const SIZE: u32 = 32;
+    pub const STAMP: i16 = 32;
+    pub const SIZE: u32 = 40;
 }
 
 /// The clocks of a slot: of the tunnel, of the rest, of the small flows of
@@ -147,13 +183,15 @@ mod count {
 // --- What the program is made from --------------------------------------------
 
 /// The send limit in the program of a network's WireGuard device
-/// ([`super::hook::HookSpec::limit`]).
+/// ([`super::hook::HookSpec::limit`]); on the way in the count of what
+/// arrives from the peers ([`emit_count`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limit {
     /// The packets are IP packets (a WireGuard device); else they come
     /// after an Ethernet header (the test runs).
     pub l3: bool,
-    /// The peers whose tunnels have a limit or learn one.
+    /// The peers whose tunnels have a limit or learn one; on the way in
+    /// those whose packets are counted.
     pub peers: Vec<LimitPeer>,
 }
 
@@ -162,7 +200,7 @@ pub struct Limit {
 pub struct LimitPeer {
     /// The inner address of the peer: where everything in the tunnel goes.
     pub inner: Ipv4Addr,
-    /// Its slot in the maps ([`assign`]).
+    /// Its slot in the maps ([`assign`]; on the way in [`assign_got`]).
     pub slot: u8,
     /// What WireGuard and the path add to a packet ([`OVER_V4`],
     /// [`OVER_V6`]).
@@ -179,10 +217,12 @@ const S_KEY: i16 = -256;
 const S_NPK: i16 = -248;
 const S_PROTO: i16 = -240;
 const S_FLOWS: i16 = -232;
+const S_SEGS: i16 = -224;
 const S_EPOCH: i16 = -216;
 const S_ROW: i16 = -208;
 const S_BYTES: i16 = -200;
 const S_HASH: i16 = -192;
+const S_STAMP: i16 = -184;
 const S_COUNT: i16 = -176;
 const S_LEASE: i16 = -168;
 const S_WAIT: i16 = -160;
@@ -270,7 +310,7 @@ fn by_epoch(a: &mut Asm, mut emit: impl FnMut(&mut Asm, usize)) {
 }
 
 /// r9 = the bytes the packet takes on the path (r9 before: what one packet
-/// adds). One packet: padded to 16 bytes by WireGuard. A GSO packet: as
+/// adds), on the stack how many packets it is ([`S_SEGS`]). One packet: padded to 16 bytes by WireGuard. A GSO packet: as
 /// the segments it will be cut into, each with the headers of all. They are
 /// read here: the kernel counted the length of the segments
 /// (`qdisc_pkt_len_init`) before the program took the MPTCP option out, and
@@ -289,6 +329,7 @@ fn wire_bytes(a: &mut Asm, off: i32, next: Label) {
     let sized = a.label();
     let some = a.label();
     len(a, off);
+    a.sti(Size::DW, R10, S_SEGS, 1);
     a.ldx(Size::W, R1, R6, SKB_GSO_SIZE);
     a.jmpi(JNE, R1, 0, gso);
     a.alui(ADD, R2, 15);
@@ -361,6 +402,7 @@ fn wire_bytes(a: &mut Asm, off: i32, next: Label) {
     a.alui(ADD, R3, -1);
     a.alu(DIV, R3, R1);
     a.bind(some);
+    a.stx(Size::DW, R10, S_SEGS, R3);
     a.alu(MUL, R9, R3);
     a.alui(ADD, R3, -1);
     a.alu(MUL, R8, R3);
@@ -395,6 +437,43 @@ pub(super) struct Beside<'a> {
     pub cuts: bool,
 }
 
+/// On to `to` with what `set` does for the peer whose address is in r2: its
+/// inner one, or (`short`, and `set` is told) one of its range: a packet
+/// without its option, whose address holds data in its low bits. Else on
+/// after it; r2 used.
+fn by_address(
+    a: &mut Asm,
+    peers: &[LimitPeer],
+    short: &[(Ipv4Addr, u8)],
+    to: Label,
+    set: impl Fn(&mut Asm, &LimitPeer, bool),
+) {
+    let is = |a: &mut Asm, p: &LimitPeer, addr: Ipv4Addr, short: bool| {
+        let other = a.label();
+        a.jmp32i(JNE, R2, u32::from_ne_bytes(addr.octets()), other);
+        set(a, p, short);
+        a.ja(to);
+        a.bind(other);
+    };
+    for p in peers {
+        is(a, p, p.inner, false);
+    }
+    let short: Vec<(&LimitPeer, Ipv4Addr)> = peers
+        .iter()
+        .filter_map(|p| {
+            let (_, index) = short.iter().find(|(peer, _)| *peer == p.inner)?;
+            Some((p, headers::range_of(*index)))
+        })
+        .collect();
+    if !short.is_empty() {
+        let prefix = u32::MAX << (32 - u32::from(headers::RANGE_PREFIX));
+        a.alu32i(AND, R2, u32::from_ne_bytes(prefix.to_be_bytes()));
+        for (p, range) in short {
+            is(a, p, range, true);
+        }
+    }
+}
+
 /// The limit of the packets to the peers of `limit`: counted, given their
 /// departure time; on to `next`, or to `drop` with one that would wait too
 /// long. r6 the skb, an IP packet of a WireGuard device; every other
@@ -424,35 +503,14 @@ pub(super) fn emit(
         a.movi(R7, PARTS);
         a.bind(whole);
     }
-    let to = |a: &mut Asm, p: &LimitPeer, addr: Ipv4Addr| {
-        let other = a.label();
-        a.jmp32i(JNE, R2, u32::from_ne_bytes(addr.octets()), other);
+    by_address(a, &limit.peers, beside.short, peer, |a, p, short| {
         a.movi(R8, i32::from(p.slot));
         a.movi(R9, i32::from(p.over));
-        a.ja(peer);
-        a.bind(other);
-    };
-    for p in &limit.peers {
-        to(a, p, p.inner);
-    }
-    // Without the option: an address of the peer's range, the data in its
-    // low bits; a pure ACK has a protocol of its own.
-    let short: Vec<(&LimitPeer, Ipv4Addr)> = limit
-        .peers
-        .iter()
-        .filter_map(|p| {
-            let (_, index) = beside.short.iter().find(|(peer, _)| *peer == p.inner)?;
-            Some((p, headers::range_of(*index)))
-        })
-        .collect();
-    if !short.is_empty() {
-        let prefix = u32::MAX << (32 - u32::from(headers::RANGE_PREFIX));
-        a.alu32i(AND, R2, u32::from_ne_bytes(prefix.to_be_bytes()));
-        a.movi(R7, PROTO_TCP);
-        for (p, range) in short {
-            to(a, p, range);
+        // (Its pure ACKs have a protocol of their own.)
+        if short {
+            a.movi(R7, PROTO_TCP);
         }
-    }
+    });
     a.ja(next);
 
     a.bind(peer);
@@ -463,6 +521,8 @@ pub(super) fn emit(
     a.stx(Size::DW, R10, S_NPK, R1);
     a.ldx(Size::DW, R1, R0, ctl::LEASE);
     a.stx(Size::DW, R10, S_LEASE, R1);
+    a.ldx(Size::DW, R1, R0, ctl::STAMP);
+    a.stx(Size::DW, R10, S_STAMP, R1);
     // (The longest wait of its kind.)
     let tcp = a.label();
     let waits = a.label();
@@ -503,7 +563,119 @@ pub(super) fn emit(
     a.ldx(Size::DW, R3, R10, S_BYTES);
     add(a, count::BYTES, R3);
     add1(a, count::PACKETS);
+    a.ldx(Size::DW, R1, R10, S_STAMP);
+    a.jmpi(JEQ, R1, 0, next);
+    stamp(a, off, next);
     a.ja(next);
+}
+
+/// Counts the packet to the round that runs, and writes the number of that
+/// into its IP header. Every register but r6 used.
+fn stamp(a: &mut Asm, off: i32, next: Label) {
+    a.call(KTIME_GET_NS);
+    a.mov(R9, R0);
+    a.alui(RSH, R9, ROUND_SHIFT as i32);
+    a.alui(AND, R9, ROUNDS as i32 - 1);
+    a.ldx(Size::DW, R1, R10, S_SLOT);
+    of_round(a, MAP_LIM_SENT, R9, next);
+    for (at, what) in [(0, S_SEGS), (8, S_BYTES)] {
+        a.ldx(Size::DW, R2, R10, what);
+        a.ldx(Size::DW, R1, R0, at);
+        a.alu(ADD, R1, R2);
+        a.stx(Size::DW, R0, at, R1);
+    }
+    load_bytes(a, off, 2, S_H, next);
+    a.ldx(Size::B, R7, R10, S_H + 1);
+    a.ldx(Size::B, R8, R10, S_H);
+    a.alui(LSH, R9, ROUND_AT);
+    a.alui(OR, R9, STAMPED);
+    a.mov(R1, R7);
+    a.alui(AND, R1, ECN);
+    a.alu(OR, R9, R1);
+    write_tos(a, off);
+}
+
+/// r0 = what is counted in `map` of the slot in r1 and the round in `round`;
+/// on to `next` without it. Both are in the key: a number added to the
+/// pointer into a value makes the verifier compare every number of the whole
+/// program exactly, for a service without `CAP_PERFMON`, and it gives up on
+/// programs of this size. r1 to r5 used.
+fn of_round(a: &mut Asm, map: i32, round: u8, next: Label) {
+    a.alui(MUL, R1, ROUNDS as i32);
+    a.alu(ADD, R1, round);
+    a.stx(Size::DW, R10, S_KEY, R1);
+    lookup(a, map, S_KEY, next);
+}
+
+/// Writes r9 as the TOS byte of the IP header, where r7 is the one it has
+/// and r8 the byte before it, with the checksum.
+fn write_tos(a: &mut Asm, off: i32) {
+    a.stx(Size::DW, R10, S_AT, R9);
+    // (The checksum first: it can fail only where the other does too.)
+    a.mov(R1, R6);
+    a.movi(R2, off + 10);
+    a.mov(R3, R7);
+    a.alui(LSH, R3, 8);
+    a.alu(OR, R3, R8);
+    a.mov(R4, R9);
+    a.alui(LSH, R4, 8);
+    a.alu(OR, R4, R8);
+    a.movi(R5, 2);
+    a.call(L3_CSUM_REPLACE);
+    a.mov(R1, R6);
+    a.movi(R2, off + 1);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(S_AT));
+    a.movi(R4, 1);
+    a.movi(R5, 0);
+    a.call(SKB_STORE_BYTES);
+}
+
+/// Counts what arrives from the peers of `count` with the number of a round
+/// ([`stamp`]), and takes the number off: the packets a block behind this
+/// one hands to another device of the network count once. (Packets the
+/// kernel put together carry the same number, and say how many they are.)
+/// `short` as in [`Beside`]: without their option they come from the
+/// range. On to `next` always. r6 the skb; every other register used.
+pub(super) fn emit_count(
+    a: &mut Asm,
+    access: Access,
+    count: &Limit,
+    short: &[(Ipv4Addr, u8)],
+    next: Label,
+) {
+    let off = if count.l3 { 0 } else { ETH };
+    let peer = a.label();
+    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JNE, R2, be16(0x0800), next);
+    let h = read(a, access, (off, 20), S_H, R5, next);
+    h.ldx(a, Size::B, R7, 1);
+    a.mov(R2, R7);
+    a.alui(AND, R2, STAMPED);
+    a.jmpi(JEQ, R2, 0, next);
+    h.ldx(a, Size::B, R8, 0);
+    h.ldx(a, Size::W, R2, 12);
+    by_address(a, &count.peers, short, peer, |a, p, _| {
+        a.movi(R9, i32::from(p.slot));
+    });
+    a.ja(next);
+    a.bind(peer);
+    a.mov(R1, R9);
+    a.mov(R9, R7);
+    a.alui(RSH, R9, ROUND_AT);
+    a.alui(AND, R9, ROUNDS as i32 - 1);
+    of_round(a, MAP_LIM_GOT, R9, next);
+    let one = a.label();
+    a.ldx(Size::W, R2, R6, SKB_GSO_SEGS);
+    a.jmpi(JNE, R2, 0, one);
+    a.movi(R2, 1);
+    a.bind(one);
+    a.ldx(Size::DW, R1, R0, 0);
+    a.alu(ADD, R1, R2);
+    a.stx(Size::DW, R0, 0, R1);
+    a.mov(R9, R7);
+    a.alui(AND, R9, ECN);
+    write_tos(a, off);
 }
 
 /// The epoch (r8 now, r7 the clocks): a new one starts from nothing (and
@@ -895,6 +1067,8 @@ pub struct Ctl {
     /// The longest waits (ns), of the rest and of the relay.
     pub wait_rest: u64,
     pub wait_tcp: u64,
+    /// The packets carry the number of their round ([`stamp`]).
+    pub stamp: bool,
 }
 
 impl Ctl {
@@ -912,6 +1086,7 @@ impl Ctl {
             lease,
             wait_rest: npk.saturating_mul(16).clamp(WAIT_REST_NS, most),
             wait_tcp: npk.saturating_mul(32).clamp(WAIT_TCP_NS, most),
+            stamp: false,
         }
     }
 
@@ -922,6 +1097,7 @@ impl Ctl {
             (ctl::LEASE, self.lease),
             (ctl::WAIT_REST, self.wait_rest),
             (ctl::WAIT_TCP, self.wait_tcp),
+            (ctl::STAMP, u64::from(self.stamp)),
         ] {
             let at = usize::try_from(at).unwrap_or(0);
             out[at..at + 8].copy_from_slice(&v.to_ne_bytes());
@@ -955,12 +1131,7 @@ pub struct Counters {
 impl Counters {
     /// Adds what one CPU counted.
     fn add(&mut self, v: &[u8]) {
-        let get = |at: i16| {
-            let at = usize::try_from(at).unwrap_or(0);
-            v.get(at..at + 8)
-                .and_then(|b| b.try_into().ok())
-                .map_or(0, u64::from_ne_bytes)
-        };
+        let get = |at: i16| u64_at(v, usize::try_from(at).unwrap_or(0));
         self.bytes += get(count::BYTES);
         self.packets += get(count::PACKETS);
         self.first += get(count::FIRST);
@@ -974,6 +1145,26 @@ impl Counters {
     }
 }
 
+/// What left in the rounds of each number, since the maps were made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub packets: u64,
+    /// IP packets on the path.
+    pub bytes: u64,
+}
+
+/// The number of the value of 8 bytes at `at` of `v`.
+fn u64_at(v: &[u8], at: usize) -> u64 {
+    v.get(at..at + 8)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u64::from_ne_bytes)
+}
+
+/// The round that runs at `now` (ns of the monotonic clock).
+pub fn round_at(now: u64) -> u64 {
+    now >> ROUND_SHIFT
+}
+
 /// The descriptors of the maps, for [`super::hookgen::load`].
 #[derive(Debug, Clone, Copy)]
 pub struct LimitFds<'a> {
@@ -981,6 +1172,8 @@ pub struct LimitFds<'a> {
     pub clock: BorrowedFd<'a>,
     pub flow: BorrowedFd<'a>,
     pub count: BorrowedFd<'a>,
+    pub sent: BorrowedFd<'a>,
+    pub got: BorrowedFd<'a>,
 }
 
 /// The maps of the send limits of this process (all networks; made at the
@@ -991,6 +1184,10 @@ pub struct LimitMaps {
     clock: Map,
     flow: Map,
     count: Map,
+    sent: Map,
+    got: Map,
+    /// Which maps these are: what was counted begins anew with others.
+    pub instance: u32,
 }
 
 impl LimitMaps {
@@ -1000,6 +1197,10 @@ impl LimitMaps {
             clock: Map::array(CLOCK_MAP, clock::SIZE, SLOTS)?,
             flow: Map::array(FLOW_MAP, 8, SLOTS * FLOWS)?,
             count: Map::percpu_array(COUNT_MAP, count::SIZE, SLOTS)?,
+            sent: Map::percpu_array(SENT_MAP, SENT_SIZE, SLOTS * ROUNDS as u32)?,
+            got: Map::percpu_array(GOT_MAP, GOT_SIZE, GOT_SLOTS * ROUNDS as u32)?,
+            #[allow(clippy::cast_possible_truncation)]
+            instance: (super::pacer::monotonic_ns() / 1000) as u32 ^ std::process::id() << 12,
         })
     }
 
@@ -1009,6 +1210,8 @@ impl LimitMaps {
             clock: self.clock.fd(),
             flow: self.flow.fd(),
             count: self.count.fd(),
+            sent: self.sent.fd(),
+            got: self.got.fd(),
         }
     }
 
@@ -1031,6 +1234,44 @@ impl LimitMaps {
         }
         Ok(out)
     }
+
+    /// What left in the rounds of each number to the peer of `slot`.
+    pub fn sent(&self, slot: u8) -> Result<[Sent; ROUNDS], String> {
+        let mut out = [Sent::default(); ROUNDS];
+        for (o, key) in out.iter_mut().zip(rounds_of(slot)) {
+            for v in self
+                .sent
+                .per_cpu(&key)
+                .map_err(|e| format!("{SENT_MAP}: {e}"))?
+            {
+                o.packets += u64_at(&v, 0);
+                o.bytes += u64_at(&v, 8);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The packets that arrived of the rounds of each number from the peer
+    /// of `slot` ([`assign_got`]).
+    pub fn got(&self, slot: u8) -> Result<[u64; ROUNDS], String> {
+        let mut out = [0; ROUNDS];
+        for (o, key) in out.iter_mut().zip(rounds_of(slot)) {
+            for v in self
+                .got
+                .per_cpu(&key)
+                .map_err(|e| format!("{GOT_MAP}: {e}"))?
+            {
+                *o += u64_at(&v, 0);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The keys of the rounds of `slot` ([`of_round`]).
+fn rounds_of(slot: u8) -> impl Iterator<Item = [u8; 4]> {
+    let first = u32::from(slot) * ROUNDS as u32;
+    (first..first + ROUNDS as u32).map(u32::to_ne_bytes)
 }
 
 static MAPS: Mutex<Option<Arc<LimitMaps>>> = Mutex::new(None);
@@ -1085,40 +1326,58 @@ pub fn made_limit_maps() -> Option<Arc<LimitMaps>> {
 
 // --- The slots -------------------------------------------------------------------
 
-/// The slots of the tunnels of this process (all networks), by the
+/// Which tunnel has which slot (all networks of this process), by the
 /// network's WireGuard device and the peer.
-fn slots() -> std::sync::MutexGuard<'static, BTreeMap<(String, SiteId), u8>> {
-    static S: OnceLock<Mutex<BTreeMap<(String, SiteId), u8>>> = OnceLock::new();
-    S.get_or_init(Mutex::default)
+type Slots = BTreeMap<(String, SiteId), u8>;
+
+/// The slots of the limits, and those of the counts of what arrives.
+fn slots(got: bool) -> std::sync::MutexGuard<'static, Slots> {
+    static S: OnceLock<[Mutex<Slots>; 2]> = OnceLock::new();
+    S.get_or_init(Default::default)[usize::from(got)]
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The slot `device` and `peer` have in `slots`, or a free one of `most`.
+fn slot_of(slots: &mut Slots, device: &str, peer: SiteId, most: u32) -> Option<u8> {
+    let key = (device.to_string(), peer);
+    if let Some(s) = slots.get(&key) {
+        return Some(*s);
+    }
+    let slot = (0..u8::try_from(most).unwrap_or(u8::MAX))
+        .find(|s| !slots.values().any(|taken| taken == s))?;
+    slots.insert(key, slot);
+    Some(slot)
 }
 
 /// The slot of the tunnel to `peer` of the network's device `device`: the
 /// one it has, or a free one; `None` where all are taken.
 pub fn assign(device: &str, peer: SiteId) -> Option<u8> {
-    let mut slots = slots();
-    let key = (device.to_string(), peer);
-    if let Some(s) = slots.get(&key) {
-        return Some(*s);
-    }
-    let slot = (0..u8::try_from(SLOTS).unwrap_or(u8::MAX))
-        .find(|s| !slots.values().any(|taken| taken == s))?;
-    slots.insert(key, slot);
-    Some(slot)
+    slot_of(&mut slots(false), device, peer, SLOTS)
+}
+
+/// The same for the count of what arrives from `peer` ([`emit_count`]).
+pub fn assign_got(device: &str, peer: SiteId) -> Option<u8> {
+    slot_of(&mut slots(true), device, peer, GOT_SLOTS)
 }
 
 /// Frees the slots of `device` whose peers `keep` does not keep; their
 /// limits end.
 pub fn release(device: &str, keep: impl Fn(SiteId) -> bool) {
     let maps = made_limit_maps();
-    slots().retain(|(d, p), slot| {
+    slots(false).retain(|(d, p), slot| {
         let stays = d != device || keep(*p);
         if !stays && let Some(maps) = &maps {
             let _ = maps.set(*slot, Ctl::default());
         }
         stays
     });
+}
+
+/// The same for the slots of [`assign_got`]. (What was counted in one stays:
+/// only what comes on top of it counts.)
+pub fn release_got(device: &str, keep: impl Fn(SiteId) -> bool) {
+    slots(true).retain(|(d, p), _| d != device || keep(*p));
 }
 
 #[cfg(test)]
@@ -1238,6 +1497,181 @@ mod tests {
                 let c = maps.counters(SLOT).unwrap();
                 assert_eq!((c.packets, c.waited, c.dropped), (10_000, 0, 0));
             });
+        }
+
+        /// The sum of the 16-bit words of an IP header, folded: 0xffff where
+        /// its checksum is right.
+        fn sum(f: &[u8]) -> u32 {
+            let sum: u32 = f[14..34]
+                .chunks(2)
+                .map(|w| u32::from(w[0]) << 8 | u32::from(w[1]))
+                .sum();
+            (sum & 0xffff) + (sum >> 16)
+        }
+
+        /// `f` with the TOS byte `tos` and its checksum.
+        fn summed(mut f: Vec<u8>, tos: u8) -> Vec<u8> {
+            f[15] = tos;
+            f[24..26].fill(0);
+            let sum = !u16::try_from(sum(&f)).unwrap();
+            f[24..26].copy_from_slice(&sum.to_be_bytes());
+            f
+        }
+
+        /// A program on the way in that counts what comes from the peer, or
+        /// from its range (its packets without their option).
+        fn takes(access: Access, short: bool) -> HookSpec {
+            let mut spec = HookSpec::new(Direction::Ingress);
+            spec.access = access;
+            spec.limit = Some(Limit {
+                l3: false,
+                peers: vec![LimitPeer {
+                    inner: SRC,
+                    slot: 100,
+                    over: OVER_V4,
+                }],
+            });
+            spec.headers = short.then(|| crate::sys::hook::Headers {
+                l3: false,
+                own: DST,
+                peers: vec![(SRC, 5)],
+            });
+            spec
+        }
+
+        const SRC: Ipv4Addr = Ipv4Addr::new(247, 128, 1, 1);
+
+        fn skb_of(segments: u32) -> [u8; SKB_SIZE] {
+            let mut skb = [0u8; SKB_SIZE];
+            if segments > 0 {
+                skb[164..168].copy_from_slice(&segments.to_ne_bytes());
+                skb[176..180].copy_from_slice(&1000u32.to_ne_bytes());
+            }
+            skb
+        }
+
+        /// Where a rate is learned a packet says the round it leaves in, the
+        /// bits of ECN as they were, and the round counts it; the other end
+        /// counts it to the same one and takes the number off. A GSO packet
+        /// is as many as its segments at both ends.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn both_ends_count_the_packets_of_a_round() {
+            for access in Access::ALL {
+                restricted(|| {
+                    let maps = LimitMaps::create().unwrap();
+                    let load = |spec: &HookSpec| {
+                        let maps = Maps {
+                            limit: Some(maps.fds()),
+                            ..Maps::default()
+                        };
+                        hookgen::load(spec, maps).unwrap()
+                    };
+                    let (out, back) = (load(&spec(access)), load(&takes(access, false)));
+                    // Without the word of the daemon they stay as they are.
+                    let plain = summed(frame(17, 9, 1401), 0);
+                    assert_eq!(sum(&plain), 0xffff);
+                    assert_eq!(test_run(&out, &plain).unwrap(), (PASS, plain.clone()));
+                    assert_eq!(maps.sent(SLOT).unwrap(), [Sent::default(); ROUNDS]);
+                    for (rate, lease) in [(0, 0), (RATE, u64::MAX)] {
+                        let ctl = Ctl {
+                            stamp: true,
+                            ..Ctl::new(rate, lease)
+                        };
+                        maps.set(SLOT, ctl).unwrap();
+                        for (proto, segments) in [(17, 0), (6, 0), (17, 3)] {
+                            for ecn in 0..4 {
+                                let f = summed(frame(proto, 9, 1401), ecn);
+                                let count = |s: [Sent; ROUNDS]| {
+                                    let of = |f: fn(&Sent) -> u64| s.iter().map(f).sum::<u64>();
+                                    (of(|s| s.packets), of(|s| s.bytes))
+                                };
+                                let sent = maps.sent(SLOT).unwrap();
+                                let bytes = maps.counters(SLOT).unwrap().bytes;
+                                let begun = round_at(crate::sys::pacer::monotonic_ns());
+                                let (run, _) =
+                                    test_run_skb(&out, &f, &skb_of(segments), 1).unwrap();
+                                let over = round_at(crate::sys::pacer::monotonic_ns());
+                                assert_eq!(run.ret, PASS);
+                                let tos = run.out[15];
+                                assert_eq!((tos & 0x80, tos & 3), (0x80, ecn));
+                                let n = u64::from(tos >> 2 & 31);
+                                let rounds: Vec<u64> =
+                                    (begun..=over).map(|r| r % ROUNDS as u64).collect();
+                                assert!(rounds.contains(&n), "{n} of {rounds:?}");
+                                assert_eq!(run.out, summed(f.clone(), tos), "nothing else");
+                                let now = maps.sent(SLOT).unwrap();
+                                let packets = u64::from(segments.max(1));
+                                assert_eq!(
+                                    (count(now).0 - count(sent).0, count(now).1 - count(sent).1),
+                                    (packets, maps.counters(SLOT).unwrap().bytes - bytes)
+                                );
+                                let n = usize::try_from(n).unwrap();
+                                assert_eq!(now[n].packets - sent[n].packets, packets);
+
+                                let got = maps.got(100).unwrap();
+                                let (run, _) =
+                                    test_run_skb(&back, &run.out, &skb_of(segments), 1).unwrap();
+                                assert_eq!((run.ret, &run.out), (PASS, &f), "{access:?}");
+                                let mut want = got;
+                                want[n] += packets;
+                                assert_eq!(maps.got(100).unwrap(), want);
+                                // Once more through a program of the network's
+                                // other device: counted already.
+                                assert_eq!(test_run(&back, &run.out).unwrap(), (PASS, f));
+                                assert_eq!(maps.got(100).unwrap(), want);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        /// What comes from somebody else is not counted and stays as it is; the
+        /// packets of a peer without their option come from its range.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn what_arrives_is_counted_by_whom_it_comes_from() {
+            for access in Access::ALL {
+                restricted(|| {
+                    let maps = LimitMaps::create().unwrap();
+                    let headers = crate::sys::headers::HeaderMaps::create().unwrap();
+                    for short in [false, true] {
+                        let spec = takes(access, short);
+                        let load = Maps {
+                            limit: Some(maps.fds()),
+                            headers: short.then(|| headers.fds()),
+                            ..Maps::default()
+                        };
+                        let prog = match hookgen::load(&spec, load) {
+                            Ok(prog) => prog,
+                            Err(e) if access == Access::Direct || short => {
+                                eprintln!("{access:?}, short {short}: not here: {e}");
+                                continue;
+                            }
+                            Err(e) => panic!("{e}"),
+                        };
+                        let counted = |from: Ipv4Addr| {
+                            let before = maps.got(100).unwrap();
+                            let mut f = frame(17, 9, 200);
+                            f[26..30].copy_from_slice(&from.octets());
+                            let f = summed(f, 0x80 | 7 << 2);
+                            let _ = test_run(&prog, &f).unwrap();
+                            let now = maps.got(100).unwrap();
+                            assert!((0..ROUNDS).all(|n| n == 7 || now[n] == before[n]));
+                            now[7] - before[7]
+                        };
+                        assert_eq!(counted(SRC), 1);
+                        assert_eq!(counted(Ipv4Addr::new(247, 128, 1, 3)), 0);
+                        // (The range of the peer: 5; with data in the low bits.)
+                        let of = |index: u8, low: u32| {
+                            Ipv4Addr::from(u32::from(headers::range_of(index)) | low)
+                        };
+                        assert_eq!(counted(of(5, 0x1_2345)), u64::from(short));
+                        assert_eq!(counted(of(6, 0x1_2345)), 0);
+                    }
+                });
+            }
         }
 
         /// A GSO packet inside VXLAN counts with the headers of every

@@ -78,6 +78,9 @@
 //!   outgoing on a WireGuard device ([`super::bundle`]): after it, so that it
 //!   sees the packet as it leaves; its other side comes first of all on the
 //!   way in, before the decoder;
+//! * counting what arrives of the tunnels, incoming on a WireGuard device
+//!   ([`super::limit::emit_count`]): first of all, every packet as it came
+//!   off the line, once;
 //! * the send limit of the tunnels, outgoing on a WireGuard device
 //!   ([`super::limit`]): last, where every packet passes once, with the size
 //!   it leaves with. The legs' packets without their option go there at
@@ -163,9 +166,25 @@ pub(super) fn program(spec: &HookSpec) -> Vec<Insn> {
 pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let mut a = Asm::default();
     let drop = a.label();
-    let limited = spec.limit.as_ref().filter(|_| uses_limit(spec));
+    let limited = spec
+        .limit
+        .as_ref()
+        .filter(|l| spec.direction == Direction::Egress && !l.peers.is_empty());
     let leg = a.label();
     a.mov(R6, R1);
+    // What arrives of a tunnel whose other end learns its send limit is
+    // counted as it comes off the line, before anything is put together,
+    // dropped or handed on.
+    if let Some(l) = spec
+        .limit
+        .as_ref()
+        .filter(|l| spec.direction == Direction::Ingress && !l.peers.is_empty())
+    {
+        let next = a.label();
+        let short = spec.headers.as_ref().map_or(&[][..], |h| &h.peers);
+        limit::emit_count(&mut a, spec.access, l, short, next);
+        a.bind(next);
+    }
     // The pieces of a bundle are put together first: compressed frames
     // (also where a lane hands on to the network's device: its sequence
     // numbers are those of the lane).
@@ -457,9 +476,10 @@ pub fn uses_bundle(spec: &HookSpec) -> bool {
 }
 
 /// True if the program for `spec` uses the maps of the send limit of the
-/// tunnels ([`super::limit`]): it has peers with one.
+/// tunnels ([`super::limit`]): it has peers with one, or counts what comes
+/// from them.
 pub fn uses_limit(spec: &HookSpec) -> bool {
-    spec.direction == Direction::Egress && spec.limit.as_ref().is_some_and(|l| !l.peers.is_empty())
+    spec.limit.as_ref().is_some_and(|l| !l.peers.is_empty())
 }
 
 /// True if the program for `spec` uses the maps of the lane relay
@@ -727,6 +747,8 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_LIM_CLOCK, m.clock.as_raw_fd()));
         fds.push((MAP_LIM_FLOW, m.flow.as_raw_fd()));
         fds.push((MAP_LIM_CNT, m.count.as_raw_fd()));
+        fds.push((MAP_LIM_SENT, m.sent.as_raw_fd()));
+        fds.push((MAP_LIM_GOT, m.got.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -3300,7 +3322,8 @@ mod tests {
                         }
                         Some(Reg::Map(MAP_HDR_MSS)) => (4, 0),
                         Some(Reg::Map(
-                            MAP_LIM_CTL | MAP_LIM_CLOCK | MAP_LIM_FLOW | MAP_LIM_CNT,
+                            MAP_LIM_CTL | MAP_LIM_CLOCK | MAP_LIM_FLOW | MAP_LIM_CNT | MAP_LIM_SENT
+                            | MAP_LIM_GOT,
                         )) => (4, 0),
                         _ => (8, 8),
                     };

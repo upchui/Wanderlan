@@ -197,7 +197,9 @@ pub struct HookSpec {
     pub bundle: Option<Bundle>,
     /// The send limit of the tunnels inside WireGuard ([`super::limit`]):
     /// outgoing on a network's WireGuard device and its lane devices, last
-    /// of all, as it counts what leaves. `None`: no code of it at all.
+    /// of all, as it counts what leaves; incoming on them, first of all, the
+    /// count of what arrives from the peers, for the limits these learn.
+    /// `None`: no code of it at all.
     pub limit: Option<super::limit::Limit>,
 }
 
@@ -1150,7 +1152,10 @@ impl HookSpec {
         }
         if let Some(limit) = &self.limit {
             let slots: Vec<String> = limit.peers.iter().map(|p| p.slot.to_string()).collect();
-            rest.push(format!("limit={}", slots.join(",")));
+            rest.push(match self.direction {
+                Direction::Egress => format!("limit={}", slots.join(",")),
+                Direction::Ingress => format!("got={}", slots.join(",")),
+            });
         }
         if let Some(lanes) = &self.lanes {
             if !lanes.serve.is_empty() {
@@ -1472,10 +1477,16 @@ impl HookSpec {
         }
         if let Some(l) = &self.limit {
             let peers: Vec<String> = l.peers.iter().map(|p| p.inner.to_string()).collect();
-            parts.push(format!(
-                "everything to {} is counted, and leaves at the send limit of its tunnel",
-                peers.join(", ")
-            ));
+            parts.push(match self.direction {
+                Direction::Egress => format!(
+                    "everything to {} is counted, and leaves at the send limit of its tunnel",
+                    peers.join(", ")
+                ),
+                Direction::Ingress => format!(
+                    "what arrives from {} is counted where its send limit is learned",
+                    peers.join(", ")
+                ),
+            });
         }
         if let Some(lanes) = &self.lanes {
             for s in &lanes.serve {

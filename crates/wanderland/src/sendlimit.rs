@@ -5,14 +5,16 @@
 //! hangs or ends leaves no tunnel limited for longer.
 //!
 //! A rate that was set is written as it is. With `auto` the task learns it
-//! ([`law`]): while a tunnel is busy it asks the peer every [`TICK`] what
-//! its WireGuard devices got from here. Question and answer are messages of
-//! a few bytes, sealed as those of the table of the compression and sent
-//! the same way ([`crate::probe::Teller`]): to the control port of the
-//! peer, over the path the tunnel's packets take. The peer's daemon answers
-//! from the counters of its WireGuard devices, whatever is set there. One
-//! that knows no such messages (an older version) never answers: the
-//! tunnel then has no limit, and the status says why.
+//! ([`law`]): the packets into the tunnel carry the number of the round
+//! they left in, and while it is busy the task asks the peer every [`TICK`]
+//! how many it got of each. Question and answer are small messages,
+//! sealed as those of the table of the compression and sent the same way
+//! ([`crate::probe::Teller`]): to the control port of the peer. The peer's
+//! daemon answers from what its programs counted
+//! ([`wanderlan_core::sys::limit::emit_count`]), whatever is set there. One
+//! that knows no such messages (an older version) never answers, one whose
+//! kernel refused the program says that it does not count: the tunnel then
+//! has no limit, and the status says why.
 //!
 //! What it learned is kept in a file over a restart ([`AGE`]). The
 //! networks feed it their tunnels after each reconcile
@@ -34,11 +36,11 @@ use wanderlan_core::api::ShaperStatus;
 use wanderlan_core::config::{Shape, format_rate};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::sys::WgKey;
-use wanderlan_core::sys::limit::{self, Counters, Ctl, LimitMaps};
+use wanderlan_core::sys::limit::{self, Counters, Ctl, LimitMaps, ROUNDS};
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::pacer::monotonic_ns;
 
-use self::law::{Law, Learned, Said, Sample, Tunnel};
+use self::law::{Law, Learned, Left, Said, Sample, Tunnel};
 use crate::probe::Teller;
 
 /// How often a busy tunnel is asked about, the limits are looked at.
@@ -72,6 +74,10 @@ const AGE: f64 = 7.0 * 24.0 * 3600.0;
 const KEEP_EVERY: f64 = 60.0;
 /// The file in the state directory it is kept in.
 pub const FILE: &str = "send-limits.json";
+/// Which way to learn the kept rates come from: those of another are not
+/// used. (1, test builds only: took packets that came late for lost, its
+/// rates may be far too low.)
+const WAY: u32 = 2;
 
 // --- The messages ---------------------------------------------------------------
 
@@ -91,17 +97,20 @@ enum Message {
     Answer(Answer),
 }
 
-/// What the WireGuard devices of a box got from the one that asks.
+/// What a box got from the one that asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Answer {
     seq: u32,
     /// Which devices were counted: another set counts anew.
     set: u32,
-    /// The bytes.
+    /// The bytes WireGuard got.
     rx: u64,
-    /// When the question came, and when they were counted (ns, its clock).
+    /// When the question came, and when that was counted (ns, its clock).
     came: u64,
     counted: u64,
+    /// The packets of the rounds of each number, and which counters these
+    /// are (`None`: this box does not count them).
+    rounds: Option<(u32, [u32; ROUNDS])>,
 }
 
 /// Whether `plain` is a message of the send limits (else one of the table
@@ -125,6 +134,12 @@ impl Message {
                 b.extend_from_slice(&a.rx.to_be_bytes());
                 b.extend_from_slice(&a.came.to_be_bytes());
                 b.extend_from_slice(&a.counted.to_be_bytes());
+                if let Some((which, got)) = a.rounds {
+                    b.extend_from_slice(&which.to_be_bytes());
+                    for n in got {
+                        b.extend_from_slice(&n.to_be_bytes());
+                    }
+                }
             }
         }
         b
@@ -145,6 +160,13 @@ impl Message {
                 rx: u64_at(10)?,
                 came: u64_at(18)?,
                 counted: u64_at(26)?,
+                rounds: u32_at(34).and_then(|which| {
+                    let mut got = [0; ROUNDS];
+                    for (n, g) in got.iter_mut().enumerate() {
+                        *g = u32_at(38 + 4 * n)?;
+                    }
+                    Some((which, got))
+                }),
             })),
             _ => None,
         }
@@ -162,6 +184,9 @@ pub struct Fed {
     /// The network's WireGuard devices with this peer, by index, and its
     /// key there.
     pub devices: Vec<(u32, WgKey)>,
+    /// The slot of the count of what arrives from the peer (`None`: the
+    /// programs do not count).
+    pub got: Option<u8>,
     /// Its limit (`None`: `shape` is off; the peer's questions are
     /// answered all the same).
     pub limit: Option<FedLimit>,
@@ -387,7 +412,6 @@ struct Asked {
     /// When the counters were read (s), and when it left (ns; 0: not yet).
     at: f64,
     left: Arc<AtomicU64>,
-    tx: u64,
     path: u64,
 }
 
@@ -408,6 +432,11 @@ struct Live {
     busy: Option<f64>,
     answered: Option<f64>,
     set: Option<(u32, Vec<u32>)>,
+    /// What the peer counted of the rounds of each number: with which
+    /// counters, as they were last, and all of it.
+    got: Option<(u32, [u32; ROUNDS], [f64; ROUNDS])>,
+    /// The peer says that it does not count.
+    uncounted: bool,
     /// What the log said last of its limit (bytes/s).
     told: Option<f64>,
 }
@@ -425,6 +454,8 @@ impl Live {
             busy: None,
             answered: None,
             set: None,
+            got: None,
+            uncounted: false,
             told: None,
         }
     }
@@ -433,6 +464,20 @@ impl Live {
     fn mute(&self, now: f64) -> bool {
         self.busy
             .is_some_and(|since| now - self.answered.unwrap_or(since).max(since) > MUTE)
+    }
+
+    /// Takes what the peer counted of the rounds: all of it so far, and
+    /// whether it counts anew.
+    fn arrived(&mut self, which: u32, now: [u32; ROUNDS]) -> ([f64; ROUNDS], bool) {
+        let (last, mut all, new) = match self.got {
+            Some((w, last, all)) if w == which => (last, all, false),
+            _ => (now, [0.0; ROUNDS], true),
+        };
+        for ((all, now), last) in all.iter_mut().zip(now).zip(last) {
+            *all += f64::from(now.wrapping_sub(last));
+        }
+        self.got = Some((which, now, all));
+        (all, new)
     }
 
     /// Takes the counters at `now`.
@@ -457,7 +502,6 @@ impl Live {
 /// What WireGuard counted with a peer over the devices `read`, at `at` (ns).
 struct Counted {
     rx: u64,
-    tx: u64,
     read: Vec<u32>,
     at: u64,
 }
@@ -487,6 +531,23 @@ fn unix_now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// What the file of the limits that were learned holds.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Kept {
+    way: u32,
+    tunnels: BTreeMap<String, Learned>,
+}
+
+/// The limits in the file `text`, where they were learned the way of this
+/// version ([`WAY`]).
+fn kept(text: &str) -> BTreeMap<String, Learned> {
+    serde_json::from_str::<Kept>(text)
+        .ok()
+        .filter(|k| k.way == WAY)
+        .map(|k| k.tunnels)
+        .unwrap_or_default()
 }
 
 /// The name of a tunnel in the file.
@@ -528,10 +589,10 @@ async fn run(mut core: Core, limits: SendLimits, mut messages: mpsc::Receiver<Ca
 
 impl Core {
     fn new(net: Netlink, file: Option<PathBuf>) -> Self {
-        let kept: BTreeMap<String, Learned> = file
+        let kept = file
             .as_ref()
             .and_then(|f| std::fs::read_to_string(f).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .map(|text| kept(&text))
             .unwrap_or_default();
         Self {
             net,
@@ -638,21 +699,29 @@ impl Core {
                     let feeds = limits.feeds();
                     feeds.networks.get(&key.0).and_then(|(teller, tunnels)| {
                         let t = tunnels.iter().find(|t| t.peer == key.1)?;
-                        Some((teller.clone(), t.devices.clone()))
+                        Some((teller.clone(), t.devices.clone(), t.got))
                     })
                 };
-                let Some((teller, devices)) = fed else {
+                let Some((teller, devices, got)) = fed else {
                     return;
                 };
                 let Some(counts) = self.wireguard(&devices).await else {
                     return;
                 };
+                let counted = monotonic_ns();
+                #[allow(clippy::cast_possible_truncation)]
+                let rounds = got.zip(limit::made_limit_maps()).and_then(|(slot, maps)| {
+                    let got = maps.got(slot).map_err(|e| debug!("{e}")).ok()?;
+                    // (The other box takes the differences.)
+                    Some((maps.instance, got.map(|n| n as u32)))
+                });
                 let answer = Answer {
                     seq,
                     set: set_of(&counts.read),
                     rx: counts.rx,
                     came: m.at,
-                    counted: counts.at,
+                    counted,
+                    rounds,
                 };
                 teller.tell(key.1, Message::Answer(answer).encode());
             }
@@ -661,24 +730,22 @@ impl Core {
         }
     }
 
-    /// What WireGuard got from and sent to the peer over `devices`, with
-    /// the devices that had it.
+    /// What WireGuard got from the peer over `devices`, with the devices that
+    /// had it.
     async fn wireguard(&self, devices: &[(u32, WgKey)]) -> Option<Counted> {
         let mut best: Option<(u64, Counted)> = None;
         for _ in 0..READS {
             let began = monotonic_ns();
             let mut counted = Counted {
                 rx: 0,
-                tx: 0,
                 read: Vec::new(),
                 at: 0,
             };
             for (index, key) in devices {
                 match self.net.wg_counts(*index).await {
                     Ok(peers) => {
-                        if let Some((_, rx, tx)) = peers.iter().find(|(k, ..)| k == key) {
+                        if let Some((_, rx, _)) = peers.iter().find(|(k, ..)| k == key) {
                             counted.rx += rx;
-                            counted.tx += tx;
                             counted.read.push(*index);
                         }
                     }
@@ -720,6 +787,18 @@ impl Core {
             live.set = Some((a.set, here));
             t.restart(asked.at);
         }
+        live.uncounted = a.rounds.is_none();
+        let Some((which, got)) = a.rounds else {
+            return;
+        };
+        let (got, new) = live.arrived(which, got);
+        if new {
+            t.restart(asked.at);
+        }
+        let Some(Ok(left)) = limit::made_limit_maps().map(|m| m.sent(live.limit.slot)) else {
+            return;
+        };
+        let round = limit::round_at(monotonic_ns());
         #[allow(clippy::cast_precision_loss)]
         let sample = Sample {
             sent: match asked.left.load(Ordering::Relaxed) {
@@ -727,23 +806,26 @@ impl Core {
                 left => secs(left).max(asked.at),
             },
             read: asked.at,
-            tx: asked.tx as f64,
             path: asked.path as f64,
-            rx: a.rx as f64,
             came: secs(a.came),
             at: secs(a.counted.max(a.came)),
+            left: left.map(|l| Left {
+                packets: l.packets as f64,
+                bytes: l.bytes as f64,
+            }),
+            round,
+            got,
         };
         trace!(
-            "send limit to \"{}\": read {:.4} asked {:.4} sent {} path {} got {} came {:.4} counted {:.4} answered {now:.4} limit {:?}",
+            "send limit to \"{}\": asked {:.4} path {} WireGuard there {} came {:.4} counted {:.4} answered {now:.4} limit {:?}{}",
             live.fed.name,
-            sample.read,
             sample.sent,
-            asked.tx,
             asked.path,
             a.rx,
             sample.came,
             sample.at,
-            t.limit(now).map(bits)
+            t.limit(now).map(bits),
+            Rounds(&sample)
         );
         t.sample(sample, now);
     }
@@ -788,7 +870,7 @@ impl Core {
             Shape::Off => None,
             #[allow(clippy::cast_precision_loss)]
             Shape::Rate(bps) => Some(bps as f64 / 8.0),
-            Shape::Auto if live.mute(now) => None,
+            Shape::Auto if live.mute(now) || live.uncounted => None,
             Shape::Auto => self.law.tunnels.get(key).and_then(|t| t.limit(now)),
         }
     }
@@ -811,13 +893,18 @@ impl Core {
             let Some(live) = self.live.get_mut(&key) else {
                 continue;
             };
-            let due = live.written.is_none_or(|(old, at)| {
-                old != rate || (rate > 0 && now_ns.saturating_sub(at) >= RENEW_NS)
-            });
+            let due = live
+                .written
+                .is_none_or(|(old, at)| old != rate || now_ns.saturating_sub(at) >= RENEW_NS);
             if !due {
                 continue;
             }
-            match maps.set(live.limit.slot, Ctl::new(rate, now_ns + LEASE_NS)) {
+            // (Its packets say their round as long as the peer may count.)
+            let ctl = Ctl {
+                stamp: live.limit.setting == Shape::Auto && live.limit.holds() && !live.uncounted,
+                ..Ctl::new(rate, now_ns + LEASE_NS)
+            };
+            match maps.set(live.limit.slot, ctl) {
                 Ok(()) => live.written = Some((rate, now_ns)),
                 Err(e) => warn!("The send limit to \"{}\": {e}", live.fed.name),
             }
@@ -840,7 +927,7 @@ impl Core {
             let Some(devices) = self.live.get(&key).map(|l| l.fed.devices.clone()) else {
                 continue;
             };
-            let Some(Counted { rx, tx, read, at }) = self.wireguard(&devices).await else {
+            let Some(Counted { rx, read, at }) = self.wireguard(&devices).await else {
                 continue;
             };
             let at = secs(at);
@@ -869,7 +956,6 @@ impl Core {
                 seq,
                 at,
                 left: left.clone(),
-                tx,
                 path: live.counts.bytes,
             });
             while live.asked.len() > ASKED {
@@ -947,7 +1033,11 @@ impl Core {
             return;
         }
         self.written = self.kept.clone();
-        let Ok(text) = serde_json::to_string_pretty(&self.kept) else {
+        let kept = Kept {
+            way: WAY,
+            tunnels: self.kept.clone(),
+        };
+        let Ok(text) = serde_json::to_string_pretty(&kept) else {
             return;
         };
         let write = move || {
@@ -971,6 +1061,20 @@ fn learned(t: &Tunnel, now: f64) -> Option<Learned> {
         loss: t.loss(),
         t: unix_now() - (now - t.seen()).max(0.0),
     })
+}
+
+/// The counts of a sample for the log: what left and arrived of each number.
+struct Rounds<'a>(&'a Sample);
+
+impl std::fmt::Display for Rounds<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, " round {} left", self.0.round)?;
+        for l in &self.0.left {
+            write!(f, " {}", l.packets)?;
+        }
+        write!(f, " got")?;
+        self.0.got.iter().try_for_each(|g| write!(f, " {g}"))
+    }
 }
 
 /// A number for the devices with these indexes.
@@ -1025,6 +1129,17 @@ fn tell(live: &mut Live, said: Said) {
             ),
             limit,
         ),
+        Said::Late { by, limit } => (
+            format!(
+                "The tunnel to \"{name}\": what seemed lost came {:.0} ms late: {}",
+                by * 1000.0,
+                limit.map_or_else(
+                    || "no send limit for that".to_string(),
+                    |l| format!("the send limit is {} again", rate_text(l))
+                )
+            ),
+            limit,
+        ),
         Said::Shared { limit } => (
             format!(
                 "The tunnel to \"{name}\" shares the upload with another: send limit {}",
@@ -1072,6 +1187,12 @@ fn note(live: &Live, law: Option<&Tunnel>, now: f64) -> Option<String> {
             live.fed.name
         ));
     }
+    if live.uncounted {
+        return Some(format!(
+            "\"{}\" does not count what arrives there (its kernel refused the program): auto learns nothing",
+            live.fed.name
+        ));
+    }
     let loses = (law.loss() >= 0.001)
         .then(|| format!("the path loses {:.1} % at any rate", law.loss() * 100.0));
     let mut note = match (law.learned(), law.checking(), law.trying()) {
@@ -1105,8 +1226,19 @@ mod tests {
             rx: 1 << 40,
             came: 5,
             counted: u64::MAX,
+            rounds: None,
         };
-        for m in [Message::Ask { seq: u32::MAX }, Message::Answer(answer)] {
+        let mut got = [7; ROUNDS];
+        got[ROUNDS - 1] = u32::MAX;
+        let counts = Answer {
+            rounds: Some((9, got)),
+            ..answer
+        };
+        for m in [
+            Message::Ask { seq: u32::MAX },
+            Message::Answer(answer),
+            Message::Answer(counts),
+        ] {
             let mut b = m.encode();
             assert!(is_message(&b));
             // (Never one of the table of the compression.)
@@ -1119,12 +1251,58 @@ mod tests {
         assert_eq!(Message::decode(&[MARK, 9, 0, 0, 0, 0]), None);
     }
 
+    /// The peer's counters wrap, and begin anew with others; a rate an
+    /// older build learned is not used.
+    #[test]
+    fn what_was_counted_and_kept_is_read_as_it_was_meant() {
+        let fed = Fed {
+            peer: SiteId::from_bytes([1; 32]),
+            name: "lab".into(),
+            devices: Vec::new(),
+            got: None,
+            limit: None,
+        };
+        let limit = FedLimit {
+            slot: 0,
+            setting: Shape::Auto,
+            missing: None,
+            lifted: false,
+        };
+        let mut live = Live::new(fed, limit);
+        let counts = |n: u32| {
+            let mut c = [0; ROUNDS];
+            c[3] = n;
+            c
+        };
+        assert_eq!(live.arrived(1, counts(u32::MAX - 1)), ([0.0; ROUNDS], true));
+        let (all, new) = live.arrived(1, counts(5));
+        assert!((all[3] - 7.0).abs() < 1e-9 && !new);
+        assert!(live.arrived(2, counts(6)).1);
+
+        let old = r#"{"net/site": {"rate": 1250000.0, "loss": 0.0, "t": 1.0}}"#;
+        assert!(kept(old).is_empty());
+        let one = Learned {
+            rate: 1.0,
+            loss: 0.0,
+            t: 1.0,
+        };
+        let now = Kept {
+            way: WAY,
+            tunnels: BTreeMap::from([("net/site".to_string(), one)]),
+        };
+        let text = serde_json::to_string(&now).unwrap();
+        assert_eq!(kept(&text), now.tunnels);
+        assert!(kept(&text.replace("\"way\":2", "\"way\":1")).is_empty());
+        assert!(kept("").is_empty());
+    }
+
     #[test]
     fn a_tunnel_is_busy_with_traffic_and_mute_without_answers() {
         let fed = Fed {
             peer: SiteId::from_bytes([1; 32]),
             name: "lab".into(),
             devices: Vec::new(),
+            got: None,
             limit: None,
         };
         let limit = FedLimit {

@@ -4571,6 +4571,18 @@ impl Controller {
             }
         }
         self.runtime.limit_slots = slots;
+        // What every encrypted peer sends is counted as it arrives: it may
+        // learn its limit. (Without a slot it is told so, and learns none.)
+        let peers: BTreeSet<SiteId> = topology::tunnels_for(&cfg.network, cfg.self_id())
+            .into_iter()
+            .map(|t| t.peer.id)
+            .filter(|peer| cfg.network.tunnel_encrypted(cfg.self_id(), *peer))
+            .collect();
+        limit::release_got(&device, |peer| peers.contains(&peer));
+        self.runtime.got_slots = peers
+            .into_iter()
+            .filter_map(|peer| Some((peer, limit::assign_got(&device, peer)?)))
+            .collect();
     }
 
     /// Tells the table of the compression its peers where they changed:
@@ -4764,7 +4776,7 @@ impl Controller {
                 applied.shape.as_ref(),
                 &applied.lanes.pacer,
             );
-            self.feed_limits(&cfg, &desired, links, applied.limit_missing.as_ref());
+            self.feed_limits(&cfg, &desired, links, &applied);
         }
         let changes = applied.changes;
         // The peers this put into the WireGuard device of the network, and
@@ -4972,14 +4984,14 @@ impl Controller {
 
     /// The encrypted tunnels of this network for the send limits
     /// ([`crate::sendlimit`]): every one (its peer may ask what arrived),
-    /// with the limit of those that have one (`missing`: why the programs
-    /// cannot hold it, as the reconcile left them).
+    /// with the limit of those that have one, and whether the programs hold
+    /// it and count what arrives, as the reconcile left them (`applied`).
     fn feed_limits(
         &self,
         cfg: &Config,
         desired: &desired::Desired,
         links: &[wanderlan_core::sys::LinkState],
-        missing: Option<&String>,
+        applied: &crate::host::Applied,
     ) {
         let index = |name: &str| links.iter().find(|l| l.name == name).map(|l| l.index);
         let fed = desired
@@ -5002,13 +5014,19 @@ impl Controller {
                         .map(|slot| crate::sendlimit::FedLimit {
                             slot: *slot,
                             setting: cfg.local.shape_of(p.peer),
-                            missing: missing.cloned(),
+                            missing: applied.limit_missing.clone(),
                             lifted: self.runtime.unshaped.contains(&p.peer),
                         });
                     crate::sendlimit::Fed {
                         peer: p.peer,
                         name: p.peer_name.clone(),
                         devices,
+                        got: self
+                            .runtime
+                            .got_slots
+                            .get(&p.peer)
+                            .copied()
+                            .filter(|_| applied.counts_rounds),
                         limit,
                     }
                 })

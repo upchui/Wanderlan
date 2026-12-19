@@ -218,11 +218,14 @@ pub(super) const MAP_HDR_MSS: i32 = 42;
 /// The maps of the send limit of the encrypted tunnels ([`super::limit`]):
 /// what the daemon says ([`super::limit::CTL_MAP`]), the clocks
 /// ([`super::limit::CLOCK_MAP`]), the flows ([`super::limit::FLOW_MAP`]),
-/// the counters ([`super::limit::COUNT_MAP`]).
+/// the counters ([`super::limit::COUNT_MAP`]), what left and what arrived of
+/// each round ([`super::limit::SENT_MAP`], [`super::limit::GOT_MAP`]).
 pub(super) const MAP_LIM_CTL: i32 = 50;
 pub(super) const MAP_LIM_CLOCK: i32 = 51;
 pub(super) const MAP_LIM_FLOW: i32 = 52;
 pub(super) const MAP_LIM_CNT: i32 = 53;
+pub(super) const MAP_LIM_SENT: i32 = 54;
+pub(super) const MAP_LIM_GOT: i32 = 55;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]

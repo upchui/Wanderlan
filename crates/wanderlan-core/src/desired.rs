@@ -232,6 +232,11 @@ pub struct WgSpec {
     /// it leaves this device and its lane devices, and wanderlan's fq on
     /// them keeps it until its time.
     pub limit: Vec<crate::sys::limit::LimitPeer>,
+    /// The peers whose packets are counted as they arrive on those devices
+    /// ([`crate::sys::limit::emit_count`]), for the send limits they learn:
+    /// every encrypted peer with a slot ([`Runtime::got_slots`]), whatever
+    /// is set here.
+    pub counted: Vec<crate::sys::limit::LimitPeer>,
 }
 
 impl WgSpec {
@@ -680,6 +685,10 @@ pub struct Runtime {
     /// The slots of the send limits ([`crate::sys::limit::assign`]) by the
     /// peer of their tunnel: those of [`limited`], as far as slots last.
     pub limit_slots: BTreeMap<SiteId, u8>,
+    /// The slots of the counts of what arrives
+    /// ([`crate::sys::limit::assign_got`]) by the peer it comes from: every
+    /// encrypted one, as far as slots last.
+    pub got_slots: BTreeMap<SiteId, u8>,
 }
 
 impl Runtime {
@@ -1333,7 +1342,8 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                     })
                     .collect()
             },
-            limit: limits_of(cfg, &tunnels, runtime),
+            limit: limit_peers(&tunnels, &runtime.limit_slots, |t| limited(cfg, t.peer)),
+            counted: limit_peers(&tunnels, &runtime.got_slots, |_| true),
         }],
         _ => Vec::new(),
     };
@@ -1449,18 +1459,19 @@ pub fn limited(cfg: &Config, peer: SiteId) -> bool {
         && cfg.network.tunnel_encrypted(cfg.self_id(), peer)
 }
 
-/// The tunnels with a send limit on the network's WireGuard device
-/// ([`WgSpec::limit`]).
-fn limits_of(
-    cfg: &Config,
+/// The encrypted tunnels with a slot in `slots` that `takes` takes, as the
+/// programs of the network's WireGuard devices know them
+/// ([`WgSpec::limit`], [`WgSpec::counted`]).
+fn limit_peers(
     tunnels: &[TunnelSpec],
-    runtime: &Runtime,
+    slots: &BTreeMap<SiteId, u8>,
+    takes: impl Fn(&TunnelSpec) -> bool,
 ) -> Vec<crate::sys::limit::LimitPeer> {
     use crate::sys::limit::{LimitPeer, OVER_V4, OVER_V6};
     tunnels
         .iter()
-        .filter(|t| t.encap.wireguard && limited(cfg, t.peer))
-        .filter_map(|t| match (t.remote, runtime.limit_slots.get(&t.peer)) {
+        .filter(|t| t.encap.wireguard && takes(t))
+        .filter_map(|t| match (t.remote, slots.get(&t.peer)) {
             (Some(SocketAddr::V4(r)), Some(slot)) => Some(LimitPeer {
                 inner: *r.ip(),
                 slot: *slot,

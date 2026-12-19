@@ -81,6 +81,9 @@ pub struct Applied {
     /// ([`wanderlan_core::datapath::limit_missing`]; `None`: they can, or
     /// it has none).
     pub limit_missing: Option<String>,
+    /// The network's WireGuard devices count what arrives for the limits
+    /// the peers learn ([`wanderlan_core::datapath::counts_rounds`]).
+    pub counts_rounds: bool,
 }
 
 impl Applied {
@@ -101,6 +104,7 @@ impl Applied {
             decodes: None,
             bundles: None,
             limit_missing: None,
+            counts_rounds: false,
         }
     }
 
@@ -724,6 +728,9 @@ impl Host {
                                 own.wireguard.iter().map(|w| w.name.as_str()),
                             )
                         })),
+                        counts_rounds: own.iter().flat_map(|own| &own.wireguard).any(|w| {
+                            wanderlan_core::datapath::counts_rounds(&merged.desired, &actual, w)
+                        }),
                         limit_missing: own
                             .iter()
                             .flat_map(|own| &own.wireguard)
