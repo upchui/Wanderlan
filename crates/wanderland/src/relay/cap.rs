@@ -339,6 +339,20 @@ const FASTER: f64 = 1.3;
 /// What the window of a start grows to at most, as a part of what the rate
 /// of the legs needs at the aim, by their most on the way per byte.
 const START_ROOM: f64 = 1.25;
+/// Where a start would end on about its first window, though the legs keep
+/// no more there than the path's wait may be under load, they get this times
+/// the window for [`RECENT`] probes, on a path whose probes without load
+/// waited this long (µs) at least and now take longer than the aim by this
+/// part of its queue: where they deliver this much more with it the window
+/// was the limit, and the line takes that long under load ([`Loaded`]). (On
+/// a busy cell any load took 125 ms where 105 were aimed at: the first
+/// transfer of a daemon stayed at a third of the line for 10 to 30 s, until
+/// a dip told that. Just over the aim the window is right, and more of it
+/// only their queue.)
+const WIDER: f64 = 1.5;
+const WIDER_WAIT: f64 = 5_000.0;
+const WIDER_OVER: f64 = 0.25;
+const WIDER_RISE: f64 = 1.25;
 /// Legs that had a backlog this part of the time since the probe before
 /// fill their window in a start.
 const BACKLOGGED: f64 = 0.5;
@@ -916,7 +930,7 @@ struct Peer {
     /// The last probes while the legs were busy ([`RECENT`]), the oldest
     /// first; that the start of a first transfer is over, and its window
     /// was not corrected yet.
-    recent: VecDeque<f64>,
+    recent: VecDeque<(f64, f64)>,
     first: bool,
     /// When the start's first probe came while the legs were busy
     /// ([`START_BLIND`]) and the window then; the most they had on the way
@@ -925,7 +939,10 @@ struct Peer {
     blind: Option<(Instant, f64)>,
     most: [f64; 2],
     /// The probes of that first time ([`RECENT_GROW`]).
-    early: VecDeque<f64>,
+    early: VecDeque<(f64, f64)>,
+    /// The start tries a larger window ([`WIDER`]): the round trip and the
+    /// rate before it, and the probes left that still saw the smaller one.
+    wider: Option<(f64, f64, usize)>,
     /// The ticks of that start in which the window was the limit.
     started: usize,
     /// The ticks until the next push, the interval of the pushes, and those
@@ -1244,6 +1261,19 @@ impl Peer {
             .flatten()
     }
 
+    /// What the legs delivered at the last probes (bytes per second).
+    fn delivered(&self) -> f64 {
+        mean(self.recent.iter().map(|(_, rate)| *rate)).unwrap_or(0.0)
+    }
+
+    /// A round trip of `rtt` under load where `aim` was aimed at may be the
+    /// path's wait, not yet known ([`WIDER`]).
+    fn may_wait(&self, rtt: f64, aim: f64) -> bool {
+        let waits = self.unloaded().is_some_and(|(_, wait)| wait >= WIDER_WAIT);
+        let over = aim + (aim - self.base(aim)) * WIDER_OVER;
+        waits && self.loaded.is_none() && rtt >= over && rtt <= self.limit()
+    }
+
     /// The start of a first transfer is over.
     fn begun(&mut self) {
         self.seeded = None;
@@ -1251,6 +1281,7 @@ impl Peer {
         self.first = true;
         self.started = 0;
         self.blind = None;
+        self.wider = None;
         self.most = [0.0; 2];
         self.early.clear();
     }
@@ -1279,6 +1310,7 @@ impl Peer {
         self.phase = Phase::Start;
         self.started = 0;
         self.blind = None;
+        self.wider = None;
         self.most = [0.0; 2];
         self.early.clear();
         self.recent.clear();
@@ -2389,13 +2421,60 @@ impl Caps {
         } else {
             on_way * ROOM >= room
         };
+        if let Some((.., skip)) = &mut p.wider
+            && *skip > 0
+        {
+            *skip -= 1;
+            return;
+        }
         let kept = if blind { &mut p.early } else { &mut p.recent };
         if kept.len() >= RECENT {
             kept.pop_front();
         }
-        kept.push_back(rtt);
-        let all = median(p.recent.iter().copied());
-        if start && !blind && p.recent.len() >= RECENT && all >= aim {
+        kept.push_back((rtt, load.rate()));
+        let all = median(p.recent.iter().map(|(rtt, _)| *rtt));
+        let end = start && !blind && p.recent.len() >= RECENT;
+        let w = match p.wider {
+            Some(_) if !end => return,
+            Some((before, rate, _)) => {
+                p.wider = None;
+                let with = p.delivered();
+                let limit = with >= rate * WIDER_RISE;
+                debug!(
+                    "Lane relay: a larger window in the start of the legs to {peer}: {:.1} Mbit/s at {:.0} ms before, {:.1} at {:.0} ms with it: {}",
+                    rate * 8e-6,
+                    before / 1e3,
+                    with * 8e-6,
+                    all / 1e3,
+                    if limit {
+                        "the line takes that long under load"
+                    } else {
+                        "the path is the limit"
+                    }
+                );
+                if limit {
+                    p.loaded = Some(Loaded {
+                        rtt: before.min(all),
+                        at: now,
+                    });
+                    p.blind = Some((since, w));
+                    p.started = 0;
+                    p.recent.clear();
+                    return;
+                }
+                p.window = Some(w / WIDER);
+                w / WIDER
+            }
+            None if end && w < first * WIDER && p.may_wait(all, aim) => {
+                p.wider = Some((all, p.delivered(), DIP_SKIP));
+                p.window = Some(w * WIDER);
+                p.recent.clear();
+                self.put(legs, None);
+                return;
+            }
+            None => w,
+        };
+        if end && all >= aim {
             // (What the start grew while the round trip told it a second
             // late, down at once.)
             p.window = Some(w * (aim / all).clamp(0.7, 1.0));
@@ -2410,7 +2489,7 @@ impl Caps {
             return;
         }
         let kept = if blind { &p.early } else { &p.recent };
-        let last = kept.iter().rev().take(RECENT_GROW).copied();
+        let last = kept.iter().rev().take(RECENT_GROW).map(|(rtt, _)| *rtt);
         let base = p.base(aim);
         let below = if start {
             aim
@@ -2560,6 +2639,7 @@ impl Caps {
                 p.rtts.clear();
                 p.recent.clear();
                 p.blind = None;
+                p.wider = None;
                 p.most = [0.0; 2];
                 p.early.clear();
                 p.answered = None;
@@ -2642,6 +2722,7 @@ impl Caps {
                 p.ticks.clear();
                 p.recent.clear();
                 p.blind = None;
+                p.wider = None;
                 p.most = [0.0; 2];
                 p.early.clear();
                 p.push = None;
@@ -3396,6 +3477,29 @@ mod tests {
                 // (After a transfer the stream is next to nothing.)
                 assert!(p.idle.rtts.len() >= IDLE_MIN, "{what}");
             }
+        }
+    }
+
+    #[test]
+    fn the_first_transfer_of_a_daemon_gets_most_of_a_busy_cell() {
+        // 40 Mbit/s, 42 ms and up to 70 more, 45 more under any load: the
+        // start ended on its first window, as 125 ms are over the aim of 105
+        // without a byte of queue, and a dip told that the line takes that
+        // long after 5 to 20 s. In the seconds 3 to 18 one leg had 0.76 of
+        // the line and four 0.64 of it.
+        for (legs, over, keeps, least) in [(1, 1.28, 2.3, 0.85), (4, 0.6, 2.9, 0.75)] {
+            let mut used = Vec::new();
+            for seed in 1..=40u64 {
+                let mut line = Line::new(40.0, 42.0, 70.0);
+                (line.loaded, line.spike) = (45.0, 0.02);
+                line.random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                let mut lab = Lab::new(line);
+                (lab.over, lab.keeps) = (over, keeps);
+                lab.idle(60);
+                used.push(sums(&lab.run(legs, 18)[3..]).0);
+            }
+            let all = mean(used.iter().copied()).unwrap();
+            assert!(all >= least, "{legs} legs: {all:.3}, {used:.2?}");
         }
     }
 
