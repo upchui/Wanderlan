@@ -42,7 +42,7 @@
 //!   says so once a minute at most.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -56,7 +56,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
 use wanderlan_core::relay::{
-    self, Header, PORT_FIRST, Reply, SplitSocket, Status, Syn, network_id, split_id, split_opts,
+    self, Header, Reply, SplitSocket, Status, Syn, network_id, split_id, split_opts,
 };
 use wanderlan_core::sys::relay_hook::{
     AnyFlow, DivKey, DivKey6, DivValue, FdbKey, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
@@ -733,27 +733,18 @@ impl Splitter {
                 );
                 l.stream
             }
-            None => {
-                let to = SocketAddrV4::new(ctx.peer, PORT_FIRST);
-                match timeout(
-                    leg::CONNECT_WAIT,
-                    sock::connect(to, self.settings.nodelay.msk),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        reset(conn);
-                        self.fail(&ctx, &format!("no leg: {e}"));
-                        return;
-                    }
-                    Err(_) => {
-                        reset(conn);
-                        self.fail(&ctx, "no leg: no answer");
-                        return;
-                    }
+            // (With a hello first, as a warm one, though it takes a round
+            // trip: data sent at once would be lost with the third packet
+            // of the handshake, and the kernel of the peer then takes the
+            // whole connection for plain TCP, see `leg::open`.)
+            None => match leg::open(own, ctx.peer, self.settings).await {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    reset(conn);
+                    self.fail(&ctx, &format!("no leg: {}", e.why));
+                    return;
                 }
-            }
+            },
         };
         if let Err(e) =
             sock::split_options(&stream, split_opts(SplitSocket::Leg, self.settings.nodelay))

@@ -48,7 +48,8 @@
 //!   or the one it finds missing), not at the next tick: every leg it
 //!   lacks in parallel, and one more for each split that waits for a leg
 //!   (a burst larger than the pool; [`dials`]). Where no leg is left, the
-//!   split of a lane client dials its own and uses it at once: this box
+//!   split of a lane client dials its own and uses it once its hello is
+//!   answered ([`open`]), without waiting for its joins: this box
 //!   is the leg's active end and joins the peer's announcements as they
 //!   come. The split of a lane server waits for the pool's refill
 //!   instead, for up to [`TAKE_PATIENCE`] as for a young leg, and takes it
@@ -123,6 +124,9 @@ use super::{NetInput, Settings, sock};
 pub const HEADER_WAIT: Duration = Duration::from_secs(5);
 /// How long a leg may take to connect.
 pub const CONNECT_WAIT: Duration = Duration::from_secs(5);
+/// How many legs in a row may become plain TCP before the dial fails
+/// ([`open`]).
+const PLAIN_TRIES: u32 = 3;
 /// The first and the longest wait before a peer is dialed again.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(5);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -512,8 +516,8 @@ impl Pool {
 
 /// Why a dial failed, and whether the peer relays all the same (it
 /// answered busy).
-struct DialError {
-    why: String,
+pub(super) struct DialError {
+    pub why: String,
     busy: bool,
 }
 
@@ -1374,7 +1378,43 @@ async fn dial(
 
 /// A leg to `peer` whose hello it answered with OK, and whether its OK
 /// said that it takes the splits of IPv6 connections.
-async fn open(
+///
+/// Every leg begins with the hello, and nothing follows before its answer:
+/// the peer's kernel learns from the third packet of the handshake or the
+/// first one with data that the connection is MPTCP. Where a later one
+/// comes first (those two lost, or overtaken), it falls back to plain TCP
+/// for good (`subflow_syn_recv_sock`), and this end with it. With a single
+/// small packet out, there is no later one; where the kernel falls back all
+/// the same (a pure ACK came first), the leg is closed and another dialed,
+/// up to [`PLAIN_TRIES`] times.
+///
+/// A leg that fell back is never used: it has one lane, and on a kernel of
+/// 7.3 some transfers over such legs lacked bytes without an error, where
+/// segments that were sent again overlapped. (Not seen on 6.12 and 6.18 in
+/// 114 of them.)
+pub(super) async fn open(
+    own: Ipv4Addr,
+    peer: Ipv4Addr,
+    settings: Settings,
+) -> Result<(TcpStream, bool), DialError> {
+    for _ in 0..PLAIN_TRIES {
+        let (stream, ipv6) = open_one(own, peer, settings).await?;
+        if sock::info(&stream).is_some() {
+            return Ok((stream, ipv6));
+        }
+        debug!(
+            "Lane relay: a leg to {peer} became plain TCP (its first packets lost): dialed anew"
+        );
+        sock::abort(&stream);
+    }
+    Err(DialError {
+        why: format!("{PLAIN_TRIES} legs in a row became plain TCP"),
+        busy: false,
+    })
+}
+
+/// One dial of [`open`].
+async fn open_one(
     own: Ipv4Addr,
     peer: Ipv4Addr,
     settings: Settings,
