@@ -875,10 +875,55 @@ x beta "ip route replace default via 10.8.0.254"
 check "alpha lets beta break out VLAN 20" x alpha "wanderlan breakout beta 20 on --confirm"
 wait_for 60 "beta ($new_ver): the mapping on trunk0 both ways, the split on its tunnel, the breakout" features
 wait_for 30 "beta took alpha's network over (confirmed)" synced
-for s in alpha beta; do
-  apt_get "$s: apt-get installs the previous version $prev_ver over $new_ver" \
-    "$s" install --allow-downgrades "$DEBS/prev.deb"
-done
+
+# $prev_ver does not read the settings of the strict breakout check. A box
+# that goes back with them has no network, so nothing breaks out unchecked,
+# and its journal names the setting. Once they are as by default (what the
+# documentation says to do before a downgrade) the files have none of them.
+strict() { x alpha "wanderlan breakout beta 20 on --check firewall --check-mode strict --check-gateway 10.20.0.1 --check-outage 300 --confirm 2>&1"; }
+paced() { x beta "wanderlan status --json | jq -e '.breakout[0].ready and .breakout[0].check.check_mode == \"$1\"'"; }
+new_keys() { x "$1" "grep -Eq 'check_(mode|gateway|outage)' /etc/wanderlan/network.toml /etc/wanderlan/local.toml"; }
+check "alpha sets the breakout check of beta to strict" strict
+wait_for 60 "beta runs it strict" paced strict
+check "beta sets it for itself too" \
+  x beta "wanderlan settings breakout-check-mode strict --confirm && wanderlan settings breakout-check-outage 60 --confirm"
+wait_for 30 "beta has alpha's network in effect" synced
+cursor=$(journal_cursor beta)
+apt_get "beta: apt-get installs $prev_ver with the strict check set" \
+  beta install --allow-downgrades "$DEBS/prev.deb"
+wait_for 30 "beta ($prev_ver) names a setting it does not know" \
+  eval 'journal_since beta "$cursor" | grep -Eq "unknown field .(breakout_)?check_(mode|gateway|outage)"'
+check "beta ($prev_ver) breaks out nothing" \
+  x beta "! ip link show wlbo20 2>/dev/null && ! nft list table inet wanderlan-breakout 2>/dev/null"
+apt_get "beta: apt-get updates to $new_ver" beta install "$DEBS/wanderlan.deb"
+wait_for 60 "beta ($new_ver) runs it strict again" paced strict
+check "beta takes its own settings back" \
+  x beta "wanderlan settings breakout-check-mode default --confirm && wanderlan settings breakout-check-outage default --confirm"
+check "alpha takes the check back" \
+  x alpha "wanderlan breakout beta 20 on --check off --check-mode fast --check-gateway none --check-outage default --confirm"
+wait_for 30 "beta took that over (confirmed)" synced
+check "no file of the two has a setting of the strict check any more" eval '! new_keys alpha && ! new_keys beta'
+
+# A client of the previous version: its server does not set strict for it.
+# Where a file says it all the same, the client goes on with the network it
+# has, and the server says that it runs without the check.
+apt_get "beta: apt-get installs the previous version $prev_ver over $new_ver" \
+  beta install --allow-downgrades "$DEBS/prev.deb"
+wait_for 30 "beta runs $prev_ver" runs beta "$prev_ver"
+wait_for 60 "alpha knows that beta runs $prev_ver" \
+  x alpha "wanderlan status --json | jq -e '.peers[] | select(.name == \"beta\") | .version | startswith(\"$prev_ver\")'"
+check "alpha does not set strict for it and says why" \
+  eval '! out=$(strict) && grep -q "beta runs $prev_ver" <<<"$out"'
+x alpha "sed -i 's/^breakout = { 20 = {.*} }\$/breakout = { 20 = { check = \"firewall\", check_mode = \"strict\", check_gateway = \"10.20.0.1\" } }/' /etc/wanderlan/network.toml
+         grep -q check_mode /etc/wanderlan/network.toml && systemctl reload wanderland"
+wait_for 90 "a file of alpha says strict: alpha says that beta runs without the check" \
+  x alpha "wanderlan breakout | grep -q 'runs without the check: $prev_ver does not know strict'"
+check "beta goes on with the breakout it has" features
+check "alpha takes it back" \
+  x alpha "wanderlan breakout beta 20 on --check off --check-mode fast --check-gateway none --confirm"
+wait_for 60 "beta took alpha's network over (confirmed)" synced
+apt_get "alpha: apt-get installs the previous version $prev_ver over $new_ver" \
+  alpha install --allow-downgrades "$DEBS/prev.deb"
 for s in alpha beta; do
   wait_for 30 "$s runs $prev_ver" runs "$s" "$prev_ver"
 done
