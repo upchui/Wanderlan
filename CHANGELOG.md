@@ -41,6 +41,13 @@ All notable changes to wanderlan are documented in this file.
   - The parts of a frame split between the boxes take the lane of their
     flow. In 1.3.30 they all went over lane 1, past the smaller packets of
     the same flow on its own lane.
+  - The box that puts them together lets up to 4096 other fragments of its
+    peer come in between the parts of a packet, instead of 64
+    (`net.ipv4.ipfrag_max_dist`, widened and put back as the two limits of
+    1.3.30; the unit of systemd lets it write it). Lanes run side by side,
+    and with 64 the kernel dropped a few full frames: in the lab 0.02 % of
+    800 Mbit/s, up to 0.8 % where 120 flows sent at the same moment. A peer
+    still on 1.3.30 loses that much of what it gets until it is updated.
 
 ## [1.3.30] - 2026-12-18
 

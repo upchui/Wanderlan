@@ -581,6 +581,8 @@ wait_for 30 "beta splits IPv4 packets larger than 1386 bytes on its tunnel to al
 # limits of the reassembly widened under the hardened unit (ReadWritePaths).
 check "beta: the parts of a packet wait 1 s in its reassembly (ReadWritePaths)" \
   test "$(x beta 'cat /proc/sys/net/ipv4/ipfrag_time')" = 1
+check "beta: up to 4096 others may come between them (ReadWritePaths)" \
+  test "$(x beta 'cat /proc/sys/net/ipv4/ipfrag_max_dist')" = 4096
 split_between_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .split_between'; }
 wait_for 60 "beta: alpha puts the tunnel packets together, the frames to it go whole" \
   eval '[ "$(split_between_of beta alpha)" = true ]'
@@ -592,7 +594,7 @@ check "the kernel has the program of the filter (id ${ids:-none})" \
 wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
 x beta "systemctl stop wanderland"
 check "beta stopped: its reassembly as before, the record gone" \
-  eval '[ "$(x beta "cat /proc/sys/net/ipv4/ipfrag_time")" = 30 ] && x beta "[ ! -e /var/lib/wanderlan/ipfrag-before ]"'
+  eval '[ "$(x beta "cat /proc/sys/net/ipv4/ipfrag_time /proc/sys/net/ipv4/ipfrag_max_dist" | xargs)" = "30 64" ] && x beta "[ ! -e /var/lib/wanderlan/ipfrag-before ]"'
 check "beta stopped: no tunnel left, its program released" \
   eval '[ -z "$(x beta "ip -o link show type vxlan")" ] && released "$ids"'
 nothing_left "beta stopped: nothing of wanderlan left" beta alpha
