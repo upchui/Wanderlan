@@ -1617,7 +1617,16 @@ as they come); the split of the lane server waits for the refill, up to
 kernel may fail to join the announcements of a leg it has not accepted
 yet (`MPTcpExtMPJoinSynTxCreatSkErr`), and such a leg would ride fewer
 lanes for its life. The listener of the legs is a thread of its own
-that accepts a leg at once. While the relay runs, the path manager sends an
+that accepts a leg at once. A peer that takes no legs is tried again after
+5 s, then after 10, 20, 40 and at most 60 s, with one leg and not the
+whole pool. Two signs of the peer end that wait, and the box tries again
+within a second: the peer's own hello (both boxes restarted, and the one
+that was up first found no listener at the other), and an answer to the
+daemon's probes after at least two in a row went unanswered (the path is
+back). A peer that answers "busy" relays but does not have its tunnel's
+programs in place yet: it is asked again every second. A box puts them in
+place once the peer answered a hello or sent one. While the relay runs,
+the path manager sends an
 announcement again after 1 s (`net.mptcp.add_addr_timeout`, 120 s by
 default): a kernel drops an announcement that comes while it still
 handles another (`MPTcpExtAddAddrDrop`), and that lane's subflow came
