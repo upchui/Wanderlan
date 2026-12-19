@@ -22,13 +22,21 @@
 //!   while no split waits. Each leg is opened with a hello the peer
 //!   answered with OK; one that ends
 //!   (the keepalive finds a dead peer, the peer stopped serving) is dialed
-//!   anew. A peer that answered with OK or busy relays ([`Legs::capable`]:
-//!   its tunnel gets the relay's blocks here, so that it can serve this
-//!   box's splits); a busy one is asked again after [`NOT_YET`]. A peer that
-//!   does not answer (an older box, the relay off there) or refuses is
-//!   tried again after a backoff of [`BACKOFF_MIN`] up to [`BACKOFF_MAX`]:
-//!   nothing is relayed to it. A peer with a warm leg that has its
-//!   subflows is ready for [`READY_HOLD`].
+//!   anew. A peer that answered with OK or busy, or whose own hello came
+//!   here, relays ([`Legs::capable`]: its tunnel gets the relay's blocks
+//!   here, so that this box can serve its splits); a busy one is asked
+//!   again at the next tick ([`NOT_YET`]). A peer that does not answer (an
+//!   older box, the relay off there) or refuses is tried again after a
+//!   backoff of [`BACKOFF_MIN`] up to [`BACKOFF_MAX`]: nothing is relayed
+//!   to it. Two signs of the peer end that wait: its own hello
+//!   ([`Pool::heard`]; a box listens before it dials, so the peer takes
+//!   legs by then: both boxes restarted, the first one up finds no
+//!   listener at the other, whose hello comes some seconds later), and an
+//!   answer to the daemon's probes after a silence ([`Pool::probed`]: the
+//!   path is back, and both boxes wait). To a peer that does not answer
+//!   the pool dials one leg at a time, after an OK every leg it lacks. A
+//!   peer with a warm leg that has its subflows is ready for
+//!   [`READY_HOLD`].
 //! - A warm leg has its subflows where it has exactly one established
 //!   subflow on every lane of the tunnel and none on a lane port beyond
 //!   them (whose route ends in `unreachable`: it would stall), lane `L`
@@ -128,8 +136,14 @@ pub const BACKOFF_MIN: Duration = Duration::from_secs(5);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// How long a peer stays ready after the tick saw a warm leg to it.
 pub const READY_HOLD: Duration = Duration::from_secs(3);
-/// How soon a peer that answered busy is asked again.
-pub const NOT_YET: Duration = Duration::from_secs(1);
+/// How soon a peer that answered busy is asked again: at the next tick
+/// (less than a [`super::TICK`], as the answer comes after the tick that
+/// asked).
+pub const NOT_YET: Duration = Duration::from_millis(500);
+/// The daemon's probes of a peer went unanswered for a while where two
+/// answers are this far apart: two in a row were lost (one every
+/// [`crate::probe::RTT_INTERVAL`]).
+const SILENCE: Duration = Duration::from_millis(12_500);
 /// How long after its hello a warm leg may take for its joins (they come
 /// within a round trip or two): one that lacks a lane then is a fallback
 /// or goes (where the kernel does not list its subflows, it counts as
@@ -234,6 +248,20 @@ struct Pool {
     /// The wait after a failed dial, and when the next may start.
     backoff: Duration,
     next_dial: Instant,
+    /// The last dial that told something of the peer was answered with OK,
+    /// and nothing says since that it is away ([`Self::drop_ended`],
+    /// [`Self::probed`]): the pool dials every leg it lacks at once, else
+    /// one at a time.
+    answers: bool,
+    /// When the last such dial ended ([`Self::refused`]).
+    told: Option<Instant>,
+    /// When the peer's last hello came, and until when none ends a wait
+    /// ([`Self::heard`]).
+    heard: Option<Instant>,
+    heard_until: Instant,
+    /// When the daemon's probes of the peer were last answered
+    /// ([`Self::probed`]).
+    probed: Option<std::time::Instant>,
     /// When the next leg that looks for one with every lane may be dialed
     /// beyond a pool full of fallbacks ([`replace_wait`]).
     replace_after: Instant,
@@ -242,7 +270,8 @@ struct Pool {
     failed: Option<String>,
     /// The log said it is ready.
     told_ready: bool,
-    /// The peer answered a hello with OK or busy: it relays.
+    /// The peer answered a hello with OK or busy, or its own came: it
+    /// relays.
     capable: bool,
     /// What the peer's last OK to a hello said of IPv6: it takes the
     /// splits of IPv6 connections (`None`: no OK yet).
@@ -331,6 +360,11 @@ impl Pool {
             waiting: 0,
             backoff: BACKOFF_MIN,
             next_dial: now,
+            answers: false,
+            told: None,
+            heard: None,
+            heard_until: now,
+            probed: None,
             replace_after: now,
             ready_until: None,
             failed: None,
@@ -404,6 +438,112 @@ impl Pool {
         }
     }
 
+    /// What the pool dials at `now`: what it lacks ([`dials`]), but one leg
+    /// at a time while the peer does not answer (one that is away costs one
+    /// try per wait, not one per leg).
+    fn wants(&self, settings: Settings, now: Instant) -> Vec<Dial> {
+        let mut wanted = dials(
+            self.shape(),
+            self.size(settings, now),
+            now < self.next_dial,
+            now < self.replace_after,
+        );
+        if !self.answers {
+            wanted.truncate(1usize.saturating_sub(self.dialing));
+        }
+        wanted
+    }
+
+    /// The legs of the pool that ended go. Where none is left the peer may
+    /// be gone (it restarts): one dial asks first.
+    fn drop_ended(&mut self) {
+        let before = self.legs.len() + self.fallbacks.len();
+        self.legs.retain(|l| sock::alive(&l.stream));
+        self.fallbacks.retain(|(l, _)| sock::alive(&l.stream));
+        let left = self.legs.len() + self.fallbacks.len();
+        if left == 0 && before > 0 {
+            self.answers = false;
+        }
+    }
+
+    /// The peer answered a hello with OK.
+    fn answered(&mut self, now: Instant) {
+        self.told = Some(now);
+        self.capable = true;
+        self.answers = true;
+        self.backoff = BACKOFF_MIN;
+        self.next_dial = now;
+        self.heard_until = now;
+    }
+
+    /// The peer answered a hello with busy: it relays, but does not serve
+    /// this box's splits yet (the relay's blocks are not yet in its
+    /// tunnel's programs).
+    fn busy(&mut self, now: Instant) {
+        self.told = Some(now);
+        self.capable = true;
+        self.answers = false;
+        self.backoff = BACKOFF_MIN;
+        self.next_dial = now + NOT_YET;
+        self.heard_until = now;
+    }
+
+    /// A dial that began at `began` got no answer, or was refused: how long
+    /// the next waits. `None` where another dial ended since it began: those
+    /// of a round all say the same, and each would double the wait.
+    fn refused(&mut self, began: Instant, now: Instant) -> Option<Duration> {
+        if self.told.is_some_and(|t| began < t) {
+            return None;
+        }
+        self.told = Some(now);
+        self.answers = false;
+        let wait = self.backoff;
+        self.next_dial = now + wait;
+        self.backoff = (wait * 2).min(BACKOFF_MAX);
+        // (Its hello came while this dial waited for an answer.)
+        if self.heard.is_some_and(|h| h >= began) {
+            self.end_wait(now);
+        }
+        Some(self.next_dial.saturating_duration_since(now))
+    }
+
+    /// A hello of the peer came: it relays, and its listener runs (a box
+    /// listens before it dials). So a wait after a failed dial ends
+    /// ([`Self::end_wait`]).
+    fn heard(&mut self, now: Instant) {
+        self.capable = true;
+        self.heard = Some(now);
+        self.end_wait(now);
+    }
+
+    /// The last answer to the daemon's probes of the peer came at `at`:
+    /// after a [`SILENCE`] the path is back (or the peer), and a wait after
+    /// a failed dial ends. (A box that starts answers them some seconds
+    /// before it takes legs: this does not keep its hello from ending the
+    /// wait once more.) In a silence the peer is away: its legs end one by
+    /// one, and the pool asks with one dial at a time.
+    fn probed(&mut self, at: std::time::Instant, now: Instant) {
+        let last = self.probed.replace(at);
+        if last.is_some_and(|last| at.saturating_duration_since(last) >= SILENCE) {
+            self.next_dial = self.next_dial.min(now);
+        }
+        if now.into_std().saturating_duration_since(at) >= SILENCE {
+            self.answers = false;
+        }
+    }
+
+    /// The wait after a failed dial ends at `now`: the next tick dials. Only
+    /// once per wait: where the peer reaches this box but not the other way
+    /// round, its hellos (one for every split of its own) must not have this
+    /// box dial every second. (A wait of [`NOT_YET`] at most ends by itself
+    /// and does not count: that after busy.)
+    fn end_wait(&mut self, now: Instant) {
+        if now + NOT_YET < self.next_dial && now >= self.heard_until {
+            self.next_dial = now;
+            self.heard_until = now + self.backoff;
+        }
+    }
+
     /// A leg got every lane (a tick saw it, or a split took it first): the
     /// count of ticks that found legs lacking a lane, and its wait, start
     /// anew.
@@ -418,14 +558,13 @@ impl Pool {
     fn check(&mut self, peer: Ipv4Addr, now: Instant, size: usize) -> u32 {
         let lanes = self.lanes;
         // (Those that ended go first; the fallbacks come after the legs.)
+        self.drop_ended();
         let mut legs = std::mem::take(&mut self.legs);
-        legs.retain(|l| sock::alive(&l.stream));
         let first_fallback = legs.len();
         legs.extend(
             std::mem::take(&mut self.fallbacks)
                 .into_iter()
-                .map(|(l, _)| l)
-                .filter(|l| sock::alive(&l.stream)),
+                .map(|(l, _)| l),
         );
         let seen: Vec<Seen> = legs
             .iter()
@@ -982,6 +1121,9 @@ impl Legs {
                 pool.lanes = p.lanes;
                 pool.completed(now);
             }
+            if let Some((at, _)) = p.probed {
+                pool.probed(at, now);
+            }
             let size = pool.size(settings, now);
             let lacking = pool.check(peer, now, size);
             pool.trim(peer, size);
@@ -1044,8 +1186,8 @@ impl Legs {
         s.changed.notify_waiters();
     }
 
-    /// Dials what the pool of `peer` lacks now ([`dials`]), each dial in a
-    /// task of its own that puts its leg into the pool.
+    /// Dials what the pool of `peer` lacks now ([`Pool::wants`]), each dial
+    /// in a task of its own that puts its leg into the pool.
     fn refill(
         &self,
         pool: &mut Pool,
@@ -1054,17 +1196,11 @@ impl Legs {
         settings: Settings,
         now: Instant,
     ) {
-        let shape = pool.shape();
-        for why in dials(
-            shape,
-            pool.size(settings, now),
-            now < pool.next_dial,
-            now < pool.replace_after,
-        ) {
+        for why in pool.wants(settings, now) {
             if why == Dial::Probe {
                 debug!(
                     "Lane relay: a leg more to {peer} looks for one with every lane ({} fallbacks)",
-                    shape.fallbacks
+                    pool.fallbacks.len()
                 );
             }
             pool.dialing += 1;
@@ -1080,8 +1216,8 @@ impl Legs {
         }
     }
 
-    /// The peer relays: it answered a hello with OK or busy (since the
-    /// claim).
+    /// The peer relays: it answered a hello with OK or busy, or its own
+    /// came (since the claim).
     pub fn capable(&self, peer: Ipv4Addr) -> bool {
         self.lock().pools.get(&peer).is_some_and(|p| p.capable)
     }
@@ -1178,10 +1314,10 @@ impl Legs {
             return Some(None);
         };
         let lanes = pool.lanes;
-        pool.legs.retain(|l| sock::alive(&l.stream));
+        pool.drop_ended();
         pool.fallbacks.retain(|(l, _)| {
             // (The tick closes one of another count of lanes.)
-            let stays = l.lanes == lanes && sock::alive(&l.stream);
+            let stays = l.lanes == lanes;
             if !stays {
                 sock::abort(&l.stream);
             }
@@ -1301,6 +1437,7 @@ async fn dial(
     settings: Settings,
     mut epoch: watch::Receiver<u64>,
 ) {
+    let began = Instant::now();
     let at = *epoch.borrow_and_update();
     let result = tokio::select! {
         r = open(own, peer, settings) => r,
@@ -1343,31 +1480,26 @@ async fn dial(
                 lanes,
                 probe,
             });
-            pool.capable = true;
-            pool.backoff = BACKOFF_MIN;
-            pool.next_dial = now;
+            pool.answered(now);
         }
         Err(DialError { why, busy: true }) => {
-            // It relays, but does not serve this box's splits yet (the
-            // relay's blocks are not yet in its tunnel's programs).
-            if !pool.capable {
+            if pool.failed.as_ref() != Some(&why) {
                 debug!("Lane relay: {peer} relays, not yet for this box: {why}");
             }
-            pool.capable = true;
             pool.failed = Some(why);
-            pool.backoff = BACKOFF_MIN;
-            pool.next_dial = now + NOT_YET;
+            pool.busy(now);
         }
         Err(DialError { why, busy: false }) => {
+            let Some(wait) = pool.refused(began, now) else {
+                return;
+            };
             if pool.failed.as_ref() != Some(&why) {
                 info!(
                     "Lane relay: no leg to {peer}: {why}; nothing is relayed to it, tried again in {} s",
-                    pool.backoff.as_secs()
+                    wait.as_secs()
                 );
                 pool.failed = Some(why);
             }
-            pool.next_dial = now + pool.backoff;
-            pool.backoff = (pool.backoff * 2).min(BACKOFF_MAX);
         }
     }
 }
@@ -1505,8 +1637,7 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
     let header = match check(&b, peer, own) {
         Ok(h) => h,
         Err((status, id)) => {
-            answer(&mut stream, status, id).await;
-            sock::reset_on_close(&stream);
+            refuse(stream, Reply::new(status, id)).await;
             return;
         }
     };
@@ -1514,15 +1645,18 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
         split(stream, header, peer, state).await;
         return;
     }
+    if let Some(pool) = lock(state).pools.get_mut(&peer) {
+        pool.heard(Instant::now());
+    }
     let status = hello(state, peer);
     // (Whether this box takes the splits of IPv6 connections: in its OK.)
-    let reply = Reply::hello(status, header.split_id, super::splits_ipv6()).encode();
-    let _ = timeout(HEADER_WAIT, stream.write_all(&reply)).await;
+    let reply = Reply::hello(status, header.split_id, super::splits_ipv6());
     if status != Status::Ok {
         debug!("Lane relay: a hello of {peer} answered {}", status.as_str());
-        sock::abort(&stream);
+        refuse(stream, reply).await;
         return;
     }
+    let _ = timeout(HEADER_WAIT, stream.write_all(&reply.encode())).await;
     debug!(
         "Lane relay: a warm leg from {peer} ({:?})",
         sock::info(&stream)
@@ -1561,19 +1695,19 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
             Ok(h) => (Status::Version, h.split_id),
             Err(e) => e,
         };
-        answer(&mut stream, status, id).await;
+        refuse(stream, Reply::new(status, id)).await;
     }
 }
 
 /// A split header on a leg of `peer`: to the splits, in a task of its own
 /// (a change of the claim does not cut it); without them, busy.
-async fn split(mut stream: TcpStream, header: Header, peer: Ipv4Addr, state: &Mutex<State>) {
+async fn split(stream: TcpStream, header: Header, peer: Ipv4Addr, state: &Mutex<State>) {
     let splitter = lock(state).splitter.as_ref().and_then(Weak::upgrade);
     match splitter {
         Some(s) => {
             tokio::spawn(s.begin_b(stream, header, peer));
         }
-        None => answer(&mut stream, Status::Busy, header.split_id).await,
+        None => refuse(stream, Reply::new(Status::Busy, header.split_id)).await,
     }
 }
 
@@ -1605,10 +1739,22 @@ fn check(b: &[u8; HEADER_LEN], peer: Ipv4Addr, own: Ipv4Addr) -> Result<Header, 
     Ok(header)
 }
 
-/// Writes the reply with `status` to the header with `id`.
-async fn answer(stream: &mut TcpStream, status: Status, id: u64) {
-    let reply = Reply::new(status, id).encode();
-    let _ = timeout(HEADER_WAIT, stream.write_all(&reply)).await;
+/// Answers a header with `reply`, which refuses it, and resets the leg once
+/// the peer is gone (it resets the leg itself as soon as it read the
+/// answer), after [`HEADER_WAIT`] at the latest. A reset right behind the
+/// answer may overtake it: the peer then sees a reset and no "busy", and
+/// waits as for a box that takes no legs.
+async fn refuse(mut stream: TcpStream, reply: Reply) {
+    // (Also where the claim ends meanwhile.)
+    sock::reset_on_close(&stream);
+    let _ = timeout(HEADER_WAIT, async {
+        stream.write_all(&reply.encode()).await?;
+        let mut rest = [0u8; HEADER_LEN];
+        while stream.read(&mut rest).await? > 0 {}
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+    sock::abort(&stream);
 }
 
 #[cfg(test)]
@@ -2134,6 +2280,213 @@ mod tests {
         assert_eq!(dials(waiting(1, 1), 1, false, false), vec![Refill]);
         assert_eq!(dials(waiting(0, 3), 2, false, false), vec![Refill; 5]);
         assert_eq!(dials(waiting(2, 1), 1, false, false), vec![]);
+    }
+
+    /// The settings of an empty environment.
+    fn settings() -> Settings {
+        Settings::from_vars(|_| None).unwrap()
+    }
+
+    /// The four dials of a round fail at once: one wait, as long as the log
+    /// says, not one doubled by each (5, 10, 20 and 40 s: the next try came
+    /// 40 s later).
+    #[test]
+    fn the_dials_of_a_round_count_as_one_failure() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut pool = Pool::new(t, 4, false);
+        pool.answered(t);
+        assert_eq!(
+            pool.wants(settings(), t).len(),
+            4,
+            "it answers: all at once"
+        );
+        assert_eq!(pool.refused(at(0), at(50)), Some(BACKOFF_MIN));
+        for _ in 0..3 {
+            assert_eq!(pool.refused(at(0), at(51)), None);
+        }
+        assert_eq!(pool.next_dial, at(50) + BACKOFF_MIN);
+        // The next rounds: one dial each, each wait twice the last.
+        let mut now = pool.next_dial;
+        for wait in [10, 20, 40, 60, 60] {
+            assert_eq!(pool.wants(settings(), now), [Dial::Refill]);
+            assert_eq!(pool.refused(now, now), Some(Duration::from_secs(wait)));
+            assert_eq!(pool.wants(settings(), now), []);
+            now = pool.next_dial;
+        }
+    }
+
+    /// A peer that answers nothing costs no more tries than with four dials
+    /// per round and a wait doubled by each, at any time.
+    #[test]
+    fn a_peer_that_is_away_is_dialed_less_than_before() {
+        let t = Instant::now();
+        let mut pool = Pool::new(t, 4, false);
+        let (mut tries, mut before, mut next_before) = (0, 0, 0);
+        for s in 0..3600 {
+            let now = t + Duration::from_secs(s);
+            for _ in pool.wants(settings(), now) {
+                tries += 1;
+                pool.refused(now, now);
+            }
+            if s >= next_before {
+                before += 4;
+                next_before = s + if s == 0 { 40 } else { 60 };
+            }
+            assert!(tries <= before, "{tries} tries in {s} s, {before} before");
+        }
+        assert_eq!((tries, before), (63, 244));
+    }
+
+    #[test]
+    fn a_hello_of_the_peer_ends_the_wait_once() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut pool = Pool::new(t, 4, false);
+        assert!(!pool.capable);
+        // Refused (the peer starts); its hello comes 4 s later.
+        assert_eq!(pool.refused(t, t), Some(BACKOFF_MIN));
+        pool.heard(at(4));
+        assert!(pool.capable, "a peer that sends a hello relays");
+        assert_eq!(pool.wants(settings(), at(4)), [Dial::Refill]);
+        // Busy: asked again at the next tick, however often.
+        for s in 4..8 {
+            pool.busy(at(s));
+            assert_eq!(pool.wants(settings(), at(s)), []);
+            assert_eq!(pool.wants(settings(), at(s + 1)), [Dial::Refill]);
+        }
+        pool.answered(at(8));
+        assert_eq!(pool.wants(settings(), at(8)).len(), 4);
+
+        // The peer reaches this box, not the other way round: a hello every
+        // second ends one wait, the next runs its time.
+        let mut pool = Pool::new(t, 4, false);
+        let mut tries = 0;
+        for s in 0..600 {
+            pool.heard(at(s));
+            for _ in pool.wants(settings(), at(s)) {
+                tries += 1;
+                pool.refused(at(s), at(s));
+            }
+        }
+        assert!(tries <= 25, "{tries} tries in 10 min");
+    }
+
+    /// A hello during the short wait after busy does not use up the one that
+    /// ends the wait after a later failure.
+    #[test]
+    fn a_hello_after_busy_leaves_the_next_wait_to_the_next_hello() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut pool = Pool::new(t, 4, false);
+        pool.busy(at(0));
+        pool.heard(at(20));
+        assert_eq!(pool.wants(settings(), at(20)), []);
+        assert_eq!(pool.refused(at(1000), at(1010)), Some(BACKOFF_MIN));
+        pool.heard(at(1100));
+        assert_eq!(pool.wants(settings(), at(1100)), [Dial::Refill]);
+    }
+
+    /// The peer reads why its hello was refused, however late: the leg is
+    /// reset only after the peer closed it.
+    #[tokio::test]
+    async fn a_refused_leg_stands_until_the_peer_read_why() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let mut far = TcpStream::connect(at).await.unwrap();
+        let near = listener.accept().await.unwrap().0;
+        let mut refused = tokio::spawn(refuse(near, Reply::new(Status::Busy, 7)));
+        assert!(
+            timeout(Duration::from_millis(100), &mut refused)
+                .await
+                .is_err(),
+            "it waits for the peer"
+        );
+        let mut b = [0u8; REPLY_LEN];
+        far.read_exact(&mut b).await.unwrap();
+        assert_eq!(Reply::decode(&b).status, Status::Busy);
+        drop(far);
+        timeout(Duration::from_secs(2), refused)
+            .await
+            .expect("it ends with the peer")
+            .unwrap();
+    }
+
+    /// The hello came while a dial still waited for its answer.
+    #[test]
+    fn a_hello_during_a_dial_ends_the_wait_after_it() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut pool = Pool::new(t, 4, false);
+        pool.heard(at(3));
+        assert_eq!(pool.refused(t, at(5)), Some(Duration::ZERO));
+        assert_eq!(pool.wants(settings(), at(5)), [Dial::Refill]);
+        assert_eq!(pool.refused(at(5), at(5)), Some(BACKOFF_MIN * 2));
+    }
+
+    #[test]
+    fn a_probe_answered_after_a_silence_ends_the_wait() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut pool = Pool::new(t, 4, false);
+        pool.probed(t.into_std(), t);
+        pool.backoff = BACKOFF_MAX;
+        pool.refused(at(60), at(60));
+        // (The last answer as it was: the peer is away.)
+        pool.probed(t.into_std(), at(70));
+        assert_eq!(pool.wants(settings(), at(70)), []);
+        pool.probed(at(71).into_std(), at(71));
+        assert_eq!(pool.wants(settings(), at(71)), [Dial::Refill]);
+        // It answers probes all the time, but takes no legs (it starts): the
+        // wait runs, and its hello still ends it.
+        pool.refused(at(71), at(71));
+        for s in [76, 81, 91] {
+            pool.probed(at(s).into_std(), at(s));
+            assert_eq!(pool.wants(settings(), at(s)), []);
+        }
+        pool.heard(at(92));
+        assert_eq!(pool.wants(settings(), at(92)), [Dial::Refill]);
+        // The path goes: while it is silent the pool asks with one dial,
+        // though other legs of it may still stand.
+        pool.answered(at(93));
+        pool.probed(at(95).into_std(), at(105));
+        assert_eq!(pool.wants(settings(), at(105)).len(), 4);
+        pool.probed(at(95).into_std(), at(108));
+        assert_eq!(pool.wants(settings(), at(108)), [Dial::Refill]);
+    }
+
+    /// The legs ended on their own (the peer restarts): one dial asks, the
+    /// others follow its answer.
+    #[tokio::test]
+    async fn a_pool_whose_legs_all_ended_asks_with_one_dial() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let now = Instant::now();
+        let mut pool = Pool::new(now, 4, true);
+        pool.answered(now);
+        let mut far = Vec::new();
+        for _ in 0..2 {
+            let stream = TcpStream::connect(at).await.unwrap();
+            far.push(listener.accept().await.unwrap().0);
+            pool.legs.push(Leg {
+                stream,
+                peer: Ipv4Addr::new(240, 0, 0, 2),
+                since: now,
+                settled: true,
+                lanes: 4,
+                probe: false,
+            });
+        }
+        pool.drop_ended();
+        assert_eq!((pool.legs.len(), pool.wants(settings(), now).len()), (2, 2));
+        drop(far);
+        while pool.legs.iter().any(|l| sock::alive(&l.stream)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pool.drop_ended();
+        assert_eq!(pool.wants(settings(), now), [Dial::Refill]);
+        pool.answered(now);
+        assert_eq!(pool.wants(settings(), now).len(), 4);
     }
 
     #[test]

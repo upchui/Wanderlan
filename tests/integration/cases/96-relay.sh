@@ -33,7 +33,9 @@
 # a transfer runs: natc1 makes the waiting subflows go on at once as site2
 # answers again, its log and its status say so; where a firewall of natc1
 # drops the ICMP it sends itself for that, the transfer goes on by the
-# kernel's timers, and the log says why, once. At a path of 1492, full
+# kernel's timers, and the log says why, once. Both boxes restarted
+# together, with the pools as they are by default, are ready again within
+# seconds of the later one's listener. At a path of 1492, full
 # frames pass whole, their tunnel packets split between the boxes, and so
 # does UDP of the devices' sockets (their checksum still to be computed, as
 # from a VM) of 1300 to 1472 and 4000 bytes both ways; with the
@@ -985,6 +987,46 @@ check "natc1: its log says that its firewall drops them, once" \
   test "$(relay_count96 natc1 'this box drops the ICMP messages')" = 1
 check "natc1: its status does not count that outage" \
   test "$(relay_st96 natc1 site2 '.outages // 0')" = "$outages"
+
+begin "Lane relay: both boxes restarted together are ready again soon"
+
+# The pools as they are by default, four legs: the box that listens first
+# dials all it lacks while the other takes none yet. (Each of the four
+# failures doubled the wait once: the next try came 40 s later, and until
+# then it answered the other's hellos with busy.)
+# since96 <box> <text>: when its log last said so (ms since the epoch)
+since96() {
+  local t
+  t=$(x "$1" "grep -a '$2' /var/log/wanderland.log | tail -n 1 | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z' | head -n 1")
+  date -d "${t:-1970-01-01T00:00:00Z}" +%s%3N
+}
+pools96=${relay_env/WANDERLAN_LANE_RELAY_POOL=1 /}
+restarted=$(x natc1 "date +%s%3N")
+xp natc1 "$pools96 wl-daemon restart" &
+other=$!
+xp site2 "$pools96 wl-daemon restart"
+wait "$other"
+for s in natc1 site2; do
+  wait_for 30 "$s: the daemon runs again" x "$s" "wanderlan status --json"
+done
+wait_eq 90 "natc1: site2 is ready for the relay again" true relay_st96 natc1 site2 '.ready'
+wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
+listens=0 ready=0
+for s in natc1 site2; do
+  t=$(since96 "$s" 'Lane relay: legs are taken at')
+  [ "$t" -gt "$listens" ] && listens=$t
+  t=$(since96 "$s" 'Lane relay: .* is ready (')
+  [ "$t" -gt "$ready" ] && ready=$t
+done
+info "legs taken on both $((listens - restarted)) ms after the restart, both ready $((ready - listens)) ms after that"
+check "both were ready within 25 s once both took legs" \
+  test "$listens" -gt "$restarted" -a "$ready" -gt "$listens" -a $((ready - listens)) -le 25000
+# (Their pools of one leg again, for what follows; natc1's with the next
+# restart.)
+xp site2 "$relay_env wl-daemon restart"
+wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
+wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
+wait_eq 90 "natc1: site2 is ready for the relay again" true relay_st96 natc1 site2 '.ready'
 
 begin "Lane relay: a restart leaves nothing twice"
 

@@ -508,6 +508,9 @@ devices' TCP connections through it:
   through: its firewall drops TCP 51825 to 51827 on `wlg*`, or the lane
   is down), `the peer refused the last splits: none for a while` (three
   in a row: 30 s unsplit), `the tunnel's programs are not in place yet`.
+  After a restart of one or both boxes this lasts some seconds (up to
+  1.3.30 often 50 to 60 s); a connection opened meanwhile stays unsplit
+  for as long as it lives.
 * **`…; IPv4 only (…)`** at the end of `on`: the devices' connections of
   IPv6 pass unsplit through VXLAN, with why: `the peer does not take
   IPv6: 1.3.28 or older, or off there` (update it, or

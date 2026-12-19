@@ -37,7 +37,6 @@ All notable changes to wanderlan are documented in this file.
   there no longer takes 90 % of the last speed test; it has no limit until
   it has learned one. Where VLANs have a class (`[priority]`) an encrypted
   tunnel keeps cake, and goes without the relay, as before.
-
 - A transfer through the lane relay goes on as soon as the path is back
   after an outage. Where the internet connection of a box was gone for
   some seconds, all four subflows of a connection between the boxes waited
@@ -60,6 +59,19 @@ All notable changes to wanderlan are documented in this file.
   client's next request, up to 5 s after the path was back, that it
   answers again. The round trips the lane relay measures beside a transfer
   now still go to where the client was, for a minute.
+- After a restart of both boxes (as an update does it) the lane relay is
+  ready again within seconds, not after 50 to 60 s. TCP connections opened
+  in that time were not split and stayed slow for as long as they lived.
+  The box that was up first dialed its four legs while the other did not
+  listen yet, and each of the four failures doubled the wait: the next try
+  came 40 s later, not after the 5 s the log names. Until then it answered
+  the other box "busy" as well. Now the failures of one round count as one,
+  and the peer's own hello ends the wait, as does an answer to the daemon's
+  probes after the path was gone (there the relay took up to a minute). And
+  a box that answers "busy" no longer resets the leg right behind the
+  answer, which could overtake it and cost another 5 s. A
+  peer that stays away is tried with one leg at a time instead of the whole
+  pool, so it costs less than before.
 
 ## [1.3.30] - 2026-12-18
 
