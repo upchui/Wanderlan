@@ -95,7 +95,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::os::fd::AsFd as _;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -804,13 +805,22 @@ const ASK_PROBES: u32 = 2;
 /// Sends the messages of the table of the compression to peers
 /// ([`Teller::tell`]).
 #[derive(Debug, Clone)]
-pub struct Teller(mpsc::Sender<(SiteId, Vec<u8>)>);
+pub struct Teller(mpsc::Sender<Tell>);
+
+/// A message of a [`Teller`]: `left` gets when it left (ns of the monotonic
+/// clock), where that counts.
+#[derive(Debug)]
+struct Tell {
+    peer: SiteId,
+    plain: Vec<u8>,
+    left: Option<Arc<AtomicU64>>,
+}
 
 /// The messages of a [`Teller`], for the probe service, and where those of
 /// the send limits that come go ([`crate::sendlimit`]).
 #[derive(Debug)]
 pub struct Tells(
-    mpsc::Receiver<(SiteId, Vec<u8>)>,
+    mpsc::Receiver<Tell>,
     Option<crate::sendlimit::Inbox>,
 );
 
@@ -826,7 +836,25 @@ impl Teller {
     /// counts here, at the control port where it is probed: whether it
     /// was taken (a full queue takes nothing; the table tells again).
     pub fn tell(&self, peer: SiteId, plain: Vec<u8>) -> bool {
-        self.0.try_send((peer, plain)).is_ok()
+        self.0
+            .try_send(Tell {
+                peer,
+                plain,
+                left: None,
+            })
+            .is_ok()
+    }
+
+    /// As [`Teller::tell`]; `left` gets when the first of those sent with it
+    /// left (ns of the monotonic clock).
+    pub fn tell_at(&self, peer: SiteId, plain: Vec<u8>, left: Arc<AtomicU64>) -> bool {
+        self.0
+            .try_send(Tell {
+                peer,
+                plain,
+                left: Some(left),
+            })
+            .is_ok()
     }
 }
 
@@ -834,7 +862,9 @@ impl Teller {
 /// of the pair for the run of its daemon whose requests count here (none
 /// known yet: not sent), to where it is probed (a passive peer where it
 /// answered a challenge).
-async fn send_table(shared: &Shared, peer: SiteId, plain: &[u8]) {
+async fn send_table(shared: &Shared, tell: &Tell) {
+    let Tell { peer, plain, left } = tell;
+    let peer = *peer;
     let (me, keys, to) = {
         let cfg = shared.config.borrow();
         let to = if cfg.passive.contains(&peer) {
@@ -861,6 +891,10 @@ async fn send_table(shared: &Shared, peer: SiteId, plain: &[u8]) {
     let Some(packet) = wire::table(plain, &me.0.id(), &run, &keys, &nonce) else {
         return;
     };
+    if let Some(left) = left {
+        let now = wanderlan_core::sys::pacer::monotonic_ns();
+        let _ = left.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    }
     if let Err(e) = shared.socket.send_to(&packet, to).await {
         debug!("cannot send a message of the table to {to}: {e}");
     }
@@ -1085,8 +1119,8 @@ async fn run(
                     while asked.try_join_next().is_some() {}
                     asked.spawn(answer_ask(shared.clone(), ask));
                 }
-                Some((peer, plain)) = tells.0.recv() => {
-                    send_table(&shared, peer, &plain).await;
+                Some(tell) = tells.0.recv() => {
+                    send_table(&shared, &tell).await;
                     continue;
                 }
                 () = tokio::time::sleep(SUPERVISE) => {}
@@ -1623,7 +1657,8 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                     // (One of the send limits: the time counts.)
                     if crate::sendlimit::is_message(&plain) {
                         if let Some(limits) = &shared.limits {
-                            limits.take(peer, plain);
+                            let at = wanderlan_core::sys::limit::came_ns(shared.socket.as_fd());
+                            limits.take(peer, plain, at);
                         }
                     } else {
                         let _ = events.try_send(ProbeEvent::Table { peer, plain });

@@ -39,6 +39,13 @@ struct Path {
     rate: f64,
     buffer: f64,
     random: f64,
+    /// How long a box is held up at times between its counters and the
+    /// question (s): it says so, or not.
+    held: (f64, f64),
+    /// The tunnel whose packets are dropped first where there is no room
+    /// (the bursts), and one with a line of its own behind that.
+    first: Option<u8>,
+    own: Option<(u8, f64)>,
     queue: f64,
     now: f64,
     seed: u64,
@@ -61,6 +68,9 @@ impl Path {
             rate: rate * MBIT,
             buffer,
             random,
+            held: (0.0, 0.0),
+            first: None,
+            own: None,
             queue: 0.0,
             now: 0.0,
             seed: 7,
@@ -147,7 +157,22 @@ impl Path {
         } else {
             0.0
         };
-        for (k, offered) in keys.iter().zip(offered) {
+        // What has no room, of that tunnel first.
+        let first = self.first.and_then(|k| keys.iter().position(|x| *x == k));
+        let no_room = total * over;
+        let of_first = first.map_or(0.0, |i| no_room.min(offered[i]));
+        let of_rest = (no_room - of_first) / (total - first.map_or(0.0, |i| offered[i])).max(1e-9);
+        for (i, (k, offered)) in keys.iter().zip(offered).enumerate() {
+            let mut over = match first {
+                Some(first) if first == i => of_first / offered.max(1e-9),
+                Some(_) => of_rest,
+                None => over,
+            };
+            if let Some((own, rate)) = self.own
+                && own == *k
+            {
+                over = over.max(1.0 - rate * MBIT * DT / offered.max(1e-9));
+            }
             let packets = offered / PACKET;
             // (The packets lost by chance, about as they come.)
             let mean = packets * self.random;
@@ -173,6 +198,11 @@ impl Path {
                 let dead = self.chance() < over;
                 let off = (self.chance() - 0.5) * 0.002;
                 let early = (self.chance() - 0.5) * 0.002;
+                let (told, untold) = if self.chance() < 0.3 {
+                    (self.chance() * self.held.0, self.chance() * self.held.1)
+                } else {
+                    (0.0, 0.0)
+                };
                 let s = &self.senders[k];
                 if dead || s.now < 30_000.0 {
                     continue;
@@ -180,8 +210,9 @@ impl Path {
                 let at = self.now + self.queue / self.rate + 0.01;
                 let sample = Sample {
                     sent: self.now,
-                    tx: s.sent / 1.02,
-                    path: s.sent,
+                    tx: (s.sent - s.now * (told + untold)).max(0.0) / 1.02,
+                    path: (s.sent - s.now * (told + untold)).max(0.0),
+                    read: self.now - told,
                     rx: (s.got + early * self.rate.min(s.now)).max(0.0) / 1.02,
                     came: at + off + 500.0,
                     at: at + off + 500.0,
@@ -367,6 +398,48 @@ fn two_tunnels_share_one_upload() {
     }
 }
 
+/// Where only the bursts of a new tunnel find no room, the one that was
+/// there first gives it some all the same.
+#[test]
+fn a_new_tunnel_that_loses_alone_gets_its_share() {
+    for wants in [Wants::Steady(150.0), Wants::Tcp] {
+        let mut p = Path::new(100.0, 100e3, 0.0)
+            .with(1, Wants::Steady(150.0), Some(98.0))
+            .with(2, Wants::Steady(0.0), None);
+        p.first = Some(2);
+        p.run(10.0);
+        p.begin(2, wants);
+        p.run(20.0);
+        let (a, b) = (p.limit(1).unwrap(), p.limit(2).unwrap());
+        println!("{a} + {b} = {}: {:?}", a + b, p.said);
+        assert!((92.0..102.0).contains(&(a + b)), "{a} + {b}");
+        assert!(a / b < 1.6 && b / a < 1.6, "{a}, {b}");
+    }
+}
+
+/// One that loses on a slow line of its own takes nothing of the others for
+/// longer than it takes to see that.
+#[test]
+fn a_slow_line_of_one_tunnel_is_not_for_the_others_to_mend() {
+    for wants in [Wants::Steady(60.0), Wants::Tcp] {
+        let mut p = Path::new(200.0, 200e3, 0.0)
+            .with(1, Wants::Steady(150.0), Some(140.0))
+            .with(2, Wants::Steady(0.0), None);
+        p.own = Some((2, 20.0));
+        p.run(10.0);
+        p.begin(2, wants);
+        p.run(15.0);
+        println!("{:?} {:?} {:?}", p.limit(1), p.limit(2), p.said);
+        p.reset();
+        let before = p.senders[&1].got;
+        p.run(60.0);
+        let first = (p.senders[&1].got - before) / 60.0 / MBIT;
+        println!("{first} {:?} {:?}", p.limit(1), p.limit(2));
+        assert!(first > 138.0, "{first}");
+        assert!(p.limit(2).is_some_and(|l| (17.0..21.0).contains(&l)));
+    }
+}
+
 /// A path dead for some seconds leaves the limit as it was.
 #[test]
 fn a_dead_path_says_nothing() {
@@ -383,4 +456,32 @@ fn a_dead_path_says_nothing() {
     let after = p.limit(1).unwrap();
     println!("{before} {after} {:?}", p.said);
     assert!((after / before - 1.0).abs() < 0.04);
+}
+
+/// A box that is held up between its counters and the question is not a
+/// path that drops: the limit holds all the same, and a line that gets
+/// slower is still seen within a few seconds.
+#[test]
+fn a_box_that_is_held_up_is_not_a_path_that_drops() {
+    for (told, untold) in [(0.05, 0.0), (0.0, 0.02), (0.05, 0.02)] {
+        let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(300.0), Some(98.0));
+        p.held = (told, untold);
+        p.run(120.0);
+        println!(
+            "{told} {untold}: {:?} {:.2} Mbit/s, {:.4} lost, {:?}",
+            p.limit(1),
+            p.rate(),
+            p.loss(),
+            p.said
+        );
+        assert!(p.limit(1).is_some_and(|l| (94.0..101.5).contains(&l)));
+        assert!(p.rate() > 95.0 && p.loss() < 0.005);
+        p.rate = 50.0 * MBIT;
+        p.run(5.0);
+        assert!(
+            p.limit(1).is_some_and(|l| (45.0..51.5).contains(&l)),
+            "{:?}",
+            p.limit(1)
+        );
+    }
 }

@@ -23,6 +23,7 @@ mod law;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -59,6 +60,10 @@ const LATE: f64 = 0.35;
 const COPIES: usize = 3;
 /// The questions that may still be answered.
 const ASKED: usize = 64;
+/// Counters that take longer than this to read are read again, so often at
+/// most: a daemon that was held up between them has those of two moments (ns).
+const READ_NS: u64 = 1_000_000;
+const READS: usize = 3;
 /// The least time between two answers to a peer (ns).
 const ANSWER_EVERY_NS: u64 = 2_000_000;
 /// How long what was learned is kept (s), and how often it is written at
@@ -236,14 +241,15 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    /// Takes `plain` of `peer` ([`is_message`]): the time counts, so it
-    /// does not go through the network's controller.
-    pub fn take(&self, peer: SiteId, plain: Vec<u8>) {
+    /// Takes `plain` of `peer` ([`is_message`]), which came at `at` (ns of
+    /// the monotonic clock): the time counts, so it does not go through the
+    /// network's controller.
+    pub fn take(&self, peer: SiteId, plain: Vec<u8>, at: u64) {
         let came = Came {
             network: self.network.clone(),
             peer,
             plain,
-            at: monotonic_ns(),
+            at,
         };
         if self.limits.inner.came.try_send(came).is_err() {
             debug!("the queue of the send limits is full");
@@ -375,10 +381,12 @@ impl SendLimits {
 // --- The task ---------------------------------------------------------------------------
 
 /// A question that went out.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Asked {
     seq: u32,
+    /// When the counters were read (s), and when it left (ns; 0: not yet).
     at: f64,
+    left: Arc<AtomicU64>,
     tx: u64,
     path: u64,
 }
@@ -444,6 +452,14 @@ impl Live {
             self.busy = Some(now);
         }
     }
+}
+
+/// What WireGuard counted with a peer over the devices `read`, at `at` (ns).
+struct Counted {
+    rx: u64,
+    tx: u64,
+    read: Vec<u32>,
+    at: u64,
 }
 
 struct Core {
@@ -628,15 +644,15 @@ impl Core {
                 let Some((teller, devices)) = fed else {
                     return;
                 };
-                let Some((counts, read)) = self.wireguard(&devices).await else {
+                let Some(counts) = self.wireguard(&devices).await else {
                     return;
                 };
                 let answer = Answer {
                     seq,
-                    set: set_of(&read),
-                    rx: counts.0,
+                    set: set_of(&counts.read),
+                    rx: counts.rx,
                     came: m.at,
-                    counted: monotonic_ns(),
+                    counted: counts.at,
                 };
                 teller.tell(key.1, Message::Answer(answer).encode());
             }
@@ -645,27 +661,43 @@ impl Core {
         }
     }
 
-    /// What WireGuard got from and sent to the peer over `devices`, and the
-    /// devices that had it.
-    async fn wireguard(&self, devices: &[(u32, WgKey)]) -> Option<((u64, u64), Vec<u32>)> {
-        let mut sum = (0, 0);
-        let mut read = Vec::new();
-        for (index, key) in devices {
-            match self.net.wg_counts(*index).await {
-                Ok(peers) => {
-                    if let Some((_, rx, tx)) = peers.iter().find(|(k, ..)| k == key) {
-                        sum.0 += rx;
-                        sum.1 += tx;
-                        read.push(*index);
+    /// What WireGuard got from and sent to the peer over `devices`, with
+    /// the devices that had it.
+    async fn wireguard(&self, devices: &[(u32, WgKey)]) -> Option<Counted> {
+        let mut best: Option<(u64, Counted)> = None;
+        for _ in 0..READS {
+            let began = monotonic_ns();
+            let mut counted = Counted {
+                rx: 0,
+                tx: 0,
+                read: Vec::new(),
+                at: 0,
+            };
+            for (index, key) in devices {
+                match self.net.wg_counts(*index).await {
+                    Ok(peers) => {
+                        if let Some((_, rx, tx)) = peers.iter().find(|(k, ..)| k == key) {
+                            counted.rx += rx;
+                            counted.tx += tx;
+                            counted.read.push(*index);
+                        }
+                    }
+                    Err(e) => {
+                        debug!("{e}");
+                        return None;
                     }
                 }
-                Err(e) => {
-                    debug!("{e}");
-                    return None;
-                }
+            }
+            let took = monotonic_ns().saturating_sub(began);
+            counted.at = began + took / 2;
+            if best.as_ref().is_none_or(|(least, _)| took < *least) {
+                best = Some((took, counted));
+            }
+            if took < READ_NS {
+                break;
             }
         }
-        (!read.is_empty()).then_some((sum, read))
+        best.map(|(_, c)| c).filter(|c| !c.read.is_empty())
     }
 
     /// An answer: what it says goes to the law.
@@ -677,7 +709,7 @@ impl Core {
         let Some(at) = live.asked.iter().position(|q| q.seq == a.seq) else {
             return;
         };
-        let Some(asked) = live.asked.get(at).copied() else {
+        let Some(asked) = live.asked.get(at).cloned() else {
             return;
         };
         live.asked.drain(..=at);
@@ -690,7 +722,11 @@ impl Core {
         }
         #[allow(clippy::cast_precision_loss)]
         let sample = Sample {
-            sent: asked.at,
+            sent: match asked.left.load(Ordering::Relaxed) {
+                0 => asked.at,
+                left => secs(left).max(asked.at),
+            },
+            read: asked.at,
             tx: asked.tx as f64,
             path: asked.path as f64,
             rx: a.rx as f64,
@@ -698,8 +734,9 @@ impl Core {
             at: secs(a.counted.max(a.came)),
         };
         trace!(
-            "send limit to \"{}\": asked {:.4} sent {} path {} got {} came {:.4} counted {:.4} answered {now:.4} limit {:?}",
+            "send limit to \"{}\": read {:.4} asked {:.4} sent {} path {} got {} came {:.4} counted {:.4} answered {now:.4} limit {:?}",
             live.fed.name,
+            sample.read,
             sample.sent,
             asked.tx,
             asked.path,
@@ -718,9 +755,16 @@ impl Core {
         };
         let now_ns = monotonic_ns();
         let now = secs(now_ns);
-        for live in self.live.values_mut() {
+        for (key, live) in &mut self.live {
             match maps.counters(live.limit.slot) {
-                Ok(c) => live.count(c, now),
+                Ok(c) => {
+                    let waited = c.waited.saturating_sub(live.counts.waited).max(1);
+                    let sum = c.wait_sum.saturating_sub(live.counts.wait_sum);
+                    if let Some(t) = self.law.tunnels.get_mut(key) {
+                        t.waits(secs(sum / waited));
+                    }
+                    live.count(c, now);
+                }
                 Err(e) => debug!("{e}"),
             }
         }
@@ -794,10 +838,10 @@ impl Core {
             let Some(devices) = self.live.get(&key).map(|l| l.fed.devices.clone()) else {
                 continue;
             };
-            let Some(((_, tx), read)) = self.wireguard(&devices).await else {
+            let Some(Counted { tx, read, at, .. }) = self.wireguard(&devices).await else {
                 continue;
             };
-            let at = secs(monotonic_ns());
+            let at = secs(at);
             let Some(live) = self.live.get_mut(&key) else {
                 continue;
             };
@@ -818,9 +862,11 @@ impl Core {
             }
             live.seq = live.seq.wrapping_add(1);
             let seq = live.seq;
+            let left = Arc::new(AtomicU64::new(0));
             live.asked.push_back(Asked {
                 seq,
                 at,
+                left: left.clone(),
                 tx,
                 path: live.counts.bytes,
             });
@@ -833,7 +879,7 @@ impl Core {
             let teller = limits.feeds().networks.get(&key.0).map(|(t, _)| t.clone());
             if let Some(teller) = teller {
                 for _ in 0..if late { COPIES } else { 1 } {
-                    teller.tell(key.1, Message::Ask { seq }.encode());
+                    teller.tell_at(key.1, Message::Ask { seq }.encode(), left.clone());
                 }
             }
         }
@@ -958,6 +1004,13 @@ fn tell(live: &mut Live, said: Said) {
             format!(
                 "The tunnel to \"{name}\": the path carries more than {}: send limit {}",
                 rate_text(from),
+                rate_text(limit)
+            ),
+            Some(limit),
+        ),
+        Said::Shared { limit } => (
+            format!(
+                "The tunnel to \"{name}\" shares the upload with another: send limit {}",
                 rate_text(limit)
             ),
             Some(limit),

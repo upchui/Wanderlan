@@ -13,24 +13,28 @@
 //! have to go through one after the other, no second queue.
 //!
 //! * The **clock of the tunnel** (`M`) moves on by the time every byte takes
-//!   at the rate, whoever sent it: the sum never gets above the rate (but
-//!   for [`BURST_NS`] after a pause).
-//! * The **lane relay's connections** (TCP of this box) leave by a clock of
-//!   their own (`T`), at the rate less what the rest used in the epoch
-//!   before ([`EPOCH_SHIFT`]), at least half of it. Their packets belong to
-//!   sockets of this box: what waits in fq holds the socket back (TCP small
-//!   queues), and one that would wait too long is refused, so that TCP
-//!   keeps it and sends it later: nothing is lost on the way.
-//! * **The rest** (VXLAN: UDP, TCP the relay does not split) leaves by the
-//!   clock of the tunnel; what would wait too long is dropped, as at the
-//!   end of any line (the sender of a device sees it there).
+//!   at the rate, whoever sent it: the sum does not get above the rate.
+//! * The **lane relay's connections** (TCP of this box) leave by it. Their
+//!   packets belong to sockets of this box: what waits in fq holds the
+//!   socket back (TCP small queues), and one that would wait too long is
+//!   refused, so that TCP keeps it and sends it later: nothing is lost on
+//!   the way. Too long is [`WAIT_TCP_NS`], or the time the least windows of
+//!   all flows take ([`FLOW_LEAST_KIB`] each): less, and many connections
+//!   would only wait for their timers and send the same again.
+//! * **The rest** (VXLAN: UDP, TCP the relay does not split) leaves by a
+//!   clock of its own (`R`), so that it does not wait for what the relay has
+//!   waiting: at the rate, or at half of it while the clock of the tunnel is
+//!   ahead by more than [`AHEAD_NS`]. So the relay does not wait for a flood
+//!   of the rest either, and has half the rate where it wants it. What would wait too long is dropped, as at the end of any
+//!   line (the sender of a device sees it there).
 //! * **Small flows first**: a flow that takes less than its share (a ping, a
 //!   call, the start of a connection, the ACKs) leaves at once, whatever
 //!   waits, and its time goes onto both clocks: the bulk gives way. What a
 //!   flow took is kept by its hash in two rows of cells (the lesser one
 //!   counts: only a flow that meets a large one in both is taken for one).
-//!   All that goes first together takes at most half the rate, so a flood
-//!   of small flows waits as the rest does.
+//!   What goes first takes at most half the rate, and a quarter more where
+//!   it is the relay's: a flood of small flows waits as the bulk does, and
+//!   many connections leave a ping its place.
 //!
 //! The daemon writes the rate ([`Ctl`]) with a lease: where it hangs or
 //! ends, the limit ends with the lease, and everything passes as without
@@ -71,8 +75,15 @@ pub const OVER_V6: u8 = 40 + 8 + 16 + 16;
 /// How far behind the present a clock falls in a pause: that much may
 /// leave at once after it.
 const BURST_NS: i32 = 1_000_000;
-/// An epoch is 2^27 ns (134 ms): how many flows there are, and what the
-/// rest takes, are counted over one.
+/// The rest gives way while the clock of the tunnel is ahead of the present
+/// by more than this.
+const AHEAD_NS: i32 = 3_000_000;
+/// The least a connection keeps under way (KiB): four packets.
+const FLOW_LEAST_KIB: i32 = 6;
+/// The longest any packet waits, whatever the rate and the flows.
+const WAIT_MOST_NS: i32 = 500_000_000;
+/// An epoch is 2^27 ns (134 ms): how many flows there are is counted over
+/// one.
 const EPOCH_SHIFT: i32 = 27;
 /// A flow is never ahead of the present by more than this: a flow that was
 /// large is a small one again after it.
@@ -84,7 +95,8 @@ const FLOWS_MIN: i32 = 8;
 const FLOWS_MAX: i32 = 4096;
 /// The longest the rest waits for its time.
 pub const WAIT_REST_NS: u64 = 15_000_000;
-/// The longest a packet of the lane relay waits.
+/// The longest a packet of the lane relay waits (with many flows up to
+/// [`WAIT_MOST_NS`]).
 pub const WAIT_TCP_NS: u64 = 100_000_000;
 
 /// The fields of a [`Ctl`].
@@ -96,17 +108,16 @@ mod ctl {
     pub const SIZE: u32 = 32;
 }
 
-/// The clocks of a slot: of the tunnel, of the relay, of the small flows,
-/// the epoch, its flows and what the rest took, for the epochs of even and
-/// odd number.
+/// The clocks of a slot: of the tunnel, of the rest, of the small flows of
+/// the rest and of the relay, the epoch, and its flows for the epochs of
+/// even and odd number.
 mod clock {
     pub const M: i16 = 0;
-    pub const T: i16 = 8;
-    pub const X: i16 = 16;
-    pub const EPOCH: i16 = 24;
-    pub const COUNT: [i16; 2] = [32, 40];
-    pub const REST: [i16; 2] = [48, 56];
-    pub const SIZE: u32 = 64;
+    pub const R: i16 = 8;
+    pub const X: [i16; 2] = [16, 24];
+    pub const EPOCH: i16 = 32;
+    pub const COUNT: [i16; 2] = [40, 48];
+    pub const SIZE: u32 = 56;
 }
 
 /// The counters of a slot ([`Counters`]).
@@ -159,7 +170,6 @@ const S_KEY: i16 = -256;
 const S_NPK: i16 = -248;
 const S_PROTO: i16 = -240;
 const S_FLOWS: i16 = -232;
-const S_REST: i16 = -224;
 const S_EPOCH: i16 = -216;
 const S_ROW: i16 = -208;
 const S_BYTES: i16 = -200;
@@ -219,6 +229,20 @@ fn take(a: &mut Asm, at: i16, cost: u8) {
     a.alu(ADD, R2, cost);
     a.cmpxchg(R7, at, R2);
     a.mov(R1, R3);
+    a.bind(done);
+}
+
+/// `emit(relay)` for a packet of the rest (0) or of the relay (1) (r2 used
+/// to tell).
+fn by_kind(a: &mut Asm, mut emit: impl FnMut(&mut Asm, usize)) {
+    let relay = a.label();
+    let done = a.label();
+    a.ldx(Size::DW, R2, R10, S_PROTO);
+    a.jmpi(JEQ, R2, PROTO_TCP, relay);
+    emit(a, 0);
+    a.ja(done);
+    a.bind(relay);
+    emit(a, 1);
     a.bind(done);
 }
 
@@ -415,7 +439,7 @@ pub(super) fn emit(
     // A small flow: at once, its time on both clocks.
     a.bind(express);
     take(a, clock::M, R9);
-    take(a, clock::T, R9);
+    take(a, clock::R, R9);
     add1(a, count::FIRST);
     a.bind(passed);
     a.ldx(Size::DW, R3, R10, S_BYTES);
@@ -426,7 +450,7 @@ pub(super) fn emit(
 
 /// The epoch (r8 now, r7 the clocks): a new one starts from nothing (and
 /// the one before it too, where none of it passed). On the stack the flows
-/// and what the rest took in the one before. r0 to r3 used.
+/// of the one before. r0 to r3 used.
 fn epoch(a: &mut Asm) {
     let same = a.label();
     let after = a.label();
@@ -439,23 +463,19 @@ fn epoch(a: &mut Asm) {
     a.mov(R3, R1);
     a.alui(ADD, R3, -1);
     a.jmp(JEQ, R2, R3, after);
-    for i in [0, 1] {
-        a.sti(Size::DW, R7, clock::COUNT[i], 0);
-        a.sti(Size::DW, R7, clock::REST[i], 0);
+    for at in clock::COUNT {
+        a.sti(Size::DW, R7, at, 0);
     }
     a.ja(same);
     a.bind(after);
     by_epoch(a, |a, cur| {
         a.sti(Size::DW, R7, clock::COUNT[cur], 0);
-        a.sti(Size::DW, R7, clock::REST[cur], 0);
     });
     a.bind(same);
     by_epoch(a, |a, cur| {
         a.ldx(Size::DW, R1, R7, clock::COUNT[1 - cur]);
-        a.ldx(Size::DW, R2, R7, clock::REST[1 - cur]);
     });
     a.stx(Size::DW, R10, S_FLOWS, R1);
-    a.stx(Size::DW, R10, S_REST, R2);
 }
 
 /// The flow of the packet: its cells on by what it takes of a share (twice
@@ -536,10 +556,11 @@ fn flow(a: &mut Asm, express: Label, passed: Label) {
     a.mov(R3, R1);
     a.alu(SUB, R3, R8);
     a.jmp(JGE, R3, R2, large);
-    // A small one: where the small ones together are not above half the
-    // rate (their clock runs at that; 64 KiB ahead at most).
+    // A small one: where the small ones of its kind together are not above
+    // half the rate, or a quarter (their clock runs at that; 64 KiB ahead
+    // at most).
     let late = a.label();
-    a.ldx(Size::DW, R3, R7, clock::X);
+    by_kind(a, |a, relay| a.ldx(Size::DW, R3, R7, clock::X[relay]));
     a.jmp(JGE, R3, R8, late);
     a.mov(R3, R8);
     a.bind(late);
@@ -547,9 +568,12 @@ fn flow(a: &mut Asm, express: Label, passed: Label) {
     a.alui(LSH, R2, 6);
     a.alu(ADD, R2, R8);
     a.jmp(JGT, R3, R2, full);
-    a.alu(ADD, R3, R9);
-    a.alu(ADD, R3, R9);
-    a.stx(Size::DW, R7, clock::X, R3);
+    by_kind(a, |a, relay| {
+        for _ in 0..[2, 4][relay] {
+            a.alu(ADD, R3, R9);
+        }
+        a.stx(Size::DW, R7, clock::X[relay], R3);
+    });
     a.movi(R2, 1);
     a.ja(small);
     a.bind(full);
@@ -583,12 +607,18 @@ fn bulk(a: &mut Asm, stamp: Stamp, passed: Label, drop: Label) {
     let lost = a.label();
     a.ldx(Size::DW, R1, R10, S_PROTO);
     a.jmpi(JEQ, R1, PROTO_TCP, relay);
-    // The rest: by the clock of the tunnel.
-    too_late(a, clock::M, lost);
-    by_epoch(a, |a, cur| {
-        a.atomic_add(Size::DW, R7, clock::REST[cur], R9);
-    });
+    // The rest: by its own, at half the rate while the tunnel's is ahead.
+    too_late(a, clock::R, lost);
+    let full = a.label();
+    a.mov(R4, R9);
+    a.mov(R1, R8);
+    a.alui(ADD, R1, AHEAD_NS);
+    a.ldx(Size::DW, R2, R7, clock::M);
+    a.jmp(JLE, R2, R1, full);
+    a.alui(LSH, R4, 1);
+    a.bind(full);
     take(a, clock::M, R9);
+    take(a, clock::R, R4);
     depart(a, stamp, count::MAX_REST, passed);
     a.bind(lost);
     add1(a, count::DROPPED);
@@ -596,25 +626,24 @@ fn bulk(a: &mut Asm, stamp: Stamp, passed: Label, drop: Label) {
     add(a, count::DROPPED_BYTES, R3);
     a.ja(drop);
 
-    // The relay: by its own, at the rate less what the rest took of the
-    // epoch before (at most half of it).
+    // The relay: by the clock of the tunnel. With many flows it waits as
+    // long as the least each keeps under way takes.
     a.bind(relay);
-    too_late(a, clock::T, held);
-    let half = a.label();
-    a.ldx(Size::DW, R1, R10, S_REST);
-    a.jmpi(JLE, R1, 1 << (EPOCH_SHIFT - 1), half);
-    a.movi(R1, 1 << (EPOCH_SHIFT - 1));
-    a.bind(half);
-    a.movi(R2, 1 << EPOCH_SHIFT);
-    a.alu(SUB, R2, R1);
-    a.alui(RSH, R2, 10);
-    a.mov(R4, R9);
-    a.alui(LSH, R4, EPOCH_SHIFT - 10);
-    a.alu(DIV, R4, R2);
-    take(a, clock::T, R4);
-    a.stx(Size::DW, R10, S_AT, R1);
+    let few = a.label();
+    let most = a.label();
+    a.ldx(Size::DW, R1, R10, S_FLOWS);
+    a.ldx(Size::DW, R2, R10, S_NPK);
+    a.alu(MUL, R1, R2);
+    a.alui(MUL, R1, FLOW_LEAST_KIB);
+    a.jmpi(JLE, R1, WAIT_MOST_NS, most);
+    a.movi(R1, WAIT_MOST_NS);
+    a.bind(most);
+    a.ldx(Size::DW, R2, R10, S_WAIT);
+    a.jmp(JLE, R1, R2, few);
+    a.stx(Size::DW, R10, S_WAIT, R1);
+    a.bind(few);
+    too_late(a, clock::M, held);
     take(a, clock::M, R9);
-    a.ldx(Size::DW, R1, R10, S_AT);
     depart(a, stamp, count::MAX_TCP, passed);
     a.bind(held);
     add1(a, count::HELD);
@@ -680,7 +709,7 @@ impl Ctl {
             return Self::default();
         }
         let npk = (1024 * 8 * 1_000_000_000_u64 / rate).max(1);
-        let most = 500_000_000;
+        let most = u64::from(WAIT_MOST_NS.unsigned_abs());
         Self {
             npk,
             lease,
@@ -808,6 +837,34 @@ impl LimitMaps {
 }
 
 static MAPS: Mutex<Option<Arc<LimitMaps>>> = Mutex::new(None);
+
+/// When the packet `socket` gave last came to this box (ns of the monotonic
+/// clock), as the kernel noted it: a daemon that was held up gets to it
+/// later. The first call has the kernel note it from then on, and says now,
+/// as it does where nothing was noted.
+#[allow(unsafe_code)]
+pub fn came_ns(socket: std::os::fd::BorrowedFd<'_>) -> u64 {
+    use std::os::fd::AsRawFd as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    /// `SIOCGSTAMPNS_NEW` (linux/sockios.h).
+    const STAMP: u32 = 0x8010_8907;
+    let mut stamp = [0_i64; 2];
+    // SAFETY: the kernel writes a `__kernel_timespec`, two i64, to `stamp`.
+    let rc = unsafe { libc::ioctl(socket.as_raw_fd(), STAMP as _, stamp.as_mut_ptr()) };
+    let now = super::pacer::monotonic_ns();
+    let ago = || {
+        let [secs, ns] = stamp.map(|v| u64::try_from(v).ok());
+        let came = std::time::Duration::new(secs?, u32::try_from(ns?).ok()?);
+        let real = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let ago = u64::try_from(real.checked_sub(came)?.as_nanos()).ok()?;
+        (ago < 1_000_000_000).then_some(ago)
+    };
+    if rc == 0 {
+        now.saturating_sub(ago().unwrap_or(0))
+    } else {
+        now
+    }
+}
 
 /// The maps of this process: made by the first call (again after one that
 /// failed), kept until it ends.
@@ -1062,7 +1119,9 @@ mod tests {
                         time <= took + wait + 1_000_000 + 2 * packet,
                         "{proto}: {time} ns of packets in {took}"
                     );
-                    assert!(time >= wait - packet, "{proto}: {time} ns of packets");
+                    // (The rest fills its wait at half the rate from 3 ms on.)
+                    let least = if proto == 6 { wait } else { wait / 2 };
+                    assert!(time >= least - packet, "{proto}: {time} ns of packets");
                     let (lost, kept) = (c.dropped - before.dropped, c.held - before.held);
                     let refused = 20_000 - (c.packets - before.packets);
                     assert_eq!(
@@ -1082,6 +1141,38 @@ mod tests {
                     // (The clocks and the flow run out before the next.)
                     std::thread::sleep(std::time::Duration::from_millis(400));
                 }
+            });
+        }
+
+        /// What the relay has waiting keeps nothing else out: a flood of
+        /// the rest gets its part without a longer wait, and a ping leaves
+        /// at once though many connections took all that goes first.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn many_connections_leave_the_rest_its_place() {
+            both(|prog, maps| {
+                maps.set(SLOT, Ctl::new(RATE, u64::MAX)).unwrap();
+                // (60 connections over 4 lanes.)
+                for _ in 0..4 {
+                    for port in 0..240 {
+                        test_run(prog, &frame(6, 1000 + port, 1400)).unwrap();
+                    }
+                }
+                test_run_repeat(prog, &frame(6, 9, 1400), 0, 5000).unwrap();
+                let before = maps.counters(SLOT).unwrap();
+                assert!(before.max_tcp > WAIT_REST_NS * 2, "{before:?}");
+                test_run_repeat(prog, &frame(17, 9, 1400), 0, 5000).unwrap();
+                let c = maps.counters(SLOT).unwrap();
+                // (15 ms at half the rate: 64 packets.)
+                assert!(c.packets - before.packets > 50, "{c:?}");
+                assert!(c.max_rest <= WAIT_REST_NS, "{c:?}");
+                // (A few of them meet large flows in both rows.)
+                for port in 0..20 {
+                    test_run(prog, &frame(17, 100 + port, 100)).unwrap();
+                }
+                let first = maps.counters(SLOT).unwrap().first - c.first;
+                assert!(first >= 14, "{first} of 20 at once");
+                std::thread::sleep(std::time::Duration::from_millis(700));
             });
         }
     }
