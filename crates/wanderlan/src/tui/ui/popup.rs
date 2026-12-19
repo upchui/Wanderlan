@@ -28,7 +28,8 @@ pub fn form(frame: &mut Frame, form: &Form, area: Rect) {
     // Line of the cursor, and the lines of the focused field.
     let mut cursor = None;
     let mut focus_lines = (0, 0);
-    for (i, field) in form.fields.iter().enumerate() {
+    let shown = form.fields.iter().enumerate().filter(|(_, f)| !f.hidden);
+    for (i, field) in shown {
         let focused = i == form.focus;
         let first = lines.len();
         let (value, cursor_col) = field_value(field, focused, usize::from(value_width));

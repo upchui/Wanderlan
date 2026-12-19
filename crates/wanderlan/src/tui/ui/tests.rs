@@ -1767,6 +1767,135 @@ fn a_breakout_check_is_shown_and_kept() {
     assert_eq!(kept, Some(check));
 }
 
+/// A strict breakout: closed and why, what waits, what was refused; and the
+/// form does not keep strict mode while a peer cannot read it.
+#[test]
+fn a_strict_breakout_is_shown_and_waits_for_old_peers() {
+    use wanderlan_core::api::{BreakoutCheckStatus, CheckClosed, CheckHeld, CheckRefused};
+    use wanderlan_core::config::{BreakoutCheck, CheckGateway, CheckMode, CheckPace};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let closed = BreakoutCheckStatus {
+        mode: "firewall".into(),
+        check_mode: Some("strict".into()),
+        silent: "block".into(),
+        remember_secs: 60,
+        outage_secs: Some(600),
+        wait_ms: 1000,
+        closed: Some(CheckClosed {
+            reason: "server_away".into(),
+            text: "the server does not answer".into(),
+            since: now - 12,
+            remembered: 3,
+            remembered_secs: 480,
+        }),
+        held: Some(CheckHeld {
+            now: 0,
+            total: 412,
+            wait_mean_ms: Some(14),
+            wait_max_ms: Some(61),
+        }),
+        refused_closed: Some(CheckRefused {
+            server_away: 4,
+            too_many: 1,
+            ..CheckRefused::default()
+        }),
+        silent_firewall: true,
+        checked: 412,
+        passed: 390,
+        refused: 20,
+        unanswered: 2,
+        ..BreakoutCheckStatus::default()
+    };
+    let mut app = with_breakouts();
+    // Strict at a new network with peers of before: the form stays.
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
+    key(&mut app, KeyCode::Enter);
+    let draft = app.draft.clone().unwrap();
+    let Some(Modal::Form(form)) = &mut app.modal else {
+        panic!("{:?}", app.modal);
+    };
+    form.focus_on("check");
+    key(&mut app, KeyCode::Right);
+    if let Some(Modal::Form(form)) = &mut app.modal {
+        form.set_field_value("check_gateway", "10.10.0.1", &draft);
+        form.focus_on("check_mode");
+    }
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Enter);
+    match &app.modal {
+        Some(Modal::Form(form)) => assert!(
+            form.notes
+                .iter()
+                .any(|n| n.message.contains("office runs 0.1.0") && n.is_error()),
+            "{:?}",
+            form.notes
+        ),
+        other => panic!("{other:?}"),
+    }
+    // Once they are up to date it is kept.
+    if let Some(status) = app.status.as_mut() {
+        for peer in &mut status.peers {
+            peer.version = Some(wanderlan_core::version_line().to_string());
+        }
+    }
+    key(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none(), "{:?}", app.modal);
+    let kept = app
+        .draft
+        .as_ref()
+        .and_then(|d| d.network.site(id("hq")))
+        .map(|s| s.breakout[&10].check)
+        .unwrap();
+    assert!(kept.strict());
+
+    // And as it runs.
+    let mut app = with_breakouts();
+    let mut texts = fixtures::config_texts();
+    let mut network = app.draft.as_ref().unwrap().network.clone();
+    if let Some(site) = network.site_mut(id("hq")) {
+        site.breakout.entry(10).or_default().check = BreakoutCheck {
+            mode: CheckMode::Firewall,
+            pace: CheckPace::Strict,
+            outage_secs: Some(600),
+            gateway: CheckGateway::parse("10.10.0.1").unwrap(),
+            ..BreakoutCheck::default()
+        };
+    }
+    texts.network = render_network(&network);
+    reply(&mut app, Request::GetConfig, Reply::Config(texts));
+    let set = |app: &mut App, check: BreakoutCheckStatus| {
+        if let Some(status) = app.status.as_mut() {
+            status.breakout[0].check = Some(check);
+        }
+    };
+    set(&mut app, closed.clone());
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
+    insta::assert_snapshot!(render(&app));
+    // Open again: strict in the column. One that reports no mode (or fast)
+    // stands out.
+    let open = BreakoutCheckStatus {
+        closed: None,
+        ..closed
+    };
+    let row = |app: &App| {
+        let text = render(app);
+        let row = text.lines().find(|l| l.contains("10          auto"));
+        row.map(str::to_string).unwrap_or(text)
+    };
+    set(&mut app, open.clone());
+    assert!(row(&app).contains(" strict "), "{}", row(&app));
+    set(
+        &mut app,
+        BreakoutCheckStatus {
+            check_mode: None,
+            ..open
+        },
+    );
+    assert!(row(&app).contains(" fast "), "{}", row(&app));
+}
+
 /// Enter on the uplink of a breakout lists the interfaces of this box (not
 /// its trunk port); the one chosen goes into the form, Esc changes nothing.
 #[test]

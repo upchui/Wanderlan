@@ -13,10 +13,9 @@ use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
-    BreakoutCheck, Changes, CheckGateway, CheckMode, CheckSilent, Diagnostic, FieldPath, Forward,
-    ForwardProto,
-    Local, LocalVid, LossBudget, Network, PortRange, RelayQueue, Severity, Shape, Site, TunnelPin,
-    VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
+    BreakoutCheck, Changes, CheckGateway, CheckMode, CheckPace, CheckSilent, Diagnostic, FieldPath,
+    Forward, ForwardProto, Local, LocalVid, LossBudget, Network, PortRange, RelayQueue, Severity,
+    Shape, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
@@ -86,6 +85,8 @@ pub struct Field {
     pub input: Input,
     /// Disabled fields are skipped (e.g. `hub` of a hub).
     pub enabled: bool,
+    /// Not shown at all (and disabled): it belongs to a choice not made.
+    pub hidden: bool,
     /// The user changed the field.
     pub touched: bool,
     /// Error from parsing or validation.
@@ -110,6 +111,7 @@ impl Field {
             hint: hint.into(),
             input: Input::Text(TextInput::new(value)),
             enabled: true,
+            hidden: false,
             touched: false,
             error: None,
             warning: None,
@@ -607,6 +609,16 @@ impl Form {
                 check.mode.as_str(),
             ),
             Field::choice(
+                "check_mode",
+                "Check mode",
+                CHECK_PACE_HINT,
+                CheckPace::ALL
+                    .iter()
+                    .map(|p| p.as_str().to_string())
+                    .collect(),
+                check.pace.as_str(),
+            ),
+            Field::choice(
                 "check_silent",
                 "No answer",
                 CHECK_SILENT_HINT,
@@ -621,6 +633,15 @@ impl Form {
                 "Verdict holds (s)",
                 CHECK_REMEMBER_HINT,
                 check.remember_secs.to_string(),
+            ),
+            Field::text(
+                "check_outage",
+                "Server away (s)",
+                CHECK_OUTAGE_HINT,
+                check
+                    .outage_secs
+                    .map(|secs| secs.to_string())
+                    .unwrap_or_default(),
             ),
             Field::text(
                 "check_wait",
@@ -1152,7 +1173,8 @@ impl Form {
 
     /// Fields that depend on another one: the milliseconds of a relay queue
     /// and the rate of a shape only with a value of one's own, NAT-PMP of a breakout only with
-    /// UPnP on, the settings of its breakout check only with the check on.
+    /// UPnP on, the settings of its breakout check only with the check on,
+    /// those of strict mode only there.
     fn update_enabled(&mut self) {
         if matches!(self.kind, FormKind::Forward(_)) {
             // A range keeps its numbers.
@@ -1201,21 +1223,38 @@ impl Form {
                 .into();
             }
             let check = self.value("check") != CheckMode::Off.as_str();
-            for (key, hint) in [
-                ("check_silent", CHECK_SILENT_HINT),
-                ("check_remember", CHECK_REMEMBER_HINT),
-                ("check_wait", CHECK_WAIT_HINT),
-                ("check_gateway", CHECK_GATEWAY_HINT),
+            let strict = check && self.value("check_mode") == CheckPace::Strict.as_str();
+            for (key, hint, strict_hint) in [
+                ("check_mode", CHECK_PACE_HINT, CHECK_PACE_HINT),
+                ("check_silent", CHECK_SILENT_HINT, CHECK_SILENT_STRICT_HINT),
+                (
+                    "check_remember",
+                    CHECK_REMEMBER_HINT,
+                    CHECK_REMEMBER_STRICT_HINT,
+                ),
+                ("check_wait", CHECK_WAIT_HINT, CHECK_WAIT_STRICT_HINT),
+                (
+                    "check_gateway",
+                    CHECK_GATEWAY_HINT,
+                    CHECK_GATEWAY_STRICT_HINT,
+                ),
             ] {
                 if let Some(field) = self.field_mut(key) {
-                    field.enabled = check;
-                    field.hint = if check {
+                    // (Without an answer strict mode lets nothing out.)
+                    field.enabled = check && !(strict && key == "check_silent");
+                    field.hint = if strict {
+                        strict_hint
+                    } else if check {
                         hint
                     } else {
                         "only with the breakout check on"
                     }
                     .into();
                 }
+            }
+            if let Some(field) = self.field_mut("check_outage") {
+                field.enabled = strict;
+                field.hidden = !strict;
             }
         }
     }
@@ -1882,14 +1921,22 @@ impl Form {
 
     /// The breakout check of a breakout form. Its settings are kept while
     /// the check is off (as written); one that is not a number then falls
-    /// back to its default.
+    /// back to its default. Strict mode, which needs a check, is not kept,
+    /// nor is in fast mode what only strict has.
     fn parse_check(&mut self) -> Option<BreakoutCheck> {
         let mut check = BreakoutCheck {
             mode: CheckMode::parse(&self.value("check")).unwrap_or_default(),
-            silent: CheckSilent::parse(&self.value("check_silent")).unwrap_or_default(),
             ..BreakoutCheck::default()
         };
         let on = check.on();
+        if on {
+            check.pace = CheckPace::parse(&self.value("check_mode")).unwrap_or_default();
+        }
+        let strict = check.strict();
+        // (Strict mode lets nothing out without an answer.)
+        if !strict {
+            check.silent = CheckSilent::parse(&self.value("check_silent")).unwrap_or_default();
+        }
         let mut number = |key: &str, range: std::ops::RangeInclusive<u32>, unit: &str| {
             let text = self.value(key);
             match text
@@ -1909,6 +1956,21 @@ impl Form {
         };
         let remember = number("check_remember", BreakoutCheck::REMEMBER_RANGE, "seconds");
         let wait = number("check_wait", BreakoutCheck::WAIT_RANGE, "milliseconds");
+        let outage = self.value("check_outage");
+        if strict && !outage.is_empty() {
+            let range = BreakoutCheck::OUTAGE_RANGE;
+            let secs = outage.parse::<u32>().ok().filter(|v| range.contains(v));
+            if secs.is_none() {
+                let msg = format!(
+                    "{} to {} seconds, or empty: as long as a verdict holds",
+                    range.start(),
+                    range.end()
+                );
+                self.set_error("check_outage", msg);
+                return None;
+            }
+            check.outage_secs = secs;
+        }
         if let Some(v) = remember.ok()? {
             check.remember_secs = v;
         }
@@ -2591,9 +2653,9 @@ const FORWARD_UPLINK_HINT: &str = "empty: that of the VLAN (its breakout's, else
     route); Enter: choose from the interfaces";
 
 /// What the breakout check does, and which way suits which firewall.
-const CHECK_HINT: &str = "every new connection of the VLAN that breaks out passes at once; \
-    a test packet of the same device to the same destination goes through the tunnel and \
-    the firewall of the server site, and what that firewall refuses is cut.\n\
+const CHECK_HINT: &str = "for every new connection of the VLAN that breaks out a test packet \
+    of the same device to the same destination goes through the tunnel and the firewall of \
+    the server site: what that firewall refuses does not leave here either.\n\
     firewall: the test ends at the gateway (TTL 1); right only for pfSense/OPNsense, \
     for Linux firewalls use behind or destination\n\
     behind: it ends at the router behind the gateway (TTL 2); any firewall, but routers \
@@ -2601,6 +2663,36 @@ const CHECK_HINT: &str = "every new connection of the VLAN that breaks out passe
     destination: a real attempt, closed again; the destination sees it\n\
     Set the firewall's Block rules to Reject: wanderlan then sees a refusal at once and \
     unambiguously (Block drops silently)";
+
+/// `check_mode` of the breakout check.
+const CHECK_PACE_HINT: &str = "fast: no delay; a forbidden connection is cut shortly after it \
+    began; open and unchecked when the server fails\n\
+    strict: a new connection waits one round through the tunnel for the verdict; the breakout \
+    is closed for new ones when the server fails (running ones go on)";
+
+/// What strict mode does without an answer.
+const CHECK_SILENT_STRICT_HINT: &str = "strict: always refused, after the whole wait. With \
+    Reject rules instead of Block the firewall answers and nothing waits longer than one round";
+
+/// How long a target the firewall let through works while the server is
+/// away (strict mode).
+const CHECK_OUTAGE_HINT: &str = "while the server does not answer: seconds after its last test \
+    that a target the firewall let through still works (0 to 86400). 0: nothing new leaves any \
+    more; empty: as long as a verdict holds. A long time keeps more working, also what the \
+    firewall has forbidden since";
+
+/// How long a verdict holds in strict mode.
+const CHECK_REMEMBER_STRICT_HINT: &str = "seconds a verdict holds: within them a new connection \
+    of the same device to the same destination and port does not wait (1 to 86400; default 60)";
+
+/// How long a new connection waits in strict mode.
+const CHECK_WAIT_STRICT_HINT: &str = "milliseconds a new connection waits for its verdict at \
+    most; without an answer it is then refused (100 to 10000; default 1000)";
+
+/// The gateway strict mode needs.
+const CHECK_GATEWAY_STRICT_HINT: &str = "needed with strict: the gateway of the VLAN at the \
+    server site, by its address or MAC address (with commas: of a pair of firewalls the shared \
+    address, then those of both): the tests go to the first, and only they answer";
 
 /// What a test of the breakout check without an answer means.
 const CHECK_SILENT_HINT: &str = "a test without an answer within the wait: block = refused \
@@ -2696,6 +2788,74 @@ mod tests {
         assert!(!form.is_valid());
     }
 
+    /// Presses Right on the choice `key` until it has `value`.
+    fn choose(form: &mut Form, draft: &Draft, key: &'static str, value: &str) {
+        form.focus_on(key);
+        for _ in 0..4 {
+            if form.value(key) != value {
+                press(form, draft, KeyCode::Right);
+            }
+        }
+        assert_eq!(form.value(key), value, "{key}");
+    }
+
+    #[test]
+    fn strict_shows_its_own_settings_and_needs_a_gateway() {
+        let d = draft();
+        let shop = id("shop");
+        let mut form = Form::breakout(&d, None, Some(shop));
+        form.set_field_value("vlan", "30", &d);
+        let field = |form: &Form, key: &str| form.field(key).cloned().unwrap();
+        // Without a check, and with a fast one, nothing of strict.
+        assert!(!field(&form, "check_mode").enabled);
+        assert!(field(&form, "check_outage").hidden);
+        choose(&mut form, &d, "check", "firewall");
+        assert!(field(&form, "check_mode").enabled);
+        assert!(field(&form, "check_silent").enabled);
+        assert!(field(&form, "check_outage").hidden);
+        assert!(form.is_valid(), "{form:?}");
+        // Strict: the time of an outage, no choice about silence, and the
+        // gateway it needs.
+        choose(&mut form, &d, "check_mode", "strict");
+        let outage = field(&form, "check_outage");
+        assert!(outage.enabled && !outage.hidden);
+        assert!(!field(&form, "check_silent").enabled);
+        assert!(form.submit(&d).is_none());
+        assert!(
+            field(&form, "check_gateway")
+                .error
+                .is_some_and(|e| e.contains("check_gateway"))
+        );
+        assert_eq!(form.fields[form.focus].key, "check_gateway");
+        form.set_field_value("check_gateway", "10.20.0.1", &d);
+        form.set_field_value("check_outage", "-5", &d);
+        assert!(field(&form, "check_outage").error.is_some());
+        let check = |form: &mut Form| {
+            let new = form.submit(&d).unwrap();
+            new.network.site(shop).unwrap().breakout[&30].check
+        };
+        for (text, secs, runs) in [("600", Some(600), 600), ("0", Some(0), 0), ("", None, 60)] {
+            form.set_field_value("check_outage", text, &d);
+            let saved = check(&mut form);
+            assert!(saved.strict());
+            assert_eq!((saved.outage_secs, saved.outage()), (secs, runs), "{text}");
+        }
+        // UPnP does not go with it.
+        choose(&mut form, &d, "upnp", "on");
+        assert!(form.submit(&d).is_none());
+        assert!(field(&form, "upnp").error.is_some());
+        choose(&mut form, &d, "upnp", "off");
+        // Fast again, or the check off: nothing of strict is left.
+        form.set_field_value("check_outage", "600", &d);
+        choose(&mut form, &d, "check_mode", "fast");
+        let saved = check(&mut form);
+        assert!(saved.on() && !saved.strict() && saved.outage_secs.is_none());
+        choose(&mut form, &d, "check_mode", "strict");
+        choose(&mut form, &d, "check", "off");
+        let saved = check(&mut form);
+        assert!(!saved.on() && saved.pace == CheckPace::Fast && saved.outage_secs.is_none());
+    }
+
     #[test]
     fn upnp_comes_on_without_nat_pmp_unless_it_is_chosen() {
         use wanderlan_core::config::Breakout;
@@ -2712,24 +2872,15 @@ mod tests {
             );
             site.breakout.insert(20, Breakout::default());
         }
-        let choose = |form: &mut Form, key: &'static str, value: &str| {
-            form.focus_on(key);
-            for _ in 0..2 {
-                if form.value(key) != value {
-                    press(form, &d, KeyCode::Right);
-                }
-            }
-            assert_eq!(form.value(key), value, "{key}");
-        };
         let saved = |existing: Option<u16>, upnp: &str, natpmp: Option<&str>| {
             let mut form = Form::breakout(&d, existing.map(|vid| (shop, vid)), Some(shop));
             let vid = existing.unwrap_or(30);
             if existing.is_none() {
                 form.set_field_value("vlan", "30", &d);
             }
-            choose(&mut form, "upnp", upnp);
+            choose(&mut form, &d, "upnp", upnp);
             if let Some(natpmp) = natpmp {
-                choose(&mut form, "natpmp", natpmp);
+                choose(&mut form, &d, "natpmp", natpmp);
             }
             let candidate = form.submit(&d).unwrap();
             let b = &candidate.network.site(shop).unwrap().breakout[&vid];

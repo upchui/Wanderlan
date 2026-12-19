@@ -3,7 +3,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::Request;
-use wanderlan_core::config::Diagnostic;
+use wanderlan_core::config::{Diagnostic, Network};
 use wanderlan_core::identity::SiteId;
 
 use super::apply::SettingApply;
@@ -36,6 +36,16 @@ impl App {
             vlan: None,
             scroll: 0,
         })
+    }
+
+    /// Why the network `new` of a breakout form is not to be kept: a peer
+    /// cannot read its breakout checks yet.
+    fn check_too_new(&self, form: &Form, new: &Network) -> Option<String> {
+        if !matches!(form.kind, FormKind::Breakout(_)) {
+            return None;
+        }
+        let running = self.running.as_ref()?.network.as_ref()?;
+        self.status.as_ref()?.strict_check_too_new(running, new)
     }
 
     /// The form of the breakout of VLAN `selected.1` of site `selected.0`.
@@ -270,6 +280,10 @@ impl App {
             }
             FormEvent::Submit => {
                 if let Some(new) = form.submit(draft) {
+                    if let Some(why) = self.check_too_new(&form, &new.network) {
+                        form.set_note_error(why);
+                        return Some(Modal::Form(form));
+                    }
                     match form.kind {
                         FormKind::Site(None) => {
                             self.sites_selected = new.network.sites.len().saturating_sub(1);
