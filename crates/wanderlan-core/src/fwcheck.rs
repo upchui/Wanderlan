@@ -67,6 +67,12 @@ pub const AGAIN: &str = "again";
 /// breakouts is written anew.
 pub const TABLE: &str = "wanderlan-fwcheck";
 
+/// The most verdicts of each kind and family the table holds at once, and
+/// the most the daemon remembers: a device that goes through ports and
+/// addresses makes a verdict per destination. Where a set is full, a verdict
+/// is not remembered: the next connection there is tested again.
+pub const VERDICTS_MAX: u32 = 65_536;
+
 /// Name of the map of the gateways of the devices of the breakouts with the
 /// check (LRU hash, owned by the daemon, not pinned). The ingress program
 /// of a trunk port writes it where it sends a frame of such a VLAN to its
@@ -779,11 +785,11 @@ pub fn nft_script(checked: &[(String, u32)]) -> String {
         ] {
             let _ = writeln!(
                 s,
-                "  set {verdict}{v} {{ type {addr} . inet_proto . {addr} . inet_service; flags {flags}; }}"
+                "  set {verdict}{v} {{ type {addr} . inet_proto . {addr} . inet_service; size {VERDICTS_MAX}; flags {flags}; }}"
             );
             let _ = writeln!(
                 s,
-                "  set {verdict}{v}i {{ type {addr} . {addr}; flags {flags}; }}"
+                "  set {verdict}{v}i {{ type {addr} . {addr}; size {VERDICTS_MAX}; flags {flags}; }}"
             );
         }
     }
@@ -1092,11 +1098,12 @@ mod tests {
         for needle in [
             "table inet wanderlan-fwcheck {",
             "set checked { type ifname; elements = { \"wlbo44\" } }",
-            "set block4 { type ipv4_addr . inet_proto . ipv4_addr . inet_service; flags dynamic, timeout; }",
+            "set allow4 { type ipv4_addr . inet_proto . ipv4_addr . inet_service; size 65536; flags timeout; }",
+            "set block4 { type ipv4_addr . inet_proto . ipv4_addr . inet_service; size 65536; flags dynamic, timeout; }",
             "type filter hook forward priority filter - 5; policy accept;",
             "iifname != @checked accept",
             "iifname \"wlbo44\" meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @block4 update @block4 { ip saddr . meta l4proto . ip daddr . th dport timeout 60s } goto cut",
-            "set asked6i { type ipv6_addr . ipv6_addr; flags dynamic, timeout; }",
+            "set asked6i { type ipv6_addr . ipv6_addr; size 65536; flags dynamic, timeout; }",
             "iifname \"wlbo44\" meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @block4 ip saddr . meta l4proto . ip daddr . th dport != @asked4 add @asked4 { ip saddr . meta l4proto . ip daddr . th dport timeout 60s } log prefix \"again\" group 22344 snaplen 128\n",
             "ct state != new accept",
             "meta nfproto ipv4 meta l4proto { tcp, udp } log group 22344 snaplen 128",

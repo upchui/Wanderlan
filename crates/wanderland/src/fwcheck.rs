@@ -31,7 +31,7 @@ use wanderlan_core::api::{BreakoutCheckStatus, CheckedFlow};
 use wanderlan_core::config::{BreakoutCheck, CheckMode, CheckSilent};
 use wanderlan_core::fwcheck::{
     self, Flow, GwKey, NFLOG_GROUP, NFLOG_SNAPLEN, PROBE_MAP_SIZE, PROBE_MARK, ProbeKey, Put,
-    Verdict, VerdictKey,
+    VERDICTS_MAX, Verdict, VerdictKey,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::sys::SysResult;
@@ -400,7 +400,7 @@ struct Check {
     pending: HashMap<VerdictKey, Pending>,
     /// Verdicts made, until they end (`check_remember`): a connection
     /// reported meanwhile (the table had no element yet) gets it at once.
-    recent: HashMap<VerdictKey, (bool, Instant)>,
+    recent: Recent,
     /// Interface index → router.
     routers: HashMap<u32, String>,
     /// Tests per breakout in the current second.
@@ -429,7 +429,7 @@ impl Check {
             reader: None,
             logged: None,
             pending: HashMap::new(),
-            recent: HashMap::new(),
+            recent: Recent::default(),
             routers: HashMap::new(),
             rate: HashMap::new(),
         }
@@ -698,8 +698,7 @@ impl Check {
         // A verdict made a moment ago (its element was not in the table
         // yet when this one came).
         if !again
-            && let Some(&(allow, until)) = self.recent.get(&vk)
-            && until > Instant::now()
+            && let Some(allow) = self.recent.get(&vk, Instant::now())
         {
             if !allow {
                 cut(vec![conn]).await;
@@ -909,7 +908,7 @@ impl Check {
                         vk.destination(),
                         fwcheck::proto_name(vk.proto),
                     );
-                    self.recent.insert(vk, (true, now + remember));
+                    self.recent.insert(vk, true, now + remember, now);
                     script.push((vk, Put::Release, p.remember));
                 }
                 continue;
@@ -947,18 +946,13 @@ impl Check {
                 );
                 cuts.extend(p.conns.iter().copied());
             }
-            self.recent.insert(vk, (allow, now + remember));
+            self.recent.insert(vk, allow, now + remember, now);
             let put = if allow { Put::Allow } else { Put::Block };
             script.push((vk, put, p.remember));
         }
-        self.recent.retain(|_, (_, until)| *until > now);
         self.set_pending().await;
         // The elements first: what the cut sends anew meets the block.
-        if let Err(e) =
-            wanderlan_core::sys::fwcheck::apply_verdicts(&fwcheck::verdict_script(&script)).await
-        {
-            warn!("breakout check: {e}");
-        }
+        put_verdicts(&script).await;
         if !cuts.is_empty() {
             cut(cuts).await;
         }
@@ -1100,6 +1094,65 @@ fn conn_of(flow: &Flow) -> Conn {
     }
 }
 
+/// The verdicts made, each until it ends: at most [`VERDICTS_MAX`], as in
+/// the sets of the table. One beyond that is not remembered.
+#[derive(Debug, Default)]
+struct Recent {
+    made: HashMap<VerdictKey, (bool, Instant)>,
+    /// When those that ended were taken out last.
+    cleaned: Option<Instant>,
+}
+
+impl Recent {
+    /// How often those that ended are taken out.
+    const CLEAN: Duration = Duration::from_secs(1);
+
+    /// The verdict for `key` where one holds at `now`: passed, or refused.
+    fn get(&self, key: &VerdictKey, now: Instant) -> Option<bool> {
+        self.made
+            .get(key)
+            .filter(|(_, until)| *until > now)
+            .map(|(allow, _)| *allow)
+    }
+
+    /// Remembers one until `until`.
+    fn insert(&mut self, key: VerdictKey, allow: bool, until: Instant, now: Instant) {
+        if self.cleaned.is_none_or(|at| now >= at + Self::CLEAN) {
+            self.cleaned = Some(now);
+            self.made.retain(|_, (_, until)| *until > now);
+        }
+        if self.made.len() < VERDICTS_MAX as usize || self.made.contains_key(&key) {
+            self.made.insert(key, (allow, until));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.made.clear();
+    }
+}
+
+/// Puts verdicts into the sets of the table. A set that is full refuses all
+/// that comes with it: those that block go in alone then.
+async fn put_verdicts(script: &[(VerdictKey, Put, u32)]) {
+    use wanderlan_core::sys::fwcheck::apply_verdicts;
+    let Err(e) = apply_verdicts(&fwcheck::verdict_script(script)).await else {
+        return;
+    };
+    let blocks: Vec<(VerdictKey, Put, u32)> = script
+        .iter()
+        .filter(|(_, put, _)| *put == Put::Block)
+        .copied()
+        .collect();
+    if blocks.len() == script.len() {
+        warn!("breakout check: {e}");
+        return;
+    }
+    debug!("breakout check: {e}");
+    if let Err(e) = apply_verdicts(&fwcheck::verdict_script(&blocks)).await {
+        warn!("breakout check: {e}");
+    }
+}
+
 /// Cuts `conns` (off the runtime's threads).
 async fn cut(conns: Vec<Conn>) {
     let n = conns.len();
@@ -1194,6 +1247,37 @@ mod tests {
         // Gone: nobody deletes it again.
         assert!(!delete_own(&owner, other, delete).await.unwrap());
         assert_eq!(deletes.load(Ordering::Relaxed), 1);
+    }
+
+    /// A device that goes through ports and addresses makes a verdict per
+    /// destination: no more than the sets of the table hold are remembered,
+    /// and those that ended make room.
+    #[test]
+    fn verdicts_are_remembered_up_to_a_limit() {
+        let at = Instant::now();
+        let later = |secs| at + Duration::from_secs(secs);
+        let key = |n: u32| VerdictKey {
+            device: "10.20.0.5".parse().unwrap(),
+            proto: fwcheck::PROTO_TCP,
+            remote: std::net::Ipv4Addr::from(0xcb00_7100 + n / 60_000).into(),
+            port: u16::try_from(n % 60_000).unwrap(),
+        };
+        let mut recent = Recent::default();
+        for n in 0..VERDICTS_MAX + 10 {
+            recent.insert(key(n), n % 2 == 0, later(60), at);
+        }
+        assert_eq!(recent.made.len(), VERDICTS_MAX as usize);
+        assert_eq!(recent.get(&key(0), later(59)), Some(true));
+        assert_eq!(recent.get(&key(1), later(59)), Some(false));
+        assert_eq!(recent.get(&key(1), later(60)), None, "ended");
+        assert_eq!(recent.get(&key(VERDICTS_MAX), at), None, "no room");
+        // One that is there changes all the same.
+        recent.insert(key(1), true, later(60), at);
+        assert_eq!(recent.get(&key(1), at), Some(true));
+        // The others ended: there is room again.
+        recent.insert(key(VERDICTS_MAX), false, later(130), later(70));
+        assert_eq!(recent.made.len(), 1);
+        assert_eq!(recent.get(&key(VERDICTS_MAX), later(129)), Some(false));
     }
 
     #[test]
