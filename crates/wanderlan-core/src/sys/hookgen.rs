@@ -2129,12 +2129,19 @@ mod tests {
     /// `bpf_map_lookup_elem` returned (or a copy), on the way where a
     /// comparison found it not 0. On every way through the program.
     fn stray_stores(insns: &[Insn]) -> Vec<String> {
-        // The registers, then the slots of the stack the pacer spills its
-        // shared sums into ([`super::pace::S_FLY`], [`super::pace::S_LFLY`]).
-        const SLOTS: [i16; 2] = [super::pace::S_FLY, super::pace::S_LFLY];
+        // The registers, then the slots of the stack that hold such a value:
+        // the shared sums of the pacer ([`super::pace::S_FLY`],
+        // [`super::pace::S_LFLY`]), the counters of the bundles and the
+        // older piece of a set ([`bundle::S_TALLY`], [`bundle::S_OWN`]).
+        const SLOTS: [i16; 4] = [
+            super::pace::S_FLY,
+            super::pace::S_LFLY,
+            bundle::S_TALLY,
+            bundle::S_OWN,
+        ];
         let slot = |off: i16| SLOTS.iter().position(|s| *s == off).map(|k| 11 + k);
-        let mut states: Vec<Option<[Ptr; 13]>> = vec![None; insns.len() + 1];
-        states[0] = Some([Ptr::Other; 13]);
+        let mut states: Vec<Option<[Ptr; 15]>> = vec![None; insns.len() + 1];
+        states[0] = Some([Ptr::Other; 15]);
         let mut out = Vec::new();
         for at in 0..insns.len() {
             let Some(mut regs) = states[at].take() else {
@@ -2145,7 +2152,7 @@ mod tests {
             let (class, op) = (i.code & 0x07, i.code & 0xf0);
             let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
             // Where to go on, with the registers there.
-            let next: Vec<(usize, [Ptr; 13])> = match class {
+            let next: Vec<(usize, [Ptr; 15])> = match class {
                 // The priority of the frame, into the skb (r6, from a
                 // register: the classes in the shaper); its departure time
                 // (the pacer of the tunnels); its mark and the words over
@@ -2411,6 +2418,29 @@ mod tests {
         a.exit();
         let stray = stray_stores(&a.finish());
         assert_eq!(stray.len(), 3, "{stray:?}");
+        // Through a slot of the stack: found where it holds the skb on one of
+        // the ways there, not where it holds the value.
+        let mut a = Asm::default();
+        let done = a.label();
+        let other = a.label();
+        a.mov(R6, R1);
+        a.ld_map_fd(R1, MAP_COUNT);
+        a.mov(R2, R10);
+        a.call(MAP_LOOKUP_ELEM);
+        a.jmpi(JEQ, R0, 0, done);
+        a.stx(Size::DW, R10, bundle::S_TALLY, R0);
+        a.ldx(Size::DW, R1, R10, bundle::S_TALLY);
+        a.sti(Size::DW, R1, 0, 1);
+        a.ldx(Size::DW, R2, R1, 0);
+        a.jmpi(JEQ, R2, 0, other);
+        a.stx(Size::DW, R10, bundle::S_TALLY, R6);
+        a.bind(other);
+        a.ldx(Size::DW, R1, R10, bundle::S_TALLY);
+        a.sti(Size::DW, R1, 0, 1);
+        a.bind(done);
+        a.exit();
+        let stray = stray_stores(&a.finish());
+        assert_eq!(stray.len(), 1, "{stray:?}");
     }
 
     /// What [`spill_conflicts`] knows of a register: a place on the stack

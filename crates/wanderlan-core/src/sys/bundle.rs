@@ -295,9 +295,9 @@ const S_PMETA: i16 = -88;
 const S_NEXT: i16 = -96;
 const S_NLEN: i16 = -104;
 const S_NMETA: i16 = -112;
-const S_OWN: i16 = -120;
+pub(super) const S_OWN: i16 = -120;
 const S_LOST: i16 = -128;
-const S_TALLY: i16 = -152;
+pub(super) const S_TALLY: i16 = -152;
 
 const BPF_ADJ_ROOM_NET: i32 = 0;
 const BPF_F_ADJ_ROOM_NO_CSUM_RESET: i32 = 1 << 5;
