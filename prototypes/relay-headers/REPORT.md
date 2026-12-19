@@ -180,6 +180,14 @@ What the tests found in my own prototype, all fixed: the guessed top bits
 destination address of some short ACKs; 26 good segments of 18 million
 refused at the 4 GB mark, which TCP sent again.
 
+One thing I could not pin down: while the line under the lanes changed, one
+short iperf3 connection was cut in the new mode, in a warm-up that was not
+counted. So I counted short transfers in both modes, 225 each (75 clean, 75
+with 1 % and 75 with 5 % loss, 3 starts of the daemons, resets.sh): today's
+format lost one of them, at 5 % loss, the new one none. So today's format
+can lose one too, but the numbers are too small to compare the two, and
+whether both have the same cause is open.
+
 What they do not show: weeks of running, real lines, middleboxes outside
 (they see only WireGuard, so nothing changes for them).
 
@@ -287,7 +295,8 @@ merges more, 6000 to 10 000 per Gbit, 0.6 to 1 %.)
 - **Older peers** work as today. A box says "I write it back" in its OK to
   the hello: the next bit of the byte that has `HELLO_IPV6` since 1.3.29
   (older boxes send 0 there and do not read it). Tested with the program on one box and
-  1.3.28 on the other: complete and right with 1, 5 and 10 % loss.
+  1.3.28 on the other: complete and right with 1, 5 and 10 % loss. Repeated on
+  top of 1.3.30, with short and one-byte transfers too: none failed.
 - **The larger route MTU must follow that bit, both ways.** With it towards
   a peer that does not write back, packets of 1524 bytes are fragmented
   outside WireGuard, and at 5 % loss all four runs had connections that
