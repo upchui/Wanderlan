@@ -66,7 +66,7 @@ share98() {
     | ([.end.streams[]?.udp | select(.lost_packets * 100 > .packets)] | length) as $bad
     | "\($s) \($r) \($bad)"' <<<"$1" 2>/dev/null || echo "0 0 x"
 }
-# full98 <tag>: full datagrams both ways; at least 99 % arrive, and every
+# full98 <tag> [<least %>]: full datagrams both ways; at least 99 % arrive, and every
 # lane carried some (15000 bytes are ten of them, the least a flow sends;
 # the small packets that open the flows make a few thousand on a lane):
 # what the devices of the box that sends took, those of the other gave. And
@@ -74,7 +74,7 @@ share98() {
 # run side by side, and with the kernel's own net.ipv4.ipfrag_max_dist (64)
 # it gives up on 5 to 16 of 2000.
 full98() {
-  local tag=$1 dir from to out sent got bad a b c d e f i tx rx kib put lost
+  local tag=$1 least=${2:-99} dir from to out sent got bad a b c d e f i tx rx kib put lost
   warm98
   for dir in "" -R; do
     from=natc1 to=site2
@@ -95,7 +95,7 @@ full98() {
     done
     info "$tag: from $from to $to: $got of $sent full datagrams arrived; by lane: $from sent ${tx}packets (${kib% } KiB), $to got ${rx% }; $to's kernel put $put together and gave up on $lost"
     check "$tag: full datagrams of 120 flows from $from's client to $to's arrive" \
-      test "${sent:-0}" -gt 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 99))
+      test "${sent:-0}" -gt 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * least))
     check "$tag: $to's kernel gives up on at most one of 1000" \
       test $((lost * 1000)) -le "${sent:-0}"
     for i in 1 2 3; do
@@ -197,7 +197,9 @@ wait_eq 90 "natc1 splits the frames' packets to site2 itself" "1386 false" split
 wait_eq 60 "site2 to natc1 too" "1386 false" split98 site2 natc1
 wait_eq 120 "natc1: its lanes are up" "up up up" lanes98 natc1 site2
 wait_eq 60 "site2: the same" "up up up" lanes98 site2 natc1
-full98 "site2 puts nothing together"
+# (The clients put the packets together themselves, with the 64 of their own
+# kernels: they give up on 10 to 20 of 1560.)
+full98 "site2 puts nothing together" 97
 x site2 "wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
 wait_eq 90 "natc1 splits between the boxes again" "1386 true" split98 natc1 site2
@@ -253,7 +255,9 @@ for s in natc1 site2; do xq "$s" "wanderlan probe"; done
 wait_eq 60 "natc1: fragments arrive: it splits nothing, the tunnel packets go in fragments" \
   "null false" split98 natc1 site2
 wait_eq 60 "site2 to natc1 too" "null false" split98 site2 natc1
-out=$(udp98 3 "")
+# (A port of its own: where the datagrams before did not arrive, the server of
+# iperf3 still waits for them on the other.)
+out=$(udp98 3 "" 5295)
 read -r sent got bad <<<"$(share98 "$out")"
 check "one lane: the full datagrams arrive in fragments ($got of $sent)" \
   test "${sent:-0}" -gt 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 99))
