@@ -18,6 +18,8 @@
 # status of both boxes shows the relay on and ready, the splits and their
 # bytes, and subflows on every lane that carried bytes. The other way
 # (site2's client to natc1's, site2 splits) the same, also with iperf3. A
+# send limit (shape) of 20 Mbit/s for the tunnel holds the relay's TCP
+# without a drop, the relay and the lanes stay, and it goes again.
 # The devices' IPv6 (unique local addresses on VLAN 20, both boxes take
 # it): their connections are split as those of IPv4, both ways, 16 MiB
 # each way byte-exact; between link-local addresses they are not; with
@@ -585,6 +587,34 @@ check "site2: the 16 MiB went to natc1 through its splits" \
   test "$(relay_count96 site2 ":5296 \\(VLAN 20\\) over $n1 ended: 16.0 MiB to the server")" -gt 0
 check "natc1: and the 16 MiB back to the device" \
   test "$(relay_count96 natc1 ":5297 \\(VLAN 20\\) for $s2 ended: 0 bytes to the server, 16.0 MiB to the device")" -gt 0
+
+begin "Lane relay: a send limit for the tunnel (shape), beside the relay"
+
+# limit96 <jq expression>: on what site2's status says of its limit to natc1
+limit96() { relay_peer96 site2 natc1 ".shaper | $1"; }
+check "site2: no limit set, no code of one on its WireGuard device" \
+  x site2 "! wl-hooks wlgx egress | grep -q limit="
+check "site2: shape natc1 20mbit" x site2 "wanderlan settings shape natc1 20mbit --confirm"
+wait_eq 30 "site2: its status shows the send limit of 20 Mbit/s" "true 20000000" \
+  limit96 '"\(.limit) \(.rate_bps)"'
+check "site2: only in the tunnel to natc1" \
+  test "$(relay_peer96 site2 site1 '.shaper')" = null
+check "site2: the relay to natc1 stays ready, with four lanes" \
+  test "$(relay_st96 site2 natc1 .ready) $(relay_peer96 site2 natc1 '.wireguard.lanes.agreed')" = "true 4"
+check "site2: every lane's device has it" \
+  x site2 "for d in wlgx wlgx1 wlgx2 wlgx3; do wl-hooks \$d egress | grep -q limit= || exit 1; done"
+before_a=$(relay_st96 site2 natc1 '.splits')
+up=$(relay_iperf96 5310 "")
+info "iperf3 through the relay at a limit of 20 Mbit/s: ${up:-?} Mbit/s; site2: $(limit96 '"\(.drops) dropped, the relay waited \(.wait_relay_us) µs at most"')"
+check "VLAN 20: TCP through the relay keeps to it (10 to 20 Mbit/s of data)" \
+  test "${up:-0}" -ge 10 -a "${up:-0}" -le 20
+check "site2: the relay split it" test "$(relay_st96 site2 natc1 '.splits')" -gt "$before_a"
+check "site2: nothing of it was dropped" test "$(limit96 '.drops // 0')" = 0
+check "site2: shape natc1 default" x site2 "wanderlan settings shape natc1 default --confirm"
+wait_eq 30 "site2: no limit any more" null limit96 .
+check "site2: and no code of it" x site2 "! wl-hooks wlgx egress | grep -q limit="
+up=$(relay_iperf96 5311 "")
+check "VLAN 20: TCP goes as fast as before (${up:-?} Mbit/s)" test "${up:-0}" -gt 25
 
 begin "Lane relay: the devices' IPv6, split as IPv4"
 
