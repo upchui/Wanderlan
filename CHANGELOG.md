@@ -4,6 +4,19 @@ All notable changes to wanderlan are documented in this file.
 
 ## [1.3.31] - 2026-12-19
 
+- **Update both boxes of a tunnel.** Each may come first, and a tunnel
+  works while only one has this version, but one thing gets a little worse
+  until the other has it too: a box with this version sends its full UDP
+  frames over all lanes, and one still on 1.3.30 lost 0.3 % of them where
+  very many flows started at once (209 of 62,400; at most 11 of 1,560 in
+  one burst; 5 of 940,000 of steady flows). Between two boxes of 1.3.30 on
+  a path that loses fragments these arrived, as they all went over lane 1.
+  With this version at both ends none of 1.6 million was lost. The kernel
+  of a box of 1.3.30 gives a packet up where more than 64 other fragments
+  come in between its parts, as four lanes side by side bring them (below).
+- This is the last version for kernels older than Linux 6.6: the next ones
+  need 6.6 or later. A box that stays on an older kernel keeps this one
+  (`sudo apt-mark hold wanderlan`).
 - Full UDP frames arrive on every lane of a tunnel. **Affected:
   1.3.0 to 1.3.30**, encrypted tunnels over IPv4 with more than one lane
   (four are the default) whose path is too small for a full frame (any of
@@ -47,9 +60,10 @@ All notable changes to wanderlan are documented in this file.
     1.3.30; the unit of systemd lets it write it). Lanes run side by side,
     and with 64 the kernel dropped a few full frames: in the lab 0.02 % of
     800 Mbit/s, up to 0.8 % where 120 flows sent at the same moment. A peer
-    still on 1.3.30 loses that much of what it gets until it is updated;
-    behind one of 1.3.29 or older the devices themselves put the packets
-    together, with the limit of their own kernels, and lose about as much.
+    still on 1.3.30 loses some of what it gets until it is updated (see
+    above); behind one of 1.3.29 or older the devices themselves put the
+    packets together, with the limit of their own kernels, and lose about
+    as much.
 - A connection that finds no warm connection of the lane relay no longer
   runs over one that became plain TCP. The relay dialed one and sent the
   device's data at once; where the last packet of the handshake and the
