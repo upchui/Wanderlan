@@ -5,6 +5,7 @@
 # guest mode: neighbours on the computer hardly change them), their CPU time,
 # and the bytes and packets on the wire.
 # vmbench.sh <container> <rounds> <out.tsv> "<line>..." "<conns>..." ["<dir>..."] ["<mode>..."]
+#   modes: base hdr (the prototype), off on (the daemon's own, by its switch)
 #   line: <mbit>:<ms each way>:<loss %>[:<more ms per lane, a,b,c,d>], 0 mbit =
 #   as fast as it goes; lines joined by / share a session of the daemons
 # Every test waits until others take less than GATE % of a CPU (at most 3
@@ -21,6 +22,10 @@ mode() { # (the two boxes at once; every wait ends with what it waits for)
   local w='for i in $(seq 1200); do [ "$(/root/guest-hdr.sh ready 2>/dev/null)" = true ] && [ $(/root/guest-hdr.sh legs) -ge 8 ] && break; sleep 0.1; done; /root/guest-hdr.sh ready'
   local k=$1; [ "$k" = hdr1 ] && k=hdr
   both 60 "/root/guest-hdr.sh $k $Q" >/dev/null; both 130 "$w" >/dev/null
+  if [ "$k" = on ] || [ "$k" = off ]; then # the daemon's own programs: as its status says on both boxes
+    local want=true; [ "$k" = on ] || want=false
+    [ "$(both 130 "for i in \$(seq 1200); do [ \"\$(/root/guest-hdr.sh short)\" = $want ] && break; sleep 0.1; done; /root/guest-hdr.sh short" | grep -cx "$want")" = 2 ] || { echo "$k: not so on both boxes" >&2; exit 1; }
+  fi
   # (hdr1: every segment alone through the programs, as headers below 40
   # bytes would need it: no GSO on the way out, no GRO on the way in)
   [ "$1" != hdr1 ] || both 20 'for d in $(ls /sys/class/net | grep "^wlg"); do ip link set $d gso_max_segs 1; ethtool -K $d gro off; done' >/dev/null

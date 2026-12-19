@@ -1,6 +1,7 @@
 #!/bin/bash
 # PROTOTYPE, lab: in a VM with wanderland.service. guest-hdr.sh base|hdr <queue ms>
-# | attach | legs | cpu | stats
+# | off|on <queue ms> | attach | legs | cpu | stats
+# (off, on: the daemon's own programs since they are built in, by its switch)
 M=/sys/fs/bpf/hdr
 hexip() { printf '%02x %02x %02x %02x' $(echo "$1" | tr . ' '); }
 case $1 in
@@ -9,6 +10,11 @@ case $1 in
     { echo '[Service]'; [ "$2" = default ] || echo "Environment=WANDERLAN_LANE_RELAY_QUEUE_MS=$2"; [ "$1" = hdr ] && echo 'Environment=WANDERLAN_LANE_RELAY_HEADERS=1'; } >/etc/systemd/system/wanderland.service.d/hdr.conf
     for d in $(ls /sys/class/net | grep '^wlg'); do for w in egress ingress; do tc filter del dev $d $w prio 60000 2>/dev/null; done; done
     rm -rf $M; systemctl daemon-reload; systemctl restart wanderland ;;
+  off | on)
+    mkdir -p /etc/systemd/system/wanderland.service.d
+    { echo '[Service]'; [ "$2" = default ] || echo "Environment=WANDERLAN_LANE_RELAY_QUEUE_MS=$2"; [ "$1" = on ] || echo 'Environment=WANDERLAN_LANE_RELAY_HEADERS=0'; } >/etc/systemd/system/wanderland.service.d/hdr.conf
+    systemctl daemon-reload; systemctl restart wanderland ;;
+  short) wanderlan status --json | jq -r '.peers[0].relay.short' ;;
   attach)
     mkdir -p $M; bpftool prog loadall /root/hdr.o $M/p pinmaps $M/m || exit 1
     own=$(ip -4 -o addr show dev wlgx | awk '{ split($4, a, "/"); print a[1] }')

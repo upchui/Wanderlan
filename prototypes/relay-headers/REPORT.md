@@ -27,6 +27,27 @@ per lane would reach, without writing a transport of our own.
 This is a prototype: BPF in C, attached by a script, switched on by an
 environment variable. Nothing of it runs without that.
 
+**It is built for the daemon now**, see [Phase 2](#phase-2-built-for-the-product).
+Two things below were wrong, and five more faults were found on the way
+(listed there):
+
+1. *"Every WireGuard device has one peer."* It has one per encrypted tunnel,
+   the lane devices too. With two such tunnels both peers would have got
+   240.0.0.0/5, and WireGuard gives a range to one of them only: the other
+   one's packets would have been lost. In the daemon each box gives each
+   peer a range of its own (a /12 of 248.0.0.0/5), and tells it which.
+2. *The mapping with 32-bit numbers is covered by the check.* The check here
+   only covers the numbers of the subflow. A lane that was down while the
+   connection went on by 4 GB (34 s at 1 Gbit/s) sends its old mapping
+   again afterwards, and the kernel would have filled up the missing half of
+   the number from where the connection is now: **old bytes in a new
+   place.** No test of this phase looked for it. The daemon's format always
+   restores 64 bits and checks the upper half as well, and its test has such
+   outages.
+
+What was built differs in more points; the module `sys/headers.rs` describes
+the format as it is. The measurements below are those of the prototype.
+
 ## The byte budget
 
 A full segment of a leg on a path of 1500, today:
@@ -354,23 +375,116 @@ enough for the same check.
 Apart from that the numbers travel in full, and where something does not
 agree, the packet is dropped, or MPTCP resets the subflow and sends again.
 
-## Phase 2, if it is wanted
+## Phase 2: built for the product
 
-1. The bit in the OK to the hello, and the route MTU of the legs that
-   follows it both ways.
-2. Both programs in the daemon's own assembler, inside its programs of the
-   lane devices: the way in before the redirect of strict reverse path
-   filtering.
-3. The allowed IPs, with the check of the source address.
-4. The table: entries go with their subflow, and survive what the legs
-   survive.
-5. A check in the short ACK against one that is gigabytes late.
-6. Short ACKs with SACK blocks too, where the gain is lost now with loss.
-7. rt.c and the checked transfers as tests of the repository.
+All seven points of the list this section had are in the daemon. The format
+is described where it is written (`crates/wanderlan-core/src/sys/headers.rs`),
+the behaviour in `docs/how-it-works.md`.
 
-The rewriting of the mapping to 32-bit numbers (ACKs of 108 bytes instead of
-124, and by calculation 1376 bytes of data) needs none of 1, 3 and 4 and
-works with older peers. It could come first.
+| Point | Where |
+|---|---|
+| 1. the bit in the OK to the hello, the MTU that follows | `relay.rs` (`HELLO_HEADERS`), `relay/headers.rs` of the daemon (`Follow`) |
+| 2. both programs in the daemon's assembler, the way in before the redirect of strict reverse path filtering | `sys/headers.rs`, called by `sys/hookgen.rs` |
+| 3. the allowed IPs with a range per peer | `reconcile.rs`, `datapath.rs` |
+| 4. the table | `sys/headers.rs` (`Subflow`), swept by the follower |
+| 5. the late short ACK | it carries all 64 bits of the data ACK: there is nothing to guess |
+| 6. SACK blocks | up to three, 8 bytes each |
+| 7. the tests | `sys/headers/tests/`, case 96 with `wl-xfer` |
+
+The switch is `WANDERLAN_LANE_RELAY_HEADERS=0` on either box, for both
+directions; `wanderlan status` says `packets without the MPTCP option`, or
+`packets with the MPTCP option` and why.
+
+### What was wrong on the way
+
+Beyond the two errors named at the top, each found by a test of this phase,
+and each a fault of the prototype too, whose tests used warm legs only:
+
+3. **A packet restored without a data ACK.** Where it is the first one the
+   active end sees, its kernel takes the connection for plain TCP while the
+   other goes on with MPTCP: a stall, or an early end without an error.
+   Every restored packet has a data ACK now.
+4. **Two mappings for one byte.** A restored packet has the mapping of its
+   own bytes, one that left whole that of the kernel's block of 64 KB. Where
+   they met, the kernel reset the subflow. Whole packets get their own now.
+5. **Refused by kernel 6.6 without CAP_PERFMON**, as the unit runs: the
+   verifier follows a branch that is never taken. Seen only there (arm64),
+   not on 6.12 and later.
+6. **Programs that vanish during a transfer** at the receiving box (and come
+   and go): after 24 s a transfer of 6 s had not ended. One stamp was enough
+   to trust the peer again, and packets were cut in the middle of a block
+   that had arrived whole. Now the first packet without a stamp ends it on
+   its subflow for good, the daemon forgets the entries before it puts
+   programs back, and the MTU falls where data gets no answer for a second.
+   The same transfer takes 7.8 s, of 6.4 s that the line allows.
+7. **A packet more than 2 GB late** from the first 64 KB of a subflow passed
+   the second try of the check and was restored 4 GB off. Found by the test
+   with random packets; no transfer met it.
+
+### The order of the programs on one device
+
+With `upchui/relay-bundle`, on the WireGuard devices:
+
+- **in**: unbundle → **restore** → the redirect to the base device →
+  decompress → the rest;
+- **out**: **take out** → steering … → compress → cut for the bundle (last).
+
+The two do not meet in one packet: the bundling takes the VXLAN packets to
+the tunnel port, this the TCP of the relay's ports and the range
+248.0.0.0/5. Its locked MTU and missing DF on the legs' routes change
+nothing here: the program writes the IP ID and DF of its packets itself,
+and nothing of it relies on either in what the kernel sends. What must stay: the way in has to see a
+packet before the redirect, and the route of the legs needs the 28 bytes on
+top of whatever the bundling sets (`leg_mtu_short`).
+
+Merging (tried without a commit): `kernel-6.6` conflicts in the changelog
+and `hookgen.rs`, `relay-lanefrag` in the changelog, `relay-resume-proto` in
+`leg.rs`, `api.rs` and the docs, `relay-bundle` in ten files, most in
+`hookgen.rs` and `hook.rs`. The numbers of the maps do not clash (39, 40 and
+43 there, 41 and 42 here); the two new counters take the same numbers on
+both sides (after `Detoured`), which git shows as a conflict.
+
+### Findings about today's relay (1.3.30)
+
+**The cut short connection** is a fault of today's relay, in both formats
+alike. A split without a warm leg dialed its own and sent the data at once.
+Where the third packet of the handshake and the first one with data are lost
+or overtaken, the peer's kernel never learns that the connection is MPTCP
+and takes it for plain TCP (`MPCapableFallbackACK` there,
+`MPCapableDataFallback` at the dialing box).
+
+| 1.3.30 | became plain TCP |
+|---|---|
+| 5 % loss each way | 4 to 5 of 3000 connections |
+| 10 % loss each way | 7 to 8 of 1440 |
+| no loss, packets overtake each other (10 ms ± 3 ms) | 35 of 60, 53 of 100 |
+
+Such a connection has one lane. On this computer's kernel (7.3) some of them
+also **lost bytes without an error**, 8 to 72 or about 1350 at a time: in 2
+of 15 rounds with reordering alone, in 27 of 60 with 5 % loss on top (4
+connections a round). In VMs with 6.12 and 6.18 none of 114 such connections
+did, so on the supported kernels it is not shown. The likely cause is in the
+kernel's path for such connections (`subflow_check_data_avail` numbers a
+segment that overlaps from its start); not proven.
+
+Fixed in a commit of its own (`leg.rs`, `split.rs`), which needs nothing of
+the rest: the own leg says hello first and sends the data after the answer,
+one round trip later, and a leg that became plain TCP is dialed anew. After it, none of
+the same rounds had a wrong byte or a reset.
+
+Two more, not fixed here:
+
+- **A device's connection from port 51830 is reset** by the other box
+  (`Address in use`): it is the port of the relay's own listeners in its
+  namespace. With ports by chance one connection in 14,000 to 28,000; it
+  happened twice in the tests of this phase, once in case 96.
+- **After a path grew again** (1492 to 1500), transfers of 0.2 s took 0.6 to
+  52 s, for up to 10 minutes: the kernel still fragments every full tunnel
+  packet, and those of lanes 1 to 3 are lost to the last one. It is the
+  fault that `upchui/relay-lanefrag` fixes for UDP frames (the mux marks a
+  first fragment and leaves its port); the legs are another symptom of it.
+  With the packets of this phase it stands still for one to three seconds,
+  then the MTU falls.
 
 ## To run it
 
