@@ -201,11 +201,18 @@ fn peer_message(peer: &WgPeerSet) -> WireguardPeer {
         WireguardPeerAttribute::PresharedKey(*peer.psk.as_bytes()),
         WireguardPeerAttribute::Flags(WireguardPeerFlags::ReplaceAllowedIps),
         WireguardPeerAttribute::PersistentKeepalive(peer.keepalive),
-        WireguardPeerAttribute::AllowedIps(vec![WireguardAllowedIp(vec![
-            WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv4),
-            WireguardAllowedIpAttr::IpAddr(IpAddr::V4(peer.inner)),
-            WireguardAllowedIpAttr::Cidr(32),
-        ])]),
+        WireguardPeerAttribute::AllowedIps(
+            peer.allowed()
+                .into_iter()
+                .map(|(address, prefix)| {
+                    WireguardAllowedIp(vec![
+                        WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv4),
+                        WireguardAllowedIpAttr::IpAddr(IpAddr::V4(address)),
+                        WireguardAllowedIpAttr::Cidr(prefix),
+                    ])
+                })
+                .collect(),
+        ),
     ];
     if let Some(endpoint) = peer.endpoint {
         attrs.push(WireguardPeerAttribute::Endpoint(endpoint));
@@ -629,6 +636,7 @@ mod tests {
             endpoint: None,
             keepalive: 0,
             inner: "240.0.0.1".parse().unwrap(),
+            range: None,
         };
         let has_endpoint = |p: &WireguardPeer| {
             p.0.iter()
@@ -658,6 +666,7 @@ mod tests {
             endpoint: endpoint.map(|e| e.parse().unwrap()),
             keepalive: 25,
             inner: "240.0.0.1".parse().unwrap(),
+            range: None,
         };
         let mut known = SetEndpoints::new();
         let mut device = WgDevice::default();
@@ -750,6 +759,7 @@ mod tests {
                     endpoint: Some("192.0.2.1:51823".parse().unwrap()),
                     keepalive: 25,
                     inner: other,
+                    range: None,
                 };
                 net.set_wg_peers(index, name, std::slice::from_ref(&set), &[])
                     .await

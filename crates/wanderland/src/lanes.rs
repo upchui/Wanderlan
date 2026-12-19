@@ -1181,6 +1181,7 @@ mod tests {
                 endpoint,
                 keepalive,
                 inner: std::net::Ipv4Addr::new(10, 99, 0, 1),
+                range: None,
             },
         };
         let add = [Change::AddWgPeers {

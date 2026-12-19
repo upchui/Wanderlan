@@ -200,7 +200,7 @@ pub struct Headers {
     /// This box's inner address.
     pub own: std::net::Ipv4Addr,
     /// The peers, by their inner address, each with the index this box gave
-    /// it ([`super::headers::assign`]).
+    /// it ([`super::headers::set_peers`]).
     pub peers: Vec<(std::net::Ipv4Addr, u8)>,
 }
 

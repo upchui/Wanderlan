@@ -1247,7 +1247,11 @@ impl NetOps for FakeNet {
                 .endpoint
                 .map(|e| super::EndpointSet::next(last.as_ref(), e, std::time::Instant::now()));
             peer.keepalive = set.keepalive;
-            peer.allowed = vec![(std::net::IpAddr::V4(set.inner), 32)];
+            peer.allowed = set
+                .allowed()
+                .into_iter()
+                .map(|(a, prefix)| (std::net::IpAddr::V4(a), prefix))
+                .collect();
         }
         Ok(())
     }

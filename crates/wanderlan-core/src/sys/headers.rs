@@ -20,9 +20,8 @@
 //! The inner addresses of the tunnels are from 240.0.0.0/5. The packets
 //! here have addresses from 248.0.0.0/5, which nothing else uses:
 //! `11111 iiiiiii dddddddddddddddddddd`, an index of 7 bits and 20 bits of
-//! data. Each box gives each peer of a WireGuard device an index
-//! ([`assign`]) and lets it have that /12 besides its own address (the
-//! allowed IPs, [`range_of`]): WireGuard finds the peer of a packet to send
+//! data. Each box gives each peer an index ([`set_peers`]) and lets it have
+//! that /12 besides its own address (the allowed IPs, [`range_of`]): WireGuard finds the peer of a packet to send
 //! by the destination (this box's index of the peer), and takes a packet
 //! from it only from the source range it has here (the peer learns that
 //! index from the stamps, below). So a peer can send as little in the name
@@ -395,50 +394,101 @@ pub fn off() -> bool {
     OFF.get().copied().unwrap_or(false)
 }
 
-/// The indexes of the peers, by the tunnel port of the network and the
-/// peer's inner address: kept while the daemon runs, because the other end
-/// learned them.
-static INDEXES: Mutex<BTreeMap<(u16, Ipv4Addr), u8>> = Mutex::new(BTreeMap::new());
+/// The indexes of the peers, by their inner address: kept while the daemon
+/// runs, because the other end learned them. (The relay serves one network
+/// of the box: one space for all.)
+static INDEXES: Mutex<BTreeMap<Ipv4Addr, u8>> = Mutex::new(BTreeMap::new());
 
-/// The index of each of `peers` in the network of the tunnel port `port`:
-/// the one it had, else the lowest free one, none beyond [`PEERS_MAX`].
-/// Those of peers no longer there are given out again only when no other
-/// is free.
-pub fn assign(port: u16, peers: &BTreeSet<Ipv4Addr>) -> BTreeMap<Ipv4Addr, u8> {
-    let mut all = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
-    assign_in(&mut all, port, peers)
-}
-
-fn assign_in(
-    all: &mut BTreeMap<(u16, Ipv4Addr), u8>,
-    port: u16,
-    peers: &BTreeSet<Ipv4Addr>,
-) -> BTreeMap<Ipv4Addr, u8> {
+/// The index of each of `peers`: the one it had, else the lowest free one,
+/// none beyond [`PEERS_MAX`]. Those of peers no longer there are given out
+/// again only when no other is free.
+fn assign(all: &mut BTreeMap<Ipv4Addr, u8>, peers: &BTreeSet<Ipv4Addr>) -> BTreeMap<Ipv4Addr, u8> {
+    let free = |all: &BTreeMap<Ipv4Addr, u8>| {
+        let used: BTreeSet<u8> = all.values().copied().collect();
+        (0..PEERS_MAX)
+            .filter_map(|i| u8::try_from(i).ok())
+            .find(|i| !used.contains(i))
+    };
     for peer in peers {
-        if all.contains_key(&(port, *peer)) {
+        if all.contains_key(peer) {
             continue;
         }
-        let free = |all: &BTreeMap<(u16, Ipv4Addr), u8>| {
-            let used: BTreeSet<u8> = all
-                .iter()
-                .filter(|((p, _), _)| *p == port)
-                .map(|(_, i)| *i)
-                .collect();
-            (0..PEERS_MAX)
-                .filter_map(|i| u8::try_from(i).ok())
-                .find(|i| !used.contains(i))
-        };
         if free(all).is_none() {
-            all.retain(|(p, a), _| *p != port || peers.contains(a));
+            all.retain(|a, _| peers.contains(a));
         }
         if let Some(i) = free(all) {
-            all.insert((port, *peer), i);
+            all.insert(*peer, i);
         }
     }
     peers
         .iter()
-        .filter_map(|p| Some((*p, *all.get(&(port, *p))?)))
+        .filter_map(|p| Some((*p, *all.get(p)?)))
         .collect()
+}
+
+/// The peers whose legs go without the option, with their index: those that
+/// said they restore them, where this box does ([`set_peers`]).
+static PEERS: Mutex<BTreeMap<Ipv4Addr, u8>> = Mutex::new(BTreeMap::new());
+/// Of them, those for whom everything of it is in the kernel
+/// ([`set_in_place`]).
+static IN_PLACE: Mutex<BTreeSet<Ipv4Addr>> = Mutex::new(BTreeSet::new());
+/// The kernel refused a program of it ([`set_refused`]).
+static REFUSED: Mutex<Option<String>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sets the peers whose legs go without the option: the next reconcile
+/// gives them their range and puts the programs in place, or takes both
+/// away. Whether that changed.
+pub fn set_peers(peers: &BTreeSet<Ipv4Addr>) -> bool {
+    let next = assign(&mut lock(&INDEXES), peers);
+    let mut now = lock(&PEERS);
+    if *now == next {
+        return false;
+    }
+    lock(&IN_PLACE).retain(|p| next.contains_key(p));
+    *now = next;
+    true
+}
+
+/// The peers as [`set_peers`] left them.
+pub fn peers() -> BTreeMap<Ipv4Addr, u8> {
+    lock(&PEERS).clone()
+}
+
+/// Sets the peers for whom the last reconcile found everything in place
+/// ([`crate::datapath::headers_in_place`]).
+pub fn set_in_place(found: BTreeSet<Ipv4Addr>) {
+    let peers = lock(&PEERS);
+    *lock(&IN_PLACE) = found
+        .into_iter()
+        .filter(|p| peers.contains_key(p))
+        .collect();
+}
+
+/// The peers for whom everything is in place ([`set_in_place`]).
+pub fn in_place() -> BTreeSet<Ipv4Addr> {
+    lock(&IN_PLACE).clone()
+}
+
+/// Says whether the kernel refused a program of it, with why
+/// ([`crate::datapath::headers_refused`]): this box then tells its peers
+/// no more that it restores the packets.
+pub fn set_refused(why: Option<String>) {
+    *lock(&REFUSED) = why;
+}
+
+/// Why this box does not restore the packets of the legs (`None`: it does):
+/// the switch, or the kernel refused a program.
+pub fn missing() -> Option<String> {
+    if off() {
+        return Some(format!("{ENV}=0 here"));
+    }
+    lock(&REFUSED)
+        .as_ref()
+        .map(|why| format!("the kernel of this box refuses the programs: {why}"))
 }
 
 /// The range of the peer with the index `index` (a /[`RANGE_PREFIX`]).
@@ -1852,21 +1902,20 @@ mod tests {
         let ip = |n: u32| Ipv4Addr::from(0xf000_0001 + n);
         let set = |r: std::ops::Range<u32>| r.map(ip).collect::<BTreeSet<_>>();
         let mut all = BTreeMap::new();
-        let first = assign_in(&mut all, 51821, &set(5..8));
+        let first = assign(&mut all, &set(5..8));
         assert_eq!(first.values().copied().collect::<Vec<_>>(), [0, 1, 2]);
-        // Another peer before them; one gone and back; another network.
-        let more = assign_in(&mut all, 51821, &set(4..7));
+        // Another peer before them; one gone and back.
+        let more = assign(&mut all, &set(4..7));
         assert_eq!(more[&ip(4)], 3);
         assert_eq!((more[&ip(5)], more[&ip(6)]), (0, 1));
-        assert_eq!(assign_in(&mut all, 51821, &set(7..8))[&ip(7)], 2);
-        assert_eq!(assign_in(&mut all, 51823, &set(7..8))[&ip(7)], 0);
+        assert_eq!(assign(&mut all, &set(7..8))[&ip(7)], 2);
         // The most: none has the last index, those beyond have none.
-        let full = assign_in(&mut all, 51821, &set(0..200));
+        let full = assign(&mut all, &set(0..200));
         assert_eq!(full.len(), PEERS_MAX);
         assert_eq!(full.values().max(), Some(&126));
         assert_eq!(full.values().collect::<BTreeSet<_>>().len(), PEERS_MAX);
         // None free: those of peers that are gone.
-        assert_eq!(assign_in(&mut all, 51821, &set(300..301)).len(), 1);
+        assert_eq!(assign(&mut all, &set(300..301)).len(), 1);
     }
 
     #[test]

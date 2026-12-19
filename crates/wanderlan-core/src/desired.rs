@@ -966,6 +966,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                         endpoint,
                         keepalive,
                         inner: peer_inner,
+                        range: None,
                     },
                 });
                 lane_peers_of(
@@ -1429,6 +1430,7 @@ fn lane_peers_of(
                 endpoint,
                 keepalive,
                 inner: t.inner,
+                range: None,
             },
         });
     }

@@ -234,8 +234,8 @@ impl WgDevice {
     }
 }
 
-/// A peer of a WireGuard device as wanderlan sets it: one inner address
-/// (/32), its preshared key, where it is (`None`: the endpoint stays as
+/// A peer of a WireGuard device as wanderlan sets it: its inner address
+/// (/32; and a range besides, [`WgPeerSet::range`]), its preshared key, where it is (`None`: the endpoint stays as
 /// the kernel has it, learned from the peer) and the persistent keepalive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgPeerSet {
@@ -247,8 +247,26 @@ pub struct WgPeerSet {
     pub endpoint: Option<SocketAddr>,
     /// The interval of the persistent keepalive in seconds (0: none).
     pub keepalive: u16,
-    /// The inner address of the peer: the only one it takes (/32).
+    /// The inner address of the peer: the only one it takes (/32), but for
+    /// `range`.
     pub inner: Ipv4Addr,
+    /// The index of the range of the packets of the lane relay's legs
+    /// without the MPTCP option that it has besides ([`headers::range_of`]):
+    /// only while the programs that restore them are wanted on every
+    /// WireGuard device of the network ([`crate::datapath::with_ranges`]).
+    pub range: Option<u8>,
+}
+
+impl WgPeerSet {
+    /// The addresses it takes and sends to (address, prefix length).
+    pub fn allowed(&self) -> Vec<(Ipv4Addr, u8)> {
+        std::iter::once((self.inner, 32))
+            .chain(
+                self.range
+                    .map(|i| (headers::range_of(i), headers::RANGE_PREFIX)),
+            )
+            .collect()
+    }
 }
 
 /// The type of the hardware address of an Ethernet interface (`ARPHRD_ETHER`,

@@ -119,6 +119,11 @@ pub struct Actual {
     /// programs carry its blocks ([`crate::datapath::hooks`]). `None`: no
     /// program has them.
     pub relay: Option<BTreeSet<Ipv4Addr>>,
+    /// The peers (inner addresses, with the index of their range) whose legs
+    /// go without the MPTCP option ([`crate::sys::headers::peers`]): the
+    /// programs of the WireGuard devices carry that
+    /// ([`crate::datapath::hooks`]), the peers on them their ranges.
+    pub headers: BTreeMap<Ipv4Addr, u8>,
     /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
     pub shape: ShapeState,
     /// The programs go on TCX links ([`crate::sys::tcx`]); else on filters
@@ -252,6 +257,7 @@ impl Actual {
             lane_reseq: crate::sys::lanes::reseq::state(),
             relay_keep: crate::relay::kept_ports(),
             relay: crate::relay::hooked(),
+            headers: crate::sys::headers::peers(),
             shape: net.shape_state().await,
             tcx: net.tcx(),
             wireguard,
@@ -1142,7 +1148,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                 });
             }
         }
-        for spec in &desired.wireguard {
+        for spec in crate::datapath::with_ranges(desired, actual).iter() {
             if !spec.lanes.is_empty() {
                 wg_changes.extend(wireguard_with_lanes(spec, actual, &mut deletes)?);
                 continue;
@@ -1931,12 +1937,23 @@ fn foreign_lanes(desired: &Desired, actual: &Actual) -> Vec<(String, (char, u8))
 }
 
 /// The peer `have` of a device is as `want` sets it: its preshared key,
-/// keepalive and inner address, and where it is, where that is set.
+/// keepalive and inner addresses, and where it is, where that is set.
 fn peer_holds(have: &WgPeerState, want: &WgPeerSet) -> bool {
     have.psk == want.psk
         && have.keepalive == want.keepalive
-        && have.allowed == [(IpAddr::V4(want.inner), 32)]
+        && allows(have, want)
         && want.endpoint.is_none_or(|e| endpoint_holds(have, e))
+}
+
+/// The peer `have` takes and sends to the addresses of `want` and no
+/// others.
+pub(crate) fn allows(have: &WgPeerState, want: &WgPeerSet) -> bool {
+    let want: BTreeSet<(IpAddr, u8)> = want
+        .allowed()
+        .into_iter()
+        .map(|(a, prefix)| (IpAddr::V4(a), prefix))
+        .collect();
+    have.allowed.len() == want.len() && have.allowed.iter().all(|a| want.contains(a))
 }
 
 /// The peer `have` sends to `want`, or was set to and sends where its
@@ -3086,6 +3103,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         lane_reseq: None,
         relay_keep: None,
         relay: None,
+        headers: BTreeMap::new(),
         // (The tunnels take their shapers along.)
         shape: ShapeState::default(),
         tcx: false,

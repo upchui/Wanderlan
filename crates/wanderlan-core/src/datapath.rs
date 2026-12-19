@@ -371,6 +371,7 @@ pub fn pacer_notes(desired: &Desired, actual: &Actual) -> BTreeMap<String, Strin
 /// the hold only clears the stamps.
 fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = specs_of(desired, actual);
+    headers_whole_or_none(desired, actual, &mut out);
     for spec in out.values_mut() {
         // The lane relay's blocks go first where the kernel refused a
         // program (the tunnel runs as before without them, unsplit).
@@ -448,6 +449,190 @@ fn relay_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
     }
 }
 
+/// The packets of the lane relay's legs without the MPTCP option
+/// ([`Actual::headers`], [`crate::sys::headers`]): on the WireGuard device of
+/// the network and on each of its lane devices, both ways, for the peers
+/// with lanes that take them.
+fn headers_of(
+    desired: &Desired,
+    actual: &Actual,
+    out: &mut BTreeMap<(String, Direction), HookSpec>,
+) {
+    for wg in &desired.wireguard {
+        let peers: Vec<(std::net::Ipv4Addr, u8)> = header_peers(wg, actual);
+        if peers.is_empty() {
+            continue;
+        }
+        for name in header_devices(wg, actual) {
+            for direction in [Direction::Ingress, Direction::Egress] {
+                out.entry((name.to_string(), direction))
+                    .or_insert_with(|| HookSpec::new(direction))
+                    .headers = Some(crate::sys::hook::Headers {
+                    l3: true,
+                    own: wg.address,
+                    peers: peers.clone(),
+                });
+            }
+        }
+    }
+}
+
+/// The peers of [`Actual::headers`] that `wg` has lanes to.
+fn header_peers(wg: &crate::desired::WgSpec, actual: &Actual) -> Vec<(std::net::Ipv4Addr, u8)> {
+    wg.lane_tunnels
+        .iter()
+        .filter_map(|t| Some((t.inner, *actual.headers.get(&t.inner)?)))
+        .collect()
+}
+
+/// The devices of `wg` that are there: its own, those of its lanes.
+fn header_devices<'a>(
+    wg: &'a crate::desired::WgSpec,
+    actual: &'a Actual,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::once(wg.name.as_str())
+        .chain(wg.lanes.iter().map(|l| l.name.as_str()))
+        .filter(|n| actual.links.contains_key(*n))
+}
+
+/// Why the kernel refused a program of `specs` (those of [`specs_of`]) for
+/// the packets of the legs on a device of `wg`.
+fn headers_refused_on<'a>(
+    wg: &crate::desired::WgSpec,
+    actual: &'a Actual,
+    specs: &BTreeMap<(String, Direction), HookSpec>,
+) -> Option<&'a String> {
+    header_devices(wg, actual)
+        .flat_map(|name| [Direction::Ingress, Direction::Egress].map(|d| (name.to_string(), d)))
+        .filter_map(|key| specs.get(&key))
+        .filter(|s| s.headers.is_some())
+        .find_map(|s| actual.hooks_refused.get(&s.hash()))
+}
+
+/// Where the kernel refused one program for the packets of the legs, no
+/// device of that network gets any: a box that cannot restore them
+/// everywhere must not say that it does (the stamps are the other
+/// direction's).
+fn headers_whole_or_none(
+    desired: &Desired,
+    actual: &Actual,
+    out: &mut BTreeMap<(String, Direction), HookSpec>,
+) {
+    for wg in &desired.wireguard {
+        if headers_refused_on(wg, actual, out).is_none() {
+            continue;
+        }
+        for name in header_devices(wg, actual) {
+            for direction in [Direction::Ingress, Direction::Egress] {
+                if let Some(spec) = out.get_mut(&(name.to_string(), direction)) {
+                    spec.headers = None;
+                }
+            }
+        }
+    }
+}
+
+/// Why the packets of the legs keep the MPTCP option on this box though the
+/// peers take them without: the kernel refused a program
+/// ([`crate::sys::headers::set_refused`]). `None`: it did not.
+pub fn headers_refused(desired: &Desired, actual: &Actual) -> Option<String> {
+    if actual.headers.is_empty() || actual.bpf_unavailable.is_some() {
+        return None;
+    }
+    let specs = specs_of(desired, actual);
+    desired
+        .wireguard
+        .iter()
+        .find_map(|wg| headers_refused_on(wg, actual, &specs))
+        .cloned()
+}
+
+/// The WireGuard devices of `desired` with the ranges of the peers whose
+/// legs go without the MPTCP option ([`crate::sys::WgPeerSet::range`]): on
+/// each of their devices, only where the programs are wanted on all of
+/// them.
+pub(crate) fn with_ranges<'a>(
+    desired: &'a Desired,
+    actual: &Actual,
+) -> std::borrow::Cow<'a, [crate::desired::WgSpec]> {
+    if actual.headers.is_empty() || actual.bpf_unavailable.is_some() {
+        return std::borrow::Cow::Borrowed(&desired.wireguard);
+    }
+    let specs = specs_of(desired, actual);
+    let mut all = desired.wireguard.clone();
+    for wg in &mut all {
+        if headers_refused_on(wg, actual, &specs).is_some() {
+            continue;
+        }
+        let ranges: BTreeMap<std::net::Ipv4Addr, u8> =
+            header_peers(wg, actual).into_iter().collect();
+        let lanes = wg.lanes.iter_mut().flat_map(|l| &mut l.peers);
+        for p in wg.peers.iter_mut().chain(lanes) {
+            p.set.range = ranges.get(&p.set.inner).copied();
+        }
+    }
+    std::borrow::Cow::Owned(all)
+}
+
+/// The peers for whom everything of the packets without the MPTCP option is
+/// in the kernel ([`crate::sys::headers::set_in_place`]): the programs both
+/// ways on every WireGuard device of the network, the range on each that has
+/// the peer. `actual` is a state in which the reconcile had nothing left to
+/// do.
+pub fn headers_in_place(desired: &Desired, actual: &Actual) -> BTreeSet<std::net::Ipv4Addr> {
+    let mut out = BTreeSet::new();
+    if actual.headers.is_empty() || actual.bpf_unavailable.is_some() {
+        return out;
+    }
+    let want = hooks(desired, actual);
+    let placed = |name: &str, direction: Direction| {
+        want.get(&(name.to_string(), direction)).is_some_and(|s| {
+            s.headers.is_some() && Some(s.hash()) == in_kernel(actual, name, direction)
+        })
+    };
+    for wg in with_ranges(desired, actual).iter() {
+        let devices = || {
+            std::iter::once((&wg.name, &wg.peers))
+                .chain(wg.lanes.iter().map(|l| (&l.name, &l.peers)))
+        };
+        if !devices()
+            .all(|(name, _)| placed(name, Direction::Ingress) && placed(name, Direction::Egress))
+        {
+            continue;
+        }
+        out.extend(
+            header_peers(wg, actual)
+                .into_iter()
+                .map(|(p, _)| p)
+                .filter(|inner| {
+                    devices().all(|(name, peers)| {
+                        peers.iter().filter(|p| p.set.inner == *inner).all(|p| {
+                            p.set.range.is_some()
+                                && actual
+                                    .wireguard
+                                    .get(name)
+                                    .and_then(|d| d.peer(&p.set.public_key))
+                                    .is_some_and(|have| crate::reconcile::allows(have, &p.set))
+                        })
+                    })
+                }),
+        );
+    }
+    out
+}
+
+/// The hash of the program in place on the interface `name`.
+fn in_kernel(actual: &Actual, name: &str, direction: Direction) -> Option<u32> {
+    let link = actual.links.get(name)?;
+    let tc = actual.tc.get(&link.index)?;
+    let have = if actual.tcx {
+        tc.tcx.get(&direction)
+    } else {
+        tc.hooks.get(&direction)
+    };
+    have.and_then(|h| h.hash)
+}
+
 /// The peers whose tunnels carry the lane relay's blocks as the kernel
 /// took them ([`crate::relay::set_attached`]): of those with its blocks
 /// ([`Actual::relay`]), the ones whose tunnel has, both ways, the program
@@ -463,17 +648,7 @@ pub fn relay_attached(desired: &Desired, actual: &Actual) -> BTreeSet<std::net::
         let Some(spec) = want.get(&(name.to_string(), direction)) else {
             return false;
         };
-        let Some(link) = actual.links.get(name) else {
-            return false;
-        };
-        let have = actual.tc.get(&link.index).and_then(|t| {
-            if actual.tcx {
-                t.tcx.get(&direction)
-            } else {
-                t.hooks.get(&direction)
-            }
-        });
-        spec.relay.is_some() && have.and_then(|h| h.hash) == Some(spec.hash())
+        spec.relay.is_some() && in_kernel(actual, name, direction) == Some(spec.hash())
     };
     desired
         .wireguard
@@ -612,6 +787,7 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     lanes_of(desired, actual, &mut out);
     pacer_lanes_of(desired, actual, &mut out);
     compress_of(desired, actual, &mut out);
+    headers_of(desired, actual, &mut out);
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
     // bridge gave it for its port, as the nftables rule of older versions
@@ -2468,6 +2644,169 @@ mod tests {
         there.hooks_refused = [(with[&out].hash(), "refused".into())].into();
         place(&mut there, &less);
         assert!(relay_attached(&d, &there).is_empty());
+    }
+
+    /// The legs' packets without the MPTCP option: both ways on the
+    /// network's WireGuard device and on every lane's, with the range of the
+    /// peer on each; all or nothing where the kernel refuses a program; in
+    /// place once the kernel has all of it.
+    #[test]
+    fn the_legs_lose_their_option_on_every_wireguard_device_or_on_none() {
+        use crate::identity::{SiteId, WgSecret};
+        use crate::lanes::LaneOffer;
+        const NET: &str = "[network]\nvlans = \"10-50\"\n\n[site.a]\naddress = \"10.8.0.1\"\n\n[site.b]\naddress = \"10.8.0.2\"\n";
+        let Loaded::Configured(mut cfg) = load(NET, "self = \"a\"\ntrunk = \"ens19\"\n")
+            .unwrap()
+            .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("a".into(), "b".into(), true);
+        let mut runtime = crate::desired::keyed(&cfg, &Runtime::default());
+        runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+        let peer = SiteId::from("b");
+        runtime.wg_keys.insert(peer, [2; 32]);
+        runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+        runtime.lane_offers.insert(peer, LaneOffer::new(Some(3), 4));
+        runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
+        for lane in [1, 2] {
+            runtime
+                .lane_ports
+                .insert((peer, lane), 61000 + u16::from(lane));
+        }
+        let d = crate::desired::derive(&cfg, &runtime);
+        let wg = d.wireguard[0].clone();
+        let inner = wg.lane_tunnels[0].inner;
+        let mut devices = vec![wg.name.as_str()];
+        devices.extend(wg.lanes.iter().map(|l| l.name.as_str()));
+        assert_eq!(devices.len(), 3);
+        let mut there = actual(&d, &devices);
+        let base = hooks(&d, &there);
+        assert!(base.values().all(|s| s.headers.is_none()));
+        let ranges = |there: &Actual| -> Vec<Option<u8>> {
+            with_ranges(&d, there)[0]
+                .peers
+                .iter()
+                .chain(
+                    with_ranges(&d, there)[0]
+                        .lanes
+                        .iter()
+                        .flat_map(|l| &l.peers),
+                )
+                .map(|p| p.set.range)
+                .collect()
+        };
+        assert_eq!(ranges(&there), [None; 3]);
+        // Another peer changes nothing.
+        there.headers = [(std::net::Ipv4Addr::new(240, 9, 9, 9), 0)].into();
+        assert_eq!(hooks(&d, &there), base);
+        assert_eq!(ranges(&there), [None; 3]);
+        // The peer: everywhere, both ways, nothing else changes.
+        there.headers = [(inner, 5)].into();
+        let with = hooks(&d, &there);
+        assert_eq!(ranges(&there), [Some(5); 3]);
+        assert_eq!(
+            with_ranges(&d, &there)[0].peers[0].set.allowed(),
+            [(inner, 32), (std::net::Ipv4Addr::new(248, 80, 0, 0), 12)]
+        );
+        for (key, spec) in &with {
+            let want = devices
+                .contains(&key.0.as_str())
+                .then(|| crate::sys::hook::Headers {
+                    l3: true,
+                    own: wg.address,
+                    peers: vec![(inner, 5)],
+                });
+            assert_eq!(spec.headers, want, "{key:?}");
+            let without = HookSpec {
+                headers: None,
+                ..spec.clone()
+            };
+            if without.is_empty() {
+                assert!(!base.contains_key(key), "{key:?}");
+            } else {
+                assert_eq!(without, base[key], "{key:?}");
+            }
+        }
+        for name in &devices {
+            for dir in [Direction::Ingress, Direction::Egress] {
+                assert!(with.contains_key(&((*name).to_string(), dir)), "{name}");
+            }
+        }
+        assert_eq!(headers_refused(&d, &there), None);
+        // One refused: none anywhere, no range, and why.
+        for name in &devices {
+            for dir in [Direction::Ingress, Direction::Egress] {
+                let key = ((*name).to_string(), dir);
+                there.hooks_refused = [(with[&key].hash(), "too large".into())].into();
+                assert_eq!(hooks(&d, &there), base, "{key:?}");
+                assert_eq!(ranges(&there), [None; 3]);
+                assert_eq!(headers_refused(&d, &there).as_deref(), Some("too large"));
+                assert!(headers_in_place(&d, &there).is_empty());
+            }
+        }
+        there.hooks_refused.clear();
+
+        // In place: every program and every range.
+        there.tcx = true;
+        let state = |hash| crate::sys::tc::HookState {
+            hash: Some(hash),
+            name: String::new(),
+            own: true,
+            before: Vec::new(),
+        };
+        let key = wg.peers[0].set.public_key;
+        for name in &devices {
+            let index = there.links[*name].index;
+            for dir in [Direction::Ingress, Direction::Egress] {
+                let hash = with[&((*name).to_string(), dir)].hash();
+                there
+                    .tc
+                    .entry(index)
+                    .or_default()
+                    .tcx
+                    .insert(dir, state(hash));
+            }
+            there.wireguard.insert(
+                (*name).to_string(),
+                crate::sys::WgDevice {
+                    peers: vec![crate::sys::WgPeerState {
+                        public_key: key,
+                        psk: WgSecret::from_bytes([0; 32]),
+                        endpoint: None,
+                        endpoint_set: None,
+                        keepalive: 0,
+                        // (In another order than set.)
+                        allowed: vec![
+                            (std::net::Ipv4Addr::new(248, 80, 0, 0).into(), 12),
+                            (inner.into(), 32),
+                        ],
+                        handshake: None,
+                        rx_bytes: 0,
+                        tx_bytes: 0,
+                    }],
+                    ..crate::sys::WgDevice::default()
+                },
+            );
+        }
+        assert_eq!(headers_in_place(&d, &there), [inner].into());
+        let lane = wg.lanes[1].name.clone();
+        let mut less = there.clone();
+        less.wireguard.get_mut(&lane).unwrap().peers[0]
+            .allowed
+            .pop();
+        assert!(headers_in_place(&d, &less).is_empty());
+        let mut less = there.clone();
+        let index = less.links[&lane].index;
+        less.tc
+            .get_mut(&index)
+            .unwrap()
+            .tcx
+            .remove(&Direction::Ingress);
+        assert!(headers_in_place(&d, &less).is_empty());
+        there.headers.clear();
+        assert!(headers_in_place(&d, &there).is_empty());
     }
 
     /// The compression: every WireGuard device decodes on its way in, and

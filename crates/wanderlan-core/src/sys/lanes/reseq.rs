@@ -1347,6 +1347,7 @@ mod tests {
                 endpoint: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
                 keepalive: 0,
                 inner,
+                range: None,
             };
             for (i, name, me, port, other, other_port, inner) in [
                 (a, "wlrqa", &sa, 51961, &sb, 51962, ib),
