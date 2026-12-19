@@ -10,6 +10,8 @@
 #             its place for testnode and systemdnode
 #   testnode  slim Debian with the built .deb installed, simulates a site
 #   pikernel  QEMU for the kernel tests on arm64 kernels (Pi OS, Debian, Ubuntu)
+#   boxifkernel  pikernel with the tools of tests/boxif/kernel-check for arm64
+#   boxifcheck   the same tools for the running kernel
 #   modloader loads the kernel modules for the integration tests
 #   aptrepo   apt-ftparchive and gpg to build the APT repository
 #   repotest  fresh Debian/Ubuntu that installs wanderlan from the APT repo
@@ -172,6 +174,27 @@ RUN dpkg --add-architecture arm64 \
  && rm -rf /var/lib/apt/lists/*
 COPY tests/pi/boot-kernels /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/boot-kernels"]
+
+# The same with the tools tests/boxif/kernel-check needs, for arm64: the
+# packages are only unpacked into a root of their own for the initramfs
+# (scripts/box-interface-kernels.sh).
+FROM pikernel AS boxifkernel
+RUN apt-get update \
+ && mkdir -p /tmp/debs/partial /opt/tools-arm64 \
+ && apt-get install -y --no-install-recommends --download-only \
+      -o Dir::Cache::archives=/tmp/debs \
+      iproute2:arm64 nftables:arm64 wireguard-tools:arm64 python3:arm64 \
+      iputils-ping:arm64 procps:arm64 coreutils:arm64 dash:arm64 grep:arm64 \
+ && for d in /tmp/debs/*_arm64.deb /tmp/debs/*_all.deb; do \
+      [ ! -e "$d" ] || dpkg-deb -x "$d" /opt/tools-arm64; done \
+ && rm -rf /tmp/debs /var/lib/apt/lists/*
+
+# The tools for the running kernel.
+FROM ${DEBIAN_IMAGE} AS boxifcheck
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      iproute2 nftables wireguard-tools python3-minimal libpython3-stdlib iputils-ping procps \
+ && rm -rf /var/lib/apt/lists/*
 
 # Loads the kernel modules needed by the integration tests into the host
 # kernel (run privileged with /lib/modules mounted).
