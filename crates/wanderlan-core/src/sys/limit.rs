@@ -1181,27 +1181,31 @@ mod tests {
         #[ignore = "needs CAP_BPF"]
         fn a_flow_does_not_overtake_itself() {
             both(|prog, maps| {
-                maps.set(SLOT, Ctl::new(RATE, u64::MAX)).unwrap();
-                let start = Instant::now();
-                for _ in 0..4 {
+                // At a low rate, which a slow machine outruns too, until they
+                // wait for 300 ms (the flows are counted over an epoch).
+                maps.set(SLOT, Ctl::new(RATE / 5, u64::MAX)).unwrap();
+                let begun = Instant::now();
+                let waits = std::time::Duration::from_millis(300);
+                let (round, sent) = loop {
+                    let round = Instant::now();
                     for port in 0..240 {
                         test_run(prog, &frame(6, 1000 + port, 1400)).unwrap();
                     }
-                }
-                // They wait for about 100 ms; looked at after 70.
-                let sent = maps.counters(SLOT).unwrap();
-                let waits = sent.max_tcp;
-                assert!(waits > 95_000_000, "{sent:?}");
-                let pause = std::time::Duration::from_millis(70);
-                std::thread::sleep(pause.saturating_sub(start.elapsed()));
+                    let sent = maps.counters(SLOT).unwrap();
+                    if u128::from(sent.max_tcp) >= waits.as_nanos() {
+                        break (round, sent);
+                    }
+                    assert!(begun.elapsed().as_secs() < 10, "{sent:?}");
+                };
+                std::thread::sleep(std::time::Duration::from_millis(70));
                 for port in 0..10 {
                     test_run(prog, &frame(6, 1000 + port, 1400)).unwrap();
                 }
                 let c = maps.counters(SLOT).unwrap();
-                if start.elapsed().as_nanos() < u128::from(waits) {
+                if round.elapsed() < waits {
                     assert_eq!(c.first, sent.first, "{c:?}");
                 }
-                std::thread::sleep(std::time::Duration::from_millis(700));
+                std::thread::sleep(std::time::Duration::from_millis(900));
                 test_run(prog, &frame(6, 1000, 1400)).unwrap();
                 assert_eq!(maps.counters(SLOT).unwrap().first, c.first + 1);
             });
