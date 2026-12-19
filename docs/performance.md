@@ -602,6 +602,29 @@ The programs take some 1.4 µs per datagram on either side where the kernel
 fragments outside of them, but WireGuard encrypts, sends and decrypts 17
 packets where it had 32.
 
+**On a line like the uplink of a mobile cell** the datagrams of one flow that
+were lost, bundled and with the split of 1.3.30, both at once on the same
+line in the lab: 60 to 70 Mbit/s (another rate every 0.2 s), 25 to 28 ms, the
+data handed on in blocks of 1 ms of which every tenth is sent again 8 ms
+later; 3 runs of 10 s each, the mean:
+
+| The line | Offered | Bundled | 1.3.30 |
+|---|---:|---:|---:|
+| in order | 40, 50, 55 Mbit/s | 0.00 % | 0.00 % |
+| in order, a sender woken every 15.6 ms | 60 Mbit/s | 0.00 % | 5.24 % |
+| the late blocks out of order | 40 Mbit/s | 0.00 % | 0.05 % |
+| | 55 Mbit/s | 0.00 % | 1.33 % |
+| every tenth packet up to 8 ms late | 40 Mbit/s | 0.00 % | 0.00 % |
+| | 55 Mbit/s | 0.00 % | 2.54 % |
+| 0.2 % of the packets lost | 55 Mbit/s | 0.39 % | 0.40 % |
+| 20 Mbit/s for 0.3 s, every 2 s on average | 40 Mbit/s | 4.66 % | 4.01 % |
+| | 55 Mbit/s | 7.46 % | 7.21 % |
+
+60 Mbit/s of such datagrams need 66 Mbit/s of the line bundled (with the
+Ethernet header), and 71 split. The bundled ones that were lost had a packet
+lost on the line, every one of them; the split ones on the lines that reorder
+all arrived and were given up by the kernel (more than 64 fragments later).
+
 **The speed test** measures both: TCP between the boxes over the
 transport network (the line; its bytes go on a connection of their own
 beside the encrypted control channel, so a small box measures

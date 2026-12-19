@@ -907,9 +907,19 @@ never gets to the device or VLAN of another. A box that starts again has
 another epoch, and pieces of two runs never meet.
 
 **Loss.** A lost packet costs the frames that had a piece in it, two at most;
-the next packet stands for itself. That is as many as with the kernel's
-fragments, whose loss costs the frame too. It differs where a line gets far
-more than it carries: a queue counted in bytes drops the small second
+the next packet stands for itself. Of packets lost at random that is as many
+as with the kernel's fragments, whose loss costs the frame too. It differs
+where the queue of a line runs full: the kernel's second packets are small,
+and what is dropped is mostly two packets of one frame, where a bundle takes
+two frames with it. On a line that falls from 65 to 20 Mbit/s for 0.3 s now
+and then 4.7 % of the frames were lost in the lab, and 4.0 % as fragments;
+where the line only just carries the flow, the bytes saved count for more
+([performance](performance.md)). The status tells the two apart
+(`wireguard.bundle` in `--json`): `missing` counts the bundles the line lost,
+`lost` the pieces whose other never came, `behind` the bundles that came after
+a later one, `behind_most` by how many packets at most.
+Where a line gets far
+more than it carries, a queue counted in bytes drops the small second
 packets least, so more frames may arrive with every rest on its own; one
 counted in packets drops all alike, and bundled more arrive. So the receiver
 counts, per peer, the frames it put together and the pieces whose other
