@@ -274,8 +274,15 @@ What it does is constants in
   an empty one). What 1.1.x had there besides (the rules `wl learn` with their sets
   `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
   next reconcile, after the programs that do it now are in place;
-* with `shape` (see [Performance](performance.md)): a `cake` root qdisc on
-  each tunnel interface, handle `574c:` (`tc qdisc show dev <tunnel>`:
+* with `shape` on an encrypted tunnel (see [The send
+  limit](performance.md#the-send-limit)): a block at the end of the program
+  on the way out of the network's WireGuard device and of each of its lane
+  devices (`limit=<slots>` in the name of the program), and an `fq` root
+  qdisc on them, handle `5746:`, which keeps each packet until the time
+  the block gave it. Both go with the setting;
+* with `shape` on a plain tunnel, and on an encrypted one where VLANs have
+  a class (see [Performance](performance.md)): a `cake` root qdisc on
+  the tunnel interface, handle `574c:` (`tc qdisc show dev <tunnel>`:
   `qdisc cake 574c: root … bandwidth … besteffort … nonat`). It goes with
   the tunnel, and with `shape = "off"`; a root qdisc with another handle
   is someone else's and is never replaced or removed (but an `fq` with
@@ -1146,10 +1153,11 @@ congestion control: the window of the tunnel does not bound it.
   the kernel has no `sch_fq` (`wanderlan kernel`, "Pacing of the
   tunnels"), or where a root qdisc of someone else is on the tunnel, the
   law sets the windows only.
-* **Only measured**: where the loss budget is `off`, where `shape` is
-  set (the shaper paces the tunnel: its cake stays, and takes the place
+* **Only measured**: where the loss budget is `off`, where the tunnel has
+  a shaper (`shape` on a plain tunnel: its cake stays, and takes the place
   of fq once that drained), and while a speed test or calibration runs
-  through the tunnel.
+  through the tunnel. (A [send limit](performance.md#the-send-limit) is no
+  shaper: the law takes it for the line.)
 
 `wanderlan status` says at each tunnel what the pacer does, in a line
 `steering:` (`--json`: `steering`, `paced`, `why_not`, `phase`,
@@ -1252,8 +1260,10 @@ can where both send the relay bit (four where nothing keeps them from
 it), else one; and one where the other end says nothing (an older
 version, which also ignores the relay bit). A box sends the relay bit
 for the tunnels of the network its relay serves (the first by name of
-those with encrypted tunnels) and only where it shapes no tunnel
-(`shape`: the relay's connections would pass by cake). The lane client
+those with encrypted tunnels), but not for one with a shaper (`shape` on a
+box where VLANs have a class: the relay's connections would pass by cake;
+the send limit, what `shape` is else on an encrypted tunnel, has them in
+it). The lane client
 (the client of a client tunnel; of two servers the one with the smaller
 identity) sends to its lane server; the server answers where the packets
 come from.
@@ -1471,7 +1481,7 @@ Everything else passes as before: IPv6 to a peer that does not take it
 (1.3.28 and older; see *IPv6*), UDP, the box's own TCP, what goes from
 one tunnel to another, connections open before the relay was ready, and
 every connection of a tunnel with one lane or of one where an end sends
-no relay bit (such as a box with `shape`), whatever lanes are set
+no relay bit (such as a box with `shape` and `[priority]`), whatever lanes are set
 there.
 
 **A split.** The box on the device's side (A) diverts the SYN into the
@@ -1861,7 +1871,7 @@ box at the server.
 
 **When a peer is ready.** A tunnel relays only where both ends send the
 relay bit for it (see [WireGuard lanes](#wireguard-lanes)), also where
-`lanes` is set; where one end stops sending it (`shape` is set there),
+`lanes` is set; where one end stops sending it (its tunnel gets a shaper),
 both ends reset the tunnel's splits, and its new connections pass
 unsplit. A box splits toward a peer only while the peer
 answered a hello with OK, the relay's blocks are

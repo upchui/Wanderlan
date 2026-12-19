@@ -2,6 +2,40 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.3.31] - unreleased
+
+- A limit for what a box sends into an encrypted tunnel, for lines that
+  drop what is too much instead of queueing it: `shape`, which now works
+  together with the lane relay and the lanes. It counts everything in the
+  tunnel over all its lanes together, as IP packets on the path: the
+  relay's connections, UDP, TCP that is not split, small packets with their
+  overhead. What takes little (a ping, a call, the start of a connection)
+  goes first; the relay's connections are held back in their sockets, so
+  their TCP loses nothing at the limit. It is `off` by default, and then
+  nothing of it is loaded.
+- `shape` can be set per tunnel: `wanderlan settings shape <site>
+  off|auto|<rate>|default`, "Shape" in the **Tunnel settings** of the
+  terminal UI, `shape` in `[tunnels."<identity>"]` of `local.toml`. The value
+  of the box holds for the tunnels without one. It limits what this box
+  sends; set it at both ends for both ways. Older versions refuse a
+  `local.toml` with a value per tunnel: set it back to `default` before a
+  downgrade.
+- `auto` learns the limit of an encrypted tunnel by itself, in running
+  traffic and without a speed test: just below the rate above which the
+  path drops. It tells that from loss that does not come from the rate (a
+  mobile cell), follows a line that gets faster or slower, shares the
+  upload between tunnels that lose together, and keeps what it learned for
+  the next start (7 days). Both ends need this version; with an older peer
+  `auto` sets no limit, and the status says so.
+- **What changes for a box that has `shape` set already**: its plain
+  tunnels keep the shaper (cake) as it was. Its encrypted tunnels get the
+  send limit instead of cake: a rate means the same (IP packets on the
+  path), but it now holds for all lanes together, and the box offers the
+  lane relay and four lanes again, which it did not with `shape`. `auto`
+  there no longer takes 90 % of the last speed test; it has no limit until
+  it has learned one. Where VLANs have a class (`[priority]`) an encrypted
+  tunnel keeps cake, and goes without the relay, as before.
+
 ## [1.3.30] - 2026-12-18
 
 - Full frames through an encrypted tunnel whose path loses fragments

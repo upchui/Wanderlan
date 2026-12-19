@@ -387,7 +387,7 @@ tunnel](how-it-works.md#pacing-and-windows-in-the-tunnel).
   min`**: a tunnel in a LAN; nothing to do: the next loss over the
   budget or the next queue makes it act. The law of any other tunnel
   does not step aside.
-* **`off: shape is set: the shaper paces it`**, **`off: a speed test
+* **`off: shape is set: the shaper paces it`** (a plain tunnel), **`off: a speed test
   runs`**: the law only measures meanwhile.
 * **`off: no TCP through it yet`**: its law starts with the first
   connection.
@@ -416,8 +416,8 @@ lanes](how-it-works.md#wireguard-lanes)):
   …`), **`the peer runs no lane relay on the tunnel`**: set at neither
   end, a tunnel has four lanes only where both boxes run the [lane
   relay](how-it-works.md#the-lane-relay) on it; see [The lane
-  relay](#the-lane-relay) below. A box that shapes its tunnels (`shape`)
-  offers none, and only the first network by name of a box with
+  relay](#the-lane-relay) below. A box with `shape` and classes for VLANs
+  (`[priority]`) offers none, and only the first network by name of a box with
   encrypted tunnels has it. `wanderlan settings lanes <site> <n>` sets a
   number at either end anyway (without the relay, a flow still stays on
   its lane).
@@ -483,9 +483,9 @@ devices' TCP connections through it:
   of a box relays, the first by name of those with encrypted tunnels.
 * **`off (the tunnel has one lane)`**: nothing is split on a tunnel with
   one lane; the line `lanes:` says why it has one.
-* **`off (this box shapes its tunnels …)`**, **`off (the peer runs no
+* **`off (this box shapes the tunnel with classes for VLANs …)`**, **`off (the peer runs no
   lane relay on the tunnel)`**: the tunnel has lanes because `lanes` is
-  set, but nothing is split on it: `shape` is set here, or the other box
+  set, but nothing is split on it: `shape` and `[priority]` are set here, or the other box
   does not run the relay on the tunnel (its own status says why).
 * **`on, not ready (…)`**: the relay runs at both ends but splits
   nothing now: `no leg to the peer: …` (the peer does not answer its

@@ -97,9 +97,18 @@ box itself:
   that interface. An encrypted tunnel is one WireGuard flow per lane
   either way: there the mode has no effect. See [Tunnel modes and
   flows](how-it-works.md#tunnel-modes-and-flows).
-* **`shape`** (`off`, `auto` or a rate like `500mbit`, `1.5gbit`; default
-  `off`): a shaper on every tunnel of this site, slightly below what the
-  tunnel carries. Where a buffer on the way is the bottleneck (the tap
+* **`shape`** (`off`, `auto` or a rate like `90mbit`, `1.5gbit`; default
+  `off`): the most this box sends into a tunnel, counted as IP packets on
+  the path. The value of the box holds for every tunnel without one of its
+  own (`wanderlan settings shape <site> <value>`, "Tunnel settings" in the
+  terminal UI). An encrypted tunnel gets a **send limit**: one for
+  everything in it, the lane relay's connections, UDP and what is not
+  split, over all its lanes together; see [The send
+  limit](#the-send-limit). A plain tunnel gets a **shaper**, and so does an
+  encrypted one on a box where VLANs have a class (`[priority]`, below):
+  the classes are the tins of cake. Such a tunnel offers no lane relay,
+  whose connections would pass the shaper by.
+  The shaper: where a buffer on the way is the bottleneck (the tap
   device of a busy VM host towards the receiving VM, a slow uplink), TCP
   with CUBIC fills it until it overflows, and the losses come in bursts:
   retransmit storms that more cores or queues do not cure. With a shaper
@@ -110,7 +119,7 @@ box itself:
   negotiated ECN it marks the packets instead of dropping them (wanderlan
   cannot switch ECN on: that is up to the end devices). It costs a little
   of the peak throughput (the rate is below the capacity, and each packet
-  goes through the qdisc). `auto` shapes each tunnel to 90 % of what was
+  goes through the qdisc). `auto` shapes such a tunnel to 90 % of what was
   measured through it towards its peer: by `wanderlan speedtest <site>`
   started on either box, and by the calibration where `rps_transport` or
   `rps_tunnel` is `auto` (also `wanderlan tune <site>`; with RPS fixed at
@@ -135,7 +144,7 @@ box itself:
   least what TCP did, and VXLAN costs a box next to nothing. Through an
   encrypted tunnel the frames' rate is taken: WireGuard costs the boxes
   more than the frames, and TCP between them did not pay it. A
-  fixed rate shapes every tunnel alike.
+  fixed rate of the box shapes every tunnel alike.
   The rate counts the tunnel packets as they leave the box (the outer IP
   packets: what a slow uplink carries, without its own framing): cake
   takes the Ethernet header off each frame and adds the encapsulation, 54
@@ -590,10 +599,97 @@ its line and not encryption in user space), and the frames through the
 tunnel, which go through WireGuard where the tunnel is encrypted. Where
 the tunnel carries much less than TCP, with the busiest core of a box near
 100 %, the encryption is the limit: a plain tunnel, or a faster box.
-`shape = "auto"` takes the rate of the tunnel, so its shaper fits what
-WireGuard carries. Much less with lost frames and no core near its limit:
+Where an encrypted tunnel has a shaper (`shape` with `[priority]`), `auto`
+takes the rate of the tunnel, so it fits what WireGuard carries. Much less with lost frames and no core near its limit:
 WireGuard's UDP packets get lost on the way while TCP gets through (see
 [Troubleshooting](troubleshooting.md), slower than expected).
+
+## The send limit
+
+Some lines do not queue what is too much: they drop it, and a few seconds
+at full rate can take the whole line down for a moment, the tunnel with it.
+The queue the lane relay keeps short (`relay_queue`) does not help there,
+as there is none. What helps is to send a little less than the line
+carries. `shape` does that for an encrypted tunnel:
+
+| `shape` | |
+|---|---|
+| `off` (default) | no limit, and nothing of it is loaded |
+| `90mbit` | never above that rate |
+| `auto` | learned in running traffic: just below the rate above which the path drops |
+
+Set it for the box, or for one tunnel:
+
+```
+wanderlan settings shape site2 auto
+wanderlan settings shape site2 90mbit
+wanderlan settings shape site2 default
+```
+
+It limits what this box sends, its upload. For the other way set it at the
+other end.
+
+**What it counts.** Everything the box sends into the tunnel, over all its
+lanes together, as the IP packets of WireGuard on the path: the lane
+relay's connections, UDP, TCP the relay does not split, small packets with
+their whole overhead. A rate of 100 Mbit/s on the line is therefore about
+98 here for full packets on Ethernet (which adds its header to each), and
+about 90 of TCP data.
+
+**Who waits.** Every packet gets a time at which it leaves, from one clock
+of the tunnel, and fq on the WireGuard devices keeps it until then. What
+takes less than its share goes at once: a ping, a call, the start of a
+connection, acknowledgements. The bulk gives way to it. The relay's
+connections are held back where they begin, in their sockets: TCP sees a
+slower line, not a loss. What the box only passes on (UDP, TCP that is not
+split) waits 15 ms at most, then it is dropped, as at the end of any line;
+the relay's packets wait 100 ms at most (both more below about 9 Mbit/s,
+where a few packets take longer than that).
+
+**How `auto` learns.** While a tunnel is busy, the box asks the peer ten
+times a second what arrived. The question travels with the traffic, so what
+was sent before it and is not there when it arrives was lost. From that:
+
+* Loss means too much was sent, until shown otherwise. The limit becomes
+  1 % less than what arrived while the path dropped.
+* Then it looks whether the loss went. If it did, that is the limit. If as
+  much is lost at a lower rate, the rate was not the reason (a mobile cell
+  loses some packets at any rate): the limit goes back to what it was, and
+  that share counts as the path's own from then on.
+* At the limit and without loss it tries a little more, 2 % first and twice
+  that with each step that arrives whole: 5 s after the last change, up to a
+  minute apart once it keeps finding the same edge. So it follows a line that
+  gets faster. One that gets slower drops, and the limit follows within a
+  few seconds.
+* While it knows nothing there is no limit. What it learned is kept for the
+  next start, for 7 days (`send-limits.json` in the state directory).
+
+It needs the peer's answers: one of an older version gives none, and the
+tunnel then has no limit (the status says so). During a speed test or a
+calibration through the tunnel there is none either.
+
+**Several tunnels on one upload.** Two tunnels, each below its own limit,
+can together be more than the line carries. With `auto` they notice: where
+tunnels lose at the same time, what they got through together is shared
+out, the same to each that wants it, and when one goes quiet the other takes
+over what it had. **Rates of your own do not know of each other**: keep
+their sum below what the upload carries (two tunnels on 100 Mbit/s: 49 each),
+or use `auto`. Other traffic of the box and of the site on the same line is
+in no limit; leave room for it in a rate of your own.
+
+**With the other parts.** `relay_queue` looks at the waiting time and
+shortens a queue on the path, the send limit looks at loss: on a line with a
+deep buffer the first acts, on one that drops the second, and where both
+could, the limit keeps the line from filling, so there is no queue left to
+shorten. The pacer of the tunnel (the loss budget) paces the connections
+the relay does not split, and takes the limit for the line.
+
+**If the daemon ends** or hangs, the limit ends with it, after 3 s at the
+latest.
+
+`wanderlan status` says what holds (`shaper: send limit 98mbit (learned:
+just below what the path carries); 0 packets dropped; the longest wait: the
+relay's connections 15 ms`), the log what `auto` found.
 
 ## Test labs in VMs (Proxmox)
 
