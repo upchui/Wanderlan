@@ -327,6 +327,9 @@ pub const MODULES: &[(&str, &str)] = &[
     ("nft_reject_inet", "NFT_REJECT_INET"),
     ("nft_log", "NFT_LOG"),
     ("nfnetlink_log", "NETFILTER_NETLINK_LOG"),
+    ("nft_queue", "NFT_QUEUE"),
+    ("nfnetlink_queue", "NETFILTER_NETLINK_QUEUE"),
+    ("nft_limit", "NFT_LIMIT"),
     ("nf_conntrack_netlink", "NF_CT_NETLINK"),
     ("inet_diag", "INET_DIAG"),
     ("tcp_diag", "INET_TCP_DIAG"),
@@ -340,6 +343,11 @@ pub const SHAPER: &str = "Shaper of the tunnels";
 /// The function of the breakout check (`check` of a breakout): only of use
 /// where a breakout has it.
 pub const CHECK: &str = "Breakout check";
+
+/// The function of strict mode of the breakout check (`check_mode =
+/// "strict"`): without it a strict breakout stays in the tunnel, which its
+/// status says, so the daemon does not warn of it.
+pub const STRICT_CHECK: &str = "Strict breakout check";
 
 /// The function of the pacing of the tunnels (fq as their root qdisc,
 /// which the pacer of a tunnel asks for while its law acts, in a LAN
@@ -1078,6 +1086,37 @@ fn functions(report: &Report) -> Vec<Function> {
             _ => (
                 verdict,
                 "new connections of a breakout tested against the firewall of the server site"
+                    .into(),
+            ),
+        },
+    ));
+
+    // Its strict mode (`check_mode = "strict"`, see
+    // `crate::fwcheck::strict`): new connections wait in a queue of
+    // netfilter.
+    let (verdict, gone) = all(
+        report,
+        &[
+            "nft_queue",
+            "nfnetlink_queue",
+            "nft_limit",
+            "nft_reject_inet",
+        ],
+    );
+    out.push(function(
+        STRICT_CHECK,
+        false,
+        match verdict {
+            Verdict::Missing => (
+                verdict,
+                format!(
+                    "{}: a breakout with check_mode = \"strict\" stays in the tunnel",
+                    missing(&gone)
+                ),
+            ),
+            _ => (
+                verdict,
+                "new connections of a strict breakout wait for the firewall of the server site"
                     .into(),
             ),
         },
