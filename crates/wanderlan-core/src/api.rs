@@ -7,6 +7,8 @@
 //! `subscribe` request the daemon also sends `{"event":{...}}` lines on that
 //! connection.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Changes, Diagnostic};
@@ -102,6 +104,10 @@ pub enum Request {
     /// Closes ports a device opened at a breakout of this site (UPnP,
     /// NAT-PMP) → [`UpnpClosed`].
     UpnpClose(UpnpCloseParams),
+    /// The breakouts with the breakout check on this box forget their
+    /// verdicts: the next connections are tested again →
+    /// [`BreakoutForgotten`].
+    BreakoutForget(BreakoutForgetParams),
     /// The confirmed revisions of the network this site keeps, the newest
     /// first → [`Vec<ChangeEntry>`].
     Changes,
@@ -243,6 +249,7 @@ impl Request {
             Self::AddNetwork(_) => "add_network",
             Self::RemoveNetwork(_) => "remove_network",
             Self::UpnpClose(_) => "upnp_close",
+            Self::BreakoutForget(_) => "breakout_forget",
             Self::Changes => "changes",
             Self::ChangeDiff(_) => "change_diff",
             Self::RevisionText(_) => "revision_text",
@@ -277,6 +284,28 @@ pub struct UpnpCloseParams {
     /// Every port of this device (its address).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+}
+
+/// Parameters of [`Request::BreakoutForget`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakoutForgetParams {
+    /// The VLANs (in the network) whose breakouts forget their verdicts;
+    /// empty: all.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub vlans: BTreeSet<u16>,
+    /// End their running connections too: what the devices open anew is
+    /// tested.
+    #[serde(default)]
+    pub cut: bool,
+}
+
+/// Answer to [`Request::BreakoutForget`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakoutForgotten {
+    /// The VLANs of the breakouts with the check that forgot.
+    pub vlans: BTreeSet<u16>,
+    /// The connections that were ended.
+    pub cut: u64,
 }
 
 /// Parameters of [`Request::AddNetwork`] and [`Request::RemoveNetwork`].
@@ -3293,10 +3322,19 @@ pub struct BreakoutCheckStatus {
     /// Where the test packet ends: "firewall" (TTL 1), "behind" (TTL 2) or
     /// "destination".
     pub mode: String,
+    /// How it checks: "fast" (a connection runs while it is tested) or
+    /// "strict" (it waits for the verdict); `None` from an older daemon,
+    /// which knows only the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_mode: Option<String>,
     /// What no answer means: "block" or "allow".
     pub silent: String,
     /// How long a verdict holds for new connections (seconds).
     pub remember_secs: u32,
+    /// How long an "allowed" holds from its test on while the server is
+    /// away (seconds; strict only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outage_secs: Option<u32>,
     /// How long a test waits for an answer (milliseconds).
     pub wait_ms: u32,
     /// The gateways of the server site that decide (`check_gateway`), in
@@ -3305,9 +3343,24 @@ pub struct BreakoutCheckStatus {
     pub gateways: Vec<CheckedGateway>,
     /// Why new connections pass without a test right now (the tunnel to
     /// the server is down, the box lacks a kernel module, ...); `None`:
-    /// the check runs.
+    /// the check runs. Never in strict mode, where nothing passes without a
+    /// test ([`Self::closed`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+    /// Why the breakout is closed for new connections right now (strict
+    /// only); `None`: it is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<CheckClosed>,
+    /// The connections that wait for their verdict (strict only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<CheckHeld>,
+    /// New connections refused without a verdict (strict only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_closed: Option<CheckRefused>,
+    /// The firewall drops in silence what it does not let out (strict
+    /// only): each refused connection waits the whole `wait_ms`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent_firewall: bool,
     /// Connections tested.
     pub checked: u64,
     /// Of them let through by the firewall.
@@ -3330,6 +3383,80 @@ pub struct BreakoutCheckStatus {
 impl BreakoutCheckStatus {
     /// The most connections in `recent`.
     pub const RECENT: usize = 8;
+
+    /// Whether new connections wait for their verdict.
+    pub fn strict(&self) -> bool {
+        self.check_mode.as_deref() == Some("strict")
+    }
+}
+
+/// A strict breakout that is closed for new connections
+/// ([`BreakoutCheckStatus::closed`]). Running ones go on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckClosed {
+    /// "server_away" (the server does not answer, no tunnel leads to it),
+    /// "no_gateway" (none of `check_gateway` answers) or "not_ready" (the
+    /// check does not run on this box).
+    pub reason: String,
+    /// The reason in words.
+    pub text: String,
+    /// Since when (seconds since the epoch).
+    pub since: u64,
+    /// So many targets still work: they were let through within
+    /// `outage_secs`.
+    pub remembered: u64,
+    /// The last of them does for that many seconds.
+    pub remembered_secs: u32,
+}
+
+/// The new connections of a strict breakout that wait
+/// ([`BreakoutCheckStatus::held`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckHeld {
+    /// Waiting now.
+    pub now: u64,
+    /// That waited, since the check began.
+    pub total: u64,
+    /// How long they waited in the last ten minutes, on average and at most
+    /// (milliseconds); `None`: none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_mean_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_max_ms: Option<u32>,
+}
+
+/// New connections a strict breakout refused without a verdict, by their
+/// reason ([`BreakoutCheckStatus::refused_closed`]). What a device sends
+/// again counts again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRefused {
+    /// The server was away, or the check did not run.
+    pub server_away: u64,
+    /// No gateway answered.
+    pub no_gateway: u64,
+    /// Too many at once.
+    pub too_many: u64,
+    /// Neither TCP, UDP nor a ping.
+    pub protocol: u64,
+    /// TCP that does not begin a connection (one from before a restart of
+    /// the box).
+    pub not_syn: u64,
+}
+
+impl CheckRefused {
+    /// Each reason in words with its count, those that occurred.
+    pub fn reasons(&self) -> Vec<(&'static str, u64)> {
+        [
+            ("server away", self.server_away),
+            ("no gateway", self.no_gateway),
+            ("too many", self.too_many),
+            ("protocol", self.protocol),
+            ("not a new connection", self.not_syn),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .collect()
+    }
 }
 
 /// A gateway the breakout check asks.

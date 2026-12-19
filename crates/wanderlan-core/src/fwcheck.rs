@@ -788,6 +788,43 @@ pub fn verdict(mode: crate::config::CheckMode, key: &ProbeKey, answer: &ProbeAns
     }
 }
 
+/// [`verdict`] for strict mode: only an answer that says clearly that the
+/// firewall lets the connection out passes it; `None`: one that says
+/// nothing, the test waits on.
+///
+/// * at the gateway or behind it (`firewall`, `behind`) that is "time
+///   exceeded" alone. An answer of the destination cannot come from there:
+///   the firewall answered in its place (a redirect to itself, a proxy), so
+///   it does not let the connection out;
+/// * at the destination its own answers; every reset counts as refused (the
+///   TTL tells only mostly who sent it), and so does what another than the
+///   destination reports as unreachable.
+pub fn strict_verdict(
+    mode: crate::config::CheckMode,
+    key: &ProbeKey,
+    answer: &ProbeAnswer,
+) -> Option<Verdict> {
+    let near = !matches!(mode, crate::config::CheckMode::Destination);
+    Some(match answer.kind {
+        AnswerKind::TimeExceeded => Verdict::Passed,
+        AnswerKind::TcpReset => Verdict::Refused("tcp reset".into()),
+        AnswerKind::Unreachable => match verdict(mode, key, answer) {
+            Verdict::Passed if answer.from != key.remote => Verdict::Refused(format!(
+                "{} unreachable {}/{}",
+                if key.family == FAMILY_V4 { "icmp" } else { "icmpv6" },
+                answer.icmp_type,
+                answer.icmp_code
+            )),
+            verdict => verdict,
+        },
+        AnswerKind::SynAck | AnswerKind::EchoReply | AnswerKind::Udp if near => {
+            Verdict::Refused("answered by the firewall itself".into())
+        }
+        AnswerKind::SynAck | AnswerKind::EchoReply | AnswerKind::Udp => Verdict::Passed,
+        AnswerKind::Other => return None,
+    })
+}
+
 /// The table of the check for the routers of the breakouts with it
 /// (`checked`: the router, how long a verdict holds in seconds): the sets
 /// of the verdicts, a block in them refuses (and renews itself; one of its
@@ -1090,6 +1127,60 @@ mod tests {
         pseudo.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 17]);
         assert_eq!(checksum(&[&pseudo, udp]), 0);
         assert_eq!(parse_flow(&f[18..]), Ok(flow));
+    }
+
+    /// Strict mode lets pass only what says so clearly.
+    #[test]
+    fn a_strict_verdict_needs_a_clear_answer() {
+        use crate::config::CheckMode::{Behind, Destination, Firewall};
+        let key = flow4(PROTO_TCP).key;
+        let answer = |kind, icmp_code, ttl, from: &str| ProbeAnswer {
+            at: 1,
+            kind,
+            icmp_type: 3,
+            icmp_code,
+            ttl,
+            from: from.parse().unwrap(),
+            tunnel: 12,
+            mac: [2, 0, 0, 0, 0, 1],
+            number: 0,
+        };
+        let (fw, dst) = ("10.44.0.1", "203.0.113.1");
+        let refused = |v: Option<Verdict>| matches!(v, Some(Verdict::Refused(_)));
+        for mode in [Firewall, Behind] {
+            let of = |kind| strict_verdict(mode, &key, &answer(kind, 0, 64, fw));
+            assert_eq!(of(AnswerKind::TimeExceeded), Some(Verdict::Passed));
+            // Nothing of the destination comes from there.
+            for kind in [
+                AnswerKind::TcpReset,
+                AnswerKind::Unreachable,
+                AnswerKind::SynAck,
+                AnswerKind::EchoReply,
+                AnswerKind::Udp,
+            ] {
+                assert!(refused(of(kind)), "{mode:?} {kind:?}");
+            }
+            assert_eq!(of(AnswerKind::Other), None, "it waits on");
+        }
+        let of = |kind, code, ttl, from| {
+            strict_verdict(Destination, &key, &answer(kind, code, ttl, from))
+        };
+        for kind in [AnswerKind::SynAck, AnswerKind::EchoReply, AnswerKind::Udp] {
+            assert_eq!(of(kind, 0, 51, dst), Some(Verdict::Passed));
+        }
+        // A reset with any TTL: who sent it is not known for sure.
+        for ttl in [51, 64] {
+            assert!(refused(of(AnswerKind::TcpReset, 0, ttl, dst)));
+        }
+        // The port of the destination is closed: it got there.
+        assert_eq!(
+            of(AnswerKind::Unreachable, 3, 52, dst),
+            Some(Verdict::Passed)
+        );
+        assert_eq!(
+            of(AnswerKind::Unreachable, 1, 52, "198.51.100.1"),
+            Some(Verdict::Refused("icmp unreachable 3/1".into()))
+        );
     }
 
     #[test]

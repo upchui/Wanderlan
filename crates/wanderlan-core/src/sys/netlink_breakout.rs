@@ -984,6 +984,12 @@ pub(super) fn delete_check_conns(
     ct::delete_conns(conns)
 }
 
+/// Deletes the connections with the mark `mark` (see
+/// [`super::fwcheck::cut_marked`]).
+pub(super) fn delete_marked(mark: u32) -> std::io::Result<(usize, Option<std::io::Error>)> {
+    ct::delete_marked(mark)
+}
+
 /// Connection tracking over netlink (ctnetlink, `NETLINK_NETFILTER`): the
 /// connections of the port forwards and mappings, read by their marks, and
 /// deleted one by one.
@@ -1044,23 +1050,56 @@ mod ct {
     /// The connections with the marks of the port forwards and mappings
     /// ([`OPENED_MARKS`]), of both families.
     pub(super) fn opened() -> io::Result<Vec<Found>> {
-        let fd = socket()?;
         let (value, mask) = OPENED_MARKS;
+        let mut out = Vec::new();
+        dump(value, mask, |body| out.extend(parse(body)))?;
+        // (A kernel that does not filter by them sends all.)
+        out.retain(|f| f.conn.mark & mask == value);
+        Ok(out)
+    }
+
+    /// Reads the connections whose mark is `value` under `mask`, of both
+    /// families: each message (after the netlink header) goes to `take`.
+    fn dump(value: u32, mask: u32, mut take: impl FnMut(&[u8])) -> io::Result<()> {
+        let fd = socket()?;
         let attrs = [
             attr(CTA_MARK, &value.to_be_bytes()),
             attr(CTA_MARK_MASK, &mask.to_be_bytes()),
         ]
         .concat();
         send(&fd, &message(CT_GET, NLM_F_REQUEST | NLM_F_DUMP, 0, &attrs))?;
-        let mut out = Vec::new();
         receive(&fd, |kind, body| {
             if kind == CT_NEW {
-                out.extend(parse(body));
+                take(body);
             }
-        })?;
-        // (A kernel that does not filter by them sends all.)
-        out.retain(|f| f.conn.mark & mask == value);
-        Ok(out)
+        })
+    }
+
+    /// Deletes every connection with the mark `mark`, of whatever protocol:
+    /// how many went, and the first error of the others.
+    pub(super) fn delete_marked(mark: u32) -> io::Result<(usize, Option<io::Error>)> {
+        let mut found: Vec<(u8, Vec<u8>)> = Vec::new();
+        dump(mark, u32::MAX, |body| found.extend(original(body, mark)))?;
+        if found.is_empty() {
+            return Ok((0, None));
+        }
+        let fd = socket()?;
+        Ok(each(&found, |(family, orig)| {
+            let attrs = attr(CTA_TUPLE_ORIG | NLA_F_NESTED, orig);
+            send(
+                &fd,
+                &message(CT_DELETE, NLM_F_REQUEST | NLM_F_ACK, *family, &attrs),
+            )?;
+            receive(&fd, |_, _| {})
+        }))
+    }
+
+    /// The family and the original tuple of the connection in a message,
+    /// where it has the mark `mark`.
+    fn original(body: &[u8], mark: u32) -> Option<(u8, Vec<u8>)> {
+        let a = attrs(body.get(4..)?);
+        let its = u32::from_be_bytes(find(&a, CTA_MARK)?.try_into().ok()?);
+        (its == mark).then_some((*body.first()?, find(&a, CTA_TUPLE_ORIG)?.to_vec()))
     }
 
     /// Deletes the connections `found`, one after the other over one socket

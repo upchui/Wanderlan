@@ -48,7 +48,9 @@ use crate::probe::{Asker, ProbeTable};
 use crate::rawframe;
 
 mod gateway;
+mod hold;
 mod share;
+mod strict;
 
 /// How often the answers of waiting tests are read.
 const POLL: Duration = Duration::from_millis(5);
@@ -74,6 +76,9 @@ const LAST: Duration = Duration::from_millis(100);
 const LOOK: Duration = Duration::from_secs(30);
 /// How soon the NFLOG group is bound again where another has it.
 const REBIND: Duration = Duration::from_secs(1);
+
+/// How long [`forget`] waits for the tables.
+const FORGET_WAIT: Duration = Duration::from_secs(10);
 
 /// Why connections pass untested while the server is silent.
 const SERVER_SILENT: &str = "the server does not answer";
@@ -126,6 +131,7 @@ fn statuses() -> &'static Mutex<BTreeMap<String, (u64, BreakoutCheckStatus)>> {
 /// The status of the check of the breakout with router `router`, where it
 /// has the check.
 pub fn status(router: &str) -> Option<BreakoutCheckStatus> {
+    strict::asked();
     statuses()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -143,8 +149,10 @@ fn with_status(router: &str, f: impl FnOnce(&mut BreakoutCheckStatus)) {
     }
 }
 
-/// Starts the service. `taken`: the breakouts it has taken up (their table
-/// is written, or cannot be); `probes` and `asker`: whether the server
+/// Starts the service: one task for the breakouts in fast mode ([`Check`]),
+/// one for those in strict mode ([`strict::Strict`]), each with its own
+/// table. `taken`: the breakouts both have taken up (their table is
+/// written, or cannot be); `probes` and `asker`: whether the server
 /// answers.
 pub fn spawn(
     targets: watch::Receiver<Targets>,
@@ -155,10 +163,122 @@ pub fn spawn(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let (heard_tx, heard) = mpsc::unbounded_channel();
-        let mut check = Check::new(sys, probes, asker, heard_tx, targets.clone());
-        check.run(targets, &taken, heard).await;
-        check.stop().await;
+        let (fast_taken, fast) = watch::channel(Targets::default());
+        let (strict_taken, held) = watch::channel(Targets::default());
+        let mut check = Check::new(
+            sys.clone(),
+            probes.clone(),
+            asker.clone(),
+            heard_tx,
+            targets.clone(),
+        );
+        let mut strict = strict::Strict::new(sys, probes, asker, targets.clone());
+        let (_forget, forgets) = ForgetEntry::new(check.table.id);
+        let (_strict_forget, strict_forgets) = ForgetEntry::new(strict.id());
+        // (In this task, not in tasks of their own: where it is aborted,
+        // both go.)
+        let checks = async {
+            tokio::join!(
+                check.run(targets.clone(), fast_taken, heard, forgets),
+                strict.run(targets.clone(), strict_taken, strict_forgets),
+            )
+        };
+        tokio::select! {
+            _ = checks => {}
+            // (It never ends before them.)
+            () = both_took(fast, held, &taken) => {}
+        }
+        tokio::join!(check.stop(), strict.stop());
     })
+}
+
+/// Says in `taken` what both tasks have taken up.
+async fn both_took(
+    mut fast: watch::Receiver<Targets>,
+    mut strict: watch::Receiver<Targets>,
+    taken: &watch::Sender<Targets>,
+) {
+    loop {
+        let list = fast.borrow_and_update().clone();
+        if *strict.borrow_and_update() == list {
+            taken.send_if_modified(|t| {
+                let changed = *t != list;
+                if changed {
+                    *t = list;
+                }
+                changed
+            });
+        }
+        let changed = tokio::select! {
+            changed = fast.changed() => changed,
+            changed = strict.changed() => changed,
+        };
+        if changed.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// `wanderlan breakout --forget`: the verdicts of these breakouts (their
+/// numbers; `None`: of all) are forgotten.
+#[derive(Debug)]
+pub struct Forget {
+    ids: Option<BTreeSet<u16>>,
+    /// Told when it is done.
+    _done: mpsc::Sender<()>,
+}
+
+impl Forget {
+    /// Whether the breakout `id` is meant.
+    fn has(&self, id: u16) -> bool {
+        self.ids.as_ref().is_none_or(|ids| ids.contains(&id))
+    }
+}
+
+/// Where the checks of the box take a [`Forget`], by check
+/// ([`Leftover::id`]).
+static FORGETS: Mutex<BTreeMap<u64, mpsc::UnboundedSender<Forget>>> = Mutex::new(BTreeMap::new());
+
+/// The place of one check in [`FORGETS`].
+struct ForgetEntry(u64);
+
+impl ForgetEntry {
+    fn new(id: u64) -> (Self, mpsc::UnboundedReceiver<Forget>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        FORGETS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, tx);
+        (Self(id), rx)
+    }
+}
+
+impl Drop for ForgetEntry {
+    fn drop(&mut self) {
+        FORGETS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// The checks forget their verdicts about the breakouts `ids` (`None`: of
+/// all), so that the next connections are tested again. Returns once the
+/// tables are without them (false: that took too long).
+pub async fn forget(ids: Option<BTreeSet<u16>>) -> bool {
+    let (done, mut all) = mpsc::channel(1);
+    {
+        let checks = FORGETS.lock().unwrap_or_else(PoisonError::into_inner);
+        for tx in checks.values() {
+            let _ = tx.send(Forget {
+                ids: ids.clone(),
+                _done: done.clone(),
+            });
+        }
+    }
+    drop(done);
+    // (Nobody sends anything: it ends with the last [`Forget`].)
+    tokio::time::timeout(FORGET_WAIT, all.recv()).await.is_ok()
 }
 
 /// A test waiting for its answer.
@@ -322,8 +442,52 @@ impl Drop for Reader {
 /// the table anew. Writes and deletes take their turns: a late delete of the
 /// check of the network that went leaves the new table alone.
 static OWNER: tokio::sync::Mutex<u64> = tokio::sync::Mutex::const_new(0);
+/// The same for the table of strict mode
+/// ([`wanderlan_core::fwcheck::strict::TABLE`]).
+static STRICT_OWNER: tokio::sync::Mutex<u64> = tokio::sync::Mutex::const_new(0);
 /// The number of the next check ([`OWNER`]).
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(1);
+
+/// The tables of the check: that of fast mode, that of strict mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Table {
+    Fast,
+    Strict,
+}
+
+impl Table {
+    /// Whether the breakout `t` is in it.
+    fn has(self, t: &Target) -> bool {
+        t.check.on() && t.check.strict() == (self == Self::Strict)
+    }
+
+    /// Writes it anew (`script`): it is that of check `id` then.
+    async fn write(self, id: u64, script: &str) -> SysResult<()> {
+        let mut owner = match self {
+            Self::Fast => OWNER.lock().await,
+            Self::Strict => STRICT_OWNER.lock().await,
+        };
+        *owner = id;
+        wanderlan_core::sys::fwcheck::apply_table(script).await
+    }
+
+    /// Deletes it where check `id` wrote it last ([`delete_own`]).
+    async fn delete(self, id: u64) -> SysResult<bool> {
+        use wanderlan_core::sys::fwcheck::{delete_strict_table, delete_table};
+        match self {
+            Self::Fast => delete_own(&OWNER, id, delete_table).await,
+            Self::Strict => delete_own(&STRICT_OWNER, id, delete_strict_table).await,
+        }
+    }
+
+    /// What the log says once it is gone.
+    fn off(self) -> &'static str {
+        match self {
+            Self::Fast => "Breakout check off",
+            Self::Strict => "Strict breakout check off",
+        }
+    }
+}
 
 /// The table of the check where its service does not get to delete it. The
 /// service of a network that goes deletes it (the reset does too where no
@@ -336,6 +500,7 @@ static NEXT_CHECK: AtomicU64 = AtomicU64::new(1);
 struct Leftover {
     /// This check, as [`OWNER`] names it.
     id: u64,
+    table: Table,
     /// The breakouts as the controller gave them last.
     wanted: watch::Receiver<Targets>,
     /// The table may be there: a write of it began, and it was not deleted
@@ -344,9 +509,10 @@ struct Leftover {
 }
 
 impl Leftover {
-    fn new(wanted: watch::Receiver<Targets>) -> Self {
+    fn new(table: Table, wanted: watch::Receiver<Targets>) -> Self {
         Self {
             id: NEXT_CHECK.fetch_add(1, Ordering::Relaxed),
+            table,
             wanted,
             there: false,
         }
@@ -355,14 +521,12 @@ impl Leftover {
     /// Writes the table anew (`script`): it is this check's then.
     async fn write(&mut self, script: &str) -> SysResult<()> {
         self.there = true;
-        let mut owner = OWNER.lock().await;
-        *owner = self.id;
-        wanderlan_core::sys::fwcheck::apply_table(script).await
+        self.table.write(self.id, script).await
     }
 
     /// Deletes the table, where this check wrote it last.
     async fn delete(&mut self) -> SysResult<()> {
-        delete_own(&OWNER, self.id, wanderlan_core::sys::fwcheck::delete_table).await?;
+        self.table.delete(self.id).await?;
         self.there = false;
         Ok(())
     }
@@ -370,15 +534,15 @@ impl Leftover {
 
 impl Drop for Leftover {
     fn drop(&mut self) {
-        let off = !self.wanted.borrow().list.iter().any(|t| t.check.on());
-        let id = self.id;
+        let (id, table) = (self.id, self.table);
+        let off = !self.wanted.borrow().list.iter().any(|t| table.has(t));
         if self.there
             && off
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(async move {
-                match delete_own(&OWNER, id, wanderlan_core::sys::fwcheck::delete_table).await {
-                    Ok(true) => log_change!("Breakout check off"),
+                match table.delete(id).await {
+                    Ok(true) => log_change!("{}", table.off()),
                     Ok(false) => {}
                     Err(e) => warn!("breakout check: {e}"),
                 }
@@ -458,7 +622,7 @@ impl Check {
             asking: HashMap::new(),
             targets: Vec::new(),
             written: None,
-            table: Leftover::new(wanted),
+            table: Leftover::new(Table::Fast, wanted),
             broken: None,
             rebind: None,
             reader: None,
@@ -473,8 +637,9 @@ impl Check {
     async fn run(
         &mut self,
         mut targets: watch::Receiver<Targets>,
-        taken: &watch::Sender<Targets>,
+        taken: watch::Sender<Targets>,
         mut heard: mpsc::UnboundedReceiver<Heard>,
+        mut forgets: mpsc::UnboundedReceiver<Forget>,
     ) {
         let first = targets.borrow_and_update().clone();
         self.update(first.clone()).await;
@@ -514,6 +679,14 @@ impl Check {
                 }
                 Some((server, rtt)) = heard.recv() => self.heard(server, rtt).await,
                 Some(found) = recv_found(&mut founds) => self.gateways_heard(found),
+                Some(what) = forgets.recv() => {
+                    // (Its sets know no breakout: all of them.)
+                    if self.targets.iter().any(|t| what.has(t.id)) {
+                        self.written = None;
+                        let list = self.targets.clone();
+                        self.update(Targets { list }).await;
+                    }
+                }
                 () = sleep_until(ask) => self.ask_gateways(),
                 () = sleep_until(next) => {
                     next = None;
@@ -570,13 +743,13 @@ impl Check {
             .unwrap_or(false)
     }
 
-    /// Takes the breakouts of the controller: the table and the NFLOG
-    /// group follow them.
+    /// Takes the breakouts of the controller that are in fast mode: the
+    /// table and the NFLOG group follow them.
     async fn update(&mut self, targets: Targets) {
-        let list = targets.list;
+        let mut list = targets.list;
+        list.retain(|t| Table::Fast.has(t));
         let checked: Vec<(String, u32)> = list
             .iter()
-            .filter(|t| t.check.on())
             .map(|t| (t.router.clone(), t.check.remember_secs))
             .collect();
         // The status of each router with the check, the counters kept; that
@@ -585,7 +758,7 @@ impl Check {
             let me = self.table.id;
             let mut all = statuses().lock().unwrap_or_else(PoisonError::into_inner);
             all.retain(|r, (owner, _)| *owner != me || checked.iter().any(|(c, _)| c == r));
-            for t in list.iter().filter(|t| t.check.on()) {
+            for t in &list {
                 let fresh = (me, BreakoutCheckStatus::default());
                 let (owner, s) = all.entry(t.router.clone()).or_insert(fresh);
                 if *owner != me {
@@ -593,12 +766,13 @@ impl Check {
                     *s = BreakoutCheckStatus::default();
                 }
                 s.mode = t.check.mode.as_str().to_string();
+                s.check_mode = Some(t.check.pace.as_str().to_string());
                 s.silent = t.check.silent.as_str().to_string();
                 s.remember_secs = t.check.remember_secs;
                 s.wait_ms = t.check.wait_ms;
             }
         }
-        self.targets = list.into_iter().filter(|t| t.check.on()).collect();
+        self.targets = list;
         self.follow_gateways();
         self.routers.clear();
         for t in &self.targets {
@@ -1160,13 +1334,7 @@ impl Check {
     /// Tells the BPF programs how many tests wait, with those of the checks
     /// of the other networks of the box ([`PENDING`]).
     async fn set_pending(&self) {
-        let count = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
-        // Under the lock: the last count written has the last share.
-        let mut shares = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-        let all = share(&mut shares, self.table.id, count);
-        if let Err(e) = self.sys.check_pending(all) {
-            debug!("breakout check: {e}");
-        }
+        set_share(&self.sys, self.table.id, self.pending.len());
     }
 
     /// Ends: the tests go, the NFLOG group is freed. The table stays (with
@@ -1205,6 +1373,18 @@ impl Drop for Check {
 /// tests (of a network added, of one that lost its breakouts or goes)
 /// leaves to the others.
 static PENDING: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+
+/// Tells the BPF programs that `count` tests of check `id` wait, with those
+/// of the others.
+fn set_share(sys: &LinuxSystem, id: u64, count: usize) {
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    // Under the lock: the last count written has the last share.
+    let mut shares = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let all = share(&mut shares, id, count);
+    if let Err(e) = sys.check_pending(all) {
+        debug!("breakout check: {e}");
+    }
+}
 
 /// Notes `count` tests of check `id` in `shares`: how many wait on the box.
 fn share(shares: &mut BTreeMap<u64, u32>, id: u64, count: u32) -> u32 {

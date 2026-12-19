@@ -314,6 +314,14 @@ pub fn cut(conns: &[Conn]) -> (usize, Option<io::Error>) {
     super::netlink_breakout::delete_check_conns(conns)
 }
 
+/// Ends the running connections of the breakout whose mark is `mark`
+/// ([`crate::breakout::MARK_BASE`] with its number): what they send next is
+/// new. Blocking, like [`cut`], and so is what it returns; `Err`: they
+/// could not be read.
+pub fn cut_marked(mark: u32) -> io::Result<(usize, Option<io::Error>)> {
+    super::netlink_breakout::delete_marked(mark)
+}
+
 /// Writes the table of the check anew (see [`crate::fwcheck::nft_script`]).
 pub async fn apply_table(script: &str) -> SysResult<()> {
     super::nft_ip::apply_script("apply the nftables table of the breakout check", script).await

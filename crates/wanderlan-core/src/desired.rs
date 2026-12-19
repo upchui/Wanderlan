@@ -576,6 +576,10 @@ pub struct Runtime {
     /// Why this kernel runs no BPF programs of wanderlan, once that turned
     /// out: nothing breaks out (which frames go to a router is up to them).
     pub bpf_unavailable: Option<String>,
+    /// Why this box cannot hold new connections
+    /// ([`crate::fwcheck::strict`]), once that turned out: a strict
+    /// breakout stays in the tunnel.
+    pub strict_unavailable: Option<String>,
     /// The ports (control, tunnel) the direct peers say they use now, in
     /// their probes: they win over their entries in the network, which
     /// learn a change only with the sync.
@@ -1657,10 +1661,12 @@ fn breakouts(
                 if let Some((_, why)) = conflict {
                     return Err(format!("{why}: the VLAN stays in the tunnel"));
                 }
-                if checked.strict() {
-                    return Err(
-                        "this version does not hold new connections for check_mode \"strict\" yet: the VLAN stays in the tunnel".into(),
-                    );
+                if checked.strict()
+                    && let Some(why) = &runtime.strict_unavailable
+                {
+                    return Err(format!(
+                        "check_mode \"strict\" needs the kernel modules nft_queue and nfnetlink_queue, which this box does not run ({why}): the VLAN stays in the tunnel"
+                    ));
                 }
                 if let Some(why) = &runtime.bpf_unavailable {
                     return Err(format!(

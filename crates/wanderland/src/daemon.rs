@@ -4433,6 +4433,7 @@ impl Controller {
             | Request::Tune(_)
             | Request::Apply(_) => Err(ApiError::new("handled separately")),
             Request::UpnpClose(params) => to_value(&self.upnp_close(params).await?),
+            Request::BreakoutForget(params) => to_value(&self.breakout_forget(params).await?),
             Request::Reset => to_value(&self.reset().await?),
             Request::Backup => to_value(&self.backup()?),
             Request::Restore(params) => to_value(&self.restore(params).await?),
@@ -5085,25 +5086,41 @@ impl Controller {
         self.pacer.feed(&self.network, tunnels);
     }
 
-    /// Breakouts with the breakout check that are new in `desired`: its
-    /// service has them before they run, so that it hears of their first
-    /// connections. Waits until it took them up, a moment at most. (Where
-    /// another network of the box breaks out too, only the reconcile says
-    /// whose run: they follow then, [`Self::update_fwcheck`].)
+    /// Breakouts with the breakout check that are new in `desired`, or no
+    /// longer strict: its service has them before the reconcile makes them
+    /// so, so that it hears of their first connections (the gate of a
+    /// strict one stays until then). One that becomes strict stays as it is
+    /// here: its gate comes first, then the service takes it up
+    /// ([`Self::update_fwcheck`]). Waits until the service did, a moment at
+    /// most. (Where another network of the box breaks out too, only the
+    /// reconcile says whose run: they follow then.)
     async fn ready_fwcheck(&mut self, desired: &desired::Desired) {
-        let mut ids: BTreeSet<u16> = self.fwcheck.borrow().list.iter().map(|t| t.id).collect();
-        let before = ids.len();
-        ids.extend(
-            desired
-                .breakout
-                .iter()
-                .filter(|b| b.public && b.check.on())
-                .map(|b| b.id),
-        );
-        if ids.len() == before || !self.host.no_other_breaks_out(&self.network) {
+        let before = self.fwcheck.borrow().list.clone();
+        let ids: BTreeSet<u16> = before
+            .iter()
+            .map(|t| t.id)
+            .chain(
+                desired
+                    .breakout
+                    .iter()
+                    .filter(|b| b.public && b.check.on())
+                    .map(|b| b.id),
+            )
+            .collect();
+        let mut list = self.fwcheck_targets(desired, &ids);
+        let mut first = false;
+        for t in &mut list {
+            match before.iter().find(|o| o.id == t.id) {
+                None => first = true,
+                Some(old) if old.check.strict() && !t.check.strict() => first = true,
+                Some(old) if t.check.strict() && !old.check.strict() => *t = old.clone(),
+                Some(_) => {}
+            }
+        }
+        if !first || !self.host.no_other_breaks_out(&self.network) {
             return;
         }
-        self.update_fwcheck(desired, &ids);
+        self.set_fwcheck(list);
         let wanted = self.fwcheck.borrow().clone();
         let taken = self.fwcheck_taken.wait_for(|t| *t == wanted);
         if tokio::time::timeout(FWCHECK_READY, taken).await.is_err() {
@@ -5112,15 +5129,35 @@ impl Controller {
     }
 
     /// The breakouts with the breakout check whose router end is in place,
-    /// for its service ([`crate::fwcheck`]), each with the tunnel its tests
-    /// go into. `running`: the ids of the breakouts of this network that
-    /// run on the box (the table of the check is that of the network whose
-    /// do).
+    /// for its service ([`crate::fwcheck`]).
     fn update_fwcheck(&mut self, desired: &desired::Desired, running: &BTreeSet<u16>) {
+        let list = self.fwcheck_targets(desired, running);
+        self.set_fwcheck(list);
+    }
+
+    fn set_fwcheck(&self, list: Vec<crate::fwcheck::Target>) {
+        self.fwcheck.send_if_modified(|t| {
+            let changed = t.list != list;
+            if changed {
+                t.list = list;
+            }
+            changed
+        });
+    }
+
+    /// The breakouts with the breakout check, each with the tunnel its
+    /// tests go into. `running`: the ids of the breakouts of this network
+    /// that run on the box (the table of the check is that of the network
+    /// whose do).
+    fn fwcheck_targets(
+        &self,
+        desired: &desired::Desired,
+        running: &BTreeSet<u16>,
+    ) -> Vec<crate::fwcheck::Target> {
         // (An address of its own, not that of the switch check.)
         let site = self.own_id().map(|id| id.to_string()).unwrap_or_default();
         let source = crate::shared_switch::marker_source(&format!("{site} breakout check"));
-        let list: Vec<crate::fwcheck::Target> = desired
+        desired
             .breakout
             .iter()
             .filter(|b| b.public && b.check.on() && running.contains(&b.id))
@@ -5141,14 +5178,7 @@ impl Controller {
                 source,
                 check: b.check,
             })
-            .collect();
-        self.fwcheck.send_if_modified(|t| {
-            let changed = t.list != list;
-            if changed {
-                t.list = list;
-            }
-            changed
-        });
+            .collect()
     }
 
     /// The breakouts with UPnP whose router end is in place (`running`:
@@ -5290,6 +5320,72 @@ impl Controller {
             ));
         }
         Ok(api::UpnpClosed { closed })
+    }
+
+    /// The breakouts with the check forget their verdicts, and with `cut`
+    /// their running connections end too.
+    async fn breakout_forget(
+        &mut self,
+        params: api::BreakoutForgetParams,
+    ) -> Result<api::BreakoutForgotten, ApiError> {
+        let checked: BTreeMap<u16, u16> = self
+            .fwcheck
+            .borrow()
+            .list
+            .iter()
+            .filter(|t| params.vlans.is_empty() || params.vlans.contains(&t.vid))
+            .map(|t| (t.id, t.vid))
+            .collect();
+        let vlans: BTreeSet<u16> = checked.values().copied().collect();
+        let others: Vec<String> = params
+            .vlans
+            .difference(&vlans)
+            .map(ToString::to_string)
+            .collect();
+        if !others.is_empty() {
+            return Err(ApiError::new(format!(
+                "no breakout with the breakout check runs on this box for VLAN {}",
+                others.join(", ")
+            )));
+        }
+        let ids: BTreeSet<u16> = checked.keys().copied().collect();
+        if ids.is_empty() {
+            return Ok(api::BreakoutForgotten::default());
+        }
+        if !crate::fwcheck::forget(Some(ids.clone())).await {
+            return Err(ApiError::new(
+                "the breakout check did not answer in time: try it again",
+            ));
+        }
+        let mut cut = 0;
+        if params.cut {
+            for id in ids {
+                let mark = wanderlan_core::breakout::MARK_BASE | u32::from(id);
+                let result = tokio::task::spawn_blocking(move || {
+                    wanderlan_core::sys::fwcheck::cut_marked(mark)
+                })
+                .await
+                .map_err(api_err)?;
+                let (went, error) = result.map_err(api_err)?;
+                cut += went as u64;
+                if let Some(e) = error {
+                    return Err(ApiError::new(format!(
+                        "{went} connections ended, others could not be: {e}"
+                    )));
+                }
+            }
+        }
+        let list: Vec<String> = vlans.iter().map(ToString::to_string).collect();
+        self.events.info(format!(
+            "Breakout check of VLAN {}: the verdicts are forgotten{}",
+            list.join(", "),
+            if params.cut {
+                format!(", {cut} running connections ended")
+            } else {
+                String::new()
+            }
+        ));
+        Ok(api::BreakoutForgotten { vlans, cut })
     }
 
     /// No gateway any more (a reset, no configuration): their ports go,
@@ -5697,6 +5793,20 @@ impl Controller {
         // The fast path where the setting allows it and the kernel has it.
         self.runtime.breakout_fastpath =
             cfg.local.breakout_fastpath == config::Fastpath::On && fastpath_probe().await.is_ok();
+        // Whether it can hold new connections, where a breakout wants that.
+        let own = cfg.local.self_id.and_then(|id| cfg.network.site(id));
+        let strict = own.is_some_and(|site| {
+            site.breakout.values().any(|b| {
+                b.check
+                    .on_box(cfg.local.breakout_check_mode, cfg.local.breakout_check_outage)
+                    .strict()
+            })
+        });
+        self.runtime.strict_unavailable = if strict {
+            strict_probe().await.as_ref().err().cloned()
+        } else {
+            None
+        };
     }
 
     /// The bridge on the box of the segment in `bridge` of this network's
@@ -6368,6 +6478,26 @@ async fn fastpath_probe() -> &'static Result<(), String> {
         .await
 }
 
+/// Whether this box can hold the new connections of a strict breakout, or
+/// why not ([`wanderlan_core::sys::fwcheck::probe_strict`]): probed once per
+/// run of the daemon, when a breakout first wants it.
+static STRICT_PROBE: tokio::sync::OnceCell<Result<(), String>> = tokio::sync::OnceCell::const_new();
+
+/// [`STRICT_PROBE`], probed now if it was not yet.
+async fn strict_probe() -> &'static Result<(), String> {
+    STRICT_PROBE
+        .get_or_init(|| async {
+            let probe = wanderlan_core::sys::fwcheck::probe_strict().await;
+            if let Err(why) = &probe {
+                warn!(
+                    "This box cannot hold new connections for check_mode \"strict\": such a breakout stays in the tunnel ({why})"
+                );
+            }
+            probe
+        })
+        .await
+}
+
 /// The fast path of a breakout (`on`: it has it) as its status says it:
 /// "on", or "off: " and why (the setting, the kernel, or not yet).
 fn fastpath_status(on: bool, setting: config::Fastpath) -> String {
@@ -6411,7 +6541,8 @@ fn check_kernel(encrypted: bool) -> Vec<String> {
             // then. Without flowtables the breakout works, its status says so;
             // without BBR the box keeps its TCP, which the status says too;
             // no fq: nothing paces the tunnels yet; the lane relay says why
-            // it does not run itself, once, and at every encrypted tunnel.)
+            // it does not run itself, once, and at every encrypted tunnel;
+            // a strict breakout says itself that it cannot hold anything.)
             .filter(|f| {
                 f.verdict == wanderlan_core::kernel::Verdict::Missing
                     && f.name != wanderlan_core::kernel::SHAPER
@@ -6419,6 +6550,7 @@ fn check_kernel(encrypted: bool) -> Vec<String> {
                     && f.name != wanderlan_core::kernel::BBR
                     && f.name != wanderlan_core::kernel::PACER
                     && f.name != wanderlan_core::kernel::LANE_RELAY
+                    && f.name != wanderlan_core::kernel::STRICT_CHECK
             })
             .map(|f| format!("{}: {}", f.name, f.text))
             .collect();
@@ -7206,6 +7338,36 @@ mod tests {
         ctl.ready_fwcheck(&home).await;
         assert_eq!(ids(&ctl.fwcheck.borrow()), [20]);
         assert_eq!(ids(&ctl.fwcheck_taken.borrow()), [20], "taken up");
+    }
+
+    /// Strict → fast: the service has it as fast before the gate goes. Fast
+    /// → strict: the gate is there before the service lets go of it.
+    #[tokio::test]
+    async fn the_gate_of_a_strict_breakout_stands_while_the_check_changes() {
+        let mut home = derived_on_trunk0(api::DEFAULT_NETWORK, topology::DEFAULT_TAG, "20", 51820);
+        home.breakout = vec![breakout_spec(&home.trunks[0].bridge, 20)];
+        let dir = std::env::temp_dir().join(format!("wl-check-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.join("etc"), dir.join("state"));
+        let shared = Shared::for_tests();
+        let (mut ctl, ..) = Controller::new(
+            api::DEFAULT_NETWORK.into(),
+            topology::DEFAULT_TAG,
+            paths,
+            &shared,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let running = BTreeSet::from([20]);
+        let strict = |ctl: &Controller| ctl.fwcheck.borrow().list[0].check.strict();
+        let mut closed = home.clone();
+        closed.breakout[0].check.pace = config::CheckPace::Strict;
+        ctl.update_fwcheck(&home, &running);
+        ctl.ready_fwcheck(&closed).await;
+        assert!(!strict(&ctl), "before its gate is there");
+        ctl.update_fwcheck(&closed, &running);
+        assert!(strict(&ctl), "after it");
+        ctl.ready_fwcheck(&home).await;
+        assert!(!strict(&ctl), "before its gate goes");
     }
 
     /// The default network and lab break out VLAN 20 of trunks of their
