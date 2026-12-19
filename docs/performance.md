@@ -687,13 +687,15 @@ calibration through the tunnel there is none either.
 
 **Several tunnels on one upload.** Two tunnels, each below its own limit,
 can together be more than the line carries. With `auto` they notice: where
-tunnels lose at the same time, what they got through together is shared
-out, the same to each that wants it, and when one goes quiet the other takes
-over what it had. Often only a new tunnel loses, as the even stream of the
-one at its limit leaves its bursts no room. Then the one that sends most
-gives it some for a moment: where the loss goes, they share an upload, and
-it stays so; where it does not, that has its limit back at once, and is left
-alone for 2 minutes. **Rates of your own do not know of each other**: keep
+tunnels lose at the same time, or one finds the line full while a smaller one
+may want more, what they get through together is shared out, the same to each
+that wants it. A new tunnel has its share a few seconds after it starts, and
+what one leaves the others take over after 1 to 4 s. A try for more that the
+other tunnels give way to is taken back. Often only a new tunnel loses, as the
+even stream of the one at its limit leaves its bursts no room. Then the one
+that sends most gives it some for a moment: where the loss goes, they share an
+upload, and it stays so; where it does not, that has its limit back at once,
+and is left alone for 2 minutes. **Rates of your own do not know of each other**: keep
 their sum below what the upload carries (two tunnels on 100 Mbit/s: 49 each),
 or use `auto`. Other traffic of the box and of the site on the same line is
 in no limit; leave room for it in a rate of your own.
