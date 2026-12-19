@@ -34,6 +34,12 @@ All notable changes to wanderlan are documented in this file.
   and again. `wanderlan status`, `wanderlan check` and `wanderlan kernel`
   say the same. `wanderland --cleanup` still works there. After a start on
   a newer kernel everything is as before.
+- A change of the settings, such as another control port, no longer fails
+  now and then with "put the BPF program for … frames in place: … Bad file
+  descriptor" and goes back to the state before. It could happen where the
+  programs do not hang on TCX links, as in a container without a BPF file
+  system: the watch of the detour, which runs every 5 seconds, closed a
+  program that was just being put in place.
 - `wanderlan kernel` has a line `Kernel version` and no longer one for the
   departure times of frames: every kernel from 6.6 on has their clock.
 - What existed only for older kernels is gone: the second way to give a

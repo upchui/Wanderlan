@@ -323,8 +323,11 @@ impl TcScan {
 }
 
 impl Programs {
-    /// The descriptor of the program with the hash `hash`: loaded with
-    /// `load` once (with the maps it `uses`), kept while a filter uses it.
+    /// A descriptor of its own for the program with the hash `hash`: loaded
+    /// with `load` once (with the maps it `uses`), kept while a filter uses
+    /// it. (Of its own: a read of the filters closes the one kept here where
+    /// none uses the program yet, [`Netlink::tc_state_of`]; what puts it in
+    /// place holds this one until the kernel has it.)
     /// Before the first program, `probe` finds out whether this kernel runs
     /// any; its failure is remembered ([`TcOps::bpf_unavailable`]), but for
     /// one of the moment (no memory, a signal while the verifier ran:
@@ -339,10 +342,10 @@ impl Programs {
         uses: Uses,
         probe: impl FnOnce() -> Result<(), super::bpf::LoadError>,
         load: impl FnOnce(hookgen::Maps<'_>) -> Result<OwnedFd, String>,
-    ) -> Result<u32, String> {
+    ) -> Result<OwnedFd, String> {
         self.available(probe)?;
         if let Some(program) = self.hooks.get(&hash) {
-            return u32::try_from(program.fd.as_raw_fd()).map_err(|e| e.to_string());
+            return program.fd.try_clone().map_err(|e| e.to_string());
         }
         if uses.learn && self.learn.is_none() {
             let map = Map::lru_hash(LEARN_MAP, LEARN_KEY_SIZE, LEARN_VALUE_SIZE, LEARN_MAP_SIZE)?;
@@ -432,9 +435,9 @@ impl Programs {
             Err(e) if uses.any() => return Err(e),
             Err(_) => None,
         };
-        let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
+        let own = fd.try_clone().map_err(|e| e.to_string())?;
         self.hooks.insert(hash, Program { fd, id });
-        Ok(raw)
+        Ok(own)
     }
 
     /// Whether this kernel runs programs of wanderlan: found out before the
@@ -505,16 +508,6 @@ impl Programs {
     /// The ids of the programs this daemon loaded.
     fn ids(&self) -> BTreeSet<u32> {
         self.hooks.values().filter_map(|p| p.id).collect()
-    }
-
-    /// A descriptor of its own for the program with the hash `hash` (a TCX
-    /// link takes it by descriptor).
-    fn fd_of(&self, hash: u32) -> Result<OwnedFd, String> {
-        let program = self
-            .hooks
-            .get(&hash)
-            .ok_or_else(|| format!("no program {hash:08x} loaded"))?;
-        program.fd.try_clone().map_err(|e| e.to_string())
     }
 
     /// Reads the names a daemon before left (once).
@@ -757,15 +750,15 @@ impl Netlink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The descriptor of the program for `spec` (see [`Programs::fd`]),
-    /// and the spec it was loaded for: where the kernel refuses the direct
+    /// A descriptor of the program for `spec` (see [`Programs::fd`]), and
+    /// the spec it was loaded for: where the kernel refuses the direct
     /// variant ([`Access::Direct`], [`super::bpf::LoadError::refused`]),
     /// the helper one instead (the reason in the log, once, and in
     /// [`TcOps::bpf_access`]; the next time at once). One refused in its
     /// helper variant too is remembered ([`TcOps::hooks_refused`]). A
     /// failure of the moment (no memory) is an error: tried again the next
     /// time.
-    fn program(&self, spec: &HookSpec) -> Result<(u32, HookSpec), String> {
+    fn program(&self, spec: &HookSpec) -> Result<(OwnedFd, HookSpec), String> {
         let hash = spec.hash();
         let mut programs = self.programs();
         let direct = spec.access == Access::Direct;
@@ -945,7 +938,9 @@ impl Netlink {
     }
 
     /// Puts a BPF filter (`fd`, named `name`) at `prio`/`handle` in a
-    /// direction of interface `index`, replacing one there.
+    /// direction of interface `index`, replacing one there. (The kernel
+    /// looks the descriptor up when it gets the request: the caller keeps it
+    /// open until this is done.)
     pub(super) async fn set_bpf(
         &self,
         op: &str,
@@ -1474,7 +1469,9 @@ impl TcOps for Netlink {
             "put the BPF program for {} frames in place",
             spec.direction.frames()
         );
-        let (fd, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
+        // (Held until the kernel has it, see [`Programs::fd`].)
+        let (program, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
+        let fd = u32::try_from(program.as_raw_fd()).map_err(|e| SysError::new(&op, e))?;
         self.set_bpf(
             &op,
             index,
@@ -1497,11 +1494,7 @@ impl TcOps for Netlink {
             "put the BPF program for {} frames in place (TCX)",
             spec.direction.frames()
         );
-        let (_, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
-        let fd = self
-            .programs()
-            .fd_of(loaded.hash())
-            .map_err(|e| SysError::new(&op, e))?;
+        let (fd, _) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
         let result = tcx::set(&tcx::dir(), index, spec.direction, fd.as_fd());
         match result {
             Ok(()) => {
@@ -1720,7 +1713,7 @@ mod tests {
             || Ok(()),
             |_| Err("refused by the verifier".into()),
         );
-        assert_eq!(refused, Err("refused by the verifier".into()));
+        assert_eq!(refused.map(drop), Err("refused by the verifier".into()));
         assert_eq!(programs.unavailable, None);
         assert!(programs.fd(2, none, || panic!("probed again"), fd).is_ok());
         assert!(
@@ -1744,11 +1737,13 @@ mod tests {
             table: true,
         };
         assert_eq!(
-            without.fd(1, all, no, |_| panic!("loaded")),
+            without.fd(1, all, no, |_| panic!("loaded")).map(drop),
             Err("no BPF".into())
         );
         assert_eq!(
-            without.fd(2, none, || panic!("probed again"), |_| panic!("loaded")),
+            without
+                .fd(2, none, || panic!("probed again"), |_| panic!("loaded"))
+                .map(drop),
             Err("no BPF".into())
         );
         assert!(
@@ -1770,11 +1765,108 @@ mod tests {
             })
         };
         assert_eq!(
-            busy.fd(1, none, eagain, |_| panic!("loaded")),
+            busy.fd(1, none, eagain, |_| panic!("loaded")).map(drop),
             Err("busy".into())
         );
         assert_eq!(busy.unavailable, None);
         assert!(busy.fd(1, none, || Ok(()), fd).is_ok(), "probed again");
         assert!(busy.fd(2, none, || panic!("probed again"), fd).is_ok());
+    }
+
+    mod in_kernel {
+        use super::*;
+        use crate::sys::bpf::restricted_async;
+        use crate::sys::{LinkUpdate, NetOps as _, detour};
+
+        /// A veth pair, its first end with a clsact qdisc: the index of it.
+        async fn veth(net: &Netlink, a: &str, b: &str) -> u32 {
+            net.create_veth(a, b, [2, 0, 0, 0, 0, 1]).await.unwrap();
+            let links = net.links().await.unwrap();
+            let index = links.iter().find(|l| l.name == a).unwrap().index;
+            let up = LinkUpdate {
+                up: Some(true),
+                ..LinkUpdate::default()
+            };
+            net.update_link(index, &up).await.unwrap();
+            net.add_clsact(index).await.unwrap();
+            index
+        }
+
+        fn splitting_at(limit: u16) -> HookSpec {
+            HookSpec {
+                frag: Some(limit),
+                ..HookSpec::new(Direction::Egress)
+            }
+        }
+
+        /// A read of the filters ([`TcOps::tc_state`]) closes the programs
+        /// no filter uses: one that comes between the load of a program and
+        /// its filter does not take it away (the change failed with "Bad
+        /// file descriptor" now and then).
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
+        fn a_read_of_the_filters_takes_no_program_from_a_change() {
+            restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let index = veth(&net, "wlrda", "wlrdb").await;
+                let reads = tokio::spawn({
+                    let net = net.clone();
+                    async move {
+                        loop {
+                            net.tc_state().await.unwrap();
+                        }
+                    }
+                });
+                let failed: Vec<String> = {
+                    let mut failed = Vec::new();
+                    for n in 0..400u16 {
+                        let spec = splitting_at(1000 + 8 * (n % 2));
+                        if let Err(e) = net.set_hook(index, &spec).await {
+                            failed.push(format!("{n}: {e}"));
+                        }
+                    }
+                    failed
+                };
+                assert!(!reads.is_finished(), "they read all the time");
+                reads.abort();
+                assert!(
+                    failed.is_empty(),
+                    "{} of 400 changes failed, the first: {}",
+                    failed.len(),
+                    failed[0]
+                );
+                net.delete_link(index).await.unwrap();
+            });
+        }
+
+        /// The watch of the detour runs beside the reconciliation: it leaves
+        /// a program loaded that is still on its way into a filter. Where
+        /// its own filter went it puts it back, on the qdisc that is there.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
+        fn the_watch_of_the_detour_closes_no_program() {
+            restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let _ = detour::remove(&net).await;
+                let back = detour::ensure(&net).await.unwrap().detour.back;
+                let spec = splitting_at(1000);
+                net.load_hook(&spec).unwrap();
+                detour::ensure(&net).await.unwrap();
+                assert!(
+                    net.programs().hooks.contains_key(&spec.hash()),
+                    "still loaded"
+                );
+                let ingress = Direction::Ingress;
+                let filters = net.filters(back, ingress).await.unwrap();
+                assert_eq!(filters.len(), 1);
+                net.del_bpf("remove it", back, ingress, filters[0].0)
+                    .await
+                    .unwrap();
+                assert!(net.filters(back, ingress).await.unwrap().is_empty());
+                detour::ensure(&net).await.unwrap();
+                assert_eq!(net.filters(back, ingress).await.unwrap(), filters);
+                detour::remove(&net).await.unwrap();
+            });
+        }
     }
 }
