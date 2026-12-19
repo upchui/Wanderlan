@@ -290,7 +290,12 @@ What it does is constants in
   forward, is forwarded, masqueraded and put on the fast path; and what
   comes from the router of such a VLAN without a mark of these rules has no
   route (a `blackhole` rule), so where the rules are gone (a `nft flush
-  ruleset`), or nobody reads the queue, nothing new leaves. It needs
+  ruleset`), or nobody reads the queue, nothing new leaves. The source
+  checks of the kernel (`rp_filter`) look up the way back to a server from
+  that router, so they go by the mark of the packet there
+  (`net.ipv4.conf.<interface>.src_valid_mark = 1` on the uplink and on
+  `wlbo<vid>`, put back like the other sysctls of a breakout): an answer has
+  one. It needs
   `nft_queue` and `nfnetlink_queue` besides; without them the VLAN stays in
   the tunnel;
 * where connection tracking is loaded and tunnel packets skip it
