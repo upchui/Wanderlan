@@ -26,9 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
-use wanderlan_core::api::{
-    BreakoutCheckStatus, CheckClosed, CheckHeld, CheckRefused, CheckedFlow,
-};
+use wanderlan_core::api::{BreakoutCheckStatus, CheckClosed, CheckHeld, CheckRefused, CheckedFlow};
 use wanderlan_core::config::{BreakoutCheck, CheckMode};
 use wanderlan_core::fwcheck::strict::{self, Counted, Put, QUEUE, Router, SNAPLEN, Target as To};
 use wanderlan_core::fwcheck::{self, Flow, PROBE_MARK, ProbeAnswer, ProbeKey, Verdict};
@@ -583,7 +581,10 @@ impl Strict {
             _ => Some(now + Duration::from_millis(6)),
         };
         let tests = (self.sent.len() < self.hold.len()).then(|| now + Duration::from_millis(3));
-        [answers, tests, self.hold.next()].into_iter().flatten().min()
+        [answers, tests, self.hold.next()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn target(&self, id: u16) -> Option<&Target> {
@@ -733,8 +734,7 @@ impl Strict {
                 self.written = Some(self.to_write());
                 self.broken = None;
                 if anew {
-                    let names: Vec<&str> =
-                        self.targets.iter().map(|t| t.router.as_str()).collect();
+                    let names: Vec<&str> = self.targets.iter().map(|t| t.router.as_str()).collect();
                     log_change!("Strict breakout check on for {}", names.join(", "));
                 }
             }
@@ -760,7 +760,9 @@ impl Strict {
                     // (That of another network of the box, until it
                     // follows.)
                     self.rebind = Some(Instant::now() + super::REBIND);
-                    self.breaks(format!("netfilter queue {QUEUE} is taken by another program"));
+                    self.breaks(format!(
+                        "netfilter queue {QUEUE} is taken by another program"
+                    ));
                 }
                 Err(e) => self.breaks(format!("netfilter queue {QUEUE}: {e}")),
             }
@@ -1129,8 +1131,7 @@ impl Strict {
             && sent.mode == CheckMode::Destination
             && w.flow.key.proto == fwcheck::PROTO_TCP
         {
-            let reset =
-                fwcheck::reset_frame(&w.flow, w.device, sent.gateway, sent.vid, sent.isn);
+            let reset = fwcheck::reset_frame(&w.flow, w.device, sent.gateway, sent.vid, sent.isn);
             let _ = rawframe::send_marked(&sent.way.tunnel, &reset, PROBE_MARK);
         }
         let passed = verdict == Verdict::Passed;
@@ -1154,8 +1155,8 @@ impl Strict {
         let destination = t.check.mode == CheckMode::Destination;
         // Why it is refused without a verdict, where that is so.
         let without = match &verdict {
-            Verdict::Unanswered if w.sent.is_none() => Some(
-                if let Some((why, ..)) = self.shut.get(&to.id) {
+            Verdict::Unanswered if w.sent.is_none() => {
+                Some(if let Some((why, ..)) = self.shut.get(&to.id) {
                     why.said().0
                 } else if self
                     .gateways
@@ -1165,8 +1166,8 @@ impl Strict {
                     "too_many"
                 } else {
                     "no_gateway"
-                },
-            ),
+                })
+            }
             Verdict::Unanswered if !w.server_there => Some("server_away"),
             _ => None,
         };
@@ -1436,7 +1437,9 @@ impl Strict {
                 Ok(true) if self.written.is_some() => {}
                 Ok(there) => {
                     if !there && self.written.is_some() {
-                        warn!("strict breakout check: its nftables table is gone, it is written again");
+                        warn!(
+                            "strict breakout check: its nftables table is gone, it is written again"
+                        );
                     }
                     self.write_table(now).await;
                     self.follow_queue().await;
@@ -1624,8 +1627,11 @@ mod tests {
     fn an_allowed_counts_in_an_outage_as_long_as_it_says() {
         let at = Instant::now();
         let later = |secs| at + Duration::from_secs(secs);
-        for (outage, count_at_30, count_at_300) in [(0, None, None), (60, Some(true), None), (600, Some(true), Some(true))]
-        {
+        for (outage, count_at_30, count_at_300) in [
+            (0, None, None),
+            (60, Some(true), None),
+            (600, Some(true), Some(true)),
+        ] {
             let mut r = Remembered::default();
             assert!(r.insert(to(443), allowed(at, 60, outage), at));
             // The server is there: check_remember alone counts.
@@ -1659,7 +1665,10 @@ mod tests {
         };
         r.insert(to(25), refused, at);
         for closed in [false, true] {
-            assert_eq!(r.get(&to(25), closed, at + Duration::from_secs(59)), Some(false));
+            assert_eq!(
+                r.get(&to(25), closed, at + Duration::from_secs(59)),
+                Some(false)
+            );
             assert_eq!(r.get(&to(25), closed, at + Duration::from_secs(60)), None);
         }
     }

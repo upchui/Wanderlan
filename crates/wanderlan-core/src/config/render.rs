@@ -345,7 +345,11 @@ fn check_fields(check: &super::BreakoutCheck) -> Vec<String> {
     if check.wait_ms != default.wait_ms {
         fields.push(format!("check_wait = {}", check.wait_ms));
     }
-    let gateways: Vec<String> = check.gateway.iter().map(|g| quote(&g.to_string())).collect();
+    let gateways: Vec<String> = check
+        .gateway
+        .iter()
+        .map(|g| quote(&g.to_string()))
+        .collect();
     match &gateways[..] {
         [] => {}
         [one] => fields.push(format!("check_gateway = {one}")),

@@ -361,9 +361,9 @@ pub enum Command {
         #[arg(long, value_parser = ["on", "off"])]
         natpmp: Option<String>,
         #[command(flatten)]
-        check: CheckArgs,
+        check: Box<CheckArgs>,
         #[command(flatten)]
-        forget: ForgetArgs,
+        forget: Box<ForgetArgs>,
         /// Print the breakouts of this site as JSON (without arguments).
         #[arg(
             long,
@@ -1343,7 +1343,7 @@ mod tests {
                 "--check-remember", "300", "--check-wait", "2000", "--check-gateway",
                 "10.20.0.1,fe80::1"
             ]),
-            Some(Command::Breakout { check, .. }) if check == CheckArgs {
+            Some(Command::Breakout { check, .. }) if *check == CheckArgs {
                 check: Some("behind".into()),
                 check_silent: Some("allow".into()),
                 check_remember: Some(300),

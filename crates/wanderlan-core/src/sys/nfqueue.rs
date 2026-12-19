@@ -18,8 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::fwcheck::{
-    NLM_F_ACK, NLM_F_REQUEST, acknowledged, attr, attrs, header, hwaddr, messages, open, recv,
-    send,
+    NLM_F_ACK, NLM_F_REQUEST, acknowledged, attr, attrs, header, hwaddr, messages, open, recv, send,
 };
 use crate::fwcheck::strict::{FOLLOWS, REFUSED, RELEASED};
 
@@ -287,7 +286,10 @@ mod tests {
             let a = attrs(&m[20..]);
             let head = a.iter().find(|(k, _)| *k == NFQA_VERDICT_HDR).unwrap().1;
             assert_eq!(&head[4..], &0x102u32.to_be_bytes());
-            let mark = a.iter().find(|(k, _)| *k == NFQA_MARK).map(|(_, v)| v.to_vec());
+            let mark = a
+                .iter()
+                .find(|(k, _)| *k == NFQA_MARK)
+                .map(|(_, v)| v.to_vec());
             (head[..4].to_vec(), mark)
         };
         let repeat = 4u32.to_be_bytes().to_vec();

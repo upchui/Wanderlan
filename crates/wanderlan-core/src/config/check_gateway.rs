@@ -26,7 +26,9 @@ impl Gateway {
             };
         }
         let Ok(address) = text.parse::<IpAddr>() else {
-            return Err(format!("\"{text}\" is neither an address nor a MAC address"));
+            return Err(format!(
+                "\"{text}\" is neither an address nor a MAC address"
+            ));
         };
         let broadcast = matches!(address, IpAddr::V4(v4) if v4.is_broadcast());
         if broadcast || address.is_multicast() || address.is_unspecified() || address.is_loopback()
@@ -139,7 +141,10 @@ mod tests {
         assert_eq!(gateways.to_string(), text);
         assert!(gateways.is_set());
         assert_eq!(gateways.addresses().count(), 2);
-        assert_eq!(gateways.macs().collect::<Vec<_>>(), [[2, 0, 0x5e, 0, 1, 10]]);
+        assert_eq!(
+            gateways.macs().collect::<Vec<_>>(),
+            [[2, 0, 0x5e, 0, 1, 10]]
+        );
         // Each once, in its place.
         let twice = CheckGateway::parse("10.20.0.1,10.20.0.1 ,fe80::1,").unwrap();
         assert_eq!(twice.to_string(), "10.20.0.1, fe80::1");
@@ -154,7 +159,10 @@ mod tests {
     #[test]
     fn what_is_no_gateway_is_refused() {
         for (text, message) in [
-            ("gateway", "\"gateway\" is neither an address nor a MAC address"),
+            (
+                "gateway",
+                "\"gateway\" is neither an address nor a MAC address",
+            ),
             ("10.20.0.0/24", "neither an address"),
             ("224.0.0.1", "not the address of a gateway"),
             ("255.255.255.255", "not the address of a gateway"),

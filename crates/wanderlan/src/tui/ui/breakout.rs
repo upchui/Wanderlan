@@ -472,13 +472,12 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                         .map(|l| Line::styled(format!("{at} {l}"), theme::dim())),
                 );
                 let tip = if c.strict() {
-                    c.silent_firewall.then(|| format::check_strict_tip(c.wait_ms))
+                    c.silent_firewall
+                        .then(|| format::check_strict_tip(c.wait_ms))
                 } else {
                     (c.unanswered > 0).then(|| format::CHECK_REJECT_TIP.to_string())
                 };
-                checked.extend(
-                    tip.map(|tip| Line::styled(format!("{at} {tip}"), theme::warn())),
-                );
+                checked.extend(tip.map(|tip| Line::styled(format!("{at} {tip}"), theme::warn())));
                 for f in c.recent.iter().take(2) {
                     checked.push(Line::styled(
                         format!("{at} {}", format::check_cut(f, c.strict(), now)),

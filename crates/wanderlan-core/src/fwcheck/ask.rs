@@ -142,7 +142,10 @@ mod tests {
         let f = question("10.44.0.1".parse().unwrap(), BOX, 44);
         assert_eq!(f.len(), 64);
         let f = untagged(&f);
-        assert_eq!(&f[..14], &[255, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0, 9, 8, 6]);
+        assert_eq!(
+            &f[..14],
+            &[255, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0, 9, 8, 6]
+        );
         assert_eq!(&f[14..22], &[0, 1, 8, 0, 6, 4, 0, 1]);
         assert_eq!(&f[22..28], &BOX);
         assert_eq!(&f[28..38], &[0; 10]);
@@ -167,7 +170,12 @@ mod tests {
     fn neighbour_discovery_asks_from_no_address() {
         let address: Ipv6Addr = "fe80::12:3456".parse().unwrap();
         let f = untagged(&question(address.into(), BOX, 44));
-        assert_eq!(&f[..14], &[0x33, 0x33, 0xff, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 9, 0x86, 0xdd]);
+        assert_eq!(
+            &f[..14],
+            &[
+                0x33, 0x33, 0xff, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 9, 0x86, 0xdd
+            ]
+        );
         assert_eq!(&f[18..22], &[0, 24, 58, 255]);
         assert_eq!(&f[22..38], &[0; 16]);
         let group: Ipv6Addr = "ff02::1:ff12:3456".parse().unwrap();
@@ -185,10 +193,7 @@ mod tests {
         assert_eq!(answer(&advert), Some((address.into(), GATEWAY)));
         // With the MAC address as an option: that one.
         advert.extend_from_slice(&[2, 1, 2, 0, 0, 0, 0, 7]);
-        assert_eq!(
-            answer(&advert),
-            Some((address.into(), [2, 0, 0, 0, 0, 7]))
-        );
+        assert_eq!(answer(&advert), Some((address.into(), [2, 0, 0, 0, 0, 7])));
         // Routed: not from the segment.
         advert[21] = 64;
         assert_eq!(answer(&advert), None);

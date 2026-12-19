@@ -5798,7 +5798,10 @@ impl Controller {
         let strict = own.is_some_and(|site| {
             site.breakout.values().any(|b| {
                 b.check
-                    .on_box(cfg.local.breakout_check_mode, cfg.local.breakout_check_outage)
+                    .on_box(
+                        cfg.local.breakout_check_mode,
+                        cfg.local.breakout_check_outage,
+                    )
                     .strict()
             })
         });

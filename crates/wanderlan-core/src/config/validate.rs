@@ -626,10 +626,7 @@ impl Validator {
         let name = &site.name;
         let path = |key: &str| FieldPath::site_field(i, &format!("breakout.{vid}.{key}"));
         if let Some((key, why)) = b.check.strict_error(b.upnp) {
-            self.error(
-                path(key),
-                format!("site \"{name}\": breakout {vid}: {why}"),
-            );
+            self.error(path(key), format!("site \"{name}\": breakout {vid}: {why}"));
             return;
         }
         for (key, what) in b.check.strict_warnings() {

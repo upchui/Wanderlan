@@ -383,7 +383,11 @@ mod tests {
     #[test]
     fn strict_warns_of_what_costs_connections_or_lasts_long() {
         let keys = |check: BreakoutCheck| -> Vec<&'static str> {
-            check.strict_warnings().into_iter().map(|(k, _)| k).collect()
+            check
+                .strict_warnings()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
         };
         assert!(keys(strict()).is_empty());
         let costly = BreakoutCheck {

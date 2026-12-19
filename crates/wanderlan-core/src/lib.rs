@@ -109,10 +109,22 @@ mod version_tests {
     #[test]
     fn versions_are_compared_by_their_release() {
         let least = (1, 4, 0);
-        for new in ["1.4.0", "1.4.0 (c463aa1)", "1.4.0~rc1", "1.10.2", "2.0.0", "dev"] {
+        for new in [
+            "1.4.0",
+            "1.4.0 (c463aa1)",
+            "1.4.0~rc1",
+            "1.10.2",
+            "2.0.0",
+            "dev",
+        ] {
             assert!(at_least(new, least), "{new}");
         }
-        for old in ["", "1.3.30 (c463aa1)", "1.3.31+test2 (c463aa1-modified)", "0.9.9"] {
+        for old in [
+            "",
+            "1.3.30 (c463aa1)",
+            "1.3.31+test2 (c463aa1-modified)",
+            "0.9.9",
+        ] {
             assert!(!at_least(old, least), "{old}");
         }
     }

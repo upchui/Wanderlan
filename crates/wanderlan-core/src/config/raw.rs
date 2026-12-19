@@ -1559,7 +1559,9 @@ fn lower_check(
             Some(p) => check.pace = p,
             None => lw.error(
                 field("check_mode"),
-                format!("{label}: breakout {vid}: check_mode \"{text}\" is neither fast nor strict"),
+                format!(
+                    "{label}: breakout {vid}: check_mode \"{text}\" is neither fast nor strict"
+                ),
             ),
         }
     }

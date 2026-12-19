@@ -596,8 +596,14 @@ mod tests {
         };
         let all = config::Breakouts::from([(20, breakout(strict)), (30, breakout(check))]);
         let said = checks_said(&all, &[20].into_iter().collect(), true);
-        assert!(said.contains("connections of VLANs 20,30 against"), "{said}");
-        assert!(said.contains("those of VLANs 20 wait for its verdict"), "{said}");
+        assert!(
+            said.contains("connections of VLANs 20,30 against"),
+            "{said}"
+        );
+        assert!(
+            said.contains("those of VLANs 20 wait for its verdict"),
+            "{said}"
+        );
         let fast = config::Breakouts::from([(30, breakout(check))]);
         let said = checks_said(&fast, &[30].into_iter().collect(), false);
         assert!(!said.contains("wait"), "{said}");

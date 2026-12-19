@@ -153,7 +153,11 @@ impl Gateways {
 
     /// What was heard, by address (an error, or no tunnel: `None`, nothing
     /// was learned): whether something changed.
-    pub fn heard(&mut self, heard: Option<&BTreeMap<IpAddr, BTreeSet<[u8; 6]>>>, now: Instant) -> bool {
+    pub fn heard(
+        &mut self,
+        heard: Option<&BTreeMap<IpAddr, BTreeSet<[u8; 6]>>>,
+        now: Instant,
+    ) -> bool {
         self.asking = false;
         let before = self.found.clone();
         for address in self.setting.addresses() {

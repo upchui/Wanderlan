@@ -811,7 +811,11 @@ pub fn strict_verdict(
         AnswerKind::Unreachable => match verdict(mode, key, answer) {
             Verdict::Passed if answer.from != key.remote => Verdict::Refused(format!(
                 "{} unreachable {}/{}",
-                if key.family == FAMILY_V4 { "icmp" } else { "icmpv6" },
+                if key.family == FAMILY_V4 {
+                    "icmp"
+                } else {
+                    "icmpv6"
+                },
                 answer.icmp_type,
                 answer.icmp_code
             )),

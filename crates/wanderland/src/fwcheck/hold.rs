@@ -501,7 +501,9 @@ impl Times {
     fn step(&mut self, now: Instant) -> u64 {
         let start = *self.start.get_or_insert(now);
         let step = now.saturating_duration_since(start).as_secs() / Self::STEP;
-        self.steps = self.steps.split_off(&(step + 1).saturating_sub(Self::STEPS));
+        self.steps = self
+            .steps
+            .split_off(&(step + 1).saturating_sub(Self::STEPS));
         step
     }
 
@@ -576,7 +578,10 @@ mod tests {
         assert_eq!((hold.len(), hold.connections(20)), (1, 2));
         assert_eq!(hold.tests(now, |_| true), [target(&a)], "one test");
         let w = hold.take(&target(&a)).unwrap();
-        assert_eq!(w.packets.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(
+            w.packets.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
         assert!(hold.is_empty() && hold.devices.is_empty() && hold.turns.is_empty());
         assert_eq!((hold.packets, hold.bytes), (0, 0));
     }
@@ -617,8 +622,7 @@ mod tests {
             (0..count)
                 .filter(|port| {
                     id += 1;
-                    arrive(hold, n, &flow(n, PROTO_TCP, 4000, *port), id, 60, now)
-                        == Arrived::First
+                    arrive(hold, n, &flow(n, PROTO_TCP, 4000, *port), id, 60, now) == Arrived::First
                 })
                 .count()
         };
@@ -628,7 +632,11 @@ mod tests {
         for n in 2..=40 {
             scan(&mut hold, n, 1000);
         }
-        assert!(hold.packets <= TOTAL_PACKETS / 4 * 3 + 40 * (FEW + 1), "{}", hold.packets);
+        assert!(
+            hold.packets <= TOTAL_PACKETS / 4 * 3 + 40 * (FEW + 1),
+            "{}",
+            hold.packets
+        );
         assert_eq!(scan(&mut hold, 200, 5), 5);
         assert_eq!(scan(&mut hold, 201, 100), FEW + 1);
         // Bytes of one device.
@@ -739,7 +747,11 @@ mod tests {
         assert!(hold.due(ms(300)).is_empty());
         assert_eq!(hold.tests(ms(300), |_| true), [t]);
         hold.sent(&t, ms(300));
-        assert_eq!(hold.get(&t).unwrap().sent, Some(now), "the first one counts");
+        assert_eq!(
+            hold.get(&t).unwrap().sent,
+            Some(now),
+            "the first one counts"
+        );
         assert_eq!(hold.due(ms(500)), [(t, Due::Ask)]);
         assert!(hold.due(ms(999)).is_empty());
         // The server answers a question sent after the test.

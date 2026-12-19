@@ -12,8 +12,7 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 use wanderlan_core::api::{
-    BreakoutCheckStatus, BreakoutFamily, CheckClosed, CheckedFlow, CheckedGateway,
-    ReportedBreakout,
+    BreakoutCheckStatus, BreakoutFamily, CheckClosed, CheckedFlow, CheckedGateway, ReportedBreakout,
 };
 use wanderlan_core::text::shown_as_is;
 

@@ -2362,7 +2362,10 @@ breakout = { 10 = { check = "firewall", check_mode = "fast" }, 20 = { check = "f
     for local in [local, "self = \"hq\"\ntrunk = \"ens19\"\n"] {
         let said = warnings(&both, local);
         assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].contains("can switch strict off by itself"), "{said:?}");
+        assert!(
+            said[0].contains("can switch strict off by itself"),
+            "{said:?}"
+        );
     }
     // The box's own settings.
     let own = format!("{local}breakout_check_mode = \"strict\"\nbreakout_check_outage = 0\n");
@@ -2373,8 +2376,14 @@ breakout = { 10 = { check = "firewall", check_mode = "fast" }, 20 = { check = "f
         .unwrap()
         .local;
     assert_eq!(again, parsed);
-    for wrong in ["breakout_check_mode = \"fast\"", "breakout_check_outage = -1"] {
-        assert!(parse_local(&format!("{local}{wrong}\n"), None).is_err(), "{wrong}");
+    for wrong in [
+        "breakout_check_mode = \"fast\"",
+        "breakout_check_outage = -1",
+    ] {
+        assert!(
+            parse_local(&format!("{local}{wrong}\n"), None).is_err(),
+            "{wrong}"
+        );
     }
 }
 

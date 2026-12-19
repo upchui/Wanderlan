@@ -218,13 +218,19 @@ complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check -
 behind\t''
 destination\t''
 off\t''"
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check-mode -d 'What a new connection does until the firewall has answered: "fast" (it passes at once and is cut shortly after when the firewall refuses it; while the server does not answer, everything passes untested; the default) or "strict" (its first packet waits in the box, one round through the tunnel; without a verdict nothing leaves, and while the server does not answer the breakout is closed for new connections). "strict" needs --check-gateway and goes neither with --upnp on nor with --check-silent allow' -r -f -a "fast\t''
+strict\t''"
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check-silent -d 'What a test without an answer means: "block" (refused, as a Block rule drops silently; the default) or "allow" (only an answer that refuses cuts)' -r -f -a "block\t''
 allow\t''"
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check-remember -d 'How long a verdict holds for new connections of the same device to the same destination and port, 1 to 86400 seconds (default 60)' -r
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check-outage -d 'With --check-mode strict: how long after its last test a target the firewall let through still works while the server does not answer, 0 to 86400 seconds (0: nothing new leaves any more as soon as it is away), or "default" (as long as --check-remember). As soon as the server answers again only --check-remember counts' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check-wait -d 'How long a test waits for an answer, 100 to 10000 milliseconds (default 1000)' -r
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l check-gateway -d 'The gateways of the VLAN at the server site whose firewall decides, with commas: addresses in the VLAN or MAC addresses, e.g. 10.20.0.1 or, for a pair of firewalls, the shared address and those of both. The tests go to the first one, and only they answer. "none": the gateway each device uses (the default)' -r
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l forget -d 'The breakout checks of these VLANs of this site forget their verdicts now, e.g. 20,30 or "all": after a change at the firewall, the next connection of every device is tested anew' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l timeout -d 'Time to confirm, e.g. 60s (default: the commit timeout)' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l socket -d 'Socket of the daemon' -r -F
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l net -d 'The network of this box to work on (`wanderlan networks` lists them); without it the default network' -r
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l cut -d 'With --forget: end the connections that run through these breakouts too (the devices open them again, then tested)'
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l json -d 'Print the breakouts of this site as JSON (without arguments)'
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l confirm -d 'Confirm the change right away'
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand breakout" -l dry-run -d 'Only show what would change (the diff and what the check finds); nothing is applied'

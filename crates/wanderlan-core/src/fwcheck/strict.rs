@@ -721,9 +721,9 @@ mod tests {
             },
         };
         let put = put_script(&[(ping, Put::Block { secs: 10 })]);
-        assert!(put.ends_with(
-            "block6i { 0x574b0014 . 2001:db8:20::5 . 2001:db8::5 timeout 10s }\n"
-        ));
+        assert!(
+            put.ends_with("block6i { 0x574b0014 . 2001:db8:20::5 . 2001:db8::5 timeout 10s }\n")
+        );
     }
 
     #[test]
@@ -756,7 +756,10 @@ mod tests {
     #[test]
     fn the_probe_leaves_nothing() {
         let probe = probe_script();
-        assert!(!probe.contains("inet wanderlan-strict\n") && !probe.contains("inet wanderlan-strict {"));
+        assert!(
+            !probe.contains("inet wanderlan-strict\n")
+                && !probe.contains("inet wanderlan-strict {")
+        );
         assert!(probe.contains("queue num"));
         assert!(probe.ends_with("delete table inet wanderlan-strict-probe\n"));
     }

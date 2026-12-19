@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 19] = [
+pub const ROWS: [SettingRow; 21] = [
     SettingRow {
         key: "self",
         label: "This site",

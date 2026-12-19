@@ -362,7 +362,13 @@ pub async fn delete_strict_table() -> SysResult<()> {
 /// ([`crate::fwcheck::strict::Counted`]), since the table was written.
 pub async fn strict_counters() -> SysResult<Vec<((crate::fwcheck::strict::Counted, u16), u64)>> {
     let what = "read the counters of the strict breakout check";
-    let args = ["list", "counters", "table", "inet", crate::fwcheck::strict::TABLE];
+    let args = [
+        "list",
+        "counters",
+        "table",
+        "inet",
+        crate::fwcheck::strict::TABLE,
+    ];
     let json = super::nft_ip::nft_json(what, &args).await?;
     Ok(crate::fwcheck::strict::parse_counters(
         &super::nft::read_json(what, &json)?,

@@ -342,7 +342,10 @@ pub fn check_refusals(c: &wanderlan_core::api::BreakoutCheckStatus) -> Option<St
         return None;
     }
     let all: u64 = reasons.iter().map(|(_, n)| n).sum();
-    let each: Vec<String> = reasons.iter().map(|(why, n)| format!("{why} {n}")).collect();
+    let each: Vec<String> = reasons
+        .iter()
+        .map(|(why, n)| format!("{why} {n}"))
+        .collect();
     Some(format!(
         "refused without a verdict: {all} ({})",
         each.join(", ")
@@ -366,9 +369,7 @@ pub fn check_cut(f: &wanderlan_core::api::CheckedFlow, strict: bool, now: u64) -
 
 /// The setting a breakout check runs with ([`check_setting`]).
 pub fn check_runs(c: &wanderlan_core::api::BreakoutCheckStatus) -> String {
-    let outage = c
-        .strict()
-        .then(|| c.outage_secs.unwrap_or(c.remember_secs));
+    let outage = c.strict().then(|| c.outage_secs.unwrap_or(c.remember_secs));
     check_setting(&c.mode, &c.silent, c.remember_secs, c.wait_ms, outage)
 }
 

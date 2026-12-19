@@ -986,9 +986,7 @@ impl Check {
         }
         // A verdict made a moment ago (its element was not in the table
         // yet when this one came).
-        if !again
-            && let Some(allow) = self.recent.get(&vk, Instant::now())
-        {
+        if !again && let Some(allow) = self.recent.get(&vk, Instant::now()) {
             if !allow {
                 cut(vec![conn]).await;
                 with_status(&router, |s| s.cut += 1);
@@ -1697,7 +1695,10 @@ mod tests {
             number: 7,
         };
         assert!(test.answered_by(&answer));
-        let another = ProbeAnswer { number: 8, ..answer };
+        let another = ProbeAnswer {
+            number: 8,
+            ..answer
+        };
         assert!(!test.answered_by(&another), "another number");
         let elsewhere = ProbeAnswer {
             tunnel: answer.tunnel + 1,
