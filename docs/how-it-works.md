@@ -1844,7 +1844,12 @@ came before it. A leg has its share from its first byte on. While `auto`
 knows no rate yet, the legs together hold what one leg may, or what the most
 that the tunnel carried lately takes in that time. Connections that send
 nothing count for a quarter, but fully in their first 10 s, as a program may
-open all of them before it sends on any.
+open all of them before it sends on any. Of this bound and the cap below the
+smaller one holds, also while the legs go without a cap beside another
+upload. What waits in the box for the limit takes no time from the probes, so
+the cap does not take it for a queue on the line. It sees it in the round
+trip of the subflows, and does not ask for more window because of it: where
+the line falls below the limit, the ping gets short again within seconds.
 
 How the cap works: an MPTCP connection keeps each byte it was given in
 its send buffer until the peer acknowledged it, so the send buffers of the
@@ -1900,11 +1905,26 @@ relay steers that window by a round trip, not by a rate:
   lane that is stuck keeps the same on the way, whatever the window. What
   they keep per byte is learned per peer in the seconds at their best
   rate, down to 0.3 of what was assumed.
+  Where the probes of the idle line varied, and a start would end on about
+  its first window with probes clearly over the aim, the legs get half as
+  much more window for about a second: where they deliver a tenth more
+  with it, the line takes that long under load, the aim is that and the
+  queue, and the start goes on. (A busy mobile cell takes 45 ms longer
+  under any load: the first transfer after a start of the daemon stayed at
+  a third of the line for 10 to 30 s, until a dip, below, told that.)
+* Where the line gets faster in a transfer the queue of the legs is gone and
+  their rate rises by a third or more: the window begins a new start from
+  what it is, and their congestion control begins anew. (While it grew by 15
+  % a probe, the lanes that were the faster ones took all of it, the others
+  stayed at 2 to 5 Mbit/s, and the connection waited for them in order: on
+  an emulated line that went from 50 to 300 Mbit/s one connection took 2 to
+  7 s, sometimes more than 30, for 90 % of it, and takes 1 s now.)
 * Once a second the window goes by (aimed at / seen), damped once the
   queue is half of the one aimed at, between 32 KiB a leg and the send
   buffer set (4 MiB); the receive buffer is not
   touched. It never goes down while the legs deliver less than they did
-  lately: a smaller window takes no queue away then, and costs rate.
+  lately: a smaller window takes no queue away then, and costs rate. (Only
+  a dip, below, tells that the line got slower and the queue is theirs.)
 * Where the legs stay 10 % below their best for five seconds, keep clearly
   less of their window on the way than usual, or no probe told the wait of
   the path yet, they get three times
@@ -1923,9 +1943,10 @@ relay steers that window by a round trip, not by a rate:
   last.
 * Where the probes stay above the aim by half its queue though the window
   went down by a fifth (or may not go down, or the transfer just began),
-  the legs get half the window for one second (a **dip**): their queue
-  drains, and the probes of its second half tell what the line takes
-  under load without it. On a busy mobile cell they took 45 ms longer
+  the legs get half the window for one second (a **dip**), and no more
+  than the path holds without a queue at their rate: their queue drains,
+  and the probes of its second half tell what the line takes under load
+  without it. On a busy mobile cell they took 45 ms longer
   beside any transfer than on the idle line (122 against 77 ms in the
   median): the cell's grants and the others' traffic, no queue of the
   legs. The window went down by a third there, the round trip stayed,
@@ -1937,6 +1958,37 @@ relay steers that window by a round trip, not by a rate:
   takes the probes down to the idle line the queue was the legs' own,
   and dips come ever less often (once a minute at last). On a quiet line
   the probes stay at the aim and no dip comes.
+* Where the line gets slower in a transfer (a plan's limit, a cell, a
+  dearer path) the legs' rate falls and their own queue grows. Once the
+  rate fell by more than two fifths with a round trip over the aim, the
+  seconds before it no longer count, and a dip comes before any push (of
+  up to three seconds, until what the legs wrote before has left). Where
+  it finds the queue the legs' own, the window goes at once to what their
+  rate of now needs at the aim, and the next seconds tell their best rate
+  anew. Where the rate fell by less than half a push checks once that no
+  stuck lane was it; below a quarter the window follows as ever. A line
+  that gets slower in the second of a dip or a push shows in the first
+  second after it, against the ones before: such a dip has told nothing,
+  and another one asks. So does one whose probes took longer than before
+  it, where the legs had more than half of their best rate until then.
+  Where they carry as much in the dip as before it and the probes fall,
+  the queue is theirs, whatever is left of it: legs may keep more on the
+  way per byte of their window than they did on the faster line. After a
+  new start (above) what the line carried counts as the best rate until
+  steady seconds tell it.
+* Where another upload fills the line beside the legs, its queue stays
+  whatever they do, and their part of the line is their part of that queue:
+  a cap gives the rate away there and takes nothing off the ping. So where
+  a dip leaves the probes more than 75 ms over the idle line (further than
+  any aim goes), or (a smaller buffer, on a line whose ping varies little)
+  leaves a queue that the legs' own bytes do not explain while they are far
+  below their best rate, the legs send without a cap, and their congestion
+  control begins anew. Once a while, and at once where the
+  round trip falls by itself, a check of one second leaves them half of what
+  they had on the way: alone on the line they deliver as much with it and the
+  round trip falls, and the cap holds again; beside the other their rate
+  falls and its queue stays. A busy cell is not taken for another upload: it
+  takes less than that longer under load, and its ping varies more.
 * A leg that moved nothing for three seconds though it had bytes to send
   (its device at the other end takes nothing) has no share of the window;
   it gets one again in the second in which it moves.

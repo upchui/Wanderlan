@@ -166,6 +166,47 @@ All notable changes to wanderlan are documented in this file.
   answer, which could overtake it and cost another 5 s. A
   peer that stays away is tried with one leg at a time instead of the whole
   pool, so it costs less than before.
+- A line that gets slower in a transfer gets its short ping back within
+  seconds. The relay's cap (`relay-queue`, `auto` by default) kept the
+  window of the faster line: on an emulated line that went from 50 to 300
+  Mbit/s and back to 50, the ping beside one connection stayed at about
+  138 ms and beside four at 175, as without a cap, for more than three
+  minutes, where 95 to 103 and 82 to 97 were before. Now it is back after
+  4 to 7 s, at 80 to 92 ms. The check of whose queue it is (a dip) now
+  leaves no more on the way than the line holds without a queue at its
+  rate of now, and lasts until what was written before has left; where it
+  finds the queue the relay's own, the window goes down at once. What the
+  line did before it got slower no longer counts, and no push comes before
+  that check. That also holds where the line gets slower in the very second
+  of such a check, or seconds after it got faster: both hid it, and the ping
+  then came back late or, in some runs, not at all.
+- Beside another upload that fills the line the relay's transfers compete
+  for it as without a cap. The cap (`relay-queue`, `auto` by default) aimed
+  at a short ping there that the other's queue does not allow, and gave the
+  rate away for nothing: on an emulated line of 50 Mbit/s with 200 ms of
+  buffer one connection got 4 and four got 9 beside an upload that ran
+  before them, where 19 and 36 were without a cap, at the same ping of about
+  200 ms. Now they get 17 and 31. The check of whose queue it is (a dip)
+  tells it: where the ping stays far above that of the idle line although
+  the relay holds back, the queue is another's, and there is no cap until a
+  check finds the transfers alone again. After such an upload the ping is
+  back within seconds. A busy mobile cell, a line whose ping varies and a
+  stuck lane are not taken for one.
+- A line that gets faster in a transfer gives its rate within about a
+  second. On an emulated line that went from 50 to 300 Mbit/s one connection
+  through the relay took 2 to 7 s for 90 % of it, sometimes more than 30:
+  two of its four lanes got next to nothing of the window while it grew, and
+  the connection waited for them. Now the window and the congestion control
+  of the lanes begin a new start there.
+- The first transfer on a busy mobile cell after a start of the daemon gets
+  most of the line within seconds. Such a cell takes longer under any load,
+  which the relay's cap did not know yet: it took that for a queue of its
+  own and kept the window at about its first size until its first check, 8
+  to 16 s later. Now it tries half as much more window for about a second
+  there, and goes on where that brings more. On an emulated cell of 40
+  Mbit/s the seconds 3 to 18 of one connection had 30 Mbit/s on average
+  instead of 21, those of four 31 instead of 27. A line whose ping does not
+  vary never sees that test.
 
 ## [1.3.31] - 2026-12-19
 

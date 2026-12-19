@@ -170,6 +170,43 @@ comp_udp96() {
     jq "$UDP_ARRIVED")
   echo "$ok $(comp_seen96)"
 }
+# After a restart of one of the two boxes each compresses nothing to the other
+# for a moment (10 to 100 ms): the one that stayed up when the first request
+# of the new run counts, the new run itself when the first request of the
+# other does, 2 to 10 s after its start, until the next answer says again
+# that the peer decodes. The status before that says "true" already, so a
+# count of compressed packets waits for it in the logs.
+# log_lines96 <box>: the lines of its daemon's log (before the restart)
+log_lines96() { x "$1" "wc -l < /var/log/wanderland.log"; }
+# told96 <box> <peer> <lines>: after these lines of its log the box saw the
+# new run (by an answer: "started again", nothing goes uncompressed then;
+# or by a request: "no longer decodes") and knows that the peer decodes
+told96() {
+  x "$1" "tail -n +$(($3 + 1)) /var/log/wanderland.log | sed 's/\x1b\[[0-9;]*m//g' | awk -v p='\"$2\"' '
+    index(\$0, p \" no longer decodes compressed packets\") { seen = 1; gone = 1 }
+    index(\$0, p \" decodes compressed packets\") { gone = 0 }
+    index(\$0, p \" started again: \") { seen = 1 }
+    END { exit !(seen && !gone) }'"
+}
+# settled96 <tag> <lines of natc1's log> <lines of site2's>: waits for that at
+# both. (A peer whose request came before its first answer was never said to
+# decode before: nothing to see in the log, and nothing to come once two
+# rounds of the probes, 5 s each, are over.)
+settled96() {
+  local b peer n start
+  for b in "natc1 site2 $2" "site2 natc1 $3"; do
+    read -r b peer n <<<"$b"
+    start=$SECONDS
+    until told96 "$b" "$peer" "$n"; do
+      if [ $((SECONDS - start)) -ge 15 ]; then
+        info "$1: the log of $b says nothing of a new run of $peer"
+        continue 2
+      fi
+      sleep 1
+    done
+    info "$1: $b saw the new run, $peer says it decodes ($((SECONDS - start)) s)"
+  done
+}
 # reasm96 <box>: the IPv4 packets its kernel put together (ReasmOKs)
 reasm96() {
   x "$1" "nstat -az IpReasmOKs | awk '/IpReasmOKs/ { print \$2 }'"
@@ -1282,6 +1319,8 @@ begin "Lane relay: a restart leaves nothing twice"
 relay_veths96() { x "$1" "ip -o link show | grep -c ' wlr[0-9]*@' || true"; }
 veths=$(relay_veths96 natc1)
 limits_on=$(x natc1 "ip mptcp limits show")
+log_natc1=$(log_lines96 natc1)
+log_site2=$(log_lines96 site2)
 xp natc1 "$relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs again" x natc1 "wanderlan status --json"
 wait_eq 90 "natc1: site2 is ready for the relay again" true relay_st96 natc1 site2 '.ready'
@@ -1305,6 +1344,7 @@ wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 nat
 
 begin "Compression: the VXLAN packets between the WireGuard devices, all but TCP"
 
+settled96 "after natc1's restart" "$log_natc1" "$log_site2"
 wait_eq 60 "natc1: its tunnel to site2 compresses both ways, none undecodable" "true true true 0 0" comp96 natc1 site2
 wait_eq 60 "site2: its tunnel to natc1 too" "true true true 0 0" comp96 site2 natc1
 check "wanderlan status says it in the lines of the tunnel" \
@@ -1361,8 +1401,11 @@ wait_eq 90 "fragments pass again: natc1 splits to site2 all the same" "false tru
   relay_peer96 natc1 site2 '"\(.fragments_lost) \(.split_above != null)"'
 wait_eq 90 "fragments pass again: site2 to natc1 too" "false true" \
   relay_peer96 site2 natc1 '"\(.fragments_lost) \(.split_above != null)"'
+log_natc1=$(log_lines96 natc1)
+log_site2=$(log_lines96 site2)
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
+settled96 "after site2's restart" "$log_natc1" "$log_site2"
 wait_eq 60 "after site2's restart: natc1 compresses both ways again" "true true true 0 0" comp96 natc1 site2
 wait_eq 60 "site2 too" "true true true 0 0" comp96 site2 natc1
 wait_for 60 "after site2's restart: VLAN 20: pings pass again" x c-natc1 "ping -c 3 -i 0.2 -W 1 10.20.0.2"
@@ -1517,8 +1560,11 @@ check "a restart of site2 with the table, as the unit: site2 dropped no short pa
 check "a restart of site2 with the table, as the unit: replies again within 3 s after natc1 saw the new run (${back96:-?} ms)" \
   test "${back96:-99999}" -ge 0 -a "${back96:-99999}" -le 3000
 wait_for 120 "after it: pings go short both ways again" short96
+log_natc1=$(log_lines96 natc1)
+log_site2=$(log_lines96 site2)
 xp natc1 "WANDERLAN_COMPRESS_TABLE=0 $relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs again, the table off" x natc1 "wanderlan status --json"
+settled96 "table off at natc1" "$log_natc1" "$log_site2"
 check "natc1: its log says the table is off" \
   x natc1 "grep -q 'WANDERLAN_COMPRESS_TABLE=0' /var/log/wanderland.log"
 wait_eq 60 "natc1: its status says the table is off" true tabn96 natc1 site2 off

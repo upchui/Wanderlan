@@ -125,6 +125,9 @@ pub struct Counts {
     /// the legs, [`wanderlan_core::relay::leg_buffers`]). Its worker puts
     /// it on the leg.
     pub cap: AtomicU32,
+    /// Where this changes, the congestion control of the leg begins anew
+    /// ([`super::sock::begin_cc`]).
+    pub anew: AtomicU32,
 }
 
 /// How a split ended.
@@ -623,6 +626,8 @@ struct Split {
     /// The send cap on the leg ([`Counts::cap`]; 0: none, its buffer as
     /// made).
     applied: u32,
+    /// The [`Counts::anew`] its congestion control began with.
+    anew: u32,
     /// The receive buffer of the leg ([`Self::share`]).
     receive: u32,
     /// The bytes it had moved when the worker last saw it move, and when.
@@ -675,6 +680,12 @@ impl Split {
     /// The send cap asked for onto the leg, where it changed (one that the
     /// kernel refuses stays asked: tried again at the next event).
     fn cap(&mut self) {
+        let anew = self.counts.anew.load(Ordering::Relaxed);
+        if anew != self.anew {
+            // (Once, also where the kernel refuses it.)
+            self.anew = anew;
+            let _ = super::sock::begin_cc(&self.leg);
+        }
         let want = self.counts.cap.load(Ordering::Relaxed);
         if want == self.applied {
             return;
@@ -913,6 +924,7 @@ impl Loop {
                 got: 0,
                 until: Instant::now() + REPLY_WAIT,
             }),
+            anew: job.counts.anew.load(Ordering::Relaxed),
             counts: job.counts,
             applied: 0,
             receive: wanderlan_core::relay::leg_buffers().1,
