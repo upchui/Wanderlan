@@ -348,8 +348,14 @@ pub fn apply(
         }
         Value::Fragments(where_) => {
             local.fragments = where_;
+            let lanes = match where_ {
+                Fragments::Outside => {
+                    "; a tunnel with several lanes splits them all the same, it sends no packet in fragments on the path"
+                }
+                _ => "",
+            };
             format!(
-                "Packets too large for the path are split: {}",
+                "Packets too large for the path are split: {}{lanes}",
                 where_.label()
             )
         }

@@ -2430,24 +2430,26 @@ impl PeerStatus {
     /// is not the usual (the tunnel packets fragmented outside).
     pub fn fragments_note(&self) -> Option<String> {
         let lost = self.fragments_lost == Some(true);
+        let lanes = self
+            .wireguard
+            .as_ref()
+            .and_then(|w| w.lanes.as_ref())
+            .is_some_and(|l| l.agreed > 1);
+        let why = if lost {
+            " (fragments are lost on the way)"
+        } else if lanes {
+            " (the tunnel has lanes: none depends on fragments of the path, whatever the setting says)"
+        } else {
+            ""
+        };
         match (self.split_above, &self.split_error) {
             (Some(limit), _) if self.split_between => Some(format!(
-                "frames larger than {limit} bytes go whole, their tunnel packets split between the boxes (the peer puts them together); IPv4 packets larger than 1500 bytes are split by this box, IPv6 senders are told 1500 (Packet Too Big){}",
-                if lost {
-                    " (fragments are lost on the way)"
-                } else {
-                    ""
-                }
+                "frames larger than {limit} bytes go whole, their tunnel packets split between the boxes (the peer puts them together); IPv4 packets larger than 1500 bytes are split by this box, IPv6 senders are told 1500 (Packet Too Big){why}"
             )),
             (Some(limit), _) => Some(format!(
-                "IPv4 packets larger than {limit} bytes are split by this box{}{}",
+                "IPv4 packets larger than {limit} bytes are split by this box{}{why}",
                 if limit >= 1280 {
                     ", IPv6 senders are told the size (Packet Too Big)"
-                } else {
-                    ""
-                },
-                if lost {
-                    " (fragments are lost on the way)"
                 } else {
                     ""
                 }

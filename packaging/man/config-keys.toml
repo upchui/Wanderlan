@@ -466,7 +466,9 @@ Where IPv4 packets too large for the path are split: `"auto"` (by this box \
 towards the peers whose path loses fragments, else the tunnel packets \
 outside; in a network over IPv6 always by this box), `"inside"` (by this \
 box towards every peer whose path is smaller than a full frame), \
-`"outside"`."""
+`"outside"`. A tunnel with several WireGuard lanes splits them by this box \
+or between the boxes with each of the three: no lane depends on fragments \
+of the path."""
 
 [[table.key]]
 key = "shape"
