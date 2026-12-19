@@ -55,8 +55,9 @@ pub struct BoxInterfaceStatus {
     pub mac: Option<String>,
     /// `derived`, `random`, `manual`.
     pub mac_kind: String,
-    /// What a derived one was computed from: `machine id`, `serial number
-    /// (device tree)`, ...; empty for the others.
+    /// What a derived one was computed from: `machine id` and `serial
+    /// number of the board`, `product UUID` or `identity of the site`; empty
+    /// for the others.
     #[serde(default)]
     pub mac_parts: Vec<String>,
     /// `dhcp`, `static`, `off`.

@@ -266,7 +266,7 @@ mod tests {
             name: "wlh10".into(),
             mac: Some("0a:00:5e:00:53:01".into()),
             mac_kind: "derived".into(),
-            mac_parts: vec!["machine id".into(), "serial number (device tree)".into()],
+            mac_parts: vec!["machine id".into(), "serial number of the board".into()],
             ipv4: "dhcp".into(),
             ipv6: "off".into(),
             addresses: vec![BoxAddress {

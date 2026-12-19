@@ -126,6 +126,31 @@ fn how(i: &BoxInterface) -> String {
     }
 }
 
+/// The box interfaces as `wanderlan settings` lists them: `interface 10`
+/// with how it gets its addresses and what is reachable there.
+pub(super) fn as_settings(
+    network: &config::Network,
+    local: &config::Local,
+) -> Vec<(String, String)> {
+    local
+        .box_interfaces()
+        .map(|(tunnel, vid, i)| {
+            let allow = if i.allow.is_empty() {
+                "nothing reachable".into()
+            } else {
+                format!("reachable: {}", i.show("allow"))
+            };
+            let at = tunnel.map_or_else(String::new, |peer| {
+                format!("  (trunk of the tunnel to {})", network.label(peer))
+            });
+            (
+                format!("interface {vid}"),
+                format!("{}, {allow}{at}", how(i)),
+            )
+        })
+        .collect()
+}
+
 /// The box interface in VLAN `vid` of the default trunk, or of that of the
 /// tunnel to `tunnel`.
 fn find<'a>(st: &'a Status, vid: u16, tunnel: Option<&str>) -> Option<&'a BoxInterfaceStatus> {
@@ -376,6 +401,44 @@ mod tests {
         assert_eq!(
             used_addresses(&tables),
             [IpAddr::V4(here), "203.0.113.7".parse().unwrap()]
+        );
+    }
+
+    #[test]
+    fn the_settings_list_the_interfaces() {
+        let network = config::parse_network(include_str!(
+            "../../../../wanderlan-core/src/config/testdata/network-v1.toml"
+        ))
+        .unwrap()
+        .network
+        .unwrap();
+        let site = &network.sites[0];
+        let mut local = config::Local::default();
+        local.set_box_interface(None, 10, Some(BoxInterface::default()));
+        local.set_box_interface(
+            Some(site.id),
+            20,
+            Some(BoxInterface {
+                ipv4: "192.0.2.57/24".parse().unwrap(),
+                allow: std::collections::BTreeSet::new(),
+                ..BoxInterface::default()
+            }),
+        );
+        assert_eq!(
+            as_settings(&network, &local),
+            [
+                (
+                    "interface 10".to_string(),
+                    "dhcp, reachable: ssh,ping".to_string()
+                ),
+                (
+                    "interface 20".to_string(),
+                    format!(
+                        "192.0.2.57/24, nothing reachable  (trunk of the tunnel to {})",
+                        site.name
+                    )
+                ),
+            ]
         );
     }
 
