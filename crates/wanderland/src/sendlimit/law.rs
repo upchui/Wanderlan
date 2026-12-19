@@ -71,6 +71,8 @@ const SETTLE: f64 = 0.15;
 /// The shortest span a rate is read over (s): two questions. One over more
 /// would have the start of a transfer in it, before the path was full.
 const RATE_SPAN: f64 = 0.18;
+/// How long after its first loss a path only just began to drop (s).
+const YOUNG: f64 = 0.45;
 /// A gap between two answers longer than this: the path was dead, nothing
 /// is made of it (s).
 const GAP: f64 = 2.0;
@@ -280,7 +282,8 @@ pub struct Tunnel {
     /// When the next try is due, and the time between two.
     next: f64,
     every: f64,
-    /// The limit was found just now, where none was known.
+    /// The limit was found where none was known, and no try met the edge
+    /// yet.
     new: bool,
     /// What the other tunnels sent when the limit was found.
     others: f64,
@@ -647,15 +650,24 @@ impl Tunnel {
     }
 
     /// What the path carried while it dropped: the most that arrived per
-    /// second over a short span with loss in it (`None`: no such span).
+    /// second over a short span with loss in it (`None`: no such span yet).
+    /// Where nothing is known yet, a path that only just began to drop is
+    /// full from the first loss on: a span that began before has the start
+    /// of the transfer in it.
     fn carried(&self, lost: &[(Sample, f64)], within: f64) -> Option<f64> {
         let newest = lost.last()?.0.sent;
+        let gone = |i: usize| i > 0 && lost[i].1 - lost[i - 1].1 > LOST_MIN * PACKET / 2.0;
+        let first = (0..lost.len()).find(|i| gone(*i));
+        let young =
+            self.limit.is_none() && first.is_some_and(|i| newest - lost[i].0.sent < YOUNG);
         let mut best: Option<f64> = None;
         for (i, (a, lost_a)) in lost.iter().enumerate() {
-            if newest - a.sent > within {
+            if newest - a.sent > within || (young && !gone(i)) {
                 continue;
             }
-            let Some((b, lost_b)) = lost[i..].iter().find(|(s, _)| s.at - a.at >= RATE_SPAN) else {
+            let least = if young { RATE_SPAN / 2.0 } else { RATE_SPAN };
+            let to = |secs: f64| lost[i..].iter().find(|(s, _)| s.at - a.at >= secs);
+            let Some((b, lost_b)) = to(RATE_SPAN).or_else(|| to(least)) else {
                 break;
             };
             if lost_b > lost_a {
@@ -663,7 +675,9 @@ impl Tunnel {
                 best = Some(best.map_or(rate, |r: f64| r.max(rate)));
             }
         }
-        best.map(|r| r * self.ratio())
+        // (Over so short a span the clocks' jitter counts.)
+        let sure = if young { 0.98 } else { 1.0 };
+        best.map(|r| r * self.ratio() * sure)
     }
 
     /// What arrived per second since `from` (a time here).
@@ -1204,7 +1218,6 @@ impl<K: Ord + Clone> Law<K> {
         let others = self.others(&key, now);
         if let Some(t) = self.tunnels.get_mut(&key) {
             t.others = others;
-            t.new = false;
             let delay = t.queue(now - 0.4, now);
             t.state = State::Probe {
                 from: t.limit.unwrap_or_default(),
@@ -1261,6 +1274,8 @@ impl<K: Ord + Clone> Law<K> {
             t.said.push(Said::Raised { from, limit });
         }
         if rate > 0.0 {
+            // (The edge: from here on a little at a time.)
+            t.new = false;
             t.hold(if more { PROBE_MIN } else { t.every * 2.0 }, now);
         } else {
             // (Nothing was lost on it: again soon, the traffic may grow.)

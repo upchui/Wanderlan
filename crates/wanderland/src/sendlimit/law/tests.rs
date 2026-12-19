@@ -551,3 +551,18 @@ fn a_silent_daemon_is_no_outage_and_an_outage_alone_no_limit() {
     println!("{:?}", p.said);
     assert_eq!(p.law.tunnels[&1].limit(p.now), None);
 }
+
+/// A flood that begins between two questions: the first limit is what the
+/// path carries, not what came in the part of the span it ran.
+#[test]
+fn the_first_limit_is_not_read_from_the_start_of_a_transfer() {
+    for late in 1..10 {
+        let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(1.0), None);
+        p.run(1.0 + f64::from(late) * 0.01);
+        p.begin(1, Wants::Steady(170.0));
+        p.senders.get_mut(&1).unwrap().round = -1.0;
+        p.run(1.0);
+        println!("{late}: {:?}", p.limit(1));
+        assert!(p.limit(1).is_some_and(|l| (90.0..101.0).contains(&l)));
+    }
+}
