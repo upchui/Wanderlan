@@ -1000,6 +1000,21 @@ impl Form {
                 l.breakout_fastpath.as_str(),
             ),
             setting_choice(
+                Setting::BreakoutCheckMode,
+                "Breakout checks",
+                "network: as each VLAN says; strict: every check of this box holds new connections until the firewall answered",
+                l.breakout_check_mode.as_str(),
+            ),
+            Field::text(
+                Setting::BreakoutCheckOutage.key(),
+                "Check outage (s)",
+                "strict checks: how long remembered targets count at most while the server is away, 0 to 86400; empty: as the network says",
+                l.breakout_check_outage
+                    .0
+                    .map(|secs| secs.to_string())
+                    .unwrap_or_default(),
+            ),
+            setting_choice(
                 Setting::TcpCongestion,
                 "TCP congestion",
                 "of the TCP of this box itself, not of the devices behind it: bbr, system (the box's own)",
@@ -3336,6 +3351,8 @@ mod tests {
                 "fragments",
                 "shape",
                 "breakout_fastpath",
+                "breakout_check_mode",
+                "breakout_check_outage",
                 "tcp_congestion",
                 "storm",
                 "storm_vlans",

@@ -1643,9 +1643,24 @@ fn breakouts(
                 .filter(|f| f.enabled && f.vlan == *vid)
                 .cloned()
                 .collect();
+            // The breakout check as this box runs it.
+            let checked = b.map(|b| b.check).unwrap_or_default().on_box(
+                cfg.local.breakout_check_mode,
+                cfg.local.breakout_check_outage,
+            );
+            let conflict = checked.strict_conflict(b.is_some_and(|b| b.upnp));
             let check = |v6| -> Result<Egress, String> {
                 if v6 && b.is_none() {
                     return Err("only port forwards: IPv6 needs a breakout of the VLAN".into());
+                }
+                // (The network cannot say it; the box's own setting can.)
+                if let Some((_, why)) = conflict {
+                    return Err(format!("{why}: the VLAN stays in the tunnel"));
+                }
+                if checked.strict() {
+                    return Err(
+                        "this version does not hold new connections for check_mode \"strict\" yet: the VLAN stays in the tunnel".into(),
+                    );
                 }
                 if let Some(why) = &runtime.bpf_unavailable {
                     return Err(format!(
@@ -1712,7 +1727,7 @@ fn breakouts(
                 public: b.is_some(),
                 forwards,
                 next_hops,
-                check: b.map(|b| b.check).unwrap_or_default(),
+                check: checked,
             });
         }
     }

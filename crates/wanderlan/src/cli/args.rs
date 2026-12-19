@@ -1094,6 +1094,18 @@ pub enum SettingName {
     /// (established connections skip connection tracking, routing and the
     /// firewall of the box) or off.
     BreakoutFastpath,
+    /// The mode of the breakout checks on this box: network (as each VLAN
+    /// says it there) or strict (every check of this box holds a new
+    /// connection until the firewall at the server site has answered). A
+    /// box can only be stricter than the network. A VLAN whose check has no
+    /// check_gateway, or with UPnP, stays in the tunnel with it.
+    BreakoutCheckMode,
+    /// How long after its last test a target the firewall allowed still
+    /// counts while the server is away, with a strict breakout check:
+    /// network (check_outage of each VLAN) or seconds, 0 to 86400 (0: every
+    /// new connection is refused then). A box can only shorten the time of
+    /// the network.
+    BreakoutCheckOutage,
     /// The TCP congestion control of this box itself, not of the devices
     /// behind it: bbr (in place of the kernel's own default, cubic) or
     /// system (the box's own).

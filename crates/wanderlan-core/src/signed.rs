@@ -60,7 +60,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::config::{Breakouts, Forward, Network, Site, VlanMap};
+use crate::config::{Breakouts, CheckPace, Forward, Network, Site, VlanMap};
 use crate::identity::{Identity, SiteId, base64_decode, base64_encode};
 use crate::xeddsa::{RANDOM_LEN, SIGNATURE_LEN, Signature};
 use crate::{policy, topology};
@@ -304,6 +304,12 @@ fn breakouts(breakout: &Breakouts) -> String {
                 // before.)
                 if b.check.gateway.is_set() {
                     part.push_str(&format!(",{}", quoted(&b.check.gateway.to_string())));
+                }
+                if b.check.pace != CheckPace::Fast {
+                    part.push_str(&format!(",mode={}", b.check.pace.as_str()));
+                }
+                if let Some(secs) = b.check.outage_secs {
+                    part.push_str(&format!(",outage={secs}"));
                 }
             }
             part

@@ -1218,22 +1218,28 @@ impl Breakout {
     }
 }
 
-/// The breakout check of one VLAN (`check`, `check_silent`,
-/// `check_remember`, `check_wait`, `check_gateway` in its entry of
-/// `breakout`): every new
-/// connection that leaves through the breakout passes at once; the client
-/// sends a test packet of the same device to the same destination into its
-/// tunnel, through the gateway of the VLAN at the server site, and cuts the
-/// connection when that firewall refuses it.
+/// The breakout check of one VLAN (`check`, `check_mode`, `check_silent`,
+/// `check_remember`, `check_outage`, `check_wait`, `check_gateway` in its
+/// entry of `breakout`): for every new connection that leaves through the
+/// breakout the client sends a test packet of the same device to the same
+/// destination into its tunnel, through the gateway of the VLAN at the
+/// server site. The connection passes at once and is cut when that
+/// firewall refuses it, or (`check_mode = "strict"`) waits for the verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BreakoutCheck {
     /// Where the test packet ends; `Off`: no check.
     pub mode: CheckMode,
+    /// What a new connection does until the verdict (`check_mode`).
+    pub pace: super::CheckPace,
     /// What no answer within `wait_ms` means.
     pub silent: CheckSilent,
     /// How long a verdict holds for new connections of the same device to
     /// the same destination (seconds).
     pub remember_secs: u32,
+    /// `check_outage`: how long after its last test an "allowed" still
+    /// counts while the server is away (seconds, 0: not at all; `None`: as
+    /// `remember_secs`; see [`BreakoutCheck::outage`]).
+    pub outage_secs: Option<u32>,
     /// How long a test waits for an answer (milliseconds).
     pub wait_ms: u32,
     /// The gateways of the VLAN at the server site that decide; none: the
@@ -1266,8 +1272,10 @@ impl Default for BreakoutCheck {
     fn default() -> Self {
         Self {
             mode: CheckMode::Off,
+            pace: super::CheckPace::Fast,
             silent: CheckSilent::Block,
             remember_secs: Self::REMEMBER_SECS,
+            outage_secs: None,
             wait_ms: Self::WAIT_MS,
             gateway: super::CheckGateway::default(),
         }
@@ -1814,6 +1822,11 @@ pub struct Local {
     /// The fast path of the local breakouts (only in `local.toml`: older
     /// sites refuse a key they do not know in the network).
     pub breakout_fastpath: Fastpath,
+    /// The mode of the breakout checks on this box (only ever stricter
+    /// than the network says).
+    pub breakout_check_mode: super::OwnPace,
+    /// The longest `check_outage` of the breakout checks on this box.
+    pub breakout_check_outage: super::OwnOutage,
     /// The TCP congestion control of the box.
     pub tcp_congestion: TcpCongestion,
     /// The limit of the broadcast and multicast frames into the tunnels,
