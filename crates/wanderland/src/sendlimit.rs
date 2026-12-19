@@ -826,11 +826,13 @@ impl Core {
 
     /// Asks the peers of the busy tunnels that learn what arrived.
     async fn ask(&mut self, maps: &LimitMaps, limits: &SendLimits) {
+        let now = secs(monotonic_ns());
         let keys: Vec<Key> = self
             .live
             .iter()
             .filter(|(k, l)| {
-                l.busy.is_some() && l.limit.holds() && self.law.tunnels.contains_key(*k)
+                let t = self.law.tunnels.get(*k);
+                l.limit.holds() && t.is_some_and(|t| l.busy.is_some() || t.unanswered(now))
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -838,7 +840,7 @@ impl Core {
             let Some(devices) = self.live.get(&key).map(|l| l.fed.devices.clone()) else {
                 continue;
             };
-            let Some(Counted { tx, read, at, .. }) = self.wireguard(&devices).await else {
+            let Some(Counted { rx, tx, read, at }) = self.wireguard(&devices).await else {
                 continue;
             };
             let at = secs(at);
@@ -872,6 +874,10 @@ impl Core {
             });
             while live.asked.len() > ASKED {
                 live.asked.pop_front();
+            }
+            #[allow(clippy::cast_precision_loss)]
+            if let Some(t) = self.law.tunnels.get_mut(&key) {
+                t.asked(rx as f64, at);
             }
             let late = live
                 .busy
@@ -1008,6 +1014,17 @@ fn tell(live: &mut Live, said: Said) {
             ),
             Some(limit),
         ),
+        Said::Outage { gently, limit } => (
+            format!(
+                "The tunnel to \"{name}\": the path is dead: when it is back it gets {} for the first seconds, then {}",
+                rate_text(gently),
+                limit.map_or_else(
+                    || "no send limit".to_string(),
+                    |l| format!("up to the send limit {}", rate_text(l))
+                )
+            ),
+            limit,
+        ),
         Said::Shared { limit } => (
             format!(
                 "The tunnel to \"{name}\" shares the upload with another: send limit {}",
@@ -1058,6 +1075,7 @@ fn note(live: &Live, law: Option<&Tunnel>, now: f64) -> Option<String> {
     let loses = (law.loss() >= 0.001)
         .then(|| format!("the path loses {:.1} % at any rate", law.loss() * 100.0));
     let mut note = match (law.learned(), law.checking(), law.trying()) {
+        _ if law.after_outage() => "starting gently after an outage of the path".to_string(),
         (_, true, _) => "the path drops: finding what it carries".to_string(),
         (_, _, true) => "learned; trying a little more".to_string(),
         (Some(_), ..) => "learned: just below what the path carries".to_string(),

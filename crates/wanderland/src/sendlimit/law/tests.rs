@@ -46,6 +46,10 @@ struct Path {
     /// (the bursts), and one with a line of its own behind that.
     first: Option<u8>,
     own: Option<(u8, f64)>,
+    /// Nothing gets through until then, and the peers' daemons say nothing
+    /// until then (s).
+    dead: f64,
+    silent: f64,
     queue: f64,
     now: f64,
     seed: u64,
@@ -71,6 +75,8 @@ impl Path {
             held: (0.0, 0.0),
             first: None,
             own: None,
+            dead: 0.0,
+            silent: 0.0,
             queue: 0.0,
             now: 0.0,
             seed: 7,
@@ -157,6 +163,7 @@ impl Path {
         } else {
             0.0
         };
+        let is_dead = self.now < self.dead;
         // What has no room, of that tunnel first.
         let first = self.first.and_then(|k| keys.iter().position(|x| *x == k));
         let no_room = total * over;
@@ -172,6 +179,9 @@ impl Path {
                 && own == *k
             {
                 over = over.max(1.0 - rate * MBIT * DT / offered.max(1e-9));
+            }
+            if is_dead {
+                over = 1.0;
             }
             let packets = offered / PACKET;
             // (The packets lost by chance, about as they come.)
@@ -195,7 +205,11 @@ impl Path {
         if self.n.is_multiple_of(ASK) {
             for k in &keys {
                 // (Lost as any other packet; read a moment early or late.)
-                let dead = self.chance() < over;
+                let dead = self.chance() < over || is_dead || self.now < self.silent;
+                let t = self.law.tunnels.get_mut(k).unwrap();
+                if self.senders[k].now >= 30_000.0 || t.unanswered(self.now) {
+                    t.asked(self.senders[k].got, self.now);
+                }
                 let off = (self.chance() - 0.5) * 0.002;
                 let early = (self.chance() - 0.5) * 0.002;
                 let (told, untold) = if self.chance() < 0.3 {
@@ -484,4 +498,56 @@ fn a_box_that_is_held_up_is_not_a_path_that_drops() {
             p.limit(1)
         );
     }
+}
+
+/// An outage under load: the first seconds after it are gentle, the limit is
+/// a little less than before, and what it carries is found again. It is all
+/// the same whether the limit was known or the first transfer had only just
+/// begun to lose.
+#[test]
+fn it_starts_gently_after_an_outage() {
+    for before in [20.0, 0.45] {
+        let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(120.0), None);
+        p.run(before);
+        p.dead = p.now + 3.0;
+        p.run(3.0);
+        let now = p.now;
+        println!("{before}: back at {:?}", p.law.tunnels[&1].limit(now));
+        p.reset();
+        for _ in 0..15 {
+            p.run(0.1);
+            let l = p.law.tunnels[&1].limit(p.now).unwrap() / MBIT;
+            assert!((60.0..72.0).contains(&l), "{l} after {}", p.now - now);
+        }
+        assert!(p.loss() < 1e-6 && p.rate() < 72.0, "{}", p.rate());
+        p.run(4.0);
+        println!("then {:?} {:?}", p.limit(1), p.said);
+        assert!(p.limit(1).is_some_and(|l| (88.0..100.0).contains(&l)));
+        p.run(30.0);
+        println!("at last {:?}", p.limit(1));
+        assert!(p.limit(1).is_some_and(|l| (97.0..101.0).contains(&l)));
+    }
+}
+
+/// A peer whose daemon starts again says nothing for some seconds while the
+/// traffic goes on: no outage. Nor does one limit a tunnel that lost
+/// nothing before it and does not know one.
+#[test]
+fn a_silent_daemon_is_no_outage_and_an_outage_alone_no_limit() {
+    let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(120.0), None);
+    p.run(20.0);
+    let before = p.limit(1).unwrap();
+    p.silent = p.now + 5.0;
+    p.run(10.0);
+    let after = p.limit(1).unwrap();
+    assert!((after / before - 1.0).abs() < 0.02, "{before} {after}");
+
+    let mut p = Path::new(100.0, 100e3, 0.0).with(1, Wants::Steady(20.0), None);
+    p.run(20.0);
+    p.dead = p.now + 3.0;
+    p.run(3.0);
+    assert!(p.law.tunnels[&1].limit(p.now).is_some_and(|l| l < 15.0 * MBIT));
+    p.run(6.0);
+    println!("{:?}", p.said);
+    assert_eq!(p.law.tunnels[&1].limit(p.now), None);
 }

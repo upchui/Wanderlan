@@ -30,6 +30,13 @@
 //!   lends it some ([`Law::lend`]): where the loss goes, they share an
 //!   upload; where it stays, it has that back at once, for long.
 //!
+//! * **An outage** (nothing comes back from the peer any more, no answer and
+//!   no packet): where the tunnel was at its limit, or lost before it, that
+//!   was too much, and the limit is less from then on. Whatever it was, the
+//!   path gets [`GENTLE`] of the last good rate for the first seconds after
+//!   it, then more up to all of it ([`Outage`]); that is in place before
+//!   the path is back.
+//!
 //! The delay alone never makes a limit (a deep buffer is for
 //! `relay-queue`, which holds the relay's connections to a short queue).
 //! It only counts against a try, and against a limit that is there: a
@@ -116,6 +123,43 @@ const UNEVEN: f64 = 1.25;
 /// How long two tunnels that turned out to have nothing in common on the
 /// path stay so (s).
 const APART: f64 = 600.0;
+
+/// Nothing came back for this long, and so many questions had no answer: an
+/// outage (s).
+const DEAD: f64 = 0.5;
+const DEAD_ASKS: u32 = 4;
+/// What it leaves of a limit the tunnel was at (from this share of it on).
+const AFTER: f64 = 0.95;
+const LOADED: f64 = 0.8;
+/// One within this time of another is one of the rate, also without a loss
+/// before it (s).
+const AGAIN: f64 = 60.0;
+/// The share of the last good rate right after it, for how long, and when
+/// it is all of it again (s).
+const GENTLE: f64 = 0.7;
+const GENTLE_FOR: f64 = 2.0;
+const GENTLE_END: f64 = 4.0;
+/// How long a dead path is asked whether it is back (s).
+const ASKED_FOR: f64 = 60.0;
+
+/// An outage of the path: the last good rate, since when it is, and since
+/// when the path is back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Outage {
+    good: f64,
+    began: f64,
+    back: Option<f64>,
+}
+
+impl Outage {
+    /// The most that goes onto the path now.
+    fn limit(&self, now: f64) -> f64 {
+        let on = self.back.map_or(0.0, |back| {
+            ((now - back - GENTLE_FOR) / (GENTLE_END - GENTLE_FOR)).clamp(0.0, 1.0)
+        });
+        self.good * (GENTLE + (1.0 - GENTLE) * on)
+    }
+}
 
 /// What one question and its answer say.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -204,6 +248,9 @@ pub enum Said {
     Raised { from: f64, limit: f64 },
     /// It shares the upload with another: the limit is `limit`.
     Shared { limit: f64 },
+    /// The path was dead: it starts again at `gently`, and the limit is
+    /// `limit` then.
+    Outage { gently: f64, limit: Option<f64> },
 }
 
 /// The limit of one tunnel, as it is learned.
@@ -237,6 +284,17 @@ pub struct Tunnel {
     new: bool,
     /// What the other tunnels sent when the limit was found.
     others: f64,
+    /// The first question without an answer since the last one, and how
+    /// many there are; how long one takes.
+    open: Option<f64>,
+    asks: u32,
+    trip: f64,
+    /// What WireGuard here had from the peer, and when that last was more.
+    came: f64,
+    heard: f64,
+    outage: Option<Outage>,
+    /// When the last outage began.
+    fell: Option<f64>,
     /// When the limit was last seen to hold.
     seen: f64,
     said: Vec<Said>,
@@ -261,6 +319,13 @@ impl Tunnel {
             every: PROBE_MIN,
             new: false,
             others: 0.0,
+            open: None,
+            asks: 0,
+            trip: 0.0,
+            came: 0.0,
+            heard: now,
+            outage: None,
+            fell: None,
             seen: now,
             said: Vec::new(),
         }
@@ -272,7 +337,12 @@ impl Tunnel {
             State::Probe { from: _, step, .. } => self.limit.map(|l| l * (1.0 + step)),
             _ => self.limit,
         };
-        limit.map(|l| if now < self.drain { l * DRAIN } else { l }.max(LEAST))
+        let limit = limit.map(|l| if now < self.drain { l * DRAIN } else { l });
+        match (limit, self.outage.map(|o| o.limit(now))) {
+            (Some(l), Some(gentle)) => Some(l.min(gentle)),
+            (l, gentle) => l.or(gentle),
+        }
+        .map(|l| l.max(LEAST))
     }
 
     /// The limit as it was found (without what is tried or drained).
@@ -296,6 +366,118 @@ impl Tunnel {
 
     pub fn trying(&self) -> bool {
         matches!(self.state, State::Probe { .. })
+    }
+
+    /// The path is dead, or was a moment ago.
+    pub fn after_outage(&self) -> bool {
+        self.outage.is_some()
+    }
+
+    /// A question has no answer yet, though what came since could have
+    /// brought one: asked on even without traffic, so that an outage shows
+    /// and ends.
+    pub fn unanswered(&self, now: f64) -> bool {
+        self.open.is_some_and(|q| now - q < ASKED_FOR)
+    }
+
+    /// A question went out; `came`: what WireGuard here had from the peer.
+    pub fn asked(&mut self, came: f64, now: f64) {
+        if came != self.came {
+            self.came = came;
+            self.heard = now;
+        }
+        self.open.get_or_insert(now);
+        self.asks = self.asks.saturating_add(1);
+    }
+
+    /// Whether the path died, is back, or had its gentle start.
+    fn follow(&mut self, now: f64) {
+        match self.outage {
+            None => {
+                let dead = DEAD.max(2.0 * self.trip + 0.2);
+                if self.asks >= DEAD_ASKS
+                    && self.open.is_some_and(|q| now - q > dead)
+                    && now - self.heard > dead
+                    && !self.samples.is_empty()
+                {
+                    self.died(now);
+                }
+            }
+            Some(o) if o.back.is_none() => {
+                if self.heard > o.began {
+                    self.restart(now);
+                    self.outage = Some(Outage {
+                        back: Some(now),
+                        ..o
+                    });
+                }
+            }
+            Some(o) => {
+                if o.back.is_some_and(|back| now - back > GENTLE_END) {
+                    self.outage = None;
+                    self.next = now + if self.new { PROBE_MIN } else { self.every };
+                }
+            }
+        }
+    }
+
+    /// The path died just now: what it carried before says what it gets
+    /// when it is back.
+    fn died(&mut self, now: f64) {
+        let lost = self.lost();
+        let of_rate = self.overload(&lost, 0.5).is_some()
+            || self.fell.is_some_and(|fell| now - fell < AGAIN);
+        let (sent, arrived) = self.busiest();
+        let known = self.learned();
+        let limit = match known {
+            Some(l) if sent >= l * LOADED => Some(l * AFTER),
+            None if of_rate && arrived > LEAST => Some(arrived * BELOW),
+            l => l,
+        };
+        self.new |= known.is_none();
+        self.state = State::Hold;
+        self.limit = limit.map(|l| l.max(LEAST));
+        self.drain = 0.0;
+        self.samples.clear();
+        self.since = now;
+        self.fell = Some(now);
+        let good = self.limit.unwrap_or(arrived);
+        if good < LEAST {
+            self.open = None;
+            self.asks = 0;
+            return;
+        }
+        self.outage = Some(Outage {
+            good,
+            began: now,
+            back: None,
+        });
+        self.said.push(Said::Outage {
+            gently: good * GENTLE,
+            limit: self.limit,
+        });
+    }
+
+    /// The most that was sent and that arrived per second over half a
+    /// second of the last ones.
+    fn busiest(&self) -> (f64, f64) {
+        let Some(newest) = self.samples.back().map(|s| s.sent) else {
+            return (0.0, 0.0);
+        };
+        let ratio = self.ratio();
+        let mut most = (0.0_f64, 0.0_f64);
+        for (i, a) in self.samples.iter().enumerate() {
+            if newest - a.sent > 2.0 {
+                continue;
+            }
+            if let Some(b) = self.samples.range(i..).find(|b| b.sent - a.sent >= 0.45) {
+                most.0 = most.0.max((b.path - a.path) / (b.sent - a.sent));
+                most.1 = most
+                    .1
+                    .max((b.rx - a.rx) / (b.at - a.at).max(0.1) * ratio);
+            }
+        }
+        most
     }
 
     /// When the limit was last seen to hold.
@@ -331,6 +513,10 @@ impl Tunnel {
 
     /// Takes the answer to a question.
     pub fn sample(&mut self, s: Sample, now: f64) {
+        self.open = None;
+        self.asks = 0;
+        self.heard = now;
+        self.trip = (now - s.sent).clamp(0.0, 2.0);
         if let Some(last) = self.raw {
             if s.sent <= last.sent {
                 return;
@@ -725,6 +911,9 @@ impl<K: Ord + Clone> Law<K> {
     /// Looks at every tunnel: what it said since.
     pub fn tick(&mut self, now: f64) -> Vec<(K, Said)> {
         let keys: Vec<K> = self.tunnels.keys().cloned().collect();
+        for t in self.tunnels.values_mut() {
+            t.follow(now);
+        }
         let trying = keys.iter().find(|k| self.tunnels[*k].trying()).cloned();
         if let Some(key) = &trying {
             self.try_goes_on(key, now);
@@ -986,7 +1175,11 @@ impl<K: Ord + Clone> Law<K> {
             let Some(limit) = t.limit else {
                 continue;
             };
-            if t.trying() || now < t.since + 0.5 || !t.at_limit(now) {
+            if t.trying()
+                || t.outage.is_some()
+                || now < t.since + 0.5
+                || !t.at_limit(now)
+            {
                 continue;
             }
             // What others sent when the limit was found, and no longer do.
