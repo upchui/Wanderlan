@@ -1772,7 +1772,7 @@ mod tests {
         // With the send limit too, every part to the same peers: what a box
         // with one has on a network's device and on a lane device; and each
         // of the two without the other.
-        for n in [1, 3] {
+        for n in [1, 3, 16] {
             let lane = together(n, true, true, true);
             out.push(HookSpec {
                 steer: Some(crate::sys::lanes::tests::steer(n > 1)),
@@ -3657,6 +3657,61 @@ mod tests {
         /// ([`crate::kernel::LANE_RELAY_KERNEL`] on).
         fn relay_kernel() -> bool {
             crate::kernel::running() >= Some(crate::kernel::LANE_RELAY_KERNEL)
+        }
+
+        /// The way out of a WireGuard device loads with many peers too, each
+        /// over a path of another size: what that costs the verifier (the
+        /// instructions it follows, a million at most; a line `verifier:
+        /// …` per number of peers) grows with the peers alone, not with the
+        /// sizes or the parts beside each other.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn many_peers_stay_within_the_verifier() {
+            use std::io::Write as _;
+            for access in Access::ALL {
+                restricted(|| {
+                    let maps = DaemonMaps::new();
+                    let mut refused = Vec::new();
+                    for n in [1, 4, 8, 16, 32, 64] {
+                        let mut line = format!("{access:?}, {n} peers:");
+                        for (what, h, b, l) in [
+                            ("comp", false, false, false),
+                            ("hdr", true, false, false),
+                            ("bundle", false, true, false),
+                            ("hdr+bundle", true, true, false),
+                            ("limit", false, false, true),
+                            ("hdr+limit", true, false, true),
+                            ("bundle+limit", false, true, true),
+                            ("all", true, true, true),
+                        ] {
+                            let spec = HookSpec {
+                                access,
+                                ..together(n, h, b, l)
+                            };
+                            if !loads_here(&spec) {
+                                continue;
+                            }
+                            let said = match load(&spec, maps.of(&spec, 0)) {
+                                Ok(fd) => {
+                                    let info = format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
+                                    std::fs::read_to_string(info)
+                                        .unwrap()
+                                        .lines()
+                                        .find_map(|l| l.strip_prefix("verified_insns:"))
+                                        .map_or_else(|| "?".into(), |v| v.trim().to_string())
+                                }
+                                Err(e) => {
+                                    refused.push(format!("{n} peers, {what}: {e}"));
+                                    "refused".into()
+                                }
+                            };
+                            line.push_str(&format!(" {what} {said};"));
+                        }
+                        let _ = writeln!(std::io::stderr(), "verifier: {line}");
+                    }
+                    assert!(refused.is_empty(), "{access:?}: {}", refused.join("\n"));
+                });
+            }
         }
 
         /// The verifier of the running kernel takes every program the

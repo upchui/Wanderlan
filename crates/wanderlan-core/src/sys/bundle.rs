@@ -638,10 +638,16 @@ pub(super) fn emit_out(
     }
     a.ja(next);
     a.bind(peer);
+    // What the path carries, as a number the verifier does not know (twice
+    // the same over it changes nothing): else it follows all from here on
+    // once for every size of a path, and from some 16 sizes on it gives up.
+    // Any size is right below, which asks for its bounds.
+    a.ldx(Size::W, R4, R6, SKB_LEN);
+    a.alu(XOR, R7, R4);
+    a.alu(XOR, R7, R4);
     // Its length, that of the skb.
     h.ldx(a, Size::H, R3, 2);
     a.swap16(R3);
-    a.ldx(Size::W, R4, R6, SKB_LEN);
     if off != 0 {
         a.alui(SUB, R4, off);
     }
