@@ -605,16 +605,17 @@ packets where it had 32.
 **On a line like the uplink of a mobile cell** the datagrams of one flow that
 were lost, bundled and with the split of 1.3.30, both at once on the same
 line in the lab: 60 to 70 Mbit/s (another rate every 0.2 s), 25 to 28 ms, the
-data handed on in blocks of 1 ms of which every tenth is sent again 8 ms
-later; 3 runs of 10 s each, the mean:
+data handed on in blocks of 1 ms, every tenth of them sent again 8 ms later
+but where the table says otherwise; the mean of 3 runs of 10 s (2 for the
+sender woken every 15.6 ms):
 
 | The line | Offered | Bundled | 1.3.30 |
 |---|---:|---:|---:|
 | in order | 40, 50, 55 Mbit/s | 0.00 % | 0.00 % |
-| in order, a sender woken every 15.6 ms | 60 Mbit/s | 0.00 % | 5.24 % |
+| in order, no block sent again, a sender woken every 15.6 ms | 60 Mbit/s | 0.00 % | 5.24 % |
 | the late blocks out of order | 40 Mbit/s | 0.00 % | 0.05 % |
 | | 55 Mbit/s | 0.00 % | 1.33 % |
-| every tenth packet up to 8 ms late | 40 Mbit/s | 0.00 % | 0.00 % |
+| no block sent again, every tenth packet up to 8 ms late | 40 Mbit/s | 0.00 % | 0.00 % |
 | | 55 Mbit/s | 0.00 % | 2.54 % |
 | 0.2 % of the packets lost | 55 Mbit/s | 0.39 % | 0.40 % |
 | 20 Mbit/s for 0.3 s, every 2 s on average | 40 Mbit/s | 4.66 % | 4.01 % |
