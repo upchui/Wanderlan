@@ -79,6 +79,16 @@ for way in "to:head -c 30000000 /dev/urandom >/tmp/f; sha256sum </tmp/f; ssh $ss
     test "$(x c-site1 "${way#*:}" | sort -u | grep -c .)" = 1
 done
 
+# A restart (an update) takes the address away for some seconds: the same one
+# comes back, so an open session goes on.
+x c-site1 "rm -f /tmp/session; (ssh $ssh_options 10.36.0.157 'for i in \$(seq 25); do echo \$i; sleep 1; done; echo done' >/tmp/session 2>&1 </dev/null) >/dev/null 2>&1 &"
+wait_for 10 "an SSH session to site2 is open" x c-site1 "grep -qx 2 /tmp/session"
+x site2 "wl-daemon restart"
+check "it was still running after it" x c-site1 "! grep -qx done /tmp/session"
+wait_for 60 "the session went on after the restart, to its end" x c-site1 "tail -n 1 /tmp/session | grep -qx done"
+check "nothing of it is missing" test "$(x c-site1 "grep -c . /tmp/session")" = 26
+for vid in 35 36 37; do box_ok "$vid" "VLAN $vid: there again"; done
+
 begin "Box interfaces: the main routing table stays, only the subnet is answered"
 
 check "the main table and the other rules are as before" \
@@ -186,6 +196,17 @@ begin "Box interfaces: what others do to them, an address two devices have"
 x site2 "ip addr add 10.36.0.99/24 dev wlh36; ip route add default dev wlh36 metric 5 2>/dev/null || true"
 wait_for 10 "an address and a default route of another program are taken off again" \
   x site2 "! ip addr show dev wlh36 | grep -q 10.36.0.99 && ! ip route show default | grep -q wlh36"
+check "once is a note, the interface works" grep -q '^ok .*another program configured it' \
+  <<<"$(box 36 '"\(.state) \(.notes | join("; "))"')"
+check "and is reached" ping_once c-site1 10.36.0.157
+# A program that does not give up.
+insists() {
+  x site2 "ip addr add 10.36.0.99/24 dev wlh36 2>/dev/null"
+  [ "$(box 36 .state)" = error ]
+}
+wait_for 20 "one that goes on is an error" insists
+check "which names what it did" grep -q 'again and again (the address 10.36.0.99/24)' <<<"$(box 36 .reason)"
+wait_for 10 "nothing of it stays" x site2 "! ip addr show dev wlh36 | grep -q 10.36.0.99"
 x c-site1 "ip addr add 10.36.0.158/24 dev trunk0.36"
 check "VLAN 36 gets an address that another device has" \
   x site2 "wanderlan interface set 36 --ipv4 10.36.0.158/24 --confirm"
@@ -193,25 +214,31 @@ wait_eq 20 "the status is an error" error box 36 .state
 taken=$(x c-site1 "cat /sys/class/net/trunk0.36/address")
 check "it names the device that has it" grep -qi "$taken" <<<"$(box 36 .reason)"
 x c-site1 "ip addr del 10.36.0.158/24 dev trunk0.36"
-wait_eq 90 "once it is free site2 takes it" ok box 36 .state
+wait_eq 90 "once it is free site2 takes it" 10.36.0.158/24 box 36 '.addresses[0].address'
 
 begin "Box interfaces: nothing is left after a crash, a stop and a cleanup"
 
 # box_left: what of the box interfaces is on site2 (a device of someone
-# else with such a name is not wanderlan's).
+# else with such a name is not wanderlan's). Rules of one priority are for
+# different networks, so their order says nothing.
 box_left() {
   x site2 "ip -o link show | grep -oE ' wlhp?[0-9]+(-[a-z0-9]+)?' | grep -v ' wlh77' | sort
-    for f in -4 -6; do ip \$f rule show | grep 'proto 89'; ip \$f route show table all proto 89; done 2>/dev/null
+    for f in -4 -6; do { ip \$f rule show | grep 'proto 89'; ip \$f route show table all proto 89; } | sort; done 2>/dev/null
     nft list tables | grep wanderlan-box; true"
 }
 x site2 "ip link add wlh77 type dummy"
+# (What the other program did stays in the status for ten minutes, not over a
+# restart.)
+x site2 "wl-daemon restart"
 for vid in 35 36 37; do box_ok "$vid" "VLAN $vid is well"; done
 whole=$(box_left)
 check "the interfaces, rules, routes and tables are there" \
   eval '[ "$(grep -c . <<<"$whole")" -gt 10 ]'
 x site2 'p=$(cat /run/wanderland.pid); kill -9 "$p"; while kill -0 "$p" 2>/dev/null; do sleep 0.1; done; rm -f /run/wanderland.pid; wl-daemon start'
 for vid in 35 36 37; do box_ok "$vid" "VLAN $vid is well after kill -9 and a start"; done
-check "everything is as before, nothing twice" test "$(box_left)" = "$whole"
+after=$(box_left)
+check "everything is as before, nothing twice" test "$after" = "$whole"
+[ "$after" = "$whole" ] || diff <(echo "$whole") <(echo "$after")
 check "VLAN 37 is removed while the daemon runs" \
   x site2 "wanderlan interface remove 37 --confirm"
 wait_for 10 "its interface is gone, the others stay" \
