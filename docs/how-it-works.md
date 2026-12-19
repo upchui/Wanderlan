@@ -240,6 +240,32 @@ What it does is constants in
   `/proc/sys/net/ipv4/tcp_congestion_control`, see below), the rest of
   `/proc/sys` stays read-only. All of it runs in the kernel; only the
   breakout traffic is connection-tracked;
+* with a [box interface](box-interfaces.md), an address of the box itself in
+  a VLAN: a veth pair, `wlhp<vid>` a port of the bridge (only in that VLAN,
+  untagged), `wlh<vid>` its other end, a network card of the box. No BPF
+  program is on either, and those of the trunk and the tunnels do not
+  change: to them it is one more device. The main routing table does not
+  change either. Each has a table of its own (from `0x57800000` on) with
+  its subnet, its `routes` and `unreachable default`, and routing rules of
+  protocol 89 that lead there: 1110 what has its address or is bound to it,
+  1111 the peers (always the main table), 1112 the main table for the
+  networks of the interface, without its default route, 1113 and after
+  those networks, the longest prefix first, and only with `default_route`
+  32700 to 32702, just before the main table. IPv4 rules for new
+  connections match the source `0.0.0.0`, which a packet has only until the
+  kernel chose one. The rules and the `unreachable` are there before the
+  address, and the filter before the interface goes up. The filter is the
+  nftables table `netdev wanderlan-box`, with a chain at the ingress and one
+  at the egress hook of each `wlh<vid>` alone, without connection tracking
+  (the sets `asked4_…` and `asked6_…` remember for 60 s where the box sent
+  UDP); the table `inet wanderlan-box` drops what would be forwarded from or
+  to one, the table `arp wanderlan-box` keeps the uplink from answering ARP
+  for its address. The daemon does DHCP, the question whether an address
+  is free (RFC 5227) and the router advertisements itself, over a packet
+  socket per interface, and hears from the kernel when another program
+  changes the ruleset, an address or a route there. The addresses DHCP gave
+  are kept in `/var/lib/wanderlan/box-interfaces.json`, to ask for the same
+  after a restart;
 * with a [breakout check](local-breakout.md#breakout-check) on a VLAN of
   a breakout: the nftables table `inet wanderlan-fwcheck` (its own, so the
   verdicts in its sets stay when the table of the breakouts is written

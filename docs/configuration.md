@@ -175,6 +175,19 @@ was not restarted in between.
 | `storm` (local) | `"off"` | The most broadcast and multicast frames per second of a VLAN that go into each tunnel of this box, e.g. `1000`; the rest is dropped. `"off"`: no limit. See [Broadcast storms](#broadcast-storms). |
 | `[storm_vlans]` (local) | none | VLANs with a limit of their own instead of `storm`: `<VLAN> = <frames/s>` or `"off"` (none for that VLAN), e.g. `20 = 5000`, `40 = "off"`. `wanderlan settings storm-vlan <vlan> <frames/s\|off\|default>`; the configuration check warns of an entry for a VLAN this site does not have (it has no effect). |
 | `[priority]` (local) | none | The class of VLANs in the shaper of the tunnels (only with `shape`): `<VLAN> = "voice"`, `"video"` or `"bulk"`, e.g. `20 = "voice"`; every other VLAN is best effort. `wanderlan settings priority <vlan> <voice\|video\|bulk\|default>`; the configuration check warns of an entry for a VLAN this site does not have (it has no effect). See [Performance](performance.md). |
+| `[interfaces.<VLAN>]` (local) | none | An address of this box itself in a VLAN of the network (its ID, or `native`): a [box interface](box-interfaces.md), one table per VLAN with the keys below, e.g. `[interfaces.10]` with `ipv4 = "dhcp"`. `wanderlan interface add\|set\|remove`, or `b` in the VLANs of the terminal UI. Older versions refuse a `local.toml` with it: remove the interfaces before a downgrade. |
+| `[tunnels."<identity>".interfaces.<VLAN>]` (local) | none | The same in a VLAN of the trunk of its own of the tunnel to that site (only with `trunk` above). |
+| `interfaces.<VLAN>.mac` (local) | `"derived"` | Its MAC address: `"derived"` (from the machine id and the serial number of the hardware, the network and the VLAN: the same after a new installation, another one with a new image or on another board), `"random"` (drawn once, then kept here as `"random:<MAC>"`) or an address such as `"02:00:5e:00:53:1e"`. See [The MAC address](box-interfaces.md#the-mac-address). |
+| `interfaces.<VLAN>.ipv4` (local) | `"dhcp"` | `"dhcp"`, an address with the prefix of its subnet (`"192.0.2.57/24"`) or `"off"`. |
+| `interfaces.<VLAN>.gateway` (local) | what DHCP names | The gateway of the VLAN, used only for `routes` and `default_route`. |
+| `interfaces.<VLAN>.ipv6` (local) | `"off"` | `"off"`, `"slaac"` (the prefix a router of the VLAN advertises) or an address with its prefix (`"2001:db8::57/64"`). |
+| `interfaces.<VLAN>.gateway6` (local) | the router that advertises itself | As `gateway`, for IPv6; may be link-local. |
+| `interfaces.<VLAN>.routes` (local) | none | Networks behind the gateway that the box reaches here and answers here, e.g. `["198.51.100.0/24"]`. Without them it is reached [from the subnet of the VLAN only](box-interfaces.md#who-reaches-the-box). |
+| `interfaces.<VLAN>.default_route` (local) | `false` | `true`: new connections of the box to everywhere else leave here too, while a tunnel with the VLAN is up; the tunnels and what wanderlan itself sends stay on the uplink. One interface of the box can have it. |
+| `interfaces.<VLAN>.dns` (local) | what DHCP names | DNS servers for `dns_domains`. |
+| `interfaces.<VLAN>.dns_domains` (local) | none | The domains they are asked for, with systemd-resolved. Without them the servers are only shown; the DNS of the box is never replaced. |
+| `interfaces.<VLAN>.allow` (local) | `["ssh", "ping"]` | What the VLAN reaches on the box: `"ssh"`, `"ping"`, `"http"`, `"https"`, `"snmp"`, ports such as `"tcp/8443"` or `"udp/5000-5010"`; `[]`: nothing. The ports of wanderlan stay closed. |
+| `interfaces.<VLAN>.allow_from` (local) | everyone the box answers | Only these addresses or networks, e.g. `["192.0.2.10"]`. |
 
 Every file is checked when it is loaded or applied; problems are reported
 with file and line:

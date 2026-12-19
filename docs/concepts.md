@@ -21,7 +21,8 @@ each other and do not even know about each other; whether traffic flows
 between two sites is decided by the VLANs alone. Gateways and DHCP servers
 of the network stay where they are; wanderlan does not route or hand out
 addresses (only a [local breakout](local-breakout.md) routes, and only the
-public destinations of its VLANs).
+public destinations of its VLANs). A box itself has no address in the VLANs
+either, unless it gets one as a [box interface](box-interfaces.md).
 
 ## Servers and clients
 

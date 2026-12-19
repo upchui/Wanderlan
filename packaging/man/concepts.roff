@@ -90,6 +90,17 @@ A server breaks out nothing: the gateways are there.
 A port of the uplink of a client leads to a device of one of its VLANs, as
 a router at home does it, also without a local breakout.
 .TP
+.B Box interfaces
+A box has no address in the VLANs unless it gets one with \fBwanderlan
+interface\fR: by DHCP or entered, with a MAC address that stays the same.
+It is reached there, also through the tunnels, by SSH and ping (more with
+\fB\-\-allow\fR), from the subnet of the VLAN only (more with
+\fB\-\-routes\fR).
+The route of the box to its uplink never changes: each box interface has a
+routing table of its own.
+The derived MAC address is made from the machine id and the serial number
+of the hardware: a new image or another board gives a new one.
+.TP
 .B Identities and keys
 Every box has an \fIidentity\fR, a key pair it makes the first time it is
 configured or joins; its public half names the site.
