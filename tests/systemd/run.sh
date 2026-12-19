@@ -612,10 +612,14 @@ wait_for 60 "beta: alpha says again that it puts the tunnel packets together" \
   eval '[ "$(split_between_of beta alpha)" = true ]'
 check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
 # (A tunnel with lanes splits them whatever is set and the path does with
-# fragments; with one lane beta follows the test of the path again.)
+# fragments; with one lane beta follows the test of the path again. So the
+# lanes first: beta has just started and has one until it heard alpha's
+# offer, up to 6 s. And about 5 s after the start it takes what alpha can do
+# back until alpha's next answer, 0.2 s in which it splits by itself.)
 if [ "$RELAY" = 1 ]; then
+  with_lanes beta alpha
   sleep 3
-  check "beta still splits them between the boxes: its tunnel to alpha has lanes" \
+  wait_for 10 "beta still splits them between the boxes: its tunnel to alpha has lanes" \
     eval '[ "$(split_between_of beta alpha)" = true ]'
   check "beta: one lane to alpha" x beta "wanderlan settings lanes alpha 1 --confirm"
 fi
