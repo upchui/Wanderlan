@@ -21,6 +21,12 @@ enum Wants {
     Steady(f64),
     /// As TCP: more until it loses, then less.
     Tcp,
+    /// The same from its first packet on, with more than the usual loss in
+    /// mind: for that long (s) it sends twice as much with every round trip
+    /// that loses nothing, and all of a round trip at once, as far as no
+    /// limit spreads it. So it overflows a small buffer long before the path
+    /// is full.
+    Starts(f64),
     /// As one TCP connection that takes no loss at all, and grows slowly.
     Weak,
     /// The same, and it gives way to a queue too.
@@ -41,6 +47,9 @@ struct Sender {
     round: f64,
     /// What it sends now (bytes/s).
     now: f64,
+    /// Until when it begins, and what is left to send of this round trip.
+    fresh: f64,
+    left_over: f64,
     /// What left and arrived of the rounds of each number.
     left: [Left; limit::ROUNDS],
     arrived: [f64; limit::ROUNDS],
@@ -94,6 +103,9 @@ struct Path {
     stuck: f64,
     /// It loses this share for a tenth of a second, this often (s).
     bursts: (f64, f64),
+    /// A round trip of the senders (s), and a limit that is not learned.
+    trip: f64,
+    fixed: Option<f64>,
     queue: f64,
     now: f64,
     seed: u64,
@@ -129,6 +141,8 @@ impl Path {
             delay: [Moves::default(); LANES + 1],
             stuck: 0.0,
             bursts: (0.0, 1.0),
+            trip: 0.05,
+            fixed: None,
             queue: 0.0,
             now: 0.0,
             seed: 7,
@@ -168,10 +182,15 @@ impl Path {
             lost: 0.0,
             round: 0.0,
             now: 0.0,
+            fresh: 0.0,
+            left_over: 0.0,
             left: [Left::default(); limit::ROUNDS],
             arrived: [0.0; limit::ROUNDS],
         });
         (s.wants, s.rate, s.lost) = (wants, rate, 0.0);
+        if let Wants::Starts(secs) = wants {
+            s.fresh = self.now + secs;
+        }
     }
 
     fn delayed(mut self, delays: Delays) -> Self {
@@ -242,25 +261,44 @@ impl Path {
         self.queue = (self.queue - self.rate * DT).max(0.0);
         let mut offered = Vec::new();
         for k in &keys {
-            let limit = self.law.tunnels[k].limit(self.now).unwrap_or(f64::INFINITY);
+            let limit = self
+                .fixed
+                .or(self.law.tunnels[k].limit(self.now))
+                .unwrap_or(f64::INFINITY);
             let s = self.senders.get_mut(k).unwrap();
-            if self.now - s.round >= 0.05 {
+            if self.now - s.round >= self.trip {
                 s.round = self.now;
+                let usual = if let Wants::Starts(_) = s.wants {
+                    self.random * 1.5
+                } else {
+                    0.0
+                };
+                let much = s.lost > s.rate * self.trip * (TCP_TAKES + usual);
                 s.rate = match s.wants {
                     Wants::Steady(rate) => rate * MBIT,
-                    Wants::Tcp if s.lost > s.rate * 0.05 * TCP_TAKES => {
-                        (s.rate * 0.8).max(5.0 * MBIT)
+                    Wants::Tcp | Wants::Starts(_) if much => (s.rate * 0.8).max(5.0 * MBIT),
+                    Wants::Starts(_) if self.now < s.fresh => {
+                        (s.rate * 2.0).min(limit * 1.2).min(1250.0 * MBIT)
                     }
-                    Wants::Tcp => (s.rate * 1.15).min(limit * 1.2).min(1250.0 * MBIT),
-                    Wants::Weak | Wants::Shy if s.lost > s.rate * 0.05 * 0.001 => {
+                    Wants::Tcp | Wants::Starts(_) => {
+                        (s.rate * 1.15).min(limit * 1.2).min(1250.0 * MBIT)
+                    }
+                    Wants::Weak | Wants::Shy if s.lost > s.rate * self.trip * 0.001 => {
                         (s.rate * 0.7).max(0.5 * MBIT)
                     }
                     Wants::Shy if self.queue > self.buffer * 0.4 => (s.rate * 0.97).max(0.5 * MBIT),
                     Wants::Weak | Wants::Shy => (s.rate + 0.7 * MBIT).min(limit * 1.2),
                 };
                 s.lost = 0.0;
+                s.left_over = s.rate * self.trip;
             }
-            offered.push(s.rate.min(limit) * DT);
+            offered.push(if self.now < s.fresh {
+                let now = s.left_over.min(limit.min(1250.0 * MBIT) * DT);
+                s.left_over -= now;
+                now
+            } else {
+                s.rate.min(limit) * DT
+            });
         }
         let total: f64 = offered.iter().sum();
         let room = (self.buffer - self.queue + self.rate * DT).max(0.0);
@@ -1080,4 +1118,57 @@ fn a_wrong_low_limit_from_before_does_not_hold() {
             assert!(took.is_some_and(|t| t < 20.0), "{took:?}");
         }
     }
+}
+
+/// A transfer begins with bursts that overflow a small buffer long before
+/// the path is full, also where packets are lost by chance. What is learned
+/// of that holds it down for a few seconds at most: it gets nearly what a
+/// fixed limit lets it have.
+#[test]
+fn the_bursts_a_transfer_begins_with_cost_seconds_only() {
+    let mut bad = Vec::new();
+    for rate in [50.0, 100.0] {
+        for random in [0.0, 0.01, 0.03, 0.05] {
+            for (trip, bursts, seed) in [
+                (0.05, 1.0, 1),
+                (0.05, 3.0, 2),
+                (0.1, 1.0, 3),
+                (0.1, 1.0, 4),
+                (0.1, 1.0, 5),
+                (0.1, 3.0, 6),
+                (0.1, 3.0, 7),
+                (0.1, 3.0, 8),
+            ] {
+                let run = |fixed: Option<f64>| {
+                    let mut p = Path::new(rate, 300_000.0, random)
+                        .with(1, Wants::Starts(bursts), None)
+                        .delayed(Delays {
+                            sway: 0.03,
+                            lanes: 0.008,
+                            passes: true,
+                        });
+                    (p.seed, p.trip, p.fixed) = (seed, trip, fixed);
+                    p.run(3.0);
+                    p.reset();
+                    p.run(7.0);
+                    let first = p.rate();
+                    p.run(30.0);
+                    (first, p.rate(), p.loss())
+                };
+                let fixed = run(Some(rate * 0.98 * MBIT));
+                let auto = run(None);
+                let (first, all) = (auto.0 / fixed.0, auto.1 / fixed.1);
+                println!(
+                    "{rate} Mbit/s, {random} lost, {trip} s, bursts for {bursts} s, {seed}: {first:.2} to 10 s, {all:.2} to 40 s of {:.1} ({:.4} lost, {:.4} fixed)",
+                    fixed.1, auto.2, fixed.2
+                );
+                // (The worst: 5 % lost by chance and 3 s of bursts, where the first limit is
+                // a fifth of the path and takes till second 10 to get to it.)
+                if all < 0.9 || first < 0.45 {
+                    bad.push((rate, random, trip, seed, first, all));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of 64: {bad:.2?}", bad.len());
 }

@@ -741,13 +741,17 @@ learned too (0.3 s at least, 1.6 s at most). From that:
   much is lost at a lower rate, the rate was not the reason (a mobile cell
   loses some packets at any rate): the limit goes back to what it was, and
   that share counts as the path's own from then on.
+* The first limit of a path may be far too low: the bursts a transfer begins
+  with overflow a small buffer long before the line is full. It is no less than
+  half of the most that arrived, and the first try for more comes at once and
+  asks for up to twice as much, until one shows what the line carries.
 * Loss that comes and goes by itself looks as if a lower limit had helped.
   Nothing is done for a loss that ended while the tunnel sent as much as
   before, and where it comes back at the limits found for it, after the
   third time the limit goes back to what it was before the first.
-* At the limit and without loss it tries a little more, 2 % first and twice
-  that with each step that arrives whole: 5 s after the last change, up to
-  20 s apart once it keeps finding the same edge. So it follows a line that
+* At the limit and without loss it tries a little more, 2 % first and two to
+  three times that with each step that arrives whole: 5 s after the last
+  change, up to 15 s apart once it keeps finding the same edge. So it follows a line that
   gets faster. One that gets slower drops, and the limit follows within a
   second or two.
 * Far below what the path has carried before, or at a limit it only knows
