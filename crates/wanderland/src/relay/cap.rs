@@ -388,6 +388,27 @@ const LOADED_HOLD: Duration = Duration::from_secs(600);
 /// legs without a cap 180 more.
 const OVER_BUSY: f64 = 75_000.0;
 
+/// What the legs of a tunnel with a send limit hold together at most
+/// ([`Caps::set_limits`]): what leaves at its rate in this time and two
+/// round trips. The limit paces what leaves, not what MPTCP gives a lane
+/// before: 60 legs with their whole buffers had 3 MB on each lane that had
+/// not left, the lanes of a connection came seconds apart, and at 98 Mbit/s
+/// 51 to 56 arrived in order while the line was full; at 24.5 Mbit/s they
+/// took up to 280 MB in their first second, more than a minute's worth.
+/// (A leg keeps two thirds of its buffer full at least, the limit up to
+/// 100 ms of packets with few of them.)
+const LIMIT_HOLD: Duration = Duration::from_millis(500);
+/// Open legs that send nothing share that as if one in so many began to
+/// send: a program opens all its connections, then sends on all at once,
+/// within a tick.
+const LIMIT_IDLE: usize = 4;
+/// What a leg has of it at least (bytes as set). Less than
+/// [`relay::LEG_CAP_MIN`]: 60 legs at 24.5 Mbit/s would hold 1.3 s of the
+/// rate with that. MPTCP sends what is not acknowledged for some 300 ms
+/// again over a lane that has nothing to send: 378 packets a second came
+/// twice there, with this 73.
+const LIMIT_LEAST: u32 = 8 << 10;
+
 /// A split as the caps see it: its id, its peer, its counts.
 pub type Leg = (u64, Ipv4Addr, Arc<Counts>);
 
@@ -411,6 +432,11 @@ fn over(floor: &Floor, rtts: &[(u8, u32)]) -> Option<f64> {
 /// [`SHARES`].
 fn usual(legs: usize) -> f64 {
     SHARES[legs.clamp(1, 4) - 1]
+}
+
+/// The cap of a leg that `cap` and `bound` leave it (0: none).
+fn least(cap: Option<u32>, bound: Option<u32>) -> u32 {
+    cap.into_iter().chain(bound).min().unwrap_or(0)
 }
 
 /// The mean of `rtts` without the least and the greatest of them, where
@@ -460,6 +486,10 @@ pub struct Caps {
     queue_ms: u32,
     /// The peers' own q (ms; 0: no cap), by their tunnels' `relay_queue`.
     queues: BTreeMap<Ipv4Addr, u32>,
+    /// The send limits of the peers' tunnels now (bits/s;
+    /// [`Self::set_limits`]), and the legs that sent in the last tick.
+    limits: BTreeMap<Ipv4Addr, u64>,
+    sending: BTreeSet<u64>,
     /// The legs' buffer as set: the most a cap gives.
     max: u32,
     peers: BTreeMap<Ipv4Addr, Peer>,
@@ -678,6 +708,10 @@ struct Peer {
     seeded: Option<(f64, usize)>,
     /// Its busy legs at the last tick.
     busy: usize,
+    /// Those that were, and the others, also where it is not capped (for
+    /// [`Caps::bound`]).
+    sending: usize,
+    resting: usize,
     /// The counts of its splits that began since the last tick.
     fresh: Vec<Arc<Counts>>,
     /// The round trips of the probes since the last tick (µs), and when one
@@ -1518,6 +1552,8 @@ impl Caps {
         Self {
             queue_ms,
             queues: BTreeMap::new(),
+            limits: BTreeMap::new(),
+            sending: BTreeSet::new(),
             max,
             peers: BTreeMap::new(),
             seen: HashMap::new(),
@@ -1631,6 +1667,42 @@ impl Caps {
             }
         }
         self.queues = queues;
+    }
+
+    /// The rates of the tunnels that have a send limit now (bits/s, by
+    /// peer; [`crate::sendlimit`]): their legs together hold no more than
+    /// what leaves in [`LIMIT_HOLD`], capped or not. A leg that begins has
+    /// its share at once, the others theirs from the next tick on.
+    pub fn set_limits(&mut self, limits: BTreeMap<Ipv4Addr, u64>) {
+        self.limits = limits;
+    }
+
+    /// What a leg to `peer` may hold at most under the send limit of its
+    /// tunnel (as set: the kernel doubles it; `None`: it has none): its
+    /// share, with those that send (it is one of them: `sends`) and those
+    /// that began since the last tick.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    fn bound(&self, peer: Ipv4Addr, sends: bool) -> Option<u32> {
+        let rate = *self.limits.get(&peer)? as f64 / 8.0;
+        let (legs, floor) = self.peers.get(&peer).map_or((1, 0), |p| {
+            let rest = if sends {
+                0
+            } else {
+                p.resting.div_ceil(LIMIT_IDLE)
+            };
+            (
+                (p.sending + p.fresh.len() + rest).max(1),
+                p.floor.rtt().unwrap_or(0),
+            )
+        });
+        let secs = LIMIT_HOLD.as_secs_f64() + 2.0 * f64::from(floor) / 1e6;
+        let each = rate * secs / 2.0 / count(legs);
+        // (A float past a u32 saturates.)
+        Some((each as u32).clamp(LIMIT_LEAST.min(self.max), self.max))
     }
 
     /// The queue allowance of the legs to `peer` (ms; 0: no cap), and
@@ -1880,17 +1952,13 @@ impl Caps {
         for (id, peer, counts) in legs {
             let busy = busy.is_none_or(|b| b.contains(id));
             let queue_ms = self.queue(*peer).0;
-            let cap = self
-                .peers
-                .get(peer)
-                .filter(|_| queue_ms > 0)
-                .and_then(|p| {
-                    let n = p.busy.max(p.fresh.len());
-                    let n = if busy { n.max(1) } else { n + 1 };
-                    p.cap(n, queue_ms, self.max)
-                })
-                .unwrap_or(0);
-            counts.cap.store(cap, Ordering::Relaxed);
+            let cap = self.peers.get(peer).filter(|_| queue_ms > 0).and_then(|p| {
+                let n = p.busy.max(p.fresh.len());
+                let n = if busy { n.max(1) } else { n + 1 };
+                p.cap(n, queue_ms, self.max)
+            });
+            let bound = self.bound(*peer, self.sending.contains(id));
+            counts.cap.store(least(cap, bound), Ordering::Relaxed);
         }
     }
 
@@ -1929,6 +1997,10 @@ impl Caps {
         for peer in per.keys() {
             self.peers.entry(*peer).or_default();
         }
+        let mut open: BTreeMap<Ipv4Addr, [usize; 2]> = BTreeMap::new();
+        for (id, peer, _) in legs {
+            open.entry(*peer).or_default()[usize::from(!busy.contains(id))] += 1;
+        }
         let max = f64::from(self.max);
         let wire = self.wire.take();
         let mut ended = false;
@@ -1936,6 +2008,7 @@ impl Caps {
             let queue_ms = queue_of(queues, default, *peer);
             let load = per.get(peer).copied().unwrap_or_default();
             p.fresh.clear();
+            [p.sending, p.resting] = open.get(peer).copied().unwrap_or_default();
             let carried = wire.as_ref().map_or([load.out, load.back], |w| {
                 w.get(peer).copied().unwrap_or_default()
             });
@@ -2043,6 +2116,7 @@ impl Caps {
             keep.due |= ended;
         }
         self.write_kept(now);
+        self.sending.clone_from(&busy);
         self.put(legs, Some(&busy));
     }
 
@@ -2050,25 +2124,31 @@ impl Caps {
     /// others that began since the last tick, as shares of one more each.
     pub fn start(&mut self, peer: Ipv4Addr, counts: &Arc<Counts>) {
         let (queue_ms, max) = (self.queue(peer).0, self.max);
-        let Some(p) = self
-            .peers
-            .get_mut(&peer)
-            .filter(|p| queue_ms > 0 && p.aim(1, queue_ms).is_some())
-        else {
+        let limited = self.limits.contains_key(&peer);
+        if limited {
+            self.peers.entry(peer).or_default();
+        }
+        let Some(p) = self.peers.get_mut(&peer) else {
             counts.cap.store(0, Ordering::Relaxed);
             return;
         };
-        if p.window.is_none() {
+        let capped = queue_ms > 0 && p.aim(1, queue_ms).is_some();
+        if !capped && !limited {
+            counts.cap.store(0, Ordering::Relaxed);
+            return;
+        }
+        if capped && p.window.is_none() {
             p.window = Some(p.first_window(Instant::now(), 1));
             p.legs = 1;
             p.phase = Phase::Start;
             p.started = 0;
         }
         p.fresh.push(counts.clone());
-        let cap = p
-            .cap(p.busy + p.fresh.len(), queue_ms, max)
-            .unwrap_or_default();
-        for c in &p.fresh {
+        let cap = capped
+            .then(|| p.cap(p.busy + p.fresh.len(), queue_ms, max))
+            .flatten();
+        let cap = least(cap, self.bound(peer, true));
+        for c in self.peers.get(&peer).iter().flat_map(|p| &p.fresh) {
             c.cap.store(cap, Ordering::Relaxed);
         }
     }
@@ -2093,6 +2173,104 @@ mod tests {
     use super::*;
 
     const PEER: Ipv4Addr = Ipv4Addr::new(240, 0, 0, 2);
+
+    /// What `legs` may hold together, in seconds at `rate` (bits/s; the
+    /// kernel doubles what is set).
+    fn holds(legs: &[Leg], rate: u64) -> f64 {
+        legs.iter().map(|l| f64::from(cap(l)) * 16.0).sum::<f64>() / rate as f64
+    }
+
+    /// Under a send limit the legs together hold what leaves in half a
+    /// second, capped by a queue or not: from their first byte on, also
+    /// where a program opened all of them before it sends on any; one leg
+    /// has it all, and without a limit nothing changes.
+    #[test]
+    fn under_a_send_limit_the_legs_hold_half_a_second_of_it() {
+        const MAX: u32 = 4 << 20;
+        let rate = 98_000_000;
+        for queue_ms in [0, 10] {
+            let mut caps = Caps::new(queue_ms, MAX);
+            let mut now = Instant::now();
+            let legs: Vec<Leg> = (0..60).map(leg).collect();
+            // Without a limit: as before.
+            caps.start(PEER, &legs[0].2);
+            assert_eq!(cap(&legs[0]), 0, "{queue_ms}");
+            caps.set_limits([(PEER, rate)].into());
+            for l in &legs {
+                caps.start(PEER, &l.2);
+            }
+            assert!((0.45..0.6).contains(&holds(&legs, rate)), "{queue_ms}");
+            // A tick before they send: at most some times that.
+            now += S;
+            caps.tick(now, &BTreeMap::new(), &BTreeMap::new(), &legs);
+            let idle = holds(&legs, rate);
+            assert!((1.0..2.5).contains(&idle), "{queue_ms}: {idle}");
+            // They all send.
+            for l in &legs {
+                backlog(l, 900, 200_000);
+            }
+            now += S;
+            caps.tick(now, &BTreeMap::new(), &BTreeMap::new(), &legs);
+            let all = holds(&legs, rate);
+            assert!((0.45..0.6).contains(&all), "{queue_ms}: {all}");
+            // One goes on: what there is, as much as a leg has.
+            for _ in 0..2 {
+                backlog(&legs[7], 900, 12_000_000);
+                now += S;
+                caps.tick(now, &BTreeMap::new(), &BTreeMap::new(), &legs);
+            }
+            let one = holds(&legs[7..8], rate);
+            assert!((0.45..0.6).contains(&one), "{queue_ms}: {one}");
+            // The limit goes.
+            caps.set_limits(BTreeMap::new());
+            now += S;
+            caps.tick(now, &BTreeMap::new(), &BTreeMap::new(), &legs);
+            assert!(legs.iter().all(|l| cap(l) == 0), "{queue_ms}");
+        }
+    }
+
+    /// A long path gets two round trips more; at a low rate no leg gets
+    /// less than the least cap; the cap of a queue holds below the limit's.
+    #[test]
+    fn the_bound_of_a_send_limit_follows_the_path_and_has_a_least() {
+        let (l, now) = (leg(1), Instant::now());
+        let mut caps = Caps::new(0, 64 << 20);
+        caps.set_limits([(PEER, 98_000_000)].into());
+        caps.tick(
+            now,
+            &floors(200_000),
+            &BTreeMap::new(),
+            std::slice::from_ref(&l),
+        );
+        let long = holds(std::slice::from_ref(&l), 98_000_000);
+        assert!((0.85..1.0).contains(&long), "{long}");
+        caps.set_limits([(PEER, 1_000_000)].into());
+        caps.tick(
+            now + S,
+            &floors(20_000),
+            &BTreeMap::new(),
+            std::slice::from_ref(&l),
+        );
+        assert_eq!(cap(&l), 1_000_000 / 16 * 54 / 100);
+        caps.set_limits([(PEER, 100_000)].into());
+        caps.tick(
+            now + 2 * S,
+            &floors(20_000),
+            &BTreeMap::new(),
+            std::slice::from_ref(&l),
+        );
+        assert_eq!(cap(&l), LIMIT_LEAST);
+        assert_eq!(
+            [
+                least(Some(7), Some(9)),
+                least(Some(9), Some(7)),
+                least(None, Some(7)),
+                least(Some(7), None),
+                least(None, None)
+            ],
+            [7, 7, 7, 7, 0]
+        );
+    }
     const S: Duration = Duration::from_secs(1);
 
     fn leg(id: u64) -> Leg {

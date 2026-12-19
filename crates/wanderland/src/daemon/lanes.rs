@@ -717,6 +717,11 @@ impl Controller {
                     // (Read anew at every lanes tick: a change of
                     // local.toml holds without a restart.)
                     queue_ms: cfg.local.relay_queue(t.peer).ms(),
+                    limit_bps: self
+                        .limits
+                        .status(&self.network, t.peer)
+                        .and_then(|s| s.rate_bps)
+                        .filter(|bps| *bps > 0),
                     probed: self.probes.read().ok().and_then(|probes| {
                         let p = probes.get(&t.peer)?;
                         let rtt = std::time::Duration::try_from_secs_f64(p.rtt_ms? / 1e3).ok()?;
