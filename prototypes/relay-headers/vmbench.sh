@@ -55,7 +55,9 @@ CG=/sys/fs/cgroup$(cut -d: -f3 "/proc/$(docker inspect -f '{{.State.Pid}}' "$C")
 host() { awk '/^cpu / { print $2 + $3 + $4 + $7 + $8 }' /proc/stat; awk '/usage_usec/ { print int($2 / 10000) }' "$CG/cpu.stat"; }
 gate() { # until the others leave the CPUs alone for two seconds (at most GATES times 2 s)
   local a b i; for i in $(seq ${GATES:-90}); do a=($(host)); sleep 2; b=($(host)); [ $((b[0] - a[0] - b[1] + a[1])) -le $((2 * ${GATE:-600})) ] && return; done; }
-g dev-b 10 "pkill iperf3; iperf3 -s -D >/dev/null 2>&1; true"
+# (The old server has to be gone before the new one can have its port.)
+g dev-b 30 "pkill iperf3; while pgrep iperf3 >/dev/null; do sleep 0.1; done; iperf3 -s -D; for i in \$(seq 50); do ss -tlnH | grep -q :5201 && exit 0; sleep 0.1; done; exit 1" ||
+  { echo "no iperf3 server on dev-b" >&2; exit 1; }
 [ "${TEST:-}" != feel ] || [ -f "$OUT" ] || printf 'round\tmode\tline\ttest\tconns\tdir\tvalue\n' >"$OUT"
 [ -f "$OUT" ] || printf 'round\tmode\tline\tconns\tdir\tMbit\tretrans\tbytes\tinsA\tinsB\tcpuA\tcpuB\twireA_tx\twireA_rx\tpktsA_tx\tpktsA_rx\tothers\n' >"$OUT"
 id=$(docker inspect -f '{{.Id}}' "$C")
@@ -96,24 +98,25 @@ PY
 }
 J() { g dev-a 60 "iperf3 -c 10.20.0.2 -J $*"; }
 row() { printf '%s\t' "$@" | sed 's/\t$/\n/' >>"$OUT"; }
+need() { [[ $1 =~ ^[0-9.e+-]+$ ]] || { echo "no value (\"$1\"): stopped" >&2; exit 1; }; }
 feel() { # feel <round> <mode> <line>
   local c d i v
   for c in $CONNS; do for d in $DIRS; do
     gate
     v=$(J -P "$c" -t "${SECS:-10}" -O 2 "$([ "$d" = down ] && echo -R)" | jq -r '.end.sum_received.bits_per_second / 1e6')
-    row "$@" rate "$c" "$d" "${v:-0}"
+    need "$v"; row "$@" rate "$c" "$d" "$v"
   done; done
   [ "${RATES_ONLY:-0}" != 1 ] || return 0
   for i in 1 2 3 4; do # (what came in the first ten tenths of a download)
     v=$(J -R -t 3 -i 0.1 | jq -r '[.intervals[].sum | select(.end <= 1.05) | .bytes] | add / 1e6')
-    row "$@" first 1 down "${v:-0}"
+    need "$v"; row "$@" first 1 down "$v"
   done
   for d in $DIRS idle; do
     [ "$d" = idle ] || J -P 4 -t 12 "$([ "$d" = down ] && echo -R)" >/dev/null &
     v=$(g dev-a 30 "sleep 3; ping -i 0.05 -c 160 10.20.0.2 | sed -n 's/.*time=\([0-9.]*\).*/\1/p'" |
       sort -n | awk '{ a[NR] = $1 } END { print a[int(NR * .5) + 1], a[int(NR * .95)] }')
     wait
-    row "$@" ping50 4 "$d" "${v% *}"; row "$@" ping95 4 "$d" "${v#* }"
+    need "${v% *}"; row "$@" ping50 4 "$d" "${v% *}"; row "$@" ping95 4 "$d" "${v#* }"
   done
 }
 for r in $(seq "$R"); do
