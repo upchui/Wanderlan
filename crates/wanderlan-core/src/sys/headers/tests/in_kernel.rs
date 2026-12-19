@@ -268,8 +268,11 @@ fn options(p: &[u8]) -> Result<(Option<Dss>, Vec<u8>), String> {
 }
 
 /// What is wrong with `got`, which came out where `sent` went in: nothing
-/// where it says the same to TCP and MPTCP (a data packet that went by
-/// itself has no data ACK).
+/// where it says the same to TCP and MPTCP, as the kernel needs it: every
+/// data packet with a data ACK (that of one that went by itself is long
+/// past) and with the mapping of its own bytes, whatever that of the sender
+/// covered. (Without the first the kernel takes the connection for plain
+/// TCP, with two mappings for a byte it resets the subflow.)
 fn differs(sent: &[u8], got: &[u8], isn: u32) -> Result<(), String> {
     let (hs, hg) = (
         20 + usize::from(sent[32] >> 4) * 4,
@@ -294,32 +297,33 @@ fn differs(sent: &[u8], got: &[u8], isn: u32) -> Result<(), String> {
     if b.map.is_none() {
         return check(a == b, "data ACK alone");
     }
-    if let Some(ack) = b.ack {
-        check(a.ack == Some(ack), "data ACK")?;
+    let Some(ack) = b.ack else {
+        return Err("no data ACK".into());
+    };
+    if a.ack != Some(ack) {
+        // (Far from anything in flight, before it or after: the kernel
+        // ignores both. 32 bits of the sender's tell nothing here.)
+        let sent = a.ack.unwrap_or(0);
+        let far = sent.wrapping_sub(ack).cast_signed().unsigned_abs();
+        check(sent >> 32 == 0 || far > 1 << 40, "data ACK")?;
     }
     let (Some((dsn, ssn, len, fin)), Some((gdsn, gssn, glen, gfin))) = (a.map, b.map) else {
         return Err("mapping".into());
     };
-    // Every byte belongs to the same byte of the connection; none beyond
-    // the mapping, its end at the same place.
+    // Every byte belongs to the same byte of the connection; DATA_FIN only
+    // where the sender's mapping ends.
     let pay = u32::try_from(got.len() - hg).unwrap();
     let rel = be32_at(got, 24).wrapping_sub(isn);
     let at = rel.wrapping_sub(ssn);
     let gat = rel.wrapping_sub(gssn);
     let end = u32::from(len) - u32::from(fin);
     let gend = u32::from(glen) - u32::from(gfin);
-    check(gat + pay <= gend, "the mapping is too short")?;
     check(
         dsn.wrapping_add(u64::from(at)) == gdsn.wrapping_add(u64::from(gat)),
         "another byte of the connection",
     )?;
-    check(at - gat + gend <= end, "the mapping is too long")?;
-    if gfin {
-        check(fin && at - gat + gend == end, "DATA_FIN")?;
-    } else {
-        check(!fin || at + pay != end, "DATA_FIN lost")?;
-    }
-    Ok(())
+    check(gat == 0 && gend == pay, "not the mapping of its own bytes")?;
+    check(gfin == (fin && at + pay == end), "DATA_FIN")
 }
 
 /// The option of a data segment as the kernel writes it.
@@ -595,7 +599,11 @@ fn fuzz(access: Access, flows: u32, steps: u32, seed: u64) -> Option<Seen> {
                 .unwrap_or_else(|| panic!("{flow}/{step}: dropped on the way out"));
             seen.packets += 1;
             let what = if !compressed(&w) {
-                assert_eq!(unstamped(&w), p, "{flow}/{step}: whole");
+                // (As it is, or with the mapping of its own bytes.)
+                if unstamped(&w) != p {
+                    differs(&p, &unstamped(&w), isn)
+                        .unwrap_or_else(|e| panic!("{flow}/{step}: whole, sent: {e}"));
+                }
                 assert_eq!(w[38] >> 4, VERSION, "{flow}/{step}: stamped");
                 seen.whole += 1;
                 "whole"
@@ -775,7 +783,12 @@ fn a_subflow_goes_without_the_option() {
         let (w, g) = over(&boxes, 0, &p);
         assert!(compressed(&w) && w[32] & 4 == 0, "by itself");
         assert_eq!(w.len() + 28, p.len());
-        assert_eq!(options(&g).unwrap().0.unwrap().ack, None);
+        assert_eq!(differs(&p, &unstamped(&g), e[0].isn), Ok(()));
+        assert_eq!(
+            options(&g).unwrap().0.unwrap().ack,
+            Some(0u64.wrapping_sub(1 << 62)),
+            "a data ACK, though long past"
+        );
         let p = pure_ack(&e, 1, &mut rng);
         let (w, g) = over(&boxes, 1, &p);
         assert_eq!((w.len(), w[9]), (32, ACK_PROTO));
@@ -832,6 +845,68 @@ fn a_subflow_goes_without_the_option() {
     }
 }
 
+/// Whole and compressed packets of one mapping of the kernel: each comes
+/// out with the mapping of its own bytes, also the whole ones, and those
+/// leave with it too from the first compressed one on (the other box may
+/// have lost its programs meanwhile). Before that they leave as today.
+#[test]
+#[ignore = "needs CAP_BPF"]
+fn a_mapping_in_parts_whole_and_not() {
+    for access in Access::ALL {
+        let Some(boxes) = boxes(access) else { continue };
+        let mut rng = Rng(123);
+        for round in 0..64u32 {
+            let mut e = ends(&mut rng);
+            handshake(&boxes, &e, None, false, &mut rng);
+            let (dsn, first) = (e[0].dsn, e[0].rel);
+            let (wide, fin) = (round & 8 == 0, round & 16 != 0);
+            let opts = dss(
+                e[1].dsn,
+                wide,
+                dsn,
+                first as u32,
+                3 * 1400 + u16::from(fin),
+                fin,
+            );
+            let mut went = false;
+            for part in 0..3u32 {
+                // (The way it is marked: a DSCP keeps it whole.)
+                let whole = round >> part & 1 == 1;
+                let t = Tcp {
+                    seq: e[0].seq(e[0].rel),
+                    ack: e[1].seq(e[1].rel),
+                    flags: 0x10,
+                    tos: if whole { 0x20 } else { 0 },
+                };
+                let payload: Vec<u8> = (0..1400).map(|_| rng.next() as u8).collect();
+                let p = packet(&e[0], &e[1], t, &opts, &payload, &mut rng);
+                e[0].rel += 1400;
+                let (w, g) = over(&boxes, 0, &p);
+                assert_eq!(compressed(&w), !whole, "{access:?} {round}/{part}");
+                // (The DSCP stays on a whole one; the rest is compared.)
+                let plain = |q: &[u8]| {
+                    let mut q = unstamped(q);
+                    assert_eq!(q[1], t.tos);
+                    q[1] = 0;
+                    set_len(&mut q);
+                    q
+                };
+                let sent = plain(&p);
+                if whole {
+                    if went {
+                        differs(&sent, &plain(&w), e[0].isn).unwrap();
+                    } else {
+                        assert_eq!(unstamped(&w), p, "{access:?} {round}/{part}: as today");
+                    }
+                }
+                differs(&sent, &plain(&g), e[0].isn)
+                    .unwrap_or_else(|e| panic!("{access:?} {round}/{part}: {e}"));
+                went |= !whole;
+            }
+        }
+    }
+}
+
 /// A peer without the programs (an older version, or they are missing):
 /// everything goes whole, whoever opened the subflow, and its SYN asks for
 /// no more than it can take whole.
@@ -861,9 +936,9 @@ fn a_peer_without_the_programs_gets_whole_packets() {
 }
 
 /// The programs of a box go, or what they knew, while the subflow runs:
-/// the first packet that comes from there without a stamp ends it, the
-/// peer's kernel answers what it cannot read, and after 3 s of nothing at
-/// all a retransmission goes whole.
+/// the first packet that comes from there without a stamp ends it for good,
+/// the peer's kernel answers what it cannot read, and after half a second
+/// of nothing at all a retransmission goes whole.
 #[test]
 #[ignore = "needs CAP_BPF"]
 fn what_goes_missing_ends_it() {
@@ -884,10 +959,58 @@ fn what_goes_missing_ends_it() {
     // The programs of box 1 are gone: its ACK comes as the kernel made it.
     let mut e = ends(&mut rng);
     warm(&mut e, &mut rng);
+    let before = e.clone();
     let p = pure_ack(&e, 1, &mut rng);
     assert_eq!(run(&boxes[0].input, &p).unwrap(), p);
     let p = data(&mut e, 0, 1400, &mut rng);
-    assert_eq!(unstamped(&run(&boxes[0].out, &p).unwrap()), p);
+    assert_eq!(run(&boxes[0].out, &p).unwrap(), p, "without a stamp too");
+    // They are back (with what they knew): nothing changes, on neither side.
+    let w = run(&boxes[1].out, &pure_ack(&e, 1, &mut rng)).unwrap();
+    assert_eq!(w[9], ACK_PROTO);
+    run(&boxes[0].input, &w).unwrap();
+    for from in [0, 1, 0, 1] {
+        let p = data(&mut e, from, 1400, &mut rng);
+        let (w, g) = over(&boxes, from, &p);
+        assert_eq!(unstamped(&w), p);
+        assert_eq!(unstamped(&g), p);
+    }
+    for k in [0, 1] {
+        let s = boxes[k].maps.subflows().unwrap()[&key_of(&e, k)];
+        assert!(!s.ready && !s.peer, "{k}: {s:?}");
+    }
+    // A block of the kernel, its first part sent compressed before that:
+    // again, it has the mapping of its own bytes (others of the block may
+    // have come restored), the rest that of the block.
+    let parts = |e: &End, to: &End, rng: &mut Rng| {
+        let o = dss(to.dsn, true, e.dsn, e.rel as u32, 2 * 1400, false);
+        [0, 1400].map(|at| {
+            let t = Tcp {
+                seq: e.seq(e.rel + at),
+                ack: to.seq(to.rel),
+                flags: 0x10,
+                tos: 2,
+            };
+            packet(e, to, t, &o, &[7; 1400], rng)
+        })
+    };
+    let mut first = before[0].clone();
+    first.rel -= 1400;
+    first.dsn = first.dsn.wrapping_sub(1400);
+    let [again, new] = parts(&first, &before[1], &mut rng);
+    let w = run(&boxes[0].out, &again).unwrap();
+    assert_ne!(w, again);
+    assert_eq!(differs(&again, &w, e[0].isn), Ok(()));
+    assert_eq!(run(&boxes[1].input, &w).unwrap(), w);
+    assert_eq!(run(&boxes[0].out, &new).unwrap(), new);
+    assert_eq!(run(&boxes[1].input, &new).unwrap(), new);
+    // As it comes from a box whose programs went: the same at this end.
+    let mut first = before[1].clone();
+    first.rel -= 1400;
+    first.dsn = first.dsn.wrapping_sub(1400);
+    let [again, new] = parts(&first, &before[0], &mut rng);
+    let g = run(&boxes[0].input, &again).unwrap();
+    assert_eq!(differs(&again, &g, e[1].isn), Ok(()));
+    assert_eq!(run(&boxes[0].input, &new).unwrap(), new);
 
     // Box 1 forgot the subflow: what comes is a pure ACK from before the
     // window, which its kernel answers; the answer has no stamp.
@@ -906,8 +1029,7 @@ fn what_goes_missing_ends_it() {
     run(&boxes[0].input, &w).unwrap();
     let p = data(&mut e, 0, 1400, &mut rng);
     let (w, g) = over(&boxes, 0, &p);
-    assert!(!compressed(&w));
-    assert_eq!(unstamped(&g), p);
+    assert_eq!((&w, &g), (&p, &p), "as today");
 
     // Box 1 knows another subflow with these ports: the same, at the first
     // one that goes by itself.
@@ -947,7 +1069,7 @@ fn what_goes_missing_ends_it() {
     let p = data(&mut e, 0, 1400, &mut rng);
     assert!(compressed(&run(&boxes[0].out, &p).unwrap()));
     assert!(compressed(&run(&boxes[0].out, &p).unwrap()), "sent again");
-    std::thread::sleep(std::time::Duration::from_millis(3100));
+    std::thread::sleep(std::time::Duration::from_millis(600));
     assert_eq!(unstamped(&run(&boxes[0].out, &p).unwrap()), p, "whole");
     let p = data(&mut e, 0, 1400, &mut rng);
     assert!(compressed(&run(&boxes[0].out, &p).unwrap()), "a new one");

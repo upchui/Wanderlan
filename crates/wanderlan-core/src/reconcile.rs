@@ -2376,30 +2376,32 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         Change::SetHook {
             dev,
             spec,
-            tcx: false,
-            ..
-        } => net.set_hook(index_of(dev)?, spec).await?,
-        Change::SetHook {
-            dev,
-            spec,
-            tcx: true,
-            ..
-        } => net.set_tcx_hook(index_of(dev)?, spec).await?,
-        Change::DelHook {
-            dev,
-            direction,
-            tcx: false,
-            ..
+            old,
+            tcx,
         } => {
-            net.del_hook(index_of(dev)?, *direction).await?;
+            let headers = spec.headers.as_ref();
+            crate::sys::headers::attaching(dev, spec.direction, headers, old.is_some());
+            if *tcx {
+                net.set_tcx_hook(index_of(dev)?, spec).await?;
+            } else {
+                net.set_hook(index_of(dev)?, spec).await?;
+            }
         }
         Change::DelHook {
             dev,
             direction,
-            tcx: true,
+            tcx,
+            moved,
             ..
         } => {
-            net.del_tcx_hook(index_of(dev)?, *direction).await?;
+            if !moved {
+                crate::sys::headers::attaching(dev, *direction, None, true);
+            }
+            if *tcx {
+                net.del_tcx_hook(index_of(dev)?, *direction).await?;
+            } else {
+                net.del_hook(index_of(dev)?, *direction).await?;
+            }
         }
         Change::DelOldFrag { dev } => net.del_old_frag(index_of(dev)?).await?,
         Change::DelOldSpeed { dev } => net.del_old_speed(index_of(dev)?).await?,

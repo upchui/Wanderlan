@@ -36,9 +36,15 @@
 //! (so every TCP ignores it, and older boxes leave it 0): `vvvv ttt iiiiiii
 //! 00`, the version ([`VERSION`]), the token (below) and the index of the
 //! peer here. A box sends compressed packets on a subflow only once it got
-//! a stamped one there, and no more as soon as one comes without (a box
-//! whose programs are gone, an older one at the other end of a new
-//! connection).
+//! a stamped one there. One without a stamp after that ends it on this
+//! subflow for good, both ways: the programs of the peer are gone or were,
+//! or a box that knows the connection but not its SYNs took their place.
+//! This box then sends whole packets without a stamp, so that the peer does
+//! the same. New legs start anew.
+//!
+//! The daemon of the box whose programs were gone forgets its entries
+//! before it puts them back ([`attaching`]), which comes to the same: no
+//! stamp without an entry.
 //!
 //! # A data packet
 //!
@@ -61,10 +67,32 @@
 //! Two layouts: with the data ACK (its low 39 bits in `y` and `x`; the
 //! receiver knows the rest, it is near the data it sent itself), where the
 //! peer is known to know the high half of `delta`; else by itself, with the
-//! high half of `delta` in `x` and without a data ACK (which every ACK
-//! carries anyway). The token says which high half a box knows: a bit that
+//! high half of `delta` in `x`, in `y` whether the sender's block goes past
+//! a multiple of 4 GB of the subflow, and without a data ACK (which every
+//! ACK carries anyway). The token says which high half a box knows: a bit that
 //! it knows one, and its low two bits. Every retransmission goes by itself,
 //! so nothing that a box believes of the other can stop a connection.
+//!
+//! A packet by itself still gets a data ACK when it is restored, one long
+//! past ([`PAST`]), which the kernel ignores. It needs one: where the first
+//! packet in order that the active end gets on a subflow has none (the ACK
+//! before it was lost), its kernel takes the whole connection for plain TCP
+//! (`check_fully_established`) while the other end goes on with MPTCP. The
+//! connection then stands still, or ends early without an error.
+//!
+//! # One mapping at a time
+//!
+//! A mapping of the kernel covers a block of up to 64 KB, that of a
+//! restored packet its own bytes. The two must not meet: bytes that lie in
+//! the mapping in force and bring another one are invalid to the kernel
+//! (`get_mapping_status`), which resets the subflow. So on a subflow that
+//! goes without the option a whole packet gets the mapping of its own bytes
+//! too, when it comes in. Where the subflow ends that (no stamp, above),
+//! each direction has a last place up to which packets went without the
+//! option: those sent again from before it still get their own mapping,
+//! everything after it keeps the kernel's. Only the first block of a
+//! connection, which has `MP_CAPABLE`, cannot be cut: the legs start with a
+//! hello of one packet, and nothing follows before it is answered.
 //!
 //! The check is over the first sequence number of the sender, how often
 //! the numbers of the subflow have wrapped and the high half of `delta`: a
@@ -105,7 +133,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::bpf::*;
 use super::hook::{Count, Headers};
+use super::tc::Direction;
 use crate::relay::PORT_FIRST;
+use tracing::{info, warn};
 
 /// The switch: `0` turns it off on this box (unset or `1`: on), for both
 /// directions: the box stamps nothing, so no peer sends it compressed
@@ -135,10 +165,16 @@ pub const PEERS_MAX: usize = 127;
 const SMALL: i32 = 1000;
 /// The most segments of a block (their number fits the 6 bits of the ID).
 const SEGS_MAX: i32 = 64;
-/// How long nothing may have come on a subflow before a retransmission
-/// goes whole (ns): the last resort against a peer that cannot restore it
-/// and does not say so.
-const SILENT_NS: u64 = 3_000_000_000;
+/// How far before what this box sent last the data ACK lies of a restored
+/// packet that came without one: older than anything in flight, so the
+/// kernel ignores it (`ack_update_msk`). (Where this box sent nothing yet,
+/// the value may lie anywhere; the kernel ignores it outside the window,
+/// and it lies inside once in 2^38 connections.)
+const PAST: u64 = 1 << 62;
+/// How long data may wait for any packet of the peer before it is sent
+/// again whole (ns): the last resort against a peer that cannot restore it
+/// any more and does not say so.
+const SILENT_NS: u64 = 500_000_000;
 
 /// The map of the subflows (a hash): key the peer's inner address (4
 /// bytes), this box's port and the peer's (2 each), all as on the wire;
@@ -147,7 +183,7 @@ pub const SUBFLOW_MAP: &str = "wl_hdr_subflow";
 /// Its size: several thousand connections over four lanes.
 pub const SUBFLOW_MAX: u32 = 65536;
 pub const KEY_LEN: usize = 8;
-pub const VALUE_LEN: usize = 120;
+pub const VALUE_LEN: usize = 144;
 /// The map of the MSS (a hash): key a peer's inner address, value the
 /// largest MSS (u32) a SYN of it without a stamp may carry.
 pub const MSS_MAP: &str = "wl_hdr_mss";
@@ -173,11 +209,17 @@ const E_N_OUT_BIG: i16 = 88;
 const E_N_OUT_ACK: i16 = 96;
 const E_N_IN: i16 = 104;
 const E_N_IN_ACK: i16 = 112;
+/// Once a subflow goes whole for good, the bytes before these offsets keep
+/// the mapping of their own packets: those that came here, those sent.
+const E_ICUT: i16 = 120;
+const E_OCUT: i16 = 128;
+/// When the first data was sent since the last packet came in.
+const E_OUT_NS: i16 = 136;
 
 /// The flags of [`E_IN`]: the peer's first sequence number is known;
 const IN_HAVE: i32 = 1;
-/// the subflow is left alone for good (timestamps, or packets that do not
-/// fit what is known of it);
+/// the subflow goes whole for good (timestamps, packets that do not fit
+/// what is known of it, or a peer that restored no more);
 const IN_BROKEN: i32 = 2;
 /// its last packet here was stamped or compressed: it restores.
 const IN_RESTORES: i32 = 4;
@@ -233,6 +275,10 @@ pub struct Subflow {
     /// Data blocks and ACKs restored.
     pub restored: u64,
     pub restored_acks: u64,
+    /// When its last packet came in, and when the first data was sent since
+    /// then (ns of the monotonic clock).
+    pub heard_ns: u64,
+    pub sent_ns: u64,
 }
 
 impl Subflow {
@@ -262,7 +308,14 @@ impl Subflow {
             acks: u64_at(E_N_OUT_ACK),
             restored: u64_at(E_N_IN),
             restored_acks: u64_at(E_N_IN_ACK),
+            heard_ns: u64_at(E_IN_NS),
+            sent_ns: u64_at(E_OUT_NS),
         })
+    }
+
+    /// Data waits for any packet of the peer.
+    pub fn unanswered(&self) -> bool {
+        self.sent_ns > self.heard_ns
     }
 }
 
@@ -367,6 +420,70 @@ pub fn made_header_maps() -> Option<Arc<HeaderMaps>> {
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .map(Arc::clone)
+}
+
+/// The peers whose legs the program has that this process last put on a
+/// device, by its name and direction.
+static ATTACHED: Mutex<BTreeMap<(String, Direction), BTreeSet<Ipv4Addr>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Whose entries are no longer true when a program for `peers` comes onto a
+/// device: the one before it was for `had` and is still `there`, or not.
+/// Where it is gone, packets passed that the entries know nothing of.
+fn forgotten(
+    had: Option<&BTreeSet<Ipv4Addr>>,
+    peers: &BTreeSet<Ipv4Addr>,
+    there: bool,
+) -> BTreeSet<Ipv4Addr> {
+    match had {
+        None => BTreeSet::new(),
+        Some(had) if there => peers.difference(had).copied().collect(),
+        Some(had) => peers.union(had).copied().collect(),
+    }
+}
+
+/// Before the reconcile puts a program onto the device `dev` (`headers`:
+/// what it has of this; `None` too where it takes the program away), or
+/// before it replaces the one there (`there`: the kernel had one). Where
+/// the packets of a peer's legs passed without a program meanwhile, its
+/// entries go first: the subflows that run go whole for good, both ways.
+/// (A program that comes back in the middle would give the packets another
+/// mapping than those before them, and the kernel resets a subflow for
+/// that.)
+pub fn attaching(dev: &str, direction: Direction, headers: Option<&Headers>, there: bool) {
+    let peers: BTreeSet<Ipv4Addr> = headers
+        .map(|h| h.peers.iter().map(|(p, _)| *p).collect())
+        .unwrap_or_default();
+    let mut attached = lock(&ATTACHED);
+    let key = (dev.to_string(), direction);
+    if peers.is_empty() && !attached.contains_key(&key) {
+        return;
+    }
+    let gone = forgotten(attached.get(&key), &peers, there);
+    attached.insert(key, peers);
+    drop(attached);
+    let Some(maps) = made_header_maps().filter(|_| !gone.is_empty()) else {
+        return;
+    };
+    let keys: Vec<Key> = match maps.subflows() {
+        Ok(all) => all.into_keys().filter(|k| gone.contains(&k.peer)).collect(),
+        Err(e) => {
+            warn!("Lane relay: the table of the legs' packets is not read: {e}");
+            return;
+        }
+    };
+    if keys.is_empty() {
+        return;
+    }
+    for key in &keys {
+        if let Err(e) = maps.forget(*key) {
+            warn!("Lane relay: an entry of the table of the legs' packets stays: {e}");
+        }
+    }
+    info!(
+        "Lane relay: the program for the legs' packets was not on {dev}: {} subflows go on with their MPTCP option",
+        keys.len()
+    );
 }
 
 /// The switch of this process, as its start read it.
@@ -500,28 +617,29 @@ pub fn range_of(index: u8) -> Ipv4Addr {
 
 /// The headers of the packet on the stack (80 bytes: IP, TCP and the most
 /// options; they leave from here).
-const S_H: i16 = -480;
+const S_H: i16 = -504;
 /// The option (28 bytes; its 64-bit numbers aligned).
-const S_D: i16 = -396;
+const S_D: i16 = -420;
 /// The key of the subflow.
-const S_K: i16 = -368;
+const S_K: i16 = -392;
 /// Values of 8 bytes.
-const S_IDX: i16 = -360;
-const S_HL: i16 = -352;
-const S_PAY: i16 = -344;
-const S_RTX: i16 = -336;
-const S_FIN: i16 = -328;
-const S_DELTA: i16 = -320;
-const S_X: i16 = -312;
-const S_Y: i16 = -304;
+const S_IDX: i16 = -384;
+const S_HL: i16 = -376;
+const S_PAY: i16 = -368;
+const S_RTX: i16 = -360;
+const S_FIN: i16 = -352;
+const S_DELTA: i16 = -344;
+const S_X: i16 = -336;
+const S_Y: i16 = -328;
 /// A new entry, or the packet of a pure ACK.
-const S_NEW: i16 = -296;
+const S_NEW: i16 = -320;
 /// (After it, above -176.)
 const S_STRIP: i16 = -168;
+/// Whether the mapping at [`S_D`] was cut to the packet's own bytes.
+const S_CUT: i16 = -144;
 const S_LAY: i16 = -160;
 const S_NHL: i16 = -152;
 /// (The way in.)
-const S_GROW: i16 = S_STRIP;
 const S_DACK: i16 = S_NHL;
 
 const BPF_ADJ_ROOM_NET: i32 = 0;
@@ -537,8 +655,6 @@ const fn word(b: [u8; 4]) -> u32 {
 const DSS_28: u32 = word([0x1e, 0x1a, 0x20, 0x0f]);
 /// DSS with a data ACK of 32 bits and a mapping of 64.
 const DSS_24: u32 = word([0x1e, 0x16, 0x20, 0x0d]);
-/// DSS with a mapping of 64 bits alone.
-const DSS_20: u32 = word([0x1e, 0x12, 0x20, 0x0c]);
 /// DSS with a data ACK of 64 bits alone.
 const DSS_ACK: u32 = word([0x1e, 0x0c, 0x20, 0x03]);
 /// DATA_FIN in it.
@@ -693,6 +809,136 @@ fn ports(a: &mut Asm, h: i16, way: u8, other: u8) {
     a.bind(done);
 }
 
+/// The mapping of the data packet whose headers are at [`S_H`] and whose
+/// first byte has the offset in r7: the option onto [`S_D`], its length to
+/// [`S_STRIP`], whether this packet has the DATA_FIN to [`S_FIN`], and in
+/// r5 where in its mapping the packet starts. On to `none` where it has
+/// none the kernel writes on an established subflow.
+fn mapping(a: &mut Asm, off: i32, none: Label) {
+    // (Both written in any case, though read only where there is a mapping:
+    // without CAP_PERFMON the verifier follows a branch also the way the
+    // processor may guess it, and kernel 6.6 refuses what is not written
+    // there.)
+    a.sti(Size::DW, R10, S_STRIP, 0);
+    for at in (0..28).step_by(4) {
+        a.sti(Size::W, R10, S_D + at, 0);
+    }
+    // The option, last in the header (one block of SACK may come before
+    // it): its last 24 bytes lie at the same place either way.
+    let wide = a.label();
+    let narrow = a.label();
+    let dss = a.label();
+    a.ldx(Size::DW, R2, R10, S_HL);
+    for (hl, to) in [(68, wide), (80, wide), (64, narrow), (76, narrow)] {
+        a.jmpi(JEQ, R2, hl, to);
+    }
+    a.ja(none);
+    for (label, strip, what) in [(wide, 28, DSS_28), (narrow, 24, DSS_24)] {
+        let at = S_D + 28 - i16::try_from(strip).unwrap_or(28);
+        a.bind(label);
+        a.alui(ADD, R2, off - strip);
+        load_at(a, at, strip, none);
+        a.ldx(Size::W, R2, R10, at);
+        a.mov(R3, R2);
+        a.alu32i(AND, R2, !DSS_FIN);
+        a.jmp32i(JNE, R2, what, none);
+        a.alui(RSH, R3, 28);
+        a.alui(AND, R3, 1);
+        a.stx(Size::DW, R10, S_FIN, R3);
+        a.movi(R2, strip);
+        a.stx(Size::DW, R10, S_STRIP, R2);
+        if strip == 28 {
+            a.ja(dss);
+        }
+    }
+    a.bind(dss);
+    a.ldx(Size::H, R2, R10, S_D + 26);
+    a.jmpi(JNE, R2, 0x0101, none);
+    a.ldx(Size::H, R3, R10, S_D + 24);
+    a.swap16(R3);
+    a.jmpi(JEQ, R3, 0, none);
+    a.ldx(Size::W, R4, R10, S_D + 20);
+    a.swap32(R4);
+    a.jmpi(JEQ, R4, 0, none);
+    // r5: where in its mapping the packet starts. All of it lies there.
+    a.mov(R5, R7);
+    a.alu32(SUB, R5, R4);
+    a.jmpi(JGT, R5, 0xffff, none);
+    a.ldx(Size::DW, R2, R10, S_FIN);
+    a.alu(SUB, R3, R2);
+    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.alu(ADD, R2, R5);
+    a.jmp(JGT, R2, R3, none);
+    // (DATA_FIN goes with the last byte of the mapping.)
+    let last = a.label();
+    a.jmp(JEQ, R2, R3, last);
+    a.movi(R2, 0);
+    a.stx(Size::DW, R10, S_FIN, R2);
+    a.bind(last);
+}
+
+/// Cuts the mapping at [`S_D`] to the bytes of the packet itself (after
+/// [`mapping`]; see the module doc); on to `same` where it is that already.
+fn own_mapping(a: &mut Asm, same: Label) {
+    let cut = a.label();
+    let narrow = a.label();
+    let fin = a.label();
+    a.ldx(Size::DW, R3, R10, S_PAY);
+    a.ldx(Size::DW, R2, R10, S_FIN);
+    a.alu(ADD, R3, R2);
+    a.swap16(R3);
+    a.jmpi(JNE, R5, 0, cut);
+    a.ldx(Size::H, R2, R10, S_D + 24);
+    a.jmp(JEQ, R2, R3, same);
+    a.bind(cut);
+    a.stx(Size::H, R10, S_D + 24, R3);
+    a.mov(R2, R7);
+    a.swap32(R2);
+    a.stx(Size::W, R10, S_D + 20, R2);
+    a.ldx(Size::DW, R2, R10, S_D + 12);
+    a.swap64(R2);
+    a.alu(ADD, R2, R5);
+    a.swap64(R2);
+    a.stx(Size::DW, R10, S_D + 12, R2);
+    a.ldx(Size::DW, R2, R10, S_FIN);
+    a.jmpi(JNE, R2, 0, fin);
+    a.ldx(Size::DW, R2, R10, S_STRIP);
+    a.jmpi(JEQ, R2, 24, narrow);
+    for at in [S_D, S_D + 4] {
+        if at != S_D {
+            a.bind(narrow);
+        }
+        a.ldx(Size::W, R2, R10, at);
+        a.alu32i(AND, R2, !DSS_FIN);
+        a.stx(Size::W, R10, at, R2);
+        if at == S_D {
+            a.ja(fin);
+        }
+    }
+    a.bind(fin);
+}
+
+/// The option at [`S_D`] back into the packet; on to `done` in any case.
+fn put_mapping(a: &mut Asm, off: i32, done: Label) {
+    let narrow = a.label();
+    a.ldx(Size::DW, R2, R10, S_HL);
+    a.ldx(Size::DW, R3, R10, S_STRIP);
+    a.jmpi(JEQ, R3, 24, narrow);
+    for strip in [28, 24] {
+        if strip == 24 {
+            a.bind(narrow);
+        }
+        a.mov(R1, R6);
+        a.alui(ADD, R2, off - strip);
+        a.mov(R3, R10);
+        a.alui(ADD, R3, i32::from(S_D) + 28 - strip);
+        a.movi(R4, strip);
+        a.movi(R5, 0);
+        a.call(SKB_STORE_BYTES);
+        a.ja(done);
+    }
+}
+
 /// The way out (r6 the skb): first in the program of a network's WireGuard
 /// device and of its lane devices. Packets of no leg go on to `next`; those
 /// of a leg leave from here, without the option, or stamped, or as they
@@ -780,8 +1026,8 @@ pub(super) fn emit_out(
     a.jmpi(JEQ, R0, 0, as_is);
     a.mov(R9, R0);
     a.ldx(Size::W, R2, R9, E_IN);
-    a.alui(AND, R2, IN_HAVE | IN_BROKEN);
-    a.jmpi(JNE, R2, IN_HAVE, as_is);
+    a.alui(AND, R2, IN_HAVE);
+    a.jmpi(JEQ, R2, 0, as_is);
     a.ldx(Size::W, R2, R9, E_OUT);
     a.jmpi(JEQ, R2, 0, as_is);
     // The headers' length, the payload's.
@@ -817,68 +1063,47 @@ pub(super) fn emit_out(
     a.jmp(JSLE, R3, R4, old);
     a.stx(Size::DW, R9, E_OSEQ, R3);
     a.bind(old);
-    // The option, last in the header (one block of SACK may come before
-    // it): its last 24 bytes lie at the same place either way.
-    let wide = a.label();
-    let narrow = a.label();
-    let dss = a.label();
-    a.ldx(Size::DW, R2, R10, S_HL);
-    for (hl, to) in [(68, wide), (80, wide), (64, narrow), (76, narrow)] {
-        a.jmpi(JEQ, R2, hl, to);
-    }
-    a.ja(whole);
-    for (label, strip, what) in [(wide, 28, DSS_28), (narrow, 24, DSS_24)] {
-        let at = S_D + 28 - i16::try_from(strip).unwrap_or(28);
-        a.bind(label);
-        a.alui(ADD, R2, off - strip);
-        load_at(a, at, strip, whole);
-        a.ldx(Size::W, R2, R10, at);
-        a.mov(R3, R2);
-        a.alu32i(AND, R2, !DSS_FIN);
-        a.jmp32i(JNE, R2, what, whole);
-        a.alui(RSH, R3, 28);
-        a.alui(AND, R3, 1);
-        a.stx(Size::DW, R10, S_FIN, R3);
-        a.movi(R2, strip);
-        a.stx(Size::DW, R10, S_STRIP, R2);
-        if strip == 28 {
-            a.ja(dss);
-        }
-    }
-    a.bind(dss);
-    a.ldx(Size::H, R2, R10, S_D + 26);
-    a.jmpi(JNE, R2, 0x0101, whole);
-    a.ldx(Size::H, R3, R10, S_D + 24);
-    a.swap16(R3);
-    a.jmpi(JEQ, R3, 0, whole);
-    a.ldx(Size::W, R4, R10, S_D + 20);
-    a.swap32(R4);
-    a.jmpi(JEQ, R4, 0, whole);
-    // r5: where in its mapping the packet starts. All of it lies there.
-    a.mov(R5, R7);
-    a.alu32(SUB, R5, R4);
-    a.jmpi(JGT, R5, 0xffff, whole);
-    a.ldx(Size::DW, R2, R10, S_FIN);
-    a.alu(SUB, R3, R2);
-    a.ldx(Size::DW, R2, R10, S_PAY);
-    a.alu(ADD, R2, R5);
-    a.jmp(JGT, R2, R3, whole);
-    // (DATA_FIN goes with the last byte of the mapping.)
-    let last = a.label();
-    a.jmp(JEQ, R2, R3, last);
-    a.movi(R2, 0);
-    a.stx(Size::DW, R10, S_FIN, R2);
-    a.bind(last);
+    // Whole for good: only what was sent before that, and after others left
+    // without the option, is touched.
+    let sound = a.label();
+    let map = a.label();
+    a.ldx(Size::W, R2, R9, E_IN);
+    a.alui(AND, R2, IN_BROKEN);
+    a.jmpi(JEQ, R2, 0, sound);
+    a.ldx(Size::DW, R2, R9, E_N_OUT);
+    a.jmpi(JEQ, R2, 0, as_is);
+    let set = a.label();
+    a.ldx(Size::DW, R2, R9, E_OCUT);
+    a.jmpi(JNE, R2, 0, set);
+    a.mov(R2, R4);
+    a.stx(Size::DW, R9, E_OCUT, R2);
+    a.bind(set);
+    a.jmp(JSLE, R2, R7, as_is);
+    a.ja(map);
+    // Since when the peer owes an answer.
+    a.bind(sound);
+    a.ldx(Size::DW, R2, R9, E_IN_NS);
+    a.ldx(Size::DW, R3, R9, E_OUT_NS);
+    a.jmp(JGT, R3, R2, map);
+    a.call(KTIME_GET_NS);
+    a.stx(Size::DW, R9, E_OUT_NS, R0);
+    a.bind(map);
+    a.sti(Size::DW, R10, S_CUT, 0);
+    mapping(a, off, whole);
     a.ldx(Size::DW, R2, R10, S_D + 12);
     a.swap64(R2);
     a.alu(ADD, R2, R5);
     a.stx(Size::DW, R9, E_DREF, R2);
     a.alu(SUB, R2, R7);
     a.stx(Size::DW, R10, S_DELTA, R2);
+    let same = a.label();
+    own_mapping(a, same);
+    a.sti(Size::DW, R10, S_CUT, 1);
+    a.bind(same);
     // The peer restores; nothing unusual in the headers.
     a.ldx(Size::W, R3, R9, E_IN);
-    a.alui(AND, R3, IN_RESTORES);
-    a.jmpi(JEQ, R3, 0, whole);
+    a.alui(AND, R3, IN_RESTORES | IN_BROKEN);
+    a.jmpi(JNE, R3, IN_RESTORES, whole);
     a.ldx(Size::B, R3, R10, S_H + 32);
     a.alui(AND, R3, 0x0f);
     a.jmpi(JNE, R3, 0, whole);
@@ -896,7 +1121,19 @@ pub(super) fn emit_out(
     // itself: the peer learns it there.
     let by_itself = a.label();
     let build = a.label();
+    a.ldx(Size::DW, R2, R10, S_DELTA);
     a.alui(RSH, R2, 32);
+    // (A block that goes past 4 GB of the subflow says so, by itself: the
+    // check of all its segments is that of its first byte.)
+    a.ldx(Size::DW, R3, R10, S_PAY);
+    a.alu(ADD, R3, R7);
+    a.alui(ADD, R3, -1);
+    a.alui(RSH, R3, 32);
+    a.mov(R4, R7);
+    a.alui(RSH, R4, 32);
+    a.alu(SUB, R3, R4);
+    a.stx(Size::DW, R10, S_Y, R3);
+    a.mov(R5, R3);
     a.mov(R3, R2);
     a.alui(ADD, R3, 1);
     a.ldx(Size::DW, R4, R9, E_TX);
@@ -909,6 +1146,7 @@ pub(super) fn emit_out(
     // bits, and the peer knows this high half (no higher one was sent,
     // which it would know instead).
     a.jmp(JNE, R3, R4, by_itself);
+    a.jmpi(JNE, R5, 0, by_itself);
     a.ldx(Size::DW, R5, R10, S_STRIP);
     a.jmpi(JNE, R5, 28, by_itself);
     a.ldx(Size::DW, R5, R10, S_RTX);
@@ -933,8 +1171,6 @@ pub(super) fn emit_out(
     a.ja(build);
     a.bind(by_itself);
     a.stx(Size::DW, R10, S_X, R2);
-    a.movi(R2, 0);
-    a.stx(Size::DW, R10, S_Y, R2);
     a.movi(R2, COMPRESSED);
     a.stx(Size::DW, R10, S_LAY, R2);
     let large = a.label();
@@ -946,7 +1182,7 @@ pub(super) fn emit_out(
     a.ldx(Size::DW, R3, R10, S_RTX);
     a.jmpi(JEQ, R3, 0, build);
     a.call(KTIME_GET_NS);
-    a.ldx(Size::DW, R2, R9, E_IN_NS);
+    a.ldx(Size::DW, R2, R9, E_OUT_NS);
     a.alu(SUB, R0, R2);
     a.ld_imm64(R2, SILENT_NS);
     a.jmp(JSGT, R0, R2, whole);
@@ -1056,8 +1292,8 @@ pub(super) fn emit_out(
     // A pure ACK: nothing but the data ACK, and SACK before it.
     a.bind(ack);
     a.ldx(Size::W, R3, R9, E_IN);
-    a.alui(AND, R3, IN_RESTORES);
-    a.jmpi(JEQ, R3, 0, stamp);
+    a.alui(AND, R3, IN_RESTORES | IN_BROKEN);
+    a.jmpi(JNE, R3, IN_RESTORES, stamp);
     a.ldx(Size::B, R3, R10, S_H + 33);
     a.jmpi(JNE, R3, ACK, stamp);
     a.ldx(Size::B, R3, R10, S_H + 1);
@@ -1211,6 +1447,9 @@ pub(super) fn emit_out(
     a.bind(whole);
     let small = a.label();
     let by_size = a.label();
+    a.ldx(Size::W, R2, R9, E_IN);
+    a.alui(AND, R2, IN_BROKEN);
+    a.jmpi(JNE, R2, 0, small);
     bump(a, E_N_OUT_WHOLE);
     a.ldx(Size::W, R2, R6, SKB_GSO_SIZE);
     a.jmpi(JNE, R2, 0, by_size);
@@ -1219,8 +1458,17 @@ pub(super) fn emit_out(
     a.jmpi(JLE, R2, SMALL, small);
     bump(a, E_N_OUT_BIG);
     a.bind(small);
+    a.ldx(Size::DW, R2, R10, S_CUT);
+    a.jmpi(JEQ, R2, 0, stamp);
+    a.ldx(Size::DW, R2, R9, E_N_OUT);
+    a.jmpi(JEQ, R2, 0, stamp);
+    put_mapping(a, off, stamp);
+    // (None on a subflow that goes whole for good: the peer shall do so too.)
     a.bind(stamp);
     let put = a.label();
+    a.ldx(Size::W, R2, R9, E_IN);
+    a.alui(AND, R2, IN_BROKEN);
+    a.jmpi(JNE, R2, 0, as_is);
     token(a, R7);
     a.ja(put);
     a.bind(stamp_new);
@@ -1373,12 +1621,13 @@ fn whole_in(a: &mut Asm, off: i32, next: Label, up: Label) {
     a.ldx(Size::W, R7, R10, S_H + 24);
     a.swap32(R7);
     // r8: what the stamp says, as the flags of the entry.
+    // (TCP itself uses the pointer: it says nothing.)
     let none = a.label();
     let syn = a.label();
     a.movi(R8, 0);
     a.ldx(Size::B, R2, R10, S_H + 33);
     a.alui(AND, R2, URG);
-    a.jmpi(JNE, R2, 0, none);
+    a.jmpi(JNE, R2, 0, up);
     a.ldx(Size::H, R2, R10, S_H + 38);
     a.swap16(R2);
     a.mov(R3, R2);
@@ -1401,28 +1650,69 @@ fn whole_in(a: &mut Asm, off: i32, next: Label, up: Label) {
     a.jmpi(JEQ, R0, 0, up);
     a.mov(R9, R0);
     a.ldx(Size::W, R2, R9, E_IN);
-    a.alui(AND, R2, IN_HAVE | IN_BROKEN);
-    a.jmpi(JNE, R2, IN_HAVE, up);
-    a.alu(OR, R2, R8);
-    a.stx(Size::W, R9, E_IN, R2);
+    a.alui(AND, R2, IN_HAVE);
+    a.jmpi(JEQ, R2, 0, up);
     a.call(KTIME_GET_NS);
     a.stx(Size::DW, R9, E_IN_NS, R0);
+    // What the stamp says. None, where there were some before: the programs
+    // of the peer are gone, or it goes whole for good; so does this box.
+    let known = a.label();
+    let without = a.label();
+    a.ldx(Size::W, R2, R9, E_IN);
+    a.mov(R3, R2);
+    a.alui(AND, R3, IN_BROKEN);
+    a.jmpi(JNE, R3, 0, known);
+    a.jmpi(JEQ, R8, 0, without);
+    a.mov(R2, R8);
+    a.alui(OR, R2, IN_HAVE);
+    a.stx(Size::W, R9, E_IN, R2);
+    a.ja(known);
+    a.bind(without);
+    a.alui(AND, R2, IN_RESTORES);
+    a.jmpi(JEQ, R2, 0, known);
+    a.ldx(Size::DW, R2, R9, E_ISEQ);
+    a.stx(Size::DW, R9, E_ICUT, R2);
+    a.movi(R2, IN_HAVE | IN_BROKEN);
+    a.stx(Size::W, R9, E_IN, R2);
+    a.bind(known);
     // How far the subflow is.
     a.ldx(Size::B, R2, R10, S_H + 32);
     a.alui(RSH, R2, 4);
     a.alui(LSH, R2, 2);
-    a.alui(ADD, R2, 20 + off);
+    a.alui(ADD, R2, 20);
+    a.stx(Size::DW, R10, S_HL, R2);
     a.ldx(Size::W, R3, R6, SKB_LEN);
-    a.jmp(JLE, R3, R2, up);
+    if off != 0 {
+        a.alui(SUB, R3, off);
+    }
+    a.jmp(JSLE, R3, R2, up);
     a.alu(SUB, R3, R2);
+    a.stx(Size::DW, R10, S_PAY, R3);
     a.ldx(Size::W, R2, R9, E_ISN);
     a.alu32(SUB, R7, R2);
     a.ldx(Size::DW, R4, R9, E_ISEQ);
     expand(a, R7, R4);
-    a.alu(ADD, R7, R3);
-    a.jmp(JSLE, R7, R4, up);
-    a.stx(Size::DW, R9, E_ISEQ, R7);
-    a.ja(up);
+    a.alu(ADD, R3, R7);
+    let old = a.label();
+    a.jmp(JSLE, R3, R4, old);
+    a.stx(Size::DW, R9, E_ISEQ, R3);
+    a.bind(old);
+    // The mapping of its own bytes: where others come restored, or came so
+    // before these.
+    let mixed = a.label();
+    let sound = a.label();
+    a.ldx(Size::W, R2, R9, E_IN);
+    a.alui(AND, R2, IN_BROKEN);
+    a.jmpi(JEQ, R2, 0, sound);
+    a.ldx(Size::DW, R2, R9, E_ICUT);
+    a.jmp(JSLE, R2, R7, up);
+    a.ja(mixed);
+    a.bind(sound);
+    a.jmpi(JEQ, R8, 0, up);
+    a.bind(mixed);
+    mapping(a, off, up);
+    own_mapping(a, up);
+    put_mapping(a, off, up);
 
     // A SYN: a new entry (or, again, the one it has).
     a.bind(syn);
@@ -1570,9 +1860,18 @@ fn data_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
     a.bind(itself);
     a.ldx(Size::DW, R8, R10, S_X);
     a.bind(half);
-    // (The check is that of the first byte of the sender's block, which may
-    // lie before the 4 GB that this segment is behind.)
+    // (The check is that of the first byte of the sender's block: of one
+    // that goes past 4 GB, this segment may lie behind them. Only of such
+    // a one: any other segment there that fits the numbers before came more
+    // than 2 GB late.)
     for back in [0, 0xffff] {
+        if back != 0 {
+            a.ldx(Size::DW, R2, R10, S_LAY);
+            a.jmpi(JNE, R2, 0, wrong);
+            a.ldx(Size::H, R2, R10, S_H + 4);
+            a.alui(AND, R2, be16(1 << 6));
+            a.jmpi(JEQ, R2, 0, wrong);
+        }
         a.mov(R3, R7);
         if back != 0 {
             a.alui(SUB, R3, back);
@@ -1617,22 +1916,18 @@ fn data_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
     a.swap16(R3);
     a.alui(RSH, R3, 13);
     heard(a, R3);
-    // The numbers of the mapping; with its data ACK or without.
-    let bare = a.label();
+    // The numbers of the mapping; its data ACK, or one long past.
+    let past = a.label();
+    let acked = a.label();
     let ready = a.label();
     a.alui(LSH, R8, 32);
     a.ldx(Size::DW, R2, R10, S_DELTA);
     a.alu(OR, R8, R2);
     a.alu(ADD, R8, R7);
-    a.movi(R2, 20);
-    a.stx(Size::DW, R10, S_GROW, R2);
-    // (Written on every way: the verifier follows also the one where a
-    // data ACK that is not there is read.)
-    a.sti(Size::DW, R10, S_DACK, 0);
-    a.ldx(Size::DW, R2, R10, S_LAY);
-    a.jmpi(JEQ, R2, 0, bare);
     a.ldx(Size::DW, R4, R9, E_DREF);
-    a.jmpi(JEQ, R4, 0, bare);
+    a.ldx(Size::DW, R2, R10, S_LAY);
+    a.jmpi(JEQ, R2, 0, past);
+    a.jmpi(JEQ, R4, 0, past);
     a.ldx(Size::H, R2, R10, S_H + 4);
     a.swap16(R2);
     a.alui(RSH, R2, 6);
@@ -1644,11 +1939,13 @@ fn data_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
     a.alui(LSH, R2, 25);
     a.alui(ARSH, R2, 25);
     a.alu(ADD, R2, R4);
+    a.ja(acked);
+    a.bind(past);
+    a.ld_imm64(R2, PAST.wrapping_neg());
+    a.alu(ADD, R2, R4);
+    a.bind(acked);
     a.swap64(R2);
     a.stx(Size::DW, R10, S_DACK, R2);
-    a.movi(R2, 28);
-    a.stx(Size::DW, R10, S_GROW, R2);
-    a.bind(bare);
     // DATA_FIN, where the end of the sender's block came; PSH as it was.
     let no_fin = a.label();
     a.ldx(Size::B, R2, R10, S_H + 33);
@@ -1669,8 +1966,7 @@ fn data_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
     a.bind(ready);
     // The headers, in place.
     a.ldx(Size::DW, R4, R10, S_HL);
-    a.ldx(Size::DW, R3, R10, S_GROW);
-    a.alu(ADD, R4, R3);
+    a.alui(ADD, R4, i32::from(ROOM));
     a.mov(R2, R4);
     a.alui(ADD, R2, -20);
     a.alui(LSH, R2, 2);
@@ -1688,44 +1984,34 @@ fn data_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
             a.bind(sack);
             load_bytes(a, off + 40, 12, S_H + 40, bad);
         }
-        let with_ack = a.label();
-        a.ldx(Size::DW, R2, R10, S_GROW);
-        a.jmpi(JEQ, R2, 28, with_ack);
-        for grow in [20i16, 28] {
-            let p = S_H + hl;
-            if grow == 28 {
-                a.bind(with_ack);
-                a.ldx(Size::DW, R2, R10, S_DACK);
-                a.stx(Size::W, R10, p + 4, R2);
-                a.alui(RSH, R2, 32);
-                a.stx(Size::W, R10, p + 8, R2);
-            }
-            // (Where the numbers of the mapping lie: at the end of it.)
-            let m = p + grow - 16;
-            a.ldx(Size::DW, R2, R10, S_FIN);
-            a.mov(R3, R2);
-            a.alui(LSH, R3, 28);
-            a.alu32i(OR, R3, if grow == 28 { DSS_28 } else { DSS_20 });
-            a.stx(Size::W, R10, p, R3);
-            a.mov(R3, R8);
-            a.swap64(R3);
-            a.stx(Size::W, R10, m, R3);
-            a.alui(RSH, R3, 32);
-            a.stx(Size::W, R10, m + 4, R3);
-            a.mov(R3, R7);
-            a.swap32(R3);
-            a.stx(Size::W, R10, m + 8, R3);
-            a.ldx(Size::DW, R3, R10, S_PAY);
-            a.alu(ADD, R3, R2);
-            a.swap16(R3);
-            a.stx(Size::H, R10, m + 12, R3);
-            a.sti(Size::H, R10, m + 14, 0x0101);
-            a.movi(R2, i32::from(grow));
-            adjust(a, bad);
-            store(a, off, S_H, i32::from(hl + grow), bad);
-            bump(a, E_N_IN);
-            a.ja(up);
-        }
+        let p = S_H + hl;
+        a.ldx(Size::DW, R2, R10, S_DACK);
+        a.stx(Size::W, R10, p + 4, R2);
+        a.alui(RSH, R2, 32);
+        a.stx(Size::W, R10, p + 8, R2);
+        a.ldx(Size::DW, R2, R10, S_FIN);
+        a.mov(R3, R2);
+        a.alui(LSH, R3, 28);
+        a.alu32i(OR, R3, DSS_28);
+        a.stx(Size::W, R10, p, R3);
+        a.mov(R3, R8);
+        a.swap64(R3);
+        a.stx(Size::W, R10, p + 12, R3);
+        a.alui(RSH, R3, 32);
+        a.stx(Size::W, R10, p + 16, R3);
+        a.mov(R3, R7);
+        a.swap32(R3);
+        a.stx(Size::W, R10, p + 20, R3);
+        a.ldx(Size::DW, R3, R10, S_PAY);
+        a.alu(ADD, R3, R2);
+        a.swap16(R3);
+        a.stx(Size::H, R10, p + 24, R3);
+        a.sti(Size::H, R10, p + 26, 0x0101);
+        a.movi(R2, i32::from(ROOM));
+        adjust(a, bad);
+        store(a, off, S_H, i32::from(hl) + i32::from(ROOM), bad);
+        bump(a, E_N_IN);
+        a.ja(up);
     }
 
     // Nothing here says what it means: a pure ACK of it, from before the
@@ -1792,7 +2078,6 @@ fn restored(a: &mut Asm, own: i32, len: u8) {
 /// The way in of a pure ACK (r7 its length; its peer at [`S_K`]).
 fn ack_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
     let blocks: Vec<(i32, Label)> = (0..4).map(|n| (n, a.label())).collect();
-    let known = a.label();
     let unknown = a.label();
     load_bytes(a, off, 32, S_NEW, bad);
     a.ldx(Size::B, R8, R10, S_NEW + 8);
@@ -1829,10 +2114,8 @@ fn ack_in(a: &mut Asm, off: i32, own: i32, up: Label, bad: Label) {
     a.jmpi(JEQ, R0, 0, unknown);
     a.mov(R9, R0);
     a.ldx(Size::W, R2, R9, E_IN);
-    a.alui(AND, R2, IN_HAVE);
-    a.jmpi(JNE, R2, 0, known);
-    a.ja(unknown);
-    a.bind(known);
+    a.alui(AND, R2, IN_HAVE | IN_BROKEN);
+    a.jmpi(JNE, R2, IN_HAVE, unknown);
     a.ldx(Size::B, R3, R10, S_NEW + 1);
     a.alui(RSH, R3, 5);
     heard(a, R3);
@@ -1895,6 +2178,27 @@ mod tests {
         assert_eq!(off_of(Some("0")), Ok(true));
         assert!(off_of(Some("no")).is_err());
         assert!(!off());
+    }
+
+    #[test]
+    fn what_passed_without_a_program_is_forgotten() {
+        let ip = |n: u32| Ipv4Addr::from(0xf000_0001 + n);
+        let set = |r: &[u32]| r.iter().map(|n| ip(*n)).collect::<BTreeSet<_>>();
+        // A device seen for the first time.
+        assert_eq!(forgotten(None, &set(&[1, 2]), false), set(&[]));
+        // Another program in the place of the one there: nothing passed, but
+        // for a peer that program was not for.
+        assert_eq!(
+            forgotten(Some(&set(&[1, 2])), &set(&[1, 2]), true),
+            set(&[])
+        );
+        assert_eq!(forgotten(Some(&set(&[1])), &set(&[1, 2]), true), set(&[2]));
+        // It was gone; taken away, and back later.
+        assert_eq!(
+            forgotten(Some(&set(&[1, 3])), &set(&[1, 2]), false),
+            set(&[1, 2, 3])
+        );
+        assert_eq!(forgotten(Some(&set(&[])), &set(&[1]), true), set(&[1]));
     }
 
     #[test]

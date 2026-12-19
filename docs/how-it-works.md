@@ -1967,9 +1967,12 @@ restores such packets. Towards a peer that does, a box puts the programs
 and the range of the peer in place, and from then on marks each packet of
 a leg it sends (in TCP's urgent pointer, which without its flag no TCP
 reads). A box sends a leg's packets without the option only once it got a
-marked one on that subflow, and stops at the first that comes without the
-mark. So a peer of an older version gets what it always got, and so does
-one whose programs are gone.
+marked one on that subflow, and stops for good at the first that comes
+without the mark: that subflow goes on as it would have without any of
+this. So a peer of an older version gets what it always got, and so does
+one whose programs are gone. Where the programs of a box were gone and
+come back, the daemon first forgets the subflows they knew: only new legs
+go without the option again.
 
 **The MTU.** The routes of the legs get 28 bytes more MTU (1468 on a path
 of 1500, 1452 over PPPoE) so that the kernel fills the packet: only while
@@ -1977,20 +1980,25 @@ the programs and the ranges are in place here and every established
 subflow to the peer goes without the option both ways. The relay looks at
 that every second, in the table of the programs, and takes the 28 bytes
 back at the first subflow for which it does not hold, also where the
-programs count nothing while the sockets send, and for ten minutes where
-large packets leave with the option all the same. The warm legs that
+programs count nothing while the sockets send, for half a minute where
+the data of a subflow got no answer for a second, and for ten minutes
+where large packets leave with the option all the same. The warm legs that
 stood before the programs were in place are dialed anew.
 
-**What cannot go wrong.** The receiving box knows each subflow from its
+**What keeps it right.** The receiving box knows each subflow from its
 SYN. It checks every restored packet against the first sequence number of
 the subflow, how often its numbers have wrapped and the high half of
 MPTCP's own numbers, which it restores in 64 bits. One that does not fit
 (of an older connection with the same ports, or later than its numbers
 are good for) is dropped and sent again by TCP; it never reaches the
 connection with a guessed place. Every segment sent again carries all it
-says in itself, and after 3 s without an answer it goes whole. Where a box
-lost its table, it answers with an ACK without the mark, and the peer sends whole
-packets. nftables drops what comes out of WireGuard in this format where
+says in itself, and after half a second without an answer it goes whole.
+Each packet reaches the kernel with a data ACK and, on such a subflow,
+with the mapping of its own bytes, whole packets too: without the first
+the kernel may take the connection for plain TCP, and two mappings for
+one byte make it reset the subflow. Where a box lost its table, it
+answers with an ACK without the mark, and the peer sends whole packets.
+nftables drops what comes out of WireGuard in this format where
 no program restored it (the chain `relay-pre`).
 
 The kernel refuses one of the programs: the box does without all of them

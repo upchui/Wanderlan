@@ -16,9 +16,10 @@
 //!   tick, back at the first that does not hold. Three things bound what a
 //!   tick may miss: the programs lower the MSS of a SYN without a stamp; a
 //!   subflow whose programs count nothing while its socket sends is not
-//!   taken as one of them (the programs are gone); and large packets that
-//!   leave whole all the same take the larger MTU away for
-//!   [`HOLD_LARGE`].
+//!   taken as one of them (the programs are gone), nor is one whose data
+//!   gets no answer (those of the peer may be gone: what is sent again goes
+//!   whole, and has to fit); and large packets that leave whole all the
+//!   same take the larger MTU away for [`HOLD_LARGE`].
 //! - **The warm legs** that stood before the programs were in place at both
 //!   ends are closed and dialed anew, so that the next splits get legs the
 //!   programs know ([`Follow::stale`]); seldom, and less often the less it
@@ -37,6 +38,9 @@ use super::subflows::Subflow;
 
 /// After the larger MTU was taken away, it does not come back before this.
 const HOLD: Duration = Duration::from_secs(5);
+/// The same after a subflow without an answer (a line with many losses has
+/// such too).
+const HOLD_SILENT: Duration = Duration::from_secs(30);
 /// The same after large packets left whole.
 const HOLD_LARGE: Duration = Duration::from_secs(600);
 /// So many large blocks that leave whole within a tick are too many. (One
@@ -70,6 +74,9 @@ pub enum Why {
     Whole(usize),
     /// The programs do not see what the sockets send.
     Unseen,
+    /// The data of so many subflows got no answer for a tick: sent again
+    /// whole, it has to fit.
+    Silent(usize),
     /// Large packets left whole: not before a while.
     Large,
     /// The table was not read.
@@ -90,6 +97,11 @@ impl std::fmt::Display for Why {
                 if *n == 1 { "" } else { "s" }
             ),
             Self::Unseen => f.write_str("the programs do not see the legs' packets"),
+            Self::Silent(n) => write!(
+                f,
+                "{n} subflow{} got no answer for a second",
+                if *n == 1 { "" } else { "s" }
+            ),
             Self::Large => f.write_str("large packets left with it, tried again in a while"),
             Self::Table => f.write_str("the table of the programs cannot be read"),
         }
@@ -113,6 +125,9 @@ struct Peer {
     mss: Option<u16>,
     /// What moved until the last tick, by the ports of the subflow.
     moved: BTreeMap<(u16, u16), Moved>,
+    /// The subflows whose data had no answer at the last tick, with when it
+    /// was sent.
+    waits: BTreeMap<(u16, u16), u64>,
     /// The large blocks that left whole until the last tick.
     whole_large: u64,
     /// Why not, as the status shows it.
@@ -131,6 +146,8 @@ struct Found {
     all: usize,
     whole: usize,
     unseen: usize,
+    /// Those whose data waits for an answer since before the last tick.
+    silent: usize,
     /// The large blocks that left whole since the last tick.
     large: u64,
 }
@@ -224,6 +241,7 @@ impl Follow {
                 (_, _, Some(f)) if f.unseen > 0 => Some(Why::Unseen),
                 (_, _, Some(f)) if f.whole > 0 => Some(Why::Whole(f.whole)),
                 (_, _, Some(f)) if f.all == 0 => Some(Why::NoSubflow),
+                (_, _, Some(f)) if f.silent > 0 => Some(Why::Silent(f.silent)),
                 (_, _, Some(f)) if p.raised && f.large > LARGE_MAX => Some(Why::Large),
                 _ => None,
             };
@@ -242,7 +260,8 @@ impl Follow {
                         HOLD_LARGE.as_secs() / 60
                     );
                 } else if *why != Why::NoSubflow {
-                    p.hold = Some(now + HOLD);
+                    let silent = matches!(why, Why::Silent(_));
+                    p.hold = Some(now + if silent { HOLD_SILENT } else { HOLD });
                     info!(
                         "Lane relay: the legs' MTU to {peer} back to {}: {why}",
                         want.mtu
@@ -386,10 +405,12 @@ impl Peer {
     fn look(&mut self, peer: Ipv4Addr, sample: &Sample) -> Option<Found> {
         let (Some(sockets), Some(table)) = (&sample.sockets, &sample.table) else {
             self.moved.clear();
+            self.waits.clear();
             return None;
         };
         let mut found = Found::default();
         let mut moved = BTreeMap::new();
+        let mut waits = BTreeMap::new();
         for s in sockets.iter().filter(|s| s.peer == peer) {
             found.all += 1;
             found.whole += usize::from(!goes_short(table, s));
@@ -407,9 +428,14 @@ impl Peer {
                     found.unseen += 1;
                 }
                 moved.insert(s.ports, (s.acked, counted));
+                if e.unanswered() {
+                    found.silent += usize::from(self.waits.get(&s.ports) == Some(&e.sent_ns));
+                    waits.insert(s.ports, e.sent_ns);
+                }
             }
         }
         self.moved = moved;
+        self.waits = waits;
         let large = table
             .iter()
             .filter(|(k, _)| k.peer == peer)
@@ -575,6 +601,31 @@ mod tests {
         assert_eq!(r.tick(&sample(&[(1, 9_010_000, e(90))])), SHORT);
         assert_eq!(r.tick(&sample(&[(1, 19_000_000, e(90))])), MTU);
         assert_eq!(r.why(), Some(Why::Unseen));
+    }
+
+    /// Data without an answer over a whole tick: what is sent again whole
+    /// has to fit.
+    #[test]
+    fn a_subflow_without_an_answer_takes_the_mtu_away() {
+        let at = |sent_ns, heard_ns| {
+            let e = headers::Subflow {
+                sent_ns,
+                heard_ns,
+                ..entry(true, true, 5, 0)
+            };
+            sample(&[(1, 0, Some(e))])
+        };
+        let mut r = Run::new();
+        assert_eq!(r.tick(&at(5, 3)), SHORT);
+        assert_eq!(r.tick(&at(9, 8)), SHORT, "other data");
+        assert_eq!(r.tick(&at(9, 10)), SHORT, "answered");
+        assert_eq!(r.tick(&at(12, 10)), SHORT);
+        assert_eq!(r.tick(&at(12, 10)), MTU);
+        assert_eq!(r.why(), Some(Why::Silent(1)));
+        r.now += HOLD * 2;
+        assert_eq!(r.tick(&at(12, 13)), MTU);
+        r.now += HOLD_SILENT;
+        assert_eq!(r.tick(&at(12, 13)), SHORT);
     }
 
     #[test]
