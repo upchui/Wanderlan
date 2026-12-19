@@ -16,6 +16,17 @@ All notable changes to wanderlan are documented in this file.
   the MPTCP option`, `short` in `--json`), or why not;
   `WANDERLAN_LANE_RELAY_HEADERS=0` turns it off on a box, for both
   directions. Encrypted tunnels with the relay only.
+- A connection that finds no warm connection of the lane relay no longer
+  runs over one that became plain TCP. The relay dialed one and sent the
+  device's data at once; where the last packet of the handshake and the
+  first one with data were lost or overtaken on the line, the peer's
+  kernel took the connection for plain TCP, with one lane (4 to 5 of 3000
+  at 5 % loss each way, about half of them where packets overtake each
+  other by milliseconds). On a kernel newer than those supported (7.3),
+  such connections also lost some bytes without an error; on 6.12 and
+  6.18 that was not seen. The relay now sends the data once the other box
+  answered its hello (a round trip more for the first byte of such a
+  connection), and dials anew what became plain TCP all the same.
 
 ## [1.3.30] - 2026-12-18
 
