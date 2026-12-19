@@ -31,7 +31,8 @@
 //! - **The warm legs** that stood before the programs were in place at both
 //!   ends are closed and dialed anew, so that the next splits get legs the
 //!   programs know ([`Follow::stale`]); seldom, and less often the less it
-//!   helps.
+//!   helps, but at once when the first subflow goes without the option both
+//!   ways: the peer restores now.
 //! - **The table**: the entries whose subflow has no socket any more go.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,6 +150,8 @@ struct Peer {
     /// be dialed anew, and the wait after that.
     placed: Option<Instant>,
     renew: Option<(Instant, Duration)>,
+    /// A subflow of it went without the option both ways at the last tick.
+    restores: bool,
 }
 
 /// What a tick finds of a peer in the table and the sockets.
@@ -246,7 +249,9 @@ impl Follow {
                 p.renew = Some((now + RENEW_MIN, RENEW_MIN * 4));
             }
             let smaller = p.mtu.replace(want.mtu).is_some_and(|m| want.mtu < m);
-            if smaller && placed {
+            let restores = found.as_ref().is_some_and(|f| f.all > f.whole);
+            let begins = restores && !std::mem::replace(&mut p.restores, restores);
+            if placed && (smaller || begins) {
                 p.renew = Some((now, RENEW_MIN * 4));
             }
             let mut why = match (missing, want.takes, &found) {
@@ -685,7 +690,19 @@ mod tests {
                 at.push(tick);
             }
         }
-        assert_eq!(at, [3, 15, 39]);
+        // (At once where one goes short: the peer restores.)
+        assert_eq!(at, [0, 12, 36]);
+        let whole = sample(&[(1, 0, None), (2, 0, Some(entry(true, false, 1, 0)))]);
+        let mut r = Run::new();
+        let mut at = Vec::new();
+        for tick in 0..60 {
+            let s = if tick < 50 { &whole } else { &s };
+            r.tick(s);
+            if !r.follow.stale(r.now, s).is_empty() {
+                at.push(tick);
+            }
+        }
+        assert_eq!(at, [3, 15, 39, 50]);
         // Nothing while the programs are not in place.
         let mut r = Run::new();
         r.placed = false;
