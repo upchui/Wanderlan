@@ -118,8 +118,13 @@ const DRAIN_MAX: f64 = 2.5;
 /// The least round trip creeps up by this per second: the clocks of two
 /// boxes are not the same.
 const FLOOR_CREEP: f64 = 5e-5;
-/// The least limit (bytes/s: 256 kbit/s).
-const LEAST: f64 = 32_000.0;
+/// The least limit (bytes/s: 1 Mbit/s).
+const LEAST: f64 = 125_000.0;
+/// Packets that wait this long for their time (s): the tunnel is at its
+/// limit, though at a low one the rate seen may be less.
+const WAITS: f64 = 0.02;
+/// What a tunnel wants is known once it sent for this long (s).
+const STEADY: f64 = 2.0;
 /// Two tunnels whose limits differ by more than this share theirs anew
 /// when both want more.
 const UNEVEN: f64 = 1.25;
@@ -734,8 +739,21 @@ impl Tunnel {
 
     /// It sends as much as its limit lets it.
     fn at_limit(&self, now: f64) -> bool {
+        let least = if self.waits > WAITS { 0.5 } else { AT_LIMIT };
         self.limit(now)
-            .is_some_and(|l| self.sending(now) >= l * AT_LIMIT)
+            .is_some_and(|l| self.sending(now) >= l * least)
+    }
+
+    /// The most it wants of what the path has, as far as that shows: twice
+    /// what it sends (it lost, and may have sent less for it). Nothing shows
+    /// where it is at its limit, or just started.
+    fn wants(&self, carried: f64, now: f64) -> f64 {
+        let began = self.samples.front().map_or(now, |s| s.sent);
+        if self.at_limit(now) || now - began < STEADY {
+            f64::INFINITY
+        } else {
+            self.sending(now).max(carried) * 2.0
+        }
     }
 
     /// The limit is `limit` from now on; what left before does not count.
@@ -890,7 +908,7 @@ impl Tunnel {
             return Some((false, self.arrived(self.since).unwrap_or(rate)));
         }
         // Only where the traffic took the step.
-        if span.rate() >= rate / (1.0 + step) * (1.0 + step * 0.4) {
+        if span.rate() >= rate / (1.0 + step) * (1.0 + step * 0.4) || self.waits > WAITS {
             return Some((true, rate));
         }
         (now - began > STEP_LONGEST).then_some((false, 0.0))
@@ -956,12 +974,13 @@ impl<K: Ord + Clone> Law<K> {
             .collect()
     }
 
-    /// What the tunnels but `key` send now.
+    /// What the tunnels but `key` send now, as far as their limits let them
+    /// (one that was cut a moment ago sent more, and that is not free now).
     fn others(&self, key: &K, now: f64) -> f64 {
         self.tunnels
             .iter()
             .filter(|(k, _)| *k != key)
-            .map(|(_, t)| t.sending(now))
+            .map(|(_, t)| t.sending(now).min(t.limit.unwrap_or(f64::INFINITY)))
             .sum()
     }
 
@@ -1023,8 +1042,23 @@ impl<K: Ord + Clone> Law<K> {
     /// The path of `key` drops: what it and those that lose with it got
     /// through is shared out, the same to each that wants it.
     fn share(&mut self, key: &K, now: f64) {
-        let mut got: Vec<(K, f64, f64, f64, bool)> = Vec::new();
+        let mut got: Vec<(K, f64, f64, f64)> = Vec::new();
+        // The first loss of `key`: one that lost a moment ago, and looks
+        // whether that went, lost for the same reason. What both have is
+        // what that had found (what `key` got through may have filled the
+        // buffer only).
+        let first = self.tunnels.get(key).is_some_and(|t| !t.checking());
+        let mut most = f64::INFINITY;
         for (k, t) in &self.tunnels {
+            if first
+                && k != key
+                && let (State::Check { share, .. }, Some(limit)) = (t.state, t.limit)
+                && t.sending(now) > 0.0
+            {
+                most = most.min(limit + t.along);
+                got.push((k.clone(), limit / BELOW, share, t.wants(limit, now)));
+                continue;
+            }
             let lost = t.lost();
             let span = if k == key {
                 t.overload(&lost, 1.0).or_else(|| t.span(&lost, 0.28))
@@ -1034,15 +1068,9 @@ impl<K: Ord + Clone> Law<K> {
             let (Some(span), Some(carried)) = (span, t.carried(&lost, 1.5)) else {
                 continue;
             };
-            got.push((
-                k.clone(),
-                carried,
-                span.lost,
-                t.sending(now),
-                t.at_limit(now),
-            ));
+            got.push((k.clone(), carried, span.lost, t.wants(carried, now)));
         }
-        let total: f64 = got.iter().map(|(_, c, ..)| c).sum::<f64>() * BELOW;
+        let total = most.min(got.iter().map(|(_, c, ..)| c).sum::<f64>() * BELOW);
         if got.len() <= 1 {
             for (k, carried, lost, ..) in got {
                 self.give_back(&k, now);
@@ -1054,30 +1082,25 @@ impl<K: Ord + Clone> Law<K> {
         }
         self.lent = None;
         // Those that want less than their share first: the rest is for the
-        // others. (One that is not at a limit may want more than it sent:
-        // it gets twice that.)
+        // others.
         got.sort_by(|a, b| a.3.total_cmp(&b.3));
         let mut left = total;
         let mut n = got.len();
-        for (k, _, lost, sending, at_limit) in got {
+        for (k, _, lost, wants) in got {
             #[allow(clippy::cast_precision_loss)]
-            let fair = left / n as f64;
-            let wants = if at_limit {
-                f64::INFINITY
-            } else {
-                sending * 2.0
-            };
-            let gets = fair.min(wants);
+            let gets = wants.min(left / n as f64);
             left -= gets;
             n -= 1;
             if let Some(t) = self.tunnels.get_mut(&k) {
                 t.cut(gets, lost, now);
+                t.along = total - gets;
             }
         }
     }
 
     /// Cuts `key` to what it carried while it lost, whatever the others do.
     fn alone(&mut self, key: &K, now: f64) {
+        let others = self.others(key, now);
         if let Some(t) = self.tunnels.get_mut(key) {
             let lost = t.lost();
             if let (Some(span), Some(carried)) = (
@@ -1085,6 +1108,7 @@ impl<K: Ord + Clone> Law<K> {
                 t.carried(&lost, 1.5),
             ) {
                 t.cut(carried * BELOW, span.lost, now);
+                t.along = others;
             }
         }
     }
@@ -1146,8 +1170,8 @@ impl<K: Ord + Clone> Law<K> {
             .get(&by)
             .and_then(|t| Some(seems.min(t.limit? + t.along)))
             .unwrap_or(seems);
-        let wants = self.tunnels.get(key).map_or(0.0, |t| t.sending(now));
-        let gets = (carried * 2.0).max(wants).min(total / 2.0);
+        let wants = self.tunnels.get(key).map_or(0.0, |t| t.wants(carried, now));
+        let gets = wants.min(total / 2.0);
         self.split(key, &by, (gets, total - gets), lost, now);
         true
     }
@@ -1155,6 +1179,9 @@ impl<K: Ord + Clone> Law<K> {
     /// `by` has the second of `limits` from now on, `key` the first, with a
     /// check whether its loss goes.
     fn split(&mut self, key: &K, by: &K, limits: (f64, f64), lost: f64, now: f64) {
+        if let Some(t) = self.tunnels.get_mut(key) {
+            t.cut(limits.0, lost, now);
+        }
         let others = self.others(by, now);
         if let Some(t) = self.tunnels.get_mut(by) {
             self.lent = Some(Lent {
@@ -1166,9 +1193,6 @@ impl<K: Ord + Clone> Law<K> {
             t.set(Some(limits.1), now);
             t.hold(PROBE_MIN, now);
             (t.along, t.others) = (limits.0, others);
-        }
-        if let Some(t) = self.tunnels.get_mut(key) {
-            t.cut(limits.0, lost, now);
         }
     }
 
