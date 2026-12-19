@@ -123,8 +123,11 @@ pub const HOLD_MIN_NS: i32 = 250_000;
 const LATE_NS: i32 = 5_000_000;
 /// The timer takes a rest due within this (ns) as due.
 const SLACK_NS: i32 = 10_000;
-/// How often the lock is tried (some 20 ns each).
-const TRIES: usize = 48;
+/// How often the lock is tried, and the calls of some 25 ns between two
+/// tries: together for longer than the few that may be before it take. (One
+/// after the other, the programs have no loops.)
+const TRIES: usize = 200;
+const PAUSE: usize = 4;
 
 /// How long a piece waits for the other at the receiver (in units of
 /// 2^20 ns, about a millisecond).
@@ -297,15 +300,17 @@ fn find(a: &mut Asm, map: i32, none: Label) {
 /// not get it.
 fn lock(a: &mut Asm, got: Label) {
     for _ in 0..TRIES {
-        let again = a.label();
+        let held = a.label();
         a.ldx(Size::W, R1, R9, tx::LOCK);
-        a.jmpi(JNE, R1, 0, again);
+        a.jmpi(JNE, R1, 0, held);
         a.movi(R1, 1);
         a.atomic_xchg(Size::W, R9, tx::LOCK, R1);
         a.jmpi(JEQ, R1, 0, got);
-        a.bind(again);
+        a.bind(held);
         // (The time it takes.)
-        a.call(KTIME_GET_NS);
+        for _ in 0..PAUSE {
+            a.call(KTIME_GET_NS);
+        }
     }
 }
 
@@ -2501,9 +2506,12 @@ mod tests {
                     let mut got = lab.join(&way);
                     say!("{what}: {} of {} frames arrive", got.len(), frames.len());
                     let now = maps.arrived(SRC.into());
+                    // (One that left as it was, its lock held by the timer
+                    // on another CPU, is none of them.)
+                    let uncut = way.iter().filter(|b| !is_bundle(b)).count();
                     assert_eq!(
                         now.whole - before.whole,
-                        got.len() as u64,
+                        (got.len() - uncut) as u64,
                         "{what}: counted as put together"
                     );
                     // (A piece is counted as lost when its slot is taken
@@ -2583,7 +2591,11 @@ mod tests {
                 );
                 // Malformed ones are dropped, counted.
                 let bad = lab.count(Count::Undecodable).await;
-                let b = out[20].clone();
+                let b = out
+                    .iter()
+                    .find(|b| is_bundle(b) && !pieces(b).1.is_empty() && !pieces(b).2.is_empty())
+                    .unwrap()
+                    .clone();
                 let mut n = 0;
                 for (at, v) in [(34, 0x5f), (34, 0x70), (36, 0xff), (14, 0x46), (20, 0x20)] {
                     let mut x = b.clone();
@@ -2595,6 +2607,56 @@ mod tests {
                 assert!(all(&lab.out).is_empty());
                 assert_eq!(lab.count(Count::Undecodable).await, bad + n + 1);
                 assert_eq!(lab.count(Count::BundleFailed).await, 0);
+                lab.end().await;
+            });
+        }
+
+        /// Several CPUs send to the same peer at once: every frame arrives
+        /// as it was, and the lock is waited for long enough that (nearly)
+        /// none leaves uncut.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn several_cpus_share_a_peer() {
+            const EACH: u32 = 80;
+            restricted_async(|| async {
+                let lab = Lab::new(Access::Helper, Some(HOLD_NS)).await;
+                for cpus in [2u32, 4] {
+                    let before = lab.stats().busy;
+                    all(&lab.bundles);
+                    let start = std::sync::Barrier::new(cpus as usize);
+                    std::thread::scope(|s| {
+                        for cpu in 0..cpus {
+                            let (start, a) = (&start, lab.a);
+                            s.spawn(move || {
+                                let fd = socket(a);
+                                let frames: Vec<Vec<u8>> = (0..EACH)
+                                    .map(|n| packet(1522, 254, cpu * 1000 + n))
+                                    .collect();
+                                start.wait();
+                                for f in &frames {
+                                    send(&fd, f);
+                                }
+                            });
+                        }
+                    });
+                    let out = all(&lab.bundles);
+                    let mut want: Vec<Vec<u8>> = (0..cpus)
+                        .flat_map(|cpu| (0..EACH).map(move |n| cpu * 1000 + n))
+                        .map(|n| plain(&packet(1522, 254, n)))
+                        .collect();
+                    let mut got = lab.join(&out);
+                    let uncut = out.iter().filter(|b| !is_bundle(b)).count();
+                    let busy = lab.stats().busy - before;
+                    say!(
+                        "{cpus} CPUs: {} frames in {} packets, {uncut} uncut",
+                        want.len(),
+                        out.len()
+                    );
+                    assert_eq!(uncut as u64, busy);
+                    want.sort();
+                    got.sort();
+                    same(&got, &want, "several CPUs");
+                }
                 lab.end().await;
             });
         }

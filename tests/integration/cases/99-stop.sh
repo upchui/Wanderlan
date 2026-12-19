@@ -18,6 +18,8 @@ for s in site1 site2 site3 site4 site5 natc1 natc2 v6s1 v6s2 v6c; do
     x "$s" "! nft list table ip6 wanderlan 2>/dev/null"
   check "$s: no veth pair of the detour of the split" \
     x "$s" "! ip link show wlsum 2>/dev/null && ! ip link show wlsumb 2>/dev/null"
+  check "$s: no veth pair of the timer of the bundling" \
+    x "$s" "! ip link show wlrest 2>/dev/null && ! ip link show wlrestb 2>/dev/null"
   check "$s: no breakout interfaces, tables or routing rules" \
     x "$s" "[ -z \"\$(ip -o link show | grep -E ' wlb[op][0-9]')\" ] && ! nft list table inet wanderlan-breakout 2>/dev/null && ! ip rule show | grep -q 'proto 87'"
   check "$s: no tc filters on trunk0" \

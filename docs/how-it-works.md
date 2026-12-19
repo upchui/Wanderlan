@@ -864,8 +864,8 @@ fill them and leave 86; the next one has 1330 left beside these and leaves
 and it goes on its own. 16 full frames go in 17 packets, 23,552 bytes of
 data in 25,468 on the path: 92.5 %. (TCP through the lane relay has 91.5 %.)
 The packets are a multiple of 16 bytes, as WireGuard pads them: 1424 on a
-path of 1492 (PPPoE), 92.5 % there too, and 1408 on one of 1500 over IPv6,
-91.2 %.
+path of 1492 (PPPoE), 13 frames in 14 packets, 92.4 %, and 1408 on one of
+1500 over IPv6, 11 in 12, 91.1 %.
 
 **Nothing waits where little goes through.** A rest waits only where the next
 frame is about to come: after 8 large UDP frames in a row to that peer on
@@ -910,13 +910,18 @@ less and less often (at most every 40 s) while it lasts. A shaper on the tunnel
 ([`shape`](performance.md)) drops whole frames before they are cut: with it
 the line carries full frames at any overload.
 
-**When.** Only towards a peer that says in the answers to its probes that it
-takes bundles, where the tunnel splits between the boxes (both can
-reassemble: to any other peer, and wherever a program is not in place, that
-is how the frames go), and where the path carries 1100 bytes or more inside
-WireGuard. The route to the peer's address in WireGuard loses the MTU of the
+**When.** Towards a peer that says in the answers to its probes that it
+takes bundles and reassembles, wherever a full frame does not fit the path
+and the path carries 1100 bytes or more inside WireGuard, also where it
+carries fragments (the bytes are saved there too). Not with `fragments =
+"outside"`. To any other peer, and while a program is not in place, the
+tunnel packets go as described above.
+The route to the peer's address in WireGuard loses the MTU of the
 path only once the programs of all its devices are in place, and gets it
 back before one goes. `WANDERLAN_BUNDLE=0` turns it off on a box, both ways.
+Frames that several cores send to one peer on one lane at once wait for each
+other, some 10 to 20 µs at most (a lock per lane and peer); one that waited
+that long goes as it is, fragmented outside (`uncut` in the status).
 `wanderlan status` shows `bundling: both ways; 16000 packets cut, the rest of
 15000 in the next one (waited 0.1 ms, at most 1.0 ms)` at the tunnel (the
 peer details of the terminal UI: `Bundling`; `--json`:
@@ -1664,7 +1669,12 @@ the route it took, so a segment of a leg stays within the path padded
 too; the tunnel's own traffic, routed at the device's MTU, keeps a
 multiple of 16 (up to 15 bytes less). Its SYNs announce an MSS of
 1514 (what the WireGuard device carries), so each end sends what its own
-route allows and a leg follows the measured path for its whole life. Each
+route allows and a leg follows the measured path for its whole life. The
+MTU of these routes is locked (`mtu lock`): the segments go without DF, so
+where the path gets smaller under a leg the few that are on their way are
+fragmented once. With DF the box answered itself by ICMP, and its kernel
+kept that MTU for ten minutes for everything to the peer's address in
+WireGuard. Each
 box takes the TCP timestamps out of the SYNs that come to its leg ports
 through WireGuard (`reset tcp option timestamp`, comment `wl relay ts` in
 the chain `relay-pre`) and answers without them, so the legs run without

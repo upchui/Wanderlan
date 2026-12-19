@@ -2061,34 +2061,50 @@ fn whole_tunnels(
         .collect()
 }
 
-/// The tunnels of `whole` whose peer puts bundles together, with what the
-/// WireGuard devices need for it ([`WgSpec::bundle`]): the path carries
-/// enough for two pieces per frame.
+/// What the path to the peer of `t` carries of a bundle, where its tunnel
+/// packets are cut and bundled ([`WgSpec::bundle`]): encrypted, to a peer
+/// that puts bundles together (and fragments, what it falls back to), over a
+/// path with room for two pieces per frame.
+fn bundle_room(t: &TunnelSpec, runtime: &Runtime) -> Option<u16> {
+    let takes = t.encap.wireguard
+        && !runtime.bundle_off
+        && runtime.unbundlers.contains(&t.peer)
+        && runtime.reassemblers.contains(&t.peer);
+    let pmtu = takes.then(|| split_pmtu(runtime, t.peer))?;
+    crate::sys::bundle::room_of(crate::relay::leg_mtu(Some(pmtu), t.encap.family.is_v6()))
+}
+
+/// The tunnels of `whole` that bundle ([`bundle_room`]), with what the
+/// WireGuard devices need for it ([`WgSpec::bundle`]).
 fn bundle_tunnels(
     tunnels: &[TunnelSpec],
     whole: &BTreeMap<String, (Ipv4Addr, u16)>,
     runtime: &Runtime,
 ) -> BTreeMap<String, BundlePeer> {
-    if runtime.bundle_off {
-        return BTreeMap::new();
-    }
     tunnels
         .iter()
-        .filter(|t| runtime.unbundlers.contains(&t.peer))
         .filter_map(|t| {
-            let (inner, mtu) = whole.get(&t.name).copied()?;
-            let room = crate::sys::bundle::room_of(mtu)?;
+            let (inner, _) = whole.get(&t.name).copied()?;
+            let room = bundle_room(t, runtime)?;
             let port = t.remote?.port();
             Some((t.name.clone(), BundlePeer { inner, port, room }))
         })
         .collect()
 }
 
+/// The tunnels that split frames larger than their path, with the limit.
+/// With `auto` those whose path loses fragments, and, whatever the test of
+/// the fragments says, those that bundle ([`bundle_room`]): that saves bytes
+/// on any path.
 fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeMap<String, u16> {
     tunnels
         .iter()
         .filter(|t| match cfg.local.fragments {
-            Fragments::Auto => t.encap.family.is_v6() || runtime.fragments_lost.contains(&t.peer),
+            Fragments::Auto => {
+                t.encap.family.is_v6()
+                    || runtime.fragments_lost.contains(&t.peer)
+                    || bundle_room(t, runtime).is_some()
+            }
             Fragments::Inside => true,
             Fragments::Outside => false,
         })
@@ -2522,8 +2538,23 @@ mod tests {
         let small = derive(&cfg, &runtime);
         assert!(!small.whole.is_empty() && small.bundled.is_empty());
         runtime.pmtu.insert(nat1, 1500);
-        // A path that keeps fragments: nothing split, nothing whole.
+        // A path that keeps fragments: bundled all the same; without that
+        // nothing split, nothing whole.
         runtime.fragments_lost.clear();
+        let kept = derive(&cfg, &runtime);
+        assert_eq!((&kept.frag, &kept.bundled), (&b.frag, &b.bundled));
+        assert_eq!(kept.wireguard[0].bundle, b.wireguard[0].bundle);
+        runtime.pmtu.insert(nat1, 1150);
+        assert!(derive(&cfg, &runtime).frag.is_empty());
+        runtime.pmtu.insert(nat1, 1500);
+        runtime.reassemblers.clear();
+        assert!(derive(&cfg, &runtime).frag.is_empty());
+        runtime.reassemblers.insert(nat1);
+        cfg.local.fragments = Fragments::Outside;
+        let outside = derive(&cfg, &runtime);
+        assert!(outside.frag.is_empty() && outside.wireguard[0].bundle.is_empty());
+        cfg.local.fragments = Fragments::Auto;
+        runtime.unbundlers.clear();
         let kept = derive(&cfg, &runtime);
         assert!(kept.whole.is_empty() && kept.wireguard[0].route_mtu.is_empty());
     }

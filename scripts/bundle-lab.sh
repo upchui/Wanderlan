@@ -177,6 +177,10 @@ if [ "$PMTU" != 1500 ]; then
   x router "ip link set dev $TO2 mtu $PMTU"
   x site2 "ip link set dev $UPLINK2 mtu $PMTU"
 fi
+# (A line that loses every fragment of WireGuard's packets.)
+x router "nft add table inet lose && nft 'add chain inet lose f { type filter hook forward priority 0; }' &&
+  nft 'add rule inet lose f ip frag-off & 0x3fff != 0 counter drop' && nft add rule inet lose f exthdr frag exists counter drop"
+fragments_lost() { x router "nft list table inet lose | grep -o 'packets [0-9]*'" | awk '{ n += $2 } END { print n + 0 }'; }
 network="[network]
 revision = 1
 vlans = \"20,30\"
@@ -248,16 +252,18 @@ iperf() {
 # IPv6 and in VLAN 30, both ways at once; after 2 s the command runs. A row
 # per flow.
 check_flows() {
-  local c o dst port who pids=() run
+  # (Over a restart long enough that it goes on again before the end.)
+  local c o dst port who pids=() run secs=6
+  [ $# -eq 1 ] || secs=14
   for c in 1 2; do
     x "c-site$c" "rm -f /tmp/check.*; for p in 5311 5312 5313; do
-      (timeout 120 udp-check recv \$p 8 >/tmp/check.\$p 2>&1 &); done; sleep 0.3"
+      (UDP_CHECK_LOG=/tmp/late.\$p timeout 120 udp-check recv \$p $((secs + 2)) >/tmp/check.\$p 2>&1 &); done; sleep 0.3"
   done
   for c in 1 2; do
     o=$((3 - c))
     for run in "10.20.0.$o 5311" "fd20::$o 5312" "10.30.0.$o 5313"; do
       read -r dst port <<<"$run"
-      x "c-site$c" "udp-check send $dst $port 6 2 500 1472 60 1452 1400 700 1472 1300 200 | sed 's/^/$c $port /'" \
+      x "c-site$c" "udp-check send $dst $port $secs 2 500 1472 60 1452 1400 700 1472 1300 200 | sed 's/^/$c $port /'" \
         >"$RAW/sent.$c.$port" &
       pids+=($!)
     done
@@ -277,8 +283,10 @@ check_flows() {
       who="site$c's to site$o's, ${run#* }"
       echo "$who|$1|$(cut -d' ' -f3 <"$RAW/sent.$c.$port")|$(x "c-site$o" "cat /tmp/check.$port" | tr ' ' '|')" |
         awk -F'|' '{ printf "| %s | %s | %d | %d | %.2f %% | %d | %d | %d | %d | %s |\n", $2, $1, $3, $4,
-          100 * ($3 - $4) / $3, $5, $6, $7, $8, $9 }' >>"$OUT"
+          $3 ? 100 * ($3 - $4) / $3 : 0, $5, $6, $7, $8, $9 }' >>"$OUT"
       log "$mode: $(tail -n 1 "$OUT")"
+      # (When those behind a later one came, and what they were.)
+      x "c-site$o" "cat /tmp/late.$port" >"$RAW/late.$mode.${1// /-}.$c.$port"
     done
   done
 }
@@ -308,6 +316,7 @@ for mode in $MODES; do
   done
   wait_until 30 "$mode: c-site1 reaches c-site2" x c-site1 "ping -c 2 -i 0.2 -W 1 10.20.0.2"
   echo "## $mode" >>"$OUT"
+  fragments=$(fragments_lost)
   if part cost; then
     printf '\n| Payload | Sent | Arrived | Packets per datagram | Bytes on the path (IP) per datagram | Data share | BPF out ns | BPF in ns | CPU µs of the computer |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n' >>"$OUT"
     for size in $SIZES; do
@@ -404,6 +413,8 @@ EOF
       "$(rtt "$alone")" "$(rtt "$small")" "$MBIT" "$(rtt "$beside")" >>"$OUT"
     log "$mode: $(tail -n 1 "$OUT")"
   fi
+  printf '\nFragments of WireGuard packets lost in the router: %s.\n' "$(($(fragments_lost) - fragments))" >>"$OUT"
+  log "$mode: $(tail -n 1 "$OUT")"
   for s in site1 site2; do
     printf '\n%s: `%s`\n' "$s" "$(bundling "$s")" >>"$OUT"
     log "$mode: $s: $(x "$s" "wanderlan status | grep 'bundling:' || echo 'bundling: (not shown)'")"

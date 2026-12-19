@@ -22,11 +22,17 @@ All notable changes to wanderlan are documented in this file.
   frames through, bundled or not, and has the box take that one. The BPF
   programs of the WireGuard devices do it all, nothing passes the daemon; a
   timer needs a veth pair of the daemon (`wlrest`, `wlrestb`), which goes
-  when it stops. Towards a box of 1.3.30 or older the split stays as it was,
+  when it stops. It does not ask whether the path loses fragments: the bytes
+  are saved on any. Towards a box of 1.3.30 or older the split stays as it was,
   and `WANDERLAN_BUNDLE=0` turns the bundling off on a box
   (`WANDERLAN_BUNDLE_HOLD=0`: no rest waits). `wanderlan status` says
   `bundling: both ways; 16000 packets cut, the rest of 15000 in the next
   one (waited 0.1 ms, at most 1.0 ms)` (`bundled`, `wireguard.bundle`).
+- Where the path to a peer gets smaller under the lane relay's connections,
+  the box no longer keeps that size for ten minutes for everything else it
+  sends to the peer through WireGuard: the MTU of their routes is locked
+  (`mtu lock`), so the packets on their way are fragmented once instead of
+  answered by the box's own ICMP.
 
 ## [1.3.30] - 2026-12-18
 
