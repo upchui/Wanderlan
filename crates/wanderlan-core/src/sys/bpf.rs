@@ -818,6 +818,10 @@ pub(super) const SKB_PRIORITY: i16 = 32;
 /// itself.
 pub(super) const SKB_INGRESS_IFINDEX: i16 = 36;
 pub(super) const SKB_IFINDEX: i16 = 40;
+/// `skb->tc_index` (a program of tc may write it): the kernel hands it on with
+/// the packet and reads it in no path of wanderlan; WireGuard clears it in what
+/// it decrypts ([`super::limit::COUNTED`]).
+pub(super) const SKB_TC_INDEX: i16 = 44;
 /// The size of the segments of a GSO packet (0: none; Linux 5.7 on).
 pub(super) const SKB_GSO_SIZE: i16 = 176;
 /// The departure time of the frame (`skb->tstamp`, ns; read and written

@@ -25,7 +25,8 @@
 //! whose decoders drop this version), its ID the sequence number of the
 //! packet on this device to this peer; 4 bytes: version and what the frame
 //! was ([`BARE`]: no piece of a frame), the epoch of the sender, the length
-//! of the rest (16 bits); the first piece; the rest, which belongs to the
+//! of the rest (11 bits; in the 5 above them the send limit has the number of
+//! a round, [`super::inner`]); the first piece; the rest, which belongs to the
 //! frame whose first piece came with the sequence number before.
 //!
 //! **No waiting where little goes through.** A rest waits only where the
@@ -88,7 +89,7 @@ use super::hook::{Bundle, BundleHold, Count};
 use super::netlink::Netlink;
 use super::shape::{Owner, ShapeOps as _};
 use super::tc::Direction;
-use super::{compress, ctable, detour};
+use super::{compress, ctable, detour, inner, limit};
 
 /// The IP protocol of a bundle: that of the table of the compression, with
 /// another version in its first byte (bits 7 and 6).
@@ -119,6 +120,7 @@ pub const ROOM_MIN: u16 = 1100;
 pub const ROOM_MAX: u16 = 1552;
 /// The room for one piece.
 const BUF: i32 = 1536;
+const _: () = assert!(BUF <= inner::BUNDLE_REST);
 
 /// Large frames more than one per [`GAP_MAX_NS`] before a rest waits.
 pub const RUN: i32 = 8;
@@ -1321,13 +1323,14 @@ fn whole_with_next(a: &mut Asm, off: i32, bad: Label) {
 /// together again (r6 the skb; see the module doc): on to `next` with a
 /// whole frame as it left (compressed as it was; or a packet that is no
 /// bundle, untouched), to `drop` where its pieces wait for others or it is
-/// none of this version (counted with `count`). Nothing is left in the
-/// registers. No code without peers.
+/// none of this version (counted with `count`; `counted`: the send limit of
+/// the peer counts what arrives before this block, [`limit::emit_count`]).
+/// Nothing is left in the registers. No code without peers.
 pub(super) fn emit_in(
     a: &mut Asm,
     access: Access,
     b: &Bundle,
-    count: bool,
+    (count, counted): (bool, bool),
     next: Label,
     drop: Label,
 ) {
@@ -1366,6 +1369,7 @@ pub(super) fn emit_in(
     a.alui(ADD, R7, -HDR);
     h.ldx(a, Size::H, R8, 22);
     a.swap16(R8);
+    a.alui(AND, R8, inner::BUNDLE_REST);
     a.jmp(JGT, R8, R7, bad);
     a.alu(SUB, R7, R8);
     let with_piece = a.label();
@@ -1422,10 +1426,17 @@ pub(super) fn emit_in(
     a.stx(Size::DW, R10, S_OWN, R0);
     copy_out(a, off, true, bad);
     whole_with_next(a, off, bad);
+    // (The packet was counted as it came: this frame shall not be.)
+    if counted {
+        limit::counted(a, true);
+    }
     a.mov(R1, R6);
     a.ldx(Size::W, R2, R6, SKB_IFINDEX);
     a.movi(R3, BPF_F_INGRESS);
     a.call(CLONE_REDIRECT);
+    if counted {
+        limit::counted(a, false);
+    }
     tally(a, TALLY_WHOLE);
     a.ldx(Size::DW, R2, R10, S_PLEN);
     a.alu(ADD, R2, R8);
@@ -2089,7 +2100,7 @@ impl LossNote {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// The receiver tries the other way where much is lost and keeps the
@@ -2241,7 +2252,7 @@ mod tests {
     /// The tests that need a real kernel (see those of
     /// [`crate::sys::frag`]): packets through the blocks on veth pairs.
     #[allow(unsafe_code)]
-    mod in_kernel {
+    pub(in crate::sys) mod in_kernel {
         use std::collections::BTreeMap;
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
@@ -2254,6 +2265,8 @@ mod tests {
         const SRC: [u8; 4] = [10, 99, 0, 1];
         const DST: [u8; 4] = [10, 99, 0, 2];
         const PORT: u16 = 51823;
+        /// The slot of the count of what arrives.
+        const CAME: u8 = 90;
 
         /// A line past the capture of the test's output.
         macro_rules! say {
@@ -2319,7 +2332,7 @@ mod tests {
             f
         }
 
-        fn socket(index: u32) -> OwnedFd {
+        pub(in crate::sys) fn socket(index: u32) -> OwnedFd {
             // SAFETY: plain socket calls; results checked.
             unsafe {
                 let fd = libc::socket(
@@ -2357,7 +2370,7 @@ mod tests {
         }
         static BUFFER: i32 = 32 << 20;
 
-        fn send(fd: &OwnedFd, f: &[u8]) {
+        pub(in crate::sys) fn send(fd: &OwnedFd, f: &[u8]) {
             // SAFETY: `f` lives for the call, with its length.
             let n = unsafe { libc::send(fd.as_raw_fd(), f.as_ptr().cast(), f.len(), 0) };
             assert_eq!(
@@ -2598,10 +2611,19 @@ mod tests {
                 self.net.set_hook(self.a, &spec).await.unwrap();
             }
 
+            /// (With the count of what arrives, [`Lab::join`].)
             async fn receiver(&self, access: Access) {
                 let spec = HookSpec {
                     access,
                     count: true,
+                    limit: Some(limit::Limit {
+                        l3: false,
+                        peers: vec![limit::LimitPeer {
+                            inner: SRC.into(),
+                            slot: CAME,
+                            over: limit::OVER_V4,
+                        }],
+                    }),
                     bundle: Some(Bundle {
                         l3: false,
                         peers: vec![BundlePeer {
@@ -2651,13 +2673,22 @@ mod tests {
                 self.stalls.get() * (RUN as usize + 1)
             }
 
-            /// `bundles` through the receiver: the frames it let pass.
+            /// `bundles` through the receiver: the frames it let pass. Each
+            /// packet was counted once as it arrived, however many frames came
+            /// of it and whatever way they took.
             fn join(&self, bundles: &[Vec<u8>]) -> Vec<Vec<u8>> {
+                let came = || {
+                    let maps = limit::made_limit_maps().unwrap();
+                    maps.got(CAME).unwrap().iter().sum::<u64>()
+                };
                 all(&self.out);
+                let before = came();
                 for b in bundles {
                     send(&self.feed, b);
                 }
-                all(&self.out).iter().map(|f| plain(f)).collect()
+                let out = all(&self.out).iter().map(|f| plain(f)).collect();
+                assert_eq!(came() - before, bundles.len() as u64, "counted");
+                out
             }
 
             async fn end(self) {

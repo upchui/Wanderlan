@@ -1416,21 +1416,21 @@ pub(crate) mod reference {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::net::Ipv4Addr;
 
     use super::reference::{Undecodable, decode, encode, ip_checksum};
     use super::*;
 
-    pub(super) const PORT: u16 = 51824;
-    pub(super) const SRC: Ipv4Addr = Ipv4Addr::new(240, 1, 2, 3);
-    pub(super) const DST: Ipv4Addr = Ipv4Addr::new(240, 1, 2, 200);
-    pub(super) const VNIS: [u32; 4] = [1, 4244, 0x00ab_cdef, 0x00ff_ffff];
+    pub(in crate::sys) const PORT: u16 = 51824;
+    pub(in crate::sys) const SRC: Ipv4Addr = Ipv4Addr::new(240, 1, 2, 3);
+    pub(in crate::sys) const DST: Ipv4Addr = Ipv4Addr::new(240, 1, 2, 200);
+    pub(in crate::sys) const VNIS: [u32; 4] = [1, 4244, 0x00ab_cdef, 0x00ff_ffff];
 
     /// What a frame carries: its EtherType and its payload (a whole packet
     /// of its kind; TCP and UDP behind IP).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Inner {
+    pub(in crate::sys) enum Inner {
         Udp4,
         Tcp4,
         Icmp4,
@@ -1451,7 +1451,7 @@ mod tests {
     }
 
     impl Inner {
-        pub(super) const ALL: [Self; 13] = [
+        pub(in crate::sys) const ALL: [Self; 13] = [
             Self::Udp4,
             Self::Tcp4,
             Self::Icmp4,
@@ -1480,7 +1480,7 @@ mod tests {
         ];
 
         /// Whether its frames are compressed.
-        pub(super) fn compressed(self) -> bool {
+        pub(in crate::sys) fn compressed(self) -> bool {
             !matches!(
                 self,
                 Self::Tcp4 | Self::Tcp6 | Self::Frag4 { tcp: true, .. }
@@ -1558,7 +1558,12 @@ mod tests {
 
     /// The frame inside: its MACs (`dst` broadcast where asked), the tag
     /// (`tci`), the payload of `inner` of about `len` bytes.
-    pub(super) fn frame(inner: Inner, tci: Option<u16>, len: usize, broadcast: bool) -> Vec<u8> {
+    pub(in crate::sys) fn frame(
+        inner: Inner,
+        tci: Option<u16>,
+        len: usize,
+        broadcast: bool,
+    ) -> Vec<u8> {
         let mut f = if broadcast {
             vec![0xff; 6]
         } else {
@@ -1577,7 +1582,7 @@ mod tests {
     /// The VXLAN packet of a tunnel inside WireGuard around `frame`, as the
     /// kernel sends it: from `SRC` to `DST`, source port `sport`, to
     /// `PORT`, no UDP checksum, VNI `vni`.
-    pub(super) fn vxlan(frame: &[u8], vni: u32, sport: u16) -> Vec<u8> {
+    pub(in crate::sys) fn vxlan(frame: &[u8], vni: u32, sport: u16) -> Vec<u8> {
         let len = 20 + 8 + 8 + frame.len();
         let mut p = vec![0x45, 0x02];
         p.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
@@ -1599,7 +1604,7 @@ mod tests {
     /// Every frame of the tests: each kind with and without a tag, with
     /// each VNI, small and up to the split threshold (an inner packet of
     /// 1386 bytes), a broadcast; with what it is.
-    pub(super) fn frames() -> Vec<(String, Vec<u8>)> {
+    pub(in crate::sys) fn frames() -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
         for inner in Inner::ALL {
             for tci in [None, Some(0x0014), Some(0xe7ff)] {

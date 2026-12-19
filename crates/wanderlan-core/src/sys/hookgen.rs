@@ -194,7 +194,8 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         .filter(|_| spec.direction == Direction::Ingress)
     {
         let next = a.label();
-        bundle::emit_in(&mut a, spec.access, b, counts(spec), next, drop);
+        let counted = spec.limit.is_some();
+        bundle::emit_in(&mut a, spec.access, b, (counts(spec), counted), next, drop);
         a.bind(next);
     }
     // Then the legs' packets get their MPTCP option back, before they go on
@@ -215,7 +216,9 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         a.bind(next);
     }
     if let Some(base) = spec.to_base {
-        lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep);
+        // (Its program counts what arrives too.)
+        let counted = spec.limit.is_some();
+        lanes::emit_to_base(&mut a, spec.access, base, spec.to_base_keep, counted);
         if a.is_used(drop) {
             a.bind(drop);
             a.movi(R0, TC_ACT_SHOT);
