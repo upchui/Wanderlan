@@ -25,7 +25,9 @@ All notable changes to wanderlan are documented in this file.
   path drops. It tells that from loss that does not come from the rate (a
   mobile cell), follows a line that gets faster or slower, shares the
   upload between tunnels that lose together, and keeps what it learned for
-  the next start (7 days). Both ends need this version; with an older peer
+  the next start (7 days). An outage under load counts as too high a rate
+  too, and after any outage the tunnel starts gently: 70 % of the last good
+  rate, all of it after 4 s. Both ends need this version; with an older peer
   `auto` sets no limit, and the status says so.
 - **What changes for a box that has `shape` set already**: its plain
   tunnels keep the shaper (cake) as it was. Its encrypted tunnels get the

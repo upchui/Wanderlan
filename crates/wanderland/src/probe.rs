@@ -819,10 +819,7 @@ struct Tell {
 /// The messages of a [`Teller`], for the probe service, and where those of
 /// the send limits that come go ([`crate::sendlimit`]).
 #[derive(Debug)]
-pub struct Tells(
-    mpsc::Receiver<Tell>,
-    Option<crate::sendlimit::Inbox>,
-);
+pub struct Tells(mpsc::Receiver<Tell>, Option<crate::sendlimit::Inbox>);
 
 /// A teller and what it tells, for the probe service. `limits`: who takes
 /// the messages of the send limits.

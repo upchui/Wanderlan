@@ -3007,6 +3007,44 @@ mod tests {
         assert_eq!(off.local.relay_queue(id("lab")), RelayQueue::Off);
     }
 
+    /// The shape in the tunnel settings: as the box (no line in
+    /// local.toml), off, auto and a rate of one's own.
+    #[test]
+    fn the_shape_is_a_choice_of_the_tunnel_settings() {
+        let mut d = draft();
+        d.local.shape = Shape::Auto;
+        let choose = |form: &mut Form, d: &Draft, name: &str| {
+            form.focus_on("shape");
+            for _ in 0..4 {
+                if form.value("shape") == name {
+                    return;
+                }
+                press(form, d, KeyCode::Right);
+            }
+            panic!("no {name}");
+        };
+        let mut form = Form::tunnel(&d, id("lab"));
+        assert_eq!(form.value("shape"), "as the box (auto)");
+        assert!(!form.field("shape_rate").unwrap().enabled);
+        choose(&mut form, &d, "off");
+        let off = form.submit(&d).unwrap();
+        assert_eq!(off.local.shape_of(id("lab")), Shape::Off);
+        assert_eq!(off.network_text(), d.network_text(), "only this box");
+        let mut form = Form::tunnel(&off, id("lab"));
+        assert_eq!(form.value("shape"), "off");
+        choose(&mut form, &off, "own rate");
+        assert!(form.submit(&off).is_none(), "no rate yet");
+        assert_eq!(form.fields[form.focus].key, "shape_rate");
+        type_text(&mut form, &off, "90mbit");
+        let own = form.submit(&off).unwrap();
+        assert_eq!(own.local.shape_of(id("lab")), Shape::Rate(90_000_000));
+        let mut form = Form::tunnel(&own, id("lab"));
+        assert_eq!(form.value("shape_rate"), "90mbit");
+        choose(&mut form, &own, "as the box (auto)");
+        let back = form.submit(&own).unwrap();
+        assert!(back.local.shapes.is_empty(), "as the box is no entry");
+    }
+
     /// Where the box's environment sets the relay queue, the default says
     /// which.
     #[test]

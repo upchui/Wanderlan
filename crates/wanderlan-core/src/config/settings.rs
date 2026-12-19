@@ -1441,6 +1441,52 @@ mod tests {
         );
     }
 
+    /// `off` of a tunnel is kept, as it is not the same as following the
+    /// box; `default` is no entry.
+    #[test]
+    fn a_tunnel_gets_a_shape_and_follows_the_box_again() {
+        let (mut network, mut local, me) = config();
+        network.sites.push(Site {
+            uplink: Some(me),
+            ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
+        });
+        let lab = network.sites[1].id;
+        local.shape = Shape::Rate(50_000_000);
+        assert_eq!(local.shape_of(lab), Shape::Rate(50_000_000));
+        let mut set = |site: &str, value: &str| apply_shape(&network, &mut local, me, site, value);
+        assert!(
+            set("lab", "90mbit")
+                .unwrap()
+                .starts_with("This box sends to lab at most 90mbit (IP packets on the path)")
+        );
+        assert!(set("heim", "90mbit").unwrap_err().contains("no tunnel to"));
+        assert!(set("lab", "fast").is_err());
+        assert_eq!(local.shape_of(lab), Shape::Rate(90_000_000));
+        assert_eq!(show_shape(&local, lab), "90mbit");
+        let mut set = |value: &str| apply_shape(&network, &mut local, me, "lab", value).unwrap();
+        // A plain tunnel takes what a speed test measured.
+        assert!(set("auto").contains("wanderlan speedtest lab"));
+        assert_eq!(set("off"), "This box sends to lab without a limit");
+        assert_eq!(local.shape_of(lab), Shape::Off);
+        assert!(local.shapes_any(), "the box has one");
+        local.shape = Shape::Off;
+        assert!(!local.shapes_any());
+        network.set_tunnel_encrypted(me, lab, true);
+        let mut set = |value: &str| apply_shape(&network, &mut local, me, "lab", value).unwrap();
+        assert!(set("auto").contains("learns that in running traffic"));
+        assert!(local.shapes_any(), "a tunnel has one");
+        assert!(
+            show(&network, &local, me, Setting::Shape).contains("by tunnel: lab auto"),
+            "{}",
+            show(&network, &local, me, Setting::Shape)
+        );
+        assert_eq!(
+            apply_shape(&network, &mut local, me, "lab", "default").unwrap(),
+            "The shape of the tunnel to lab is that of the box again: off"
+        );
+        assert!(local.shapes.is_empty(), "default is no entry");
+    }
+
     #[test]
     fn a_tunnel_gets_lanes_and_follows_again() {
         let (mut network, mut local, me) = config();

@@ -1052,6 +1052,45 @@ fn a_tunnel_has_a_relay_queue_of_its_own() {
 }
 
 #[test]
+fn a_tunnel_has_a_shape_of_its_own() {
+    use crate::config::Shape;
+    let local = "self = \"haus2\"\ntrunk = \"ens19\"\nshape = \"auto\"\n\n[tunnels.heim]\nshape = \"90mbit\"\n\n[tunnels.buero]\nshape = \"off\"\n";
+    let outcome = load(EXAMPLE_NETWORK, local).expect("valid");
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(cfg.local.shape_of("heim".into()), Shape::Rate(90_000_000));
+    assert_eq!(cfg.local.shape_of("buero".into()), Shape::Off);
+    assert_eq!(cfg.local.shape_of("haus3".into()), Shape::Auto, "the box");
+    // `off` is written: it is not the same as following the box.
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    assert!(
+        rendered.contains("shape = \"90mbit\"\n") && rendered.contains("shape = \"off\"\n"),
+        "{rendered}"
+    );
+    let again = load(EXAMPLE_NETWORK, &rendered).expect("valid");
+    let Loaded::Configured(again) = again.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(again.local, cfg.local);
+    // Not a rate: an error at its line.
+    let wrong = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nshape = \"fast\"\n";
+    let err = single_error(EXAMPLE_NETWORK, wrong);
+    assert_eq!((err.file, err.line), (ConfigFile::Local, Some(5)));
+    // A site that is no peer: a warning.
+    let nowhere = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.nowhere]\nshape = \"off\"\n";
+    let outcome = load(EXAMPLE_NETWORK, nowhere).expect("only a warning");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("this shape is not used")),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
 fn a_tunnel_has_wireguard_lanes_of_its_own() {
     let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nlanes = 3\n\n[tunnels.buero]\nloss_budget = \"off\"\nlanes = 1\n";
     let outcome = load(EXAMPLE_NETWORK, local).expect("valid");

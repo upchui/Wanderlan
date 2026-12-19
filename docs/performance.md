@@ -636,31 +636,48 @@ their whole overhead. A rate of 100 Mbit/s on the line is therefore about
 98 here for full packets on Ethernet (which adds its header to each), and
 about 90 of TCP data.
 
-**Who waits.** Every packet gets a time at which it leaves, from one clock
-of the tunnel, and fq on the WireGuard devices keeps it until then. What
-takes less than its share goes at once: a ping, a call, the start of a
-connection, acknowledgements. The bulk gives way to it. The relay's
-connections are held back where they begin, in their sockets: TCP sees a
-slower line, not a loss. What the box only passes on (UDP, TCP that is not
-split) waits 15 ms at most, then it is dropped, as at the end of any line;
-the relay's packets wait 100 ms at most (both more below about 9 Mbit/s,
-where a few packets take longer than that).
+**Who waits.** Every packet gets a time at which it leaves, and fq on the
+WireGuard devices keeps it until then. What takes less than its share goes
+at once: a ping, a call, the start of a connection, acknowledgements. The
+bulk gives way to it. The relay's connections are held back where they
+begin, in their sockets: TCP sees a slower line, not a loss. What the box
+only passes on (UDP, TCP that is not split) has a clock of its own, so it
+does not wait for what the relay has waiting; where both want all of the
+limit, each gets half. The longest waits at the limit:
+
+| | |
+|---|---|
+| small flows (ping, call, acknowledgements) | none |
+| UDP, TCP that is not split | 15 ms, then dropped |
+| the relay's connections | 100 ms; with many connections the time four packets of each take, 500 ms at most |
+
+(Below about 9 Mbit/s a few packets take longer than 15 ms, and may wait
+that long.)
 
 **How `auto` learns.** While a tunnel is busy, the box asks the peer ten
 times a second what arrived. The question travels with the traffic, so what
 was sent before it and is not there when it arrives was lost. From that:
 
 * Loss means too much was sent, until shown otherwise. The limit becomes
-  1 % less than what arrived while the path dropped.
+  1 % less than what arrived while the path dropped. (What is missing can
+  never get less: where it seems to, the box was held up between counting
+  and asking, and loss has to be that much more to count.)
 * Then it looks whether the loss went. If it did, that is the limit. If as
   much is lost at a lower rate, the rate was not the reason (a mobile cell
   loses some packets at any rate): the limit goes back to what it was, and
   that share counts as the path's own from then on.
 * At the limit and without loss it tries a little more, 2 % first and twice
-  that with each step that arrives whole: 5 s after the last change, up to a
-  minute apart once it keeps finding the same edge. So it follows a line that
+  that with each step that arrives whole: 5 s after the last change, up to
+  20 s apart once it keeps finding the same edge. So it follows a line that
   gets faster. One that gets slower drops, and the limit follows within a
-  few seconds.
+  second or two.
+* An outage (no answer and no packet comes back from the peer): where the
+  tunnel was at its limit, or lost before it, that was too much as well, and
+  the limit is 5 % less until a try shows more. After any outage the tunnel
+  starts gently: 70 % of the last good rate for 2 s, then more, up to all of
+  it 4 s after the path is back. That holds from the first packet on, as it
+  is set while the path is still dead. A rate of your own is not lowered; it
+  holds from the first packet after an outage too.
 * While it knows nothing there is no limit. What it learned is kept for the
   next start, for 7 days (`send-limits.json` in the state directory).
 
@@ -672,7 +689,11 @@ calibration through the tunnel there is none either.
 can together be more than the line carries. With `auto` they notice: where
 tunnels lose at the same time, what they got through together is shared
 out, the same to each that wants it, and when one goes quiet the other takes
-over what it had. **Rates of your own do not know of each other**: keep
+over what it had. Often only a new tunnel loses, as the even stream of the
+one at its limit leaves its bursts no room. Then the one that sends most
+gives it some for a moment: where the loss goes, they share an upload, and
+it stays so; where it does not, that has its limit back at once, and is left
+alone for 10 minutes. **Rates of your own do not know of each other**: keep
 their sum below what the upload carries (two tunnels on 100 Mbit/s: 49 each),
 or use `auto`. Other traffic of the box and of the site on the same line is
 in no limit; leave room for it in a rate of your own.
