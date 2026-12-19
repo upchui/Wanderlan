@@ -30,8 +30,8 @@ use tracing::{debug, info, warn};
 use wanderlan_core::api::{BreakoutCheckStatus, CheckedFlow};
 use wanderlan_core::config::{BreakoutCheck, CheckMode, CheckSilent};
 use wanderlan_core::fwcheck::{
-    self, Flow, GwKey, NFLOG_GROUP, NFLOG_SNAPLEN, PROBE_MAP_SIZE, PROBE_MARK, ProbeKey, Put,
-    VERDICTS_MAX, Verdict, VerdictKey,
+    self, Flow, GwKey, NFLOG_GROUP, NFLOG_SNAPLEN, PROBE_MAP_SIZE, PROBE_MARK, ProbeAnswer,
+    ProbeKey, Put, VERDICTS_MAX, Verdict, VerdictKey,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::sys::SysResult;
@@ -176,6 +176,15 @@ struct Pending {
     conns: HashSet<Conn>,
     /// Of a blocked destination.
     again: bool,
+}
+
+impl Pending {
+    /// Whether `answer` is one to this test: with its number, through the
+    /// tunnel it went into.
+    fn answered_by(&self, answer: &ProbeAnswer) -> bool {
+        answer.is_about(&self.key, self.isn)
+            && index_of(&self.way.tunnel).is_ok_and(|index| index == answer.tunnel)
+    }
 }
 
 /// How far a test is.
@@ -845,9 +854,15 @@ impl Check {
                 continue;
             };
             match self.sys.check_probe_answer(&p.key) {
-                Ok(Some(answer)) => {
+                Ok(Some(answer)) if p.answered_by(&answer) => {
                     done.push((vk, fwcheck::verdict(p.mode, &p.key, &answer)));
                     continue;
+                }
+                // Not to this test: it waits on, its entry anew (the
+                // programs write the first answer only).
+                Ok(Some(answer)) => {
+                    debug!("breakout check: not an answer to the test: {answer:?}");
+                    let _ = self.sys.check_probe_add(&p.key);
                 }
                 Ok(None) => {}
                 Err(e) => debug!("breakout check: {e}"),
@@ -1315,6 +1330,60 @@ mod tests {
             assert_eq!(asking.heard(later(990), rtt, later(1020)), Ok(asking));
             assert_eq!(waiting.heard(later(990), rtt, later(1020)), Ok(waiting));
         }
+    }
+
+    /// What the programs caught under the key of a test is its answer only
+    /// with its number and from the tunnel it went into.
+    #[test]
+    fn an_answer_comes_back_through_the_tunnel_of_its_test() {
+        let packet = {
+            let mut p = vec![0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, fwcheck::PROTO_TCP, 0, 0];
+            p.extend_from_slice(&[10, 20, 0, 5, 203, 0, 113, 5]);
+            p.extend_from_slice(&[0x9c, 0x40, 1, 0xbb, 0, 0, 0, 0]);
+            p
+        };
+        let flow = fwcheck::parse_flow(&packet).unwrap();
+        let test = Pending {
+            key: flow.key,
+            flow,
+            router: "wlbo20".into(),
+            mode: CheckMode::Firewall,
+            silent: CheckSilent::Block,
+            remember: 60,
+            frame: Vec::new(),
+            // (An interface every box has.)
+            way: Way {
+                tunnel: "lo".into(),
+                server: SiteId::from_bytes([1; 32]),
+            },
+            device_mac: [2, 0, 0, 0, 0, 3],
+            gateway: [2, 0, 0, 0, 0, 1],
+            vid: 20,
+            isn: 7,
+            resend: None,
+            stage: Stage::Waiting(Instant::now()),
+            conns: HashSet::new(),
+            again: false,
+        };
+        let answer = ProbeAnswer {
+            at: 1,
+            kind: fwcheck::AnswerKind::TimeExceeded,
+            icmp_type: 11,
+            icmp_code: 0,
+            ttl: 64,
+            from: "10.20.0.1".parse().unwrap(),
+            tunnel: index_of("lo").unwrap(),
+            mac: [2, 0, 0, 0, 0, 1],
+            number: 7,
+        };
+        assert!(test.answered_by(&answer));
+        let another = ProbeAnswer { number: 8, ..answer };
+        assert!(!test.answered_by(&another), "another number");
+        let elsewhere = ProbeAnswer {
+            tunnel: answer.tunnel + 1,
+            ..answer
+        };
+        assert!(!test.answered_by(&elsewhere), "another tunnel");
     }
 
     /// The breakouts of two networks of the box have routers of the same

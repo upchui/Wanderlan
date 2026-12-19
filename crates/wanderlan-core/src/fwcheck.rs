@@ -94,14 +94,14 @@ pub const GW_VALUE_SIZE: u32 = 8;
 /// program of a trunk port looks up every IPv4 and IPv6 frame the bridge
 /// forwards there while [`PENDING_MAP`] counts any: an answer to a test
 /// (its key, [`ProbeKey::of_answer`]) is dropped, and the first one is
-/// written into the value ([`ProbeAnswer`]). Key 40 bytes, value 32.
+/// written into the value ([`ProbeAnswer`]). Key 40 bytes, value 48.
 pub const PROBE_MAP: &str = "wl_fwprobe";
 /// Entries of the map (the most tests waiting at once on the box).
 pub const PROBE_MAP_SIZE: u32 = 4096;
 /// The size of a key of [`PROBE_MAP`].
 pub const PROBE_KEY_SIZE: u32 = 40;
 /// The size of a value of [`PROBE_MAP`].
-pub const PROBE_VALUE_SIZE: u32 = 32;
+pub const PROBE_VALUE_SIZE: u32 = 48;
 
 /// Name of the map that says whether tests wait (array, one entry, u32 in
 /// the byte order of the host, owned by the daemon, not pinned): 0, the
@@ -278,7 +278,9 @@ impl AnswerKind {
 /// order) at byte 0, the kind ([`AnswerKind`]) at byte 8, the ICMP type at
 /// 9 and code at 10 (0 for TCP and UDP), the TTL or hop limit of the answer
 /// (its outer header) at 11, its source address at 12 (16 bytes, IPv4 as
-/// `::ffff:a.b.c.d`), four zeros.
+/// `::ffff:a.b.c.d`), the index of the tunnel it came in on at 28 (u32, host
+/// order), the source MAC of its frame at 32 and two zeros, its number at 40
+/// ([`Self::number`], network byte order), four zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProbeAnswer {
     /// When it came (`CLOCK_MONOTONIC`, nanoseconds); 0: none yet.
@@ -293,9 +295,28 @@ pub struct ProbeAnswer {
     pub ttl: u8,
     /// Who sent it.
     pub from: IpAddr,
+    /// The index of the tunnel it came in on.
+    pub tunnel: u32,
+    /// The source MAC of its frame: who sent it into the VLAN.
+    pub mac: [u8; 6],
+    /// TCP: the number it acknowledges. An ICMP error: the second word of
+    /// the transport header it quotes (TCP: the sequence number). Else 0.
+    pub number: u32,
 }
 
 impl ProbeAnswer {
+    /// Whether it answers the test of `key` that left with the sequence
+    /// number `isn`: a TCP segment acknowledges it, an ICMP error about a
+    /// TCP test quotes it. (UDP and an echo have none.)
+    pub fn is_about(&self, key: &ProbeKey, isn: u32) -> bool {
+        if key.proto != PROTO_TCP {
+            return true;
+        }
+        // (No ICMP error has the type 0.)
+        let segment = self.icmp_type == 0;
+        self.number == if segment { isn.wrapping_add(1) } else { isn }
+    }
+
     /// From a value of the map; `None`: no answer yet (or none the daemon
     /// understands).
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
@@ -314,6 +335,9 @@ impl ProbeAnswer {
             icmp_code: b[10],
             ttl: b[11],
             from: v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            tunnel: u32::from_ne_bytes(b[28..32].try_into().ok()?),
+            mac: b[32..38].try_into().ok()?,
+            number: u32::from_be_bytes(b[40..44].try_into().ok()?),
         })
     }
 
@@ -326,6 +350,9 @@ impl ProbeAnswer {
         b[10] = self.icmp_code;
         b[11] = self.ttl;
         b[12..28].copy_from_slice(&mapped(self.from).octets());
+        b[28..32].copy_from_slice(&self.tunnel.to_ne_bytes());
+        b[32..38].copy_from_slice(&self.mac);
+        b[40..44].copy_from_slice(&self.number.to_be_bytes());
         b
     }
 }
@@ -950,9 +977,58 @@ mod tests {
             icmp_code: 0,
             ttl: 64,
             from: "10.44.0.1".parse().unwrap(),
+            tunnel: 12,
+            mac: [2, 0, 0, 0, 0, 1],
+            number: 0x0102_0304,
         };
-        assert_eq!(ProbeAnswer::from_bytes(&answer.to_bytes()), Some(answer));
-        assert_eq!(ProbeAnswer::from_bytes(&[0; 32]), None);
+        let b = answer.to_bytes();
+        assert_eq!(&b[28..32], &12u32.to_ne_bytes());
+        assert_eq!(&b[32..44], &[2, 0, 0, 0, 0, 1, 0, 0, 1, 2, 3, 4]);
+        assert_eq!(ProbeAnswer::from_bytes(&b), Some(answer));
+        assert_eq!(ProbeAnswer::from_bytes(&[0; 48]), None);
+    }
+
+    /// An answer to a TCP test has its number: an ICMP error quotes it, a
+    /// segment acknowledges the one after it (around the end of the numbers
+    /// too). Any other is about an earlier test, or about none.
+    #[test]
+    fn an_answer_is_about_the_test_with_its_number() {
+        let answer = |kind, icmp_type, number| ProbeAnswer {
+            at: 1,
+            kind,
+            icmp_type,
+            icmp_code: 0,
+            ttl: 64,
+            from: "10.44.0.1".parse().unwrap(),
+            tunnel: 12,
+            mac: [2, 0, 0, 0, 0, 1],
+            number,
+        };
+        let tcp = flow4(PROTO_TCP).key;
+        for isn in [7, u32::MAX] {
+            for (kind, icmp_type, number) in [
+                (AnswerKind::TimeExceeded, 11, isn),
+                (AnswerKind::Unreachable, 3, isn),
+                (AnswerKind::TcpReset, 0, isn.wrapping_add(1)),
+                (AnswerKind::SynAck, 0, isn.wrapping_add(1)),
+                (AnswerKind::Other, 0, isn.wrapping_add(1)),
+            ] {
+                let right = answer(kind, icmp_type, number);
+                assert!(right.is_about(&tcp, isn), "{right:?}");
+                for wrong in [0, number.wrapping_sub(1), number.wrapping_add(1)] {
+                    let wrong = answer(kind, icmp_type, wrong);
+                    assert!(
+                        wrong.number == number || !wrong.is_about(&tcp, isn),
+                        "{wrong:?}"
+                    );
+                }
+            }
+        }
+        // UDP and an echo have no number of the test.
+        let udp = flow4(PROTO_UDP).key;
+        assert!(answer(AnswerKind::TimeExceeded, 11, 0x000c_0000).is_about(&udp, 7));
+        let echo = flow4(PROTO_ICMP).key;
+        assert!(answer(AnswerKind::EchoReply, 0, 0).is_about(&echo, 7));
     }
 
     fn flow4(proto: u8) -> Flow {
@@ -1024,6 +1100,9 @@ mod tests {
             icmp_code,
             ttl,
             from: from.parse().unwrap(),
+            tunnel: 12,
+            mac: [2, 0, 0, 0, 0, 1],
+            number: 0,
         };
         let fw = "10.44.0.1";
         let dst = "203.0.113.1";

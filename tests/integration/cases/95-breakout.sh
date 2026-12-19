@@ -432,6 +432,15 @@ x c-site3 "for i in 1 2 3 4 5 6 7 8 9 10; do echo u\$i; sleep 0.2; done | timeou
 after=$(jqs site3 '.breakout[0].check | "\(.checked) \(.cut)"')
 check "a UDP stream is checked once and passes (checked $before, then $after)" \
   eval 'got 8084 u10 && [ "${after% *}" = $((before + 1)) ] && [ "${after#* }" -ge 2 ]'
+# A time exceeded that comes for a test but quotes another sequence number
+# is no answer to it: the test waits on, and gets none.
+x c-site2 "nft add rule ip pf pre tcp dport 8087 drop"
+x router "(timeout 60 nc -lk 8087 >/tmp/got8087.txt) >/dev/null 2>&1 & sleep 1"
+mac1=$(x c-site1 "cat /sys/class/net/trunk0.44/address")
+x c-site1 "(wl-frame trunk0.44 from=$mac1 to=$dev proto=exceeded src=10.44.0.1 dst=10.44.0.3 qsrc=10.44.0.3 qdst=203.0.113.1 sport=45555 dport=8087 seq=1 count=1500 every=0.003) >/dev/null 2>&1 &"
+x c-site3 "{ echo one; sleep 4; echo two; } | timeout 8 nc -N -p 45555 203.0.113.1 8087" >/dev/null 2>&1 || true
+check "a time exceeded about another segment is no answer to a test" \
+  eval 'got 8087 one && ! got 8087 two'
 # IPv6 with an extension header in front of UDP opens no connection (the
 # same without one does).
 x router "nft 'add rule inet bo in udp dport 8086 counter comment \"headers\"'"

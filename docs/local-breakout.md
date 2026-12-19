@@ -277,7 +277,9 @@ Which way:
   destination sees it. An empty UDP datagram often gets no answer: then
   `check_silent` decides.
 
-How an answer is judged:
+How an answer is judged (an answer to the test itself: it comes back through
+the tunnel the test went into, and to a TCP test with its sequence number;
+anything else is passed over, and the test waits on):
 
 | Answer to the test | Verdict |
 |--------------------|---------|
