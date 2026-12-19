@@ -75,7 +75,8 @@
 //!   deliver less than they can** ([`Peer::short`]): the round trip is above
 //!   the aim there for another reason than their queue (the wait got
 //!   longer, another upload fills the line, a lane is stuck), and a smaller
-//!   window costs rate and takes no queue away.
+//!   window costs rate and takes no queue away. (Where the line got slower
+//!   it is their queue: a dip finds that, see below.)
 //! - With every probe ([`Caps::answered`]) a window that the legs fill grows:
 //!   in a start while the median of the last three took less than aimed at,
 //!   up to [`START_ROOM`] of what the rate of the legs since the probe before
@@ -129,17 +130,29 @@
 //!   (31 Mbit/s where uncapped legs got 40). So where the probes stay above
 //!   the aim by half its queue and the window went down by a fifth since
 //!   (or may not go down, or the transfer is in its first steady ticks),
-//!   the legs get [`DIP`] of their window for one tick ([`Peer::wants_dip`]):
-//!   their queue drains, and the probes of its second half tell what the
-//!   line takes under load without it ([`Peer::dipped`]). Where that is
-//!   most of what they took before, the line takes that long under load
-//!   ([`Loaded`]): the aim is that and the queue, [`OVER_BUSY`] over the
-//!   round trip without load at most, checked by a dip every [`DIP_CHECK`]
-//!   and dropped after [`LOADED_HOLD`] without one (a cell that calms down
-//!   gets its short round trip back). Where the dip took the probes down to
-//!   the line without load, the queue was the legs' own, and dips come ever
-//!   less often ([`DIP_MAX`]). A quiet line never sees one: its probes stay
-//!   at the aim.
+//!   the legs get [`DIP`] of their window for one tick, and no more than
+//!   the path holds without a queue at their rate ([`Peer::wants_dip`],
+//!   [`Peer::sized`]): their queue drains, and the probes of its second half
+//!   tell what the line takes under load without it ([`Peer::dipped`]).
+//!   Where that is most of what they took before, the line takes that long
+//!   under load ([`Loaded`]): the aim is that and the queue, [`OVER_BUSY`]
+//!   over the round trip without load at most, checked by a dip every
+//!   [`DIP_CHECK`] and dropped after [`LOADED_HOLD`] without one (a cell that
+//!   calms down gets its short round trip back). Where the dip took the probes
+//!   down to the line without load, the queue was the legs' own, and dips
+//!   come ever less often ([`DIP_MAX`]). A quiet line never sees one: its
+//!   probes stay at the aim.
+//! - **A line that gets slower**: the rate falls far below the best, and the
+//!   round trip goes over the aim by a queue that is the legs' own. The
+//!   ticks before do not count any more ([`SLOWER`]), a dip comes before
+//!   any push, as long as their buffers take to drain ([`DIP_TICKS`]), and
+//!   where it finds their queue, the window goes at once to what the rate of
+//!   now needs ([`Peer::dipped`]).
+//!   (Before, the window stayed on an emulated line that went from 300 to 50
+//!   Mbit/s: not down, for the best of 270 fell by 0.2 % a tick; the push
+//!   took its "before" from ticks of both rates and called 158 to 204
+//!   Mbit/s the best; and half of that window was still more than BBR keeps.
+//!   The ping beside the legs was that without a cap for minutes.)
 //! - A leg whose device at the other end takes nothing counts for nothing
 //!   ([`HELD_TICKS`]): its buffer stays full whatever the window is, and
 //!   with four of them one healthy leg had a fifth of the window, and of
@@ -378,6 +391,30 @@ const DIP_CUT: f64 = 0.8;
 /// as many).
 const DIP_FIRST: u32 = 3;
 const DIP_MAX: u32 = 60;
+/// What the legs have on the way in a drain, as a part of what the path holds
+/// without a queue. (In a dip they have all of that at most: half of the
+/// window is more where they do not fill it. BBR keeps two to three times
+/// what the path holds, and after a line fell from 300 to 50 Mbit/s half of
+/// the window was four times that: nothing drained, and 35 of 39 dips took
+/// the legs' own queue for the line under load. Less than all of it costs
+/// rate in every dip.)
+const DRAINS: f64 = 0.75;
+/// Where the legs fell below this part of their best, a dip asks at once
+/// whose queue it is, however long ago the last one was. (A stuck lane
+/// leaves them two thirds.)
+const FELL: f64 = 0.5;
+/// The line got slower where the legs deliver less than this part of what they
+/// did: a tick of so much less than the ones before it, with a round trip over
+/// the aim, begins them anew, and a dip that finds their own queue at so much
+/// less than their best takes the window down at once ([`Peer::dipped`]).
+/// Above it a lane may have got stuck: the push for that comes as ever. (On an
+/// emulated line one took the rate from 45 to 38 and 33 Mbit/s, and the window
+/// followed it.)
+const SLOWER: f64 = 0.75;
+/// A dip lasts this many ticks at most: what the legs wrote into a far larger
+/// window than the dip's leaves at the rate of the line first (3 MB at 50
+/// Mbit/s: half a second and more), and only the probes after it tell.
+const DIP_TICKS: u8 = 3;
 /// How often a dip checks the round trip of the line under load while the
 /// aim stands on it, and how long it holds without one.
 const DIP_CHECK: Duration = Duration::from_secs(60);
@@ -693,6 +730,17 @@ struct Peer {
     /// until the next dip and between two.
     dip: Option<Tick>,
     late: Option<f64>,
+    /// What the legs may have in that dip, as a part of their window
+    /// ([`DIP`], [`Peer::sized`]).
+    dip_part: f64,
+    /// Its ticks left ([`DIP_TICKS`]).
+    dip_ticks: u8,
+    /// A dip told whose queue it is since the round trip went over the aim,
+    /// or the rate fell ([`SLOWER`]): pushes come again.
+    asked: bool,
+    /// A dip took the line for slower where a stuck lane may have been it
+    /// ([`FELL`]): a push checks that once.
+    check: bool,
     /// The window when the probes went above the aim by half its queue,
     /// whether the last dip told too little, and whether the one that runs
     /// is the one after such.
@@ -1082,6 +1130,7 @@ impl Peer {
                 }
             }
             Phase::Settle | Phase::Drain => self.phase = Phase::Steady,
+            Phase::Dip if self.dip_ticks > 1 => self.dip_ticks -= 1,
             Phase::Dip => {
                 self.phase = Phase::Settle;
                 self.dipped(now, queue_ms, peer);
@@ -1100,17 +1149,27 @@ impl Peer {
                 }
             }
             Phase::Steady => {
+                let was = mean(self.ticks.iter().map(|t| t.rate));
+                if tick.rtt > aim && was.is_some_and(|was| tick.rate < was * SLOWER) {
+                    self.ticks.clear();
+                    self.asked = false;
+                }
                 if self.ticks.len() >= STEADY {
                     self.ticks.pop_front();
                 }
                 self.ticks.push_back(tick);
                 self.next_dip = self.next_dip.saturating_sub(1);
                 let (over, first, window) = (self.over(aim), self.first, self.window);
+                if over == Some(false) {
+                    self.asked = false;
+                }
                 let n = self.ticks.len();
                 let before = mean_of(&self.ticks.make_contiguous()[n.saturating_sub(SURE)..]);
-                self.steady(now, tick, aim, full, peer);
+                self.steady(now, tick, (aim, over), full, peer);
                 if self.phase == Phase::Steady && self.wants_dip(now, over, first, full, window) {
                     self.dip = before;
+                    (self.dip_part, self.dip_ticks) =
+                        before.map_or((DIP, 1), |b| self.sized(b.rate));
                     self.ticks.clear();
                     self.above = None;
                     self.retry = std::mem::take(&mut self.again);
@@ -1132,7 +1191,15 @@ impl Peer {
 
     /// A steady tick that is no dip: the window's step, the outcome of a
     /// push, the best rate, the next push.
-    fn steady(&mut self, now: Instant, tick: Tick, aim: f64, full: bool, peer: Ipv4Addr) {
+    /// (`over`: [`Self::over`] with this tick.)
+    fn steady(
+        &mut self,
+        now: Instant,
+        tick: Tick,
+        (aim, over): (f64, Option<bool>),
+        full: bool,
+        peer: Ipv4Addr,
+    ) {
         let bucket = usize::from(self.legs > 1);
         self.follow(tick, aim, full);
         if self.ticks.len() >= SURE
@@ -1150,12 +1217,18 @@ impl Peer {
         // (Where no probe told the wait of the path the aim may be
         // short of it: a push tells whether the window is the limit.)
         let unknown = self.idle.rtts.len() < IDLE_MIN;
+        // (Where the rate fell and the round trip rose, a dip tells first
+        // whose queue that is: a push would put three times the window on a
+        // line that is full already.)
+        let ask = over == Some(true) && !self.asked && !unknown && self.short();
         if self.next_push == 0
             && full
+            && !ask
             && self.ticks.len() >= STEADY
             && let Some(before) = mean_of(self.ticks.make_contiguous())
-            && (low || unknown || self.stuck(before.share))
+            && (low || unknown || self.check || self.stuck(before.share))
         {
+            self.check = false;
             self.push = Some(Push {
                 aim,
                 before,
@@ -1221,6 +1294,23 @@ impl Peer {
         }
     }
 
+    /// The window of a dip of legs with `rate`, as a part of theirs: [`DIP`],
+    /// or what the path holds without a queue where that is less; and its
+    /// ticks: the probes after the first [`DIP_SKIP`] of the last one find
+    /// what the legs wrote before on the line no more.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn sized(&self, rate: f64) -> (f64, u8) {
+        let Some((window, (unloaded, _))) = self.window.zip(self.unloaded()) else {
+            return (DIP, 1);
+        };
+        // (How long all of it takes at that rate, s.)
+        let takes = window * self.share(self.legs) / rate;
+        let part = DIP.min(unloaded / 1e6 / takes);
+        let first = DIP_SKIP as f64 / 5.0;
+        let more = (takes * (1.0 - part) - first).max(0.0).ceil();
+        (part, (1.0 + more).min(f64::from(DIP_TICKS)) as u8)
+    }
+
     /// Whether the probes of the last [`SURE`] steady ticks took longer than
     /// the aim by [`DIP_OVER`] of its queue; none before there are as many.
     fn over(&self, aim: f64) -> Option<bool> {
@@ -1259,7 +1349,17 @@ impl Peer {
             Some(true) => {
                 let above = *self.above.get_or_insert(was.unwrap_or(0.0));
                 let cut = self.window.is_some_and(|w| w <= above * DIP_CUT);
-                self.next_dip == 0 && (cut || first || self.again || self.short())
+                // (Dips that found nothing come a minute apart: not where
+                // the line got much slower.)
+                let best = self.known(self.legs).best.unwrap_or(0.0);
+                let fell = self.rate(SURE).is_some_and(|rate| rate < best * FELL);
+                let due = self.next_dip == 0 || (fell && !self.asked);
+                // (A dip told already, and the legs are short yet: the push
+                // for a stuck lane comes before the next one, which would
+                // begin its [`STEADY`] ticks anew.)
+                let low = self.rate(SURE).is_some_and(|rate| rate < best * LOW);
+                let due = due && !(self.asked && low && self.next_push == 0);
+                due && (cut || first || self.again || self.short())
             }
         };
         let check = self.loaded.is_some_and(|l| now >= l.at + DIP_CHECK);
@@ -1273,7 +1373,16 @@ impl Peer {
     /// that long under load: the aim goes over it ([`Loaded`]), and the
     /// window with it. Where it took less, the queue was the legs' own, and
     /// the window goes down as before; where it fell by more but took longer,
-    /// the next dip comes soon.
+    /// the next dip comes soon. Where the queue was the legs' own and they
+    /// were far below their best ([`SLOWER`]), the line got slower: the window
+    /// goes at once to what their rate needs at the aim, and the next ticks
+    /// tell the best anew (those before the dip took what the buffers let go,
+    /// up to a quarter more than the line). (The window may not go down while
+    /// the legs are short of their best, which falls by [`BEST_KEPT`] a tick
+    /// only: after a line fell from 300 to 50 Mbit/s the window stayed for
+    /// minutes, as if there were no cap. Where they fell by less than half, a
+    /// stuck lane may look the same: a push checks it once they have that
+    /// window.)
     fn dipped(&mut self, now: Instant, queue_ms: u32, peer: Ipv4Addr) {
         let (Some(before), Some(late), Some((unloaded, queue))) = (
             self.dip.take(),
@@ -1282,8 +1391,13 @@ impl Peer {
         ) else {
             return;
         };
+        self.asked = true;
         let theirs = before.rtt - late >= (before.rtt - unloaded) * DIP_FALL;
         let slower = late >= unloaded + queue * EMPTY;
+        // (What the dip let them have on the way takes that long at the rate
+        // before it.)
+        let share = self.share(self.legs);
+        let own = self.window.unwrap_or(0.0) * self.dip_part * share / before.rate * 1e6;
         let what = if !slower {
             self.loaded = None;
             self.dip_every = (self.dip_every * 2).clamp(DIP_FIRST, DIP_MAX);
@@ -1306,7 +1420,7 @@ impl Peer {
             if let Some(l) = &mut self.loaded {
                 l.rtt = l.rtt.min(late);
             }
-            let clear = late >= before.rtt * DIP * DIP_CLEAR;
+            let clear = late >= own.min(before.rtt * DIP) * DIP_CLEAR;
             self.again = clear && !self.retry;
             self.dip_every = if self.again {
                 DIP_FIRST
@@ -1316,12 +1430,30 @@ impl Peer {
             "their queue, and the line takes longer under load"
         };
         self.next_dip = self.dip_every;
+        let best = self.known(self.legs).best.unwrap_or(0.0);
+        let fell = (theirs || !slower) && before.rate < best * SLOWER;
+        if fell {
+            let longer = if slower { late + queue } else { 0.0 };
+            let aim = self.aim(self.legs, queue_ms).unwrap_or(0.0).max(longer);
+            let needs = before.rate * aim / 1e6 / share;
+            self.window = self.window.map(|w| w.min(needs));
+            self.known[usize::from(self.legs > 1)].best = None;
+            self.check = before.rate >= best * FELL;
+            if self.check {
+                self.next_push = 0;
+            }
+        }
         debug!(
-            "Lane relay: a dip of the legs to {peer}: {:.1} Mbit/s at {:.0} ms before, {:.0} ms in it (without load {:.0}): {what}",
+            "Lane relay: a dip of the legs to {peer}: {:.1} Mbit/s at {:.0} ms before, {:.0} ms in it (without load {:.0}): {what}{}",
             before.rate * 8e-6,
             before.rtt / 1000.0,
             late / 1000.0,
             unloaded / 1000.0,
+            if fell {
+                ", and the line got slower"
+            } else {
+                ""
+            },
         );
     }
 
@@ -1425,9 +1557,8 @@ impl Peer {
         let aim = self.aim(legs, queue_ms)?;
         Some(match self.phase {
             Phase::Push => window * PUSH,
-            Phase::Dip => window * DIP,
-            // (3/4 of what the path holds without a queue.)
-            Phase::Drain => window * 0.75 * self.least().map_or(1.0, |l| l / aim),
+            Phase::Dip => window * self.dip_part,
+            Phase::Drain => window * DRAINS * self.least().map_or(1.0, |l| l / aim),
             _ => window,
         })
     }
@@ -1447,6 +1578,8 @@ impl Peer {
         self.next_dip = 0;
         self.dip_every = 0;
         self.above = None;
+        self.asked = false;
+        self.check = false;
         self.used = None;
     }
 
@@ -2218,6 +2351,12 @@ mod tests {
         burst: f64,
         /// What the line carried to the peer since the last tick (bytes).
         wire: f64,
+        /// What the congestion control of the legs keeps on the way at most,
+        /// in times what the path holds at the best rate of the last second
+        /// (BBR: 2.3 with one leg on an emulated line, 2.9 with four), and
+        /// that rate (bytes per second).
+        keeps: f64,
+        bandwidth: f64,
     }
 
     /// A second of a transfer: the rate of the line it used, the median
@@ -2245,6 +2384,8 @@ mod tests {
                 fill: 0.0,
                 burst: 0.0,
                 wire: 0.0,
+                keeps: f64::INFINITY,
+                bandwidth: 0.0,
             }
         }
 
@@ -2335,7 +2476,12 @@ mod tests {
                         on_way = on_way.max(self.burst);
                     }
                     ramp *= 1.15;
+                    let path = self.line.now + self.line.loaded;
+                    let least = self.line.rate / 100.0;
+                    let holds = self.bandwidth.max(least) * path.max(self.line.base) / 1e3;
+                    on_way = on_way.min(self.keeps * holds);
                     let (rtt, took) = self.line.step(on_way);
+                    self.bandwidth = (self.bandwidth * 0.985).max(took * 100.0);
                     rtts.push(rtt);
                     bytes += took;
                     all += took;
@@ -2546,17 +2692,19 @@ mod tests {
                 busy >= idle + 40.0,
                 "seed {seed}: aimed at {busy:.1}, idle {idle:.1}"
             );
-            // No longer under load: the check of a minute finds it, the
-            // window goes down in some seconds after.
+            // No longer under load: the check of a minute finds it (or the
+            // one after it: the wait alone takes up to 70 ms, and one dip in
+            // ten sees long ones only), the window goes down in some seconds
+            // after.
             lab.line.loaded = 0.0;
             lab.line.spike = 0.0;
             let mut got = Vec::new();
-            for _ in 0..100 {
+            for _ in 0..160 {
                 got.extend(lab.more(1, 42.0));
             }
             let p = &lab.caps.peers[&PEER];
             let aim = p.aim(1, 10).unwrap_or(0.0) / 1e3;
-            let (used, rtt) = sums(&got[90..]);
+            let (used, rtt) = sums(&got[150..]);
             let what = format!(
                 "seed {seed}: {used:.3}, {rtt:.1} ms, aimed at {aim:.1} (idle {idle:.1}, {busy:.1} before)"
             );
@@ -2920,6 +3068,44 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_falls_far_gets_it_back_where_the_legs_do_not_fill_their_window() {
+        // An emulated line of 60 ms that went from 50 to 300 Mbit/s and back
+        // to 50 in one transfer. BBR keeps two to three times what the path
+        // holds, far less than the window of 300 Mbit/s: that stayed (the
+        // legs were short of their best), the dips halved it without a
+        // trace, and the ping stayed at 137 ms with one leg and 175 with
+        // four, where 95 and 82 were before. (Legs that fill their window,
+        // as in the test above, get their queue halved by the first dip.)
+        for (legs, keeps, over) in [(1, 2.3, 1.28), (4, 2.9, 0.6)] {
+            for (slow, fast) in [
+                (50.0, 300.0),
+                (100.0, 300.0),
+                (150.0, 300.0),
+                (20.0, 100.0),
+                (25.0, 50.0),
+            ] {
+                let mut lab = Lab::new(Line::new(slow, 60.0, 0.0));
+                (lab.keeps, lab.over) = (keeps, over);
+                lab.idle(60);
+                let (_, before) = sums(&lab.run(legs, 60)[20..]);
+                lab.line.rate = fast * 125_000.0;
+                let (used, _) = sums(&lab.more(60, 60.0)[10..]);
+                lab.line.rate = slow * 125_000.0;
+                let got = lab.more(60, 60.0);
+                let (kept, _) = sums(&got[10..]);
+                let what = format!(
+                    "{legs} legs, {slow} to {fast} Mbit/s ({used:.3}) and back ({kept:.3}), {before:.0} ms before: {:?}",
+                    got.iter().map(|s| s.rtt.round()).collect::<Vec<_>>()
+                );
+                // (The push that checks for a stuck lane takes a second.)
+                let longer = got[10..].iter().filter(|s| s.rtt > before + 10.0);
+                assert!(longer.count() <= 1, "{what}");
+                assert!(used >= 0.95 && kept >= 0.95, "{what}");
+            }
+        }
+    }
+
+    #[test]
     fn beside_another_upload_that_fills_the_line_the_legs_keep_a_share() {
         // Another's bytes wait in the FIFO: the round trip is 100 ms over
         // the floor whatever the legs do. Going by it alone they would send
@@ -3046,6 +3232,60 @@ mod tests {
                 let known = caps.peers[&PEER].known;
                 assert!(known.iter().all(|k| k.raised.is_none()), "{what}");
             }
+        }
+    }
+
+    #[test]
+    fn a_lane_that_is_stuck_behind_the_legs_own_queue_gets_its_push_after_the_dip() {
+        // As above, but the probes told the round trip without load, and the
+        // other lanes keep a queue over the aim: the rate is two thirds and
+        // the queue the legs' own, as where a line got slower. The dip says
+        // so, and the push after it frees the lane.
+        for (n, share) in [(1, 1.0), (4, 1.5)] {
+            let mut caps = Caps::new(10, relay::LEG_SNDBUF);
+            let mut at = Instant::now();
+            caps.tick(at, &floors(30_000), &Rtts::new(), &[]);
+            for _ in 0..=IDLE_MIN {
+                at += IDLE_AFTER * 2;
+                caps.tick(at, &floors(30_000), &Rtts::new(), &[]);
+                caps.probed(&[(PEER, (at, S * 3 / 100))].into());
+            }
+            let legs: Vec<Leg> = (0..n).map(leg).collect();
+            let window = || legs.iter().map(|l| f64::from(cap(l))).sum::<f64>();
+            for l in &legs {
+                caps.start(PEER, &l.2);
+            }
+            let (mut stuck, mut freed, mut last) = (false, None, window());
+            let (mut run, mut dips) = (Vec::new(), 0);
+            for i in 0..90 {
+                stuck |= i == 40;
+                let phase = caps.peers[&PEER].phase;
+                if stuck && phase == Phase::Push && window() > last * 2.0 {
+                    stuck = false;
+                    freed = Some(i);
+                }
+                dips += usize::from(stuck && phase == Phase::Dip);
+                last = window();
+                let mut took = 0.0;
+                for _ in 0..5 {
+                    let on_way = window() * share;
+                    let rate = if stuck { 8_000.0 } else { 12_000.0 };
+                    let ms = (on_way * if stuck { 0.95 } else { 1.0 } / rate).max(30.0);
+                    let bytes = (rate * 200.0_f64).min(on_way * 200.0 / ms);
+                    for l in &legs {
+                        backlog(l, 200, (bytes / n as f64) as u64);
+                    }
+                    took += bytes / 12_000_000.0;
+                    caps.answered(at, PEER, Duration::from_secs_f64(ms / 1e3), &legs);
+                }
+                at += S;
+                caps.tick(at, &floors(30_000), &Rtts::new(), &legs);
+                run.push(took);
+            }
+            let what = format!("{n} legs, {dips} dips, freed {freed:?}: {run:?}");
+            let freed = freed.expect(&what);
+            assert!(freed <= 60, "{what}");
+            assert!(run[freed + 5..].iter().all(|used| *used >= 0.95), "{what}");
         }
     }
 

@@ -1715,7 +1715,8 @@ relay steers that window by a round trip, not by a rate:
   queue is half of the one aimed at, between 32 KiB a leg and the send
   buffer set (4 MiB); the receive buffer is not
   touched. It never goes down while the legs deliver less than they did
-  lately: a smaller window takes no queue away then, and costs rate.
+  lately: a smaller window takes no queue away then, and costs rate. (Only
+  a dip, below, tells that the line got slower and the queue is theirs.)
 * Where the legs stay 10 % below their best for five seconds, keep clearly
   less of their window on the way than usual, or no probe told the wait of
   the path yet, they get three times
@@ -1734,9 +1735,10 @@ relay steers that window by a round trip, not by a rate:
   last.
 * Where the probes stay above the aim by half its queue though the window
   went down by a fifth (or may not go down, or the transfer just began),
-  the legs get half the window for one second (a **dip**): their queue
-  drains, and the probes of its second half tell what the line takes
-  under load without it. On a busy mobile cell they took 45 ms longer
+  the legs get half the window for one second (a **dip**), and no more
+  than the path holds without a queue at their rate: their queue drains,
+  and the probes of its second half tell what the line takes under load
+  without it. On a busy mobile cell they took 45 ms longer
   beside any transfer than on the idle line (122 against 77 ms in the
   median): the cell's grants and the others' traffic, no queue of the
   legs. The window went down by a third there, the round trip stayed,
@@ -1748,6 +1750,15 @@ relay steers that window by a round trip, not by a rate:
   takes the probes down to the idle line the queue was the legs' own,
   and dips come ever less often (once a minute at last). On a quiet line
   the probes stay at the aim and no dip comes.
+* Where the line gets slower in a transfer (a plan's limit, a cell, a
+  dearer path) the legs' rate falls and their own queue grows. Once the
+  rate fell by more than two fifths with a round trip over the aim, the
+  seconds before it no longer count, and a dip comes before any push (of
+  up to three seconds, until what the legs wrote before has left). Where
+  it finds the queue the legs' own, the window goes at once to what their
+  rate of now needs at the aim, and the next seconds tell their best rate
+  anew. Where the rate fell by less than half a push checks once that no
+  stuck lane was it; below a quarter the window follows as ever.
 * A leg that moved nothing for three seconds though it had bytes to send
   (its device at the other end takes nothing) has no share of the window;
   it gets one again in the second in which it moves.
