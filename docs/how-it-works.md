@@ -1711,6 +1711,13 @@ relay steers that window by a round trip, not by a rate:
   lane that is stuck keeps the same on the way, whatever the window. What
   they keep per byte is learned per peer in the seconds at their best
   rate, down to 0.3 of what was assumed.
+  Where the probes of the idle line varied, and a start would end on about
+  its first window with probes clearly over the aim, the legs get half as
+  much more window for about a second: where they deliver a tenth more
+  with it, the line takes that long under load, the aim is that and the
+  queue, and the start goes on. (A busy mobile cell takes 45 ms longer
+  under any load: the first transfer after a start of the daemon stayed at
+  a third of the line for 10 to 30 s, until a dip, below, told that.)
 * Where the line gets faster in a transfer the queue of the legs is gone and
   their rate rises by a third or more: the window begins a new start from
   what it is, and their congestion control begins anew. (While it grew by 15

@@ -205,7 +205,9 @@
 //!   100 ms where the aim was 75, and that ended the start there. (Probes
 //!   that had more on the way than the window lets them by the rate of the
 //!   legs are no sign of that: one leg has up to twice its window on the
-//!   way, longer round trips the more.)
+//!   way, longer round trips the more.) Where it would end on about its
+//!   first window on a path whose wait varies, a larger one tells first
+//!   whether the line takes that long under load ([`WIDER`]).
 //! - The queue under the cap stays, and the subflows' lowest round trip
 //!   (the kernel's of its last five minutes) would creep up with it in a
 //!   transfer that never pauses, the aim with it. So where the current half
@@ -344,7 +346,8 @@ const START_ROOM: f64 = 1.25;
 /// the window for [`RECENT`] probes, on a path whose probes without load
 /// waited this long (µs) at least and now take longer than the aim by this
 /// part of its queue: where they deliver this much more with it the window
-/// was the limit, and the line takes that long under load ([`Loaded`]). (On
+/// was the limit, and the line takes that long under load ([`Loaded`]): a
+/// full line gives nothing more. (On
 /// a busy cell any load took 125 ms where 105 were aimed at: the first
 /// transfer of a daemon stayed at a third of the line for 10 to 30 s, until
 /// a dip told that. Just over the aim the window is right, and more of it
@@ -352,7 +355,7 @@ const START_ROOM: f64 = 1.25;
 const WIDER: f64 = 1.5;
 const WIDER_WAIT: f64 = 5_000.0;
 const WIDER_OVER: f64 = 0.25;
-const WIDER_RISE: f64 = 1.25;
+const WIDER_RISE: f64 = 1.1;
 /// Legs that had a backlog this part of the time since the probe before
 /// fill their window in a start.
 const BACKLOGGED: f64 = 0.5;
