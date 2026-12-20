@@ -75,9 +75,10 @@ const KEEP_EVERY: f64 = 60.0;
 /// The file in the state directory it is kept in.
 pub const FILE: &str = "send-limits.json";
 /// Which way to learn the kept rates come from: those of another are not
-/// used. (1, test builds only: took packets that came late for lost, its
-/// rates may be far too low.)
-const WAY: u32 = 2;
+/// used. (1 and 2, test builds only: took packets that came late for lost, and
+/// a pause of the connections for the rate of the path. Their rates may be far
+/// too low.)
+const WAY: u32 = 3;
 
 // --- The messages ---------------------------------------------------------------
 
@@ -414,6 +415,8 @@ struct Asked {
     at: f64,
     left: Arc<AtomicU64>,
     path: u64,
+    /// The bytes of all rounds then.
+    gone: u64,
 }
 
 /// A tunnel with a limit.
@@ -809,6 +812,7 @@ impl Core {
             },
             read: asked.at,
             path: asked.path as f64,
+            gone: asked.gone as f64,
             came: secs(a.came),
             at: secs(a.counted.max(a.came)),
             left: left.map(|l| Left {
@@ -819,10 +823,11 @@ impl Core {
             got,
         };
         trace!(
-            "send limit to \"{}\": asked {:.4} path {} WireGuard there {} came {:.4} counted {:.4} answered {now:.4} limit {:?}{}",
+            "send limit to \"{}\": asked {:.4} path {} gone {} WireGuard there {} came {:.4} counted {:.4} answered {now:.4} limit {:?}{}",
             live.fed.name,
             sample.sent,
             asked.path,
+            asked.gone,
             a.rx,
             sample.came,
             sample.at,
@@ -959,11 +964,13 @@ impl Core {
             live.seq = live.seq.wrapping_add(1);
             let seq = live.seq;
             let left = Arc::new(AtomicU64::new(0));
+            let gone = maps.sent(live.limit.slot).unwrap_or_default();
             live.asked.push_back(Asked {
                 seq,
                 at,
                 left: left.clone(),
                 path: live.counts.bytes,
+                gone: gone.iter().map(|g| g.bytes).sum(),
             });
             while live.asked.len() > ASKED {
                 live.asked.pop_front();
@@ -1065,6 +1072,7 @@ impl Core {
 fn learned(t: &Tunnel, now: f64) -> Option<Learned> {
     Some(Learned {
         rate: t.learned()?,
+        firm: t.firm(),
         loss: t.loss(),
         t: unix_now() - (now - t.seen()).max(0.0),
     })
@@ -1080,7 +1088,12 @@ impl std::fmt::Display for Rounds<'_> {
             write!(f, " {}", l.packets)?;
         }
         write!(f, " got")?;
-        self.0.got.iter().try_for_each(|g| write!(f, " {g}"))
+        self.0.got.iter().try_for_each(|g| write!(f, " {g}"))?;
+        write!(f, " bytes")?;
+        self.0
+            .left
+            .iter()
+            .try_for_each(|l| write!(f, " {}", l.bytes))
     }
 }
 
@@ -1290,6 +1303,7 @@ mod tests {
         assert!(kept(old).is_empty());
         let one = Learned {
             rate: 1.0,
+            firm: 2.0,
             loss: 0.0,
             t: 1.0,
         };
@@ -1299,7 +1313,7 @@ mod tests {
         };
         let text = serde_json::to_string(&now).unwrap();
         assert_eq!(kept(&text), now.tunnels);
-        assert!(kept(&text.replace("\"way\":2", "\"way\":1")).is_empty());
+        assert!(kept(&text.replace("\"way\":3", "\"way\":2")).is_empty());
         assert!(kept("").is_empty());
     }
 
