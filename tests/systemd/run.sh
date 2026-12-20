@@ -745,6 +745,19 @@ done
 # (Nor does it split to a MAC address it has not learned: the restart made
 # it forget them, and the client still has alpha's in its ARP table.)
 wait_for 30 "beta learns where alpha is" x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
+# (And the relay takes the addresses over from the bridge once a second: a
+# connection opened before that passes unsplit.)
+splits_one() {
+  local had i
+  had=$(splits)
+  x c-beta "timeout 5 head -c 1 </dev/tcp/10.20.0.200/8088 >/dev/null" || return 1
+  for i in $(seq 15); do
+    [ "$(splits)" -gt "$had" ] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+[ "$RELAY" = 0 ] || wait_for 30 "beta splits a connection to alpha" splits_one
 before=$(splits)
 check "the client behind beta gets 100 MB from alpha itself, byte-exact" \
   test "$(gets c-beta 10.20.0.200)" = "$(sum_of alpha)"
@@ -754,6 +767,41 @@ check "alpha itself gets 100 MB from the client behind beta, byte-exact" \
   test "$(gets alpha 10.20.0.2)" = "$(sum_of c-beta)"
 check "and sends it 100 MB, byte-exact" test "$(sends alpha 10.20.0.2)" = "$(sum_of alpha)"
 for s in alpha c-beta; do x "$s" "pkill -f systemd-socket-activate; rm -f /root/out; true"; done
+
+begin "Box interfaces: full UDP frames of alpha itself, with the bundling"
+# What alpha sends itself has its checksum still to be computed, as that of a
+# VM has, and a full frame is larger than the path inside WireGuard: it takes
+# the detour for its checksum, is cut, and its rest travels in the next packet
+# (docs/how-it-works.md).
+check "alpha opens a UDP port too" \
+  x alpha "wanderlan interface set 20 --allow ssh,ping,udp/5296 --confirm"
+wait_for 90 "alpha bundles to beta" eval '[[ "$(bundled_of alpha beta)" = *" true" ]]'
+cut_of() { x alpha "wanderlan status --json" | jq '.peers[0].wireguard.bundle.frames // 0'; }
+# udp_ok <what> <from> <its address> <to> <its address> <order|any> <sizes>:
+# 3 s of datagrams of these sizes in turn arrive with their content, once.
+udp_ok() {
+  local sent got wrong behind twice gap from
+  x "$4" "rm -f /tmp/udp.txt; (timeout 60 udp-check recv 5296 >/tmp/udp.txt 2>&1 &)
+    for i in \$(seq 50); do ss -Hlun | grep -q ':5296 ' && break; sleep 0.1; done"
+  sent=$(x "$2" "udp-check send $5 5296 3 4 1000 $7")
+  read -r got wrong behind twice gap from <<<"$(x "$4" \
+    "for i in \$(seq 100); do [ -s /tmp/udp.txt ] && break; sleep 0.1; done; cat /tmp/udp.txt")"
+  echo "  info  $1: $sent sent, $got arrived, $wrong wrong, $behind behind a later one, $twice twice, at most $gap ms without one, from $from"
+  check "$1: at most 1 % lost" test "${sent:-0}" -ge 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 99))
+  check "$1: each with its content, once, from its sender" \
+    test "${wrong:-x} ${twice:-x} ${from:-x}" = "0 0 ::ffff:$3"
+  [ "$6" = any ] || check "$1: in order" test "${behind:-x}" = 0
+}
+cut_before=$(cut_of)
+udp_ok "alpha to the client behind beta" alpha 10.20.0.200 c-beta 10.20.0.2 order "1472 60 1472 1400 700 1472"
+check "alpha cut the full ones" test $(($(cut_of) - cut_before)) -ge 1000
+udp_ok "the client to alpha" c-beta 10.20.0.2 alpha 10.20.0.200 order "1472 60 1472 1400 700 1472"
+# (Datagrams the sender's own kernel cuts into IP fragments first: those have
+# no ports, so they may take another lane than the rest of the flow.)
+udp_ok "alpha to the client, some in IP fragments" alpha 10.20.0.200 c-beta 10.20.0.2 any "1472 4000 60 8000 1400"
+udp_ok "the client to alpha, some in IP fragments" c-beta 10.20.0.2 alpha 10.20.0.200 any "1472 4000 60 8000 1400"
+check "pings of full frames to alpha pass" x c-beta "ping -c 5 -i 0.2 -W 1 -s 1472 -M do 10.20.0.200"
+check "and from alpha" x alpha "ping -c 5 -i 0.2 -W 1 -s 1472 -M do 10.20.0.2"
 
 begin "Box interfaces: alpha restarts as a whole"
 # [state, MAC, address] of alpha's box interface.
