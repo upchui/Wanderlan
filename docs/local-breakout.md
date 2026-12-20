@@ -412,6 +412,11 @@ is refused. A long time (it may be longer than `check_remember`) keeps the
 targets of every day working through an outage, also those the firewall has
 forbidden in the meantime. As soon as the server answers, only
 `check_remember` counts again: what is older is tested at its next connection.
+A device also has to know the MAC address of its gateway still: the gateway is
+behind the tunnel, so nobody answers the ARP requests of the device while the
+server is away. Connections that run keep the entry; without any, a Linux
+device loses it within about a minute, and opens nothing new until the server
+is back (this is so for every breakout, with a check or without).
 
 **After a change at the firewall** a target once let through stays open until
 its verdict ends. `wanderlan breakout --forget 20` (or `all`) on the client
