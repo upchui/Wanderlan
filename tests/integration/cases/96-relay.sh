@@ -1018,7 +1018,7 @@ relay_fit96() {
   dev=$(dev96 natc1 10.100.2.10)
   me=$(x natc1 "ip -o -4 addr show dev $dev | awk '{print \$4; exit}'")
   me=${me%/*}
-  x natc1 "rm -f /tmp/fit96.txt; (timeout 300 tcpdump -nli $dev 'udp and host 10.100.2.10 and ip[2:2] > 1000' > /tmp/fit96.txt 2>/dev/null &); sleep 1"
+  x natc1 "rm -f /tmp/fit96.txt; (timeout 300 tcpdump -nli $dev 'udp and host 10.100.2.10 and not port 51821 and ip[2:2] > 1000' > /tmp/fit96.txt 2>/dev/null &); sleep 1"
   x c-site2 "rm -f /tmp/fit96.out; (timeout 120 nc -l 5186 > /tmp/fit96.out) >/dev/null 2>&1 & sleep 1"
   check "path $pmtu ($tag): VLAN 20: 16 MiB from natc1's client to site2's" \
     x c-natc1 "timeout 120 nc -N 10.20.0.2 5186 < /tmp/fit96.bin"
@@ -1045,8 +1045,14 @@ relay_fit96() {
   check "path $pmtu ($tag): natc1, site2, the router and the NAT fragmented none of the legs' packets" \
     test "$made" -le 100
   # Each way: the UDP payload most of the large packets had (the legs'
-  # full segments), how many, and how many were larger: only the probes of
-  # the path MTU (a full frame through WireGuard, two per measurement).
+  # full segments), how many, and how many were larger: none. The capture
+  # leaves out the control port (51821): the boxes measure the path with
+  # packets larger than it takes, whenever a measurement is due. One that
+  # finds the path as it was sends five that count here (1464 and 1465 with
+  # DF, three of 1586 without: 1464 is a packet of 1492, larger than the
+  # legs' 1456 since these go without the MPTCP option), a search from the
+  # start sixteen. Up to four larger ones were allowed for them before, and
+  # the check failed when a measurement fell into the transfer.
   sizes=$(x natc1 "awk -v me=$me -v top=$((mtu + 32)) '{ l = 0; for (i = 1; i < NF; i++) if (\$i == \"length\") l = \$(i + 1) + 0
       w = index(\$3, me \".\") == 1 ? \"out\" : \"in\"
       c[w \" \" l]++; if (l > top) big[w]++ }
@@ -1054,10 +1060,10 @@ relay_fit96() {
       print m[\"out\"] + 0, n[\"out\"] + 0, big[\"out\"] + 0, m[\"in\"] + 0, n[\"in\"] + 0, big[\"in\"] + 0 }' /tmp/fit96.txt")
   info "path $pmtu: the legs' packets on natc1's way out: UDP payload of most, how many, how many larger; on its way in: $sizes"
   read -r -a sizes <<<"$sizes"
-  check "path $pmtu ($tag): natc1's legs send packets of $((mtu + 60)) bytes on the path (UDP payload $((mtu + 32))), none larger but the probes" \
-    test "${sizes[0]:-0}" = $((mtu + 32)) -a "${sizes[1]:-0}" -ge 1000 -a "${sizes[2]:-9}" -le 4
+  check "path $pmtu ($tag): natc1's legs send packets of $((mtu + 60)) bytes on the path (UDP payload $((mtu + 32))), none larger" \
+    test "${sizes[0]:-0}" = $((mtu + 32)) -a "${sizes[1]:-0}" -ge 1000 -a "${sizes[2]:-9}" = 0
   check "path $pmtu ($tag): site2's too" \
-    test "${sizes[3]:-0}" = $((mtu + 32)) -a "${sizes[4]:-0}" -ge 1000 -a "${sizes[5]:-9}" -le 4
+    test "${sizes[3]:-0}" = $((mtu + 32)) -a "${sizes[4]:-0}" -ge 1000 -a "${sizes[5]:-9}" = 0
 }
 relay_fit96 1500 1440 "fragments pass"
 
