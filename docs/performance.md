@@ -860,8 +860,7 @@ For this the relay's connections hold half a second of the rate at most
 `auto` has the limit of a new path after 5 to 15 s of traffic. After the line
 went from 50 to 100 Mbit/s it was there 5 to 12 s later in 18 cases (it waits up
 to 15 s for the next try, and goes up in small steps first), after the way back
-within 2 s. Where the delay swings by much it may take up to a minute, as a
-step too far does not show there at once.
+within 2 s.
 
 Lines that are harder to learn, both ways loaded at once, the means of three
 runs each with 1, 4 and 60 connections (Mbit/s of data, one way):
@@ -876,6 +875,19 @@ runs each with 1, 4 and 60 connections (Mbit/s of data, one way):
 So a rate of your own is the better choice where you know what the line
 carries and that stays the same: it loses next to nothing and keeps the delay
 low. `auto` is for a line you do not know, or one that changes.
+
+**Known limits:**
+
+* Where the delay of the line swings by much (a mobile cell), `auto` may take up
+  to a minute to find that the line got faster: it cannot tell soon there
+  whether a step was too far.
+* On a line that loses about 3 % by chance, a transfer that begins with bursts
+  may stay slow for its first 10 s: `auto` takes their loss for that of the line
+  being full until it has looked.
+* Where a limit is taken away in a transfer (`shape` set to `off`, or the daemon
+  ends), packets that wait still leave at their time, and the next ones of the
+  same connection may go ahead of them, once. Nothing is lost by that, and TCP
+  puts them in order again.
 
 **What it costs.** About half a microsecond for each packet handed to
 WireGuard (one of up to 64 KB for TCP) on a desktop CPU: at 1 Gbit/s 1.3 %
