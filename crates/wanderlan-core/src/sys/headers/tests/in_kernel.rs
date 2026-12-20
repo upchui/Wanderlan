@@ -1317,6 +1317,81 @@ fn what_goes_missing_ends_it() {
     assert!(compressed(&run(&boxes[0].out, &p).unwrap()), "a new one");
 }
 
+/// `p` as the kernel cuts it for a route whose MTU is `mtu`.
+fn fragments(p: &[u8], mtu: usize) -> [Vec<u8>; 2] {
+    let at = (mtu - 20) / 8 * 8;
+    let mut first = p[..20 + at].to_vec();
+    first[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+    let mut rest = p[..20].to_vec();
+    rest[6..8].copy_from_slice(&u16::try_from(at / 8).unwrap().to_be_bytes());
+    rest.extend_from_slice(&p[20 + at..]);
+    set_len(&mut first);
+    set_len(&mut rest);
+    [first, rest]
+}
+
+/// The route of a leg gets a smaller MTU while it runs: one block is still as
+/// large as before, and the kernel cuts its packets. The programs cannot give
+/// them the mapping of their own bytes, and with that of the whole block among
+/// the others the kernel of the peer would reset the subflow. So they do not
+/// leave, and TCP sends the block again in the new size. Where the peer gives
+/// no packet another mapping they pass.
+#[test]
+#[ignore = "needs CAP_BPF"]
+fn a_packet_cut_into_fragments_does_not_leave_among_short_ones() {
+    for access in Access::ALL {
+        let Some(boxes) = boxes(access) else { continue };
+        let mut rng = Rng(41);
+        let mut e = ends(&mut rng);
+        handshake(&boxes, &e, None, false, &mut rng);
+        for _ in 0..2 {
+            for from in [0, 1] {
+                let p = data(&mut e, from, 1400, &mut rng);
+                over(&boxes, from, &p);
+            }
+        }
+        let before = e.clone();
+        let large = data(&mut e, 0, 1400, &mut rng);
+        let [first, rest] = fragments(&large, 1440);
+        assert_eq!(first.len(), 1436);
+        assert_eq!(run(&boxes[0].out, &first), None, "the first one");
+        assert_eq!(
+            run(&boxes[0].out, &rest).as_ref(),
+            Some(&rest),
+            "nothing can be told of the rest"
+        );
+        // The same bytes again, in the size that fits.
+        e = before.clone();
+        for len in [1372, 28] {
+            let p = data(&mut e, 0, len, &mut rng);
+            let (w, g) = over(&boxes, 0, &p);
+            assert!(compressed(&w) || len == 28);
+            assert_eq!(differs(&p, &unstamped(&g), e[0].isn), Ok(()));
+        }
+
+        // The subflow goes whole for good: what was sent before that comes with
+        // the mapping of its own bytes still, what is new with the kernel's.
+        let p = unstamped(&pure_ack(&e, 1, &mut rng));
+        run(&boxes[0].input, &p).unwrap();
+        let mut old = before;
+        old[0].rel -= 1400;
+        old[0].dsn = old[0].dsn.wrapping_sub(1400);
+        let [first, _] = fragments(&data(&mut old, 0, 1400, &mut rng), 1440);
+        let [new, _] = fragments(&data(&mut e, 0, 1400, &mut rng), 1440);
+        assert_eq!(run(&boxes[0].out, &new), Some(new), "a new one");
+        assert_eq!(run(&boxes[0].out, &first), None, "one sent before");
+
+        // The peer has no programs.
+        let mut e = ends(&mut rng);
+        handshake(&boxes, &e, Some(1), false, &mut rng);
+        let p = data(&mut e, 1, 1400, &mut rng);
+        run(&boxes[0].input, &p).unwrap();
+        for p in fragments(&data(&mut e, 0, 1400, &mut rng), 1440) {
+            assert_eq!(run(&boxes[0].out, &p), Some(p), "no one minds");
+        }
+    }
+}
+
 /// Subflows with the timestamps of TCP are left alone: both ends agree on
 /// it at the answer to the SYN.
 #[test]
@@ -1382,9 +1457,12 @@ fn the_rest_is_untouched_and_the_unknown_is_dropped() {
             p[39] = 1;
         }));
         for (k, p) in rest.iter().enumerate() {
+            // The first part of a packet that was cut does not leave among
+            // short ones.
+            let leaves = (p[6] & 0x20 == 0).then_some(p);
             assert_eq!(
                 run(&boxes[0].out, p).as_ref(),
-                Some(p),
+                leaves,
                 "{access:?} {k}: out"
             );
             assert_eq!(
