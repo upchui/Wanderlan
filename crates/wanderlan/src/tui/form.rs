@@ -2679,7 +2679,8 @@ const CHECK_SILENT_STRICT_HINT: &str = "strict: always refused, after the whole 
 const CHECK_OUTAGE_HINT: &str = "while the server does not answer: seconds after its last test \
     that a target the firewall let through still works (0 to 86400). 0: nothing new leaves any \
     more; empty: as long as a verdict holds. A long time keeps more working, also what the \
-    firewall has forbidden since";
+    firewall has forbidden since. It works only as long as the device still knows the address of \
+    its gateway, in the lab about 12 s after the outage began";
 
 /// How long a verdict holds in strict mode.
 const CHECK_REMEMBER_STRICT_HINT: &str = "seconds a verdict holds: within them a new connection \

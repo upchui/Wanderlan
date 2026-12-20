@@ -130,7 +130,7 @@ pub const ROWS: [SettingRow; 21] = [
         key: "breakout_check_outage",
         label: "Check outage",
         scope: Scope::Local,
-        help: "With a strict breakout check: how long after its last test a target the firewall allowed still counts while the server is away, at most on this box, in seconds. 0: every new connection is refused as soon as the server counts as away. Empty: as the network says (check_outage of the VLAN). A box can only shorten it.",
+        help: "With a strict breakout check: how long after its last test a target the firewall allowed still counts while the server is away, at most on this box, in seconds. 0: every new connection is refused as soon as the server counts as away. Empty: as the network says (check_outage of the VLAN). A box can only shorten it. It works only as long as the device still knows the address of its gateway, in the lab about 12 s after the outage began: nobody tells it that address while the server is away.",
     },
     SettingRow {
         key: "tcp_congestion",

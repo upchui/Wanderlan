@@ -260,7 +260,7 @@ line `wanderlan breakout <site> <vlan> on --check firewall` (`--check-mode`,
 | `check_mode` | `"fast"` | `"fast"`: a new connection passes at once and is cut when the firewall refuses it. `"strict"`: it waits in the client until the firewall let its test through. See [Strict mode](#strict-mode). |
 | `check_silent` | `"block"` | What a test without an answer within `check_wait` means: `"block"` refused (a Block rule of pfSense drops silently), `"allow"` passed (only an answer that refuses cuts). Either way only while the server answers: see below. |
 | `check_remember` | `60` | Seconds a verdict holds for new connections of the same device, protocol, destination and port (1 to 86400). |
-| `check_outage` | as `check_remember` | Only with strict: seconds after its last test a target the firewall let through still works while the server does not answer (0 to 86400; 0: nothing new leaves any more). |
+| `check_outage` | as `check_remember` | Only with strict: seconds after its last test a target the firewall let through still works while the server does not answer (0 to 86400; 0: nothing new leaves any more). It works only as long as the device still knows the address of its gateway, in the lab about 12 s after the outage began: see [Strict mode](#strict-mode). |
 | `check_wait` | `1000` | Milliseconds a test waits for an answer (100 to 10000). |
 | `check_gateway` | the gateway each device uses | The gateway of the VLAN at the server site whose firewall decides, e.g. `"10.20.0.1"`, or several (at most 8). See below. |
 
@@ -412,11 +412,14 @@ is refused. A long time (it may be longer than `check_remember`) keeps the
 targets of every day working through an outage, also those the firewall has
 forbidden in the meantime. As soon as the server answers, only
 `check_remember` counts again: what is older is tested at its next connection.
-A device also has to know the MAC address of its gateway still: the gateway is
-behind the tunnel, so nobody answers the ARP requests of the device while the
-server is away. Connections that run keep the entry; without any, a Linux
-device loses it within about a minute, and opens nothing new until the server
-is back (this is so for every breakout, with a check or without).
+
+**`check_outage` works only as long as the device still knows the address of
+its gateway.** The gateway is behind the tunnel. While the server is away
+nobody answers a device that asks for the MAC address of its gateway (ARP),
+and the client does not answer in its place. Once the device has lost that
+address it opens nothing new until the server is back, however long
+`check_outage` is. In the lab that was about 12 s after the outage began (a
+Linux device). It is so for every breakout, with a check or without.
 
 **After a change at the firewall** a target once let through stays open until
 its verdict ends. `wanderlan breakout --forget 20` (or `all`) on the client

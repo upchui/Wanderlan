@@ -726,8 +726,11 @@ pub struct CheckArgs {
     /// With --check-mode strict: how long after its last test a target the
     /// firewall let through still works while the server does not answer, 0
     /// to 86400 seconds (0: nothing new leaves any more as soon as it is
-    /// away), or "default" (as long as --check-remember). As soon as the
-    /// server answers again only --check-remember counts.
+    /// away), or "default" (as long as --check-remember). It works only as
+    /// long as the device still knows the address of its gateway, in the lab
+    /// about 12 seconds after the outage began: nobody tells it that address
+    /// while the server is away. As soon as the server answers again only
+    /// --check-remember counts.
     #[arg(long, value_name = "SECONDS")]
     pub check_outage: Option<Outage>,
     /// How long a test waits for an answer, 100 to 10000 milliseconds
@@ -1171,7 +1174,9 @@ pub enum SettingName {
     /// counts while the server is away, with a strict breakout check:
     /// network (check_outage of each VLAN) or seconds, 0 to 86400 (0: every
     /// new connection is refused then). A box can only shorten the time of
-    /// the network.
+    /// the network. It works only as long as the device still knows the
+    /// address of its gateway, in the lab about 12 seconds after the outage
+    /// began.
     BreakoutCheckOutage,
     /// The TCP congestion control of this box itself, not of the devices
     /// behind it: bbr (in place of the kernel's own default, cubic) or

@@ -493,7 +493,7 @@ What a test without an answer means: "block" (refused, as a Block rule drops sil
 How long a verdict holds for new connections of the same device to the same destination and port, 1 to 86400 seconds (default 60).
 .TP
 \fB\-\-check\-outage\fR\ \fISECONDS\fR
-With \-\-check\-mode strict: how long after its last test a target the firewall let through still works while the server does not answer, 0 to 86400 seconds (0: nothing new leaves any more as soon as it is away), or "default" (as long as \-\-check\-remember). As soon as the server answers again only \-\-check\-remember counts.
+With \-\-check\-mode strict: how long after its last test a target the firewall let through still works while the server does not answer, 0 to 86400 seconds (0: nothing new leaves any more as soon as it is away), or "default" (as long as \-\-check\-remember). It works only as long as the device still knows the address of its gateway, in the lab about 12 seconds after the outage began: nobody tells it that address while the server is away. As soon as the server answers again only \-\-check\-remember counts.
 .TP
 \fB\-\-check\-wait\fR\ \fIMS\fR
 How long a test waits for an answer, 100 to 10000 milliseconds (default 1000).
@@ -742,7 +742,7 @@ The fast path of the local breakouts of this box (a flowtable): on (established 
 The mode of the breakout checks on this box: network (as each VLAN says it there) or strict (every check of this box holds a new connection until the firewall at the server site has answered). A box can only be stricter than the network. A VLAN whose check has no check_gateway, or with UPnP, stays in the tunnel with it.
 .TP
 \fBbreakout\-check\-outage\fR
-How long after its last test a target the firewall allowed still counts while the server is away, with a strict breakout check: network (check_outage of each VLAN) or seconds, 0 to 86400 (0: every new connection is refused then). A box can only shorten the time of the network.
+How long after its last test a target the firewall allowed still counts while the server is away, with a strict breakout check: network (check_outage of each VLAN) or seconds, 0 to 86400 (0: every new connection is refused then). A box can only shorten the time of the network. It works only as long as the device still knows the address of its gateway, in the lab about 12 seconds after the outage began.
 .TP
 \fBtcp\-congestion\fR
 The TCP congestion control of this box itself, not of the devices behind it: bbr (in place of the kernel's own default, cubic) or system (the box's own).
