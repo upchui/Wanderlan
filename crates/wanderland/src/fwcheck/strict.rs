@@ -853,8 +853,12 @@ impl Strict {
             .iter()
             .find(|t| t.router == router)
             .and_then(|t| Some(t.way.as_ref()?.server));
-        if let Some(server) = server.filter(|_| answered) {
-            self.spoke(server, None);
+        match server {
+            Some(server) if answered => self.spoke(server, None),
+            // None of them, or is the server away? (It says why the
+            // breakout closes, and what is remembered goes on counting.)
+            Some(server) => self.ask(server),
+            None => {}
         }
         self.doors();
     }
