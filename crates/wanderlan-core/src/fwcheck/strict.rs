@@ -9,20 +9,22 @@
 //!   [`HELD_MARK_BASE`]; only one with the mark of the breakout
 //!   ([`crate::breakout::MARK_BASE`]), which the second part gives, or with
 //!   that of a port forward passes its forward chain, and only such a one
-//!   is masqueraded and takes the fast path. Every packet of the router
-//!   gets the mark [`GUARD_MARK_BASE`] before it is routed, and one without
-//!   has no route ([`GUARD_BIT`]): where the table is gone (`nft flush
-//!   ruleset`), nothing leaves either;
+//!   is masqueraded and takes the fast path. Its last step before the
+//!   route gives the packets of such a connection the mark
+//!   [`GUARD_MARK_BASE`], and one without has no route ([`GUARD_BIT`]):
+//!   where the table is gone (`nft flush ruleset`), and with it the gate
+//!   and the address translation, nothing has a route, whatever the second
+//!   part or the daemon lets through;
 //! * **the table of strict mode** ([`TABLE`], [`script`]): its chain comes
-//!   before the gate. A running connection passes its first rules (its
-//!   mark) and meets nothing else: no set, no counter, no limit. A new one
-//!   to a remembered target passes or is refused there; any other goes
-//!   into a queue of the kernel ([`QUEUE`], [`crate::sys::nfqueue`]). The
-//!   kernel keeps the packet, the daemon tests and gives its verdict: the
-//!   packet goes through the same chain again with the mark [`RELEASED`]
-//!   or [`REFUSED`], and the rules there give the connection its mark or
-//!   make the refusal. Nobody listens at the queue (the daemon is gone):
-//!   the kernel drops.
+//!   between these two steps. A running connection
+//!   passes its first rules (its mark) and meets nothing else: no set, no
+//!   counter, no limit. A new one to a remembered target passes or is
+//!   refused there; any other goes into a queue of the kernel ([`QUEUE`],
+//!   [`crate::sys::nfqueue`]). The kernel keeps the packet, the daemon
+//!   tests and gives its verdict: the packet goes through the same chain
+//!   again with the mark [`RELEASED`] or [`REFUSED`], and the rules there
+//!   give the connection its mark or make the refusal. Nobody listens at
+//!   the queue (the daemon is gone): the kernel drops.
 //!
 //! While the server is away its router is in the set `closed`: only what is
 //! in the sets `away…` passes then (a remembered "allowed" counts there
@@ -44,16 +46,23 @@ pub const HELD_MARK_BASE: u32 = 0x574a_0000;
 /// What tells [`HELD_MARK_BASE`] from [`MARK_BASE`]: without it the mark is
 /// that of the breakout.
 const HELD_BIT: u32 = 0x0008_0000;
-/// Packet mark of every packet of a strict router on its way through the
-/// rules: `GUARD_MARK_BASE | id`.
+/// Packet mark of a packet of a strict router that may leave, until its
+/// route is found: `GUARD_MARK_BASE | id`. Only the table of the breakout
+/// gives it ([`gate_route`]).
 pub const GUARD_MARK_BASE: u32 = 0x574b_0000;
-/// The bit that tells a packet our rules marked: what comes from a strict
-/// router without it is not routed. All marks of the breakout have it (NAT
-/// reflection sets another one than the guard).
+/// The bit that tells a packet our rules let through: what comes from a
+/// strict router without it is not routed. All marks of the breakout have
+/// it (NAT reflection sets another one than the guard).
 pub const GUARD_BIT: u32 = 0x4000_0000;
+/// Packet mark of one nobody let through yet: `ASKING_MARK_BASE | id`.
+pub const ASKING_MARK_BASE: u32 = GUARD_MARK_BASE & !GUARD_BIT;
 const _: () = {
     assert!(HELD_MARK_BASE & !HELD_BIT == MARK_BASE && MARK_BASE & HELD_BIT == 0);
     assert!(GUARD_MARK_BASE & GUARD_BIT != 0 && MARK_BASE & GUARD_BIT != 0);
+    // The marks of the daemon let nothing through by themselves: the table
+    // of the breakout does.
+    assert!(RELEASED & GUARD_BIT == 0 && REFUSED & GUARD_BIT == 0 && FOLLOWS & GUARD_BIT == 0);
+    assert!(FOLLOWING == FOLLOWS | GUARD_BIT);
 };
 
 /// The table of strict mode (family `inet`).
@@ -64,12 +73,14 @@ pub const QUEUE: u16 = 0x5748;
 /// of it).
 pub const SNAPLEN: u32 = NFLOG_SNAPLEN;
 /// Packet mark of a verdict: the connection passes.
-pub const RELEASED: u32 = 0x5748_0002;
+pub const RELEASED: u32 = 0x1748_0002;
 /// Packet mark of a verdict: the packet is refused.
-pub const REFUSED: u32 = 0x5748_0003;
+pub const REFUSED: u32 = 0x1748_0003;
 /// Packet mark of a verdict: the connection passes, and this is a further
 /// datagram of it ([`gate_postrouting`]).
-pub const FOLLOWS: u32 = 0x5748_0004;
+pub const FOLLOWS: u32 = 0x1748_0004;
+/// Packet mark of such a datagram from its route to its address translation.
+const FOLLOWING: u32 = 0x5748_0004;
 
 /// How long an element of `closed` lasts (seconds); the daemon renews it
 /// every [`CLOSED_RENEW_SECS`] while the server is away.
@@ -96,18 +107,56 @@ const WAITING_MAX: u32 = 8192;
 const DEVICES_MAX: u32 = 4096;
 
 /// The marks of the packets of a strict router, in the prerouting chain of
-/// the table of the breakout: the packet mark for its route, the connection
-/// mark of one that has none of the breakout's yet. (A running connection
-/// has its mark: one comparison.)
+/// the table of the breakout: the packet mark of one that has no route yet,
+/// and the connection mark of one that has none of the breakout's yet.
 pub fn gate_prerouting(router: &str, id: u16) -> String {
     let id = u32::from(id);
+    let (asking, held) = (ASKING_MARK_BASE | id, HELD_MARK_BASE | id);
+    let (own, reflect) = (MARK_BASE | id, REFLECT_MARK_BASE | id);
     format!(
-        "    iifname \"{router}\" meta mark set 0x{:08x}\n    iifname \"{router}\" ct mark != 0x{:08x} ct mark != 0x{:08x} ct direction original ct mark set 0x{:08x}\n",
-        GUARD_MARK_BASE | id,
-        MARK_BASE | id,
-        REFLECT_MARK_BASE | id,
-        HELD_MARK_BASE | id,
+        "    iifname \"{router}\" meta mark set 0x{asking:08x}\n    iifname \"{router}\" ct mark != 0x{own:08x} ct mark != 0x{reflect:08x} ct direction original ct mark set 0x{held:08x}\n"
     )
+}
+
+/// The chain of the table of the breakout that comes last before the route,
+/// behind the table of strict mode: a packet of a connection that was let
+/// through, or the answer of a port forward, gets the mark for it. (A packet
+/// of NAT reflection has the mark of that.)
+///
+/// It is in the table with the gate and the address translation, so that
+/// nothing is routed while those are gone.
+pub fn gate_route(routers: &[(&str, u16)]) -> String {
+    let mut s = String::from(
+        "  chain route {\n    type filter hook prerouting priority mangle + 10; policy accept;\n",
+    );
+    for (router, id) in routers {
+        let id = u32::from(*id);
+        let (own, forward, guard) = (MARK_BASE | id, FWD_MARK_BASE | id, GUARD_MARK_BASE | id);
+        let _ = write!(
+            s,
+            "    iifname \"{router}\" ct mark 0x{own:08x} meta mark 0x{FOLLOWS:08x} meta mark set 0x{FOLLOWING:08x} accept\n    iifname \"{router}\" ct mark {{ 0x{own:08x}, 0x{forward:08x} }} meta mark set 0x{guard:08x}\n"
+        );
+    }
+    s.push_str("  }\n");
+    s
+}
+
+/// The chain behind the address translation: what a strict router lets out
+/// has the address of the box. A connection whose first packet left while
+/// the table was not there has no translation, and would go on without one.
+pub fn gate_masked(ids: &[u16]) -> String {
+    let mut s = String::from(
+        "  chain masked {\n    type filter hook postrouting priority srcnat + 10; policy accept;\n",
+    );
+    for id in ids {
+        let _ = writeln!(
+            s,
+            "    oifname != @routers ct mark 0x{:08x} ct status and snat != snat drop",
+            MARK_BASE | u32::from(*id)
+        );
+    }
+    s.push_str("  }\n");
+    s
 }
 
 /// At the top of its forward chain: the route is found, the packet mark
@@ -133,7 +182,7 @@ pub fn gate_unmark(router: &str, id: u16) -> String {
 /// keep its port, they are dropped, and the device sends them again.
 pub fn gate_postrouting() -> String {
     format!(
-        "    meta mark 0x{FOLLOWS:08x} meta l4proto udp ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} masquerade to :udp sport\n"
+        "    meta mark 0x{FOLLOWING:08x} meta l4proto udp ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} masquerade to :udp sport\n"
     )
 }
 
@@ -182,7 +231,7 @@ impl Target {
     fn element(&self) -> String {
         format!(
             "0x{:08x} . {}",
-            GUARD_MARK_BASE | u32::from(self.id),
+            ASKING_MARK_BASE | u32::from(self.id),
             self.key.element()
         )
     }
@@ -322,15 +371,9 @@ pub fn script(routers: &[Router], remembered: &[(Target, Put)], closed: &[&str])
             let _ = writeln!(s, "  counter {} {{ packets 0 bytes 0 }}", c.counter(r.id));
         }
     }
-    // Let through: the connection gets the mark of the breakout.
+    // Let through: the connection gets the mark of the breakout, and with
+    // that the packet the one for its route ([`gate_route`]).
     let _ = writeln!(s, "  chain release {{");
-    let _ = writeln!(s, "    ct mark set ct mark and 0x{:08x}", !HELD_BIT);
-    let _ = writeln!(s, "    meta mark set 0x00000000");
-    let _ = writeln!(s, "    accept");
-    let _ = writeln!(s, "  }}");
-    // A further datagram of one: its packet mark stays until its address
-    // translation ([`gate_postrouting`]).
-    let _ = writeln!(s, "  chain follow {{");
     let _ = writeln!(s, "    ct mark set ct mark and 0x{:08x}", !HELD_BIT);
     let _ = writeln!(s, "    accept");
     let _ = writeln!(s, "  }}");
@@ -345,10 +388,10 @@ pub fn script(routers: &[Router], remembered: &[(Target, Put)], closed: &[&str])
     for r in routers {
         router_chains(&mut s, r);
     }
-    let _ = writeln!(s, "  chain forward {{");
+    let _ = writeln!(s, "  chain prerouting {{");
     let _ = writeln!(
         s,
-        "    type filter hook forward priority filter - 5; policy accept;"
+        "    type filter hook prerouting priority mangle + 5; policy accept;"
     );
     let _ = writeln!(s, "    iifname != @strict accept");
     // Running connections: nothing but these comparisons.
@@ -358,6 +401,9 @@ pub fn script(routers: &[Router], remembered: &[(Target, Put)], closed: &[&str])
             "    ct mark and 0x{MARK_MASK:08x} == 0x{base:08x} accept"
         );
     }
+    // To the box itself (neighbour discovery, a port it forwards): without
+    // the mark of the guard that has no other way than to the box.
+    let _ = writeln!(s, "    fib daddr type != unicast accept");
     for r in routers {
         let _ = writeln!(s, "    iifname \"{}\" goto new_{}", r.name, r.id);
     }
@@ -382,8 +428,10 @@ fn router_chains(s: &mut String, r: &Router) {
     let _ = writeln!(s, "  }}");
     let _ = writeln!(s, "  chain new_{id} {{");
     // The verdict of the daemon: the packet comes again from the queue.
-    let _ = writeln!(s, "    meta mark 0x{RELEASED:08x} goto release");
-    let _ = writeln!(s, "    meta mark 0x{FOLLOWS:08x} goto follow");
+    let _ = writeln!(
+        s,
+        "    meta mark {{ 0x{RELEASED:08x}, 0x{FOLLOWS:08x} }} goto release"
+    );
     let _ = writeln!(s, "    meta mark 0x{REFUSED:08x} goto cut");
     // No connection: nothing to let through or to answer. A late or double
     // packet of a running connection keeps its connection and never gets
@@ -589,11 +637,11 @@ mod tests {
     #[test]
     fn a_running_connection_meets_only_comparisons() {
         let s = script(&[router(20), router(30)], &[], &[]);
-        let forward = chain(&s, "forward");
+        let first = chain(&s, "prerouting");
         assert_eq!(
-            forward[..5],
+            first[..5],
             [
-                "type filter hook forward priority filter - 5; policy accept;",
+                "type filter hook prerouting priority mangle + 5; policy accept;",
                 "iifname != @strict accept",
                 "ct mark and 0xffff0000 == 0x57420000 accept",
                 "ct mark and 0xffff0000 == 0x57450000 accept",
@@ -601,8 +649,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            forward[5..],
+            first[5..],
             [
+                "fib daddr type != unicast accept",
                 "iifname \"wlbo20\" goto new_20",
                 "iifname \"wlbo30\" goto new_30",
                 "drop"
@@ -622,7 +671,10 @@ mod tests {
         // What passes goes through `release`, and only these lead there.
         let released: Vec<&&str> = new.iter().filter(|l| l.ends_with("release")).collect();
         assert_eq!(released.len(), 5, "{released:#?}");
-        assert_eq!(*released[0], "meta mark 0x57480002 goto release");
+        assert_eq!(
+            *released[0],
+            "meta mark { 0x17480002, 0x17480004 } goto release"
+        );
         assert!(released[1..].iter().all(|l| l.contains("@allow")));
         assert!(!new.iter().any(|l| l.ends_with(" accept") || *l == "accept"));
         // While the server is away the ordinary verdicts are not asked.
@@ -643,23 +695,22 @@ mod tests {
     #[test]
     fn released_connections_get_the_mark_of_the_breakout() {
         let s = script(&[router(20)], &[], &[]);
-        let release = chain(&s, "release");
         assert_eq!(
-            release,
-            [
-                "ct mark set ct mark and 0xfff7ffff",
-                "meta mark set 0x00000000",
-                "accept"
-            ]
-        );
-        assert_eq!((HELD_MARK_BASE | 20) & 0xfff7_ffff, MARK_BASE | 20);
-        // A further datagram keeps its packet mark until its address
-        // translation, where it gets the port of the first one.
-        assert_eq!(
-            chain(&s, "follow"),
+            chain(&s, "release"),
             ["ct mark set ct mark and 0xfff7ffff", "accept"]
         );
-        assert!(chain(&s, "new_20").contains(&"meta mark 0x57480004 goto follow"));
+        assert_eq!((HELD_MARK_BASE | 20) & 0xfff7_ffff, MARK_BASE | 20);
+        // A further datagram has a packet mark of its own until its address
+        // translation, where it gets the port of the first one.
+        let route = gate_route(&[("wlbo20", 20)]);
+        assert_eq!(
+            chain(&route, "route"),
+            [
+                "type filter hook prerouting priority mangle + 10; policy accept;",
+                "iifname \"wlbo20\" ct mark 0x57420014 meta mark 0x17480004 meta mark set 0x57480004 accept",
+                "iifname \"wlbo20\" ct mark { 0x57420014, 0x57450014 } meta mark set 0x574b0014",
+            ]
+        );
         assert_eq!(
             gate_postrouting().trim(),
             "meta mark 0x57480004 meta l4proto udp ct mark and 0xffff0000 == 0x57420000 masquerade to :udp sport"
@@ -667,9 +718,37 @@ mod tests {
         assert!(!gate_unmark("wlbo20", 20).contains("57480004"));
     }
 
+    /// No packet has a route by the table of strict mode alone: where the
+    /// table of the breakout is gone, so are the gate and the address
+    /// translation.
+    #[test]
+    fn the_table_of_strict_mode_gives_no_route() {
+        let s = script(&[router(20), router(30)], &[], &[]);
+        assert!(!s.contains("meta mark set"), "{s}");
+        // The marks its sets know and the daemon gives have none either.
+        for mark in [ASKING_MARK_BASE | 20, RELEASED, REFUSED, FOLLOWS] {
+            assert_eq!(mark & GUARD_BIT, 0);
+        }
+        if std::env::var_os("WANDERLAN_PRINT_NFT").is_some() {
+            println!("{s}");
+        }
+    }
+
+    #[test]
+    fn what_leaves_has_the_address_of_the_box() {
+        let masked = gate_masked(&[20]);
+        assert_eq!(
+            chain(&masked, "masked"),
+            [
+                "type filter hook postrouting priority srcnat + 10; policy accept;",
+                "oifname != @routers ct mark 0x57420014 ct status and snat != snat drop",
+            ]
+        );
+    }
+
     #[test]
     fn verdicts_replace_each_other_and_renew_their_time() {
-        let element = "0x574b0014 . 10.20.0.5 . tcp . 203.0.113.5 . 443";
+        let element = "0x174b0014 . 10.20.0.5 . tcp . 203.0.113.5 . 443";
         let put = put_script(&[(
             target(),
             Put::Allow {
@@ -722,7 +801,7 @@ mod tests {
         };
         let put = put_script(&[(ping, Put::Block { secs: 10 })]);
         assert!(
-            put.ends_with("block6i { 0x574b0014 . 2001:db8:20::5 . 2001:db8::5 timeout 10s }\n")
+            put.ends_with("block6i { 0x174b0014 . 2001:db8:20::5 . 2001:db8::5 timeout 10s }\n")
         );
     }
 

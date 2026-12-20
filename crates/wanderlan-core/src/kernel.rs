@@ -1099,6 +1099,7 @@ fn functions(report: &Report) -> Vec<Function> {
         &[
             "nft_queue",
             "nfnetlink_queue",
+            "nft_fib_inet",
             "nft_limit",
             "nft_reject_inet",
         ],

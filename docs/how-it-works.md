@@ -268,8 +268,8 @@ What it does is constants in
   `nft_reject_inet` and `nf_reject_ipv6` and pauses without them. Nothing
   changes at the server;
 * with that check in [strict mode](local-breakout.md#strict-mode): the
-  nftables table `inet wanderlan-strict` instead, before the table of the
-  breakouts. A running connection has the connection mark of the breakout
+  nftables table `inet wanderlan-strict` instead, before a packet is
+  routed. A running connection has the connection mark of the breakout
   (`0x5742…`) and passes its first rules: no counter, no limit and no set is
   on its way, and on the fast path it meets none of it. A new one gets the
   mark `0x574a…` ("held"). To a target in the set `allow` it passes, to one
@@ -287,17 +287,19 @@ What it does is constants in
   `check_outage` from its test on. The daemon renews that entry every 3 s
   for 10 s, and takes it out at the first answer. In the table of the
   breakouts only a connection with the mark of the breakout, or of a port
-  forward, is forwarded, masqueraded and put on the fast path; and what
-  comes from the router of such a VLAN without a mark of these rules has no
-  route (a `blackhole` rule), so where the rules are gone (a `nft flush
-  ruleset`), or nobody reads the queue, nothing new leaves. The source
-  checks of the kernel (`rp_filter`) look up the way back to a server from
-  that router, so they go by the mark of the packet there
+  forward, is forwarded, masqueraded and put on the fast path. And only
+  its packets get the packet mark that gives them a route, in the last
+  chain of that table before the route (`route`): what comes from the router
+  of such a VLAN without it meets a `blackhole` rule. So where either table
+  is gone (a `nft flush ruleset`), or nobody reads the queue, nothing new
+  leaves. A last chain (`masked`) drops what would leave without the address
+  of the box. The
+  source checks of the kernel (`rp_filter`) look up the way back to a server
+  from that router, so they go by the mark of the packet there
   (`net.ipv4.conf.<interface>.src_valid_mark = 1` on the uplink and on
   `wlbo<vid>`, put back like the other sysctls of a breakout): an answer has
-  one. It needs
-  `nft_queue` and `nfnetlink_queue` besides; without them the VLAN stays in
-  the tunnel;
+  one. It needs `nft_queue` and `nfnetlink_queue` besides; without them the
+  VLAN stays in the tunnel;
 * where connection tracking is loaded and tunnel packets skip it
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`

@@ -272,7 +272,8 @@ pub struct RuleSpec {
     /// IPv6 instead of IPv4.
     pub v6: bool,
     /// Packets with this mark (the answers of a breakout); 0, with the
-    /// table 0: those without [`strict::GUARD_BIT`], which go nowhere
+    /// table 0: those without [`strict::GUARD_BIT`] (nobody let their
+    /// connection through), which go nowhere
     /// ([`RuleSpec::unguarded`]).
     pub fwmark: Option<u32>,
     /// Packets from this interface (a router with a fixed uplink).
@@ -716,6 +717,14 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
         }
     }
     out.push_str("  }\n");
+    let strict: Vec<(&str, u16)> = specs
+        .iter()
+        .filter(|s| s.strict())
+        .map(|s| (s.router.as_str(), s.id))
+        .collect();
+    if !strict.is_empty() {
+        out.push_str(&strict::gate_route(&strict));
+    }
     let forwards = specs.iter().any(|s| s.forwards_on().next().is_some());
     let mss = "    iifname @routers tcp flags syn tcp option maxseg size set rt mtu\n    oifname @routers tcp flags syn tcp option maxseg size set rt mtu\n";
     out.push_str("  chain forward {\n");
@@ -890,7 +899,7 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     if forwards {
         forward_snat(&mut out, specs);
     }
-    if specs.iter().any(BreakoutSpec::strict) {
+    if !strict.is_empty() {
         out.push_str(&strict::gate_postrouting());
     }
     let _ = writeln!(
@@ -898,6 +907,10 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
         "    ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} oifname != @routers masquerade"
     );
     out.push_str("  }\n");
+    if !strict.is_empty() {
+        let ids: Vec<u16> = strict.iter().map(|(_, id)| *id).collect();
+        out.push_str(&strict::gate_masked(&ids));
+    }
     out.push_str("}\n");
     out
 }
@@ -2267,9 +2280,18 @@ mod tests {
             body.find(needle)
                 .unwrap_or_else(|| panic!("{needle}\n{body}"))
         };
-        // Held, and marked for its route, before it is routed.
-        assert!(at("iifname \"wlbo10\" meta mark set 0x574b000a") < at("chain forward {"));
-        assert!(at("ct mark set 0x574a000a") < at("chain forward {"));
+        // Held before it is routed; only what is let through has the mark
+        // for a route.
+        let marks = [
+            "iifname \"wlbo10\" meta mark set 0x174b000a",
+            "ct mark set 0x574a000a",
+            "chain route {",
+            "ct mark { 0x5742000a, 0x5745000a } meta mark set 0x574b000a",
+            "chain forward {",
+            "iifname \"wlbo10\" meta mark 0x574b000a meta mark set 0x00000000",
+            "chain masked {",
+        ];
+        assert!(marks.is_sorted_by_key(|m| at(m)), "{body}");
         // The gate in the forward chain, before every rule that lets pass.
         let gate = at("iifname \"wlbo10\" ct mark != 0x5742000a drop");
         assert!(at("ct state invalid,untracked iifname @routers drop") < gate);
@@ -2279,7 +2301,13 @@ mod tests {
         assert!(!body.contains("wlbo20\" ct mark !="), "fast has no gate");
         // Datagrams that waited keep the port of their connection.
         assert!(at("masquerade to :udp sport") < at("oifname != @routers masquerade"));
-        assert!(!nft_body(std::slice::from_ref(&fast)).contains("masquerade to"));
+        let only_fast = nft_body(std::slice::from_ref(&fast));
+        for needle in ["masquerade to", "chain route", "chain masked"] {
+            assert!(!only_fast.contains(needle), "{needle}\n{only_fast}");
+        }
+        if std::env::var_os("WANDERLAN_PRINT_NFT").is_some() {
+            println!("{}", nft_script(&[strict.clone(), fast.clone()], false));
+        }
         // No route without the mark, for both families, only for strict.
         let state = wanted(&[strict.clone(), fast]);
         let drops: Vec<&RuleSpec> = state.rules.iter().filter(|r| r.drops()).collect();
