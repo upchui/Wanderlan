@@ -51,6 +51,9 @@ const BURST: Duration = Duration::from_millis(200);
 /// A test goes out a second time this long after the first, unless an
 /// answer came: one lost packet makes no verdict.
 pub const RESEND_AFTER: Duration = Duration::from_millis(300);
+/// And then this often, as long as it waits: what began while the server
+/// was away for a moment gets its answer once it is back.
+const RESEND_EVERY: Duration = Duration::from_secs(1);
 
 /// A packet in the queue of the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,8 +92,8 @@ pub struct Waiting {
     pub until: Instant,
     /// When its test went out first; `None`: not yet.
     pub sent: Option<Instant>,
-    /// It went out twice (or needs no second time).
-    resent: bool,
+    /// When it goes out again, unless an answer comes.
+    again: Option<Instant>,
     /// The server was asked whether it is there, because no answer came.
     asked: bool,
     /// The server answered something after the test went out.
@@ -221,7 +224,7 @@ impl Hold {
                     since: now,
                     until: now + wait,
                     sent: None,
-                    resent: wait <= RESEND_AFTER,
+                    again: None,
                     asked: false,
                     server_there: false,
                     packets: Vec::new(),
@@ -335,19 +338,33 @@ impl Hold {
     /// The test of `target` went out at `now`.
     pub fn sent(&mut self, target: &Target, now: Instant) {
         if let Some(w) = self.waiting.get_mut(target) {
+            let again = now
+                + if w.sent.is_none() {
+                    RESEND_AFTER
+                } else {
+                    RESEND_EVERY
+                };
+            w.again = Some(again).filter(|at| *at < w.until);
             w.sent.get_or_insert(now);
         }
     }
 
-    /// It could not be sent: it has its turn again.
-    pub fn unsent(&mut self, target: Target) {
-        if let Some(device) = self.waiting.get(&target).map(|w| w.device) {
-            self.queue_test(target, device);
+    /// It could not be sent at `now`: it has its turn again, one that went
+    /// out before a while later.
+    pub fn unsent(&mut self, target: Target, now: Instant) {
+        let Some(w) = self.waiting.get_mut(&target) else {
+            return;
+        };
+        if w.sent.is_some() {
+            w.again = Some(now + RESEND_EVERY).filter(|at| *at < w.until);
+            return;
         }
+        let device = w.device;
+        self.queue_test(target, device);
     }
 
-    /// What is due at `now`, the longest waiting first. Tests due a second
-    /// time get their turn.
+    /// What is due at `now`, the longest waiting first. Tests due again get
+    /// their turn.
     pub fn due(&mut self, now: Instant) -> Vec<(Target, Due)> {
         let mut out: Vec<(Instant, Target, Due)> = Vec::new();
         let mut again = Vec::new();
@@ -356,8 +373,8 @@ impl Hold {
                 out.push((w.since, *target, Due::Over));
                 continue;
             }
-            if !w.resent && w.sent.is_some_and(|at| now >= at + RESEND_AFTER) {
-                w.resent = true;
+            if w.again.is_some_and(|at| now >= at) {
+                w.again = None;
                 again.push((*target, w.device));
             }
             if !w.asked && w.sent.is_some() && now >= w.since + w.wait() / 2 {
@@ -373,15 +390,14 @@ impl Hold {
         out.into_iter().map(|(_, t, due)| (t, due)).collect()
     }
 
-    /// When something is due next: a deadline, a question, a second test
+    /// When something is due next: a deadline, a question, a further test
     /// (the answers of those that went out are read in between).
     pub fn next(&self) -> Option<Instant> {
         self.waiting
             .values()
             .flat_map(|w| {
                 let ask = (!w.asked && w.sent.is_some()).then(|| w.since + w.wait() / 2);
-                let again = w.sent.filter(|_| !w.resent).map(|at| at + RESEND_AFTER);
-                [Some(w.until), ask, again]
+                [Some(w.until), ask, w.again]
             })
             .flatten()
             .min()
@@ -705,7 +721,7 @@ mod tests {
         assert_eq!(hold.tests(now, |_| true), [target(&f)]);
         assert!(hold.tests(now, |_| true).is_empty(), "once");
         // Not sent after all: again.
-        hold.unsent(target(&f));
+        hold.unsent(target(&f), now);
         assert_eq!(hold.tests(now + BURST, |_| true), [target(&f)]);
         hold.sent(&target(&f), now);
         assert_eq!(hold.awaited().count(), 1);
@@ -769,6 +785,34 @@ mod tests {
         hold.tests(ms(1000), |_| true);
         hold.sent(&t, now);
         assert_eq!(hold.next(), Some(ms(100)));
+    }
+
+    /// With a long wait the test goes out every second: one of them comes
+    /// after an outage that is shorter than the wait.
+    #[test]
+    fn the_test_goes_out_again_as_long_as_its_target_waits() {
+        let now = Instant::now();
+        let mut hold = Hold::default();
+        let f = flow(5, PROTO_TCP, 4000, 443);
+        let t = target(&f);
+        hold.arrive(t, &f, device(5), (1, 60), Duration::from_secs(5), now);
+        let mut out = Vec::new();
+        for ms in (0..6000).step_by(10) {
+            let at = now + Duration::from_millis(ms);
+            if hold.due(at).contains(&(t, Due::Over)) {
+                hold.take(&t);
+            }
+            for target in hold.tests(at, |_| true) {
+                // (The tunnel is down for one of them.)
+                if ms == 2300 {
+                    hold.unsent(target, at);
+                } else {
+                    hold.sent(&target, at);
+                }
+                out.push(ms);
+            }
+        }
+        assert_eq!(out, [0, 300, 1300, 2300, 3300, 4300]);
     }
 
     #[test]

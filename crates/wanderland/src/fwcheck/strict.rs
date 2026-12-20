@@ -993,7 +993,7 @@ impl Strict {
             };
             if let Err(e) = self.sys.check_probe_add(&w.flow.key) {
                 debug!("strict breakout check: {e}");
-                self.hold.unsent(to);
+                self.hold.unsent(to, now);
                 continue;
             }
             let isn = crate::random::bytes::<4>().map_or(0x5748_0000, u32::from_ne_bytes);
@@ -1028,11 +1028,7 @@ impl Strict {
                         format!("cannot send into the tunnel: {e}")
                     };
                     self.tunnel_down.insert(to.id, (now + TUNNEL_DOWN, why));
-                    // (Where it never went out, it has its turn again
-                    // while its packets wait.)
-                    if self.hold.get(&to).is_some_and(|w| w.sent.is_none()) {
-                        self.hold.unsent(to);
-                    }
+                    self.hold.unsent(to, now);
                 }
             }
         }
