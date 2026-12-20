@@ -105,6 +105,17 @@ pub fn leg_options(fd: &impl AsRawFd, nodelay: bool) -> io::Result<()> {
     keepalive(fd)
 }
 
+/// Begins the congestion control of a leg anew on all its subflows: what BBR
+/// took for the bandwidth of each is gone, and it starts as that of a new
+/// connection (its windows stay; `reno` is in every kernel, for next to no
+/// time).
+pub fn begin_cc(fd: &impl AsRawFd) -> io::Result<()> {
+    let fd = fd.as_raw_fd();
+    let cc = wanderlan_core::relay::leg_cc();
+    set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, b"reno")?;
+    set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, cc.as_bytes())
+}
+
 /// A buffer of a socket (`size` bytes as set; the kernel doubles it),
 /// forced past the box's limits where this process may (`CAP_NET_ADMIN`),
 /// else as far as they let it.

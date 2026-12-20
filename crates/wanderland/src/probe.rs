@@ -95,7 +95,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::os::fd::AsFd as _;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -130,6 +131,11 @@ const MTU_RECHECK: Duration = Duration::from_secs(30);
 const MTU_ATTEMPTS: usize = 3;
 /// Consecutive lost probes after which a peer counts as unreachable.
 const LOST_LIMIT: u32 = 3;
+/// How long the round trips to a client that stopped answering
+/// ([`RoundTrips`]) are still asked for where it was. Its own next request
+/// says where it is now, but comes up to [`RTT_INTERVAL`] after the path is
+/// back.
+const LEFT: Duration = Duration::from_secs(60);
 /// Probes kept for the round-trip statistics (5 minutes at 5 s).
 const RTT_WINDOW: usize = 60;
 /// Size of reachability probes (IP packet over IPv4): a request with the
@@ -288,6 +294,20 @@ pub struct ProbeConfig {
     /// says so ([`wire::MORE_REASSEMBLES`],
     /// where the peer reads it).
     pub reassembles: BTreeSet<SiteId>,
+    /// The peers whose bundles this box puts together (their tunnels are
+    /// encrypted, the program is in place, the bundling is not off here):
+    /// every reply to them says so ([`wire::MORE_UNBUNDLES`], where the
+    /// peer reads it).
+    pub unbundles: BTreeSet<SiteId>,
+}
+
+impl ProbeConfig {
+    /// The second byte of flags of an answer to `peer`.
+    fn more_for(&self, peer: SiteId) -> u8 {
+        let flag = |peers: &BTreeSet<SiteId>, flag| if peers.contains(&peer) { flag } else { 0 };
+        flag(&self.reassembles, wire::MORE_REASSEMBLES)
+            | flag(&self.unbundles, wire::MORE_UNBUNDLES)
+    }
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -578,6 +598,10 @@ pub enum ProbeEvent {
     /// boxes ([`wire::MORE_REASSEMBLES`] in its answers; told like
     /// [`ProbeEvent::Decodes`]).
     Reassembles { peer: SiteId, reassembles: bool },
+    /// Whether a peer puts the bundles of this box together
+    /// ([`wire::MORE_UNBUNDLES`] in its answers; told like
+    /// [`ProbeEvent::Decodes`]).
+    Unbundles { peer: SiteId, unbundles: bool },
 }
 
 /// A probe waiting for its reply: from where it was sent to, with that
@@ -718,6 +742,9 @@ struct Shared {
     claimed: Mutex<HashMap<SiteId, Option<Arc<PairKeys>>>>,
     /// Where the passive peers are probed (confirmed by a challenge).
     endpoints: Mutex<HashMap<SiteId, SocketAddr>>,
+    /// Where a passive peer was that does not answer any more, and since
+    /// when (see [`LEFT`]).
+    left: Mutex<HashMap<SiteId, (SocketAddr, Instant)>>,
     /// Where authenticated requests of passive peers came from lately, to be
     /// confirmed by a challenge.
     candidates: Mutex<HashMap<SiteId, SocketAddr>>,
@@ -732,6 +759,8 @@ struct Shared {
     fresh: Arc<Mutex<HashMap<SiteId, Fresh>>>,
     /// The round trips of the last hour, for the graphs.
     history: crate::history::SharedHistory,
+    /// Who takes the messages of the send limits.
+    limits: Option<crate::sendlimit::Inbox>,
 }
 
 impl Shared {
@@ -739,6 +768,9 @@ impl Shared {
     /// for which `keep` is false.
     fn forget_all_but(&self, keep: impl Fn(&SiteId) -> bool) {
         if let Ok(mut m) = self.endpoints.lock() {
+            m.retain(|n, _| keep(n));
+        }
+        if let Ok(mut m) = self.left.lock() {
             m.retain(|n, _| keep(n));
         }
         if let Ok(mut m) = self.candidates.lock() {
@@ -752,6 +784,31 @@ impl Shared {
         }
         if let Ok(mut m) = self.fresh.lock() {
             m.retain(|n, _| keep(n));
+        }
+    }
+
+    /// Where `peer` is asked: a passive one where it answered a challenge,
+    /// with `left` also where it did until a moment ago ([`LEFT`]).
+    fn place(&self, peer: SiteId, left: bool) -> Option<SocketAddr> {
+        let config = self.config.borrow();
+        if !config.passive.contains(&peer) {
+            return config.peers.get(&peer).copied();
+        }
+        let at = self.endpoints.lock().ok()?.get(&peer).copied();
+        let before = || {
+            let m = self.left.lock().ok()?;
+            let (at, since) = m.get(&peer)?;
+            (since.elapsed() < LEFT).then_some(*at)
+        };
+        at.or_else(|| left.then(before).flatten())
+    }
+
+    /// The passive `peer` does not answer any more: no longer probed where
+    /// it was.
+    fn lost_place(&self, peer: SiteId) {
+        let was = self.endpoints.lock().ok().and_then(|mut e| e.remove(&peer));
+        if let (Some(at), Ok(mut m)) = (was, self.left.lock()) {
+            m.insert(peer, (at, Instant::now()));
         }
     }
 
@@ -793,6 +850,9 @@ struct Ask {
     peer: SiteId,
     /// How often it gets a probe until it answers.
     probes: u32,
+    /// Whether a passive peer is also asked where it was until a moment ago
+    /// ([`LEFT`]).
+    left: bool,
     answer: oneshot::Sender<Option<Duration>>,
 }
 
@@ -802,16 +862,27 @@ const ASK_PROBES: u32 = 2;
 /// Sends the messages of the table of the compression to peers
 /// ([`Teller::tell`]).
 #[derive(Debug, Clone)]
-pub struct Teller(mpsc::Sender<(SiteId, Vec<u8>)>);
+pub struct Teller(mpsc::Sender<Tell>);
 
-/// The messages of a [`Teller`], for the probe service.
+/// A message of a [`Teller`]: `left` gets when it left (ns of the monotonic
+/// clock), where that counts.
 #[derive(Debug)]
-pub struct Tells(mpsc::Receiver<(SiteId, Vec<u8>)>);
+struct Tell {
+    peer: SiteId,
+    plain: Vec<u8>,
+    left: Option<Arc<AtomicU64>>,
+}
 
-/// A teller and what it tells, for the probe service.
-pub fn teller() -> (Teller, Tells) {
+/// The messages of a [`Teller`], for the probe service, and where those of
+/// the send limits that come go ([`crate::sendlimit`]).
+#[derive(Debug)]
+pub struct Tells(mpsc::Receiver<Tell>, Option<crate::sendlimit::Inbox>);
+
+/// A teller and what it tells, for the probe service. `limits`: who takes
+/// the messages of the send limits.
+pub fn teller(limits: Option<crate::sendlimit::Inbox>) -> (Teller, Tells) {
     let (tx, rx) = mpsc::channel(256);
-    (Teller(tx), Tells(rx))
+    (Teller(tx), Tells(rx, limits))
 }
 
 impl Teller {
@@ -819,7 +890,25 @@ impl Teller {
     /// counts here, at the control port where it is probed: whether it
     /// was taken (a full queue takes nothing; the table tells again).
     pub fn tell(&self, peer: SiteId, plain: Vec<u8>) -> bool {
-        self.0.try_send((peer, plain)).is_ok()
+        self.0
+            .try_send(Tell {
+                peer,
+                plain,
+                left: None,
+            })
+            .is_ok()
+    }
+
+    /// As [`Teller::tell`]; `left` gets when the first of those sent with it
+    /// left (ns of the monotonic clock).
+    pub fn tell_at(&self, peer: SiteId, plain: Vec<u8>, left: Arc<AtomicU64>) -> bool {
+        self.0
+            .try_send(Tell {
+                peer,
+                plain,
+                left: Some(left),
+            })
+            .is_ok()
     }
 }
 
@@ -827,7 +916,9 @@ impl Teller {
 /// of the pair for the run of its daemon whose requests count here (none
 /// known yet: not sent), to where it is probed (a passive peer where it
 /// answered a challenge).
-async fn send_table(shared: &Shared, peer: SiteId, plain: &[u8]) {
+async fn send_table(shared: &Shared, tell: &Tell) {
+    let Tell { peer, plain, left } = tell;
+    let peer = *peer;
     let (me, keys, to) = {
         let cfg = shared.config.borrow();
         let to = if cfg.passive.contains(&peer) {
@@ -854,6 +945,10 @@ async fn send_table(shared: &Shared, peer: SiteId, plain: &[u8]) {
     let Some(packet) = wire::table(plain, &me.0.id(), &run, &keys, &nonce) else {
         return;
     };
+    if let Some(left) = left {
+        let now = wanderlan_core::sys::pacer::monotonic_ns();
+        let _ = left.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    }
     if let Err(e) = shared.socket.send_to(&packet, to).await {
         debug!("cannot send a message of the table to {to}: {e}");
     }
@@ -870,15 +965,17 @@ impl Asker {
     /// nothing there): the round trip; `None`: no answer within a few
     /// seconds, or it is not probed.
     pub async fn ask(&self, peer: SiteId) -> Option<Duration> {
-        self.probe(peer, ASK_PROBES).await
+        self.probe(peer, ASK_PROBES, false).await
     }
 
-    /// [`Self::ask`] with `probes` probes at most, one after the other.
-    async fn probe(&self, peer: SiteId, probes: u32) -> Option<Duration> {
+    /// [`Self::ask`] with `probes` probes at most, one after the other;
+    /// `left`: see [`Ask::left`].
+    async fn probe(&self, peer: SiteId, probes: u32, left: bool) -> Option<Duration> {
         let (answer, rx) = oneshot::channel();
         let ask = Ask {
             peer,
             probes,
+            left,
             answer,
         };
         self.0.try_send(ask).ok()?;
@@ -900,9 +997,11 @@ pub struct RoundTrips(Asker, SiteId);
 
 impl RoundTrips {
     /// The round trip of one probe; `None`: no answer within a second, or
-    /// the peer is not probed.
+    /// the peer is not probed. (A client that stopped answering is asked
+    /// where it was for a moment still, [`LEFT`]: its legs want to know when
+    /// the path is back.)
     pub async fn measure(&self) -> Option<Duration> {
-        self.0.probe(self.1, 1).await
+        self.0.probe(self.1, 1, true).await
     }
 }
 
@@ -916,13 +1015,7 @@ impl Eq for RoundTrips {}
 
 /// Answers one question.
 async fn answer_ask(shared: Arc<Shared>, ask: Ask) {
-    // (A passive peer only where it answered a challenge.)
-    let to = if shared.config.borrow().passive.contains(&ask.peer) {
-        let endpoints = shared.endpoints.lock();
-        endpoints.ok().and_then(|e| e.get(&ask.peer).copied())
-    } else {
-        shared.config.borrow().peers.get(&ask.peer).copied()
-    };
+    let to = shared.place(ask.peer, ask.left);
     let mut rtt = None;
     if let Some(to) = to {
         for _ in 0..ask.probes {
@@ -1043,12 +1136,14 @@ async fn run(
             began,
             claimed: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
+            left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
             test_socket,
             tests: Mutex::new(HashMap::new()),
             reported: Mutex::new(HashMap::new()),
             fresh: fresh.clone(),
             history: history.clone(),
+            limits: tells.1.clone(),
         });
         let receiver = tokio::spawn(receive(shared.clone(), table.clone(), events.clone()));
         let mut prober: BTreeMap<SiteId, (Target, JoinHandle<()>)> = BTreeMap::new();
@@ -1077,8 +1172,8 @@ async fn run(
                     while asked.try_join_next().is_some() {}
                     asked.spawn(answer_ask(shared.clone(), ask));
                 }
-                Some((peer, plain)) = tells.0.recv() => {
-                    send_table(&shared, peer, &plain).await;
+                Some(tell) = tells.0.recv() => {
+                    send_table(&shared, &tell).await;
                     continue;
                 }
                 () = tokio::time::sleep(SUPERVISE) => {}
@@ -1344,11 +1439,7 @@ fn former_answer(
     } else {
         0
     };
-    let more = wire::reads_more(&request.nonce).then_some(if cfg.reassembles.contains(&peer) {
-        wire::MORE_REASSEMBLES
-    } else {
-        0
-    });
+    let more = wire::reads_more(&request.nonce).then_some(cfg.more_for(peer));
     let reply = reply_packet(
         request.seq,
         request.len,
@@ -1612,7 +1703,15 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 if let (Some(peer), Some(keys)) = (peer, keys)
                     && let Some(plain) = wire::open_table(packet, &shared.nonce, &keys)
                 {
-                    let _ = events.try_send(ProbeEvent::Table { peer, plain });
+                    // (One of the send limits: the time counts.)
+                    if crate::sendlimit::is_message(&plain) {
+                        if let Some(limits) = &shared.limits {
+                            let at = wanderlan_core::sys::limit::came_ns(shared.socket.as_fd());
+                            limits.take(peer, plain, at);
+                        }
+                    } else {
+                        let _ = events.try_send(ProbeEvent::Table { peer, plain });
+                    }
                 }
                 continue;
             }
@@ -1644,7 +1743,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // A request of a peer whose identity is known names it by that
         // (several clients behind one NAT share an address, `keyed`); one of
         // a peer whose identity this site does not know yet by the address.
-        let (peer, announce_self, passive, decodes, tables, reassembles, me) = {
+        let (peer, announce_self, passive, decodes, tables, more, me) = {
             let cfg = shared.config.borrow();
             let peer = cfg
                 .peer_with(header.sender)
@@ -1656,16 +1755,14 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             let passive = peer.as_ref().is_some_and(|(n, ..)| cfg.passive.contains(n));
             let decodes = peer.as_ref().is_some_and(|(n, ..)| cfg.decodes.contains(n));
             let tables = peer.as_ref().is_some_and(|(n, ..)| cfg.tables.contains(n));
-            let reassembles = peer
-                .as_ref()
-                .is_some_and(|(n, ..)| cfg.reassembles.contains(n));
+            let more = peer.as_ref().map_or(0, |(n, ..)| cfg.more_for(*n));
             (
                 peer,
                 announce,
                 passive,
                 decodes,
                 tables,
-                reassembles,
+                more,
                 cfg.me.clone(),
             )
         };
@@ -1709,11 +1806,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         } | if tables && keyed { wire::FLAG_TABLE } else { 0 }
             | wire::run_tag_flags(&shared.nonce);
         // The second byte of flags, to a run that reads it.
-        let more = wire::reads_more(&request.nonce).then_some(if reassembles && keyed {
-            wire::MORE_REASSEMBLES
-        } else {
-            0
-        });
+        let more = wire::reads_more(&request.nonce).then_some(if keyed { more } else { 0 });
         // A request carries nothing that tells a copy sent again from
         // elsewhere: of a client, what it says (the test of its tunnel, its
         // ports) counts only from the address where it answered a
@@ -2444,6 +2537,8 @@ async fn probe_peer(
     // Whether it reassembles the tunnel packets split between the boxes,
     // the same (`ProbeEvent::Reassembles`).
     let mut reassembles: Option<bool> = None;
+    // Whether it puts bundles together, the same.
+    let mut unbundles: Option<bool> = None;
     let mut every = shared.config.borrow().mtu_interval;
     let mut generation = shared.config.borrow().generation;
     // At a client, towards its uplink: the test of the tunnel, and the own
@@ -2493,6 +2588,14 @@ async fn probe_peer(
                     .send(ProbeEvent::Reassembles {
                         peer: name,
                         reassembles: false,
+                    })
+                    .await;
+            }
+            if unbundles.take() == Some(true) {
+                let _ = events
+                    .send(ProbeEvent::Unbundles {
+                        peer: name,
+                        unbundles: false,
                     })
                     .await;
             }
@@ -2687,6 +2790,16 @@ async fn probe_peer(
                     })
                     .await;
             }
+            let now = reply_more & wire::MORE_UNBUNDLES != 0;
+            if unbundles != Some(now) {
+                unbundles = Some(now);
+                let _ = events
+                    .send(ProbeEvent::Unbundles {
+                        peer: name,
+                        unbundles: now,
+                    })
+                    .await;
+            }
         }
         let flags = test.as_ref().map_or(0, UplinkTest::flags);
         let rtt = outcome.rtt();
@@ -2699,9 +2812,7 @@ async fn probe_peer(
         if passive && lost_in_row >= LOST_LIMIT {
             place = None;
             lost_in_row = 0;
-            if let Ok(mut e) = shared.endpoints.lock() {
-                e.remove(&name);
-            }
+            shared.lost_place(name);
         }
         let became_reachable = update_reachability(&table, name, &label(&shared, name), rtt);
         // For the graphs (kept apart from the table, which is copied often).
@@ -3450,12 +3561,14 @@ mod tests {
             began: Instant::now(),
             claimed: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
+            left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
             test_socket: None,
             tests: Mutex::new(HashMap::new()),
             reported: Mutex::new(HashMap::new()),
             fresh: Arc::default(),
             history: std::sync::Arc::default(),
+            limits: None,
         });
         let table: ProbeTable = Arc::new(RwLock::new(BTreeMap::new()));
         let (events, received) = mpsc::channel(16);
@@ -3692,6 +3805,50 @@ mod tests {
         assert_eq!(reported(), 1);
     }
 
+    #[tokio::test]
+    async fn a_client_that_stopped_answering_is_asked_where_it_was_for_a_moment() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        // b is a client of a.
+        let (sa, _, _events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |cfg| {
+            cfg.passive.insert(OTHER);
+        })
+        .await
+        .unwrap();
+        let (sb, _) = service(&b, Some(a.id())).await;
+        let at = port(&sb);
+        let asked = async |left| {
+            let (answer, rx) = oneshot::channel();
+            let ask = Ask {
+                peer: OTHER,
+                probes: 1,
+                left,
+                answer,
+            };
+            answer_ask(sa.clone(), ask).await;
+            rx.await.unwrap().is_some()
+        };
+        // Never heard of: nothing is sent to it.
+        assert!(!asked(true).await);
+        sa.endpoints.lock().unwrap().insert(OTHER, at);
+        assert!(asked(false).await && asked(true).await);
+        // It stopped answering: only the round trips still go there,
+        sa.lost_place(OTHER);
+        assert!(!asked(false).await && asked(true).await);
+        // for a moment.
+        let Some(long_ago) = Instant::now().checked_sub(LEFT) else {
+            return; // (The machine started just now.)
+        };
+        sa.left.lock().unwrap().insert(OTHER, (at, long_ago));
+        assert!(!asked(true).await);
+        // Where it is now wins over where it was.
+        sa.lost_place(OTHER);
+        sa.endpoints.lock().unwrap().insert(OTHER, at);
+        assert_eq!(sa.place(OTHER, true), Some(at));
+        // A peer that is no client has its address.
+        assert_eq!(sb.place(OTHER, false), sb.place(OTHER, true));
+    }
+
     #[test]
     fn a_former_port_answers_hellos() {
         let a = Arc::new(Identity::from_secret([1; 32]));
@@ -3795,7 +3952,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         // The next request of the site to the client, and where from.
         let mut buf = vec![0u8; 2048];
@@ -3913,7 +4070,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         let (_tx2, rx) = watch::channel(ProbeConfig {
             bind: Some(own),
@@ -3931,7 +4088,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         let found = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -4020,7 +4177,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let none = wire::Announce::default();
@@ -4081,7 +4238,7 @@ mod tests {
             events,
             Arc::default(),
             asks,
-            teller().1,
+            teller(None).1,
         );
         let taken = || std::net::UdpSocket::bind(bind).is_err();
         tokio::time::sleep(Duration::from_millis(100)).await;

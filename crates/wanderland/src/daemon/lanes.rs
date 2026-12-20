@@ -158,21 +158,22 @@ impl Controller {
     /// end, the tunnel has more than one lane only where both ends run
     /// it), else why not: the relay runs on the box ([`crate::relay`]), it
     /// serves this network (one of the box: the first by name with
-    /// encrypted tunnels, [`crate::relay::Relay::serves`]), and the box
-    /// shapes no tunnel (`shape`; the VLAN priority classes act in the
-    /// shaper only): the relay's legs would pass by the shaper.
-    pub(super) fn relay_on(&self, _peer: SiteId) -> Result<(), String> {
+    /// encrypted tunnels, [`crate::relay::Relay::serves`]), and the tunnel
+    /// has no shaper on its interface (`shape` where VLANs have a class,
+    /// which act in the shaper only): the relay's legs would pass by it.
+    /// (The send limit, what `shape` is else, has them in it:
+    /// [`desired::limited`].)
+    pub(super) fn relay_on(&self, peer: SiteId) -> Result<(), String> {
         let Some(relay) = &self.relay else {
             return Err("the lane relay does not run on this box".to_string());
         };
         relay.serves(&self.network)?;
-        if self
-            .config
-            .as_ref()
-            .is_some_and(|c| c.local.shape != config::Shape::Off)
-        {
+        if self.config.as_ref().is_some_and(|c| {
+            c.local.shape_of(peer) != config::Shape::Off
+                && !wanderlan_core::desired::limited(c, peer)
+        }) {
             return Err(
-                "this box shapes its tunnels (shape), and the lane relay's connections would pass by the shaper"
+                "this box shapes the tunnel with classes for VLANs (shape, priority), and the lane relay's connections would pass by the shaper"
                     .to_string(),
             );
         }
@@ -716,6 +717,10 @@ impl Controller {
                     // (Read anew at every lanes tick: a change of
                     // local.toml holds without a restart.)
                     queue_ms: cfg.local.relay_queue(t.peer).ms(),
+                    limit_bps: self
+                        .limits
+                        .status(&self.network, t.peer)
+                        .map(|s| s.rate_bps.unwrap_or(0)),
                     probed: self.probes.read().ok().and_then(|probes| {
                         let p = probes.get(&t.peer)?;
                         let rtt = std::time::Duration::try_from_secs_f64(p.rtt_ms? / 1e3).ok()?;

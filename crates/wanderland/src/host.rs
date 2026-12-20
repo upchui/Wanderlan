@@ -71,6 +71,19 @@ pub struct Applied {
     /// ([`wanderlan_core::datapath::decodes`]); `None`: nothing was
     /// reconciled.
     pub decodes: Option<bool>,
+    /// Whether the network's WireGuard devices put bundles together now
+    /// ([`wanderlan_core::datapath::unbundles`]), and the peers (inner
+    /// addresses) whose tunnel packets its programs cut and bundle
+    /// ([`wanderlan_core::datapath::bundling`]); `None`: nothing was
+    /// reconciled.
+    pub bundles: Option<(bool, BTreeSet<std::net::Ipv4Addr>)>,
+    /// Why the send limits of the network's tunnels cannot hold
+    /// ([`wanderlan_core::datapath::limit_missing`]; `None`: they can, or
+    /// it has none).
+    pub limit_missing: Option<String>,
+    /// The network's WireGuard devices count what arrives for the limits
+    /// the peers learn ([`wanderlan_core::datapath::counts_rounds`]).
+    pub counts_rounds: bool,
 }
 
 impl Applied {
@@ -89,6 +102,9 @@ impl Applied {
             lanes_failed: BTreeMap::new(),
             lanes: wanderlan_core::datapath::LanesApplied::default(),
             decodes: None,
+            bundles: None,
+            limit_missing: None,
+            counts_rounds: false,
         }
     }
 
@@ -119,6 +135,27 @@ impl Applied {
             ..Self::waiting()
         }
     }
+}
+
+/// What the programs of the network's WireGuard devices (`own`, its part of
+/// `desired`) bundle: whether they put the bundles of their peers together
+/// ([`wanderlan_core::datapath::unbundles`]), and the peers whose tunnel
+/// packets they cut ([`wanderlan_core::datapath::bundling`]).
+fn bundles_of(
+    own: Option<&Desired>,
+    desired: &Desired,
+    actual: &wanderlan_core::reconcile::Actual,
+) -> (bool, BTreeSet<std::net::Ipv4Addr>) {
+    use wanderlan_core::datapath::{Bundling, bundling, unbundles};
+    let devices = own.map_or(&[][..], |own| own.wireguard.as_slice());
+    let takes = !devices.is_empty() && devices.iter().all(|wg| unbundles(desired, actual, wg));
+    let sends = devices
+        .iter()
+        .flat_map(|wg| bundling(desired, actual, wg))
+        .filter(|(_, how)| *how == Bundling::Runs)
+        .map(|(inner, _)| inner)
+        .collect();
+    (takes, sends)
 }
 
 /// What of the lanes the programs carry (`all` the merged desired state,
@@ -667,6 +704,13 @@ impl Host {
                             wanderlan_core::datapath::relay_attached(&merged.desired, &actual),
                         );
                     }
+                    // (The legs' packets without the MPTCP option: for whom
+                    // everything is in place; nothing without it.)
+                    if !actual.headers.is_empty() {
+                        use wanderlan_core::{datapath, sys::headers};
+                        headers::set_refused(datapath::headers_refused(&merged.desired, &actual));
+                        headers::set_in_place(datapath::headers_in_place(&merged.desired, &actual));
+                    }
                     self.applied.send_modify(|g| *g += 1);
                     if let Some(e) = own_error {
                         return Err(ReconcileError::Plan(e));
@@ -676,6 +720,7 @@ impl Host {
                         changes,
                         lanes_failed: lanes_of_network(own, &actual.lanes_failed),
                         lanes: lanes_applied(own, &merged.desired, &actual),
+                        bundles: Some(bundles_of(own, &merged.desired, &actual)),
                         decodes: Some(own.is_some_and(|own| {
                             wanderlan_core::datapath::decodes(
                                 &merged.desired,
@@ -683,6 +728,16 @@ impl Host {
                                 own.wireguard.iter().map(|w| w.name.as_str()),
                             )
                         })),
+                        counts_rounds: own.iter().flat_map(|own| &own.wireguard).any(|w| {
+                            wanderlan_core::datapath::counts_rounds(&merged.desired, &actual, w)
+                        }),
+                        limit_missing: own
+                            .iter()
+                            .flat_map(|own| &own.wireguard)
+                            .find(|w| !w.limit.is_empty())
+                            .and_then(|w| {
+                                wanderlan_core::datapath::limit_missing(&merged.desired, &actual, w)
+                            }),
                         links: Some(Arc::new(by_index(actual.links))),
                         shape: Some(actual.shape),
                         ..Applied::placed(&merged, network, own.is_some() && !left)

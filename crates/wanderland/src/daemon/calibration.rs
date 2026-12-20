@@ -518,11 +518,9 @@ impl Controller {
         }
     }
 
-    /// The setting `shape` is on.
+    /// The setting `shape` is on, for the box or for a tunnel.
     pub(super) fn shaping(&self) -> bool {
-        self.config
-            .as_ref()
-            .is_some_and(|c| c.local.shape != config::Shape::Off)
+        self.config.as_ref().is_some_and(|c| c.local.shapes_any())
     }
 
     /// The shaper of tunnel `t`, as far as this daemon knows it.
@@ -536,7 +534,7 @@ impl Controller {
         crate::shaping::Tunnel {
             port: t.ifname(self.tag),
             peer: name.clone(),
-            setting: cfg.local.shape,
+            setting: cfg.local.shape_of(id),
             measured: self.runtime.measured_up.get(&id).copied(),
             lifted: self.runtime.unshaped.contains(&id),
             // A client measures the tunnel to its server. `tune` measures
@@ -588,10 +586,10 @@ impl Controller {
             return;
         }
         self.save_measured();
-        let auto = self
-            .config
-            .as_ref()
-            .is_some_and(|c| c.local.shape == config::Shape::Auto);
+        // (A send limit learns by itself.)
+        let auto = self.config.as_ref().is_some_and(|c| {
+            c.local.shape_of(peer) == config::Shape::Auto && !desired::limited(c, peer)
+        });
         if !auto {
             return;
         }

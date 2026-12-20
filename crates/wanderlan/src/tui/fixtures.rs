@@ -128,6 +128,7 @@ fn peer(name: &str, address: &str) -> PeerStatus {
         fragments_lost: Some(false),
         split_above: None,
         split_between: false,
+        bundled: false,
         split_error: None,
         split_frames: None,
         ptb_sent: None,

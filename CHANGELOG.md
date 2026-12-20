@@ -2,6 +2,217 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.4.0] - 2026-12-20
+
+- wanderlan needs Linux 6.6 or later; what counts is the kernel that runs
+  (`uname -r`). Supported are Debian 13, Ubuntu 24.04, Proxmox VE 9 and
+  Raspberry Pi OS with its kernels 6.6 (from 6.6.47 on), 6.12 and 6.18.
+  Dropped are Debian 12 with its own kernel 6.1 and Raspberry Pi OS with 6.1
+  or 5.15. Proxmox VE 8 is no longer tested or named as supported, but its
+  kernel 6.8 is new enough: the package installs and updates there as
+  before. A site with 1.3 and one with 1.4 go on talking to each other, so
+  the boxes of a network need not change at the same time.
+- 1.3.31 is the last version for older kernels. It stays in the APT
+  repository for good: `sudo apt install wanderlan=1.3.31`, then `sudo
+  apt-mark hold wanderlan`, so that updates leave it alone (see
+  [Older kernels](docs/installation.md#older-kernels)).
+- On a box that runs an older kernel an update ends before anything is
+  stopped: APT reports an error of wanderlan that names the kernel needed,
+  the one that runs and the last version for it, the version there stays,
+  and its daemon and its tunnels go on without a break. Where a newer
+  kernel is installed and only the reboot is missing, it says that and
+  names the kernel. What else came in the same run of APT is unpacked then,
+  but not set up (APT stops after an error): `sudo apt --fix-broken
+  install` finishes it, as the message says, and is to be run before a
+  reboot into a kernel that came with it. A first installation ends the
+  same way. In a chroot or a container without an init, where images are
+  built, and with `dpkg --root` the package installs on any kernel: the one
+  that runs there is that of the machine that builds.
+- The daemon does not start on an older kernel (a box that updated and
+  then boots an old one): it ends with exit status 78 before it touches
+  the network, says why in the journal, and systemd does not try it again
+  and again. `wanderlan status`, `wanderlan check` and `wanderlan kernel`
+  say the same. `wanderland --cleanup` still works there. After a start on
+  a newer kernel everything is as before.
+- `wanderlan kernel` has a line `Kernel version` and no longer one for the
+  departure times of frames: every kernel from 6.6 on has their clock.
+- What existed only for older kernels is gone: the second way to give a
+  frame its departure time, the probe for it and the choice between the
+  two, the bridge without counters per VLAN, the memory limit for BPF
+  (`LimitMEMLOCK` of the unit), the version checks of the reordering and
+  of the held acknowledgements. On its own this changes nothing on 6.6
+  and later.
+- Full UDP packets go through an encrypted tunnel with nearly as little
+  around them as TCP. A full frame (1500 bytes of IP) does not fit the path
+  inside WireGuard and went as two packets, the second with 60 bytes of
+  headers and padding for some 90 of the frame: of what the line carried
+  86.4 % was data. Between two boxes of 1.4.0 the rest of one frame travels
+  in the packet of the next one, 16 full frames in 17 packets: 92.5 % (TCP
+  through the lane relay: 93.3 % with this version, see below). On a line of
+  100 Mbit/s in the lab 91 Mbit/s of data arrived where 83 did. The frame is
+  cut after the compression, so datagrams of up to 1390 bytes go in one
+  packet (1358 before).
+  Nothing waits where little goes through: a rest waits for the next frame
+  only where large UDP frames come at more than 16 Mbit/s (8 of them more
+  than one every 0.75 ms), and then at most 1 ms; every other leaves at once,
+  as before. TCP and small packets never wait, and a flow keeps its order. A
+  lost packet costs the one or two frames with a part in it, as before, and
+  one that comes late, on a line that reorders, none: its frames are put
+  together up to 0.2 s later. Where a line gets far more than it carries,
+  the peer counts which way brings more frames through, bundled or not, and
+  has the box take that one. The BPF programs of the WireGuard devices do it
+  all, nothing passes the daemon; a timer needs a veth pair of the daemon
+  (`wlrest`, `wlrestb`), which goes when it stops. It does not ask whether
+  the path loses fragments: the bytes are saved on any. Towards a box of
+  1.3.31 or older the split stays as it was, and `WANDERLAN_BUNDLE=0` turns
+  the bundling off on a box (`WANDERLAN_BUNDLE_HOLD=0`: no rest waits).
+  `wanderlan status` says `bundling: both ways; 16000 packets cut, the rest
+  of 15000 in the next one (waited 0.1 ms, at most 1.0 ms)` (`bundled`,
+  `wireguard.bundle`; there also how many of the peer's packets the line
+  lost, and how many came late: `missing`, `behind`, `behind_most`).
+- Where the path to a peer gets smaller under the lane relay's connections,
+  the box no longer keeps that size for ten minutes for everything else it
+  sends to the peer through WireGuard: the MTU of their routes is locked
+  (`mtu lock`), so the packets on their way are fragmented once instead of
+  answered by the box's own ICMP.
+- The packets of the lane relay's connections carry 1400 bytes of data
+  instead of 1372 on a path of 1500, 2 % more through the same line, and
+  their pure ACKs take 92 bytes instead of 124. The MPTCP option of 28
+  bytes in every full segment stays at home: BPF programs of the WireGuard
+  devices take it out on the way out and write it back at the other box,
+  checked against the connection it belongs to; the kernels' MPTCP sees
+  what it always saw. Towards a peer of 1.3.31 or older, and where a box's
+  programs are missing, the packets go as before, also in the middle of a
+  transfer. `wanderlan status` says whether it is in use (`packets without
+  the MPTCP option`, `short` in `--json`), or why not;
+  `WANDERLAN_LANE_RELAY_HEADERS=0` turns it off on a box, for both
+  directions. Encrypted tunnels with the relay only.
+- A device's connection from source port 51830 is no longer reset by the
+  lane relay. The relay's own listeners had that port for every address of
+  their network, and the box on the server's side could not open the
+  connection on as the device. The box on the server's side needs the
+  update.
+- A limit for what a box sends into an encrypted tunnel, for lines that
+  drop what is too much instead of queueing it: `shape`, which now works
+  together with the lane relay and the lanes. It counts everything in the
+  tunnel over all its lanes together, as IP packets on the path: the
+  relay's connections, UDP, TCP that is not split, small packets with their
+  overhead. What takes little (a ping, a call, the start of a connection)
+  goes first; the relay's connections are held back in their sockets, so
+  their TCP loses nothing at the limit. However many they are, they hold
+  half a second of the rate at most, so that the lanes of each stay close
+  together. It is `off` by default, and then nothing of it is loaded. What it
+  does not do well yet is in
+  [The send limit](docs/performance.md#the-send-limit), under *Known limits*.
+- `shape` can be set per tunnel: `wanderlan settings shape <site>
+  off|auto|<rate>|default`, "Shape" in the **Tunnel settings** of the
+  terminal UI, `shape` in `[tunnels."<identity>"]` of `local.toml`. The value
+  of the box holds for the tunnels without one. It limits what this box
+  sends; set it at both ends for both ways. Older versions refuse a
+  `local.toml` with a value per tunnel: set it back to `default` before a
+  downgrade.
+- `auto` learns the limit of an encrypted tunnel by itself, in running
+  traffic and without a speed test: just below the rate above which the
+  path drops. It tells that from loss that does not come from the rate (a
+  mobile cell) and from packets that only come late or in another order,
+  follows a line that gets faster or slower, shares the upload between
+  tunnels that lose together, and keeps what it learned for the next start
+  (7 days). Where you know what the line carries and that stays the same, a
+  rate of your own loses less. An outage under load counts as too high a rate
+  too, and after any outage the tunnel starts gently: 70 % of the last good
+  rate, all of it after 4 s. Both ends need this version; with an older peer
+  `auto` sets no limit, and the status says so.
+- **What changes for a box that has `shape` set already**: its plain
+  tunnels keep the shaper (cake) as it was. Its encrypted tunnels get the
+  send limit instead of cake: a rate means the same (IP packets on the
+  path), but it now holds for all lanes together, and the box offers the
+  lane relay and four lanes again, which it did not with `shape`. `auto`
+  there no longer takes 90 % of the last speed test; it has no limit until
+  it has learned one. Where VLANs have a class (`[priority]`) an encrypted
+  tunnel keeps cake, and goes without the relay, as before.
+- A transfer through the lane relay goes on as soon as the path is back
+  after an outage. Where the internet connection of a box was gone for
+  some seconds, all four subflows of a connection between the boxes waited
+  for their retransmission timers, which had doubled with every try
+  meanwhile: the next one came seconds after the path was back. Now the
+  box that sends makes them try again once the peer answers its probes
+  (five a second while a transfer runs). In the lab (kernels 6.12 and
+  6.18) a transfer stood for 0.3 s after an outage of 3 s instead of about
+  2 s, and for at most 0.9 s after one of 10 s instead of up to 10 s. A
+  congested path gets no more load: each subflow sends one segment, none
+  sooner than its plain timer allows, and with 1 % loss or less it never
+  steps in. The log says `Lane relay: the path to … is back after 3.2 s: 4
+  waiting subflows went on at once` (once a minute per peer at most), and
+  the line `lane relay:` of `wanderlan status` counts it (`went on at once
+  after 2 outages of the path (the last 3.2 s)`; `outages`, `outage_ms`).
+  Each box does this for what it sends. Where a firewall of the box drops
+  the ICMP messages the box sends itself for that, all is as before, and
+  the log says so once. `WANDERLAN_LANE_RELAY_RESUME=0` turns it off.
+- A server that lost a client for about 10 s noticed only with the
+  client's next request, up to 5 s after the path was back, that it
+  answers again. The round trips the lane relay measures beside a transfer
+  now still go to where the client was, for a minute.
+- After a restart of one box its tunnel is back sooner where the box is
+  busy. The other box sets the WireGuard of the peer anew every second for
+  10 s until it shakes hands. Before it did so three times; where the peer
+  needed some seconds to start, traffic stood until WireGuard's own retry
+  5 s later (8.2 to 8.5 s in the test network).
+- After a restart of both boxes (as an update does it) the lane relay is
+  ready again within seconds, not after 50 to 60 s. TCP connections opened
+  in that time were not split and stayed slow for as long as they lived.
+  The box that was up first dialed its four legs while the other did not
+  listen yet, and each of the four failures doubled the wait: the next try
+  came 40 s later, not after the 5 s the log names. Until then it answered
+  the other box "busy" as well. Now the failures of one round count as one,
+  and the peer's own hello ends the wait, as does an answer to the daemon's
+  probes after the path was gone (there the relay took up to a minute). And
+  a box that answers "busy" no longer resets the leg right behind the
+  answer, which could overtake it and cost another 5 s. A
+  peer that stays away is tried with one leg at a time instead of the whole
+  pool, so it costs less than before.
+- A line that gets slower in a transfer gets its short ping back within
+  seconds. The relay's cap (`relay-queue`, `auto` by default) kept the
+  window of the faster line: on an emulated line that went from 50 to 300
+  Mbit/s and back to 50, the ping beside one connection stayed at about
+  138 ms and beside four at 175, as without a cap, for more than three
+  minutes, where 95 to 103 and 82 to 97 were before. Now it is back after
+  4 to 7 s, at 80 to 92 ms. The check of whose queue it is (a dip) now
+  leaves no more on the way than the line holds without a queue at its
+  rate of now, and lasts until what was written before has left; where it
+  finds the queue the relay's own, the window goes down at once. What the
+  line did before it got slower no longer counts, and no push comes before
+  that check. That also holds where the line gets slower in the very second
+  of such a check, or seconds after it got faster: both hid it, and the ping
+  then came back late or, in some runs, not at all.
+- Beside another upload that fills the line the relay's transfers compete
+  for it as without a cap. The cap (`relay-queue`, `auto` by default) aimed
+  at a short ping there that the other's queue does not allow, and gave the
+  rate away for nothing: on an emulated line of 50 Mbit/s with 200 ms of
+  buffer one connection got 4 and four got 9 beside an upload that ran
+  before them, where 19 and 36 were without a cap, at the same ping of about
+  200 ms. Now they get 17 and 31. The check of whose queue it is (a dip)
+  tells it: where the ping stays far above that of the idle line although
+  the relay holds back, the queue is another's, and there is no cap until a
+  check finds the transfers alone again. After such an upload the ping is
+  back within seconds. A busy mobile cell, a line whose ping varies and a
+  stuck lane are not taken for one.
+- A line that gets faster in a transfer gives its rate within about a
+  second. On an emulated line that went from 50 to 300 Mbit/s one connection
+  through the relay took 2 to 7 s for 90 % of it, sometimes more than 30:
+  two of its four lanes got next to nothing of the window while it grew, and
+  the connection waited for them. Now the window and the congestion control
+  of the lanes begin a new start there.
+- The first transfer on a busy mobile cell after a start of the daemon gets
+  most of the line within seconds. Such a cell takes longer under any load,
+  which the relay's cap did not know yet: it took that for a queue of its
+  own and kept the window at about its first size until its first check, 8
+  to 16 s later. Now it tries half as much more window for about a second
+  there, and goes on where that brings clearly more; where it brings little
+  more, or a later check finds the line clearly slower, another check
+  follows at once and has to find it too. While the window stays that small
+  with a ping over the aim, the test comes once more. A line whose ping does
+  not vary never sees it.
+
 ## [1.3.31] - 2026-12-19
 
 - **Update both boxes of a tunnel.** Each may come first, and a tunnel

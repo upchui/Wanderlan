@@ -480,7 +480,7 @@ mod in_kernel {
     use std::os::fd::{AsRawFd as _, OwnedFd};
 
     use super::*;
-    use crate::sys::bpf::{restricted, restricted_perfmon, test_run};
+    use crate::sys::bpf::{restricted, test_run};
     use crate::sys::hookgen::program;
 
     /// `TC_ACT_REDIRECT`.
@@ -492,7 +492,6 @@ mod in_kernel {
     /// The program of `spec` in each variant the kernel takes here (the
     /// direct one with `CAP_PERFMON` where it needs it), with `maps`.
     fn programs(spec: &HookSpec, maps: &LaneMaps) -> Vec<(Access, OwnedFd)> {
-        let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
         Access::ALL
             .into_iter()
             .map(|access| {
@@ -511,11 +510,7 @@ mod in_kernel {
                     ],
                 );
                 let load = || crate::sys::bpf::load(&insns, "test_lanes").unwrap();
-                let fd = if access == Access::Direct && !direct_without {
-                    restricted_perfmon(load)
-                } else {
-                    restricted(load)
-                };
+                let fd = restricted(load);
                 (access, fd)
             })
             .collect()
@@ -938,13 +933,8 @@ mod in_kernel {
                 (MAP_LANE_TRIAL, maps.trials.fd().as_raw_fd()),
             ],
         );
-        let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
         let load = || crate::sys::bpf::load(&insns, "test_steer").unwrap();
-        if access == Access::Direct && !direct_without {
-            restricted_perfmon(load)
-        } else {
-            restricted(load)
-        }
+        restricted(load)
     }
 
     /// An IPv4 packet at offset 0 (a WireGuard device); its source address

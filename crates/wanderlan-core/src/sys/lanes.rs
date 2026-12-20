@@ -914,8 +914,15 @@ fn update_with(a: &mut Asm, map: i32, key: i16, value: i16) {
 /// `keep` (the lane relay, [`crate::relay::kept_ports`]): TCP of IPv4
 /// without options and not a later fragment, from or to a port of this
 /// range, stays: its reverse path is this lane (the relay's rules route its
-/// ports by lane), so the lane hands it on itself.
-pub(super) fn emit_to_base(a: &mut Asm, access: Access, base: u32, keep: Option<(u16, u16)>) {
+/// ports by lane), so the lane hands it on itself. `counted`: this program
+/// counted it ([`super::limit::emit_count`]), the one there shall not.
+pub(super) fn emit_to_base(
+    a: &mut Asm,
+    access: Access,
+    base: u32,
+    keep: Option<(u16, u16)>,
+    counted: bool,
+) {
     if let Some((first, last)) = keep {
         let redirect = a.label();
         let stays = a.label();
@@ -943,6 +950,9 @@ pub(super) fn emit_to_base(a: &mut Asm, access: Access, base: u32, keep: Option<
         a.bind(stays);
         pass(a);
         a.bind(redirect);
+    }
+    if counted {
+        super::limit::counted(a, true);
     }
     a.movi(R1, i32::try_from(base).unwrap_or(0));
     a.movi(R2, BPF_F_INGRESS);

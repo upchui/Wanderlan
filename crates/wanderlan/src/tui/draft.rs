@@ -303,6 +303,7 @@ impl Draft {
                 tunnel_modes: local_setting!(tunnel_modes),
                 loss_budgets: local_setting!(loss_budgets),
                 relay_queues: local_setting!(relay_queues),
+                shapes: local_setting!(shapes),
                 lanes: local_setting!(lanes),
                 tunnel_addresses: local_setting!(tunnel_addresses),
                 commit_timeout: local_setting!(commit_timeout),
@@ -521,6 +522,13 @@ impl Draft {
                     .into_iter()
                     .filter(|k| l.relay_queue(**k) != self.local.relay_queue(**k))
                     .count()
+                + l.shapes
+                    .keys()
+                    .chain(self.local.shapes.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|k| l.shapes.get(*k) != self.local.shapes.get(*k))
+                    .count()
                 + l.lanes
                     .keys()
                     .chain(self.local.lanes.keys())
@@ -590,7 +598,7 @@ impl Draft {
     }
 
     /// The tunnels of this box the draft sets to `nat` or back to `auto`,
-    /// to another loss budget, relay queue or lanes, or to another address
+    /// to another loss budget, relay queue, shape or lanes, or to another address
     /// this box reaches the site at, against `running`, in words ("Tunnel
     /// to lab through NAT (this box)", "Loss budget of the tunnel to lab:
     /// 1 % (this box)", "Reach lab at 203.0.113.20 (this box)"), by name.
@@ -660,6 +668,20 @@ impl Draft {
                     ),
                 }
             });
+        let shapes = before
+            .shapes
+            .keys()
+            .chain(self.local.shapes.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| before.shapes.get(*id) != self.local.shapes.get(*id))
+            .map(|id| {
+                let name = self.network.label(*id);
+                match self.local.shapes.get(id) {
+                    None => format!("Shape of the tunnel to {name} as the box again (this box)"),
+                    Some(shape) => format!("Shape of the tunnel to {name}: {shape} (this box)"),
+                }
+            });
         let lanes = before
             .lanes
             .keys()
@@ -691,6 +713,7 @@ impl Draft {
         let mut changes: Vec<String> = modes
             .chain(budgets)
             .chain(queues)
+            .chain(shapes)
             .chain(lanes)
             .chain(addresses)
             .collect();

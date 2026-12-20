@@ -1,0 +1,107 @@
+#!/usr/bin/perl
+# UDP datagrams whose content, sizes and order are checked.
+#
+#   udp-check recv <port> [<idle seconds>]
+#       takes the datagrams of one sender until none came for that long (2),
+#       at most 60 s for the first one, then prints
+#       "<arrived> <wrong content or length> <behind a later one> <twice>
+#       <longest time without one, ms> <addresses they came from>"
+#       (UDP_CHECK_LOG=<file>: a line there for each behind a later one, and
+#       for the first after 20 ms without any: "<time> <its number> <the
+#       highest so far> <its size>")
+#   udp-check send <address> <port> <seconds> <burst> <pause µs> <size>...
+#       sends datagrams of these sizes in turn, <burst> of them, then the
+#       pause (0: one burst only), and prints how many it sent.
+#
+# A datagram: its number, its length, then bytes that depend on both.
+use strict;
+use warnings;
+use POSIX ();
+use Socket qw(:DEFAULT inet_pton pack_sockaddr_in6 unpack_sockaddr_in6 inet_ntop IPPROTO_IPV6);
+
+# The same bytes on both ends (perl's own generator, a fixed seed).
+srand(4711);
+my $bytes = pack('C*', map { int(rand(256)) } 1 .. 131072);
+$bytes .= $bytes;
+
+sub datagram {
+  my ($n, $size) = @_;
+  return pack('NN', $n, $size) . substr($bytes, ($n * 251 + $size) % 131072, $size - 8);
+}
+
+# The time of day with its microseconds (gettimeofday on x86_64 and arm64).
+sub now {
+  my $t = pack('qq', 0, 0);
+  syscall((POSIX::uname())[4] eq 'x86_64' ? 96 : 169, $t, 0);
+  return sprintf('%d.%06d', unpack('qq', $t));
+}
+
+my ($what, @args) = @ARGV;
+if (($what // '') eq 'recv') {
+  my ($port, $idle) = @args;
+  $idle //= 2;
+  socket(my $s, AF_INET6, SOCK_DGRAM, getprotobyname('udp') // 17) or die "socket: $!";
+  setsockopt($s, SOL_SOCKET, SO_RCVBUF, 4 << 20);
+  setsockopt($s, IPPROTO_IPV6, 26, 0);    # IPV6_V6ONLY: IPv4 too
+  bind($s, pack_sockaddr_in6($port, inet_pton(AF_INET6, '::'))) or die "bind: $!";
+  my ($count, $wrong, $behind, $twice, $highest, $gap) = (0, 0, 0, 0, -1, 0);
+  my (%seen, %from);
+  my $left = 60;
+  my $waited = 0;
+  my $log;
+  open($log, '>', $ENV{UDP_CHECK_LOG}) or die "$ENV{UDP_CHECK_LOG}: $!" if $ENV{UDP_CHECK_LOG};
+  while ($left > 0) {
+    my $in = '';
+    vec($in, fileno($s), 1) = 1;
+    # (Without Time::HiRes: the time is counted in waits of 5 ms.)
+    if (!select($in, undef, undef, 0.005)) {
+      $left -= 0.005;
+      $waited += 5;
+      next;
+    }
+    my $peer = recv($s, my $data, 65535, 0);
+    next unless defined $peer;
+    $gap = $waited if $count && $waited > $gap;
+    my $after = $waited;
+    $waited = 0;
+    $left = $idle;
+    $count++;
+    $from{ inet_ntop(AF_INET6, (unpack_sockaddr_in6($peer))[1]) } = 1;
+    my ($n, $size) = length($data) >= 8 ? unpack('NN', $data) : (0, 0);
+    if ($size != length($data) || $data ne datagram($n, $size)) {
+      $wrong++;
+      next;
+    }
+    $twice++ if $seen{$n}++;
+    print $log now(), " $n $highest $size\n" if $log && ($n < $highest || $after >= 20);
+    $n < $highest ? $behind++ : ($highest = $n);
+  }
+  print "$count $wrong $behind $twice $gap ", join(',', sort keys %from) || '-', "\n";
+} elsif (($what // '') eq 'send') {
+  my ($addr, $port, $secs, $burst, $pause, @sizes) = @args;
+  @sizes or die "udp-check send <address> <port> <seconds> <burst> <pause µs> <size>...\n";
+  my $v6 = $addr =~ /:/;
+  socket(my $s, $v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, getprotobyname('udp') // 17) or die "socket: $!";
+  setsockopt($s, SOL_SOCKET, SO_SNDBUF, 4 << 20);
+  connect($s, $v6 ? pack_sockaddr_in6($port, inet_pton(AF_INET6, $addr))
+    : pack_sockaddr_in($port, inet_aton($addr))) or die "connect: $!";
+  my ($n, $told) = (0, 0);
+  my $end = time() + $secs;
+  do {
+    for (1 .. $burst) {
+      # (Refused while nobody listens yet: sent all the same.)
+      my $data = datagram($n, $sizes[$n % @sizes]);
+      my $sent = defined send($s, $data, 0);
+      # (Told by the path that it takes less, IPv6: the kernel says so once,
+      # then sends fragments.)
+      $told++, $sent = defined send($s, $data, 0) if !$sent && $!{EMSGSIZE};
+      $sent or $!{ECONNREFUSED} or $!{ENOBUFS} or die "send: $!";
+      $n++;
+    }
+    select(undef, undef, undef, $pause / 1e6) if $pause;
+  } while ($pause && time() < $end);
+  print "$n\n";
+  print STDERR "told $told times that the path takes less\n" if $told;
+} else {
+  die "udp-check recv <port> [<idle seconds>] | send <address> <port> <seconds> <burst> <pause µs> <size>...\n";
+}

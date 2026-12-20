@@ -48,7 +48,7 @@ use super::lanes::{SK_ASSIGN, SK_RELEASE};
 
 /// The mark of the tests of the breakout check, as B1 compares it.
 const PROBE_MARK: i32 = crate::fwcheck::PROBE_MARK as i32;
-use crate::relay::{RELAY_MARK, TTL_MIN};
+use crate::relay::{LISTEN_V4, LISTEN_V6, RELAY_MARK, TTL_MIN};
 
 /// `bpf_sk_lookup_tcp`, `bpf_skc_lookup_tcp` (5.2 on).
 pub(super) const SK_LOOKUP_TCP: i32 = 84;
@@ -1356,10 +1356,10 @@ pub fn inject_program(access: Access) -> Vec<Insn> {
 /// B4, the program of every `rv<k>` in the relay's namespace (incoming):
 /// a TCP segment of IPv4 or IPv6 with a socket of its own (its tuple)
 /// passes; a SYN without one goes to the listener of the veth of its family
-/// (`port`, bound to the veth: the lookup takes the device the frame came
-/// in on) and passes, or is dropped where there is none; other segments
-/// pass (the stack resets them). Everything but TCP (of IPv6: right after
-/// its header) is dropped.
+/// (`port` of [`LISTEN_V4`] or [`LISTEN_V6`], bound to the veth: the lookup
+/// takes the device the frame came in on) and passes, or is dropped where
+/// there is none; other segments pass (the stack resets them). Everything
+/// but TCP (of IPv6: right after its header) is dropped.
 pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
     let mut a = Asm::default();
     let drop = a.label();
@@ -1405,7 +1405,12 @@ pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
     a.call(SK_RELEASE);
     a.ja(pass);
     a.bind(none);
-    // The listener: the same tuple to its port.
+    // The listener: the same tuple to its address and port.
+    // (8 bytes at once: no narrow store into a spilled slot.)
+    a.ldx(Size::W, R2, R10, S_TUP);
+    a.ld_imm64(R3, u64::from(u32::from_ne_bytes(LISTEN_V4.octets())) << 32);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_TUP, R2);
     a.ldx(Size::H, R2, R10, S_TUP + 8);
     a.ld_imm64(R3, u64::from(u16::from_ne_bytes(port.to_be_bytes())) << 16);
     a.alu(OR, R2, R3);
@@ -1454,6 +1459,11 @@ pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
     a.call(SK_RELEASE);
     a.ja(pass);
     a.bind(none6);
+    let at = LISTEN_V6.to_bits();
+    for (off, half) in [(16, (at >> 64) as u64), (24, at as u64)] {
+        a.ld_imm64(R2, half.to_be());
+        a.stx(Size::DW, R10, S6_TUP + off, R2);
+    }
     a.ldx(Size::H, R2, R10, S6_TUP + 32);
     a.ld_imm64(R3, u64::from(u16::from_ne_bytes(port.to_be_bytes())) << 16);
     a.alu(OR, R2, R3);

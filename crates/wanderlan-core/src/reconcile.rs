@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::api::BpfWay;
 use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name};
 use crate::config::VlanSet;
+use crate::datapath::Bundling;
 use crate::desired::{Desired, OWNER_ALIAS, SEGMENT_PREFIX, TUNNEL_MTU, WgPeerSpec, WgSpec};
 use crate::identity::WgSecret;
 use crate::sys::bpf::Access;
@@ -64,8 +65,6 @@ pub struct Actual {
     /// The nftables table `bridge wanderlan` of older versions, `None` if
     /// there is none (or it could not be read).
     pub nft: Option<NftState>,
-    /// The kernel can count traffic per VLAN and port.
-    pub vlan_stats_supported: bool,
     /// Why that table could not be read (e.g. no `nft`): what is in it
     /// stays.
     pub nft_error: Option<String>,
@@ -106,6 +105,11 @@ pub struct Actual {
     /// the programs of the tunnels that split send them through it
     /// ([`crate::datapath::hooks`]).
     pub detour: Option<crate::sys::hook::Detour>,
+    /// The timer of the bundling between the WireGuard devices, where the
+    /// daemon put it in place ([`crate::sys::bundle::current`]): the
+    /// programs of the devices cut and bundle
+    /// ([`crate::datapath::hooks`]); `None`: the kernel fragments.
+    pub bundle: Option<crate::sys::hook::BundleHold>,
     /// The resequencing of striped lanes, an experiment the daemon turned
     /// on ([`crate::sys::lanes::reseq::state`]): the programs of the lanes
     /// stamp and clear ([`crate::datapath::hooks`]).
@@ -119,6 +123,11 @@ pub struct Actual {
     /// programs carry its blocks ([`crate::datapath::hooks`]). `None`: no
     /// program has them.
     pub relay: Option<BTreeSet<Ipv4Addr>>,
+    /// The peers (inner addresses, with the index of their range) whose legs
+    /// go without the MPTCP option ([`crate::sys::headers::peers`]): the
+    /// programs of the WireGuard devices carry that
+    /// ([`crate::datapath::hooks`]), the peers on them their ranges.
+    pub headers: BTreeMap<Ipv4Addr, u8>,
     /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
     pub shape: ShapeState,
     /// The programs go on TCX links ([`crate::sys::tcx`]); else on filters
@@ -233,7 +242,6 @@ impl Actual {
             ipv6,
             tc,
             nft,
-            vlan_stats_supported: net.vlan_stats_supported(),
             nft_error,
             remotes,
             learn,
@@ -249,9 +257,11 @@ impl Actual {
             hooks_refused: net.hooks_refused(),
             ack_hold: crate::sys::win::hold_acks(),
             detour: crate::sys::detour::current(),
+            bundle: crate::sys::bundle::current(),
             lane_reseq: crate::sys::lanes::reseq::state(),
             relay_keep: crate::relay::kept_ports(),
             relay: crate::relay::hooked(),
+            headers: crate::sys::headers::peers(),
             shape: net.shape_state().await,
             tcx: net.tcx(),
             wireguard,
@@ -970,12 +980,8 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     let mut vlan_adds = Vec::new();
     let mut ups = Vec::new();
 
-    // Bridges: one per trunk (segment). Per-VLAN counters only where the
-    // kernel has them.
-    let options = BridgeOptions {
-        vlan_stats: desired.bridge_options.vlan_stats && actual.vlan_stats_supported,
-        ..desired.bridge_options
-    };
+    // Bridges: one per trunk (segment).
+    let options = desired.bridge_options;
     let wanted_bridges: BTreeSet<&str> = desired.bridges().collect();
     // The bridge of the default trunk (`bridge` in local.toml).
     let default_bridge = desired
@@ -1142,9 +1148,10 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                 });
             }
         }
-        for spec in &desired.wireguard {
+        for spec in crate::datapath::with_ranges(desired, actual).iter() {
+            let bundling = crate::datapath::bundling(desired, actual, spec);
             if !spec.lanes.is_empty() {
-                wg_changes.extend(wireguard_with_lanes(spec, actual, &mut deletes)?);
+                wg_changes.extend(wireguard_with_lanes(spec, actual, &bundling, &mut deletes)?);
                 continue;
             }
             let create = Change::CreateWireguard {
@@ -1160,7 +1167,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                     return Err(PlanError::Foreign(link.name.clone()));
                 }
                 (Some(link), Some(device)) => {
-                    wg_changes.extend(wireguard_changes(spec, link, device));
+                    wg_changes.extend(wireguard_changes(spec, link, device, &bundling));
                 }
                 (Some(link), None) => {
                     deletes.push(Change::DeleteLink {
@@ -1537,7 +1544,12 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
 /// wanted stay as they are, with their sessions), up, the inner address,
 /// the routes to the peers (after it is up: the kernel takes no route
 /// through a device that is down, and drops those there).
-fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<Change> {
+fn wireguard_changes(
+    spec: &WgSpec,
+    link: &LinkState,
+    device: &WgDevice,
+    bundling: &BTreeMap<Ipv4Addr, Bundling>,
+) -> Vec<Change> {
     let name = || spec.name.clone();
     let mut out = Vec::new();
     if link.alias.as_deref() != Some(spec.alias.as_str()) {
@@ -1611,8 +1623,16 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
         .map(|p| (p.set.inner, p.peer_name.as_str()))
         .collect();
     for (address, peer) in &routes {
-        let mtu = spec.route_mtu.get(address).copied();
-        if device.routes.get(address) != Some(&mtu) {
+        let have = device.routes.get(address);
+        // (Cut by the programs of the devices: no MTU once they are in
+        // place. While one is put in place anew the route stays: the one
+        // before works until then, and the next round looks again.)
+        let mtu = match bundling.get(address) {
+            Some(Bundling::Runs) => None,
+            Some(Bundling::Coming) if have == Some(&None) => None,
+            _ => spec.route_mtu.get(address).copied(),
+        };
+        if have != Some(&mtu) {
             out.push(Change::AddInnerRoute {
                 name: name(),
                 address: *address,
@@ -1647,6 +1667,7 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
 fn wireguard_with_lanes(
     spec: &WgSpec,
     actual: &Actual,
+    bundling: &BTreeMap<Ipv4Addr, Bundling>,
     deletes: &mut Vec<Change>,
 ) -> Result<Vec<Change>, PlanError> {
     let mut pre = Vec::new();
@@ -1761,7 +1782,7 @@ fn wireguard_with_lanes(
             // Up, the address and the routes as without lanes (the peers
             // are left out there: they are above and in the burst).
             post.extend(
-                wireguard_changes(spec, link, device)
+                wireguard_changes(spec, link, device, bundling)
                     .into_iter()
                     .filter(|c| {
                         !matches!(
@@ -1931,12 +1952,23 @@ fn foreign_lanes(desired: &Desired, actual: &Actual) -> Vec<(String, (char, u8))
 }
 
 /// The peer `have` of a device is as `want` sets it: its preshared key,
-/// keepalive and inner address, and where it is, where that is set.
+/// keepalive and inner addresses, and where it is, where that is set.
 fn peer_holds(have: &WgPeerState, want: &WgPeerSet) -> bool {
     have.psk == want.psk
         && have.keepalive == want.keepalive
-        && have.allowed == [(IpAddr::V4(want.inner), 32)]
+        && allows(have, want)
         && want.endpoint.is_none_or(|e| endpoint_holds(have, e))
+}
+
+/// The peer `have` takes and sends to the addresses of `want` and no
+/// others.
+pub(crate) fn allows(have: &WgPeerState, want: &WgPeerSet) -> bool {
+    let want: BTreeSet<(IpAddr, u8)> = want
+        .allowed()
+        .into_iter()
+        .map(|(a, prefix)| (IpAddr::V4(a), prefix))
+        .collect();
+    have.allowed.len() == want.len() && have.allowed.iter().all(|a| want.contains(a))
 }
 
 /// The peer `have` sends to `want`, or was set to and sends where its
@@ -2359,30 +2391,32 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         Change::SetHook {
             dev,
             spec,
-            tcx: false,
-            ..
-        } => net.set_hook(index_of(dev)?, spec).await?,
-        Change::SetHook {
-            dev,
-            spec,
-            tcx: true,
-            ..
-        } => net.set_tcx_hook(index_of(dev)?, spec).await?,
-        Change::DelHook {
-            dev,
-            direction,
-            tcx: false,
-            ..
+            old,
+            tcx,
         } => {
-            net.del_hook(index_of(dev)?, *direction).await?;
+            let headers = spec.headers.as_ref();
+            crate::sys::headers::attaching(dev, spec.direction, headers, old.is_some());
+            if *tcx {
+                net.set_tcx_hook(index_of(dev)?, spec).await?;
+            } else {
+                net.set_hook(index_of(dev)?, spec).await?;
+            }
         }
         Change::DelHook {
             dev,
             direction,
-            tcx: true,
+            tcx,
+            moved,
             ..
         } => {
-            net.del_tcx_hook(index_of(dev)?, *direction).await?;
+            if !moved {
+                crate::sys::headers::attaching(dev, *direction, None, true);
+            }
+            if *tcx {
+                net.del_tcx_hook(index_of(dev)?, *direction).await?;
+            } else {
+                net.del_hook(index_of(dev)?, *direction).await?;
+            }
         }
         Change::DelOldFrag { dev } => net.del_old_frag(index_of(dev)?).await?,
         Change::DelOldSpeed { dev } => net.del_old_speed(index_of(dev)?).await?,
@@ -2760,12 +2794,18 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
                 }
                 // The kernel refused the program of a tunnel with the
                 // measuring of the pacer (or there are no maps for it), or
-                // one with the learning of the devices: the next round puts
-                // it in place without that (`datapath::hooks`), all else of
-                // it stays.
+                // one with the learning of the devices, or that of a
+                // WireGuard device with the bundling, the packets of the
+                // legs without their option or the send limit: the next
+                // round puts it in place without that (`datapath::hooks`),
+                // all else of it stays.
                 Err(e)
                     if matches!(failing, Change::SetHook { spec, .. }
-                        if spec.pacer || spec.neigh.is_some())
+                        if spec.pacer
+                            || spec.neigh.is_some()
+                            || spec.bundle.is_some()
+                            || spec.headers.is_some()
+                            || spec.limit.is_some())
                         && net.hooks_refused() != actual.hooks_refused =>
                 {
                     tracing::warn!("{e}");
@@ -3070,7 +3110,6 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         ipv6: BTreeSet::new(),
         tc,
         nft,
-        vlan_stats_supported: net.vlan_stats_supported(),
         nft_error,
         remotes: BTreeMap::new(),
         learn,
@@ -3083,9 +3122,11 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         hooks_refused: BTreeMap::new(),
         ack_hold: None,
         detour: None,
+        bundle: None,
         lane_reseq: None,
         relay_keep: None,
         relay: None,
+        headers: BTreeMap::new(),
         // (The tunnels take their shapers along.)
         shape: ShapeState::default(),
         tcx: false,

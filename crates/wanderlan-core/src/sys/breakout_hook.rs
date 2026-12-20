@@ -2676,8 +2676,7 @@ mod tests {
 
         /// The program for `spec` with the map `routers` and those of the
         /// breakout check `check`, untagged; with only the capabilities of
-        /// the service (and `CAP_PERFMON` for the direct variant: see
-        /// [`crate::sys::bpf::restricted_perfmon`]).
+        /// the service.
         fn load_checked(
             spec: &HookSpec,
             routers: &Map,
@@ -2687,21 +2686,16 @@ mod tests {
             let mut fds = vec![(MAP_ROUTERS6, routers.fd().as_raw_fd())];
             fds.extend(crate::sys::fwcheck_hook::map_fds(check.fds()));
             set_maps(&mut insns, &fds);
-            let load = || crate::sys::bpf::load(&insns, "test_fwcheck");
-            match spec.access {
-                Access::Helper => restricted(load),
-                Access::Direct => crate::sys::bpf::restricted_perfmon(load),
-            }
-            .unwrap_or_else(|e| panic!("{}: {e}", spec.name()))
+            restricted(|| crate::sys::bpf::load(&insns, "test_fwcheck"))
+                .unwrap_or_else(|e| panic!("{}: {e}", spec.name()))
         }
 
         /// The breakout check in the kernel (`BPF_PROG_TEST_RUN`, both
         /// variants): a frame of the device to the router leaves its gateway
         /// in the map, per family; each answer of [`answers`] from the
-        /// tunnel (the interface a frame came in on: kernels from 6.1) is
-        /// written into the entry of its test and dropped, also again; it
-        /// passes as it was once the test is gone, while no test waits, and
-        /// from another port.
+        /// tunnel is written into the entry of its test and dropped, also
+        /// again; it passes as it was once the test is gone, while no test
+        /// waits, and from another port.
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn the_check_learns_gateways_and_catches_answers() {
@@ -2747,12 +2741,6 @@ mod tests {
                     ..trunk_out_checked()
                 };
                 let prog = load_checked(&spec, &map, &check);
-                // (Before 6.1 a test run takes no interface: nothing to see.)
-                if let Err(e) = test_run_from(&prog, &public, TUNNEL) {
-                    assert!(e.contains("os error 22"), "{e}");
-                    eprintln!("no interface in test runs on this kernel: the catcher skipped");
-                    return;
-                }
                 for (what, frame, key, want) in answers() {
                     check.set_pending(1).unwrap();
                     check.add_probe(&key).unwrap();
@@ -2995,8 +2983,8 @@ mod tests {
 
         /// Frames the bridge forwards out of a tunnel, a trunk port and the
         /// port of the router (`BPF_PROG_TEST_RUN`, the interface they came
-        /// in on set: kernels from 6.1): dropped exactly where the rules of
-        /// nftables dropped them, else passed on as they were.
+        /// in on set): dropped exactly where the rules of nftables dropped
+        /// them, else passed on as they were.
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn forwarded_frames_are_dropped_as_nftables_dropped_them() {
@@ -3231,13 +3219,6 @@ mod tests {
                 ),
                 ("of the box", port_out(), 0, None, unicast, PASS),
             ];
-            // (Before 6.1 a test run takes no interface: nothing to see.)
-            let probe = load(&tunnel_out(), None, &map);
-            if let Err(e) = test_run_from(&probe, &to_router, 9) {
-                assert!(e.contains("os error 22"), "{e}");
-                eprintln!("no interface in test runs on this kernel: skipped");
-                return;
-            }
             for (what, spec, came_in_on, tag, frame, want) in cases {
                 let prog = load(&spec, tag, &map);
                 let (ret, out) = test_run_from(&prog, &frame, came_in_on).unwrap();
@@ -3348,8 +3329,7 @@ mod tests {
         /// U; one from T to a public address reaches R (its destination
         /// rewritten), one to a private address U and not R; one from U to
         /// R does not reach R; one of the box itself to R leaves U. All with
-        /// only the capabilities of the service. (Kernels without VLAN
-        /// filtering in the bridge skip it: Raspberry Pi OS 11.)
+        /// only the capabilities of the service.
         #[test]
         #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
         fn the_bridge_sends_frames_to_the_internet_to_the_router() {
@@ -3372,15 +3352,7 @@ mod tests {
                         nf_call: false,
                         vlan_stats: false,
                     };
-                    if let Err(e) = net.create_bridge("wlkbr", &options).await {
-                        for link in [t0, u0, r] {
-                            net.delete_link(link).await.unwrap();
-                        }
-                        // The kernels of Raspberry Pi OS 11 have none.
-                        assert!(e.to_string().contains("os error 95"), "{e}");
-                        eprintln!("no VLAN filtering in this kernel: the bridge test skipped");
-                        return;
-                    }
+                    net.create_bridge("wlkbr", &options).await.unwrap();
                     let bridge = index(&net, "wlkbr").await;
                     for (port, flags) in [
                         (t, VlanFlags::TAGGED),

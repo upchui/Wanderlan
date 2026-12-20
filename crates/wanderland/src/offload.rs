@@ -192,22 +192,7 @@ pub fn driver(name: &str) -> Option<String> {
 }
 
 /// The version of the running kernel (major, minor).
-pub fn kernel() -> Option<(u32, u32)> {
-    version(&std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?)
-}
-
-/// (6, 12) of `6.12.57+deb13-amd64`.
-fn version(release: &str) -> Option<(u32, u32)> {
-    let mut parts = release.trim().split('.');
-    let mut number = || -> Option<u32> {
-        let part = parts.next()?;
-        let end = part
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(part.len());
-        part[..end].parse().ok()
-    };
-    Some((number()?, number()?))
-}
+pub use wanderlan_core::kernel::running as kernel;
 
 /// What decides the offloads of the interfaces in `underlay` (interface →
 /// the peers whose tunnels leave by it), as read now. Blocks briefly (up to
@@ -1373,7 +1358,5 @@ mod tests {
         let len = u32::try_from(error.len()).unwrap();
         error[..4].copy_from_slice(&len.to_ne_bytes());
         assert_eq!(answer(&error, 2), Some(Err(libc::EOPNOTSUPP)));
-        assert_eq!(version("6.12.57+deb13-amd64\n"), Some((6, 12)));
-        assert_eq!(version("7.0-rc3"), Some((7, 0)));
     }
 }

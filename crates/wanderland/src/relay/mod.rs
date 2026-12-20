@@ -51,6 +51,7 @@
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer the most splits begun within a second over the last 10 minutes, 2 to 8; 4 at the start) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
 //! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; default 10 ms, latency first; `0`: no cap, the legs send from their buffer, throughput first); a tunnel's `relay_queue` in `local.toml` wins over it ([`PeerInput::queue_ms`]) |
+//! | `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after a short outage of the path the legs go on at once ([`resume`]); `0`: when the kernel's timers run out |
 //!
 //! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
 //! its log, at info, and in the status of every encrypted tunnel, and
@@ -106,10 +107,12 @@
 //! switch it off there); a setting per tunnel.
 
 mod cap;
+mod headers;
 mod intercept;
 pub mod leg;
 mod memory;
 mod pm_events;
+mod resume;
 mod setup;
 mod sock;
 mod splice;
@@ -201,6 +204,10 @@ pub struct PeerInput {
     /// (`relay_queue` in `local.toml`; ms, 0: no cap); `None`: the box's
     /// ([`Settings::queue_ms`]).
     pub queue_ms: Option<u32>,
+    /// The send limit of the tunnel now (bits/s; [`crate::sendlimit`]; 0:
+    /// it knows no rate yet), where it has one: what the legs hold goes by
+    /// it ([`cap::Caps::set_limits`]).
+    pub limit_bps: Option<u64>,
     /// The daemon's last probe of the peer that was answered: when, and its
     /// round trip (for the wait of the path without load, [`cap`]).
     pub probed: Option<(std::time::Instant, Duration)>,
@@ -287,6 +294,9 @@ pub struct Settings {
     /// taken): [`relay::IPV6_ENV`] is not `0` and, once the relay started,
     /// its namespace has IPv6 ([`relay_net::RelayNs::ipv6`]).
     pub ipv6: bool,
+    /// After an outage of the path the subflows go on at once
+    /// ([`resume`]): [`relay::RESUME_ENV`] is not `0`.
+    pub resume: bool,
 }
 
 impl Settings {
@@ -311,6 +321,8 @@ impl Settings {
             .map_err(|e| format!("{}: {e}", relay::TIMESTAMPS_ENV))?;
         let ipv6 = relay::ipv6_switch(var(relay::IPV6_ENV).as_deref())
             .map_err(|e| format!("{}: {e}", relay::IPV6_ENV))?;
+        let resume = relay::resume_switch(var(relay::RESUME_ENV).as_deref())
+            .map_err(|e| format!("{}: {e}", relay::RESUME_ENV))?;
         Ok(Self {
             nodelay,
             pipe,
@@ -319,6 +331,7 @@ impl Settings {
             queue_env: queue.is_some_and(|q| !q.trim().is_empty()),
             timestamps,
             ipv6,
+            resume,
         })
     }
 }
@@ -349,6 +362,8 @@ struct Inner {
     /// How often the peers with B1 changed: a network whose tunnels have
     /// lanes reconciles when it sees a new count.
     hooks: AtomicU64,
+    /// The legs' packets without the MPTCP option ([`headers`]).
+    follow: Mutex<headers::Follow>,
     /// What the status shows, as the last tick left it.
     view: Mutex<View>,
 }
@@ -520,7 +535,8 @@ impl Relay {
     /// and without legs, nothing of it stays in the kernel
     /// ([`setup::Setup::settle`], [`intercept::Intercept::withdraw`]).
     async fn tick(&self) {
-        let input = self.claimed();
+        let mut input = self.claimed();
+        self.headers(input.as_mut());
         let mut setup = self.inner.setup.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
@@ -578,17 +594,97 @@ impl Relay {
         if let Some(s) = &self.inner.splitter {
             s.tick(input.as_ref());
         }
-        let (floors, rtts, carried) = self.observe(input.as_ref(), peers);
+        let (floors, rtts, carried, waiting) = self.observe(input.as_ref(), peers);
         if let Some(s) = &self.inner.splitter {
-            s.steer(&floors, &rtts, carried);
+            s.steer(&floors, &rtts, carried, waiting);
         }
+    }
+
+    /// The legs' packets without the MPTCP option ([`headers`]): the peers
+    /// that take them to the reconcile, the MTU of the routes to each of
+    /// `input` as their subflows are now, the warm legs from before it
+    /// closed, the entries of closed subflows out of the table.
+    fn headers(&self, input: Option<&mut NetInput>) {
+        use wanderlan_core::sys::headers as core;
+        let mut follow = self.follow();
+        let missing = core::missing();
+        let legs = &self.inner.legs;
+        let asked: BTreeMap<Ipv4Addr, headers::Asked> = input
+            .as_ref()
+            .map(|i| {
+                let asked = |p: &PeerInput| headers::Asked {
+                    mtu: p.mtu,
+                    takes: legs.takes_headers(p.inner),
+                };
+                i.peers.iter().map(|p| (p.inner, asked(p))).collect()
+            })
+            .unwrap_or_default();
+        // (A peer that has not answered since the claim is not asked for
+        // yet, one whose daemon started anew is until its answer: the
+        // programs stay, its subflows say what they do.)
+        let peers: BTreeSet<Ipv4Addr> = asked
+            .iter()
+            .filter(|(_, a)| missing.is_none() && a.takes == Some(true))
+            .map(|(p, _)| *p)
+            .collect();
+        if core::set_peers(&peers) {
+            self.inner.hooks.fetch_add(1, Ordering::SeqCst);
+        }
+        let now = std::time::Instant::now();
+        let maps = core::made_header_maps();
+        let sample = match &input {
+            Some(i) => follow.sample(i.own),
+            None => headers::Sample::default(),
+        };
+        let set_mss = |peer, mss| {
+            maps.as_ref().is_some_and(|m| match m.set_mss(peer, mss) {
+                Ok(()) => true,
+                Err(e) => {
+                    debug!("Lane relay: the MSS of {peer} for the programs: {e}");
+                    false
+                }
+            })
+        };
+        let mtus = follow.tick(
+            now,
+            &asked,
+            &core::in_place(),
+            missing.as_deref(),
+            &sample,
+            set_mss,
+        );
+        let stale = follow.stale(now, &sample);
+        if !stale.is_empty() {
+            legs.renew(&stale);
+        }
+        let Some(input) = input else {
+            return;
+        };
+        for p in &mut input.peers {
+            if let Some(mtu) = mtus.get(&p.inner) {
+                p.mtu = *mtu;
+            }
+        }
+        let own = input.own;
+        for key in follow.sweep(now, sample.table.as_ref(), || subflows::any(own)) {
+            if let Some(Err(e)) = maps.as_ref().map(|m| m.forget(key)) {
+                debug!("Lane relay: an entry of the programs' table stays: {e}");
+            }
+        }
+    }
+
+    fn follow(&self) -> std::sync::MutexGuard<'_, headers::Follow> {
+        self.inner
+            .follow
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What the status shows after a tick: the network, the peers, the
     /// subflows of the legs (a sample of the kernel's). Their round trip
     /// floors per peer and lane (µs), the round trips of those that send,
-    /// and what they carried per peer since the last tick (none where they
-    /// are not read).
+    /// what they carried per peer since the last tick (none where they are
+    /// not read), and the peers with one that waits with a doubled timer.
     #[allow(clippy::type_complexity)]
     fn observe(
         &self,
@@ -598,7 +694,9 @@ impl Relay {
         BTreeMap<(Ipv4Addr, u8), u32>,
         subflows::Rtts,
         Option<BTreeMap<Ipv4Addr, [u64; 2]>>,
+        BTreeSet<Ipv4Addr>,
     ) {
+        let mut waiting = BTreeSet::new();
         let mut floors = BTreeMap::new();
         let mut rtts = subflows::Rtts::new();
         let mut carried = None;
@@ -620,6 +718,7 @@ impl Relay {
                 carried = Some(v.carried.since(&sample));
                 floors = subflows::floors(&sample);
                 rtts = subflows::sending(&sample);
+                waiting = resume::waiting(&sample);
             }
             Some(Err(e)) => {
                 let why = e.to_string();
@@ -630,7 +729,7 @@ impl Relay {
             }
             None => v.subflows.update(&[]),
         }
-        (floors, rtts, carried)
+        (floors, rtts, carried, waiting)
     }
 
     fn view(&self) -> std::sync::MutexGuard<'_, View> {
@@ -742,6 +841,12 @@ impl Relay {
             .unwrap_or_default();
         let caps = self.inner.splitter.as_ref().and_then(|s| s.caps(peer));
         let queue = self.inner.splitter.as_ref().map(|s| s.queue(peer));
+        let outages = self
+            .inner
+            .splitter
+            .as_ref()
+            .map(|s| s.outages(peer))
+            .unwrap_or_default();
         // IPv6: where this box splits it and the peer's hello said whether
         // it takes it.
         let (ipv6, ipv6_why) = match IPV6_OFF.get() {
@@ -755,7 +860,16 @@ impl Relay {
                 None => (None, None),
             },
         };
+        let (short, short_why) = match self.follow().state(peer) {
+            Some(Ok(())) => (Some(true), None),
+            Some(Err(why)) => (Some(false), Some(why.to_string())),
+            None => (None, None),
+        };
         RelayStatus {
+            short,
+            short_why,
+            // (The network's: the status of the tunnels adds them.)
+            short_drops: 0,
             on,
             ready,
             why,
@@ -777,6 +891,9 @@ impl Relay {
             ipv6,
             ipv6_why,
             ipv6_splits: count.v6,
+            outages: outages.count,
+            outage_ms: (outages.count > 0)
+                .then(|| u64::try_from(outages.last.as_millis()).unwrap_or(u64::MAX)),
         }
     }
 
@@ -792,7 +909,10 @@ impl Relay {
     pub async fn stop(&self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
         // (After a tick that runs.) Every socket of a leg reset while its
-        // routes and guards are there, then they go.
+        // routes and guards are there, then they go. (No peer sends packets
+        // without the MPTCP option after that: their ranges and the programs
+        // go at the next reconcile, of this daemon or the next.)
+        wanderlan_core::sys::headers::set_peers(&BTreeSet::new());
         let mut setup = self.inner.setup.lock().await;
         if let Some(s) = &self.inner.splitter {
             s.prune(None).await;
@@ -964,6 +1084,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             stopped: AtomicBool::new(false),
             intercept: tokio::sync::Mutex::new(Some(intercept)),
             hooks: AtomicU64::new(0),
+            follow: Mutex::default(),
             view: Mutex::default(),
         }),
     })
@@ -1143,6 +1264,7 @@ mod tests {
                     mtu: 1420,
                     tunnel: None,
                     queue_ms: None,
+                    limit_bps: None,
                     probed: None,
                     round_trips: None,
                 })

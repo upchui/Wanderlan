@@ -323,6 +323,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
                 println!("    table: {}", t.text());
             }
         }
+        if let Some(b) = p.wireguard.as_ref().and_then(|w| w.bundle.as_ref()) {
+            println!("  bundling: {}", b.text());
+        }
         if let Some(relay) = &p.relay {
             println!("  lane relay: {}", relay.text());
             for lane in &relay.lanes {
@@ -612,6 +615,7 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
             let level = match e.downcast_ref::<ClientError>() {
                 Some(
                     ClientError::NotRunning { .. }
+                    | ClientError::KernelTooOld { .. }
                     | ClientError::Connect { .. }
                     | ClientError::Closed,
                 ) => Level::Critical,

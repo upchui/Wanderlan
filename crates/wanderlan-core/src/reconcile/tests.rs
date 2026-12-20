@@ -618,24 +618,6 @@ async fn a_bridge_without_vlan_counters_is_built_anew_once() {
     assert!(run(&net, &desired("heim")).await.is_empty(), "only once");
 }
 
-#[tokio::test]
-async fn a_kernel_without_vlan_counters_does_not_rebuild_forever() {
-    let net = fresh();
-    net.without_vlan_stats();
-    let changes = run(&net, &desired("heim")).await;
-    assert!(!changes.is_empty());
-    let br = net.link("br0").unwrap();
-    assert_eq!(
-        br.kind,
-        LinkKind::Bridge(BridgeOptions {
-            vlan_stats: false,
-            ..BRIDGE_OPTIONS
-        })
-    );
-    assert!(!net.vlan_stats_supported());
-    assert!(run(&net, &desired("heim")).await.is_empty(), "stable");
-}
-
 /// The network where buero passes VLANs on: VLAN 40 only on heim - buero
 /// and buero - haus3 (haus2 does not have it), the split horizon for the
 /// other VLANs.
@@ -2650,6 +2632,40 @@ async fn devices_swap_their_ports_in_a_ring() {
     d.wireguard[0].listen_port = 52000;
     assert!(reconcile(&net, &d, |_| {}).await.is_err());
     assert_eq!(udp_ports(&net)["wlgx"], 51825);
+}
+
+/// The route to a peer whose tunnel packets are split between the boxes
+/// has the MTU of the path until the programs that cut them instead are in
+/// place, and again before they go; while one is put in place anew it
+/// stays as it is.
+#[tokio::test]
+async fn the_route_loses_its_mtu_once_the_programs_cut() {
+    let net = fresh();
+    let mut d = at_port(51821, 4);
+    let inner = d.wireguard[0].peers[0].set.inner;
+    d.wireguard[0].route_mtu.insert(inner, 1440);
+    run(&net, &d).await;
+    let spec = &d.wireguard[0];
+    let link = net.link(&spec.name).unwrap();
+    let mut device = net.state().wireguard[&link.index].0.clone();
+    assert_eq!(device.routes.get(&inner), Some(&Some(1440)));
+    let mut route = |have: Option<u16>, how: Option<Bundling>| {
+        device.routes.insert(inner, have);
+        let how = how.map(|h| (inner, h)).into_iter().collect();
+        let changes = wireguard_changes(spec, &link, &device, &how);
+        changes.iter().find_map(|c| match c {
+            Change::AddInnerRoute { address, mtu, .. } if *address == inner => Some(*mtu),
+            _ => None,
+        })
+    };
+    let (with, without) = (Some(1440), None);
+    // Nothing to do, and the two ways of the change.
+    assert_eq!(route(with, None), None);
+    assert_eq!(route(without, None), Some(with));
+    assert_eq!(route(with, Some(Bundling::Coming)), None);
+    assert_eq!(route(with, Some(Bundling::Runs)), Some(without));
+    assert_eq!(route(without, Some(Bundling::Runs)), None);
+    assert_eq!(route(without, Some(Bundling::Coming)), None);
 }
 
 /// A server whose packets come from another port than its own (a NAT in

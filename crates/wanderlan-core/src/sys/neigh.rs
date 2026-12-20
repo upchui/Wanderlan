@@ -680,8 +680,7 @@ mod tests {
         }
 
         /// Frames of each kind into a trunk port (`BPF_PROG_TEST_RUN`, in
-        /// both variants where the kernel takes them): every one passes as
-        /// it was; ARP, neighbour discovery to a group and DHCP requests to
+        /// both variants): every one passes as it was; ARP, neighbour discovery to a group and DHCP requests to
         /// everyone teach the address, the name, under the VLAN of the
         /// tag or the PVID; a probe, the duplicate address detection, a
         /// unicast advertisement, a request to a server, a tag of 802.1ad
@@ -690,12 +689,7 @@ mod tests {
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn devices_are_learned_from_their_frames() {
-            let variants: Vec<Access> = if restricted(crate::sys::bpf::probe_direct).is_ok() {
-                Access::ALL.to_vec()
-            } else {
-                vec![Access::Helper]
-            };
-            for access in variants {
+            for access in Access::ALL {
                 let maps = Maps::new();
                 let send = |tag: Option<(bool, u16)>, frame: Vec<u8>| {
                     let prog = load(&maps, tag, frame[..6] == [0xff; 6], access);

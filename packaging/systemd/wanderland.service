@@ -4,7 +4,8 @@ Documentation=https://github.com/upchui/Wanderlan
 Documentation=https://github.com/upchui/Wanderlan/blob/main/docs/README.md file:/usr/share/doc/wanderlan/docs/README.md
 After=network-online.target
 Wants=network-online.target
-# Never give up restarting: without the daemon the sites are not connected.
+# Never give up restarting: without the daemon the sites are not connected
+# (but on a kernel too old, see RestartPreventExitStatus).
 StartLimitIntervalSec=0
 
 [Service]
@@ -25,8 +26,8 @@ ExecStartPre=-+/sbin/modprobe -a bridge vxlan veth sch_ingress cls_bpf nf_tables
 # What the kernel has, seen with full rights (the daemon sees no
 # /lib/modules): for its warnings and its status.
 ExecStartPre=-+/bin/sh -c '/usr/bin/wanderlan kernel --json > /run/wanderlan/kernel.json'
-# Where the kernel has TCX (6.6 on), the BPF programs hang on TCX links,
-# which go with their last reference: the daemon pins them (and their
+# The BPF programs hang on TCX links where the box lets them, which go
+# with their last reference: the daemon pins them (and their
 # programs) in /sys/fs/bpf/wanderlan, so that they stay while it restarts,
 # as filters of tc do. The BPF file system at /sys/fs/bpf is root's
 # (0700): the directory is made here with full rights, and only it is
@@ -44,6 +45,9 @@ ExecStopPost=-+/usr/bin/wanderland --cleanup
 # Also after a crash or a kill; `systemctl stop` stops it for good.
 Restart=always
 RestartSec=2s
+# The kernel is too old for wanderlan (before 6.6; the daemon says so and
+# what to do): the service fails at once, a start again would end the same.
+RestartPreventExitStatus=78
 # Many peers and clients at once: more than the default 1024 descriptors.
 # The lane relay raises its own limit up to the hard one (6 descriptors per
 # split connection).
@@ -55,11 +59,10 @@ TimeoutStopSec=30s
 # keepalive frame through its tunnel, so that its NAT stays open; CAP_BPF
 # and the call bpf: the BPF programs on the interfaces clamp the TCP MSS,
 # map VLANs, keep the split horizon, split the IPv4 packets too large for
-# the path and let DHCP requests ask for broadcast replies; kernels before
-# 5.11 count them against the locked memory). No CAP_PERFMON: with it the
-# verifier would leave out its hardening against Spectre in the programs
-# it takes. Where the kernel takes programs that read the frames directly
-# only with it (5.15 and early 6.1), they go through helpers instead (see
+# the path and let DHCP requests ask for broadcast replies). No
+# CAP_PERFMON: with it the verifier would leave out its hardening against
+# Spectre in the programs it takes. Should a kernel take programs that read
+# the frames directly only with it, they go through helpers instead (see
 # `wanderlan status`); the daemon drops it at its start, should an
 # override grant it. CAP_SYS_ADMIN only for the first moment of the daemon:
 # the lane relay makes its network namespace with it (and, as /proc/sys is
@@ -72,7 +75,6 @@ Group=wanderlan
 UMask=0007
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_SYS_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_SYS_ADMIN
-LimitMEMLOCK=16M
 NoNewPrivileges=yes
 
 RuntimeDirectory=wanderlan

@@ -508,7 +508,7 @@ mod tests {
         use super::rfc6040;
         use crate::sys::bpf::{
             Access, TC_ACT_SHOT, TC_ACT_UNSPEC, TEST_RUN_HOST, restricted, restricted_async,
-            restricted_perfmon, test_run,
+            test_run,
         };
         use crate::sys::hook::{HookSpec, TunnelPackets};
         use crate::sys::hookgen;
@@ -866,9 +866,8 @@ mod tests {
         }
 
         /// The tunnel: wlea (LOCAL) and wleb (REMOTE's side) a veth pair,
-        /// wlevx over it; with VLAN filtering in the bridge (not on
-        /// Raspberry Pi OS 11), wlevx and wlec (a trunk port, wled its far
-        /// end) in VLANs 20 to 23, tagged. Encapsulation (frames into the
+        /// wlevx over it; in a bridge with VLAN filtering, wlevx and wlec (a
+        /// trunk port, wled its far end) in VLANs 20 to 23, tagged. Encapsulation (frames into the
         /// tunnel through the bridge and straight into wlevx) and
         /// unpacking (tunnel packets with every outer and inner ECN, inner
         /// frames untagged and in each VLAN, IPv4 and IPv6) without a
@@ -881,7 +880,6 @@ mod tests {
         #[test]
         #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
         fn ecn_reaches_the_tagged_frames_inside() {
-            let direct = restricted(crate::sys::bpf::probe_direct).is_ok();
             restricted_async(|| async move {
                 let net = Netlink::connect().unwrap();
                 net.create_veth("wlea", "wleb", LOCAL_MAC).await.unwrap();
@@ -928,25 +926,19 @@ mod tests {
                     nf_call: false,
                     vlan_stats: false,
                 };
-                let bridged = net.create_bridge("wlebr", &options).await.is_ok();
-                let br = if bridged {
-                    index(&net, "wlebr").await
-                } else {
-                    0
-                };
-                if bridged {
-                    let vlans: Vec<(u16, VlanFlags)> =
-                        VLANS.iter().map(|v| (*v, VlanFlags::TAGGED)).collect();
-                    for port in [c, vx] {
-                        let update = LinkUpdate {
-                            master: Some(Some(br)),
-                            ..LinkUpdate::default()
-                        };
-                        net.update_link(port, &update).await.unwrap();
-                        net.add_vlans(port, false, &vlans).await.unwrap();
-                    }
-                    up(&net, br).await;
+                net.create_bridge("wlebr", &options).await.unwrap();
+                let br = index(&net, "wlebr").await;
+                let vlans: Vec<(u16, VlanFlags)> =
+                    VLANS.iter().map(|v| (*v, VlanFlags::TAGGED)).collect();
+                for port in [c, vx] {
+                    let update = LinkUpdate {
+                        master: Some(Some(br)),
+                        ..LinkUpdate::default()
+                    };
+                    net.update_link(port, &update).await.unwrap();
+                    net.add_vlans(port, false, &vlans).await.unwrap();
                 }
+                up(&net, br).await;
                 let (at_b, at_d, at_vx) = (socket(b), socket(d), socket(vx));
 
                 // Encapsulation: the outer ECN is the inner one (CE: ECT(0)),
@@ -961,7 +953,7 @@ mod tests {
                     }
                 }
                 let mut encap_wrong = Vec::new();
-                for vid in VLANS.into_iter().filter(|_| bridged) {
+                for vid in VLANS {
                     for v6 in [false, true] {
                         for ecn in 0..4u8 {
                             // (The bridge forwards as soon as its ports do.)
@@ -987,15 +979,11 @@ mod tests {
                 // What the kernel does, in one line (the console of
                 // scripts/pi-kernels.sh shows the first one), then the
                 // details.
-                let mut summary = vec![if bridged {
-                    format!(
-                        "into the tunnel, tagged through the bridge: {} of {} not as inside",
-                        encap_wrong.len(),
-                        VLANS.len() * 8
-                    )
-                } else {
-                    "no VLAN filtering in this kernel: nothing through a bridge".to_string()
-                }];
+                let mut summary = vec![format!(
+                    "into the tunnel, tagged through the bridge: {} of {} not as inside",
+                    encap_wrong.len(),
+                    VLANS.len() * 8
+                )];
                 let mut details = encap_wrong;
 
                 // Unpacking: every outer and inner ECN, untagged and in each
@@ -1070,12 +1058,7 @@ mod tests {
                 // with a UDP checksum.
                 let csum_errors = udp_csum_errors();
                 net.add_clsact(a).await.unwrap();
-                let accesses: Vec<Access> = if direct {
-                    Access::ALL.to_vec()
-                } else {
-                    vec![Access::Helper]
-                };
-                for access in accesses {
+                for access in Access::ALL {
                     let spec = HookSpec {
                         ecn: Some(TunnelPackets {
                             l3: false,
@@ -1101,10 +1084,10 @@ mod tests {
                     }
                 }
                 assert_eq!(udp_csum_errors(), csum_errors, "UDP checksum errors");
-                summary.push(format!(
-                    "with the program ({}, without and with a UDP checksum): as it says",
-                    if direct { "both variants" } else { "helpers" }
-                ));
+                summary.push(
+                    "with the program (both variants, without and with a UDP checksum): as it says"
+                        .to_string(),
+                );
                 say!(
                     "{}: {}",
                     std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -1116,7 +1099,7 @@ mod tests {
                     say!("  {line}");
                 }
 
-                for link in [vx, a, c, br].into_iter().filter(|l| *l != 0) {
+                for link in [vx, a, c, br] {
                     net.delete_link(link).await.unwrap();
                 }
             });
@@ -1135,9 +1118,8 @@ mod tests {
         /// host (to LOCAL_MAC here: a macvlan of the uplink), also one the
         /// block would write or drop.
         #[test]
-        #[ignore = "needs CAP_BPF and CAP_PERFMON"]
+        #[ignore = "needs CAP_BPF"]
         fn the_block_writes_as_rfc_6040_says_over_both_families() {
-            let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
             // For this host in a test run (built to LOCAL_MAC, for another
             // host there).
             let here = |mut f: Vec<u8>| {
@@ -1156,11 +1138,7 @@ mod tests {
                         ..HookSpec::new(Direction::Ingress)
                     };
                     let load = || hookgen::load(&spec, hookgen::Maps::default()).unwrap();
-                    let prog = if access == Access::Direct && !direct_without {
-                        restricted_perfmon(load)
-                    } else {
-                        restricted(load)
-                    };
+                    let prog = restricted(load);
                     for outside6 in [false, true] {
                         let build: fn(u8, &[u8], bool) -> Vec<u8> =
                             if outside6 { outer6 } else { outer };
@@ -1231,7 +1209,6 @@ mod tests {
             use rtnetlink::LinkVxlan;
             use rtnetlink::packet_route::address::AddressHeaderFlags;
 
-            let direct = restricted(crate::sys::bpf::probe_direct).is_ok();
             restricted_async(|| async move {
                 let net = Netlink::connect().unwrap();
                 net.create_veth("wl6a", "wl6b", LOCAL_MAC).await.unwrap();
@@ -1286,12 +1263,7 @@ mod tests {
                     })
                     .count();
                 net.add_clsact(a).await.unwrap();
-                let accesses: Vec<Access> = if direct {
-                    Access::ALL.to_vec()
-                } else {
-                    vec![Access::Helper]
-                };
-                for access in accesses {
+                for access in Access::ALL {
                     let spec = HookSpec {
                         ecn: Some(TunnelPackets {
                             l3: false,
@@ -1315,12 +1287,11 @@ mod tests {
                 }
                 assert_eq!(udp6_csum_errors(), csum_errors, "UDP checksum errors");
                 say!(
-                    "{}: over IPv6, tagged: without the program {without} of {} not as RFC 6040 says; with it ({}, without and with a UDP checksum): as it says",
+                    "{}: over IPv6, tagged: without the program {without} of {} not as RFC 6040 says; with it (both variants, without and with a UDP checksum): as it says",
                     std::fs::read_to_string("/proc/sys/kernel/osrelease")
                         .unwrap_or_default()
                         .trim(),
                     cases.len(),
-                    if direct { "both variants" } else { "helpers" }
                 );
                 for link in [vx, a] {
                     net.delete_link(link).await.unwrap();

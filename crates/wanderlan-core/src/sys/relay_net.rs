@@ -27,10 +27,10 @@
 //!   0.0.0.0/0 dev lo`, and of IPv6 `local ::/0 dev lo`) and `default dev
 //!   rv<k> metric k` (IPv6: metric 1024 + k) for the sockets bound to it.
 //! * One listener per veth and family ([`listen`], [`listen6`]):
-//!   `0.0.0.0:`[`crate::relay::LISTEN_PORT`] with `IP_TRANSPARENT`, and
-//!   `[::]` of the same port with `IPV6_TRANSPARENT` and `IPV6_V6ONLY`,
-//!   bound to `rv<k>`; the onward sockets of the server's side
-//!   ([`onward_socket`]).
+//!   port [`crate::relay::LISTEN_PORT`] of a loopback address
+//!   ([`crate::relay::LISTEN_V4`]) with `IP_TRANSPARENT`, and of IPv6 with
+//!   `IPV6_TRANSPARENT` and `IPV6_V6ONLY`, bound to `rv<k>`; the onward
+//!   sockets of the server's side ([`onward_socket`]).
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -46,7 +46,8 @@ use super::netlink::Netlink;
 use super::tc::Direction;
 use super::{NetOps as _, caps, tcx};
 use crate::relay::{
-    LISTEN_PORT, NS_RULE_PREF, NS_TABLE, RT_PROTOCOL, VETH_ALIAS, rv_name, veth_macs, wlr_name,
+    LISTEN_PORT, LISTEN_V4, LISTEN_V6, NS_RULE_PREF, NS_TABLE, RT_PROTOCOL, VETH_ALIAS, rv_name,
+    veth_macs, wlr_name,
 };
 
 /// The settings of the relay's namespace (below `/proc/sys`), as the
@@ -772,7 +773,7 @@ fn transparent_socket6(dev: &str, at: SocketAddrV6) -> io::Result<OwnedFd> {
 pub fn listen(ns: &RelayNs, k: u8) -> Result<OwnedFd, String> {
     let dev = rv_name(k);
     ns.run(move || {
-        let fd = transparent_socket(&dev, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, LISTEN_PORT))?;
+        let fd = transparent_socket(&dev, SocketAddrV4::new(LISTEN_V4, LISTEN_PORT))?;
         // SAFETY: an open, bound socket.
         #[allow(unsafe_code)]
         let rc = unsafe { libc::listen(fd.as_raw_fd(), BACKLOG) };
@@ -789,10 +790,7 @@ pub fn listen(ns: &RelayNs, k: u8) -> Result<OwnedFd, String> {
 pub fn listen6(ns: &RelayNs, k: u8) -> Result<OwnedFd, String> {
     let dev = rv_name(k);
     ns.run(move || {
-        let fd = transparent_socket6(
-            &dev,
-            SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, LISTEN_PORT, 0, 0),
-        )?;
+        let fd = transparent_socket6(&dev, SocketAddrV6::new(LISTEN_V6, LISTEN_PORT, 0, 0))?;
         // SAFETY: an open, bound socket.
         #[allow(unsafe_code)]
         let rc = unsafe { libc::listen(fd.as_raw_fd(), BACKLOG) };

@@ -23,9 +23,8 @@ pub struct HoldDevice {
     /// [`ensure`] made it (it was not there).
     pub made: bool,
     /// The frames it dropped on their way in (`rx_dropped`): an ifb drops
-    /// every frame a redirect did not mark (kernels before 6.5 with
-    /// `bpf_redirect` from the incoming side), so a count that grows while
-    /// the hold is on means its frames are lost.
+    /// every frame a redirect did not mark, so a count that grows while the
+    /// hold is on means its frames are lost.
     pub rx_dropped: u64,
 }
 

@@ -173,20 +173,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check what this kernel has for wanderlan: the modules (loaded, built
-    /// in, loadable or missing) and which function works here, and what it
-    /// lacks where it does not. Runs without the daemon, also before setting
-    /// up; exit code 1 if wanderlan cannot run on this kernel.
+    /// Check what this kernel has for wanderlan: whether it is new enough
+    /// (6.6 or later), the modules (loaded, built in, loadable or missing)
+    /// and which function works here, and what it lacks where it does not.
+    /// Runs without the daemon, also before setting up; exit code 1 if
+    /// wanderlan cannot run on this kernel.
     ///
     /// As root also whether the BPF programs can read the frames directly
     /// (without `CAP_PERFMON`; else they go through helpers), whether they
-    /// can hang on TCX links (and why not), whether they can give a frame
-    /// its departure time with its clock (`bpf_skb_set_tstamp`; for the
-    /// pacing of the tunnels), whether the programs of the tunnels load
-    /// with the blocks that measure and steer their TCP for the pacer (and
-    /// why not: they run without them), and the programs of wanderlan on
-    /// the interfaces now (TCX or cls_bpf), with what of other software runs
-    /// before them.
+    /// can hang on TCX links (and why not), whether the programs of the
+    /// tunnels load with the blocks that measure and steer their TCP for the
+    /// pacer (and why not: they run without them), and the programs of
+    /// wanderlan on the interfaces now (TCX or cls_bpf), with what of other
+    /// software runs before them.
     Kernel {
         /// Print JSON.
         #[arg(long)]
@@ -456,6 +455,7 @@ pub enum Command {
     /// `wanderlan settings tunnel-address hq 203.0.113.20`,
     /// `wanderlan settings loss-budget hq 1%`,
     /// `wanderlan settings relay-queue hq 10ms`,
+    /// `wanderlan settings shape hq 90mbit`,
     /// `wanderlan settings lanes hq 3`,
     /// `wanderlan settings storm-vlan 20 5000`,
     /// `wanderlan settings priority 20 voice`.
@@ -463,14 +463,15 @@ pub enum Command {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
         /// Its value, or "default" (the network's). For tunnel-mode,
-        /// tunnel-address, loss-budget, relay-queue and lanes: the site at
-        /// the other end of the tunnel; for storm-vlan and priority: the
-        /// VLAN.
+        /// tunnel-address, loss-budget, relay-queue and lanes (and shape,
+        /// for one tunnel): the site at the other end of the tunnel; for
+        /// storm-vlan and priority: the VLAN.
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
         /// or default; for loss-budget: a share such as 1%, auto or off;
         /// for relay-queue: auto, off, or milliseconds such as 25ms;
-        /// for lanes: 1 to 4 or default;
+        /// for shape of one tunnel: auto, off, a rate such as 90mbit, or
+        /// default (as the box); for lanes: 1 to 4 or default;
         /// for storm-vlan: frames/s, off or default; for priority: voice,
         /// video, bulk or default (without it: shown).
         mode: Option<String>,
@@ -1070,9 +1071,17 @@ pub enum SettingName {
     /// towards every peer), outside. A tunnel with several lanes splits
     /// them by this box or between the boxes with each of the three.
     Fragments,
-    /// A shaper (cake) on every tunnel: off, auto (90 % of what a speed
-    /// test or calibration measured towards the peer), or a rate such as
-    /// 500mbit.
+    /// What this box sends into a tunnel at most, counted as IP packets on
+    /// the path: off, auto, or a rate such as 90mbit; for every tunnel, or
+    /// with a site for the one to it: `<site> 90mbit`, `<site> auto`,
+    /// `<site> off`, `<site> default` (as the box). On an encrypted tunnel
+    /// it holds over all lanes and for everything in it, the lane relay
+    /// too, and auto learns the rate in running traffic: just below the
+    /// one above which the path drops, and no limit until it knows it. On a
+    /// plain tunnel (and an encrypted one with priority) it is a shaper
+    /// (cake), and auto takes 90 % of what a speed test or calibration
+    /// measured towards the peer. Several tunnels share the upload of the
+    /// box: with rates of your own, keep their sum below it.
     Shape,
     /// The fast path of the local breakouts of this box (a flowtable): on
     /// (established connections skip connection tracking, routing and the

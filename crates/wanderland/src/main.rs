@@ -9,6 +9,7 @@
 mod ack_hold;
 mod api_server;
 mod args;
+mod bundle;
 mod congestion;
 mod daemon;
 mod detour;
@@ -38,6 +39,7 @@ mod relay;
 mod reseq;
 mod revisions;
 mod secure;
+mod sendlimit;
 mod shaping;
 mod shared_switch;
 mod sockopt;
@@ -57,6 +59,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
+use wanderlan_core::kernel;
 use wanderlan_core::sys::{bpf, caps, tcx};
 
 use args::Args;
@@ -71,12 +74,26 @@ The user interface is `wanderlan` (without d).
 To run a daemon in this terminal anyway (for debugging, with the service
 stopped), use `wanderland --foreground`.";
 
+/// The exit code on a kernel too old for wanderlan: the unit does not start
+/// the daemon again then (`RestartPreventExitStatus`), another start would
+/// end the same until the box boots another kernel.
+const KERNEL_TOO_OLD: u8 = 78;
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
     if !args.foreground && !args.cleanup && !under_systemd && std::io::stdin().is_terminal() {
         eprintln!("{TERMINAL_HINT}");
         return ExitCode::from(2);
+    }
+    // First of all: on a kernel too old nothing of the box is touched. (The
+    // cleanup runs on any.)
+    if !args.cleanup
+        && let Some(why) = kernel::too_old()
+    {
+        logging::init();
+        tracing::error!("wanderland does not start: {why}");
+        return ExitCode::from(KERNEL_TOO_OLD);
     }
     // The network namespace of the lane relay (wanderlan_core::sys::relay_net)
     // where it may run (its switch is not 0, the box passes relay::can_try):
@@ -107,12 +124,7 @@ fn main() -> ExitCode {
         None
     } else {
         let force = std::env::var(caps::ACCESS_ENV).ok();
-        let access = caps::start(force.as_deref(), bpf::probe, bpf::probe_direct);
-        // How the programs give a frame its departure time (for the
-        // pacing of the tunnels), decided with the capabilities of the
-        // service as well.
-        caps::tstamp(bpf::probe_tstamp);
-        Some(access)
+        Some(caps::start(force.as_deref(), bpf::probe, bpf::probe_direct))
     };
     logging::init();
     log_panics();
@@ -147,6 +159,8 @@ fn main() -> ExitCode {
         stripe_lanes();
         reseq_lanes();
         compress_switch();
+        headers_switch();
+        bundle_switch();
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -219,6 +233,49 @@ fn compress_switch() {
         ),
         Ok(false) => {}
         Err(e) => tracing::warn!("{e}; the table of the compression stays on"),
+    }
+}
+
+/// The switch of the legs' packets without the MPTCP option
+/// ([`wanderlan_core::sys::headers::ENV`]): read once, said once where it is
+/// off (or where its value is none).
+fn headers_switch() {
+    use wanderlan_core::sys::headers::{ENV, start};
+    match start(std::env::var(ENV).ok().as_deref()) {
+        Ok(true) => tracing::info!(
+            "Lane relay: the packets of the legs keep their MPTCP option, both ways ({ENV}=0)"
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("{e}; the packets of the legs go without the MPTCP option"),
+    }
+}
+
+/// The switches of the bundling between the WireGuard devices
+/// ([`wanderlan_core::sys::bundle::ENV`] and its longest wait): read once,
+/// said once where one is set (or its value is none).
+fn bundle_switch() {
+    use wanderlan_core::sys::bundle::{ENV, HOLD_ENV, HOLD_NS, start};
+    let (off, hold) = start(
+        std::env::var(ENV).ok().as_deref(),
+        std::env::var(HOLD_ENV).ok().as_deref(),
+    );
+    match off {
+        Ok(true) => tracing::info!(
+            "The bundling between the WireGuard devices: off ({ENV}=0): this box sends no bundles and tells its peers it takes none"
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("{e}; the bundling stays on"),
+    }
+    match hold {
+        Ok(HOLD_NS) => {}
+        Ok(0) => tracing::info!(
+            "The bundling between the WireGuard devices: no rest waits for the next frame ({HOLD_ENV}=0)"
+        ),
+        Ok(ns) => tracing::info!(
+            "The bundling between the WireGuard devices: a rest waits at most {} µs ({HOLD_ENV})",
+            ns / 1000
+        ),
+        Err(e) => tracing::warn!("{e}; a rest waits at most {} µs", HOLD_NS / 1000),
     }
 }
 

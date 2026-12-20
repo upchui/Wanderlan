@@ -462,7 +462,7 @@ pub fn kernel_has_tcx() -> Result<(), String> {
     match query(lo(), Direction::Ingress) {
         Ok(_) => Ok(()),
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-            Err("the kernel has no TCX (Linux 6.6 and later have it)".into())
+            Err("the kernel has no TCX (it was built without)".into())
         }
         Err(e) => Err(format!("cannot ask the kernel for TCX: {e}")),
     }
@@ -947,7 +947,7 @@ mod tests {
     fn the_way_follows_the_setting_and_the_probe() {
         let dir = Path::new("/nonexistent/wanderlan");
         let ok = |_: &Path| Ok(());
-        let no = |_: &Path| Err("the kernel has no TCX (Linux 6.6 and later have it)".to_string());
+        let no = |_: &Path| Err("the kernel has no TCX (it was built without)".to_string());
         assert!(decide(None, dir, ok).tcx == DEFAULT_TCX);
         assert!(decide(Some("tcx"), dir, ok).tcx);
         let off = decide(Some("cls_bpf"), dir, ok);

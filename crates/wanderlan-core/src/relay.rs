@@ -67,6 +67,11 @@ pub const QUEUE_ENV: &str = "WANDERLAN_LANE_RELAY_QUEUE_MS";
 /// so, as one of 1.3.28 or older): they go through VXLAN as before, those
 /// of IPv4 through the relay. A switch for a diagnosis ([`ipv6_switch`]).
 pub const IPV6_ENV: &str = "WANDERLAN_LANE_RELAY_IPV6";
+/// After a short outage of the path the legs go on at once (unset, empty or
+/// `1`; [`crate::sys::resume`]); `0`: when the kernel's retransmission
+/// timers run out, up to some seconds later. A switch for a diagnosis
+/// ([`resume_switch`]).
+pub const RESUME_ENV: &str = "WANDERLAN_LANE_RELAY_RESUME";
 /// `1`: the legs keep their TCP timestamps; unset, empty or `0`: a box
 /// takes them out of the SYNs that come to its leg ports
 /// ([`timestamps`], [`strips_timestamps`], [`nft_script`]).
@@ -195,6 +200,15 @@ pub const RELAY_MARK: u32 = 0x5747_0052;
 /// to the listener of its VLAN whatever its destination port
 /// ([`crate::sys::relay_hook`], B4).
 pub const LISTEN_PORT: u16 = 51830;
+/// The address of those listeners of IPv4: one no device can have, not the
+/// wildcard. A listener of the wildcard would hold [`LISTEN_PORT`] for every
+/// address on its veth, and the onward socket of a device whose source port
+/// is that one could not be bound (its connection was reset). The program
+/// looks the listener up by this address ([`crate::sys::relay_hook`], B4);
+/// what it takes is for any address all the same.
+pub const LISTEN_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
+/// The address of those listeners of IPv6, as [`LISTEN_V4`].
+pub const LISTEN_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::LOCALHOST;
 /// The veth pairs of the relay at most (one per VLAN of the network it
 /// serves): `wlr<k>` in the box's namespace, `rv<k>` in the relay's.
 pub const VETHS_MAX: u8 = 64;
@@ -284,6 +298,16 @@ pub fn ipv6_switch(value: Option<&str>) -> Result<bool, String> {
         None | Some("" | "1") => Ok(true),
         Some("0") => Ok(false),
         Some(v) => Err(format!("{IPV6_ENV}={v} is neither 1 nor 0")),
+    }
+}
+
+/// Whether the legs go on at once after an outage ([`RESUME_ENV`]; unset:
+/// yes).
+pub fn resume_switch(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("" | "1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(v) => Err(format!("{RESUME_ENV}={v} is neither 1 nor 0")),
     }
 }
 
@@ -593,7 +617,7 @@ impl Kind {
 /// | 8 | 8 | split id |
 /// | 16 | 8 | network: the inner addresses of the two boxes ([`network_id`]) |
 /// | 24 | 2 | VLAN (in the network) |
-/// | 26 | 1 | family of the device's connection: 4, or 6 (1.3.29 on; 1.3.28 and older refuse it with [`Status::Version`], so a box sends it only to a peer whose hello said it takes it, [`Reply::takes_ipv6`]) |
+/// | 26 | 1 | family of the device's connection: 4, or 6 (1.3.29 on; 1.3.28 and older refuse it with [`Status::Version`], so a box sends it only to a peer whose hello said it takes it, [`Takes::ipv6`]) |
 /// | 27 | 1 | TTL (hop limit) of the SYN |
 /// | 28 | 16 + 16 | device address, server address (IPv4: IPv4-mapped; IPv6: as they are, never IPv4-mapped) |
 /// | 60 | 2 + 2 | device port, server port |
@@ -840,14 +864,29 @@ impl Status {
 
 /// What a box says in its OK to a hello beyond that it relays (byte 2 of
 /// the reply, where the reply to a split has the ICMP type): it takes the
-/// splits of IPv6 connections ([`Reply::takes_ipv6`]; 1.3.29 on). Boxes of
+/// splits of IPv6 connections ([`Takes::ipv6`]; 1.3.29 on). Boxes of
 /// 1.3.28 and older write 0 there and never read it in the reply to their
 /// own hello.
 pub const HELLO_IPV6: u8 = 1;
 
+/// The same: it restores the packets of the legs that leave their MPTCP
+/// option at home ([`crate::sys::headers`], [`Takes::headers`]). Boxes
+/// of 1.3.31 and older never say so, and do not look at it.
+pub const HELLO_HEADERS: u8 = 2;
+
+/// What a box takes, as it says in its OK to a hello.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Takes {
+    /// The splits of IPv6 connections ([`HELLO_IPV6`]).
+    pub ipv6: bool,
+    /// The packets of the legs without the MPTCP option
+    /// ([`HELLO_HEADERS`]).
+    pub headers: bool,
+}
+
 /// The reply to a header: version, status, ICMP type and code (of
 /// [`Status::Unreachable`]; in the OK to a hello, what the box takes:
-/// [`HELLO_IPV6`]), the low 4 bytes of the split id.
+/// [`Takes`]), the low 4 bytes of the split id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reply {
     pub version: u8,
@@ -894,15 +933,19 @@ impl Reply {
     }
 
     /// The answer with `status` to the hello with `split_id` of a box that
-    /// takes the splits of IPv6 connections where `ipv6` (said in an OK
-    /// only).
-    pub fn hello(status: Status, split_id: u64, ipv6: bool) -> Self {
+    /// takes `takes` (said in an OK only).
+    pub fn hello(status: Status, split_id: u64, takes: Takes) -> Self {
+        let mut said = 0;
+        if status == Status::Ok {
+            if takes.ipv6 {
+                said |= HELLO_IPV6;
+            }
+            if takes.headers {
+                said |= HELLO_HEADERS;
+            }
+        }
         Self {
-            icmp_type: if ipv6 && status == Status::Ok {
-                HELLO_IPV6
-            } else {
-                0
-            },
+            icmp_type: said,
             ..Self::new(status, split_id)
         }
     }
@@ -914,10 +957,15 @@ impl Reply {
             && u64::from(self.id_low) == split_id & 0xffff_ffff
     }
 
-    /// As the OK to a hello: the box takes the splits of IPv6 connections
-    /// (one of 1.3.28 or older never says so).
-    pub fn takes_ipv6(&self) -> bool {
-        self.version == VERSION && self.status == Status::Ok && self.icmp_type & HELLO_IPV6 != 0
+    /// As the OK to a hello: what the box takes (one of 1.3.28 or older
+    /// says nothing).
+    pub fn takes(&self) -> Takes {
+        let says =
+            |bit| self.version == VERSION && self.status == Status::Ok && self.icmp_type & bit != 0;
+        Takes {
+            ipv6: says(HELLO_IPV6),
+            headers: says(HELLO_HEADERS),
+        }
     }
 }
 
@@ -1224,6 +1272,19 @@ pub fn leg_mtu(pmtu: Option<u16>, v6: bool) -> u16 {
     }
 }
 
+/// The MTU of the leg's routes whose MTU is `mtu` ([`leg_mtu`]) while every
+/// packet of theirs leaves its MPTCP option at home
+/// ([`crate::sys::headers`]): that much more ([`crate::sys::headers::ROOM`]).
+/// WireGuard pads what is left to a multiple of 16, now below its route's
+/// MTU: counted from the last multiple within `mtu`. At most what the
+/// WireGuard devices carry.
+pub fn leg_mtu_short(mtu: u16) -> u16 {
+    (mtu / 16 * 16)
+        .saturating_add(crate::sys::headers::ROOM)
+        .min(mtu::WIREGUARD_MTU)
+        .max(mtu)
+}
+
 // --- nftables -----------------------------------------------------------------
 
 /// The base chains of the relay in the table `ip wanderlan` (beside the
@@ -1237,6 +1298,9 @@ pub const NFT_COMMENT: &str = "wl relay";
 /// for the inner address `own`:
 /// - TCP to `own` at the leg's ports that did not come in on a WireGuard
 ///   device of wanderlan is dropped;
+/// - a packet of a leg without its MPTCP option ([`crate::sys::headers`])
+///   that comes out of a WireGuard device of wanderlan as it is (the program
+///   that restores it is not there) is dropped, never forwarded;
 /// - TCP from `own` from or to the leg's ports that would leave on another
 ///   device is dropped;
 /// - the join guard: a SYN from a peer this box is the lane client of
@@ -1287,6 +1351,12 @@ pub fn nft_script(
     let _ = writeln!(
         s,
         "add rule {t} {pre} ip daddr {own} tcp dport {ports} iifname != \"wlg*\" drop comment \"{NFT_COMMENT} in\""
+    );
+    // (The programs of the WireGuard devices restore them or drop them.)
+    let (short, len) = crate::sys::headers::NET;
+    let _ = writeln!(
+        s,
+        "add rule {t} {pre} ip saddr {short}/{len} iifname \"wlg*\" drop comment \"{NFT_COMMENT} in\""
     );
     if strip {
         let _ = writeln!(
@@ -1359,6 +1429,15 @@ mod tests {
         assert!(strips_timestamps(false, None));
         assert!(!strips_timestamps(false, Some("2\n")));
         assert!(!strips_timestamps(true, Some("1")));
+    }
+
+    #[test]
+    fn the_legs_go_on_at_once_unless_the_switch_is_0() {
+        for on in [None, Some(""), Some(" 1 ")] {
+            assert_eq!(resume_switch(on), Ok(true));
+        }
+        assert_eq!(resume_switch(Some("0")), Ok(false));
+        assert!(resume_switch(Some("no")).is_err());
     }
 
     #[test]
@@ -1551,17 +1630,34 @@ mod tests {
         // The OK to a hello says whether the box takes IPv6 (byte 2, 0 in
         // the reply of a box of 1.3.28 or older), which the check of an OK
         // ignores; only an OK says it.
-        assert!(!r.takes_ipv6());
-        let v6 = Reply::hello(Status::Ok, h.split_id, true);
-        assert_eq!(v6.encode(), [1, 0, 1, 0, 5, 6, 7, 8]);
-        assert!(v6.ok_for(h.split_id) && v6.takes_ipv6());
-        assert_eq!(Reply::hello(Status::Ok, h.split_id, false), r);
+        assert_eq!(r.takes(), Takes::default());
+        let v6 = Takes {
+            ipv6: true,
+            headers: false,
+        };
+        let both = Takes {
+            ipv6: true,
+            headers: true,
+        };
+        let said = Reply::hello(Status::Ok, h.split_id, v6);
+        assert_eq!(said.encode(), [1, 0, 1, 0, 5, 6, 7, 8]);
+        assert!(said.ok_for(h.split_id) && said.takes() == v6);
+        let said = Reply::hello(Status::Ok, h.split_id, both);
+        assert_eq!(said.encode(), [1, 0, 3, 0, 5, 6, 7, 8]);
+        assert!(said.ok_for(h.split_id) && said.takes() == both);
+        assert_eq!(Reply::hello(Status::Ok, h.split_id, Takes::default()), r);
         assert_eq!(
-            Reply::hello(Status::Busy, h.split_id, true),
+            Reply::hello(Status::Busy, h.split_id, both),
             Reply::new(Status::Busy, h.split_id)
         );
-        assert!(!Reply::decode(&[2, 0, 1, 0, 5, 6, 7, 8]).takes_ipv6());
-        assert!(!Reply::decode(&[1, 5, 1, 0, 5, 6, 7, 8]).takes_ipv6());
+        assert_eq!(
+            Reply::decode(&[2, 0, 3, 0, 5, 6, 7, 8]).takes(),
+            Takes::default()
+        );
+        assert_eq!(
+            Reply::decode(&[1, 5, 3, 0, 5, 6, 7, 8]).takes(),
+            Takes::default()
+        );
         for s in 0..=9u8 {
             assert_eq!(Status::of(s).byte(), s);
         }
@@ -1846,6 +1942,22 @@ mod tests {
         }
     }
 
+    /// The MTU of routes whose packets lose the option: what is left of a
+    /// full one, padded, fits the path as a whole one of the MTU before.
+    #[test]
+    fn the_mtu_of_the_legs_without_the_option_fills_the_path_and_no_more() {
+        assert_eq!(leg_mtu_short(1440), 1468);
+        assert_eq!(leg_mtu_short(1420), 1436);
+        assert_eq!(leg_mtu_short(1432), 1452);
+        assert_eq!(leg_mtu_short(mtu::WIREGUARD_MTU), mtu::WIREGUARD_MTU);
+        for mtu in MTU_MIN..=mtu::WIREGUARD_MTU {
+            let short = leg_mtu_short(mtu);
+            assert!(short >= mtu && short <= mtu::WIREGUARD_MTU, "{mtu}");
+            let left = short - crate::sys::headers::ROOM;
+            assert!(left.next_multiple_of(16).min(short) <= mtu, "{mtu}");
+        }
+    }
+
     #[test]
     fn the_guards_drop_the_leg_outside_wireguard_and_reset_the_servers_joins() {
         let own = Ipv4Addr::new(241, 1, 2, 3);
@@ -1853,6 +1965,7 @@ mod tests {
         let s = nft_script(own, &none, true, false);
         assert!(s.contains("add chain ip wanderlan relay-pre { type filter hook prerouting priority -300; policy accept; }"));
         assert!(s.contains("add rule ip wanderlan relay-pre ip daddr 241.1.2.3 tcp dport 51824-51827 iifname != \"wlg*\" drop comment \"wl relay in\""));
+        assert!(s.contains("add rule ip wanderlan relay-pre ip saddr 248.0.0.0/5 iifname \"wlg*\" drop comment \"wl relay in\""));
         let out: Vec<&str> = s
             .lines()
             .filter(|l| l.starts_with("add rule ip wanderlan relay-out"))
@@ -1890,10 +2003,14 @@ mod tests {
             .lines()
             .filter(|l| l.starts_with("add rule ip wanderlan relay-pre"))
             .collect();
-        assert_eq!(pre.len(), 2);
-        assert!(pre[0].ends_with("drop comment \"wl relay in\""));
+        assert_eq!(pre.len(), 3);
+        assert!(
+            pre[..2]
+                .iter()
+                .all(|r| r.ends_with("drop comment \"wl relay in\""))
+        );
         assert_eq!(
-            pre[1],
+            pre[2],
             "add rule ip wanderlan relay-pre ip daddr 241.1.2.3 tcp dport 51824-51827 tcp flags & (syn | ack) == syn reset tcp option timestamp comment \"wl relay ts\""
         );
         let present: BTreeSet<String> = ["relay-pre".to_string(), "relay-in".to_string()].into();

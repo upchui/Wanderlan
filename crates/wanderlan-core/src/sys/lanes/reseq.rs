@@ -54,10 +54,8 @@
 //! (`bpf_skb_change_head`) before the redirect, which the ifb takes off
 //! again when it hands the packet back to the receive path of the device
 //! it came in on, past its taps and filters, on to IP, UDP and VXLAN (the
-//! departure time goes at the local delivery). The ifb drops what a
-//! redirect from the incoming side did not mark before Linux 6.5
-//! ([`crate::sys::win::HOLD_KERNEL_MIN`]): there, or without the device,
-//! the block only clears the stamps ([`Reseq::hold`] `None`).
+//! departure time goes at the local delivery). Without the device the block
+//! only clears the stamps ([`Reseq::hold`] `None`).
 //!
 //! Counters per tunnel and CPU ([`STAT_MAP`], [`ReseqStat`]): the stamped
 //! packets, those held, those late, those only cleared, the waits and lags
@@ -932,7 +930,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use super::*;
-        use crate::sys::bpf::{SKB_SIZE, restricted, restricted_perfmon, test_run_skb};
+        use crate::sys::bpf::{SKB_SIZE, restricted, test_run_skb};
         use crate::sys::hook::HookSpec;
         use crate::sys::hookgen::program;
         use crate::sys::pacer::monotonic_ns;
@@ -1004,13 +1002,8 @@ mod tests {
                     (MAP_RESEQ_ST, maps.stat.fd().as_raw_fd()),
                 ],
             );
-            let direct_without = restricted(probe_direct).is_ok();
             let load = || load(&insns, "test_reseq").unwrap();
-            if access == Access::Direct && !direct_without {
-                restricted_perfmon(load)
-            } else {
-                restricted(load)
-            }
+            restricted(load)
         }
 
         /// The receive of stamped frames in test runs (the source 8.0.0.1
@@ -1026,10 +1019,6 @@ mod tests {
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn the_receive_clears_the_stamp_and_gives_the_time_of_the_hold() {
-            if restricted(probe_tstamp).is_err() {
-                println!("no bpf_skb_set_tstamp on this kernel: no hold");
-                return;
-            }
             let src = Ipv4Addr::new(8, 0, 0, 1);
             let dst = Ipv4Addr::new(10, 99, 0, 2);
             let d_t = DELAY_NS >> TICK_SHIFT;
@@ -1065,8 +1054,8 @@ mod tests {
                 // longer than the next ones, in an emulated kernel (QEMU:
                 // it translates the program's code then) by ms, and the
                 // first frame's time from its stamp to the program is the
-                // offset the others wait by (on 6.1 in QEMU it was more
-                // than the 3 ms the second frame is behind).
+                // offset the others wait by (in QEMU it was once
+                // more than the 3 ms the second frame is behind).
                 run(0, PORT);
                 restricted(|| {
                     maps.state.delete(&key(7, src))?;
@@ -1241,16 +1230,6 @@ mod tests {
             }
         }
 
-        /// The release of the running kernel as (major, minor).
-        fn version() -> (String, Option<(u32, u32)>) {
-            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .map(|r| r.trim().to_string())
-                .unwrap_or_default();
-            let mut numbers = release.split(['.', '-']).map(|n| n.parse::<u32>().ok());
-            let version = numbers.next().flatten().zip(numbers.next().flatten());
-            (release, version)
-        }
-
         /// A packet socket that sends IPv4 packets out of the device
         /// `index` (its receive buffer small: it reads nothing).
         #[allow(unsafe_code)]
@@ -1312,15 +1291,6 @@ mod tests {
             use crate::sys::tc::TcOps as _;
             use crate::sys::{LinkUpdate, NetOps as _, WgPeerSet};
 
-            if probe_tstamp().is_err() {
-                println!("no bpf_skb_set_tstamp on this kernel: no hold");
-                return;
-            }
-            let (release, version) = version();
-            if let Err(e) = crate::sys::win::hold_kernel(version) {
-                println!("{release}: {e}: no hold");
-                return;
-            }
             let net = Netlink::connect().unwrap();
             let mtu = u32::from(crate::mtu::WIREGUARD_MTU);
             for name in ["wlrqa", "wlrqb"] {
@@ -1347,6 +1317,7 @@ mod tests {
                 endpoint: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
                 keepalive: 0,
                 inner,
+                range: None,
             };
             for (i, name, me, port, other, other_port, inner) in [
                 (a, "wlrqa", &sa, 51961, &sb, 51962, ib),

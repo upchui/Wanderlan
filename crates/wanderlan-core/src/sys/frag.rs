@@ -54,9 +54,8 @@
 //! part
 //! (`bpf_skb_adjust_room`); the frame itself loses that part at its end
 //! (`bpf_skb_change_tail`). What is left is the first part. The frame is
-//! only cut at its end and a copy only before its part: kernels before 6.6
-//! (Raspberry Pi OS 11: 5.15, 6.1) cannot cut the end of a frame that lost
-//! bytes before its payload. A copy is told by its fragment offset and by
+//! only cut at its end and a copy only before its part: no byte of it is
+//! moved, and each part takes one cut. A copy is told by its fragment offset and by
 //! what it carries before its part: exactly the payload of the parts
 //! before it (a multiple of the payload of a part). Any other frame longer
 //! than its packet has a trailer (padding, the FCS a card left; a fragment
@@ -99,8 +98,8 @@
 //! a part is made on the stack. Several bytes of
 //! the stack are written with one store of 8 (`st8`), and such a slot is
 //! not written again in parts, not by a helper either, on any way through
-//! the program: the verifier of 5.15 and 6.1 refuses that without
-//! `CAP_PERFMON`.
+//! the program: the verifier of 6.6 before its later stable releases
+//! refuses that without `CAP_PERFMON`.
 
 use super::bpf::*;
 use super::hook::{Count, Detour};
@@ -179,13 +178,13 @@ const S6_PART: i16 = -456;
 const S6_PART_LEN: i32 = 256;
 
 /// Writes `bytes` onto the stack at `at` (a multiple of 8) with one store.
-/// Not with two: the verifier of Debian 12 (6.1 from about 6.1.80 on)
-/// records a narrow store of a constant or bounded value at the start of an
-/// 8-byte slot as a spilled register, and without `CAP_PERFMON` refuses
-/// every narrow store into the rest of that slot after it ("attempt to
-/// corrupt spilled pointer on stack"; later kernels refuse that only for
-/// pointers). This store of a constant is such a spill itself, there and on
-/// 5.15: after it, on no way through the program (the blocks after this
+/// Not with two: the verifier of 6.6 before its later stable releases
+/// (Raspberry Pi OS: 6.6.62 does, 6.6.74 no more) records a narrow store of
+/// a constant or bounded value at the start of an 8-byte slot as a spilled
+/// register, and without `CAP_PERFMON` refuses every narrow store into the
+/// rest of that slot after it ("attempt to corrupt spilled pointer on
+/// stack"; later kernels refuse that only for pointers). This store of a
+/// constant is such a spill itself there: after it, on no way through the program (the blocks after this
 /// one too), may a narrow store or a helper (`bpf_skb_load_bytes`, which
 /// writes byte by byte) write into that slot. The answer below leaves only
 /// to `drop` or its end once it used `st8` (the test
@@ -365,7 +364,7 @@ fn ipv6(a: &mut Asm, l: i32, count: bool, partial: Label, ok: Label, drop: Label
 /// `failed`, where the bytes cannot be read back to `drop`. The bytes at
 /// `at` must be ones every way after this writes anew (but those to
 /// `partial` and `failed`).
-fn probe(
+pub(super) fn probe(
     a: &mut Asm,
     at: i32,
     orig: i16,
@@ -388,7 +387,7 @@ fn probe(
 }
 
 /// `r` = `r` folded to 16 bits twice (ones' complement), with `tmp`.
-fn fold16(a: &mut Asm, r: u8, tmp: u8) {
+pub(super) fn fold16(a: &mut Asm, r: u8, tmp: u8) {
     for _ in 0..2 {
         a.mov(tmp, r);
         a.alui(RSH, tmp, 16);
@@ -433,10 +432,17 @@ fn store_header(a: &mut Asm, failed: Label) {
 /// comes back from the `detour` (where there is one; the program ends
 /// where a frame goes there). With `count`, a frame split, a Packet Too Big
 /// sent and a frame sent through the detour are counted.
+///
+/// `later` (with `whole` and a detour, [`remembers`]): the tunnel packet is
+/// cut on the WireGuard device, not by the kernel ([`super::bundle`]). So a
+/// frame whose checksum is still to be computed goes through the detour
+/// before it goes whole, a GSO packet of UDP with large segments too, and
+/// so do the smaller frames of their flow for [`BEHIND_MS`] after them, so
+/// that none passes them; nothing is counted as split here.
 pub(super) fn emit(
     a: &mut Asm,
     limit: u16,
-    whole: bool,
+    (whole, later): (bool, bool),
     count: bool,
     detour: Option<Detour>,
     ok: Label,
@@ -474,11 +480,13 @@ pub(super) fn emit(
         ok
     };
 
+    let later = remembers(whole, later, detour);
+    let fits = if later { a.label() } else { ok };
     // A frame that fits goes on at once, and so does a GSO packet (cut
     // into segments later; by its size: the count of segments of one from
     // a tap, vhost or veth may still be 0 here) but one of UDP.
     a.ldx(Size::W, R2, R6, SKB_LEN);
-    a.jmpi(JLE, R2, ETH + l, ok);
+    a.jmpi(JLE, R2, ETH + l, fits);
     a.ldx(Size::W, R2, R6, SKB_GSO_SIZE);
     a.jmpi(JNE, R2, 0, gso);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
@@ -569,9 +577,7 @@ pub(super) fn emit(
     // The parts from the last to the first: each a copy that leaves at
     // once (it loses the payload before its part, see above), then the
     // frame loses that part at its end. The frame itself is only ever cut
-    // at its end, a copy only before its part: kernels before 6.6 cannot
-    // cut the end of a frame that lost bytes before (its transport header
-    // stays behind).
+    // at its end, a copy only before its part (see the module doc).
     a.bind(split);
     // Its checksum still to be computed (told by the header checksum, which
     // every part gets anew below): not split here (see the module doc).
@@ -727,7 +733,7 @@ pub(super) fn emit(
         a.jmpi(JGT, R2, l, big);
         a.ja(ok);
         a.bind(big);
-        if whole {
+        if whole && !later {
             a.jmpi(JLE, R2, FULL, in_parts);
         }
         a.ja(large);
@@ -735,15 +741,119 @@ pub(super) fn emit(
 
     if whole {
         a.bind(in_parts);
-        emit_whole(a, count, ok);
+        if later {
+            complete(a, partial, drop);
+        }
+        emit_whole(a, count && !later, ok);
         a.bind(mark);
         emit_whole(a, false, ok);
     }
 
     if let Some(d) = detour {
         a.bind(partial);
+        if later {
+            remember(a, d, ok);
+        }
         super::detour::emit_send(a, d, count, ok);
+        if later {
+            a.bind(fits);
+            behind(a, d, ok);
+        }
     }
+}
+
+/// Whether a tunnel's program remembers the flows it sent through the
+/// detour ([`super::bundle::FLOW_MAP`]): where the packets are cut later.
+pub(super) fn remembers(whole: bool, later: bool, detour: Option<Detour>) -> bool {
+    whole && later && detour.is_some()
+}
+
+/// How long (about a millisecond each) the smaller frames of a flow follow
+/// one of it through the detour.
+const BEHIND_MS: i32 = 50;
+/// The stack of the memory of the flows: the index of a slot, its value
+/// (the hash in the low half, the time in the high), the source MAC.
+const S_SLOT: i16 = -208;
+const S_FLOW: i16 = -216;
+const S_MAC: i16 = -224;
+const S_SEEN: i16 = -232;
+
+/// On to `partial` with a frame whose checksum is still to be computed
+/// ([`probe`], at its source MAC, which stays as it was); on after it with
+/// any other.
+fn complete(a: &mut Asm, partial: Label, drop: Label) {
+    let no = a.label();
+    load_bytes(a, 6, 2, S_MAC, no);
+    probe(a, 6, S_MAC, S_SEEN, partial, no, drop);
+    store(a, 6, S_MAC, 2, drop);
+    a.bind(no);
+}
+
+/// r0 = the slot `slot` (a register) of [`super::bundle::FLOW_MAP`], on to
+/// `none` where there is none.
+fn flow_slot(a: &mut Asm, slot: u8, none: Label) {
+    a.stx(Size::DW, R10, S_SLOT, slot);
+    a.ld_map_fd(R1, MAP_BU_FLOW);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_SLOT));
+    a.call(MAP_LOOKUP_ELEM);
+    a.jmpi(JEQ, R0, 0, none);
+}
+
+/// Notes the flow of the frame that goes through the detour (the last of
+/// its slot, and of all); one that came back from it on to `ok`.
+fn remember(a: &mut Asm, d: Detour, ok: Label) {
+    let done = a.label();
+    a.ldx(Size::W, R2, R6, SKB_INGRESS_IFINDEX);
+    a.jmpi(JEQ, R2, i32::try_from(d.back).unwrap_or(-1), ok);
+    a.mov(R1, R6);
+    a.call(GET_HASH_RECALC);
+    a.mov(R7, R0);
+    a.call(KTIME_GET_NS);
+    a.alui(RSH, R0, 20);
+    a.alui(LSH, R0, 32);
+    a.alu(OR, R0, R7);
+    a.stx(Size::DW, R10, S_FLOW, R0);
+    a.alui(AND, R7, super::bundle::FLOWS - 1);
+    flow_slot(a, R7, done);
+    a.ldx(Size::DW, R1, R10, S_FLOW);
+    a.stx(Size::DW, R0, 0, R1);
+    a.movi(R7, super::bundle::FLOWS);
+    flow_slot(a, R7, done);
+    a.ldx(Size::DW, R1, R10, S_FLOW);
+    a.stx(Size::DW, R0, 0, R1);
+    a.bind(done);
+}
+
+/// A frame that fits: through the detour where one of its flow went there a
+/// moment ago, else on to `ok` (one look at the slot of the latest of all
+/// where there was none).
+fn behind(a: &mut Asm, d: Detour, ok: Label) {
+    a.movi(R7, super::bundle::FLOWS);
+    flow_slot(a, R7, ok);
+    a.ldx(Size::DW, R7, R0, 0);
+    a.jmpi(JEQ, R7, 0, ok);
+    a.call(KTIME_GET_NS);
+    a.alui(RSH, R0, 20);
+    a.mov(R8, R0);
+    a.alui(RSH, R7, 32);
+    a.alu32(SUB, R0, R7);
+    a.jmpi(JGT, R0, BEHIND_MS, ok);
+    a.ldx(Size::W, R2, R6, SKB_INGRESS_IFINDEX);
+    a.jmpi(JEQ, R2, i32::try_from(d.back).unwrap_or(-1), ok);
+    a.mov(R1, R6);
+    a.call(GET_HASH_RECALC);
+    a.mov(R7, R0);
+    a.alui(AND, R7, super::bundle::FLOWS - 1);
+    a.stx(Size::DW, R10, S_FLOW, R0);
+    flow_slot(a, R7, ok);
+    a.ldx(Size::W, R1, R0, 0);
+    a.ldx(Size::DW, R2, R10, S_FLOW);
+    a.jmp(JNE, R1, R2, ok);
+    a.ldx(Size::W, R1, R0, 4);
+    a.alu32(SUB, R8, R1);
+    a.jmpi(JGT, R8, BEHIND_MS, ok);
+    super::detour::emit_send(a, d, false, ok);
 }
 
 /// A full frame: the largest IP packet a frame of an interface of 1500
@@ -783,7 +893,7 @@ pub(super) fn legacy_program(limit: u16) -> Vec<Insn> {
     let ok = a.label();
     let drop = a.label();
     a.mov(R6, R1);
-    emit(&mut a, limit, false, false, None, ok, drop);
+    emit(&mut a, limit, (false, false), false, None, ok, drop);
     // Parts left already: the rest with the wrong header is worth nothing.
     a.bind(drop);
     a.movi(R0, TC_ACT_SHOT);

@@ -158,6 +158,27 @@ pub(crate) async fn settings(
         let local = config::render_local(&local, Some(&network));
         return send_edit(&client, Some(&running), &network, local, change, &done).await;
     };
+    if name == SettingName::Shape
+        && let Some(site) = value
+        && (mode.is_some()
+            || (settings::parse(setting, site).is_err() && network.find(site).is_ok()))
+    {
+        // shape <site> <off|auto|rate|default>: that of one tunnel.
+        let Some(shape) = mode else {
+            let peer = network.find(site).map_err(|e| anyhow!(e))?.id;
+            println!("{}", settings::show_shape(&local, peer));
+            return Ok(ExitCode::SUCCESS);
+        };
+        let before = local.clone();
+        let done =
+            settings::apply_shape(&network, &mut local, me, site, shape).map_err(|e| anyhow!(e))?;
+        if local == before {
+            println!("Unchanged: {done}.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let local = config::render_local(&local, Some(&network));
+        return send_edit(&client, Some(&running), &network, local, change, &done).await;
+    }
     if name == SettingName::StormVlan {
         // storm-vlan <vlan> <limit>: the limit of one VLAN.
         let vlan = value.context("give the VLAN")?;

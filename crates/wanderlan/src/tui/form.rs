@@ -14,8 +14,8 @@ use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
     BreakoutCheck, Changes, CheckMode, CheckSilent, Diagnostic, FieldPath, Forward, ForwardProto,
-    LocalVid, LossBudget, Network, PortRange, RelayQueue, Severity, Site, TunnelPin, VID_MAX,
-    VID_MIN, VlanMap, VlanSet, site_name_error,
+    Local, LocalVid, LossBudget, Network, PortRange, RelayQueue, Severity, Shape, Site, TunnelPin,
+    VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
@@ -54,7 +54,7 @@ pub enum FormKind {
     /// one.
     Forward(Option<(SiteId, Forward)>),
     /// The settings of the tunnel of this box to a site (local.toml): its
-    /// relay queue, loss budget, lanes, mode and address.
+    /// relay queue, shape, loss budget, lanes, mode and address.
     Tunnel(SiteId),
 }
 
@@ -311,6 +311,7 @@ impl Form {
             ));
             fields.push(loss_budget_field(draft.local.loss_budget(site.id)));
             fields.extend(relay_queue_fields(draft.local.relay_queue(site.id)));
+            fields.extend(shape_fields(&draft.local, site.id));
             fields.push(lanes_field(draft.local.lanes(site.id)));
         }
         // Where this box reaches it (local.toml): only for a site this box
@@ -824,6 +825,7 @@ impl Form {
     pub fn tunnel(draft: &Draft, site: SiteId) -> Self {
         let local = &draft.local;
         let mut fields = relay_queue_fields(local.relay_queue(site));
+        fields.extend(shape_fields(local, site));
         fields.extend([
             loss_budget_field(local.loss_budget(site)),
             lanes_field(local.lanes(site)),
@@ -981,7 +983,7 @@ impl Form {
             Field::text(
                 Setting::Shape.key(),
                 "Shape",
-                "a shaper on every tunnel: off, auto (90 % of what was measured), or a rate like 500mbit",
+                "the most this box sends into each tunnel: off, auto (just below what the path carries), or a rate like 90mbit",
                 l.shape.to_string(),
             ),
             setting_choice(
@@ -1127,7 +1129,7 @@ impl Form {
     }
 
     /// Fields that depend on another one: the milliseconds of a relay queue
-    /// only with a value of one's own, NAT-PMP of a breakout only with
+    /// and the rate of a shape only with a value of one's own, NAT-PMP of a breakout only with
     /// UPnP on, the settings of its breakout check only with the check on.
     fn update_enabled(&mut self) {
         if matches!(self.kind, FormKind::Forward(_)) {
@@ -1151,6 +1153,16 @@ impl Form {
                     QUEUE_MS_HINT
                 } else {
                     "only with a value of your own"
+                }
+                .into();
+            }
+            let own = self.value("shape") == SHAPE_OWN;
+            if let Some(field) = self.field_mut("shape_rate") {
+                field.enabled = own;
+                field.hint = if own {
+                    SHAPE_RATE_HINT
+                } else {
+                    "only with a rate of your own"
                 }
                 .into();
             }
@@ -1343,6 +1355,9 @@ impl Form {
             }
             FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "relay_queue" => {
                 FieldPath::local(&format!("tunnels.{id}.relay_queue"))
+            }
+            FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "shape" => {
+                FieldPath::local(&format!("tunnels.{id}.shape"))
             }
             FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "lanes" => {
                 FieldPath::local(&format!("tunnels.{id}.lanes"))
@@ -2138,6 +2153,24 @@ impl Form {
         }
     }
 
+    /// The shape fields: one of the choices, or a rate of one's own in the
+    /// field beside it (`None` within: as the box).
+    fn parse_shape(&mut self) -> Option<Option<Shape>> {
+        match self.value("shape").as_str() {
+            SHAPE_OWN => {}
+            SHAPE_OFF => return Some(Some(Shape::Off)),
+            SHAPE_AUTO => return Some(Some(Shape::Auto)),
+            _ => return Some(None),
+        }
+        match self.value("shape_rate").parse() {
+            Ok(shape @ Shape::Rate(_)) => Some(Some(shape)),
+            _ => {
+                self.set_error("shape_rate", "a rate such as 90mbit or 1.5gbit");
+                None
+            }
+        }
+    }
+
     /// The settings of this box's tunnel to the site `id` (local.toml) that
     /// were changed, into `candidate`; the others stay as they are there.
     /// `home`: its address in the network.
@@ -2152,6 +2185,9 @@ impl Form {
         let local = &mut candidate.local;
         if touched(self, "relay_queue") || touched(self, "relay_queue_ms") {
             local.set_relay_queue(id, self.parse_relay_queue()?);
+        }
+        if touched(self, "shape") || touched(self, "shape_rate") {
+            local.set_shape(id, self.parse_shape()?);
         }
         if touched(self, "loss_budget") {
             local.set_loss_budget(id, self.parse_loss_budget()?);
@@ -2416,6 +2452,49 @@ fn relay_queue_fields(queue: RelayQueue) -> Vec<Field> {
             chosen,
         ),
         Field::text("relay_queue_ms", "Own value (ms)", QUEUE_MS_HINT, ms),
+    ]
+}
+
+/// The choices of the field `shape`. The first is a tunnel with nothing set
+/// (it names what the box has).
+const SHAPE_OFF: &str = "off";
+const SHAPE_AUTO: &str = "auto";
+const SHAPE_OWN: &str = "own rate";
+
+/// What the shape does, in a line, then its choices.
+const SHAPE_HINT: &str = "the most this box sends into the tunnel\n\
+    off: no limit\n\
+    auto: just below the rate above which the path drops,\n  \
+    learned in running traffic (a plain tunnel: from a speed test)\n\
+    own rate: never above it\n\
+    both ways: set it at the other end too\n\
+    (all lanes and the lane relay of an encrypted tunnel together)";
+
+/// The rate of a shape of one's own.
+const SHAPE_RATE_HINT: &str = "such as 90mbit or 1.5gbit, IP packets on the path; \
+    tunnels on one upload: together below it";
+
+/// The fields of the shape of the tunnel of this box to `site`: `shape`,
+/// one of the choices, and `shape_rate`, the rate of one's own.
+fn shape_fields(local: &Local, site: SiteId) -> Vec<Field> {
+    let box_has = format!("as the box ({})", local.shape);
+    let (chosen, rate) = match local.shapes.get(&site) {
+        None => (box_has.as_str(), String::new()),
+        Some(Shape::Off) => (SHAPE_OFF, String::new()),
+        Some(Shape::Auto) => (SHAPE_AUTO, String::new()),
+        Some(own @ Shape::Rate(_)) => (SHAPE_OWN, own.to_string()),
+    };
+    vec![
+        Field::choice(
+            "shape",
+            "Shape",
+            SHAPE_HINT,
+            [&box_has, SHAPE_OFF, SHAPE_AUTO, SHAPE_OWN]
+                .map(String::from)
+                .to_vec(),
+            chosen,
+        ),
+        Field::text("shape_rate", "Own rate", SHAPE_RATE_HINT, rate),
     ]
 }
 
@@ -2707,9 +2786,9 @@ mod tests {
             [
                 "tunnel_address",
                 "lanes",
-                "relay_queue_ms",
-                "relay_queue",
-                "loss_budget"
+                "shape_rate",
+                "shape",
+                "relay_queue_ms"
             ]
         );
         assert_eq!(form.value("tunnel_mode"), "auto");
@@ -2928,6 +3007,44 @@ mod tests {
         assert_eq!(off.local.relay_queue(id("lab")), RelayQueue::Off);
     }
 
+    /// The shape in the tunnel settings: as the box (no line in
+    /// local.toml), off, auto and a rate of one's own.
+    #[test]
+    fn the_shape_is_a_choice_of_the_tunnel_settings() {
+        let mut d = draft();
+        d.local.shape = Shape::Auto;
+        let choose = |form: &mut Form, d: &Draft, name: &str| {
+            form.focus_on("shape");
+            for _ in 0..4 {
+                if form.value("shape") == name {
+                    return;
+                }
+                press(form, d, KeyCode::Right);
+            }
+            panic!("no {name}");
+        };
+        let mut form = Form::tunnel(&d, id("lab"));
+        assert_eq!(form.value("shape"), "as the box (auto)");
+        assert!(!form.field("shape_rate").unwrap().enabled);
+        choose(&mut form, &d, "off");
+        let off = form.submit(&d).unwrap();
+        assert_eq!(off.local.shape_of(id("lab")), Shape::Off);
+        assert_eq!(off.network_text(), d.network_text(), "only this box");
+        let mut form = Form::tunnel(&off, id("lab"));
+        assert_eq!(form.value("shape"), "off");
+        choose(&mut form, &off, "own rate");
+        assert!(form.submit(&off).is_none(), "no rate yet");
+        assert_eq!(form.fields[form.focus].key, "shape_rate");
+        type_text(&mut form, &off, "90mbit");
+        let own = form.submit(&off).unwrap();
+        assert_eq!(own.local.shape_of(id("lab")), Shape::Rate(90_000_000));
+        let mut form = Form::tunnel(&own, id("lab"));
+        assert_eq!(form.value("shape_rate"), "90mbit");
+        choose(&mut form, &own, "as the box (auto)");
+        let back = form.submit(&own).unwrap();
+        assert!(back.local.shapes.is_empty(), "as the box is no entry");
+    }
+
     /// Where the box's environment sets the relay queue, the default says
     /// which.
     #[test]
@@ -2961,6 +3078,8 @@ mod tests {
             [
                 "relay_queue",
                 "relay_queue_ms",
+                "shape",
+                "shape_rate",
                 "loss_budget",
                 "lanes",
                 "tunnel_mode",

@@ -19,7 +19,7 @@ use tracing::{error, info, warn};
 use wanderlan_core::sys::hold_dev::{self, HoldDevice};
 use wanderlan_core::sys::hook::AckHold;
 use wanderlan_core::sys::netlink::Netlink;
-use wanderlan_core::sys::{NetOps as _, caps, win};
+use wanderlan_core::sys::{NetOps as _, win};
 
 use crate::host::Host;
 
@@ -66,11 +66,8 @@ impl Hold {
 }
 
 /// At the start of the daemon (before the networks make their programs):
-/// the hold where [`win::HOLD_ENV`] asks for it, the programs set departure
-/// times with the helper (`bpf_skb_set_tstamp`, whose clock the redirect
-/// keeps), the kernel is [`win::HOLD_KERNEL_MIN`] or later and its device
-/// is in place; else an error in the log and no ACK is held. Unset:
-/// nothing.
+/// the hold where [`win::HOLD_ENV`] asks for it and its device is in place;
+/// else an error in the log and no ACK is held. Unset: nothing.
 pub async fn start(net: &Netlink) -> Option<Hold> {
     let value = std::env::var_os(win::HOLD_ENV)?;
     let env = win::HOLD_ENV;
@@ -87,16 +84,6 @@ pub async fn start(net: &Netlink) -> Option<Hold> {
             "{env}={value}: the device {device} is not taken any more, the daemon makes its own ({})",
             win::HOLD_DEVICE
         );
-    }
-    if !matches!(caps::tstamp_decided(), Some(caps::Tstamp::Helper)) {
-        error!(
-            "{env}={value}: the programs do not set departure times with the helper (bpf_skb_set_tstamp) on this box; no ACKs are held"
-        );
-        return None;
-    }
-    if let Err(e) = win::hold_kernel(crate::offload::kernel()) {
-        error!("{env}={value}: {e}; no ACKs are held");
-        return None;
     }
     let device = match hold_dev::ensure(net, 0).await {
         Ok(device) => device,

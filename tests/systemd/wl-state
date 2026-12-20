@@ -61,7 +61,7 @@ for dev in $(ip -o link show | awk -F': ' '{sub(/@.*/, "", $2); print $2}'); do
   for dir in ingress egress; do
     tc filter show dev "$dev" "$dir" 2>/dev/null \
       | sed -nE "s/^filter protocol ([^ ]+) pref ([0-9]+) ([^ ]+) chain [0-9]+ handle [^ ]+ ?(.*)/filter $dev $dir \2 \3 \1 \4/p" \
-      | sed -E 's/ (direct-action|not_in_hw|in_hw|skip_hw|skip_sw|id [0-9]+|tag [0-9a-f]+).*//; s/ ([ie])[0-9a-f]{8}( |$)/ \1\2/; s/ +$//'
+      | sed -E 's/ (direct-action|not_in_hw|in_hw|skip_hw|skip_sw|id [0-9]+|tag [0-9a-f]+).*//; s/ ([ie])[0-9a-f]{8}( |$)/ \1\2/; s/ wl-rest-[0-9a-f]{16}( |$)/ wl-rest\1/; s/ +$//'
   done
 done
 # TCX links (bpftool lists them as tcx/ingress, tcx/egress; tc does not),

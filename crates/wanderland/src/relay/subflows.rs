@@ -61,6 +61,10 @@ const RTT_AT: usize = 68;
 const MIN_RTT_AT: usize = 148;
 /// `tcpi_last_data_sent` (ms since).
 const SENT_AT: usize = 44;
+/// `tcpi_pmtu`.
+const PMTU_AT: usize = 60;
+/// `tcpi_backoff`.
+const BACKOFF_AT: usize = 4;
 /// A subflow that sent data this recently sends ([`sending`]; ms).
 const SENDING_MS: u32 = 500;
 
@@ -85,6 +89,12 @@ pub struct Subflow {
     pub rtt_us: u32,
     /// The time since it last sent data (ms).
     pub sent_ms: u32,
+    /// The path MTU it counts with: that of its route when it last sent
+    /// (0: not told).
+    pub pmtu: u32,
+    /// How often its retransmission timer doubled since the peer last
+    /// acknowledged something new (0: it does not wait for one).
+    pub doublings: u8,
 }
 
 /// An operation of the bytecode: its code, where to jump when true and
@@ -292,6 +302,8 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
         min_rtt_us: 0,
         rtt_us: 0,
         sent_ms: u32::MAX,
+        pmtu: 0,
+        doublings: 0,
     };
     let mut at = DIAG_MSG;
     while at + 4 <= msg.len() {
@@ -308,6 +320,8 @@ fn subflow(msg: &[u8], own: Ipv4Addr) -> Option<Subflow> {
             s.min_rtt_us = rtt(MIN_RTT_AT).or_else(|| rtt(RTT_AT)).unwrap_or(0);
             s.rtt_us = rtt(RTT_AT).unwrap_or(0);
             s.sent_ms = u32_at(info, SENT_AT).unwrap_or(u32::MAX);
+            s.pmtu = u32_at(info, PMTU_AT).unwrap_or(0);
+            s.doublings = info.get(BACKOFF_AT).copied().unwrap_or(0);
         }
         at += len.next_multiple_of(4);
     }
@@ -440,6 +454,26 @@ pub fn legs_left(own: Ipv4Addr) -> io::Result<usize> {
         n += usize::from(ours);
     })?;
     Ok(n)
+}
+
+/// The sockets of legs at the box's inner address `own` in any state but
+/// closed, those in TIME_WAIT (which still answer) too: the peer, the port
+/// here and there. An entry of the programs without one is nobody's
+/// ([`super::headers::Follow::sweep`]).
+pub fn any(own: Ipv4Addr) -> io::Result<std::collections::BTreeSet<(Ipv4Addr, u16, u16)>> {
+    let req = diag_request(
+        1,
+        (SOCK_DIAG_BY_FAMILY, DUMP),
+        0,
+        SENDING | 1 << TIME_WAIT,
+        &[0; 48],
+        &bytecode(),
+    );
+    let mut out = std::collections::BTreeSet::new();
+    Diag::open()?.dump(&req, |msg| {
+        out.extend(subflow(msg, own).map(|s| (s.peer, s.ports.0, s.ports.1)));
+    })?;
+    Ok(out)
 }
 
 /// The ids of the sockets in TIME_WAIT at `own` and the port of lane 1 to
@@ -631,12 +665,14 @@ mod tests {
         m[8..12].copy_from_slice(&src);
         m[24..28].copy_from_slice(&dst);
         let mut info = vec![0u8; 232];
+        info[BACKOFF_AT] = 3;
         info[ACKED_AT..ACKED_AT + 8].copy_from_slice(&1000u64.to_ne_bytes());
         info[RECEIVED_AT..RECEIVED_AT + 8].copy_from_slice(&50u64.to_ne_bytes());
         info[RTT_AT..RTT_AT + 4].copy_from_slice(&31_000u32.to_ne_bytes());
         info[MIN_RTT_AT..MIN_RTT_AT + 4]
             .copy_from_slice(&u32::from(sport % 7 + 28_000).to_ne_bytes());
         info[SENT_AT..SENT_AT + 4].copy_from_slice(&u32::from(dport / 100).to_ne_bytes());
+        info[PMTU_AT..PMTU_AT + 4].copy_from_slice(&1468u32.to_ne_bytes());
         m.extend_from_slice(&u16::try_from(4 + info.len()).unwrap().to_ne_bytes());
         m.extend_from_slice(&INFO.to_ne_bytes());
         m.extend_from_slice(&info);
@@ -674,6 +710,8 @@ mod tests {
                     min_rtt_us: 28_000 + 40000 % 7,
                     rtt_us: 31_000,
                     sent_ms: 518,
+                    pmtu: 1468,
+                    doublings: 3,
                 },
                 Subflow {
                     peer,
@@ -684,6 +722,8 @@ mod tests {
                     min_rtt_us: 28_000 + 51824 % 7,
                     rtt_us: 31_000,
                     sent_ms: 400,
+                    pmtu: 1468,
+                    doublings: 3,
                 },
             ]
         );
@@ -888,6 +928,8 @@ mod tests {
             min_rtt_us: 0,
             rtt_us: 0,
             sent_ms: 0,
+            pmtu: 0,
+            doublings: 0,
         };
         let mut t = Tally::default();
         t.update(&[s(0, 100, 10), s(1, 200, 20)]);
@@ -915,6 +957,8 @@ mod tests {
             min_rtt_us: 0,
             rtt_us: 0,
             sent_ms: 0,
+            pmtu: 0,
+            doublings: 0,
         };
         let mut c = Carried::default();
         // (A start: what they carried before counts for nothing.)

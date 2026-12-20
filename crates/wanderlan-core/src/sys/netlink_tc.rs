@@ -174,6 +174,14 @@ struct Uses {
     /// Those of the table of the compression
     /// ([`super::ctable::table_maps`]).
     table: bool,
+    /// Those of the legs' packets without the MPTCP option
+    /// ([`super::headers::header_maps`]).
+    headers: bool,
+    /// Those of the bundling ([`super::bundle::kernel_maps`]).
+    bundle: bool,
+    /// Those of the send limit of the tunnels
+    /// ([`super::limit::limit_maps`]).
+    limit: bool,
 }
 
 impl Uses {
@@ -190,6 +198,9 @@ impl Uses {
             relay: hookgen::uses_relay(spec),
             check: super::fwcheck_hook::uses_maps(&spec.breakout),
             table: hookgen::uses_table(spec),
+            headers: hookgen::uses_headers(spec),
+            bundle: hookgen::uses_bundle(spec),
+            limit: hookgen::uses_limit(spec),
         }
     }
 
@@ -205,6 +216,9 @@ impl Uses {
             || self.relay
             || self.check
             || self.table
+            || self.headers
+            || self.bundle
+            || self.limit
     }
 }
 
@@ -406,6 +420,21 @@ impl Programs {
         } else {
             None
         };
+        let header_maps = if uses.headers {
+            Some(super::headers::header_maps()?)
+        } else {
+            None
+        };
+        let bundle_maps = if uses.bundle {
+            Some(super::bundle::kernel_maps()?)
+        } else {
+            None
+        };
+        let limit_maps = if uses.limit {
+            Some(super::limit::limit_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -429,6 +458,9 @@ impl Programs {
                 relay: relay_maps.as_ref().map(|m| m.fds()),
                 check: check_maps.as_ref().map(|m| m.fds()),
                 table: table_maps.as_ref().map(|m| m.fds()),
+                headers: header_maps.as_ref().map(|m| m.fds()),
+                bundle: bundle_maps.as_ref().map(|m| m.fds()),
+                limit: limit_maps.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -652,6 +684,25 @@ impl Programs {
             }
         }
     }
+}
+
+/// Room in the maps of the bundling for the peers of `spec` on interface
+/// `index`, before its program goes there ([`super::bundle`]).
+fn bundle_room(index: u32, spec: &HookSpec) -> Result<(), String> {
+    let peers: BTreeSet<_> = spec
+        .bundle
+        .iter()
+        .flat_map(|b| b.peers.iter().map(|p| p.inner))
+        .collect();
+    let maps = if peers.is_empty() {
+        match super::bundle::made_maps() {
+            Some(maps) => maps,
+            None => return Ok(()),
+        }
+    } else {
+        super::bundle::kernel_maps()?
+    };
+    maps.prepare(index, spec.direction, &peers)
 }
 
 /// The interface and what of a key of the map of the counters (as the
@@ -1369,6 +1420,9 @@ impl Netlink {
             .map(|(index, _)| *index)
             .collect();
         self.programs().prune_counts(&counting);
+        if let Some(maps) = super::bundle::made_maps() {
+            maps.prune(&counting);
+        }
         Ok(out)
     }
 }
@@ -1472,6 +1526,7 @@ impl TcOps for Netlink {
         // (Held until the kernel has it, see [`Programs::fd`].)
         let (program, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
         let fd = u32::try_from(program.as_raw_fd()).map_err(|e| SysError::new(&op, e))?;
+        bundle_room(index, spec).map_err(|e| SysError::new(&op, e))?;
         self.set_bpf(
             &op,
             index,
@@ -1495,6 +1550,7 @@ impl TcOps for Netlink {
             spec.direction.frames()
         );
         let (fd, _) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
+        bundle_room(index, spec).map_err(|e| SysError::new(&op, e))?;
         let result = tcx::set(&tcx::dir(), index, spec.direction, fd.as_fd());
         match result {
             Ok(()) => {
@@ -1652,7 +1708,25 @@ mod tests {
             count_key(&((10_u64 << 32) | 7).to_ne_bytes()),
             Some((7, Count::Detoured))
         );
-        assert_eq!(count_key(&((11_u64 << 32) | 7).to_ne_bytes()), None);
+        assert_eq!(
+            count_key(&((12_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::BundleLost))
+        );
+        assert_eq!(
+            count_key(&((13_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::HeadersRefused))
+        );
+        assert_eq!(
+            count_key(&((14_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::HeadersFailed))
+        );
+        assert_eq!(count_key(&((15_u64 << 32) | 7).to_ne_bytes()), None);
+        // No two of them share a number.
+        let all: BTreeSet<Count> = (0..256_u64)
+            .filter_map(|n| count_key(&((n << 32) | 7).to_ne_bytes()))
+            .map(|(_, count)| count)
+            .collect();
+        assert_eq!(all.len(), 14);
     }
 
     /// A reconcile reads the filters of every interface now and then, else
@@ -1735,6 +1809,9 @@ mod tests {
             relay: true,
             check: true,
             table: true,
+            headers: true,
+            bundle: true,
+            limit: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")).map(drop),

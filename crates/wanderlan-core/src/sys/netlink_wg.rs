@@ -201,11 +201,18 @@ fn peer_message(peer: &WgPeerSet) -> WireguardPeer {
         WireguardPeerAttribute::PresharedKey(*peer.psk.as_bytes()),
         WireguardPeerAttribute::Flags(WireguardPeerFlags::ReplaceAllowedIps),
         WireguardPeerAttribute::PersistentKeepalive(peer.keepalive),
-        WireguardPeerAttribute::AllowedIps(vec![WireguardAllowedIp(vec![
-            WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv4),
-            WireguardAllowedIpAttr::IpAddr(IpAddr::V4(peer.inner)),
-            WireguardAllowedIpAttr::Cidr(32),
-        ])]),
+        WireguardPeerAttribute::AllowedIps(
+            peer.allowed()
+                .into_iter()
+                .map(|(address, prefix)| {
+                    WireguardAllowedIp(vec![
+                        WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv4),
+                        WireguardAllowedIpAttr::IpAddr(IpAddr::V4(address)),
+                        WireguardAllowedIpAttr::Cidr(prefix),
+                    ])
+                })
+                .collect(),
+        ),
     ];
     if let Some(endpoint) = peer.endpoint {
         attrs.push(WireguardPeerAttribute::Endpoint(endpoint));
@@ -370,6 +377,29 @@ impl Netlink {
         device.routes = routes;
         tell_endpoints(&mut self.endpoints_set(), index, &mut device);
         Ok(Some(device))
+    }
+
+    /// What the peers of the WireGuard device `index` sent here and got
+    /// from here (key, bytes received, bytes sent), nothing else of it:
+    /// read often while the send limit of a tunnel is learned.
+    pub async fn wg_counts(&self, index: u32) -> SysResult<Vec<(WgKey, u64, u64)>> {
+        let msg = WireguardMessage {
+            cmd: WireguardCmd::GetDevice,
+            attributes: vec![WireguardAttribute::IfIndex(index)],
+        };
+        let mut device = WgDevice::default();
+        self.wg_request(
+            &format!("read the counters of WireGuard device #{index}"),
+            msg,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            |m| merge(&mut device, m.attributes),
+        )
+        .await?;
+        Ok(device
+            .peers
+            .iter()
+            .map(|p| (p.public_key, p.rx_bytes, p.tx_bytes))
+            .collect())
     }
 
     /// The IPv4 addresses on the device `index`, and the routes of
@@ -629,6 +659,7 @@ mod tests {
             endpoint: None,
             keepalive: 0,
             inner: "240.0.0.1".parse().unwrap(),
+            range: None,
         };
         let has_endpoint = |p: &WireguardPeer| {
             p.0.iter()
@@ -658,6 +689,7 @@ mod tests {
             endpoint: endpoint.map(|e| e.parse().unwrap()),
             keepalive: 25,
             inner: "240.0.0.1".parse().unwrap(),
+            range: None,
         };
         let mut known = SetEndpoints::new();
         let mut device = WgDevice::default();
@@ -750,6 +782,7 @@ mod tests {
                     endpoint: Some("192.0.2.1:51823".parse().unwrap()),
                     keepalive: 25,
                     inner: other,
+                    range: None,
                 };
                 net.set_wg_peers(index, name, std::slice::from_ref(&set), &[])
                     .await
@@ -783,6 +816,26 @@ mod tests {
                     .unwrap();
                 let device = net.wireguard(index).await.unwrap().unwrap();
                 assert_eq!(device.routes, BTreeMap::from([(other, None)]));
+
+                // With the range of the lane relay's packets, read back as
+                // set; and without again.
+                for range in [Some(5), None] {
+                    let ranged = WgPeerSet {
+                        range,
+                        ..set.clone()
+                    };
+                    net.set_wg_peers(index, name, std::slice::from_ref(&ranged), &[])
+                        .await
+                        .unwrap();
+                    let device = net.wireguard(index).await.unwrap().unwrap();
+                    let peer = device.peer(&set.public_key).unwrap();
+                    assert!(
+                        crate::reconcile::allows(peer, &ranged),
+                        "{:?}",
+                        peer.allowed
+                    );
+                    assert_eq!(peer.allowed.len(), 1 + usize::from(range.is_some()));
+                }
 
                 // Without an endpoint the one there stays.
                 let again = WgPeerSet {

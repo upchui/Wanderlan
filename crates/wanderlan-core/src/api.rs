@@ -1111,6 +1111,10 @@ pub struct PeerStatus {
     /// larger than a full frame are split by this box.
     #[serde(default)]
     pub split_between: bool,
+    /// Of those, this box cuts the tunnel packets itself and sends the rest
+    /// of one in the packet of the next ([`WgPeerStatus::bundle`]).
+    #[serde(default)]
+    pub bundled: bool,
     /// Why this box cannot split them where it should.
     #[serde(default)]
     pub split_error: Option<String>,
@@ -1254,6 +1258,125 @@ pub struct WgPeerStatus {
     /// ([`CompressStatus`]); `None` from a daemon before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compress: Option<CompressStatus>,
+    /// The bundling of the tunnel packets too large for the path
+    /// ([`BundleStatus`]); `None` from a daemon before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<BundleStatus>,
+}
+
+/// The bundling between the WireGuard devices ([`crate::sys::bundle`]): the
+/// rest of a tunnel packet too large for the path travels in the packet of
+/// the next one. The counters are of this daemon's run, all lanes together.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleStatus {
+    /// This box cuts and bundles what goes to the peer (its programs are in
+    /// place, the path is smaller than a full frame's tunnel packet).
+    #[serde(default)]
+    pub sends: bool,
+    /// The peer says it takes bundles (its answers to the probes).
+    #[serde(default)]
+    pub peer_takes: bool,
+    /// This box tells the peer that it takes bundles.
+    #[serde(default)]
+    pub takes: bool,
+    /// The bundling is off on this box (`WANDERLAN_BUNDLE=0`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+    /// Tunnel packets cut.
+    #[serde(default)]
+    pub frames: u64,
+    /// Rests that went in the packet of the next one.
+    #[serde(default)]
+    pub joined: u64,
+    /// Rests that went at once in a packet of their own.
+    #[serde(default)]
+    pub alone: u64,
+    /// Rests that waited in vain: sent by the timer.
+    #[serde(default)]
+    pub late: u64,
+    /// How long the rests of `joined` and `late` waited (µs): the mean and
+    /// the longest.
+    #[serde(default)]
+    pub wait_mean_us: u64,
+    #[serde(default)]
+    pub wait_max_us: u64,
+    /// Of `frames`, those cut on their own (their rests in `alone`), because
+    /// another CPU was at it.
+    #[serde(default)]
+    pub apart: u64,
+    /// Nothing is bundled to the peer for now: much is lost on the way (the
+    /// line gets more than it carries), and more arrives so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eased: bool,
+    /// Pieces whose other did not come, on the network's WireGuard devices
+    /// (all their tunnels).
+    #[serde(default)]
+    pub lost: u64,
+    /// Packets that failed to be cut on those devices, dropped.
+    #[serde(default)]
+    pub failed: u64,
+    /// Bundles that came from the peer, and those lost on the way, by their
+    /// sequence numbers (one still to come counts until it is here).
+    #[serde(default)]
+    pub came: u64,
+    #[serde(default)]
+    pub missing: u64,
+    /// Of those that came: the ones after a later one, and the most packets
+    /// one was behind.
+    #[serde(default)]
+    pub behind: u64,
+    #[serde(default)]
+    pub behind_most: u64,
+}
+
+impl BundleStatus {
+    /// One line: "both ways; 16000 packets cut, the rest of 15000 in the
+    /// next one (waited 0.1 ms, at most 1.0 ms)".
+    pub fn text(&self) -> String {
+        let mut out = match (self.sends, self.takes) {
+            _ if self.off => "off here (WANDERLAN_BUNDLE=0)".to_string(),
+            (true, true) => "both ways".to_string(),
+            (true, false) => "to the peer only (this box takes none yet)".to_string(),
+            (false, true) if self.peer_takes => {
+                "from the peer only (every tunnel packet fits the path, or is fragmented)"
+                    .to_string()
+            }
+            (false, true) => {
+                "from the peer only (it takes none: an older version, or off there)".to_string()
+            }
+            (false, false) => "none (this box takes none yet)".to_string(),
+        };
+        if self.frames > 0 {
+            let ms = |us: u64| format!("{}.{}", us / 1000, us % 1000 / 100);
+            out.push_str(&format!(
+                "; {} packets cut, the rest of {} in the next one",
+                self.frames, self.joined
+            ));
+            if self.joined + self.late > 0 {
+                out.push_str(&format!(
+                    " (waited {} ms, at most {} ms)",
+                    ms(self.wait_mean_us),
+                    ms(self.wait_max_us)
+                ));
+            }
+        }
+        if self.eased {
+            out.push_str("; every rest on its own for now (the line gets more than it carries, and more arrives so)");
+        }
+        if self.lost > 0 {
+            out.push_str(&format!(
+                "; {} pieces came without their other (all tunnels of the network)",
+                self.lost
+            ));
+        }
+        if self.failed > 0 {
+            out.push_str(&format!(
+                "; {} packets failed (dropped, all tunnels of the network)",
+                self.failed
+            ));
+        }
+        out
+    }
 }
 
 /// The compression of the VXLAN packets of an encrypted tunnel between the
@@ -1841,6 +1964,25 @@ pub struct RelayStatus {
     /// Of `splits`, those of IPv6.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ipv6_splits: u64,
+    /// The packets of the legs go without the MPTCP option both ways, each
+    /// with 28 bytes more of data (both boxes take them so); false: with it,
+    /// with why (`short_why`); none from a daemon before 1.4.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_why: Option<String>,
+    /// The packets of the legs that the programs dropped since they were put
+    /// in place because they did not fit their subflow (of the network's
+    /// WireGuard devices, all its tunnels).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub short_drops: u64,
+    /// The outages of the path to the peer since the start after which the
+    /// legs' subflows that waited here went on at once
+    /// ([`crate::sys::resume`]), and how long the last one took (ms).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub outages: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outage_ms: Option<u64>,
 }
 
 /// The subflows of one lane of the lane relay ([`RelayStatus`]).
@@ -1936,6 +2078,28 @@ impl RelayStatus {
             (Some(false), None) => out.push_str("; IPv4 only"),
             (None, _) => {}
         }
+        match (self.short, &self.short_why) {
+            (Some(true), _) => out.push_str("; packets without the MPTCP option"),
+            (Some(false), Some(why)) => {
+                out.push_str(&format!("; packets with the MPTCP option ({why})"));
+            }
+            (Some(false), None) => out.push_str("; packets with the MPTCP option"),
+            (None, _) => {}
+        }
+        if self.short_drops > 0 {
+            out.push_str(&format!(" ({} that did not fit dropped)", self.short_drops));
+        }
+        if self.outages > 0 {
+            out.push_str(&format!(
+                "; went on at once after {} outage{} of the path",
+                self.outages,
+                if self.outages == 1 { "" } else { "s" }
+            ));
+            #[allow(clippy::cast_precision_loss)]
+            if let Some(ms) = self.outage_ms {
+                out.push_str(&format!(" (the last {:.1} s)", ms as f64 / 1000.0));
+            }
+        }
         out
     }
 }
@@ -1988,11 +2152,15 @@ impl StormDrops {
     }
 }
 
-/// The shaper of a tunnel (`shape`, see [`crate::sys::shape`]).
+/// What `shape` does for a tunnel: the send limit of an encrypted one
+/// ([`crate::sys::limit`]), else a shaper ([`crate::sys::shape`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShaperStatus {
-    /// The rate it shapes to (bit/s of the frames in the tunnel), where it
-    /// is in place.
+    /// It is a send limit (a daemon before has none).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit: bool,
+    /// The rate it holds the tunnel to (bit/s of IP packets on the path),
+    /// where it is in place.
     #[serde(default)]
     pub rate_bps: Option<u64>,
     /// Why there is none (not measured yet, a root qdisc of someone else, a
@@ -2005,6 +2173,13 @@ pub struct ShaperStatus {
     /// Packets it marked with ECN instead of dropping them, the same way.
     #[serde(default)]
     pub ecn_marks: Option<u64>,
+    /// The longest a packet waited at the send limit (µs): of the lane
+    /// relay's connections (they are held back, nothing of them is
+    /// dropped), and of the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_relay_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_rest_us: Option<u64>,
 }
 
 impl ShaperStatus {
@@ -2014,6 +2189,9 @@ impl ShaperStatus {
         let Some(bps) = self.rate_bps else {
             return format!("none: {}", self.note.as_deref().unwrap_or("-"));
         };
+        if self.limit {
+            return self.limit_text(bps);
+        }
         let mut out = format!("cake at {}", crate::config::format_rate(bps));
         if let Some(note) = &self.note {
             out.push_str(&format!(" ({note})"));
@@ -2026,6 +2204,35 @@ impl ShaperStatus {
             }
             (Some(drops), None) => out.push_str(&format!("; {drops} packets dropped")),
             _ => {}
+        }
+        out
+    }
+
+    /// ... of a send limit: "send limit 98.4mbit (learned: just below what
+    /// the path carries); 12 packets dropped, the longest wait 14 ms".
+    fn limit_text(&self, bps: u64) -> String {
+        // (What is learned has no round numbers.)
+        let shown = if bps >= 10_000_000 {
+            bps / 100_000 * 100_000
+        } else {
+            bps / 1000 * 1000
+        };
+        let mut out = format!("send limit {}", crate::config::format_rate(shown.max(1)));
+        if let Some(note) = &self.note {
+            out.push_str(&format!(" ({note})"));
+        }
+        if let Some(drops) = self.drops {
+            out.push_str(&format!("; {drops} packets dropped"));
+        }
+        let waits: Vec<String> = [
+            ("the relay's connections", self.wait_relay_us),
+            ("the rest", self.wait_rest_us),
+        ]
+        .iter()
+        .filter_map(|(what, us)| us.map(|us| format!("{what} {} ms", us.div_ceil(1000))))
+        .collect();
+        if !waits.is_empty() {
+            out.push_str(&format!("; the longest wait: {}", waits.join(", ")));
         }
         out
     }
@@ -2444,7 +2651,12 @@ impl PeerStatus {
         };
         match (self.split_above, &self.split_error) {
             (Some(limit), _) if self.split_between => Some(format!(
-                "frames larger than {limit} bytes go whole, their tunnel packets split between the boxes (the peer puts them together); IPv4 packets larger than 1500 bytes are split by this box, IPv6 senders are told 1500 (Packet Too Big){why}"
+                "frames larger than {limit} bytes go whole, their tunnel packets split between the boxes{} (the peer puts them together); IPv4 packets larger than 1500 bytes are split by this box, IPv6 senders are told 1500 (Packet Too Big){why}",
+                if self.bundled {
+                    ", the rest of one in the packet of the next"
+                } else {
+                    ""
+                }
             )),
             (Some(limit), _) => Some(format!(
                 "IPv4 packets larger than {limit} bytes are split by this box{}{why}",
@@ -3964,6 +4176,46 @@ mod tests {
                 .as_deref(),
             Some("frames split 7, Packet Too Big sent 0")
         );
+        // Split between the boxes, with the bundling and without.
+        let between = |more: &str| {
+            peer(&format!(
+                r#","split_above":1386,"split_between":true{more}"#
+            ))
+            .fragments_note()
+            .unwrap()
+        };
+        assert!(between("").contains("split between the boxes (the peer puts"));
+        assert!(
+            between(r#","bundled":true"#)
+                .contains("between the boxes, the rest of one in the packet of the next (the peer")
+        );
+        let bundle = BundleStatus {
+            sends: true,
+            peer_takes: true,
+            takes: true,
+            ..BundleStatus::default()
+        };
+        assert_eq!(bundle.text(), "both ways");
+        let bundle = BundleStatus {
+            frames: 16_000,
+            joined: 15_000,
+            alone: 900,
+            late: 100,
+            wait_mean_us: 140,
+            wait_max_us: 1030,
+            lost: 3,
+            ..bundle
+        };
+        assert_eq!(
+            bundle.text(),
+            "both ways; 16000 packets cut, the rest of 15000 in the next one (waited 0.1 ms, at most 1.0 ms); 3 pieces came without their other (all tunnels of the network)"
+        );
+        let off = BundleStatus {
+            off: true,
+            peer_takes: true,
+            ..BundleStatus::default()
+        };
+        assert_eq!(off.text(), "off here (WANDERLAN_BUNDLE=0)");
         assert_eq!(peer("").storm_note(), None);
         let storm = peer(
             r#","storm_drops":[{"vlan":20,"dropped":1520,"last_secs":5},{"vlan":30,"dropped":12,"last_secs":300}]"#,
@@ -4319,6 +4571,33 @@ mod tests {
             (true.into(), 3.into())
         );
         assert!(json.get("ipv6_why").is_none());
+        // The outages after which the legs went on at once: only where there
+        // were some (none from a daemon before it counts them).
+        assert!(!both.text().contains("outage"), "{}", both.text());
+        assert!(json.get("outages").is_none() && json.get("outage_ms").is_none());
+        let back = RelayStatus {
+            outages: 2,
+            outage_ms: Some(3210),
+            ..both.clone()
+        };
+        assert!(
+            back.text().ends_with(
+                "; IPv4 and IPv6; went on at once after 2 outages of the path (the last 3.2 s)"
+            ),
+            "{}",
+            back.text()
+        );
+        let once = RelayStatus {
+            outages: 1,
+            outage_ms: None,
+            ..both.clone()
+        };
+        assert!(
+            once.text()
+                .ends_with("; went on at once after 1 outage of the path"),
+            "{}",
+            once.text()
+        );
         let only = RelayStatus {
             ipv6: Some(false),
             ipv6_why: Some("the peer does not take IPv6".into()),

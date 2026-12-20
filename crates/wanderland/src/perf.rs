@@ -283,22 +283,17 @@ impl Softnet {
     }
 
     /// One line per online core, in hex: processed, dropped, time_squeeze,
-    /// …; the 13th column is the core (older kernels: the line).
+    /// …; the 13th column is the core.
     fn parse(text: &str) -> Self {
         let mut out = BTreeMap::new();
-        for (index, line) in text.lines().enumerate() {
+        for line in text.lines() {
             let columns: Vec<u32> = line
                 .split_whitespace()
                 .map_while(|c| u32::from_str_radix(c, 16).ok())
                 .collect();
-            if columns.len() < 3 {
-                continue;
+            if let Some(&cpu) = columns.get(12) {
+                out.insert(cpu, (columns[1], columns[2]));
             }
-            let cpu = columns
-                .get(12)
-                .copied()
-                .unwrap_or_else(|| u32::try_from(index).unwrap_or(u32::MAX));
-            out.insert(cpu, (columns[1], columns[2]));
         }
         Self(out)
     }
@@ -2222,10 +2217,6 @@ mod tests {
             softnet("00000001", "00000004"),
         );
         assert_eq!(s1.since(&s0), [(0, 2, 3)]);
-        assert_eq!(
-            Softnet::parse("00000001 00000002 00000003\n").0,
-            BTreeMap::from([(0, (2, 3))])
-        );
     }
 
     /// One core that limits is told from a CPU that does by how busy the

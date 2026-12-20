@@ -195,32 +195,73 @@ fn kind_of(link: &LinkState) -> &str {
 /// a device of either name that is no veth, or only one end, is left as it
 /// is.
 pub async fn ensure(net: &Netlink) -> Result<DetourDevices, String> {
+    let pair = ensure_pair(net, (SEND_DEVICE, BACK_DEVICE), ALIAS, local_mac()).await?;
+    let (send, back) = (&pair.send, &pair.back);
+    // The offloads, before they are up: nothing goes through with them.
+    let socket = ethtool_socket().map_err(|e| format!("ethtool: {e}"))?;
+    set_feature(&socket, SEND_DEVICE, ETHTOOL_GTXCSUM, ETHTOOL_STXCSUM)?;
+    set_feature(&socket, BACK_DEVICE, ETHTOOL_GGRO, ETHTOOL_SGRO)?;
+    up(net, [back, send]).await?;
+    put_program(net, back, back_name(), || {
+        load(&back_program(), "wl_detour")
+    })
+    .await?;
+    Ok(DetourDevices {
+        detour: Detour {
+            to: send.index,
+            back: back.index,
+        },
+        made: pair.made,
+    })
+}
+
+/// A veth pair of the daemon for its programs, as [`ensure_pair`] left it.
+#[derive(Debug, Clone)]
+pub(super) struct Pair {
+    /// The end the programs send out of, and the other.
+    pub(super) send: LinkState,
+    pub(super) back: LinkState,
+    /// It was not there.
+    pub(super) made: bool,
+}
+
+/// The veth pair of the names `send` and `back` there (made where neither
+/// end is), with the MTU [`MTU`] and `alias`, no IPv6 on either (where
+/// `/proc/sys` can be written); not up yet where it was not ([`up`]). Why
+/// not where it cannot be: a device of either name that is no veth, or only
+/// one end, is left as it is.
+pub(super) async fn ensure_pair(
+    net: &Netlink,
+    (send_name, back_name): (&str, &str),
+    alias: &str,
+    mac: [u8; 6],
+) -> Result<Pair, String> {
     let find = async || -> Result<(Option<LinkState>, Option<LinkState>), String> {
         let links = net.links().await.map_err(|e| e.to_string())?;
         let of = |name: &str| links.iter().find(|l| l.name == name).cloned();
-        Ok((of(SEND_DEVICE), of(BACK_DEVICE)))
+        Ok((of(send_name), of(back_name)))
     };
     let mut made = false;
     let (send, back) = match find().await? {
         (None, None) => {
-            net.create_veth(SEND_DEVICE, BACK_DEVICE, local_mac())
+            net.create_veth(send_name, back_name, mac)
                 .await
                 .map_err(|e| e.to_string())?;
             made = true;
             match find().await? {
                 (Some(send), Some(back)) => (send, back),
-                _ => return Err(format!("{SEND_DEVICE} is gone right after it was made")),
+                _ => return Err(format!("{send_name} is gone right after it was made")),
             }
         }
         (Some(send), Some(back)) => (send, back),
         (Some(_), None) => {
             return Err(format!(
-                "{SEND_DEVICE} is there without {BACK_DEVICE}: it is left as it is"
+                "{send_name} is there without {back_name}: it is left as it is"
             ));
         }
         (None, Some(_)) => {
             return Err(format!(
-                "{BACK_DEVICE} is there without {SEND_DEVICE}: it is left as it is"
+                "{back_name} is there without {send_name}: it is left as it is"
             ));
         }
     };
@@ -237,14 +278,14 @@ pub async fn ensure(net: &Netlink) -> Result<DetourDevices, String> {
     // (The ends of one pair: each the master-less peer of the other.)
     if send.master.is_some() || back.master.is_some() {
         return Err(format!(
-            "{SEND_DEVICE} or {BACK_DEVICE} is the port of a bridge: it is left as it is"
+            "{send_name} or {back_name} is the port of a bridge: it is left as it is"
         ));
     }
     for link in [&send, &back] {
         quiet(&link.name);
         let update = LinkUpdate {
             mtu: (link.mtu != MTU).then_some(MTU),
-            alias: (link.alias.as_deref() != Some(ALIAS)).then(|| ALIAS.to_string()),
+            alias: (link.alias.as_deref() != Some(alias)).then(|| alias.to_string()),
             ..LinkUpdate::default()
         };
         if update != LinkUpdate::default() {
@@ -253,11 +294,12 @@ pub async fn ensure(net: &Netlink) -> Result<DetourDevices, String> {
                 .map_err(|e| format!("{}: {e}", link.name))?;
         }
     }
-    // The offloads, before they are up: nothing goes through with them.
-    let socket = ethtool_socket().map_err(|e| format!("ethtool: {e}"))?;
-    set_feature(&socket, SEND_DEVICE, ETHTOOL_GTXCSUM, ETHTOOL_STXCSUM)?;
-    set_feature(&socket, BACK_DEVICE, ETHTOOL_GGRO, ETHTOOL_SGRO)?;
-    for link in [&back, &send] {
+    Ok(Pair { send, back, made })
+}
+
+/// The devices up that were not.
+pub(super) async fn up(net: &Netlink, links: [&LinkState; 2]) -> Result<(), String> {
+    for link in links {
         if !link.admin_up {
             let up = LinkUpdate {
                 up: Some(true),
@@ -268,29 +310,28 @@ pub async fn ensure(net: &Netlink) -> Result<DetourDevices, String> {
                 .map_err(|e| format!("{}: {e}", link.name))?;
         }
     }
-    put_back_program(net, back.index).await?;
-    Ok(DetourDevices {
-        detour: Detour {
-            to: send.index,
-            back: back.index,
-        },
-        made,
-    })
+    Ok(())
 }
 
-/// The program of [`BACK_DEVICE`] (interface `index`) in place, on its
+/// The program `program` loads, named `name`, on the ingress of `link` (an
+/// end of a pair of the daemon), on its
 /// clsact qdisc (made where there is none); left as it is where a filter
-/// with its name is there. (It looks at this device alone: the watch runs
-/// beside the reconciliation, and [`TcOps::tc_state`], which is for that
-/// one only, closes the programs no filter uses yet, so also one that is
-/// just being put in place.)
-async fn put_back_program(net: &Netlink, index: u32) -> Result<(), String> {
-    let name = back_name();
+/// with its name is there. (It looks at this device alone: the watches of
+/// the pairs run beside the reconciliation, and [`TcOps::tc_state`], which
+/// is for that one only, closes the programs no filter uses yet, so also
+/// one that is just being put in place.)
+pub(super) async fn put_program(
+    net: &Netlink,
+    link: &LinkState,
+    name: String,
+    program: impl FnOnce() -> Result<OwnedFd, String>,
+) -> Result<(), String> {
+    let (index, dev) = (link.index, &link.name);
     // (Without a clsact qdisc: no filters.)
     let filters = net
         .filters(index, Direction::Ingress)
         .await
-        .map_err(|e| format!("{BACK_DEVICE}: {e}"))?;
+        .map_err(|e| format!("{dev}: {e}"))?;
     if filters
         .iter()
         .any(|(place, n)| *place == (BACK_PRIO, BACK_HANDLE) && n.as_deref() == Some(&name))
@@ -303,11 +344,11 @@ async fn put_back_program(net: &Netlink, index: u32) -> Result<(), String> {
         // record would stay in the state directory, also after a reset.)
         Ok(()) => super::clsact::note_removed(index),
         Err(e) if errno(&e) == Some(libc::EEXIST) => {}
-        Err(e) => return Err(format!("{BACK_DEVICE}: {e}")),
+        Err(e) => return Err(format!("{dev}: {e}")),
     }
-    let fd = load(&back_program(), "wl_detour").map_err(|e| format!("{BACK_DEVICE}: {e}"))?;
+    let fd = program().map_err(|e| format!("{dev}: {e}"))?;
     net.set_bpf(
-        "put the program of the detour",
+        "put a program of the daemon's veth pairs",
         index,
         Direction::Ingress,
         (BACK_PRIO, BACK_HANDLE),
@@ -315,7 +356,22 @@ async fn put_back_program(net: &Netlink, index: u32) -> Result<(), String> {
         name,
     )
     .await
-    .map_err(|e| format!("{BACK_DEVICE}: {e}"))
+    .map_err(|e| format!("{dev}: {e}"))
+}
+
+/// Removes the pair whose end `name` is a veth (its peer goes with it):
+/// true where it went. A device of the name of another kind is left as it
+/// is.
+pub(super) async fn remove_pair(net: &Netlink, name: &str) -> Result<bool, String> {
+    let veth = LinkKind::Other("veth".into());
+    let links = net.links().await.map_err(|e| e.to_string())?;
+    let Some(link) = links.iter().find(|l| l.name == name && l.kind == veth) else {
+        return Ok(false);
+    };
+    net.delete_link(link.index)
+        .await
+        .map_err(|e| format!("{name}: {e}"))?;
+    Ok(true)
 }
 
 /// Removes the devices of the detour where [`SEND_DEVICE`] is a veth (its
@@ -323,18 +379,7 @@ async fn put_back_program(net: &Netlink, index: u32) -> Result<(), String> {
 /// made them): true where they went. A device of the name of another kind
 /// is left as it is.
 pub async fn remove(net: &Netlink) -> Result<bool, String> {
-    let veth = LinkKind::Other("veth".into());
-    let links = net.links().await.map_err(|e| e.to_string())?;
-    let Some(link) = links
-        .iter()
-        .find(|l| l.name == SEND_DEVICE && l.kind == veth)
-    else {
-        return Ok(false);
-    };
-    net.delete_link(link.index)
-        .await
-        .map_err(|e| format!("{SEND_DEVICE}: {e}"))?;
-    Ok(true)
+    remove_pair(net, SEND_DEVICE).await
 }
 
 /// A locally administered MAC for [`SEND_DEVICE`] (its peer gets a random
@@ -543,10 +588,10 @@ mod tests {
                     assert_eq!((run.ret, word(&out, SKB_CB0)), (PASSED, 0), "limit {limit}");
                     assert_eq!(run.out, frame);
                 }
-                // One that came back (6.1 on: the interface it came in on).
-                if let Ok((run, _)) = test_run_skb(tunnel, &big, &skb([0; 4], 5, seg, d.back), 1) {
-                    assert_eq!(run.ret, PASSED, "never twice");
-                }
+                // One that came back.
+                let back = skb([0; 4], 5, seg, d.back);
+                let (run, _) = test_run_skb(tunnel, &big, &back, 1).unwrap();
+                assert_eq!(run.ret, PASSED, "never twice");
             }
         }
 
@@ -895,6 +940,101 @@ mod tests {
                 net.delete_link(a).await.unwrap();
                 assert!(remove(&net).await.unwrap(), "the pair goes");
                 assert!(!remove(&net).await.unwrap());
+            });
+        }
+
+        /// Where the tunnel packets are cut on the WireGuard device
+        /// (`cut_later`): the large datagrams of a socket go whole, but
+        /// through the detour first, so that their checksum is computed
+        /// before anything is cut; the small ones of their flow follow them
+        /// there, and none passes another.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn a_flow_cut_later_keeps_its_order_through_the_detour() {
+            restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let _ = remove(&net).await;
+                net.create_veth("wldta", "wldtb", [2, 0, 0, 0, 0, 1])
+                    .await
+                    .unwrap();
+                let links = net.links().await.unwrap();
+                let index = |n: &str| links.iter().find(|l| l.name == n).unwrap().index;
+                let (a, b) = (index("wldta"), index("wldtb"));
+                for i in [a, b] {
+                    let up = LinkUpdate {
+                        up: Some(true),
+                        ..LinkUpdate::default()
+                    };
+                    net.update_link(i, &up).await.unwrap();
+                }
+                net.add_clsact(a).await.unwrap();
+                let devices = ensure(&net).await.unwrap();
+                let spec = HookSpec {
+                    frag: Some(1386),
+                    whole: true,
+                    cut_later: true,
+                    detour: Some(devices.detour),
+                    count: true,
+                    ..HookSpec::new(Direction::Egress)
+                };
+                net.set_hook(a, &spec).await.unwrap();
+                let rx = packets(b);
+                broadcasts(&rx);
+                let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+                tx.set_broadcast(true).unwrap();
+                let dev = b"wldta\0";
+                // SAFETY: `dev` lives for the call, with its length.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        tx.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_BINDTODEVICE,
+                        dev.as_ptr().cast(),
+                        u32::try_from(dev.len()).unwrap(),
+                    )
+                };
+                assert_eq!(rc, 0, "SO_BINDTODEVICE");
+                let sent: Vec<Vec<u8>> = (0..120u32)
+                    .map(|n| {
+                        let size = [1472, 60, 700][n as usize % 3];
+                        let mut d = n.to_be_bytes().to_vec();
+                        d.extend((4..size).map(|i| (i * 7 + n) as u8));
+                        d
+                    })
+                    .collect();
+                // (As many at a time as the buffer of the reader takes.)
+                let mut got = Vec::new();
+                for some in sent.chunks(30) {
+                    for d in some {
+                        tx.send_to(d, "255.255.255.255:5555").unwrap();
+                    }
+                    got.extend(broadcasts(&rx));
+                }
+                assert_eq!(
+                    got.iter()
+                        .map(|f| u32::from_be_bytes(f[42..46].try_into().unwrap()))
+                        .collect::<Vec<_>>(),
+                    (0..120).collect::<Vec<_>>(),
+                    "in their order"
+                );
+                for (f, d) in got.iter().zip(&sent) {
+                    let udp = &f[34..42 + d.len()];
+                    assert_eq!(udp[8..], d[..]);
+                    // (The small ones that went round have theirs computed
+                    // as well.)
+                    assert!(checksum_right(&f[26..30], udp), "UDP checksum");
+                }
+                let counts = net.hook_counts().await.unwrap();
+                assert_eq!(
+                    (
+                        counts.get(&(a, Count::Detoured)),
+                        counts.get(&(a, Count::Split))
+                    ),
+                    (Some(&40), None),
+                    "the large ones only"
+                );
+                net.delete_link(a).await.unwrap();
+                assert!(remove(&net).await.unwrap());
             });
         }
     }

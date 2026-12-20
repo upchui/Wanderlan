@@ -2,11 +2,76 @@
 
 # Installation
 
-What every site needs (the system, a trunk, the transport network and
-its ports) is listed under [Requirements](../README.md#requirements) in
+What every site needs (the system and its kernel, a trunk, the transport
+network and its ports) is listed under [Requirements](../README.md#requirements) in
 the README, and the commands that add the APT repository and install the
 package under [Installation](../README.md#installation). This page has the
 details.
+
+## Older kernels
+
+wanderlan needs **Linux 6.6 or later**; what counts is the kernel that runs
+(`uname -r`), not the distribution. Supported are Debian 13, Ubuntu 24.04,
+Proxmox VE 9 and Raspberry Pi OS with its kernels 6.6 (from 6.6.47 on), 6.12
+and 6.18. Another system with such a kernel is not refused (Proxmox VE 8
+with its 6.8 or Debian 12 with a kernel of its backports, say), but it is
+neither supported nor tested any more.
+
+**1.3.31 is the last version for older kernels**: Debian 12 with its own
+6.1, Raspberry Pi OS with 6.1 or 5.15. It stays in the APT repository for
+good, but gets no changes any more.
+
+**An update on such a box is refused before anything is stopped.** `sudo apt
+upgrade` (and unattended upgrades) ends with an error of wanderlan, the
+version there stays, and its daemon and its tunnels go on without a break:
+
+```
+wanderlan 1.4.0 needs Linux 6.6 or later, and this box runs 6.1.0-28-amd64.
+It was not updated: wanderlan 1.3.31 stays, its daemon and its tunnels go on.
+
+  First finish what else this update brought, if anything (a new kernel, say):
+    sudo apt --fix-broken install
+
+  For new versions: install a newer kernel, reboot the box and run
+  `sudo apt upgrade` again.
+
+  To stay on this kernel: wanderlan 1.3.31 is the last version for it.
+    sudo apt-mark hold wanderlan       (updates leave it alone from then on)
+```
+
+APT stops after an error: other packages of the same run are unpacked then,
+but not set up, and a new kernel among them has no initramfs yet. `sudo apt
+--fix-broken install` sets them up and leaves wanderlan as it is; do that
+before a reboot. (`unattended-upgrades` installs the packages one by one, so
+there nothing is left half done.)
+
+Then choose one of the two:
+
+* **A newer kernel.** On Raspberry Pi OS 12 `sudo apt full-upgrade` brings
+  one; on Debian 12 the package `linux-image-amd64` (or `-arm64`) of
+  `bookworm-backports`, or an upgrade to Debian 13. Reboot, then run `sudo apt
+  upgrade` again. Where a newer kernel is installed already and only the
+  reboot is missing, the message says so and names it.
+* **Stay on 1.3.31.**
+
+  ```sh
+  sudo apt install wanderlan=1.3.31     # with an older version on the box
+  sudo apt-mark hold wanderlan          # updates leave it alone from then on
+  ```
+
+  Without the hold every `apt upgrade` tries the new version again and ends
+  with that error, before the other packages are set up. `sudo apt-mark
+  unhold wanderlan` lets updates in again.
+
+A box that updated and then boots an old kernel (a fallback entry of the
+boot loader, a downgraded kernel) runs no tunnels: the daemon does not start
+there, `systemctl status wanderland`, `wanderlan status` and `wanderlan
+kernel` say why and what to do. The next start on a newer kernel is as
+before; nothing of the configuration changes.
+
+In a chroot or a container without an init, where images of boxes are
+built, the package installs on any kernel: the one that runs there is that
+of the machine that builds.
 
 ## Kernel modules and BPF
 
@@ -39,15 +104,20 @@ MSS](how-it-works.md#mtu-and-mss), [VLAN mappings](concepts.md#vlan-mappings), [
 [Clients behind NAT](concepts.md#clients-behind-nat) and [Local
 breakout](local-breakout.md)): without BPF no MSS clamping, no mappings, no
 passing VLANs on between servers, no clients behind NAT, no local
-breakout, and packets are fragmented outside only. Where the kernel has
-TCX (6.6 and later) and a BPF file system is mounted at `/sys/fs/bpf`
-(systemd mounts one), the programs hang on TCX links, else on filters of
-`cls_bpf` on a `clsact` qdisc (`sch_ingress`). nftables serves
+breakout, and packets are fragmented outside only. Where a BPF file system
+is mounted at `/sys/fs/bpf` (systemd mounts one), the programs hang on TCX
+links, else on filters of `cls_bpf` on a `clsact` qdisc (`sch_ingress`). nftables serves
 skipping connection tracking and the local breakout (its marks and NAT; a
 network of servers runs without it); nftables for bridges is not needed
 (Raspberry Pi kernels, which lack parts of it, get the same breakout as
 all others). `wanderlan kernel` checks a box (also before it is set up,
 e.g. a small board with the kernel of its vendor) and says what it lacks.
+
+The first 6.6 kernels of **Raspberry Pi OS** (6.6.20 to 6.6.31) are built
+without the VLAN filtering of the bridge
+(`CONFIG_BRIDGE_VLAN_FILTERING`), which every site needs: `wanderlan
+kernel` lists "Bridge and tunnels" as `MISSING` there. From 6.6.47 on they
+have it; `sudo apt full-upgrade` and a reboot bring it.
 
 **No IPv6 needed for encrypted tunnels.** The VXLAN tunnels inside
 WireGuard run over IPv4 between inner addresses (240.0.0.0/5), also in a
@@ -55,18 +125,6 @@ network over IPv6: a box with IPv6 off (`ipv6.disable=1` on the kernel
 command line, or `net.ipv6.conf.all.disable_ipv6 = 1` with a read-only
 /proc/sys in a container) runs them as any other, and the daemon writes
 no sysctl for them.
-
-**Raspberry Pi OS 11** (bullseye) is not supported: its kernels (5.15,
-6.1) are built without the VLAN filtering of the bridge
-(`CONFIG_BRIDGE_VLAN_FILTERING`), which wanderlan needs. `wanderlan
-kernel` says so where it can read the kernel configuration
-(`/boot/config-<release>` or `/proc/config.gz`): it lists "Bridge and
-tunnels" as `MISSING` and ends with "wanderlan cannot run on this
-kernel". Raspberry Pi OS 12 (bookworm) and later work; the programs are
-checked on the kernels 6.6, 6.12 and 6.18 of their archive ([MTU and
-MSS](how-it-works.md#mtu-and-mss)). Those checks keep the
-kernels of Pi OS 11 (`scripts/pi-kernels.sh`), because other boards run
-such kernels.
 
 ![Output of wanderlan kernel: each kernel module and which function of wanderlan works on this kernel](screenshots/cli-kernel.svg)
 
@@ -137,7 +195,8 @@ Every push to `main` that passes all tests is published with a version of
 its own: 1.3.0, 1.3.1, 1.3.2 and so on (one version per push, however many
 commits it brings); the package is named exactly like the version, and
 `wanderlan --version` also names the commit (`wanderlan 1.3.2 (c463aa1)`),
-so `sudo apt upgrade` always brings the newest one. The last 20 versions and
+so `sudo apt upgrade` always brings the newest one (on a kernel before 6.6
+none after 1.3.31, see [Older kernels](#older-kernels)). The last 20 versions and
 every tagged release stay in the repository: `apt-cache madison wanderlan`
 lists them, `sudo apt install wanderlan=<version>` goes back. Update all
 sites to the same version. An update restarts the daemon, which resets
@@ -275,7 +334,7 @@ NetworkManager or networkd, keeps its configuration (and the box its
 management access); both leave a `br0` that wanderlan made alone anyway.
 A file of the same name in `/etc/NetworkManager/conf.d` or
 `/etc/systemd/network` replaces a drop-in.
-dhcpcd (Raspberry Pi OS 11) has no such directory, and the package does not
+dhcpcd (where the box uses it) has no such directory, and the package does not
 edit `/etc/dhcpcd.conf`: where dhcpcd runs for all interfaces, `wanderlan
 kernel`, the log and the status name the `denyinterfaces` line to add there
 (without `br0`, where the box's own address may be).

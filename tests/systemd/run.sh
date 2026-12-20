@@ -3,8 +3,9 @@
 # through what users do: read `man wanderlan`, start a network, invite,
 # join, type `wanderland` by
 # mistake, delete the socket, reset, start a new network while the old one
-# still lists the site, join again, update from the previous version and
-# downgrade back, kill, crash, restart, stop, update, remove and install
+# still lists the site, join again, update from the previous version (first
+# refused, on a kernel too old for this one) and downgrade back, kill, crash,
+# restart, stop, start on a kernel too old, update, remove and install
 # again. After every step
 # both services must be active, restarted only as expected, and their
 # journals free of internal errors; after every end of the daemon nothing of
@@ -158,10 +159,14 @@ relay_kernel() {
 }
 # relay_ready <box> <peer>: its lane relay splits toward the peer now.
 relay_ready() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] | select(.name == $p) | .relay.ready == true' >/dev/null; }
+# legs_short <box> <peer>: its legs' packets to the peer go without the
+# MPTCP option now.
+legs_short() { x "$1" "wanderlan status --json" | jq -e --arg p "$2" '.peers[] | select(.name == $p) | .relay.short == true' >/dev/null; }
 # relay_left <box>: what of the lane relay is on the box (wl-state: its
 # rules, routes, MPTCP endpoints, limits, resend time and blackhole_timeout
-# other than at boot, its record, its veths, its pins).
-relay_left() { x "$1" wl-state | grep -E '^(relay |link wlr|pin relay|file /var/lib/wanderlan/relay)'; }
+# other than at boot, its record, its veths, its pins). (wlr1 and so on are
+# its veths; wlrest is that of the bundling, there while the daemon runs.)
+relay_left() { x "$1" wl-state | grep -E '^(relay |link wlr[0-9]|pin relay|file /var/lib/wanderlan/relay)'; }
 # lanes_four <box> <peer>: its tunnel to the peer has four WireGuard lanes.
 lanes_four() {
   [ "$(x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .wireguard.lanes.agreed // 1')" = 4 ]
@@ -364,6 +369,10 @@ if [ "$RELAY" = 1 ]; then
   with_lanes alpha beta
   wait_for 120 "alpha: the lane relay splits toward beta (ready)" relay_ready alpha beta
   wait_for 60 "beta: the lane relay splits toward alpha (ready)" relay_ready beta alpha
+  # (The kernel takes the programs of it under the unit's few capabilities.)
+  for s in alpha:beta beta:alpha; do
+    wait_for 60 "${s%:*}: the packets of the legs to ${s#*:} go without the MPTCP option" legs_short "${s%:*}" "${s#*:}"
+  done
   # (Not "out": check has a local of that name, which eval would read.)
   relay_out=$(relay_left alpha)
   echo "  info  what of the lane relay is on alpha (and $(grep -c '^link wlr' <<<"$relay_out") veths wlr<k>):"
@@ -612,21 +621,34 @@ wait_for 60 "beta: alpha says again that it puts the tunnel packets together" \
   eval '[ "$(split_between_of beta alpha)" = true ]'
 check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
 # (A tunnel with lanes splits them whatever is set and the path does with
-# fragments; with one lane beta follows the test of the path again. So the
-# lanes first: beta has just started and has one until it heard alpha's
-# offer, up to 6 s. And about 5 s after the start it takes what alpha can do
-# back until alpha's next answer, 0.2 s in which it splits by itself.)
+# fragments. With one lane beta follows the test of the path again, where
+# the boxes do not bundle: those that do cut the frames on any path.)
 if [ "$RELAY" = 1 ]; then
+  # (Beta has just started and has one lane until it heard alpha's offer, up to
+  # 6 s. And about 5 s after the start it takes what alpha can do back until
+  # alpha's next answer, 0.2 s in which it splits by itself.)
   with_lanes beta alpha
   sleep 3
   wait_for 10 "beta still splits them between the boxes: its tunnel to alpha has lanes" \
     eval '[ "$(split_between_of beta alpha)" = true ]'
   check "beta: one lane to alpha" x beta "wanderlan settings lanes alpha 1 --confirm"
+  wait_for 60 "beta: one lane to alpha now" eval '! lanes_four beta alpha'
 fi
-wait_for 30 "beta no longer splits them (the path keeps the fragments; its program only clamps the MSS)" \
+bundled_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | "\(.split_above) \(.bundled // false)"'; }
+wait_for 60 "beta cuts them still, though the path keeps the fragments: it bundles to alpha" \
+  eval '[ "$(bundled_of beta alpha)" = "1386 true" ]'
+# The bundling off at alpha: beta's frames to it go as to a box of before.
+drop_in=/run/systemd/system/wanderland.service.d
+check "alpha: the bundling off (WANDERLAN_BUNDLE=0)" \
+  x alpha "mkdir -p $drop_in && printf '[Service]\nEnvironment=WANDERLAN_BUNDLE=0\n' > $drop_in/bundle.conf && systemctl daemon-reload && systemctl restart wanderland"
+wait_for 60 "beta no longer splits them (the path keeps the fragments; its program only clamps the MSS)" \
   x beta "! wl-hooks \$(tun alpha) egress | grep -q 'frag=' && wl-hooks \$(tun alpha) egress | grep -q ' mss='"
 wait_for 30 "the program is released while beta runs on" released "$ids"
 wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
+check "alpha: the bundling on again" \
+  x alpha "rm $drop_in/bundle.conf && rmdir $drop_in && systemctl daemon-reload && systemctl restart wanderland"
+wait_for 90 "beta bundles to alpha again" eval '[ "$(bundled_of beta alpha)" = "1386 true" ]'
+wait_for 30 "VLAN 20: the clients reach each other with the bundling" ping_ok
 if [ "$RELAY" = 1 ]; then
   check "beta: the lanes of its tunnel to alpha as before" \
     x beta "wanderlan settings lanes alpha default --confirm"
@@ -793,6 +815,43 @@ show_state() {
       && grep -q "^nft " <<<"$shown"'
 }
 
+# old_kernel <host>: the host says it runs Linux 6.1 (/proc is the kernel's
+# own: a file mounted over the one that tells the release). real_kernel
+# <host> takes that back.
+OLD_RELEASE=6.1.0-28-amd64
+old_kernel() {
+  x "$1" "echo $OLD_RELEASE > /run/old-osrelease && mount --bind /run/old-osrelease /proc/sys/kernel/osrelease \
+    && [ \"\$(cat /proc/sys/kernel/osrelease)\" = $OLD_RELEASE ]"
+}
+real_kernel() { x "$1" "umount /proc/sys/kernel/osrelease && rm /run/old-osrelease"; }
+# service_of <host>: which daemon runs there and since when, the restarts of
+# systemd, the state of the package.
+service_of() {
+  x "$1" "systemctl show -p MainPID,NRestarts,ActiveState,ActiveEnterTimestampMonotonic wanderland
+    dpkg-query -W -f '\${Version} \${Status}\n' wanderlan"
+}
+# refused <what> <host> <text> [<other package>]: apt-get does not install
+# this version there: it fails, says <text>, and the daemon, its package and
+# its service are as before ($service).
+refused() {
+  local what="$1" host="$2" out
+  if out=$(x "$host" "DEBIAN_FRONTEND=noninteractive apt-get -y -q install $DEBS/wanderlan.deb ${4:-} </dev/null 2>&1"); then
+    fail "$what: apt-get installed it"
+  else
+    pass "$what: apt-get fails"
+  fi
+  while read -r text; do
+    if grep -qF -- "$text" <<<"$out"; then
+      pass "it says: $text"
+    else
+      fail "it does not say: $text"
+      tail -n 30 <<<"$out" | sed 's/^/          /'
+    fi
+  done <<<"$3"
+  check "$host: the same daemon runs on, not restarted, the package as before" \
+    test "$(service_of "$host")" = "$service"
+}
+
 begin "Update from the previous version ($prev_ver) and downgrade back"
 # The mapping, the split and the breakout are set with this version, before
 # the downgrade: its network takes only signed changes and $prev_ver signs
@@ -831,6 +890,51 @@ works "with $prev_ver"
 before=$(settled beta --bpf)
 check "beta ($prev_ver) uses BPF programs ($(grep -c '^prog' <<<"$before")), the kernel lists them as wanderlan's" \
   eval 'grep -q "^prog" <<<"$before" && listed beta "$before"'
+
+# On a kernel before 6.6 the update stops before it touches anything. (The
+# postinst of $prev_ver restarts the daemon after an update that stopped, so
+# this also checks that the preinst keeps it from that.) A ping goes through
+# the tunnel all the while.
+check "beta says it runs Linux 6.1" old_kernel beta
+service=$(service_of beta)
+x c-alpha "rm -f /tmp/refused.txt; timeout -s INT 300 ping -i 0.05 10.20.0.2 > /tmp/refused.txt" &
+pinging=$!
+says="wanderlan $new_ver needs Linux 6.6 or later, and this box runs $OLD_RELEASE.
+It was not updated: wanderlan $prev_ver stays, its daemon and its tunnels go on.
+sudo apt --fix-broken install
+For new versions: install a newer kernel, reboot the box and run
+wanderlan 1.3.31 is the last version for it.
+sudo apt-mark hold wanderlan"
+# (Not where that is the version on the box.)
+[ "$prev_ver" = 1.3.31 ] || says+=$'\nsudo apt install wanderlan=1.3.31'
+for try in 1 2; do
+  refused "beta, kernel 6.1, try $try" beta "$says"
+done
+x beta "mkdir -p /lib/modules/6.12.9+bpo-amd64 && touch /lib/modules/6.12.9+bpo-amd64/modules.builtin"
+refused "beta, kernel 6.1, a newer one installed but not booted" beta \
+  "Linux 6.12.9+bpo-amd64 is on the box already, but not running: then reboot the box"
+x beta "rm -r /lib/modules/6.12.9+bpo-amd64"
+# APT stops after the error: another package of the same run stays unpacked
+# (a new kernel without its initramfs, say). What the message says sets it up
+# and leaves wanderlan alone.
+x beta "mkdir -p /tmp/other/DEBIAN && printf 'Package: wl-other\nVersion: 1\nArchitecture: all\nMaintainer: test <test@example.org>\nDescription: another package of the same update\n' \
+  > /tmp/other/DEBIAN/control && dpkg-deb -b /tmp/other /tmp/wl-other.deb"
+refused "beta, kernel 6.1, with another package in the same run" beta "sudo apt --fix-broken install" /tmp/wl-other.deb
+other() { x beta "dpkg-query -W -f '\${db:Status-Status}' wl-other"; }
+check "the other package is unpacked, not set up" test "$(other)" = unpacked
+apt_get "beta: apt-get --fix-broken install" beta --fix-broken install
+check "the other package is set up" test "$(other)" = installed
+check "beta: the same daemon runs on after that, the package as before" test "$(service_of beta)" = "$service"
+x beta "dpkg -P wl-other"
+check "beta: dpkg finds nothing half done" eval '[ -z "$(x beta "dpkg --audit")" ]'
+check "beta: the line that keeps the daemon running is in its postinst once" \
+  test "$(x beta "grep -cxF 'if [ \"\$1\" = \"abort-upgrade\" ]; then exit 0; fi' \$(dpkg-query --control-path wanderlan postinst)")" = 1
+x c-alpha "pkill -INT -x ping"
+wait "$pinging"
+lost=$(x c-alpha "tail -n 2 /tmp/refused.txt")
+check "the ping through the tunnel went on during the refused updates ($(head -n 1 <<<"$lost"))" \
+  eval 'awk "/packet loss/ {for (i = 1; i <= NF; i++) if (\$i ~ /%/) {sub(/%/, \"\", \$i); exit !(\$i <= 2)}}" <<<"$lost"'
+check "beta says its own kernel again" real_kernel beta
 
 cursor=$(journal_cursor beta)
 apt_get "beta: apt-get updates to $new_ver" beta install "$DEBS/wanderlan.deb"
@@ -952,6 +1056,35 @@ nothing_left "stopping removes everything: interfaces, tc, nftables, BPF, socket
 x alpha "systemctl start wanderland"
 wait_for 20 "alpha runs again after a start" x alpha "wanderlan status --json | jq -e '.state == \"running\"'"
 wait_for 30 "VLAN 20 works after the start" ping_ok
+healthy
+
+begin "A kernel too old under this version (an old one booted again): the daemon does not start and says why"
+check "alpha says it runs Linux 6.1" old_kernel alpha
+cursor=$(journal_cursor alpha)
+# (A simple service: systemctl does not wait for the daemon's end.)
+x alpha "systemctl restart wanderland"
+ended() {
+  x alpha "systemctl show -p ActiveState,ExecMainStatus,NRestarts wanderland | sort | tr '\n' ' '" |
+    grep -qx "ActiveState=failed ExecMainStatus=78 NRestarts=0 "
+}
+wait_for 20 "the service failed with the exit code of a kernel too old (78)" ended
+why="wanderlan needs Linux 6.6 or later, this box runs $OLD_RELEASE"
+check "its journal says why" \
+  eval 'journal_since alpha "$cursor" | grep -F "wanderland does not start: $why" >/dev/null'
+out=$(x alpha "wanderlan status" 2>&1) && fail "wanderlan status ends with 0"
+expect_output "wanderlan status says why" "the wanderlan daemon is not running: $why" "$out"
+out=$(x alpha "wanderlan kernel" 2>&1) && fail "wanderlan kernel ends with 0"
+expect_output "wanderlan kernel says why" "$why" "$out"
+out=$(x alpha "wanderlan check" 2>&1)
+expect_output "wanderlan check is critical and says why" "^CRITICAL.*$why" "$out"
+nothing_left "nothing of wanderlan is left on alpha" alpha beta
+# (RestartSec is 2 s.)
+sleep 5
+check "systemd does not start it again" ended
+check "alpha says its own kernel again" real_kernel alpha
+x alpha "systemctl start wanderland"
+wait_for 20 "alpha runs again" x alpha "wanderlan status --json | jq -e '.state == \"running\"'"
+wait_for 30 "VLAN 20 works again" ping_ok
 healthy
 
 begin "An update restarts the daemon"

@@ -394,19 +394,32 @@ const WG_WATCH_EVERY: Duration = Duration::from_secs(5);
 const LANE_WATCH_EVERY: Duration = Duration::from_secs(1);
 /// How long after a peer's WireGuard was set anew at its restart a
 /// handshake must have come, else it is set anew once more
-/// ([`Controller::recheck_wireguard_resets`]).
-const WG_RESET_RECHECK: Duration = Duration::from_secs(1);
-/// How often the WireGuard of a peer that started again is set anew at
-/// most (the first included).
-const WG_RESET_TRIES: u8 = 3;
+/// ([`Controller::recheck_wireguard_resets`]): once a second, as the daemon
+/// looks every second (a little less, so that a look that comes a moment
+/// early does not leave a round out). On a slow path [`reset_wait`].
+const WG_RESET_RECHECK: Duration = Duration::from_millis(900);
+/// How long the WireGuard of a peer that started again is set anew that
+/// way, from the first time on. A daemon that starts on a busy box may need
+/// some seconds until it puts this site into its device.
+const WG_RESET_FOR: Duration = Duration::from_secs(10);
 
-/// What follows a check of a peer whose WireGuard was set anew `tries`
-/// times, the last at `set` (wall clock): `handshake` is its peer in the
-/// device (`None`: not there; `Some(None)`: no handshake yet).
+/// How long a handshake may take before the peer is set anew once more:
+/// [`WG_RESET_RECHECK`], or twice the round trip of the path where that is
+/// more. Set anew, the peer drops the answer that is still on its way.
+fn reset_wait(rtt_ms: Option<f64>) -> Duration {
+    let trips = rtt_ms
+        .and_then(|ms| Duration::try_from_secs_f64(2.0 * ms / 1e3).ok())
+        .unwrap_or_default();
+    WG_RESET_RECHECK.max(trips)
+}
+
+/// What follows a check of a peer whose WireGuard was set anew, first
+/// `since` ago and last at `set` (wall clock): `handshake` is its peer in
+/// the device (`None`: not there; `Some(None)`: no handshake yet).
 #[derive(Debug, PartialEq, Eq)]
 enum ResetNext {
     /// Nothing more: it shook hands since, it is gone, or it was set anew
-    /// often enough.
+    /// for long enough.
     Done,
     /// Set it anew once more.
     Again,
@@ -415,11 +428,11 @@ enum ResetNext {
 fn reset_next(
     handshake: Option<Option<std::time::SystemTime>>,
     set: std::time::SystemTime,
-    tries: u8,
+    since: Duration,
 ) -> ResetNext {
     match handshake {
-        Some(None) if tries < WG_RESET_TRIES => ResetNext::Again,
-        Some(Some(at)) if at < set && tries < WG_RESET_TRIES => ResetNext::Again,
+        Some(None) if since < WG_RESET_FOR => ResetNext::Again,
+        Some(Some(at)) if at < set && since < WG_RESET_FOR => ResetNext::Again,
         _ => ResetNext::Done,
     }
 }
@@ -565,6 +578,13 @@ struct Controller {
     /// the answers to the probes of its encrypted peers say so, unless the
     /// compression is off here.
     decodes: bool,
+    /// The network's WireGuard devices put the bundles of their peers
+    /// together, the same way ([`wanderlan_core::datapath::unbundles`]).
+    unbundles: bool,
+    /// The peers (inner addresses) whose tunnel packets the programs cut
+    /// and bundle, as the last reconcile found
+    /// ([`wanderlan_core::datapath::bundling`]).
+    bundling: BTreeSet<std::net::Ipv4Addr>,
     paths: Paths,
     /// What ran direct before this start, until the first configuration
     /// takes it ([`Self::seed_direct`]).
@@ -591,6 +611,8 @@ struct Controller {
     /// The table of the compression ([`crate::table`]): what it is told,
     /// what it stands at, and the peers it was told last.
     table_cmds: mpsc::Sender<crate::table::Cmd>,
+    /// The peers whose bundles this box takes ([`crate::bundle::judge`]).
+    bundle_peers: watch::Sender<crate::bundle::Peers>,
     table_status: watch::Receiver<crate::table::Status>,
     table_told: Option<BTreeMap<SiteId, crate::table::Peer>>,
     offer: watch::Sender<Offer>,
@@ -705,8 +727,8 @@ struct Controller {
     /// The peers whose WireGuard was set anew at their restart and that
     /// have not shaken hands since: when (monotonic and wall clock, as
     /// the kernel tells handshakes; taken before, so that a handshake that
-    /// comes while the lanes are set counts), how often so far.
-    wg_reset: BTreeMap<SiteId, (Instant, std::time::SystemTime, u8)>,
+    /// comes while the lanes are set counts), and the first time.
+    wg_reset: BTreeMap<SiteId, (Instant, std::time::SystemTime, Instant)>,
     /// Since when each encrypted peer may shake hands with WireGuard: it
     /// answers the probes, its tunnel is up, both run the same network and
     /// no change waits here (as [`Self::watch_wireguard`] saw it last).
@@ -853,6 +875,10 @@ struct Controller {
     /// How often the pacer's wishes for fq on the tunnels of this network
     /// had changed at the last reconcile ([`wanderlan_core::sys::pacer_fq`]).
     fq_wishes: u64,
+    /// The send limits of the box: fed with the encrypted tunnels of this
+    /// network, and how to reach their peers.
+    limits: crate::sendlimit::SendLimits,
+    teller: probe::Teller,
     /// The lane relay, where it runs: fed with this
     /// network's tunnels with lanes ([`crate::relay::Relay::feed`]).
     relay: Option<crate::relay::Relay>,
@@ -884,6 +910,9 @@ struct Shared {
     /// What the box measures in the tunnels of every network
     /// ([`crate::pacer`]).
     pacer: crate::pacer::Pacer,
+    /// The send limits of the encrypted tunnels of every network
+    /// ([`crate::sendlimit`]).
+    limits: crate::sendlimit::SendLimits,
     /// The lane relay, where it runs.
     relay: Option<crate::relay::Relay>,
     /// The ports the UPnP gateways of every network gave out: a port of an
@@ -898,12 +927,13 @@ impl Shared {
         let sys = LinuxSystem::connect().unwrap();
         Self {
             host: Host::new(sys.clone(), vec![api::DEFAULT_NETWORK.into()]),
-            sys,
+            sys: sys.clone(),
             rates: Rates::default(),
             vlan_rates: VlanRates::default(),
             history: SharedHistory::default(),
             reconcile_interval: 30,
             pacer: crate::pacer::spawn(Err("a test".into()), None),
+            limits: crate::sendlimit::spawn(sys.net.clone(), None),
             relay: None,
             upnp_claims: crate::upnp::Claims::default(),
         }
@@ -928,6 +958,8 @@ pub async fn run(args: Args) -> Result<()> {
     let ack_hold = crate::ack_hold::start(&sys.net).await;
     // The detour of the frames the split cannot cut as they are, the same.
     let detour = crate::detour::start(&sys.net).await;
+    // The timer of the bundling between the WireGuard devices, the same.
+    let bundle = crate::bundle::start(&sys.net).await;
     // The resequencing of striped lanes (an experiment, off unless set),
     // its device the same.
     let reseq = crate::reseq::start(&sys.net).await;
@@ -988,6 +1020,12 @@ pub async fn run(args: Args) -> Result<()> {
         "detour of the split",
         crate::detour::spawn(sys.net.clone(), host.clone(), detour),
     ));
+    if let Some(b) = bundle {
+        tasks.push((
+            "timer of the bundling",
+            crate::bundle::spawn(sys.net.clone(), host.clone(), b),
+        ));
+    }
     if let Some(r) = &reseq {
         tasks.push((
             "lane resequencing",
@@ -1009,6 +1047,10 @@ pub async fn run(args: Args) -> Result<()> {
         maps.map(|m| m as Arc<dyn PacerMaps>),
         Some(args.state_dir.join(PACER_SEEDS)),
     );
+    let limits = crate::sendlimit::spawn(
+        sys.net.clone(),
+        Some(args.state_dir.join(crate::sendlimit::FILE)),
+    );
     let shared = Shared {
         sys,
         host: host.clone(),
@@ -1017,6 +1059,7 @@ pub async fn run(args: Args) -> Result<()> {
         history,
         reconcile_interval: args.reconcile_interval.max(1),
         pacer,
+        limits,
         relay,
         upnp_claims: crate::upnp::Claims::default(),
     };
@@ -1096,6 +1139,13 @@ pub async fn run(args: Args) -> Result<()> {
             warn!("The lane relay did not stop in time; the cleanup removes the rest");
         }
     }
+    // No tunnel is limited any more; what was learned is kept.
+    if tokio::time::timeout(STOP_PACER, shared.limits.stop())
+        .await
+        .is_err()
+    {
+        warn!("The send limits did not stop in time; they end with their lease");
+    }
     // The programs of the tunnels measure no more before the teardown
     // removes them.
     stop_pacer(&shared.pacer, stop_by).await;
@@ -1130,6 +1180,7 @@ pub async fn run(args: Args) -> Result<()> {
         crate::ack_hold::stop(&shared.sys.net, hold).await;
     }
     crate::detour::stop(&shared.sys.net).await;
+    crate::bundle::stop(&shared.sys.net).await;
     if let Some(r) = &reseq {
         crate::reseq::stop(&shared.sys.net, r).await;
     }
@@ -1246,8 +1297,9 @@ impl Controller {
         let (fwcheck_tx, fwcheck_rx) = watch::channel(crate::fwcheck::Targets::default());
         let (upnp_closes, upnp_closes_rx) = mpsc::channel(8);
         let (asker, asks) = probe::asker();
-        let (teller, tells) = probe::teller();
+        let (teller, tells) = probe::teller(Some(shared.limits.inbox(&name)));
         let (table_cmds, table_rx) = mpsc::channel(256);
+        let (bundle_peers, bundle_peers_rx) = watch::channel(crate::bundle::Peers::new());
         let (table_status_tx, table_status) = watch::channel(crate::table::Status::default());
         let services = Services(vec![
             (
@@ -1262,8 +1314,17 @@ impl Controller {
                 ),
             ),
             (
+                "loss of the bundles",
+                crate::bundle::judge(bundle_peers_rx, teller.clone()),
+            ),
+            (
                 "compression table",
-                crate::table::spawn(table_rx, teller, table_status_tx, crate::table::wait_from()),
+                crate::table::spawn(
+                    table_rx,
+                    teller.clone(),
+                    table_status_tx,
+                    crate::table::wait_from(),
+                ),
             ),
             ("sync", sync_net::spawn(offer_rx, inputs_tx.clone())),
             ("keepalive", keepalive::spawn(keepalive_rx)),
@@ -1319,6 +1380,8 @@ impl Controller {
             waiting: false,
             has_ports: true,
             decodes: false,
+            unbundles: false,
+            bundling: BTreeSet::new(),
             direct_before: Some(crate::direct::load(&paths.direct())),
             direct_kept: crate::direct::Direct::default(),
             former_before: Some(crate::former::load(&paths.former())),
@@ -1338,6 +1401,7 @@ impl Controller {
             probes,
             asker,
             table_cmds,
+            bundle_peers,
             table_status,
             table_told: None,
             offer: offer_tx,
@@ -1437,6 +1501,8 @@ impl Controller {
             former_binds: Vec::new(),
             last_bind: None,
             pacer: shared.pacer.clone(),
+            limits: shared.limits.clone(),
+            teller,
             pacer_fed: Vec::new(),
             fq_wishes: 0,
             relay: shared.relay.clone(),
@@ -1587,6 +1653,7 @@ async fn remove_network(
     networks.remove(at);
     registry.remove(name);
     shared.pacer.feed(name, Vec::new());
+    shared.limits.forget(name);
     if let Some(r) = &shared.relay {
         r.feed(name, None);
     }
@@ -1761,12 +1828,14 @@ fn interface_list(
             mtu: l.mtu,
             // Its bridges, tunnels and breakouts, the lane relay's veths
             // wlr<k> (the way of a VLAN's devices into the relay's
-            // namespace) and the detour of the split (wlsum, wlsumb):
+            // namespace), the detour of the split (wlsum, wlsumb) and the
+            // timer of the bundling (wlrest, wlrestb):
             // never a trunk; the alias of these is another, so that the
             // reconcile leaves them alone.
             managed: desired::is_owner_alias(l.alias.as_deref())
                 || l.alias.as_deref() == Some(wanderlan_core::relay::VETH_ALIAS)
-                || l.alias.as_deref() == Some(wanderlan_core::sys::detour::ALIAS),
+                || l.alias.as_deref() == Some(wanderlan_core::sys::detour::ALIAS)
+                || l.alias.as_deref() == Some(wanderlan_core::sys::bundle::ALIAS),
             carries: carries.get(&l.index).cloned().unwrap_or_default(),
         })
         .collect()
@@ -1864,6 +1933,24 @@ pub async fn cleanup(args: &Args) -> Result<()> {
         match tokio::time::timeout(
             HOLD_CLEANUP_TIMEOUT,
             wanderlan_core::sys::detour::remove(&sys.net),
+        )
+        .await
+        {
+            Ok(Ok(true)) => log_change!("Cleanup: removed {device}"),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!("Cleanup: {e}"),
+            Err(_) => warn!(
+                "Cleanup: {device} not removed within {} s",
+                HOLD_CLEANUP_TIMEOUT.as_secs()
+            ),
+        }
+    }
+    // That of the timer of the bundling, the same.
+    if result.is_ok() {
+        let device = wanderlan_core::sys::bundle::SEND_DEVICE;
+        match tokio::time::timeout(
+            HOLD_CLEANUP_TIMEOUT,
+            wanderlan_core::sys::bundle::remove(&sys.net),
         )
         .await
         {
@@ -2010,13 +2097,15 @@ async fn sleep_until_opt(at: Option<Instant>) {
 /// [`wanderlan_core::sys::lanes::STRIPE_ENV`]); the compression between
 /// the WireGuard devices is off where it said so
 /// ([`wanderlan_core::sys::compress::ENV`]), its table where that or its
-/// own switch said so ([`wanderlan_core::sys::ctable::ENV`]).
+/// own switch said so ([`wanderlan_core::sys::ctable::ENV`]); the bundling
+/// the same ([`wanderlan_core::sys::bundle::ENV`]).
 fn runtime() -> Runtime {
     Runtime {
         learn_devices: true,
         lane_stripe: wanderlan_core::sys::lanes::stripe(),
         compress_off: wanderlan_core::sys::compress::off(),
         table_off: wanderlan_core::sys::compress::off() || wanderlan_core::sys::ctable::off(),
+        bundle_off: wanderlan_core::sys::bundle::off(),
         ..Runtime::default()
     }
 }
@@ -2755,6 +2844,7 @@ impl Controller {
         if self.config.is_none() {
             self.pacer_fed.clear();
             self.pacer.feed(&self.network, Vec::new());
+            self.limits.forget(&self.network);
         }
         let new_peers = self.direct_peers();
         let now = Instant::now();
@@ -2999,18 +3089,23 @@ impl Controller {
 
     /// The peers whose WireGuard was set anew at their restart (see
     /// [`Self::reset_wireguard_peer`]) and that did not shake hands within
-    /// [`WG_RESET_RECHECK`]: set anew once more, up to [`WG_RESET_TRIES`].
-    /// The peer learns this site's key from the same probe whose answer
-    /// told of its restart, so the first handshake may come before the
-    /// peer put this site into its device; WireGuard itself would try
-    /// again only 5 s later.
+    /// [`reset_wait`]: set anew once more, for [`WG_RESET_FOR`]. The peer
+    /// learns this site's key from the same probe whose answer told of its
+    /// restart, so the first handshake comes before the peer put this site
+    /// into its device; WireGuard itself would try again only 5 s later.
     async fn recheck_wireguard_resets(&mut self) {
-        let due: Vec<_> = self
-            .wg_reset
-            .iter()
-            .filter(|(_, (at, ..))| at.elapsed() >= WG_RESET_RECHECK)
-            .map(|(peer, r)| (*peer, *r))
-            .collect();
+        if self.wg_reset.is_empty() {
+            return;
+        }
+        let due: Vec<_> = {
+            let probes = self.probes.read().ok();
+            let rtt = |peer| Some(probes.as_ref()?.get(peer)?.rtt_stats()?.avg_ms);
+            self.wg_reset
+                .iter()
+                .filter(|(peer, (at, ..))| at.elapsed() >= reset_wait(rtt(peer)))
+                .map(|(peer, r)| (*peer, *r))
+                .collect()
+        };
         if due.is_empty() {
             return;
         }
@@ -3025,7 +3120,7 @@ impl Controller {
                 return;
             }
         };
-        for (peer, (_, wall, tries)) in due {
+        for (peer, (_, wall, first)) in due {
             let found = desired
                 .wireguard
                 .iter()
@@ -3046,7 +3141,7 @@ impl Controller {
                 },
                 None => None,
             };
-            match reset_next(handshake, wall, tries) {
+            match reset_next(handshake, wall, first.elapsed()) {
                 ResetNext::Done => {
                     self.wg_reset.remove(&peer);
                 }
@@ -3057,7 +3152,7 @@ impl Controller {
                     );
                     let set = (Instant::now(), std::time::SystemTime::now());
                     if self.reset_wireguard_peer(peer).await {
-                        self.wg_reset.insert(peer, (set.0, set.1, tries + 1));
+                        self.wg_reset.insert(peer, (set.0, set.1, first));
                     } else {
                         self.wg_reset.remove(&peer);
                     }
@@ -3490,8 +3585,36 @@ impl Controller {
                     self.reconcile().await;
                 }
             }
+            Input::Probe(ProbeEvent::Unbundles { peer, unbundles }) => {
+                // (Off here: this box sends none.)
+                let changed = if unbundles && !self.runtime.bundle_off {
+                    self.runtime.unbundlers.insert(peer)
+                } else {
+                    self.runtime.unbundlers.remove(&peer)
+                };
+                if changed {
+                    info!(
+                        "\"{}\" {} bundles: the rest of a tunnel packet too large for the path goes to it {}",
+                        self.peer_label(peer),
+                        if unbundles {
+                            "takes"
+                        } else {
+                            "no longer takes"
+                        },
+                        if unbundles {
+                            "in the packet of the next one, where one follows"
+                        } else {
+                            "in a packet of its own"
+                        }
+                    );
+                    self.reconcile().await;
+                }
+            }
             Input::Probe(ProbeEvent::Table { peer, plain }) => {
-                if self
+                // (Not one of the table: what the peer says of the bundles.)
+                if let Some(note) = wanderlan_core::sys::bundle::LossNote::decode(&plain) {
+                    crate::bundle::heard(topology::inner_address(&peer), note);
+                } else if self
                     .table_cmds
                     .try_send(crate::table::Cmd::Message { peer, plain })
                     .is_err()
@@ -3525,7 +3648,7 @@ impl Controller {
                 // (Before: a handshake right after counts.)
                 let set = (Instant::now(), std::time::SystemTime::now());
                 if self.reset_wireguard_peer(peer).await {
-                    self.wg_reset.insert(peer, (set.0, set.1, 1));
+                    self.wg_reset.insert(peer, (set.0, set.1, set.0));
                 }
             }
             Input::Probe(ProbeEvent::Endpoint { peer, addr }) => {
@@ -4375,6 +4498,7 @@ impl Controller {
             self.update_port_map().await;
         }
         self.tell_table().await;
+        self.tell_bundles();
         self.watch_storms().await;
         if let Err(e) = result {
             let msg = e.to_string();
@@ -4422,6 +4546,45 @@ impl Controller {
         }
     }
 
+    /// The slots of the send limits: every tunnel with one
+    /// ([`desired::limited`]) has one, as far as they last.
+    fn limit_slots(&mut self, cfg: &Config) {
+        use wanderlan_core::sys::limit;
+        let device = topology::wireguard_name(self.tag);
+        let peers: BTreeSet<SiteId> = topology::tunnels_for(&cfg.network, cfg.self_id())
+            .into_iter()
+            .map(|t| t.peer.id)
+            .filter(|peer| desired::limited(cfg, *peer))
+            .collect();
+        limit::release(&device, |peer| peers.contains(&peer));
+        let mut slots = BTreeMap::new();
+        for peer in peers {
+            match limit::assign(&device, peer) {
+                Some(slot) => {
+                    slots.insert(peer, slot);
+                }
+                None => self.error_once(format!(
+                    "The tunnel to \"{}\" has no send limit (shape): all {} the box can have are taken",
+                    cfg.network.label(peer),
+                    limit::SLOTS
+                )),
+            }
+        }
+        self.runtime.limit_slots = slots;
+        // What every encrypted peer sends is counted as it arrives: it may
+        // learn its limit. (Without a slot it is told so, and learns none.)
+        let peers: BTreeSet<SiteId> = topology::tunnels_for(&cfg.network, cfg.self_id())
+            .into_iter()
+            .map(|t| t.peer.id)
+            .filter(|peer| cfg.network.tunnel_encrypted(cfg.self_id(), *peer))
+            .collect();
+        limit::release_got(&device, |peer| peers.contains(&peer));
+        self.runtime.got_slots = peers
+            .into_iter()
+            .filter_map(|peer| Some((peer, limit::assign_got(&device, peer)?)))
+            .collect();
+    }
+
     /// Tells the table of the compression its peers where they changed:
     /// those with a slot, and towards which of them this box defines
     /// entries (they decode the compression and its table, the table and
@@ -4450,6 +4613,27 @@ impl Controller {
         {
             self.table_told = Some(peers);
         }
+    }
+
+    /// Tells the watch of the loss of the bundles the peers this box takes
+    /// them from.
+    fn tell_bundles(&self) {
+        let peers: crate::bundle::Peers = match &self.config {
+            Some(cfg) if self.unbundles && !self.runtime.bundle_off => {
+                topology::tunnels_for(&cfg.network, cfg.self_id())
+                    .into_iter()
+                    .map(|t| t.peer.id)
+                    .filter(|peer| cfg.network.tunnel_encrypted(cfg.self_id(), *peer))
+                    .map(|peer| (peer, topology::inner_address(&peer)))
+                    .collect()
+            }
+            _ => crate::bundle::Peers::new(),
+        };
+        self.bundle_peers.send_if_modified(|p| {
+            let changed = *p != peers;
+            *p = peers;
+            changed
+        });
     }
 
     /// What this network wants of the TCP congestion control of the box
@@ -4548,6 +4732,7 @@ impl Controller {
             self.last_trunk_warning = trunk_warning;
         }
         self.table_slots(&cfg);
+        self.limit_slots(&cfg);
         let desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
         for (peer, reason) in &desired.unbuilt {
             let peer = cfg.network.label(*peer);
@@ -4591,6 +4776,7 @@ impl Controller {
                 applied.shape.as_ref(),
                 &applied.lanes.pacer,
             );
+            self.feed_limits(&cfg, &desired, links, &applied);
         }
         let changes = applied.changes;
         // The peers this put into the WireGuard device of the network, and
@@ -4621,6 +4807,20 @@ impl Controller {
         );
         self.lanes_failed(&applied.lanes_failed);
         self.lanes_applied(applied.lanes);
+        if let Some((unbundles, bundling)) = applied.bundles {
+            if bundling != self.bundling {
+                debug!("The tunnel packets to {bundling:?} are cut and bundled by the programs");
+                self.bundling = bundling;
+            }
+            if unbundles != self.unbundles {
+                self.unbundles = unbundles;
+                debug!(
+                    "The WireGuard devices {} bundles",
+                    if unbundles { "take" } else { "take no" }
+                );
+                self.publish();
+            }
+        }
         if let Some(decodes) = applied.decodes
             && decodes != self.decodes
         {
@@ -4780,6 +4980,59 @@ impl Controller {
             })
             .collect();
         self.refeed_pacer();
+    }
+
+    /// The encrypted tunnels of this network for the send limits
+    /// ([`crate::sendlimit`]): every one (its peer may ask what arrived),
+    /// with the limit of those that have one, and whether the programs hold
+    /// it and count what arrives, as the reconcile left them (`applied`).
+    fn feed_limits(
+        &self,
+        cfg: &Config,
+        desired: &desired::Desired,
+        links: &[wanderlan_core::sys::LinkState],
+        applied: &crate::host::Applied,
+    ) {
+        let index = |name: &str| links.iter().find(|l| l.name == name).map(|l| l.index);
+        let fed = desired
+            .wireguard
+            .iter()
+            .flat_map(|wg| {
+                wg.peers.iter().map(move |p| {
+                    let devices = std::iter::once((&wg.name, &wg.peers))
+                        .chain(wg.lanes.iter().map(|l| (&l.name, &l.peers)))
+                        .filter_map(|(name, peers)| {
+                            let key = peers.iter().find(|q| q.peer == p.peer)?.set.public_key;
+                            Some((index(name)?, key))
+                        })
+                        .collect();
+                    let limit = self
+                        .runtime
+                        .limit_slots
+                        .get(&p.peer)
+                        .filter(|_| desired::limited(cfg, p.peer))
+                        .map(|slot| crate::sendlimit::FedLimit {
+                            slot: *slot,
+                            setting: cfg.local.shape_of(p.peer),
+                            missing: applied.limit_missing.clone(),
+                            lifted: self.runtime.unshaped.contains(&p.peer),
+                        });
+                    crate::sendlimit::Fed {
+                        peer: p.peer,
+                        name: p.peer_name.clone(),
+                        devices,
+                        got: self
+                            .runtime
+                            .got_slots
+                            .get(&p.peer)
+                            .copied()
+                            .filter(|_| applied.counts_rounds),
+                        limit,
+                    }
+                })
+            })
+            .collect();
+        self.limits.feed(&self.network, &self.teller, fed);
     }
 
     /// The tunnels fed after the last reconcile, with what changes between
@@ -5834,9 +6087,7 @@ impl Controller {
             .filter(|l| !matches!(l.kind, LinkKind::Bridge(o) if o.vlan_stats))
             .map(|l| l.name.as_str())
             .collect();
-        let note = if !self.sys.vlan_stats_supported() {
-            Some("the kernel has no per-VLAN counters per port".to_string())
-        } else if bridges.is_empty() {
+        let note = if bridges.is_empty() {
             Some("there is no bridge yet".to_string())
         } else if !without.is_empty() {
             Some(format!(
@@ -6310,24 +6561,35 @@ mod tests {
 
     /// A peer set anew at its restart that has not shaken hands since (its
     /// first handshake came before it knew this site's key) is set anew
-    /// again, at most `WG_RESET_TRIES` times in all; one that shook hands
-    /// since, or is no longer in the device, is done with.
+    /// again for `WG_RESET_FOR`; one that shook hands since, or is no longer
+    /// in the device, is done with.
     #[test]
     fn a_peer_set_anew_without_a_handshake_since_is_set_anew_again() {
         use std::time::SystemTime;
         let set = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let before = set - Duration::from_secs(30);
         let after = set + Duration::from_millis(5);
-        assert_eq!(reset_next(Some(None), set, 1), ResetNext::Again);
+        let soon = Duration::from_secs(1);
+        assert_eq!(reset_next(Some(None), set, soon), ResetNext::Again);
         // (A handshake of the session before: none since.)
-        assert_eq!(reset_next(Some(Some(before)), set, 1), ResetNext::Again);
-        assert_eq!(reset_next(Some(Some(after)), set, 1), ResetNext::Done);
-        assert_eq!(reset_next(None, set, 1), ResetNext::Done);
-        assert_eq!(
-            reset_next(Some(None), set, WG_RESET_TRIES - 1),
-            ResetNext::Again
-        );
-        assert_eq!(reset_next(Some(None), set, WG_RESET_TRIES), ResetNext::Done);
+        assert_eq!(reset_next(Some(Some(before)), set, soon), ResetNext::Again);
+        assert_eq!(reset_next(Some(Some(after)), set, soon), ResetNext::Done);
+        assert_eq!(reset_next(None, set, soon), ResetNext::Done);
+        // (A box that needs 4.5 s to put this site into its device: without
+        // another try WireGuard's own came 5 s after the last.)
+        let late = Duration::from_secs(9);
+        assert_eq!(reset_next(Some(None), set, late), ResetNext::Again);
+        assert_eq!(reset_next(Some(None), set, WG_RESET_FOR), ResetNext::Done);
+    }
+
+    /// A peer is set anew about once a second, but not before the answer to
+    /// its handshake can be there.
+    #[test]
+    fn a_peer_is_not_set_anew_while_its_answer_may_be_on_its_way() {
+        assert_eq!(reset_wait(None), WG_RESET_RECHECK);
+        assert_eq!(reset_wait(Some(20.0)), WG_RESET_RECHECK);
+        assert_eq!(reset_wait(Some(1_200.0)), Duration::from_millis(2_400));
+        assert_eq!(reset_wait(Some(f64::NAN)), WG_RESET_RECHECK);
     }
 
     /// The veths of the lane relay and of the detour of the split are
@@ -6354,6 +6616,7 @@ mod tests {
             link(3, "wlsum", detour),
             link(4, "wlsumb", detour),
             link(5, "wlr1", Some(wanderlan_core::relay::VETH_ALIAS)),
+            link(6, "wlrest", Some(wanderlan_core::sys::bundle::ALIAS)),
         ];
         let list = interface_list(&links, &BTreeMap::new());
         let managed: Vec<_> = list
@@ -6361,7 +6624,7 @@ mod tests {
             .filter(|i| i.managed)
             .map(|i| i.name.as_str())
             .collect();
-        assert_eq!(managed, ["wlsum", "wlsumb", "wlr1"]);
+        assert_eq!(managed, ["wlsum", "wlsumb", "wlr1", "wlrest"]);
         assert!(
             list.iter()
                 .filter(|i| i.is_trunk_candidate(&list))
@@ -6416,12 +6679,13 @@ mod tests {
         let sys = LinuxSystem::connect().unwrap();
         let shared = Shared {
             host: Host::new(sys.clone(), vec!["lab".into()]),
-            sys,
+            sys: sys.clone(),
             rates: Rates::default(),
             vlan_rates: VlanRates::default(),
             history: SharedHistory::default(),
             reconcile_interval: 30,
             pacer: crate::pacer::spawn(Err("a test".into()), None),
+            limits: crate::sendlimit::spawn(sys.net.clone(), None),
             relay: None,
             upnp_claims: crate::upnp::Claims::default(),
         };

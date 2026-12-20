@@ -175,7 +175,7 @@ struct Record {
 }
 
 /// The network namespace of the daemon (none where the kernel does not
-/// tell, before 5.14).
+/// tell).
 fn netns() -> Option<u64> {
     crate::sockopt::netns_cookie().ok()
 }

@@ -471,6 +471,14 @@ mod in_kernel {
                 4,
             );
             assert_eq!(rc, 0, "PACKET_AUXDATA");
+            let rc = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TIMESTAMPNS,
+                (&raw const on).cast(),
+                4,
+            );
+            assert_eq!(rc, 0, "SO_TIMESTAMPNS");
             let mut addr: libc::sockaddr_ll = std::mem::zeroed();
             addr.sll_family = libc::AF_PACKET as u16;
             addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
@@ -499,10 +507,17 @@ mod in_kernel {
         assert_eq!(usize::try_from(n).ok(), Some(frame.len()), "send");
     }
 
-    /// The incoming frames within the timeout, each with the tag in its
-    /// metadata put back in.
-    #[allow(unsafe_code)]
+    /// The incoming frames within the timeout (see [`arrivals`]).
     fn received(fd: &OwnedFd) -> Vec<Vec<u8>> {
+        arrivals(fd).into_iter().map(|(_, f)| f).collect()
+    }
+
+    /// The incoming frames until none came for the timeout, each with the
+    /// kernel's time of its arrival and with the tag in its metadata put
+    /// back in. Other frames on the link (the kernel's neighbour discovery)
+    /// make it last longer, by chance more than a second.
+    #[allow(unsafe_code)]
+    fn arrivals(fd: &OwnedFd) -> Vec<(Duration, Vec<u8>)> {
         let mut out = Vec::new();
         loop {
             let mut buf = vec![0u8; 70_000];
@@ -514,7 +529,7 @@ mod in_kernel {
                 iov_len: buf.len(),
             };
             // SAFETY: every buffer lives for the call, with its length.
-            let (n, vlan) = unsafe {
+            let (n, vlan, at) = unsafe {
                 let mut msg: libc::msghdr = std::mem::zeroed();
                 msg.msg_name = (&raw mut from).cast();
                 msg.msg_namelen = std::mem::size_of::<libc::sockaddr_ll>() as u32;
@@ -523,7 +538,7 @@ mod in_kernel {
                 msg.msg_control = ctl.as_mut_ptr().cast();
                 msg.msg_controllen = std::mem::size_of_val(&ctl) as _;
                 let n = libc::recvmsg(fd.as_raw_fd(), &raw mut msg, 0);
-                let mut vlan = None;
+                let (mut vlan, mut at) = (None, Duration::ZERO);
                 let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
                 while !c.is_null() {
                     if (*c).cmsg_level == libc::SOL_PACKET && (*c).cmsg_type == PACKET_AUXDATA {
@@ -534,9 +549,15 @@ mod in_kernel {
                             vlan = Some(tci);
                         }
                     }
+                    if (*c).cmsg_level == libc::SOL_SOCKET
+                        && (*c).cmsg_type == libc::SCM_TIMESTAMPNS
+                    {
+                        let t = libc::CMSG_DATA(c).cast::<libc::timespec>().read_unaligned();
+                        at = Duration::new(t.tv_sec as u64, t.tv_nsec as u32);
+                    }
                     c = libc::CMSG_NXTHDR(&raw const msg, c);
                 }
-                (n, vlan)
+                (n, vlan, at)
             };
             let Ok(len) = usize::try_from(n) else { break };
             if from.sll_pkttype == libc::PACKET_OUTGOING {
@@ -547,9 +568,35 @@ mod in_kernel {
                 let [high, low] = tci.to_be_bytes();
                 buf.splice(12..12, [0x81, 0, high, low]);
             }
-            out.push(buf);
+            assert!(!at.is_zero(), "the time of a frame");
+            out.push((at, buf));
         }
         out
+    }
+
+    /// The segments among `arrivals` from `from` to `to` that `wanted`
+    /// takes, the first and what came within 500 ms after it: a second copy
+    /// comes at once, while the kernel repeats a segment without an answer
+    /// a second later.
+    fn at_once(
+        arrivals: &[(Duration, Vec<u8>)],
+        from: SocketAddr,
+        to: SocketAddr,
+        wanted: impl Fn(&Seg) -> bool,
+    ) -> Vec<(Seg, Option<u16>)> {
+        let found: Vec<_> = arrivals
+            .iter()
+            .filter_map(|(at, f)| Some((*at, parse(f)?)))
+            .filter(|(_, (s, _))| s.from == from && s.to == to && wanted(s))
+            .collect();
+        let Some(&(first, _)) = found.first() else {
+            return Vec::new();
+        };
+        found
+            .into_iter()
+            .filter(|(at, _)| at.saturating_sub(first) < Duration::from_millis(500))
+            .map(|(_, s)| s)
+            .collect()
     }
 
     /// The segments among `frames` from `from` to `to`.
@@ -897,7 +944,8 @@ mod in_kernel {
     /// tunnel as they were. The server's side of a split (the daemon's
     /// entries, an onward socket as the device): its SYN leaves through
     /// the trunk port as the device's, and the server's SYN-ACK comes back
-    /// to the socket, which connects.
+    /// to the socket, which connects. The listener's own port is in the way
+    /// of neither side: not as the port of the device, not as the server's.
     #[test]
     #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_SYS_ADMIN"]
     fn a_device_s_connection_ends_in_the_relay_and_the_rest_passes() {
@@ -960,8 +1008,7 @@ mod in_kernel {
                 data: Vec::new(),
             };
             send(&dev, &frame(&syn));
-            let back = received(&dev);
-            let synacks = segs(&back, s, d);
+            let synacks = at_once(&arrivals(&dev), s, d, |_| true);
             assert_eq!(synacks.len(), 1, "one SYN-ACK: {synacks:?}");
             let (synack, mss) = &synacks[0];
             assert_eq!(synack.flags, SYN_F | ACK_F);
@@ -1050,10 +1097,7 @@ mod in_kernel {
             let mut got = Vec::new();
             let start = Instant::now();
             while got.is_empty() && start.elapsed() < Duration::from_secs(3) {
-                got = segs(&received(&dev), s, d)
-                    .into_iter()
-                    .filter(|(a, _)| !a.data.is_empty())
-                    .collect();
+                got = at_once(&arrivals(&dev), s, d, |a| !a.data.is_empty());
             }
             assert_eq!(got.len(), 1, "the relay's data to the device: {got:?}");
             assert_eq!(got[0].0.data, b"world");
@@ -1121,8 +1165,27 @@ mod in_kernel {
             assert_eq!(delta(&before_rest, &now, Counter::Flood), 1, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::Split), 0, "{now:?}");
 
-            // The server's side: the daemon's entries, the onward socket.
-            let (d2, s2) = (at(DEV2, 40100), at(SRV2, 8080));
+            // A device's SYN to the port the listener itself has: as any
+            // other.
+            let (d1, s1) = (at(DEV, 40007), at(SRV, LISTEN_PORT));
+            send(
+                &dev,
+                &frame(&Seg {
+                    from: d1,
+                    to: s1,
+                    ..syn.clone()
+                }),
+            );
+            let own = segs(&received(&dev), s1, d1);
+            assert!(
+                own.iter().any(|(a, _)| a.flags == SYN_F | ACK_F),
+                "a SYN-ACK from port {LISTEN_PORT}: {own:?}"
+            );
+
+            // The server's side: the daemon's entries, the onward socket; the
+            // device's port is the one the listener has, which is in the way
+            // of no device.
+            let (d2, s2) = (at(DEV2, LISTEN_PORT), at(SRV2, 8080));
             let t = now_ns();
             maps.add_flow(
                 (
@@ -1133,7 +1196,7 @@ mod in_kernel {
                             saddr: SRV2,
                             daddr: DEV2,
                             sport: 8080,
-                            dport: 40100,
+                            dport: LISTEN_PORT,
                         },
                     },
                     &DivValue {
@@ -1149,7 +1212,7 @@ mod in_kernel {
                         flow: Flow {
                             saddr: DEV2,
                             daddr: SRV2,
-                            sport: 40100,
+                            sport: LISTEN_PORT,
                             dport: 8080,
                         },
                     },
@@ -1166,7 +1229,7 @@ mod in_kernel {
             .unwrap();
             let onward = relay_net::onward_socket(ns, 0, d2).unwrap();
             connect_start(&onward, s2);
-            let out = segs(&received(&dev), d2, s2);
+            let out = at_once(&arrivals(&dev), d2, s2, |_| true);
             assert_eq!(out.len(), 1, "the onward SYN at the server: {out:?}");
             let (osyn, _) = &out[0];
             assert_eq!(osyn.flags, SYN_F);
@@ -1375,10 +1438,7 @@ mod in_kernel {
             let mut got = Vec::new();
             let start = Instant::now();
             while got.is_empty() && start.elapsed() < Duration::from_secs(3) {
-                got = segs(&received(&dev), s, d)
-                    .into_iter()
-                    .filter(|(a, _)| !a.data.is_empty())
-                    .collect();
+                got = at_once(&arrivals(&dev), s, d, |a| !a.data.is_empty());
             }
             assert_eq!(got.len(), 1, "the relay's data to the device: {got:?}");
             assert_eq!(got[0].0.data, b"world");
@@ -1440,14 +1500,31 @@ mod in_kernel {
             assert_eq!(delta(&before_rest, &now, Counter::NotReady), 0, "{now:?}");
             assert_eq!(delta(&before_rest, &now, Counter::Split6), 0, "{now:?}");
 
-            // The server's side: the daemon's entries, the onward socket.
-            let (d2, s2) = (at(DEV6_2, 41100), at(SRV6_2, 8080));
+            // A device's SYN to the port the listener itself has.
+            let (d1, s1) = (at(DEV6, 41007), at(SRV6, LISTEN_PORT));
+            send(
+                &dev,
+                &frame(&Seg {
+                    from: d1,
+                    to: s1,
+                    ..syn.clone()
+                }),
+            );
+            let own = segs(&received(&dev), s1, d1);
+            assert!(
+                own.iter().any(|(a, _)| a.flags == SYN_F | ACK_F),
+                "a SYN-ACK from port {LISTEN_PORT}: {own:?}"
+            );
+
+            // The server's side: the daemon's entries, the onward socket, from
+            // the port of the listener.
+            let (d2, s2) = (at(DEV6_2, LISTEN_PORT), at(SRV6_2, 8080));
             let t = now_ns();
             let flow2 = Flow6 {
                 saddr: SRV6_2,
                 daddr: DEV6_2,
                 sport: 8080,
-                dport: 41100,
+                dport: LISTEN_PORT,
             };
             maps.add_flow_keys(
                 &FlowKeys::V6(
@@ -1479,7 +1556,7 @@ mod in_kernel {
             .unwrap();
             let onward = relay_net::onward_socket(ns, 0, d2).unwrap();
             connect_start(&onward, s2);
-            let out = segs(&received(&dev), d2, s2);
+            let out = at_once(&arrivals(&dev), d2, s2, |_| true);
             assert_eq!(out.len(), 1, "the onward SYN at the server: {out:?}");
             let (osyn, _) = &out[0];
             assert_eq!(osyn.flags, SYN_F);

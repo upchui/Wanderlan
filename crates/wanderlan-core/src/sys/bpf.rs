@@ -69,6 +69,13 @@ pub(super) const MEM: u8 = 0x60;
 /// The mode of an atomic operation on memory, the operation in the
 /// immediate ([`Asm::atomic_add`]).
 pub(super) const ATOMIC: u8 = 0xc0;
+/// `BPF_FETCH`: the atomic gives the value there before
+/// ([`Asm::atomic_fetch_add`]).
+const FETCH: i32 = 0x01;
+/// `BPF_XCHG` (with `BPF_FETCH`), the immediate of [`Asm::atomic_xchg`].
+pub(super) const XCHG: i32 = 0xe0 | 0x01;
+/// The atomic compare and exchange (it always gives the value before).
+const CMPXCHG: i32 = 0xf0 | FETCH;
 pub(super) const K: u8 = 0x00;
 pub(super) const X: u8 = 0x08;
 pub(super) const ADD: u8 = 0x00;
@@ -87,6 +94,8 @@ pub(super) const RSH: u8 = 0x70;
 pub(super) const MOD: u8 = 0x90;
 pub(super) const XOR: u8 = 0xa0;
 pub(super) const MOV: u8 = 0xb0;
+/// A right shift that keeps the sign.
+pub(super) const ARSH: u8 = 0xc0;
 pub(super) const END: u8 = 0xd0;
 pub(super) const TO_BE: u8 = 0x08;
 pub(super) const JA: u8 = 0x00;
@@ -188,6 +197,35 @@ pub(super) const MAP_CT_ST: i32 = 30;
 pub(super) const MAP_CT_WANT: i32 = 31;
 pub(super) const MAP_CT_RX: i32 = 32;
 pub(super) const MAP_CT_CNT: i32 = 33;
+/// The maps of the bundling of the split packets ([`super::bundle`]): the
+/// rests waiting per WireGuard device and peer ([`super::bundle::TX_MAP`]),
+/// the parts waiting for their other one ([`super::bundle::RX_MAP`]), the
+/// flows sent through the detour last ([`super::bundle::FLOW_MAP`]), the
+/// peers nothing is bundled to for now ([`super::bundle::EASE_MAP`]), the
+/// room of each CPU for the rest of a frame it cuts on its own
+/// ([`super::bundle::CUT_MAP`]). (41 and 42: [`MAP_HDR`].)
+pub(super) const MAP_BU_TX: i32 = 37;
+pub(super) const MAP_BU_RX: i32 = 38;
+pub(super) const MAP_BU_FLOW: i32 = 39;
+pub(super) const MAP_BU_EASE: i32 = 40;
+pub(super) const MAP_BU_CUT: i32 = 43;
+/// The maps of the legs' packets without the MPTCP option
+/// ([`super::headers`]): the subflows
+/// ([`super::headers::SUBFLOW_MAP`]), the MSS of the peers
+/// ([`super::headers::MSS_MAP`]).
+pub(super) const MAP_HDR: i32 = 41;
+pub(super) const MAP_HDR_MSS: i32 = 42;
+/// The maps of the send limit of the encrypted tunnels ([`super::limit`]):
+/// what the daemon says ([`super::limit::CTL_MAP`]), the clocks
+/// ([`super::limit::CLOCK_MAP`]), the flows ([`super::limit::FLOW_MAP`]),
+/// the counters ([`super::limit::COUNT_MAP`]), what left and what arrived of
+/// each round ([`super::limit::SENT_MAP`], [`super::limit::GOT_MAP`]).
+pub(super) const MAP_LIM_CTL: i32 = 50;
+pub(super) const MAP_LIM_CLOCK: i32 = 51;
+pub(super) const MAP_LIM_FLOW: i32 = 52;
+pub(super) const MAP_LIM_CNT: i32 = 53;
+pub(super) const MAP_LIM_SENT: i32 = 54;
+pub(super) const MAP_LIM_GOT: i32 = 55;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -320,16 +358,43 @@ impl Asm {
     /// `lock *(size *)(dst + off) += src`, of 32 bits ([`Size::W`]) or 64
     /// ([`Size::DW`]): an atomic add (`BPF_ATOMIC` with `BPF_ADD`, the
     /// `BPF_XADD` of older headers), for a sum that programs on several
-    /// CPUs add to. Without `BPF_FETCH`: the JIT of arm64 in 5.15 takes no
-    /// other atomic operation. The verifier wants `dst + off` aligned to the
-    /// size also where the CPU would not: the fields of a map value laid out
-    /// so.
+    /// CPUs add to. Without `BPF_FETCH`: nobody reads the sum before. The
+    /// verifier wants `dst + off` aligned to the size also where the CPU
+    /// would not: the fields of a map value laid out so.
     pub(super) fn atomic_add(&mut self, size: Size, dst: u8, off: i16, src: u8) {
         debug_assert!(
             matches!(size, Size::W | Size::DW),
             "an atomic add is of 32 or 64 bits"
         );
         self.push(STX | ATOMIC | size as u8, dst, src, off, i32::from(ADD));
+    }
+
+    /// [`Asm::atomic_add`] that gives the value there before, into `src`
+    /// (`BPF_FETCH`; the kernels that take [`Asm::atomic_xchg`] take it).
+    pub(super) fn atomic_fetch_add(&mut self, size: Size, dst: u8, off: i16, src: u8) {
+        debug_assert!(
+            matches!(size, Size::W | Size::DW),
+            "an atomic add is of 32 or 64 bits"
+        );
+        let op = i32::from(ADD) | FETCH;
+        self.push(STX | ATOMIC | size as u8, dst, src, off, op);
+    }
+
+    /// `src = xchg(*(size *)(dst + off), src)`, of 32 bits ([`Size::W`]) or
+    /// 64: the value there before into `src` (`BPF_XCHG`), for a lock and
+    /// for what one program of several CPUs may take.
+    pub(super) fn atomic_xchg(&mut self, size: Size, dst: u8, off: i16, src: u8) {
+        debug_assert!(
+            matches!(size, Size::W | Size::DW),
+            "an atomic exchange is of 32 or 64 bits"
+        );
+        self.push(STX | ATOMIC | size as u8, dst, src, off, XCHG);
+    }
+
+    /// `r0 = cmpxchg((u64 *)(dst + off), r0, src)`: `src` goes there where
+    /// it holds what r0 does; r0 gets what it held (`BPF_CMPXCHG`).
+    pub(super) fn cmpxchg(&mut self, dst: u8, off: i16, src: u8) {
+        self.push(STX | ATOMIC | Size::DW as u8, dst, src, off, CMPXCHG);
     }
 
     pub(super) fn jmpi(&mut self, op: u8, dst: u8, imm: i32, to: Label) {
@@ -507,7 +572,10 @@ impl Asm {
 pub enum Access {
     /// Through helpers: `bpf_skb_load_bytes` onto the stack,
     /// `bpf_skb_store_bytes`. Every kernel takes it, also without
-    /// `CAP_PERFMON`.
+    /// `CAP_PERFMON`. For what the direct variant cannot: a program of it
+    /// the verifier refuses (too complex, [`super::netlink_tc`]), a kernel
+    /// whose verifier does not take it, `WANDERLAN_BPF_ACCESS=helper`
+    /// ([`super::caps`]).
     #[default]
     Helper,
     /// The headers at constant offsets read directly in the frame (`data`,
@@ -515,45 +583,14 @@ pub enum Access {
     /// through the helper, as above); every write through the helpers, as
     /// above (a program that wrote the frame directly would get a prologue
     /// from the verifier that copies every cloned frame, a flood of the
-    /// bridge, a tap, before it runs). 5.15 and 6.1 before its later stable
-    /// releases take it only with `CAP_PERFMON` (a packet pointer compared
-    /// with `data_end`), which the daemon never uses ([`super::caps`]).
+    /// bridge, a tap, before it runs). Linux 6.6 and later take it without
+    /// `CAP_PERFMON`, which the daemon never uses ([`super::caps`]).
     Direct,
 }
 
 impl Access {
     /// Both variants, the helper first.
     pub const ALL: [Self; 2] = [Self::Helper, Self::Direct];
-}
-
-/// How a program gives a frame its departure time (`skb->tstamp`, which fq
-/// on a tunnel interface keeps; the pacer of the tunnels, [`super::pace`]):
-/// the variant the daemon decided at its start ([`super::caps::tstamp`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Stamp {
-    /// A store to `__sk_buff.tstamp`: the time without its clock, which fq
-    /// takes all the same. Every kernel takes it (5.15 has no helper).
-    #[default]
-    Store,
-    /// `bpf_skb_set_tstamp` with `CLOCK_MONOTONIC` (5.18 on), the time and
-    /// its clock as the kernel's TCP sets them; the store where the helper
-    /// refuses a frame (counted, [`super::pacer::TunStat::seterr`]).
-    Helper,
-}
-
-impl Stamp {
-    /// Both variants, the store first.
-    pub const ALL: [Self; 2] = [Self::Store, Self::Helper];
-
-    /// The variant of this process: the helper where the daemon's probe at
-    /// its start found it ([`super::caps::tstamp_decided`]), else the store
-    /// (also where nothing was probed: tests, other processes).
-    pub fn decided() -> Self {
-        match super::caps::tstamp_decided() {
-            Some(super::caps::Tstamp::Helper) => Self::Helper,
-            _ => Self::Store,
-        }
-    }
 }
 
 /// Where a block finds the bytes of the frame a [`read`] took: what it adds
@@ -645,19 +682,6 @@ pub(super) fn bounds(a: &mut Asm, ptr: u8, at: i32, len: i32, (end, last): (u8, 
     a.mov(last, ptr);
     a.alui(ADD, last, len);
     a.jmp(JLE, last, end, ok);
-}
-
-/// True if `insns` get at the frame directly: they load `data` or
-/// `data_end` of the skb in r6 (only [`bounds`] does). The direct variant
-/// of a spec without a block that does is the code of the helper one, which
-/// every verifier takes without `CAP_PERFMON`.
-#[cfg(test)]
-pub(super) fn reads_direct(insns: &[Insn]) -> bool {
-    insns.iter().any(|i| {
-        i.code == LDX | MEM | Size::W as u8
-            && i.regs >> 4 == R6
-            && (i.off == SKB_DATA || i.off == SKB_DATA_END)
-    })
 }
 
 /// `bpf_skb_load_bytes` of `len` bytes from `at` of the frame onto the
@@ -794,6 +818,10 @@ pub(super) const SKB_PRIORITY: i16 = 32;
 /// itself.
 pub(super) const SKB_INGRESS_IFINDEX: i16 = 36;
 pub(super) const SKB_IFINDEX: i16 = 40;
+/// `skb->tc_index` (a program of tc may write it): the kernel hands it on with
+/// the packet and reads it in no path of wanderlan; WireGuard clears it in what
+/// it decrypts ([`super::limit::COUNTED`]).
+pub(super) const SKB_TC_INDEX: i16 = 44;
 /// The size of the segments of a GSO packet (0: none; Linux 5.7 on).
 pub(super) const SKB_GSO_SIZE: i16 = 176;
 /// The departure time of the frame (`skb->tstamp`, ns; read and written
@@ -842,13 +870,15 @@ pub(super) const SET_HASH_INVALID: i32 = 41;
 /// frame as its MAC header (an IP packet of a WireGuard device on its way
 /// to a device of Ethernet, the ifb of the resequencing).
 pub(super) const SKB_CHANGE_HEAD: i32 = 43;
+/// `bpf_tcp_sock(sk)`: the TCP state of a socket ([`super::resume`]).
+pub(super) const TCP_SOCK: i32 = 96;
 pub(super) const SET_HASH: i32 = 48;
 pub(super) const SKB_ADJUST_ROOM: i32 = 50;
-/// `bpf_skb_set_tstamp(skb, time, clock)` (5.18 on): the departure time of
-/// the frame with its clock ([`BPF_SKB_CLOCK_MONOTONIC`]); `-EOPNOTSUPP`
-/// for a frame the kernel does not take for IP (`skb->protocol`: one with
-/// its VLAN tag in the frame). Without it a store to [`SKB_TSTAMP`] sets
-/// the time alone ([`super::caps::tstamp`]).
+/// `bpf_skb_set_tstamp(skb, time, clock)`: the departure time of the frame
+/// with its clock ([`BPF_SKB_CLOCK_MONOTONIC`]); `-EOPNOTSUPP` for a frame
+/// the kernel does not take for IP (`skb->protocol`: one with its VLAN tag
+/// in the frame): a store to [`SKB_TSTAMP`] sets the time of that, without
+/// its clock.
 pub(super) const SKB_SET_TSTAMP: i32 = 192;
 /// The clock of [`SKB_SET_TSTAMP`] that the departure times of TCP and
 /// `bpf_ktime_get_ns` use (`BPF_SKB_CLOCK_MONOTONIC`;
@@ -897,8 +927,8 @@ const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
 pub(super) const ATTR_SIZE: usize = 128;
 const LOG_SIZE: usize = 1 << 16;
 /// The verifier's log with its messages and statistics only: the reason
-/// it refused a program, on every kernel (with the trace of every
-/// instruction, level 1, the log of 6.1 lacks it).
+/// it refused a program, without the trace of every instruction (level 1),
+/// which would fill the log before the reason.
 const BPF_LOG_STATS: u32 = 4;
 /// The lines of its statistics.
 const STATS: [&str; 3] = ["verification time", "stack depth", "processed "];
@@ -977,9 +1007,8 @@ impl Map {
     /// element in the place of the old one, which a program that looked it
     /// up keeps reading, but only until the next update of the map on that
     /// CPU, of any key: the old element is that CPU's spare, which the next
-    /// update fills (`htab_map_update_elem`, 5.15 to 6.18;
-    /// `BPF_F_NO_PREALLOC` is no help: from 6.1 on its allocator hands a
-    /// freed element out again as soon). So a value the programs must read
+    /// update fills (`htab_map_update_elem`; `BPF_F_NO_PREALLOC` is no
+    /// help: its allocator hands a freed element out again as soon). So a value the programs must read
     /// whole has a map of its own, written again only after every program
     /// that may still read its old element is done ([`membarrier`]). A value the programs add to is created
     /// once ([`Map::insert`]) and never updated: their adds would go to the
@@ -1113,7 +1142,6 @@ impl Map {
         (flags, inner): (u32, Option<u32>),
     ) -> Result<Self, String> {
         let fail = |e: &dyn std::fmt::Display| format!("create the BPF map {name}: {e}");
-        raise_memlock();
         let mut attr = [0u8; ATTR_SIZE];
         put32(&mut attr, 0, kind);
         put32(&mut attr, 4, key_size);
@@ -1550,8 +1578,8 @@ impl LoadError {
     /// `E2BIG` where it is too complex for it, [`LoadError::too_large`];
     /// or else, e.g. a JIT that cannot compile it): it refuses it again,
     /// another program may pass. None of that: a failure of the moment
-    /// ([`LoadError::transient`]), `EPERM` (before 5.11 `RLIMIT_MEMLOCK`,
-    /// or a capability), or the kernel not asked at all.
+    /// ([`LoadError::transient`]), `EPERM` (a capability), or the kernel
+    /// not asked at all.
     pub fn refused(&self) -> bool {
         self.errno.is_some_and(|errno| errno != libc::EPERM) && !self.transient()
     }
@@ -1573,7 +1601,6 @@ pub fn load(insns: &[Insn], name: &str) -> Result<OwnedFd, String> {
 /// [`load`], with an error that tells a refusal of the verifier from other
 /// failures ([`LoadError::refused`]).
 pub fn load_program(insns: &[Insn], name: &str) -> Result<OwnedFd, LoadError> {
-    raise_memlock();
     let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
     let e = match prog_load(&code, name, None) {
         Ok(fd) => return Ok(fd),
@@ -1642,28 +1669,6 @@ pub fn probe_direct() -> Result<(), String> {
     load(&direct_probe_program(), "wl_probe_direct").map(drop)
 }
 
-/// A program that gives the frame a departure time with its clock
-/// ([`SKB_SET_TSTAMP`]): now.
-pub(super) fn tstamp_probe_program() -> Vec<Insn> {
-    let mut a = Asm::default();
-    a.mov(R6, R1);
-    a.call(KTIME_GET_NS);
-    a.mov(R1, R6);
-    a.mov(R2, R0);
-    a.movi(R3, BPF_SKB_CLOCK_MONOTONIC);
-    a.call(SKB_SET_TSTAMP);
-    a.movi(R0, TC_ACT_UNSPEC);
-    a.exit();
-    a.finish()
-}
-
-/// Whether this kernel takes `bpf_skb_set_tstamp` in the programs of tc
-/// (5.18 on) with the capabilities of the caller: loads a program that
-/// calls it ([`super::caps::Tstamp::of`] tells what follows).
-pub fn probe_tstamp() -> Result<(), LoadError> {
-    load_program(&tstamp_probe_program(), "wl_probe_tstamp").map(drop)
-}
-
 pub(super) fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
     attr[at..at + 4].copy_from_slice(&v.to_ne_bytes());
 }
@@ -1704,25 +1709,6 @@ fn prog_load(
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Kernels before 5.11 count BPF programs against `RLIMIT_MEMLOCK`: up to
-/// the hard limit (the service sets it).
-#[allow(unsafe_code)]
-fn raise_memlock() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid rlimit for the calls.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut limit) == 0
-            && limit.rlim_cur < limit.rlim_max
-        {
-            limit.rlim_cur = limit.rlim_max;
-            libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const limit);
-        }
-    }
-}
-
 // --- For the tests ----------------------------------------------------------
 
 /// [`load`], with what the verifier says of a program it takes: how many
@@ -1730,7 +1716,6 @@ fn raise_memlock() {
 /// (`processed 1234; stack 416; 2345 µs`).
 #[cfg(test)]
 pub(super) fn load_stats(insns: &[Insn], name: &str) -> Result<(OwnedFd, String), String> {
-    raise_memlock();
     let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
     let mut log = vec![0u8; LOG_SIZE];
     let fd = prog_load(&code, name, Some((&mut log, BPF_LOG_STATS)))
@@ -1779,8 +1764,7 @@ pub(super) fn test_run(prog: &OwnedFd, frame: &[u8]) -> Result<(u32, Vec<u8>), S
 }
 
 /// [`test_run`], the frame as if it came in on the interface `came_in_on`
-/// (`ingress_ifindex`: a frame the bridge forwards; 0: none). Kernels
-/// before 6.1 do not take that (`EINVAL`).
+/// (`ingress_ifindex`: a frame the bridge forwards; 0: none).
 #[cfg(test)]
 pub(super) fn test_run_from(
     prog: &OwnedFd,
@@ -1790,8 +1774,7 @@ pub(super) fn test_run_from(
     test_run_repeat(prog, frame, came_in_on, 1).map(|run| (run.ret, run.out))
 }
 
-/// What [`test_run_repeat`] saw.
-#[cfg(test)]
+/// What a run of a program ([`test_run_ctx`]) gave.
 #[derive(Debug)]
 pub(super) struct TestRun {
     /// What the last run returned.
@@ -1800,7 +1783,16 @@ pub(super) struct TestRun {
     pub out: Vec<u8>,
     /// The mean time of a run in ns, as the kernel measured it
     /// (`duration`: the runs and its loop around them, not the call).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ns: u32,
+}
+
+/// Runs the program `prog` once on `frame` in the network namespace of this
+/// thread, at no device and for no packet: what it returned, and the frame
+/// as it left. For a program that answers a question of the daemon
+/// ([`super::resume`]).
+pub(super) fn run_once(prog: &OwnedFd, frame: &[u8]) -> Result<(u32, Vec<u8>), String> {
+    test_run_ctx(prog, frame, None, None, 1).map(|run| (run.ret, run.out))
 }
 
 /// [`test_run_from`] `repeat` times in one call. The kernel runs the
@@ -1827,16 +1819,15 @@ pub(super) fn test_run_repeat(
     )
 }
 
-/// The size of `struct __sk_buff` up to `hwtstamp` (5.16 on; 5.15 ends at
-/// 184 and takes a longer one whose rest is zero).
+/// The size of `struct __sk_buff` up to `hwtstamp`.
 #[cfg(test)]
 pub(super) const SKB_SIZE: usize = 192;
 
 /// [`test_run_repeat`] on a frame whose metadata `skb` gives (`struct
 /// __sk_buff`, of the fields the kernel takes: `mark`, `priority`,
-/// `ingress_ifindex` from 6.1 on, `ifindex`, `cb`, `tstamp`, `wire_len`,
-/// `gso_segs`, `gso_size`, `hwtstamp`; the rest zero), and its metadata as
-/// the last run left it.
+/// `ingress_ifindex`, `ifindex`, `cb`, `tstamp`, `wire_len`, `gso_segs`,
+/// `gso_size`, `hwtstamp`; the rest zero), and its metadata as the last run
+/// left it.
 #[cfg(test)]
 pub(super) fn test_run_skb(
     prog: &OwnedFd,
@@ -1851,7 +1842,6 @@ pub(super) fn test_run_skb(
 
 /// `BPF_PROG_TEST_RUN` of `prog` on `frame`, `repeat` times, with the
 /// context `ctx_in` and its state after into `ctx_out`.
-#[cfg(test)]
 #[allow(unsafe_code)]
 fn test_run_ctx(
     prog: &OwnedFd,
@@ -1915,20 +1905,18 @@ fn test_run_ctx(
 /// service (`CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_BPF`; capabilities belong
 /// to a thread): the verifier is stricter without `CAP_PERFMON` and
 /// `CAP_SYS_ADMIN` (no variable offsets on the stack or added to a packet
-/// pointer, no uninitialised stack; before 6.1.y and on 5.15 no comparison
-/// of a packet pointer with `data_end`, so no direct packet access), also
-/// where the tests run as root with all of them (the kernels in QEMU).
+/// pointer, no uninitialised stack), also where the tests run as root with
+/// all of them (the kernels in QEMU).
 #[cfg(test)]
 pub(super) fn restricted<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     super::caps::with_caps(super::caps::SERVICE, f)
         .unwrap_or_else(|e| panic!("keep only CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF: {e}"))
 }
 
-/// [`restricted`] with `CAP_PERFMON` as well, for the direct variants of the
-/// programs on kernels that take them only so (5.15, early 6.1: the daemon
-/// takes the helpers there, [`super::caps`]; the tests compare both
-/// variants all the same). The test process needs it
-/// (`scripts/kernel-tests.sh` adds it).
+/// [`restricted`] with `CAP_PERFMON` as well: what the verifier makes of a
+/// program without its hardening against Spectre (what that costs,
+/// [`super::pace`]). The test process needs it (`scripts/kernel-tests.sh`
+/// adds it).
 #[cfg(test)]
 pub(super) fn restricted_perfmon<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     let caps = super::caps::SERVICE | 1 << super::caps::CAP_PERFMON;
@@ -2008,7 +1996,7 @@ mod tests {
             one(&|a| a.atomic_add(Size::DW, R9, 16, R7)),
             [0xdb, 0x79, 16, 0, 0, 0, 0, 0]
         );
-        // The fields of `struct __sk_buff` (the same in 5.15 and 6.18):
+        // The fields of `struct __sk_buff`:
         // tstamp read and written whole (BPF_LDX/BPF_STX | BPF_MEM | BPF_DW),
         // wire_len and gso_segs read (BPF_W).
         assert_eq!(
@@ -2063,7 +2051,6 @@ mod tests {
     /// [`crate::sys::frag`]).
     mod in_kernel {
         use super::*;
-        use crate::sys::caps::Tstamp;
 
         /// `__sk_buff.mark`.
         const SKB_MARK: i16 = 8;
@@ -2076,19 +2063,6 @@ mod tests {
         const WIRE_LEN: u32 = 3000;
         const GSO_SEGS: u32 = 2;
         const RUNS: u32 = 10;
-
-        /// The release of the running kernel, and its major and minor
-        /// version.
-        fn kernel() -> (String, (u32, u32)) {
-            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let mut parts = release.split(|c: char| !c.is_ascii_digit());
-            let mut next = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-            let version = (next(), next());
-            (release, version)
-        }
 
         /// The arithmetic, the atomic adds and the departure time of the
         /// controller per tunnel in one program: with `ctl[ifindex]` (the
@@ -2177,31 +2151,11 @@ mod tests {
         /// register that holds 0: 0), add atomically on fields aligned to
         /// their size (one that is not, the verifier refuses), read the
         /// length of a frame on the wire and its segments and move its
-        /// departure time, by a store, and with the helper where the probe
-        /// finds it (5.18 on, else the store: the line `BPF departure time
-        /// on …`); the daemon reads and writes their maps, also in batches.
+        /// departure time, with the helper and by a store; the daemon reads
+        /// and writes their maps, also in batches.
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn the_controller_s_instructions_and_maps_work() {
-            let (release, version) = kernel();
-            let probe = restricted(probe_tstamp);
-            let way = Tstamp::of(probe.clone());
-            {
-                // (Past the capture of the test's output: the console of
-                // scripts/pi-kernels.sh shows it.)
-                use std::io::Write as _;
-                let how = match &way {
-                    Ok(Tstamp::Helper) => "with its clock (bpf_skb_set_tstamp)".to_string(),
-                    Ok(Tstamp::Store(why)) => format!("by a store ({why})"),
-                    Err(e) => format!("not found out ({e})"),
-                };
-                let _ = writeln!(std::io::stderr(), "BPF departure time on {release}: {how}");
-            }
-            if version >= (5, 18) {
-                assert_eq!(way, Ok(Tstamp::Helper), "{probe:?}");
-            } else {
-                assert!(matches!(way, Ok(Tstamp::Store(_))), "{way:?}");
-            }
             restricted(|| {
                 let ctl = Map::hash("wl_test_ctl", 4, 16, 64).unwrap();
                 // The interface of the runs: loopback.
@@ -2216,12 +2170,7 @@ mod tests {
                     .copy_from_slice(&WIRE_LEN.to_ne_bytes());
                 skb[usize::try_from(SKB_GSO_SEGS).unwrap()..][..4]
                     .copy_from_slice(&GSO_SEGS.to_ne_bytes());
-                let variants: &[bool] = if way == Ok(Tstamp::Helper) {
-                    &[false, true]
-                } else {
-                    &[false]
-                };
-                for &helper in variants {
+                for helper in [false, true] {
                     let stat = Map::array("wl_test_stat", 48, 1).unwrap();
                     let prog = load(&program(&ctl, &stat, helper, 0), "test_ctl").unwrap();
                     let (run, out) = test_run_skb(&prog, &frame(), &skb, RUNS).unwrap();

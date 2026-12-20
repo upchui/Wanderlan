@@ -358,7 +358,8 @@ where
 /// [`wire::FLAG_TABLE`], bits 4-7 the tag of the responder's run
 /// ([`wire::run_tag`]). A requester whose run nonce says that it reads more
 /// ([`wire::reads_more`]) gets a reply of kind 6 with a second byte of
-/// flags: bit 0 [`wire::MORE_REASSEMBLES`].
+/// flags: bit 0 [`wire::MORE_REASSEMBLES`], bit 1
+/// [`wire::MORE_UNBUNDLES`].
 ///
 /// The flags of a request: bit 0 [`wire::FLAG_TEST_ME`], bit 1
 /// [`wire::FLAG_REACHED`], bit 2 [`wire::FLAG_NO_WIREGUARD`], bits 3-5 the
@@ -545,6 +546,12 @@ pub mod wire {
     /// splitting the frames' IP packets. (The first byte has no bit left:
     /// four flags and the tag of the run.)
     pub const MORE_REASSEMBLES: u8 = 1;
+    /// Flag of the second byte of a reply: the responder puts the bundles
+    /// of the requester together ([`crate::sys::bundle`]; its program is in
+    /// place on the devices of the encrypted tunnel to it): the requester
+    /// may send the rest of a tunnel packet too large for the path in the
+    /// packet of the next one.
+    pub const MORE_UNBUNDLES: u8 = 2;
     /// Flag of a request of a client to its server: send me a test frame
     /// for this request (see [`crate::nat`]).
     pub const FLAG_TEST_ME: u8 = 1;
