@@ -174,11 +174,9 @@ count_anew
 
 begin "Strict breakout check: answers that are not those of the gateway"
 
-# The firewall drops all of these without a word, and somebody else says
-# "time exceeded" in its place, 300 times a second while the test waits:
-# with the address of the gateway, about the very test (UDP, whose quote
-# tells nothing the device does not know). Only what comes from the MAC
-# address of the gateway, through the tunnel of the server, is an answer.
+# The firewall drops all of these without a word. Only a "time exceeded" from
+# the MAC address of the gateway, through the tunnel of the server and about
+# the very test, is an answer; any other leaves the test waiting.
 client_vlan c-site1 44 10.44.0.11/24
 mac1=$(x c-site1 "cat /sys/class/net/trunk0.44/address")
 x c-site2 "nft 'add rule ip pf pre udp dport 8201-8203 drop'
@@ -213,7 +211,7 @@ x c-site3 "timeout 4 nc -z -w 3 -p 48204 203.0.113.1 8204" >/dev/null 2>&1 || tr
 check "one about another segment than the test is none" eval '[ "$(strict_seen answer8204)" = 0 ]'
 client_vlan_del c-site1 44
 
-begin "Strict breakout check: a port scan beside a second device"
+begin "Strict breakout check: many connections of one device beside a second one"
 
 # 10.44.0.4 is a second device behind site3: what c-site3 sends from it has
 # a MAC address of its own. The internet takes TCP 20000 to 39999.
@@ -339,8 +337,8 @@ back
 # Longer than a verdict holds: it outlives check_remember while the server
 # is away, and counts no longer once it is back.
 away 5 120
-# (Nobody answers the ARP of c-site3 for its gateway now: with a fixed entry
-# it is the box that decides.)
+# (Nobody answers the ARP of c-site3 for its gateway now, the box neither:
+# with a fixed entry c-site3 goes on asking the box, which decides.)
 x c-site3 "ip neigh replace 10.44.0.1 lladdr $gw dev trunk0.44 nud permanent"
 while ((SECONDS - AWAY < 15)); do sleep 1; done
 r=$(x c-site3 "timeout 5 bash -c 'exec 3<>/dev/tcp/203.0.113.1/8080' 2>&1 && echo open" | tail -n 1)

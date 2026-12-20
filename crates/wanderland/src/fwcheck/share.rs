@@ -4,8 +4,7 @@
 //! connections leaves something to the others.
 //!
 //! A device gets what is free; the last fifth only devices that have little.
-//! (No fixed limit per device: what gets no test passes unchecked, so a
-//! device alone has nearly all of them.)
+//! (No fixed limit per device: one that is alone has nearly all of them.)
 
 use std::collections::HashMap;
 
