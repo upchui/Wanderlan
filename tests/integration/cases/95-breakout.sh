@@ -444,6 +444,9 @@ check "a time exceeded about another segment is no answer to a test" \
 # IPv6 with an extension header in front of UDP opens no connection (the
 # same without one does).
 x router "nft 'add rule inet bo in udp dport 8086 counter comment \"headers\"'"
+# (The router of the VLAN learned anew: it went with its time.)
+x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
+expect_ping c-site3 2001:db8:ffff::1 "VLAN 44: IPv6 to the internet with the check"
 for ext in 1 0; do
   x c-site3 "wl-frame trunk0.44 from=$dev to=$wan src=2001:db8:44::3 dst=2001:db8:ffff::1 proto=udp sport=4008$ext dport=8086 ext=$ext count=3"
   sleep 1
