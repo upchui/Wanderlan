@@ -204,8 +204,10 @@ All notable changes to wanderlan are documented in this file.
   own and kept the window at about its first size until its first check, 8
   to 16 s later. Now it tries half as much more window for about a second
   there, and goes on where that brings clearly more; where it brings little
-  more, or a later check finds the line that slow, the next check has to
-  find it too. A line whose ping does not vary never sees that test.
+  more, or a later check finds the line clearly slower, another check
+  follows at once and has to find it too. While the window stays that small
+  with a ping over the aim, the test comes once more. A line whose ping does
+  not vary never sees it.
 
 ## [1.3.31] - 2026-12-19
 

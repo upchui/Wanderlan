@@ -1911,7 +1911,9 @@ relay steers that window by a round trip, not by a rate:
   with it, the line may take that long under load: the start goes on, and
   the first dip, below, confirms it or not. Three tenths more are no chance
   any more, and the aim is that time and the queue at once. A start that ends
-  before that is told goes back to the smaller window. (A busy mobile cell
+  before that is told goes back to the smaller window. Where the window
+  stays below 256 KiB with probes as far over the aim, the try comes once
+  more, 6 seconds after the last one, then 12, 24 and 48. (A busy mobile cell
   takes 45 ms longer
   under any load: the first transfer after a start of the daemon stayed at
   a third of the line for 10 to 30 s, until a dip, below, told that.)
@@ -1954,16 +1956,19 @@ relay steers that window by a round trip, not by a rate:
   median): the cell's grants and the others' traffic, no queue of the
   legs. The window went down by a third there, the round trip stayed,
   and an upload got 31 Mbit/s where uncapped legs got 40. Where the dip
-  takes most of that time too and longer than the aim, and the next one a
-  few seconds later as well, the aim is what the line takes under load
-  and the queue, 75 ms over the idle line at most (uncapped legs: 180
-  more); a dip a minute checks it, and it holds 10 minutes without one,
-  so a cell that calms down gets its short round trip back. One dip that
-  takes less than the aim without that takes it away at once. (One dip alone
+  takes most of that time too and clearly longer than the aim (by a
+  quarter of its queue), another one follows as soon as a second is over
+  the aim again. Where that finds it as well, the aim is what the line
+  takes under load and the queue, 75 ms over the idle line at most
+  (uncapped legs: 180 more); a dip a minute checks it, and it holds 10
+  minutes without one, so a cell that calms down gets its short round trip
+  back. One dip that takes less than the aim without that takes it away at
+  once, and one that takes just longer takes half of it. (One dip alone
   says little: on a line whose rate moves all the time three of 13 took long
   by chance, and each would have lifted the aim by 20 to 30 ms, for the
-  transfers after it too.) Where the dip
-  takes the probes down to the idle line the queue was the legs' own,
+  transfers after it too. Nor do two that take one or two milliseconds
+  longer than the aim: they lifted it from 74 to 100 ms there.) Where the
+  dip takes the probes down to the idle line the queue was the legs' own,
   and dips come ever less often (once a minute at last). On a quiet line
   the probes stay at the aim and no dip comes.
 * Where the line gets slower in a transfer (a plan's limit, a cell, a

@@ -141,15 +141,15 @@
 //!   the path holds without a queue at their rate ([`Peer::wants_dip`],
 //!   [`Peer::sized`]): their queue drains, and the probes of its second half
 //!   tell what the line takes under load without it ([`Peer::dipped`]).
-//!   Where that is most of what they took before and longer than the aim,
-//!   and the next dip finds it too ([`Peer::takes`]), the line takes that long
-//!   under load ([`Loaded`]): the aim is that and the queue, [`OVER_BUSY`]
-//!   over the round trip without load at most, checked by a dip every
-//!   [`DIP_CHECK`] and dropped after [`LOADED_HOLD`] without one (a cell that
-//!   calms down gets its short round trip back). Where the dip took the probes
-//!   down to the line without load, the queue was the legs' own, and dips
-//!   come ever less often ([`DIP_MAX`]). A quiet line never sees one: its
-//!   probes stay at the aim.
+//!   Where that is most of what they took before and clearly longer than the
+//!   aim ([`DIP_LONGER`]), and the next dip, which comes at once, finds it too
+//!   ([`Peer::takes`]), the line takes that long under load ([`Loaded`]): the
+//!   aim is that and the queue, [`OVER_BUSY`] over the round trip without load
+//!   at most, checked by a dip every [`DIP_CHECK`] and dropped after
+//!   [`LOADED_HOLD`] without one (a cell that calms down gets its short round
+//!   trip back). Where the dip took the probes down to the line without
+//!   load, the queue was the legs' own, and dips come ever less often
+//!   ([`DIP_MAX`]). A quiet line never sees one: its probes stay at the aim.
 //! - **A line that gets slower**: the rate falls far below the best, and the
 //!   round trip goes over the aim by a queue that is the legs' own. The
 //!   ticks before do not count any more ([`SLOWER`]), a dip comes before
@@ -360,6 +360,15 @@ const WIDER_WAIT: f64 = 5_000.0;
 const WIDER_OVER: f64 = 0.25;
 const WIDER_RISE: f64 = 1.1;
 const WIDER_SURE: f64 = 1.3;
+/// A window that stayed below [`START`] gets that try once more while the
+/// probes of [`SURE`] steady ticks are as far over the aim: so many ticks after
+/// the last one at first, and at most (each time twice as many). (In the lab
+/// one first transfer in eight on a busy cell ended its start at 111 ms, where
+/// 108 were aimed at, without a try. The window stayed at its least, four dips
+/// took 90, 155, 101 and 110 ms by chance, never two long ones in a row, and
+/// the transfer had 0.42 of the line for all of its 39 s. On the model 17 of
+/// 120 stayed under 0.7 of the line, with this 5, and 9 in 1.3.31.)
+const TRIES: (u32, u32) = (6, 48);
 /// Legs that had a backlog this part of the time since the probe before
 /// fill their window in a start.
 const BACKLOGGED: f64 = 0.5;
@@ -441,6 +450,13 @@ const DIP_FALL: f64 = 0.5;
 /// A dip had less on the way than the line holds where what it took is this
 /// much more than the round trip before times [`DIP`].
 const DIP_CLEAR: f64 = 1.2;
+/// The line takes longer under load than aimed at where a dip took longer than
+/// the aim by this part of its queue. (What is just above it is the line's own
+/// up and down: 76 and 75 ms in two dips, 13 s apart, where 74 were aimed at
+/// took the aim to 100 ms for 23 s, and the ping to 106. An emulated busy cell
+/// takes 20 ms more than the aim, give or take its ups and downs: with half of
+/// the queue here its first transfers got 0.84 of the line, with this 0.89.)
+const DIP_LONGER: f64 = 0.25;
 /// A dip comes where the window went down to this part of what it was when
 /// the probes went above the aim, and they stayed there (or where it may not
 /// go down: [`Peer::short`]).
@@ -1010,6 +1026,9 @@ struct Peer {
     most: [f64; 2],
     /// The probes of that first time ([`RECENT_GROW`]).
     early: VecDeque<(f64, f64)>,
+    /// The steady ticks until the start's try may come once more, and how
+    /// many they were after the last one ([`Peer::tries`]).
+    tries: (u32, u32),
     /// The start tries a larger window ([`WIDER`]): the round trip and the
     /// rate before it, and the probes left that still saw the smaller one.
     wider: Option<(f64, f64, usize)>,
@@ -1346,13 +1365,14 @@ impl Peer {
 
     /// A dip (or a start) found that the line takes `rtt` (µs) under load.
     /// Once says little: the aim goes over it where the one before found that
-    /// too, within [`DIP_CHECK`], by the less of both; whether it did. (On a
+    /// too, within [`DIP_CHECK`], by the less of both; whether it did. Where
+    /// it did not the next dip comes after one tick over the aim. (On a
     /// real line of 60 to 70 Mbit/s up that moves all the time, 46 ms without
     /// load, 13 dips took 49 to 85 ms, three of them most of what the ticks
     /// before took. Each lifted the aim from 71 ms to 90 to 100, for the
     /// transfers after it too, and the ping beside them went from about 80 to
     /// 100; the dips after them took 49 to 68. On an emulated busy cell the
-    /// first transfers learn its wait later by that: 0.84 of the line from
+    /// first transfers learn its wait later by that: 0.89 of the line from
     /// their second 12 on, where one dip that lifts gave 0.95.)
     fn takes(&mut self, now: Instant, rtt: f64) -> bool {
         let recent = |l: &Loaded| now < l.at + DIP_CHECK;
@@ -1378,6 +1398,36 @@ impl Peer {
         self.untried();
         self.most = [0.0; 2];
         self.early.clear();
+    }
+
+    /// After a steady tick: the start's try with a larger window once more
+    /// ([`TRIES`]). The rate it brings tells, not the round trip.
+    fn tries(&mut self, now: Instant, aim: f64) {
+        self.tries.0 = self.tries.0.saturating_sub(1);
+        let n = self.ticks.len();
+        let last = mean_of(&self.ticks.make_contiguous()[n.saturating_sub(SURE)..]);
+        let small = self.window.filter(|w| *w <= f64::from(START));
+        let (Some(window), Some(last)) = (small, last) else {
+            return;
+        };
+        if n < SURE
+            || self.tries.0 > 0
+            || self.phase != Phase::Steady
+            || self.push.is_some()
+            || !self.may_wait(last.rtt, aim)
+        {
+            return;
+        }
+        let every = (self.tries.1 * 2).clamp(TRIES.0, TRIES.1);
+        self.tries = (every, every);
+        self.wider = Some((last.rtt, last.rate, DIP_SKIP));
+        self.window = Some(window * WIDER);
+        self.phase = Phase::Start;
+        self.started = 0;
+        // (Its first seconds are over.)
+        self.blind = now.checked_sub(START_BLIND).map(|at| (at, window));
+        self.recent.clear();
+        self.ticks.clear();
     }
 
     /// The start has no larger window on trial ([`WIDER`]) any more: one that
@@ -1547,10 +1597,17 @@ impl Peer {
                 // (Every probe took longer than any aim: whose queue that is
                 // a dip asks at once.)
                 let far = tick.least > self.limit() && !self.asked;
+                // (What the last dip found the next one confirms or denies:
+                // one tick over the aim is enough for it. With [`SURE`] ticks
+                // and a push before it, it came 13 s later.)
+                let soon = self.again
+                    && self.doubt.is_some()
+                    && self.ticks.len() < SURE
+                    && tick.rtt > aim + (aim - self.base(aim)) * DIP_OVER;
                 self.steady(now, tick, (aim, over), full, peer);
                 if self.phase == Phase::Steady
                     && (self.wants_dip(now, over, first, full, window)
-                        || far && full && self.push.is_none())
+                        || (far || soon) && full && self.push.is_none())
                 {
                     self.dip = before;
                     self.prior = before.map(|b| (b, self.loaded));
@@ -1560,6 +1617,8 @@ impl Peer {
                     self.above = None;
                     self.retry = std::mem::take(&mut self.again);
                     self.phase = Phase::Dip;
+                } else if full {
+                    self.tries(now, aim);
                 }
             }
         }
@@ -1926,9 +1985,12 @@ impl Peer {
                 let due = self.next_dip == 0 || (fell && !self.asked);
                 // (A dip told already, and the legs are short yet: the push
                 // for a stuck lane comes before the next one, which would
-                // begin its [`STEADY`] ticks anew.)
+                // begin its [`STEADY`] ticks anew. Not before one that
+                // confirms what the last one found: on a line that takes
+                // longer under load the legs are short as well.)
                 let low = self.rate(SURE).is_some_and(|rate| rate < best * LOW);
-                let due = due && !(self.asked && low && self.next_push == 0);
+                let confirms = self.again && self.doubt.is_some();
+                let due = due && (confirms || !(self.asked && low && self.next_push == 0));
                 due && (cut || first || self.again || self.short())
             }
         };
@@ -1971,6 +2033,7 @@ impl Peer {
         let alone = tick.wire >= self.dip_last * DIP_ALONE && late <= before.rtt * ALONE.1;
         let theirs = alone || before.rtt - late >= (before.rtt - unloaded) * DIP_FALL;
         let slower = late >= unloaded + queue * EMPTY;
+        let lifts = unloaded + queue * (1.0 + DIP_LONGER);
         // (What the dip let them have on the way takes that long at the rate
         // before it.)
         let share = self.share(self.legs);
@@ -2022,6 +2085,17 @@ impl Peer {
                 self.doubt = None;
                 self.loaded = None;
                 "the line takes longer under load, less than aimed at"
+            } else if rtt < lifts {
+                // (It lifts nothing, and neither confirms nor denies what was
+                // found before: another dip does. Of a lift it takes half, and
+                // all of one that is as little then.)
+                self.again = self.doubt.is_some_and(|l| now < l.at + DIP_CHECK);
+                self.loaded = self.loaded.map(|l| Loaded {
+                    rtt: (l.rtt + rtt) / 2.0,
+                    at: now,
+                });
+                self.loaded = self.loaded.filter(|l| l.rtt >= lifts);
+                "the line takes about as long under load as aimed at"
             } else if self.takes(now, rtt) {
                 "the line takes that long under load"
             } else {
@@ -2035,9 +2109,8 @@ impl Peer {
             // soon tells whether that was the line's wait; else the window
             // goes down first: legs with a long queue keep (queue - round
             // trip) / 2 of it in a dip.)
-            let within = late < unloaded + queue;
-            self.doubt = self.doubt.filter(|_| !within);
-            self.loaded = self.loaded.filter(|_| !within);
+            self.doubt = self.doubt.filter(|_| late >= lifts);
+            self.loaded = self.loaded.filter(|_| late >= lifts);
             if let Some(l) = &mut self.loaded {
                 l.rtt = l.rtt.min(late);
             }
@@ -2918,6 +2991,7 @@ impl Caps {
                     p.legs = p.busy;
                     p.phase = Phase::Start;
                     p.started = 0;
+                    p.tries = (0, 0);
                 }
                 if p.legs != p.busy {
                     p.window = p.window(p.busy);
@@ -3769,7 +3843,7 @@ mod tests {
                     assert!(rtt <= idle + OVER_BUSY / 1e3 + 10.0, "{what}");
                     if run == 0 {
                         let late = sums(&got[12..]).0;
-                        assert!(late >= 0.5, "{what}");
+                        assert!(late >= 0.7, "{what}");
                         first.push(late);
                     } else {
                         assert!(used >= 0.7, "{what}");
@@ -3781,7 +3855,7 @@ mod tests {
         }
         let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
         let (first, later) = (mean(&first), mean(&later));
-        assert!(first >= 0.8 && later >= 0.9, "{first:.3}, {later:.3}");
+        assert!(first >= 0.88 && later >= 0.91, "{first:.3}, {later:.3}");
     }
 
     #[test]
@@ -4029,7 +4103,7 @@ mod tests {
         // long after 5 to 20 s. In the seconds 3 to 18 one leg had 0.76 of
         // the line and four 0.64 of it. (0.90 and 0.82 where one dip, or any
         // gain of the start's larger window, lifted the aim: [`Peer::takes`].)
-        for (legs, over, keeps, least) in [(1, 1.28, 2.3, 0.82), (4, 0.6, 2.9, 0.72)] {
+        for (legs, over, keeps, least) in [(1, 1.28, 2.3, 0.84), (4, 0.6, 2.9, 0.75)] {
             let mut used = Vec::new();
             for seed in 1..=40u64 {
                 let mut line = Line::new(40.0, 42.0, 70.0);
@@ -4042,6 +4116,31 @@ mod tests {
             }
             let all = mean(used.iter().copied()).unwrap();
             assert!(all >= least, "{legs} legs: {all:.3}, {used:.2?}");
+        }
+    }
+
+    #[test]
+    fn no_first_transfer_on_a_busy_cell_stays_at_a_small_window() {
+        // One in eight did in the lab ([`TRIES`]): from second 12 on these had
+        // less than 0.7 of the line, some of them less than a half.
+        for (legs, over, keeps) in [(1, 1.28, 2.3), (4, 0.6, 2.9)] {
+            let mut used = Vec::new();
+            for seed in 1..=120u64 {
+                let mut line = Line::new(40.0, 42.0, 70.0);
+                (line.loaded, line.spike) = (45.0, 0.02);
+                line.random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                let mut lab = Lab::new(line);
+                (lab.over, lab.keeps) = (over, keeps);
+                lab.idle(60);
+                used.push(sums(&lab.run(legs, 39)[12..]).0);
+            }
+            let all = mean(used.iter().copied()).unwrap();
+            let under = |part: f64| used.iter().filter(|u| **u < part).count();
+            let (low, half) = (under(0.7), under(0.5));
+            assert!(
+                all >= 0.9 && low <= 8 && half == 0,
+                "{legs} legs: {all:.3}, {low} under 0.7, {half} under 0.5: {used:.2?}"
+            );
         }
     }
 
@@ -4730,6 +4829,109 @@ mod tests {
             assert!(p.loaded.is_none());
             now += DIP_CHECK + S;
         }
+    }
+
+    #[test]
+    fn no_dip_of_a_real_line_that_moves_lifts_the_aim() {
+        // All dips of some thirty uploads there (Mbit/s and ms before, ms in
+        // it, ms without load): 49 to 85 ms where 71 to 74 were aimed at.
+        for dips in [
+            vec![
+                (68.9, 95.0, 67.0, 48.0),
+                (48.7, 90.0, 73.0, 48.0),
+                (69.1, 119.0, 49.0, 48.0),
+                (65.9, 106.0, 53.0, 48.0),
+                (65.0, 90.0, 61.0, 46.0),
+                (60.2, 84.0, 60.0, 46.0),
+                (57.4, 84.0, 65.0, 46.0),
+                (64.6, 128.0, 68.0, 46.0),
+                (59.0, 111.0, 69.0, 46.0),
+                (66.0, 93.0, 85.0, 46.0),
+                (63.4, 119.0, 60.0, 46.0),
+                (62.3, 99.0, 67.0, 46.0),
+                (57.5, 103.0, 62.0, 46.0),
+            ],
+            vec![
+                (43.4, 103.0, 68.0, 46.0),
+                (63.9, 91.0, 51.0, 46.0),
+                (56.1, 84.0, 55.0, 46.0),
+            ],
+            vec![
+                (62.9, 89.0, 60.0, 49.0),
+                (48.5, 108.0, 70.0, 48.0),
+                (69.1, 87.0, 63.0, 48.0),
+                (66.9, 88.0, 76.0, 48.0),
+                (65.4, 87.0, 75.0, 48.0),
+                (68.3, 113.0, 66.0, 47.0),
+                (51.2, 113.0, 62.0, 47.0),
+                (60.7, 90.0, 54.0, 48.0),
+            ],
+            vec![
+                (64.4, 85.0, 51.0, 47.0),
+                (47.3, 97.0, 62.0, 47.0),
+                (59.6, 86.0, 66.0, 47.0),
+                (65.5, 87.0, 57.0, 47.0),
+            ],
+            vec![(61.5, 84.0, 54.0, 42.0)],
+        ] {
+            let mut p = Peer {
+                window: Some(600_000.0),
+                legs: 4,
+                ..Peer::default()
+            };
+            let mut now = Instant::now();
+            for (rate, before, late, idle) in dips {
+                let median = (idle * 1e3) as u32;
+                p.idle.rtts = (0..21).map(|i| median - 13_000 + 1_300 * i).collect();
+                let aim = p.aim(4, 10).unwrap();
+                let tick = in_a_dip(&mut p, rate, before, late);
+                p.dipped(now, tick, 10, PEER);
+                assert_eq!(p.aim(4, 10), Some(aim), "{before} ms, {late} in the dip");
+                now += 5 * S;
+            }
+        }
+    }
+
+    #[test]
+    fn dips_that_take_just_longer_than_the_aim_lift_nothing() {
+        // Two dips on that line, 13 s apart: 76 and 75 ms where 74 were aimed
+        // at, and the aim went to 100 for 23 s, the ping to 106.
+        let mut p = Peer {
+            window: Some(700_000.0),
+            legs: 4,
+            ..Peer::default()
+        };
+        p.idle.rtts = (0..20).map(|i| 35_900 + 1_300 * i).collect();
+        let mut now = Instant::now();
+        let aim = p.aim(4, 10).unwrap();
+        assert!((73_000.0..74_900.0).contains(&aim), "{aim}");
+        let mut dip = |p: &mut Peer, rate, before, late| {
+            let tick = in_a_dip(p, rate, before, late);
+            p.dipped(now, tick, 10, PEER);
+            now += 13 * S;
+            (p.aim(4, 10).unwrap(), p.again)
+        };
+        for (rate, before, late) in [(66.9, 88.0, 76.0), (65.4, 87.0, 75.0)] {
+            assert_eq!(dip(&mut p, rate, before, late), (aim, false), "{late} ms");
+        }
+        // Nor do they confirm one that took longer: the next one tells, for a
+        // minute, and no dip follows dip after that.
+        assert_eq!(dip(&mut p, 60.0, 130.0, 110.0), (aim, true));
+        for again in [true, true, true, true, false] {
+            assert_eq!(dip(&mut p, 60.0, 88.0, 76.0), (aim, again));
+        }
+        assert_eq!(dip(&mut p, 60.0, 130.0, 110.0), (aim, true));
+        // Of a lift each takes half, and then the rest: none stays on them.
+        let (lifted, _) = dip(&mut p, 60.0, 130.0, 95.0);
+        assert!(lifted > aim + 30_000.0, "{aim} to {lifted}");
+        let found = p.loaded.unwrap().at;
+        let (half, _) = dip(&mut p, 60.0, 90.0, 76.0);
+        assert!(half > aim && half < lifted - 8_000.0, "{lifted} to {half}");
+        assert!(p.loaded.is_some_and(|l| l.at > found), "a check of it");
+        for _ in 0..3 {
+            dip(&mut p, 60.0, 90.0, 75.0);
+        }
+        assert_eq!(p.aim(4, 10), Some(aim));
     }
 
     #[test]
