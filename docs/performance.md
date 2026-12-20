@@ -888,6 +888,13 @@ low. `auto` is for a line you do not know, or one that changes.
   ends), packets that wait still leave at their time, and the next ones of the
   same connection may go ahead of them, once. Nothing is lost by that, and TCP
   puts them in order again.
+* With a fixed rate and much TCP and UDP at the same time, the line can still
+  lose packets where the round trip of the path had grown by much just before
+  the TCP connections began. In the lab, where it went from 0.1 to 20 ms, up to
+  4 % were lost, for as long as those connections lasted; new connections ended
+  it. It did not show where the round trip went from 10 to 40 ms, nor with 30
+  and 60 ms in turns. Where many connections begin in the same moment as the UDP
+  (60 in the lab), about 1 % can be lost in their first seconds.
 
 **What it costs.** About half a microsecond for each packet handed to
 WireGuard (one of up to 64 KB for TCP) on a desktop CPU: at 1 Gbit/s 1.3 %

@@ -2,7 +2,7 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [1.4.0] - 2026-12-19
+## [1.4.0] - 2026-12-20
 
 - wanderlan needs Linux 6.6 or later; what counts is the kernel that runs
   (`uname -r`). Supported are Debian 13, Ubuntu 24.04, Proxmox VE 9 and
@@ -101,7 +101,9 @@ All notable changes to wanderlan are documented in this file.
   goes first; the relay's connections are held back in their sockets, so
   their TCP loses nothing at the limit. However many they are, they hold
   half a second of the rate at most, so that the lanes of each stay close
-  together. It is `off` by default, and then nothing of it is loaded.
+  together. It is `off` by default, and then nothing of it is loaded. What it
+  does not do well yet is in
+  [The send limit](docs/performance.md#the-send-limit), under *Known limits*.
 - `shape` can be set per tunnel: `wanderlan settings shape <site>
   off|auto|<rate>|default`, "Shape" in the **Tunnel settings** of the
   terminal UI, `shape` in `[tunnels."<identity>"]` of `local.toml`. The value
