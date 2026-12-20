@@ -795,8 +795,13 @@ in no limit; leave room for it in a rate of your own.
 shortens a queue on the path, the send limit looks at loss: on a line with a
 deep buffer the first acts, on one that drops the second, and where both
 could, the limit keeps the line from filling, so there is no queue left to
-shorten. The pacer of the tunnel (the loss budget) paces the connections
-the relay does not split, and takes the limit for the line.
+shorten. Where the line falls below a limit of your own the queue is there
+again, and `relay_queue` takes it away: in the lab (`47mbit`, a line that
+falls from 50 to 25 Mbit/s, 60 ms without load) a ping beside one connection
+was back at about 95 ms after 2 s, at 24.2 Mbit/s, and beside four after 2
+to 4 s. In the first 20 s after such a fall it can rise again in single
+seconds, to 180 ms there. The pacer of the tunnel (the loss budget) paces
+the connections the relay does not split, and takes the limit for the line.
 
 **If the daemon ends** or hangs, the limit ends with it, after 3 s at the
 latest.

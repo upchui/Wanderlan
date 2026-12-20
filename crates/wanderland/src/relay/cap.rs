@@ -534,15 +534,20 @@ const LIMIT_YOUNG: Duration = Duration::from_secs(10);
 /// again over a lane that has nothing to send: 378 packets a second came
 /// twice there, with this 73.
 const LIMIT_LEAST: u32 = 8 << 10;
-/// Where the packets of legs under a send limit wait longer than this in
-/// the box (µs) they hold more than it lets out, and what they keep on the
-/// way per byte of their window does not show: it stays as it was known.
-/// (What waits there no probe sees. It counted as not kept: the window grew
-/// to three to ten times what the rate needs, and where the line fell below
-/// the limit a dip of such a window took nothing off the line, that counted
-/// as another's upload, and the ping stayed. The box holds their packets for
-/// 100 ms at most, the rest stays in the sockets.)
-const LIMIT_WAITS: f64 = 50_000.0;
+/// Where a tunnel carries this much of its send limit, or did within
+/// [`LIMIT_HOLDS`], the limit holds its legs back: they have more in their
+/// sockets and in the box than it lets out, and what they keep on the way
+/// per byte of their window does not show. It stays as it was known. (No
+/// probe sees what waits there. It counted as not kept: the window grew to
+/// three to ten times what the rate needs, and where the line fell below the
+/// limit a dip of such a window took nothing off the line, that counted as
+/// another's upload, and the ping stayed. How long the packets wait in the
+/// box does not tell it: in the lab less than 50 ms, the rest was in the
+/// sockets.)
+const LIMIT_NEAR: f64 = 0.8;
+/// (One second may carry less, and each such would take the share down, with
+/// none that brings it back.)
+const LIMIT_HOLDS: Duration = Duration::from_secs(5);
 
 /// Another's upload keeps a queue on the line where a dip leaves the probes
 /// over the one without load by more than [`OVER_BUSY`], more than any aim:
@@ -1026,6 +1031,9 @@ struct Peer {
     most: [f64; 2],
     /// The probes of that first time ([`RECENT_GROW`]).
     early: VecDeque<(f64, f64)>,
+    /// When the tunnel last carried what its send limit lets out
+    /// ([`LIMIT_NEAR`]).
+    at_limit: Option<Instant>,
     /// The steady ticks until the start's try may come once more, and how
     /// many they were after the last one ([`Peer::tries`]).
     tries: (u32, u32),
@@ -2970,6 +2978,12 @@ impl Caps {
                 p.window = None;
             }
             let wire = carried[0] as f64 / took;
+            // (0: `auto` knows no rate yet.)
+            let limit = limits.get(peer).map_or(0.0, |bps| *bps as f64 / 8.0);
+            if limit > 0.0 && wire >= limit * LIMIT_NEAR {
+                p.at_limit = Some(now);
+            }
+            p.at_limit = p.at_limit.filter(|at| now < *at + LIMIT_HOLDS);
             if check && let Some(b) = &mut p.beside {
                 b.next = b.next.min(1);
             }
@@ -3003,18 +3017,10 @@ impl Caps {
                 let full = load.ns >= ns(FULL_MIN);
                 if let Some((rtt, least)) = seen {
                     let rate = load.rate();
-                    // (What waits in the box for a send limit is in the
-                    // round trip of the subflows only: [`LIMIT_WAITS`].)
-                    let limited = limits.get(peer).is_some_and(|bps| *bps > 0);
-                    let waits = smoothed
-                        .zip(p.least())
-                        .filter(|_| limited)
-                        .map_or(0.0, |(over, least)| (over + least - rtt).max(0.0));
-                    let share = rate * (rtt + waits) / 1e6 / p.window.unwrap_or(f64::INFINITY);
-                    let share = if waits > LIMIT_WAITS {
-                        share.max(p.share(p.legs))
+                    let share = if p.at_limit.is_some() {
+                        p.share(p.legs)
                     } else {
-                        share
+                        rate * rtt / 1e6 / p.window.unwrap_or(f64::INFINITY)
                     };
                     let tick = Tick {
                         rate,
@@ -3453,6 +3459,9 @@ mod tests {
         /// The send limit of the tunnel (bytes per second): what the legs
         /// hold beyond it waits in the box, where no probe sees it.
         limit: f64,
+        /// How long a packet waits there at most (ms), the rest stays in
+        /// the sockets.
+        in_box: f64,
         /// An outage of the path: in how many ms, for how long, and whether
         /// the path holds the probes until it is back (a mobile cell), not
         /// loses them.
@@ -3491,6 +3500,7 @@ mod tests {
                 bandwidth: 0.0,
                 least: VecDeque::new(),
                 limit: f64::INFINITY,
+                in_box: 100.0,
                 outage: None,
             }
         }
@@ -3627,8 +3637,7 @@ mod tests {
                     if self.limit < self.line.rate {
                         let rtt = rtts.last().copied().unwrap_or(path);
                         let passes = on_way.min(self.limit * rtt.max(path) / 1e3);
-                        // (fq holds a packet of the relay for 100 ms at most.)
-                        waits = ((on_way - passes) / self.limit * 1e3).min(100.0);
+                        waits = ((on_way - passes) / self.limit * 1e3).min(self.in_box);
                         on_way = passes;
                     }
                     let (gone, back) = self.away();
@@ -4570,26 +4579,29 @@ mod tests {
 
     #[test]
     fn a_line_that_falls_below_the_send_limit_gets_its_short_round_trip_back() {
-        // What the legs hold beyond the limit waits in the box, and no probe
-        // sees it: it counted as not kept, the window grew to several times
-        // what the limit needs, and a dip of that took nothing off the line.
-        for legs in [1, 4] {
+        // What the legs hold beyond the limit waits in the box and in the
+        // sockets, and no probe sees it: it counted as not kept, the window
+        // grew to several times what the limit needs, and a dip of that took
+        // nothing off the line.
+        for (legs, in_box) in [(1, 100.0), (4, 100.0), (1, 10.0), (4, 10.0)] {
             for (line, limit, low) in [
                 (300.0, 280.0, 50.0),
                 (300.0, 100.0, 50.0),
                 (100.0, 95.0, 40.0),
+                (50.0, 47.0, 25.0),
             ] {
-                for n in [20, 23, 26, 29] {
+                for n in [20, 23, 26, 45] {
                     for ms in [10.0, 340.0, 670.0] {
                         let mut lab = with_bbr(line, 60.0, legs);
                         lab.limited(Some(limit));
+                        lab.in_box = in_box;
                         let under = sums(&lab.run(legs, n)[8..]).0 * line / limit;
                         lab.line.change = Some((ms, low * 125_000.0));
                         let got = lab.more(40, 60.0);
                         let (back, after) = (back_after(&got[1..], 110.0), sums(&got[5..]).0);
                         assert!(
                             under >= 0.99 && back <= 8 && after >= 0.95,
-                            "{line} to {low} Mbit/s under {limit} after {n} s and {ms} ms, {legs} legs: {under:.3} of the limit before, back after {back} s, {after:.3} of the line"
+                            "{line} to {low} Mbit/s under {limit} after {n} s and {ms} ms, {legs} legs, {in_box} ms in the box: {under:.3} of the limit before, back after {back} s, {after:.3} of the line"
                         );
                     }
                 }
@@ -4600,9 +4612,10 @@ mod tests {
     #[test]
     fn a_send_limit_that_goes_leaves_no_window_too_large_for_the_line() {
         // (The ping stayed for 40 s and more.)
-        for legs in [1, 4] {
+        for (legs, in_box) in [(1, 100.0), (4, 100.0), (1, 10.0), (4, 10.0)] {
             for (line, limit) in [(100.0, 80.0), (300.0, 150.0), (100.0, 10.0)] {
                 let mut lab = with_bbr(line, 60.0, legs);
+                lab.in_box = in_box;
                 lab.run(legs, 25);
                 lab.limited(Some(limit));
                 let under = sums(&lab.more(40, 60.0)[2..]).0 * line / limit;
@@ -4611,7 +4624,7 @@ mod tests {
                 let (back, after) = (back_after(&got, 110.0), sums(&got[2..]).0);
                 assert!(
                     under >= 0.99 && back <= 3 && after >= 0.97,
-                    "{limit} on {line} Mbit/s, {legs} legs: {under:.3} of the limit, then back after {back} s with {after:.3} of the line"
+                    "{limit} on {line} Mbit/s, {legs} legs, {in_box} ms in the box: {under:.3} of the limit, then back after {back} s with {after:.3} of the line"
                 );
             }
         }

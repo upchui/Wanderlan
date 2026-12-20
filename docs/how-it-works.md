@@ -1847,9 +1847,10 @@ nothing count for a quarter, but fully in their first 10 s, as a program may
 open all of them before it sends on any. Of this bound and the cap below the
 smaller one holds, also while the legs go without a cap beside another
 upload. What waits in the box for the limit takes no time from the probes, so
-the cap does not take it for a queue on the line. It sees it in the round
-trip of the subflows, and does not ask for more window because of it: where
-the line falls below the limit, the ping gets short again within seconds.
+the cap does not take it for a queue on the line. Nor does it take it for
+bytes that the path does not keep: while the tunnel carries what its limit
+lets out, the window does not grow because of it, and where the line falls
+below the limit the ping gets short again within seconds.
 
 How the cap works: an MPTCP connection keeps each byte it was given in
 its send buffer until the peer acknowledged it, so the send buffers of the
