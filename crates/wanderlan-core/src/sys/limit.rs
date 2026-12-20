@@ -37,8 +37,10 @@
 //!   waits, and its time goes onto both clocks: the bulk gives way. What a
 //!   flow took is kept by its hash in two rows of cells (the lesser one
 //!   counts: only a flow that meets a large one in both is taken for one).
-//!   One that has a packet waiting stays a large one until that has left, so
-//!   no packet overtakes another of its flow.
+//!   A cell says until when its flow is a large one, and that is never
+//!   before its last packet has left: no packet overtakes another of its
+//!   flow, whatever becomes of the rate and of the number of flows
+//!   meanwhile (both change how much a small flow may take).
 //!   What goes first takes at most half the rate, and a quarter more where
 //!   it is the relay's: a flood of small flows waits as the bulk does, and
 //!   many connections leave a ping its place.
@@ -809,7 +811,14 @@ fn share(a: &mut Asm) {
 
 /// The flow of the packet: its cells on by what it takes of a share (twice
 /// the time its bytes take at the rate, times the flows), and on to
-/// `express` where it is a small one; else on after it. r0 to r5 used.
+/// `express` where it is a small one; else on after it, with its cells in
+/// r4 and r5. r0 to r5 used.
+///
+/// The time of a flow runs ahead of the present by what it took, and a flow
+/// is a large one from [`share`]'s r2 on. Its cells hold that time less r2,
+/// the moment it becomes a small one: r2 is another one for the next packet
+/// where the rate or the number of flows changed, and a time kept as it is
+/// would make a small one of a flow whose packets still wait.
 fn flow(a: &mut Asm, express: Label, passed: Label) {
     cells(a, passed);
     // r4, r5 the cells, r1 the flow's time, r3 twice the flows.
@@ -834,10 +843,11 @@ fn flow(a: &mut Asm, express: Label, passed: Label) {
     a.jmp(JLE, R1, R2, lesser);
     a.mov(R1, R2);
     a.bind(lesser);
+    share(a);
+    a.alu(ADD, R1, R2);
     a.jmp(JGE, R1, R8, ahead);
     a.mov(R1, R8);
     a.bind(ahead);
-    share(a);
     // r0 what the packet takes of its share.
     a.mov(R0, R9);
     a.alu(MUL, R0, R3);
@@ -882,6 +892,8 @@ fn flow(a: &mut Asm, express: Label, passed: Label) {
     a.jmp(JLE, R1, R3, written);
     a.mov(R1, R3);
     a.bind(written);
+    a.ldx(Size::DW, R3, R10, S_KEY);
+    a.alu(SUB, R1, R3);
     // A large one stays one until this packet has left (as the clock of its
     // kind stands, and the time it takes): the next one would go first, and
     // overtake it.
@@ -892,8 +904,6 @@ fn flow(a: &mut Asm, express: Label, passed: Label) {
         a.ldx(Size::DW, R3, R7, [clock::R, clock::M][relay]);
     });
     a.alu(ADD, R3, R9);
-    a.ldx(Size::DW, R2, R10, S_KEY);
-    a.alu(ADD, R3, R2);
     a.movi(R2, 0);
     a.jmp(JGE, R1, R3, longer);
     a.mov(R1, R3);
@@ -906,6 +916,8 @@ fn flow(a: &mut Asm, express: Label, passed: Label) {
     a.jmp(JGE, R3, R1, less);
     a.stx(Size::DW, R5, 0, R1);
     a.bind(less);
+    // (The first one without its low byte, but not before that time.)
+    a.alui(ADD, R1, 0x100);
     a.ldx(Size::DW, R3, R4, 0);
     a.jmp(JGE, R1, R3, more);
     a.mov(R1, R3);
@@ -919,9 +931,31 @@ fn flow(a: &mut Asm, express: Label, passed: Label) {
     a.jmpi(JEQ, R2, 1, express);
 }
 
-/// A packet of a large flow: its time from the clock of its kind, or to
-/// `drop` where that is too far ahead (not one with parts of frames, where
-/// the program cuts: [`admit`] let those go). Never goes on after it.
+/// The cells of the packet's flow (r4, r5) not before r1, the time it
+/// leaves: later than [`flow`] reckoned where other cores took of the clock
+/// meanwhile. r2, r3 used.
+fn not_before(a: &mut Asm) {
+    let [first, second] = [a.label(), a.label()];
+    a.ldx(Size::DW, R2, R5, 0);
+    a.jmp(JGE, R2, R1, second);
+    a.stx(Size::DW, R5, 0, R1);
+    a.bind(second);
+    a.ldx(Size::DW, R2, R4, 0);
+    a.jmp(JGE, R2, R1, first);
+    a.alui(AND, R2, 0xff);
+    a.mov(R3, R1);
+    a.alui(ADD, R3, 0x100);
+    a.alui(RSH, R3, 8);
+    a.alui(LSH, R3, 8);
+    a.alu(OR, R3, R2);
+    a.stx(Size::DW, R4, 0, R3);
+    a.bind(first);
+}
+
+/// A packet of a large flow (its cells in r4 and r5): its time from the
+/// clock of its kind, or to `drop` where that is too far ahead (not one with
+/// parts of frames, where the program cuts: [`admit`] let those go). Never
+/// goes on after it.
 fn bulk(a: &mut Asm, cuts: bool, passed: Label, drop: Label) {
     let relay = a.label();
     let held = a.label();
@@ -945,6 +979,8 @@ fn bulk(a: &mut Asm, cuts: bool, passed: Label, drop: Label) {
     a.bind(full);
     take(a, clock::M, R9);
     take(a, clock::R, R4);
+    a.ldx(Size::DW, R4, R10, S_ROW);
+    not_before(a);
     depart(a, count::MAX_REST, passed);
     a.bind(lost);
     add1(a, count::DROPPED);
@@ -970,6 +1006,7 @@ fn bulk(a: &mut Asm, cuts: bool, passed: Label, drop: Label) {
     a.bind(few);
     too_late(a, clock::M, held);
     take(a, clock::M, R9);
+    not_before(a);
     depart(a, count::MAX_TCP, passed);
     a.bind(held);
     add1(a, count::HELD);
@@ -1079,7 +1116,6 @@ pub(super) fn admit(
     // A small flow goes all the same, where the small ones together have
     // not taken their part (as in [`flow`]).
     a.bind(late);
-    epoch(a);
     cells(a, next);
     a.ldx(Size::DW, R1, R0, 0);
     a.ldx(Size::DW, R2, R10, S_ROW);
@@ -1088,9 +1124,7 @@ pub(super) fn admit(
     a.jmp(JLE, R9, R1, lesser);
     a.mov(R9, R1);
     a.bind(lesser);
-    share(a);
-    a.alu(ADD, R2, R8);
-    a.jmp(JGE, R9, R2, lost);
+    a.jmp(JGE, R9, R8, lost);
     a.ldx(Size::DW, R3, R7, clock::X[0]);
     a.ldx(Size::DW, R2, R10, S_NPK);
     a.alui(LSH, R2, 6);
@@ -1882,6 +1916,139 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(900));
                 test_run(prog, &frame(6, 1000, 1400)).unwrap();
                 assert_eq!(maps.counters(SLOT).unwrap().first, c.first + 1);
+            });
+        }
+
+        /// The packets of some flows, looked at one by one.
+        #[derive(Default)]
+        struct Order {
+            /// When the last packet of each flow leaves.
+            last: BTreeMap<(u8, u16), u64>,
+            /// The packets that leave before an earlier one of their flow.
+            wrong: Vec<String>,
+        }
+
+        impl Order {
+            /// Sends a packet of the flow: how long it waits, or `None` where
+            /// it is refused.
+            fn send(&mut self, prog: &OwnedFd, flow: (u8, u16), len: usize) -> Option<u64> {
+                let skb = [0u8; SKB_SIZE];
+                let (run, out) = test_run_skb(prog, &frame(flow.0, flow.1, len), &skb, 1).unwrap();
+                let now = crate::sys::pacer::monotonic_ns();
+                if run.ret != PASS {
+                    return None;
+                }
+                let at = usize::try_from(SKB_TSTAMP).unwrap();
+                let at = u64::from_ne_bytes(out[at..at + 8].try_into().unwrap()).max(now);
+                let last = self.last.insert(flow, at).unwrap_or(0);
+                if at < last {
+                    let early = (last - at) / 1000;
+                    self.wrong.push(format!("{flow:?}: {early} µs too early"));
+                    self.last.insert(flow, last);
+                }
+                Some(at - now)
+            }
+
+            /// How long the last packet of the flow still waits (ns).
+            fn left(&self, flow: (u8, u16)) -> u64 {
+                let last = self.last.get(&flow).copied().unwrap_or(0);
+                last.saturating_sub(crate::sys::pacer::monotonic_ns())
+            }
+        }
+
+        fn until(at: u64) {
+            let left = at.saturating_sub(crate::sys::pacer::monotonic_ns());
+            std::thread::sleep(std::time::Duration::from_nanos(left));
+        }
+
+        /// Packets of a flow wait behind those of another one (`fill` of
+        /// them) when `change` happens: what the flow sends then leaves after
+        /// them, a ping at once, and the flow is a small one again once they
+        /// have left. For the relay and for the rest. Again where a slow
+        /// machine took so long that nothing waited any more.
+        fn keeps_its_order(
+            what: &str,
+            prog: &OwnedFd,
+            maps: &LimitMaps,
+            kinds: [(u8, u32); 2],
+            begin: impl Fn(u8),
+            change: impl Fn(),
+        ) {
+            let mut order = Order::default();
+            for (proto, fill) in kinds {
+                let flow = (proto, 2);
+                let waited = (0..20).any(|_| {
+                    begin(proto);
+                    test_run_repeat(prog, &frame(proto, 1, 1400), 0, fill).unwrap();
+                    // (Its first four go at once, and what is refused goes
+                    // later.)
+                    test_run_repeat(prog, &frame(proto, 2, 1400), 0, 4).unwrap();
+                    let begun = Instant::now();
+                    while order.send(prog, flow, 1400).is_none_or(|wait| wait == 0)
+                        && begun.elapsed().as_millis() < 30
+                    {}
+                    change();
+                    let waits = order.left(flow) > 1_000_000;
+                    let first = || maps.counters(SLOT).unwrap().first;
+                    let before = first();
+                    let (ret, _) = test_run(prog, &frame(1, 0x0800, 84)).unwrap();
+                    assert_eq!((ret, first() - before), (PASS, 1), "{what}: a ping");
+                    for _ in 0..3 {
+                        order.send(prog, flow, 1400);
+                    }
+                    // (What it took counts for 200 ms at most, its packets
+                    // wait no longer.)
+                    until(crate::sys::pacer::monotonic_ns() + 250_000_000);
+                    let before = first();
+                    assert_eq!(order.send(prog, flow, 100), Some(0), "{what}");
+                    assert_eq!(first() - before, 1, "{what}: a small one again");
+                    waits
+                });
+                assert!(waited, "{what}, {proto}: nothing waited");
+            }
+            assert!(order.wrong.is_empty(), "{what}: {:?}", order.wrong);
+        }
+
+        /// How much a small flow may take in an epoch goes by the number of
+        /// flows of the one before. Where many come while packets of a flow
+        /// wait, its next ones do not go first.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_flow_keeps_its_order_where_many_others_come() {
+            both(|prog, maps| {
+                let now = crate::sys::pacer::monotonic_ns;
+                // (A packet takes 0.6 ms. The first of these epochs has few
+                // flows, the second many, and what the flow sends at its end
+                // still waits in the third.)
+                maps.set(SLOT, Ctl::new(RATE / 5, u64::MAX)).unwrap();
+                let end = || ((now() >> EPOCH_SHIFT) + 1) << EPOCH_SHIFT;
+                let begin = |proto| {
+                    until(end() + ROUND_NS);
+                    for port in 0..40 {
+                        test_run(prog, &frame(proto, 5000 + port, 100)).unwrap();
+                    }
+                    until(end() - 5_000_000);
+                };
+                let kinds = [(6, 40), (17, 10)];
+                keeps_its_order("40 flows more", prog, maps, kinds, begin, || until(end()));
+            });
+        }
+
+        /// The same where the rate changes while packets wait: at a lower one
+        /// a small flow may take more of the time.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_flow_keeps_its_order_where_the_rate_changes() {
+            both(|prog, maps| {
+                for (from, to) in [(20, 5), (20, 10), (5, 10)] {
+                    let set = |mbit: u64| {
+                        let ctl = Ctl::new(mbit * 1_000_000, u64::MAX);
+                        maps.set(SLOT, ctl).unwrap();
+                    };
+                    let what = format!("{from} to {to} Mbit/s");
+                    let kinds = [(6, 40), (17, 10)];
+                    keeps_its_order(&what, prog, maps, kinds, |_| set(from), || set(to));
+                }
             });
         }
 
