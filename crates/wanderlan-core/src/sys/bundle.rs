@@ -275,8 +275,9 @@ const TALLY_FARTHEST: i16 = 40;
 const TALLY_LATEST: i16 = 48;
 const TALLY_EPOCH: i16 = 52;
 /// The last value: the rest of a packet that ends two frames, while the
-/// later of them leaves. (A slot of its own: in one of the ring it would
-/// take the place of a rest that waits.)
+/// later of them leaves, or one that came alone, until its first piece is in
+/// front of it. (A slot of its own: in one of the ring it would take the
+/// place of a rest that waits.)
 const PARK: i32 = TALLY + 1;
 /// The values of a ring.
 pub const RX_SLOTS: u32 = PARK as u32 + 1;
@@ -1211,6 +1212,15 @@ fn copy_out(a: &mut Asm, off: i32, rests: bool, bad: Label) {
     a.jmpi(JNE, R0, 0, bad);
 }
 
+/// The rest of this packet (r8) into the slot [`PARK`], its value at
+/// [`S_OWN`]: until the first piece is in front of it.
+fn park(a: &mut Asm, off: i32, bad: Label) {
+    a.sti(Size::DW, R10, S_IDX, PARK);
+    value(a, bad);
+    a.stx(Size::DW, R10, S_OWN, R0);
+    copy_out(a, off, true, bad);
+}
+
 /// One more in the counter at `at` of the ring ([`TALLY`], its value at
 /// [`S_TALLY`]; r0 and r1 used).
 fn tally(a: &mut Asm, at: i16) {
@@ -1411,20 +1421,24 @@ pub(super) fn emit_in(
     const PREV: (i16, i16, i16) = (S_PREV, S_PLEN, S_PMETA);
     const NEXT: (i16, i16, i16) = (S_NEXT, S_NLEN, S_NMETA);
     let no_prev = a.label();
-    let join = a.label();
+    let behind = a.label();
     let alone = a.label();
     a.jmpi(JEQ, R8, 0, no_prev);
     claim(a, -1, false, PREV, no_prev);
-    a.jmpi(JEQ, R7, 0, join);
     let in_order = a.label();
+    let own = a.label();
+    a.jmpi(JNE, R7, 0, own);
+    // A rest that came alone: the first piece is far larger than the room in
+    // front of it. Made there, the kernel gives the packet a buffer of 4096
+    // bytes, and the decoder behind one of 8192: so at the end, as below.
+    park(a, off, bad);
+    a.ja(behind);
+    a.bind(own);
     claim(a, 1, true, NEXT, in_order);
     // Both its pieces find their other (this packet came late): the later
     // frame leaves as a copy, back into this device; then the earlier one,
     // from the ring.
-    a.sti(Size::DW, R10, S_IDX, PARK);
-    value(a, bad);
-    a.stx(Size::DW, R10, S_OWN, R0);
-    copy_out(a, off, true, bad);
+    park(a, off, bad);
     whole_with_next(a, off, bad);
     // (The packet was counted as it came: this frame shall not be.)
     if counted {
@@ -1438,6 +1452,7 @@ pub(super) fn emit_in(
         limit::counted(a, false);
     }
     tally(a, TALLY_WHOLE);
+    a.bind(behind);
     a.ldx(Size::DW, R2, R10, S_PLEN);
     a.alu(ADD, R2, R8);
     a.alui(ADD, R2, off + IP);
@@ -1460,7 +1475,6 @@ pub(super) fn emit_in(
     // the frame before, whose first piece goes in front of it.
     a.bind(in_order);
     keep(a, off, false, count, bad);
-    a.bind(join);
     let same = a.label();
     a.ldx(Size::DW, R2, R10, S_PLEN);
     within(a, R2, 1, BUF, bad);
@@ -2724,6 +2738,17 @@ pub(super) mod tests {
                     assert_eq!(lab.join(&two), [plain(&one[0])]);
                     let s = lab.stats();
                     assert_eq!((s.frames, s.alone, s.joined, s.late), (1, 1, 0, 0));
+                    // Every length around the limits, each alone: its rest
+                    // comes in a packet of its own.
+                    let each: Vec<Vec<u8>> = [1437..1447, 1497..1505, 1517..1527, 1549..1555]
+                        .into_iter()
+                        .flatten()
+                        .map(|n| packet(n as usize, 254, n))
+                        .collect();
+                    let out = lab.cut(&each, std::time::Duration::from_millis(2));
+                    let want: Vec<Vec<u8>> = each.iter().map(|f| plain(f)).collect();
+                    assert_eq!(out.len(), 2 * each.len() - 4, "each alone");
+                    same(&lab.join(&out), &want, "each alone");
                     // A run of them.
                     let many: Vec<Vec<u8>> = (0..256).map(|n| packet(1522, 254, n)).collect();
                     let out = lab.cut(&many, gap);

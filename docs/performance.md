@@ -738,6 +738,10 @@ learned too (0.3 s at least, 1.6 s at most). From that:
 * Loss that goes on means too much was sent, until shown otherwise. The limit
   becomes 1 % less than what arrived while the path dropped. Where what was
   missing comes after all, the limit goes back at once.
+* A full buffer also drops when the tunnel happens to send little for a moment.
+  So a loss counts as one at any rate only where every moment loses about the
+  same share, or once the tunnel sent less than what came out before and still
+  lost as much.
 * Then it looks whether the loss went. If it did, that is the limit. If as
   much is lost at a lower rate, the rate was not the reason (a mobile cell
   loses some packets at any rate): the limit goes back to what it was, and
@@ -745,16 +749,37 @@ learned too (0.3 s at least, 1.6 s at most). From that:
 * The first limit of a path may be far too low: the bursts a transfer begins
   with overflow a small buffer long before the line is full. It is no less than
   half of the most that arrived, and the first try for more comes at once and
-  asks for up to twice as much, until one shows what the line carries.
+  asks for up to twice as much, until one shows what the line carries. What is
+  still lost at it counts as the path's own only where much less is sent than
+  before; else the limit goes down further.
 * Loss that comes and goes by itself looks as if a lower limit had helped.
   Nothing is done for a loss that ended while the tunnel sent as much as
   before, and where it comes back at the limits found for it, after the
-  third time the limit goes back to what it was before the first.
-* At the limit and without loss it tries a little more, 2 % first and two to
-  three times that with each step that arrives whole: 5 s after the last
-  change, up to 15 s apart once it keeps finding the same edge. So it follows a line that
-  gets faster. One that gets slower drops, and the limit follows within a
+  third time the limit goes back to what it was before the first. A loss that
+  goes on at more than a few per cent is looked at with a lower limit every
+  time, whatever the path lost before.
+* At the limit and without loss it tries a little more, 2 % first, then 4 %,
+  then larger steps as long as each arrives whole: 5 s after the last change, up
+  to 15 s apart once it keeps finding the same edge. A large step counts only
+  where that much more comes out at the other end at once: a deep buffer on the
+  line takes far more than the line carries for a while. So it follows a line
+  that gets faster. One that gets slower drops, and the limit follows within a
   second or two.
+* A rate that it found twice at about the same place (within 6 %) it trusts.
+  Where the delay did not show that edge, only a loss, a deep buffer hides a
+  step that is too large until much is lost. There the next tries go over the
+  rate by 4 % at a time, a second each, and grow faster only from 10 % above it.
+* Connections that pause after a loss send little for a moment. What arrives
+  then says nothing about the line, so it does not count.
+* A deep buffer takes what is too much for a long time without a loss. The
+  questions pass such a queue on many lines, so their time does not show it, but
+  the counts do: what left before a question and had not arrived when it came.
+  Where that takes 80 ms or more at its least over 2 s, the limit goes down by
+  6 % at most, and no try begins. The least counts, not the mean: a delay that
+  moves by itself is next to nothing at times, a queue that stands is not. Where
+  it stays after the tunnel sent less for a moment, the packets just take that
+  much longer than a question on this path, and nothing more is made of it. That
+  never makes a first limit.
 * Far below what the path has carried before, or at a limit it only knows
   from an earlier run, the tries come every 2 s and grow faster, until a loss
   shows that the path carries no more.
@@ -769,7 +794,8 @@ learned too (0.3 s at least, 1.6 s at most). From that:
   holds from the first packet after an outage too.
 * While it knows nothing there is no limit. What it learned is kept for the
   next start, for 7 days (`send-limits.json` in the state directory; what a
-version learned another way is not used).
+  version learned another way is not used). The next start goes by the rate it
+  trusts, not by a lower one that was found once just before the end.
 
 It needs the peer's answers: one of an older version gives none, and one whose
 kernel refuses the program that counts says so. The tunnel then has no limit
@@ -832,8 +858,24 @@ For this the relay's connections hold half a second of the rate at most
 ([The legs' cap](how-it-works.md#the-lane-relay)).
 
 `auto` has the limit of a new path after 5 to 15 s of traffic. After the line
-went from 50 to 300 Mbit/s it was there 10 to 25 s later (it waits up to 20 s
-for the next try), after the way back within 2 s.
+went from 50 to 100 Mbit/s it was there 5 to 12 s later in 18 cases (it waits up
+to 15 s for the next try, and goes up in small steps first), after the way back
+within 2 s. Where the delay swings by much it may take up to a minute, as a
+step too far does not show there at once.
+
+Lines that are harder to learn, both ways loaded at once, the means of three
+runs each with 1, 4 and 60 connections (Mbit/s of data, one way):
+
+| | `off` | a rate 2 % below the line | `auto` |
+|---|---|---|---|
+| 100 Mbit/s, 100 KB, an outage of 3 s | 42 to 80 | 80 to 81 | 78 to 80 |
+| 100 Mbit/s, a delay that swings by 80 ms and changes the order | 63 to 80 | 80 to 84 | 73 to 85 |
+| the same with 50 Mbit/s | 25 to 40 | 42 to 43 | 35 to 41 |
+| 50 Mbit/s, for 25 s 100, then 50 again | 36 to 61 | 43 to 44 (49 Mbit/s) | 50 to 56 |
+
+So a rate of your own is the better choice where you know what the line
+carries and that stays the same: it loses next to nothing and keeps the delay
+low. `auto` is for a line you do not know, or one that changes.
 
 **What it costs.** About half a microsecond for each packet handed to
 WireGuard (one of up to 64 KB for TCP) on a desktop CPU: at 1 Gbit/s 1.3 %

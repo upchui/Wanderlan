@@ -112,9 +112,11 @@ All notable changes to wanderlan are documented in this file.
 - `auto` learns the limit of an encrypted tunnel by itself, in running
   traffic and without a speed test: just below the rate above which the
   path drops. It tells that from loss that does not come from the rate (a
-  mobile cell), follows a line that gets faster or slower, shares the
-  upload between tunnels that lose together, and keeps what it learned for
-  the next start (7 days). An outage under load counts as too high a rate
+  mobile cell) and from packets that only come late or in another order,
+  follows a line that gets faster or slower, shares the upload between
+  tunnels that lose together, and keeps what it learned for the next start
+  (7 days). Where you know what the line carries and that stays the same, a
+  rate of your own loses less. An outage under load counts as too high a rate
   too, and after any outage the tunnel starts gently: 70 % of the last good
   rate, all of it after 4 s. Both ends need this version; with an older peer
   `auto` sets no limit, and the status says so.
