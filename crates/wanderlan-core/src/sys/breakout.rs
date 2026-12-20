@@ -492,10 +492,13 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
                 .iter()
                 .any(|f| f.is_v6() == v6 && spec.reflects(f))
             {
+                // (Not by the mark of the breakout: the source checks of
+                // an uplink ask for the way back from the router, by the
+                // mark of the answer.)
                 state.rules.insert(RuleSpec {
                     priority: REFLECT_PRIORITY,
                     v6,
-                    fwmark: Some(spec.mark()),
+                    fwmark: Some(spec.reflect_mark()),
                     iif: Some(spec.router.clone()),
                     oif: None,
                     table: back,
@@ -695,28 +698,20 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
         "    ct direction reply ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} meta mark set ct mark"
     );
     // The port forwards take the way to their router (both ways with NAT
-    // reflection); the first packet got its mark with its DNAT.
+    // reflection, by a mark of its own, see [`wanted`]); the first packet
+    // got its mark with its DNAT.
     for spec in specs.iter().filter(|s| s.forwards_on().next().is_some()) {
+        let _ = writeln!(
+            out,
+            "    ct direction original ct mark 0x{:08x} meta mark set 0x{:08x}",
+            spec.fwd_mark(),
+            spec.mark()
+        );
         if spec.forwards.iter().any(|f| spec.reflects(f)) {
             let _ = writeln!(
                 out,
-                "    ct direction original ct mark {{ 0x{:08x}, 0x{:08x} }} meta mark set 0x{:08x}",
-                spec.fwd_mark(),
-                spec.reflect_mark(),
-                spec.mark()
-            );
-            let _ = writeln!(
-                out,
-                "    ct direction reply ct mark 0x{:08x} meta mark set 0x{:08x}",
-                spec.reflect_mark(),
-                spec.mark()
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "    ct direction original ct mark 0x{:08x} meta mark set 0x{:08x}",
-                spec.fwd_mark(),
-                spec.mark()
+                "    ct mark 0x{0:08x} meta mark set 0x{0:08x}",
+                spec.reflect_mark()
             );
         }
     }
@@ -950,7 +945,7 @@ fn forward_nat(out: &mut String, specs: &[BreakoutSpec]) {
                         spec.router,
                         f.ports,
                         spec.reflect_mark(),
-                        spec.mark(),
+                        spec.reflect_mark(),
                         f.target()
                     );
                 }
@@ -2335,10 +2330,10 @@ mod tests {
         let body = nft_body(std::slice::from_ref(&s));
         for needle in [
             "iifname \"ens18\" meta nfproto ipv4 fib daddr . iif type local ip saddr { 198.51.100.0/24 } tcp dport 443 ct mark set 0x5745000a meta mark set 0x5742000a dnat ip to 10.30.0.13:8443",
-            "iifname \"wlbo10\" meta nfproto ipv4 fib daddr type local ip daddr != 192.0.0.8 tcp dport 443 ct mark set 0x5746000a meta mark set 0x5742000a dnat ip to 10.30.0.13:8443",
+            "iifname \"wlbo10\" meta nfproto ipv4 fib daddr type local ip daddr != 192.0.0.8 tcp dport 443 ct mark set 0x5746000a meta mark set 0x5746000a dnat ip to 10.30.0.13:8443",
             "iifname \"ens18\" meta nfproto ipv4 fib daddr . iif type local udp dport 27015-27030 ct mark set 0x5745000a meta mark set 0x5742000a dnat ip to 10.30.0.14",
-            "ct direction original ct mark { 0x5745000a, 0x5746000a } meta mark set 0x5742000a",
-            "ct direction reply ct mark 0x5746000a meta mark set 0x5742000a",
+            "ct direction original ct mark 0x5745000a meta mark set 0x5742000a",
+            "ct mark 0x5746000a meta mark set 0x5746000a",
             "ct mark and 0xffff0000 == 0x57450000 accept",
             "oifname \"wlbo10\" ct mark 0x5746000a meta nfproto ipv4 snat ip to 192.0.0.8",
             "oifname \"wlbo10\" ct mark 0x5745000a ip saddr @keep4_10 snat ip to 192.0.0.8",
@@ -2352,16 +2347,24 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("2001:db8:30::13"), "{body}");
-        // NAT reflection finds its way back before a fixed uplink.
+        // NAT reflection finds its way back before a fixed uplink, by a
+        // mark of its own: by that of the breakout the source check of an
+        // uplink would find the router as the way to a sender outside.
         let state = wanted(std::slice::from_ref(&s));
         assert!(state.rules.contains(&RuleSpec {
             priority: REFLECT_PRIORITY,
             v6: false,
-            fwmark: Some(MARK_BASE | 10),
+            fwmark: Some(REFLECT_MARK_BASE | 10),
             iif: Some("wlbo10".into()),
             oif: None,
             table: BACK_TABLE_BASE | 10,
         }));
+        assert!(
+            !state
+                .rules
+                .iter()
+                .any(|r| r.fwmark == Some(MARK_BASE | 10) && r.iif.as_deref() == Some("wlbo10"))
+        );
         // IPv6 with a breakout of IPv6: answers to the address reached.
         s.v6 = Ok(Egress::Main {
             dev: "ens18".into(),
