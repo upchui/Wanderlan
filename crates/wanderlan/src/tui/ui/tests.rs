@@ -1837,7 +1837,8 @@ fn a_strict_breakout_is_shown_and_waits_for_old_peers() {
     // Once they are up to date it is kept.
     if let Some(status) = app.status.as_mut() {
         for peer in &mut status.peers {
-            peer.version = Some(wanderlan_core::version_line().to_string());
+            let (major, minor, patch) = wanderlan_core::config::BreakoutCheck::KEYS_SINCE;
+            peer.version = Some(format!("{major}.{minor}.{patch}"));
         }
     }
     key(&mut app, KeyCode::Enter);

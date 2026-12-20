@@ -91,7 +91,7 @@ pub fn at_least(version: &str, least: (u32, u32, u32)) -> bool {
         return false;
     }
     let mut parts = release(version).splitn(3, '.').map(|part| {
-        // (`1.4.0~rc1`, `1.2.4+test3`: the number in front.)
+        // (`1.4.1~rc1`, `1.2.4+test3`: the number in front.)
         let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         part.get(..digits)?.parse::<u32>().ok()
     });
@@ -108,11 +108,11 @@ mod version_tests {
 
     #[test]
     fn versions_are_compared_by_their_release() {
-        let least = (1, 4, 0);
+        let least = (1, 4, 1);
         for new in [
-            "1.4.0",
-            "1.4.0 (c463aa1)",
-            "1.4.0~rc1",
+            "1.4.1",
+            "1.4.1 (c463aa1)",
+            "1.4.1~rc1",
             "1.10.2",
             "2.0.0",
             "dev",
@@ -121,7 +121,7 @@ mod version_tests {
         }
         for old in [
             "",
-            "1.3.30 (c463aa1)",
+            "1.4.0 (c463aa1)",
             "1.3.31+test2 (c463aa1-modified)",
             "0.9.9",
         ] {

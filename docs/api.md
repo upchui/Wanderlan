@@ -185,8 +185,8 @@ without an answer), `unchecked` (passed without a test) and `cut`, and
 `icmp`, `icmpv6`), `destination` (`203.0.113.5:25`, `[2001:db8::5]:25`)
 and `answer` (`tcp reset`, `icmp unreachable <type>/<code>`, `no answer`).
 
-`check_mode` is `fast` or `strict` (missing: a daemon before 1.4.0, which
-knows only the first). With [strict](local-breakout.md#strict-mode) there
+`check_mode` is `fast` or `strict` (missing: a daemon of 1.4.0 or older,
+which knows only the first). With [strict](local-breakout.md#strict-mode) there
 are besides: `outage_secs` (`check_outage`), `closed` while the breakout is
 closed for new connections (`reason`: `server_away`, `no_gateway` or
 `not_ready`; `text`, the reason in words; `since`, seconds since the epoch;

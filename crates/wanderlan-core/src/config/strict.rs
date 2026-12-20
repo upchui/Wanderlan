@@ -196,9 +196,9 @@ impl BreakoutCheck {
     }
 
     /// The first release that reads `check_mode`, `check_gateway` and
-    /// `check_outage`: an older site refuses a network with them and goes on
-    /// with the one it has.
-    pub const KEYS_SINCE: (u32, u32, u32) = (1, 4, 0);
+    /// `check_outage`, the one after 1.4.0: an older site refuses a network
+    /// with them and goes on with the one it has.
+    pub const KEYS_SINCE: (u32, u32, u32) = (1, 4, 1);
 
     /// Whether it says something an older version cannot read
     /// ([`Self::KEYS_SINCE`]).

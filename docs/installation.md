@@ -221,11 +221,11 @@ the network stay plain after the update; `wanderlan encrypt --all on
 --all off --confirm` first (1.1 does not read a network with encrypted
 tunnels), then downgrade every site together.
 
-**Back from 1.4 to 1.3**, take these settings of the
+**Back to 1.4.0 or older**, take these settings of the
 [breakout check](local-breakout.md) back first, while every site still
-runs 1.4: 1.3 does not read `check_mode`, `check_gateway` and
-`check_outage` of a breakout, nor `breakout_check_mode` and
-`breakout_check_outage` of a box. A box that goes back with one of them has
+runs the newer version: 1.4.0 and older do not read `check_mode`,
+`check_gateway` and `check_outage` of a breakout, nor `breakout_check_mode`
+and `breakout_check_outage` of a box. A box that goes back with one of them has
 no configuration it can read: it carries no tunnel and breaks out nothing,
 and its journal names the setting.
 
@@ -237,8 +237,9 @@ and its journal names the setting.
    breakout-check-outage default --confirm`.
 3. Once `wanderlan status` shows every site in sync, downgrade.
 
-The check then runs fast, as 1.3 knows it, and asks the gateway each device
-uses. A box that went back too early works again after an update to 1.4.
+The check then runs fast, as the older version knows it, and asks the
+gateway each device uses. A box that went back too early works again once it
+is updated.
 
 ## What the package installs
 

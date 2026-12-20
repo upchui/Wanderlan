@@ -3386,7 +3386,7 @@ pub struct BreakoutCheckStatus {
 
 impl Status {
     /// The peers that run a version of wanderlan before `least`, each with
-    /// it (`site3 runs 1.3.30 (c463aa1)`): they refuse a network with keys
+    /// it (`site3 runs 1.4.0 (c463aa1)`): they refuse a network with keys
     /// of that release. A peer whose version is not known is not among them.
     pub fn before_release(&self, least: (u32, u32, u32)) -> Vec<String> {
         self.peers
