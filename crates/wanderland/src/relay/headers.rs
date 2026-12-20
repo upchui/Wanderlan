@@ -23,9 +23,11 @@
 //! - **A path that gets smaller.** A subflow learns the MTU of its route
 //!   only as it sends: its next packets are still as large as the old one
 //!   allowed, and the kernel fragments them to the new one (it is locked).
-//!   A fragment keeps the option. So the routes have the MTU without the
-//!   room for it first, for [`HOLD`], to which a fragment fits the path;
-//!   the warm legs, which may not send before that ends, are dialed anew.
+//!   A fragment keeps the option (among packets without it the programs drop
+//!   it, and TCP sends the block again in the new size). So the routes have
+//!   the MTU without the room for it first, for [`HOLD`], to which a fragment
+//!   fits the path; the warm legs, which may not send before that ends, are
+//!   dialed anew.
 //!   (A leg of a connection that is silent for as long loses its first
 //!   packets once, where the path loses fragments.)
 //! - **The warm legs** that stood before the programs were in place at both

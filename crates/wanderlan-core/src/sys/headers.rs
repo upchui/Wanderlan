@@ -98,6 +98,13 @@
 //! connection, which has `MP_CAPABLE`, cannot be cut: the legs start with a
 //! hello of one packet, and nothing follows before it is answered.
 //!
+//! That cannot be done to a packet the kernel cut into fragments: the rest of
+//! it is not there. The kernel does that for one block of each subflow where the
+//! route of the legs gets a smaller MTU (the path did, or a subflow has no answer
+//! and the room for [`ROOM`] goes), because TCP looks at the route only as it
+//! sends. The first fragment of such a packet does not leave the box, and TCP
+//! sends the block again in the new size.
+//!
 //! The check is over the first sequence number of the sender, how often
 //! the numbers of the subflow have wrapped and the high half of `delta`: a
 //! packet of another subflow with these ports, or one so late that its
@@ -232,6 +239,8 @@ const IN_RESTORES: i32 = 4;
 const IN_IDX: i32 = 8;
 const IN_TOKEN: i32 = 16;
 
+/// The flag of IP: this is not the last fragment.
+const MORE_FRAGMENTS: u16 = 0x2000;
 /// The flags of TCP.
 const FIN: i32 = 0x01;
 const SYN: i32 = 0x02;
@@ -963,7 +972,8 @@ fn put_mapping(a: &mut Asm, off: i32, done: Label) {
 /// device and of its lane devices. Packets of no leg go on to `next`; those
 /// of a leg leave from here, without the option, or stamped, or as they
 /// are, on to `limit` where there is one; one half rewritten goes to `drop`
-/// (counted with `count`). No code without peers.
+/// (counted with `count`), and so does a fragment among short ones. No code
+/// without peers.
 pub(super) fn emit_out(
     a: &mut Asm,
     access: Access,
@@ -987,8 +997,8 @@ pub(super) fn emit_out(
     let stamp_new = a.label();
     let failed = a.label();
 
-    // IPv4 without options, TCP, no fragment, from this box to a peer, from
-    // or to the port of a lane.
+    // IPv4 without options, TCP, at most the first one of fragments, from this
+    // box to a peer, from or to the port of a lane.
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JNE, R2, be16(0x0800), next);
     let b = read(a, access, (off, 24), S_H, R5, next);
@@ -997,7 +1007,7 @@ pub(super) fn emit_out(
     b.ldx(a, Size::B, R2, 0);
     a.jmpi(JNE, R2, 0x45, next);
     b.ldx(a, Size::H, R2, 6);
-    a.alui(AND, R2, be16(0x3fff));
+    a.alui(AND, R2, be16(0x1fff));
     a.jmpi(JNE, R2, 0, next);
     b.ldx(a, Size::W, R2, 12);
     a.jmp32i(JNE, R2, u32::from_ne_bytes(h.own.octets()), next);
@@ -1109,6 +1119,17 @@ pub(super) fn emit_out(
     a.call(KTIME_GET_NS);
     a.stx(Size::DW, R9, E_OUT_NS, R0);
     a.bind(map);
+    // A fragment (see the module doc): not where the peer gives these bytes
+    // the mapping of their own packet.
+    let one = a.label();
+    a.ldx(Size::H, R2, R10, S_H + 6);
+    a.alui(AND, R2, be16(MORE_FRAGMENTS));
+    a.jmpi(JEQ, R2, 0, one);
+    a.ldx(Size::W, R2, R9, E_IN);
+    a.alui(AND, R2, IN_RESTORES | IN_BROKEN);
+    a.jmpi(JEQ, R2, 0, as_is);
+    a.ja(drop);
+    a.bind(one);
     a.sti(Size::DW, R10, S_CUT, 0);
     mapping(a, off, whole);
     a.ldx(Size::DW, R2, R10, S_D + 12);
