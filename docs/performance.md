@@ -888,13 +888,23 @@ low. `auto` is for a line you do not know, or one that changes.
   ends), packets that wait still leave at their time, and the next ones of the
   same connection may go ahead of them, once. Nothing is lost by that, and TCP
   puts them in order again.
-* With a fixed rate and much TCP and UDP at the same time, the line can still
-  lose packets where the round trip of the path had grown by much just before
-  the TCP connections began. In the lab, where it went from 0.1 to 20 ms, up to
-  4 % were lost, for as long as those connections lasted; new connections ended
-  it. It did not show where the round trip went from 10 to 40 ms, nor with 30
-  and 60 ms in turns. Where many connections begin in the same moment as the UDP
-  (60 in the lab), about 1 % can be lost in their first seconds.
+* On a path with a round trip below about 3 ms a line with a small buffer can
+  still lose packets just below its rate, with much TCP and UDP at the same
+  time. The kernel sizes what a connection hands over at once by the smallest
+  round trip it saw in the last 5 minutes: below about 0.5 ms up to 64 KB, which
+  is 5 ms of a line of 100 Mbit/s, then less and less, and from about 3 ms on
+  nothing more than usual. In the lab (`98mbit` on a line of 100 with a buffer
+  of 8 ms) 0.8 % were lost at 0.1 ms and 0.07 % at 2 ms.
+* The same happens where the path was that short and then got longer. The relay
+  keeps some connections to the peer open and waiting, and those that were
+  opened on the short path still count with it. In the lab, where the round trip
+  went from 0.1 to 20 ms just before the transfers began, 1 to 4 % were lost for
+  as long as they lasted. New transfers are free of it once the waiting
+  connections from before are used up (2 to 8 per peer). It did not show where
+  the round trip went from 10 to 40 ms, nor with 30 and 60 ms in turns.
+* Where many connections begin in the same moment as the UDP (60 in the lab),
+  about 1 % can be lost in their first seconds, and about 0.3 % once where the
+  UDP begins beside 60 connections that run.
 
 **What it costs.** About half a microsecond for each packet handed to
 WireGuard (one of up to 64 KB for TCP) on a desktop CPU: at 1 Gbit/s 1.3 %
