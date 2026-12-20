@@ -47,7 +47,7 @@ table inet st {
 NFT"
 }
 count_anew
-x router "for p in 8080 8081 8082 8090 8091 8092; do (timeout 1500 nc -lk \$p >/tmp/st\$p.txt) >/dev/null 2>&1 & done
+x router "for p in 8080 8081 8082 8090 8091 8092 8093 8095; do (timeout 1500 nc -lk \$p >/tmp/st\$p.txt) >/dev/null 2>&1 & done
 sleep 1"
 strict_seen() { # strict_seen <comment>: packets the internet got of it
   x router "nft -j list chain inet st in" |
@@ -149,13 +149,15 @@ wait_eq 40 "and is counted" "true" ck '.refused_closed.protocol > 0'
 
 begin "Strict breakout check: --forget"
 
+x c-site2 "nft add rule ip pf pre tcp dport 8093 reject with tcp reset"
+check "TCP 8093 is refused" refused_at 8093
 x c-site2 "nft flush chain ip pf pre"
-check "the firewall lets TCP 8082 out now: the remembered verdict still refuses it" refused_at 8082
+check "the firewall lets TCP 8093 out now: the remembered verdict still refuses it" refused_at 8093
 no_leak "up to here"
 x router "nft delete table inet st"
 check "wanderlan breakout --forget 44" \
   x site3 "wanderlan breakout --forget 44 | grep -q 'VLANs 44 forgot its verdicts'"
-check "the next connection passes" opens 8082
+check "the next connection passes" opens 8093
 check "--forget of a VLAN without a check is refused" x site3 "! wanderlan breakout --forget 45"
 x c-site2 "nft 'add rule ip pf pre tcp dport 8081 reject with tcp reset'
            nft 'add rule ip pf pre tcp dport 8082 drop'"
@@ -169,6 +171,103 @@ sleep 2
 after=$(x router "grep -c a- /tmp/st8091.txt")
 check "nothing of the one to TCP 8091 arrives any more ($before, then $after)" test "$before" = "$after"
 count_anew
+
+begin "Strict breakout check: answers that are not those of the gateway"
+
+# The firewall drops all of these without a word, and somebody else says
+# "time exceeded" in its place, 300 times a second while the test waits:
+# with the address of the gateway, about the very test (UDP, whose quote
+# tells nothing the device does not know). Only what comes from the MAC
+# address of the gateway, through the tunnel of the server, is an answer.
+client_vlan c-site1 44 10.44.0.11/24
+mac1=$(x c-site1 "cat /sys/class/net/trunk0.44/address")
+x c-site2 "nft 'add rule ip pf pre udp dport 8201-8203 drop'
+           nft 'add rule ip pf pre tcp dport 8204 drop'"
+for p in 8201 8202 8203; do
+  x router "nft 'add rule inet st in ip daddr 203.0.113.1 udp dport $p counter comment \"answer$p\"'"
+done
+x router "nft 'add rule inet st in ip daddr 203.0.113.1 tcp dport 8204 counter comment \"answer8204\"'"
+# answers <client> <its MAC address in them> <proto> <port>
+answers() {
+  x "$1" "(wl-frame trunk0.44 from=$2 to=$dev proto=exceeded src=10.44.0.1 dst=10.44.0.3 qsrc=10.44.0.3 qdst=203.0.113.1 qproto=$3 sport=4$4 dport=$4 seq=1 count=900 every=0.003) >/dev/null 2>&1 &"
+  sleep 0.3
+}
+datagrams() { # datagrams <port>: three of c-site3, half a second apart
+  x c-site3 "perl -MIO::Socket::INET -e '\$s = IO::Socket::INET->new(Proto => \"udp\", LocalPort => 4$1, PeerAddr => \"203.0.113.1\", PeerPort => $1); for (1 .. 3) { \$s->send(\"x\"); select undef, undef, undef, 0.5 }'"
+}
+answers c-site1 "$mac1" udp 8201
+datagrams 8201
+check "those of a device at another site let nothing out" eval '[ "$(strict_seen answer8201)" = 0 ]'
+answers c-site3 "$gw" udp 8202
+datagrams 8202
+check "those of a device at site3 with the MAC address of the gateway neither" \
+  eval '[ "$(strict_seen answer8202)" = 0 ]'
+# (The bridges have the gateway at its place again.)
+expect_ping c-site2 10.44.0.3 "the gateway reaches c-site3"
+answers c-site2 "$gw" udp 8203
+datagrams 8203
+check "the same one from the gateway itself is an answer" eval '[ "$(strict_seen answer8203)" -gt 0 ]'
+# About another TCP segment than the test.
+answers c-site2 "$gw" tcp 8204
+x c-site3 "timeout 4 nc -z -w 3 -p 48204 203.0.113.1 8204" >/dev/null 2>&1 || true
+check "one about another segment than the test is none" eval '[ "$(strict_seen answer8204)" = 0 ]'
+client_vlan_del c-site1 44
+
+begin "Strict breakout check: a port scan beside a second device"
+
+# 10.44.0.4 is a second device behind site3: what c-site3 sends from it has
+# a MAC address of its own. The internet takes TCP 20000 to 39999.
+x c-site3 "ip addr add 10.44.0.4/24 dev trunk0.44
+           nft -f - <<'NFT'
+table netdev second {
+  chain out {
+    type filter hook egress device \"trunk0.44\" priority 0; policy accept;
+    ip saddr 10.44.0.4 ether saddr set 02:00:00:00:44:04
+  }
+}
+NFT"
+x router "nft 'table ip ports { chain pre { type nat hook prerouting priority -100; ip daddr 203.0.113.1 tcp dport 20000-39999 redirect to :8111; }; }'
+          (timeout 120 perl -MIO::Socket::INET -e '\$l = IO::Socket::INET->new(LocalPort => 8111, Listen => 1024, ReuseAddr => 1); while (\$c = \$l->accept) { close \$c }') >/dev/null 2>&1 &
+          sleep 1"
+alone=$(x c-site3 "wl-connect 203.0.113.1 20000 100 20 from=10.44.0.4")
+check "100 connections of it to new targets, 20 a second, open (opened, mean and longest wait in ms: $alone)" \
+  test "${alone%% *}" = 100
+x c-site3 "(wl-connect 203.0.113.1 30000 9000 1000 scan=1) >/dev/null 2>&1 &"
+sleep 1
+beside=$(x c-site3 "wl-connect 203.0.113.1 21000 100 20 from=10.44.0.4")
+check "so do 100 while c-site3 tries 1000 ports a second ($beside)" test "${beside%% *}" = 100
+wait_eq 40 "what is beyond the limit of c-site3 is counted" "true" ck '.refused_closed.too_many > 0'
+wait_for 15 "c-site3 itself opens new targets again" opens 22000
+x c-site3 "nft delete table netdev second; ip addr del 10.44.0.4/24 dev trunk0.44"
+x router "nft delete table ip ports; pkill -f 'LocalPort => 8111'" || true
+no_leak "so far"
+
+begin "Strict breakout check: a port forward of the VLAN"
+
+# What comes in by a port forward is let in by that, not by the firewall,
+# and so are its answers: from outside, and from a device of the VLAN by a
+# public address of the box.
+listen() {
+  x c-site3 "rm -f /tmp/fwd.txt /tmp/who.txt; (timeout 20 nc -lvn 8080 >/tmp/fwd.txt 2>/tmp/who.txt) >/dev/null 2>&1 &"
+  sleep 1
+}
+check "wanderlan forward add site3 44 tcp 18443 10.44.0.3:8080" \
+  x site3 "wanderlan forward add site3 44 tcp 18443 10.44.0.3:8080 --name web --confirm"
+wait_for 30 "site3 forwards 18443 of $updev to c-site3" \
+  x site3 "nft list chain inet wanderlan-breakout forward_nat | grep -q 'iifname \"$updev\" .*tcp dport 18443 .* dnat ip to 10.44.0.3:8080'"
+listen
+x router "echo outside | timeout 5 nc -N -s 203.0.113.1 10.100.11.10 18443" >/dev/null 2>&1 || true
+check "c-site3 gets what comes from outside, and sees the real sender" \
+  x c-site3 "grep -q outside /tmp/fwd.txt && grep -q 203.0.113.1 /tmp/who.txt"
+x site3 "ip addr add 5.11.0.10/32 dev $updev"
+listen
+x c-site3 "echo reflected | timeout 5 nc -N 5.11.0.10 18443" >/dev/null 2>&1 || true
+check "and what it sends to a public address of site3 (from the box)" \
+  x c-site3 "grep -q reflected /tmp/fwd.txt && grep -q 192.0.0.8 /tmp/who.txt"
+x site3 "ip addr del 5.11.0.10/32 dev $updev" || true
+check "wanderlan forward remove site3 web" x site3 "wanderlan forward remove site3 web --confirm"
+wait_for 30 "site3 runs the breakout strict without it" \
+  x site3 "! nft list table inet wanderlan-breakout | grep -q 18443 && nft list table inet wanderlan-strict >/dev/null"
 
 begin "Strict breakout check: the server away"
 
@@ -190,23 +289,33 @@ streamed() {
     [ "$(x router "grep -c line /tmp/run$p.txt")" = 150 ] || return 1
   done
 }
-# away <check_remember> <check_outage>: TCP 8080 let through, then the
-# server away; returns once site3 says so.
+# away <check_remember> <check_outage> [idle]: TCP 8080 let through, then
+# the server away; returns once site3 says so. A connection to a new target
+# finds that out at once; without one (idle) the probes of the control
+# connection do, after a while. (Not before site2 has the change: cut off
+# without it, it would come back with the network it has, and site3 would
+# take that one.)
 away() {
   check "check_remember $1, check_outage $2" change --check-remember "$1" --check-outage "$2"
   wait_eq 30 "site3 runs with them" "$1 ${2/default/$1} open" \
     ck '"\(.remember_secs) \(.outage_secs) \(if .closed then "closed" else "open" end)"'
+  wait_for 30 "site2 has the change" in_sync site3 site2
   wait_for 10 "TCP 8080 is let through" opens 8080
   outage on
   AWAY=$SECONDS
-  wait_for 20 "the server away: closed for new connections" strict_is closed
+  if [ "${3:-}" = idle ]; then
+    wait_for 45 "the server away: closed without a new connection too" strict_is closed
+  else
+    check "the server away: a new target is refused" refused_at 8092
+    wait_for 5 "and closed for new connections" strict_is closed
+  fi
 }
 back() {
   outage off
   wait_for 10 "the server is back: open again" strict_is open
 }
 streams 8101 8102
-away 60 0
+away 60 0 idle
 check "the status says why" eval '[ "$(ck .closed.reason)" = server_away ] && [ "$(ck .closed.remembered)" = 0 ]'
 check "wanderlan breakout says CLOSED" \
   x site3 "wanderlan breakout | grep -q 'CLOSED for new connections for .*Running connections go on; no remembered target works any more'"
@@ -230,8 +339,13 @@ back
 # Longer than a verdict holds: it outlives check_remember while the server
 # is away, and counts no longer once it is back.
 away 5 120
+# (Nobody answers the ARP of c-site3 for its gateway now: with a fixed entry
+# it is the box that decides.)
+x c-site3 "ip neigh replace 10.44.0.1 lladdr $gw dev trunk0.44 nud permanent"
 while ((SECONDS - AWAY < 15)); do sleep 1; done
-check "with check_outage 120 TCP 8080 works 15 s later, past its check_remember of 5 s" opens 8080
+r=$(x c-site3 "timeout 5 bash -c 'exec 3<>/dev/tcp/203.0.113.1/8080' 2>&1 && echo open" | tail -n 1)
+check "with check_outage 120 TCP 8080 works 15 s later, past its check_remember of 5 s (${r##*: }; $(ck '"\(.closed.reason // "open"), \(.closed.remembered // 0) remembered"'); the gateway at c-site3: $(x c-site3 "ip -4 neigh show 10.44.0.1"))" \
+  test "$r" = open
 check "a new target does not" refused_at 8092
 x c-site2 "nft 'insert rule ip pf pre tcp dport 8080 reject with tcp reset'"
 x router "nft 'add rule inet st in ip daddr 203.0.113.1 tcp dport 8080 counter comment \"late8080\"'"
@@ -241,12 +355,15 @@ check "not one packet of that got out" eval '[ "$(strict_seen late8080)" = 0 ]'
 x c-site2 "nft delete rule ip pf pre handle \$(nft -a list chain ip pf pre | awk '/dport 8080 /{print \$NF}')"
 # (Its refusal is remembered for 5 s.)
 wait_for 15 "let out again, it passes" opens 8080
+x c-site3 "ip neigh del 10.44.0.1 dev trunk0.44" || true
+expect_ping c-site3 10.44.0.1 "c-site3 finds its gateway by ARP again"
 no_leak "while the server was away"
 # An outage shorter than the wait: what began meanwhile gets through.
 check "check_wait 5000" change --check-wait 5000
 wait_eq 30 "site3 waits that long" 5000 ck .wait_ms
+wait_for 30 "site2 has the change" in_sync site3 site2
 outage on
-x c-site3 "rm -f /tmp/late.txt; (timeout 12 bash -c 'exec 3<>/dev/tcp/203.0.113.1/8092' && echo open >/tmp/late.txt) >/dev/null 2>&1 &"
+x c-site3 "rm -f /tmp/late.txt; (timeout 12 bash -c 'exec 3<>/dev/tcp/203.0.113.1/8095' && echo open >/tmp/late.txt) >/dev/null 2>&1 &"
 sleep 2
 outage off
 wait_for 12 "a connection begun during an outage of 2 s opens after it" \
@@ -259,6 +376,8 @@ wait_eq 30 "closed, as none of them answers" "no_gateway" ck '.closed.reason // 
 check "nothing new leaves" refused_at 8080
 check "the gateway again" change --check-gateway 10.44.0.1
 wait_for 30 "open again" strict_is open
+echo "    site3 closed and opened:"
+x site3 "grep -E '(closed|open) for new connections' /var/log/wanderland.log | tail -n 20" | sed 's/^/      /' || true
 
 begin "Strict breakout check: the daemon gone, its tables gone, fast and strict"
 

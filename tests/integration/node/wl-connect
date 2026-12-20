@@ -1,0 +1,48 @@
+#!/usr/bin/perl
+# Opens TCP connections to one port after the other at an even pace, and
+# closes each at once: many new targets of one device.
+# Usage: wl-connect <address> <first port> <count> <a second> [<key>=<value>...]
+#   from=<address>  from this address of the host
+#   scan=1          one SYN each, nothing is waited for (a port scan)
+# Prints "<opened> <mean> <longest>": how many opened, and how long that took
+# in milliseconds. Each is waited for 3 s at most, one at a time.
+use strict;
+use warnings;
+use IO::Socket::INET;
+use POSIX ();
+
+# The monotonic clock in seconds (perl-base has no Time::HiRes):
+# clock_gettime has the number 228 on x86_64 and 113 on arm64.
+my $gettime = (POSIX::uname())[4] eq 'x86_64' ? 228 : 113;
+sub now {
+  my $t = "\0" x 16;
+  syscall($gettime, 1, $t) == 0 or die "clock_gettime: $!\n";
+  my ($s, $ns) = unpack 'q2', $t;
+  return $s + $ns / 1e9;
+}
+
+my ($to, $first, $count, $rate, @more) = @ARGV;
+die "usage: wl-connect <address> <first port> <count> <a second> [<key>=<value>...]\n" unless $rate;
+my %o = (from => undef, scan => 0);
+for (@more) {
+  /^(from|scan)=(.*)$/ or die "not <key>=<value>: $_\n";
+  $o{$1} = $2;
+}
+my ($opened, $sum, $longest) = (0, 0, 0);
+my $start = now();
+for my $n (0 .. $count - 1) {
+  my $ahead = $start + $n / $rate - now();
+  select undef, undef, undef, $ahead if $ahead > 0;
+  my $from = now();
+  my $s = IO::Socket::INET->new(
+    PeerAddr => $to, PeerPort => $first + $n, Proto => 'tcp',
+    ($o{from} ? (LocalAddr => $o{from}) : ()),
+    ($o{scan} ? (Blocking => 0) : (Timeout => 3)),
+  );
+  next if $o{scan} || !$s;
+  my $took = (now() - $from) * 1000;
+  $opened++;
+  $sum += $took;
+  $longest = $took if $took > $longest;
+}
+printf "%d %d %d\n", $opened, $opened ? $sum / $opened : 0, $longest;
