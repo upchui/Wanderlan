@@ -624,8 +624,12 @@ check "beta: fragments auto again" x beta "wanderlan settings fragments default 
 # fragments. With one lane beta follows the test of the path again, where
 # the boxes do not bundle: those that do cut the frames on any path.)
 if [ "$RELAY" = 1 ]; then
+  # (Beta has just started and has one lane until it heard alpha's offer, up to
+  # 6 s. And about 5 s after the start it takes what alpha can do back until
+  # alpha's next answer, 0.2 s in which it splits by itself.)
+  with_lanes beta alpha
   sleep 3
-  check "beta still splits them between the boxes: its tunnel to alpha has lanes" \
+  wait_for 10 "beta still splits them between the boxes: its tunnel to alpha has lanes" \
     eval '[ "$(split_between_of beta alpha)" = true ]'
   check "beta: one lane to alpha" x beta "wanderlan settings lanes alpha 1 --confirm"
   wait_for 60 "beta: one lane to alpha now" eval '! lanes_four beta alpha'

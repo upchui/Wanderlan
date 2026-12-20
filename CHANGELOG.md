@@ -274,7 +274,8 @@ All notable changes to wanderlan are documented in this file.
     still on 1.3.30 loses some of what it gets until it is updated (see
     above); behind one of 1.3.29 or older the devices themselves put the
     packets together, with the limit of their own kernels, and lose about
-    as much.
+    as much. After a downgrade to 1.3.30 or older the limit stays at 4096
+    until the box restarts: those versions do not know it.
 - A connection that finds no warm connection of the lane relay no longer
   runs over one that became plain TCP. The relay dialed one and sent the
   device's data at once; where the last packet of the handshake and the
