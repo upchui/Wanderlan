@@ -1892,29 +1892,33 @@ mod tests {
                 // At a low rate, which a slow machine outruns too, until they
                 // wait for 300 ms (the flows are counted over an epoch).
                 maps.set(SLOT, Ctl::new(RATE / 5, u64::MAX)).unwrap();
-                let begun = Instant::now();
-                let waits = std::time::Duration::from_millis(300);
-                let (round, sent) = loop {
-                    let round = Instant::now();
-                    for port in 0..240 {
-                        test_run(prog, &frame(6, 1000 + port, 1400)).unwrap();
+                let (begun, mut order) = (Instant::now(), Order::default());
+                let flows = || (0..240).map(|port| (6, 1000 + port));
+                let mut most = 0;
+                while most < 300_000_000 {
+                    for flow in flows() {
+                        most = most.max(order.send(prog, flow, 1400).unwrap_or(0));
                     }
-                    let sent = maps.counters(SLOT).unwrap();
-                    if u128::from(sent.max_tcp) >= waits.as_nanos() {
-                        break (round, sent);
-                    }
-                    assert!(begun.elapsed().as_secs() < 10, "{sent:?}");
-                };
+                    assert!(begun.elapsed().as_secs() < 10, "{most} ns");
+                }
                 std::thread::sleep(std::time::Duration::from_millis(70));
-                for port in 0..10 {
-                    test_run(prog, &frame(6, 1000 + port, 1400)).unwrap();
+                // Ten that still have packets waiting (others went first in
+                // the last round, or a slow machine took as long for it as
+                // theirs waited: such a one may go first).
+                let waits: Vec<_> = flows()
+                    .filter(|flow| order.left(*flow) > 100_000_000)
+                    .take(10)
+                    .collect();
+                assert_eq!(waits.len(), 10, "{:?}", maps.counters(SLOT));
+                let sent = maps.counters(SLOT).unwrap();
+                for flow in &waits {
+                    order.send(prog, *flow, 1400);
                 }
                 let c = maps.counters(SLOT).unwrap();
-                if round.elapsed() < waits {
-                    assert_eq!(c.first, sent.first, "{c:?}");
-                }
+                assert_eq!(c.first, sent.first, "{c:?}");
+                assert!(order.wrong.is_empty(), "{:?}", order.wrong);
                 std::thread::sleep(std::time::Duration::from_millis(900));
-                test_run(prog, &frame(6, 1000, 1400)).unwrap();
+                order.send(prog, waits[0], 1400);
                 assert_eq!(maps.counters(SLOT).unwrap().first, c.first + 1);
             });
         }
