@@ -193,6 +193,8 @@ check "VLAN 44 breaks out no more" x site3 "wanderlan breakout site3 44 off --co
 says_no_more c-site2
 says_no_more router
 for c in c-site2 c-site3; do client_vlan_del "$c" 44; done
+# (Both change the tunnel of site3: site2 needs what site3 did first.)
+wait_eq 30 "site2 has the last change of site3" "$(jqs site3 .revision)" jqs site2 .revision
 check "site3 is a server again" x site2 "wanderlan role site3 server --confirm"
 xp site3 "mount -o remount,ro /proc/sys"
 keyed site1 site2 site3 site4 site5
