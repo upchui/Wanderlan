@@ -715,7 +715,9 @@ impl Host {
             };
             // Local users are kept from the ports and peers of the box before
             // its sockets and tunnels come.
-            crate::guard::set(crate::guard::wanted(&merged.desired));
+            let guarded = crate::guard::wanted(&merged.desired);
+            crate::reserved::set(&guarded.binds);
+            crate::guard::set(guarded);
             let result = tokio::time::timeout(
                 RECONCILE_TIMEOUT,
                 reconcile::reconcile_seen(&self.sys, &merged.desired, &on_change),

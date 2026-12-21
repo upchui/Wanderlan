@@ -40,6 +40,7 @@ mod rawframe;
 mod reasm;
 mod relay;
 mod reseq;
+mod reserved;
 mod revisions;
 mod secure;
 mod sendlimit;

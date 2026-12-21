@@ -997,6 +997,7 @@ pub async fn run(args: Args) -> Result<()> {
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
+    crate::reserved::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
     // The hold of the ACKs (an experiment, off unless set), before the
     // networks make the programs of their tunnels.
@@ -1214,6 +1215,7 @@ pub async fn run(args: Args) -> Result<()> {
         crate::congestion::restore_all();
         crate::reasm::restore_all();
         crate::reasm::restore_all();
+        crate::reserved::restore_all();
         if let Some(task) = connection {
             task.abort();
         }
@@ -1236,6 +1238,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
     crate::tuning::restore_all();
     crate::congestion::restore_all();
+    crate::reserved::restore_all();
     let removed = removed?;
     if let Some(task) = connection {
         task.abort();
@@ -2050,6 +2053,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     crate::reasm::restore_recorded();
+    crate::reserved::restore_recorded();
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
     result.and(boxes)

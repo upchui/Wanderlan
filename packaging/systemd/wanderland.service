@@ -110,7 +110,9 @@ ProtectSystem=strict
 # blackhole_timeout. The limits of the IPv4 reassembly (ipfrag_time,
 # ipfrag_high_thresh, ipfrag_max_dist) for the tunnel packets the encrypted
 # peers split between the boxes, only widened, the values before back on stop.
-ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf -/proc/sys/net/ipv6/conf /proc/sys/net/ipv4/tcp_congestion_control /proc/sys/net/ipv4/ipfrag_time /proc/sys/net/ipv4/ipfrag_high_thresh -/proc/sys/net/ipv4/ipfrag_max_dist -/proc/sys/net/mptcp/add_addr_timeout -/proc/sys/net/mptcp/blackhole_timeout /sys/devices -/sys/fs/bpf/wanderlan
+# The ports of wanderlan in ip_local_reserved_ports, so that no other
+# socket gets one of them, the value before back on stop.
+ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf /proc/sys/net/ipv4/ip_local_reserved_ports -/proc/sys/net/ipv6/conf /proc/sys/net/ipv4/tcp_congestion_control /proc/sys/net/ipv4/ipfrag_time /proc/sys/net/ipv4/ipfrag_high_thresh -/proc/sys/net/ipv4/ipfrag_max_dist -/proc/sys/net/mptcp/add_addr_timeout -/proc/sys/net/mptcp/blackhole_timeout /sys/devices -/sys/fs/bpf/wanderlan
 # The box interfaces: their sysctls are below those of conf above; their
 # derived MAC addresses read the serial number of the hardware
 # (/proc/device-tree/serial-number, or /sys/class/dmi/id/product_uuid,
