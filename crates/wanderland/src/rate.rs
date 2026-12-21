@@ -57,9 +57,11 @@ impl Bucket {
         (self.tokens + filled).min(f64::from(rate.n))
     }
 
+    /// Sets its tokens at `now`; a time before the last one counts as that
+    /// one (the bucket never goes back).
     fn set(&mut self, tokens: f64, now: Instant) {
         self.tokens = tokens;
-        self.at = now;
+        self.at = self.at.max(now);
     }
 }
 
@@ -212,6 +214,19 @@ mod tests {
         // Never more than it holds.
         let later = t0 + Duration::from_secs(60);
         assert_eq!((0..10).filter(|_| b.take(1, later)).count(), 4);
+    }
+
+    #[test]
+    fn an_older_time_never_moves_a_bucket_back() {
+        let mut b = Buckets::new(Rate::per_second(4), 16);
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(1);
+        assert_eq!((0..3).filter(|_| b.take(1u8, later)).count(), 3);
+        // A caller with an older time takes what is there, and the bucket
+        // fills on from the later one.
+        assert!(b.take(1, t0));
+        assert!(!b.take(1, later + Duration::from_millis(100)));
+        assert!(b.take(1, later + Duration::from_millis(260)));
     }
 
     #[test]
