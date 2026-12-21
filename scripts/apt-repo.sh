@@ -166,17 +166,25 @@ sign --armor --detach-sign -o dists/stable/Release.gpg dists/stable/Release
 # The copies of earlier indices stay an hour after they were replaced, for
 # a client that got an InRelease from before. by-hash.replaced holds when
 # each was replaced ("<seconds> <path>"); the current ones are not in it.
+# It comes from the published branch: a line that is not a time and the
+# path of an index by hash is dropped before any arithmetic.
 now=$(date +%s)
 current=$(awk '/^SHA256:/ {s = 1; next} /^[^ ]/ {s = 0}
   s {d = $3; sub(/[^\/]*$/, "", d); print "dists/stable/" d "by-hash/SHA256/" $1}' dists/stable/Release)
 declare -A replaced=()
 if [ -f by-hash.replaced ]; then
-  while read -r t f; do replaced[$f]=$t; done < by-hash.replaced
+  while read -r t f; do
+    if [[ $t =~ ^[0-9]{1,12}$ && $f =~ ^dists/stable/main/binary-(amd64|arm64)/by-hash/SHA256/[0-9a-f]{64}$ ]]; then
+      replaced[$f]=$t
+    else
+      echo "warning: by-hash.replaced: dropped a line that is no time and index by hash" >&2
+    fi
+  done < by-hash.replaced
 fi
 while read -r f; do
   if grep -qxF "$f" <<<"$current"; then continue; fi
   t=${replaced[$f]:-$now}
-  if [ $((now - t)) -gt 3600 ]; then rm "$f"; else echo "$t $f"; fi
+  if [ $((now - 10#$t)) -gt 3600 ]; then rm "$f"; else echo "$t $f"; fi
 done < <(find dists -path '*/by-hash/*' -type f | sort) > by-hash.replaced.new
 mv by-hash.replaced.new by-hash.replaced
 

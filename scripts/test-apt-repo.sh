@@ -171,6 +171,15 @@ for arch in amd64 arm64; do
   [ "$(grep -c . <<<"$expected")" = 4 ] || fail "by-hash ($arch): not the new and the replaced indices"
 done
 grep -q "/binary-amd64/by-hash/SHA256/" "$pages/apt/by-hash.replaced" || fail "by-hash.replaced lists nothing"
+# by-hash.replaced comes from the published branch: a line that is not a
+# time and the path of an index by hash is dropped, never evaluated.
+index=$(sha256sum < "$rel/main/binary-amd64/Packages" | cut -d' ' -f1)
+printf '%s\n' "now[\$(id>$work/evaluated)] dists/stable/main/binary-amd64/by-hash/SHA256/$index" \
+  "1 dists/stable/main/binary-amd64/../../../../../w/key.gpg" >> "$pages/apt/by-hash.replaced"
+publish "$(mkdeb 1.0.14 amd64)" "$(mkdeb 1.0.14 arm64)"
+[ ! -e "$work/evaluated" ] || fail "a line of by-hash.replaced was evaluated"
+grep -q 'evaluated\|\.\./' "$pages/apt/by-hash.replaced" && fail "by-hash.replaced kept a line that is no time and index"
+[ -f "$rel/main/binary-amd64/by-hash/SHA256/$index" ] || fail "the index replaced now is gone"
 echo "by-hash OK: indices by hash, those of the last hour kept, older ones gone"
 
 # The last version for kernels before 6.6: nothing newer is published while
