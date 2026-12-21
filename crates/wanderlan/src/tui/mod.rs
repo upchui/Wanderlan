@@ -138,6 +138,39 @@ async fn next_daemon_event(conn: &mut Option<Connection>) -> Option<api::Event> 
     }
 }
 
+/// Messages taken at most before the screen is drawn again, so that it
+/// still changes and the keys are read while a flood of events comes.
+const BATCH: usize = 256;
+
+/// The next message that is ready without waiting, unless `taken`, the
+/// messages since the screen was drawn, reached [`BATCH`]. The event loop
+/// draws the screen once for all of them (a burst of events, the answers
+/// after a reconnect) instead of once per message, which would leave it
+/// behind the daemon.
+fn ready(
+    taken: &mut usize,
+    answers: &mut mpsc::UnboundedReceiver<(u64, Msg)>,
+    local: &mut mpsc::UnboundedReceiver<Msg>,
+    events: Option<&mut mpsc::UnboundedReceiver<api::Event>>,
+) -> Option<Wake> {
+    use mpsc::error::TryRecvError;
+    let wake = if *taken >= BATCH {
+        None
+    } else if let Ok((generation, msg)) = answers.try_recv() {
+        Some(Wake::Answer(generation, msg))
+    } else if let Ok(msg) = local.try_recv() {
+        Some(Wake::Local(msg))
+    } else {
+        events.and_then(|events| match events.try_recv() {
+            Ok(event) => Some(Wake::DaemonEvent(Some(event))),
+            Err(TryRecvError::Disconnected) => Some(Wake::DaemonEvent(None)),
+            Err(TryRecvError::Empty) => None,
+        })
+    };
+    *taken = if wake.is_some() { *taken + 1 } else { 0 };
+    wake
+}
+
 async fn event_loop(
     terminal: &mut Term,
     socket: &Path,
@@ -155,7 +188,10 @@ async fn event_loop(
     let mut tick = tokio::time::interval_at(Instant::now() + second, second);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut effects: VecDeque<Effect> = app.start().into();
+    // Whether the screen is behind the app, and the messages taken since
+    // it was drawn.
     let mut redraw = true;
+    let mut taken = 0;
 
     loop {
         while let Some(effect) = effects.pop_front() {
@@ -232,19 +268,24 @@ async fn event_loop(
             }
         }
 
-        if redraw {
-            terminal
-                .draw(|frame| ui::draw(frame, &app))
-                .context("cannot draw the screen")?;
-        }
-        redraw = true;
-
-        let wake = tokio::select! {
-            ev = input.next() => Wake::Terminal(ev),
-            Some((generation, msg)) = answers.recv() => Wake::Answer(generation, msg),
-            Some(msg) = local.recv() => Wake::Local(msg),
-            ev = next_daemon_event(&mut conn) => Wake::DaemonEvent(ev),
-            _ = tick.tick() => Wake::Tick,
+        let events = conn.as_mut().map(|c| &mut c.events);
+        let wake = match ready(&mut taken, &mut answers, &mut local, events) {
+            Some(wake) => wake,
+            None => {
+                if redraw {
+                    terminal
+                        .draw(|frame| ui::draw(frame, &app))
+                        .context("cannot draw the screen")?;
+                    redraw = false;
+                }
+                tokio::select! {
+                    ev = input.next() => Wake::Terminal(ev),
+                    Some((generation, msg)) = answers.recv() => Wake::Answer(generation, msg),
+                    Some(msg) = local.recv() => Wake::Local(msg),
+                    ev = next_daemon_event(&mut conn) => Wake::DaemonEvent(ev),
+                    _ = tick.tick() => Wake::Tick,
+                }
+            }
         };
         let msg = match wake {
             Wake::Terminal(None) => return Ok(()),
@@ -266,12 +307,12 @@ async fn event_loop(
             {
                 Msg::Mouse(m)
             }
-            Wake::Terminal(Some(Ok(TermEvent::Mouse(_)))) => {
-                redraw = false;
+            Wake::Terminal(Some(Ok(TermEvent::Mouse(_)))) => continue,
+            // Resize and other events only need a redraw.
+            Wake::Terminal(Some(Ok(_))) => {
+                redraw = true;
                 continue;
             }
-            // Resize and other events only need a redraw.
-            Wake::Terminal(Some(Ok(_))) => continue,
             Wake::Answer(g, msg) if conn.as_ref().is_some_and(|c| c.generation == g) => msg,
             Wake::Answer(..) => continue,
             Wake::Local(msg) => msg,
@@ -287,6 +328,7 @@ async fn event_loop(
             app.too_small = ui::too_small(size.width, size.height);
         }
         effects.extend(app.update(msg));
+        redraw = true;
     }
 }
 
@@ -356,4 +398,59 @@ async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError
             Reply::Done
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(n: u64) -> api::Event {
+        api::Event {
+            time_ms: n,
+            level: api::Level::Info,
+            peer: None,
+            message: format!("event {n}"),
+        }
+    }
+
+    /// A burst of messages (the events of a busy network, the history
+    /// after a reconnect) is taken without waiting and drawn once per
+    /// batch, not once per message; answers come before events, and a
+    /// closed connection is seen after its last event.
+    #[test]
+    fn a_burst_of_messages_is_drawn_once_per_batch() {
+        let (answers_tx, mut answers) = mpsc::unbounded_channel();
+        let (local_tx, mut local) = mpsc::unbounded_channel();
+        let (events_tx, events) = mpsc::unbounded_channel();
+        for n in 0..BATCH as u64 + 10 {
+            events_tx.send(event(n)).unwrap();
+        }
+        drop(events_tx);
+        answers_tx.send((7, Msg::Tick)).unwrap();
+        local_tx.send(Msg::Tick).unwrap();
+        let mut events = Some(events);
+        let mut taken = 0;
+        let mut batches = Vec::new();
+        let mut batch = Vec::new();
+        for _ in 0..BATCH * 3 {
+            match ready(&mut taken, &mut answers, &mut local, events.as_mut()) {
+                Some(wake) => {
+                    // The event loop drops a closed connection.
+                    if matches!(wake, Wake::DaemonEvent(None)) {
+                        events = None;
+                    }
+                    batch.push(wake);
+                }
+                // Here the screen is drawn.
+                None if batch.is_empty() => break,
+                None => batches.push(std::mem::take(&mut batch)),
+            }
+        }
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [BATCH, 13]);
+        assert!(matches!(batches[0][0], Wake::Answer(7, Msg::Tick)));
+        assert!(matches!(batches[0][1], Wake::Local(Msg::Tick)));
+        assert!(matches!(&batches[0][2], Wake::DaemonEvent(Some(e)) if e.time_ms == 0));
+        assert!(matches!(batches[1][12], Wake::DaemonEvent(None)));
+    }
 }
