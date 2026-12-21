@@ -3,11 +3,16 @@
 //! - the path manager's limits, raised to [`relay::LIMIT_SUBFLOWS`] and
 //!   [`relay::LIMIT_ADD_ADDR_ACCEPTED`] (never lowered), the settings of
 //!   [`MptcpSysctl`] (its resend time of announcements lowered to 1 s, the
-//!   kernel's detection of MPTCP blackholes off), and its signal
+//!   kernel's detection of MPTCP blackholes off), and, while this box is
+//!   the lane server of a peer ([`NetInput::announces`]), its signal
 //!   endpoints at the inner address and the ports of lanes 1 to 3 (the
 //!   kernel listens there for joins and announces them on every MPTCP
 //!   connection; before one is added, the sockets in TIME_WAIT there are
-//!   cleared, which would keep the kernel from listening);
+//!   cleared, which would keep the kernel from listening). Once it is no
+//!   peer's lane server any more they stay until no leg has a lane there:
+//!   the lane would go on without them, but keep the kernel from listening
+//!   at its port again ("Address in use"), and a box that is a lane server
+//!   again meanwhile would have no lanes 1 to 3 on its new legs;
 //! - the rules by TCP port and the routes of the lane tables (`proto`
 //!   [`relay::RT_PROTOCOL`]);
 //! - its chains in the table `ip wanderlan` where that is there (the
@@ -109,10 +114,20 @@ impl Record {
     }
 }
 
-/// What the relay wants of the kernel: its inner address, whether reverse
-/// path filtering is strict on the lane devices, its routes, the peers
-/// whose joins it rejects.
-type Want = (Ipv4Addr, bool, BTreeSet<RelayRoute>, BTreeSet<Ipv4Addr>);
+/// What the relay wants of the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Want {
+    /// Its inner address.
+    own: Ipv4Addr,
+    /// It announces the ports of lanes 1 to 3 ([`NetInput::announces`],
+    /// [`Setup::joined`]).
+    announces: bool,
+    /// Reverse path filtering is strict on the lane devices.
+    rp_strict: bool,
+    routes: BTreeSet<RelayRoute>,
+    /// The peers whose joins it rejects.
+    clients: BTreeSet<Ipv4Addr>,
+}
 
 /// What the relay put into the kernel.
 #[derive(Debug, Default)]
@@ -165,11 +180,17 @@ impl Setup {
             self.record = Record::load(path).unwrap_or_default();
             self.loaded = true;
         }
-        let want = input.map(|i| (i.own, i.rp_strict, i.routes(), i.clients_of()));
+        let want = input.map(|i| Want {
+            own: i.own,
+            announces: i.announces() || self.joined(i.own),
+            rp_strict: i.rp_strict,
+            routes: i.routes(),
+            clients: i.clients_of(),
+        });
         match &want {
-            Some((own, ..)) => {
+            Some(w) => {
                 self.put = true;
-                self.last_own = Some(*own);
+                self.last_own = Some(w.own);
                 self.idle_since = None;
                 self.retry_at = None;
             }
@@ -197,7 +218,7 @@ impl Setup {
                     complete &= self.told("routes", r);
                 }
             }
-            Some((own, rp_strict, routes, clients)) => {
+            Some(w) => {
                 let r = self.limits(net, path).await;
                 complete &= self.told("limits", r);
                 // (Without them a dropped announcement only comes late,
@@ -212,18 +233,30 @@ impl Setup {
                     };
                     self.told(what, r);
                 }
-                let r = self.endpoints(net, path, Some(*own)).await;
-                complete &= self.told("endpoints", r);
-                let r = rules(net, *own, *rp_strict).await;
+                let r = rules(net, w.own, w.rp_strict).await;
                 complete &= self.told("rules", r);
-                let r = put_routes(net, routes).await;
+                let r = put_routes(net, &w.routes).await;
                 complete &= self.told("routes", r);
-                let r = self.guards(*own, clients).await;
+                let r = self.guards(w.own, &w.clients).await;
                 complete &= self.told("guards", r);
+                // (After the guards: the kernel announces an endpoint on the
+                // legs that run at once, and only the joins of the peers
+                // this box is the lane server of may come.)
+                let r = self
+                    .endpoints(net, path, w.announces.then_some(w.own))
+                    .await;
+                complete &= self.told("endpoints", r);
             }
         }
         self.applied = want;
         self.checked = complete.then(Instant::now);
+    }
+
+    /// This box announced its ports, and a leg has a lane there still (as
+    /// far as the kernel tells).
+    fn joined(&self, own: Ipv4Addr) -> bool {
+        !self.record.endpoints.is_empty()
+            && subflows::dump(own).is_ok_and(|all| subflows::joined(&all))
     }
 
     /// The guards are in place (for the address of the claim): the legs
@@ -330,7 +363,10 @@ impl Setup {
                 present.insert(key);
             } else if self.record.endpoints.contains(&key) {
                 net.pm_del_endpoint(e.id).await.map_err(|e| e.to_string())?;
-                debug!("Lane relay: MPTCP endpoint {addr} port {} removed", e.port);
+                log_change!(
+                    "Lane relay: MPTCP signal endpoint {addr} port {} removed",
+                    e.port
+                );
             }
         }
         let gone: Vec<_> = self

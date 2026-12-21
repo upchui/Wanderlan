@@ -61,6 +61,18 @@ All notable changes to wanderlan are documented in this file.
   settings of the breakout check have to go: those versions refuse a
   configuration with them (see [Versions and
   updates](docs/installation.md#versions-and-updates)).
+- A new connection through the lane relay has all four WireGuard lanes at
+  once. Between a box with Linux 6.12 and one a real distance away, most
+  got one of them only after a second, and a short transfer was over by
+  then. The box that joins the lanes announced ports of its own too, which
+  nobody may use, and that brought the announcements of the other box out
+  of step; it announces none any more. This needs the new version on the
+  box that joins: a client site, or the one of two servers with the smaller
+  identity. A server that is also a client of the lanes of another one
+  announces as before.
+- The kernel log of a box with a Linux 6.18 before 6.18.17 no longer has a warning
+  `REG INVARIANTS VIOLATION` when the lane relay starts (a harmless fault of
+  the kernel's BPF verifier, which the relay's program set off).
 - Where a client behind NAT and its server had started at about the same time
   (an update of both), the client missed the server's next start 1 time in
   15. The tunnel then came back only once WireGuard took a new key by

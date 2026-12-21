@@ -390,12 +390,19 @@ if [ "$RELAY" = 1 ]; then
   relay_out=$(relay_left alpha)
   echo "  info  what of the lane relay is on alpha (and $(grep -c '^link wlr' <<<"$relay_out") veths wlr<k>):"
   grep -v '^link wlr' <<<"$relay_out" | sed 's/^/          /'
-  expect_output "alpha: its signal endpoints, rules and record are there (wl-state sees them)" \
-    'relay mptcp endpoint' "$relay_out"
+  # (Two servers: the one with the smaller identity is the lane client, and
+  # announces nothing.)
+  relay_role=$(x alpha "wanderlan status --json" | jq -r '.peers[] | select(.name == "beta") | .wireguard.lanes.role')
+  relay_ends=0
+  [ "$relay_role" = server ] && relay_ends=3
+  check "alpha: $relay_ends signal endpoints (it is beta's lane $relay_role; wl-state sees them)" \
+    test "$(grep -c 'relay mptcp endpoint' <<<"$relay_out")" = "$relay_ends"
   check "alpha: its rules by port (proto 88) and its record" \
     eval 'grep -q "^relay rule -4 " <<<"$relay_out" && grep -q "^file /var/lib/wanderlan/relay.json$" <<<"$relay_out"'
   check "alpha: the kernel's detection of MPTCP blackholes is off (the unit lets it write blackhole_timeout)" \
     eval 'grep -q "^relay mptcp blackhole_timeout 0 " <<<"$relay_out"'
+  check "alpha: an unanswered announcement of a lane is repeated after 1 s (the unit lets it write add_addr_timeout)" \
+    eval 'grep -q "^relay mptcp add_addr_timeout 1 " <<<"$relay_out"'
   wait_for 30 "VLAN 20: the clients reach each other with the relay on" ping_ok
 else
   echo "  info  the kernel is below the lane relay's gates: skipped"

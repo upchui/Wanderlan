@@ -417,6 +417,25 @@ impl Pool {
         }
     }
 
+    /// This box's role toward `peer`. Where it changed, the warm legs go
+    /// (the pool dials them anew): their lanes are at the ports of the box
+    /// that was the lane server, which gives them up once no leg has one
+    /// there ([`super::setup`]). The legs of the splits that run stay.
+    fn turn(&mut self, peer: Ipv4Addr, client: bool) {
+        if self.client == client {
+            return;
+        }
+        self.client = client;
+        self.abort_all();
+        let gone = self.legs.len() + self.fallbacks.len();
+        self.legs.clear();
+        self.fallbacks.clear();
+        debug!(
+            "Lane relay: this box is the lane {} of {peer} now: {gone} warm legs dialed anew",
+            if client { "client" } else { "server" }
+        );
+    }
+
     /// A split may take a leg (one with its subflows, or a fallback).
     fn usable(&self) -> bool {
         !self.fallbacks.is_empty() || self.legs.iter().any(|l| l.settled)
@@ -1117,7 +1136,7 @@ impl Legs {
             let pool = pools
                 .entry(peer)
                 .or_insert_with(|| Pool::new(now, p.lanes, client));
-            pool.client = client;
+            pool.turn(peer, client);
             if pool.lanes != p.lanes {
                 // Another count of lanes: the legs dialed for the old one
                 // go at the check (uncounted), the count of ticks with legs
@@ -1944,6 +1963,12 @@ mod tests {
         );
         pool.trim(peer, 1);
         assert_eq!(ports(&pool), before[3..]);
+        // The roles of the two boxes change places: every warm leg goes,
+        // whose lanes are at the ports of the one that was the lane server.
+        pool.turn(peer, true);
+        assert_eq!(ports(&pool), before[3..], "the role is as before");
+        pool.turn(peer, false);
+        assert!(ports(&pool).is_empty() && !pool.client);
     }
 
     /// A subflow from port `local` to port `remote`.
