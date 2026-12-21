@@ -62,7 +62,7 @@ All notable changes to wanderlan are documented in this file.
   configuration with them (see [Versions and
   updates](docs/installation.md#versions-and-updates)).
 - A new connection through the lane relay has all four WireGuard lanes at
-  once. Between a box with Linux 6.12 and one a real distance away, most
+  once. Between a box with Linux 6.12 and one a real distance away, many
   got one of them only after a second, and a short transfer was over by
   then. The box that joins the lanes announced ports of its own too, which
   nobody may use, and that brought the announcements of the other box out
