@@ -2023,12 +2023,13 @@ mod tests {
     /// 7d2033c2 with the helper give the digest of that change alone;
     /// since the programs of the trunk ports and tunnels count the
     /// broadcasts that come in, [`crate::sys::neigh`], six programs and
-    /// 14 873 instructions more.)
+    /// 14 873 instructions more; since a window scale of 255 is read as 14,
+    /// [`crate::sys::pace`], 1 092 fewer.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0xd414_972a, 502, 1_012_954));
+        assert_eq!(relay_off_digest(), (0x70e4_9ec7, 502, 1_011_862));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -2162,20 +2163,21 @@ mod tests {
     /// the outgoing ones with lanes since a pure ACK reads no pin; all
     /// since the scratch is in the value of the counters,
     /// [`crate::sys::pace::scr`]; the incoming ones since they count the
-    /// broadcasts that come in, [`crate::sys::neigh`].)
+    /// broadcasts that come in, [`crate::sys::neigh`]; all since a window
+    /// scale of 255 is read as 14, [`crate::sys::pace`].)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
             pacer_hashes(),
             [
-                0x80e7_0539,
-                0x1a18_972a,
-                0x917c_dd82,
-                0x149a_847a,
-                0x35dc_577e,
-                0x82e5_b1c6,
-                0x3c9f_b0ee,
-                0xbf29_eb61,
+                0x7690_239f,
+                0xfcc9_5983,
+                0x7c03_f23f,
+                0x8d53_8485,
+                0x627c_5cf6,
+                0x4671_bc98,
+                0xd835_60b5,
+                0x7381_967c,
             ]
         );
     }

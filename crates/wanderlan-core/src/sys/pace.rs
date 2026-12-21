@@ -1013,9 +1013,10 @@ pub(super) fn syn_options(a: &mut Asm) {
         a.mov(R2, R9);
         a.alui(ADD, R2, 2);
         load_at(a, S_OPT, 1, ws_read);
+        // At most 14 (RFC 7323), whatever the byte: also 255, which would
+        // else read as no option at all.
         let keep = a.label();
         a.ldx(Size::B, R2, R10, S_OPT);
-        a.jmpi(JEQ, R2, 0xff, keep);
         a.jmpi(JLE, R2, 14, keep);
         a.movi(R2, 14);
         a.bind(keep);
@@ -3659,12 +3660,12 @@ mod tests {
 
         /// The window scale of a SYN is read where its option ends the
         /// header and the frame (3 bytes); one above 14 is taken as 14 (RFC
-        /// 7323).
+        /// 7323), also 255 (the byte that says "none" in the scratch).
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn a_window_scale_that_ends_a_syn_is_read() {
             variants(|rig| {
-                for (port, ws, shift) in [(40070, 9, 9), (40071, 15, 14)] {
+                for (port, ws, shift) in [(40070, 9, 9), (40071, 15, 14), (40072, 255, 14)] {
                     let f = Flow::v4(port);
                     let options = |ws| vec![2, 4, 0x05, 0xa8, 4, 2, 1, 1, 1, 3, 3, ws];
                     let syn = Seg {
