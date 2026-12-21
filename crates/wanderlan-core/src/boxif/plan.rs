@@ -4,7 +4,11 @@
 //! The order is what keeps the box safe at every moment, also where a step
 //! fails and the rest does not follow:
 //!
-//! 1. Addresses nobody wants any more go, then links, rules and routes.
+//! 1. Addresses nobody wants any more go, then links, rules and routes. A
+//!    link goes down, then its filter goes, then the link itself: Linux
+//!    6.6.62 panics where a link is deleted that still has a filter of its
+//!    own. One that cannot go down keeps its filter, and one that keeps its
+//!    filter is not deleted.
 //! 2. A new pair is down until the filter knows its name.
 //! 3. The rules and the `unreachable` at the end of the table are there
 //!    before the address, so nothing with it ever takes the main table.
@@ -102,6 +106,8 @@ pub enum Step {
     Mtu(String),
     /// Put the filter in place (a script of `nft -f`).
     Filter(String),
+    /// The same without the links that go, which are down by then.
+    Unfilter(String, Vec<String>),
     /// The same for the ARP table.
     Arp(String),
     /// Write a sysctl, by its path below `/proc/sys/net`.
@@ -156,6 +162,7 @@ impl Step {
             Self::Mark(name) => format!("mark {name}"),
             Self::Mtu(name) => format!("set the MTU of {name}"),
             Self::Filter(_) => "put the filter in place".into(),
+            Self::Unfilter(_, names) => format!("take the filter off {}", names.join(", ")),
             Self::Arp(_) => "put the ARP table in place".into(),
             Self::Sysctl(path, value) => format!("set {path} to {value}"),
             Self::Attach(name, bridge) => format!("attach {name} to {bridge}"),
@@ -302,15 +309,44 @@ pub fn plan(
             steps.push(Step::DelAddress(at.0.clone(), at.1));
         }
     }
-    for name in state.links.keys() {
-        // (One end takes the other with it.)
-        let twin = peer_name(name);
-        let second = is_port_name(name) && state.links.contains_key(&twin) && ours(&twin);
-        let stays = stay.contains(name.as_str()) || stay.contains(twin.as_str());
-        if ours(name) && !stays && !second {
-            steps.push(Step::DelLink(name.clone()));
-        }
+    let going: Vec<&String> = state
+        .links
+        .keys()
+        .filter(|name| {
+            // (One end takes the other with it.)
+            let twin = peer_name(name);
+            let second = is_port_name(name) && state.links.contains_key(&twin) && ours(&twin);
+            let stays = stay.contains(name.as_str()) || stay.contains(twin.as_str());
+            ours(name) && !stays && !second
+        })
+        .collect();
+    // The filter as it is after each step.
+    let (mut hash, mut filtered) = (state.filter.clone(), state.filtered.clone());
+    let bound: Vec<String> = going
+        .iter()
+        .filter(|name| filtered.contains(name.as_str()))
+        .map(|name| (*name).clone())
+        .collect();
+    if !bound.is_empty() {
+        steps.extend(
+            bound
+                .iter()
+                .filter(|name| state.links[*name].up)
+                .map(|name| Step::Up(name.clone(), false)),
+        );
+        // (Only of those that are there: nftables takes no chain at a link
+        // that is still to come.)
+        let rest: Vec<(&BoxSpec, &Live)> = boxes
+            .iter()
+            .filter(|(spec, _)| stay.contains(spec.name.as_str()))
+            .copied()
+            .collect();
+        let without = filter(&rest, common);
+        steps.push(Step::Unfilter(without.script, bound));
+        hash = (!rest.is_empty()).then_some(without.hash);
+        filtered = rest.iter().map(|(spec, _)| spec.name.clone()).collect();
     }
+    steps.extend(going.into_iter().cloned().map(Step::DelLink));
     let (rules, _) = rules(&boxes, common);
     let routes: BTreeSet<BoxRoute> = boxes
         .iter()
@@ -350,12 +386,10 @@ pub fn plan(
         });
     }
     let want: Filter = filter(&boxes, common);
-    let there = boxes
-        .iter()
-        .all(|(spec, _)| state.filtered.contains(&spec.name));
+    let there = boxes.iter().all(|(spec, _)| filtered.contains(&spec.name));
     if boxes.is_empty() {
         // (Removed at the end.)
-    } else if created || !there || state.filter.as_ref() != Some(&want.hash) {
+    } else if created || !there || hash.as_ref() != Some(&want.hash) {
         steps.push(Step::Filter(want.script.clone()));
     }
     if !boxes.is_empty() && state.arp.as_ref() != Some(&want.arp_hash) {
@@ -442,7 +476,7 @@ pub fn plan(
             .map(Step::AddRoute),
     );
     if boxes.is_empty() {
-        if state.filter.is_some() {
+        if hash.is_some() {
             steps.push(Step::Filter(want.script));
         }
         if state.arp.is_some() {
@@ -477,8 +511,11 @@ pub struct Outcome {
 /// Puts `boxes` in place (none: removes every box interface with all that
 /// belongs to it). A failure at one interface leaves the others alone; one
 /// at the filter or the rules, which are for all, keeps every interface
-/// that is not up yet down and without an address. `anew`: another program
-/// changed the filter, so it is written again whatever its hash says.
+/// that is not up yet down and without an address. An interface that goes
+/// keeps its filter until it is down, and is there until its filter is gone:
+/// where one of the two fails it is tried again the next time. `anew`:
+/// another program changed the filter, so it is written again whatever its
+/// hash says.
 pub async fn put_in_place<S: BoxOps>(
     sys: &S,
     boxes: &[(&BoxSpec, &Live)],
@@ -498,12 +535,18 @@ pub async fn put_in_place<S: BoxOps>(
     };
     // Why nothing may come up any more.
     let mut shut: Option<String> = None;
+    // An interface that goes did not go down, and why: the filter stays as
+    // it is.
+    let mut open: Option<String> = None;
+    // Those that go and still have their filter: not deleted with it.
+    let mut bound: Vec<String> = Vec::new();
     for step in steps {
         let of = step.of();
         let adds = matches!(step, Step::Up(_, true) | Step::AddAddress(..))
             || matches!(&step, Step::AddRoute(r) if r.dev.is_some());
         if let Some(name) = &of {
-            if out.failed.contains_key(name) && !matches!(step, Step::DelLink(_)) {
+            let goes = matches!(step, Step::DelLink(_) | Step::Up(_, false));
+            if out.failed.contains_key(name) && !goes || bound.contains(name) {
                 continue;
             }
             if let Some(why) = shut.as_ref().filter(|_| adds) {
@@ -511,15 +554,32 @@ pub async fn put_in_place<S: BoxOps>(
                 continue;
             }
         }
-        let Err(e) = sys.box_step(&step).await else {
-            out.done.push(step);
-            continue;
+        let filters = matches!(step, Step::Filter(_) | Step::Unfilter(..));
+        let failed = match open.as_ref().filter(|_| filters) {
+            Some(why) => why.clone(),
+            None => match sys.box_step(&step).await {
+                Ok(()) => {
+                    out.done.push(step);
+                    continue;
+                }
+                Err(e) => e.to_string(),
+            },
         };
-        let why = format!("cannot {}: {e}", step.what());
+        let why = format!("cannot {}: {failed}", step.what());
         match (&step, of) {
             // (Deleting is tried again the next time.)
             (Step::Arp(_) | Step::DelRoute(_) | Step::DelRule(_), _) => out.notes.push(why),
-            (Step::Filter(_), _) => {
+            (Step::Up(_, false), Some(name)) => {
+                open = Some(why.clone());
+                out.failed.insert(name, why);
+            }
+            (Step::Filter(_) | Step::Unfilter(..), _) => {
+                if let Step::Unfilter(_, names) = &step {
+                    for name in names {
+                        out.failed.entry(name.clone()).or_insert(why.clone());
+                    }
+                    bound.clone_from(names);
+                }
                 for (spec, _) in boxes {
                     let bare = state.links.get(&spec.name).is_some_and(|l| l.up)
                         && !state.filtered.contains(&spec.name);
@@ -616,9 +676,12 @@ mod tests {
                     assert!(state.addresses.remove(&(name, net)).is_some());
                 }
                 Step::DelLink(name) => {
+                    assert!(
+                        !state.filtered.contains(&name),
+                        "{name} deleted with its filter: Linux 6.6.62 panics"
+                    );
                     assert!(state.links.remove(&name).is_some());
                     state.links.remove(&peer_name(&name));
-                    state.filtered.remove(&name);
                     state.addresses.retain(|(n, _), _| *n != name);
                     state
                         .routes
@@ -642,7 +705,8 @@ mod tests {
                 }
                 Step::Mark(name) => state.links.get_mut(&name).unwrap().owned = true,
                 Step::Mtu(name) => state.links.get_mut(&name).unwrap().mtu = MTU,
-                Step::Filter(script) => {
+                Step::Filter(script) | Step::Unfilter(script, _) => {
+                    let before = std::mem::take(&mut state.filtered);
                     state.filter = script
                         .split_once("comment \"wanderlan box ")
                         .map(|(_, rest)| rest.split('"').next().unwrap().to_string());
@@ -652,6 +716,9 @@ mod tests {
                         .filter(|n| script.contains(&format!("ingress device \"{n}\"")))
                         .cloned()
                         .collect();
+                    for name in before.difference(&state.filtered) {
+                        assert!(!state.links[name].up, "{name} up without its filter");
+                    }
                 }
                 Step::Arp(script) => {
                     state.arp = script
@@ -782,6 +849,109 @@ mod tests {
         let mut left = sys.state();
         left.sysctls.clear();
         assert_eq!(left, Fake::new(None).state());
+    }
+
+    /// A second one, `wlh20`.
+    fn second() -> BoxSpec {
+        BoxSpec {
+            vid: 20,
+            name: "wlh20".into(),
+            port: "wlhp20".into(),
+            table: super::super::TABLE_BASE + 20,
+            mac: Some([2, 0, 0, 0, 0, 20]),
+            ..spec(BoxInterface::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interface_that_goes_is_down_before_its_filter_and_there_until_it() {
+        let sys = Fake::new(None);
+        let (one, two) = (spec(BoxInterface::default()), second());
+        let live = live();
+        let none = Live::default();
+        let both = [(&one, &live), (&two, &none)];
+        let out = put_in_place(&sys, &both, &common(), false).await.unwrap();
+        assert!(out.failed.is_empty() && out.notes.is_empty(), "{out:?}");
+        assert_eq!(sys.state().filtered.len(), 2);
+
+        // One goes: the other has its filter all the time, written once.
+        sys.log();
+        let out = put_in_place(&sys, &both[..1], &common(), false)
+            .await
+            .unwrap();
+        assert!(out.failed.is_empty() && out.notes.is_empty(), "{out:?}");
+        let log = sys.log();
+        let gone = [
+            "set wlh20 down",
+            "take the filter off wlh20",
+            "remove wlh20",
+        ];
+        assert_eq!(log[..3], gone, "{log:?}");
+        assert!(
+            !log.iter().any(|l| l.starts_with("put the filter")),
+            "{log:?}"
+        );
+        assert_eq!(sys.state().filtered, ["wlh10".to_string()].into());
+
+        // Then all of them (the service stops).
+        let out = put_in_place(&sys, &[], &Common::default(), false)
+            .await
+            .unwrap();
+        assert!(out.failed.is_empty() && out.notes.is_empty(), "{out:?}");
+        let log = sys.log();
+        let gone = [
+            "set wlh10 down",
+            "take the filter off wlh10",
+            "remove wlh10",
+        ];
+        assert_eq!(log[..3], gone, "{log:?}");
+        assert!(sys.state().links.is_empty() && sys.state().filter.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_interface_that_cannot_go_down_or_lose_its_filter_stays_closed() {
+        let (one, two) = (spec(BoxInterface::default()), second());
+        let live = live();
+        let none = Live::default();
+        let both = [(&one, &live), (&two, &none)];
+        let anew = BoxSpec {
+            mac: Some([2, 0, 0, 0, 0, 9]),
+            ..two.clone()
+        };
+        // The second one goes, comes anew with another MAC address, or both
+        // go; one of the two steps fails.
+        let wants: [&[(&BoxSpec, &Live)]; 3] = [&both[..1], &[both[0], (&anew, &none)], &[]];
+        for fails in ["set wlh20 down", "take the filter off"] {
+            for want in wants {
+                let sys = Fake::new(None);
+                put_in_place(&sys, &both, &common(), false).await.unwrap();
+                let before = sys.state();
+                let mut sys = Fake {
+                    fails: Some(fails),
+                    ..sys
+                };
+                let out = put_in_place(&sys, want, &common(), false).await.unwrap();
+                assert!(out.failed["wlh20"].contains(fails), "{out:?}");
+                assert!(!out.notes.is_empty(), "tried again: {out:?}");
+                let state = sys.state();
+                assert_eq!(state.links["wlh20"].mac, before.links["wlh20"].mac);
+                assert_eq!(state.links["wlh20"].up, fails.starts_with("set"));
+                assert_eq!(state.filtered, before.filtered, "{fails}");
+                assert_eq!(state.filter, before.filter);
+
+                // The next time it goes.
+                sys.fails = None;
+                let out = put_in_place(&sys, want, &common(), false).await.unwrap();
+                assert!(out.failed.is_empty() && out.notes.is_empty(), "{out:?}");
+                let state = sys.state();
+                assert_eq!(state.links.len(), 2 * want.len());
+                assert_eq!(state.filtered.len(), want.len());
+                assert!(
+                    want.len() < 2 || state.links["wlh20"].mac == [2, 0, 0, 0, 0, 9],
+                    "{state:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

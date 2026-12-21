@@ -598,7 +598,7 @@ impl BoxOps for LinuxSystem {
                 };
                 net.update_link(net.box_index(name).await?, &change).await
             }
-            Step::Filter(script) => {
+            Step::Filter(script) | Step::Unfilter(script, _) => {
                 apply_script(&format!("apply nftables table netdev {TABLE}"), script).await
             }
             Step::Arp(script) => {

@@ -348,7 +348,21 @@ refuse "a sender it could not answer" vlan python3 /tmp/kc.py tcp 203.0.113.9 19
 refuse "UDP to a port of the box" vlan python3 /tmp/kc.py udp 192.0.2.1 192.0.2.57 23
 refuse "the address of the uplink from the VLAN" vlan python3 /tmp/kc.py tcp 192.0.2.1 198.51.100.20 22
 expect "the box's own TCP connection into the VLAN" box python3 /tmp/kc.py tcp - 192.0.2.1 53
-expect "the answer to its UDP request" box python3 /tmp/kc.py udp - 192.0.2.1 53
+# (As long as a DNS request at least: 12 bytes and a name.)
+expect "the answer to its UDP request" box python3 /tmp/kc.py udp - 192.0.2.1 53 17
+expect "the shortest one that every kernel lets out as UDP (6 bytes)" box python3 /tmp/kc.py udp - 192.0.2.1 53 6
+# Up to 5 bytes over IPv4 the older kernels (6.6.20 and 6.6.47 do, 6.6.51
+# does not) take what goes out for a broken packet, so the filter does not
+# see that the box asked: docs/box-interfaces.md names it.
+case "$(uname -r)" in
+  6.6.[0-9][!0-9]* | 6.6.[1-3][0-9][!0-9]* | 6.6.4[0-7][!0-9]*)
+    refuse "a known limit of this kernel: no answer to a UDP request of 5 bytes" \
+      box python3 /tmp/kc.py udp - 192.0.2.1 53 5
+    ;;
+  *) expect "the answer to a UDP request of 1 and of 5 bytes" sh -c '
+    ip netns exec kc-box python3 /tmp/kc.py udp - 192.0.2.1 53 1 &&
+      ip netns exec kc-box python3 /tmp/kc.py udp - 192.0.2.1 53 5' ;;
+esac
 expect "an answer in fragments (4000 bytes)" box python3 /tmp/kc.py udp - 192.0.2.1 53 4000
 expect "the answer to its ping" box ping -c 1 -W 2 192.0.2.1
 KC_READY=/tmp/kc-ready.5 box python3 /tmp/kc.py listen 40000 2 &
@@ -410,11 +424,31 @@ told() { grep -q "delete table netdev wanderlan-box" /tmp/kc-mon; }
 if until_true "the kernel tells nothing of the deleted table" told; then ok "the kernel tells of the deleted table"; fi
 kill $m 2>/dev/null
 
-echo "== K12: the filter goes with its device, the rest stays usable"
-box nft -f /tmp/kc.nft
-box ip link del wlh10
-expect "the table can be replaced afterwards" sh -c \
-  'printf "add table netdev wanderlan-box\ndelete table netdev wanderlan-box\n" | ip netns exec kc-box nft -f -'
+echo "== K12: a device goes without its filter, as the daemon does it"
+# (crates/wanderlan-core/src/boxif/plan.rs: down, the filter, the device.)
+gone='add table netdev wanderlan-box; delete table netdev wanderlan-box'
+for n in 1 2 3; do
+  box ip link add wlh9$n type veth peer name wlhp9$n
+  box ip link set wlhp9$n up
+  box ip link set wlh9$n up
+  sed "s/wlh10/wlh9$n/g" /tmp/kc.nft | box nft -f -
+  box ip link set wlh9$n down
+  box nft "$gone"
+  box ip link del wlh9$n
+done
+# (What the kernel does later: a panic would end the check without a result.)
+sleep 2
+refuse "the devices are gone" sh -c 'ip netns exec kc-box ip -o link show | grep wlh9'
+
+echo "== K13: the filter goes with its device, the rest stays usable"
+case "$(uname -r)" in
+  6.6.62[!0-9]*) echo "     (left out: this kernel panics where a device goes that has a filter)" ;;
+  *)
+    box nft -f /tmp/kc.nft
+    box ip link del wlh10
+    expect "the table can be replaced afterwards" box nft "$gone"
+    ;;
+esac
 
 if [ $failed = 0 ]; then
   echo "All checks passed on $(uname -r)."

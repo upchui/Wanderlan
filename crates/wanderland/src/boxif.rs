@@ -491,7 +491,7 @@ impl Task {
             }
         };
         let (_, doubled) = route::rules(&boxes, &self.want.common);
-        self.clean = boxes.is_empty() && out.notes.is_empty();
+        self.clean = boxes.is_empty() && out.notes.is_empty() && out.failed.is_empty();
         report(&out);
         if !out.failed.is_empty() || !out.notes.is_empty() {
             self.look = self.look.min(Instant::now() + RETRY);
@@ -805,6 +805,7 @@ fn report(out: &Outcome) {
                     | Step::AddAddress(..)
                     | Step::DelAddress(..)
                     | Step::Filter(_)
+                    | Step::Unfilter(..)
                     | Step::Up(_, false)
             )
         })

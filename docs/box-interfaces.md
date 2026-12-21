@@ -131,6 +131,11 @@ nothing. It lets in
   of a connection, of UDP what comes back from the address and port the box
   sent to within the last 60 s, of ICMP echo replies and errors.
 
+Linux 6.6.47 and older 6.6 let no answer in to a UDP request over IPv4 of
+less than 6 bytes: the kernel takes so short a packet for a broken one when
+it goes out, so the filter does not learn of it. DNS, DHCP and NTP send
+more. (6.6.51 and later have no such limit.)
+
 The ports of wanderlan itself (51821 and the ones after it) stay closed
 there, also where `allow` names them.
 
@@ -272,6 +277,12 @@ not reachable in the VLAN while wanderlan does not run**: keep a way to the
 box that does not need it (its uplink). An update interrupts a connection to
 the box interface for some seconds; the address and the MAC address stay the
 same.
+
+An interface goes down first, then its filter goes, then the interface
+itself. Leave that to wanderlan where the box runs Linux 6.6.62 (Raspberry
+Pi OS had it): this kernel panics where an interface is deleted that still
+has a filter, as `ip link del wlh<VLAN>` does. A newer kernel of the box has
+the fault no more (6.6.74, 6.12 and 6.18 were checked).
 
 Names that begin with `wlh` and a number belong to wanderlan; an interface
 of that name made by somebody else is left alone, and the box interface says
