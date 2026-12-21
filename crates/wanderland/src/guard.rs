@@ -4,6 +4,7 @@
 //! tunnels' peers and the ports of every network before each reconcile.
 //! Sockets of other users that reach those already are closed.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -79,6 +80,32 @@ pub fn wanted(merged: &Merged) -> Wanted {
             .filter(|r| !is_inner(r.ip()))
             .collect(),
         binds,
+    }
+}
+
+/// Keeps local users from the ports of wanderlan the files of the networks
+/// name (`ports`, [`ports_in_files`]) and from those of the lane relay
+/// until the first reconcile gives the guard all it keeps: from before any
+/// network binds one.
+pub fn hold(ports: impl IntoIterator<Item = u16>) {
+    let mut binds: BTreeSet<u16> = ports.into_iter().collect();
+    binds.extend(wanderlan_core::relay::PORTS);
+    crate::reserved::set(&binds);
+    set(Wanted {
+        binds,
+        ..Wanted::default()
+    });
+}
+
+/// The ports the files of a network name for its site: none where it is
+/// not configured (or the files do not load).
+pub fn ports_in_files(paths: &crate::files::Paths) -> Vec<u16> {
+    let Ok((network, local)) = paths.read() else {
+        return Vec::new();
+    };
+    match wanderlan_core::config::load(&network, &local).map(|o| o.loaded) {
+        Ok(wanderlan_core::config::Loaded::Configured(cfg)) => cfg.ports_needed(),
+        _ => Vec::new(),
     }
 }
 
@@ -242,6 +269,23 @@ fn sweep(wanted: &Wanted) -> std::io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ports_the_files_of_a_network_name_are_held_from_the_start() {
+        let dir = std::env::temp_dir().join(format!("wl-guard-files-{}", std::process::id()));
+        let paths = crate::files::Paths::new(dir.join("etc"), dir.join("var"));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        assert_eq!(ports_in_files(&paths), Vec::<u16>::new(), "no files");
+        std::fs::write(
+            paths.network(),
+            "[network]\nrevision = 1\nvlans = \"20\"\n\n[site.site1]\naddress = \"10.100.1.10\"\ncontrol_port = 51830\n",
+        )
+        .unwrap();
+        std::fs::write(paths.local(), "self = \"site1\"\ntrunk = \"eth1\"\n").unwrap();
+        let ports = ports_in_files(&paths);
+        assert!(ports.contains(&51830), "{ports:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_mount_point_with_a_space_reads_as_it_is() {

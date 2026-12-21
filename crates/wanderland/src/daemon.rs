@@ -1053,6 +1053,13 @@ pub async fn run(args: Args) -> Result<()> {
     for problem in &problems {
         warn!("{problem}");
     }
+    // Local users are kept from the ports the files name before a network
+    // binds one (the first reconcile gives the guard all it keeps).
+    crate::guard::hold(
+        found
+            .iter()
+            .flat_map(|(name, _)| crate::guard::ports_in_files(&layout.paths(name))),
+    );
     let names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
     let host = Host::new(sys.clone(), names, &args.state_dir);
     // In the status of every network too.
