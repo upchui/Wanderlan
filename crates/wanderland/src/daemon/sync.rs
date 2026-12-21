@@ -248,6 +248,9 @@ pub(super) struct SyncState {
     pub(super) too_long: BTreeSet<SiteId>,
     /// The network this site could not push for its length (said once).
     push_too_long: Option<String>,
+    /// Peers whose newer network a change made here did not wait for, and
+    /// when that was said (see [`Controller::waits_for`]).
+    pub(super) not_waited: BTreeMap<SiteId, Instant>,
 }
 
 impl SyncState {
@@ -344,6 +347,7 @@ impl SyncState {
             same_content: BTreeMap::new(),
             too_long: BTreeSet::new(),
             push_too_long: None,
+            not_waited: BTreeMap::new(),
         }
     }
 }
@@ -517,9 +521,7 @@ impl Controller {
             }
             // A revision that no network.toml can hold, or a jump far
             // ahead (written by hand somewhere), is not adopted.
-            if announce.revision > config::MAX_REVISION
-                || announce.revision > ours.revision.saturating_add(config::MAX_REVISION_STEP)
-            {
+            if !within_step(ours.revision, announce.revision) {
                 continue;
             }
             let theirs = Version {
@@ -900,6 +902,24 @@ impl Controller {
                 .max()
                 .unwrap_or(0)
         })
+    }
+
+    /// True if a change made here waits for the network `theirs` that
+    /// `peer`, a peer of the kind `kind` here, announces: one that
+    /// [`Self::maybe_sync`] fetches. Not that of a client with a key (it
+    /// sends its changes itself, which go onto the network here), nor one
+    /// rejected here or beyond the revisions this site takes.
+    pub(super) fn waits_for(&self, peer: SiteId, kind: TunnelKind, theirs: &Version) -> bool {
+        let Some(cfg) = &self.confirmed else {
+            return false;
+        };
+        let fetched = match kind {
+            TunnelKind::Server | TunnelKind::Uplink => true,
+            TunnelKind::Client => !self.peer_keys.contains_key(&peer),
+        };
+        fetched
+            && within_step(cfg.network.revision, theirs.revision)
+            && !rejects(&self.sync.rejected.active(Instant::now()), theirs)
     }
 
     /// Takes over a newer revision number with the same content, without a
@@ -1630,12 +1650,18 @@ impl Controller {
                     return TakeOver::Applied;
                 }
                 // Fetched because it was announced newer: what came must be.
+                // What it announced does not come here: not fetched again
+                // for a while, nor waited for (see `waits_for`).
                 let ours = self.confirmed.as_ref().map(|c| Version::of(&c.network));
                 if ours.is_some_and(|o| !Version::of(&network).is_newer_than(&o)) {
                     debug!("The configuration fetched from \"{peer}\" is not newer; not used");
-                    self.sync
-                        .fetch_backoff
-                        .insert(id, Instant::now() + FETCH_BACKOFF);
+                    let now = Instant::now();
+                    self.sync.fetch_backoff.insert(id, now + FETCH_BACKOFF);
+                    if let Some(v) = announced_as {
+                        self.sync
+                            .rejected
+                            .insert_up_to(v.fingerprint, v.revision, now, false);
+                    }
                     return TakeOver::Applied;
                 }
                 // The uplink refused what this site sent: it learns why.
@@ -1855,6 +1881,14 @@ impl Controller {
     }
 }
 
+/// True if a site at revision `ours` takes the revision `theirs` of a peer:
+/// one that `network.toml` can hold, at most [`config::MAX_REVISION_STEP`]
+/// above its own (a jump far ahead would leave the sync only the
+/// fingerprint to tell networks apart).
+fn within_step(ours: u64, theirs: u64) -> bool {
+    theirs <= config::MAX_REVISION && theirs <= ours.saturating_add(config::MAX_REVISION_STEP)
+}
+
 /// Whether a site with `ours` fetches `theirs`, announced by a server or
 /// its uplink (`kind`), by the rules of `maybe_sync`: newer (from the
 /// uplink a higher revision: this site sends it its own changes), within
@@ -1889,10 +1923,7 @@ fn fetches(
         TunnelKind::Uplink => revision > ours.revision,
         TunnelKind::Server | TunnelKind::Client => theirs.is_newer_than(ours),
     };
-    if !newer
-        || revision > config::MAX_REVISION
-        || revision > ours.revision.saturating_add(config::MAX_REVISION_STEP)
-    {
+    if !newer || !within_step(ours.revision, revision) {
         return Err(format!(
             "its network (revision {revision}) does not replace the one here (revision {})",
             ours.revision

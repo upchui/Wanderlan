@@ -695,7 +695,12 @@ that this site has not fetched yet waits for it: the daemon fetches it at
 once, and once it is confirmed here the change goes onto it, part by part,
 and is applied (the command waits up to 15 s). It is refused where both
 changed the same part, or where the newer network does not come in time
-("try again in a moment"). Changes made at two servers at the same time
+("try again in a moment"). It waits only for a network that this site
+fetches: not for another network that a client with a key announces (the
+client sends its changes itself, and they go onto the network here), one
+refused here, one too far ahead, or one that a server announced and a
+fetch did not bring; the log tells of such a peer once an hour at most.
+Changes made at two servers at the same time
 (neither knew the other's yet) are put together: every network carries the
 fingerprints it was made from, so a server that gets a newer network lacking
 its own change merges both, part by part (each part is signed as a whole);

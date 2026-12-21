@@ -2,7 +2,7 @@
 //! with it: what it fetches, takes over or waits for. The daemons of the
 //! boxes, each with its files (see `lost_tests`).
 
-use super::lost_tests::{Daemon, TestBox};
+use super::lost_tests::{Daemon, TestBox, boxes};
 use super::*;
 use crate::daemon::publish::fingerprint_bytes;
 
@@ -54,4 +54,53 @@ async fn a_hello_of_an_uplink_without_a_key_settles_nothing_sent() {
     announces(&client, SiteId::provisional("s"), 5, &ours, false);
     client.ctl.maybe_sync();
     assert!(client.ctl.sync.own_change_up, "{}", client.said());
+}
+
+/// A change made here waits only for a newer network that a fetch brings:
+/// not for another network that a client with a key announces and does not
+/// send (it sends its changes itself, they go onto the network here), nor
+/// for one that a server announced and a fetch did not bring. That is told
+/// once an hour at most for each peer.
+#[tokio::test]
+async fn a_change_made_here_waits_only_for_a_network_a_fetch_brings() {
+    let (s, c, network) = boxes("wait");
+    let t = Identity::from_secret([7; 32]).id();
+    let mut server = s.first(&network);
+    let base = server.network();
+    // t announced revision 6 and brought an older network.
+    let announced = Version {
+        revision: base.revision + 1,
+        fingerprint: "cd".repeat(32),
+    };
+    let mut older = base.clone();
+    older.revision -= 1;
+    older.mss = Some(1300);
+    server.ctl.sync.fetch_announced = Some((t, announced.clone()));
+    let text = render_network(&older);
+    server.ctl.fetched(t, FetchMode::Replace, Ok(text)).await;
+    announces(&server, t, announced.revision, &announced.fingerprint, true);
+    announces(&server, c.id, base.revision + 1, &"ab".repeat(32), true);
+    let mut changed = base.clone();
+    changed.site_mut(c.id).unwrap().online = false;
+    let params = api::ApplyParams {
+        config: api::ConfigInput {
+            network: render_network(&changed),
+            local: "self = \"s\"\ntrunk = \"eth1\"\n".into(),
+        },
+        base_revision: Some(base.revision),
+        timeout_secs: None,
+        identity: None,
+    };
+    for _ in 0..2 {
+        assert!(server.ctl.pending.is_none(), "{}", server.said());
+        let (reply, mut answer) = oneshot::channel();
+        server.ctl.start_apply(params.clone(), reply, None).await;
+        assert!(server.ctl.waiting_apply.is_none(), "{}", server.said());
+        assert!(answer.try_recv().is_ok());
+    }
+    let told = server
+        .said()
+        .matches("which this site does not fetch")
+        .count();
+    assert_eq!(told, 2, "{}", server.said());
 }

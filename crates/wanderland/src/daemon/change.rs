@@ -24,6 +24,11 @@ const WAITING: &str = "another change is waiting for confirmation; confirm or ro
 /// comes every [`probe::RTT_INTERVAL`].
 const NEWER_WAIT: Duration = Duration::from_secs(15);
 
+/// How often it is said at most, for each peer, that a change made here does
+/// not wait for the newer network it announces (see
+/// [`Controller::outdated`]): a peer may announce one again and again.
+const NOT_WAITED_TOLD: Duration = Duration::from_secs(3600);
+
 /// A change made here (the API's `apply`) that waits for the newer network
 /// of a peer (see [`Controller::start_apply`]).
 pub(super) struct WaitingApply {
@@ -973,8 +978,14 @@ impl Controller {
         )
     }
 
-    /// Refuses a local change that is based on an outdated revision.
-    fn check_base(&self, base: u64, cfg: &Config) -> Result<(), ApiError> {
+    /// Refuses a local change that is based on an outdated revision. A
+    /// newer network of a peer that it does not wait for is told.
+    fn check_base(&mut self, base: u64, cfg: &Config) -> Result<(), ApiError> {
+        for (peer, kind, theirs) in self.announced_newer(base, cfg) {
+            if !self.waits_for(peer, kind, &theirs) {
+                self.not_waited(peer, theirs.revision);
+            }
+        }
         match self.outdated(base, cfg) {
             None => Ok(()),
             Some(o) => Err(ApiError::new(o.why(&cfg.network))),
@@ -983,8 +994,8 @@ impl Controller {
 
     /// Why a local change made from revision `base` is outdated, if it is:
     /// this site has a newer revision, or a peer that answers has a newer
-    /// network (one this site waits for, or one that cannot be applied
-    /// here).
+    /// network (one this site fetches and waits for, see
+    /// [`Self::waits_for`], or one that cannot be applied here).
     fn outdated(&self, base: u64, cfg: &Config) -> Option<Outdated> {
         if let Some(c) = &self.confirmed
             && c.network.revision > base
@@ -994,6 +1005,29 @@ impl Controller {
                 base,
             });
         }
+        let (peer, a) = self
+            .announced_newer(base, cfg)
+            .into_iter()
+            .find(|(peer, kind, theirs)| self.waits_for(*peer, *kind, theirs))
+            .map(|(peer, _, theirs)| (peer, theirs))?;
+        // It came, but cannot be applied here: waiting would not help.
+        let failed = self
+            .sync
+            .sync_failed
+            .get(&peer)
+            .filter(|f| f.revision == a.revision)
+            .map(|f| f.why.clone());
+        Some(Outdated::Newer {
+            peer,
+            revision: a.revision,
+            failed,
+        })
+    }
+
+    /// The peers that answer and announce a newer network than the one a
+    /// local change was made from (at revision `base`), each of its kind
+    /// here: another content, not refused here.
+    fn announced_newer(&self, base: u64, cfg: &Config) -> Vec<(SiteId, TunnelKind, Version)> {
         // What a peer would have if it were up to date: a client of this
         // site its view, any other peer the whole of what this site knows.
         let me = cfg.self_id();
@@ -1009,41 +1043,60 @@ impl Controller {
         // address) and answer now count; a site of another or an old network
         // must not block a change.
         let current = self.direct_peers();
-        let relevant: BTreeSet<SiteId> = topology::tunnels_for(&cfg.network, me)
+        let relevant: BTreeMap<SiteId, TunnelKind> = topology::tunnels_for(&cfg.network, me)
             .into_iter()
             .filter(|t| current.get(&t.peer.id) == Some(&cfg.reach(t.peer)))
-            .map(|t| t.peer.id)
+            .map(|t| (t.peer.id, t.kind))
             .collect();
         let base_network = self.confirmed.as_ref().map(|c| &c.network);
-        let newer = self.probes.read().ok().and_then(|t| {
-            t.iter()
-                .filter(|(name, p)| p.reachable && relevant.contains(*name))
-                .filter_map(|(name, p)| p.announce.map(|a| (*name, a)))
-                .find(|(name, a)| {
-                    let theirs = fingerprint_hex(&a.fingerprint);
+        self.probes.read().map_or_else(
+            |_| Vec::new(),
+            |t| {
+                t.iter()
+                    .filter(|(_, p)| p.reachable)
+                    .filter_map(|(name, p)| {
+                        let a = p.announce?;
+                        let theirs = Version {
+                            revision: a.revision,
+                            fingerprint: fingerprint_hex(&a.fingerprint),
+                        };
+                        Some((*name, *relevant.get(name)?, theirs))
+                    })
                     // A peer with the content this change is based on (only
                     // a higher revision number) does not make it outdated.
-                    a.revision > base
-                        && theirs != expected(&cfg.network, *name)
-                        && base_network.is_none_or(|m| theirs != expected(m, *name))
-                        // Refused here (its signatures, a client's change):
-                        // nothing to wait for.
-                        && !self.not_waited_for(*name, &theirs)
-                })
-        });
-        let (peer, a) = newer?;
-        // It came, but cannot be applied here: waiting would not help.
-        let failed = self
-            .sync
-            .sync_failed
-            .get(&peer)
-            .filter(|f| f.revision == a.revision)
-            .map(|f| f.why.clone());
-        Some(Outdated::Newer {
-            peer,
-            revision: a.revision,
-            failed,
-        })
+                    // Refused here (its signatures, a client's change):
+                    // nothing to wait for.
+                    .filter(|(name, _, theirs)| {
+                        theirs.revision > base
+                            && theirs.fingerprint != expected(&cfg.network, *name)
+                            && base_network.is_none_or(|m| theirs.fingerprint != expected(m, *name))
+                            && !self.not_waited_for(*name, &theirs.fingerprint)
+                    })
+                    .collect()
+            },
+        )
+    }
+
+    /// A change made here does not wait for the newer network (at
+    /// `revision`) that `peer` announces: said at most once an hour for
+    /// each peer.
+    fn not_waited(&mut self, peer: SiteId, revision: u64) {
+        let now = Instant::now();
+        self.sync
+            .not_waited
+            .retain(|_, at| now.duration_since(*at) < NOT_WAITED_TOLD);
+        if self.sync.not_waited.contains_key(&peer) {
+            return;
+        }
+        self.sync.not_waited.insert(peer, now);
+        let label = self.peer_label(peer);
+        self.events.emit(
+            Level::Info,
+            Some(&label),
+            format!(
+                "Peer \"{label}\" announces network revision {revision}, which this site does not fetch; changes made here do not wait for it"
+            ),
+        );
     }
 
     /// A change made here (the API's `apply`): applied at once, or, while a
