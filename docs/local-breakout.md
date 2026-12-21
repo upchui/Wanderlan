@@ -227,7 +227,9 @@ changed at the server:
 * in the same moment the client sends a test packet of the same device
   (its MAC and address) to the same destination (protocol and port)
   into its tunnel to the server, to the MAC of the device's gateway
-  (learned from the device's own frames), without payload. At the server
+  (learned from the device's own frames; one it uses is held, another
+  takes its place only after 30 seconds without frames through it),
+  without payload. At the server
   site it is a frame of that device like any other: the firewall decides
   on it as it would for the device;
 * the answer comes back through the tunnel, and the client catches it

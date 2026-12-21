@@ -302,7 +302,9 @@ What it does is constants in
   daemon builds the test: a frame of the device (its MAC and address) to
   the destination, to the MAC of its gateway (which the program of the
   trunk port writes into the map `wl_bo_gw` where it sends a frame of such
-  a VLAN to the router), tagged with the VLAN, with the TTL of the way,
+  a VLAN to the router; a device has two places there, and another
+  gateway takes the place of one only once the device has not sent
+  through it for 30 seconds), tagged with the VLAN, with the TTL of the way,
   without payload, and sends it into the tunnel to the server (marked
   `0x57480001`: the lane relay leaves it alone). The egress programs of the
   trunk ports catch the answer before it reaches the device (the map

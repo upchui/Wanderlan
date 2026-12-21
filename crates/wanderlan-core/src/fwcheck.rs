@@ -80,16 +80,22 @@ pub const VERDICTS_MAX: u32 = 65_536;
 /// check (LRU hash, owned by the daemon, not pinned). The ingress program
 /// of a trunk port writes it where it sends a frame of such a VLAN to its
 /// router (`divert`): the destination MAC the frame had (the gateway of the
-/// device), under the number of the VLAN, the family and the source MAC,
-/// where it is not there or another one. Key [`GwKey`] (12 bytes), value
-/// [`GwValue`] (8 bytes).
+/// device), under the number of the VLAN, the family and the source MAC.
+/// A device has two places there, and a gateway takes the place of another
+/// only once the device did not send through that one for
+/// [`GW_HOLD_SECS`]: a frame of another device with its MAC does not turn
+/// its tests elsewhere while it uses its gateway. Key [`GwKey`] (12 bytes),
+/// value [`gw_value`] (32 bytes).
 pub const GW_MAP: &str = "wl_bo_gw";
 /// Entries of the map.
 pub const GW_MAP_SIZE: u32 = 4096;
 /// The size of a key of [`GW_MAP`].
 pub const GW_KEY_SIZE: u32 = 12;
 /// The size of a value of [`GW_MAP`].
-pub const GW_VALUE_SIZE: u32 = 8;
+pub const GW_VALUE_SIZE: u32 = 32;
+/// How long a gateway of a device is held in [`GW_MAP`]: another one takes
+/// its place only once the device sent no frame through it for this long.
+pub const GW_HOLD_SECS: u64 = 30;
 
 /// Name of the map of the tests waiting for an answer (hash, owned by the
 /// daemon, not pinned). The daemon puts a test in (value all zero) before
@@ -148,18 +154,41 @@ impl GwKey {
     }
 }
 
-/// A value of [`GW_MAP`]: the destination MAC of the frame (the gateway of
-/// the device) at byte 0, two zeros.
-pub fn gw_value(mac: [u8; 6]) -> [u8; GW_VALUE_SIZE as usize] {
+/// A value of [`GW_MAP`]: two places of 16 bytes, each a gateway of the
+/// device (the destination MAC of its frames, two zeros) and when a frame
+/// went through it last (`CLOCK_MONOTONIC` in nanoseconds, u64 in the byte
+/// order of the host); the first the one learned first, the second all zero
+/// where there is none.
+pub fn gw_value(gateways: &[([u8; 6], u64)]) -> [u8; GW_VALUE_SIZE as usize] {
     let mut b = [0u8; GW_VALUE_SIZE as usize];
-    b[0..6].copy_from_slice(&mac);
+    for (place, (mac, seen)) in b.as_chunks_mut::<16>().0.iter_mut().zip(gateways) {
+        place[0..6].copy_from_slice(mac);
+        place[8..16].copy_from_slice(&seen.to_ne_bytes());
+    }
     b
 }
 
-/// The gateway MAC in a value of [`GW_MAP`].
-pub fn gw_of(value: &[u8]) -> Option<[u8; 6]> {
-    let mac: [u8; 6] = value.get(0..6)?.try_into().ok()?;
-    (mac != [0; 6]).then_some(mac)
+/// The gateway of a device in a value of [`GW_MAP`] at `now` (nanoseconds
+/// of `CLOCK_MONOTONIC`): the first while the device uses it (it sent
+/// through it within [`GW_HOLD_SECS`]), else the second while it uses that
+/// one, else the one it used last.
+pub fn gw_of(value: &[u8], now: u64) -> Option<[u8; 6]> {
+    let hold = GW_HOLD_SECS.saturating_mul(1_000_000_000);
+    let places: Vec<([u8; 6], u64)> = value
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .filter_map(|place| {
+            let mac: [u8; 6] = place.get(0..6)?.try_into().ok()?;
+            let seen = u64::from_ne_bytes(place.get(8..16)?.try_into().ok()?);
+            (mac != [0; 6]).then_some((mac, seen))
+        })
+        .collect();
+    places
+        .iter()
+        .find(|(_, seen)| now.saturating_sub(*seen) < hold)
+        .or_else(|| places.iter().max_by_key(|(_, seen)| *seen))
+        .map(|(mac, _)| *mac)
 }
 
 /// A key of [`PROBE_MAP`], the test as it left: the family at byte 0, the
@@ -1009,11 +1038,22 @@ mod tests {
         let b = gw.to_bytes();
         assert_eq!(b.len(), 12);
         assert_eq!(&b[2..10], &[6, 0, 2, 0, 0, 0, 0, 3]);
-        assert_eq!(
-            gw_of(&gw_value([0, 1, 2, 3, 4, 5])),
-            Some([0, 1, 2, 3, 4, 5])
-        );
-        assert_eq!(gw_of(&[0; 8]), None);
+        let one = gw_value(&[([0, 1, 2, 3, 4, 5], 7)]);
+        assert_eq!(&one[..8], &[0, 1, 2, 3, 4, 5, 0, 0]);
+        assert_eq!(&one[8..16], &7u64.to_ne_bytes());
+        assert_eq!(&one[16..], &[0; 16]);
+        assert_eq!(gw_of(&one, 7), Some([0, 1, 2, 3, 4, 5]));
+        assert_eq!(gw_of(&[0; 32], 7), None);
+        // The first while the device uses it, else the second while it uses
+        // that one, else the one it used last.
+        let hold = GW_HOLD_SECS * 1_000_000_000;
+        let (first, second) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        let both = gw_value(&[(first, 100), (second, 200)]);
+        assert_eq!(gw_of(&both, 100 + hold - 1), Some(first));
+        assert_eq!(gw_of(&both, 100 + hold), Some(second));
+        assert_eq!(gw_of(&both, 200 + hold), Some(second));
+        let later = gw_value(&[(first, 300), (second, 200)]);
+        assert_eq!(gw_of(&later, 300 + hold), Some(first));
         let answer = ProbeAnswer {
             at: 7,
             kind: AnswerKind::TimeExceeded,

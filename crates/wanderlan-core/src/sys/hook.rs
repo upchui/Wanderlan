@@ -557,8 +557,9 @@ pub struct Divert {
     pub router_addr: bool,
     /// The breakout check is on ([`crate::fwcheck`]): a frame that goes to
     /// the router leaves the gateway it was sent to (its destination MAC)
-    /// in [`crate::fwcheck::GW_MAP`], by its source MAC
-    /// ([`super::fwcheck_hook::learn_gateway`]). Off: no code for it.
+    /// in [`crate::fwcheck::GW_MAP`], by its source MAC, where that has no
+    /// other one it uses ([`super::fwcheck_hook::learn_gateway`]). Off: no
+    /// code for it.
     pub check: bool,
 }
 

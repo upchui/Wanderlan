@@ -1295,8 +1295,8 @@ mod tests {
 
     use super::*;
     use crate::fwcheck::{
-        AnswerKind, GW_KEY_SIZE, GW_VALUE_SIZE, GwKey, PROBE_KEY_SIZE, PROBE_VALUE_SIZE,
-        ProbeAnswer, ProbeKey, gw_of,
+        AnswerKind, GW_HOLD_SECS, GW_KEY_SIZE, GW_VALUE_SIZE, GwKey, PROBE_KEY_SIZE,
+        PROBE_VALUE_SIZE, ProbeAnswer, ProbeKey, gw_of,
     };
     use crate::sys::hook::{BreakoutVlan, HookSpec, ToPort};
     use crate::sys::hookgen;
@@ -1846,14 +1846,28 @@ mod tests {
         ProbeAnswer::from_bytes(&maps[&(MAP_FW_PROBE, key.to_bytes().to_vec())])
     }
 
-    /// The gateway of the device in the map, of the family.
-    fn gateway_of(maps: &Others, family: u8) -> Option<[u8; 6]> {
+    /// The entry of the device in the map of the gateways, of the family.
+    fn gateways(maps: &Others, family: u8) -> Option<&Vec<u8>> {
         let key = GwKey {
             id: ID,
             family,
             device: DEVICE,
         };
-        gw_of(maps.get(&(MAP_FW_GW, key.to_bytes().to_vec()))?)
+        maps.get(&(MAP_FW_GW, key.to_bytes().to_vec()))
+    }
+
+    /// The gateway of the device in the map, of the family, at `now`.
+    fn gateway_of(maps: &Others, family: u8, now: u64) -> Option<[u8; 6]> {
+        gw_of(gateways(maps, family)?, now)
+    }
+
+    /// The gateways in the places of the device's entry, of the family.
+    fn places_of(maps: &Others, family: u8) -> Vec<[u8; 6]> {
+        let value = gateways(maps, family).cloned().unwrap_or_default();
+        (value.as_chunks::<16>().0.iter())
+            .map(|place| <[u8; 6]>::try_from(&place[..6]).unwrap())
+            .filter(|mac| *mac != [0; 6])
+            .collect()
     }
 
     /// A frame as a program sees it: the interface it came in on, the tag
@@ -2137,11 +2151,11 @@ mod tests {
     /// breakout one load of its headers, a forwarded one (where router MACs
     /// are dropped) one of its destination MAC; IPv6 to a public address
     /// the lookup of its router; nothing a second load on the way. The
-    /// breakout check: a frame to the router one lookup of its gateway more
-    /// (18 instructions; and an update where it is new); out of a trunk
-    /// port, a frame from elsewhere than the tunnel 2 instructions more, one
-    /// from the tunnel while no test waits one lookup of the array (12),
-    /// while one waits a load of its headers (up to three tries: the
+    /// breakout check: a frame to the router the time and one lookup of its
+    /// gateway more (25 instructions; and an update where it is new); out of
+    /// a trunk port, a frame from elsewhere than the tunnel 2 instructions
+    /// more, one from the tunnel while no test waits one lookup of the array
+    /// (12), while one waits a load of its headers (up to three tries: the
     /// longest first, a frame shorter than 70 bytes more) and one lookup of
     /// the tests.
     #[test]
@@ -2316,7 +2330,7 @@ mod tests {
                 None,
                 &public,
                 pass,
-                66,
+                72,
                 1,
             ),
             (
@@ -2326,7 +2340,7 @@ mod tests {
                 None,
                 &public,
                 pass,
-                60,
+                67,
                 1,
             ),
             (
@@ -2336,7 +2350,7 @@ mod tests {
                 q(30),
                 &public6,
                 pass,
-                104,
+                110,
                 1,
             ),
             (
@@ -2346,7 +2360,7 @@ mod tests {
                 q(30),
                 &public6,
                 pass,
-                98,
+                105,
                 1,
             ),
             (
@@ -2408,44 +2422,69 @@ mod tests {
 
     /// The breakout check learns the gateway of a device where its frames
     /// go to the router for the breakout (not for UPnP, not kept in the
-    /// network), per family: once, and anew where it changed. Without the
-    /// check there is no code for it.
+    /// network), per family: once, another one besides it, and one in the
+    /// place of another only once the device did not send through that one
+    /// for [`GW_HOLD_SECS`]. Without the check there is no code for it.
     #[test]
-    fn the_check_learns_the_gateway_once_and_anew() {
+    fn the_check_learns_the_gateway_once_and_holds_it() {
         let now = 1 << 40;
+        let s = 1_000_000_000;
+        assert_eq!(GW_HOLD_SECS, 30);
         let mut routers = BTreeMap::from([(key(ID, ROUTER6), now - 1)]);
         let mut maps = check_maps(0, &[]);
         let insns = hookgen::program(&trunk_in_checked());
-        let mut send = |frame: &[u8], maps: &mut Others| {
+        let mut send = |frame: &[u8], maps: &mut Others, at: u64| {
             let skb = Skb {
                 came_in_on: 0,
                 tag: None,
                 frame: frame.to_vec(),
             };
-            let ran = run_maps(&insns, &skb, &mut routers, maps, now);
+            let ran = run_maps(&insns, &skb, &mut routers, maps, at);
             assert_eq!(ran.ret, TC_ACT_UNSPEC);
             (ran.frame[..6].try_into().unwrap(), ran.updates)
         };
         let private = v4(GATEWAY, [10, 1, 2, 3], 17, &[], 0, &udp(5000, 53));
-        assert_eq!(send(&private, &mut maps), (GATEWAY, 0), "kept");
+        assert_eq!(send(&private, &mut maps, now), (GATEWAY, 0), "kept");
         let upnp = v4(GATEWAY, [192, 0, 0, 8], 6, &[], 0, &tcp(5000, 2869));
-        assert_eq!(send(&upnp, &mut maps), (ROUTER, 0), "UPnP");
-        assert_eq!(gateway_of(&maps, FAMILY_V4), None);
+        assert_eq!(send(&upnp, &mut maps, now), (ROUTER, 0), "UPnP");
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now), None);
         let public = v4(GATEWAY, PUBLIC4, 17, &[], 0, &udp(5000, 53));
-        assert_eq!(send(&public, &mut maps), (ROUTER, 1), "the first");
-        assert_eq!(gateway_of(&maps, FAMILY_V4), Some(GATEWAY));
-        assert_eq!(send(&public, &mut maps), (ROUTER, 0), "known");
-        let other = [2, 0, 0, 0, 0x9a, 2];
-        let mut moved = public.clone();
-        moved[..6].copy_from_slice(&other);
-        assert_eq!(send(&moved, &mut maps), (ROUTER, 1), "another gateway");
-        assert_eq!(gateway_of(&maps, FAMILY_V4), Some(other));
-        assert_eq!(gateway_of(&maps, FAMILY_V6), None);
+        assert_eq!(send(&public, &mut maps, now), (ROUTER, 1), "the first");
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now), Some(GATEWAY));
+        assert_eq!(send(&public, &mut maps, now), (ROUTER, 0), "known");
+        let via = |gateway: [u8; 6]| {
+            let mut frame = public.clone();
+            frame[..6].copy_from_slice(&gateway);
+            frame
+        };
+        let (other, third) = ([2, 0, 0, 0, 0x9a, 2], [2, 0, 0, 0, 0x9a, 3]);
+        // Another one besides it; a third waits while the device uses both.
+        assert_eq!(send(&via(other), &mut maps, now + s), (ROUTER, 0));
+        assert_eq!(send(&via(third), &mut maps, now + 2 * s), (ROUTER, 0));
+        assert_eq!(places_of(&maps, FAMILY_V4), [GATEWAY, other]);
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 2 * s), Some(GATEWAY));
+        // It keeps to the first: the third takes the place of the other
+        // once that one was not used for the hold.
+        send(&public, &mut maps, now + 20 * s);
+        send(&via(third), &mut maps, now + 30 * s);
+        assert_eq!(places_of(&maps, FAMILY_V4), [GATEWAY, other]);
+        send(&via(third), &mut maps, now + 32 * s);
+        assert_eq!(places_of(&maps, FAMILY_V4), [GATEWAY, third]);
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 32 * s), Some(GATEWAY));
+        // It moved on to the third: that one is its gateway once it did
+        // not use the first for the hold.
+        send(&via(third), &mut maps, now + 49 * s);
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 49 * s), Some(GATEWAY));
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 50 * s), Some(third));
+        // Neither used for the hold: anew.
+        assert_eq!(send(&via(other), &mut maps, now + 90 * s), (ROUTER, 1));
+        assert_eq!(places_of(&maps, FAMILY_V4), [other]);
+        assert_eq!(gateway_of(&maps, FAMILY_V6, now), None);
         let public6 = v6(ROUTER6, DEVICE, PUBLIC6, &[], 6, &tcp(5000, 443));
-        assert_eq!(send(&public6, &mut maps), (ROUTER, 1), "IPv6");
-        assert_eq!(send(&public6, &mut maps), (ROUTER, 0), "IPv6, known");
-        assert_eq!(gateway_of(&maps, FAMILY_V6), Some(ROUTER6));
-        assert_eq!(gateway_of(&maps, FAMILY_V4), Some(other));
+        assert_eq!(send(&public6, &mut maps, now), (ROUTER, 1), "IPv6");
+        assert_eq!(send(&public6, &mut maps, now), (ROUTER, 0), "IPv6, known");
+        assert_eq!(gateway_of(&maps, FAMILY_V6, now), Some(ROUTER6));
+        assert_eq!(gateway_of(&maps, FAMILY_V4, now + 90 * s), Some(other));
 
         let uses = |spec: &HookSpec, map: i32| {
             hookgen::program(spec)
@@ -2735,9 +2774,10 @@ mod tests {
                 let prog = load_checked(&spec, &map, &check);
                 let mut moved = public.clone();
                 moved[..6].copy_from_slice(&other);
+                // (Another gateway besides the first: that one is held.)
                 for (frame, family, learned) in [
                     (&public, FAMILY_V4, GATEWAY),
-                    (&moved, FAMILY_V4, other),
+                    (&moved, FAMILY_V4, GATEWAY),
                     (&public6, FAMILY_V6, ROUTER6),
                 ] {
                     let (ret, out) = test_run_from(&prog, frame, 0).unwrap();

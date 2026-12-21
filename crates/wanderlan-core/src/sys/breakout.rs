@@ -1900,12 +1900,12 @@ pub trait BreakoutOps: Send + Sync {
     /// [`super::hook::ROUTERS6_TIMEOUT_SECS`]).
     fn routers6(&self) -> impl Future<Output = SysResult<Vec<Router6>>> + Send;
 
-    /// The gateway the device of `key` sent its last frame to the router
-    /// of a breakout through (its destination MAC before the rewrite), as
-    /// the programs of the trunk ports learned it in a VLAN with the check
-    /// ([`crate::fwcheck::GW_MAP`]). `None`: none seen (also before a
-    /// program with the check made the map; an old entry may have gone
-    /// for a new one).
+    /// The gateway the device of `key` sends its frames to the router of a
+    /// breakout through (their destination MAC before the rewrite), as the
+    /// programs of the trunk ports learned it in a VLAN with the check
+    /// ([`crate::fwcheck::GW_MAP`], [`crate::fwcheck::gw_of`]). `None`:
+    /// none seen (also before a program with the check made the map; an old
+    /// entry may have gone for a new one).
     fn check_gateway(&self, key: &crate::fwcheck::GwKey) -> SysResult<Option<[u8; 6]>>;
 
     /// A test of the breakout check waits for its answer: its entry in
