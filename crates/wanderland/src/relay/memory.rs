@@ -167,6 +167,10 @@ const LOADED_MOST: u32 = 3;
 /// most (as set; twice the leg's send buffer between).
 pub const LAN_MIN: u32 = 128 << 10;
 pub const LAN_MAX: u32 = 4 << 20;
+/// So much of it follows the leg's send buffer at once ([`Lasting`]).
+const LAN_QUICK: u32 = 512 << 10;
+/// A send buffer that held for this long at least lasts.
+const LASTS: Duration = Duration::from_secs(2);
 /// A leg that moves something gets this part of the budget at most as its
 /// least ([`floor_now`]: alone it leaves as much for the next).
 const START_PART: u64 = 2;
@@ -317,6 +321,43 @@ pub fn scaled(need: u32, part: f64, least: u32, most: u32) -> u32 {
 /// slower than their devices held 47 MiB on a box of 1 GB).
 pub fn lan_receive(send: u32) -> u32 {
     send.saturating_mul(2).clamp(LAN_MIN, LAN_MAX)
+}
+
+/// The send buffer of a leg with a cap (as set) that lasted: the least of the
+/// last [`LASTS`] to twice that. The connection in the LAN receives by it: a
+/// device faster than the leg fills its buffer at once, and a full one cannot
+/// shrink, so the one second in which a cap is three times what it was, to
+/// see whether the line gives more, would leave the queue of that for the
+/// rest of the connection. (By what the other box offers, not the cap, four
+/// uploads had 26 MB waiting in the box where the legs took 6.7 MB/s.)
+#[derive(Debug, Clone, Copy)]
+pub struct Lasting {
+    least: u32,
+    since: Instant,
+    before: u32,
+}
+
+impl Lasting {
+    /// Nothing seen yet.
+    pub fn new(now: Instant) -> Self {
+        Self {
+            least: u32::MAX,
+            since: now,
+            before: u32::MAX,
+        }
+    }
+
+    /// The leg sends with `send` now: what the connection in the LAN is to
+    /// receive with ([`lan_receive`]), up to [`LAN_QUICK`] by `send` itself.
+    pub fn lan_receive(&mut self, send: u32, now: Instant) -> u32 {
+        if now.saturating_duration_since(self.since) >= LASTS {
+            (self.before, self.least, self.since) = (self.least, send, now);
+        } else {
+            self.least = self.least.min(send);
+        }
+        let lasted = lan_receive(self.least.min(self.before));
+        lasted.max(lan_receive(send).min(LAN_QUICK))
+    }
 }
 
 /// The least receive buffer (as set) of a leg that moves something where
@@ -1003,6 +1044,30 @@ mod tests {
 
     /// A leg wakes with what the box at the other end had for it, and one
     /// that is full and delivers nothing gets room for as much again.
+    #[test]
+    fn the_buffer_in_the_lan_follows_a_send_buffer_that_lasts() {
+        let begin = Instant::now();
+        let at = |ms: u64| begin + Duration::from_millis(ms);
+        let mut lasting = Lasting::new(begin);
+        // A cap of 600 KiB, looked at each second: by it from the first look
+        // on, whatever a push of a second (three times that) is meanwhile.
+        const CAP: u32 = 600 << 10;
+        for second in 0..60 {
+            let push = second % 7 == 6;
+            let send = if push { 3 * CAP } else { CAP };
+            let lan = lasting.lan_receive(send, at(1000 * second));
+            assert_eq!(lan, 2 * CAP, "second {second}");
+        }
+        // A window that stays larger: within 4 s.
+        let first = (0..10).find(|s| lasting.lan_receive(3 * CAP, at(60_000 + 1000 * s)) > 2 * CAP);
+        assert!(first.is_some_and(|s| (2..=4).contains(&s)), "{first:?}");
+        // A small one that grows has its first part at once (a leg that
+        // slept, a start).
+        let mut lasting = Lasting::new(begin);
+        assert_eq!(lasting.lan_receive(SEND_MIN, at(0)), LAN_MIN);
+        assert_eq!(lasting.lan_receive(CAP, at(100)), LAN_QUICK);
+    }
+
     #[test]
     fn a_leg_wakes_by_what_was_told_and_a_full_one_gets_room() {
         // (Told: a quarter of 32 MiB, 4 MiB and 1 MiB, and the least.)

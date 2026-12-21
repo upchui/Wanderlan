@@ -954,7 +954,7 @@ impl Splitter {
             debug!("Lane relay: the options of the leg of {}: {e}", ctx.name());
         }
         // (Its reply tells what the other box's leg receives with.)
-        let buffers = self.buffers(&stream, &conn, tells.then_some(None));
+        let buffers = self.buffers(&stream, tells.then_some(None));
         header.receive = tells.then_some(buffers.limit);
         let wrote = timeout(leg::HEADER_WAIT, stream.write_all(&header.encode())).await;
         if !matches!(wrote, Ok(Ok(()))) {
@@ -1125,7 +1125,7 @@ impl Splitter {
         }
         // (What the header says the other box's leg receives with; one of
         // 1.4.0 or older says nothing.)
-        let buffers = self.buffers(&stream, &onward, header.receive.map(Some));
+        let buffers = self.buffers(&stream, header.receive.map(Some));
         // The device's MSS toward the server (its own SYN's).
         if header.mss >= 536
             && let Err(e) = crate::sockopt::set_tcp_mss(&onward, header.mss)
@@ -1205,9 +1205,9 @@ impl Splitter {
         );
     }
 
-    /// The buffers of a new split's leg `leg` and its connection in the LAN
-    /// `lan`: its part of the box's budget, the receive buffer of the leg now
-    /// and the one it takes at its first data, that of `lan` (0: as made),
+    /// The buffers of a new split's leg `leg` and its connection in the LAN:
+    /// its part of the box's budget, the receive buffer of the leg now and
+    /// the one it takes at its first data, that in the LAN (0: as made),
     /// the leg's send buffer (as set). Where the peer `tells` the receive
     /// buffer of its leg (what it told; at the device's side its reply tells
     /// it), the leg takes at its first data what the budget gives a new
@@ -1215,17 +1215,13 @@ impl Splitter {
     /// it by what it needs; until then the full one it was made with, see
     /// [`super::splice`]), and sends with a quarter of the peer's at most
     /// ([`relay::send_buffer_to`]; until the reply the least,
-    /// [`memory::SEND_MIN`]); `lan` receives with twice that
-    /// ([`memory::lan_receive`]). Else both keep the buffers they were made
+    /// [`memory::SEND_MIN`]); the connection in the LAN is to receive with
+    /// twice that ([`memory::lan_receive`]; [`Self::run`] sets it, which
+    /// knows the leg's cap). Else both keep the buffers they were made
     /// with, and the share counts them. Where the budget has no room for
     /// another split now, the interception lets new connections pass at
     /// once (the relay's tick says so again within a second).
-    fn buffers(
-        &self,
-        leg: &impl std::os::fd::AsRawFd,
-        lan: &impl std::os::fd::AsRawFd,
-        tells: Option<Option<u32>>,
-    ) -> Buffers {
+    fn buffers(&self, leg: &impl std::os::fd::AsRawFd, tells: Option<Option<u32>>) -> Buffers {
         let (own_send, own_receive) = relay::leg_buffers();
         let Some(peer) = tells else {
             let send = relay::send_buffer_to(own_send, None);
@@ -1242,12 +1238,6 @@ impl Splitter {
             relay::send_buffer_to(own_send, Some(p))
         });
         let _ = sock::set_send_buffer(leg, send);
-        let lan_receive = memory::lan_receive(send);
-        let lan_receive = if sock::set_lan_receive(lan, lan_receive).is_ok() {
-            lan_receive
-        } else {
-            0
-        };
         // (Of what it sends only the least at first: which way it moves
         // shows soon.)
         let share = memory::Share::start(limit, memory::SEND_MIN);
@@ -1263,7 +1253,7 @@ impl Splitter {
             share,
             receive: own_receive,
             limit,
-            lan: lan_receive,
+            lan: memory::lan_receive(send),
             send,
         }
     }
@@ -1275,6 +1265,19 @@ impl Splitter {
         let floor = lock(&self.floors).get(&ctx.peer).copied();
         job.counts.path(floor, lock(&self.trips).mean(ctx.peer));
         lock(&self.caps).start(ctx.peer, &job.counts);
+        if job.lan_receive > 0 {
+            // (By its cap from the first byte on: a full buffer does not
+            // shrink.)
+            let cap = match job.counts.cap.load(Ordering::Relaxed) {
+                0 => u32::MAX,
+                cap => cap,
+            };
+            let lan = memory::lan_receive(job.send.min(cap));
+            job.lan_receive = match sock::set_lan_receive(&job.lan, lan) {
+                Ok(()) => lan,
+                Err(_) => 0,
+            };
+        }
         debug!("Lane relay: {} begins", ctx.name());
         lock(&self.splits).insert(id, ctx);
         if let Err(job) = self.engine.add(job) {

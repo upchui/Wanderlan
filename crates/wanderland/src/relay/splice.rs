@@ -769,6 +769,8 @@ struct Split {
     send_budget: u32,
     lan_receive: u32,
     lan_shrunk: Instant,
+    /// The send buffer that lasted, where the leg has a cap.
+    lasting: memory::Lasting,
     /// What the connection in the LAN holds at most beyond what its device
     /// has room for ([`Self::unsent`]; 0: as the kernel bounds it).
     lan_unsent: u32,
@@ -1231,8 +1233,9 @@ impl Split {
     /// left ([`memory::stale_send_of`]).
     ///
     /// And the receive buffer of the connection in the LAN by it
-    /// ([`memory::lan_receive`]): it grows at once, and shrinks by half at
-    /// most a [`memory::HELD`], while that holds less than a quarter of it.
+    /// ([`memory::lan_receive`]), where the leg has a cap by that as far as
+    /// it lasts ([`memory::Lasting`]): it grows at once, and shrinks by half
+    /// at most a [`memory::HELD`], while that holds less than a quarter of it.
     fn offered(&mut self, now: Instant) {
         if self.share.kept().is_some() || self.wait.is_some() {
             return;
@@ -1269,7 +1272,12 @@ impl Split {
         }
         self.send = self.send.min(self.send_budget).max(memory::SEND_MIN);
         self.cap();
-        let lan = memory::lan_receive(self.send);
+        let lan = if self.counts.cap.load(Ordering::Relaxed) == 0 {
+            self.lasting = memory::Lasting::new(now);
+            memory::lan_receive(self.send)
+        } else {
+            self.lasting.lan_receive(self.applied, now)
+        };
         let has = self.lan_receive;
         let to = if lan > has {
             Some(lan)
@@ -1552,6 +1560,7 @@ impl Loop {
             send_budget: relay::leg_buffers().0,
             lan_receive: job.lan_receive,
             lan_shrunk: Instant::now(),
+            lasting: memory::Lasting::new(now),
             lan_unsent: 0,
             moved: (0, Instant::now()),
             took: (0, Instant::now()),
@@ -2441,6 +2450,61 @@ mod tests {
         // all but what the leg and the server's socket held before.)
         let after = counts.backlog_bytes.load(Ordering::Relaxed);
         assert!(after > before + (8 << 20), "{before} → {after}");
+        e.stop();
+    }
+
+    /// The other box offers much, the cap leaves little of it: the
+    /// connection in the LAN receives by the cap, and no push of a second
+    /// makes its buffer larger for good.
+    #[test]
+    fn the_connection_in_the_lan_receives_by_the_cap_not_by_the_offer() {
+        use crate::relay::sock as relay_sock;
+        const CAP: u32 = 400 << 10;
+        let lan_of = |bytes: u32| {
+            let (s, _other) = pair();
+            relay_sock::set_lan_receive(&s, bytes).unwrap();
+            buffer(&s, libc::SO_RCVBUF)
+        };
+        if lan_of(2 * CAP) == lan_of(memory::LAN_MAX) {
+            eprintln!("net.core.rmem_max is too small: skipped");
+            return;
+        }
+        let (_used, memory) = memory();
+        let (e, _ended) = engine_on(true, memory);
+        let (_device, lan) = pair();
+        let (leg, _server) = pair();
+        for s in [&lan, &leg] {
+            s.set_nonblocking(true).unwrap();
+        }
+        relay_sock::set_lan_receive(&lan, 2 * CAP).unwrap();
+        let probe = lan.try_clone().unwrap();
+        let counts = Arc::new(Counts::default());
+        counts.cap.store(CAP, Ordering::Relaxed);
+        e.add(Job {
+            id: 1,
+            lan: lan.into(),
+            leg: leg.into(),
+            reply_of: None,
+            counts: counts.clone(),
+            receive: memory::Share::start(1 << 20, relay::LEG_SNDBUF),
+            leg_receive: 1 << 20,
+            leg_limit: 1 << 20,
+            lan_receive: 2 * CAP,
+            send: relay::LEG_SNDBUF,
+        })
+        .unwrap();
+        let until = |millis: u64, what: &str| {
+            let end = Instant::now() + Duration::from_millis(millis);
+            while Instant::now() < end {
+                assert_eq!(buffer(&probe, libc::SO_RCVBUF), lan_of(2 * CAP), "{what}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        until(1200, "from the start");
+        counts.cap.store(3 * CAP, Ordering::Relaxed);
+        until(1000, "in a push");
+        counts.cap.store(CAP, Ordering::Relaxed);
+        until(1200, "after it");
         e.stop();
     }
 
