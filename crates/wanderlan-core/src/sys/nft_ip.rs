@@ -439,10 +439,13 @@ impl PmtuGuard {
 
 /// The floor of [`PmtuGuard`] for the smallest path MTU `pmtu` measured to
 /// a peer: [`PMTU_MARGIN`] below it, at least 553 bytes (the kernel takes
-/// no less than 552 anyway) or over IPv6 1281.
+/// no less than 552 anyway) or over IPv6 1281, but never above the path
+/// itself (a report of the measured path MTU passes: an IPv6 path of 1280
+/// gets 1280).
 pub fn pmtu_floor(pmtu: u16, v6: bool) -> u16 {
     pmtu.saturating_sub(PMTU_MARGIN)
         .max(if v6 { 1281 } else { 553 })
+        .min(pmtu)
 }
 
 /// What nftables keeps from the tunnels beside the cgroup programs of
@@ -2296,5 +2299,22 @@ mod tests {
             crate::nat::choose_endpoint(&out["vx-lab"], crate::nat::Control::At(control)),
             Ok("203.0.113.7:40001".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn a_measured_path_gets_a_floor_its_own_reports_pass() {
+        // The rule drops `mtu < floor`: a report of the measured path MTU
+        // itself passes, from the smallest probe of each family on.
+        for pmtu in [576u16, 600, 632, 633, 1280, 1400, 1500, 9000] {
+            assert!(pmtu_floor(pmtu, false) <= pmtu, "IPv4 path {pmtu}");
+        }
+        for pmtu in [1280u16, 1281, 1360, 1361, 1500, 9000] {
+            assert!(
+                pmtu_floor(pmtu, true) <= pmtu,
+                "IPv6 path {pmtu}: floor {}",
+                pmtu_floor(pmtu, true)
+            );
+        }
+        assert_eq!(pmtu_floor(1280, true), 1280);
     }
 }

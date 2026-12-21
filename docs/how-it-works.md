@@ -837,8 +837,8 @@ way) is measured again after 30 s, then at twice the pause each time up
 to `mtu_probe_interval`, so that a value lowered by losses that were not
 the path's comes back up. An ICMP "fragmentation needed" (ICMPv6
 "packet too big") to the box that reports less than 80 bytes below the
-narrowest path measured (at least 553 bytes, over IPv6 1281; 1280 before
-a measurement) is dropped in the chain `wl-input` (comments `wl pmtu
+narrowest path measured (at least 553 bytes, over IPv6 1281, never above
+the path itself; 1280 before a measurement) is dropped in the chain `wl-input` (comments `wl pmtu
 <floor> ports` and `wl pmtu <floor> other`) where it quotes a UDP packet
 from a port of wanderlan (control, tunnel, WireGuard, lanes), or a packet
 that is neither TCP nor UDP or carries IP options or extension headers:
