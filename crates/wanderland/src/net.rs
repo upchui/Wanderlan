@@ -34,9 +34,11 @@ impl Prefix {
 }
 
 /// The `prefix` of the source address `from` (an IPv4-mapped address as
-/// IPv4), the other bits 0: where what comes from there is counted.
+/// IPv4, and the IPv4 address of a host behind NAT64 or Teredo, see
+/// [`source_address`]), the other bits 0: where what comes from there is
+/// counted.
 pub fn source_prefix(from: IpAddr, prefix: Prefix) -> IpAddr {
-    match from.to_canonical() {
+    match source_address(from) {
         IpAddr::V4(a) => {
             let mask = u32::MAX.checked_shl(32 - u32::from(prefix.v4.min(32)));
             IpAddr::V4((u32::from(a) & mask.unwrap_or(0)).into())
@@ -45,6 +47,27 @@ pub fn source_prefix(from: IpAddr, prefix: Prefix) -> IpAddr {
             let mask = u128::MAX.checked_shl(128 - u32::from(prefix.v6.min(128)));
             IpAddr::V6((u128::from(a) & mask.unwrap_or(0)).into())
         }
+    }
+}
+
+/// The address a source counts as: an IPv4-mapped address as IPv4, and
+/// the IPv4 address embedded in that of a host behind NAT64
+/// (`64:ff9b::/96`) or of a Teredo client (`2001::/32`, inverted in the
+/// last 32 bits): many hosts share the IPv6 /64 of a translator or relay.
+fn source_address(from: IpAddr) -> IpAddr {
+    const NAT64: u128 = 0x0064_ff9b_0000_0000_0000_0000;
+    const TEREDO: u128 = 0x2001_0000;
+    let IpAddr::V6(a) = from.to_canonical() else {
+        return from.to_canonical();
+    };
+    let bits = u128::from(a);
+    let low = u32::try_from(bits & u128::from(u32::MAX)).unwrap_or_default();
+    if bits >> 32 == NAT64 {
+        IpAddr::V4(low.into())
+    } else if bits >> 96 == TEREDO {
+        IpAddr::V4((!low).into())
+    } else {
+        IpAddr::V6(a)
     }
 }
 
@@ -172,6 +195,27 @@ mod tests {
         let six: SocketAddr = "[2001:db8::1]:4000".parse().unwrap();
         assert_eq!(canonical(six), six);
         assert_eq!(unspecified(six.ip()), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    }
+
+    /// Hosts behind NAT64 or Teredo count by the IPv4 address in their
+    /// IPv6 one, each on its own.
+    #[test]
+    fn sources_behind_nat64_or_teredo_count_by_their_ipv4_address() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let host = |s| source_prefix(ip(s), Prefix::HOST);
+        assert_eq!(host("64:ff9b::c000:207"), ip("192.0.2.7"));
+        assert_eq!(host("64:ff9b::c633:6401"), ip("198.51.100.1"));
+        assert_eq!(
+            source_prefix(ip("64:ff9b::c000:207"), Prefix::NETWORK),
+            ip("192.0.2.0")
+        );
+        // Teredo: the client's address, inverted, in the last 32 bits.
+        assert_eq!(
+            host("2001:0:4136:e378:8000:63bf:3fff:fdd2"),
+            ip("192.0.2.45")
+        );
+        // Other IPv6 addresses stay as they are.
+        assert_eq!(host("2001:db8:1:2::1"), ip("2001:db8:1:2::"));
     }
 
     #[test]
