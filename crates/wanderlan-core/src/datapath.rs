@@ -3706,4 +3706,29 @@ mod tests {
         there.hooks_refused = [(trunk.hash(), "refused".into())].into();
         assert!(!hooks(&d, &there).contains_key(&("ens19".to_string(), Direction::Ingress)));
     }
+
+    #[test]
+    fn the_broadcasts_into_trunks_and_tunnels_are_counted_with_storm_off_and_on() {
+        use crate::config::Storm;
+        use crate::sys::storm::StormLimits;
+        for storm in [Storm::Off, Storm::Limit(50)] {
+            let mut d = desired("haus3");
+            d.learn_devices = true;
+            for t in &mut d.tunnels {
+                t.storm = StormLimits::of(storm, &Default::default());
+            }
+            let all = hooks(&d, &actual(&d, &[]));
+            let ports = std::iter::once("ens19".to_string())
+                .chain(d.tunnels.iter().map(|t| t.name.clone()));
+            for port in ports {
+                let spec = &all[&(port.clone(), Direction::Ingress)];
+                assert!(
+                    spec.neigh.is_some() && crate::sys::hookgen::counts(spec),
+                    "{port}, {storm:?}"
+                );
+            }
+            let limited = all.values().any(|s| s.storm.is_some());
+            assert_eq!(limited, storm != Storm::Off);
+        }
+    }
 }

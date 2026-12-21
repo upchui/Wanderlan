@@ -2,9 +2,9 @@
 //! different states.
 
 use wanderlan_core::api::{
-    ConfigTexts, CongestionStatus, Event, History, Interface, Level, MacEntry, PacerStatus,
-    PeerHistory, PeerStatus, PortState, RttPoint, SiteState, SiteSummary, Status, TrafficPoint,
-    VlanPortTraffic, VlanTraffic,
+    BlockedRetry, ConfigTexts, CongestionStatus, Event, History, Interface, Level, MacEntry,
+    PacerStatus, PeerHistory, PeerStatus, PortState, RttPoint, SiteState, SiteSummary, Status,
+    TrafficPoint, VlanPortTraffic, VlanTraffic,
 };
 use wanderlan_core::config::{Local, fingerprint, parse_network, render_local, render_network};
 use wanderlan_core::identity::SiteId;
@@ -325,6 +325,11 @@ pub fn status() -> Status {
             summary("shop", "10.8.0.16", "10-50"),
         ],
         blocked: vec!["vx-lab".into()],
+        blocked_retry: vec![BlockedRetry {
+            port: "vx-lab".into(),
+            seconds: 230,
+            count: 3,
+        }],
         suspect_macs: Vec::new(),
         invites: 1,
         trunks: Vec::new(),
@@ -375,6 +380,7 @@ pub fn unconfigured_status() -> Status {
         peers: Vec::new(),
         sites: Vec::new(),
         blocked: Vec::new(),
+        blocked_retry: Vec::new(),
         suspect_macs: Vec::new(),
         invites: 0,
         trunks: Vec::new(),

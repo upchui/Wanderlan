@@ -304,10 +304,10 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
         (trunks, "  (trunk port: U unblocks)"),
     ] {
         if !ports.is_empty() {
-            let names: Vec<&str> = ports.iter().map(|p| p.as_str()).collect();
+            let names: Vec<String> = ports.iter().map(|p| status.blocked_label(p)).collect();
             lines.push(Line::from(vec![
                 Span::styled(" Blocked by the loop guard: ", theme::bad()),
-                Span::styled(names.join(", "), theme::bad().patch(theme::bold())),
+                Span::styled(names.join("; "), theme::bad().patch(theme::bold())),
                 Span::styled(how, theme::dim()),
             ]));
         }

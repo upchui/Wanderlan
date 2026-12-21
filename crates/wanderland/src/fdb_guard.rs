@@ -1,6 +1,8 @@
 //! Loop guard: watches the FDB of wanderlan's bridges and reports MAC
 //! addresses that keep moving between ports of one bridge (tunnels, or a
-//! tunnel and the trunk).
+//! tunnel and the trunk). A loop shuts a port down only while a storm of
+//! broadcasts comes in there ([`loopguard::STORM_RATE`]); the port comes
+//! up again on its own ([`Retries`]).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -8,9 +10,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+use wanderlan_core::api::BlockedRetry;
 use wanderlan_core::loopguard::{self, Finding, LoopGuard};
+use wanderlan_core::sys::hook::Count;
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::observe::{FdbEvent, ObserveOps as _};
+use wanderlan_core::sys::tc::TcOps as _;
 
 use crate::daemon::Input;
 
@@ -28,7 +33,8 @@ pub struct PortMap {
 /// A loop was detected, or an address that is most likely at two sites.
 #[derive(Debug)]
 pub struct LoopReport {
-    /// A loop: the port is shut down. Else only a warning.
+    /// A loop with a storm through the port: it is shut down. Else only a
+    /// warning.
     pub block: bool,
     /// The port to shut down; of a suspect address the one that would be
     /// (it names the peer).
@@ -42,6 +48,107 @@ pub struct LoopReport {
     pub hint: String,
     /// Description for the log.
     pub message: String,
+    /// Of a loop: the broadcast and multicast frames that came in through
+    /// the port in a second ([`storm_rate`]).
+    pub storm: Option<u64>,
+}
+
+/// How long a port the loop guard shut down stays down the first time;
+/// each time after twice as long, up to [`RETRY_MAX`].
+pub const RETRY_FIRST: Duration = Duration::from_secs(60);
+/// The longest a port stays down on its own.
+pub const RETRY_MAX: Duration = Duration::from_secs(3600);
+/// A port not shut down for this long starts at [`RETRY_FIRST`] again.
+pub const RETRY_FORGET: Duration = Duration::from_secs(24 * 3600);
+
+/// The ports the loop guard shut down, which come up again on their own:
+/// after [`RETRY_FIRST`], then twice as long each time, up to
+/// [`RETRY_MAX`]. While the loop is there the guard shuts the port down
+/// again, so a loop costs a minute of it now and then, a false alarm no
+/// more than its time.
+#[derive(Debug, Default)]
+pub struct Retries {
+    ports: BTreeMap<String, Retry>,
+}
+
+/// One port of [`Retries`].
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    /// How often it was shut down (1 the first time).
+    count: u32,
+    /// When it was shut down last.
+    at: Instant,
+    /// When it comes up again (`None`: it did).
+    until: Option<Instant>,
+}
+
+impl Retries {
+    /// `port` is shut down at `now`: how long it stays down, and how often
+    /// it was shut down with this time.
+    pub fn block(&mut self, port: &str, now: Instant) -> (Duration, u32) {
+        let count = match self.ports.get(port) {
+            Some(r) if now.duration_since(r.at) < RETRY_FORGET => r.count.saturating_add(1),
+            _ => 1,
+        };
+        let after = RETRY_FIRST
+            .saturating_mul(1 << (count - 1).min(16))
+            .min(RETRY_MAX);
+        let retry = Retry {
+            count,
+            at: now,
+            until: now.checked_add(after),
+        };
+        self.ports.insert(port.to_string(), retry);
+        (after, count)
+    }
+
+    /// The ports due at `now`, with how often they were shut down: they
+    /// come up (their count stays a day, for the next time).
+    pub fn due(&mut self, now: Instant) -> Vec<(String, u32)> {
+        self.ports
+            .retain(|_, r| r.until.is_some() || now.duration_since(r.at) < RETRY_FORGET);
+        let mut out = Vec::new();
+        for (port, retry) in &mut self.ports {
+            if retry.until.is_some_and(|u| u <= now) {
+                retry.until = None;
+                out.push((port.clone(), retry.count));
+            }
+        }
+        out
+    }
+
+    /// The ports that wait to come up, for the status.
+    pub fn waiting(&self, now: Instant) -> Vec<BlockedRetry> {
+        self.ports
+            .iter()
+            .filter_map(|(port, r)| {
+                Some(BlockedRetry {
+                    port: port.clone(),
+                    seconds: r.until?.saturating_duration_since(now).as_secs(),
+                    count: r.count,
+                })
+            })
+            .collect()
+    }
+}
+
+/// How long the broadcasts through a port are counted for [`storm_rate`].
+const STORM_SAMPLE: Duration = Duration::from_secs(1);
+
+/// The broadcast and multicast frames that come in through the port with
+/// `index` within [`STORM_SAMPLE`], as its program counts them
+/// ([`Count::Flood`]; 0 without a program that counts).
+async fn storm_rate(sys: &LinuxSystem, index: u32) -> u64 {
+    let flood = async || {
+        sys.hook_counts()
+            .await
+            .ok()
+            .and_then(|c| c.get(&(index, Count::Flood)).copied())
+            .unwrap_or(0)
+    };
+    let before = flood().await;
+    tokio::time::sleep(STORM_SAMPLE).await;
+    flood().await.saturating_sub(before)
 }
 
 /// How long the status names a suspect address after its last warning
@@ -87,7 +194,8 @@ pub fn spawn(
                             }
                             event = events.recv() => {
                                 let Some(event) = event else { break };
-                                if !handle(&mut guards, event, &map, &inputs).await {
+                                let rate = async |index| storm_rate(&sys, index).await;
+                                if !handle(&mut guards, event, &map, &inputs, rate).await {
                                     return;
                                 }
                             }
@@ -116,12 +224,15 @@ pub fn spawn(
     })
 }
 
-/// Processes one FDB event. Returns false once the controller is gone.
+/// Processes one FDB event; a loop shuts its port down where `rate` (of
+/// the index of the port, [`storm_rate`]) finds a storm there. Returns
+/// false once the controller is gone.
 async fn handle(
     guards: &mut BTreeMap<u32, LoopGuard>,
     event: FdbEvent,
     map: &PortMap,
     inputs: &mpsc::Sender<Input>,
+    rate: impl AsyncFnOnce(u32) -> u64,
 ) -> bool {
     let entry = match event {
         FdbEvent::Learned(entry) => entry,
@@ -146,7 +257,7 @@ async fn handle(
     let found = guard.learned(Instant::now(), entry.mac, entry.vlan, entry.port, |p| {
         map.tunnels.contains_key(&p) || map.trunks.contains_key(&p)
     });
-    let (block, detected) = match found {
+    let (found_loop, detected) = match found {
         Some(Finding::Loop(detected)) => (true, detected),
         Some(Finding::Suspect(detected)) => (false, detected),
         None => return true,
@@ -160,10 +271,12 @@ async fn handle(
             .map(|(n, _)| n.clone())
             .or_else(|| map.trunks.get(&p).cloned())
     };
-    let Some(port) = loopguard::choose_port(&detected, is_tunnel)
+    let Some(index) = loopguard::choose_port(&detected, is_tunnel)
         .or_else(|| loopguard::choose_port(&detected, |p| map.trunks.contains_key(&p)))
-        .and_then(name_of)
     else {
+        return true;
+    };
+    let Some(port) = name_of(index) else {
         return true;
     };
     let mut involved: Vec<String> = detected
@@ -187,22 +300,33 @@ async fn handle(
         detected.moves.len(),
         loopguard::WINDOW.as_secs()
     );
-    let message = if !block {
-        format!(
-            "{hint} ({within}), the other addresses stay put: the same MAC address at two sites? \
-             If it is a loop, more addresses will follow and the port is blocked"
-        )
-    } else if detected.flapping >= loopguard::LOOP_MACS {
-        format!(
-            "Loop detected: {} addresses move, {hint} ({within}); shutting down {port}",
-            detected.flapping
-        )
+    let moved = if detected.flapping >= loopguard::LOOP_MACS {
+        format!("{} addresses move", detected.flapping)
     } else {
         format!(
-            "Loop detected: {} moves within {} s, {hint} ({within}); shutting down {port}",
+            "{} moves within {} s",
             detected.total,
             loopguard::WINDOW.as_secs()
         )
+    };
+    // A loop sends the broadcasts round: a storm comes in through the port.
+    let storm = if found_loop {
+        Some(rate(index).await)
+    } else {
+        None
+    };
+    let block = storm.is_some_and(|r| r >= loopguard::STORM_RATE);
+    let message = match storm {
+        None => format!(
+            "{hint} ({within}), the other addresses stay put: the same MAC address at two sites? \
+             If it is a loop, more addresses will follow and the port is blocked"
+        ),
+        Some(rate) if block => format!(
+            "Loop detected: {moved}, {hint} ({within}), {rate} broadcast and multicast frames a second come in through {port}; shutting down {port}"
+        ),
+        Some(rate) => format!(
+            "{moved}, {hint} ({within}), but only {rate} broadcast and multicast frames a second come in through {port}: no storm, {port} stays up (forged addresses can move like this)"
+        ),
     };
     let report = LoopReport {
         block,
@@ -211,6 +335,7 @@ async fn handle(
         vlan: detected.vlan,
         hint,
         message,
+        storm,
     };
     inputs.send(Input::Loop(report)).await.is_ok()
 }
@@ -221,9 +346,19 @@ mod tests {
 
     use super::*;
 
-    /// Three MACs that keep moving between `a` and `b` of bridge 1: the
-    /// port shut down.
+    /// Three MACs that keep moving between `a` and `b` of bridge 1, with a
+    /// storm through the port: the port shut down.
     async fn moves(map: PortMap, a: u32, b: u32) -> Option<String> {
+        report(map, a, b, 5000)
+            .await
+            .filter(|r| r.block)
+            .map(|r| r.port)
+    }
+
+    /// What the guard reports of three MACs that keep moving between `a`
+    /// and `b` of bridge 1, with `storm` broadcasts a second through a
+    /// port.
+    async fn report(map: PortMap, a: u32, b: u32, storm: u64) -> Option<LoopReport> {
         let (inputs, mut out) = mpsc::channel(4);
         let mut guards = BTreeMap::new();
         for mac in 1..=3 {
@@ -236,11 +371,12 @@ mod tests {
                     permanent: false,
                     updated_secs: None,
                 };
-                handle(&mut guards, FdbEvent::Learned(entry), &map, &inputs).await;
+                let rate = async |_| storm;
+                handle(&mut guards, FdbEvent::Learned(entry), &map, &inputs, rate).await;
             }
         }
         match out.try_recv() {
-            Ok(Input::Loop(report)) if report.block => Some(report.port),
+            Ok(Input::Loop(report)) => Some(report),
             _ => None,
         }
     }
@@ -271,5 +407,65 @@ mod tests {
         let mut only_main = map();
         only_main.trunks.clear();
         assert_eq!(moves(only_main, 2, 3).await, None);
+    }
+
+    #[tokio::test]
+    async fn addresses_that_move_without_a_storm_only_warn() {
+        // A tunnel and a trunk port alike.
+        for (a, b, port) in [(2, 10, "vx-lab"), (2, 3, "ens20")] {
+            let quiet = report(map(), a, b, loopguard::STORM_RATE - 1)
+                .await
+                .unwrap();
+            assert!(!quiet.block && quiet.port == port, "{quiet:?}");
+            assert_eq!(quiet.storm, Some(loopguard::STORM_RATE - 1));
+            assert!(quiet.message.contains("stays up"), "{}", quiet.message);
+            let storm = report(map(), a, b, loopguard::STORM_RATE).await.unwrap();
+            assert!(storm.block && storm.port == port, "{storm:?}");
+            assert!(storm.message.contains("shutting down"), "{}", storm.message);
+        }
+    }
+
+    #[test]
+    fn a_port_comes_up_again_after_one_two_four_up_to_sixty_minutes() {
+        let start = Instant::now();
+        let min = |m: u64| Duration::from_secs(60 * m);
+        let mut retries = Retries::default();
+        let mut now = start;
+        let mut waited = Vec::new();
+        for _ in 0..8 {
+            let (after, count) = retries.block("vx-lab", now);
+            waited.push((after.as_secs() / 60, count));
+            assert!(retries.due(now + after - Duration::from_secs(1)).is_empty());
+            assert_eq!(
+                retries.waiting(now)[0],
+                BlockedRetry {
+                    port: "vx-lab".into(),
+                    seconds: after.as_secs(),
+                    count,
+                }
+            );
+            now += after;
+            assert_eq!(retries.due(now), [("vx-lab".to_string(), count)]);
+            assert!(retries.waiting(now).is_empty() && retries.due(now).is_empty());
+        }
+        assert_eq!(
+            waited,
+            [
+                (1, 1),
+                (2, 2),
+                (4, 3),
+                (8, 4),
+                (16, 5),
+                (32, 6),
+                (60, 7),
+                (60, 8)
+            ]
+        );
+        // A day without one: the first time again.
+        now += RETRY_FORGET;
+        assert_eq!(retries.block("vx-lab", now), (min(1), 1));
+        // Each port its own.
+        assert_eq!(retries.block("ens20", now), (min(1), 1));
+        assert_eq!(retries.due(now + min(1)).len(), 2);
     }
 }

@@ -2282,6 +2282,56 @@ pub fn sentence(text: &str) -> String {
     })
 }
 
+/// A port the loop guard shut down that comes up again on its own: after
+/// 1 minute the first time, then twice as long each time, up to an hour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedRetry {
+    /// The port (as in [`Status::blocked`]).
+    pub port: String,
+    /// Seconds until it comes up again.
+    pub seconds: u64,
+    /// How often the loop guard shut it down, the first time 1 (a day
+    /// without starts anew).
+    pub count: u32,
+}
+
+impl BlockedRetry {
+    /// When it comes up again, and the how-many-th time it was shut down:
+    /// "again in 4m (3rd)".
+    pub fn again(&self) -> String {
+        let when = if self.seconds < 60 {
+            format!("{}s", self.seconds)
+        } else {
+            format!("{}m", self.seconds.div_ceil(60))
+        };
+        format!("again in {when} ({})", self.ordinal())
+    }
+
+    /// The how-many-th time it was shut down: "3rd".
+    pub fn ordinal(&self) -> String {
+        let n = self.count;
+        let suffix = match (n % 10, n % 100) {
+            (_, 11..=13) => "th",
+            (1, _) => "st",
+            (2, _) => "nd",
+            (3, _) => "rd",
+            _ => "th",
+        };
+        format!("{n}{suffix}")
+    }
+}
+
+impl Status {
+    /// A port of [`Self::blocked`], with when it comes up again where it
+    /// does: "vx-lab, again in 4m (3rd)".
+    pub fn blocked_label(&self, port: &str) -> String {
+        match self.blocked_retry.iter().find(|r| r.port == port) {
+            Some(retry) => format!("{port}, {}", retry.again()),
+            None => port.to_string(),
+        }
+    }
+}
+
 /// The broadcasts and multicasts of one VLAN that the program of a tunnel
 /// dropped beyond its limit (`storm`, see [`crate::sys::storm`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3009,6 +3059,10 @@ pub struct Status {
     pub sites: Vec<SiteSummary>,
     /// Ports shut down by the loop guard.
     pub blocked: Vec<String>,
+    /// Those of [`Self::blocked`] that come up again on their own (all
+    /// but those a daemon before 1.4.1 shut down).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_retry: Vec<BlockedRetry>,
     /// Addresses the loop guard saw moving between a tunnel and the trunk
     /// (or two tunnels) in the last minutes while the others stayed put:
     /// most likely the same MAC address at two sites (no port is shut down
@@ -5015,6 +5069,24 @@ mod tests {
     /// Older clients reject a status that holds a variant they do not know,
     /// so new states go into new fields. Each match is exhaustive: a new
     /// variant fails to compile here.
+    #[test]
+    fn a_blocked_port_says_when_it_comes_up_again() {
+        let retry = |seconds, count| BlockedRetry {
+            port: "vx-lab".into(),
+            seconds,
+            count,
+        };
+        assert_eq!(retry(230, 3).again(), "again in 4m (3rd)");
+        assert_eq!(retry(45, 1).again(), "again in 45s (1st)");
+        assert_eq!(retry(3600, 12).again(), "again in 60m (12th)");
+        assert_eq!(retry(60, 22).again(), "again in 1m (22nd)");
+        let json = serde_json::to_value(retry(230, 3)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"port": "vx-lab", "seconds": 230, "count": 3})
+        );
+    }
+
     #[test]
     fn status_enums_keep_the_variants_older_clients_read() {
         macro_rules! pinned {

@@ -35,6 +35,14 @@ pub const LOOP_MACS: usize = 3;
 /// network without a loop makes a few a minute and a broadcast that goes
 /// round makes dozens a second, more with each further broadcast.
 pub const STORM: usize = 1000;
+/// The broadcast and multicast frames per second that must come in through
+/// the port a loop is found at for the daemon to shut it down (counted by
+/// its program, [`crate::sys::hook::Count::Flood`]): a loop sends them round
+/// as fast as its slowest link takes them, thousands a second even over a
+/// tunnel of a few Mbit/s, where a LAN without one sends tens. Addresses
+/// that move without such a storm (forged ones move like that too) only
+/// give a warning.
+pub const STORM_RATE: u64 = 1000;
 /// After a loop was found, further findings are suppressed for this long so
 /// that the remaining frames of the loop do not shut down more ports.
 pub const HOLD_OFF: Duration = Duration::from_secs(30);

@@ -77,12 +77,17 @@ pub fn problems(status: &Status) -> Vec<Problem> {
         ));
     }
     if !status.blocked.is_empty() {
+        let ports: Vec<String> = status
+            .blocked
+            .iter()
+            .map(|p| status.blocked_label(p))
+            .collect();
         out.push(Problem::new(
             Critical,
             format!("{} blocked", status.blocked.len()),
             format!(
                 "shut down by the loop guard: {} (`wanderlan unblock <port>` once the loop is gone)",
-                status.blocked.join(", ")
+                ports.join("; ")
             ),
         ));
     }

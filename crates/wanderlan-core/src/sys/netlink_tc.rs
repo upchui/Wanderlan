@@ -1720,13 +1720,17 @@ mod tests {
             count_key(&((14_u64 << 32) | 7).to_ne_bytes()),
             Some((7, Count::HeadersFailed))
         );
-        assert_eq!(count_key(&((15_u64 << 32) | 7).to_ne_bytes()), None);
+        assert_eq!(
+            count_key(&((15_u64 << 32) | 7).to_ne_bytes()),
+            Some((7, Count::Flood))
+        );
+        assert_eq!(count_key(&((16_u64 << 32) | 7).to_ne_bytes()), None);
         // No two of them share a number.
         let all: BTreeSet<Count> = (0..256_u64)
             .filter_map(|n| count_key(&((n << 32) | 7).to_ne_bytes()))
             .map(|(_, count)| count)
             .collect();
-        assert_eq!(all.len(), 14);
+        assert_eq!(all.len(), 15);
     }
 
     /// A reconcile reads the filters of every interface now and then, else

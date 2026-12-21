@@ -697,6 +697,10 @@ pub enum Count {
     /// One whose headers were rewritten only halfway, dropped (outgoing
     /// frames of a WireGuard device, [`super::headers`]).
     HeadersFailed,
+    /// A broadcast or multicast frame that came in (incoming frames of a
+    /// trunk port or a tunnel, [`super::neigh`]): the loop guard shuts a
+    /// port down only while a storm of them comes in there.
+    Flood,
 }
 
 impl Count {
@@ -718,6 +722,7 @@ impl Count {
             Self::BundleLost => 12,
             Self::HeadersRefused => 13,
             Self::HeadersFailed => 14,
+            Self::Flood => 15,
         }
     }
 
@@ -740,6 +745,7 @@ impl Count {
             Self::BundleLost,
             Self::HeadersRefused,
             Self::HeadersFailed,
+            Self::Flood,
         ]
         .into_iter()
         .find(|c| c.code() == kind)

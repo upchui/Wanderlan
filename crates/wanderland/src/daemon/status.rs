@@ -204,6 +204,12 @@ impl Controller {
             first: p.previous.is_none(),
         });
         let blocked: Vec<String> = self.runtime.blocked.iter().cloned().collect();
+        let blocked_retry: Vec<api::BlockedRetry> = self
+            .loop_retries
+            .waiting(std::time::Instant::now())
+            .into_iter()
+            .filter(|r| self.runtime.blocked.contains(&r.port))
+            .collect();
         let suspect_macs: Vec<String> = self
             .suspects
             .values()
@@ -232,6 +238,7 @@ impl Controller {
                 peers: Vec::new(),
                 sites: Vec::new(),
                 blocked,
+                blocked_retry,
                 suspect_macs,
                 invites: 0,
                 trunks: Vec::new(),
@@ -668,6 +675,7 @@ impl Controller {
             peers,
             sites,
             blocked,
+            blocked_retry,
             suspect_macs,
             invites: self.invites.list().len(),
             trunks,

@@ -672,6 +672,8 @@ struct Controller {
     /// The broadcasts the tunnels dropped beyond the limits (`storm`), as
     /// the rounds read them.
     storm: crate::storm::StormWatch,
+    /// When the ports the loop guard shut down come up again.
+    loop_retries: fdb_guard::Retries,
     /// The ICMP messages the guard of the path MTU dropped, as the rounds
     /// read them ([`Self::watch_pmtu`]).
     pmtu: PmtuWatch,
@@ -1484,6 +1486,7 @@ impl Controller {
             client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
             storm: crate::storm::StormWatch::default(),
+            loop_retries: fdb_guard::Retries::default(),
             pmtu: PmtuWatch::default(),
             inputs: inputs_tx,
             sync: SyncState::new(Instant::now()),
@@ -3926,15 +3929,27 @@ impl Controller {
                     let to = peer
                         .as_deref()
                         .map_or_else(String::new, |p| format!(" (the tunnel to {p})"));
-                    let hint = format!(
-                        "{}{to}: the same MAC address at two sites? (a loop moves more addresses; the port is blocked then)",
-                        report.hint
-                    );
+                    let why = if report.storm.is_some() {
+                        "several addresses move, but no storm of broadcasts comes with them (forged ones?); the port is blocked once one does"
+                    } else {
+                        "the same MAC address at two sites? (a loop moves more addresses; the port is blocked then)"
+                    };
+                    let hint = format!("{}{to}: {why}", report.hint);
                     self.suspects.insert((report.mac, report.vlan), (now, hint));
                     self.events
                         .emit(Level::Warn, peer.as_deref(), report.message);
                 } else if self.runtime.blocked.insert(report.port.clone()) {
-                    // How to take it up again once the loop is fixed.
+                    // When it comes up on its own, and how at once once the
+                    // loop is fixed.
+                    let (after, count) = self
+                        .loop_retries
+                        .block(&report.port, std::time::Instant::now());
+                    let again = api::BlockedRetry {
+                        port: report.port.clone(),
+                        seconds: after.as_secs(),
+                        count,
+                    }
+                    .again();
                     let net = if self.network == api::DEFAULT_NETWORK {
                         String::new()
                     } else {
@@ -3942,7 +3957,7 @@ impl Controller {
                     };
                     let what = peer.as_deref().unwrap_or(report.port.as_str());
                     let text = format!(
-                        "{}; once the loop is fixed: `wanderlan {net}unblock {what}` (or confirm a change)",
+                        "{}; up {again}, at once with `wanderlan {net}unblock {what}` once the loop is fixed (or confirm a change)",
                         report.message
                     );
                     self.events.emit(Level::Warn, peer.as_deref(), text);
@@ -4401,6 +4416,26 @@ impl Controller {
     async fn every_second(&mut self) {
         // A client tells its server what its breakouts do.
         self.report_breakouts().await;
+        // The ports the loop guard shut down come up again on their own
+        // (it shuts them down again, for longer, while the loop is there).
+        let mut released = false;
+        for (port, count) in self.loop_retries.due(std::time::Instant::now()) {
+            if self.runtime.blocked.remove(&port) {
+                let n = api::BlockedRetry {
+                    port: port.clone(),
+                    seconds: 0,
+                    count,
+                }
+                .ordinal();
+                self.events.info(format!(
+                    "{port} is up again after its {n} shutdown by the loop guard"
+                ));
+                released = true;
+            }
+        }
+        if released {
+            self.reconcile().await;
+        }
         // Settings of RPS for a measurement that ran out.
         crate::tuning::expire_leases();
         // The shapers lifted for a measurement come back.
