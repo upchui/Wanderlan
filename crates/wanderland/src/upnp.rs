@@ -765,9 +765,10 @@ impl Shared {
     /// Runs `f` on the table with the context of `requester`, then notes
     /// the ports given out; a change is announced. Check and claim under
     /// one lock of the ports of all gateways. The device that asks is
-    /// there where its request changed the table or came from its MAC
-    /// address (`checked`): the sender address of any other is only a
-    /// claim. `None` once the gateway stopped.
+    /// there where its request came from its MAC address (`checked`): the
+    /// sender address of any other is only a claim, and a request over UPnP
+    /// may come from a host that took the device's address (the device
+    /// check asks it). `None` once the gateway stopped.
     fn with_table<R>(
         &self,
         requester: Ipv4Addr,
@@ -798,9 +799,7 @@ impl Shared {
             let result = f(&mut ctx);
             s.tidy(now);
             let change = s.table.mappings != before;
-            if (checked || change)
-                && let Some(d) = s.devices.get_mut(&requester)
-            {
+            if checked && let Some(d) = s.devices.get_mut(&requester) {
                 d.seen = now;
                 d.missing_since = None;
             }
@@ -3334,12 +3333,12 @@ mod tests {
         }
     }
 
-    /// A device is there where the device check finds it, where its
-    /// request came from its MAC address, or where a request changed its
-    /// ports. No other request keeps it: its sender address is only a
-    /// claim, and a device that is gone keeps its ports no longer.
+    /// A device is there where the device check finds it, or where its
+    /// request came from its MAC address. No other request keeps it: its
+    /// sender address is only a claim, and a device that is gone keeps its
+    /// ports no longer.
     #[test]
-    fn only_a_checked_request_or_a_change_keeps_a_device() {
+    fn only_a_checked_request_keeps_a_device() {
         let device = Ipv4Addr::new(10, 44, 0, 3);
         let shared = shared();
         let missing = Device {
@@ -3384,22 +3383,6 @@ mod tests {
         assert_eq!(device_now(), missing);
         // A request from its MAC address.
         shared.with_table(device, true, |ctx| upnp::natpmp(&[0, 0], ctx, 0));
-        assert_eq!(device_now().missing_since, None);
-        // A port it asks for.
-        lock(&shared.state).devices.insert(device, missing.clone());
-        let add = call(
-            "AddPortMapping",
-            &[
-                ("NewExternalPort", "18081"),
-                ("NewInternalPort", "18081"),
-                ("NewProtocol", "UDP"),
-            ],
-        );
-        assert!(
-            shared
-                .with_table(device, false, |ctx| upnp::handle(&add, ctx))
-                .is_some_and(|r| r.is_ok())
-        );
         assert_eq!(device_now().missing_since, None);
     }
 
@@ -3551,5 +3534,35 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), other.read_to_string(&mut answer)).await;
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
         server.abort();
+    }
+
+    /// A port a device renews over UPnP does not show that the device is
+    /// there (another host may have its address now): the device check
+    /// asks it all the same.
+    #[test]
+    fn a_renewal_over_upnp_keeps_no_device() {
+        let device = Ipv4Addr::new(10, 44, 0, 3);
+        let shared = shared();
+        let missing = Device {
+            mac: Some(DEVICE_MAC),
+            seen: 100,
+            missing_since: Some(100),
+        };
+        lock(&shared.state).devices.insert(device, missing.clone());
+        let add = upnp::SoapCall {
+            action: "AddPortMapping".into(),
+            args: [
+                ("NewExternalPort", "18081"),
+                ("NewInternalPort", "18081"),
+                ("NewProtocol", "UDP"),
+            ]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        };
+        let _ = shared.with_table(device, false, |ctx| upnp::handle(&add, ctx));
+        let _ = shared.with_table(device, false, |ctx| upnp::handle(&add, ctx));
+        assert_eq!(lock(&shared.state).table.mappings.len(), 1);
+        assert_eq!(lock(&shared.state).devices[&device], missing);
     }
 }
