@@ -211,19 +211,27 @@ fn is_inner(ip: IpAddr) -> bool {
     v4.is_some_and(|v4| v4.octets()[0] >= 240 && v4 != Ipv4Addr::BROADCAST)
 }
 
-/// One socket of a dump: its id for a destroy, its user and its ends.
+/// One socket of a dump: its id for a destroy, its state, its user and
+/// inode, and its ends.
 struct Socket {
     id: [u8; 48],
+    state: u8,
     uid: u32,
+    inode: u32,
     local_port: u16,
     remote: SocketAddr,
 }
 
+/// `TCP_LISTEN`.
+const LISTEN: u8 = 10;
+
 /// The socket of one `struct inet_diag_msg`.
 fn socket(msg: &[u8]) -> Option<Socket> {
     let family = i32::from(*msg.first()?);
+    let state = *msg.get(1)?;
     let id: [u8; 48] = msg.get(4..52)?.try_into().ok()?;
     let uid = u32::from_ne_bytes(msg.get(64..68)?.try_into().ok()?);
+    let inode = u32::from_ne_bytes(msg.get(68..72)?.try_into().ok()?);
     let port = |at: usize| u16::from_be_bytes([id[at], id[at + 1]]);
     let dst: [u8; 16] = id[20..36].try_into().ok()?;
     let ip = match family {
@@ -233,13 +241,18 @@ fn socket(msg: &[u8]) -> Option<Socket> {
     };
     Some(Socket {
         id,
+        state,
         uid,
+        inode,
         local_port: port(0),
         remote: SocketAddr::new(ip.to_canonical(), port(2)),
     })
 }
 
-/// True if a socket of another user reaches what the guard keeps.
+/// True if a socket of another user reaches what the guard keeps. (A
+/// listener at a port of wanderlan is not closed: one bound to it keeps
+/// it, and listens again, after a destroy. It is named instead, see
+/// [`Held`].)
 fn reaches(socket: &Socket, wanted: &Wanted) -> bool {
     let inner = match socket.remote.ip() {
         IpAddr::V4(v4) => is_inner(v4.into()) && !wanted.own_inner.contains(&v4),
@@ -248,8 +261,22 @@ fn reaches(socket: &Socket, wanted: &Wanted) -> bool {
     socket.uid != 0
         && (inner
             || wanted.plain.contains(&socket.remote)
-            || wanted.binds.contains(&socket.local_port))
+            || wanted.binds.contains(&socket.local_port) && socket.state != LISTEN)
 }
+
+/// A socket of another user at a port of wanderlan, after a sweep: a
+/// destroy does not take a port from a socket that was bound to it (it
+/// keeps it until it is closed), so the daemon cannot bind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    tcp: bool,
+    port: u16,
+    uid: u32,
+    inode: u32,
+}
+
+/// The sockets of other users named in the status at most.
+const HELD_NAMED: usize = 4;
 
 /// What a sweep did.
 #[derive(Debug, Default)]
@@ -260,16 +287,41 @@ struct Swept {
     failed: usize,
     /// The first error (the sweep went on with the rest).
     error: Option<std::io::Error>,
+    /// The sockets of other users at a port of wanderlan afterwards.
+    held: Vec<Held>,
 }
 
 impl Swept {
-    /// What it left, for the status: why it failed.
+    /// What it left, for the status: why it failed, and who holds a port
+    /// of wanderlan.
     fn left(&self) -> Option<String> {
-        let e = self.error.as_ref()?;
-        Some(match self.failed {
+        let failed = self.error.as_ref().map(|e| match self.failed {
             0 => format!("sockets of other users that reach the tunnels may stay open: {e}"),
             n => format!("{n} sockets of other users that reach the tunnels stay open: {e}"),
-        })
+        });
+        let held = (!self.held.is_empty()).then(|| {
+            let mut named: Vec<String> = self
+                .held
+                .iter()
+                .take(HELD_NAMED)
+                .map(|h| {
+                    let proto = if h.tcp { "TCP" } else { "UDP" };
+                    format!(
+                        "{proto} {} by uid {} (socket inode {})",
+                        h.port, h.uid, h.inode
+                    )
+                })
+                .collect();
+            if self.held.len() > HELD_NAMED {
+                named.push(format!("{} more", self.held.len() - HELD_NAMED));
+            }
+            format!(
+                "ports of wanderlan are held by other users, and the daemon cannot use them until those sockets are closed: {}",
+                named.join(", ")
+            )
+        });
+        let parts: Vec<String> = failed.into_iter().chain(held).collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
 
@@ -284,6 +336,36 @@ fn sweep(wanted: &Wanted) -> Swept {
         let result = Diag::open()
             .and_then(|mut diag| sweep_protocol(&mut diag, proto, wanted, &mut seq, &mut swept));
         if let Err(e) = result {
+            swept.error.get_or_insert(e);
+        }
+    }
+    // Who holds a port of wanderlan now.
+    for proto in [TCP4, TCP6, UDP4, UDP6] {
+        let mut dump = |diag: &mut Diag| {
+            seq += 1;
+            let req = request(
+                seq,
+                (SOCK_DIAG_BY_FAMILY, DUMP),
+                proto,
+                0,
+                u32::MAX,
+                &[0; 48],
+                &[],
+            );
+            diag.dump(&req, |msg| {
+                swept.held.extend(
+                    socket(msg)
+                        .filter(|s| s.uid != 0 && wanted.binds.contains(&s.local_port))
+                        .map(|s| Held {
+                            tcp: proto.1 == TCP4.1,
+                            port: s.local_port,
+                            uid: s.uid,
+                            inode: s.inode,
+                        }),
+                );
+            })
+        };
+        if let Err(e) = Diag::open().and_then(|mut diag| dump(&mut diag)) {
             swept.error.get_or_insert(e);
         }
     }
@@ -380,7 +462,7 @@ mod tests {
         // (Only a user without CAP_NET_ADMIN gets EPERM, and only another
         // user than root is swept.)
         use std::os::unix::fs::MetadataExt as _;
-        if std::fs::metadata("/proc/self").map_or(true, |m| m.uid() == 0) {
+        if !std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() != 0) {
             eprintln!("run as root: skipped");
             return;
         }
@@ -406,6 +488,78 @@ mod tests {
         assert!(swept.failed >= 2, "{swept:?}");
         let left = swept.left().unwrap();
         assert!(left.contains("stay open"), "{left}");
+    }
+
+    #[test]
+    fn a_socket_of_another_user_at_a_port_of_wanderlan_is_named_with_its_inode() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+            return;
+        };
+        if me == 0 {
+            eprintln!("run as root: skipped");
+            return;
+        }
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let inode = std::fs::metadata(format!("/proc/self/fd/{}", socket.as_raw_fd()))
+            .unwrap()
+            .ino();
+        let swept = sweep(&Wanted {
+            binds: [port].into(),
+            ..Wanted::default()
+        });
+        if swept.held.is_empty() {
+            eprintln!("no sock_diag for UDP ({:?}): skipped", swept.error);
+            return;
+        }
+        let held = Held {
+            tcp: false,
+            port,
+            uid: me,
+            inode: u32::try_from(inode).unwrap(),
+        };
+        assert_eq!(swept.held, [held]);
+        let left = swept.left().unwrap();
+        assert!(
+            left.contains(&format!("UDP {port} by uid {me} (socket inode {inode})")),
+            "{left}"
+        );
+    }
+
+    #[test]
+    fn a_listener_at_a_port_of_wanderlan_is_named_not_closed() {
+        let wanted = Wanted {
+            binds: [51821].into(),
+            ..Wanted::default()
+        };
+        let at = |state: u8| Socket {
+            id: [0; 48],
+            state,
+            uid: 1000,
+            inode: 1,
+            local_port: 51821,
+            remote: "0.0.0.0:0".parse().unwrap(),
+        };
+        assert!(!reaches(&at(LISTEN), &wanted));
+        assert!(reaches(&at(1), &wanted));
+        let swept = Swept {
+            held: (0..6)
+                .map(|i| Held {
+                    tcp: true,
+                    port: 51821,
+                    uid: 1000,
+                    inode: i,
+                })
+                .collect(),
+            ..Swept::default()
+        };
+        let left = swept.left().unwrap();
+        assert!(
+            left.ends_with("TCP 51821 by uid 1000 (socket inode 3), 2 more"),
+            "{left}"
+        );
     }
 
     #[test]
@@ -435,7 +589,9 @@ mod tests {
         };
         let socket = |uid: u32, local_port: u16, remote: &str| Socket {
             id: [0; 48],
+            state: 1,
             uid,
+            inode: 1,
             local_port,
             remote: remote.parse().unwrap(),
         };
