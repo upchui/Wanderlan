@@ -42,6 +42,9 @@ use crate::sockopt;
 
 /// HTTP connections of one gateway at once (more are closed).
 const HTTP_CONNECTIONS: usize = 16;
+/// HTTP connections of one device at once (more are told to come back:
+/// one device keeps the others from none).
+const HTTP_PER_DEVICE: usize = 4;
 /// How long one HTTP request may take.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a device with ports may not answer ARP before they go.
@@ -1135,9 +1138,10 @@ async fn answer_searches(socket: Arc<UdpSocket>, base: String) {
 }
 
 /// The descriptions and the control of the gateway: a few connections at
-/// once, each for a few seconds.
+/// once ([`HTTP_PER_DEVICE`] of one device), each for a few seconds.
 async fn serve_http(listener: TcpListener, shared: Shared) {
     let limit = Arc::new(Semaphore::new(HTTP_CONNECTIONS));
+    let serving = Serving::default();
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1146,19 +1150,66 @@ async fn serve_http(listener: TcpListener, shared: Shared) {
         let SocketAddr::V4(peer) = peer else {
             continue;
         };
+        // More of one device: it is told to come back (the answer fits the
+        // buffer of a new connection).
+        let Some(slot) = Slot::take(&serving, *peer.ip()) else {
+            let _ = stream.try_write(BUSY.as_bytes());
+            continue;
+        };
         // More at once: closed.
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             continue;
         };
         let shared = shared.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            let _held = (permit, slot);
             let served =
                 tokio::time::timeout(HTTP_TIMEOUT, serve_one(stream, *peer.ip(), &shared)).await;
             if !matches!(served, Ok(Ok(()))) {
                 debug!("UPnP request of {peer} not answered");
             }
         });
+    }
+}
+
+/// The answer to a connection of a device that has [`HTTP_PER_DEVICE`].
+const BUSY: &str =
+    "HTTP/1.1 503 Service Unavailable\r\nCONTENT-LENGTH: 0\r\nCONNECTION: close\r\n\r\n";
+
+/// The connections of each device served now.
+type Serving = Arc<Mutex<BTreeMap<Ipv4Addr, usize>>>;
+
+/// A connection of a device, counted while it is served.
+struct Slot {
+    serving: Serving,
+    device: Ipv4Addr,
+}
+
+impl Slot {
+    /// One of `device`; `None` where it has [`HTTP_PER_DEVICE`] already.
+    fn take(serving: &Serving, device: Ipv4Addr) -> Option<Self> {
+        let mut count = lock(serving);
+        let n = count.entry(device).or_default();
+        if *n >= HTTP_PER_DEVICE {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            serving: serving.clone(),
+            device,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut count = lock(&self.serving);
+        if let Some(n) = count.get_mut(&self.device) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                count.remove(&self.device);
+            }
+        }
     }
 }
 
@@ -3273,5 +3324,63 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(device_now().missing_since, None);
+    }
+
+    /// The address of the server at `listener`, which it serves now.
+    async fn serving(listener: TcpListener, shared: Shared) -> (SocketAddr, JoinHandle<()>) {
+        let at = listener.local_addr().unwrap();
+        (at, tokio::spawn(serve_http(listener, shared)))
+    }
+
+    /// A connection to `at` from `from`.
+    async fn connect(from: Ipv4Addr, at: SocketAddr) -> TcpStream {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::new(from.into(), 0)).unwrap();
+        socket.connect(at).await.unwrap()
+    }
+
+    /// One device holds a few connections of the gateway at most: it is
+    /// told to come back for more (503), and another device still gets
+    /// its own.
+    #[tokio::test]
+    async fn a_device_holds_a_few_connections_at_most() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (at, server) = serving(listener, shared()).await;
+        let device = Ipv4Addr::LOCALHOST;
+        let mut held = Vec::new();
+        for _ in 0..HTTP_PER_DEVICE {
+            held.push(connect(device, at).await);
+        }
+        let mut more = connect(device, at).await;
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(2), more.read_to_string(&mut answer))
+            .await
+            .expect("no answer")
+            .unwrap();
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        let mut other = connect(Ipv4Addr::new(127, 0, 0, 2), at).await;
+        other
+            .write_all(b"GET /rootDesc.xml HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        other.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        // One of its own ends: the next is served.
+        held.pop();
+        let mut again = None;
+        for _ in 0..20 {
+            let mut next = connect(device, at).await;
+            let _ = next.write_all(b"GET /rootDesc.xml HTTP/1.1\r\n\r\n").await;
+            let mut answer = String::new();
+            let _ = next.read_to_string(&mut answer).await;
+            if answer.starts_with("HTTP/1.1 200 OK\r\n") {
+                again = Some(answer);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(again.is_some(), "not served again");
+        server.abort();
     }
 }
