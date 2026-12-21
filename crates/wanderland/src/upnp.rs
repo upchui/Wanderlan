@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 use wanderlan_core::api::{UpnpDevice, UpnpStatus};
 use wanderlan_core::breakout::mac_text;
@@ -718,6 +718,19 @@ struct Shared {
     claims: Claims,
     changed: mpsc::Sender<()>,
     started: Instant,
+    /// Set once the gateway ends ([`Stopped`]).
+    stopped: Arc<AtomicBool>,
+}
+
+/// Marks its gateway stopped once it ends, also by an abort or a panic: a
+/// request still under way changes nothing then ([`Shared::with_table`]),
+/// as the ports of the gateway went with it.
+struct Stopped(Arc<AtomicBool>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Shared {
@@ -726,18 +739,22 @@ impl Shared {
     /// one lock of the ports of all gateways. The device that asks is
     /// there where its request changed the table or came from its MAC
     /// address (`checked`): the sender address of any other is only a
-    /// claim.
+    /// claim. `None` once the gateway stopped.
     fn with_table<R>(
         &self,
         requester: Ipv4Addr,
         checked: bool,
         f: impl FnOnce(&mut Context<'_>) -> R,
-    ) -> R {
+    ) -> Option<R> {
         let listening = listening_recent();
         let now = now();
         let (result, change) = {
             let mut claims = lock(&self.claims);
             let mut guard = lock(&self.state);
+            // (Under the lock the gateway clears its table with as it ends.)
+            if self.stopped.load(Ordering::Relaxed) {
+                return None;
+            }
             let s = &mut *guard;
             let reserved = reserved_for(&claims, s, &self.router, &listening);
             let before = s.table.mappings.clone();
@@ -765,7 +782,7 @@ impl Shared {
         if change {
             let _ = self.changed.try_send(());
         }
-        result
+        Some(result)
     }
 }
 
@@ -952,7 +969,9 @@ async fn gateway(
         claims: claims.clone(),
         changed: changed_tx,
         started,
+        stopped: Arc::default(),
     };
+    let stopped = Stopped(shared.stopped.clone());
     // A device is asked a few times before its time is up.
     let every = (gone_after() / 4).clamp(5, 60);
     // Its sockets, anew when its router end was created anew (they are
@@ -1095,6 +1114,7 @@ async fn gateway(
     }
     {
         let mut s = lock(&state);
+        drop(stopped);
         s.table.mappings.clear();
         s.devices.clear();
     }
@@ -1142,7 +1162,11 @@ async fn answer_searches(socket: Arc<UdpSocket>, base: String) {
 async fn serve_http(listener: TcpListener, shared: Shared) {
     let limit = Arc::new(Semaphore::new(HTTP_CONNECTIONS));
     let serving = Serving::default();
+    // The connections end with the server (and the server with its
+    // gateway): none is served for a gateway that is gone.
+    let mut connections = JoinSet::new();
     loop {
+        while connections.try_join_next().is_some() {}
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
@@ -1161,7 +1185,7 @@ async fn serve_http(listener: TcpListener, shared: Shared) {
             continue;
         };
         let shared = shared.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _held = (permit, slot);
             let served =
                 tokio::time::timeout(HTTP_TIMEOUT, serve_one(stream, *peer.ip(), &shared)).await;
@@ -1326,14 +1350,15 @@ async fn serve_one(
             ),
             Some(call) => match shared.with_table(requester, false, |ctx| upnp::handle(&call, ctx))
             {
-                Ok(values) => xml(
+                Some(Ok(values)) => xml(
                     "200 OK",
                     upnp::soap_response(upnp::WANIP, &call.action, &values),
                 ),
-                Err(e) => {
+                Some(Err(e)) => {
                     let (code, text) = upnp::fault_of(&call, e);
                     xml("500 Internal Server Error", upnp::soap_fault(code, text))
                 }
+                None => BUSY.to_string(),
             },
         },
         // Events are not sent; a subscription is taken all the same.
@@ -1404,7 +1429,9 @@ async fn serve_natpmp(
             }
         }
         let epoch = u32::try_from(shared.started.elapsed().as_secs()).unwrap_or(u32::MAX);
-        let answer = shared.with_table(*from.ip(), checked, |ctx| upnp::natpmp(packet, ctx, epoch));
+        let answer = shared
+            .with_table(*from.ip(), checked, |ctx| upnp::natpmp(packet, ctx, epoch))
+            .flatten();
         if let Some(answer) = answer {
             let _ = socket.send_to(&answer, from).await;
         }
@@ -3254,6 +3281,7 @@ mod tests {
             claims: Arc::default(),
             changed: mpsc::channel(1).0,
             started: Instant::now(),
+            stopped: Arc::default(),
         }
     }
 
@@ -3294,7 +3322,7 @@ mod tests {
         // The address outside, as anyone may ask for it, and a look at its
         // ports: still missing.
         let answer = shared.with_table(device, false, |ctx| upnp::natpmp(&[0, 0], ctx, 0));
-        assert!(answer.is_some());
+        assert!(answer.flatten().is_some());
         let look = call(
             "GetGenericPortMappingEntry",
             &[("NewPortMappingIndex", "0")],
@@ -3302,7 +3330,7 @@ mod tests {
         assert!(
             shared
                 .with_table(device, false, |ctx| upnp::handle(&look, ctx))
-                .is_ok()
+                .is_some_and(|r| r.is_ok())
         );
         assert_eq!(device_now(), missing);
         // A request from its MAC address.
@@ -3321,7 +3349,7 @@ mod tests {
         assert!(
             shared
                 .with_table(device, false, |ctx| upnp::handle(&add, ctx))
-                .is_ok()
+                .is_some_and(|r| r.is_ok())
         );
         assert_eq!(device_now().missing_since, None);
     }
@@ -3382,5 +3410,42 @@ mod tests {
         }
         assert!(again.is_some(), "not served again");
         server.abort();
+    }
+
+    /// A request under way when its gateway stops is not served: the
+    /// gateway took its ports along, and a late request would give some out
+    /// again, for a gateway that is gone.
+    #[tokio::test]
+    async fn a_request_does_not_outlive_its_gateway() {
+        let shared = shared();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (at, server) = serving(listener, shared.clone()).await;
+        let mut device = connect(Ipv4Addr::LOCALHOST, at).await;
+        device
+            .write_all(b"POST /ctl/IPConn HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The gateway stops its servers (see `Tasks::stop`).
+        server.abort();
+        let _ = server.await;
+        let body = "<u:GetExternalIPAddress></u:GetExternalIPAddress>";
+        let rest = format!(
+            "SOAPAction: \"{}#GetExternalIPAddress\"\r\nContent-Length: {}\r\n\r\n{body}",
+            upnp::WANIP,
+            body.len()
+        );
+        let _ = device.write_all(rest.as_bytes()).await;
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), device.read_to_end(&mut answer)).await;
+        assert_eq!(String::from_utf8_lossy(&answer), "");
+        assert!(lock(&shared.claims).is_empty());
+        // Nor is one that came to the table meanwhile: the gateway ended.
+        drop(Stopped(shared.stopped.clone()));
+        let asked = shared.with_table(Ipv4Addr::new(10, 44, 0, 3), true, |ctx| {
+            upnp::natpmp(&[0, 0], ctx, 0)
+        });
+        assert_eq!(asked, None);
+        assert!(lock(&shared.claims).is_empty());
     }
 }
