@@ -54,7 +54,12 @@ once more before every start in case that could not run):
   port of wanderlan: cgroup programs on the connect, sendmsg and bind
   calls keep other users of the box from the tunnels, as from the peers of
   plain tunnels at their tunnel port (`wanderlan status` warns where the
-  kernel cannot). Its private key is derived from the identity; each peer has the
+  kernel cannot). The chains `wl-forward` and `wl-local` of the nftables
+  table `ip wanderlan` drop what the box would forward into a WireGuard
+  device (comment `wl forward`), and what it sends to an inner address
+  with IP options (`wl options`) or from a socket of another user than
+  root (`wl users`: also where the cgroup programs are missing, and for
+  what they do not see, such as a ping socket). Its private key is derived from the identity; each peer has the
   public key from its probes, the preshared key of the pair and its inner
   address as allowed IP (/32). A server or a client has the address and WireGuard
   port of its server as endpoint (a client with a keepalive every 25 s),
@@ -343,9 +348,12 @@ What it does is constants in
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
   (those of the tunnels inside WireGuard, which run over IPv4, and their
-  guard in `ip wanderlan`; each table, and each of its chains `pre` and
-  `out`, only while it has rules: a base chain hooks every packet, even
-  an empty one). What 1.1.x had there besides (the rules `wl learn` with their sets
+  guard in `ip wanderlan`; each table, and each of its chains `pre`, `out`,
+  `wl-forward` and `wl-local`, only while it has rules: a base chain hooks
+  every packet, even an empty one). With plain tunnels, a rule in the chain
+  `wl-local` drops what the box sends to itself at their tunnel port
+  (comment `wl plain 51822`): their VXLAN socket takes every packet to
+  that port. What 1.1.x had there besides (the rules `wl learn` with their sets
   `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
   next reconcile, after the programs that do it now are in place;
 * with `shape` on an encrypted tunnel (see [The send

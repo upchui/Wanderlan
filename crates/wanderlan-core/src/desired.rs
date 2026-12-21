@@ -15,7 +15,7 @@ use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf, nameable};
 use crate::sys::hook::BundlePeer;
 use crate::sys::nft::{DhcpRule, MssRule, PortDir, SplitRule};
 use crate::sys::nft_ip::{FixedRule, LearnRule, LearnTable};
-use crate::sys::nft_ip::{FragGuard, Guard};
+use crate::sys::nft_ip::{FragGuard, Guard, Shield};
 use crate::sys::tc::{Direction, TcAction, TcRule};
 use crate::sys::{BridgeOptions, PortVlans, VlanFlags, VxlanParams, WgKey, WgPeerSet};
 use crate::topology::{self, TunnelKind};
@@ -1365,6 +1365,23 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             lanes: g.lanes.clone(),
         })
         .collect();
+    // What else keeps the tunnels: the WireGuard devices from what the box
+    // forwards, the plain tunnels' sockets from what it sends to itself.
+    let plain: BTreeSet<u16> = tunnels
+        .iter()
+        .filter(|t| !t.encap.wireguard)
+        .map(|t| t.params.port)
+        .collect();
+    let (plain, plain6) = if family.is_v6() {
+        (BTreeSet::new(), plain)
+    } else {
+        (plain, BTreeSet::new())
+    };
+    let shield = Shield {
+        wireguard: encrypted,
+        plain,
+        plain6,
+    };
     let frag = frag_limits(cfg, &tunnels, runtime);
     let whole_split = whole_tunnels(&tunnels, &frag, runtime);
     let whole: BTreeSet<String> = whole_split.keys().cloned().collect();
@@ -1467,6 +1484,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             fixed,
             guards,
             frag_guards,
+            shield,
         },
         bridge_options: BRIDGE_OPTIONS,
         trunks,
@@ -2917,18 +2935,15 @@ mod tests {
             ..Runtime::default()
         };
         // By default (`clients`) a server without clients tracks them.
-        assert!(derive(&config("heim"), &tracked).learn.is_empty());
+        let tracks = |d: &Desired| d.learn.notrack.is_empty() && d.learn.notrack_out.is_empty();
+        assert!(tracks(&derive(&config("heim"), &tracked)));
         // `all`: servers among each other, in and out.
         let mut all = config("heim");
         all.local.skip_conntrack = ConntrackSkip::All;
         let d = derive(&all, &tracked);
         assert_eq!(d.learn.notrack, BTreeSet::from([51822]));
         assert_eq!(d.learn.notrack_out, BTreeSet::from([51822]));
-        assert!(
-            derive(&config("heim"), &Runtime::default())
-                .learn
-                .is_empty()
-        );
+        assert!(tracks(&derive(&config("heim"), &Runtime::default())));
         // A client keeps it for its uplink.
         let cfg = match load(NETWORK_CLIENTS, "self = \"nat1\"\ntrunk = \"ens19\"\n")
             .unwrap()
@@ -2939,8 +2954,7 @@ mod tests {
         };
         let mut cfg = cfg;
         cfg.local.skip_conntrack = ConntrackSkip::All;
-        let d = derive(&cfg, &tracked);
-        assert!(d.learn.notrack.is_empty() && d.learn.notrack_out.is_empty());
+        assert!(tracks(&derive(&cfg, &tracked)));
         // A site with clients: their tunnels by default, none with `off`.
         let mut heim = match load(NETWORK_CLIENTS, "self = \"heim\"\ntrunk = \"ens19\"\n")
             .unwrap()
@@ -2955,6 +2969,32 @@ mod tests {
         );
         heim.local.skip_conntrack = ConntrackSkip::Off;
         assert!(derive(&heim, &tracked).learn.notrack.is_empty());
+    }
+
+    #[test]
+    fn the_tunnels_are_kept_from_what_the_box_forwards_and_sends_itself() {
+        // Plain tunnels: their port, whatever connection tracking does.
+        let plain = derive(&config("heim"), &Runtime::default()).learn;
+        assert_eq!(
+            plain.shield,
+            Shield {
+                plain: [51822].into(),
+                ..Shield::default()
+            }
+        );
+        assert!(plain.has_v4() && plain.notrack.is_empty());
+        // Encrypted ones: nothing forwarded into WireGuard, no plain port.
+        let Loaded::Configured(mut cfg) =
+            load(NETWORK_CLIENTS, "self = \"heim\"\ntrunk = \"ens19\"\n")
+                .unwrap()
+                .loaded
+        else {
+            panic!("configured")
+        };
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
+        let shield = derive(&cfg, &keyed(&cfg, &Runtime::default())).learn.shield;
+        assert!(shield.wireguard && shield.plain.is_empty(), "{shield:?}");
     }
 
     #[test]
@@ -4007,9 +4047,10 @@ mod tests {
             Some(&1426),
             "not measured: as large as an interface of 1500"
         );
-        // Connection tracking: the table ip6.
+        // Connection tracking and the plain tunnels' port: the table ip6.
         assert!(!d.learn.has_v4());
         assert_eq!(d.learn.notrack6, [51822].into());
+        assert_eq!(d.learn.shield.plain6, [51822].into());
         assert_eq!(d.learn.notrack_out6, [51822].into());
         // An IPv4 peer in it (an invalid file): no tunnel.
         let mut mixed = cfg.clone();

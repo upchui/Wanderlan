@@ -746,10 +746,17 @@ impl fmt::Display for Change {
             Self::DelSwitch { dev, filter } => write!(f, "On {dev}: no longer {filter}"),
             Self::DeleteNftTable => write!(f, "Deleting nftables table bridge wanderlan"),
             Self::SetLearn { table } => {
-                let list = |ports: &BTreeSet<u16>| {
+                let list = |ports: BTreeSet<u16>| {
                     ports
                         .iter()
                         .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let devices = |dev: &String, lanes: &[String]| {
+                    std::iter::once(dev)
+                        .chain(lanes)
+                        .map(String::as_str)
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
@@ -758,57 +765,53 @@ impl fmt::Display for Change {
                 } else {
                     "table ip wanderlan"
                 };
+                let mut parts = Vec::new();
                 if !table.guards.is_empty() {
                     let guards: Vec<String> = table
                         .guards
                         .iter()
-                        .map(|g| {
-                            let devs: Vec<&str> = std::iter::once(&g.dev)
-                                .chain(&g.lanes)
-                                .map(String::as_str)
-                                .collect();
-                            format!("UDP {} only from {}", g.port, devs.join(", "))
-                        })
+                        .map(|g| format!("UDP {} only from {}", g.port, devices(&g.dev, &g.lanes)))
                         .chain(table.frag_guards.iter().map(|g| {
-                            let devs: Vec<&str> = std::iter::once(&g.dev)
-                                .chain(&g.lanes)
-                                .map(String::as_str)
-                                .collect();
                             format!(
                                 "IPv4 fragments to {} only from {}",
                                 g.address,
-                                devs.join(", ")
+                                devices(&g.dev, &g.lanes)
                             )
                         }))
                         .collect();
-                    let notrack: BTreeSet<u16> =
-                        table.notrack.union(&table.notrack6).copied().collect();
-                    write!(
-                        f,
-                        "Guarding the tunnels inside WireGuard ({}){} ({tables})",
-                        guards.join(", "),
-                        if notrack.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                ", letting the tunnels on UDP {} skip connection tracking",
-                                list(&notrack)
-                            )
-                        }
-                    )
-                } else if table.has_v6() {
-                    write!(
-                        f,
-                        "Letting the client tunnels on UDP {} skip connection tracking (tables ip and ip6 wanderlan)",
-                        list(&table.notrack.union(&table.notrack6).copied().collect())
-                    )
-                } else {
-                    write!(
-                        f,
-                        "Letting the client tunnels on UDP {} skip connection tracking (table ip wanderlan)",
-                        list(&table.notrack)
-                    )
+                    parts.push(format!(
+                        "guarding the tunnels inside WireGuard ({})",
+                        guards.join(", ")
+                    ));
                 }
+                let shield = &table.shield;
+                if shield.wireguard {
+                    parts.push("forwarding nothing into WireGuard".to_string());
+                }
+                let plain: BTreeSet<u16> = shield.plain.union(&shield.plain6).copied().collect();
+                if !plain.is_empty() {
+                    parts.push(format!(
+                        "keeping what the box sends to itself from the plain tunnels on UDP {}",
+                        list(plain)
+                    ));
+                }
+                let notrack: BTreeSet<u16> = [
+                    &table.notrack,
+                    &table.notrack6,
+                    &table.notrack_out,
+                    &table.notrack_out6,
+                ]
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+                if !notrack.is_empty() {
+                    parts.push(format!(
+                        "letting the tunnels on UDP {} skip connection tracking",
+                        list(notrack)
+                    ));
+                }
+                write!(f, "{} ({tables})", crate::api::sentence(&parts.join(", ")))
             }
             Self::DeleteLearn => write!(f, "Deleting nftables table ip wanderlan"),
             Self::CreateVeth { router, port, .. } => write!(

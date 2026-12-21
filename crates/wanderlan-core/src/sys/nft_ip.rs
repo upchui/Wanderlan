@@ -34,6 +34,13 @@
 //! broadcast or multicast address (the socket is bound to 0.0.0.0 and takes
 //! those too). What the box forwards (it may route a LAN) passes.
 //!
+//! Base chains of their own ([`Shield`], written in a transaction of their
+//! own) keep the tunnels from what the cgroup programs of
+//! [`super::sock_guard`] do not see: nothing is forwarded into a WireGuard
+//! device, nothing the box sends to an inner address carries IP options or
+//! comes from a socket of another user than root, and nothing the box
+//! sends to itself reaches the port of a plain tunnel.
+//!
 //! Older versions learned the endpoints here too (a rule per client that put
 //! the keepalives into a set `ep-<tunnel>`, behind a gate per tunnel port),
 //! and put the tunnel port back into the packets of the tunnels through NAT
@@ -85,6 +92,22 @@ const FRAG_CHAIN: &str = "wl-fragments";
 const FRAG_PREFIX: &str = "wl fguard ";
 /// Prefix of the sets of older versions, one per client.
 const SET_PREFIX: &str = "ep-";
+/// The base chain of [`Shield`] on what the box forwards.
+const FORWARD_CHAIN: &str = "wl-forward";
+/// The base chain of [`Shield`] on what the box sends.
+const LOCAL_CHAIN: &str = "wl-local";
+/// Comment of the rule that drops what would be forwarded into WireGuard.
+const FORWARD: &str = "wl forward";
+/// Comment of the rule that drops IP options to the inner addresses.
+const OPTIONS: &str = "wl options";
+/// Comment of the rule that keeps users other than root from the inner
+/// addresses.
+const USERS: &str = "wl users";
+/// Comment prefix of the rules that drop what the box sends to itself at
+/// the port of a plain tunnel: the port.
+const PLAIN_PREFIX: &str = "wl plain ";
+/// The inner addresses of the tunnels and of the relay's legs.
+const INNER: &str = "240.0.0.0/4";
 /// How long a learned endpoint stays without a new keepalive.
 pub const ENDPOINT_TIMEOUT_SECS: u32 = 90;
 /// Endpoints kept per client (a NAT that rebinds leaves the old one), as
@@ -231,6 +254,40 @@ impl FragGuard {
     }
 }
 
+/// What nftables keeps from the tunnels beside the cgroup programs of
+/// [`super::sock_guard`], which see only the calls of local processes: in
+/// base chains of their own, written in a transaction of their own
+/// ([`shield_script`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shield {
+    /// There are WireGuard devices of wanderlan: nothing is forwarded into
+    /// one (`wlg*`), what the box sends to an inner address carries no IP
+    /// options (a source route would take it there past the programs), and
+    /// only root sends there (also where the programs are missing, and on
+    /// the subflows MPTCP opens on its own: they run the programs as root).
+    pub wireguard: bool,
+    /// The ports of the plain tunnels over IPv4: what the box sends to
+    /// itself there is dropped (their VXLAN sockets take every packet to
+    /// their port).
+    pub plain: BTreeSet<u16>,
+    /// The same over IPv6.
+    pub plain6: BTreeSet<u16>,
+}
+
+impl Shield {
+    /// It has rules for the table `ip wanderlan`.
+    fn has_v4(&self) -> bool {
+        self.wireguard || !self.plain.is_empty()
+    }
+
+    /// Takes over the rules of `other` (another network).
+    fn extend(&mut self, other: &Self) {
+        self.wireguard |= other.wireguard;
+        self.plain.extend(&other.plain);
+        self.plain6.extend(&other.plain6);
+    }
+}
+
 /// A tunnel through NAT whose packets leave from the tunnel port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FixedRule {
@@ -266,6 +323,8 @@ pub struct LearnTable {
     pub guards: BTreeSet<Guard>,
     /// The guards of the fragments to the inner addresses (the same).
     pub frag_guards: BTreeSet<FragGuard>,
+    /// What else keeps the tunnels (both tables).
+    pub shield: Shield,
 }
 
 impl LearnTable {
@@ -280,11 +339,12 @@ impl LearnTable {
             || !self.notrack_out.is_empty()
             || !self.guards.is_empty()
             || !self.frag_guards.is_empty()
+            || self.shield.has_v4()
     }
 
     /// It has rules for the table `ip6 wanderlan`.
     pub fn has_v6(&self) -> bool {
-        !self.notrack6.is_empty() || !self.notrack_out6.is_empty()
+        !self.notrack6.is_empty() || !self.notrack_out6.is_empty() || !self.shield.plain6.is_empty()
     }
 
     /// The VNIs of the learned clients by tunnel port: what the uplinks
@@ -298,7 +358,7 @@ impl LearnTable {
     }
 
     /// What goes into the table: the exceptions of connection tracking,
-    /// and the guards of the inner ports.
+    /// the guards of the inner ports and the shield.
     pub fn exceptions(&self) -> LearnTable {
         LearnTable {
             notrack: self.notrack.clone(),
@@ -307,6 +367,7 @@ impl LearnTable {
             notrack_out6: self.notrack_out6.clone(),
             guards: self.guards.clone(),
             frag_guards: self.frag_guards.clone(),
+            shield: self.shield.clone(),
             ..LearnTable::default()
         }
     }
@@ -321,6 +382,7 @@ impl LearnTable {
         self.fixed.extend(other.fixed.iter().copied());
         self.guards.extend(other.guards.iter().cloned());
         self.frag_guards.extend(other.frag_guards.iter().cloned());
+        self.shield.extend(&other.shield);
     }
 }
 
@@ -582,6 +644,68 @@ fn family_script(
     }
 }
 
+/// The script that writes the rules of [`Shield`] into the tables
+/// [`learn_script`] keeps (each table with rules). Run after it, in a
+/// transaction of its own: where nftables refuses one of these rules, the
+/// guards and the exceptions stay in place. A chain that gets no rules
+/// goes after its flush.
+pub fn shield_script(table: &LearnTable) -> String {
+    let mut out = String::new();
+    let shield = &table.shield;
+    if table.has_v4() {
+        shield_family(&mut out, "ip", shield.wireguard, &shield.plain);
+    }
+    if table.has_v6() {
+        // (WireGuard carries the inner addresses over IPv4 only.)
+        shield_family(&mut out, "ip6", false, &shield.plain6);
+    }
+    out
+}
+
+/// The part of [`shield_script`] for the table of `family`.
+fn shield_family(out: &mut String, family: &str, wireguard: bool, plain: &BTreeSet<u16>) {
+    let t = format!("{family} {TABLE}");
+    let _ = writeln!(
+        out,
+        "add chain {t} {FORWARD_CHAIN} {{ type filter hook forward priority 0; policy accept; }}"
+    );
+    let _ = writeln!(
+        out,
+        "add chain {t} {LOCAL_CHAIN} {{ type filter hook output priority 0; policy accept; }}"
+    );
+    for chain in [FORWARD_CHAIN, LOCAL_CHAIN] {
+        let _ = writeln!(out, "flush chain {t} {chain}");
+    }
+    if wireguard {
+        let _ = writeln!(
+            out,
+            "add rule {t} {FORWARD_CHAIN} oifname \"wlg*\" drop comment \"{FORWARD}\""
+        );
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} ip daddr {INNER} ip hdrlength != 5 drop comment \"{OPTIONS}\""
+        );
+        // (The box's own inner addresses are local: open to all. A socket
+        // without an owner, of the kernel, does not match.)
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} ip daddr {INNER} oifname != \"lo\" meta skuid != 0 drop comment \"{USERS}\""
+        );
+    } else {
+        let _ = writeln!(out, "delete chain {t} {FORWARD_CHAIN}");
+    }
+    // What the box sends to one of its own addresses leaves by `lo`.
+    for port in plain {
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} oifname \"lo\" udp dport {port} drop comment \"{PLAIN_PREFIX}{port}\""
+        );
+    }
+    if !wireguard && plain.is_empty() {
+        let _ = writeln!(out, "delete chain {t} {LOCAL_CHAIN}");
+    }
+}
+
 /// How long one `nft` call may take (a stuck lock would block the
 /// reconciliation).
 const NFT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -743,6 +867,15 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
                 }
             } else if let Some(rule) = LearnRule::from_comment(comment) {
                 state.table.rules.insert(rule);
+            } else if [FORWARD, OPTIONS, USERS].contains(&comment) && !v6 {
+                state.table.shield.wireguard = true;
+            } else if let Some(port) = comment.strip_prefix(PLAIN_PREFIX) {
+                let ports = if v6 {
+                    &mut state.table.shield.plain6
+                } else {
+                    &mut state.table.shield.plain
+                };
+                ports.extend(port.parse::<u16>().ok());
             }
         } else if let Some(set) = object.get("set")
             && let Some(name) = set.get("name").and_then(|n| n.as_str())
@@ -757,7 +890,7 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
             } else if name == FRAG_CHAIN {
                 state.frag_chain = true;
                 base.insert((family(chain), name.to_string()));
-            } else if name == CHAIN || name == OUT_CHAIN {
+            } else if [CHAIN, OUT_CHAIN, FORWARD_CHAIN, LOCAL_CHAIN].contains(&name) {
                 base.insert((family(chain), name.to_string()));
             }
         }
@@ -840,9 +973,18 @@ impl LearnCli {
         } else {
             "apply nftables table ip wanderlan"
         };
-        let result = apply_script(what, &script).await;
-        self.store(result.is_ok().then(|| Some(LearnState::written(table))));
-        result
+        if let Err(e) = apply_script(what, &script).await {
+            self.store(None);
+            return Err(e);
+        }
+        let shield = shield_script(table);
+        let shielded = if shield.is_empty() {
+            Ok(())
+        } else {
+            apply_script("apply the nftables chains that keep the tunnels", &shield).await
+        };
+        self.store(shielded.is_ok().then(|| Some(LearnState::written(table))));
+        shielded
     }
 
     /// Deletes the tables (`ip wanderlan` also where neither seems there).
@@ -953,6 +1095,7 @@ mod tests {
             .into(),
             guards: BTreeSet::new(),
             frag_guards: BTreeSet::new(),
+            shield: Shield::default(),
         }
     }
 
@@ -1075,6 +1218,125 @@ mod tests {
             .collect();
         let now = parse_state(&without_out.join("\n")).unwrap();
         assert!(!now.empty_chain && now.holds(&guarded), "{now:?}");
+    }
+
+    /// The tables as nft 1.0.6, 1.0.9 and 1.1.3 print them once
+    /// [`learn_script`] and [`shield_script`] of [`shielded`] ran.
+    const SHIELDED: [(&str, &str); 3] = [
+        (
+            include_str!("testdata/shield/1.0.6-ip.json"),
+            include_str!("testdata/shield/1.0.6-ip6.json"),
+        ),
+        (
+            include_str!("testdata/shield/1.0.9-ip.json"),
+            include_str!("testdata/shield/1.0.9-ip6.json"),
+        ),
+        (
+            include_str!("testdata/shield/1.1.3-ip.json"),
+            include_str!("testdata/shield/1.1.3-ip6.json"),
+        ),
+    ];
+
+    fn shielded() -> LearnTable {
+        let wlgx = || "wlgx".to_string();
+        LearnTable {
+            notrack: [51824].into(),
+            guards: [Guard {
+                port: 51824,
+                dev: wlgx(),
+                lanes: Vec::new(),
+            }]
+            .into(),
+            frag_guards: [FragGuard {
+                address: "240.1.2.3".parse().unwrap(),
+                dev: wlgx(),
+                lanes: Vec::new(),
+            }]
+            .into(),
+            shield: Shield {
+                wireguard: true,
+                plain: [51822].into(),
+                plain6: [52822].into(),
+            },
+            ..LearnTable::default()
+        }
+    }
+
+    #[test]
+    fn the_shield_has_chains_and_a_transaction_of_its_own() {
+        let table = shielded();
+        let learn = learn_script(&table, &LearnState::default());
+        assert!(!learn.contains("wl-forward") && !learn.contains("wl-local"));
+        assert!(learn.contains("insert rule ip wanderlan pre udp dport 51824"));
+        assert_eq!(
+            shield_script(&table),
+            "add chain ip wanderlan wl-forward { type filter hook forward priority 0; policy accept; }\n\
+             add chain ip wanderlan wl-local { type filter hook output priority 0; policy accept; }\n\
+             flush chain ip wanderlan wl-forward\n\
+             flush chain ip wanderlan wl-local\n\
+             add rule ip wanderlan wl-forward oifname \"wlg*\" drop comment \"wl forward\"\n\
+             add rule ip wanderlan wl-local ip daddr 240.0.0.0/4 ip hdrlength != 5 drop comment \"wl options\"\n\
+             add rule ip wanderlan wl-local ip daddr 240.0.0.0/4 oifname != \"lo\" meta skuid != 0 drop comment \"wl users\"\n\
+             add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
+             add chain ip6 wanderlan wl-forward { type filter hook forward priority 0; policy accept; }\n\
+             add chain ip6 wanderlan wl-local { type filter hook output priority 0; policy accept; }\n\
+             flush chain ip6 wanderlan wl-forward\n\
+             flush chain ip6 wanderlan wl-local\n\
+             delete chain ip6 wanderlan wl-forward\n\
+             add rule ip6 wanderlan wl-local oifname \"lo\" udp dport 52822 drop comment \"wl plain 52822\"\n"
+        );
+        // Read back as written, whichever version of nft prints it.
+        for (ip, ip6) in SHIELDED {
+            let mut state = parse_state(ip).unwrap();
+            state.absorb(parse_state(ip6).unwrap());
+            assert_eq!(state.table, table.exceptions());
+            assert!(state.holds(&table), "{state:?}");
+        }
+        // Older versions take none of its rules for theirs.
+        for comment in [FORWARD, OPTIONS, USERS, "wl plain 51822"] {
+            assert_eq!(LearnRule::from_comment(comment), None);
+            assert_eq!(Guard::from_comment(comment), None);
+            assert_eq!(FragGuard::from_comment(comment), None);
+            assert!(
+                [NOTRACK, NOTRACK_OUT, FIXED_PREFIX, "wl learn gate "]
+                    .iter()
+                    .all(|p| !comment.starts_with(p))
+            );
+        }
+        // A table with nothing but the shield stays; a chain without rules
+        // goes.
+        let plain = LearnTable {
+            shield: Shield {
+                plain: [51822].into(),
+                ..Shield::default()
+            },
+            ..LearnTable::default()
+        };
+        let there = LearnState {
+            ip: true,
+            ..LearnState::default()
+        };
+        assert!(!learn_script(&plain, &there).contains("delete table"));
+        let script = shield_script(&plain);
+        assert!(
+            script.contains("delete chain ip wanderlan wl-forward\n"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("delete chain ip wanderlan wl-local"),
+            "{script}"
+        );
+        let bare = shield_script(&LearnTable {
+            notrack: [51822].into(),
+            ..LearnTable::default()
+        });
+        assert!(
+            bare.ends_with(
+                "delete chain ip wanderlan wl-forward\ndelete chain ip wanderlan wl-local\n"
+            ),
+            "{bare}"
+        );
+        assert_eq!(shield_script(&LearnTable::default()), "");
     }
 
     #[test]

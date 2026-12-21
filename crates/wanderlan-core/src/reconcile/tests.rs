@@ -407,7 +407,8 @@ async fn teardown_removes_everything_we_created() {
     run(&net, &desired("heim")).await;
     net.take_calls();
     let changes = teardown(&net, |_| {}).await.unwrap();
-    assert_eq!(changes.len(), 4, "bridge and three tunnels");
+    assert_eq!(changes.len(), 5, "bridge, three tunnels and the table");
+    assert!(changes.contains(&Change::DeleteLearn));
     // The rules of the breakouts in Docker's chain go also without one in
     // place (they go in while one is configured).
     assert!(
@@ -2435,7 +2436,9 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
     // Its uplink learns where the client is, by the VNI of its tunnel.
     let learn = net.hook("eth0", Direction::Ingress).and_then(|h| h.learn);
     assert_eq!(learn.map(|l| l.ports), Some([(51822, [vni].into())].into()));
-    assert!(net.state().learn.is_none(), "no table: nothing to track");
+    let table = net.state().learn.unwrap().table;
+    assert!(table.notrack.is_empty(), "nothing to track");
+    assert_eq!(table.shield.plain, [51822].into());
     let index = net.link("vx-haus3").unwrap().index;
     assert!(!net.state().remotes.contains_key(&index));
 
@@ -2841,11 +2844,17 @@ async fn the_rules_of_an_older_version_go_once_the_programs_do_it() {
     assert!(left.holds(&server.learn), "{left:?}");
     assert_eq!(left.table.notrack, [51822].into());
     assert!(run(&net, &server).await.is_empty());
-    // Nothing to track: the table goes, also with what 1.1.x left.
+    // Nothing to track: only the shield is left, also of what 1.1.x left.
     let (net, server) = server_with_client(&Runtime::default()).await;
     run(&net, &server).await;
     net.add_old_learn(&server.learn);
-    assert_eq!(run(&net, &server).await, [Change::DeleteLearn]);
+    assert_eq!(
+        run(&net, &server).await,
+        [Change::SetLearn {
+            table: server.learn.exceptions()
+        }]
+    );
+    assert!(server.learn.exceptions().notrack.is_empty());
 }
 
 #[tokio::test]

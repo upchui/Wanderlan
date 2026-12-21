@@ -6,8 +6,9 @@
 //! root sends to the inner addresses (240.0.0.0/4, this box's own excepted)
 //! and to the address and port of a plain tunnel's peer, and only root binds
 //! a port of wanderlan; another user's bind gets `EADDRINUSE`, as for a port
-//! in use. Forwarded traffic does not pass these calls; nftables drops what
-//! would be forwarded into a WireGuard tunnel.
+//! in use. Forwarded traffic does not pass these calls, nor does a ping
+//! socket's send or a subflow MPTCP opens on its own (as root): nftables
+//! keeps those ([`super::nft_ip::Shield`]).
 //!
 //! The links are not pinned: they go with the daemon, so a downgrade leaves
 //! nothing behind and `wanderland --cleanup` has nothing to remove.
