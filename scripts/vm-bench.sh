@@ -21,6 +21,16 @@
 #                        the transport are one L2 network)
 #   --name <name>        report target/vm-bench/<name>.md, raw data in
 #                        target/vm-bench/<name>/ (default from ref and variant)
+#   --site-mem <MiB>     memory of site-a and site-b (default 1024, as all VMs)
+#   --stalls             the check of stalls instead of the benchmark: short
+#                        runs (TCP -P 1 four times, -P 8, -P 60, 7 s each, two
+#                        rounds, no UDP) reported per 0.25 s; the script fails
+#                        where one carried less than 10 Mbit/s in a quarter
+#                        after its first second (STALL_MBIT, tests/vm/run). On
+#                        sites of 1 GiB 1.4.0 fails it: its relay cut the
+#                        receive buffer of a busy leg where the box's TCP
+#                        memory was short, and the connection stood for
+#                        seconds
 #
 # Measured: iperf3 TCP -P 1, -P 4, -P 8 and -R, UDP with 1400 B datagrams at
 # a few rates, each once per round; before and after every run the counters
@@ -39,7 +49,7 @@
 #   ROUNDS=3           rounds (the median of these)
 #   DURATION=30        seconds per iperf3 run (TCP: 1 s more, omitted)
 #   UDP_RATES="1G 2G 4G"     rates of the UDP runs
-#   TCP_TESTS="P1 P4 P8 R"   the TCP runs (also R4: -R -P 4)
+#   TCP_TESTS="P1 P4 P8 R"   the TCP runs (also R4: -R -P 4, P60: -P 60)
 #   DEV_VCPUS=1        vCPUs of dev-a and dev-b (-cpu host)
 #   PIN=off            do not pin the vCPUs
 #   CPUS=4-15          the host CPUs to place the VMs on (default: all the
@@ -56,6 +66,8 @@ cpu=qemu64
 rx_ring=256
 endpoint=dev
 name=""
+site_mem=""
+stalls=""
 build_args=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -72,6 +84,9 @@ while [ $# -gt 0 ]; do
     --endpoint-on-box) endpoint=box; shift ;;
     --name) name=${2:?--name needs a name}; shift 2 ;;
     --name=*) name=${1#--name=}; shift ;;
+    --site-mem) site_mem=${2:?--site-mem needs MiB}; shift 2 ;;
+    --site-mem=*) site_mem=${1#--site-mem=}; shift ;;
+    --stalls) stalls=1; shift ;;
     --) shift; build_args=("$@"); break ;;
     -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
@@ -83,6 +98,11 @@ if ! [[ $queues =~ ^[1-9][0-9]*$ ]] || ((queues > vcpus)); then
   exit 2
 fi
 [[ $cpu =~ ^[A-Za-z0-9_.,=+-]+$ ]] || { echo "--cpu: not a CPU model: $cpu" >&2; exit 2; }
+[ -z "$site_mem" ] || [[ $site_mem =~ ^[1-9][0-9]{2,5}$ ]] || { echo "--site-mem: MiB from 100, not $site_mem" >&2; exit 2; }
+if [ -n "$stalls" ]; then
+  export STALL_MBIT=${STALL_MBIT:-10} TCP_TESTS=${TCP_TESTS:-P1 P1 P1 P1 P8 P60}
+  export ROUNDS=${ROUNDS:-2} DURATION=${DURATION:-7} UDP_RATES=${UDP_RATES-}
+fi
 case "$rx_ring" in
   256 | 512 | 1024) ;;
   *) echo "--rx-ring: 256, 512 or 1024 (QEMU takes powers of 2 in that range), not $rx_ring" >&2; exit 2 ;;
@@ -124,6 +144,8 @@ fi
 variant="$cpu-${vcpus}c${queues}q"
 [ "$rx_ring" = 256 ] || variant+="-rx$rx_ring"
 [ "$endpoint" = box ] && variant+="-box"
+[ -z "$site_mem" ] || variant+="-${site_mem}m"
+[ -z "$stalls" ] || variant+="-stalls"
 name=${name:-$refname-$variant}
 [[ $name =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "--name: letters, digits, _ . - only" >&2; exit 2; }
 
@@ -191,6 +213,7 @@ docker run --rm "${tty[@]}" --name "$container" \
   -v "$IMAGES:/images:ro" -v "$OUT:/out" \
   -e NAME="$name" -e VCPUS="$vcpus" -e QUEUES="$queues" -e CPU="$cpu" -e ENDPOINT="$endpoint" -e RX_RING="$rx_ring" \
   -e ROUNDS -e DURATION -e UDP_RATES -e TCP_TESTS -e DEV_VCPUS -e PIN -e CPUS -e KEEP \
+  -e SITE_MEM="$site_mem" -e STALL_MBIT \
   -e LABEL="$label" -e VERSION="$version" -e REF="$ref" \
   -e HOST_DOCKER="$(docker version --format '{{.Server.Version}}' 2>/dev/null)" -e HOST_NOTE="$host_note" \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \

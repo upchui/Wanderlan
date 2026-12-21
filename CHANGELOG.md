@@ -2,6 +2,34 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [Unreleased]
+
+- A fast connection through the lane relay no longer stands for a second or
+  two on a box with little RAM. Up to 1.4.0 a leg received with 32 MiB (64
+  in the kernel), more than the first mark of `net.ipv4.tcp_mem` of a box
+  with 1 GB: one connection at 3 Gbit/s whose device lagged held 45 MiB
+  within a second, the relay cut its leg for it, and the connection stood
+  for 1 s or more in 4 of 6 runs. Now each leg that moves something receives
+  with what it needs (8 times what it delivered in a round trip lately), the
+  other box sends with a quarter of the window it is offered, and the
+  connections in the LAN receive with twice what their legs send with (4 MiB
+  at most).
+- The relay's connections share a budget of half of the first mark: each
+  that moves something gets at least an equal share (a quarter of the
+  budget at most), and where all of them need more, each gets that part of
+  its need and the others give up what they hold beyond it, without
+  dropping what is on the way. One that moves nothing keeps its buffer.
+  A leg is cut down only where its device took nothing for a second.
+- A new connection goes the plain way, through the tunnel as without the
+  relay, only where one more would not find 128 KiB in the budget (about 75
+  connections through the relay at once with 512 MB of RAM, 160 with 1 GB,
+  350 with 2 GB, 720 with 4 GB), or where the kernel is under pressure
+  already. `wanderlan status` says so (`new connections go the plain way:
+  the TCP memory of this box is short`; `memory` in `--json`), and the log
+  too.
+- A peer of 1.4.0 or older keeps the buffers of 1.4.0: each box sizes what
+  it receives, and tells the other in the split's header and its OK.
+
 ## [1.4.0] - 2026-12-20
 
 - wanderlan needs Linux 6.6 or later; what counts is the kernel that runs

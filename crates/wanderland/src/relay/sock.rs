@@ -148,6 +148,36 @@ pub fn set_receive_buffer(fd: &impl AsRawFd, size: u32) -> io::Result<()> {
     set_buffer(fd.as_raw_fd(), (SO_RCVBUFFORCE, libc::SO_RCVBUF), size)
 }
 
+/// The receive buffer of a connection in the LAN (plain TCP; `size` bytes
+/// as set), and its window up to all of it. Up to Linux 6.18 a buffer that
+/// grows after the connection began gives no more window than the kernel
+/// measured last (when the size of the segments changed): so the bound of
+/// the window is raised with it (`TCP_WINDOW_CLAMP`, twice the buffer as
+/// set, more than any window it gives; an MPTCP socket does not take it,
+/// see [`super::splice`]).
+#[allow(unsafe_code)]
+pub fn set_lan_receive(fd: &impl AsRawFd, size: u32) -> io::Result<()> {
+    set_buffer(fd.as_raw_fd(), (SO_RCVBUFFORCE, libc::SO_RCVBUF), size)?;
+    let clamp = libc::c_int::try_from(size.saturating_mul(2)).unwrap_or(libc::c_int::MAX);
+    let len =
+        libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).map_err(io::Error::other)?;
+    // SAFETY: an open socket; `clamp` lives for the call and `len` is its
+    // size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_WINDOW_CLAMP,
+            (&raw const clamp).cast(),
+            len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// The bytes of the box's memory that what a socket received holds (the
 /// first value of `SO_MEMINFO`), also what is not in order yet.
 #[allow(unsafe_code)]
@@ -413,6 +443,79 @@ pub fn subflows(stream: &TcpStream) -> Option<Vec<LegSubflow>> {
             })
             .collect(),
     )
+}
+
+/// The window the other end of a leg offers now (bytes): the largest
+/// `tcpi_snd_wnd` of its established subflows (an MPTCP subflow carries the
+/// window of the whole connection), or of the connection where it fell
+/// back to TCP. `None`: the kernel does not tell (before 5.4, or no
+/// subflow).
+#[allow(unsafe_code)]
+pub fn peer_window(fd: &impl AsRawFd) -> Option<u32> {
+    // (tcp_info up to tcpi_snd_wnd, at 228.)
+    const WND_AT: usize = 228;
+    const WND_INFO: usize = WND_AT + 4;
+    const MOST: usize = 8;
+    let fd = fd.as_raw_fd();
+    let mut sfinfo = [0u8; MOST * SFINFO];
+    let mut tcpinfo = [0u8; MOST * WND_INFO];
+    let mut head = [0u8; FULL_INFO];
+    let put32 = |b: &mut [u8], at: usize, v: usize| {
+        b[at..at + 4].copy_from_slice(&u32::try_from(v).unwrap_or(0).to_ne_bytes());
+    };
+    put32(&mut head, 4, WND_INFO);
+    put32(&mut head, 12, SFINFO);
+    put32(&mut head, 20, MOST);
+    head[24..32].copy_from_slice(&(sfinfo.as_mut_ptr() as u64).to_ne_bytes());
+    head[32..40].copy_from_slice(&(tcpinfo.as_mut_ptr() as u64).to_ne_bytes());
+    let mut len = libc::socklen_t::try_from(FULL_INFO).ok()?;
+    // SAFETY: the socket is open; `head` and `len` live for the call and
+    // `len` is the size of `head`; the arrays `head` points to live for the
+    // call and hold `MOST` entries of the sizes `head` gives.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_MPTCP,
+            MPTCP_FULL_INFO,
+            head.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    let wnd = |info: &[u8]| -> Option<u32> {
+        Some(u32::from_ne_bytes(
+            info.get(WND_AT..WND_AT + 4)?.try_into().ok()?,
+        ))
+    };
+    if rc != 0 {
+        // A connection that fell back to TCP: its own.
+        let mut info = [0u8; WND_INFO];
+        let mut len = libc::socklen_t::try_from(WND_INFO).ok()?;
+        // SAFETY: the socket is open; `info` and `len` live for the call and
+        // `len` is the size of `info`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        return (rc == 0 && usize::try_from(len).ok()? >= WND_INFO)
+            .then(|| wnd(&info))
+            .flatten();
+    }
+    let u32_at =
+        |at: usize| usize::try_from(u32::from_ne_bytes(head[at..at + 4].try_into().ok()?)).ok();
+    let (size, n) = (u32_at(4)?, u32_at(16)?.min(MOST));
+    if size < WND_INFO {
+        return None;
+    }
+    (0..n)
+        .map(|i| &tcpinfo[i * size..(i + 1) * size])
+        .filter(|info| info[0] == TCP_ESTABLISHED)
+        .filter_map(wnd)
+        .max()
 }
 
 #[cfg(test)]
