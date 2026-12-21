@@ -2024,12 +2024,14 @@ mod tests {
     /// since the programs of the trunk ports and tunnels count the
     /// broadcasts that come in, [`crate::sys::neigh`], six programs and
     /// 14 873 instructions more; since a window scale of 255 is read as 14,
-    /// [`crate::sys::pace`], 1 092 fewer.)
+    /// [`crate::sys::pace`], 1 092 fewer; since the IPv6 routers are learned
+    /// only from valid advertisements and within the share of their VLAN,
+    /// [`crate::sys::breakout_hook`], 2 550 more.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x70e4_9ec7, 502, 1_011_862));
+        assert_eq!(relay_off_digest(), (0x404a_ffa0, 502, 1_014_412));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the

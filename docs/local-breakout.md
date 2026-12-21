@@ -27,16 +27,18 @@ answers come back to them. Everything else keeps going through the tunnel:
 
 IPv6 breaks out only what goes **to a router of the VLAN**: the box learns
 its MAC address from its router advertisements and its neighbour
-advertisements (router flag), for 2 hours from the last one (renewed at
-most once an hour, so a router that keeps advertising never drops out), and
+advertisements (router flag), as far as they are valid by RFC 4861 (a hop
+limit of 255, a router advertisement from a link-local address), for 2
+hours from the last one (renewed at most once an hour, so a router that
+keeps advertising never drops out), and
 `wanderlan status` lists those it knows per VLAN. So
 devices of the VLAN with global addresses still reach each other directly,
 and until a router was seen IPv6 stays in the tunnel (also for a while
 after the service restarted: it learns them anew). The router's own public
 address breaks out too; add it to the exceptions if it must be reached
 through the tunnel. The routers of all VLANs share one map of 1024
-entries, and when it is full the oldest go (1.1.x kept 64 per VLAN in
-nftables and took no more).
+entries, a VLAN learns at most 16 new routers an hour, and when the map is
+full the oldest go (1.1.x kept 64 per VLAN in nftables and took no more).
 
 Which frames go to the router is decided by the BPF program of the trunk
 port as they come in, the routers of IPv6 are learned by the programs of

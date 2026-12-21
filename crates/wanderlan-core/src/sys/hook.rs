@@ -583,12 +583,20 @@ pub struct ToPort {
 /// half of [`ROUTERS6_TIMEOUT_SECS`]); an entry counts for
 /// [`ROUTERS6_TIMEOUT_SECS`] from then. (The dynamic sets `gw6_<id>` of
 /// 1.1.x added it and never renewed it: a router that kept advertising
-/// dropped out every two hours until its next advertisement.)
+/// dropped out every two hours until its next advertisement.) Under the
+/// broadcast MAC (no router's) the share of the VLAN: when its time began
+/// in the upper bits, the count of the new routers since in the lower 16
+/// ([`ROUTERS6_PER_VLAN`]).
 pub const ROUTERS6_MAP: &str = "wl_rtr6";
 /// Entries of the map.
 pub const ROUTERS6_MAP_SIZE: u32 = 1024;
 /// How long a learned router counts.
 pub const ROUTERS6_TIMEOUT_SECS: u64 = 7200;
+/// The new routers a VLAN learns at most in half of
+/// [`ROUTERS6_TIMEOUT_SECS`] (those it has are renewed all the same): the
+/// devices of one VLAN push the routers of the others out of the map no
+/// more.
+pub const ROUTERS6_PER_VLAN: u16 = 16;
 
 /// Name of the map of the learned endpoints (LRU hash, owned by the daemon,
 /// not pinned): key [`LearnKey`], value the time of the last keepalive (u64,

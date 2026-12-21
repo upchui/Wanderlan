@@ -616,6 +616,10 @@ impl Programs {
             else {
                 continue;
             };
+            // (The share of a VLAN, under the broadcast MAC: no router.)
+            if mac[0] & 1 != 0 {
+                continue;
+            }
             let age = Duration::from_nanos(now.saturating_sub(u64::from_ne_bytes(at)));
             if age < timeout {
                 out.push(Router6 { id, mac, age });
