@@ -426,14 +426,14 @@ impl PmtuGuard {
         }
     }
 
-    /// Takes over the ports of `other` (another network) and its floor
-    /// where that is lower.
-    fn extend(&mut self, other: &Self) {
+    /// Takes over the ports of `other` (another network, over IPv6 with
+    /// `v6`) and its floor where that is lower; one without a measurement
+    /// counts with the default.
+    fn extend(&mut self, other: &Self, v6: bool) {
         self.ports.extend(&other.ports);
-        self.floor = match (self.floor, other.floor) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        if self.floor.is_some() || other.floor.is_some() {
+            self.floor = Some(self.floor(v6).min(other.floor(v6)));
+        }
     }
 }
 
@@ -510,12 +510,12 @@ impl Shield {
         self.peers.extend(&other.peers);
         self.ports.extend(&other.ports);
         self.senders.extend(other.senders.iter().cloned());
-        for (mine, theirs) in [
-            (&mut self.pmtu, &other.pmtu),
-            (&mut self.pmtu6, &other.pmtu6),
+        for (mine, theirs, v6) in [
+            (&mut self.pmtu, &other.pmtu, false),
+            (&mut self.pmtu6, &other.pmtu6, true),
         ] {
             match (mine.as_mut(), theirs) {
-                (Some(mine), Some(theirs)) => mine.extend(theirs),
+                (Some(mine), Some(theirs)) => mine.extend(theirs, v6),
                 (None, Some(theirs)) => *mine = Some(theirs.clone()),
                 _ => {}
             }
@@ -2033,20 +2033,23 @@ mod tests {
         // Two floors, or one of the rules alone: written anew.
         let one = ip.replace("wl pmtu 1420 other", "wl pmtu 1412 other");
         assert!(!parse_state(&one).unwrap().holds(&table));
-        // The ports and the floor of all networks: the lower floor, before a
-        // measurement the measured one.
+        // The ports and the floor of all networks: the lower floor, one
+        // without a measurement with the default.
         let mut both = guard(Some(1420));
-        both.extend(&PmtuGuard {
-            ports: [51832].into(),
-            floor: Some(1300),
-        });
+        both.extend(
+            &PmtuGuard {
+                ports: [51832].into(),
+                floor: Some(1300),
+            },
+            false,
+        );
         assert_eq!(
             (both.ports, both.floor),
             ([51822, 51832].into(), Some(1300))
         );
         let mut first = guard(None);
-        first.extend(&guard(Some(1400)));
-        assert_eq!(first.floor, Some(1400));
+        first.extend(&guard(Some(1400)), false);
+        assert_eq!(first.floor, Some(1280));
         // The drops, as the counters of both rules have them.
         let counted = r#"{"nftables": [
             {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 7, "comment": "wl pmtu 1420 other", "expr": [{"counter": {"packets": 2, "bytes": 116}}, {"drop": null}]}},
@@ -2316,5 +2319,33 @@ mod tests {
             );
         }
         assert_eq!(pmtu_floor(1280, true), 1280);
+    }
+
+    #[test]
+    fn a_network_without_a_measurement_keeps_its_default_floor_beside_another() {
+        // Network a has measured 1500 (floor 1420); network b nothing yet,
+        // which on its own writes 1280. Together the lower one counts.
+        let guard = |port, floor| PmtuGuard {
+            ports: [port].into(),
+            floor,
+        };
+        let mut a = Shield {
+            pmtu: Some(guard(51821, Some(pmtu_floor(1500, false)))),
+            pmtu6: Some(guard(52821, Some(pmtu_floor(1500, true)))),
+            ..Shield::default()
+        };
+        let b = Shield {
+            pmtu: Some(guard(53821, None)),
+            pmtu6: Some(guard(54821, None)),
+            ..Shield::default()
+        };
+        a.extend(&b);
+        let floors =
+            [(&a.pmtu, false), (&a.pmtu6, true)].map(|(g, v6)| g.as_ref().unwrap().floor(v6));
+        assert_eq!(floors, [1280, 1281], "merged floors for the ports of b");
+        // Both without a measurement: the default stays.
+        let mut c = b.clone();
+        c.extend(&b);
+        assert_eq!(c.pmtu.unwrap().floor, None);
     }
 }

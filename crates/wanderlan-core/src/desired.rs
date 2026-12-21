@@ -1396,13 +1396,21 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .into_iter()
         .collect();
     // ICMP that would lower the path MTU of the box's sockets below what
-    // the paths to the peers take: the floor from the smallest one
-    // measured, for the ports of the network.
-    let measured = tunnels
+    // the paths to the peers take: the lowest floor of the peers, for the
+    // ports of the network; a peer not measured yet counts with the
+    // default (none at all: the default).
+    let v6 = family.is_v6();
+    let floors: Vec<Option<u16>> = tunnels
         .iter()
-        .filter_map(|t| runtime.pmtu.get(&t.peer))
-        .min()
-        .copied();
+        .map(|t| runtime.pmtu.get(&t.peer).map(|p| pmtu_floor(*p, v6)))
+        .collect();
+    let floor = floors.iter().any(Option::is_some).then(|| {
+        floors
+            .iter()
+            .map(|f| f.unwrap_or(PmtuGuard::default().floor(v6)))
+            .min()
+            .unwrap_or_default()
+    });
     let mut ports: BTreeSet<u16> = [cfg.control_port(), tunnel_port].into();
     if encrypted {
         ports.insert(wg_port);
@@ -1422,10 +1430,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .filter(|t| !t.encap.wireguard)
         .filter_map(|t| t.remote)
         .collect();
-    let pmtu = (!tunnels.is_empty()).then(|| PmtuGuard {
-        ports,
-        floor: measured.map(|p| pmtu_floor(p, family.is_v6())),
-    });
+    let pmtu = (!tunnels.is_empty()).then_some(PmtuGuard { ports, floor });
     let (pmtu, pmtu6) = if family.is_v6() {
         (None, pmtu)
     } else {
@@ -3078,9 +3083,15 @@ mod tests {
         let plain = derive(&config("heim"), &Runtime::default()).learn.shield;
         assert_eq!(ports(&plain.pmtu), Some(([51821, 51822].into(), None)));
         assert_eq!(plain.pmtu6, None);
-        // 80 bytes below the narrowest path measured to a peer.
+        // 80 bytes below the narrowest path measured to a peer (each one
+        // measured).
         let measured = Runtime {
-            pmtu: [("buero".into(), 1500), ("haus2".into(), 1400)].into(),
+            pmtu: [
+                ("buero".into(), 1500),
+                ("haus2".into(), 1400),
+                ("haus3".into(), 1500),
+            ]
+            .into(),
             ..Runtime::default()
         };
         let shield = derive(&config("heim"), &measured).learn.shield;
@@ -3094,6 +3105,18 @@ mod tests {
             ports(&shield.pmtu),
             Some(([51821, 51822, 51823].into(), Some(1320)))
         );
+    }
+
+    #[test]
+    fn a_peer_without_a_measurement_keeps_the_default_floor() {
+        // buero measured at 9000, haus2 not yet: haus2's genuine messages
+        // (its path may be 1280) pass, the floor is the default.
+        let one = Runtime {
+            pmtu: [("buero".into(), 9000)].into(),
+            ..Runtime::default()
+        };
+        let shield = derive(&config("heim"), &one).learn.shield;
+        assert_eq!(shield.pmtu.map(|g| g.floor(false)), Some(1280));
     }
 
     #[test]
