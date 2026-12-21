@@ -2,7 +2,7 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use unicode_width::UnicodeWidthChar as _;
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use wanderlan_core::identity::SiteId;
 
 /// An age in seconds: `12s`, `5m`, `3h`, `2d`.
@@ -94,13 +94,30 @@ pub fn clock_at(time_ms: u64, offset: i32) -> (String, String) {
     clock(u64::try_from(shifted).unwrap_or_default())
 }
 
-/// How much of `text` fits into `width` columns of the terminal (a wide
-/// character takes two, a combining one none): the bytes of the longest
-/// start that does, and its columns.
+/// How much of `text` fits into `width` columns of the terminal: the bytes
+/// of the longest start that does, and its columns. A character is
+/// measured with what goes with it, as the terminal draws it: the marks
+/// after it, a variation selector (an emoji in emoji style is two
+/// columns), a keycap mark, and an emoji joined to it by a zero width
+/// joiner; a wide character takes two columns, a combining one none.
 pub fn fitting(text: &str, width: usize) -> (usize, usize) {
     let mut used = 0;
-    for (at, c) in text.char_indices() {
-        let w = c.width().unwrap_or_default();
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, first)) = chars.next() {
+        let mut end = at + first.len_utf8();
+        while let Some(&(next_at, next)) = chars.peek() {
+            let joined = next == '\u{200d}';
+            if !joined && next.width().unwrap_or_default() > 0 {
+                break;
+            }
+            chars.next();
+            end = next_at + next.len_utf8();
+            // The emoji after a joiner goes with it.
+            if joined && let Some((after_at, after)) = chars.next() {
+                end = after_at + after.len_utf8();
+            }
+        }
+        let w = text[at..end].width();
         if used + w > width {
             return (at, used);
         }
