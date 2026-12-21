@@ -340,7 +340,7 @@ impl Controller {
         self.revisions.clear();
         self.flushes.clear();
         self.invites.clear();
-        self.join_failures.clear();
+        self.join_attempts = join::attempts();
         self.reload_wanted = false;
         self.last_repeated = None;
         self.forward_drops.clear();

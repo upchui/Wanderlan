@@ -18,7 +18,7 @@ mod status;
 mod sync;
 mod taken;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -717,9 +717,9 @@ struct Controller {
     reload_wanted: bool,
     generation: u64,
     invites: Invites,
-    /// Wrong invitation codes by where they came from
-    /// ([`crate::net::source_prefix`]).
-    join_failures: BTreeMap<IpAddr, VecDeque<Instant>>,
+    /// The join attempts that did not prove their code, by the network
+    /// they came from ([`join::attempts`]).
+    join_attempts: crate::rate::SourceLimits,
     /// The last warning about a wrong invitation code, and how many came
     /// since ([`Controller::wrong_invitation`]).
     join_refused: (Option<Instant>, u32),
@@ -1487,7 +1487,7 @@ impl Controller {
             reload_wanted: false,
             generation: 0,
             invites,
-            join_failures: BTreeMap::new(),
+            join_attempts: join::attempts(),
             join_refused: (None, 0),
             joining: false,
             last_repeated: None,
@@ -3650,7 +3650,7 @@ impl Controller {
             } => {
                 let _ = reply.send(self.join_code(from, selector));
             }
-            Input::JoinFailed { from } => self.join_wrong(from),
+            Input::JoinFailed { from } => self.join_failed(from),
             Input::Channel { id, from } => self.channel_seen(id, from),
             Input::JoinAnswer {
                 params,

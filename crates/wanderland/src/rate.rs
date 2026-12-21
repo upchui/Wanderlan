@@ -26,6 +26,13 @@ impl Rate {
             per: Duration::from_secs(1),
         }
     }
+
+    pub const fn per_minute(n: u32) -> Self {
+        Self {
+            n,
+            per: Duration::from_secs(60),
+        }
+    }
 }
 
 /// One bucket: its tokens when it was last looked at.
@@ -98,6 +105,16 @@ impl<K: Hash + Eq + Copy> Buckets<K> {
         true
     }
 
+    /// Gives a token of `key` back (one taken for what turned out not to
+    /// count).
+    pub fn give_back(&mut self, key: K, now: Instant) {
+        let rate = self.rate;
+        if let Some(bucket) = self.map.get_mut(&key) {
+            let level = (bucket.level(rate, now) + 1.0).min(f64::from(rate.n));
+            bucket.set(level, now);
+        }
+    }
+
     /// Room for one more bucket: those full again go first, else the one
     /// unused longest.
     fn make_room(&mut self, now: Instant) {
@@ -165,6 +182,17 @@ impl SourceLimits {
         }
         true
     }
+
+    /// Gives the tokens taken for something from `from` back.
+    pub fn give_back(&mut self, from: IpAddr, now: Instant) {
+        if let Some((rate, bucket)) = &mut self.all {
+            let level = (bucket.level(*rate, now) + 1.0).min(f64::from(rate.n));
+            bucket.set(level, now);
+        }
+        for (prefix, buckets) in &mut self.levels {
+            buckets.give_back(source_prefix(from, *prefix), now);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -230,5 +258,27 @@ mod tests {
             .count();
         assert_eq!(others, 10);
         assert!(!limits.allows(IpAddr::from([203, 0, 113, 1]), t0));
+    }
+
+    #[test]
+    fn a_token_given_back_counts_again_everywhere() {
+        let mut limits = SourceLimits::new(
+            &[
+                (Prefix::HOST, Rate::per_minute(5)),
+                (Prefix::SITE, Rate::per_minute(20)),
+            ],
+            Some(Rate::per_minute(5)),
+            4096,
+        );
+        let t0 = Instant::now();
+        let from = IpAddr::from([0x2001, 0xdb8, 1, 1, 0, 0, 0, 1]);
+        assert_eq!((0..8).filter(|_| limits.take(from, t0)).count(), 5);
+        limits.give_back(from, t0);
+        assert!(limits.take(from, t0));
+        assert!(!limits.allows(from, t0));
+        // A minute later, all of them again, and never more.
+        let later = t0 + Duration::from_secs(60);
+        limits.give_back(from, later);
+        assert_eq!((0..8).filter(|_| limits.take(from, later)).count(), 5);
     }
 }
