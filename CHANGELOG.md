@@ -2,6 +2,14 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [Unreleased]
+
+- Where a client behind NAT and its server had started at about the same time
+  (an update of both), the client missed the server's next start 1 time in
+  15. The tunnel then came back only once WireGuard took a new key by
+  itself: some seconds later than otherwise, and up to two minutes where the
+  client's side sent nothing. It notices the start now.
+
 ## [1.4.0] - 2026-12-20
 
 - wanderlan needs Linux 6.6 or later; what counts is the kernel that runs
