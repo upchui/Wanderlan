@@ -221,25 +221,24 @@ the network stay plain after the update; `wanderlan encrypt --all on
 --all off --confirm` first (1.1 does not read a network with encrypted
 tunnels), then downgrade every site together.
 
-**Back to 1.4.0 or older**, take these settings of the
-[breakout check](local-breakout.md) back first, while every site still
-runs the newer version: 1.4.0 and older do not read `check_mode`,
-`check_gateway` and `check_outage` of a breakout, nor `breakout_check_mode`
-and `breakout_check_outage` of a box. A box that goes back with one of them has
-no configuration it can read: it carries no tunnel and breaks out nothing,
-and its journal names the setting.
+**Back to 1.4.0 or older**, take the settings back that those versions do not
+read, while every site still runs the newer version:
 
-1. On a server, for each client that has them (`wanderlan breakout` shows
-   them): `wanderlan breakout <site> <vlans> on --check-mode fast
-   --check-gateway none --check-outage default --confirm`.
-2. On each box that set them for itself: `wanderlan settings
-   breakout-check-mode default --confirm` and `wanderlan settings
-   breakout-check-outage default --confirm`.
-3. Once `wanderlan status` shows every site in sync, downgrade.
+| Where | Setting | How to take it back |
+|-------|---------|---------------------|
+| the network, per breakout of a client | `check_mode`, `check_gateway`, `check_outage` of its [breakout check](local-breakout.md#breakout-check) | on its server: `wanderlan breakout <site> <vlans> on --check-mode fast --check-gateway none --check-outage default --confirm` (`wanderlan breakout` shows which have them) |
+| each box | `breakout_check_mode`, `breakout_check_outage` | `wanderlan settings breakout-check-mode default --confirm`, `wanderlan settings breakout-check-outage default --confirm` |
+| each box | its [box interfaces](box-interfaces.md) (`[interfaces.<VLAN>]`, also those of a tunnel with a trunk of its own) | `wanderlan interface remove <vlan> --confirm` for each (`wanderlan interface` lists them; with several networks `--net <name>`, for a trunk of its own `--tunnel <site>`) |
 
-The check then runs fast, as the older version knows it, and asks the
-gateway each device uses. A box that went back too early works again once it
-is updated.
+Then, once `wanderlan status` shows every site in sync, downgrade. The
+breakout check then runs fast, as the older version knows it, and asks the
+gateway each device uses. The box has no address in the VLANs any more: do
+the last step by its uplink, not by SSH to a box interface.
+
+A box that goes back with one of these settings has no configuration it can
+read: it carries no tunnel, breaks out nothing and has no box interface, and
+its journal names the setting. The files stay as they are, and it works again
+as before once it is updated.
 
 ## What the package installs
 
