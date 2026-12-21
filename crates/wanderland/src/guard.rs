@@ -20,8 +20,20 @@ use crate::sockdiag::{
 #[derive(Default)]
 struct State {
     guard: Option<Guard>,
+    /// Why the guard is not in place.
     problem: Option<String>,
+    /// What the last sweep left (why it failed): swept again with each
+    /// [`set`] while there is something.
+    left: Option<String>,
     wanted: Option<Wanted>,
+}
+
+impl State {
+    /// [`set`] has something to do for `wanted`: it is new, or the last
+    /// sweep left something.
+    fn due(&self, wanted: &Wanted) -> bool {
+        self.wanted.as_ref() != Some(wanted) || self.left.is_some()
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -50,7 +62,14 @@ pub fn start() {
 
 /// Why local users are not kept from the tunnels, if they are not.
 pub fn problem() -> Option<String> {
-    state().as_ref().and_then(|s| s.problem.clone())
+    let state = state();
+    let state = state.as_ref()?;
+    let parts: Vec<&str> = [&state.problem, &state.left]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// What the guard keeps for the box as `merged` wants it: the ports of
@@ -110,7 +129,7 @@ pub fn ports_in_files(paths: &crate::files::Paths) -> Vec<u16> {
 }
 
 /// Gives the guard what it keeps now and closes the sockets of other users
-/// that reach it already.
+/// that reach it already (again while the last sweep left something).
 pub fn set(wanted: Wanted) {
     let mut state = state();
     let Some(state) = state.as_mut() else {
@@ -119,21 +138,30 @@ pub fn set(wanted: Wanted) {
     let Some(guard) = &state.guard else {
         return;
     };
-    if state.wanted.as_ref() == Some(&wanted) {
+    if !state.due(&wanted) {
         return;
     }
-    if let Err(e) = guard.set(&wanted) {
-        warn!("Local users are not kept from the tunnels: {e}");
-        state.problem = Some(e);
-        return;
+    if state.wanted.as_ref() != Some(&wanted) {
+        if let Err(e) = guard.set(&wanted) {
+            warn!("Local users are not kept from the tunnels: {e}");
+            state.problem = Some(e);
+            return;
+        }
+        state.problem = None;
+        state.wanted = Some(wanted.clone());
     }
-    state.problem = None;
-    match sweep(&wanted) {
-        Ok(0) => {}
-        Ok(n) => info!("{n} sockets of other users that reached the tunnels were closed"),
-        Err(e) => warn!("Sockets of other users that reach the tunnels stay open: {e}"),
+    let swept = sweep(&wanted);
+    if swept.closed > 0 {
+        info!(
+            "{} sockets of other users that reached the tunnels were closed",
+            swept.closed
+        );
     }
-    state.wanted = Some(wanted);
+    let left = swept.left();
+    if let Some(left) = left.as_ref().filter(|l| state.left.as_ref() != Some(*l)) {
+        warn!("Local users are not kept from the tunnels: {left}");
+    }
+    state.left = left;
 }
 
 /// The mount point of the cgroup v2 hierarchy the daemon sees.
@@ -223,47 +251,91 @@ fn reaches(socket: &Socket, wanted: &Wanted) -> bool {
             || wanted.binds.contains(&socket.local_port))
 }
 
-/// Closes the sockets of other users that reach what the guard keeps: how
-/// many.
-fn sweep(wanted: &Wanted) -> std::io::Result<usize> {
-    let mut diag = Diag::open()?;
-    let mut closed = 0;
+/// What a sweep did.
+#[derive(Debug, Default)]
+struct Swept {
+    /// The sockets closed.
+    closed: usize,
+    /// The sockets it could not close.
+    failed: usize,
+    /// The first error (the sweep went on with the rest).
+    error: Option<std::io::Error>,
+}
+
+impl Swept {
+    /// What it left, for the status: why it failed.
+    fn left(&self) -> Option<String> {
+        let e = self.error.as_ref()?;
+        Some(match self.failed {
+            0 => format!("sockets of other users that reach the tunnels may stay open: {e}"),
+            n => format!("{n} sockets of other users that reach the tunnels stay open: {e}"),
+        })
+    }
+}
+
+/// Closes the sockets of other users that reach what the guard keeps. An
+/// error stops only what it is in (a protocol, a socket).
+fn sweep(wanted: &Wanted) -> Swept {
+    let mut swept = Swept::default();
     let mut seq = 1;
     for proto in [TCP4, TCP6, UDP4, UDP6] {
-        let mut found = Vec::new();
-        let dump = request(
-            seq,
-            (SOCK_DIAG_BY_FAMILY, DUMP),
+        // (A socket of its own for each: one that failed may hold the rest
+        // of an answer.)
+        let result = Diag::open()
+            .and_then(|mut diag| sweep_protocol(&mut diag, proto, wanted, &mut seq, &mut swept));
+        if let Err(e) = result {
+            swept.error.get_or_insert(e);
+        }
+    }
+    swept
+}
+
+/// [`sweep`] for the sockets of `proto`.
+fn sweep_protocol(
+    diag: &mut Diag,
+    proto: (u8, u8),
+    wanted: &Wanted,
+    seq: &mut u32,
+    swept: &mut Swept,
+) -> std::io::Result<()> {
+    let mut found = Vec::new();
+    *seq += 1;
+    let dump = request(
+        *seq,
+        (SOCK_DIAG_BY_FAMILY, DUMP),
+        proto,
+        0,
+        u32::MAX,
+        &[0; 48],
+        &[],
+    );
+    diag.dump(&dump, |msg| {
+        found.extend(socket(msg).filter(|s| reaches(s, wanted)).map(|s| s.id));
+    })?;
+    for id in found {
+        *seq += 1;
+        diag.send(&request(
+            *seq,
+            (SOCK_DESTROY, ACKED),
             proto,
             0,
             u32::MAX,
-            &[0; 48],
+            &id,
             &[],
-        );
-        diag.dump(&dump, |msg| {
-            found.extend(socket(msg).filter(|s| reaches(s, wanted)).map(|s| s.id));
-        })?;
-        for id in found {
-            seq += 1;
-            diag.send(&request(
-                seq,
-                (SOCK_DESTROY, ACKED),
-                proto,
-                0,
-                u32::MAX,
-                &id,
-                &[],
-            ))?;
-            match diag.receive(|_| {})? {
-                Part::Done => closed += 1,
-                // (Gone by itself.)
-                Part::Error(libc::ENOENT) | Part::More => {}
-                Part::Error(e) => return Err(std::io::Error::from_raw_os_error(e)),
+        ))?;
+        match diag.receive(|_| {})? {
+            Part::Done => swept.closed += 1,
+            // (Gone by itself.)
+            Part::Error(libc::ENOENT) | Part::More => {}
+            Part::Error(e) => {
+                swept.failed += 1;
+                swept
+                    .error
+                    .get_or_insert(std::io::Error::from_raw_os_error(e));
             }
         }
-        seq += 1;
     }
-    Ok(closed)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -285,6 +357,55 @@ mod tests {
         let ports = ports_in_files(&paths);
         assert!(ports.contains(&51830), "{ports:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sweep_that_left_something_is_done_again() {
+        let wanted = Wanted {
+            binds: [51821].into(),
+            ..Wanted::default()
+        };
+        let mut state = State {
+            wanted: Some(wanted.clone()),
+            ..State::default()
+        };
+        assert!(!state.due(&wanted));
+        assert!(state.due(&Wanted::default()));
+        state.left = Some("sockets of other users that reach the tunnels may stay open".into());
+        assert!(state.due(&wanted));
+    }
+
+    #[test]
+    fn a_sweep_goes_on_past_a_socket_it_cannot_close_and_says_so() {
+        // (Only a user without CAP_NET_ADMIN gets EPERM, and only another
+        // user than root is swept.)
+        use std::os::unix::fs::MetadataExt as _;
+        if std::fs::metadata("/proc/self").map_or(true, |m| m.uid() == 0) {
+            eprintln!("run as root: skipped");
+            return;
+        }
+        let sockets: Vec<std::net::UdpSocket> = ["240.0.0.2:9", "240.0.0.3:9"]
+            .iter()
+            .filter_map(|to| {
+                let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+                s.connect(to).ok().map(|()| s)
+            })
+            .collect();
+        if sockets.len() < 2 {
+            eprintln!("no route to 240.0.0.0/4: skipped");
+            return;
+        }
+        let swept = sweep(&Wanted::default());
+        let Some(e) = &swept.error else {
+            panic!("closed without CAP_NET_ADMIN: {swept:?}");
+        };
+        if e.raw_os_error() != Some(libc::EPERM) {
+            eprintln!("no sock_diag for UDP ({e}): skipped");
+            return;
+        }
+        assert!(swept.failed >= 2, "{swept:?}");
+        let left = swept.left().unwrap();
+        assert!(left.contains("stay open"), "{left}");
     }
 
     #[test]
