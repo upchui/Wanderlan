@@ -38,7 +38,10 @@ impl Controller {
             f.back()
                 .is_some_and(|t| now.duration_since(*t) <= JOIN_FAILURE_WINDOW)
         });
-        let failures = self.join_failures.entry(join_source(from)).or_default();
+        let failures = self
+            .join_failures
+            .entry(crate::net::source_prefix(from, crate::net::Prefix::HOST))
+            .or_default();
         while failures
             .front()
             .is_some_and(|t| now.duration_since(*t) > JOIN_FAILURE_WINDOW)
@@ -52,7 +55,7 @@ impl Controller {
     pub(super) fn join_wrong(&mut self, from: IpAddr) {
         let from = from.to_canonical();
         self.join_failures
-            .entry(join_source(from))
+            .entry(crate::net::source_prefix(from, crate::net::Prefix::HOST))
             .or_default()
             .push_back(Instant::now());
         self.wrong_invitation(from);

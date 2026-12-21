@@ -709,7 +709,8 @@ struct Controller {
     reload_wanted: bool,
     generation: u64,
     invites: Invites,
-    /// Wrong invitation codes by where they came from ([`join_source`]).
+    /// Wrong invitation codes by where they came from
+    /// ([`crate::net::source_prefix`]).
     join_failures: BTreeMap<IpAddr, VecDeque<Instant>>,
     /// The last warning about a wrong invitation code, and how many came
     /// since ([`Controller::wrong_invitation`]).
@@ -1704,15 +1705,6 @@ async fn remove_network(
 /// Warnings about wrong invitation codes come at most this often (with how
 /// many came since).
 const JOIN_WARN_EVERY: Duration = Duration::from_secs(60);
-
-/// Where wrong invitation codes are counted: by address, an IPv6 address by
-/// its /64 (one host may have all of it).
-fn join_source(from: IpAddr) -> IpAddr {
-    match from.to_canonical() {
-        IpAddr::V6(a) => IpAddr::V6((u128::from(a) & !u128::from(u64::MAX)).into()),
-        v4 => v4,
-    }
-}
 
 impl Controller {
     /// A join with a wrong invitation code from `from`: a warning, at most
@@ -7153,22 +7145,6 @@ mod tests {
         for answers in [false, true] {
             stopped_in_a_removal(answers).await;
         }
-    }
-
-    #[test]
-    fn wrong_invitation_codes_count_per_ipv6_network() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(
-            join_source(ip("2001:db8:1:2:aaaa::1")),
-            join_source(ip("2001:db8:1:2:bbbb::7"))
-        );
-        assert_eq!(join_source(ip("2001:db8:1:2::1")), ip("2001:db8:1:2::"));
-        assert_ne!(
-            join_source(ip("2001:db8:1:2::1")),
-            join_source(ip("2001:db8:1:3::1"))
-        );
-        assert_eq!(join_source(ip("192.0.2.7")), ip("192.0.2.7"));
-        assert_eq!(join_source(ip("::ffff:192.0.2.7")), ip("192.0.2.7"));
     }
 
     #[test]

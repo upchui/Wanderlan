@@ -594,6 +594,15 @@ with them in effect. A newer revision with the same content (a change
 elsewhere in the network that does not concern this site) is taken over
 without applying anything.
 
+A site serves 64 connections at its control port at once (with the former
+ports): 8 from one source (an IPv4 address, an IPv6 /64), 32 from one IPv6
+/48, and the last 16 only for connections from the address of a known
+peer. Until it named its request in the channel (or sent the first message
+of a join), a connection has 5 s; a site closes one beyond the limits at
+once and logs that once a minute. A site that finds the connection closed
+at once says so ("… closed the connection at once (busy or a firewall)"),
+or that the peer runs an older wanderlan where its probes say so.
+
 Over IPv6 every site listens on its address, and its probes and
 connections leave from there (not from a temporary address of the privacy
 extensions, which its peers would not know). A client whose address is not

@@ -14,6 +14,38 @@ pub fn canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
+/// How much of a source address the limits of what anyone may ask before
+/// it proves who it is count together: the leading bits of an IPv4 and of
+/// an IPv6 address ([`source_prefix`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Prefix {
+    pub v4: u8,
+    pub v6: u8,
+}
+
+impl Prefix {
+    /// One host: an IPv4 address, an IPv6 /64 (one host may have all of
+    /// it).
+    pub const HOST: Self = Self { v4: 32, v6: 64 };
+    /// The network of a site over IPv6, a /48 (over IPv4 the address).
+    pub const SITE: Self = Self { v4: 32, v6: 48 };
+}
+
+/// The `prefix` of the source address `from` (an IPv4-mapped address as
+/// IPv4), the other bits 0: where what comes from there is counted.
+pub fn source_prefix(from: IpAddr, prefix: Prefix) -> IpAddr {
+    match from.to_canonical() {
+        IpAddr::V4(a) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix.v4.min(32)));
+            IpAddr::V4((u32::from(a) & mask.unwrap_or(0)).into())
+        }
+        IpAddr::V6(a) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix.v6.min(128)));
+            IpAddr::V6((u128::from(a) & mask.unwrap_or(0)).into())
+        }
+    }
+}
+
 /// The address "any" of the family of `like`.
 pub fn unspecified(like: IpAddr) -> IpAddr {
     match like {
@@ -138,6 +170,26 @@ mod tests {
         let six: SocketAddr = "[2001:db8::1]:4000".parse().unwrap();
         assert_eq!(canonical(six), six);
         assert_eq!(unspecified(six.ip()), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn sources_count_per_ipv4_address_or_ipv6_network() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let host = |s| source_prefix(ip(s), Prefix::HOST);
+        assert_eq!(host("2001:db8:1:2:aaaa::1"), host("2001:db8:1:2:bbbb::7"));
+        assert_eq!(host("2001:db8:1:2::1"), ip("2001:db8:1:2::"));
+        assert_ne!(host("2001:db8:1:2::1"), host("2001:db8:1:3::1"));
+        assert_eq!(host("192.0.2.7"), ip("192.0.2.7"));
+        assert_eq!(host("::ffff:192.0.2.7"), ip("192.0.2.7"));
+        let site = |s| source_prefix(ip(s), Prefix::SITE);
+        assert_eq!(site("2001:db8:1:2::1"), ip("2001:db8:1::"));
+        assert_eq!(site("192.0.2.7"), ip("192.0.2.7"));
+        let network = |s| source_prefix(ip(s), Prefix { v4: 24, v6: 64 });
+        assert_eq!(network("::ffff:192.0.2.7"), ip("192.0.2.0"));
+        assert_eq!(network("2001:db8:1:2::1"), ip("2001:db8:1:2::"));
+        let all = Prefix { v4: 0, v6: 0 };
+        assert_eq!(source_prefix(ip("203.0.113.9"), all), ip("0.0.0.0"));
+        assert_eq!(source_prefix(ip("2001:db8::9"), all), ip("::"));
     }
 
     #[test]
