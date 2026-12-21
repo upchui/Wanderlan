@@ -483,7 +483,14 @@ the version of wanderlan it runs (the status shows it per neighbour and
 warns where one runs another version). An
 answer counts for the neighbour that was asked, and only from where the
 request went (with its sequence number): a client at a new public address
-is asked there and answers its server from there.
+is asked there and answers its server from there. A copy of a request may
+come from anywhere: a server challenges a client at once where its
+requests come from, with a probe no larger than the request (at most once
+a second per address, and four times a second per client at addresses
+that do not vouch for it; the endpoint WireGuard learned for it and the
+source of its last channel do), and tests its tunnel only where it
+answered. Once a neighbour answered a probe, only the requests of the run
+of its daemon that answered count (its answers carry a tag of the run).
 
 A neighbour whose identity a site does not know yet (a site written by
 hand with its name, until the sites have exchanged their claims; one that

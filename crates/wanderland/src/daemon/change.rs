@@ -347,6 +347,7 @@ impl Controller {
         // Where the clients are. (A fetch, a push or a join still running
         // answers into the flags; they stay.)
         self.control_endpoints.clear();
+        self.channel_from.clear();
         self.endpoint_seen.clear();
         // Nothing that ran before the start applies any more.
         self.direct_before = None;

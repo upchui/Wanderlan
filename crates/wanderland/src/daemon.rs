@@ -233,6 +233,14 @@ pub enum Input {
         /// Source address of the connection.
         from: IpAddr,
     },
+    /// A peer whose identity this site knows asked in the channel, which
+    /// proved its identity.
+    Channel {
+        /// Its identity.
+        id: SiteId,
+        /// Source address of the connection.
+        from: IpAddr,
+    },
     /// A peer fetches the network of this site.
     SyncServed {
         /// What it gets.
@@ -736,6 +744,12 @@ struct Controller {
     /// Where the control traffic of the clients comes from (confirmed by a
     /// challenge): the address their tunnel packets must come from too.
     control_endpoints: BTreeMap<SiteId, SocketAddr>,
+    /// Where the channels of the peers came from last (the handshake proved
+    /// their identity), and the addresses of the endpoints WireGuard
+    /// learned for them: their probes from there are challenged first
+    /// ([`probe::Vouched`]).
+    channel_from: BTreeMap<SiteId, IpAddr>,
+    wg_endpoints: BTreeMap<SiteId, IpAddr>,
     /// When to read the learned tunnel endpoints of the clients next.
     learn_next: Instant,
     /// When the last keepalive came from the endpoint each client uses
@@ -1483,6 +1497,8 @@ impl Controller {
             keyring: None,
             peer_keys: BTreeMap::new(),
             control_endpoints: BTreeMap::new(),
+            channel_from: BTreeMap::new(),
+            wg_endpoints: BTreeMap::new(),
             learn_next: Instant::now(),
             endpoint_seen: BTreeMap::new(),
             wg_set: BTreeMap::new(),
@@ -3635,6 +3651,7 @@ impl Controller {
                 let _ = reply.send(self.join_code(from, selector));
             }
             Input::JoinFailed { from } => self.join_wrong(from),
+            Input::Channel { id, from } => self.channel_seen(id, from),
             Input::JoinAnswer {
                 params,
                 result,
@@ -4171,6 +4188,17 @@ impl Controller {
                 "Site \"{label}\" runs {theirs}; this site runs {own}: update every site of the network to the same version"
             ),
         );
+    }
+
+    /// A peer with the identity `id` asked in the channel from `from`.
+    fn channel_seen(&mut self, id: SiteId, from: IpAddr) {
+        let from = from.to_canonical();
+        let peer = self.peer_keys.iter().find(|(_, k)| k.id == id);
+        if let Some((peer, _)) = peer
+            && self.channel_from.insert(*peer, from) != Some(from)
+        {
+            self.publish();
+        }
     }
 
     /// A direct peer sends the probes of an older version, in the clear

@@ -667,6 +667,13 @@ async fn serve_channel(
             remote.fingerprint()
         );
     }
+    // Where a peer asks from: its probes from there are challenged first.
+    if offer.keyed.contains_key(&remote) {
+        let _ = inputs.try_send(Input::Channel {
+            id: remote,
+            from: from.ip(),
+        });
+    }
     match word {
         "SYNC" => serve_sync(args, from, offer, inputs, &mut reader, &mut write).await,
         "SPEED" => {

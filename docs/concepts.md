@@ -100,7 +100,11 @@ seconds. The server sends a small test frame to the client's address at the
 tunnel port, from another port than the tunnel port: a packet that no NAT
 mapping and no firewall connection lets in unless the client is reachable
 from outside. It carries a tag of the tunnel's keys over the request, so
-nobody else can send it. If it arrives, both ends switch the tunnel to
+nobody else can send it. The server sends it only to the address where the
+client answered a probe of the server (its challenge), never where only a
+request came from (a copy of one may come from anywhere): after a start of
+the server a tunnel that does not run `direct` says `nat: not tested yet`
+until then, a moment. If it arrives, both ends switch the tunnel to
 `direct`; after two failed tests in a row they go back to `nat`, and the
 pause before the next test doubles (up to a day), so a NAT that only stays
 open while the client sends from the tunnel port cannot make it flap. Behind

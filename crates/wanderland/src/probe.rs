@@ -16,7 +16,11 @@
 //! was probed, and only from the address and port the probe went to (with
 //! its sequence number), not for the peer at its source address: a client
 //! at a new address is challenged there and answers from there, and clients
-//! behind one NAT share an address. Probes of older versions (`WLP1` to
+//! behind one NAT share an address. A copy of a request of a client may
+//! come from anywhere: it is challenged at once where its requests come
+//! from, with a probe no larger than the request, within limits per source
+//! and per client (see [`challenge_at`]), and its tunnel is tested only
+//! where it answered. Probes of older versions (`WLP1` to
 //! `WLP3`, in the clear) are never answered: the sync and the tunnels with
 //! such a peer stay stopped until it is updated; the version a `WLP3`
 //! request says its sender runs is told ([`ProbeEvent::Older`]).
@@ -85,8 +89,10 @@
 //! a change back that it had told, or moved while the client was off.
 //!
 //! What a request says counts only if it is newer than every request of the
-//! peer before it (see [`Fresh`]): a copy of an old one, sent again by
-//! anyone, gets the same answer but changes nothing here.
+//! peer before it, and once the peer answered a probe only if it comes from
+//! the run of its daemon that answered (see [`Fresh`]): a copy of an old
+//! one, sent again by anyone, gets the same answer but changes nothing
+//! here.
 //!
 //! The probes run over the family of the network's addresses: over IPv6
 //! the outer header takes 20 bytes more, the path MTU is searched from the
@@ -103,7 +109,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 use wanderlan_core::identity::{Identity, PairKeys, PeerIdentity, SiteId};
 use wanderlan_core::lanes::LaneOffer;
@@ -111,6 +117,8 @@ use wanderlan_core::mtu::{self, wire};
 use wanderlan_core::nat;
 
 use crate::former::Formers;
+use crate::net::Prefix;
+use crate::rate::{Buckets, Rate, SourceLimits};
 
 /// Interval between reachability/RTT probes.
 pub const RTT_INTERVAL: Duration = Duration::from_secs(5);
@@ -176,6 +184,14 @@ const FORMER_SEQ: u32 = 0x8000_0000;
 /// From this sequence number on the probes begin a new run (another nonce,
 /// from 1 again): the first lane never reaches the second.
 const SEQ_RENEW: u32 = 0x7000_0000;
+/// Challenges to one source at most ([`Prefix::HOST`]): copies of a
+/// request sent again and again from there bring no more.
+const CHALLENGES_PER_SOURCE: Rate = Rate::per_second(1);
+/// Challenges for one passive peer at most to addresses that do not vouch
+/// for it ([`Vouched`]).
+const CHALLENGES_PER_PEER: Rate = Rate::per_second(4);
+/// Sources whose challenges are counted at most.
+const CHALLENGE_SOURCES: usize = 4096;
 
 /// The keys towards one peer whose identity is known.
 #[derive(Debug, Clone)]
@@ -250,6 +266,9 @@ pub struct ProbeConfig {
     /// key, maybe behind NAT): probed only where their authenticated probes
     /// come from, once that place answered a challenge.
     pub passive: BTreeSet<SiteId>,
+    /// Where the passive peers were seen by more than their probes: their
+    /// requests from there are challenged first ([`Candidates`]).
+    pub vouched: BTreeMap<SiteId, Vouched>,
     /// Further control ports where a peer may be, asked while it does not
     /// answer at its own: the server of a client
     /// ([`wanderlan_core::desired::Runtime::control_ports_elsewhere`]).
@@ -325,6 +344,24 @@ pub struct UplinkTunnel {
     /// The tunnel is set to run through NAT here: no test, and no claim to
     /// be reached (its server runs it through NAT then too).
     pub nat: bool,
+}
+
+/// Where a passive peer was seen by more than a request (a copy of one may
+/// come from anywhere).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Vouched {
+    /// The address of the endpoint WireGuard learned for it (from its
+    /// handshakes, which prove its key).
+    pub wireguard: Option<IpAddr>,
+    /// Where its last channel came from (the handshake proved its
+    /// identity).
+    pub channel: Option<IpAddr>,
+}
+
+impl Vouched {
+    fn contains(&self, ip: IpAddr) -> bool {
+        self.wireguard == Some(ip) || self.channel == Some(ip)
+    }
 }
 
 impl ProbeConfig {
@@ -669,15 +706,20 @@ fn lane(seq: u32) -> usize {
 /// run that still sends wins, and the runs it replaced never count again.
 /// A daemon keeps its nonce over another control port (see [`run`]).
 ///
-/// What is left open: right after this daemon starts nothing is known, and
-/// a copy of an old run sent steadily from then on counts as the run for as
-/// long as it has requests of that run to send. A run counter under the tag
-/// of a request would close that; left for later.
+/// Right after this daemon starts nothing is known, and a copy of an old
+/// run sent from then on counts as the run. Once the peer answers a probe
+/// (a challenge, see [`challenge`]), its answer carries the tag of its run
+/// ([`wire::run_tag`]): from then on only requests of a run with that tag
+/// count, at once, and a run with another one is replaced
+/// ([`Fresh::confirm`]). What is left open: an old run with the same tag
+/// (one in 15); a run counter under the tag of a request would close that.
 #[derive(Default)]
 struct Fresh {
     run: Option<Run>,
     /// The runs replaced, the last first (at most [`OLD_NONCES`]).
     old: VecDeque<wire::Nonce>,
+    /// The tag of the run of the peer's daemon that answered a probe last.
+    confirmed: Option<u8>,
 }
 
 /// How a verified request stands against those before it.
@@ -693,12 +735,21 @@ enum Seen {
 
 impl Fresh {
     fn check(&mut self, nonce: wire::Nonce, seq: u32, now: Instant) -> Seen {
-        if self.old.contains(&nonce) {
+        if self.old.contains(&nonce)
+            || self
+                .confirmed
+                .is_some_and(|tag| tag != wire::run_tag(&nonce))
+        {
             return Seen::Stale;
         }
         let Some(run) = &mut self.run else {
             self.run = Some(Run::new(nonce, seq, now));
-            return Seen::Fresh;
+            // (After a run that [`Self::confirm`] replaced: a new one.)
+            return if self.old.is_empty() {
+                Seen::Fresh
+            } else {
+                Seen::Restarted
+            };
         };
         if run.nonce == nonce {
             let top = &mut run.top[lane(seq)];
@@ -716,6 +767,91 @@ impl Fresh {
         self.old.truncate(OLD_NONCES);
         self.run = Some(Run::new(nonce, seq, now));
         Seen::Restarted
+    }
+
+    /// The run of the peer's daemon with `tag` answered a probe: only its
+    /// requests count from now on, the first one at once.
+    fn confirm(&mut self, tag: u8) {
+        self.confirmed = Some(tag);
+        if let Some(run) = self.run.take_if(|run| wire::run_tag(&run.nonce) != tag) {
+            self.old.push_front(run.nonce);
+            self.old.truncate(OLD_NONCES);
+        }
+    }
+}
+
+/// The challenges out to the places of a passive peer that its verified
+/// requests came from (see [`challenge_at`]): a copy of a request may come
+/// from anywhere, so a source at an address that vouches for the peer
+/// ([`Vouched`]) has a slot of its own, and every other one shares two, a
+/// new one in the place of one at random (whose challenge ends). Copies
+/// sent again and again from elsewhere never keep the peer's own requests
+/// from their challenge.
+#[derive(Debug, Default)]
+struct Candidates {
+    wireguard: Option<(SocketAddr, AbortHandle)>,
+    channel: Option<(SocketAddr, AbortHandle)>,
+    others: [Option<(SocketAddr, AbortHandle)>; 2],
+}
+
+impl Candidates {
+    fn slots(&self) -> impl Iterator<Item = &Option<(SocketAddr, AbortHandle)>> {
+        [&self.wireguard, &self.channel]
+            .into_iter()
+            .chain(&self.others)
+    }
+
+    /// Whether a challenge is out to `at`.
+    fn waits(&self, at: SocketAddr) -> bool {
+        self.slots().flatten().any(|(a, _)| *a == at)
+    }
+
+    /// The slot of a challenge to `at`.
+    fn slot(&mut self, at: SocketAddr, vouched: Vouched) -> &mut Option<(SocketAddr, AbortHandle)> {
+        if vouched.wireguard == Some(at.ip()) {
+            return &mut self.wireguard;
+        }
+        if vouched.channel == Some(at.ip()) {
+            return &mut self.channel;
+        }
+        let free = self.others.iter().position(Option::is_none);
+        let index =
+            free.unwrap_or_else(|| crate::random::bytes::<1>().map_or(0, |[b]| usize::from(b & 1)));
+        let [first, second] = &mut self.others;
+        if index == 0 { first } else { second }
+    }
+
+    /// The challenge to `at` ended.
+    fn done(&mut self, at: SocketAddr) {
+        for slot in [&mut self.wireguard, &mut self.channel]
+            .into_iter()
+            .chain(&mut self.others)
+        {
+            if slot.as_ref().is_some_and(|(a, _)| *a == at) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// What the challenges may still send ([`CHALLENGES_PER_SOURCE`],
+/// [`CHALLENGES_PER_PEER`]).
+#[derive(Debug)]
+struct ChallengeLimits {
+    by_source: SourceLimits,
+    by_peer: Buckets<SiteId>,
+}
+
+impl Default for ChallengeLimits {
+    fn default() -> Self {
+        Self {
+            by_source: SourceLimits::new(
+                &[(Prefix::HOST, CHALLENGES_PER_SOURCE)],
+                None,
+                CHALLENGE_SOURCES,
+            ),
+            by_peer: Buckets::new(CHALLENGES_PER_PEER, CHALLENGE_SOURCES),
+        }
     }
 }
 
@@ -745,9 +881,11 @@ struct Shared {
     /// Where a passive peer was that does not answer any more, and since
     /// when (see [`LEFT`]).
     left: Mutex<HashMap<SiteId, (SocketAddr, Instant)>>,
-    /// Where authenticated requests of passive peers came from lately, to be
-    /// confirmed by a challenge.
-    candidates: Mutex<HashMap<SiteId, SocketAddr>>,
+    /// The challenges out to where verified requests of passive peers came
+    /// from.
+    candidates: Mutex<HashMap<SiteId, Candidates>>,
+    /// What the challenges may still send.
+    challenges: Mutex<ChallengeLimits>,
     /// The socket the test frames leave from (not the tunnel port).
     test_socket: Option<UdpSocket>,
     /// The last test frame per passive peer: to which address, when, for
@@ -823,6 +961,13 @@ impl Shared {
     fn run(&self, peer: SiteId) -> Option<wire::Nonce> {
         let fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
         fresh.get(&peer)?.run.as_ref().map(|r| r.nonce)
+    }
+
+    /// The run of `peer`'s daemon with `tag` answered a probe
+    /// ([`Fresh::confirm`]).
+    fn confirm_run(&self, peer: SiteId, tag: u8) {
+        let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
+        fresh.entry(peer).or_default().confirm(tag);
     }
 
     /// The keys towards a peer that claims `id`, derived once.
@@ -1139,6 +1284,7 @@ async fn run(
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
+            challenges: Mutex::new(ChallengeLimits::default()),
             test_socket,
             tests: Mutex::new(HashMap::new()),
             reported: Mutex::new(HashMap::new()),
@@ -1667,7 +1813,10 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
     // The peers whose probes of an older version were told, with the
     // version they said.
     let mut older: HashMap<SiteId, Option<String>> = HashMap::new();
+    // The challenges out (they end with the receiver).
+    let mut challenges: JoinSet<()> = JoinSet::new();
     loop {
+        while challenges.try_join_next().is_some() {}
         let (n, from) = match shared.socket.recv_from(&mut buf).await {
             Ok(r) => r,
             Err(e) => {
@@ -1809,16 +1958,17 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // The second byte of flags, to a run that reads it.
         let more = wire::reads_more(&request.nonce).then_some(if keyed { more } else { 0 });
         // A request carries nothing that tells a copy sent again from
-        // elsewhere: of a client, what it says (the test of its tunnel, its
-        // ports) counts only from the address where it answered a
-        // challenge (or before one).
-        let at_endpoint = !passive
-            || shared
-                .endpoints
-                .lock()
-                .ok()
-                .and_then(|e| e.get(&peer).copied())
-                .is_none_or(|e| e.ip() == from.ip());
+        // elsewhere: of a client, what it says (its ports) counts only from
+        // the address where it answered a challenge (or before one), and
+        // its tunnel is tested only there.
+        let endpoint = shared
+            .endpoints
+            .lock()
+            .ok()
+            .and_then(|e| e.get(&peer).copied())
+            .filter(|_| passive);
+        let confirmed = endpoint.is_some_and(|e| e.ip() == from.ip());
+        let at_endpoint = !passive || endpoint.is_none() || confirmed;
         // And a copy of an old request changes nothing: what it says counts
         // only if it is newer than every one before it (see `Fresh`). The
         // answer is the same either way (the peer measures with it).
@@ -1838,9 +1988,10 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // (without the flag it would go through NAT), but a copy gets no
         // test frame and reports nothing. Nor does a request from a former
         // control port of the client (the second lane): it brings the
-        // ports, not the test.
+        // ports, not the test. Nor one from where the client has not
+        // answered a challenge yet (a copy may come from anywhere).
         if passive && at_endpoint {
-            let reached = if fresh && lane(request.seq) == 0 {
+            let reached = if fresh && lane(request.seq) == 0 && confirmed {
                 serve_direct(&shared, &table, &events, peer, from, &request, &keys).await
             } else {
                 reached_now(&shared, peer, from, &request).is_some()
@@ -1880,19 +2031,109 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         }
         // A client asks from where its NAT sends: the place to probe it,
         // once it answers a challenge there.
-        if passive {
-            let known = shared
-                .endpoints
-                .lock()
-                .ok()
-                .and_then(|e| e.get(&peer).copied());
-            if known != Some(from)
-                && let Ok(mut c) = shared.candidates.lock()
-            {
-                c.insert(peer, from);
-            }
+        if passive && endpoint != Some(from) {
+            challenge_at(&shared, &table, &events, &mut challenges, peer, from, n);
         }
     }
+}
+
+/// Challenges the passive `peer` at `at`, where a verified request of
+/// `trigger` bytes came from, with a probe no larger than that, unless a
+/// challenge is out there already or the limits say no:
+/// [`CHALLENGES_PER_SOURCE`], and [`CHALLENGES_PER_PEER`] where the address
+/// does not vouch for the peer ([`Vouched`], [`Candidates`]).
+fn challenge_at(
+    shared: &Arc<Shared>,
+    table: &ProbeTable,
+    events: &mpsc::Sender<ProbeEvent>,
+    tasks: &mut JoinSet<()>,
+    peer: SiteId,
+    at: SocketAddr,
+    trigger: usize,
+) {
+    let vouched = shared
+        .config
+        .borrow()
+        .vouched
+        .get(&peer)
+        .copied()
+        .unwrap_or_default();
+    // Never larger than what came: none where the smallest request of this
+    // site would be.
+    let own = wire::REQUEST_MIN + wanderlan_core::version_line().len().min(wire::VERSION_MAX);
+    if trigger < own {
+        return;
+    }
+    let size = u16::try_from(trigger + usize::from(mtu::Family::of(at.ip()).ip_udp()))
+        .unwrap_or(u16::MAX)
+        .min(RTT_SIZE);
+    let Ok(mut candidates) = shared.candidates.lock() else {
+        return;
+    };
+    let waiting = candidates.entry(peer).or_default();
+    if waiting.waits(at) {
+        return;
+    }
+    {
+        let Ok(mut limits) = shared.challenges.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let vouches = vouched.contains(at.ip());
+        if !limits.by_source.allows(at.ip(), now) || !(vouches || limits.by_peer.has(&peer, now)) {
+            return;
+        }
+        limits.by_source.take(at.ip(), now);
+        if !vouches {
+            limits.by_peer.take(peer, now);
+        }
+    }
+    let task = tasks.spawn(challenge(
+        shared.clone(),
+        table.clone(),
+        events.clone(),
+        peer,
+        at,
+        size,
+    ));
+    if let Some((_, before)) = waiting.slot(at, vouched).replace((at, task)) {
+        before.abort();
+    }
+}
+
+/// The challenge of the passive `peer` at `at`: a probe of `size` bytes
+/// (IP packet), no larger than the request that came from there. Where the
+/// peer answers, it is there: it is probed there, its tunnel is tested
+/// there ([`serve_direct`]), and only the requests of the run of its
+/// daemon that answered count ([`Fresh::confirm`]).
+async fn challenge(
+    shared: Arc<Shared>,
+    table: ProbeTable,
+    events: mpsc::Sender<ProbeEvent>,
+    peer: SiteId,
+    at: SocketAddr,
+    size: u16,
+) {
+    let outcome = probe_once(&shared, peer, at, size, RTT_TIMEOUT).await;
+    if let Ok(mut c) = shared.candidates.lock()
+        && let Some(waiting) = c.get_mut(&peer)
+    {
+        waiting.done(at);
+    }
+    let Outcome::Answered(_, flags, _) = outcome else {
+        return;
+    };
+    info!("Client \"{}\" is at {at}", label(&shared, peer));
+    if let Ok(mut e) = shared.endpoints.lock() {
+        e.insert(peer, at);
+    }
+    if let Some(tag) = wire::run_tag_of(flags) {
+        shared.confirm_run(peer, tag);
+        if answered_by_run(&table, peer, tag) {
+            let _ = events.send(ProbeEvent::Restarted { peer }).await;
+        }
+    }
+    let _ = events.send(ProbeEvent::Endpoint { peer, addr: at }).await;
 }
 
 /// A probe of an older version from `from` (in the clear, never answered):
@@ -2612,31 +2853,18 @@ async fn probe_peer(
             };
             every = wake.1;
         }
+        // Where it answered a challenge last (see `challenge`): measured
+        // again there.
         if passive {
-            let candidate = shared
-                .candidates
+            let at = shared
+                .endpoints
                 .lock()
                 .ok()
-                .and_then(|mut c| c.remove(&name));
-            if let Some(candidate) = candidate.filter(|c| Some(*c) != place)
-                && matches!(
-                    probe_once(&shared, name, candidate, RTT_SIZE, RTT_TIMEOUT).await,
-                    Outcome::Answered(..)
-                )
-            {
-                info!("Client \"{}\" is at {candidate}", label(&shared, name));
-                place = Some(candidate);
-                if let Ok(mut e) = shared.endpoints.lock() {
-                    e.insert(name, candidate);
-                }
+                .and_then(|e| e.get(&name).copied());
+            if at.is_some() && at != place {
                 next_mtu = Some(Instant::now());
-                let _ = events
-                    .send(ProbeEvent::Endpoint {
-                        peer: name,
-                        addr: candidate,
-                    })
-                    .await;
             }
+            place = at;
         }
         let Some(target) = place else {
             // Not contacted yet: nothing is sent to it.
@@ -2745,10 +2973,15 @@ async fn probe_peer(
                 report_direct(&shared, &events, name, at);
             }
         }
+        // Only the requests of the run that answers count (see `Fresh`).
+        if let Outcome::Answered(_, reply_flags, _) = outcome
+            && let Some(tag) = wire::run_tag_of(reply_flags)
+        {
+            shared.confirm_run(name, tag);
+        }
         // An answer of a new run of the peer's daemon: it started again,
-        // seen at once (its requests count only once the run before has
-        // been quiet for a while, see `Fresh`); measured again, and what
-        // it decodes is what this answer says.
+        // seen at once (its requests count from now on, see `Fresh`);
+        // measured again, and what it decodes is what this answer says.
         if let Outcome::Answered(_, reply_flags, _) = outcome
             && let Some(tag) = wire::run_tag_of(reply_flags)
             && answered_by_run(&table, name, tag)
@@ -3582,6 +3815,7 @@ mod tests {
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
+            challenges: Mutex::new(ChallengeLimits::default()),
             test_socket: None,
             tests: Mutex::new(HashMap::new()),
             reported: Mutex::new(HashMap::new()),
@@ -3835,6 +4069,12 @@ mod tests {
         let out = probe_seq(&sb, OTHER, port(&sa), RTT_SIZE, wait, 0, seq, false).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
         assert_eq!(reported(), 0);
+        // (It answers the challenge there: only there is its tunnel tested.)
+        let mut tries = 0;
+        while !sa.endpoints.lock().unwrap().contains_key(&OTHER) && tries < 50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            tries += 1;
+        }
         // The same from its control port: no longer reached.
         let out = probe_seq(&sb, OTHER, port(&sa), RTT_SIZE, wait, 0, 2, false).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
@@ -4430,6 +4670,129 @@ mod tests {
     /// The events of a service so far.
     fn drain(events: &mut mpsc::Receiver<ProbeEvent>) -> Vec<ProbeEvent> {
         std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    /// A copy of a request of a client, sent again from elsewhere right
+    /// after this daemon started, gets no test frame there, and the tunnel
+    /// does not run direct to that address: only where the client answered
+    /// a challenge.
+    #[tokio::test]
+    async fn a_copy_of_a_request_of_a_client_runs_nothing_direct_elsewhere() {
+        let server = Arc::new(Identity::from_secret([1; 32]));
+        let client = Identity::from_secret([2; 32]);
+        let (ss, _, mut events) = service_with(&server, Some(client.id()), "127.0.0.1:0", |c| {
+            c.passive.insert(OTHER);
+            c.tests.insert(OTHER, (7, 4789));
+        })
+        .await
+        .unwrap();
+        let keys = client.pair(&server.id()).unwrap();
+        let mut copy = own_request(
+            40,
+            wire::FLAG_TEST_ME | wire::FLAG_REACHED,
+            wire::Announce::default(),
+            &client,
+            new_nonce(),
+            None,
+        );
+        let elsewhere = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        for _ in 0..3 {
+            let packet = request_packet(&copy, RTT_SIZE, &keys).unwrap();
+            elsewhere.send_to(&packet, port(&ss)).await.unwrap();
+            copy.seq += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let told = drain(&mut events);
+        assert!(
+            !told
+                .iter()
+                .any(|e| matches!(e, ProbeEvent::Direct { at: Some(_), .. })),
+            "{told:?}"
+        );
+        assert_eq!(ss.tests.lock().unwrap().get(&OTHER), None);
+    }
+
+    /// Copies of an old request of a client sent again and again from
+    /// elsewhere (a thousand a second), right after this daemon started,
+    /// keep neither its own requests from their challenge nor its run from
+    /// counting: it is found where it is, the copies' source is challenged
+    /// once a second at most, and only the run that answered counts.
+    #[tokio::test]
+    async fn a_flood_of_copies_keeps_no_client_from_its_challenge() {
+        let server = Arc::new(Identity::from_secret([1; 32]));
+        let client = Arc::new(Identity::from_secret([2; 32]));
+        let (ss, _, mut events) = service_with(&server, Some(client.id()), "127.0.0.1:0", |c| {
+            c.passive.insert(OTHER);
+        })
+        .await
+        .unwrap();
+        let (sc, _) = service(&client, Some(server.id())).await;
+        let heard: Arc<Mutex<Vec<ProbeEvent>>> = Arc::default();
+        let collect = tokio::spawn({
+            let heard = heard.clone();
+            async move {
+                while let Some(event) = events.recv().await {
+                    heard.lock().unwrap().push(event);
+                }
+            }
+        });
+        // An old run of the client (another tag than its run now).
+        let mut old_run = new_nonce();
+        old_run[0] = sc.nonce[0].wrapping_add(1);
+        let elsewhere = Arc::new(UdpSocket::bind("127.0.0.2:0").await.unwrap());
+        let challenged = Arc::new(AtomicU32::new(0));
+        let listen = tokio::spawn({
+            let (socket, challenged) = (elsewhere.clone(), challenged.clone());
+            async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, _)) = socket.recv_from(&mut buf).await {
+                    if matches!(wire::decode(&buf[..n]), Some(wire::Probe::Request(_))) {
+                        challenged.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        let flood = tokio::spawn({
+            let (socket, client, to) = (elsewhere.clone(), client.clone(), port(&ss));
+            let keys = client.pair(&server.id()).unwrap();
+            async move {
+                for seq in 1..10_000 {
+                    let copy =
+                        own_request(seq, 0, wire::Announce::default(), &client, old_run, None);
+                    let packet = request_packet(&copy, RTT_SIZE, &keys).unwrap();
+                    let _ = socket.send_to(&packet, to).await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The client asks as it does, every few seconds (here faster).
+        let config = sc.config.borrow().clone();
+        for _ in 0..15 {
+            send_request(&sc, &config, OTHER, port(&ss), 0).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        flood.abort();
+        listen.abort();
+        let endpoint = ss.endpoints.lock().unwrap().get(&OTHER).copied();
+        assert_eq!(endpoint, Some(port(&sc)));
+        let counted = ss.fresh.lock().unwrap()[&OTHER]
+            .run
+            .as_ref()
+            .map(|run| run.nonce);
+        assert_eq!(counted, Some(sc.nonce));
+        let challenged = challenged.load(Ordering::Relaxed);
+        assert!((1..=3).contains(&challenged), "{challenged}");
+        collect.abort();
+        let heard = heard.lock().unwrap();
+        let endpoints: Vec<SocketAddr> = heard
+            .iter()
+            .filter_map(|e| match e {
+                ProbeEvent::Endpoint { addr, .. } => Some(*addr),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(endpoints, [port(&sc)]);
     }
 
     #[tokio::test]
