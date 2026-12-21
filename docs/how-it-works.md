@@ -357,13 +357,19 @@ What it does is constants in
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
   (those of the tunnels inside WireGuard, which run over IPv4, and their
   guard in `ip wanderlan`; each table, and each of its chains `pre`, `out`,
-  `wl-forward`, `wl-local` and `wl-input`, only while it has rules: a base chain hooks
-  every packet, even an empty one). With plain tunnels, a rule in the chain
-  `wl-local` drops what the box sends to itself at their tunnel port
-  (comment `wl plain 51822`): their VXLAN socket takes every packet to
-  that port. What 1.1.x had there besides (the rules `wl learn` with their sets
-  `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
-  next reconcile, after the programs that do it now are in place;
+  `wl-forward`, `wl-local` and `wl-input`, only while it has rules: a base
+  chain hooks every packet, even an empty one). With plain tunnels, a rule
+  in the chain `wl-local` drops what the box sends to itself at their
+  tunnel port (comment `wl plain 51822`): their VXLAN socket takes every
+  packet to that port. The rules `wl peers` in `wl-forward` and `wl-local`
+  drop what the box forwards or masquerades to a plain tunnel's peer at
+  its tunnel port, and what a socket of another user than root sends
+  there; the rule `wl ports` drops what such a socket sends from a port of
+  wanderlan (also where the cgroup programs are missing, which keep other
+  users from binding those ports). What 1.1.x had there besides (the rules
+  `wl learn` with their sets `ep-<tunnel>` and gates, `wl fixed` for the
+  source port) goes with the next reconcile, after the programs that do it
+  now are in place;
 * with `shape` on an encrypted tunnel (see [The send
   limit](performance.md#the-send-limit)): a block at the end of the program
   on the way out of the network's WireGuard device and of each of its lane

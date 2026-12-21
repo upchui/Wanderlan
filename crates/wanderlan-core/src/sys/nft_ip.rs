@@ -111,6 +111,12 @@ const USERS: &str = "wl users";
 /// Comment prefix of the rules that drop what the box sends to itself at
 /// the port of a plain tunnel: the port.
 const PLAIN_PREFIX: &str = "wl plain ";
+/// Comment of the rules that keep what the box forwards, and what users
+/// other than root send, from the peers of the plain tunnels.
+const PEERS: &str = "wl peers";
+/// Comment of the rule that keeps users other than root from sending from
+/// a port of wanderlan.
+const PORTS: &str = "wl ports";
 /// The inner addresses of the tunnels and of the relay's legs: 240.0.0.0/4
 /// but the limited broadcast, which is no address of a tunnel (as for the
 /// cgroup programs of [`super::sock_guard`]).
@@ -457,6 +463,16 @@ pub struct Shield {
     pub plain: BTreeSet<u16>,
     /// The same over IPv6.
     pub plain6: BTreeSet<u16>,
+    /// The peers of the plain tunnels, their address and tunnel port (of
+    /// both families): nothing the box forwards goes there (a peer takes
+    /// what comes from this box's address at its port as this box's), nor
+    /// what a socket of another user than root sends.
+    pub peers: BTreeSet<SocketAddr>,
+    /// The ports of wanderlan: nothing a socket of another user than root
+    /// sends leaves from one of them (one that took such a port where the
+    /// cgroup programs are missing cannot answer as wanderlan). Written
+    /// into each table that has other rules.
+    pub ports: BTreeSet<u16>,
     /// Who sends to the inner ports, one per network with encrypted
     /// tunnels.
     pub senders: BTreeSet<Senders>,
@@ -469,12 +485,18 @@ pub struct Shield {
 impl Shield {
     /// It has rules for the table `ip wanderlan`.
     fn has_v4(&self) -> bool {
-        self.wireguard || !self.plain.is_empty() || !self.senders.is_empty() || self.pmtu.is_some()
+        self.wireguard
+            || !self.plain.is_empty()
+            || self.peers.iter().any(SocketAddr::is_ipv4)
+            || !self.senders.is_empty()
+            || self.pmtu.is_some()
     }
 
     /// It has rules for the table `ip6 wanderlan`.
     fn has_v6(&self) -> bool {
-        !self.plain6.is_empty() || self.pmtu6.is_some()
+        !self.plain6.is_empty()
+            || self.peers.iter().any(SocketAddr::is_ipv6)
+            || self.pmtu6.is_some()
     }
 
     /// Takes over the rules of `other` (another network).
@@ -482,6 +504,8 @@ impl Shield {
         self.wireguard |= other.wireguard;
         self.plain.extend(&other.plain);
         self.plain6.extend(&other.plain6);
+        self.peers.extend(&other.peers);
+        self.ports.extend(&other.ports);
         self.senders.extend(other.senders.iter().cloned());
         for (mine, theirs) in [
             (&mut self.pmtu, &other.pmtu),
@@ -926,9 +950,24 @@ fn shield_family(out: &mut String, family: &str, shield: &Shield) {
         .collect();
     let pmtu = if v4 { &shield.pmtu } else { &shield.pmtu6 };
     let pmtu = pmtu.as_ref().filter(|g| !g.ports.is_empty());
+    let peers: Vec<String> = shield
+        .peers
+        .iter()
+        .filter(|p| p.is_ipv4() == v4)
+        .map(|p| format!("{} . {}", p.ip(), p.port()))
+        .collect();
+    let peers = (!peers.is_empty()).then(|| peers.join(", "));
+    let ports = (!shield.ports.is_empty()).then(|| {
+        let ports: Vec<String> = shield.ports.iter().map(u16::to_string).collect();
+        ports.join(", ")
+    });
     let chains = [
-        (FORWARD_CHAIN, "forward", wireguard),
-        (LOCAL_CHAIN, "output", wireguard || !plain.is_empty()),
+        (FORWARD_CHAIN, "forward", wireguard || peers.is_some()),
+        (
+            LOCAL_CHAIN,
+            "output",
+            wireguard || !plain.is_empty() || peers.is_some() || ports.is_some(),
+        ),
         (INPUT_CHAIN, "input", !senders.is_empty() || pmtu.is_some()),
     ];
     for (chain, hook, _) in chains {
@@ -959,6 +998,23 @@ fn shield_family(out: &mut String, family: &str, shield: &Shield) {
         let _ = writeln!(
             out,
             "add rule {t} {LOCAL_CHAIN} ip daddr {INNER} oifname != \"lo\" meta skuid != 0 drop comment \"{USERS}\""
+        );
+    }
+    if let Some(peers) = &peers {
+        let ip = if v4 { "ip" } else { "ip6" };
+        let _ = writeln!(
+            out,
+            "add rule {t} {FORWARD_CHAIN} {ip} daddr . udp dport {{ {peers} }} drop comment \"{PEERS}\""
+        );
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} {ip} daddr . udp dport {{ {peers} }} meta skuid != 0 drop comment \"{PEERS}\""
+        );
+    }
+    if let Some(ports) = &ports {
+        let _ = writeln!(
+            out,
+            "add rule {t} {LOCAL_CHAIN} meta l4proto {{ tcp, udp }} th sport {{ {ports} }} meta skuid != 0 drop comment \"{PORTS}\""
         );
     }
     // What the box sends to one of its own addresses leaves by `lo`.
@@ -1175,6 +1231,10 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
                 read.kinds.insert(kind.to_string());
             } else if [FORWARD, OPTIONS, USERS].contains(&comment) && !v6 {
                 state.table.shield.wireguard = true;
+            } else if comment == PEERS {
+                state.table.shield.peers.extend(peers_of(rule));
+            } else if comment == PORTS {
+                state.table.shield.ports.extend(sport_set(rule));
             } else if let Some(port) = comment.strip_prefix(PLAIN_PREFIX) {
                 let ports = if v6 {
                     &mut state.table.shield.plain6
@@ -1257,6 +1317,55 @@ fn quoted_ports(rule: &serde_json::Value) -> BTreeSet<u16> {
         .filter_map(serde_json::Value::as_u64)
         .filter_map(|p| u16::try_from(p).ok())
         .collect()
+}
+
+/// The elements of the set (or the one value) that the first match of a
+/// rule compares with whose left side passes `left`, as nftables lists the
+/// rule (JSON).
+fn set_of(
+    rule: &serde_json::Value,
+    left: impl Fn(&serde_json::Value) -> bool,
+) -> Vec<serde_json::Value> {
+    let right = rule
+        .get("expr")
+        .and_then(|e| e.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("match"))
+        .find(|m| m.get("left").is_some_and(&left))
+        .and_then(|m| m.get("right"));
+    match right.and_then(|r| r.get("set")) {
+        Some(set) => set.as_array().cloned().unwrap_or_default(),
+        None => right.cloned().into_iter().collect(),
+    }
+}
+
+/// The peers a rule of [`PEERS`] keeps (address and port).
+fn peers_of(rule: &serde_json::Value) -> BTreeSet<SocketAddr> {
+    set_of(rule, |l| l.get("concat").is_some())
+        .iter()
+        .filter_map(|e| {
+            let [ip, port] = e.get("concat")?.as_array()?.as_slice() else {
+                return None;
+            };
+            let ip: std::net::IpAddr = ip.as_str()?.parse().ok()?;
+            Some(SocketAddr::new(ip, u16::try_from(port.as_u64()?).ok()?))
+        })
+        .collect()
+}
+
+/// The source ports a rule of [`PORTS`] keeps.
+fn sport_set(rule: &serde_json::Value) -> BTreeSet<u16> {
+    set_of(rule, |l| {
+        l.get("payload")
+            .and_then(|p| p.get("field"))
+            .and_then(|f| f.as_str())
+            == Some("sport")
+    })
+    .iter()
+    .filter_map(serde_json::Value::as_u64)
+    .filter_map(|p| u16::try_from(p).ok())
+    .collect()
 }
 
 /// The ICMP messages the rules of [`PmtuGuard`] dropped in the JSON of a
@@ -1658,6 +1767,13 @@ mod tests {
                 wireguard: true,
                 plain: [51822].into(),
                 plain6: [52822].into(),
+                peers: [
+                    "192.0.2.7:51822".parse().unwrap(),
+                    "198.51.100.9:51822".parse().unwrap(),
+                    "[2001:db8::7]:52822".parse().unwrap(),
+                ]
+                .into(),
+                ports: [51821, 51822, 51824].into(),
                 senders: [senders()].into(),
                 pmtu: Some(PmtuGuard {
                     ports: [51821, 51822, 51823, 51825].into(),
@@ -1702,6 +1818,9 @@ mod tests {
              add rule ip wanderlan wl-forward oifname \"wlg*\" drop comment \"wl forward\"\n\
              add rule ip wanderlan wl-local ip daddr 240.0.0.0-255.255.255.254 ip hdrlength != 5 drop comment \"wl options\"\n\
              add rule ip wanderlan wl-local ip daddr 240.0.0.0-255.255.255.254 oifname != \"lo\" meta skuid != 0 drop comment \"wl users\"\n\
+             add rule ip wanderlan wl-forward ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } drop comment \"wl peers\"\n\
+             add rule ip wanderlan wl-local ip daddr . udp dport { 192.0.2.7 . 51822, 198.51.100.9 . 51822 } meta skuid != 0 drop comment \"wl peers\"\n\
+             add rule ip wanderlan wl-local meta l4proto { tcp, udp } th sport { 51821, 51822, 51824 } meta skuid != 0 drop comment \"wl ports\"\n\
              add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
              add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n\
              add rule ip wanderlan wl-input icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,64,8 . @th,136,8 != { 69 . 6, 69 . 17 } counter drop comment \"wl pmtu 1420 other\"\n\
@@ -1712,7 +1831,9 @@ mod tests {
              flush chain ip6 wanderlan wl-forward\n\
              flush chain ip6 wanderlan wl-local\n\
              flush chain ip6 wanderlan wl-input\n\
-             delete chain ip6 wanderlan wl-forward\n\
+             add rule ip6 wanderlan wl-forward ip6 daddr . udp dport { 2001:db8::7 . 52822 } drop comment \"wl peers\"\n\
+             add rule ip6 wanderlan wl-local ip6 daddr . udp dport { 2001:db8::7 . 52822 } meta skuid != 0 drop comment \"wl peers\"\n\
+             add rule ip6 wanderlan wl-local meta l4proto { tcp, udp } th sport { 51821, 51822, 51824 } meta skuid != 0 drop comment \"wl ports\"\n\
              add rule ip6 wanderlan wl-local oifname \"lo\" udp dport 52822 drop comment \"wl plain 52822\"\n\
              add rule ip6 wanderlan wl-input icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 != { 6, 17 } counter drop comment \"wl pmtu 1281 other\"\n\
              add rule ip6 wanderlan wl-input icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 17 @th,384,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n"
@@ -1732,6 +1853,8 @@ mod tests {
             FORWARD,
             OPTIONS,
             USERS,
+            PEERS,
+            PORTS,
             "wl plain 51822",
             "wl senders 51824",
             "wl pmtu 1420 ports",

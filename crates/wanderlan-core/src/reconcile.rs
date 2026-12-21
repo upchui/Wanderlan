@@ -795,6 +795,19 @@ impl fmt::Display for Change {
                         list(plain)
                     ));
                 }
+                if !shield.peers.is_empty() {
+                    let peers: Vec<String> = shield.peers.iter().map(ToString::to_string).collect();
+                    parts.push(format!(
+                        "keeping what the box forwards and other users send from the plain tunnels' peers at {}",
+                        peers.join(", ")
+                    ));
+                }
+                if !shield.ports.is_empty() {
+                    parts.push(format!(
+                        "keeping other users from sending from {}",
+                        list(shield.ports.clone())
+                    ));
+                }
                 let floors: Vec<String> = [(&shield.pmtu, "IPv4"), (&shield.pmtu6, "IPv6")]
                     .into_iter()
                     .filter_map(|(g, family)| {
