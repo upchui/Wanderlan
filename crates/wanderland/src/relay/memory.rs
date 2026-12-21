@@ -51,8 +51,15 @@
 //!   by the window only once that ends later than what was offered before
 //!   ([`super::sock::Window::moved`]). Until then it sends with a quarter of
 //!   what the other box told, after [`SLEEP_AFTER`] without much to send
-//!   with [`WAKE_SEND`], and in both cases with what it needs by its own
-//!   rate, which the other box gives a leg whatever is left ([`always_of`]).
+//!   with a little of that ([`wake_send_of`]), both by half for each second,
+//!   and in both cases with what it needs by its own rate
+//!   ([`stale_send_of`]): a quarter of what the other box gives a leg
+//!   whatever is left ([`always_of`]).
+//! - **A leg that is full and has nothing in order gets room** at the next
+//!   look ([`room_for`]), whatever is left of the budget: MPTCP takes
+//!   nothing from the subflows while it holds more than its buffer, not
+//!   even the segment that all it holds waits for (see below), and what
+//!   the lanes hold for it is there anyway.
 //! - **The splits share a budget** ([`Share`]): half of the first mark, as
 //!   set (the kernel doubles it: all buffers full hold the mark, below
 //!   which the kernel limits none). A split costs its leg's receive buffer
@@ -164,9 +171,8 @@ pub const JOIN_BYTES: u64 = RECEIVE_MIN as u64 / 2;
 /// it has there ([`super::splice`]). (Earlier than [`ACTIVE_FOR`]: the other
 /// box takes the share of a way back only that is surely sent so.)
 pub const SLEEP_AFTER: Duration = Duration::from_secs(1);
-/// The send buffer of a leg that sleeps (as set): what it sends at once when
-/// it wakes is the least a leg receives with ([`RECEIVE_MIN`]; about what
-/// its lanes send at once after a pause anyway).
+/// The send buffer of a leg that sleeps at most ([`wake_send_of`]): about
+/// what its lanes send at once after a pause anyway.
 pub const WAKE_SEND: u32 = RECEIVE_MIN;
 /// The bytes of a connection in the LAN that its device did not make room
 /// for yet, at least ([`lan_unsent`]).
@@ -210,6 +216,35 @@ pub fn send_need_of(rate: f64, rtt: Duration, most: u32) -> u32 {
     sized(rate, rtt, SEND_PER_BYTE, SEND_MIN, most)
 }
 
+/// What a leg sends with (as set) that took `rate` bytes a second from the
+/// LAN and knows nothing of the buffer the other box gave it: a quarter of
+/// what that gives whatever is left by the same rate ([`always_of`]). (What
+/// is on the way takes up to 4.6 times its bytes there, small segments in
+/// large pieces of memory, and all of it waits in the leg's buffer where the
+/// first segment is missing: a sender with half as much as its receiver had
+/// 72 of 100 legs standing.)
+pub fn stale_send_of(rate: f64, rtt: Duration, most: u32) -> u32 {
+    (always_of(rate, rtt, u32::MAX) / 4).clamp(SEND_MIN, most.max(SEND_MIN))
+}
+
+/// The send buffer (as set) of a leg that sleeps, which began with `told`:
+/// a sixteenth of that, [`SEND_MIN`] to [`WAKE_SEND`] (that already where
+/// the other box has 1 GB and nothing else to carry then). A box that had
+/// little left for the leg at its start has no more for it when many of them
+/// wake at once.
+pub fn wake_send_of(told: u32) -> u32 {
+    (told / 16).clamp(SEND_MIN, WAKE_SEND)
+}
+
+/// What a leg receives with (as set) that `held` bytes of memory fill (as
+/// the kernel counts) while it delivers nothing: it waits for a segment
+/// that MPTCP does not take from the subflows before there is room
+/// ([`super::splice`]). Twice what it holds, as the kernel doubles it;
+/// `None`: it is not full.
+pub fn room_for(held: u32, receive: u32, most: u32) -> Option<u32> {
+    (held / 2 >= receive && receive < most).then_some(held.min(most))
+}
+
 /// Whether a way that moves `rate` bytes a second needs no more than the
 /// least every split has ([`RECEIVE_MIN`]): it counts nothing (all of them
 /// together hold no more than what they have on the way).
@@ -218,8 +253,8 @@ pub fn light(rate: f64, rtt: Duration) -> bool {
 }
 
 /// What a leg that delivers `rate` bytes a second receives with whatever is
-/// left of the budget: twice what the other box sends with by the same rate
-/// ([`send_need_of`]). (All of them together: four times what the box's
+/// left of the budget: four times what the other box sends with by the same
+/// rate ([`stale_send_of`]). (All of them together: four times what the box's
 /// lines have on the way.)
 pub fn always_of(rate: f64, rtt: Duration, most: u32) -> u32 {
     sized(rate, rtt, 2.0 * SEND_PER_BYTE, RECEIVE_MIN, most)
@@ -768,10 +803,15 @@ mod tests {
         assert_eq!(send_need_of(0.0, ms(40), MOST), SEND_MIN);
         assert_eq!(need_of(1e9, ms(1000), MOST), MOST);
         assert_eq!(need_of(1e9, ms(1000), 1 << 20), 1 << 20);
-        // What it gets whatever is left: half of that, twice what the other
-        // box sends with by the same rate.
+        // What it gets whatever is left: half of that, four times what the
+        // other box sends with by the same rate.
         assert!(near(always_of(312.5e6, vm, MOST), 3_250_000));
         assert_eq!(always_of(0.0, vm, MOST), RECEIVE_MIN);
+        for (rate, rtt) in [(0.0, vm), (5e6, vm), (312.5e6, vm), (3e6, ms(202))] {
+            let send = stale_send_of(rate, rtt, MOST);
+            assert!(send >= SEND_MIN && 4 * send <= always_of(rate, rtt, u32::MAX));
+        }
+        assert_eq!(stale_send_of(1e9, ms(1000), 8 << 20), 8 << 20);
         // One that needs no more than the least counts nothing: 25 Mbit/s
         // in a LAN, 1 Mbit/s on a line of 30 ms, none that stands still.
         let line = need_rtt(Some(ms(30)));
@@ -855,6 +895,25 @@ mod tests {
         assert!(floor_now(MOST) >= RECEIVE_MIN);
         drop(share);
         drop(fixed);
+    }
+
+    /// A leg wakes with what the box at the other end had for it, and one
+    /// that is full and delivers nothing gets room for as much again.
+    #[test]
+    fn a_leg_wakes_by_what_was_told_and_a_full_one_gets_room() {
+        // (Told: a quarter of 32 MiB, 4 MiB and 1 MiB, and the least.)
+        assert_eq!(
+            [8 << 20, 1 << 20, 256 << 10, SEND_MIN].map(wake_send_of),
+            [WAKE_SEND, WAKE_SEND, SEND_MIN, SEND_MIN]
+        );
+        // The least a leg receives with, as the kernel has it: 128 KiB.
+        let room = |held_kib: u32| room_for(held_kib << 10, RECEIVE_MIN, MOST);
+        assert_eq!(room(127), None);
+        assert_eq!(room(128), Some(128 << 10));
+        assert_eq!(room(249), Some(249 << 10));
+        // (The legs' own at most, and no more where it has that.)
+        assert_eq!(room_for(200 << 20, 1 << 20, MOST), Some(MOST));
+        assert_eq!(room_for(200 << 20, MOST, MOST), None);
     }
 
     /// An idle split counts nothing, however many there are, and counts

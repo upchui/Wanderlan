@@ -2107,22 +2107,29 @@ by the marks, not by fixed numbers:
   further than the kernel measured last, with the first data and after a
   run of small segments: so a leg keeps its full buffer until 32 KiB came,
   and is limited only then.
-* The other box sends with a quarter of the window its leg is offered (up to
-  Linux 7.4 MPTCP may send beyond the window, see the send buffer below),
-  and the cap where it is less. But a window stays offered, whatever buffer
-  the leg has since: a warm leg offers its full one before any split has it,
-  an idle one what it had when it was busy. A sender that went by it sent
-  1.3 MB to a leg that had 64 KiB; the lanes dropped it there and waited
-  longer and longer to send it again, up to 39 s. So the window counts only
-  once it ends later than it did at the start of the split. Until then the
-  sender takes a quarter of what the split's header or its OK said the leg
-  receives with (half of that with each second), or twice what it sent in a
-  round trip lately; twice of that the other box gives a leg whatever is
-  left of its budget. A leg that sent little for a second starts over so,
-  with 64 KiB. The connection in the LAN at the sender receives with twice
-  the leg's send buffer, 128 KiB to 4 MiB (the kernel lets it grow to 6 MiB:
-  eight connections whose legs were slower than their devices held 47 MiB on
-  a box of 1 GB).
+* The other box sends with a quarter of the window its leg is offered (up
+  to Linux 7.4 MPTCP may send beyond the window, see the send buffer
+  below), and the cap where it is less. But a window stays offered,
+  whatever buffer the leg has since: a warm leg offers its full one before
+  any split has it, an idle one what it had when it was busy. A sender that
+  went by it sent 1.3 MB to a leg that had 64 KiB; the lanes dropped it
+  there and waited longer and longer to send it again, up to 39 s. So the
+  window counts only once it ends later than it did at the start of the
+  split. Until then the sender takes a quarter of what the split's header
+  or its OK said the leg receives with (half of that with each second), or
+  what it sent in a round trip lately; four times of that the other box
+  gives a leg whatever is left of its budget. A leg that sent little for a
+  second starts over so, with a sixteenth of what it started with, 16 to 64
+  KiB. The connection in the LAN at the sender receives with twice the
+  leg's send buffer, 128 KiB to 4 MiB (the kernel lets it grow to 6 MiB:
+  eight connections whose legs were slower than their devices held 47 MiB
+  on a box of 1 GB).
+* A leg that is full while nothing of it is in order gets room for as much
+  again within 100 ms, whatever is left of the budget. MPTCP takes nothing
+  from the lanes while a connection holds more than its buffer, not even
+  the one segment all the rest waits for, and a segment takes up to 4.6
+  times its bytes in memory: with 64 KiB as set and 128 KiB on the way 72
+  of 100 connections stood so, up to 12 s.
 * The splits share a budget: half of the first mark as set (the kernel
   doubles it). A split costs its leg's receive buffer and four times its
   send buffer. A new split starts with a share of what is left below three

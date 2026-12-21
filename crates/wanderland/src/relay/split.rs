@@ -1490,7 +1490,7 @@ fn tcp_info(conn: &std::net::TcpStream) -> Option<[u8; 104]> {
 /// The descriptors this process may open: as many as the box lets it (6
 /// per split). How many that is (unknown: unlimited).
 #[allow(unsafe_code)]
-fn raise_nofile() -> u64 {
+pub(super) fn raise_nofile() -> u64 {
     let mut r = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

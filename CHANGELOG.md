@@ -18,6 +18,10 @@ All notable changes to wanderlan are documented in this file.
   full 32 MiB before any connection has it, and what is offered is never
   taken back. Until then it goes by what the split's header or its OK told,
   and by its own rate.
+- A connection whose leg is full of data that waits for one missing segment
+  gets more room within 100 ms, however little of the budget is left: MPTCP
+  does not take that segment from the lanes before, and the connection stood
+  for seconds.
 - The relay's connections share a budget of half of the first mark: each
   that carries data gets at least an equal share (half of the budget at
   most), and where all of them need more, each gets that part of its need

@@ -477,6 +477,9 @@ pub struct Window {
     /// that was offered stays, also where the other end has less room since.
     /// `None` where the leg fell back to TCP.
     pub end: Option<u64>,
+    /// The least round trip of its subflows so far (`tcpi_min_rtt`), where
+    /// the kernel knows one.
+    pub floor: Option<Duration>,
 }
 
 impl Window {
@@ -496,8 +499,10 @@ impl Window {
 /// subflow).
 #[allow(unsafe_code)]
 pub fn peer_window(fd: &impl AsRawFd) -> Option<Window> {
-    // (tcp_info up to tcpi_snd_wnd, at 228; tcpi_last_ack_recv, ms, at 56.)
+    // (tcp_info up to tcpi_snd_wnd, at 228; tcpi_last_ack_recv, ms, at 56;
+    // tcpi_min_rtt, µs, at 148.)
     const WND_AT: usize = 228;
+    const FLOOR_AT: usize = 148;
     const WND_INFO: usize = WND_AT + 4;
     const ACK_AT: usize = 56;
     // (mptcp_info after the head, up to its mptcpi_snd_una, at 24.)
@@ -532,6 +537,12 @@ pub fn peer_window(fd: &impl AsRawFd) -> Option<Window> {
     let field = |info: &[u8], at: usize| -> Option<u32> {
         Some(u32::from_ne_bytes(info.get(at..at + 4)?.try_into().ok()?))
     };
+    // (0 and all ones: none measured yet.)
+    let floor = |info: &[u8]| {
+        field(info, FLOOR_AT)
+            .filter(|us| !matches!(*us, 0 | u32::MAX))
+            .map(|us| Duration::from_micros(u64::from(us)))
+    };
     if rc != 0 {
         // A connection that fell back to TCP: its own.
         let mut info = [0u8; WND_INFO];
@@ -550,7 +561,11 @@ pub fn peer_window(fd: &impl AsRawFd) -> Option<Window> {
         return (rc == 0 && usize::try_from(len).ok()? >= WND_INFO)
             .then(|| field(&info, WND_AT))
             .flatten()
-            .map(|bytes| Window { bytes, end: None });
+            .map(|bytes| Window {
+                bytes,
+                end: None,
+                floor: floor(&info),
+            });
     }
     let u32_at =
         |at: usize| usize::try_from(u32::from_ne_bytes(head[at..at + 4].try_into().ok()?)).ok();
@@ -560,9 +575,12 @@ pub fn peer_window(fd: &impl AsRawFd) -> Option<Window> {
     }
     // (Of several within the same tick the smallest: the window of one that
     // is behind, with what was acknowledged since, would end too late.)
-    let bytes = (0..n)
-        .map(|i| &tcpinfo[i * size..(i + 1) * size])
-        .filter(|info| info[0] == TCP_ESTABLISHED)
+    let subflows = || {
+        (0..n)
+            .map(|i| &tcpinfo[i * size..(i + 1) * size])
+            .filter(|info| info[0] == TCP_ESTABLISHED)
+    };
+    let bytes = subflows()
         .filter_map(|info| Some((field(info, ACK_AT)?, field(info, WND_AT)?)))
         .min()?
         .1;
@@ -573,6 +591,7 @@ pub fn peer_window(fd: &impl AsRawFd) -> Option<Window> {
     Some(Window {
         bytes,
         end: una.map(|una| una.wrapping_add(u64::from(bytes))),
+        floor: subflows().filter_map(floor).min(),
     })
 }
 
@@ -633,12 +652,20 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let after = peer_window(&client).unwrap();
         assert!(after.moved(end, 0), "{before:?}, {after:?}");
+        assert!(
+            after.floor.is_some_and(|f| f < Duration::from_secs(1)),
+            "{after:?}"
+        );
         assert!(!before.moved(after.end.unwrap(), 0));
     }
 
     #[test]
     fn a_window_moved_only_where_it_ends_later() {
-        let w = |end| Window { bytes: 5, end };
+        let w = |end| Window {
+            bytes: 5,
+            end,
+            floor: None,
+        };
         assert!(w(Some(7)).moved(6, 0) && !w(Some(7)).moved(7, 0));
         assert!(!w(Some(6)).moved(7, 0));
         assert!(w(Some(17)).moved(7, 9) && !w(Some(17)).moved(7, 10));
