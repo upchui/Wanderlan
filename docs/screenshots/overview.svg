@@ -447,7 +447,7 @@
 <text x="193.2" y="80.8" fill="#81848a" textLength="84">(Sites: I)</text>
 <text x="8.4" y="97.8" fill="#e06c75" textLength="218.4">Blocked by the loop guard:</text>
 <text x="235.2" y="97.8" fill="#e06c75" font-weight="bold" textLength="210">vx-lab, again in 4m (3rd)</text>
-<text x="462" y="97.8" fill="#81848a" textLength="168">(select its peer, u)</text>
+<text x="462" y="97.8" fill="#81848a" textLength="109.2">(peer row: u)</text>
 <text x="16.8" y="114.8" fill="#56b6c2" font-weight="bold" textLength="92.4">All tunnels</text>
 <text x="126" y="114.8" fill="#98c379" textLength="16.8">in</text>
 <text x="151.2" y="114.8" fill="#98c379" font-weight="bold" textLength="84">2.7 Mbit/s</text>
