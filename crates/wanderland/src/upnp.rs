@@ -721,8 +721,15 @@ impl Shared {
     /// Runs `f` on the table with the context of `requester`, then notes
     /// the ports given out; a change is announced. Check and claim under
     /// one lock of the ports of all gateways. The device that asks is
-    /// there.
-    fn with_table<R>(&self, requester: Ipv4Addr, f: impl FnOnce(&mut Context<'_>) -> R) -> R {
+    /// there where its request changed the table or came from its MAC
+    /// address (`checked`): the sender address of any other is only a
+    /// claim.
+    fn with_table<R>(
+        &self,
+        requester: Ipv4Addr,
+        checked: bool,
+        f: impl FnOnce(&mut Context<'_>) -> R,
+    ) -> R {
         let listening = listening_recent();
         let now = now();
         let (result, change) = {
@@ -742,12 +749,15 @@ impl Shared {
             };
             let result = f(&mut ctx);
             s.tidy(now);
-            if let Some(d) = s.devices.get_mut(&requester) {
+            let change = s.table.mappings != before;
+            if (checked || change)
+                && let Some(d) = s.devices.get_mut(&requester)
+            {
                 d.seen = now;
                 d.missing_since = None;
             }
             publish(&mut claims, s, &self.router);
-            (result, s.table.mappings != before)
+            (result, change)
         };
         if change {
             let _ = self.changed.try_send(());
@@ -1263,7 +1273,8 @@ async fn serve_one(
                 "500 Internal Server Error",
                 upnp::soap_fault(401, "Invalid Action"),
             ),
-            Some(call) => match shared.with_table(requester, |ctx| upnp::handle(&call, ctx)) {
+            Some(call) => match shared.with_table(requester, false, |ctx| upnp::handle(&call, ctx))
+            {
                 Ok(values) => xml(
                     "200 OK",
                     upnp::soap_response(upnp::WANIP, &call.action, &values),
@@ -1293,7 +1304,8 @@ async fn serve_one(
 /// from the device of its sender address ([`Sender`]): one of another
 /// device gets no answer, nor one while the box does not know the device
 /// yet (asked by ARP meanwhile: a client asks again after 250 ms, then
-/// after twice as long each time).
+/// after twice as long each time). Only such a request shows that its
+/// device is there.
 async fn serve_natpmp(
     socket: UdpSocket,
     tap: Tap,
@@ -1321,7 +1333,8 @@ async fn serve_natpmp(
         if packet.get(1).is_none_or(|op| op & 0x80 != 0) {
             continue;
         }
-        if upnp::natpmp_changes(packet) {
+        let checked = upnp::natpmp_changes(packet);
+        if checked {
             let known = known_mac(&shared.state, net.as_ref(), index, *from.ip()).await;
             match frames.sender(from, packet, known) {
                 Sender::Device => {}
@@ -1340,7 +1353,7 @@ async fn serve_natpmp(
             }
         }
         let epoch = u32::try_from(shared.started.elapsed().as_secs()).unwrap_or(u32::MAX);
-        let answer = shared.with_table(*from.ip(), |ctx| upnp::natpmp(packet, ctx, epoch));
+        let answer = shared.with_table(*from.ip(), checked, |ctx| upnp::natpmp(packet, ctx, epoch));
         if let Some(answer) = answer {
             let _ = socket.send_to(&answer, from).await;
         }
@@ -2888,14 +2901,7 @@ mod tests {
     /// 10.44.0.3 with these lines before the body, and the ports open
     /// after it.
     async fn asked(head: &[&str], body: &str) -> (String, Vec<u16>) {
-        let shared = Shared {
-            router: "wlbo44".into(),
-            base: upnp::uuid_base(b"test"),
-            state: Arc::default(),
-            claims: Arc::default(),
-            changed: mpsc::channel(1).0,
-            started: Instant::now(),
-        };
+        let shared = shared();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut device = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -3186,5 +3192,86 @@ mod tests {
         assert_eq!(now["wlbo20"], [18081]);
         drop(targets);
         task.await.unwrap();
+    }
+
+    /// A gateway's servers, with nothing given out yet.
+    fn shared() -> Shared {
+        Shared {
+            router: "wlbo44".into(),
+            base: upnp::uuid_base(b"test"),
+            state: Arc::default(),
+            claims: Arc::default(),
+            changed: mpsc::channel(1).0,
+            started: Instant::now(),
+        }
+    }
+
+    /// A device is there where the device check finds it, where its
+    /// request came from its MAC address, or where a request changed its
+    /// ports. No other request keeps it: its sender address is only a
+    /// claim, and a device that is gone keeps its ports no longer.
+    #[test]
+    fn only_a_checked_request_or_a_change_keeps_a_device() {
+        let device = Ipv4Addr::new(10, 44, 0, 3);
+        let shared = shared();
+        let missing = Device {
+            mac: Some(DEVICE_MAC),
+            seen: 100,
+            missing_since: Some(100),
+        };
+        {
+            let mut s = lock(&shared.state);
+            s.table.mappings.push(PortMapping {
+                proto: Proto::Udp,
+                external: 18080,
+                client: device,
+                port: 8080,
+                description: String::new(),
+                expires: Some(now() + 3600),
+                via: Via::NatPmp,
+            });
+            s.devices.insert(device, missing.clone());
+        }
+        let call = |action: &str, args: &[(&str, &str)]| upnp::SoapCall {
+            action: action.into(),
+            args: args
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let device_now = || lock(&shared.state).devices[&device].clone();
+        // The address outside, as anyone may ask for it, and a look at its
+        // ports: still missing.
+        let answer = shared.with_table(device, false, |ctx| upnp::natpmp(&[0, 0], ctx, 0));
+        assert!(answer.is_some());
+        let look = call(
+            "GetGenericPortMappingEntry",
+            &[("NewPortMappingIndex", "0")],
+        );
+        assert!(
+            shared
+                .with_table(device, false, |ctx| upnp::handle(&look, ctx))
+                .is_ok()
+        );
+        assert_eq!(device_now(), missing);
+        // A request from its MAC address.
+        shared.with_table(device, true, |ctx| upnp::natpmp(&[0, 0], ctx, 0));
+        assert_eq!(device_now().missing_since, None);
+        // A port it asks for.
+        lock(&shared.state).devices.insert(device, missing.clone());
+        let add = call(
+            "AddPortMapping",
+            &[
+                ("NewExternalPort", "18081"),
+                ("NewInternalPort", "18081"),
+                ("NewProtocol", "UDP"),
+            ],
+        );
+        assert!(
+            shared
+                .with_table(device, false, |ctx| upnp::handle(&add, ctx))
+                .is_ok()
+        );
+        assert_eq!(device_now().missing_since, None);
     }
 }
