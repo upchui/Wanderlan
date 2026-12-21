@@ -7502,6 +7502,24 @@ mod tests {
         on_trunk(name, tag, vlans, control, "trunk0").1
     }
 
+    /// The guard and the reserved ports take the control and tunnel ports
+    /// of every network of the box, not only those of the first one.
+    #[test]
+    fn the_guard_keeps_the_ports_of_every_network() {
+        let home = derived_on_trunk0(api::DEFAULT_NETWORK, topology::DEFAULT_TAG, "20", 51820);
+        let lab = derived_on_trunk0("lab", 'a', "60", 51830);
+        let merged =
+            wanderlan_core::merge::merge(&[(api::DEFAULT_NETWORK, &home), ("lab", &lab)]).unwrap();
+        assert!(merged.has_ports("lab"));
+        let binds = crate::guard::wanted(&merged).binds;
+        for port in [home.control_port, home.tunnel_port] {
+            assert!(binds.contains(&port), "home {port} in {binds:?}");
+        }
+        for port in [lab.control_port, lab.tunnel_port] {
+            assert!(binds.contains(&port), "lab {port} in {binds:?}");
+        }
+    }
+
     /// The configuration of network `name` of site1 with `vlans` on
     /// `trunk` (its own ports at `control`), and its desired state.
     fn on_trunk(

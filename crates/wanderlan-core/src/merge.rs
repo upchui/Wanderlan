@@ -207,6 +207,10 @@ pub struct Merged {
     pub segments: BTreeMap<String, BTreeMap<String, String>>,
     /// The network whose local breakouts the box runs.
     pub breaking_out: Option<String>,
+    /// The control, tunnel, WireGuard and inner ports ([`ports`]) of every
+    /// network that got its ports ([`Self::has_ports`]): `desired` has
+    /// those of the first one only.
+    pub ports: BTreeSet<u16>,
 }
 
 impl Merged {
@@ -564,6 +568,7 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         bridges,
         segments: by_own,
         breaking_out: breakout_of.map(str::to_string),
+        ports: port_of.into_keys().collect(),
     })
 }
 

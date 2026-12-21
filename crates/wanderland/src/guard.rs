@@ -4,13 +4,12 @@
 //! tunnels' peers and the ports of every network before each reconcile.
 //! Sockets of other users that reach those already are closed.
 
-use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tracing::{info, warn};
-use wanderlan_core::desired::Desired;
+use wanderlan_core::merge::Merged;
 use wanderlan_core::sys::sock_guard::{Guard, Wanted};
 
 use crate::sockdiag::{
@@ -53,9 +52,11 @@ pub fn problem() -> Option<String> {
     state().as_ref().and_then(|s| s.problem.clone())
 }
 
-/// What the guard keeps for the box as `desired` wants it.
-pub fn wanted(desired: &Desired) -> Wanted {
-    let mut binds: BTreeSet<u16> = wanderlan_core::merge::ports(desired).collect();
+/// What the guard keeps for the box as `merged` wants it: the ports of
+/// every network.
+pub fn wanted(merged: &Merged) -> Wanted {
+    let desired = &merged.desired;
+    let mut binds = merged.ports.clone();
     binds.extend(
         desired
             .wireguard
