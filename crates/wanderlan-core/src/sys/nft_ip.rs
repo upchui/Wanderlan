@@ -708,9 +708,17 @@ pub struct Seen {
 }
 
 /// The endpoints of the clients of `rules` (by the name of their tunnel),
-/// found by the tunnel port and VNI of their keepalives: the newest first,
-/// at most [`KEPT`] each, none older than [`ENDPOINT_TIMEOUT_SECS`].
-pub fn endpoints(seen: &[Seen], rules: &BTreeSet<LearnRule>) -> BTreeMap<String, Vec<Learned>> {
+/// found by the tunnel port and VNI of their keepalives: those from the
+/// address the control traffic of the client comes from (`control`, by the
+/// name of its tunnel) first, then the others, each the newest first; at
+/// most [`KEPT`] each, none older than [`ENDPOINT_TIMEOUT_SECS`]. (Anyone
+/// may send a keepalive with the VNI of a client: those never push its own
+/// out.)
+pub fn endpoints(
+    seen: &[Seen],
+    rules: &BTreeSet<LearnRule>,
+    control: &BTreeMap<String, std::net::IpAddr>,
+) -> BTreeMap<String, Vec<Learned>> {
     let timeout = Duration::from_secs(ENDPOINT_TIMEOUT_SECS.into());
     let clients: BTreeMap<(u16, u32), &str> = rules
         .iter()
@@ -727,8 +735,9 @@ pub fn endpoints(seen: &[Seen], rules: &BTreeSet<LearnRule>) -> BTreeMap<String,
                 .push(Learned { addr, age: s.age });
         }
     }
-    for learned in out.values_mut() {
-        learned.sort_by_key(|l| l.age);
+    for (client, learned) in &mut out {
+        let control = control.get(client).map(|ip| ip.to_canonical());
+        learned.sort_by_key(|l| (Some(l.addr.ip().to_canonical()) != control, l.age));
         learned.truncate(KEPT);
     }
     out
@@ -2120,7 +2129,7 @@ mod tests {
             key: LearnKey::new("[2001:db8::9]:5000".parse().unwrap(), 51900, 7),
             age: Duration::from_secs(0),
         });
-        let out = endpoints(&all, &rules);
+        let out = endpoints(&all, &rules, &BTreeMap::new());
         assert_eq!(out.len(), 2);
         let lab = &out["vx-lab"];
         assert_eq!(lab.len(), KEPT);
@@ -2135,6 +2144,32 @@ mod tests {
         assert_eq!(
             out["vx-other"][1].addr,
             "198.51.100.9:5000".parse().unwrap()
+        );
+    }
+
+    /// Keepalives from other addresses with the VNI of a client (anyone on
+    /// the path sees it in a plain tunnel) never push out the newest one
+    /// from where its control traffic comes.
+    #[test]
+    fn forged_keepalives_keep_the_endpoint_of_the_control_address() {
+        let rules: BTreeSet<LearnRule> = [LearnRule {
+            client: "vx-lab".into(),
+            vni: 7,
+            port: 51822,
+        }]
+        .into();
+        let seen = |ip: [u8; 4], sport: u16, age: u64| Seen {
+            key: LearnKey::new(SocketAddr::from((ip, sport)), 51822, 7),
+            age: Duration::from_secs(age),
+        };
+        let mut all = vec![seen([203, 0, 113, 7], 40001, 20)];
+        all.extend((0..12).map(|i| seen([198, 51, 100, 1 + i], 6000, u64::from(i))));
+        let control = std::net::IpAddr::from([203, 0, 113, 7]);
+        let out = endpoints(&all, &rules, &[("vx-lab".into(), control)].into());
+        assert_eq!(out["vx-lab"].len(), KEPT);
+        assert_eq!(
+            crate::nat::choose_endpoint(&out["vx-lab"], crate::nat::Control::At(control)),
+            Ok("203.0.113.7:40001".parse().unwrap())
         );
     }
 }

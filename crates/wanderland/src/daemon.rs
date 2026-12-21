@@ -4270,7 +4270,6 @@ impl Controller {
                 return;
             }
         };
-        let learned = wanderlan_core::sys::nft_ip::endpoints(&seen, &desired.learn.rules);
         let Some(network) = self.config.as_ref().map(|c| c.network.clone()) else {
             return;
         };
@@ -4286,6 +4285,18 @@ impl Controller {
                 ))
             })
             .collect();
+        // Where their control traffic comes from (confirmed by a challenge).
+        let control_at: BTreeMap<String, IpAddr> = clients
+            .iter()
+            .filter_map(|(peer, tunnel)| {
+                Some((
+                    (*tunnel).to_string(),
+                    self.control_endpoints.get(peer)?.ip(),
+                ))
+            })
+            .collect();
+        let learned =
+            wanderlan_core::sys::nft_ip::endpoints(&seen, &desired.learn.rules, &control_at);
         let mut endpoints = BTreeMap::new();
         for (peer, tunnel) in &clients {
             // A client (its tunnel is there only with its key) proves where
@@ -4307,11 +4318,22 @@ impl Controller {
                         self.endpoint_seen.insert(*peer, at);
                     }
                 }
+                // The last endpoint stays where it is at the address of the
+                // control traffic (keepalives from elsewhere prove nothing).
                 Err(wanderlan_core::nat::NatProblem::OtherAddress(ip)) => {
                     self.error_once(format!(
                         "The tunnel packets of client \"{}\" come from {ip}, its control traffic from another address; not used",
                         network.label(*peer)
                     ));
+                    let at = control_at.get(*tunnel).map(|ip| ip.to_canonical());
+                    if let Some(addr) = self
+                        .runtime
+                        .endpoints
+                        .get(peer)
+                        .filter(|a| Some(a.ip().to_canonical()) == at)
+                    {
+                        endpoints.insert(*peer, *addr);
+                    }
                 }
                 // Nothing learned (yet, or expired), or not proven yet (the
                 // client answers a challenge within seconds): the last
