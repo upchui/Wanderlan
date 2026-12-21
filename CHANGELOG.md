@@ -60,6 +60,9 @@ All notable changes to wanderlan are documented in this file.
   (`wanderlan breakout` and the terminal UI refuse it until then). Before a
   box goes back to 1.4.0 or older they must go (see [Versions and
   updates](docs/installation.md#versions-and-updates)).
+- Where a client behind NAT and its server had started at about the same time
+  (an update of both), the client missed the server's next start 1 time in
+  15, and had no tunnel for up to two minutes after it. It notices it now.
 - `docs/how-it-works.md` says why some UDP datagrams reach a device behind a
   later one on a box with a kernel before 6.16 (about 1 in 1,000, mostly by
   one place), with the bundling and without: the kernel changes their order
