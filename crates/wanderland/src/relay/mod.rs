@@ -120,6 +120,7 @@ mod sock;
 mod splice;
 mod split;
 mod subflows;
+mod trips;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;

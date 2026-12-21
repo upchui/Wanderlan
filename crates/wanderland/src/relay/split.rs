@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -70,6 +70,7 @@ use super::leg::{self, Legs};
 use super::memory;
 use super::resume::{self, Answer, Outages, Paths, Tried};
 use super::splice::{Counts, End, Engine, How, Job};
+use super::trips::Trips;
 use super::{NetInput, Settings, TunnelPorts, sock};
 use crate::probe::RoundTrips;
 
@@ -235,6 +236,9 @@ pub struct Splitter {
     /// The round trip floor of each peer's lanes (µs) at the last tick, for
     /// what new legs need ([`super::splice::Counts::floor_us`]).
     floors: Mutex<BTreeMap<Ipv4Addr, u32>>,
+    /// The round trip of the path to each peer lately, for what the legs
+    /// need too.
+    trips: Mutex<Trips>,
     /// What measures the round trip to each peer ([`Self::sample`]).
     round_trips: Mutex<BTreeMap<Ipv4Addr, RoundTrips>>,
     /// What those probes tell of the paths, and what makes the subflows go
@@ -313,6 +317,7 @@ impl Splitter {
                 caps
             }),
             floors: Mutex::default(),
+            trips: Mutex::default(),
             round_trips: Mutex::default(),
             paths: Mutex::default(),
             resume: settings.resume.then(resume_kernel).flatten(),
@@ -379,6 +384,15 @@ impl Splitter {
                     .filter_map(|p| Some((p.inner, p.probed?)))
                     .collect(),
             );
+            {
+                let mut trips = lock(&self.trips);
+                trips.keep(&peers.iter().map(|p| p.inner).collect());
+                for p in peers {
+                    if let Some((at, rtt)) = p.probed {
+                        trips.answered(p.inner, at, rtt);
+                    }
+                }
+            }
             *lock(&self.round_trips) = peers
                 .iter()
                 .filter_map(|p| Some((p.inner, p.round_trips.clone()?)))
@@ -475,9 +489,14 @@ impl Splitter {
             let f = floor.entry(*peer).or_insert(*us);
             *f = (*f).min(*us);
         }
-        for (_, peer, c) in &legs {
-            if let Some(us) = floor.get(peer) {
-                c.floor_us.store(*us, Ordering::Relaxed);
+        {
+            let mut trips = lock(&self.trips);
+            trips.tick(legs.iter().map(|(id, peer, c)| {
+                let moved = |n: &AtomicU64| n.load(Ordering::Relaxed);
+                (*id, *peer, moved(&c.out) + moved(&c.back))
+            }));
+            for (_, peer, c) in &legs {
+                c.path(floor.get(peer).copied(), trips.mean(*peer));
             }
         }
         *lock(&self.floors) = floor;
@@ -501,15 +520,18 @@ impl Splitter {
             .collect()
     }
 
-    /// Whether the caps want the round trip to a peer between the ticks, or
-    /// a path is watched ([`Self::sample`]).
+    /// Whether the caps want the round trip to a peer between the ticks, a
+    /// path is watched, or the legs to a peer move much ([`Self::sample`]).
     pub fn samples(&self) -> bool {
-        lock(&self.caps).wanted().next().is_some() || lock(&self.paths).watched().next().is_some()
+        lock(&self.caps).wanted().next().is_some()
+            || lock(&self.paths).watched().next().is_some()
+            || lock(&self.trips).busy()
     }
 
     /// Measures the round trip to every peer where the caps want it (they
-    /// hear of each answer once it is there) or whose path is watched: where
-    /// it is back after an outage its subflows go on ([`resume`]).
+    /// hear of each answer once it is there), whose path is watched (where
+    /// it is back after an outage its subflows go on, [`resume`]), or whose
+    /// legs move much (once a second, for what they need: [`super::trips`]).
     pub fn sample(self: &Arc<Self>) {
         let wanted: BTreeSet<Ipv4Addr> = lock(&self.caps).wanted().collect();
         let sent = std::time::Instant::now();
@@ -520,6 +542,13 @@ impl Splitter {
             peers.extend(paths.watched());
             peers.retain(|p| round_trips.contains_key(p));
             paths.asked(sent, &peers);
+        }
+        {
+            let mut trips = lock(&self.trips);
+            peers.extend(trips.wanted(sent).collect::<Vec<_>>());
+            for peer in &peers {
+                trips.asked(*peer, sent);
+            }
         }
         for peer in peers {
             let Some(to) = round_trips.get(&peer).cloned() else {
@@ -534,6 +563,7 @@ impl Splitter {
                 let Some(s) = splitter.upgrade() else {
                     return;
                 };
+                lock(&s.trips).answered(peer, std::time::Instant::now(), rtt);
                 let tried = s.path_answered(peer, sent);
                 if capped {
                     let legs = s.running();
@@ -1242,9 +1272,8 @@ impl Splitter {
     fn run(&self, ctx: Ctx, mut job: Job) {
         let id = job.id;
         job.counts = ctx.counts.clone();
-        if let Some(us) = lock(&self.floors).get(&ctx.peer) {
-            job.counts.floor_us.store(*us, Ordering::Relaxed);
-        }
+        let floor = lock(&self.floors).get(&ctx.peer).copied();
+        job.counts.path(floor, lock(&self.trips).mean(ctx.peer));
         lock(&self.caps).start(ctx.peer, &job.counts);
         debug!("Lane relay: {} begins", ctx.name());
         lock(&self.splits).insert(id, ctx);

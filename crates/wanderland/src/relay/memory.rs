@@ -23,8 +23,9 @@
 //!
 //! - **A leg receives with what it needs** ([`need_of`]): [`NEED_PER_BYTE`]
 //!   times what it delivered in a round trip lately ([`need_rtt`]: twice
-//!   the floor of its lanes and [`RTT_ALLOWANCE`]; until one is known
-//!   [`RTT_DEFAULT`]), as its worker measures it every 100 ms, and at least
+//!   the mean of the last seconds and [`RTT_ALLOWANCE`], so also what the
+//!   path takes under load), as its worker measures it every 100 ms, and at
+//!   least
 //!   with an equal share of the budget among the legs that move something
 //!   ([`floor_now`]: half of the budget at most). The other box has a
 //!   quarter of that window on the way at most (see below), so where the
@@ -54,7 +55,14 @@
 //!   with a little of that ([`wake_send_of`]), both by half for each second,
 //!   and in both cases with what it needs by its own rate
 //!   ([`stale_send_of`]): a quarter of what the other box gives a leg
-//!   whatever is left ([`always_of`]).
+//!   whatever is left ([`always_of`]). (That has to be more than what the
+//!   rate has on the way under load, else the leg gets slower by its own
+//!   buffer, and the buffer smaller by its rate. By twice the floor of the
+//!   lanes it was not: 68 ms on a line whose round trip was 70 to 170 ms
+//!   beside four downloads, and two or three of them fell from 20 to 3 to 6
+//!   Mbit/s until 30 MB had gone by. And the rate is what the other box
+//!   got, not what the leg took from the LAN: that fills a buffer that
+//!   grew, and would make it grow again.)
 //! - **A leg that is full and has nothing in order gets room** at the next
 //!   look ([`room_for`]), whatever is left of the budget: MPTCP takes
 //!   nothing from the subflows while it holds more than its buffer, not
@@ -143,13 +151,18 @@ pub const COST_MIN: u64 = RECEIVE_MIN as u64 + SEND_COST * SEND_MIN as u64;
 /// to send.
 pub const NEED_PER_BYTE: f64 = 8.0;
 pub const SEND_PER_BYTE: f64 = 2.0;
-/// The round trip of a leg's need: twice the floor of its lanes and this;
-/// [`RTT_DEFAULT`] where no floor is known yet. (MPTCP takes a quarter of
-/// the window it is offered at most, see [`super::splice`]: so the window
-/// grows where it is the limit while the round trip under load is less
-/// than about three times this.)
+/// The round trip of a leg's need ([`need_rtt`]): twice the mean of its path
+/// lately and this, at least twice the floor of its lanes and this
+/// ([`RTT_DEFAULT`] where no floor is known yet), and at most
+/// [`LOADED_MOST`] times that. (MPTCP takes a quarter of the window it is
+/// offered at most, see [`super::splice`]: so the window grows where it is
+/// the limit while the round trip under load is less than about three times
+/// this.)
 pub const RTT_ALLOWANCE: Duration = Duration::from_millis(2);
 pub const RTT_DEFAULT: Duration = Duration::from_millis(20);
+/// (A path with a long queue, of the other traffic or its own, takes no
+/// more memory than this.)
+const LOADED_MOST: u32 = 3;
 /// The receive buffer of a split's connection in the LAN, at least and at
 /// most (as set; twice the leg's send buffer between).
 pub const LAN_MIN: u32 = 128 << 10;
@@ -187,10 +200,28 @@ pub fn budget_of(low: u64) -> u64 {
     low / 2
 }
 
-/// The round trip of what a leg needs on a path whose lanes have the
-/// floor `floor` (none known: [`RTT_DEFAULT`]).
-pub fn need_rtt(floor: Option<Duration>) -> Duration {
+/// The least round trip of a leg's need: by the floor of its lanes.
+fn floor_rtt(floor: Option<Duration>) -> Duration {
     floor.map_or(RTT_DEFAULT, |f| 2 * f + RTT_ALLOWANCE)
+}
+
+/// The round trip of what a leg needs on a path whose lanes have the
+/// floor `floor` (none known: [`RTT_DEFAULT`]) and whose probes took `mean`
+/// lately ([`super::trips`]; `None`: none was answered yet).
+pub fn need_rtt(floor: Option<Duration>, mean: Option<Duration>) -> Duration {
+    let least = floor_rtt(floor);
+    mean.map_or(least, |m| {
+        (2 * m + RTT_ALLOWANCE).clamp(least, LOADED_MOST * least)
+    })
+}
+
+/// The round trip by which a way counts ([`light`]) where what it needs goes
+/// by `need` ([`need_rtt`]): half of that, but no less than by the floor.
+/// (What such a way has on the way is what counts there, without the double
+/// for its growth: else 160 connections at 78 KB/s would all count beside a
+/// load, and close the way to new ones on a box of 1 GB.)
+pub fn light_rtt(floor: Option<Duration>, need: Duration) -> Duration {
+    floor_rtt(floor).max(need / 2)
 }
 
 /// `rate` bytes a second for `rtt`, `per` times, from `least` to `most`.
@@ -209,15 +240,15 @@ pub fn need_of(rate: f64, rtt: Duration, most: u32) -> u32 {
     sized(rate, rtt, NEED_PER_BYTE, RECEIVE_MIN, most)
 }
 
-/// What a leg needs to send with (as set) that took `rate` bytes a second
-/// from the LAN: [`SEND_PER_BYTE`] times what it takes in a round trip,
+/// What a leg needs to send with (as set) of which the other box got `rate`
+/// bytes a second: [`SEND_PER_BYTE`] times what it got in a round trip,
 /// [`SEND_MIN`] to `most`.
 pub fn send_need_of(rate: f64, rtt: Duration, most: u32) -> u32 {
     sized(rate, rtt, SEND_PER_BYTE, SEND_MIN, most)
 }
 
-/// What a leg sends with (as set) that took `rate` bytes a second from the
-/// LAN and knows nothing of the buffer the other box gave it: a quarter of
+/// What a leg sends with (as set) of which the other box got `rate` bytes a
+/// second and that knows nothing of the buffer it has there: a quarter of
 /// what that gives whatever is left by the same rate ([`always_of`]). (What
 /// is on the way takes up to 4.6 times its bytes there, small segments in
 /// large pieces of memory, and all of it waits in the leg's buffer where the
@@ -245,8 +276,9 @@ pub fn room_for(held: u32, receive: u32, most: u32) -> Option<u32> {
     (held / 2 >= receive && receive < most).then_some(held.min(most))
 }
 
-/// Whether a way that moves `rate` bytes a second needs no more than the
-/// least every split has ([`RECEIVE_MIN`]): it counts nothing (all of them
+/// Whether a way that moves `rate` bytes a second on a path of `rtt`
+/// ([`light_rtt`]) needs no more than the least every split has
+/// ([`RECEIVE_MIN`]): it counts nothing (all of them
 /// together hold no more than what they have on the way).
 pub fn light(rate: f64, rtt: Duration) -> bool {
     rate.max(0.0) * rtt.as_secs_f64() * NEED_PER_BYTE <= f64::from(RECEIVE_MIN)
@@ -781,20 +813,21 @@ mod tests {
         let near = |n: u32, to: u32| n.abs_diff(to) <= 1;
         assert_eq!(need_of(1e6, ms(250), MOST), 2_000_000);
         assert_eq!(send_need_of(1e6, ms(250), MOST), 500_000);
-        // (The round trip: twice the floor and 2 ms; none known: 20 ms.)
+        // (The round trip without load: twice the floor and 2 ms; none
+        // known: 20 ms.)
         assert_eq!(
-            need_rtt(Some(Duration::from_micros(300))),
+            need_rtt(Some(Duration::from_micros(300)), None),
             Duration::from_micros(2600)
         );
-        assert_eq!(need_rtt(Some(ms(30))), ms(62));
-        assert_eq!(need_rtt(None), ms(20));
+        assert_eq!(need_rtt(Some(ms(30)), None), ms(62));
+        assert_eq!(need_rtt(None, None), ms(20));
         // One connection at 2.5 Gbit/s on a path of 0.3 ms; one at
         // 100 Mbit/s on a line of 30 ms.
-        let vm = need_rtt(Some(Duration::from_micros(300)));
+        let vm = need_rtt(Some(Duration::from_micros(300)), None);
         assert!(near(need_of(312.5e6, vm, MOST), 6_500_000));
         assert!(near(send_need_of(312.5e6, vm, MOST), 1_625_000));
         assert!(near(
-            need_of(12.5e6, need_rtt(Some(ms(30))), MOST),
+            need_of(12.5e6, need_rtt(Some(ms(30)), None), MOST),
             6_200_000
         ));
         // (Nothing yet: the least; more than the legs' own: that.)
@@ -814,7 +847,7 @@ mod tests {
         assert_eq!(stale_send_of(1e9, ms(1000), 8 << 20), 8 << 20);
         // One that needs no more than the least counts nothing: 25 Mbit/s
         // in a LAN, 1 Mbit/s on a line of 30 ms, none that stands still.
-        let line = need_rtt(Some(ms(30)));
+        let line = light_rtt(Some(ms(30)), need_rtt(Some(ms(30)), None));
         assert!(light(3.0e6, vm) && !light(3.3e6, vm));
         assert!(light(130e3, line) && !light(134e3, line));
         assert!(light(0.0, line) && light(-1.0, line));
@@ -822,6 +855,77 @@ mod tests {
         assert_eq!(lan_receive(1 << 20), 2 << 20);
         assert_eq!(lan_receive(SEND_MIN), LAN_MIN);
         assert_eq!(lan_receive(32 << 20), LAN_MAX);
+    }
+
+    #[test]
+    fn the_round_trip_of_a_need_follows_the_load() {
+        let ms = Duration::from_millis;
+        let floor = Some(ms(33));
+        // Twice the mean and 2 ms, never less than by the floor, three
+        // times that at most.
+        assert_eq!(need_rtt(floor, Some(ms(33))), ms(68));
+        assert_eq!(need_rtt(floor, Some(ms(20))), ms(68));
+        assert_eq!(need_rtt(floor, Some(ms(60))), ms(122));
+        assert_eq!(need_rtt(floor, Some(ms(110))), ms(204));
+        assert_eq!(need_rtt(floor, Some(ms(5000))), ms(204));
+        assert_eq!(need_rtt(None, Some(ms(5))), ms(20));
+        assert_eq!(need_rtt(None, Some(ms(900))), ms(60));
+        // A way counts by half of it: beside a load of 110 ms from 80 KB/s
+        // on, not from 40.
+        let line = light_rtt(floor, need_rtt(floor, Some(ms(110))));
+        assert_eq!(line, ms(102));
+        assert_eq!(light_rtt(floor, need_rtt(floor, Some(ms(60)))), ms(68));
+        assert!(light(78e3, line) && !light(82e3, line));
+    }
+
+    /// Four legs that know nothing of the other box's buffers share a line
+    /// whose round trip is far beyond the floor under load: each sends with
+    /// what the rule gives it by its own rate, and gets by that what it
+    /// gets. All keep their share of the line, and one that begins small
+    /// comes up to the others. (By the floor alone each fell to a few
+    /// Mbit/s, until 30 MB had gone by.)
+    #[test]
+    fn a_leg_that_sends_by_its_own_rate_keeps_it_on_a_line_under_load() {
+        /// What the line carries (bytes a second), and what a buffer as set
+        /// has on the way of it (the kernel doubles it, and counts more than
+        /// the data).
+        const LINE: f64 = 12.0e6;
+        const CARRIED: f64 = 1.5;
+        let ms = Duration::from_millis;
+        let floor = Some(ms(33));
+        let run = |loaded: Duration, mean: Option<Duration>, start: [f64; 4]| {
+            let need = need_rtt(floor, mean);
+            let mut rates = start;
+            // (A look every 100 ms; a rate goes down by a quarter of the
+            // way.)
+            for _ in 0..80 {
+                let could = rates.map(|r| {
+                    f64::from(stale_send_of(r, need, MOST)) * CARRIED / loaded.as_secs_f64()
+                });
+                let all: f64 = could.iter().sum();
+                for (rate, could) in rates.iter_mut().zip(could) {
+                    let now = could * (LINE / all).min(1.0);
+                    *rate = now.max(*rate * 0.75 + now * 0.25);
+                }
+            }
+            rates
+        };
+        for loaded in [80, 110, 150, 170].map(ms) {
+            for start in [[LINE / 4.0; 4], [2e6, 2e6, 2e6, 0.4e6]] {
+                let rates = run(loaded, Some(loaded), start);
+                let all: f64 = rates.iter().sum();
+                assert!(all > 0.95 * LINE, "{loaded:?}: {rates:?}");
+            }
+        }
+        // By the floor alone (what 1.5.0~n2 did) they fell.
+        let rates = run(ms(150), None, [LINE / 4.0; 4]);
+        assert!(rates.iter().all(|r| *r < LINE / 40.0), "{rates:?}");
+        // More than the kernel has on the way is no reason to grow: the
+        // buffer of a leg that gets its share stays within three times it.
+        let need = need_rtt(floor, Some(ms(110)));
+        let send = f64::from(stale_send_of(LINE / 4.0, need, MOST));
+        let way = LINE / 4.0 * 0.110;
+        assert!(send > way && send * CARRIED < 3.0 * way, "{send} {way}");
     }
 
     #[test]
@@ -869,7 +973,7 @@ mod tests {
         // 60 connections on a line of 80 Mbit/s with 30 ms: each needs
         // about 80 KB to receive and 20 to send, all fit in half the budget
         // of 1 GiB.
-        let rtt = need_rtt(Some(Duration::from_millis(30)));
+        let rtt = need_rtt(Some(Duration::from_millis(30)), None);
         let rate = 80e6 / 8.0 / 60.0;
         let (receive, send) = (need_of(rate, rtt, MOST), send_need_of(rate, rtt, MOST));
         assert!(receive.abs_diff(82_666) <= 1, "{receive}");

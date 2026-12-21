@@ -222,6 +222,18 @@ pub fn receive_memory(fd: &impl AsRawFd) -> Option<u32> {
     (rc == 0).then_some(held)
 }
 
+/// The bytes a connection took to send that the other end did not
+/// acknowledge yet (`SIOCOUTQ`; of an MPTCP connection since Linux 5.17,
+/// `None` before).
+#[allow(unsafe_code)]
+pub fn unacknowledged(fd: &impl AsRawFd) -> Option<u64> {
+    let mut n: libc::c_int = 0;
+    // SAFETY: an open socket; an int that lives for the call. (`SIOCOUTQ`
+    // and `TIOCOUTQ` are the same number.)
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCOUTQ, &raw mut n) };
+    if rc == 0 { u64::try_from(n).ok() } else { None }
+}
+
 /// The keepalive of [`KEEPALIVE`].
 fn keepalive(fd: libc::c_int) -> io::Result<()> {
     let (idle, interval, count) = KEEPALIVE;
@@ -607,6 +619,43 @@ mod tests {
     fn the_probe_knows_the_kernels_congestion_controls() {
         assert!(probe_cc("cubic").is_ok() || probe_cc("reno").is_ok());
         assert!(probe_cc("nosuchcc").is_err());
+    }
+
+    /// What a leg holds is what the other end did not take yet: all that
+    /// goes beyond the other end's buffer, and nothing once it read it.
+    /// (Skipped where the kernel has no MPTCP.)
+    #[tokio::test]
+    async fn the_bytes_a_leg_holds_are_those_the_other_end_did_not_get() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const ALL: usize = 1 << 20;
+        let Ok(fd) = mptcp_socket() else {
+            eprintln!("no MPTCP socket: skipped");
+            return;
+        };
+        let listener = tokio_socket(fd);
+        set_receive_buffer(&listener, 64 << 10).unwrap();
+        listener
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let listener = listener.listen(4).unwrap();
+        let mut client = tokio_socket(mptcp_socket().unwrap())
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        set_send_buffer(&client, 2 << 20).unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        assert_eq!(unacknowledged(&client), Some(0));
+        client.write_all(&vec![0; ALL]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let holds = unacknowledged(&client).unwrap();
+        assert!(
+            holds > ALL as u64 / 2 && holds < ALL as u64,
+            "{holds} of {ALL}"
+        );
+        server.read_exact(&mut vec![0; ALL]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(unacknowledged(&client), Some(0));
     }
 
     /// The end of the window the other end offers moves only once it took

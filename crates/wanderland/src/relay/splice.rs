@@ -154,8 +154,33 @@ pub struct Counts {
     /// ([`super::sock::begin_cc`]).
     pub anew: AtomicU32,
     /// The round trip floor of the lanes to the peer (µs; 0: none known
-    /// yet), for what the leg needs ([`memory::need_of`]).
+    /// yet), and the mean round trip of its probes lately, the less and the
+    /// more of the last two ([`super::trips::Mean`]; the same), for what the
+    /// leg needs ([`memory::need_rtt`]).
     pub floor_us: AtomicU32,
+    pub least_us: AtomicU32,
+    pub most_us: AtomicU32,
+}
+
+impl Counts {
+    /// What a tick knows of the path to the peer.
+    pub fn path(&self, floor: Option<u32>, mean: Option<super::trips::Mean>) {
+        if let Some(us) = floor {
+            self.floor_us.store(us, Ordering::Relaxed);
+        }
+        if let Some(mean) = mean {
+            self.least_us.store(mean.least, Ordering::Relaxed);
+            self.most_us.store(mean.most, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The time in `us` (µs; 0: none).
+fn known(us: &AtomicU32) -> Option<Duration> {
+    match us.load(Ordering::Relaxed) {
+        0 => None,
+        us => Some(Duration::from_micros(u64::from(us))),
+    }
 }
 
 /// How a split ended.
@@ -729,14 +754,15 @@ struct Split {
     /// When it looked at the window last ([`ASK_EVERY`]).
     asked: Instant,
     /// What the way back delivers into the LAN and the way out takes from
-    /// it (bytes a second; up at once, down slowly; the way out also at the
-    /// look before), from their bytes when the worker last looked, and
-    /// when; the round trip of what it needs ([`memory::need_rtt`]).
+    /// it (bytes a second; up at once, down slowly), from their bytes when
+    /// the worker last looked, and when.
     rate: f64,
     rate_out: f64,
-    rate_before: f64,
-    rtt: Duration,
     rated: (u64, u64, Instant),
+    /// What the other box got of the way out.
+    got: Got,
+    /// The round trip of what it needs to send ([`memory::need_rtt`]).
+    rtt: Duration,
     /// The send buffer the budget leaves the leg (the legs' own where it
     /// has room), and the receive buffer of the connection in the LAN (0:
     /// as the kernel sizes it), when that shrank last.
@@ -760,6 +786,39 @@ struct Split {
     told: (u32, Instant),
     /// What it sends with when it wakes ([`Self::sleep`]).
     wake: u32,
+}
+
+/// A rate as a worker follows it: up at once, down by a quarter of the way.
+fn follow(was: f64, now: f64) -> f64 {
+    if now >= was {
+        now
+    } else {
+        was * 0.75 + now * 0.25
+    }
+}
+
+/// What the other box got of the way out: what the leg took and no longer
+/// holds ([`super::sock::unacknowledged`]). By what it took a send buffer
+/// that grew would grow on: filling it looks like a higher rate.
+#[derive(Debug, Default)]
+struct Got {
+    bytes: u64,
+    /// Bytes a second at the last look ([`follow`]), and at the one before.
+    rate: f64,
+    before: f64,
+}
+
+impl Got {
+    /// The leg `took` so many bytes so far, `holds` so many of them yet,
+    /// `since` seconds after the last look.
+    fn look(&mut self, took: u64, holds: u64, since: f64) {
+        let got = took.saturating_sub(holds).max(self.bytes);
+        #[allow(clippy::cast_precision_loss)]
+        let now = (got - self.bytes) as f64 / since;
+        self.before = self.rate;
+        self.rate = follow(self.rate, now);
+        self.bytes = got;
+    }
 }
 
 impl Split {
@@ -908,7 +967,7 @@ impl Split {
             self.stale = Some(stale);
             self.send = self.send.min(least);
             self.told = (0, now);
-            self.rate_before = 0.0;
+            self.got.before = 0.0;
             self.cap();
         }
     }
@@ -986,35 +1045,31 @@ impl Split {
                 self.back.bytes.saturating_sub(self.rated.0) as f64 / since,
                 self.out.bytes.saturating_sub(self.rated.1) as f64 / since,
             );
-            let follow = |was: f64, now: f64| {
-                if now >= was {
-                    now
-                } else {
-                    was * 0.75 + now * 0.25
-                }
-            };
             self.rate = follow(self.rate, back);
-            self.rate_before = self.rate_out;
             self.rate_out = follow(self.rate_out, out);
+            // (Where the kernel does not say: what the leg took.)
+            let holds = super::sock::unacknowledged(&self.leg).unwrap_or(0);
+            self.got.look(self.out.bytes, holds, since);
             self.rated = (self.back.bytes, self.out.bytes, now);
         }
         // (Both boxes size by it: where the tunnel's is not known yet, what
         // the leg itself saw, which both have. Else they would go by
         // different ones.)
-        let floor = match self.counts.floor_us.load(Ordering::Relaxed) {
-            0 => super::sock::peer_window(&self.leg).and_then(|w| w.floor),
-            us => Some(Duration::from_micros(u64::from(us))),
-        };
-        let rtt = memory::need_rtt(floor);
-        self.rtt = rtt;
+        let floor = known(&self.counts.floor_us)
+            .or_else(|| super::sock::peer_window(&self.leg).and_then(|w| w.floor));
+        // (The box that receives by the longer mean, the one that sends by
+        // the shorter: they ask at different moments, and the first has to
+        // have the room for what the second sends.)
+        let rtt = memory::need_rtt(floor, known(&self.counts.most_us));
+        self.rtt = memory::need_rtt(floor, known(&self.counts.least_us));
         let room = self.room(relay::leg_buffers().1, grow);
         if room.is_some() {
             self.came = now;
         }
-        if self.back.fill > 0 || !memory::light(self.rate, rtt) {
+        if self.back.fill > 0 || !memory::light(self.rate, memory::light_rtt(floor, rtt)) {
             self.came = now;
         }
-        if self.out.fill > 0 || !memory::light(self.rate_out, rtt) {
+        if self.out.fill > 0 || !memory::light(self.rate_out, memory::light_rtt(floor, self.rtt)) {
             self.went = now;
             if let Some(stale) = &mut self.stale {
                 stale.woke.get_or_insert(now);
@@ -1044,7 +1099,7 @@ impl Split {
             memory::RECEIVE_MIN
         };
         let send = if goes {
-            memory::send_need_of(self.rate_out, rtt, most_send).max((least / 4).min(most_send))
+            memory::send_need_of(self.got.rate, self.rtt, most_send).max((least / 4).min(most_send))
         } else {
             memory::SEND_MIN
         };
@@ -1188,7 +1243,7 @@ impl Split {
         let most = relay::leg_buffers().0;
         match (self.stale, window) {
             (Some(stale), Some(w)) if !w.moved(stale.end, stale.by) => {
-                self.send = memory::stale_send_of(self.rate_before, self.rtt, most)
+                self.send = memory::stale_send_of(self.got.before, self.rtt, most)
                     .min(w.bytes)
                     .max(told)
                     .max(stale.least(now))
@@ -1491,9 +1546,9 @@ impl Loop {
             asked: now,
             rate: 0.0,
             rate_out: 0.0,
-            rate_before: 0.0,
-            rtt: memory::need_rtt(None),
             rated: (0, 0, Instant::now()),
+            got: Got::default(),
+            rtt: memory::need_rtt(None, None),
             send_budget: relay::leg_buffers().0,
             lan_receive: job.lan_receive,
             lan_shrunk: Instant::now(),
@@ -2424,6 +2479,40 @@ mod tests {
             }
         }
         e.stop();
+    }
+
+    /// A leg that fills a send buffer that grew takes far more than it
+    /// delivers: its rate stays what the other box got.
+    #[test]
+    fn a_buffer_that_fills_is_no_rate() {
+        // 300 KB/s delivered, looked at every 100 ms, while the buffer goes
+        // from 60 KB to 1 MB within five looks, and drains again.
+        let mut got = Got::default();
+        let mut took = 60_000;
+        let mut holds = 60_000;
+        got.look(took, holds, 0.1);
+        assert_eq!((got.rate, got.before), (0.0, 0.0));
+        for grows in [0, 200_000, 200_000, 200_000, 200_000, 140_000, 0, 0] {
+            holds += grows;
+            took += 30_000 + grows;
+            got.look(took, holds, 0.1);
+            assert!((got.rate - 3e5).abs() < 1.0, "{got:?}");
+        }
+        assert!((got.before - 3e5).abs() < 1.0, "{got:?}");
+        // The device sends nothing more: what the leg held comes over yet.
+        for _ in 0..10 {
+            holds -= 30_000;
+            got.look(took, holds, 0.1);
+        }
+        assert!((got.rate - 3e5).abs() < 1.0, "{got:?}");
+        // Down by a quarter of the way.
+        got.look(took, holds, 0.1);
+        assert!((got.rate - 2.25e5).abs() < 1.0, "{got:?}");
+        assert!((got.before - 3e5).abs() < 1.0, "{got:?}");
+        // The kernel counts more than the leg took (the header of the
+        // split is among it): nothing, not less than nothing.
+        got.look(took, took + 88, 0.1);
+        assert!(got.rate > 0.0 && got.bytes == took - holds, "{got:?}");
     }
 
     /// A leg that gets much after a pause is looked at as often as a busy

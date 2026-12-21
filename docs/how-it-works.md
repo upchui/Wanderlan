@@ -2188,8 +2188,11 @@ runs with one connection. So since 1.5.0 the relay sizes its buffers by
 what they need and by the marks, not by fixed numbers:
 
 * A leg receives with 8 times what it delivered into the LAN in a round
-  trip (twice the floor of its lanes and 2 ms; 20 ms until a floor is
-  known), as its worker measures it every 100 ms, but at least with an equal
+  trip, as its worker measures it every 100 ms. The round trip here is twice
+  the mean of the daemon's probes over the last seconds and 2 ms, at least
+  the same of the floor of the lanes (20 ms until one is known) and at most
+  three times that; while the legs carry much both boxes probe once a
+  second for it. The leg receives at least with an equal
   share of the budget (below) among the splits that count, half of the
   budget at most; its full buffer is the limit (32 MiB as set,
   `WANDERLAN_LANE_RELAY_RCVBUF`). Up to Linux 6.18 a window can grow no
@@ -2206,8 +2209,13 @@ what they need and by the marks, not by fixed numbers:
   window counts only once it ends later than it did at the start of the
   split. Until then the sender takes a quarter of what the split's header
   or its OK said the leg receives with (half of that with each second), or
-  what it sent in a round trip lately; four times of that the other box
-  gives a leg whatever is left of its budget. A leg that sent little for a
+  what the other box got of it in a round trip lately (the same as above);
+  four times of that the other box gives a leg whatever is left of its
+  budget. With twice the floor alone this was too little: on a line with a
+  floor of 33 ms and 70 to 170 ms under load two or three of four downloads
+  fell from 20 to 3 to 6 Mbit/s, as a smaller buffer made the leg slower and
+  the lower rate its buffer smaller, until 30 MB had gone by and the window
+  counted. A leg that sent little for a
   second starts over so, with a sixteenth of what it started with, 16 to 64
   KiB. The connection in the LAN at the sender receives with twice the
   leg's send buffer, 128 KiB to 4 MiB (the kernel lets it grow to 6 MiB:
@@ -2234,7 +2242,8 @@ what they need and by the marks, not by fixed numbers:
   too, full as it is.) So however many connections begin at once and however
   slow their devices are, they hold less than the second mark together.
 * Only splits that need more than those 64 KiB count (25 Mbit/s in a LAN, 1
-  Mbit/s on a line of 30 ms), or whose device does not take what came, and
+  Mbit/s on a line of 30 ms, 0.6 where it has 110 ms under load; for this
+  the round trip is not doubled), or whose device does not take what came, and
   each for 2 s after. The others hold no more than what they have on the
   way, so they count nothing, however many are open. One that moves more
   again gets a share like a new split.
