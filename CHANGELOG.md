@@ -26,8 +26,7 @@ All notable changes to wanderlan are documented in this file.
   hardware (the same after a purge or a new join, another one with a new
   image or on another board), `random` (drawn once and kept), or one of
   your own.
-- When wanderlan stops, the box interfaces go with everything else. Older
-  versions refuse a `local.toml` with them: remove them before a downgrade.
+- When wanderlan stops, the box interfaces go with everything else.
 - The VLANs of the terminal UI have no key `o` for the own VLANs of this
   site any more and name them only where it has some; `wanderlan own-vlans`
   still sets them.
@@ -57,8 +56,10 @@ All notable changes to wanderlan are documented in this file.
 - A local breakout sends out only packets that belong to a connection.
 - Every site of a network needs this version before one of `check_mode`,
   `check_gateway` and `check_outage` is set: 1.4.0 and older do not read them
-  (`wanderlan breakout` and the terminal UI refuse it until then). Before a
-  box goes back to 1.4.0 or older they must go (see [Versions and
+  (`wanderlan breakout` and the terminal UI refuse it until then).
+- Before a box goes back to 1.4.0 or older, its box interfaces and the new
+  settings of the breakout check have to go: those versions refuse a
+  configuration with them (see [Versions and
   updates](docs/installation.md#versions-and-updates)).
 - Where a client behind NAT and its server had started at about the same time
   (an update of both), the client missed the server's next start 1 time in
