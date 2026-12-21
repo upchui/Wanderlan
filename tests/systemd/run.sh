@@ -253,6 +253,19 @@ journal_since() { # journal_since <host> <cursor>
     _SYSTEMD_UNIT=wanderland.service + UNIT=wanderland.service + SYSLOG_IDENTIFIER=wanderland"
 }
 
+# The daemons are stopped before their containers go: a kernel may keep the
+# network namespace of a container that is gone, with the BPF programs on its
+# interfaces, and the checks for what is left (bpf_here) of another run on
+# the machine would find them.
+take_down() {
+  local s pids=()
+  for s in $("${COMPOSE[@]}" ps --services 2>/dev/null); do
+    timeout 20 "${COMPOSE[@]}" exec -T "$s" systemctl stop wanderland </dev/null >/dev/null 2>&1 &
+    pids+=($!)
+  done
+  [ "${#pids[@]}" = 0 ] || wait "${pids[@]}"
+  "${COMPOSE[@]}" down -v -t 1 >/dev/null 2>&1
+}
 cleanup() {
   if [ -s "$failed" ]; then
     annotate "failed checks" "$(cat "$failed")"
@@ -262,10 +275,10 @@ cleanup() {
     done
   fi
   rm -f "$failed"
-  [ "${KEEP:-0}" = 1 ] || "${COMPOSE[@]}" down -v -t 1 >/dev/null 2>&1
+  [ "${KEEP:-0}" = 1 ] || take_down
 }
 trap cleanup EXIT
-"${COMPOSE[@]}" down -v -t 1 >/dev/null 2>&1
+take_down
 bpf_before=""
 bpf_before=$(bpf_here | grep -E '^(prog|map) ')
 "${COMPOSE[@]}" up -d --quiet-pull || exit 1
