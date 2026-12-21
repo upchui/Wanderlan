@@ -98,7 +98,7 @@ check "another user of site1 sends to another port of site2" nobody10 10.100.2.1
 # ICMP that would lower the path MTU of its ports below the floor is
 # dropped (the floor follows the measured paths).
 check "site1 guards the path MTU of its ports (wl pmtu)" \
-  x site1 "nft list chain ip wanderlan wl-input | grep -q 'comment \"wl pmtu [0-9]* ports\"'"
+  x site1 "nft list chain ip wanderlan wl-pmtu | grep -q 'comment \"wl pmtu [0-9]* ports\"'"
 # Written once the synced change is confirmed (a moment after it applies):
 # with every site identified, by their identities (format 3).
 wait_for 30 "site1's network.toml names both sites by their identities" \
