@@ -64,6 +64,17 @@ has every key the parser takes) and the fragments in `packaging/man/`, and
 compares. After a change of a command, an option or a key, write them
 anew with `WANDERLAN_REGENERATE=1 scripts/cargo.sh test -p wanderlan manual`.
 
+## Updates of the actions and crates
+
+The workflows run each action at the commit of a release: its hash, with
+the tag as a comment. Dependabot (`.github/dependabot.yml`) proposes new
+versions once a week: the actions in one pull request, the crates with
+every compatible update in one pull request and each incompatible one in
+a pull request of its own. It leaves `spake2` alone, a pre-release pinned
+in `Cargo.toml`: both ends of a join must derive the same key from the
+code, so a new version comes by hand, with a join between the versions
+before and after it.
+
 ## Pinned images
 
 The builds and tests start from images pinned to the digest of their
