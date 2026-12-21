@@ -162,6 +162,15 @@ const CLAIMED_PER_NETWORK: Rate = Rate::per_second(8);
 const CLAIMED_ALL: Rate = Rate::per_second(64);
 /// Networks whose derivations are counted at most.
 const CLAIMED_SOURCES: usize = 4096;
+/// Answers per second at most to what proves nothing of its source (a
+/// hello, a request that does not open, a copy, a request of a peer whose
+/// identity is not known, anything at a former control port) for one
+/// network of the source ([`Prefix::NETWORK`], and an IPv6 /48), and in
+/// all: no box gets a flood of answers to what others sent in its name.
+const ANSWERS_PER_NETWORK: Rate = Rate::per_second(4);
+const ANSWERS_ALL: Rate = Rate::per_second(256);
+/// Networks whose answers are counted at most.
+const ANSWER_SOURCES: usize = 4096;
 /// How long a client listens for the test frame of its server.
 const TEST_WAIT: Duration = Duration::from_secs(2);
 /// A test of a client whose server reaches it directly, to see that this
@@ -897,6 +906,10 @@ struct Shared {
     /// What may still be derived of them ([`CLAIMED_PER_NETWORK`],
     /// [`CLAIMED_ALL`]).
     derivations: Mutex<SourceLimits>,
+    /// What may still be answered to what proves nothing of its source,
+    /// shared with the sockets of the former control ports
+    /// ([`ANSWERS_PER_NETWORK`], [`ANSWERS_ALL`]).
+    answers: Answers,
     /// Where the passive peers are probed (confirmed by a challenge).
     endpoints: Mutex<HashMap<SiteId, SocketAddr>>,
     /// Where a passive peer was that does not answer any more, and since
@@ -982,6 +995,11 @@ impl Shared {
     fn run(&self, peer: SiteId) -> Option<wire::Nonce> {
         let fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
         fresh.get(&peer)?.run.as_ref().map(|r| r.nonce)
+    }
+
+    /// Whether an answer to what proves nothing of `from` may go.
+    fn may_answer(&self, from: IpAddr) -> bool {
+        may_answer(&self.answers, from)
     }
 
     /// The run of `peer`'s daemon with `tag` answered a probe
@@ -1253,6 +1271,8 @@ async fn run(
     let former_seq = Arc::new(AtomicU32::new(FORMER_SEQ));
     // Which requests of each peer count, also after another socket here.
     let fresh: Arc<Mutex<HashMap<SiteId, Fresh>>> = Arc::default();
+    // What may still be answered, at every socket.
+    let answers = answer_limits();
     // Why they cannot listen now, as it was logged.
     let mut refused: Option<String> = None;
     loop {
@@ -1315,6 +1335,7 @@ async fn run(
             began,
             claimed: Mutex::new(HashMap::new()),
             derivations: Mutex::new(derivation_limits()),
+            answers: answers.clone(),
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
@@ -1339,7 +1360,15 @@ async fn run(
                 break;
             }
             retire_formers(&mut formers, &current).await;
-            reopen_formers(&mut formers, &current, &config, &nonce_now, &former_seq).await;
+            reopen_formers(
+                &mut formers,
+                &current,
+                &config,
+                &nonce_now,
+                &former_seq,
+                &answers,
+            )
+            .await;
             sync_probers(&mut prober, &current, &shared, &table, &events);
             // Every few seconds also without a change: a task that ended is
             // started again (the receiver with a new socket).
@@ -1403,6 +1432,7 @@ async fn run(
                     config.clone(),
                     nonce_now.subscribe(),
                     former_seq.clone(),
+                    answers.clone(),
                 )),
             );
         }
@@ -1501,6 +1531,7 @@ async fn reopen_formers(
     config: &watch::Receiver<ProbeConfig>,
     nonce: &watch::Sender<wire::Nonce>,
     seq: &Arc<AtomicU32>,
+    answers: &Answers,
 ) {
     let port = current.bind.map(|b| b.port());
     for addr in current.former.iter().copied() {
@@ -1519,6 +1550,7 @@ async fn reopen_formers(
                         config.clone(),
                         nonce.subscribe(),
                         seq.clone(),
+                        answers.clone(),
                     )),
                 );
             }
@@ -1547,12 +1579,14 @@ const NUDGED_MAX: usize = 256;
 /// Answers the probes that still arrive at a former control port, and sends
 /// a peer that probes there a request back from it, with the ports in
 /// effect: it follows them at once (a client behind NAT too, its flow leads
-/// here). Nothing here counts as heard at the control port.
+/// here). Nothing here counts as heard at the control port, nor proves
+/// anything of its source: the answers count against `answers`.
 async fn answer_former(
     socket: Arc<UdpSocket>,
     config: watch::Receiver<ProbeConfig>,
     nonce: watch::Receiver<wire::Nonce>,
     seq: Arc<AtomicU32>,
+    answers: Answers,
 ) {
     let mut buf = vec![0u8; 65536];
     let mut nudged: HashMap<(SiteId, IpAddr), Instant> = HashMap::new();
@@ -1568,8 +1602,11 @@ async fn answer_former(
         let from = crate::net::canonical(from);
         let Some(packet) = buf.get(..n) else { continue };
         let nonce = *nonce.borrow();
-        let answers = former_answer(&config.borrow(), packet, from, &nonce, &mut nudged, &seq);
-        for answer in answers {
+        let out = former_answer(&config.borrow(), packet, from, &nonce, &mut nudged, &seq);
+        if out.is_empty() || !may_answer(&answers, from.ip()) {
+            continue;
+        }
+        for answer in out {
             if let Err(e) = socket.send_to(&answer, from).await {
                 debug!("cannot answer probe from {from} at a former port: {e}");
             }
@@ -1749,6 +1786,29 @@ async fn test_socket(avoid: &[u16], local: IpAddr) -> std::io::Result<UdpSocket>
         std::io::ErrorKind::AddrInUse,
         "no free port besides those of this site",
     ))
+}
+
+/// What may still be answered to what proves nothing of its source, at
+/// every socket of the control port.
+type Answers = Arc<Mutex<SourceLimits>>;
+
+/// The limits of the answers ([`ANSWERS_PER_NETWORK`], [`ANSWERS_ALL`]).
+fn answer_limits() -> Answers {
+    Arc::new(Mutex::new(SourceLimits::new(
+        &[
+            (Prefix::NETWORK, ANSWERS_PER_NETWORK),
+            (Prefix::SITE, ANSWERS_PER_NETWORK),
+        ],
+        Some(ANSWERS_ALL),
+        ANSWER_SOURCES,
+    )))
+}
+
+/// Whether an answer to what proves nothing of `from` may go: takes one.
+fn may_answer(answers: &Answers, from: IpAddr) -> bool {
+    answers
+        .lock()
+        .is_ok_and(|mut a| a.take(from, Instant::now()))
 }
 
 /// The limits of the derivations of keys towards claimed identities.
@@ -1996,6 +2056,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 &keys,
             );
             if let Some(reply) = reply
+                && shared.may_answer(from.ip())
                 && let Err(e) = shared.socket.send_to(&reply, from).await
             {
                 debug!("cannot answer probe from {from}: {e}");
@@ -2065,7 +2126,10 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             &me.0.id(),
             &keys,
         );
+        // (The answer to a request that counts is not limited: a copy of
+        // one never counts.)
         if let Some(reply) = reply
+            && (fresh || shared.may_answer(from.ip()))
             && let Err(e) = shared.socket.send_to(&reply, from).await
         {
             debug!("cannot answer probe from {from}: {e}");
@@ -2287,6 +2351,9 @@ async fn answer_hello(
     if direct && !keyed {
         note_hello(table, events, peer, hello.announce);
         note_request(table, events, peer, None, false);
+    }
+    if !shared.may_answer(from.ip()) {
+        return;
     }
     let reply = wire::hello_reply(hello, &announce, &me.0.id());
     if let Err(e) = shared.socket.send_to(&reply, from).await {
@@ -3891,6 +3958,7 @@ mod tests {
             began: Instant::now(),
             claimed: Mutex::new(HashMap::new()),
             derivations: Mutex::new(derivation_limits()),
+            answers: answer_limits(),
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
@@ -4964,6 +5032,29 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(sa.claimed.lock().unwrap().len(), 8);
+    }
+
+    /// Answers to what proves nothing of its source (a hello, a request
+    /// that does not open, a copy) are limited per network of the source.
+    #[tokio::test]
+    async fn answers_to_hellos_are_limited_per_network() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Identity::from_secret([2; 32]);
+        let (sa, _, _) = service_with(&a, None, "127.0.0.1:0", |_| {}).await.unwrap();
+        let asker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hello = wire::hello(1, &wire::Announce::default(), &b.id());
+        for _ in 0..12 {
+            asker.send_to(&hello, port(&sa)).await.unwrap();
+        }
+        let mut answers = 0;
+        let mut buf = [0u8; 2048];
+        while tokio::time::timeout(Duration::from_millis(300), asker.recv_from(&mut buf))
+            .await
+            .is_ok()
+        {
+            answers += 1;
+        }
+        assert_eq!(answers, 4);
     }
 
     #[tokio::test]

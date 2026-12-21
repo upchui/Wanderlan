@@ -513,7 +513,12 @@ it announces counts (anyone may send one from the neighbour's address,
 with a key of its own). The keys of a new claimed identity cost curve
 math: a site derives them at most 8 times a second per network of the
 source (an IPv4 /24, an IPv6 /64) and 64 times in all, and keeps those of
-the last 64.
+the last 64. A site answers what proves nothing of its source (a hello, a
+request that does not open, a copy of one, a request of a neighbour whose
+identity it does not know, anything at a former control port) at most 4
+times a second per network of the source (an IPv4 /24, an IPv6 /64 and
+/48) and 256 times in all: no box gets a flood of answers to what others
+sent in its name.
 
 The probes are version 4 (`WLP4`) and encrypted: XChaCha20-Poly1305 with
 the probe key of the pair (see [Identities and
