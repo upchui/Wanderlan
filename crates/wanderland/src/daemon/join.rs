@@ -15,7 +15,7 @@ use wanderlan_core::sync;
 
 use super::*;
 use crate::net::Prefix;
-use crate::rate::{Rate, SourceLimits};
+use crate::rate::{Buckets, Rate, SourceLimits};
 
 /// How long a client that admits a new site waits for its server to take it
 /// (the joining site waits 30 s for the answer).
@@ -35,6 +35,12 @@ const JOIN_ATTEMPTS_PER_SITE: Rate = Rate::per_minute(20);
 const JOIN_SOURCES: usize = 4096;
 /// Why a join gets nothing beyond them.
 const TOO_MANY_ATTEMPTS: &str = "too many join attempts from this network; try again in a minute";
+/// Exchanges over a code that did not prove it per minute at most from
+/// everywhere together: each costs curve math. (A box with the code gets
+/// its exchange back, as its attempt.)
+const JOIN_EXCHANGES: Rate = Rate::per_minute(120);
+/// Why a join gets nothing beyond them.
+const TOO_MANY_EXCHANGES: &str = "too many join attempts right now; try again in a minute";
 
 /// The limits of the join attempts that did not prove their code. Each
 /// counts from its start, before any curve math, and a box with the code
@@ -49,6 +55,13 @@ pub(super) fn attempts() -> SourceLimits {
         None,
         JOIN_SOURCES,
     )
+}
+
+/// The limit of the exchanges over a code from everywhere together
+/// ([`JOIN_EXCHANGES`]). Characters no open invitation begins with cost no
+/// curve math and do not count here (else they would keep every box out).
+pub(super) fn exchanges() -> Buckets<()> {
+    Buckets::new(JOIN_EXCHANGES, 1)
 }
 
 impl Controller {
@@ -89,6 +102,9 @@ impl Controller {
         match self.invites.chosen(chars, now_secs()) {
             // (Given back once the exchange proves the code, see `admit`.)
             crate::invites::Chosen::One(invite) => {
+                if !self.join_exchanges.take((), now) {
+                    return Err(TOO_MANY_EXCHANGES.into());
+                }
                 self.join_attempts.take(from, now);
                 Ok(invite.code.clone())
             }
@@ -113,8 +129,9 @@ impl Controller {
     pub(super) async fn admit(&mut self, from: IpAddr, request: JoinRequest) -> JoinReply {
         let from = from.to_canonical();
         let error = |message: String| JoinReply::Error { message };
-        self.join_attempts
-            .give_back(from, std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.join_attempts.give_back(from, now);
+        self.join_exchanges.give_back((), now);
         if let Some(why) = join::protocol_error(request.protocol) {
             return error(format!(
                 "this site (wanderland {}): {why}",
@@ -864,6 +881,22 @@ mod tests {
         assert_eq!(
             ctl.join_code(from, chars),
             Err("too many join attempts from this network; try again in a minute".into())
+        );
+    }
+
+    /// Join attempts from many networks together count against a limit for
+    /// all of them: each costs curve math.
+    #[tokio::test]
+    async fn join_attempts_from_many_networks_have_a_limit_together() {
+        let (mut ctl, _, chars) = inviting("all");
+        let from = |i: u16| IpAddr::from([0x2001, 0xdb8, i, 0, 0, 0, 0, 1]);
+        let taken = (0..200)
+            .filter(|i| ctl.join_code(from(*i), chars).is_ok())
+            .count();
+        assert_eq!(taken, 120);
+        assert_eq!(
+            ctl.join_code(from(300), chars),
+            Err("too many join attempts right now; try again in a minute".into())
         );
     }
 

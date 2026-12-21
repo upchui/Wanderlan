@@ -720,6 +720,8 @@ struct Controller {
     /// The join attempts that did not prove their code, by the network
     /// they came from ([`join::attempts`]).
     join_attempts: crate::rate::SourceLimits,
+    /// The exchanges over a code from everywhere ([`join::exchanges`]).
+    join_exchanges: crate::rate::Buckets<()>,
     /// The last warning about a wrong invitation code, and how many came
     /// since ([`Controller::wrong_invitation`]).
     join_refused: (Option<Instant>, u32),
@@ -1488,6 +1490,7 @@ impl Controller {
             generation: 0,
             invites,
             join_attempts: join::attempts(),
+            join_exchanges: join::exchanges(),
             join_refused: (None, 0),
             joining: false,
             last_repeated: None,

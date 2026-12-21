@@ -341,6 +341,7 @@ impl Controller {
         self.flushes.clear();
         self.invites.clear();
         self.join_attempts = join::attempts();
+        self.join_exchanges = join::exchanges();
         self.reload_wanted = false;
         self.last_repeated = None;
         self.forward_drops.clear();

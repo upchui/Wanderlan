@@ -148,7 +148,9 @@
   at … did not accept the invitation code: wrong, expired or already used"
   (after a day unless created with `--valid`; typed wrong: try again, at
   most 5 wrong codes per minute and address, 20 per IPv6 /48, beyond them
-  "too many join attempts from this network; try again in a minute"), or
+  "too many join attempts from this network; try again in a minute", or
+  with more than 120 a minute from everywhere "too many join attempts
+  right now; try again in a minute"), or
   TCP on the control port
   of the inviting site is not reachable. "… is a private address: from
   outside its LAN or VPN, join at the public address of the router in
