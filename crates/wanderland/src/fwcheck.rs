@@ -76,6 +76,10 @@ const LAST: Duration = Duration::from_millis(100);
 const LOOK: Duration = Duration::from_secs(30);
 /// How soon the NFLOG group is bound again where another has it.
 const REBIND: Duration = Duration::from_secs(1);
+/// How often the log tells of the verdicts of one router at most (a device
+/// that opens many connections fills it no more): a line, those in between
+/// counted into the next.
+const TOLD_EVERY: Duration = Duration::from_secs(1);
 
 /// How long [`forget`] waits for the tables.
 const FORGET_WAIT: Duration = Duration::from_secs(10);
@@ -600,6 +604,8 @@ struct Check {
     gateways: HashMap<String, gateway::Gateways>,
     found: mpsc::UnboundedSender<Found>,
     founds: Option<mpsc::UnboundedReceiver<Found>>,
+    /// The verdicts told in the log, per router.
+    told: HashMap<String, Told>,
 }
 
 impl Check {
@@ -631,6 +637,7 @@ impl Check {
             recent: Recent::default(),
             routers: HashMap::new(),
             rate: HashMap::new(),
+            told: HashMap::new(),
         }
     }
 
@@ -1222,12 +1229,15 @@ impl Check {
             if p.again {
                 // Still refused: the block in the table stands.
                 if allow {
-                    info!(
-                        "Breakout check: {} to {} ({}) passes the firewall of the server site again",
-                        vk.device,
-                        vk.destination(),
-                        fwcheck::proto_name(vk.proto),
-                    );
+                    if let Some(more) = self.told.entry(p.router.clone()).or_default().note(now) {
+                        info!(
+                            "Breakout check: {} to {} ({}) passes the firewall of the server site again{}",
+                            vk.device,
+                            vk.destination(),
+                            fwcheck::proto_name(vk.proto),
+                            more_text(more, &p.router),
+                        );
+                    }
                     self.recent.insert(vk, true, now + remember, now);
                     script.push((vk, Put::Release, p.remember));
                 }
@@ -1257,13 +1267,16 @@ impl Check {
                 }
             });
             if !allow {
-                info!(
-                    "Breakout check: {} to {} ({}) refused by the firewall of the server site ({}): cut",
-                    vk.device,
-                    vk.destination(),
-                    fwcheck::proto_name(vk.proto),
-                    answer.as_deref().unwrap_or("")
-                );
+                if let Some(more) = self.told.entry(p.router.clone()).or_default().note(now) {
+                    info!(
+                        "Breakout check: {} to {} ({}) refused by the firewall of the server site ({}): cut{}",
+                        vk.device,
+                        vk.destination(),
+                        fwcheck::proto_name(vk.proto),
+                        answer.as_deref().unwrap_or(""),
+                        more_text(more, &p.router),
+                    );
+                }
                 cuts.extend(p.conns.iter().copied());
             }
             self.recent.insert(vk, allow, now + remember, now);
@@ -1362,6 +1375,41 @@ impl Drop for Check {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.table.id);
+    }
+}
+
+/// The verdicts of a router told in the log: a line per [`TOLD_EVERY`] at
+/// most.
+#[derive(Debug, Default)]
+struct Told {
+    /// When the last line was written.
+    last: Option<Instant>,
+    /// The verdicts since, not told.
+    since: u64,
+}
+
+impl Told {
+    /// Notes one at `now`: where a line is due, how many were not told
+    /// before it.
+    fn note(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t) < TOLD_EVERY)
+        {
+            self.since += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.since))
+    }
+}
+
+/// What a line adds of the verdicts of `router` not told before it.
+fn more_text(more: u64, router: &str) -> String {
+    if more == 0 {
+        String::new()
+    } else {
+        format!(" (and {more} more at {router} since the last line)")
     }
 }
 
@@ -1798,5 +1846,24 @@ mod tests {
         let (why, soon) = unbound(&std::io::Error::from_raw_os_error(libc::EPERM));
         assert!(!soon);
         assert!(why.contains("nfnetlink_log"), "{why}");
+    }
+
+    /// A router's verdicts take a line a second at most: those in between
+    /// are counted into the next one.
+    #[test]
+    fn the_verdicts_of_a_router_take_a_line_a_second() {
+        let now = Instant::now();
+        let mut told = Told::default();
+        assert_eq!(told.note(now), Some(0));
+        for ms in [1, 200, 999] {
+            assert_eq!(told.note(now + Duration::from_millis(ms)), None);
+        }
+        assert_eq!(told.note(now + TOLD_EVERY), Some(3));
+        assert_eq!(told.note(now + TOLD_EVERY), None);
+        assert_eq!(more_text(0, "wlbo30"), "");
+        assert_eq!(
+            more_text(3, "wlbo30"),
+            " (and 3 more at wlbo30 since the last line)"
+        );
     }
 }
