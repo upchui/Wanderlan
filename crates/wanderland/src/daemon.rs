@@ -571,6 +571,11 @@ struct Controller {
     segments: BTreeMap<String, String>,
     /// What this network lost to another one on the box.
     conflicts: Vec<String>,
+    /// Of those, the inner addresses an earlier network of the box has.
+    box_collisions: Vec<String>,
+    /// The peers whose WireGuard key was not taken (another peer, or this
+    /// box, has it), with why.
+    wg_key_refused: BTreeMap<SiteId, String>,
     /// The ids of this network's local breakouts that run on the box, as
     /// applied last (`None`: nothing was applied yet): those of one
     /// network do, and the routers of another network's may have the same
@@ -1398,6 +1403,8 @@ impl Controller {
             bridges: Vec::new(),
             segments: BTreeMap::new(),
             conflicts: Vec::new(),
+            box_collisions: Vec::new(),
+            wg_key_refused: BTreeMap::new(),
             breakouts: None,
             breakouts_lost_to: None,
             waiting: false,
@@ -2514,6 +2521,33 @@ impl Controller {
             }
         }
         self.identity.clone()
+    }
+
+    /// Why the identity `id`, new in `network`, may not be taken there:
+    /// another site has its inner address, or the tunnel of this site to
+    /// it would get the VNI of another of its tunnels. Either would let it
+    /// take the traffic of the other (see `desired::collisions`).
+    fn collision(&self, network: &Network, id: SiteId) -> Option<String> {
+        if let Some(twin) = topology::inner_twin(network, id) {
+            return Some(format!(
+                "identity {} gives the inner address {} of site \"{}\"; a `wanderlan reset` on its box gives it another identity",
+                id.fingerprint(),
+                topology::inner_address(&id),
+                network.label(twin.id)
+            ));
+        }
+        let me = self.own_id()?;
+        topology::tunnel_between(network, me, id)?;
+        let vni = self.identity.as_ref()?.pair(&id)?.vni();
+        let other = topology::tunnels_for(network, me)
+            .into_iter()
+            .map(|t| t.peer.id)
+            .find(|p| *p != id && self.runtime.vnis.get(p) == Some(&vni))?;
+        Some(format!(
+            "identity {} gives the tunnel of this site to it the VNI {vni} of the one to \"{}\"; a `wanderlan reset` on its box gives it another identity",
+            id.fingerprint(),
+            network.label(other)
+        ))
     }
 
     /// The identity of this box, if it has one.
@@ -3703,7 +3737,32 @@ impl Controller {
                 }
             }
             Input::Probe(ProbeEvent::WireguardKey { peer, key }) => {
-                if self.runtime.wg_keys.insert(peer, key) != Some(key) {
+                // One device key per peer: a key this box or another peer
+                // has is not taken (the peer of the device would go to
+                // it), the tunnel of the peer that tells it is not built.
+                let own = self.runtime.wg_private.as_ref().map(WgSecret::public_key);
+                let holder = self
+                    .runtime
+                    .wg_keys
+                    .iter()
+                    .find(|(p, k)| **p != peer && **k == key)
+                    .map(|(p, _)| *p);
+                if own == Some(key) || holder.is_some() {
+                    let label = self.peer_label(peer);
+                    let of = holder.map_or_else(
+                        || "this box".to_string(),
+                        |p| format!("site \"{}\"", self.peer_label(p)),
+                    );
+                    let why = format!(
+                        "it announces the WireGuard key of {of}: not taken, no tunnel with that key is built"
+                    );
+                    self.error_once(format!("Site \"{label}\": {why}"));
+                    self.wg_key_refused.insert(peer, why);
+                    if self.runtime.wg_keys.remove(&peer).is_some() {
+                        self.reconcile().await;
+                    }
+                } else if self.runtime.wg_keys.insert(peer, key) != Some(key) {
+                    self.wg_key_refused.remove(&peer);
                     debug!(
                         "\"{}\" told the key of its WireGuard device",
                         self.peer_label(peer)
@@ -4950,6 +5009,7 @@ impl Controller {
             ));
         }
         self.conflicts = applied.conflicts;
+        self.box_collisions = applied.collisions;
         self.bridges = applied.bridges;
         self.segments = applied.segments;
         self.breakouts = Some(applied.breakouts.clone());

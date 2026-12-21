@@ -3033,6 +3033,12 @@ pub struct Status {
     /// What this network lost to an earlier network on the box.
     #[serde(default)]
     pub conflicts: Vec<String>,
+    /// Tunnels not built because an identity collides with another one:
+    /// the same VNI, inner address or WireGuard key as another tunnel of
+    /// this site, as this box, or as a tunnel of an earlier network of the
+    /// box. Missing where none, and from a daemon before 1.4.1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collisions: Vec<String>,
     /// Trunks in one switch network with a peer, by mapped VLAN.
     #[serde(default)]
     pub shared_switch: Vec<SharedSwitch>,

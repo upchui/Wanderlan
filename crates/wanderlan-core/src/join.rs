@@ -208,6 +208,16 @@ pub enum JoinError {
     /// of a site named by hand, or a point anyone could sign for).
     #[error("the joining box sent no wanderlan identity")]
     InvalidIdentity,
+    /// The identity of the joiner gives it the inner address of a site.
+    #[error(
+        "the identity of this box gives it the inner address {address}, which site \"{site}\" has: run `wanderlan reset` on this box first, which gives it another identity"
+    )]
+    Collides {
+        /// The site with that address.
+        site: String,
+        /// The address.
+        address: Ipv4Addr,
+    },
 }
 
 /// What [`add_site`] decided.
@@ -358,6 +368,16 @@ pub fn add_site(
     };
     if let Some(msg) = site_name_error(name) {
         return Err(JoinError::InvalidName(msg));
+    }
+    // A new identity: none with the inner address of a site (WireGuard
+    // gives an address to one peer only).
+    if network.site(id).is_none()
+        && let Some(twin) = crate::topology::inner_twin(network, id)
+    {
+        return Err(JoinError::Collides {
+            site: twin.name.clone(),
+            address: crate::topology::inner_address(&id),
+        });
     }
     // The same box (its identity). The inviting site itself never joins
     // (it never counts as alive here): a copy of it is refused.
@@ -1232,6 +1252,36 @@ mod tests {
         assert!(!branch.contains("server"), "{branch}");
         assert_eq!(takeover_note(&base, &named("new")), None);
         assert_eq!(takeover_note(&base, &none()), None);
+    }
+
+    #[test]
+    fn an_identity_with_the_inner_address_of_a_site_does_not_join() {
+        // Two identities with one inner address (found by a search).
+        let mut seen = std::collections::HashMap::new();
+        let (taken, joining) = (0u32..)
+            .find_map(|n| {
+                let mut bytes = [7u8; 32];
+                bytes[28..].copy_from_slice(&n.to_be_bytes());
+                let id = SiteId::from_bytes(bytes);
+                seen.insert(crate::topology::inner_address(&id), id)
+                    .map(|other| (other, id))
+            })
+            .unwrap();
+        let mut base = network();
+        base.sites.push(Site {
+            id: taken,
+            uplink: Some(site1()),
+            ..Site::new("site2", NEW)
+        });
+        let joiner = Joiner {
+            name: "site3",
+            name_is_default: false,
+            address: Ipv4Addr::new(10, 13, 0, 105).into(),
+            id: joining,
+        };
+        let err = add_site(&base, site1(), joiner, &BTreeSet::new(), &none()).unwrap_err();
+        assert!(matches!(err, JoinError::Collides { .. }), "{err}");
+        assert!(err.to_string().contains("site \"site2\""), "{err}");
     }
 
     #[test]

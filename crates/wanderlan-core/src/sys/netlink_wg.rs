@@ -536,6 +536,45 @@ impl Netlink {
         }
     }
 
+    /// The route of the main table to `address`/32, if the box has one:
+    /// its interface (`None`: one without, a blackhole).
+    async fn route_oif(&self, address: Ipv4Addr) -> SysResult<Option<Option<u32>>> {
+        let _dump = self.dump_guard().await;
+        let mut stream = self
+            .handle()
+            .route()
+            .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
+            .execute();
+        while let Some(msg) = stream
+            .try_next()
+            .await
+            .map_err(|e| SysError::new("list the IPv4 routes", e))?
+        {
+            let table = msg
+                .attributes
+                .iter()
+                .find_map(|a| match a {
+                    RouteAttribute::Table(t) => Some(*t),
+                    _ => None,
+                })
+                .unwrap_or(u32::from(msg.header.table));
+            let to = msg.attributes.iter().find_map(|a| match a {
+                RouteAttribute::Destination(RouteAddress::Inet(d)) => Some(*d),
+                _ => None,
+            });
+            if table == u32::from(RouteHeader::RT_TABLE_MAIN)
+                && msg.header.destination_prefix_length == 32
+                && to == Some(address)
+            {
+                return Ok(Some(msg.attributes.iter().find_map(|a| match a {
+                    RouteAttribute::Oif(i) => Some(*i),
+                    _ => None,
+                })));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn wg_route(
         &self,
         index: u32,
@@ -564,16 +603,26 @@ impl Netlink {
                 ))]));
         }
         if add {
-            self.handle()
-                .route()
-                .add(msg)
-                .replace()
-                .execute()
-                .await
-                .map_err(|e| {
-                    let mtu = mtu.map_or_else(String::new, |m| format!(" mtu {m}"));
-                    SysError::new(format!("add route {address}/32 dev {name}{mtu}"), e)
-                })
+            // A route to the address through another interface (another
+            // network of the box, one set by hand) stays: one of this
+            // device is replaced (its MTU), else one is added where there
+            // is none.
+            let own = match self.route_oif(address).await? {
+                None => false,
+                Some(Some(oif)) if oif == index => true,
+                Some(_) => {
+                    return Err(SysError::new(
+                        format!("add route {address}/32 dev {name}"),
+                        "the box has a route to it through another interface, which stays",
+                    ));
+                }
+            };
+            let request = self.handle().route().add(msg);
+            let request = if own { request.replace() } else { request };
+            request.execute().await.map_err(|e| {
+                let mtu = mtu.map_or_else(String::new, |m| format!(" mtu {m}"));
+                SysError::new(format!("add route {address}/32 dev {name}{mtu}"), e)
+            })
         } else {
             match self.handle().route().del(msg).execute().await {
                 Err(e) if matches!(code(&e), Some(ENOENT | ESRCH | ENODEV)) => Ok(()),
@@ -862,6 +911,60 @@ mod tests {
                 assert!(!device.addresses.contains(&me));
                 net.delete_link(index).await.unwrap();
                 assert_eq!(net.wireguard(index).await.unwrap(), None, "gone");
+            });
+        }
+
+        /// The route to an inner address that another interface has stays
+        /// its own: the device of a network gets none in its place, and
+        /// replaces only its own (a new MTU).
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN"]
+        fn a_route_of_another_interface_to_an_inner_address_stays() {
+            crate::sys::bpf::restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let mtu = u32::from(crate::mtu::WIREGUARD_MTU);
+                let mut index = BTreeMap::new();
+                for name in ["wlgr", "wlgs"] {
+                    if let Err(e) = net.create_wireguard(name, mtu).await {
+                        assert!(net.wireguard_unavailable().is_some(), "{e}");
+                        return;
+                    }
+                    let link = net
+                        .links()
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|l| l.name == name)
+                        .unwrap();
+                    let up = LinkUpdate {
+                        up: Some(true),
+                        ..LinkUpdate::default()
+                    };
+                    net.update_link(link.index, &up).await.unwrap();
+                    index.insert(name, link.index);
+                }
+                let (r, s) = (index["wlgr"], index["wlgs"]);
+                let peer: Ipv4Addr = "247.255.0.9".parse().unwrap();
+                net.set_inner_route(r, "wlgr", peer, true, None)
+                    .await
+                    .unwrap();
+                // The other device does not take it over.
+                let err = net
+                    .set_inner_route(s, "wlgs", peer, true, None)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("another interface"), "{err}");
+                assert_eq!(net.route_oif(peer).await.unwrap(), Some(Some(r)));
+                // Its own one is replaced (an MTU).
+                net.set_inner_route(r, "wlgr", peer, true, Some(1400))
+                    .await
+                    .unwrap();
+                let device = net.wireguard(r).await.unwrap().unwrap();
+                assert_eq!(device.routes, BTreeMap::from([(peer, Some(1400))]));
+                for i in [r, s] {
+                    net.delete_link(i).await.unwrap();
+                }
+                assert_eq!(net.route_oif(peer).await.unwrap(), None);
             });
         }
     }

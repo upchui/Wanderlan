@@ -241,6 +241,11 @@ impl Controller {
                 c.network.label(other.id)
             ));
         }
+        let mut keyed = c.network.clone();
+        keyed.rekey(site.id, key);
+        if let Some(why) = self.collision(&keyed, key) {
+            return Err(why);
+        }
         Ok(Some((site.id, key)))
     }
 
@@ -252,6 +257,14 @@ impl Controller {
     async fn refuse_local(&self, cfg: &mut Config, announce: bool) -> Result<(), String> {
         if let Some(confirmed) = &self.confirmed {
             policy::check_edit(&confirmed.network, &cfg.network, confirmed.self_id())?;
+            // A site added with an identity that collides with another.
+            let me = confirmed.self_id();
+            let mut new = cfg.network.sites.iter().filter(|s| {
+                s.has_identity() && s.id != me && confirmed.network.site(s.id).is_none()
+            });
+            if let Some(why) = new.find_map(|s| self.collision(&cfg.network, s.id)) {
+                return Err(why);
+            }
             // A larger network the others would not take.
             config::Limits::for_site_with(Some(&confirmed.network)).check(&cfg.network)?;
             // What it could not sign the others would refuse.

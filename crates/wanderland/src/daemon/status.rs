@@ -249,6 +249,7 @@ impl Controller {
                 tag: self.tag,
                 networks: self.host.networks(),
                 conflicts: Vec::new(),
+                collisions: Vec::new(),
                 shared_switch: Vec::new(),
                 kernel: self.kernel_notes(&programs),
                 bpf_access: self.sys.bpf_access(),
@@ -365,7 +366,8 @@ impl Controller {
                     .iter()
                     .find(|d| d.name == port)
                     .and_then(|d| d.down_reason.clone())
-                    .or_else(|| desired.unbuilt.get(&id).cloned());
+                    .or_else(|| desired.unbuilt.get(&id).cloned())
+                    .or_else(|| self.wg_key_refused.get(&id).cloned());
                 // Packets split by this box before the tunnel, or why not.
                 let split_error = desired
                     .frag
@@ -692,6 +694,21 @@ impl Controller {
             tag: self.tag,
             networks: self.host.networks(),
             conflicts: self.conflicts.clone(),
+            collisions: desired
+                .collisions
+                .iter()
+                .filter_map(|id| {
+                    let why = desired.unbuilt.get(id)?;
+                    Some(format!("\"{}\": {why}", cfg.network.label(*id)))
+                })
+                .chain(
+                    self.wg_key_refused
+                        .iter()
+                        .filter(|(id, _)| cfg.network.site(**id).is_some())
+                        .map(|(id, why)| format!("\"{}\": {why}", cfg.network.label(*id))),
+                )
+                .chain(self.box_collisions.iter().cloned())
+                .collect(),
             shared_switch: self.shared_switch_status(),
             bpf_access: self.sys.bpf_access(),
             kernel: {

@@ -62,6 +62,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             others.join(", ")
         );
     }
+    for collision in &st.collisions {
+        println!("CRITICAL: an identity collides, its tunnels are not built: {collision}");
+    }
     for conflict in &st.conflicts {
         println!("LEFT OUT (another network of this box has it): {conflict}");
     }

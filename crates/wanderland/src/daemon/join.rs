@@ -172,6 +172,16 @@ impl Controller {
                 return error(e.to_string());
             }
         };
+        // An identity that would take the traffic of another tunnel.
+        if confirmed.network.site(admission.site).is_none()
+            && let Some(why) = self.collision(&admission.network, admission.site)
+        {
+            self.events
+                .warn(format!("The site at {from} cannot join: {why}"));
+            return error(format!(
+                "{why}: run `wanderlan reset` on this box first, then join again"
+            ));
+        }
         // The entry it takes over, if it joins again with another identity.
         let rekeyed: Vec<(SiteId, SiteId)> = if admission.added {
             Vec::new()

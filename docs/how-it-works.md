@@ -48,7 +48,8 @@ once more before every start in case that could not run):
   240.0.0.0/5, derived from its identity: a reserved range no LAN,
   provider or CGNAT uses, which never leaves the box but encrypted) and a
   route (/32, `proto static`) to the inner address of every encrypted
-  peer. Its private key is derived from the identity; each peer has the
+  peer, added only where the box has no route to that address through
+  another interface (it replaces only one of its own). Its private key is derived from the identity; each peer has the
   public key from its probes, the preshared key of the pair and its inner
   address as allowed IP (/32). A server or a client has the address and WireGuard
   port of its server as endpoint (a client with a keepalive every 25 s),
@@ -75,8 +76,15 @@ once more before every start in case that could not run):
   it decrypts (comment `wl guard 51824 wlgx`, `wl guard 51824
   wlgx,wlgx1,wlgx2`). Nothing of it needs IPv6, nor a sysctl: a box with IPv6
   off (`ipv6.disable=1`, or `disable_ipv6` and a read-only /proc/sys)
-  runs it. Two peers with one inner address (by chance): the tunnel to
-  the second stays down and says so;
+  runs it. Two peers with one inner address, one VNI or one WireGuard
+  key, or a peer with those of this box (by chance, or an identity chosen
+  for it): neither tunnel is built, and the status says so as CRITICAL
+  (`collisions`). Between the networks of a box the inner addresses of the
+  network added first stay its own: a later one loses the tunnels to them.
+  A server refuses a join, a site added with `--identity` and a confirmed
+  identity whose inner address a site has or whose tunnel to it would get
+  the VNI of another of its tunnels; a peer that announces the WireGuard
+  key of another peer or of this box gets no tunnel;
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
 * on the trunk ports, the tunnels and the uplinks, at most one BPF program

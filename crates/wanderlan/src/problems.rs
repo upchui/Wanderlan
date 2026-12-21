@@ -66,6 +66,16 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             .unwrap_or_else(|| "the site is in error".into());
         out.push(Problem::new(Critical, "error", why));
     }
+    if !status.collisions.is_empty() {
+        out.push(Problem::new(
+            Critical,
+            format!("{} collision", status.collisions.len()),
+            format!(
+                "identities that collide, their tunnels not built: {}",
+                status.collisions.join("; ")
+            ),
+        ));
+    }
     if !status.blocked.is_empty() {
         out.push(Problem::new(
             Critical,

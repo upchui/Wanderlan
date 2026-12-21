@@ -125,10 +125,14 @@
   lacks it: the encrypted tunnel stays down there (`wanderlan kernel` on
   "lab" says what is missing)" instead of asking for a port. "waiting for
   the WireGuard key of site "hq" (its encrypted control probes)": its probes
-  have not arrived yet (see [below](#control-probes)). "its inner address
-  24x.… is that of site "hq" too (re-join one of them)": two sites got
-  the same inner address by chance; `wanderlan reset` and a new join of
-  one of them gives it another identity and address.
+  have not arrived yet (see [below](#control-probes)). **CRITICAL: an
+  identity collides** ("its inner address 24x.… is that of site "hq" too",
+  "the same VNI", "announces the WireGuard key of …"): two identities meet
+  where one of them would take the traffic of the other, by chance or
+  chosen so; neither tunnel is built. `wanderlan reset` and a new join of
+  the box that should not have it gives it another identity. "network …
+  has it on this box": another network of the box has that inner address;
+  the network added first keeps it.
 * **Untagged clients get nothing (e.g. no DHCP)**: the site must take part in
   `native` (the default "all" does), or put its untagged traffic into a VLAN
   with a mapping. On Proxmox, switch off the firewall (or its MAC filter) on
