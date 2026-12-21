@@ -22,6 +22,9 @@ struct State {
     guard: Option<Guard>,
     /// Why the guard is not in place.
     problem: Option<String>,
+    /// Where it covers only part of the box: the cgroup it hangs on is not
+    /// the root of the box's hierarchy.
+    partial: Option<String>,
     /// What the last sweep left (why it failed): swept again with each
     /// [`set`] while there is something.
     left: Option<String>,
@@ -46,15 +49,26 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 /// Puts the guard in place (once, at the start of the daemon).
 pub fn start() {
-    let attached = cgroup_root().and_then(|root| {
+    let mount = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("/proc/self/mountinfo: {e}"))
+        .and_then(|info| {
+            cgroup_mount(&info).ok_or_else(|| "no cgroup v2 hierarchy is mounted".to_string())
+        });
+    let attached = mount.and_then(|mount| {
         let netns = crate::sockopt::netns_cookie()
             .map_err(|e| format!("the cookie of the network namespace: {e}"))?;
-        Guard::attach(&root, netns)
+        Ok((Guard::attach(&mount.point, netns)?, mount))
     });
     let mut state = state();
     let state = state.get_or_insert_with(State::default);
     match attached {
-        Ok(guard) => state.guard = Some(guard),
+        Ok((guard, mount)) => {
+            state.guard = Some(guard);
+            state.partial = mount.partial();
+            if let Some(partial) = &state.partial {
+                warn!("Local users are not kept from the tunnels: {partial}");
+            }
+        }
         Err(e) => {
             warn!("Local users are not kept from the tunnels: {e}");
             state.problem = Some(e);
@@ -69,11 +83,16 @@ pub fn problem() -> Option<String> {
 
 /// [`problem`] of `state`.
 fn problem_of(state: &State) -> Option<String> {
-    let parts: Vec<&str> = [&state.problem, &state.left, &state.unreserved]
-        .into_iter()
-        .flatten()
-        .map(String::as_str)
-        .collect();
+    let parts: Vec<&str> = [
+        &state.problem,
+        &state.partial,
+        &state.left,
+        &state.unreserved,
+    ]
+    .into_iter()
+    .flatten()
+    .map(String::as_str)
+    .collect();
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
@@ -174,17 +193,41 @@ pub fn set(wanted: Wanted) {
     state.left = swept.left();
 }
 
-/// The mount point of the cgroup v2 hierarchy the daemon sees.
-fn cgroup_root() -> Result<PathBuf, String> {
-    let info = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|e| format!("/proc/self/mountinfo: {e}"))?;
-    info.lines()
-        .find_map(|line| {
-            let (mount, fs) = line.split_once(" - ")?;
-            let point = mount.split(' ').nth(4)?;
-            (fs.split(' ').next() == Some("cgroup2")).then(|| PathBuf::from(unescape(point)))
+/// The cgroup v2 hierarchy the daemon sees: where it is mounted, and which
+/// cgroup of the hierarchy is the root of that mount.
+#[derive(Debug, PartialEq, Eq)]
+struct CgroupMount {
+    point: PathBuf,
+    root: String,
+}
+
+impl CgroupMount {
+    /// Why the guard there covers only part of the box: the mount shows a
+    /// cgroup below the root (a container's own, bound or in a cgroup
+    /// namespace), and the processes outside it are not kept.
+    fn partial(&self) -> Option<String> {
+        (self.root != "/").then(|| {
+            format!(
+                "the cgroup v2 hierarchy at {} is only the cgroup {} of the box: processes outside it are not kept from the tunnels",
+                self.point.display(),
+                self.root
+            )
         })
-        .ok_or_else(|| "no cgroup v2 hierarchy is mounted".to_string())
+    }
+}
+
+/// The first cgroup v2 mount in `info` (`/proc/self/mountinfo`).
+fn cgroup_mount(info: &str) -> Option<CgroupMount> {
+    info.lines().find_map(|line| {
+        let (mount, fs) = line.split_once(" - ")?;
+        let mut fields = mount.split(' ').skip(3);
+        let root = fields.next()?;
+        let point = fields.next()?;
+        (fs.split(' ').next() == Some("cgroup2")).then(|| CgroupMount {
+            point: PathBuf::from(unescape(point)),
+            root: unescape(root),
+        })
+    })
 }
 
 /// A mount point as mountinfo writes it (`\040` for a space).
@@ -583,6 +626,26 @@ mod tests {
             left.ends_with("TCP 51821 by uid 1000 (socket inode 3), 2 more"),
             "{left}"
         );
+    }
+
+    #[test]
+    fn a_cgroup_mount_below_the_root_of_the_box_is_said() {
+        let host = "24 30 0:22 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw,nsdelegate\n";
+        let mount = cgroup_mount(&format!(
+            "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n{host}"
+        ))
+        .unwrap();
+        assert_eq!(mount.point, PathBuf::from("/sys/fs/cgroup"));
+        assert_eq!(mount.partial(), None);
+        let container = "612 600 0:22 /system.slice/docker-1.scope /sys/fs/cgroup ro,nosuid - cgroup2 cgroup rw\n";
+        let mount = cgroup_mount(container).unwrap();
+        assert_eq!(mount.root, "/system.slice/docker-1.scope");
+        let partial = mount.partial().unwrap();
+        assert!(
+            partial.contains("only the cgroup /system.slice/docker-1.scope"),
+            "{partial}"
+        );
+        assert_eq!(cgroup_mount("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"), None);
     }
 
     #[test]
