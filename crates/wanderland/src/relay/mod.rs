@@ -582,8 +582,12 @@ impl Relay {
             let splitter = self.inner.splitter.as_ref();
             let attached = relay::attached();
             let short = splitter.is_some_and(|s| s.short_of_fds());
+            // (The box's TCP memory: where it is short, new connections go
+            // the plain way, see `memory`.)
+            let plain = memory::observe(memory::TcpMemory::now());
             let ready = |p: Ipv4Addr| {
                 !short
+                    && !plain
                     && attached.contains(&p)
                     && legs.ready(p)
                     && splitter.is_some_and(|s| !s.tripped(p))
@@ -842,6 +846,10 @@ impl Relay {
                 _ if !relay::attached().contains(&peer) => {
                     "the tunnel's programs are not in place yet".to_string()
                 }
+                _ if memory::plain_now() => {
+                    "the TCP memory of this box is short: new connections go the plain way"
+                        .to_string()
+                }
                 _ => "not ready yet".to_string(),
             })
         };
@@ -906,6 +914,17 @@ impl Relay {
             outages: outages.count,
             outage_ms: (outages.count > 0)
                 .then(|| u64::try_from(outages.last.as_millis()).unwrap_or(u64::MAX)),
+            memory: memory::state().map(|(m, plain, times)| {
+                let (granted, budget, _) = memory::shared();
+                wanderlan_core::api::RelayMemory {
+                    used_bytes: m.used,
+                    low_bytes: m.low,
+                    granted_bytes: granted,
+                    budget_bytes: budget,
+                    plain,
+                    plain_times: times,
+                }
+            }),
         }
     }
 
@@ -1011,6 +1030,8 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         Ok((send, receive)) => relay::set_leg_buffers(send, receive),
         Err(e) => return refuse(e, true),
     }
+    // (The budget of the splits' receive buffers, before the first.)
+    memory::observe(memory::TcpMemory::now());
     let record = state_dir.join(RECORD);
     // What a run left that ended without its stop (and no cleanup ran).
     setup::cleanup(net, &record).await;

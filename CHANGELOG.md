@@ -73,6 +73,44 @@ All notable changes to wanderlan are documented in this file.
 - The kernel log of a box with a Linux 6.18 before 6.18.17 no longer has a warning
   `REG INVARIANTS VIOLATION` when the lane relay starts (a harmless fault of
   the kernel's BPF verifier, which the relay's program set off).
+- A fast connection through the lane relay no longer stands for a second or
+  two on a box with little RAM. Up to 1.4.0 a leg received with 32 MiB (64
+  in the kernel), more than the first mark of `net.ipv4.tcp_mem` of a box
+  with 1 GB: one connection at 3 Gbit/s whose device lagged held 45 MiB
+  within a second, the relay cut its leg for it, and the connection stood
+  for 1 s or more in 2 of 6 runs; eight at once stood until the end of the
+  run. With 2 GB one connection stood for up to 1.25 s in 2 of 3 runs. Now
+  each leg receives with what it needs (8 times what it delivered in a
+  round trip lately), and the connections in the LAN with twice what their
+  legs send with (4 MiB at most).
+- The other box sends with a quarter of the window it is offered, but only
+  once that window says what buffer the leg has now: a warm leg offers its
+  full 32 MiB before any connection has it, and what is offered is never
+  taken back. Until then it goes by what the split's header or its OK told,
+  and by its own rate.
+- A connection whose leg is full of data that waits for one missing segment
+  gets more room within 100 ms, however little of the budget is left: MPTCP
+  does not take that segment from the lanes before, and the connection stood
+  for seconds.
+- The relay's connections share a budget of half of the first mark: each
+  that carries data gets at least an equal share (half of the budget at
+  most), and where all of them need more, each gets that part of its need
+  and the others give up what they hold beyond it, without dropping what is
+  on the way. Connections that are idle or carry little (up to 25 Mbit/s in
+  a LAN, 1 Mbit/s on a line of 30 ms) count nothing, however many are open.
+  A leg is cut at once only where its device took nothing for a second, and
+  never beneath what it holds (MPTCP takes nothing from the lanes then, not
+  even the one segment the rest waits for: that was the standstill). What
+  waits in the connection toward a slow device is bounded too.
+- A new connection goes the plain way, through the tunnel as without the
+  relay, only where one more would not find 128 KiB in the budget (beside
+  about 78 that carry more at the same time with 512 MB of RAM, 160 with
+  1 GB, 350 with 2 GB, 700 with 4 GB), or where the kernel is under pressure
+  already. `wanderlan status` says so (`new connections go the plain way:
+  the TCP memory of this box is short`; `memory` in `--json`), and the log
+  too.
+- A peer of 1.4.0 or older keeps the buffers of 1.4.0: each box sizes what
+  it receives, and tells the other in the split's header and its OK.
 - Where a client behind NAT and its server had started at about the same time
   (an update of both), the client missed the server's next start 1 time in
   15. The tunnel then came back only once WireGuard took a new key by

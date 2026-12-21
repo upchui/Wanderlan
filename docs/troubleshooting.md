@@ -583,18 +583,25 @@ in the middle of a transfer, look in the log for the reason:
 
 A connection that breaks off while its device takes nothing (a paused
 download) may have been reset because the box's TCP memory ran short: then
-the log has `Lane relay: the TCP memory of this box is short (…)`. `grep
-^TCP: /proc/net/sockstat` shows what all TCP of the box holds (`mem`, in pages),
+the log has `Lane relay: the TCP memory of this box is short (…)`. Where
+`wanderlan status` says `new connections go the plain way: the TCP memory
+of this box is short` (or that they went so a number of times since the
+start), the relay had no room beside the connections that carry data at the
+same time (idle ones and those that carry little do not count), or the
+kernel was under pressure: those connections went through the tunnel as
+without the relay, the others stayed on it. The line says what all TCP of
+the box held and the first mark of `net.ipv4.tcp_mem`; `grep ^TCP:
+/proc/net/sockstat` shows what all TCP of the box holds (`mem`, in pages),
 `sysctl net.ipv4.tcp_mem` the kernel's three marks in the same pages (by
 default by the RAM): beyond the second the relay resets connections that
 stand still, beyond the third no TCP of the box sends any more. Where it
-comes back, more RAM or higher marks help, or a smaller
-`WANDERLAN_LANE_RELAY_RCVBUF` (with `WANDERLAN_LANE_RELAY_SNDBUF` of the
-other end at a quarter of it or less). Before 1.3.27 the relay itself could
-fill that memory on a box with little RAM: `on, not ready (no leg to the
-peer: no answer to the hello within 5 s)` for about a quarter of an hour,
-with a `mem` beyond the third mark at one end. See *Devices that take
-nothing* in [The lane relay](how-it-works.md#the-lane-relay).
+comes back, more RAM or higher marks help: the relay's budget is half of
+the first mark. Before 1.3.27 the relay itself could fill that memory on a
+box with little RAM: `on, not ready (no leg to the peer: no answer to the
+hello within 5 s)` for about a quarter of an hour, with a `mem` beyond the
+third mark at one end; up to 1.4.0 one fast connection could stand for a
+second or two on a box with 1 or 2 GB. See *Memory* in [The lane
+relay](how-it-works.md#the-lane-relay).
 
 A device's connection that is reset right after it opened went to a
 closed port, or to a host that did not answer within 10 s: the relay

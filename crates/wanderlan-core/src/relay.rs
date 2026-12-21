@@ -623,7 +623,8 @@ impl Kind {
 /// | 60 | 2 + 2 | device port, server port |
 /// | 64 | 6 + 6 | device MAC (the SYN's source), next hop MAC (its destination) |
 /// | 76 | 2 + 1 + 1 | MSS, window scale, TOS (traffic class) of the SYN |
-/// | 80 | 16 | zero |
+/// | 80 | 1 | the receive buffer of the opener's leg ([`Header::receive`]; 0 from 1.4.0 and older) |
+/// | 81 | 15 | zero |
 ///
 /// The device's and the server's addresses are of one family (a hello has
 /// IPv4's unspecified ones).
@@ -642,6 +643,12 @@ pub struct Header {
     pub mss: u16,
     pub wscale: u8,
     pub tos: u8,
+    /// The receive buffer of the opener's leg (`SO_RCVBUF` as set; a hello:
+    /// of its legs, a split: of this one), which bounds what the other box
+    /// sends into it ([`send_buffer_to`]). Byte 80, its log2; boxes of
+    /// 1.4.0 and older write 0 there and say nothing (and read nothing of
+    /// it).
+    pub receive: Option<u32>,
 }
 
 /// SYN flags of a [`Header`]: SACK permitted.
@@ -692,8 +699,8 @@ fn v6_of(b: &[u8]) -> Option<Ipv6Addr> {
 
 impl Header {
     /// A hello with `split_id` (its low 4 bytes come back in the reply) in
-    /// the network `network`.
-    pub fn hello(split_id: u64, network: [u8; 8]) -> Self {
+    /// the network `network`, of a box whose legs receive with `receive`.
+    pub fn hello(split_id: u64, network: [u8; 8], receive: Option<u32>) -> Self {
         let none = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         Self {
             kind: Kind::Hello,
@@ -709,6 +716,7 @@ impl Header {
             mss: 0,
             wscale: 0,
             tos: 0,
+            receive,
         }
     }
 
@@ -735,6 +743,7 @@ impl Header {
         b[76..78].copy_from_slice(&self.mss.to_be_bytes());
         b[78] = self.wscale;
         b[79] = self.tos;
+        b[80] = receive_byte(self.receive);
         b
     }
 
@@ -787,6 +796,7 @@ impl Header {
             mss: u16_at(76),
             wscale: b[78],
             tos: b[79],
+            receive: receive_of(b[80]),
         })
     }
 }
@@ -882,11 +892,27 @@ pub struct Takes {
     /// The packets of the legs without the MPTCP option
     /// ([`HELLO_HEADERS`]).
     pub headers: bool,
+    /// The receive buffer of its legs (`SO_RCVBUF` as set, a power of two;
+    /// byte 3 of the OK, its log2), which bounds what this box may send
+    /// into one of them ([`send_buffer_to`]). Boxes of 1.4.0 and older say
+    /// nothing (they write 0 there): theirs is [`LEG_RCVBUF`], or what
+    /// their environment sets.
+    pub receive: Option<u32>,
+}
+
+/// The send buffer of this box's legs to a peer whose legs receive with
+/// `receive` (as set; `None`: one of 1.4.0 or older, [`LEG_RCVBUF`]):
+/// `own`, but a quarter of the peer's at most, as [`LEG_SNDBUF`] is of
+/// [`LEG_RCVBUF`], and [`LEG_BUFFER_MIN`] at least.
+pub fn send_buffer_to(own: u32, receive: Option<u32>) -> u32 {
+    own.min(receive.unwrap_or(LEG_RCVBUF) / 4)
+        .max(LEG_BUFFER_MIN)
 }
 
 /// The reply to a header: version, status, ICMP type and code (of
 /// [`Status::Unreachable`]; in the OK to a hello, what the box takes:
-/// [`Takes`]), the low 4 bytes of the split id.
+/// [`Takes`], its flags in the type, the log2 of its legs' receive buffer
+/// in the code), the low 4 bytes of the split id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reply {
     pub version: u8,
@@ -935,7 +961,7 @@ impl Reply {
     /// The answer with `status` to the hello with `split_id` of a box that
     /// takes `takes` (said in an OK only).
     pub fn hello(status: Status, split_id: u64, takes: Takes) -> Self {
-        let mut said = 0;
+        let (mut said, mut receive) = (0, 0);
         if status == Status::Ok {
             if takes.ipv6 {
                 said |= HELLO_IPV6;
@@ -943,9 +969,12 @@ impl Reply {
             if takes.headers {
                 said |= HELLO_HEADERS;
             }
+            // (A power of two: its log2; one that is none says nothing.)
+            receive = receive_byte(takes.receive);
         }
         Self {
             icmp_type: said,
+            icmp_code: receive,
             ..Self::new(status, split_id)
         }
     }
@@ -965,8 +994,44 @@ impl Reply {
         Takes {
             ipv6: says(HELLO_IPV6),
             headers: says(HELLO_HEADERS),
+            receive: self.receive(),
         }
     }
+
+    /// The OK to the split header with `split_id` of a box whose leg of it
+    /// receives with `receive` (as set; byte 3, its log2).
+    pub fn split_ok(split_id: u64, receive: Option<u32>) -> Self {
+        Self {
+            icmp_code: receive_byte(receive),
+            ..Self::new(Status::Ok, split_id)
+        }
+    }
+
+    /// As an OK (to a hello or a split header): the receive buffer of the
+    /// box's legs, or of the leg of the split ([`Takes::receive`]; boxes of
+    /// 1.4.0 and older say nothing).
+    pub fn receive(&self) -> Option<u32> {
+        (self.version == VERSION && self.status == Status::Ok)
+            .then(|| receive_of(self.icmp_code))
+            .flatten()
+    }
+}
+
+/// The byte that says a receive buffer of a leg (`SO_RCVBUF` as set): its
+/// log2 where it is a power of two, else (and for none) 0, which says
+/// nothing.
+fn receive_byte(receive: Option<u32>) -> u8 {
+    receive
+        .filter(|r| r.is_power_of_two())
+        .map_or(0, |r| u8::try_from(r.ilog2()).unwrap_or(0))
+}
+
+/// The receive buffer a byte of [`receive_byte`] says: within the bounds
+/// of a leg's buffer ([`LEG_BUFFER_MIN`] to [`LEG_BUFFER_MAX`]), else none.
+fn receive_of(byte: u8) -> Option<u32> {
+    (LEG_BUFFER_MIN.ilog2()..=LEG_BUFFER_MAX.ilog2())
+        .contains(&u32::from(byte))
+        .then(|| 1u32 << byte)
 }
 
 // --- Splits -------------------------------------------------------------------
@@ -1510,6 +1575,13 @@ mod tests {
         );
         assert!(leg_buffer(SNDBUF_ENV, Some("1m"), LEG_SNDBUF).is_err());
         assert!(leg_buffer(SNDBUF_ENV, Some("1024"), LEG_SNDBUF).is_err());
+        // What goes into the legs to a peer: a quarter of its receive
+        // buffer at most (one of 1.4.0 or older: of the default).
+        assert_eq!(send_buffer_to(LEG_SNDBUF, None), LEG_SNDBUF);
+        assert_eq!(send_buffer_to(LEG_SNDBUF, Some(LEG_RCVBUF)), LEG_SNDBUF);
+        assert_eq!(send_buffer_to(LEG_SNDBUF, Some(4 << 20)), 1 << 20);
+        assert_eq!(send_buffer_to(1 << 20, Some(LEG_RCVBUF)), 1 << 20);
+        assert_eq!(send_buffer_to(LEG_SNDBUF, Some(128 << 10)), LEG_BUFFER_MIN);
         assert_eq!(cc(None), Ok(None));
         assert_eq!(cc(Some(" ")), Ok(None));
         assert_eq!(cc(Some(" cubic ")), Ok(Some("cubic".to_string())));
@@ -1582,6 +1654,7 @@ mod tests {
             mss: 1460,
             wscale: 7,
             tos: 0x10,
+            receive: None,
         };
         let b = h.encode();
         assert_eq!(b.len(), 96);
@@ -1608,10 +1681,28 @@ mod tests {
         assert_eq!(&b[80..], &[0; 16]);
         assert_eq!(Header::decode(&b), Ok(h));
         // A hello: everything but the id and the network zero.
-        let hello = Header::hello(9, [1; 8]);
+        let hello = Header::hello(9, [1; 8], None);
         let hb = hello.encode();
         assert_eq!(hb[5], 1);
         assert_eq!(Header::decode(&hb), Ok(hello));
+        // The receive buffer of the opener's leg: its log2 in byte 80 (0
+        // from a box of 1.4.0 or older: nothing said; one beyond the
+        // bounds of a leg's buffer says nothing either).
+        let told = Header {
+            receive: Some(1 << 20),
+            ..h
+        };
+        let tb = told.encode();
+        assert_eq!(tb[80], 20);
+        assert_eq!(&tb[81..], &[0; 15]);
+        assert_eq!(Header::decode(&tb), Ok(told));
+        let told = Header::hello(9, [1; 8], Some(32 << 20));
+        assert_eq!(Header::decode(&told.encode()), Ok(told));
+        for byte in [15, 29, 255] {
+            let mut odd = tb;
+            odd[80] = byte;
+            assert_eq!(Header::decode(&odd).map(|h| h.receive), Ok(None), "{byte}");
+        }
         assert!(!h.is_ipv6());
         // Another magic, version, kind or family: VERSION (family 6 with
         // IPv4-mapped addresses too: that is family 4).
@@ -1633,11 +1724,12 @@ mod tests {
         assert_eq!(r.takes(), Takes::default());
         let v6 = Takes {
             ipv6: true,
-            headers: false,
+            ..Takes::default()
         };
         let both = Takes {
             ipv6: true,
             headers: true,
+            receive: None,
         };
         let said = Reply::hello(Status::Ok, h.split_id, v6);
         assert_eq!(said.encode(), [1, 0, 1, 0, 5, 6, 7, 8]);
@@ -1658,6 +1750,37 @@ mod tests {
             Reply::decode(&[1, 5, 3, 0, 5, 6, 7, 8]).takes(),
             Takes::default()
         );
+        // The receive buffer of its legs, as its log2 in byte 3 (0 from a
+        // box of 1.4.0 or older, and in anything but an OK to a hello).
+        let small = Takes {
+            receive: Some(4 << 20),
+            ..both
+        };
+        let said = Reply::hello(Status::Ok, h.split_id, small);
+        assert_eq!(said.encode(), [1, 0, 3, 22, 5, 6, 7, 8]);
+        assert!(said.ok_for(h.split_id) && said.takes() == small);
+        assert_eq!(
+            Reply::hello(Status::Busy, h.split_id, small),
+            Reply::new(Status::Busy, h.split_id)
+        );
+        assert_eq!(Reply::decode(&[1, 0, 3, 0, 5, 6, 7, 8]).takes(), both);
+        // (Beyond what a leg's buffer may be: nothing said.)
+        for code in [1, 15, 29, 31, 200] {
+            assert_eq!(Reply::decode(&[1, 0, 3, code, 5, 6, 7, 8]).takes(), both);
+        }
+        // The OK to a split says the receive buffer of its leg so too.
+        let ok = Reply::split_ok(h.split_id, Some(256 << 10));
+        assert_eq!(ok.encode(), [1, 0, 0, 18, 5, 6, 7, 8]);
+        assert!(ok.ok_for(h.split_id));
+        assert_eq!(Reply::decode(&ok.encode()).receive(), Some(256 << 10));
+        assert_eq!(Reply::split_ok(h.split_id, None), r);
+        assert_eq!(r.receive(), None);
+        // (A refusal says none, whatever its code.)
+        let refused = Reply {
+            icmp_code: 20,
+            ..Reply::new(Status::Unreachable, h.split_id)
+        };
+        assert_eq!(refused.receive(), None);
         for s in 0..=9u8 {
             assert_eq!(Status::of(s).byte(), s);
         }
@@ -1682,6 +1805,7 @@ mod tests {
             mss: 1440,
             wscale: 9,
             tos: 0,
+            receive: None,
         };
         assert!(h.is_ipv6());
         let b = h.encode();

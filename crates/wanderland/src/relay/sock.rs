@@ -148,6 +148,59 @@ pub fn set_receive_buffer(fd: &impl AsRawFd, size: u32) -> io::Result<()> {
     set_buffer(fd.as_raw_fd(), (SO_RCVBUFFORCE, libc::SO_RCVBUF), size)
 }
 
+/// The receive buffer of a connection in the LAN (plain TCP; `size` bytes
+/// as set), and its window up to all of it. Up to Linux 6.18 a buffer that
+/// grows after the connection began gives no more window than the kernel
+/// measured last (when the size of the segments changed): so the bound of
+/// the window is raised with it (`TCP_WINDOW_CLAMP`, twice the buffer as
+/// set, more than any window it gives; an MPTCP socket does not take it,
+/// see [`super::splice`]).
+#[allow(unsafe_code)]
+pub fn set_lan_receive(fd: &impl AsRawFd, size: u32) -> io::Result<()> {
+    set_buffer(fd.as_raw_fd(), (SO_RCVBUFFORCE, libc::SO_RCVBUF), size)?;
+    let clamp = libc::c_int::try_from(size.saturating_mul(2)).unwrap_or(libc::c_int::MAX);
+    let len =
+        libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).map_err(io::Error::other)?;
+    // SAFETY: an open socket; `clamp` lives for the call and `len` is its
+    // size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_WINDOW_CLAMP,
+            (&raw const clamp).cast(),
+            len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The bytes a connection in the LAN takes at most beyond what its device
+/// has room for ([`super::memory::lan_unsent`]; the kernel says it takes
+/// more again from half of that on).
+#[allow(unsafe_code)]
+pub fn set_lan_unsent(fd: &impl AsRawFd, size: u32) -> io::Result<()> {
+    let len = libc::socklen_t::try_from(std::mem::size_of::<u32>()).map_err(io::Error::other)?;
+    // SAFETY: an open socket; `size` lives for the call and `len` is its
+    // size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&raw const size).cast(),
+            len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// The bytes of the box's memory that what a socket received holds (the
 /// first value of `SO_MEMINFO`), also what is not in order yet.
 #[allow(unsafe_code)]
@@ -415,6 +468,133 @@ pub fn subflows(stream: &TcpStream) -> Option<Vec<LegSubflow>> {
     )
 }
 
+/// The window the other end of a leg offers ([`peer_window`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    /// How much more it takes now (bytes).
+    pub bytes: u32,
+    /// Where that ends, as a number of the connection's sequence: an end
+    /// that was offered stays, also where the other end has less room since.
+    /// `None` where the leg fell back to TCP.
+    pub end: Option<u64>,
+    /// The least round trip of its subflows so far (`tcpi_min_rtt`), where
+    /// the kernel knows one.
+    pub floor: Option<Duration>,
+}
+
+impl Window {
+    /// Whether it ends more than `by` bytes later than at `end`: the other
+    /// end offered more since.
+    pub fn moved(&self, end: u64, by: u64) -> bool {
+        self.end
+            .is_some_and(|now| (by + 1..1 << 63).contains(&now.wrapping_sub(end)))
+    }
+}
+
+/// The window the other end of a leg offers now: `tcpi_snd_wnd` of the
+/// established subflow that got an acknowledgement last (an MPTCP subflow
+/// carries the window of the whole connection; one that had none for a
+/// while still has the window of then), or of the connection where it fell
+/// back to TCP. `None`: the kernel does not tell (before 5.4, or no
+/// subflow).
+#[allow(unsafe_code)]
+pub fn peer_window(fd: &impl AsRawFd) -> Option<Window> {
+    // (tcp_info up to tcpi_snd_wnd, at 228; tcpi_last_ack_recv, ms, at 56;
+    // tcpi_min_rtt, µs, at 148.)
+    const WND_AT: usize = 228;
+    const FLOOR_AT: usize = 148;
+    const WND_INFO: usize = WND_AT + 4;
+    const ACK_AT: usize = 56;
+    // (mptcp_info after the head, up to its mptcpi_snd_una, at 24.)
+    const UNA_AT: usize = FULL_INFO + 24;
+    const HEAD: usize = UNA_AT + 8;
+    const MOST: usize = 8;
+    let fd = fd.as_raw_fd();
+    let mut sfinfo = [0u8; MOST * SFINFO];
+    let mut tcpinfo = [0u8; MOST * WND_INFO];
+    let mut head = [0u8; HEAD];
+    let put32 = |b: &mut [u8], at: usize, v: usize| {
+        b[at..at + 4].copy_from_slice(&u32::try_from(v).unwrap_or(0).to_ne_bytes());
+    };
+    put32(&mut head, 4, WND_INFO);
+    put32(&mut head, 12, SFINFO);
+    put32(&mut head, 20, MOST);
+    head[24..32].copy_from_slice(&(sfinfo.as_mut_ptr() as u64).to_ne_bytes());
+    head[32..40].copy_from_slice(&(tcpinfo.as_mut_ptr() as u64).to_ne_bytes());
+    let mut len = libc::socklen_t::try_from(HEAD).ok()?;
+    // SAFETY: the socket is open; `head` and `len` live for the call and
+    // `len` is the size of `head`; the arrays `head` points to live for the
+    // call and hold `MOST` entries of the sizes `head` gives.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_MPTCP,
+            MPTCP_FULL_INFO,
+            head.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    let field = |info: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_ne_bytes(info.get(at..at + 4)?.try_into().ok()?))
+    };
+    // (0 and all ones: none measured yet.)
+    let floor = |info: &[u8]| {
+        field(info, FLOOR_AT)
+            .filter(|us| !matches!(*us, 0 | u32::MAX))
+            .map(|us| Duration::from_micros(u64::from(us)))
+    };
+    if rc != 0 {
+        // A connection that fell back to TCP: its own.
+        let mut info = [0u8; WND_INFO];
+        let mut len = libc::socklen_t::try_from(WND_INFO).ok()?;
+        // SAFETY: the socket is open; `info` and `len` live for the call and
+        // `len` is the size of `info`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        return (rc == 0 && usize::try_from(len).ok()? >= WND_INFO)
+            .then(|| field(&info, WND_AT))
+            .flatten()
+            .map(|bytes| Window {
+                bytes,
+                end: None,
+                floor: floor(&info),
+            });
+    }
+    let u32_at =
+        |at: usize| usize::try_from(u32::from_ne_bytes(head[at..at + 4].try_into().ok()?)).ok();
+    let (size, n) = (u32_at(4)?, u32_at(16)?.min(MOST));
+    if size < WND_INFO {
+        return None;
+    }
+    // (Of several within the same tick the smallest: the window of one that
+    // is behind, with what was acknowledged since, would end too late.)
+    let subflows = || {
+        (0..n)
+            .map(|i| &tcpinfo[i * size..(i + 1) * size])
+            .filter(|info| info[0] == TCP_ESTABLISHED)
+    };
+    let bytes = subflows()
+        .filter_map(|info| Some((field(info, ACK_AT)?, field(info, WND_AT)?)))
+        .min()?
+        .1;
+    let una = usize::try_from(len).is_ok_and(|len| len >= HEAD);
+    let una = una
+        .then(|| head[UNA_AT..HEAD].try_into().ok().map(u64::from_ne_bytes))
+        .flatten();
+    Some(Window {
+        bytes,
+        end: una.map(|una| una.wrapping_add(u64::from(bytes))),
+        floor: subflows().filter_map(floor).min(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -427,6 +607,70 @@ mod tests {
     fn the_probe_knows_the_kernels_congestion_controls() {
         assert!(probe_cc("cubic").is_ok() || probe_cc("reno").is_ok());
         assert!(probe_cc("nosuchcc").is_err());
+    }
+
+    /// The end of the window the other end offers moves only once it took
+    /// something; what is sent makes the window less, not its end earlier.
+    /// (Skipped where the kernel has no MPTCP.)
+    #[tokio::test]
+    async fn the_window_offered_ends_later_once_something_was_taken() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const FIRST: usize = 64 << 10;
+        let Ok(fd) = mptcp_socket() else {
+            eprintln!("no MPTCP socket: skipped");
+            return;
+        };
+        let listener = tokio_socket(fd);
+        listener
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let listener = listener.listen(4).unwrap();
+        let mut client = tokio_socket(mptcp_socket().unwrap())
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0; FIRST];
+        // (Both ends know each other's key.)
+        client.write_all(&buf[..1]).await.unwrap();
+        server.read_exact(&mut buf[..1]).await.unwrap();
+        server.write_all(&buf[..1]).await.unwrap();
+        client.read_exact(&mut buf[..1]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = peer_window(&client).unwrap();
+        assert!(before.bytes > 0);
+        let Some(end) = before.end else {
+            eprintln!("the connection fell back to TCP: skipped");
+            return;
+        };
+        assert!(!before.moved(end, 0));
+        for _ in 0..20 {
+            client.write_all(&buf).await.unwrap();
+            server.read_exact(&mut buf).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = peer_window(&client).unwrap();
+        assert!(after.moved(end, 0), "{before:?}, {after:?}");
+        assert!(
+            after.floor.is_some_and(|f| f < Duration::from_secs(1)),
+            "{after:?}"
+        );
+        assert!(!before.moved(after.end.unwrap(), 0));
+    }
+
+    #[test]
+    fn a_window_moved_only_where_it_ends_later() {
+        let w = |end| Window {
+            bytes: 5,
+            end,
+            floor: None,
+        };
+        assert!(w(Some(7)).moved(6, 0) && !w(Some(7)).moved(7, 0));
+        assert!(!w(Some(6)).moved(7, 0));
+        assert!(w(Some(17)).moved(7, 9) && !w(Some(17)).moved(7, 10));
+        assert!(w(Some(3)).moved(u64::MAX - 3, 0), "the sequence wraps");
+        assert!(!w(None).moved(0, 0));
     }
 
     /// An MPTCP connection on the loopback lists its one subflow at both

@@ -2024,6 +2024,33 @@ pub struct RelayStatus {
     pub outages: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outage_ms: Option<u64>,
+    /// The box's TCP memory (of all its tunnels): what its sockets hold,
+    /// the first mark of `net.ipv4.tcp_mem` (the kernel limits none of
+    /// them below it), and of the budget of the splits' buffers (half of
+    /// that mark, as set; the kernel doubles them) what their legs have;
+    /// none from a daemon before 1.5.0, or before the relay's first look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<RelayMemory>,
+}
+
+/// The box's TCP memory as the lane relay sees it ([`RelayStatus::memory`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayMemory {
+    pub used_bytes: u64,
+    pub low_bytes: u64,
+    pub granted_bytes: u64,
+    pub budget_bytes: u64,
+    /// New connections go the plain way now (through the tunnel as without
+    /// the relay): the kernel is under pressure (its TCP holds more than
+    /// the second mark, until less than the first), or the budget has no
+    /// room for one more split with the least buffers (128 KiB) beside
+    /// those that carry data (idle ones do not count).
+    /// Those the relay carries go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain: bool,
+    /// How often that began since the start.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub plain_times: u64,
 }
 
 /// The subflows of one lane of the lane relay ([`RelayStatus`]).
@@ -2129,6 +2156,26 @@ impl RelayStatus {
         }
         if self.short_drops > 0 {
             out.push_str(&format!(" ({} that did not fit dropped)", self.short_drops));
+        }
+        if let Some(m) = &self.memory
+            && (m.plain || m.plain_times > 0)
+        {
+            let mib = |b: u64| b >> 20;
+            if m.plain {
+                out.push_str(&format!(
+                    "; new connections go the plain way: the TCP memory of this box is short ({} MiB held, {} MiB the first mark of net.ipv4.tcp_mem; the splits' legs have {} of {} MiB)",
+                    mib(m.used_bytes),
+                    mib(m.low_bytes),
+                    mib(m.granted_bytes),
+                    mib(m.budget_bytes)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "; new connections went the plain way {} time{} since the start (the TCP memory of this box was short)",
+                    m.plain_times,
+                    if m.plain_times == 1 { "" } else { "s" }
+                ));
+            }
         }
         if self.outages > 0 {
             out.push_str(&format!(
@@ -4667,6 +4714,43 @@ mod tests {
             replaced.text(),
             "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs (1 replaced: a lane lacked its subflow)"
         );
+        // The box's TCP memory: said where new connections go the plain
+        // way now or did.
+        let mut memory = RelayMemory {
+            used_bytes: 24 << 20,
+            low_bytes: 40 << 20,
+            granted_bytes: 9 << 20,
+            budget_bytes: 10 << 20,
+            plain: true,
+            plain_times: 1,
+        };
+        let short = RelayStatus {
+            ready: false,
+            why: Some(
+                "the TCP memory of this box is short: new connections go the plain way".into(),
+            ),
+            memory: Some(memory.clone()),
+            ..on.clone()
+        };
+        assert_eq!(
+            short.text(),
+            "on, not ready (the TCP memory of this box is short: new connections go the plain way); 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs; new connections go the plain way: the TCP memory of this box is short (24 MiB held, 40 MiB the first mark of net.ipv4.tcp_mem; the splits' legs have 9 of 10 MiB)"
+        );
+        memory.plain = false;
+        memory.plain_times = 3;
+        let was = RelayStatus {
+            memory: Some(memory.clone()),
+            ..on.clone()
+        };
+        assert!(was.text().ends_with(
+            "; new connections went the plain way 3 times since the start (the TCP memory of this box was short)"
+        ));
+        memory.plain_times = 0;
+        let fine = RelayStatus {
+            memory: Some(memory),
+            ..on.clone()
+        };
+        assert_eq!(fine.text(), on.text());
         let capped = RelayStatus {
             cap_bytes: Some(302_250),
             rate_bps: Some(100_000_000),

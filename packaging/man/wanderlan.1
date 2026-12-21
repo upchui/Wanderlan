@@ -1797,7 +1797,13 @@ three signal endpoints on a server, \fBnet.mptcp.add_addr_timeout\fR 1 s,
 \fBnet.mptcp.blackhole_timeout\fR 0: a peer away for a few seconds no
 longer turns MPTCP off for an hour), and a
 restart or an update of the daemon resets the connections it splits.
-Where the TCP memory of the box (\fBnet.ipv4.tcp_mem\fR) runs short, it
+Its buffers follow what each connection needs, within a budget of half of
+the first mark of the box's TCP memory (\fBnet.ipv4.tcp_mem\fR): where one
+more connection would not find 128 KiB in it (beside about 160 that carry
+data at the same time with 1 GB of RAM; idle ones and those that carry
+little do not count), or the kernel is under pressure, new connections go
+the plain way through the tunnel, and the status and the log say so.
+Where the TCP memory runs short all the same, it
 resets connections whose device took nothing for 10 s, the one that holds
 the most first, and the log says so.
 .PP
@@ -1893,10 +1899,11 @@ The congestion control of the lane relay's connections between the boxes
 (default \fBbbr\fR where the kernel has it, else \fBcubic\fR).
 .TP
 .B WANDERLAN_LANE_RELAY_SNDBUF\fR, \fBWANDERLAN_LANE_RELAY_RCVBUF
-Their send and receive buffers in bytes (default 4 MiB and 32 MiB; keep
-the send buffer a quarter of the other end's receive buffer or less).
-A connection whose device takes nothing gets a smaller receive buffer where
-the box's TCP memory (\fBnet.ipv4.tcp_mem\fR) is little.
+Their send and receive buffers in bytes at most (default 4 MiB and 32 MiB;
+keep the send buffer a quarter of the other end's receive buffer or less).
+Each connection gets what it needs within the box's budget, and a smaller
+receive buffer where its device takes nothing and the box's TCP memory
+(\fBnet.ipv4.tcp_mem\fR) is little.
 .TP
 .B WANDERLAN_LANE_RELAY_NODELAY
 Which relay sockets send at once instead of with Nagle: \fBnone\fR (the
