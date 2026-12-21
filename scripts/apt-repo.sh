@@ -67,14 +67,15 @@ gpg --homedir "$work/anchor" --batch --export "$key_fpr" > "$work/keyring.gpg"
 # signature would vouch for whatever else is there. InRelease carries
 # exactly one good signature of the key; the indices it names have the
 # hashes it gives; every file in the pool is one of the packages they list,
-# with its hash; nothing else is in the indices' directories, and nothing
-# is a symbolic link. Without an InRelease (a new repository) the pool must
+# with its hash; no file is there that a publication does not make (also no
+# .gitignore or .gitattributes, which would change what gets committed), and
+# nothing is a symbolic link. Without an InRelease (a new repository) the pool must
 # be empty, or the maintainer takes its packages as they are with
 # APT_BOOTSTRAP=1.
 apt="$pages/apt"
 [ -z "$(find "$pages" -type l -print -quit)" ] || die "the repository holds a symbolic link"
-unknown=$( (cd "$apt" 2>/dev/null && find dists -type f) | grep -Ev \
-  '^dists/stable/(Release|InRelease|Release\.gpg|main/binary-(amd64|arm64)/(Packages|Packages\.gz|by-hash/SHA256/[0-9a-f]{64}))$' || true)
+unknown=$( (cd "$pages" && find . -path ./.git -prune -o -type f -print) | grep -Ev \
+  '^\./(\.nojekyll|index\.html|key\.gpg|apt/by-hash\.replaced|apt/dists/stable/(Release|InRelease|Release\.gpg|main/binary-(amd64|arm64)/(Packages|Packages\.gz|by-hash/SHA256/[0-9a-f]{64}))|apt/pool/main/w/wanderlan/wanderlan_[^/]+_(amd64|arm64)\.deb)$' || true)
 [ -z "$unknown" ] || die "the repository holds files no publication makes: $(head -n 3 <<<"$unknown" | tr '\n' ' ')"
 declare -A signed=()
 if [ -e "$apt/dists/stable/InRelease" ]; then
