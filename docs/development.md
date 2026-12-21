@@ -63,3 +63,25 @@ keys of the configuration files; a test of `wanderlan-core` checks that it
 has every key the parser takes) and the fragments in `packaging/man/`, and
 compares. After a change of a command, an option or a key, write them
 anew with `WANDERLAN_REGENERATE=1 scripts/cargo.sh test -p wanderlan manual`.
+
+## Pinned images
+
+The builds and tests start from images pinned to the digest of their
+index, one for all platforms; the tag before the digest only names it.
+They are the `syntax` line, `RUST_IMAGE`, `DEBIAN_IMAGE`, `REPOTEST_BASE`
+and the stage `modloader` of `docker/Dockerfile`, `tests/vm/Dockerfile`,
+`tests/bench/Dockerfile`, `scripts/screenshots.sh`, `scripts/smoke-test.sh`
+and the matrix of `.github/workflows/verify-apt.yml`. A tag that moves
+changes nothing here, so the digests are updated on purpose: with each
+release and when Debian, Ubuntu or Rust publish fixes. This looks up the
+digest a tag has now and puts it everywhere the tag is pinned:
+
+```sh
+tag=debian:trixie-slim
+new=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')
+git grep -l "$tag@sha256:" | xargs perl -pi -e "s|\Q$tag\E\@sha256:[0-9a-f]{64}|$tag\@$new|g"
+```
+
+A new Rust version changes the tag of `RUST_IMAGE` and
+`rust-toolchain.toml` together. Then `scripts/check.sh` and CI build and
+test everything on the new images.

@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # All builds and tests of wanderlan run in this file's stages:
 #   base      Rust toolchain, musl targets for amd64 and arm64, cargo-deb
@@ -17,9 +17,11 @@
 #   repotest  fresh Debian/Ubuntu that installs wanderlan from the APT repo
 #   repoe2e   repotest plus test tools, for two hosts with the example config
 
-ARG RUST_IMAGE=rust:1.99.1-trixie
-ARG DEBIAN_IMAGE=debian:trixie-slim
-ARG REPOTEST_BASE=debian:13
+# Each image is pinned to the digest of its index (one for all platforms);
+# the tag only names it. docs/development.md says how to update them.
+ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+ARG REPOTEST_BASE=debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
 
 FROM ${RUST_IMAGE} AS base
 ARG CARGO_DEB_VERSION=3.8.0
@@ -204,7 +206,7 @@ RUN apt-get update \
 
 # Loads the kernel modules needed by the integration tests into the host
 # kernel (run privileged with /lib/modules mounted).
-FROM ubuntu:24.04 AS modloader
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS modloader
 RUN apt-get update && apt-get install -y --no-install-recommends kmod && rm -rf /var/lib/apt/lists/*
 ENTRYPOINT ["modprobe", "-a"]
 
