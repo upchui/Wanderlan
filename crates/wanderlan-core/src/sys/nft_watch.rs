@@ -32,6 +32,18 @@ const ENOBUFS: i32 = 105;
 /// Receive buffer (a large ruleset loaded anew: thousands of messages).
 const RX_BUFFER: usize = 1024 * 1024;
 
+/// What was heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    /// Another program took something out of the tables.
+    Taken,
+    /// Messages were lost, nobody knows what of: more changed at once than
+    /// the buffer holds. That need not be the tables: a set of some thousand
+    /// elements written anew does it, also the one of the strict breakout
+    /// check ([`crate::fwcheck::strict`]).
+    Lost,
+}
+
 /// What a transaction did so far to the tables named [`TABLE`], by family.
 #[derive(Debug, Default)]
 struct Transaction {
@@ -98,10 +110,9 @@ fn names_table(mut attrs: &[u8]) -> bool {
     false
 }
 
-/// Calls `taken` whenever another program took something out of the tables,
-/// and where messages were lost (nobody knows what of). Ends only with an
-/// error.
-pub async fn watch(taken: impl Fn()) -> SysResult<()> {
+/// Calls `heard` whenever another program took something out of the tables,
+/// and where messages were lost. Ends only with an error.
+pub async fn watch(heard: impl Fn(Heard)) -> SysResult<()> {
     let what = "watch the changes of nftables";
     let err = |e: std::io::Error| SysError::new(what, e);
     let mut socket = TokioSocket::new(NETLINK_NETFILTER).map_err(err)?;
@@ -114,18 +125,18 @@ pub async fn watch(taken: impl Fn()) -> SysResult<()> {
         .add_membership(NFNLGRP_NFTABLES)
         .map_err(err)?;
     // (What went before the group was joined.)
-    taken();
+    heard(Heard::Lost);
     let mut transaction = Transaction::default();
     loop {
         match socket.recv_from_full().await {
             Ok((got, _)) => {
                 if transaction.datagram(&got) {
-                    taken();
+                    heard(Heard::Taken);
                 }
             }
             Err(e) if e.raw_os_error() == Some(ENOBUFS) => {
                 transaction = Transaction::default();
-                taken();
+                heard(Heard::Lost);
             }
             Err(e) => return Err(err(e)),
         }

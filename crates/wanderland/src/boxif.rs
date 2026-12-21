@@ -24,6 +24,7 @@ use wanderlan_core::boxif::route::{self, Live};
 use wanderlan_core::boxif::status::{BoxHealth, BoxInterfaceStatus};
 use wanderlan_core::boxif::{BoxSpec, Boxes, Common, IpNet};
 use wanderlan_core::sys::linux::LinuxSystem;
+use wanderlan_core::sys::nft_watch::{self, Heard};
 
 use crate::logging::log_change;
 use crate::rawframe::{self, BOX_SNAP, BoxTap};
@@ -57,8 +58,8 @@ enum Order {
     /// What the networks want now; `true`: the reconcile changed the box (a
     /// bridge made anew has lost its ports).
     Want(Boxes, bool),
-    /// Another program took something out of the filter.
-    Flushed,
+    /// Another program took something out of the filter, or may have.
+    Flushed(Heard),
     /// Another program changed a box interface.
     Touched,
     /// The user wants the interface to ask for an address now.
@@ -258,8 +259,8 @@ struct Task {
     look: Instant,
     /// And once more.
     again: Option<Instant>,
-    /// The filter is to be written anew, whatever its hash says.
-    flushed: bool,
+    /// The filter is to be written anew, whatever its hash says, and why.
+    flushed: Option<Heard>,
     /// Nothing of a box interface is in the kernel.
     clean: bool,
     watch: Option<JoinHandle<()>>,
@@ -301,7 +302,7 @@ impl Task {
             entries: Vec::new(),
             look: Instant::now(),
             again: None,
-            flushed: false,
+            flushed: None,
             clean: false,
             watch: None,
             logged: BTreeMap::new(),
@@ -353,9 +354,11 @@ impl Task {
                     self.look = now;
                 }
             }
-            Order::Flushed => {
+            Order::Flushed(heard) => {
                 if !self.entries.is_empty() {
-                    self.flushed = true;
+                    if self.flushed != Some(Heard::Taken) {
+                        self.flushed = Some(heard);
+                    }
                     self.look = now;
                 }
             }
@@ -468,13 +471,17 @@ impl Task {
             .map(|e| e.iface.spec())
             .zip(&lives)
             .collect();
-        let anew = std::mem::take(&mut self.flushed);
-        if anew {
-            log_change!(
+        let anew = self.flushed.take();
+        match anew {
+            Some(Heard::Taken) => log_change!(
                 "Another program changed the firewall: the filter of the box interfaces is put in place again"
-            );
+            ),
+            Some(Heard::Lost) => debug!(
+                "The firewall changed more at once than this daemon could follow: the filter of the box interfaces is written again, to be sure"
+            ),
+            None => {}
         }
-        let round = plan::put_in_place(&self.sys, &boxes, &self.want.common, anew);
+        let round = plan::put_in_place(&self.sys, &boxes, &self.want.common, anew.is_some());
         let out = match tokio::time::timeout(ROUND, round).await {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => return self.failed(&lives, &e.to_string()),
@@ -606,11 +613,11 @@ impl Task {
                 // (The first call says only that it listens now: the look
                 // after it sees whether the filter is there.)
                 let first = std::sync::atomic::AtomicBool::new(true);
-                let ended = wanderlan_core::sys::nft_watch::watch(|| {
+                let ended = nft_watch::watch(|heard| {
                     let order = if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
                         Order::Touched
                     } else {
-                        Order::Flushed
+                        Order::Flushed(heard)
                     };
                     let _ = orders.send(order);
                 })

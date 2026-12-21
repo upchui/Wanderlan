@@ -183,6 +183,25 @@ check "no rule of it uses connection tracking" \
 x site2 "nft flush ruleset"
 wait_for 3 "the filter is back after somebody flushed the ruleset" \
   x site2 "nft list table netdev wanderlan-box | grep -q 'policy drop'"
+# So many changes at once that the kernel drops the news of them (the daemon
+# stands still meanwhile, so that it surely does): the filter is written
+# again, but nobody is said to have changed it.
+mark=$(daemon_log_lines site2)
+x site2 "pkill -STOP -x wanderland
+  { echo 'table inet many { set a { type ipv4_addr; }; }'
+    seq 0 39999 | awk '{ printf \"add element inet many a { 10.99.%d.%d }\\n\", int(\$1 / 256), \$1 % 256 }'
+  } >/tmp/many.nft; nft -f /tmp/many.nft; echo \$? >/tmp/many.rc
+  pkill -CONT -x wanderland"
+check "another program loads 40,000 addresses" x site2 "grep -qx 0 /tmp/many.rc"
+# (Protocol 12 is netfilter, 40 its group of the changes; column 9 the drops.)
+lost_news() { x site2 "awk '\$2 == 12 && \$4 == \"00000040\" && \$9 > 0 { n++ } END { exit !n }' /proc/net/netlink"; }
+check "the kernel dropped news of it" lost_news
+written_again() { changes_since site2 "$mark" | grep 'put the filter in place' >/dev/null; }
+wait_for 10 "the filter is written again" written_again
+check "it does not say that another program changed the filter" \
+  bash -c '! grep "Another program changed the firewall"' <<<"$(daemon_log_plain site2 "$mark")"
+check "the filter is there" x site2 "nft list table netdev wanderlan-box | grep -q 'policy drop'"
+x site2 "nft delete table inet many; rm -f /tmp/many.nft /tmp/many.rc"
 
 begin "Box interfaces: what others do to them, an address two devices have"
 
