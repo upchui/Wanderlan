@@ -83,11 +83,19 @@ pub fn problem() -> Option<String> {
 
 /// [`problem`] of `state`.
 fn problem_of(state: &State) -> Option<String> {
+    problem_with(state, state.guard.is_some() && state.problem.is_none())
+}
+
+/// [`problem`] of `state`, where `guarded` says whether the cgroup programs
+/// are in place: they keep other users from binding the ports, so ports
+/// that are not reserved count only without them.
+fn problem_with(state: &State, guarded: bool) -> Option<String> {
+    let unreserved = state.unreserved.as_ref().filter(|_| !guarded);
     let parts: Vec<&str> = [
-        &state.problem,
-        &state.partial,
-        &state.left,
-        &state.unreserved,
+        state.problem.as_ref(),
+        state.partial.as_ref(),
+        state.left.as_ref(),
+        unreserved,
     ]
     .into_iter()
     .flatten()
@@ -140,12 +148,19 @@ pub fn hold(ports: impl IntoIterator<Item = u16>) {
     });
 }
 
-/// Reserves `ports` ([`crate::reserved`]); why not goes to the status.
+/// Reserves `ports` ([`crate::reserved`]); why not goes to the log once and,
+/// where the cgroup programs are missing, to the status.
 pub fn reserve(ports: &BTreeSet<u16>) {
-    let unreserved = crate::reserved::set(ports)
-        .err()
+    let failed = crate::reserved::set(ports).err();
+    let unreserved = failed
+        .as_ref()
         .map(|e| format!("the ports of wanderlan are not reserved: {e}"));
-    state().get_or_insert_with(State::default).unreserved = unreserved;
+    let mut state = state();
+    let state = state.get_or_insert_with(State::default);
+    if let Some(e) = failed.filter(|_| state.unreserved != unreserved) {
+        warn!("The ports of wanderlan are not reserved: {e}");
+    }
+    state.unreserved = unreserved;
 }
 
 /// The ports the files of a network name for its site: none where it is
@@ -492,6 +507,16 @@ mod tests {
         let ports = ports_in_files(&paths);
         assert!(ports.contains(&51830), "{ports:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ports_not_reserved_are_a_problem_only_without_the_guard() {
+        let state = State {
+            unreserved: Some("unreserved".into()),
+            ..State::default()
+        };
+        assert_eq!(problem_with(&state, false).as_deref(), Some("unreserved"));
+        assert_eq!(problem_with(&state, true), None);
     }
 
     #[test]
