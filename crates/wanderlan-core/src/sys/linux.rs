@@ -292,6 +292,9 @@ impl LearnOps for LinuxSystem {
     async fn delete_learn(&self) -> SysResult<()> {
         self.learn.delete_learn().await
     }
+    async fn pmtu_drops(&self) -> SysResult<u64> {
+        super::nft_ip::pmtu_drops().await
+    }
     async fn learned(&self) -> SysResult<Vec<Seen>> {
         self.net.learned()
     }

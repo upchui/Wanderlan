@@ -1587,11 +1587,15 @@ async fn mss_clamping_follows_measurements() {
         6,
         "both ways on each of the three tunnels: {text:#?}"
     );
+    // Nothing in the table bridge wanderlan; the floor of the path MTU
+    // (80 bytes below the path) in the table ip wanderlan.
     assert!(
-        changes
-            .iter()
-            .all(|c| matches!(c, Change::AddClsact { .. } | Change::SetHook { .. })),
-        "nothing in nftables: {text:#?}"
+        changes.iter().all(|c| match c {
+            Change::SetLearn { table } =>
+                table.shield.pmtu.as_ref().and_then(|g| g.floor) == Some(1320),
+            c => matches!(c, Change::AddClsact { .. } | Change::SetHook { .. }),
+        }),
+        "{text:#?}"
     );
     assert!(!net.state().nft_table);
     for direction in [Direction::Ingress, Direction::Egress] {

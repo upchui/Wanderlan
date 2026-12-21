@@ -15,7 +15,7 @@ use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf, nameable};
 use crate::sys::hook::BundlePeer;
 use crate::sys::nft::{DhcpRule, MssRule, PortDir, SplitRule};
 use crate::sys::nft_ip::{FixedRule, LearnRule, LearnTable};
-use crate::sys::nft_ip::{FragGuard, Guard, Senders, Shield};
+use crate::sys::nft_ip::{FragGuard, Guard, PmtuGuard, Senders, Shield, pmtu_floor};
 use crate::sys::tc::{Direction, TcAction, TcRule};
 use crate::sys::{BridgeOptions, PortVlans, VlanFlags, VxlanParams, WgKey, WgPeerSet};
 use crate::topology::{self, TunnelKind};
@@ -1395,11 +1395,35 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         })
         .into_iter()
         .collect();
+    // ICMP that would lower the path MTU of the box's sockets below what
+    // the paths to the peers take: the floor from the smallest one
+    // measured, for the ports of the network.
+    let measured = tunnels
+        .iter()
+        .filter_map(|t| runtime.pmtu.get(&t.peer))
+        .min()
+        .copied();
+    let mut ports: BTreeSet<u16> = [cfg.control_port(), tunnel_port].into();
+    if encrypted {
+        ports.insert(wg_port);
+    }
+    ports.extend(lanes.iter().map(|l| l.listen_port));
+    let pmtu = (!tunnels.is_empty()).then(|| PmtuGuard {
+        ports,
+        floor: measured.map(|p| pmtu_floor(p, family.is_v6())),
+    });
+    let (pmtu, pmtu6) = if family.is_v6() {
+        (None, pmtu)
+    } else {
+        (pmtu, None)
+    };
     let shield = Shield {
         wireguard: encrypted,
         plain,
         plain6,
         senders,
+        pmtu,
+        pmtu6,
     };
     let frag = frag_limits(cfg, &tunnels, runtime);
     let whole_split = whole_tunnels(&tunnels, &frag, runtime);
@@ -2998,6 +3022,10 @@ mod tests {
             plain.shield,
             Shield {
                 plain: [51822].into(),
+                pmtu: Some(PmtuGuard {
+                    ports: [51821, 51822].into(),
+                    floor: None,
+                }),
                 ..Shield::default()
             }
         );
@@ -3014,6 +3042,31 @@ mod tests {
             .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
         let shield = derive(&cfg, &keyed(&cfg, &Runtime::default())).learn.shield;
         assert!(shield.wireguard && shield.plain.is_empty(), "{shield:?}");
+    }
+
+    #[test]
+    fn the_path_mtu_of_the_ports_stays_above_a_floor() {
+        // The control and tunnel ports; no floor before a measurement.
+        let ports = |pmtu: &Option<PmtuGuard>| pmtu.as_ref().map(|g| (g.ports.clone(), g.floor));
+        let plain = derive(&config("heim"), &Runtime::default()).learn.shield;
+        assert_eq!(ports(&plain.pmtu), Some(([51821, 51822].into(), None)));
+        assert_eq!(plain.pmtu6, None);
+        // 80 bytes below the narrowest path measured to a peer.
+        let measured = Runtime {
+            pmtu: [("buero".into(), 1500), ("haus2".into(), 1400)].into(),
+            ..Runtime::default()
+        };
+        let shield = derive(&config("heim"), &measured).learn.shield;
+        assert_eq!(shield.pmtu.and_then(|g| g.floor), Some(1320));
+        // With encrypted tunnels the WireGuard port too.
+        let mut cfg = config("heim");
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "buero".into(), true);
+        let shield = derive(&cfg, &keyed(&cfg, &measured)).learn.shield;
+        assert_eq!(
+            ports(&shield.pmtu),
+            Some(([51821, 51822, 51823].into(), Some(1320)))
+        );
     }
 
     #[test]

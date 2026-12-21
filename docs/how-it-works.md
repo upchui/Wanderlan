@@ -828,7 +828,19 @@ last value and is made again after 30 s. A path that takes less than the
 box sends (the size above the result left the box and was lost on the
 way) is measured again after 30 s, then at twice the pause each time up
 to `mtu_probe_interval`, so that a value lowered by losses that were not
-the path's comes back up. TCP SYNs (and SYN-ACKs)
+the path's comes back up. An ICMP "fragmentation needed" (ICMPv6
+"packet too big") to the box that reports less than 80 bytes below the
+narrowest path measured (at least 553 bytes, over IPv6 1281; 1280 before
+a measurement) is dropped in the chain `wl-input` (comments `wl pmtu
+<floor> ports` and `wl pmtu <floor> other`) where it quotes a UDP packet
+from a port of wanderlan (control, tunnel, WireGuard, lanes), or a packet
+that is neither TCP nor UDP or carries IP options or extension headers:
+the kernel keeps the path MTU per destination, and such a message from
+anywhere would lower it towards a peer for ten minutes. The floor moves
+only by 8 bytes or more. Where the rules drop one, the daemon measures
+the paths again at once: a path that really got narrower is found that
+way. A message that quotes another service's UDP port on the box is not
+dropped. TCP SYNs (and SYN-ACKs)
 entering or leaving a tunnel port are clamped to
 
 `MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`

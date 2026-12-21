@@ -95,6 +95,10 @@ check "another user of site1 does not send to site2's tunnel port" eval '! nobod
 check "nor to site1's own (wl plain 51822)" eval '! nobody10 127.0.0.1/51822'
 check "nor does root" x site1 "! bash -c 'echo x > /dev/udp/127.0.0.1/51822'"
 check "another user of site1 sends to another port of site2" nobody10 10.100.2.10/51899
+# ICMP that would lower the path MTU of its ports below the floor is
+# dropped (the floor follows the measured paths).
+check "site1 guards the path MTU of its ports (wl pmtu)" \
+  x site1 "nft list chain ip wanderlan wl-input | grep -q 'comment \"wl pmtu [0-9]* ports\"'"
 # Written once the synced change is confirmed (a moment after it applies):
 # with every site identified, by their identities (format 3).
 wait_for 30 "site1's network.toml names both sites by their identities" \

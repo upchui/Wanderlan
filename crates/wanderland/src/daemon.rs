@@ -669,6 +669,9 @@ struct Controller {
     /// The broadcasts the tunnels dropped beyond the limits (`storm`), as
     /// the rounds read them.
     storm: crate::storm::StormWatch,
+    /// The ICMP messages the guard of the path MTU dropped, as the last
+    /// round read them ([`Self::watch_pmtu`]).
+    pmtu_drops: u64,
     inputs: mpsc::Sender<Input>,
     /// What the configuration sync knows (see [`SyncState`]).
     sync: SyncState,
@@ -1470,6 +1473,7 @@ impl Controller {
             client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
             storm: crate::storm::StormWatch::default(),
+            pmtu_drops: 0,
             inputs: inputs_tx,
             sync: SyncState::new(Instant::now()),
             signing: Signing::default(),
@@ -4732,6 +4736,7 @@ impl Controller {
         self.tell_table().await;
         self.tell_bundles();
         self.watch_storms().await;
+        self.watch_pmtu().await;
         if let Err(e) = result {
             let msg = e.to_string();
             if self.last_error.as_deref() != Some(msg.as_str()) {
@@ -6230,6 +6235,31 @@ impl Controller {
                 let text = crate::storm::warning(&storm, &peer, limits.of_vlan(storm.vlan));
                 self.events.emit(Level::Warn, Some(&peer), text);
             }
+        }
+    }
+
+    /// The ICMP messages that would have lowered the path MTU of the box's
+    /// ports below the floor ([`wanderlan_core::sys::nft_ip::PmtuGuard`]):
+    /// where more were dropped since the last round, the paths to the peers
+    /// are measured again at once (one that got narrower than the floor
+    /// would be dropped too). A lower count (the table was written anew)
+    /// counts from there.
+    async fn watch_pmtu(&mut self) {
+        let drops = match self.sys.pmtu_drops().await {
+            Ok(drops) => drops,
+            Err(e) => {
+                debug!("{e}");
+                return;
+            }
+        };
+        let before = std::mem::replace(&mut self.pmtu_drops, drops);
+        if drops > before {
+            info!(
+                "{} ICMP messages that would lower the path MTU below the measured paths were dropped; measuring the paths again",
+                drops - before
+            );
+            self.generation += 1;
+            self.publish();
         }
     }
 

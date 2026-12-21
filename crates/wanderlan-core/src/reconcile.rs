@@ -795,6 +795,19 @@ impl fmt::Display for Change {
                         list(plain)
                     ));
                 }
+                let floors: Vec<String> = [(&shield.pmtu, "IPv4"), (&shield.pmtu6, "IPv6")]
+                    .into_iter()
+                    .filter_map(|(g, family)| {
+                        let floor = g.as_ref()?.floor(family == "IPv6");
+                        Some(format!("{floor} bytes over {family}"))
+                    })
+                    .collect();
+                if !floors.is_empty() {
+                    parts.push(format!(
+                        "dropping ICMP that would lower the path MTU of its ports below {}",
+                        floors.join(" and ")
+                    ));
+                }
                 let senders: BTreeSet<u16> = shield.senders.iter().map(|s| s.port).collect();
                 if !senders.is_empty() {
                     parts.push(format!(
