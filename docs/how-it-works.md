@@ -518,7 +518,12 @@ request that does not open, a copy of one, a request of a neighbour whose
 identity it does not know, anything at a former control port) at most 4
 times a second per network of the source (an IPv4 /24, an IPv6 /64 and
 /48) and 256 times in all: no box gets a flood of answers to what others
-sent in its name.
+sent in its name. The identity that answered a hello of the site at the
+address of such a neighbour (it got the hello there) is not limited: its
+keys are always derived and its requests answered, so others who claim
+identities from that address do not keep it out. At a former control
+port only hellos count against the limit; a request that opens with the
+key of a neighbour is answered.
 
 The probes are version 4 (`WLP4`) and encrypted: XChaCha20-Poly1305 with
 the probe key of the pair (see [Identities and

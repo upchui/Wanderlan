@@ -906,6 +906,12 @@ struct Shared {
     /// What may still be derived of them ([`CLAIMED_PER_NETWORK`],
     /// [`CLAIMED_ALL`]).
     derivations: Mutex<SourceLimits>,
+    /// The identity the box at the address of a peer whose identity is not
+    /// known named in its answer to a hello of this site, by peer (see
+    /// [`hello_once`]): it got the hello there, so its requests are not
+    /// those of anyone who sends from that address. Their keys and answers
+    /// are not limited.
+    named: Mutex<HashMap<SiteId, SiteId>>,
     /// What may still be answered to what proves nothing of its source,
     /// shared with the sockets of the former control ports
     /// ([`ANSWERS_PER_NETWORK`], [`ANSWERS_ALL`]).
@@ -955,6 +961,9 @@ impl Shared {
             m.retain(|n, _| keep(n));
         }
         if let Ok(mut m) = self.fresh.lock() {
+            m.retain(|n, _| keep(n));
+        }
+        if let Ok(mut m) = self.named.lock() {
             m.retain(|n, _| keep(n));
         }
     }
@@ -1009,17 +1018,29 @@ impl Shared {
         fresh.entry(peer).or_default().confirm(tag);
     }
 
+    /// Whether `id` is the identity the box at the address of `peer` named
+    /// in its answer to a hello of this site.
+    fn named(&self, peer: SiteId, id: SiteId) -> bool {
+        self.named.lock().is_ok_and(|n| n.get(&peer) == Some(&id))
+    }
+
     /// The keys towards a peer that claims `id` in a request from `from`:
     /// derived once, new ones only so often ([`CLAIMED_PER_NETWORK`],
-    /// [`CLAIMED_ALL`]).
-    fn claimed_keys(&self, me: &Identity, id: SiteId, from: IpAddr) -> Option<Arc<PairKeys>> {
+    /// [`CLAIMED_ALL`]), but always for the identity the peer `named`.
+    fn claimed_keys(
+        &self,
+        me: &Identity,
+        id: SiteId,
+        from: IpAddr,
+        named: bool,
+    ) -> Option<Arc<PairKeys>> {
         let now = Instant::now();
         let mut claimed = self.claimed.lock().ok()?;
         if let Some((keys, used)) = claimed.get_mut(&id) {
             *used = now;
             return keys.clone();
         }
-        if !self.derivations.lock().ok()?.take(from, now) {
+        if !named && !self.derivations.lock().ok()?.take(from, now) {
             return None;
         }
         if claimed.len() >= CLAIMED_MAX {
@@ -1335,6 +1356,7 @@ async fn run(
             began,
             claimed: Mutex::new(HashMap::new()),
             derivations: Mutex::new(derivation_limits()),
+            named: Mutex::new(HashMap::new()),
             answers: answers.clone(),
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
@@ -1602,8 +1624,12 @@ async fn answer_former(
         let from = crate::net::canonical(from);
         let Some(packet) = buf.get(..n) else { continue };
         let nonce = *nonce.borrow();
+        // A request answered here opened with the key of a peer: its
+        // answer is no larger than it, and the request with the ports goes
+        // once in a while. A hello proves nothing.
+        let hello = matches!(wire::decode(packet), Some(wire::Probe::Hello(_)));
         let out = former_answer(&config.borrow(), packet, from, &nonce, &mut nudged, &seq);
-        if out.is_empty() || !may_answer(&answers, from.ip()) {
+        if out.is_empty() || (hello && !may_answer(&answers, from.ip())) {
             continue;
         }
         for answer in out {
@@ -2127,9 +2153,12 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             &keys,
         );
         // (The answer to a request that counts is not limited: a copy of
-        // one never counts.)
+        // one never counts. Nor that to the identity that answered this
+        // site's hello at the peer's address: no larger than the request,
+        // and back there.)
+        let named = !keyed && shared.named(peer, request.sender);
         if let Some(reply) = reply
-            && (fresh || shared.may_answer(from.ip()))
+            && (fresh || named || shared.may_answer(from.ip()))
             && let Err(e) = shared.socket.send_to(&reply, from).await
         {
             debug!("cannot answer probe from {from}: {e}");
@@ -2606,7 +2635,7 @@ fn request_keys(
             );
             None
         }
-        None => shared.claimed_keys(me, sender, from),
+        None => shared.claimed_keys(me, sender, from, shared.named(peer, sender)),
     }
 }
 
@@ -2878,7 +2907,12 @@ async fn hello_once(
     // Removed again also when the task is aborted while waiting.
     let _pending = PendingGuard { shared, key };
     shared.socket.send_to(&packet, to).await.ok()?;
-    tokio::time::timeout(timeout, rx).await.ok()?.ok()
+    let answer = tokio::time::timeout(timeout, rx).await.ok()?.ok()?;
+    // (The box there got the hello: see `Shared::named`.)
+    if let Ok(mut named) = shared.named.lock() {
+        named.insert(name, answer.sender);
+    }
+    Some(answer)
 }
 
 /// Probing loop for one peer: reachability every few seconds, path MTU when
@@ -3958,6 +3992,7 @@ mod tests {
             began: Instant::now(),
             claimed: Mutex::new(HashMap::new()),
             derivations: Mutex::new(derivation_limits()),
+            named: Mutex::new(HashMap::new()),
             answers: answer_limits(),
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
@@ -4270,6 +4305,102 @@ mod tests {
         assert_eq!(sa.place(OTHER, true), Some(at));
         // A peer that is no client has its address.
         assert_eq!(sb.place(OTHER, false), sb.place(OTHER, true));
+    }
+
+    /// Claims of other identities from the address of a peer whose
+    /// identity is not known (anyone may send them from there) keep no
+    /// request of the identity that answered this site's hello there from
+    /// its keys or its answer.
+    #[tokio::test]
+    async fn claims_from_a_peers_address_keep_the_identity_that_answered_its_hello() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let real = Arc::new(Identity::from_secret([2; 32]));
+        let wait = Duration::from_millis(500);
+        let (sa, _, _) = service_with(&a, None, "127.0.0.1:0", |_| {}).await.unwrap();
+        let (sb, _, _) = service_with(&real, None, "127.0.0.1:0", |_| {})
+            .await
+            .unwrap();
+        // The box at the peer's address answers a's hello with its identity.
+        let answer = hello_once(&sa, OTHER, port(&sb), wait).await.unwrap();
+        assert_eq!(answer.sender, real.id());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Others claim identities from that address.
+        let spoofer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for i in 0..12u8 {
+            let claimed = Identity::from_secret([100 + i; 32]);
+            let keys = claimed.pair(&a.id()).unwrap();
+            let request = own_request(1, 0, wire::Announce::default(), &claimed, [i; 16], None);
+            let packet = request_packet(&request, RTT_SIZE, &keys).unwrap();
+            spoofer.send_to(&packet, port(&sa)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The peer's own request is answered.
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = real.pair(&a.id()).unwrap();
+        let request = own_request(1, 0, wire::Announce::default(), &real, [42; 16], None);
+        let packet = request_packet(&request, RTT_SIZE, &keys).unwrap();
+        peer.send_to(&packet, port(&sa)).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let answered = tokio::time::timeout(wait, peer.recv_from(&mut buf)).await;
+        assert!(answered.is_ok(), "the peer's own request got no answer");
+    }
+
+    /// At a former control port the requests of a peer whose key opens
+    /// them are answered (with the ports in effect) also after hellos from
+    /// its network used up what is answered to what proves nothing.
+    #[tokio::test]
+    async fn a_former_port_answers_a_peer_after_hellos_from_its_network() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Identity::from_secret([2; 32]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let former = socket.local_addr().unwrap();
+        let cfg = ProbeConfig {
+            peers: [(OTHER, SocketAddr::new(former.ip(), 0))].into(),
+            me: Some(Me(a.clone())),
+            keys: [(OTHER, keys_to(&a, b.id()))].into(),
+            ports: Some(wire::Ports {
+                control: 51900,
+                tunnel: 51901,
+            }),
+            ..ProbeConfig::default()
+        };
+        let (config, _keep) = {
+            let (tx, rx) = watch::channel(cfg);
+            (rx, tx)
+        };
+        let (nonce_tx, nonce) = watch::channel([7u8; wire::NONCE_LEN]);
+        let task = tokio::spawn(answer_former(
+            socket,
+            config,
+            nonce,
+            Arc::new(AtomicU32::new(FORMER_SEQ)),
+            answer_limits(),
+        ));
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 2048];
+        let hello = wire::hello(5, &wire::Announce::default(), &b.id());
+        for _ in 0..8 {
+            peer.send_to(&hello, former).await.unwrap();
+        }
+        while tokio::time::timeout(Duration::from_millis(200), peer.recv_from(&mut buf))
+            .await
+            .is_ok()
+        {}
+        let keys = b.pair(&a.id()).unwrap();
+        let request = own_request(1, 0, wire::Announce::default(), &b, [42; 16], None);
+        let packet = request_packet(&request, RTT_SIZE, &keys).unwrap();
+        peer.send_to(&packet, former).await.unwrap();
+        let mut got = 0;
+        while tokio::time::timeout(Duration::from_millis(300), peer.recv_from(&mut buf))
+            .await
+            .is_ok()
+        {
+            got += 1;
+        }
+        task.abort();
+        drop(nonce_tx);
+        // The answer and the request with the ports in effect.
+        assert_eq!(got, 2);
     }
 
     #[test]
