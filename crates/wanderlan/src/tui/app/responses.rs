@@ -317,6 +317,7 @@ impl App {
             cut(&mut peer.refused);
             cut(&mut peer.sync_error);
         }
+        self.macs.total = status.mac_table_total;
         // Any change of what runs, also of local.toml alone (by the CLI).
         let seen = (
             status.revision,

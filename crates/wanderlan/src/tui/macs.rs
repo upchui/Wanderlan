@@ -1,6 +1,7 @@
 //! State of the MAC table view: entries, search, grouping and sort order.
 //! The search and the grouping serve `wanderlan macs` too.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::net::IpAddr;
 
@@ -130,7 +131,31 @@ pub struct MacState {
     /// The device selected ([`device_of`]): found again where the rows
     /// change (a new table, the search, the grouping or the order).
     pub selected_device: Option<(String, Option<u16>)>,
+    /// The entries the daemon has, where it sent only the newest of them
+    /// (the status says so).
+    pub total: Option<usize>,
+    /// Counts the tables stored.
+    table: u64,
+    /// The visible entries as arranged last.
+    arranged: Arranged,
 }
+
+/// What the entries were arranged for (the table, the search, the
+/// grouping and the order), and the visible ones in that order: arranged
+/// again only when one of them changes, not for every frame.
+#[derive(Debug, Clone, Default)]
+struct Arranged(RefCell<Option<(ArrangedFor, Vec<usize>)>>);
+
+type ArrangedFor = (u64, String, Group, SortKey, bool);
+
+/// Only a cache: no part of the state.
+impl PartialEq for Arranged {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Arranged {}
 
 /// What a row of the table is: the device, by MAC and VLAN.
 fn device_of(entry: &MacEntry) -> (String, Option<u16>) {
@@ -218,21 +243,61 @@ pub fn arrange<'a>(
     sort: SortKey,
     descending: bool,
 ) -> Vec<&'a MacEntry> {
-    let mut list: Vec<&MacEntry> = entries.iter().filter(|e| matches(e, words)).collect();
+    arranged(entries, words, group, sort, descending)
+        .into_iter()
+        .filter_map(|i| entries.get(i))
+        .collect()
+}
+
+/// [`arrange`] as the places of the entries in `entries`. The keys of each
+/// entry are taken once, not for every comparison.
+fn arranged(
+    entries: &[MacEntry],
+    words: &[String],
+    group: Group,
+    sort: SortKey,
+    descending: bool,
+) -> Vec<usize> {
+    struct Keys<'a> {
+        at: usize,
+        entry: &'a MacEntry,
+        group: (bool, u16, String),
+        ip: Option<IpAddr>,
+        text: Option<String>,
+    }
+    let mut list: Vec<Keys> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches(e, words))
+        .map(|(at, entry)| Keys {
+            at,
+            entry,
+            group: group.key(entry),
+            ip: if sort == SortKey::Ip {
+                ip_of(entry)
+            } else {
+                None
+            },
+            text: match sort {
+                SortKey::Name => lower(entry.name.as_deref()),
+                SortKey::Vendor => lower(entry.vendor.as_deref()),
+                _ => None,
+            },
+        })
+        .collect();
     list.sort_by(|a, b| {
         let primary = match sort {
             SortKey::Mac => Ordering::Equal,
-            SortKey::Ip => none_last(ip_of(a), ip_of(b)),
-            SortKey::Name => none_last(lower(a.name.as_deref()), lower(b.name.as_deref())),
-            SortKey::Vendor => none_last(lower(a.vendor.as_deref()), lower(b.vendor.as_deref())),
-            SortKey::Port => a.port.cmp(&b.port),
-            SortKey::Age => none_last(a.age_secs, b.age_secs),
+            SortKey::Ip => none_last(a.ip, b.ip),
+            SortKey::Name | SortKey::Vendor => none_last(a.text.as_ref(), b.text.as_ref()),
+            SortKey::Port => a.entry.port.cmp(&b.entry.port),
+            SortKey::Age => none_last(a.entry.age_secs, b.entry.age_secs),
         };
-        let order = primary.then_with(|| a.mac.cmp(&b.mac));
+        let order = primary.then_with(|| a.entry.mac.cmp(&b.entry.mac));
         let order = if descending { order.reverse() } else { order };
-        group.key(a).cmp(&group.key(b)).then(order)
+        a.group.cmp(&b.group).then(order)
     });
-    list
+    list.into_iter().map(|k| k.at).collect()
 }
 
 /// `list` (as [`arrange`] gives it) with the head of each group above it.
@@ -269,6 +334,7 @@ impl MacState {
     /// Stores a new table.
     pub fn set_entries(&mut self, entries: Vec<MacEntry>) {
         self.entries = entries;
+        self.table += 1;
         self.loaded = true;
         self.error = None;
         self.follow();
@@ -299,13 +365,28 @@ impl MacState {
 
     /// Entries passing the search, in display order ([`arrange`]).
     pub fn visible(&self) -> Vec<&MacEntry> {
-        arrange(
-            &self.entries,
-            &words(self.filter.value()),
+        let now: ArrangedFor = (
+            self.table,
+            self.filter.value().to_string(),
             self.group,
             self.sort,
             self.descending,
-        )
+        );
+        let mut cache = self.arranged.0.borrow_mut();
+        if cache.as_ref().is_none_or(|(of, _)| *of != now) {
+            let order = arranged(
+                &self.entries,
+                &words(&now.1),
+                self.group,
+                self.sort,
+                self.descending,
+            );
+            *cache = Some((now, order));
+        }
+        cache
+            .as_ref()
+            .map(|(_, order)| order.iter().filter_map(|&i| self.entries.get(i)).collect())
+            .unwrap_or_default()
     }
 
     /// The rows of the table: the visible entries with the heads of their
@@ -406,6 +487,32 @@ mod tests {
     fn search(state: &mut MacState, text: &str) -> Vec<String> {
         state.filter.set(text);
         macs(state).into_iter().map(str::to_string).collect()
+    }
+
+    /// The entries are arranged once for a table, a search, a grouping and
+    /// an order, not again for every frame.
+    #[test]
+    fn the_table_is_arranged_only_when_it_changes() {
+        let mut state = MacState::default();
+        state.set_entries(fixtures::macs());
+        let all = state.visible().len();
+        let arranged = |s: &MacState| {
+            s.arranged
+                .0
+                .borrow()
+                .as_ref()
+                .map(|(of, order)| (of.clone(), order.as_ptr()))
+        };
+        let before = arranged(&state);
+        assert_eq!(state.visible().len(), all);
+        assert_eq!(arranged(&state), before);
+        state.filter.set("office");
+        assert!(state.visible().len() < all);
+        let searched = arranged(&state);
+        assert_ne!(searched, before);
+        // A new table (the selection asks for its rows at once).
+        state.set_entries(fixtures::macs());
+        assert_ne!(arranged(&state), searched);
     }
 
     #[test]

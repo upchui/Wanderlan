@@ -46,7 +46,11 @@ pub fn draw(frame: &mut Frame, state: &MacState, scroll: &list::Scroll, area: Re
         Span::styled(" · sorted by ", theme::dim()),
         Span::raw(format!("{} ({order})", state.sort.name())),
         Span::styled(
-            format!("  {} of {}", visible.len(), state.entries.len()),
+            format!(
+                "  {} of {}",
+                visible.len(),
+                state.total.unwrap_or(state.entries.len())
+            ),
             theme::dim(),
         ),
     ]);

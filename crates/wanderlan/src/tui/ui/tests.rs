@@ -137,6 +137,21 @@ fn mac_table() {
     insta::assert_snapshot!(render(&app));
 }
 
+/// Where the daemon sent the newest of its MAC addresses only, the view
+/// says how many there are.
+#[test]
+fn the_mac_table_says_how_many_there_are() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.mac_table_total = Some(9812);
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    key(&mut app, KeyCode::Char(View::Macs.key()));
+    reply(&mut app, Request::MacTable, Reply::Macs(fixtures::macs()));
+    let screen = render(&app);
+    let shown = format!("{} of 9812", fixtures::macs().len());
+    assert!(screen.contains(&shown), "{screen}");
+}
+
 #[test]
 fn log() {
     let mut app = connected();

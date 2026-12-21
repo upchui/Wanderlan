@@ -697,6 +697,9 @@ struct Controller {
     /// was read for them last ([`Self::mac_table`]).
     names: crate::devices::Names,
     names_at: Instant,
+    /// The entries of the MAC table at its last answer, where it held only
+    /// the newest of them.
+    mac_table_total: Option<usize>,
     /// Counts the changes of the configuration in effect (cache key).
     config_id: u64,
     /// What the status needs from the configuration, until it changes.
@@ -1500,6 +1503,7 @@ impl Controller {
             fdb_cache: std::sync::Mutex::new(None),
             names,
             names_at: Instant::now(),
+            mac_table_total: None,
             config_id: 0,
             derived: std::sync::Mutex::new(None),
             links_cache: std::sync::Mutex::new(None),
@@ -6812,6 +6816,8 @@ impl Controller {
                 ));
             }
         }
+        let (fdb, total) = newest(fdb, api::MAC_TABLE_MAX, |(_, e)| e.updated_secs);
+        self.mac_table_total = total;
         let mut out: Vec<MacEntry> = fdb
             .into_iter()
             .map(|(port, e)| {
@@ -6856,6 +6862,23 @@ impl Controller {
         out.sort_by(|a, b| a.port.cmp(&b.port).then(a.mac.cmp(&b.mac)));
         Ok(out)
     }
+}
+
+/// The `max` newest of `entries` (`age`: seconds since an entry was last
+/// updated, none: unknown, the oldest), and how many there were where that
+/// is more.
+fn newest<T>(
+    mut entries: Vec<T>,
+    max: usize,
+    age: impl Fn(&T) -> Option<u64>,
+) -> (Vec<T>, Option<usize>) {
+    let total = entries.len();
+    if total <= max {
+        return (entries, None);
+    }
+    entries.select_nth_unstable_by_key(max, |e| age(e).unwrap_or(u64::MAX));
+    entries.truncate(max);
+    (entries, Some(total))
 }
 
 /// Whether the kernel can have the fast path of the local breakout, or why
@@ -7197,6 +7220,19 @@ mod tests {
         assert_eq!(watch.feed(drops(2, 1), later), Some(4));
         let later = later + PMTU_AGAIN;
         assert_eq!(watch.feed(drops(5, 2), later), Some(5));
+    }
+
+    /// Where the MAC table has more entries than an answer takes, it
+    /// answers with the newest (an entry of unknown age counts as the
+    /// oldest) and says how many there are.
+    #[test]
+    fn the_mac_table_answers_with_the_newest() {
+        let ages = vec![Some(5), None, Some(1), Some(9), Some(3)];
+        let (mut kept, total) = newest(ages.clone(), 3, |a| *a);
+        kept.sort_unstable();
+        assert_eq!(kept, [Some(1), Some(3), Some(5)]);
+        assert_eq!(total, Some(5));
+        assert_eq!(newest(ages.clone(), 5, |a| *a), (ages, None));
     }
 
     /// A peer set anew at its restart that has not shaken hands since (its
