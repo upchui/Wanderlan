@@ -644,13 +644,17 @@ struct Sockets {
 
 fn open(target: &Target) -> std::io::Result<Sockets> {
     let mark = Some(target.mark);
-    let ssdp = sockopt::bound_socket(false, upnp::SSDP_PORT, &target.router, mark)?;
+    // SSDP shares its port with the other services of the box that listen
+    // to the group.
+    let ssdp = sockopt::bound_socket(false, upnp::SSDP_PORT, &target.router, mark, true)?;
     sockopt::join_group(&ssdp, upnp::SSDP_GROUP, sockopt::ifindex(&target.router))?;
-    let http = sockopt::bound_socket(true, upnp::IGD_PORT, &target.router, mark)?;
+    let http = sockopt::bound_socket(true, upnp::IGD_PORT, &target.router, mark, true)?;
     let natpmp = if target.natpmp {
         // The tap first: it sees every request the socket gets.
         let tap = Tap::open_natpmp(&target.router)?;
-        let socket = sockopt::bound_socket(false, upnp::NATPMP_PORT, &target.router, mark)?;
+        // Its port alone: no socket of another program gets the requests
+        // of the devices, or answers them.
+        let socket = sockopt::bound_socket(false, upnp::NATPMP_PORT, &target.router, mark, false)?;
         Some((UdpSocket::from_std(std::net::UdpSocket::from(socket))?, tap))
     } else {
         None
@@ -1812,7 +1816,7 @@ async fn search_front(
     to: SocketAddrV4,
     wait: Duration,
 ) -> Option<Front> {
-    let socket = sockopt::bound_socket(false, 0, uplink, None).ok()?;
+    let socket = sockopt::bound_socket(false, 0, uplink, None, false).ok()?;
     sockopt::multicast_out(&socket, sockopt::ifindex(uplink)).ok()?;
     let socket = UdpSocket::from_std(std::net::UdpSocket::from(socket)).ok()?;
     let search = format!(
@@ -2777,7 +2781,7 @@ mod tests {
     async fn a_port_is_closed_at_the_router_that_has_it() {
         // Every search at `lo` is answered by the router at the moment,
         // with as many LOCATIONs as are taken (so it is over at once).
-        let search = sockopt::bound_socket(false, upnp::SSDP_PORT, "lo", None).unwrap();
+        let search = sockopt::bound_socket(false, upnp::SSDP_PORT, "lo", None, true).unwrap();
         sockopt::join_group(&search, upnp::SSDP_GROUP, sockopt::ifindex("lo")).unwrap();
         let search = UdpSocket::from_std(std::net::UdpSocket::from(search)).unwrap();
         let there = Arc::new(Mutex::new(None::<(Ipv4Addr, u16)>));
