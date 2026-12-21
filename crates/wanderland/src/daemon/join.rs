@@ -648,6 +648,8 @@ impl Controller {
                 ));
             }
             JoinReply::Error { message } | JoinReply::Retry { message } => {
+                let message =
+                    wanderlan_core::text::cut_bytes(&message, wanderlan_core::text::REASON_BYTES);
                 self.events.warn(format!("Joining was refused: {message}"));
                 return Err(ApiError::new(format!(
                     "the inviting site refused: {message}"

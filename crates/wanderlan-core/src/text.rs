@@ -13,6 +13,13 @@ use serde_json::Value;
 
 mod emoji;
 
+/// Characters of an event at most, after [`line`]; more is cut ([`cut`]).
+pub const EVENT_CHARS: usize = 2048;
+
+/// Bytes of a reason at most why another site refuses something; more is
+/// cut ([`cut_bytes`]).
+pub const REASON_BYTES: usize = 1024;
+
 /// Whether a character goes to a terminal as it is: no control character
 /// (Cc), line or paragraph separator, format character (Cf: a bidi control
 /// reorders the rest of the line, `et\u{200b}h0` looks like `eth0`) or other
@@ -121,6 +128,26 @@ fn pictographic(c: char) -> bool {
         .is_ok()
 }
 
+/// `text` with `max` characters at most: a longer one is cut, and `…`
+/// takes the place of the last character kept.
+pub fn cut(text: &str, max: usize) -> String {
+    if text.chars().nth(max).is_none() {
+        return text.to_string();
+    }
+    let mut kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    kept.push('\u{2026}');
+    kept
+}
+
+/// `text` with `max` bytes at most, cut at a character as [`cut`] does.
+pub fn cut_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let end = text.floor_char_boundary(max.saturating_sub('\u{2026}'.len_utf8()));
+    format!("{}\u{2026}", &text[..end])
+}
+
 /// Puts every text in `value` through `clean_text`, wherever it is (also
 /// the keys: some are names).
 pub fn clean(value: &mut Value, clean_text: &impl Fn(&str) -> String) {
@@ -182,6 +209,22 @@ mod tests {
             line(rogue),
             "e?th0 e?th0 \u{1f469}?x ?\u{1f4bb} \u{2764}\u{fe0f}? \u{2764}?"
         );
+    }
+
+    /// A text is cut at a character, never within one, and only where it
+    /// is longer than allowed.
+    #[test]
+    fn a_long_text_is_cut_at_a_character() {
+        assert_eq!(cut("abc", 3), "abc");
+        assert_eq!(cut("abcd", 3), "ab\u{2026}");
+        assert_eq!(cut("\u{fc}\u{fc}\u{fc}\u{fc}", 3), "\u{fc}\u{fc}\u{2026}");
+        assert_eq!(cut_bytes("abc", 3), "abc");
+        // Three bytes of the four of the emoji would be no character.
+        let cut = cut_bytes("ab\u{1f600}cdefgh", 9);
+        assert_eq!(cut, "ab\u{1f600}\u{2026}");
+        let cut = cut_bytes("abc\u{1f600}defgh", 9);
+        assert_eq!(cut, "abc\u{2026}");
+        assert!(cut.len() <= 9);
     }
 
     #[test]

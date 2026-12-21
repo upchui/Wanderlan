@@ -303,8 +303,20 @@ impl App {
         self.say(MessageKind::Error, format!("{what} failed: {error}"));
     }
 
-    fn on_status(&mut self, status: Status, fx: &mut Vec<Effect>) {
+    fn on_status(&mut self, mut status: Status, fx: &mut Vec<Effect>) {
         self.in_flight.status = None;
+        // Why other sites refuse, as long as a daemon of this version keeps
+        // it (an older one does not cut it).
+        let cut = |reason: &mut Option<String>| {
+            if let Some(r) = reason {
+                *r = wanderlan_core::text::cut_bytes(r, wanderlan_core::text::REASON_BYTES);
+            }
+        };
+        cut(&mut status.sync_problem);
+        for peer in &mut status.peers {
+            cut(&mut peer.refused);
+            cut(&mut peer.sync_error);
+        }
         // Any change of what runs, also of local.toml alone (by the CLI).
         let seen = (
             status.revision,

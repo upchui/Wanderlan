@@ -96,7 +96,10 @@ on that connection as a line of its own, without an `id`:
 ```
 
 `level` is `info`, `warn` or `error`; `peer` names the site the event is
-about, or is `null`. An event line may come right before the answer to
+about, or is `null`. A `message` has 2048 characters at most: a longer
+one is cut, its last character `…`. The reason another site gives for a
+refusal is cut so at 1 KiB, in the events and in `status` (`sync_problem`,
+`refused` of a peer). An event line may come right before the answer to
 `subscribe`; no event is lost between the two. A second `subscribe` on
 the same connection replaces the first. `wanderlan log --json` prints the
 same objects, one per line.

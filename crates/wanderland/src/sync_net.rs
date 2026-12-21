@@ -326,7 +326,13 @@ impl PushAnswer {
         match text.trim() {
             "ok" => Self::Ok,
             "busy" => Self::Busy,
-            other => Self::Refused(other.strip_prefix("refused: ").unwrap_or(other).to_string()),
+            other => {
+                let reason = other.strip_prefix("refused: ").unwrap_or(other);
+                Self::Refused(wanderlan_core::text::cut_bytes(
+                    reason,
+                    wanderlan_core::text::REASON_BYTES,
+                ))
+            }
         }
     }
 }
@@ -1557,6 +1563,22 @@ mod tests {
     /// A peer server asks from its address in the network or from where
     /// this box reaches it (a router in front of it that masquerades what it
     /// sends); a client from anywhere.
+    /// Why the uplink refuses a change takes 1 KiB at most here, however
+    /// long it says it.
+    #[test]
+    fn a_refusal_takes_1_kib_at_most() {
+        let answer = PushAnswer::parse(&format!("refused: {}", "\u{20ac}".repeat(1000)));
+        let PushAnswer::Refused(reason) = answer else {
+            panic!("{answer:?}");
+        };
+        assert!(reason.len() <= 1024, "{}", reason.len());
+        assert!(reason.ends_with("\u{20ac}\u{2026}"), "{reason}");
+        assert_eq!(
+            PushAnswer::parse("refused: site \"x\" is already used"),
+            PushAnswer::Refused("site \"x\" is already used".into())
+        );
+    }
+
     /// A site that asks in the clear learns the release of this one, not
     /// the commit it was built from.
     #[test]
