@@ -67,6 +67,13 @@ const WITHDRAW_MAX: Duration = Duration::from_secs(30);
 /// After a withdrawal that left something, the next try.
 const WITHDRAW_RETRY: Duration = Duration::from_secs(60);
 
+/// The highest limit of the path manager the kernel takes
+/// (`MPTCP_PM_ADDR_MAX`).
+const MAX_PM_LIMIT: u32 = 8;
+/// The longest time of [`MptcpSysctl`] the kernel can hold, in seconds (as
+/// jiffies in an `int`, at 1000 a second).
+const MAX_TIMEOUT_SECS: u32 = i32::MAX as u32 / 1000;
+
 /// What the relay added to the path manager.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -88,13 +95,45 @@ pub struct Record {
 impl Record {
     fn load(path: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
-        match serde_json::from_str(&text) {
-            Ok(r) => Some(r),
+        match serde_json::from_str::<Self>(&text) {
+            Ok(r) => {
+                let checked = r.checked();
+                if checked != r {
+                    warn!(
+                        "Lane relay: {}: values the relay never writes, ignored",
+                        path.display()
+                    );
+                }
+                Some(checked)
+            }
             Err(e) => {
                 // (What it named is unknown: the cleanup without a record.)
                 warn!("Lane relay: {}: {e}", path.display());
                 None
             }
+        }
+    }
+
+    /// Only what the relay writes: limits the kernel takes
+    /// ([`MAX_PM_LIMIT`]), times it can hold ([`MAX_TIMEOUT_SECS`]), and
+    /// endpoints at an inner address and a port of the legs (as
+    /// [`sweep`] takes them). Older versions wrote the record writable by
+    /// the group.
+    fn checked(&self) -> Self {
+        let limits = self
+            .limits
+            .filter(|l| l.add_addr_accepted <= MAX_PM_LIMIT && l.subflows <= MAX_PM_LIMIT);
+        let time = |t: Option<u32>| t.filter(|t| *t <= MAX_TIMEOUT_SECS);
+        Self {
+            limits,
+            add_addr_timeout: time(self.add_addr_timeout),
+            blackhole_timeout: time(self.blackhole_timeout),
+            endpoints: self
+                .endpoints
+                .iter()
+                .filter(|(addr, port)| relay::in_inner_net(*addr) && PORTS[1..].contains(port))
+                .copied()
+                .collect(),
         }
     }
 
@@ -825,6 +864,50 @@ pub async fn cleanup(net: &Netlink, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_of_the_relay_keeps_only_what_the_relay_writes() {
+        let path =
+            std::env::temp_dir().join(format!("wl-relay-record-{}.json", std::process::id()));
+        let inner = Ipv4Addr::new(240, 0, 0, 1);
+        let record = Record {
+            limits: Some(PmLimits {
+                add_addr_accepted: 8,
+                subflows: 2,
+            }),
+            add_addr_timeout: Some(120),
+            blackhole_timeout: Some(3600),
+            endpoints: [(inner, PORTS[1])].into(),
+        };
+        std::fs::write(&path, serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(Record::load(&path), Some(record));
+        let tampered = Record {
+            limits: Some(PmLimits {
+                add_addr_accepted: 9,
+                subflows: 2,
+            }),
+            add_addr_timeout: Some(u32::MAX),
+            blackhole_timeout: Some(0),
+            endpoints: [
+                (inner, PORTS[1]),
+                (inner, PORTS[0]),
+                (inner, 22),
+                (Ipv4Addr::new(192, 0, 2, 1), PORTS[1]),
+            ]
+            .into(),
+        };
+        std::fs::write(&path, serde_json::to_string(&tampered).unwrap()).unwrap();
+        assert_eq!(
+            Record::load(&path),
+            Some(Record {
+                limits: None,
+                add_addr_timeout: None,
+                blackhole_timeout: Some(0),
+                endpoints: [(inner, PORTS[1])].into(),
+            })
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn the_limits_go_back_but_those_set_since() {
