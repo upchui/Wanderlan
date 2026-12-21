@@ -7,7 +7,7 @@ expression: screen
 " state running  network revision 7 (3f2a9c1b04de)  identity hEiM1x2y  daemon 0.1.0                                                                              "
 " tunnels in 1.4Mbit/s  out 394.6kbit/s  (Enter: details)                                                                                                        "
 " 1 open invitation(s)  (Sites: I)                                                                                                                               "
-" Blocked by the loop guard: vx-lab, again in 4m (3rd)  (select the peer, press u)                                                                               "
+" Blocked by the loop guard: vx-lab, again in 4m (3rd)  (select its peer, u)                                                                                     "
 " Left out, another network of this box has it: VLANs 1 in bridge br0: network "iot" has them there                                                              "
 " Left out, another network of this box has it: VLANs 2 in bridge br0: network "iot" has them there                                                              "
 " Left out, another network of this box has it: VLANs 3 in bridge br0: network "iot" has them there                                                              "

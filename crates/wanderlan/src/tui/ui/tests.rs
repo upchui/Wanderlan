@@ -94,6 +94,22 @@ fn many_problems_leave_the_peers_in_view() {
     }
 }
 
+/// A port the loop guard blocked, when it comes back and how to unblock
+/// it take one row of 80 columns.
+#[test]
+fn a_blocked_port_takes_one_row() {
+    let app = connected();
+    let line = " Blocked by the loop guard: vx-lab, again in 4m (3rd)  (select its peer, u)";
+    for (name, width, height) in [
+        ("a_blocked_port_80x24", 80, 24),
+        ("a_blocked_port_160x40", 160, 40),
+    ] {
+        let screen = render_size(&app, width, height);
+        assert!(screen.lines().any(|l| l.contains(line)), "{screen}");
+        insta::assert_snapshot!(name, screen);
+    }
+}
+
 #[test]
 fn overview_with_pending_change() {
     let mut app = connected();

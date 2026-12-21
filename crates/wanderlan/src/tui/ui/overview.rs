@@ -337,7 +337,7 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
         .iter()
         .partition(|b| status.peers.iter().any(|p| p.port == **b));
     for (ports, how) in [
-        (tunnels, "  (select the peer, press u)"),
+        (tunnels, "  (select its peer, u)"),
         (trunks, "  (trunk port: U unblocks)"),
     ] {
         if !ports.is_empty() {
