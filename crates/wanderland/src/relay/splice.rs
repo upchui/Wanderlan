@@ -1408,7 +1408,12 @@ impl Loop {
                 let how = match self.slots.get_mut(slot) {
                     Some(Some(s)) if s.epoch == epoch => {
                         s.queued = false;
-                        s.step(&mut self.pipes)
+                        let how = s.step(&mut self.pipes);
+                        // (It may have begun to get much just now, and no
+                        // event comes once its leg is full: not a second
+                        // until the next look, see [`Split::room`].)
+                        self.cut |= s.comes;
+                        how
                     }
                     _ => continue,
                 };
@@ -2418,6 +2423,48 @@ mod tests {
                 }
             }
         }
+        e.stop();
+    }
+
+    /// A leg that gets much after a pause is looked at as often as a busy
+    /// one from then on, also where no event follows (one that is full with
+    /// nothing in order sets off none: it stood for a second); one at rest
+    /// once a second.
+    #[test]
+    fn a_leg_that_gets_much_after_a_pause_is_looked_at_soon() {
+        let looks = Arc::new(AtomicU64::new(0));
+        let counted = looks.clone();
+        let (e, _ended) = engine_on(
+            true,
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                None
+            }),
+        );
+        let (mut device, mut server) = split(&e, 30, None);
+        let during = |ms| {
+            let before = looks.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(ms));
+            looks.load(Ordering::Relaxed) - before
+        };
+        // It moved nothing since it began.
+        std::thread::sleep(Duration::from_millis(1500));
+        let rest = during(2200);
+        assert!(rest <= 3, "{rest} looks in 2.2 s at rest");
+        // Little first (the look it sets off finds nothing to hurry for),
+        // and much before the next one.
+        let mut buf = vec![7; 4 * memory::JOIN_BYTES as usize];
+        server.write_all(&buf[..10]).unwrap();
+        device.read_exact(&mut buf[..10]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        server.write_all(&buf).unwrap();
+        device.read_exact(&mut buf).unwrap();
+        let after = during(700);
+        assert!(after >= 4, "{after} looks in 0.7 s after it got much");
+        // At rest again.
+        std::thread::sleep(memory::ACTIVE_FOR + Duration::from_secs(2));
+        let rest = during(2200);
+        assert!(rest <= 3, "{rest} looks in 2.2 s at rest again");
         e.stop();
     }
 
