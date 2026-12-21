@@ -45,7 +45,7 @@ NFT
 for p in 8080 8081 8180 8181 8280 8281 8380 8381 8480 8481 8580; do (timeout 900 nc -lk \$p >/dev/null) >/dev/null 2>&1 & done"
 for side in "router uplink" "c-site2 vlan"; do
   x "${side% *}" "ip addr replace 203.0.113.9/32 dev lo
-    setsid bash -c 'while :; do echo ${side#* } | nc -vN -l 203.0.113.9 5049 2>>/tmp/sb-who.txt; done' >/dev/null 2>&1 </dev/null &
+    setsid bash -c 'while :; do echo ${side#* } | nc -nvN -l 203.0.113.9 5049 2>>/tmp/sb-who.txt; done' >/dev/null 2>&1 </dev/null &
     echo \$! >/run/sb-who.pid"
 done
 sleep 1
@@ -120,7 +120,8 @@ begin "Strict breakout check and an address of the box: its default route in the
 check "the default route of site3 through the VLAN" \
   x site3 "wanderlan interface set 44 --default-route on --confirm"
 wait_eq 20 "site3 itself goes to the gateway of the VLAN" vlan sb_who
-check "with its address there" x c-site2 "tail -n 1 /tmp/sb-who.txt | grep -q 10.44.0.30"
+check "with its address there" \
+  x c-site2 "grep 'received on' /tmp/sb-who.txt | tail -n 1 | grep -qF ' 10.44.0.30 '"
 tested=$(sb_ck '"\(.checked) \(.held.total)"')
 check "and the firewall refuses it TCP 8081 itself" \
   eval 'r=$(sb_tcp site3 203.0.113.9 8081); [ "${r% *}" = 1 ]'
