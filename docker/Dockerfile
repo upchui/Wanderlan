@@ -4,6 +4,7 @@
 #   base      Rust toolchain, musl targets for amd64 and arm64, cargo-deb
 #   deps      the dependencies fetched; check-deps and build-deps compile them
 #   check     cargo fmt --check, cargo clippy -D warnings, cargo test
+#   deny      cargo-deny: the crates of Cargo.lock against deny.toml
 #   build     release build for TARGET plus .deb package (output in /out)
 #   artifacts the contents of /out only, for `docker build --output`; a
 #             build context "artifacts" (a directory with the .deb) takes
@@ -56,9 +57,9 @@ RUN cargo clippy --workspace --all-targets --locked --offline \
 
 FROM deps AS check
 # Everything but what the checks neither compile nor read (.github, docker,
-# scripts, tests, CHANGELOG.md): a commit that changes only those finds the
-# checks in the cache.
-COPY --exclude=.github --exclude=docker --exclude=scripts --exclude=tests --exclude=CHANGELOG.md . .
+# scripts, tests, CHANGELOG.md, deny.toml): a commit that changes only those
+# finds the checks in the cache.
+COPY --exclude=.github --exclude=docker --exclude=scripts --exclude=tests --exclude=CHANGELOG.md --exclude=deny.toml . .
 # The cache of target/ is shared by every build on the box (also of other
 # worktrees, whose outputs may be newer than these sources): the sources of
 # the workspace are made newer than anything in it, so cargo compiles them
@@ -69,6 +70,16 @@ RUN --mount=type=cache,target=/src/target,id=wanderlan-target-check,sharing=lock
  && cargo fmt --all --check \
  && cargo clippy --workspace --all-targets --locked --offline -- -D warnings \
  && cargo test --workspace --locked --offline
+
+# cargo-deny for .github/workflows/audit.yml: advisories, licenses, bans and
+# sources of the crates in Cargo.lock, against deny.toml. It runs on the
+# repository mounted at /src (`docker run --rm -v "$PWD":/src wanderlan-deny
+# check`) and fetches the advisories then, not when the image is built.
+FROM base AS deny
+ARG CARGO_DENY_VERSION=0.22.3
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install --locked cargo-deny --version "${CARGO_DENY_VERSION}"
+ENTRYPOINT ["cargo", "deny", "--locked"]
 
 # Release build and .deb package. RUST_TARGET defaults to the musl target of
 # the platform being built; set it to cross-compile (e.g. arm64 on amd64).

@@ -75,6 +75,22 @@ in `Cargo.toml`: both ends of a join must derive the same key from the
 code, so a new version comes by hand, with a join between the versions
 before and after it.
 
+## Audit of the crates
+
+`.github/workflows/audit.yml` checks the crates of `Cargo.lock` against
+`deny.toml` with cargo-deny every day, and on each change of the crates:
+advisories of the RustSec database, yanked versions, licenses, bans and
+sources. It is not a required check (a new advisory fails it without a
+commit). To run it here:
+
+```sh
+docker build -q -f docker/Dockerfile --target deny -t wanderlan-deny .
+docker run --rm -v "$PWD":/src wanderlan-deny check
+```
+
+An advisory that does not apply, or has no fix yet, goes into `ignore` of
+`deny.toml` with its reason; a new license of a crate into `allow`.
+
 ## Pinned images
 
 The builds and tests start from images pinned to the digest of their
