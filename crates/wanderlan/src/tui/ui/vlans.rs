@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 use wanderlan_core::config::{FieldPath, Severity, VlanSet};
 
-use super::{diagnostic_line, list, not_configured, severity_style, titled};
+use super::{box_interfaces, diagnostic_line, list, not_configured, severity_style, titled};
 use crate::tui::app::{App, Grouped};
 use crate::tui::draft::Draft;
 use crate::tui::{format, theme};
@@ -18,13 +18,14 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         not_configured(frame, area);
         return;
     };
+    let own = own_vlans_line(draft);
     let [vlans, table, detail] = Layout::vertical([
-        Constraint::Length(5),
+        Constraint::Length(if own.is_some() { 6 } else { 5 }),
         Constraint::Min(4),
         Constraint::Length(3),
     ])
     .areas(area);
-    draw_vlans(frame, draft, app.restricted_by().as_deref(), vlans);
+    draw_vlans(frame, app, draft, own, vlans);
     if app.vlans_tunnels {
         draw_tunnels(frame, app, draft, table, detail);
         return;
@@ -53,7 +54,27 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), detail);
 }
 
-fn draw_vlans(frame: &mut Frame, draft: &Draft, restricted_by: Option<&str>, area: Rect) {
+/// The own VLANs of this site, only where it has some: no key of this view
+/// sets them (the command line and the form of the site do).
+fn own_vlans_line(draft: &Draft) -> Option<Line<'static>> {
+    let me = draft.network.site(draft.local.self_id?)?;
+    let own = me.own_vlans.as_ref()?;
+    let up = me.uplink.map_or_else(String::new, |u| {
+        format!(", never to {}", draft.network.label(u))
+    });
+    Some(Line::from(vec![
+        Span::styled(
+            format!(" Own VLANs of {}: ", draft.network.label(me.id)),
+            theme::dim(),
+        ),
+        Span::styled(own.to_string(), theme::bold()),
+        Span::styled(format!("  trunk and own clients only{up}"), theme::dim()),
+    ]))
+}
+
+fn draw_vlans(frame: &mut Frame, app: &App, draft: &Draft, own: Option<Line<'static>>, area: Rect) {
+    let restricted_by = app.restricted_by();
+    let restricted_by = restricted_by.as_deref();
     let path = FieldPath::network("vlans");
     let vlans = &draft.network.vlans;
     let mut lines = vec![Line::from(vec![
@@ -81,23 +102,8 @@ fn draw_vlans(frame: &mut Frame, draft: &Draft, restricted_by: Option<&str>, are
             theme::dim(),
         )),
     }
-    // The own VLANs of this site: always its own business.
-    let me_id = draft.local.self_id;
-    let me_site = me_id.and_then(|id| draft.network.site(id));
-    let me = me_id.map(|id| draft.network.label(id)).unwrap_or_default();
-    let own = me_site
-        .and_then(|s| s.own_vlans.as_ref())
-        .map_or_else(|| "none".to_string(), ToString::to_string);
-    let up = me_site
-        .and_then(|s| s.uplink)
-        .map_or_else(String::new, |u| {
-            format!(", never to {}", draft.network.label(u))
-        });
-    lines.push(Line::from(vec![
-        Span::styled(format!(" Own VLANs of {me} (o): "), theme::dim()),
-        Span::styled(own, theme::bold()),
-        Span::styled(format!("  trunk and own clients only{up}"), theme::dim()),
-    ]));
+    lines.extend(own);
+    lines.push(box_interfaces::summary(app));
     let title = if restricted_by.is_some() {
         " VLANs of the network (read only) "
     } else {

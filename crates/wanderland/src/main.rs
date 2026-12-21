@@ -9,6 +9,7 @@
 mod ack_hold;
 mod api_server;
 mod args;
+mod boxif;
 mod bundle;
 mod congestion;
 mod daemon;

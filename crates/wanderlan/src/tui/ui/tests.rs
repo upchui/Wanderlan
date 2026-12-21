@@ -696,6 +696,27 @@ fn sites_as_tree() {
 }
 
 #[test]
+fn the_own_vlans_of_this_site_are_shown_where_it_has_some() {
+    let mut app = connected();
+    key(&mut app, KeyCode::Char('3'));
+    let own = |app: &App| render(app).contains("wn VLANs");
+    assert!(!own(&app), "none: {}", render(&app));
+    if let Some(d) = &mut app.draft {
+        // Those of another site are not shown here.
+        d.network.sites[1].own_vlans = Some(VlanSet::from_range(80, 80));
+        d.revalidate();
+    }
+    assert!(!own(&app), "of office: {}", render(&app));
+    if let Some(d) = &mut app.draft {
+        d.network.sites[0].own_vlans = Some(VlanSet::from_range(60, 70));
+        d.revalidate();
+    }
+    insta::assert_snapshot!(render(&app));
+    key(&mut app, KeyCode::Char('t'));
+    assert!(own(&app), "with the tunnels: {}", render(&app));
+}
+
+#[test]
 fn vlans_tunnels() {
     let mut app = connected();
     if let Some(d) = &mut app.draft {
@@ -779,7 +800,7 @@ fn peer_details_limited() {
     insta::assert_snapshot!(render(&app));
 }
 
-fn render_size(app: &App, width: u16, height: u16) -> String {
+pub(super) fn render_size(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     terminal.draw(|f| draw(f, app)).expect("draw");
     terminal.backend().to_string()

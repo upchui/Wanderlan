@@ -33,6 +33,26 @@
   module). Changes here wait for it, so nothing is lost on either side; it
   is tried again by itself, less and less often (at most every 10 minutes,
   at once when the peer has another revision).
+* **The box is not reached at its address in a VLAN**: `wanderlan
+  interface` says from where it is reached. From another subnet only with
+  that one in `routes` (`wanderlan interface set <vlan> --routes
+  198.51.100.0/24`), and only the services in `allow`. A note names another
+  firewall on the box that drops what it does not accept (ufw, Proxmox VE):
+  allow it there too.
+* **A box interface waits for DHCP**: `no tunnel with this VLAN is up` in its
+  state where the server is at another site; else the DHCP server of the
+  VLAN does not answer, or has no free address. `wanderlan interface renew
+  <vlan>` asks at once.
+* **The DHCP server gives the box another address than before**: its MAC
+  address is another one. The derived one changes with a new image and
+  when the medium moves to another board; `wanderlan interface` names the
+  parts it was made from. Renew the reservation, or keep one for good with
+  `--mac random` or an address of your own (see [The MAC
+  address](box-interfaces.md#the-mac-address)).
+* **"another program configures it again and again"** at a box interface: a
+  DHCP client or network manager of the box takes hold of `wlh*`; exclude
+  it there (see [NetworkManager, systemd-networkd and
+  dhcpcd](installation.md#networkmanager-systemd-networkd-and-dhcpcd)).
 * **Tunnel up but no traffic in a VLAN**: the VLAN must be one of the VLANs of
   both ends (`status` shows the VLANs per tunnel; for two clients also their
   server's), and the switch port or VM must carry it tagged. UDP to the
@@ -639,7 +659,8 @@ attach to a report.
   of the box;
 * `ip-rule.json`, `ip-rule6.json`, `ip-mptcp-endpoint.txt`,
   `ip-mptcp-limits.txt`, `ss-mptcp.txt` and `nstat-mptcp.txt`: the
-  routing rules (the breakout's, the lane relay's by port), the MPTCP
+  routing rules (the breakout's, the lane relay's by port, those of the box
+  interfaces), the MPTCP
   endpoints and limits, the lane relay's legs and subflows (`ss -Mtni` of
   its ports 51824 to 51827 only) and the kernel's MPTCP counters (see
   [The lane relay](#the-lane-relay));

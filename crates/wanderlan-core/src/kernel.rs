@@ -737,9 +737,10 @@ const DHCPCD_PIDS: &[&str] = &["run/dhcpcd/pid", "run/dhcpcd.pid"];
 /// takes them (`denyinterfaces`; the same as `packaging/networkd`): the
 /// bridges of further trunks (`wl-<trunk>`), the tunnels (`v`, the tag of
 /// the network and the start of the peer's identity; `vx-<name>` towards a
-/// peer of an older version), both ends of the breakouts, the WireGuard
-/// devices of the encrypted tunnels (`wlg` and the tag, and their lanes:
-/// a digit behind it) and the lane relay's veths (`wlr<k>`). Not the bridge
+/// peer of an older version), both ends of the breakouts and of the box
+/// interfaces, the WireGuard devices of the encrypted tunnels (`wlg` and the
+/// tag, and their lanes: a digit behind it) and the lane relay's veths
+/// (`wlr<k>`). Not the bridge
 /// of the default trunk (`br0`, or the name `bridge` in `local.toml` gives
 /// it): the box's own address may live there (its trunk port's, moved to
 /// the bridge), and dhcpcd leaves a bridge alone unless it is named in its
@@ -754,6 +755,8 @@ fn interface_globs() -> Vec<String> {
         format!("{}*", crate::topology::TUNNEL_PREFIX),
         format!("{}[0-9]*", crate::breakout::ROUTER_PREFIX),
         format!("{}[0-9]*", crate::breakout::PORT_PREFIX),
+        format!("{}[0-9]*", crate::boxif::HOST_PREFIX),
+        format!("{}[0-9]*", crate::boxif::PORT_PREFIX),
         format!("{}[a-z0-9]", crate::topology::WIREGUARD_PREFIX),
         format!("{}[a-z0-9][1-3]", crate::topology::WIREGUARD_PREFIX),
         "wlr[0-9]*".to_string(),
@@ -784,7 +787,9 @@ fn interface_samples() -> Vec<String> {
 /// `allowinterfaces` that leaves them out): it would ask for addresses on
 /// them, and through the router end of a breakout get one of the network
 /// with its default route. (It leaves bridges alone unless they are named
-/// in its configuration; tunnels and veth ends not.)
+/// in its configuration; tunnels and veth ends not.) The box interfaces
+/// count where the box has one: who added the line before there were any
+/// is not told again.
 fn dhcpcd_hint(root: &Path) -> Option<String> {
     if !DHCPCD_PIDS.iter().any(|p| root.join(p).exists()) {
         return None;
@@ -807,11 +812,21 @@ fn dhcpcd_hint(root: &Path) -> Option<String> {
         deny.iter().any(|p| glob_match(p, name))
             || (!allow.is_empty() && !allow.iter().any(|p| glob_match(p, name)))
     };
-    if interface_samples().iter().all(kept_off) {
+    let boxes = std::fs::read_dir(root.join("sys/class/net"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| crate::boxif::is_box_name(name));
+    if interface_samples()
+        .into_iter()
+        .chain(boxes)
+        .all(|n| kept_off(&n))
+    {
         return None;
     }
     Some(format!(
-        "dhcpcd runs and would ask for addresses on wanderlan's tunnels and breakouts: add `denyinterfaces {}` to /etc/dhcpcd.conf and restart dhcpcd",
+        "dhcpcd runs and would ask for addresses on wanderlan's tunnels, breakouts and box interfaces: add `denyinterfaces {}` to /etc/dhcpcd.conf and restart dhcpcd",
         interface_globs().join(" ")
     ))
 }
@@ -1426,6 +1441,16 @@ mod tests {
             "{line}"
         );
         t.write("etc/dhcpcd.conf", &format!("hostname\n{line}\n"));
+        assert_eq!(check(&t.0).hints, Vec::<String>::new());
+        // Without the box interfaces (a line of an older version): only a box
+        // that has one is told.
+        let older = line.replace(" wlh[0-9]* wlhp[0-9]*", "");
+        assert_ne!(older, line);
+        t.write("etc/dhcpcd.conf", &format!("{older}\n"));
+        assert_eq!(check(&t.0).hints, Vec::<String>::new());
+        t.write("sys/class/net/wlh10/address", "0a:5e:21:9c:44:b7\n");
+        assert_eq!(check(&t.0).hints.len(), 1);
+        t.write("etc/dhcpcd.conf", &format!("{line}\n"));
         assert_eq!(check(&t.0).hints, Vec::<String>::new());
         // The bridge left to dhcpcd (the box's address there): no hint.
         t.write(

@@ -47,8 +47,9 @@ const COMMANDS: &[(&str, &str, &[&str])] = &[
         "ip",
         &["-d", "-j", "-6", "route", "show", "table", "all"],
     ),
-    // The rules: the breakout's and the lane relay's (by port, into its
-    // lane tables, whose routes ip-route.json has).
+    // The rules: the breakout's, the lane relay's (by port, into its lane
+    // tables) and those of the box interfaces (into a table of each);
+    // ip-route.json has the routes of all the tables.
     ("ip-rule.json", "ip", &["-d", "-j", "rule", "show"]),
     ("ip-rule6.json", "ip", &["-d", "-j", "-6", "rule", "show"]),
     // The MPTCP path manager: the relay's signal endpoints and the limits

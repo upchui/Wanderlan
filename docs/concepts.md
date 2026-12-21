@@ -21,7 +21,8 @@ each other and do not even know about each other; whether traffic flows
 between two sites is decided by the VLANs alone. Gateways and DHCP servers
 of the network stay where they are; wanderlan does not route or hand out
 addresses (only a [local breakout](local-breakout.md) routes, and only the
-public destinations of its VLANs).
+public destinations of its VLANs). A box itself has no address in the VLANs
+either, unless it gets one as a [box interface](box-interfaces.md).
 
 ## Servers and clients
 
@@ -233,7 +234,8 @@ the TUI warn about that. Both rules together keep the network free of loops.
 Besides the VLANs its server gives it, a site can have **own VLANs**: they
 are on its trunk and go to its own clients, but never up to its server. So a
 client can build its own VLANs below it without touching what its server
-decided.
+decided. `wanderlan own-vlans <site> 50,60-70` sets them (`none` takes them
+away).
 
 ## VLAN mappings
 

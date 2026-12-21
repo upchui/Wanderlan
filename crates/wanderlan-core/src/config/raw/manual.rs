@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use serde::de::{self, DeserializeOwned, Visitor};
 
+use super::box_interfaces::RawBoxInterface;
 use super::{
     RawBreakout, RawForward, RawLocal, RawLocalTunnel, RawMap, RawNetworkFile, RawNetworkFile2,
     RawNetworkSection, RawSite, RawSite2, RawTunnel,
@@ -42,11 +43,11 @@ fn fields<T: DeserializeOwned>() -> &'static [&'static str] {
 }
 
 /// Every key the parser takes, as `<file>: <table>.<key>`; the tables of
-/// the sites, of their breakouts and port forwards and of the tunnels in
-/// `local.toml` without the identity or VLAN that names each
+/// the sites, of their breakouts and port forwards and of the tunnels and
+/// interfaces in `local.toml` without the identity or VLAN that names each
 /// (`network.toml: site.breakout.uplink`).
 fn parser_keys() -> BTreeSet<String> {
-    let tables: [(&str, &str, &[&str]); 11] = [
+    let tables: [(&str, &str, &[&str]); 13] = [
         ("network.toml", "", fields::<RawNetworkFile>()),
         ("network.toml", "", fields::<RawNetworkFile2>()),
         ("network.toml", "network", fields::<RawNetworkSection>()),
@@ -58,6 +59,12 @@ fn parser_keys() -> BTreeSet<String> {
         ("network.toml", "tunnel", fields::<RawTunnel>()),
         ("local.toml", "", fields::<RawLocal>()),
         ("local.toml", "tunnels", fields::<RawLocalTunnel>()),
+        ("local.toml", "interfaces", fields::<RawBoxInterface>()),
+        (
+            "local.toml",
+            "tunnels.interfaces",
+            fields::<RawBoxInterface>(),
+        ),
     ];
     let mut keys = BTreeSet::new();
     for (file, table, fields) in tables {

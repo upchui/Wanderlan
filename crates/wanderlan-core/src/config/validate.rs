@@ -10,6 +10,8 @@ use super::vlan::NATIVE_VID;
 use crate::identity::SiteId;
 use crate::topology::{TUNNEL_PREFIX, Uplinks};
 
+mod box_interfaces;
+
 /// Smallest accepted fixed MSS.
 pub const MSS_MIN: u16 = 536;
 /// Largest accepted fixed MSS (1500 byte inner MTU minus 40).
@@ -157,7 +159,7 @@ pub fn bridge_name_error(name: &str) -> Option<String> {
     }
     if is_managed_name(name, "") {
         return Some(format!(
-            "\"{name}\" is a name wanderlan gives its other interfaces (wl-<trunk>, the tunnels, the breakouts)"
+            "\"{name}\" is a name wanderlan gives its other interfaces (wl-<trunk>, the tunnels, the breakouts, the box interfaces)"
         ));
     }
     None
@@ -1169,6 +1171,9 @@ impl Validator {
                 );
             }
         }
+        for (path, msg) in box_interfaces::errors(network, local) {
+            push(&path, msg);
+        }
         let me = local.self_id;
         // The uplink of a breakout is never a trunk port.
         if let Some((i, site)) = network
@@ -1353,6 +1358,7 @@ impl Validator {
                 }
             }
         }
+        unused.extend(box_interfaces::unused(network, local));
         for (path, msg) in unused {
             self.diags.push(Diagnostic::warning(
                 ConfigFile::Local,
@@ -1370,6 +1376,7 @@ fn is_managed_name(name: &str, bridge: &str) -> bool {
         || name == bridge
         || name.starts_with(crate::desired::SEGMENT_PREFIX)
         || crate::breakout::is_breakout_name(name)
+        || crate::boxif::is_box_name(name)
 }
 
 /// Why `addr` cannot be the address of a site, if it cannot: not a

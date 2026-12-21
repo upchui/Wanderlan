@@ -6,6 +6,8 @@
 //! points at one of the form's fields are shown next to that field; other
 //! new problems the edit would cause are listed as notes.
 
+mod box_interface;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr as _;
 
@@ -24,6 +26,8 @@ use super::draft::{Draft, is_within};
 use super::format;
 use super::input::{Outcome, TextInput};
 
+pub use box_interface::{BoxForm, BoxPlace};
+
 /// What a form edits, by name (or content): a sync or a rollback may
 /// replace the draft while the form is open, the entry is found again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,9 +44,6 @@ pub enum FormKind {
     Local,
     /// Rules for a new invitation (the draft is not changed).
     Invite,
-    /// The own VLANs of one site: on its trunk and towards its own clients
-    /// only.
-    OwnVlans(SiteId),
     /// The VLANs of the tunnel between two sites.
     TunnelVlans(SiteId, SiteId),
     /// A new name for a site (everything refers to it by its identity).
@@ -56,6 +57,8 @@ pub enum FormKind {
     /// The settings of the tunnel of this box to a site (local.toml): its
     /// relay queue, shape, loss budget, lanes, mode and address.
     Tunnel(SiteId),
+    /// An address of this box in a VLAN (local.toml).
+    BoxInterface(BoxForm),
 }
 
 /// The editable value of a field.
@@ -786,20 +789,6 @@ impl Form {
         Self::new(FormKind::OwnPorts(me), "Ports of this site", fields, draft)
     }
 
-    /// Form for the own VLANs of the site `site` (index in the network).
-    pub fn own_vlans(draft: &Draft, site: usize) -> Self {
-        let s = draft.network.sites.get(site);
-        let id = s.map_or_else(|| SiteId::provisional(""), |s| s.id);
-        let name = draft.network.label(id);
-        let fields = vec![own_vlans_field(s)];
-        Self::new(
-            FormKind::OwnVlans(id),
-            format!("Own VLANs of {name}"),
-            fields,
-            draft,
-        )
-    }
-
     /// Form for a new name of a site.
     pub fn rename(draft: &Draft, site: usize) -> Self {
         let entry = draft.network.sites.get(site);
@@ -1132,6 +1121,7 @@ impl Form {
     /// and the rate of a shape only with a value of one's own, NAT-PMP of a breakout only with
     /// UPnP on, the settings of its breakout check only with the check on.
     fn update_enabled(&mut self) {
+        self.update_box_interface();
         if matches!(self.kind, FormKind::Forward(_)) {
             // A range keeps its numbers.
             let range = PortRange::parse(&self.value("port")).is_ok_and(PortRange::is_range);
@@ -1280,10 +1270,9 @@ impl Form {
     fn index(&self, draft: &Draft) -> Option<usize> {
         match &self.kind {
             FormKind::Site(None) | FormKind::Invite => Some(draft.network.sites.len()),
-            FormKind::Site(Some(id))
-            | FormKind::OwnVlans(id)
-            | FormKind::Rename(id)
-            | FormKind::OwnPorts(id) => Self::site_index(draft, *id),
+            FormKind::Site(Some(id)) | FormKind::Rename(id) | FormKind::OwnPorts(id) => {
+                Self::site_index(draft, *id)
+            }
             FormKind::Breakout(_) | FormKind::Forward(_) => {
                 Self::site_index(draft, self.breakout_site(draft)?)
             }
@@ -1300,18 +1289,21 @@ impl Form {
                         .unwrap_or(draft.network.tunnels.len()),
                 )
             }
-            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) => None,
+            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) | FormKind::BoxInterface(_) => {
+                None
+            }
         }
     }
 
     fn entity_path(&self, draft: &Draft) -> Option<FieldPath> {
+        if matches!(self.kind, FormKind::BoxInterface(_)) {
+            return Some(self.box_path("", draft));
+        }
         let i = self.index(draft)?;
         match &self.kind {
-            FormKind::Site(_)
-            | FormKind::Invite
-            | FormKind::OwnVlans(_)
-            | FormKind::Rename(_)
-            | FormKind::OwnPorts(_) => Some(FieldPath::site(i)),
+            FormKind::Site(_) | FormKind::Invite | FormKind::Rename(_) | FormKind::OwnPorts(_) => {
+                Some(FieldPath::site(i))
+            }
             FormKind::Map(_) => Some(FieldPath::map(i)),
             FormKind::TunnelVlans(..) => Some(FieldPath::tunnel(i)),
             FormKind::Breakout(_) => Some(FieldPath::site_field(i, "breakout")),
@@ -1319,7 +1311,9 @@ impl Form {
                 i,
                 &format!("forward.{}", self.forward_index(draft)),
             )),
-            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) => None,
+            FormKind::Vlans | FormKind::Local | FormKind::Tunnel(_) | FormKind::BoxInterface(_) => {
+                None
+            }
         }
     }
 
@@ -1362,11 +1356,9 @@ impl Form {
             FormKind::Site(Some(id)) | FormKind::Tunnel(id) if key == "lanes" => {
                 FieldPath::local(&format!("tunnels.{id}.lanes"))
             }
-            FormKind::Site(_)
-            | FormKind::Invite
-            | FormKind::OwnVlans(_)
-            | FormKind::Rename(_)
-            | FormKind::OwnPorts(_) => FieldPath::site_field(i, key),
+            FormKind::Site(_) | FormKind::Invite | FormKind::Rename(_) | FormKind::OwnPorts(_) => {
+                FieldPath::site_field(i, key)
+            }
             FormKind::Map(_) => FieldPath::map_field(i, key),
             FormKind::TunnelVlans(..) => FieldPath::tunnel_field(i, key),
             FormKind::Breakout(_) => {
@@ -1390,6 +1382,7 @@ impl Form {
             }
             FormKind::Vlans => FieldPath::network(key),
             FormKind::Local | FormKind::Tunnel(_) => FieldPath::local(key),
+            FormKind::BoxInterface(_) => self.box_path(key, draft),
         }
     }
 
@@ -1602,13 +1595,6 @@ impl Form {
                 candidate.network.vlans = self.guard_network_vlans(draft, vlans)?;
             }
             FormKind::Invite => self.build_invite(&mut candidate)?,
-            FormKind::OwnVlans(id) => {
-                let Some(i) = Self::site_index(draft, id) else {
-                    return self.gone(&format!("Site {}", draft.network.label(id)));
-                };
-                let own = self.parse_own_vlans()?;
-                candidate.network.sites.get_mut(i)?.own_vlans = own;
-            }
             FormKind::Rename(id) => {
                 let Some(site) = draft.network.site(id) else {
                     return self.gone(&format!("Site {}", draft.network.label(id)));
@@ -1677,6 +1663,9 @@ impl Form {
                     return self.gone(&format!("Site {}", draft.network.label(id)));
                 };
                 self.tunnel_from_here(draft, &mut candidate, id, address)?;
+            }
+            FormKind::BoxInterface(form) => {
+                self.build_box_interface(&form, draft, &mut candidate)?;
             }
             FormKind::Breakout(old) => {
                 if let Some((site, vid)) = &old {

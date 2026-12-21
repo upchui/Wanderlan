@@ -647,6 +647,173 @@ network; elsewhere it is not used (a warning). Never synced. \
 versions refuse a local.toml with it: take it back before a downgrade."""
 
 [[table]]
+file = "local.toml"
+path = "interfaces"
+name = "local.toml: [interfaces.<VLAN>]"
+about = """
+An address of its own for this box in a VLAN of the network (`wanderlan \
+interface`), e.g. `[interfaces.10]`; `native` is the untagged traffic. Older \
+versions refuse a local.toml with it: remove the interfaces before a \
+downgrade."""
+
+[[table.key]]
+key = "mac"
+type = "\"derived\", \"random\" or a MAC address"
+default = "derived"
+meaning = """
+Its MAC address, by which a DHCP server knows the box. `"derived"`: computed \
+from the machine id and the serial number of the hardware (the device tree or \
+the product UUID), the network and the VLAN; it stays after a restart, a new \
+installation and a purge, and changes with a new image or another board. \
+`"random"`: drawn once, and written back as `"random:<MAC>"`. Or the address \
+itself, e.g. `"02:00:5e:00:53:1e"`."""
+
+[[table.key]]
+key = "ipv4"
+type = "\"dhcp\", \"off\" or address/prefix"
+default = "dhcp"
+meaning = """
+Its IPv4 address: from the DHCP server of the VLAN, or this one, e.g. \
+`"192.0.2.57/24"`."""
+
+[[table.key]]
+key = "gateway"
+type = "IPv4 address"
+default = "what DHCP names"
+meaning = """
+The gateway of the VLAN. It is used only for `routes` and \
+`default_route`."""
+
+[[table.key]]
+key = "ipv6"
+type = "\"off\", \"slaac\" or address/prefix"
+default = "off"
+meaning = """
+Its IPv6 address: from the router advertisements of the VLAN and the MAC \
+address, or this one, e.g. `"2001:db8::57/64"`."""
+
+[[table.key]]
+key = "gateway6"
+type = "IPv6 address"
+default = "the router that advertises itself"
+meaning = "As `gateway`, for IPv6."
+
+[[table.key]]
+key = "routes"
+type = "array of networks"
+meaning = """
+Networks behind the gateway that the box reaches through this interface and \
+answers there, e.g. `["198.51.100.0/24"]`. Without them it is reached from \
+the subnet of the VLAN only."""
+
+[[table.key]]
+key = "default_route"
+type = "boolean"
+default = "false"
+meaning = """
+New connections of the box to everywhere leave here, while a tunnel with the \
+VLAN is up; what wanderlan itself sends, and networks the box knows another \
+way to, stay where they are. One interface of the box can have it."""
+
+[[table.key]]
+key = "dns"
+type = "array of addresses"
+default = "what DHCP names"
+meaning = "The DNS servers to ask for `dns_domains`."
+
+[[table.key]]
+key = "dns_domains"
+type = "array of domains"
+meaning = """
+Only names in these domains are asked there, and only on a box with \
+systemd-resolved; the resolver of the box is never replaced."""
+
+[[table.key]]
+key = "allow"
+type = "array of services"
+default = "[\"ssh\", \"ping\"]"
+meaning = """
+What the VLAN reaches on the box: `ssh`, `ping`, `http`, `https`, `snmp`, or \
+ports such as `"tcp/8443"` and `"udp/5000-5010"`. All else is closed, and \
+the ports of wanderlan always are."""
+
+[[table.key]]
+key = "allow_from"
+type = "array of networks"
+default = "all the box answers"
+meaning = """
+Who reaches `allow`, of the senders the box answers (its subnet and \
+`routes`)."""
+
+[[table]]
+file = "local.toml"
+path = "tunnels.interfaces"
+name = "local.toml: [tunnels.\"<identity>\".interfaces.<VLAN>]"
+about = """
+The same in the VLANs of the tunnel to one site, where that tunnel has a \
+trunk of its own."""
+
+[[table.key]]
+key = "mac"
+type = "\"derived\", \"random\" or a MAC address"
+default = "derived"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "ipv4"
+type = "\"dhcp\", \"off\" or address/prefix"
+default = "dhcp"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "gateway"
+type = "IPv4 address"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "ipv6"
+type = "\"off\", \"slaac\" or address/prefix"
+default = "off"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "gateway6"
+type = "IPv6 address"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "routes"
+type = "array of networks"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "default_route"
+type = "boolean"
+default = "false"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "dns"
+type = "array of addresses"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "dns_domains"
+type = "array of domains"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "allow"
+type = "array of services"
+default = "[\"ssh\", \"ping\"]"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "allow_from"
+type = "array of networks"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table]]
 file = "network.toml"
 path = ""
 name = "network.toml: older forms"

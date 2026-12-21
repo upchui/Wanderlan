@@ -230,6 +230,9 @@ services:
   site3:
     <<: *common
     hostname: site3
+    # (Its box interfaces, case 58, write /proc/sys, as on a box: the case
+    # mounts it writable, which Docker's AppArmor profile forbids.)
+    security_opt: [seccomp=unconfined, apparmor=unconfined]
     environment:
       ROLE: site
       TRUNK_NET: "10.200.11."

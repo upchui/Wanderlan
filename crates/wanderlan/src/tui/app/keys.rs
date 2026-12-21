@@ -1,6 +1,7 @@
 //! The keys of every view (switching views, quitting, applying), and
 //! those of each view in its own module.
 
+mod box_interfaces;
 mod breakout;
 mod log;
 mod nat;

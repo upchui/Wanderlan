@@ -13,8 +13,9 @@
 //! ([`Host::subscribe_links`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, watch};
@@ -25,6 +26,7 @@ use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::shape::ShapeState;
 use wanderlan_core::sys::{LinkState, SysError};
 
+use crate::boxif::BoxIfs;
 use crate::logging::log_change;
 
 /// How long one reconcile may take (a hanging kernel or nft call must not
@@ -243,6 +245,8 @@ pub struct Host {
     /// start and when a network is added, see `Layout::scan_report`), for
     /// the status.
     file_problems: std::sync::RwLock<Vec<String>>,
+    /// The addresses of the box in VLANs of its networks.
+    pub boxes: BoxIfs,
 }
 
 /// What wanderlan changes on the box itself: what the link watch hears
@@ -306,9 +310,18 @@ struct State {
 }
 
 impl Host {
-    /// The box with `networks`, in their order.
-    pub fn new(sys: LinuxSystem, networks: Vec<String>) -> Arc<Self> {
-        Arc::new(Self {
+    /// The box with `networks`, in their order; `state_dir` is that of the
+    /// daemon.
+    pub fn new(sys: LinuxSystem, networks: Vec<String>, state_dir: &Path) -> Arc<Self> {
+        Arc::new_cyclic(|host: &Weak<Self>| Self {
+            boxes: {
+                let host = host.clone();
+                BoxIfs::new(sys.clone(), state_dir, move || {
+                    if let Some(host) = host.upgrade() {
+                        host.links_changed();
+                    }
+                })
+            },
             sys,
             state: Mutex::new(State {
                 wants: BTreeMap::new(),
@@ -670,6 +683,8 @@ impl Host {
             // No network is configured: nothing is changed (as by a daemon
             // without configuration).
             let Some(merged) = self.merged(&wants, None) else {
+                self.boxes
+                    .want(wanderlan_core::boxif::Boxes::default(), false);
                 if let Some(e) = own_error {
                     return Err(ReconcileError::Plan(e));
                 }
@@ -711,6 +726,9 @@ impl Host {
                         headers::set_refused(datapath::headers_refused(&merged.desired, &actual));
                         headers::set_in_place(datapath::headers_in_place(&merged.desired, &actual));
                     }
+                    // Their bridges are there now.
+                    self.boxes
+                        .want(merged.desired.boxes.clone(), !changes.is_empty());
                     self.applied.send_modify(|g| *g += 1);
                     if let Some(e) = own_error {
                         return Err(ReconcileError::Plan(e));
@@ -782,10 +800,19 @@ impl Host {
     /// Removes everything wanderlan made on the box (at the end of the
     /// daemon), at most `limit` long.
     pub async fn teardown(&self, limit: Duration) -> anyhow::Result<Vec<Change>> {
+        let start = Instant::now();
+        // The box interfaces first, while their bridges are there; none
+        // comes up again.
+        if tokio::time::timeout(limit, self.boxes.stop())
+            .await
+            .is_err()
+        {
+            tracing::warn!("The box interfaces did not go in time");
+        }
         let mut state = self.state.lock().await;
         state.wants.clear();
         tokio::time::timeout(
-            limit,
+            limit.saturating_sub(start.elapsed()),
             reconcile::teardown(&self.sys, |c| log_change!("{c}")),
         )
         .await
@@ -829,6 +856,8 @@ impl Host {
             self.remove_docker_rules().await;
             result
         } else {
+            self.boxes
+                .want(wanderlan_core::boxif::Boxes::default(), true);
             // (As a reconcile: a hanging call must not block the others.)
             let result =
                 tokio::time::timeout(RECONCILE_TIMEOUT, reconcile::teardown(&self.sys, on_change))

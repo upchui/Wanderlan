@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use super::box_interface::BoxInterfaces;
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
     RelayQueue, RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
@@ -500,8 +501,13 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         )
         .chain(local.shapes.keys())
         .chain(local.lanes.keys())
+        .chain(local.tunnel_interfaces.keys())
         .copied()
         .collect();
+    if !local.interfaces.is_empty() {
+        out.push_str("\n# Addresses of this box in VLANs of the network (wanderlan interface).\n");
+        box_interfaces(&mut out, "interfaces", &local.interfaces);
+    }
     for site in sites {
         let trunk = local.tunnel_trunks.get(&site);
         let mode = local.tunnel_pin(site);
@@ -605,8 +611,25 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         if let Some(address) = address {
             let _ = writeln!(out, "address = \"{address}\"");
         }
+        if let Some(interfaces) = local.tunnel_interfaces.get(&site) {
+            out.push_str("\n# Addresses of this box in VLANs of its trunk.\n");
+            let table = format!("tunnels.{}.interfaces", quote(&site.to_string()));
+            box_interfaces(&mut out, &table, interfaces);
+        }
     }
     out
+}
+
+/// The box interfaces of one segment, each a table of its own below
+/// `table`.
+fn box_interfaces(out: &mut String, table: &str, interfaces: &BoxInterfaces) {
+    for (i, (vid, interface)) in interfaces.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "[{table}.{vid}]");
+        interface.render(out);
+    }
 }
 
 /// The own ports of a site (nothing for the default ones).

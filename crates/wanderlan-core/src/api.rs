@@ -102,6 +102,9 @@ pub enum Request {
     /// Closes ports a device opened at a breakout of this site (UPnP,
     /// NAT-PMP) → [`UpnpClosed`].
     UpnpClose(UpnpCloseParams),
+    /// A box interface asks the DHCP server or router of its VLAN for its
+    /// address now → [`Done`].
+    RenewBoxInterface(BoxInterfaceParams),
     /// The confirmed revisions of the network this site keeps, the newest
     /// first → [`Vec<ChangeEntry>`].
     Changes,
@@ -243,6 +246,7 @@ impl Request {
             Self::AddNetwork(_) => "add_network",
             Self::RemoveNetwork(_) => "remove_network",
             Self::UpnpClose(_) => "upnp_close",
+            Self::RenewBoxInterface(_) => "renew_box_interface",
             Self::Changes => "changes",
             Self::ChangeDiff(_) => "change_diff",
             Self::RevisionText(_) => "revision_text",
@@ -277,6 +281,14 @@ pub struct UpnpCloseParams {
     /// Every port of this device (its address).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+}
+
+/// Parameters of [`Request::RenewBoxInterface`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxInterfaceParams {
+    /// The name of the interface
+    /// ([`crate::boxif::status::BoxInterfaceStatus::name`]).
+    pub name: String,
 }
 
 /// Parameters of [`Request::AddNetwork`] and [`Request::RemoveNetwork`].
@@ -2949,6 +2961,10 @@ pub struct Status {
     /// older daemon, or while no network of the box is configured).
     #[serde(default)]
     pub tcp_congestion: Option<CongestionStatus>,
+    /// The addresses of the box itself in VLANs of this network (none from
+    /// an older daemon).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub box_interfaces: Vec<crate::boxif::status::BoxInterfaceStatus>,
 }
 
 /// The TCP congestion control of the box (`tcp_congestion`): the default

@@ -132,7 +132,6 @@ pub const SECTIONS: &[Section] = &[
         title: "3 VLANs",
         keys: &[
             ("v", "VLANs of the network (empty: all; e.g. native,10-50)"),
-            ("o", "own VLANs of this site: trunk and own clients only"),
             ("n", "new mapping on a tunnel (source -> mapped or native)"),
             ("e, Enter", "edit the mapping"),
             ("d, Del", "delete the mapping"),
@@ -146,6 +145,7 @@ pub const SECTIONS: &[Section] = &[
                 "W (tunnels)",
                 "all tunnels this site may change (asks first)",
             ),
+            ("b", "⌂ the addresses of this box itself in VLANs"),
             ("/", "search in the mappings or the tunnels"),
         ],
         text: "The mappings are grouped by tunnel (server → client): a mapping \
@@ -155,7 +155,31 @@ pub const SECTIONS: &[Section] = &[
                whether a tunnel runs through WireGuard (encrypted) or in the clear, \
                * where the draft differs; w switches it, W all this site may change. \
                WireGuard listens on the tunnel port + 1 (UDP, open it there): at the \
-               server of a client, at both servers between servers.",
+               server of a client, at both servers between servers. Where this site \
+               has own VLANs (only on its trunk and towards its own clients), a line \
+               above names them; wanderlan own-vlans changes them.",
+    },
+    Section {
+        title: "Addresses of this box in VLANs (b in VLANs)",
+        keys: &[
+            ("n", "an address in another VLAN (DHCP or static)"),
+            ("Enter, e", "its settings: services, MAC, address, routes"),
+            ("d, Del", "remove it (asks first)"),
+            ("g", "ask for the address again (DHCP, router)"),
+        ],
+        text: "With an address in a VLAN this box is reached there like a device of it, \
+               also through the tunnels (ssh from another site), and reaches the VLAN \
+               itself; without one it only carries the frames. Open are ssh and ping, \
+               unless you choose other services, and only for senders in the subnet of \
+               the VLAN: for another network behind the gateway of the VLAN, enter it at \
+               Other networks. The route of this box to its uplink never changes, also \
+               not with Default route on: the tunnels keep it. Nothing is forwarded \
+               between such an address and the uplink. The derived MAC is computed from \
+               the machine id and a serial number of the hardware: the DHCP server sees \
+               the same one after a restart and a new installation of the package, and \
+               another one when the disk moves to another board. A VLAN where this box \
+               has an address is marked ⌂. It is a setting of this host only, applied at \
+               once: c keeps it, else it goes back.",
     },
     Section {
         title: "4 Breakout",
@@ -346,6 +370,7 @@ pub const SECTIONS: &[Section] = &[
             ("z", "the graphs: the last 2 min, 10 min or 1 h"),
             ("VLAN: PgUp/PgDn", "scroll its ports (also the mouse wheel)"),
             ("VLAN: m", "the MAC table of this VLAN"),
+            ("VLAN: b", "the address of this box in this VLAN"),
             ("VLAN: Esc", "back to the peer"),
         ],
         text: "IN is what the bridge receives from a port (the peer or the trunk), \
@@ -487,6 +512,14 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("d", "delete"),
                 ("Esc", "close"),
             ],
+            Modal::BoxInterfaces { .. } => vec![
+                ("n", "new"),
+                ("Enter", "edit"),
+                ("d", "remove"),
+                ("g", "ask again"),
+                ("Up/Down", "choose"),
+                ("Esc", "close"),
+            ],
             Modal::UpnpPorts { .. } => vec![
                 ("Up/Down", "choose"),
                 ("d", "close port"),
@@ -509,6 +542,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
             Modal::Vlan { back, .. } => vec![
                 ("Up/Down", "other VLAN"),
                 ("m", "its MACs"),
+                ("b", "this box"),
                 ("z", "range"),
                 ("Esc", if back.is_some() { "back" } else { "close" }),
             ],
@@ -528,7 +562,10 @@ pub fn bar(app: &App) -> Vec<Binding> {
             Modal::Form(f)
                 if matches!(
                     f.kind,
-                    FormKind::Local | FormKind::OwnPorts(_) | FormKind::Tunnel(_)
+                    FormKind::Local
+                        | FormKind::OwnPorts(_)
+                        | FormKind::Tunnel(_)
+                        | FormKind::BoxInterface(_)
                 ) =>
             {
                 vec![
@@ -644,8 +681,8 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("Enter", "limit"),
                 ("d", "no limit"),
                 ("w", "encrypt"),
+                ("b", "this box"),
                 ("v", "VLANs"),
-                ("o", "own VLANs"),
                 ("/", "search"),
             ],
             View::Vlans => vec![
@@ -654,8 +691,8 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("Enter", "edit"),
                 ("d", "delete"),
                 ("f", "tunnel"),
+                ("b", "this box"),
                 ("v", "VLANs"),
-                ("o", "own VLANs"),
                 ("/", "search"),
             ],
             View::Macs => vec![

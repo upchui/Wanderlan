@@ -244,6 +244,9 @@ impl Netlink {
                 }
             }
         }
+        // The interface of the best default route of the main table (IPv4,
+        // IPv6).
+        let mut main: [Option<(u32, u32)>; 2] = [None; 2];
         for v6 in [false, true] {
             let mut best: BTreeMap<u32, (u32, Option<IpAddr>)> = BTreeMap::new();
             for msg in self.dump_routes(v6).await? {
@@ -254,6 +257,10 @@ impl Netlink {
                 let metric = route_priority(&msg);
                 if best.get(&oif).is_none_or(|(m, _)| metric < *m) {
                     best.insert(oif, (metric, route_gateway(&msg)));
+                }
+                let best_of_all = &mut main[usize::from(v6)];
+                if best_of_all.is_none_or(|(m, _)| metric < m) {
+                    *best_of_all = Some((metric, oif));
                 }
             }
             for (oif, (_, gateway)) in best {
@@ -325,8 +332,14 @@ impl Netlink {
             }
         }
         let name_of = |i: Option<u32>| i.and_then(|i| links.get(&i)).map(|(n, ..)| n.clone());
-        let auto4 = name_of(self.route_to(IpAddr::V4(PROBE4)).await);
-        let auto6 = name_of(self.route_to(IpAddr::V6(PROBE6)).await);
+        // A box interface with the default route of the box is no uplink:
+        // behind it is one.
+        let auto = |found: Option<u32>, main: Option<(u32, u32)>| match name_of(found) {
+            Some(name) if crate::boxif::is_box_name(&name) => name_of(main.map(|(_, oif)| oif)),
+            other => other,
+        };
+        let auto4 = auto(self.route_to(IpAddr::V4(PROBE4)).await, main[0]);
+        let auto6 = auto(self.route_to(IpAddr::V6(PROBE6)).await, main[1]);
         Ok(Uplinks {
             by_name: by_index
                 .into_iter()

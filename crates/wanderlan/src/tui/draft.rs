@@ -320,6 +320,8 @@ impl Draft {
                 storm: local_setting!(storm),
                 storm_vlans: local_setting!(storm_vlans),
                 priority: local_setting!(priority),
+                interfaces: local_setting!(interfaces),
+                tunnel_interfaces: local_setting!(tunnel_interfaces),
             };
         }
         self.rebase(running);
@@ -542,6 +544,15 @@ impl Draft {
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .filter(|k| l.tunnel_address(**k) != self.local.tunnel_address(**k))
+                    .count()
+                + l.box_interfaces()
+                    .chain(self.local.box_interfaces())
+                    .map(|(tunnel, vid, _)| (tunnel, vid))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|(tunnel, vid)| {
+                        l.box_interface(*tunnel, *vid) != self.local.box_interface(*tunnel, *vid)
+                    })
                     .count()
         });
         settings + sites + maps + limits + pairs + local

@@ -75,6 +75,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
         whole: BTreeSet::new(),
         learn_devices: false,
         wireguard: Vec::new(),
+        boxes: crate::boxif::Boxes::default(),
     }
 }
 

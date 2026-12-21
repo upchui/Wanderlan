@@ -38,6 +38,8 @@ splits went to); the relay removes both once no network has tunnels with
 lanes. \fBcompress\-table\fR holds the boot of the daemon's last start
 (the kernel's boot id): a start in the same boot waits 150 s before the
 table of the compression gives indexes.
+\fBbox\-interfaces.json\fR holds the addresses DHCP gave the box interfaces,
+which they ask for again after a restart.
 .TP
 .BI /var/lib/wanderlan/networks/ name /
 The same for a further network.

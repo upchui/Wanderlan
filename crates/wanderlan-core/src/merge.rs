@@ -21,6 +21,8 @@
 //! - **The trunk ports of a later network** are not required: one that is
 //!   missing (an unplugged adapter) leaves its segment out, it does not stop
 //!   the box.
+//! - **A box interface** in a VLAN or at a trunk port its network lost
+//!   stays, idle, with the reason.
 //!
 //! The rest (tunnels, MSS clamping, split horizon, broadcast DHCP replies,
 //! the learn table, the tunnels whose packets the box splits, the WireGuard
@@ -258,6 +260,11 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
                 owner: other.to_string(),
             });
             all_lost.insert(network.to_string(), lost);
+            let mut boxes = part.boxes.clone();
+            for i in &mut boxes.interfaces {
+                i.idle = Some(format!("port {port} is a port of network \"{other}\""));
+            }
+            out.boxes.extend(boxes);
             continue;
         }
         port_of.extend(ports(part).map(|p| (p, (*network, p == part.control_port))));
@@ -329,6 +336,11 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         // breakout go.
         let segments: BTreeSet<String> = part.trunks.iter().map(|t| t.bridge.clone()).collect();
         part.breakout.retain(|b| segments.contains(&b.bridge));
+        for i in &mut part.boxes.interfaces {
+            if i.idle.is_none() && !segments.contains(&i.bridge) {
+                i.idle = Some("its trunk port belongs to another network on this box".into());
+            }
+        }
         let orphans: BTreeSet<String> = part
             .tunnels
             .iter()
@@ -365,6 +377,9 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         for b in &mut part.breakout {
             rename(&mut b.bridge);
         }
+        for i in &mut part.boxes.interfaces {
+            rename(&mut i.bridge);
+        }
         // The VLANs of a shared bridge: those of the earlier networks stay.
         for bridge in bridge_map.values().collect::<BTreeSet<_>>() {
             let taken = vlans_on(&out, bridge);
@@ -392,6 +407,14 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
             }
             part.breakout
                 .retain(|b| b.bridge != *bridge || !overlap.contains(b.vid));
+            for i in &mut part.boxes.interfaces {
+                if i.bridge == *bridge && overlap.contains(i.vid) {
+                    i.idle = Some(format!(
+                        "VLAN {} of this trunk belongs to network \"{owner}\"",
+                        i.vid
+                    ));
+                }
+            }
         }
         if !part.breakout.is_empty() {
             if let Some(other) = breakout_of {
@@ -465,6 +488,7 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         out.dhcp.extend(part.dhcp);
         out.learn.extend(&part.learn);
         out.breakout.extend(part.breakout);
+        out.boxes.extend(part.boxes);
         out.wireguard.extend(part.wireguard);
         if !lost.is_empty() {
             all_lost.insert(network.to_string(), lost);

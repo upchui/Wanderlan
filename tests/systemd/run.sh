@@ -689,6 +689,187 @@ x beta "ip route del default via 10.8.0.254"
 wait_for 30 "VLAN 20: the clients still reach each other" ping_ok
 healthy
 
+begin "Box interfaces under the hardened unit: alpha itself in VLAN 20"
+mark=$(journal_cursor alpha)
+check "alpha gets an address in VLAN 20" \
+  x alpha "wanderlan interface add 20 --ipv4 10.20.0.200/24 --confirm"
+wait_for 30 "alpha: it has it (the sysctls of the interface written under ProtectKernelTunables)" \
+  x alpha "wanderlan status --json | jq -e '.box_interfaces[0] | .state == \"ok\" and .addresses[0].address == \"10.20.0.200/24\"'"
+check "alpha: it answers ARP only for itself" \
+  test "$(x alpha "cat /proc/sys/net/ipv4/conf/wlh20/arp_ignore /proc/sys/net/ipv4/conf/wlh20/arp_announce" | tr -d '\n')" = 12
+wait_for 15 "the client behind beta reaches alpha itself through the tunnel" \
+  x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
+# The unit hides neither the machine id nor the serial numbers: what the
+# daemon names is what root reads here.
+parts=$(x alpha "wanderlan status --json | jq -r '.box_interfaces[0].mac_parts | join(\", \")'")
+serial=$(x alpha "tr -d '\\0' </proc/device-tree/serial-number 2>/dev/null || cat /sys/class/dmi/id/product_uuid 2>/dev/null")
+echo "  info  alpha: the derived MAC is made from: $parts"
+case "$serial" in
+  "" | *[!0-9a-fA-F-]* | 0000* | ffff* | FFFF*) check "alpha: the machine id is in the MAC" grep -q 'machine id' <<<"$parts" ;;
+  *) check "alpha: the machine id and the serial number are in the MAC" \
+    grep -qE 'machine id, (serial number of the board|product UUID)' <<<"$parts" ;;
+esac
+mac=$(x alpha "cat /sys/class/net/wlh20/address")
+x alpha "systemctl restart wanderland"
+wait_for 30 "alpha: the same interface with the same MAC after a restart" \
+  x alpha "wanderlan status --json | jq -e '.box_interfaces[0] | .state == \"ok\" and .mac == \"$mac\"'"
+check "alpha: nothing of it failed" \
+  eval '! journal_since alpha "$mark" | grep -iE "error.*(wlh|box interface)"'
+
+begin "Box interfaces: TCP of alpha itself through the tunnel, with the lane relay"
+# The client behind beta gets 100 MB from alpha itself and sends it as many,
+# then alpha opens the connections. (bash and systemd have all it takes: the
+# image has no netcat.) The other box splits the connections to alpha; those
+# alpha opens itself go unsplit.
+check "alpha opens two more ports" \
+  x alpha "wanderlan interface set 20 --allow ssh,ping,tcp/8088-8089 --confirm"
+# serves <host>: port 8088 gives /root/out, 8089 takes 100 MB and answers
+# with their checksum.
+serves() {
+  x "$1" "head -c 100000000 /dev/urandom >/root/out
+    for p in 8088:'cat /root/out' 8089:'head -c 100000000 | sha256sum'; do
+      setsid systemd-socket-activate -l \${p%%:*} --inetd -a sh -c \"\${p#*:}\" >/dev/null 2>&1 </dev/null &
+    done"
+}
+sum_of() { x "$1" "sha256sum </root/out"; }
+gets() { x "$1" "timeout 60 sha256sum </dev/tcp/$2/8088"; } # gets <host> <address>
+sends() { x "$1" "exec 3<>/dev/tcp/$2/8089 && timeout 60 cat /root/out >&3 && timeout 60 cat <&3"; }
+for s in alpha c-beta; do serves "$s"; done
+splits() { x beta "wanderlan status --json" | jq -r '.peers[0].relay.splits // 0'; }
+for s in alpha c-beta; do
+  wait_for 10 "$s serves" x "$s" "ss -Hltn | grep -q ':8088 ' && ss -Hltn | grep -q ':8089 '"
+done
+# (alpha's daemon has just been started again: beta splits only once the
+# relay of both is ready.)
+[ "$RELAY" = 0 ] || wait_for 120 "beta: the lane relay splits toward alpha (ready)" relay_ready beta alpha
+# (Nor does it split to a MAC address it has not learned: the restart made
+# it forget them, and the client still has alpha's in its ARP table.)
+wait_for 30 "beta learns where alpha is" x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
+# (And the relay takes the addresses over from the bridge once a second: a
+# connection opened before that passes unsplit.)
+splits_one() {
+  local had i
+  had=$(splits)
+  x c-beta "timeout 5 head -c 1 </dev/tcp/10.20.0.200/8088 >/dev/null" || return 1
+  for i in $(seq 15); do
+    [ "$(splits)" -gt "$had" ] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+[ "$RELAY" = 0 ] || wait_for 30 "beta splits a connection to alpha" splits_one
+before=$(splits)
+check "the client behind beta gets 100 MB from alpha itself, byte-exact" \
+  test "$(gets c-beta 10.20.0.200)" = "$(sum_of alpha)"
+check "and sends it 100 MB, byte-exact" test "$(sends c-beta 10.20.0.200)" = "$(sum_of c-beta)"
+[ "$RELAY" = 0 ] || check "beta split both for the lane relay" test $(($(splits) - before)) -ge 2
+check "alpha itself gets 100 MB from the client behind beta, byte-exact" \
+  test "$(gets alpha 10.20.0.2)" = "$(sum_of c-beta)"
+check "and sends it 100 MB, byte-exact" test "$(sends alpha 10.20.0.2)" = "$(sum_of alpha)"
+for s in alpha c-beta; do x "$s" "pkill -f systemd-socket-activate; rm -f /root/out; true"; done
+
+begin "Box interfaces: full UDP frames of alpha itself, with the bundling"
+# What alpha sends itself has its checksum still to be computed, as that of a
+# VM has, and a full frame is larger than the path inside WireGuard: it takes
+# the detour for its checksum, is cut, and its rest travels in the next packet
+# (docs/how-it-works.md).
+check "alpha opens a UDP port too" \
+  x alpha "wanderlan interface set 20 --allow ssh,ping,udp/5296 --confirm"
+wait_for 90 "alpha bundles to beta" eval '[[ "$(bundled_of alpha beta)" = *" true" ]]'
+cut_of() { x alpha "wanderlan status --json" | jq '.peers[0].wireguard.bundle.frames // 0'; }
+# udp_ok <what> <from> <its address> <to> <its address> <order|any> <sizes>:
+# 3 s of datagrams of these sizes in turn arrive with their content, once.
+udp_ok() {
+  local sent got wrong behind twice gap from
+  x "$4" "rm -f /tmp/udp.txt; (timeout 60 udp-check recv 5296 >/tmp/udp.txt 2>&1 &)
+    for i in \$(seq 50); do ss -Hlun | grep -q ':5296 ' && break; sleep 0.1; done"
+  sent=$(x "$2" "udp-check send $5 5296 3 4 1000 $7")
+  read -r got wrong behind twice gap from <<<"$(x "$4" \
+    "for i in \$(seq 100); do [ -s /tmp/udp.txt ] && break; sleep 0.1; done; cat /tmp/udp.txt")"
+  echo "  info  $1: $sent sent, $got arrived, $wrong wrong, $behind behind a later one, $twice twice, at most $gap ms without one, from $from"
+  check "$1: at most 1 % lost" test "${sent:-0}" -ge 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * 99))
+  check "$1: each with its content, once, from its sender" \
+    test "${wrong:-x} ${twice:-x} ${from:-x}" = "0 0 ::ffff:$3"
+  [ "$6" = any ] || check "$1: in order" test "${behind:-x}" = 0
+}
+cut_before=$(cut_of)
+udp_ok "alpha to the client behind beta" alpha 10.20.0.200 c-beta 10.20.0.2 order "1472 60 1472 1400 700 1472"
+check "alpha cut the full ones" test $(($(cut_of) - cut_before)) -ge 1000
+udp_ok "the client to alpha" c-beta 10.20.0.2 alpha 10.20.0.200 order "1472 60 1472 1400 700 1472"
+# (Datagrams the sender's own kernel cuts into IP fragments first: those have
+# no ports, so they may take another lane than the rest of the flow.)
+udp_ok "alpha to the client, some in IP fragments" alpha 10.20.0.200 c-beta 10.20.0.2 any "1472 4000 60 8000 1400"
+udp_ok "the client to alpha, some in IP fragments" c-beta 10.20.0.2 alpha 10.20.0.200 any "1472 4000 60 8000 1400"
+check "pings of full frames to alpha pass" x c-beta "ping -c 5 -i 0.2 -W 1 -s 1472 -M do 10.20.0.200"
+check "and from alpha" x alpha "ping -c 5 -i 0.2 -W 1 -s 1472 -M do 10.20.0.2"
+
+begin "Box interfaces: alpha restarts as a whole"
+# [state, MAC, address] of alpha's box interface.
+box_20() { x alpha "wanderlan status --json" | jq -c '.box_interfaces[0] | [.state, .mac, .addresses[0].address]'; }
+before=$(box_20)
+check "alpha restarts" "${COMPOSE[@]}" restart -t 10 alpha
+wait_for 120 "alpha: its interface works again" \
+  x alpha "wanderlan status --json | jq -e '.box_interfaces[0].state == \"ok\"'"
+check "alpha: with the MAC and the address it had ($before)" test "$(box_20)" = "$before"
+wait_for 90 "the client behind beta reaches it through the tunnel again" \
+  x c-beta "ping -c 1 -W 1 10.20.0.200"
+
+begin "Box interfaces next to systemd-networkd, which takes every interface"
+# As images and generators have it: a file for every interface, with DHCP;
+# and one that gives wlh20 an address and a default route. (The transport of
+# the containers stays Docker's. With a writable /sys networkd waits for
+# udev, which is not here; the daemon has a view of its own.)
+transport=$(x alpha "ip -o -4 addr show to 10.8.0.0/24 | awk '{print \$2; exit}'")
+x alpha "mkdir -p /etc/systemd/network
+  printf '[Match]\nName=$transport lo\n[Link]\nUnmanaged=yes\n' >/etc/systemd/network/05-transport.network
+  printf '[Match]\nName=*\n[Network]\nDHCP=ipv4\nLinkLocalAddressing=no\nIPv6AcceptRA=no\n' >/etc/systemd/network/50-all.network
+  printf '[Match]\nName=wlh20\n[Network]\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nAddress=10.20.0.77/24\nGateway=10.20.0.2\n' >/etc/systemd/network/40-address.network
+  mount -o remount,bind,ro /sys"
+# box_state: what of the box interface is on alpha.
+box_state() { x alpha "wl-state | grep -E '^(link wlh|box |nft .*wanderlan-box)'; ip -o -4 addr show dev wlh20 | awk '{print \$4}'"; }
+# setup_of <interface>: what networkd does with it.
+setup_of() { x alpha "networkctl list --no-legend --no-pager '$1' | awk '{print \$NF}'"; }
+box_has() { x alpha "wanderlan status --json" | jq -e ".box_interfaces[0] | $1" >/dev/null; }
+box_before=$(box_state)
+# (Where it runs already it is to read all that.)
+networkd_was=$(x alpha "systemctl is-active systemd-networkd")
+check "alpha: systemd-networkd starts" x alpha "systemctl restart systemd-networkd"
+wait_for 20 "networkd took the trunk" eval '[[ "$(setup_of trunk0)" =~ ^(configur|routable|degraded) ]]'
+check "with the file of the package it leaves wlh20 alone" test "$(setup_of wlh20)" = unmanaged
+check "and wlhp20" test "$(setup_of wlhp20)" = unmanaged
+# It removes every rule and route it does not know when it starts.
+wait_for 45 "alpha: addresses, rules, routes and filter are as before networkd started" \
+  eval '[ "$(box_state)" = "$box_before" ]'
+wait_for 15 "the client behind beta reaches alpha itself" x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
+# With one that does not name them (of an older version, say) it configures
+# wlh20: an address and a default route. (Not without any: networkd gives up
+# on all interfaces once it fails at a WireGuard device.)
+x alpha "sed 's/ wlh\[0-9\]\* wlhp\[0-9\]\*//' /usr/lib/systemd/network/10-wanderlan.network >/etc/systemd/network/10-wanderlan.network"
+check "a file of the package without the box interfaces" \
+  x alpha "grep -q '^Name=.* wlbp' /etc/systemd/network/10-wanderlan.network && ! grep -q '^Name=.* wlh' /etc/systemd/network/10-wanderlan.network && networkctl reload"
+wait_for 40 "with that networkd configures wlh20, and the status says so" \
+  box_has '([.reason // empty] + .notes | join(" ")) | test("another program configure")'
+wait_for 40 "alpha: no address or default route of networkd stays on wlh20" \
+  x alpha "! ip -4 addr show dev wlh20 | grep -q 10.20.0.77 && ! ip -4 route show table main default | grep -q wlh20"
+check "the way to beta is the transport" x alpha "ip route get 10.8.0.2 | grep -q ' dev $transport '"
+wait_for 20 "VLAN 20: the clients still reach each other" ping_ok
+x alpha "rm /etc/systemd/network/10-wanderlan.network; networkctl reload"
+wait_for 20 "with the file of the package again networkd lets go of wlh20" eval '[ "$(setup_of wlh20)" = unmanaged ]'
+wait_for 45 "alpha: everything is as before" eval '[ "$(box_state)" = "$box_before" ]'
+x alpha "systemctl stop systemd-networkd.socket systemd-networkd
+  rm -r /etc/systemd/network/05-transport.network /etc/systemd/network/40-address.network \
+    /etc/systemd/network/50-all.network
+  mount -o remount,bind,rw /sys
+  [ '$networkd_was' != active ] || systemctl start systemd-networkd"
+wait_for 45 "alpha: everything is as before without those files" eval '[ "$(box_state)" = "$box_before" ]'
+wait_for 15 "the client behind beta reaches alpha itself" x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
+
+check "alpha gives the address up" x alpha "wanderlan interface remove 20 --confirm"
+wait_for 10 "alpha: no interface, filter, rule or route of it is left" \
+  eval '! x alpha wl-state | grep -E "^(link wlh|box |nft .*wanderlan-box)"'
+wait_for 30 "VLAN 20: the clients still reach each other" ping_ok
+healthy
+
 DEBS=/var/cache/wanderlan-test
 new_ver=$(x beta "dpkg-deb -f $DEBS/wanderlan.deb Version")
 prev_ver=$(x beta "dpkg-deb -f $DEBS/prev.deb Version")

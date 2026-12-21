@@ -10,6 +10,8 @@
 #             its place for testnode and systemdnode
 #   testnode  slim Debian with the built .deb installed, simulates a site
 #   pikernel  QEMU for the kernel tests on arm64 kernels (Pi OS, Debian, Ubuntu)
+#   boxifkernel  pikernel with the tools of tests/boxif/kernel-check for arm64
+#   boxifcheck   the same tools for the running kernel
 #   modloader loads the kernel modules for the integration tests
 #   aptrepo   apt-ftparchive and gpg to build the APT repository
 #   repotest  fresh Debian/Ubuntu that installs wanderlan from the APT repo
@@ -122,6 +124,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       iproute2 nftables iptables iputils-ping tcpdump netcat-openbsd jq procps conntrack \
       ethtool iperf3 miniupnpc natpmpc bpftool busybox strace \
+      dnsmasq-base openssh-server openssh-client \
  && rm -rf /var/lib/apt/lists/*
 # The .deb mounted, not copied (no layer keeps it); its only dependency,
 # nftables, is there, so no index is fetched again.
@@ -172,6 +175,32 @@ RUN dpkg --add-architecture arm64 \
  && rm -rf /var/lib/apt/lists/*
 COPY tests/pi/boot-kernels /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/boot-kernels"]
+
+# The same with the tools tests/boxif/kernel-check needs, for arm64: the
+# packages are only unpacked into a root of their own for the initramfs
+# (scripts/box-interface-kernels.sh). apt chooses them as for an empty arm64
+# system: next to the packages of this image coreutils and the like of
+# another architecture are refused.
+FROM pikernel AS boxifkernel
+RUN mkdir -p /tmp/arm64/partial /tmp/arm64-lists/partial /opt/tools-arm64 \
+ && touch /tmp/arm64-status \
+ && printf '%s\n' 'APT::Architecture "arm64";' 'APT::Architectures { "arm64"; };' \
+      'Dir::State::status "/tmp/arm64-status";' 'Dir::State::lists "/tmp/arm64-lists";' \
+      'Dir::Cache::archives "/tmp/arm64";' > /tmp/arm64.conf \
+ && export APT_CONFIG=/tmp/arm64.conf \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends --download-only \
+      base-files iproute2 nftables wireguard-tools python3 iputils-ping procps \
+      coreutils dash grep \
+ && for d in /tmp/arm64/*.deb; do dpkg-deb -x "$d" /opt/tools-arm64; done \
+ && rm -rf /tmp/arm64*
+
+# The tools for the running kernel.
+FROM ${DEBIAN_IMAGE} AS boxifcheck
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      iproute2 nftables wireguard-tools python3-minimal libpython3-stdlib iputils-ping procps \
+ && rm -rf /var/lib/apt/lists/*
 
 # Loads the kernel modules needed by the integration tests into the host
 # kernel (run privileged with /lib/modules mounted).

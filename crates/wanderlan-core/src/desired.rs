@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use crate::boxif::IpNet;
 use crate::config::{
     Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT,
     SHAPE_MIN, Shape, TunnelMode, control_ports_needing,
@@ -425,6 +426,10 @@ pub struct Desired {
     /// The WireGuard devices of the encrypted tunnels: one per network
     /// with such a tunnel (the box puts the networks together).
     pub wireguard: Vec<WgSpec>,
+    /// The addresses of this box in VLANs of the network. Not part of the
+    /// reconcile: the daemon puts them in place beside it, so a failure of
+    /// one never stops a tunnel.
+    pub boxes: crate::boxif::Boxes,
 }
 
 impl Desired {
@@ -689,6 +694,16 @@ pub struct Runtime {
     /// ([`crate::sys::limit::assign_got`]) by the peer it comes from: every
     /// encrypted one, as far as slots last.
     pub got_slots: BTreeMap<SiteId, u8>,
+    /// The machine id and the serial number of the box, for the derived
+    /// MAC addresses of the box interfaces.
+    pub hardware: crate::boxif::hardware::Hardware,
+    /// The peers whose tunnel passes packets now: they answer the probes,
+    /// and of an encrypted tunnel WireGuard shook hands a while ago at most
+    /// (kept only while there are box interfaces).
+    pub carrying: BTreeSet<SiteId>,
+    /// The public addresses the box itself has in VLANs of its networks:
+    /// no breakout takes what goes there.
+    pub box_addresses: BTreeSet<IpAddr>,
 }
 
 impl Runtime {
@@ -1348,6 +1363,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         _ => Vec::new(),
     };
     let breakout = breakouts(cfg, runtime, &trunks, &tunnels);
+    let boxes = crate::boxif::derive(scope, cfg, runtime, &trunks, &tunnels);
     let fixed = tunnels
         .iter()
         .filter(|t| t.params.source_port.is_some())
@@ -1405,6 +1421,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         local_address,
         breakout,
         wireguard,
+        boxes,
     }
 }
 
@@ -1697,7 +1714,9 @@ fn breakouts(
                 port,
                 trunks: ports.clone(),
                 untagged,
-                except: b.map(|b| b.except.clone()).unwrap_or_default(),
+                except: b
+                    .map(|b| excepted(&b.except, &runtime.box_addresses))
+                    .unwrap_or_default(),
                 v4,
                 v6,
                 sysctls,
@@ -1719,6 +1738,18 @@ fn breakouts(
     out
 }
 
+/// What a breakout leaves to the tunnel: the exceptions of its VLAN, and
+/// the addresses `own` of the box itself (as many as there is room for).
+fn excepted(except: &BTreeSet<IpNet>, own: &BTreeSet<IpAddr>) -> BTreeSet<IpNet> {
+    let room = crate::breakout::MAX_EXCEPT.saturating_sub(except.len());
+    let own = own
+        .iter()
+        .filter(|a| !except.iter().any(|net| net.contains(*a)))
+        .map(|a| IpNet::from(*a))
+        .take(room);
+    except.iter().copied().chain(own).collect()
+}
+
 /// True for the interfaces wanderlan makes itself, `bridge` the bridge of
 /// the default trunk.
 fn is_own_interface(name: &str, bridge: &str) -> bool {
@@ -1726,13 +1757,15 @@ fn is_own_interface(name: &str, bridge: &str) -> bool {
 }
 
 /// True for the interfaces wanderlan makes itself whose name tells it: the
-/// bridges of the other trunks, the tunnels, the breakouts (the bridge of
-/// the default trunk can have any name; its alias tells it).
+/// bridges of the other trunks, the tunnels, the breakouts, the box
+/// interfaces (the bridge of the default trunk can have any name; its alias
+/// tells it).
 pub fn is_own_name(name: &str) -> bool {
     name.starts_with(SEGMENT_PREFIX)
         || topology::is_tunnel_name(name)
         || topology::is_wg_device(name)
         || crate::breakout::is_breakout_name(name)
+        || crate::boxif::is_box_name(name)
 }
 
 /// How one family leaves: by the default route (`uplink` `None`) or out of

@@ -4,6 +4,33 @@ All notable changes to wanderlan are documented in this file.
 
 ## [Unreleased]
 
+- A box can have an address of its own in VLANs of its network: a [box
+  interface](docs/box-interfaces.md). It is reached there like any device,
+  also through the tunnels, for example by SSH from the main site, and
+  reaches the devices of the VLAN itself. `wanderlan interface add 10` (DHCP)
+  or `--ipv4 192.0.2.57/24`, `b` in the VLANs of the terminal UI,
+  `[interfaces.10]` in `local.toml`; in the status `box_interfaces`. `⌂`
+  marks the VLANs where the box has an address. Changes hold without a
+  restart.
+- The route of the box to its uplink never changes by it, whatever DHCP
+  or the settings say: each box interface has a routing table of its own.
+  The box is reached from the subnet of the VLAN only; `routes` names
+  networks behind its gateway that it answers and reaches too, and
+  `default_route` lets new connections of the box leave there, while the
+  tunnels stay on the uplink.
+- Open are SSH and ping; `allow` and `allow_from` open more, or less. The
+  filter needs no connection tracking, and the packets of the tunnels do
+  not pass it.
+- Its MAC address stays the same, so a DHCP server can always give it the
+  same address: `derived` from the machine id and the serial number of the
+  hardware (the same after a purge or a new join, another one with a new
+  image or on another board), `random` (drawn once and kept), or one of
+  your own.
+- When wanderlan stops, the box interfaces go with everything else. Older
+  versions refuse a `local.toml` with them: remove them before a downgrade.
+- The VLANs of the terminal UI have no key `o` for the own VLANs of this
+  site any more and name them only where it has some; `wanderlan own-vlans`
+  still sets them.
 - `docs/how-it-works.md` says why some UDP datagrams reach a device behind a
   later one on a box with a kernel before 6.16 (about 1 in 1,000, mostly by
   one place), with the bundling and without: the kernel changes their order

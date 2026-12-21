@@ -227,6 +227,7 @@ impl App {
             Request::Subscribe => "log subscription",
             Request::Unblock(_) => "unblock",
             Request::UpnpClose(_) => "closing a port",
+            Request::RenewBoxInterface(_) => "asking for an address",
             Request::Backup | Request::Restore(_) => "backup",
             Request::ProbeNow => "MTU probe",
             Request::Perf(_) | Request::Speedtest(_) => {

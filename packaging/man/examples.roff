@@ -47,6 +47,15 @@ wanderlan map add lab 30 native \-\-confirm
 wanderlan forward add office 30 tcp 443 10.30.0.5:8443 \-\-name camera \-\-confirm
 .EE
 .PP
+An address of this box itself in VLAN 10, by DHCP, reached by SSH from its
+subnet; then also from a subnet behind the gateway of that VLAN:
+.PP
+.EX
+wanderlan interface add 10 \-\-confirm
+wanderlan interface set 10 \-\-routes 198.51.100.0/24 \-\-confirm
+wanderlan interface
+.EE
+.PP
 Monitoring with Nagios or Icinga (NRPE); a timer can run the same and
 alert on an exit status other than 0:
 .PP

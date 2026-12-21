@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 
+use super::box_interface::{BoxInterface, BoxInterfaces};
 use super::vlan::VlanSet;
 pub use crate::forward::{Forward, PortRange, Proto as ForwardProto};
 use crate::identity::SiteId;
@@ -1820,6 +1821,12 @@ pub struct Local {
     /// The classes of VLANs in the shaper of the tunnels (`[priority]`;
     /// only with `shape`); the others are best effort.
     pub priority: BTreeMap<u16, Priority>,
+    /// The addresses of this box in VLANs of the default trunk
+    /// (`[interfaces.<VLAN>]`, see [`crate::boxif`]).
+    pub interfaces: BoxInterfaces,
+    /// The same in VLANs of the tunnels with a trunk of their own (peer
+    /// site → its interfaces; no empty entry).
+    pub tunnel_interfaces: BTreeMap<SiteId, BoxInterfaces>,
 }
 
 impl Local {
@@ -1991,9 +1998,67 @@ impl Local {
         };
     }
 
+    /// Every box interface: the peer whose tunnel has the trunk of its own
+    /// it is at (`None`: the default trunk), its VLAN and its settings.
+    pub fn box_interfaces(&self) -> impl Iterator<Item = (Option<SiteId>, u16, &BoxInterface)> {
+        let own = self
+            .tunnel_interfaces
+            .iter()
+            .flat_map(|(peer, all)| all.iter().map(|(vid, i)| (Some(*peer), *vid, i)));
+        self.interfaces
+            .iter()
+            .map(|(vid, i)| (None, *vid, i))
+            .chain(own)
+    }
+
+    /// The box interface in VLAN `vid` of the default trunk, or of that of
+    /// the tunnel to a site.
+    pub fn box_interface(&self, tunnel: Option<SiteId>, vid: u16) -> Option<&BoxInterface> {
+        match tunnel {
+            None => self.interfaces.get(&vid),
+            Some(peer) => self.tunnel_interfaces.get(&peer)?.get(&vid),
+        }
+    }
+
+    /// Sets or removes (`None`) the box interface there.
+    pub fn set_box_interface(
+        &mut self,
+        tunnel: Option<SiteId>,
+        vid: u16,
+        interface: Option<BoxInterface>,
+    ) {
+        let all = match tunnel {
+            None => &mut self.interfaces,
+            Some(peer) => self.tunnel_interfaces.entry(peer).or_default(),
+        };
+        match interface {
+            Some(interface) => all.insert(vid, interface),
+            None => all.remove(&vid),
+        };
+        self.tunnel_interfaces.retain(|_, all| !all.is_empty());
+    }
+
+    /// Draws the MAC addresses of the box interfaces that ask for a random
+    /// one and have none yet, with `draw`. True if there was one.
+    pub fn draw_macs(&mut self, mut draw: impl FnMut() -> [u8; 6]) -> bool {
+        let mut drawn = false;
+        let own = self.tunnel_interfaces.values_mut();
+        for i in std::iter::once(&mut self.interfaces)
+            .chain(own)
+            .flat_map(BTreeMap::values_mut)
+        {
+            if i.mac == super::box_interface::BoxMac::Random(None) {
+                i.mac = super::box_interface::BoxMac::Random(Some(draw()));
+                drawn = true;
+            }
+        }
+        drawn
+    }
+
     /// Follows a site that got another identity ([`Network::rekey`]): this
     /// site itself, or the trunk, the mode, the loss budget, the relay
-    /// queue, the shape, the lanes and the address of the tunnel to it.
+    /// queue, the shape, the lanes, the address and the box interfaces of
+    /// the tunnel to it.
     pub fn rekey(&mut self, old: SiteId, new: SiteId) {
         if self.self_id == Some(old) {
             self.self_id = Some(new);
@@ -2018,6 +2083,9 @@ impl Local {
         }
         if let Some(address) = self.tunnel_addresses.remove(&old) {
             self.tunnel_addresses.insert(new, address);
+        }
+        if let Some(interfaces) = self.tunnel_interfaces.remove(&old) {
+            self.tunnel_interfaces.insert(new, interfaces);
         }
     }
 

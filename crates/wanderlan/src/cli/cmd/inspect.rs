@@ -172,6 +172,10 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         println!("Port forwards ({}):", wl("forward"));
         super::forward::print_forwards(&st);
     }
+    if !st.box_interfaces.is_empty() {
+        println!("Addresses of this box in VLANs ({}):", wl("interface"));
+        super::interface::print_interfaces(&st);
+    }
     // As wide as the longest address (one of IPv6 is longer).
     let aw = st
         .sites

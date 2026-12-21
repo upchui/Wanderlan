@@ -324,8 +324,10 @@ later installation; `sudo apt purge wanderlan` removes that too.
 NetworkManager and systemd-networkd leave the interfaces wanderlan makes
 alone: the drop-ins mark the bridges of further trunks (`wl-*`), the
 tunnels, the WireGuard devices (`wlg*`), both ends of the breakouts
-(`wlbo*`, `wlbp*`) and the lane relay's veths (`wlr*`) unmanaged, from
-the next start of the manager on (no reload at installation).
+(`wlbo*`, `wlbp*`) and of the [box interfaces](box-interfaces.md) (`wlh*`),
+and the lane relay's veths (`wlr*`) unmanaged, from the next start of the
+manager on (no reload at installation). The addresses of the box interfaces
+are wanderlan's: what another program puts on one is taken away.
 NetworkManager's patterns cannot tell the tunnels named after identities
 from other names of 15 characters, so its drop-in names only `vx-*` of
 them; it leaves the others alone anyway, as ports of a bridge it did not

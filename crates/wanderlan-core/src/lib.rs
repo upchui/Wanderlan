@@ -6,6 +6,7 @@
 //! traits so that all logic can be tested without root privileges.
 
 pub mod api;
+pub mod boxif;
 pub mod breakout;
 pub mod channel;
 pub mod config;

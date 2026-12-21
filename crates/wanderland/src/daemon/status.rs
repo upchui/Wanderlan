@@ -257,6 +257,7 @@ impl Controller {
                 signatures: None,
                 file_problems: self.host.file_problems(),
                 tcp_congestion: crate::congestion::status(&self.network),
+                box_interfaces: Vec::new(),
             };
         };
         let desired = derived
@@ -704,6 +705,7 @@ impl Controller {
             signatures: self.signature_status(),
             file_problems: self.host.file_problems(),
             tcp_congestion: crate::congestion::status(&self.network),
+            box_interfaces: self.box_status(),
         }
     }
 

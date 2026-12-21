@@ -6,6 +6,7 @@ pub(super) mod changes;
 pub(super) mod files;
 pub(super) mod forward;
 pub(super) mod inspect;
+pub(super) mod interface;
 pub(super) mod invite;
 pub(super) mod join;
 pub(super) mod log;

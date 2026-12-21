@@ -14,6 +14,7 @@ scripts/integration.sh        # the .deb in Debian 13 containers: five sites, a 
 scripts/systemd-test.sh       # the daemon under systemd with the hardened unit
 scripts/kernel-tests.sh       # the BPF programs with real frames on this machine's kernel (TCX links too)
 scripts/pi-kernels.sh         # the same on Raspberry Pi OS, Debian and Ubuntu kernels (QEMU, arm64)
+scripts/box-interface-kernels.sh  # what the box interfaces need of the kernel and nft, on 6.6, 6.12 and 6.18 (QEMU, arm64)
 scripts/bench.sh              # throughput, packets per second, CPU and drops of two sites; A/B: --ref A --ref B
 scripts/relay-cap.sh          # what the cap of the lane relay costs and gives on an emulated line (rate, ping)
 scripts/vm-bench.sh           # the same as bench.sh in VMs on KVM, like Proxmox: where packets are dropped
