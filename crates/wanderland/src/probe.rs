@@ -1538,8 +1538,11 @@ async fn retire_formers(formers: &mut Formers, config: &ProbeConfig) {
 }
 
 /// How often a peer that still probes a former control port gets a request
-/// with the ports in effect from there.
+/// with the ports in effect from there, at each of its addresses.
 const FORMER_NUDGE: Duration = Duration::from_secs(2);
+/// The addresses of peers a former socket keeps the last of those
+/// requests for, at most (the oldest goes first).
+const NUDGED_MAX: usize = 256;
 
 /// Answers the probes that still arrive at a former control port, and sends
 /// a peer that probes there a request back from it, with the ports in
@@ -1552,7 +1555,7 @@ async fn answer_former(
     seq: Arc<AtomicU32>,
 ) {
     let mut buf = vec![0u8; 65536];
-    let mut nudged: HashMap<SiteId, Instant> = HashMap::new();
+    let mut nudged: HashMap<(SiteId, IpAddr), Instant> = HashMap::new();
     loop {
         let (n, from) = match socket.recv_from(&mut buf).await {
             Ok(r) => r,
@@ -1575,14 +1578,16 @@ async fn answer_former(
 }
 
 /// What a former socket sends to `from` for `packet`: the answer to a
-/// request, and (once in [`FORMER_NUDGE`] per peer) a request with the
-/// ports in effect; the answer to a hello.
+/// request, and (once in [`FORMER_NUDGE`] per peer and address, of
+/// [`NUDGED_MAX`] addresses) a request with the ports in effect; the
+/// answer to a hello. (A copy of a request from elsewhere keeps no
+/// request from the peer.)
 fn former_answer(
     cfg: &ProbeConfig,
     packet: &[u8],
     from: SocketAddr,
     nonce: &wire::Nonce,
-    nudged: &mut HashMap<SiteId, Instant>,
+    nudged: &mut HashMap<(SiteId, IpAddr), Instant>,
     seq: &AtomicU32,
 ) -> Vec<Vec<u8>> {
     let header = match wire::decode(packet) {
@@ -1633,11 +1638,18 @@ fn former_answer(
     );
     let mut out: Vec<Vec<u8>> = reply.into_iter().collect();
     let now = Instant::now();
+    let key = (peer, from.ip());
     let due = nudged
-        .get(&peer)
+        .get(&key)
         .is_none_or(|at| now.duration_since(*at) >= FORMER_NUDGE);
     if due && cfg.ports.is_some() {
-        nudged.insert(peer, now);
+        if !nudged.contains_key(&key)
+            && nudged.len() >= NUDGED_MAX
+            && let Some(oldest) = nudged.iter().min_by_key(|(_, at)| **at).map(|(k, _)| *k)
+        {
+            nudged.remove(&oldest);
+        }
+        nudged.insert(key, now);
         let ask = own_request(
             seq.fetch_add(1, Ordering::Relaxed),
             cfg.own_flags(peer),
@@ -4238,6 +4250,47 @@ mod tests {
         let nonce = [0; wire::NONCE_LEN];
         let out = former_answer(&cfg, &hello, elsewhere, &nonce, &mut HashMap::new(), &seq);
         assert_eq!(out.len(), 1, "{out:?}");
+    }
+
+    /// A peer that probes a former port from two addresses gets the ports
+    /// in effect at each, once in [`FORMER_NUDGE`] there: a copy of its
+    /// request from another address keeps none from it. The addresses
+    /// kept are 256 at most.
+    #[test]
+    fn a_former_port_tells_the_ports_at_each_address_of_a_peer() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Identity::from_secret([2; 32]);
+        let keys = b.pair(&a.id()).unwrap();
+        let cfg = ProbeConfig {
+            ports: Some(wire::Ports {
+                control: 4001,
+                tunnel: 4789,
+            }),
+            me: Some(Me(a.clone())),
+            keys: [(OTHER, keys_to(&a, b.id()))].into(),
+            ..ProbeConfig::default()
+        };
+        let none = wire::Announce::default();
+        let ask = own_request(1, 0, none, &b, [7; wire::NONCE_LEN], None);
+        let ask = request_packet(&ask, RTT_SIZE, &keys).unwrap();
+        let seq = AtomicU32::new(FORMER_SEQ);
+        let nonce = [0; wire::NONCE_LEN];
+        let mut nudged = HashMap::new();
+        let answers = |nudged: &mut HashMap<_, _>, from: SocketAddr| {
+            former_answer(&cfg, &ask, from, &nonce, nudged, &seq).len()
+        };
+        let x = SocketAddr::from(([198, 51, 100, 1], 4000));
+        let y = SocketAddr::from(([203, 0, 113, 1], 4000));
+        assert_eq!(answers(&mut nudged, x), 2, "the answer and the ports");
+        assert_eq!(answers(&mut nudged, x), 1, "within the nudge's time");
+        assert_eq!(answers(&mut nudged, y), 2, "the other address too");
+        assert_eq!(answers(&mut nudged, y), 1);
+        for i in 0..300 {
+            let at = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i);
+            answers(&mut nudged, SocketAddr::from((at, 4000)));
+        }
+        assert_eq!(nudged.len(), NUDGED_MAX);
+        assert_eq!(answers(&mut nudged, x), 2, "a flood keeps none from it");
     }
 
     #[tokio::test]
