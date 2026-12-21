@@ -18,7 +18,7 @@ git config user.name test
 git config user.email test@example.invalid
 git config advice.detachedHead false
 mkdir scripts
-cp "$here/version.sh" "$here/previous.sh" "$here/apt-tag.sh" scripts/
+cp "$here/version.sh" "$here/previous.sh" "$here/apt-tag.sh" "$here/origin.sh" scripts/
 version() { scripts/version.sh "$@" 2>/dev/null; }
 expect() { [ "$(version)" = "$1" ] || fail "${2:-HEAD}: expected $1, got $(scripts/version.sh 2>&1)"; }
 expect_ref() { [ "$(version --ref "$1")" = "$2" ] || fail "--ref $1: expected $2, got $(scripts/version.sh --ref "$1" 2>&1)"; }

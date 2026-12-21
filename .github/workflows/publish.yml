@@ -38,10 +38,12 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-          # The tags: tagged releases stay in the repository. (The token it
-          # keeps pushes gh-pages and the tag apt/<version>; a push with
-          # this job's token starts no workflow.)
+          # The tags: tagged releases stay in the repository.
           fetch-depth: 0
+          # No token in the checkout: only the steps that push the tag
+          # apt/<version> and gh-pages get it (ORIGIN_TOKEN). A push with
+          # this job's token starts no workflow.
+          persist-credentials: false
       - name: Packages built by CI
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -71,6 +73,7 @@ jobs:
         env:
           DEB_VERSION: ${{ steps.v.outputs.deb_version }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          ORIGIN_TOKEN: ${{ github.token }}
         run: scripts/apt-tag.sh push "$DEB_VERSION" "$HEAD_SHA"
       - uses: ./.github/actions/apt-publish
         with:

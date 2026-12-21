@@ -2,9 +2,12 @@
 # Adds .deb packages to the APT repository in a gh-pages checkout and signs
 # it. Runs inside the `aptrepo` image (see docker/Dockerfile):
 #
-#   docker run --rm -v "$PWD:/w" -w /w \
+#   docker run --rm --network none -v "$PWD:/w" -w /w \
 #     -e APT_GPG_PRIVATE_KEY -e APT_GPG_PASSPHRASE \
 #     wanderlan-aptrepo scripts/apt-repo.sh <pages-dir> <deb>...
+#
+# It needs no network. The apt-publish action mounts the scripts, key.gpg
+# and the packages read-only and only the pages directory writable.
 #
 # Layout: <pages>/key.gpg, <pages>/apt/dists/stable/{Release,InRelease,Release.gpg},
 # <pages>/apt/dists/stable/main/binary-{amd64,arm64}/Packages(.gz) and their
