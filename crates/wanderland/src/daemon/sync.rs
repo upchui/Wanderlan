@@ -1620,7 +1620,7 @@ impl Controller {
                     }
                     self.signing.fetched_same.retain(|(_, r)| *r >= revision);
                     self.signing.fetched_same.insert((id, revision));
-                    self.take_records(id, network.revision, &received);
+                    self.take_records(id, network.revision, &received, true);
                     return TakeOver::Applied;
                 }
                 // Fetched because it was announced newer: what came must be.
@@ -1719,7 +1719,7 @@ impl Controller {
                 .is_some_and(|c| config::fingerprint(&c.network) == config::fingerprint(&network))
         {
             self.sync.refused.remove(&id);
-            self.take_records(id, network.revision, &received);
+            self.take_records(id, network.revision, &received, false);
             return TakeOver::Applied;
         }
         // Every change signed by a site that may make it (stage 2: else

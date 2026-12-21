@@ -535,6 +535,64 @@ fn records_are_taken_from_sites_that_may_sign_them() {
     assert!(!have.take(&got, &network, &Names::default(), 12, may));
 }
 
+/// The rights take a key that no site has for a server (it is on no
+/// client's way up). Its record fills a part without a valid one at most (a
+/// server removed since signed it): a valid record gives way only to one of
+/// its own signer or of a site of the network, also one learned late. And
+/// such a key changes no part.
+#[test]
+fn a_key_that_no_site_has_replaces_no_valid_record() {
+    let mut network = network();
+    network.revision = 12;
+    let have = signed(&network, 10);
+    fn may(n: &Network) -> impl Fn(&Record) -> bool + '_ {
+        move |r| policy::authorized(n, n, &r.unit, r.signer)
+    }
+    let names = Names::default();
+    // The parts of d, a server, signed anew by such a key.
+    let parts = [
+        Unit::Site(id(4)),
+        Unit::Tunnel(id(4)),
+        Unit::OwnVlans(id(4)),
+    ];
+    let mut got = Records::default();
+    for unit in parts {
+        got.insert(sign(&network, unit, 11, 9));
+    }
+    assert!(got.iter().all(may(&network)), "the rights of a server");
+    let mut kept = have.clone();
+    assert!(!kept.take(&got, &network, &names, 12, may(&network)));
+    assert_eq!(kept, have);
+    // Where d's tunnel has no record: filled; its signer signs it anew.
+    let tunnel = Unit::Tunnel(id(4));
+    let mut gap = have.clone();
+    gap.0.remove(&tunnel);
+    assert!(gap.take(&got, &network, &names, 12, may(&network)));
+    assert_eq!(gap.get(&tunnel).map(|r| r.signer), Some(id(9)));
+    let mut again = Records::default();
+    again.insert(sign(&network, tunnel, 12, 9));
+    assert!(gap.take(&again, &network, &names, 12, may(&network)));
+    assert_eq!(gap.seq(&tunnel), 12);
+    // Once the server (9) is a site here, it signs anew as any other.
+    let mut grown = network.clone();
+    grown.sites.push(Site {
+        id: id(9),
+        ..Site::new("u", Ipv4Addr::new(10, 0, 0, 9))
+    });
+    let mut kept = have.clone();
+    assert!(kept.take(&got, &grown, &names, 12, may(&grown)));
+    assert_eq!(kept.get(&tunnel).map(|r| r.signer), Some(id(9)));
+    // A change of d's tunnel it signed: refused.
+    let mut offline = network.clone();
+    offline.revision = 13;
+    offline.site_mut(id(4)).unwrap().online = false;
+    let mut received = have.clone();
+    received.insert(sign(&offline, tunnel, 13, 9));
+    let found = check(&change(&network, &offline, &received, &have, 1));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert!(!found.signed.contains(&tunnel));
+}
+
 /// A record numbered after the revision it comes with would hold a unit
 /// for good (every later change numbers below it); a tombstone of a key no
 /// site has would push real ones out of the history.

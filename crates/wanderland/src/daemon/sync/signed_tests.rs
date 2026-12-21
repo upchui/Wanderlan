@@ -50,3 +50,85 @@ async fn a_client_takes_records_on_trust_only_from_its_uplink() {
         middle.said()
     );
 }
+
+/// The servers s and t and c, a client of s: each daemon started with its
+/// network.
+fn servers(test: &str) -> ([TestBox; 3], [Daemon; 3]) {
+    let (s, c, t) = (
+        TestBox::new(test, "s"),
+        TestBox::new(test, "c"),
+        TestBox::new(test, "t"),
+    );
+    let network = format!(
+        "[network]\nvlans = \"10\"\nrevision = 5\n\n[site.s]\nid = \"{}\"\naddress = \"192.0.2.1\"\n\n[site.c]\nid = \"{}\"\naddress = \"192.0.2.2\"\nserver = \"{}\"\n\n[site.t]\nid = \"{}\"\naddress = \"192.0.2.3\"\n",
+        s.id, c.id, s.id, t.id
+    );
+    let server = s.first(&network);
+    let other = t.first(&network);
+    let client = c.first(&server.view_of(c.id));
+    ([s, c, t], [server, client, other])
+}
+
+/// A key that no site has replaces no valid record on the way through the
+/// network: not at the server of a client that sends the same content with
+/// the parts of its server signed anew so (its revision counted on), nor at
+/// another server that fetches them from there (as from a server of an
+/// older version, which took them). Records refused count no revision on.
+#[tokio::test]
+async fn a_key_that_no_site_has_replaces_no_valid_record_on_the_way() {
+    let ([s, c, _t], [mut server, client, mut other]) = servers("continuity");
+    let stranger = Identity::from_secret([8; 32]);
+    let mut ahead = server.network();
+    ahead.revision += 10;
+    let lines = |units: &[Unit]| -> String {
+        units
+            .iter()
+            .map(|u| Record::sign(&stranger, *u, ahead.revision, &ahead, &[1; RANDOM_LEN]))
+            .map(|r| format!("# wanderlan: {}\n", r.line()))
+            .collect()
+    };
+    // s has what c signed (its ports, at the revision both have).
+    let text = with_records(
+        render_network(&client.network()),
+        &client.ctl.signing.records,
+    );
+    let answer = server.ctl.pushed_to_us(c.id, text).await;
+    assert_eq!(answer, sync_net::PushAnswer::Ok, "{}", server.said());
+    let mut view = client.network();
+    view.revision = ahead.revision;
+    let text = with_records(render_network(&view), &client.ctl.signing.records);
+    // The ports of s, which only s signs: refused, and nothing counted on.
+    let refused = lines(&[Unit::Ports(s.id)]);
+    let answer = server
+        .ctl
+        .pushed_to_us(c.id, format!("{refused}{text}"))
+        .await;
+    assert_eq!(answer, sync_net::PushAnswer::Ok, "{}", server.said());
+    assert_eq!(server.network().revision, 5, "{}", server.said());
+    // The parts of s that the rights let a server sign.
+    let parts = [Unit::Site(s.id), Unit::Tunnel(s.id), Unit::OwnVlans(s.id)];
+    let forged = lines(&parts);
+    let answer = server
+        .ctl
+        .pushed_to_us(c.id, format!("{forged}{text}"))
+        .await;
+    assert_eq!(answer, sync_net::PushAnswer::Ok, "{}", server.said());
+    let signers = |d: &Daemon| -> Vec<SiteId> {
+        parts
+            .iter()
+            .filter_map(|u| d.ctl.signing.records.get(u).map(|r| r.signer))
+            .collect()
+    };
+    assert_eq!(signers(&server), [s.id; 3]);
+    assert_eq!(server.network().revision, 5, "{}", server.said());
+    // t fetches them from s, at that revision.
+    let before = signers(&other);
+    assert!(!before.contains(&stranger.id()));
+    let text = with_records(render_network(&ahead), &server.ctl.signing.records);
+    other
+        .ctl
+        .fetched(s.id, FetchMode::Replace, Ok(format!("{forged}{text}")))
+        .await;
+    assert_eq!(other.network().revision, ahead.revision, "{}", other.said());
+    assert_eq!(signers(&other), before);
+}

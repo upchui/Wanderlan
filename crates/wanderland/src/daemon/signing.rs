@@ -964,43 +964,53 @@ impl Controller {
         })
     }
 
-    /// A network with the content of the one in effect came from `peer`:
-    /// its records are taken over (where they win), its revision if higher.
-    /// Records a client takes on trust come only from its uplink (not from a
-    /// client below it).
-    pub(super) fn take_records(&mut self, peer: SiteId, revision: u64, received: &Records) {
-        // Its revision first: the records may be numbered up to it.
-        if self
-            .confirmed
-            .as_ref()
-            .is_some_and(|c| revision > c.network.revision)
-        {
-            self.adopt_revision(peer, revision);
-        }
+    /// A network with the content of the one in effect came from `peer`
+    /// (`upstream`: a server or the uplink here, else a client): its records
+    /// are taken over (where they win). Its revision if higher: that of a
+    /// server or the uplink, whose network it is; that of a client only
+    /// with records taken (refused ones count nothing on). Records a client
+    /// takes on trust come only from its uplink (not from a client below
+    /// it).
+    pub(super) fn take_records(
+        &mut self,
+        peer: SiteId,
+        revision: u64,
+        received: &Records,
+        upstream: bool,
+    ) {
         let Some(cfg) = self.confirmed.clone() else {
             return;
         };
-        let network = &cfg.network;
         let me = cfg.self_id();
         let uplink = cfg.self_site().and_then(|s| s.uplink) == Some(peer);
+        // The records may be numbered up to its revision.
+        let mut network = cfg.network.clone();
+        network.revision = network.revision.max(revision);
         let names = &self.signing.names;
         let taken = self
             .signing
             .records
-            .take(received, network, names, revision, |r| {
-                signed::may_sign(network, me, r, uplink)
+            .take(received, &network, names, revision, |r| {
+                signed::may_sign(&network, me, r, uplink)
             });
-        if taken {
-            // The history stays bounded.
-            self.signing.records.settle(network);
-            debug!(
-                "Took over signatures of the network from \"{}\"",
-                self.peer_label(peer)
-            );
-            self.recount();
-            self.records_changed();
-            self.maybe_enforce();
+        if revision > cfg.network.revision && (upstream || taken) {
+            self.adopt_revision(peer, revision);
         }
+        if !taken {
+            return;
+        }
+        // The history stays bounded, and nothing is numbered after the
+        // revision (where it could not be written).
+        if let Some(cfg) = &self.confirmed {
+            self.signing.records.settle(&cfg.network);
+        }
+        debug!(
+            "Took over signatures of the network from \"{}\"",
+            self.peer_label(peer)
+        );
+        self.recount();
+        self.records_changed();
+        self.maybe_enforce();
     }
 
     /// The records a peer gets with `network` (the network in effect, or

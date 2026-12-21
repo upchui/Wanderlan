@@ -843,7 +843,11 @@ impl Records {
     /// network has units and history: a text full of made-up records costs
     /// nothing. The same signature with the name of the network (one of
     /// `names`) wins over the one without, whoever signed it: this site
-    /// has that one. Returns true if anything changed.
+    /// has that one. A valid record gives way only to one of the same
+    /// signer or of a site of the network: the rights take a key that no
+    /// site has for a server, its record fills a part without a valid one
+    /// at most (one of a server removed since). Returns true if anything
+    /// changed.
     pub fn take(
         &mut self,
         received: &Records,
@@ -889,7 +893,12 @@ impl Records {
             let wins = match self.0.get(&record.unit) {
                 None => true,
                 Some(have) if have.same(record) => record.says_more(have, network, names),
-                Some(have) => !have.verifies(network) || record.beats(have),
+                Some(have) => {
+                    !have.verifies(network)
+                        || (record.beats(have)
+                            && (record.signer == have.signer
+                                || network.site(record.signer).is_some()))
+                }
             };
             if wins {
                 self.insert(record.clone());
@@ -1521,14 +1530,17 @@ pub fn check(c: &Change<'_>) -> Checked {
         // change of an older version taken over) also by those in the new,
         // as far as they go: nobody changes the settings of `[network]`
         // besides its VLANs. On trust only what its uplink gives a client
-        // (see `Change::uplinks_word`).
+        // (see `Change::uplinks_word`). A key that no site has (the rights
+        // take it for a server) changes nothing else.
         let signed_here = stored.is_some_and(|r| r.verifies(old));
+        let known = base.site(record.signer).is_some() || new.site(record.signer).is_some();
         let trusted = c.uplinks_word(&base, me_now, &unit)
             && new.site(record.signer).is_none()
             && on_trust(&base, me_now, &unit, record.signer);
         let allowed = earlier == Some(record)
-            || policy::authorized(&base, new, &unit, record.signer)
+            || (known && policy::authorized(&base, new, &unit, record.signer))
             || (!signed_here
+                && new.site(record.signer).is_some()
                 && keeps_settings(&base, new, &unit)
                 && policy::authorized(new, new, &unit, record.signer))
             || trusted;
