@@ -1703,14 +1703,19 @@ impl RelayMaps {
 
     /// Both entries of a flow the daemon relays on (the server's side of a
     /// split of the other box): the replies of the server into the relay,
-    /// the relay's segments to the server.
+    /// the relay's segments to the server ([`add_split`]: none over those
+    /// of another flow).
     pub fn add_flow(
         &self,
         div: (&DivKey, &DivValue),
         inj: (&InjKey, &InjValue),
     ) -> Result<(), String> {
-        self.inj.update(&inj.0.bytes(), &inj.1.bytes())?;
-        self.div.update(&div.0.bytes(), &div.1.bytes())
+        let had = (self.div_of(div.0)?, self.inj_of(inj.0)?);
+        add_split(
+            (&self.div, &div.0.bytes(), *div.1),
+            (&self.inj, &inj.0.bytes(), *inj.1),
+            had,
+        )
     }
 
     /// Both entries of a flow gone (either may be missing).
@@ -1767,10 +1772,11 @@ impl RelayMaps {
     ) -> Result<(), String> {
         match keys {
             FlowKeys::V4(d, i) => self.add_flow((d, div), (i, inj)),
-            FlowKeys::V6(d, i) => {
-                self.inj6.update(&i.bytes(), &inj.bytes())?;
-                self.div6.update(&d.bytes(), &div.bytes())
-            }
+            FlowKeys::V6(d, i) => add_split(
+                (&self.div6, &d.bytes(), *div),
+                (&self.inj6, &i.bytes(), *inj),
+                (self.div6_of(d)?, self.inj6_of(i)?),
+            ),
         }
     }
 
@@ -1880,6 +1886,54 @@ impl RelayMaps {
             })
             .collect()
     }
+}
+
+/// Whether the entries `div` and `inj` of a split may go where `had` are
+/// (`None`: none): there are none, or they are those of a split before
+/// with the same peer and VLAN through the same tunnel and veth (they
+/// linger after its end). Those of another peer's split, or of a device's
+/// connection of this box (B1's), stay.
+pub fn same_split(
+    had: (Option<DivValue>, Option<InjValue>),
+    div: &DivValue,
+    inj: &InjValue,
+) -> bool {
+    had.0.is_none_or(|d| d.vx == div.vx && d.wlr == div.wlr)
+        && had
+            .1
+            .is_none_or(|i| i.peer == inj.peer && i.vlan == inj.vlan && i.vx == inj.vx)
+}
+
+/// Writes the entries of a split (map, key, value): `inj` into the
+/// replies, then `div` into the flows into the relay, where
+/// [`same_split`] lets it with what they `had`; each where there is none
+/// (`BPF_NOEXIST`: not over one written meanwhile), else over that of the
+/// split before. Nothing new of them stays where one cannot go.
+fn add_split(
+    div: (&Map, &[u8], DivValue),
+    inj: (&Map, &[u8], InjValue),
+    had: (Option<DivValue>, Option<InjValue>),
+) -> Result<(), String> {
+    if !same_split(had, &div.2, &inj.2) {
+        return Err("another flow has these addresses and ports".into());
+    }
+    let put = |map: &Map, key: &[u8], value: &[u8], there: bool| {
+        if there {
+            map.update(key, value)
+        } else if map.insert(key, value)? {
+            Ok(())
+        } else {
+            Err("another flow took these addresses and ports meanwhile".to_string())
+        }
+    };
+    put(inj.0, inj.1, &inj.2.bytes(), had.1.is_some())?;
+    if let Err(e) = put(div.0, div.1, &div.2.bytes(), had.0.is_some()) {
+        if had.1.is_none() {
+            let _ = inj.0.delete(inj.1);
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// The relay's maps of this process, made at the first call; the error
