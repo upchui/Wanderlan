@@ -56,6 +56,10 @@ pub const GONE_ENV: &str = "WANDERLAND_UPNP_GONE_SECS";
 const LOCATIONS: usize = 4;
 /// How long the answers of an ARP check are waited for.
 const ARP_WAIT: Duration = Duration::from_secs(2);
+/// How often a gateway reports what its devices changed at most: a device
+/// that asks without end has the rules written no more often (what it
+/// changes meanwhile goes with the next report).
+const REPORT_EVERY: Duration = Duration::from_secs(1);
 
 fn gone_after() -> u64 {
     std::env::var(GONE_ENV)
@@ -709,6 +713,30 @@ async fn report(inputs: &mpsc::Sender<Input>, target: &Target, state: &Mutex<Sta
         .await;
 }
 
+/// When a gateway reports what its devices changed ([`REPORT_EVERY`]).
+#[derive(Debug, Default)]
+struct Pace {
+    /// The last report.
+    last: Option<Instant>,
+    /// The next one, where changes wait for it.
+    due: Option<Instant>,
+}
+
+impl Pace {
+    /// A change at `now`: reported at once after a quiet
+    /// [`REPORT_EVERY`], else that long after the last report.
+    fn changed(&mut self, now: Instant) {
+        let next = self.last.map_or(now, |last| (last + REPORT_EVERY).max(now));
+        self.due.get_or_insert(next);
+    }
+
+    /// Reported at `now`.
+    fn reported(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.due = None;
+    }
+}
+
 /// What the servers of a gateway share.
 #[derive(Clone)]
 struct Shared {
@@ -1039,6 +1067,7 @@ async fn gateway(
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_notify = Instant::now();
         let mut last_outward = Instant::now();
+        let mut pace = Pace::default();
         loop {
             tokio::select! {
                 _ = stop.changed() => {
@@ -1076,6 +1105,12 @@ async fn gateway(
                 }
                 Some(()) = changed.recv() => {
                     while changed.try_recv().is_ok() {}
+                    pace.changed(Instant::now());
+                }
+                () = tokio::time::sleep_until(pace.due.unwrap_or_else(Instant::now).into()),
+                    if pace.due.is_some() =>
+                {
+                    pace.reported(Instant::now());
                     // The rules at once, the router in front after.
                     report(&inputs, &target, &state).await;
                     outward(&target, &state).await;
@@ -3447,5 +3482,25 @@ mod tests {
         });
         assert_eq!(asked, None);
         assert!(lock(&shared.claims).is_empty());
+    }
+
+    /// What the devices change is reported once a second at most: the
+    /// first change after a quiet second at once, those after it together,
+    /// a second after the report before.
+    #[test]
+    fn the_changes_of_the_devices_are_reported_once_a_second_at_most() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut pace = Pace::default();
+        pace.changed(t);
+        assert_eq!(pace.due, Some(t));
+        pace.reported(t);
+        pace.changed(t + ms(100));
+        pace.changed(t + ms(600));
+        assert_eq!(pace.due, Some(t + REPORT_EVERY));
+        pace.reported(t + REPORT_EVERY);
+        assert_eq!(pace.due, None);
+        pace.changed(t + ms(5000));
+        assert_eq!(pace.due, Some(t + ms(5000)));
     }
 }
