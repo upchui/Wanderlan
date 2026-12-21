@@ -4,6 +4,15 @@ All notable changes to wanderlan are documented in this file.
 
 ## [Unreleased]
 
+- A new connection through the lane relay has all four WireGuard lanes at
+  once. Between a box with Linux 6.12 and one a real distance away, most
+  got one of them only after a second, and a short transfer was over by
+  then. The box that joins the lanes announced ports of its own too, which
+  nobody may use, and that brought the announcements of the other box out
+  of step; it announces none any more. This needs the new version on the
+  box that joins: a client site, or the one of two servers with the smaller
+  identity. A server that is also a client of the lanes of another one
+  announces as before.
 - `docs/how-it-works.md` says why some UDP datagrams reach a device behind a
   later one on a box with a kernel before 6.16 (about 1 in 1,000, mostly by
   one place), with the bundling and without: the kernel changes their order

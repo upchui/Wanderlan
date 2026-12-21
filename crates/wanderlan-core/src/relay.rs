@@ -17,7 +17,7 @@
 //! | What | Where |
 //! |---|---|
 //! | the daemon's MPTCP listener | `I:`[`PORTS`]`[0]` (51824), accepting only the inner addresses of the peers it relays with |
-//! | the path manager's three signal endpoints | `I:`[`PORTS`]`[1..4]` (51825 to 51827), announced on every leg; limits [`LIMIT_SUBFLOWS`] and [`LIMIT_ADD_ADDR_ACCEPTED`] |
+//! | the path manager's three signal endpoints, on a box that is the lane server of a peer | `I:`[`PORTS`]`[1..4]` (51825 to 51827), announced on every leg; limits [`LIMIT_SUBFLOWS`] and [`LIMIT_ADD_ADDR_ACCEPTED`] |
 //! | the subflow of lane `L` | port [`PORTS`]`[L]` at one end, routed by port into table [`table`]`(L)` at both ends ([`rules`]), where the peer's inner address leaves through lane `L`'s device ([`routes`]) |
 //! | the join guard | the lane client's joins survive, the lane server's are reset ([`nft_script`]): one subflow per lane |
 //!

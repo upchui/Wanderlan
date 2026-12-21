@@ -429,6 +429,12 @@ pub fn dump(own: Ipv4Addr) -> io::Result<Vec<Subflow>> {
     Ok(out)
 }
 
+/// A peer's kernel joined at this box's ports of lanes 1 to 3 (those of its
+/// signal endpoints): a subflow of the sample `all` has such a port here.
+pub fn joined(all: &[Subflow]) -> bool {
+    all.iter().any(|s| PORTS[1..].contains(&s.ports.0))
+}
+
 /// The TCP states of a socket that may still send: all but `TCP_CLOSE`
 /// (7), `TCP_LISTEN` (10) and TIME_WAIT (which only answers what comes in).
 const SENDING: u32 = 0xfff & !(1 << TIME_WAIT | 1 << 7 | 1 << 10);
@@ -737,6 +743,12 @@ mod tests {
         );
         // (Lane 2's sent 518 ms ago: it does not send.)
         assert_eq!(sending(&out), [(peer, vec![(0, 31_000)])].into());
+        // A join of this box at the peer's port and the first subflow of a
+        // leg are none at this box's ports of the lanes; one the peer joined.
+        assert!(!joined(&out));
+        let at_lane_1 = answer([240, 0, 0, 1], [240, 0, 0, 2], 51825, 40002);
+        assert_eq!(parse(&at_lane_1, own, &mut out), Part::More);
+        assert!(joined(&out));
         let mut error = vec![0u8; 36];
         error[0..4].copy_from_slice(&36u32.to_ne_bytes());
         error[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());

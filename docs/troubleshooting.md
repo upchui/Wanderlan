@@ -591,7 +591,8 @@ On the box itself:
   (TCP, one per lane, the lane being the relay port at either end), with
   their round trip, window and retransmissions.
 * `ip mptcp endpoint show` (the three signal endpoints at the inner
-  address, ports 51825 to 51827), `ip mptcp limits show` (6 subflows, 3
+  address, ports 51825 to 51827, on a box that is the lane server of a
+  peer; none on one that is lane client to all, such as a client site), `ip mptcp limits show` (6 subflows, 3
   accepted announcements at least), `sysctl net.mptcp.add_addr_timeout
   net.mptcp.blackhole_timeout` (1 and 0 while the relay runs), `ip rule
   show` (priorities 1090 to 1097, `proto 88`, `iif lo` unless `rp_filter`

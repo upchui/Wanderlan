@@ -1728,10 +1728,20 @@ them.
 
 **The legs.** A leg is an MPTCP connection between the inner addresses
 of the two boxes, inside WireGuard: opened to TCP 51824 over lane 1
-(`wlgx`). The MPTCP path manager of each box announces three signal
-endpoints, its inner address at TCP 51825 to 51827, and the lane
+(`wlgx`). The MPTCP path manager of the lane server announces three
+signal endpoints, its inner address at TCP 51825 to 51827, and the lane
 client's kernel joins them: the subflow of lane `n` has port
-51823 + `n` at one end. Rules by TCP port (priorities 1090 to 1097,
+51823 + `n` at one end. A box that is lane client to every peer it
+relays with (a client site always is) has no endpoints; they come and
+go with its roles, and go only once no leg has a lane there (the kernel
+would not listen at the port of such a lane again). What it announced its
+own guard would refuse (see below), and only cost time: every refused join
+made the server's kernel announce its next lane at once, the client's
+kernel holds one announcement at a time and dropped the one that came too
+early, and that lane joined a second late (1.4.0 and older, on many new
+legs). A server that is lane client to one peer and server to another
+announces to both.
+Rules by TCP port (priorities 1090 to 1097,
 `proto 88`) send each port into the routing table of its lane
 (`0x57470000` + `n` − 1), where the peer's inner address leaves by that
 lane's device. They take only what the box sends itself (`iif lo`): a
@@ -2164,9 +2174,9 @@ in its status (`lane relay: off (this box: …)`); its tunnels set at
 neither end have one lane.
 
 **What it changes on the box**, while a network has tunnels with lanes:
-the MPTCP path manager's three signal endpoints, which it announces on
-every MPTCP connection of the box, those of other programs too; its
-limits, raised to 6 subflows and 3 accepted announcements per connection
+the MPTCP path manager's three signal endpoints (only while the box is
+the lane server of a peer), which it announces on every MPTCP connection
+of the box, those of other programs too; its limits, raised to 6 subflows and 3 accepted announcements per connection
 (never lowered); `net.mptcp.add_addr_timeout` at 1 s;
 `net.mptcp.blackhole_timeout` at 0 (the detection of MPTCP blackholes
 off, for the box's other programs too: one that dials MPTCP over a path

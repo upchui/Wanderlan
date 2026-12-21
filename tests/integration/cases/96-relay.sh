@@ -373,11 +373,11 @@ n1=$(relay_inner96 natc1)
 s2=$(relay_inner96 site2)
 info "inner addresses: natc1 $n1, site2 $s2"
 
+# endpoints96 <box>: how many ports of lanes its kernel announces on the legs
+endpoints96() { x "$1" "ip mptcp endpoint show | grep -c '^240[.0-9]* port 5182[567] .*signal' || true"; }
+wait_eq 30 "site2: the path manager's signal endpoints at $s2, ports 51825 to 51827 (it is natc1's lane server)" 3 \
+  eval "x site2 \"ip mptcp endpoint show | grep -c '^$s2 port 5182[567] .*signal'\""
 for s in natc1 site2; do
-  own=$n1
-  [ "$s" = site2 ] && own=$s2
-  wait_eq 30 "$s: the path manager's signal endpoints at $own, ports 51825 to 51827" 3 \
-    eval "x $s \"ip mptcp endpoint show | grep -c '^$own port 5182[567] .*signal'\""
   check "$s: its limits are 6 subflows, 3 announcements taken" \
     x "$s" "ip mptcp limits show | grep -q 'add_addr_accepted 3 subflows 6'"
   check "$s: 8 rules by TCP port (prefs 1090 to 1097)" test "$(relay_rules96 "$s")" = 8
@@ -398,6 +398,8 @@ check "natc1: the join guard refuses site2's joins (natc1 is the lane client)" \
   x natc1 "nft list chain ip wanderlan relay-in | grep -q 'ip saddr $s2 tcp dport 51825-51827'"
 check "site2: no join guard (it is no lane client)" \
   x site2 "! nft list chain ip wanderlan relay-in"
+check "natc1: it announces no ports (it is the lane client of its only peer)" \
+  test "$(x natc1 'ip mptcp endpoint show | grep -c . || true')" = 0
 
 want=$'51824 51825 51826 51827 in\n51824 51825 51826 51827 out'
 wait_eq 90 "natc1: one leg each way, each one MPTCP connection with a subflow to 51824 to 51827" \
@@ -1432,7 +1434,7 @@ xp natc1 "$relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs again" x natc1 "wanderlan status --json"
 wait_eq 90 "natc1: site2 is ready for the relay again" true relay_st96 natc1 site2 '.ready'
 wait_eq 90 "natc1: one leg each way again" "$want" relay_legs96 natc1
-check "natc1: 3 MPTCP endpoints" test "$(x natc1 'ip mptcp endpoint show | grep -c .')" = 3
+check "natc1: no MPTCP endpoints, 3 at site2" test "$(endpoints96 natc1) $(endpoints96 site2)" = "0 3"
 check "natc1: the limits as before ($limits_on)" test "$(x natc1 'ip mptcp limits show')" = "$limits_on"
 check "natc1: 8 rules by TCP port" test "$(relay_rules96 natc1)" = 8
 check "natc1: as many veths of the relay as before ($veths)" test "$(relay_veths96 natc1)" = "$veths"
@@ -1706,20 +1708,32 @@ check "natc1 and site2: no packet failed to decode or compress" \
 
 begin "Lane relay: off where its namespace cannot be made, nothing relayed to a box without it"
 
-# natc1's daemon is killed (its stop does not run, as in a crash), the
-# cleanup the unit runs before every start removes what the relay left,
-# and the daemon starts without CAP_SYS_ADMIN (no namespace for the
-# relay). (site2's stop below is the other way out.)
-started=$(relay_log96 natc1 'Lane relay: on: ')
+# kill96 <box>: its daemon is killed (its stop does not run, as in a crash).
 # (The cleanup is refused while the lock of the daemon is held: until the
 # killed process is through its exit.)
-x natc1 'kill -KILL "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid
-  for i in $(seq 100); do flock -n /run/wanderlan/wanderland.lock true && break; sleep 0.1; done'
+kill96() {
+  x "$1" 'kill -KILL "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid
+    for i in $(seq 100); do flock -n /run/wanderlan/wanderland.lock true && break; sleep 0.1; done'
+}
+# site2 first: the lane server, whose kernel announces the ports of its lanes.
+kill96 site2
+check "site2: killed, the ports it announced are left" test "$(endpoints96 site2)" = 3
+x site2 "wanderland --cleanup" >/dev/null 2>&1 || true
+check "site2: the cleanup removed them" test "$(x site2 'ip mptcp endpoint show | grep -c . || true')" = 0
+xp site2 "$relay_env wl-daemon start"
+wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"
+wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
+check "site2: it announces them again" test "$(endpoints96 site2)" = 3
+# natc1's daemon is killed, the cleanup the unit runs before every start
+# removes what the relay left, and the daemon starts without CAP_SYS_ADMIN
+# (no namespace for the relay). (site2's stop below is the other way out.)
+started=$(relay_log96 natc1 'Lane relay: on: ')
+kill96 natc1
 check "natc1: killed, its relay's rules are left" test "$(relay_rules96 natc1)" = 8
 cleanup_out=$(x natc1 "wanderland --cleanup 2>&1; echo \"exit \$?\"")
 info "natc1: wanderland --cleanup: $(printf '%s' "$cleanup_out" | grep -E 'relay|ERROR|exit' | tr '\n' ' ')"
 check "natc1: the cleanup went through" test "${cleanup_out##*$'\n'}" = "exit 0"
-check "natc1: the cleanup removed the MPTCP endpoints" \
+check "natc1: no MPTCP endpoints" \
   test "$(x natc1 'ip mptcp endpoint show | grep -c . || true')" = 0
 check "natc1: the limits are back ($limits_natc1)" test "$(x natc1 'ip mptcp limits show')" = "$limits_natc1"
 check "natc1: no rules by TCP port" test "$(relay_rules96 natc1)" = 0
