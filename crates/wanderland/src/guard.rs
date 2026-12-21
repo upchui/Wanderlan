@@ -200,8 +200,9 @@ pub fn set(wanted: Wanted) {
     let swept = sweep(&wanted);
     if swept.closed > 0 {
         info!(
-            "{} sockets of other users that reached the tunnels were closed",
-            swept.closed
+            "Closed {} socket{} of other users that reached the tunnels",
+            swept.closed,
+            if swept.closed == 1 { "" } else { "s" }
         );
     }
     // (Told by the networks' events, see `problem`.)

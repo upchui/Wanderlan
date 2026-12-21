@@ -6376,7 +6376,8 @@ impl Controller {
         };
         if let Some(n) = self.pmtu.feed(drops, std::time::Instant::now()) {
             info!(
-                "{n} ICMP messages that would lower the path MTU below the measured paths were dropped; measuring the paths again"
+                "Dropped {n} ICMP message{} that would lower the path MTU below the measured paths; measuring the paths again",
+                if n == 1 { "" } else { "s" }
             );
             self.generation += 1;
             self.publish();
