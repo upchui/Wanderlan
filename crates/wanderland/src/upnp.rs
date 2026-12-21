@@ -810,7 +810,7 @@ impl Shared {
         let (result, change) = {
             let mut claims = lock(&self.claims);
             let mut guard = lock(&self.state);
-            // (Under the lock the gateway clears its table with as it ends.)
+            // (The gateway clears its table under this lock as it ends.)
             if self.stopped.load(Ordering::Relaxed) {
                 return None;
             }

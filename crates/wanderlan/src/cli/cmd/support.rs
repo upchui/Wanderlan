@@ -204,7 +204,8 @@ pub(crate) async fn support(socket: &Path, output: Option<&Path>) -> Result<Exit
         format!("wanderlan {}\n", wanderlan_core::version_line()),
     );
     let (site, ports) = from_daemon(socket, &mut bundle).await;
-    // The default name has the site the daemon named, else the host.
+    // The default name is that of the site the daemon named, else that of
+    // the host.
     if let Some(site) = site.as_deref().filter(|s| site_name_error(s).is_some()) {
         bundle.error(
             "the name of the bundle",
@@ -703,7 +704,7 @@ mod tests {
         assert_eq!(bundle.errors.len(), 3, "{:?}", bundle.errors);
     }
 
-    /// A network whose name the daemon gives is no name of a network is
+    /// A network whose name from the daemon is not a valid network name is
     /// left out of the bundle, and errors.txt says so.
     #[tokio::test]
     async fn a_network_without_a_valid_name_is_left_out() {

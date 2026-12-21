@@ -372,8 +372,8 @@ impl Senders {
 /// sockets of wanderlan never send: neither TCP nor UDP, or with IP options
 /// or extension headers (where the rule would not find the port, and the
 /// kernel lowers the path MTU all the same). The kernel keeps the path MTU
-/// per destination: a forged message from anywhere lowered it towards a
-/// peer for every tunnel there for ten minutes. Each dropped message is
+/// per destination: a forged message from anywhere would lower it towards
+/// a peer for every tunnel there for ten minutes. Each dropped message is
 /// counted ([`pmtu_drops`]): a real path that got narrower would be
 /// dropped too, so the daemon measures the paths again (at most once in a
 /// few minutes).

@@ -3949,8 +3949,8 @@ impl Controller {
                     self.events
                         .emit(Level::Warn, peer.as_deref(), report.message);
                 } else if self.runtime.blocked.insert(report.port.clone()) {
-                    // When it comes up on its own, and how at once once the
-                    // loop is fixed.
+                    // When it comes up on its own, and how to bring it up at
+                    // once when the loop is fixed.
                     let (after, count) = self
                         .loop_retries
                         .block(&report.port, std::time::Instant::now());

@@ -629,8 +629,8 @@ async fn serve(
 
 /// What this site answers a request `word` in the clear, of a site of an
 /// older version: why not, with the release of this one (of `own`, its
-/// version line; the commit is none of the business of a site that proved
-/// nothing). `None`: no such request.
+/// version line; a site that proved nothing does not learn the commit).
+/// `None`: no such request.
 fn in_the_clear(word: &str, own: &str) -> Result<Option<String>> {
     let own = wanderlan_core::release(own);
     Ok(Some(match word {
@@ -1438,9 +1438,9 @@ pub(crate) async fn connect_channel(
 }
 
 /// `error` of an exchange with a peer whose probes say it runs `version`
-/// (empty: they say none, a version before that): where the peer closed
+/// (empty: they say none, a version before that); where the peer closed
 /// the connection at once ([`CLOSED`]) and runs a version before the
-/// encrypted channel, that it does.
+/// encrypted channel, it says that instead.
 pub fn with_version(error: String, version: Option<&str>) -> String {
     match (error.strip_suffix(CLOSED), version) {
         (Some(peer), Some(version)) if before_channel(version) => {
