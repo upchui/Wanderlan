@@ -129,23 +129,55 @@ fn pictographic(c: char) -> bool {
 }
 
 /// `text` with `max` characters at most: a longer one is cut, and `…`
-/// takes the place of the last character kept.
+/// takes the place of the last character kept (where there is room for
+/// it). The cut leaves no joiner or variation selector without the emoji
+/// it belongs to.
 pub fn cut(text: &str, max: usize) -> String {
     if text.chars().nth(max).is_none() {
         return text.to_string();
     }
-    let mut kept: String = text.chars().take(max.saturating_sub(1)).collect();
-    kept.push('\u{2026}');
-    kept
+    let Some(room) = max.checked_sub(1) else {
+        return String::new();
+    };
+    let end = text
+        .char_indices()
+        .nth(room)
+        .map_or(text.len(), |(at, _)| at);
+    format!("{}\u{2026}", whole(&text[..end]))
 }
 
-/// `text` with `max` bytes at most, cut at a character as [`cut`] does.
+/// `text` with `max` bytes at most, cut at a character as [`cut`] does;
+/// below the bytes of `…`, without it.
 pub fn cut_bytes(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
-    let end = text.floor_char_boundary(max.saturating_sub('\u{2026}'.len_utf8()));
-    format!("{}\u{2026}", &text[..end])
+    let ellipsis = '\u{2026}'.len_utf8();
+    if max < ellipsis {
+        return whole(&text[..text.floor_char_boundary(max)]).to_string();
+    }
+    let end = text.floor_char_boundary(max - ellipsis);
+    format!("{}\u{2026}", whole(&text[..end]))
+}
+
+/// `kept`, the start of a text, without a joiner or variation selector at
+/// its end that the rest of the text would have given a meaning: an emoji
+/// after a joiner, a keycap mark after a variation selector.
+fn whole(kept: &str) -> &str {
+    let mut kept = kept;
+    while let Some(last) = kept.chars().next_back() {
+        let before = &kept[..kept.len() - last.len_utf8()];
+        let dangling = match last {
+            '\u{200d}' => true,
+            '\u{fe0e}' | '\u{fe0f}' => !before.chars().next_back().is_some_and(pictographic),
+            _ => false,
+        };
+        if !dangling {
+            break;
+        }
+        kept = before;
+    }
+    kept
 }
 
 /// Puts every text in `value` through `clean_text`, wherever it is (also
@@ -225,6 +257,53 @@ mod tests {
         let cut = cut_bytes("abc\u{1f600}defgh", 9);
         assert_eq!(cut, "abc\u{2026}");
         assert!(cut.len() <= 9);
+    }
+
+    /// A text cut after `line` ends in no joiner or variation selector
+    /// that `line` would not keep there: the event a daemon keeps reads
+    /// the same once the API cleans it again.
+    #[test]
+    fn a_cut_leaves_no_joiner_without_its_emoji() {
+        let woman_laptop = "\u{1f469}\u{200d}\u{1f4bb}";
+        // The joiner is the last character kept before the cut.
+        let text = format!("{}{woman_laptop}y", "x".repeat(EVENT_CHARS - 3));
+        let event = cut(&line(&text), EVENT_CHARS);
+        assert_eq!(line(&event), event);
+        assert!(event.chars().count() <= EVENT_CHARS);
+    }
+
+    /// A keycap cut before its enclosing mark keeps no variation selector.
+    #[test]
+    fn a_cut_keycap_keeps_no_variation_selector() {
+        let text = format!("{}1\u{fe0f}\u{20e3}y", "x".repeat(EVENT_CHARS - 3));
+        let event = cut(&line(&text), EVENT_CHARS);
+        assert_eq!(line(&event), event);
+    }
+
+    /// The limits hold also below the size of the ellipsis: a cut to no
+    /// character is empty, a cut to fewer bytes than it takes has none.
+    #[test]
+    fn a_cut_holds_every_limit() {
+        assert_eq!(cut("abc", 0), "");
+        assert_eq!(cut("abc", 1), "\u{2026}");
+        let text = "\u{30d7}a\u{1f469}\u{200d}\u{1f4bb}e\u{301}\u{1f1e6}\u{1f1f9}\u{fc}";
+        for max in 0..=text.len() + 1 {
+            let out = cut_bytes(text, max);
+            assert!(out.len() <= max, "{max}: {out:?}");
+            assert!(
+                text.starts_with(out.trim_end_matches('\u{2026}')),
+                "{max}: {out:?}"
+            );
+        }
+    }
+
+    /// The table of emoji is in order and its ranges do not overlap (the
+    /// binary search needs it).
+    #[test]
+    fn the_emoji_table_is_in_order() {
+        for pair in emoji::PICTOGRAPHIC.windows(2) {
+            assert!(pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0, "{pair:?}");
+        }
     }
 
     #[test]
