@@ -135,7 +135,8 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
           BEFORE: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha }}
-          ORIGIN_TOKEN: ${{ github.token }}
+          # (Only a push gets the token: a pull request runs its own scripts.)
+          ORIGIN_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: |
           . scripts/origin.sh
           # After a force push the commit before is in no branch any more:
