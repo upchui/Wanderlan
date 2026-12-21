@@ -261,6 +261,27 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             ),
         ));
     }
+    // VLANs that learn no new IPv6 router for now: too many came within
+    // the hour (forged advertisements?).
+    let held: Vec<String> = status
+        .breakout
+        .iter()
+        .filter_map(|b| {
+            b.routers6_full
+                .as_ref()
+                .map(|why| format!("VLAN {}: {why}", b.vid))
+        })
+        .collect();
+    if !held.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            "IPv6 routers held",
+            format!(
+                "the breakout learns no new IPv6 router: {}",
+                held.join("; ")
+            ),
+        ));
+    }
     // Encrypted tunnels whose peer answers the probes but not WireGuard:
     // its port is closed somewhere (no first handshake within seconds, or
     // none for minutes: a session is renewed every few minutes).
@@ -382,6 +403,41 @@ mod tests {
 
     use super::*;
     use crate::tui::fixtures;
+
+    /// A VLAN that learns no new IPv6 router for now is a warning.
+    #[test]
+    fn a_vlan_that_learns_no_new_ipv6_router_is_a_problem() {
+        let mut status = fixtures::status();
+        status.breakout = vec![wanderlan_core::api::BreakoutStatus {
+            vid: 20,
+            bridge: "br0".into(),
+            router: "wlbo20".into(),
+            uplink: None,
+            except: Vec::new(),
+            ipv4: Default::default(),
+            ipv6: Default::default(),
+            ready: true,
+            blocked: None,
+            rx_bps: 0,
+            tx_bps: 0,
+            traffic: Default::default(),
+            upnp: None,
+            routers6: Vec::new(),
+            routers6_full: Some("16 new IPv6 routers learned within the hour".into()),
+            fastpath: None,
+            check: None,
+            notes: Vec::new(),
+        }];
+        let full = problems(&status)
+            .into_iter()
+            .find(|p| p.short == "IPv6 routers held")
+            .expect("a problem");
+        assert_eq!(full.severity, Severity::Warning);
+        assert!(
+            full.text.contains("VLAN 20: 16 new IPv6 routers"),
+            "{full:?}"
+        );
+    }
 
     #[test]
     fn the_status_line_and_the_check_say_the_same() {

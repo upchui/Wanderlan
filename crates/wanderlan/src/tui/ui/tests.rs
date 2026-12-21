@@ -1497,6 +1497,20 @@ pub(super) fn with_breakouts() -> App {
     app
 }
 
+/// A VLAN that learns no new IPv6 router for now (too many came within
+/// the hour) says so at its breakout.
+#[test]
+fn a_breakout_says_when_it_learns_no_new_ipv6_router() {
+    let mut app = with_breakouts();
+    let mut status = app.status.clone().unwrap();
+    let full = "16 new IPv6 routers learned within the hour (forged advertisements?): no new one is learned for 12 more minutes";
+    status.breakout[0].routers6_full = Some(full.into());
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
+    let screen = render_size(&app, 160, 40);
+    assert!(screen.contains(full), "{screen}");
+}
+
 /// The breakouts, and port forwards of hq (this site) and shop.
 pub(super) fn with_forwards() -> App {
     use wanderlan_core::api::ForwardStatus;

@@ -415,6 +415,13 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                                 theme::dim(),
                             ));
                         }
+                        // It learns no new router for now (forged
+                        // advertisements?).
+                        if name == "IPv6"
+                            && let Some(why) = &b.routers6_full
+                        {
+                            lines.push(Line::styled(format!("{at} {why}"), theme::warn()));
+                        }
                     }
                     (None, Some(why)) => lines.push(Line::styled(
                         format!("{at} {name} goes through the tunnel: {why}"),
