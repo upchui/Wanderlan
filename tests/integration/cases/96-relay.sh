@@ -374,7 +374,7 @@ s2=$(relay_inner96 site2)
 info "inner addresses: natc1 $n1, site2 $s2"
 
 # endpoints96 <box>: how many ports of lanes its kernel announces on the legs
-endpoints96() { x "$1" "ip mptcp endpoint show | grep -c '^240[.0-9]* port 5182[567] .*signal' || true"; }
+endpoints96() { x "$1" "ip mptcp endpoint show | grep -c '^24[0-7][.][.0-9]* port 5182[567] .*signal' || true"; }
 wait_eq 30 "site2: the path manager's signal endpoints at $s2, ports 51825 to 51827 (it is natc1's lane server)" 3 \
   eval "x site2 \"ip mptcp endpoint show | grep -c '^$s2 port 5182[567] .*signal'\""
 for s in natc1 site2; do
