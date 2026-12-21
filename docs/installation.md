@@ -274,7 +274,10 @@ group), nor the files of its state in `/var/lib/wanderlan` (0640), and the
 daemon follows no symbolic link when it reads its files: a member of the
 group does not get it to copy a file of root's. What the daemon recorded
 about the box (sysctls, RPS, the TCP congestion control, qdiscs) is put back
-only where the record holds values of the kind wanderlan sets. A symbolic link where a
+only where the record holds values of the kind wanderlan sets. Other users
+of the box, in the group or not, do not reach the tunnels: only root sends
+to their inner addresses and binds the ports of wanderlan (a monitoring
+agent that probes the inner addresses runs as root). A symbolic link where a
 directory of a network belongs leaves that network out; `wanderlan status`
 names it.
 

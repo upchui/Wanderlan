@@ -21,6 +21,7 @@ mod fdb_guard;
 mod files;
 mod former;
 mod fwcheck;
+mod guard;
 mod history;
 mod host;
 mod invites;
@@ -170,6 +171,9 @@ fn main() -> ExitCode {
         compress_switch();
         headers_switch();
         bundle_switch();
+        // Before the daemon binds its ports: local users are kept from them
+        // and from the tunnels from the start.
+        guard::start();
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

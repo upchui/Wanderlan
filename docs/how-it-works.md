@@ -49,7 +49,12 @@ once more before every start in case that could not run):
   provider or CGNAT uses, which never leaves the box but encrypted) and a
   route (/32, `proto static`) to the inner address of every encrypted
   peer, added only where the box has no route to that address through
-  another interface (it replaces only one of its own). Its private key is derived from the identity; each peer has the
+  another interface (it replaces only one of its own). Only root sends to
+  the inner addresses (240.0.0.0/4, the box's own excepted) and binds a
+  port of wanderlan: cgroup programs on the connect, sendmsg and bind
+  calls keep other users of the box from the tunnels, as from the peers of
+  plain tunnels at their tunnel port (`wanderlan status` warns where the
+  kernel cannot). Its private key is derived from the identity; each peer has the
   public key from its probes, the preshared key of the pair and its inner
   address as allowed IP (/32). A server or a client has the address and WireGuard
   port of its server as endpoint (a client with a keepalive every 25 s),

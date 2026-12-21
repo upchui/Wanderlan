@@ -21,8 +21,10 @@ ExecStartPre=-+/usr/bin/wanderland --cleanup
 # which nothing uses yet. For the lane relay: nft_reject_ipv4 (its join
 # guard resets a join it refuses; it drops without), inet_diag, tcp_diag
 # and mptcp_diag (the subflows of its legs for the status, and clearing
-# the sockets in TIME_WAIT at its lane ports).
-ExecStartPre=-+/sbin/modprobe -a bridge vxlan veth sch_ingress cls_bpf nf_tables wireguard sch_fq nft_reject_ipv4 inet_diag tcp_diag mptcp_diag
+# the sockets in TIME_WAIT at its lane ports). udp_diag with tcp_diag: the
+# sockets of other users that reached the tunnels before the daemon kept
+# them out are closed.
+ExecStartPre=-+/sbin/modprobe -a bridge vxlan veth sch_ingress cls_bpf nf_tables wireguard sch_fq nft_reject_ipv4 inet_diag tcp_diag udp_diag mptcp_diag
 # What the kernel has, seen with full rights (the daemon sees no
 # /lib/modules): for its warnings and its status.
 ExecStartPre=-+/bin/sh -c '/usr/bin/wanderlan kernel --json > /run/wanderlan/kernel.json'

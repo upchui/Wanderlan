@@ -58,6 +58,7 @@ pub mod relay_hook;
 pub mod relay_net;
 pub mod resume;
 pub mod shape;
+pub mod sock_guard;
 pub mod speed;
 pub mod split;
 pub mod storm;

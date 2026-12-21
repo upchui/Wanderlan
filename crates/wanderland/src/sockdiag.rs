@@ -17,8 +17,11 @@ pub(crate) const ACKED: u16 = 0x0001 | 0x0004;
 /// `INET_DIAG_REQ_BYTECODE`.
 pub(crate) const REQ_BYTECODE: u16 = 1;
 
-/// TCP of IPv4, as `(family, protocol)`.
+/// TCP and UDP of IPv4 and IPv6, as `(family, protocol)`.
 pub(crate) const TCP4: (u8, u8) = (2, 6);
+pub(crate) const TCP6: (u8, u8) = (10, 6);
+pub(crate) const UDP4: (u8, u8) = (2, 17);
+pub(crate) const UDP6: (u8, u8) = (10, 17);
 
 /// A request (sequence number `seq`) of the kind and flags given for the
 /// sockets of `(family, protocol)`: `struct inet_diag_req_v2` with the
