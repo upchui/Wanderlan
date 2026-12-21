@@ -2,8 +2,9 @@
 //! who it is: per network of the source ([`crate::net::source_prefix`]),
 //! per peer, and for all together. A bucket holds what its rate gives in
 //! its period and fills at that rate; a table of them is bounded, and a
-//! full one gives up a bucket at a time (one that filled up again first,
-//! which knows nothing a new one would not, else the one unused longest).
+//! full one gives up buckets (those that filled up again first, which know
+//! nothing a new one would not, else those unused longest), several at a
+//! time so that the next new ones cost no pass over the table.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -117,8 +118,11 @@ impl<K: Hash + Eq + Copy> Buckets<K> {
         }
     }
 
-    /// Room for one more bucket: those full again go first, else the one
-    /// unused longest.
+    /// Room for one more bucket, and for an eighth of the table more: a
+    /// pass over all of them comes at most once in that many new ones (else
+    /// anyone who sends from ever new sources would have each of its
+    /// packets pay for one). Those full again go first, then those unused
+    /// longest.
     fn make_room(&mut self, now: Instant) {
         if self.map.len() < self.max {
             return;
@@ -126,13 +130,23 @@ impl<K: Hash + Eq + Copy> Buckets<K> {
         let rate = self.rate;
         let full = f64::from(rate.n);
         self.map.retain(|_, b| b.level(rate, now) < full);
-        if self.map.len() < self.max {
+        let room = (self.max / 8).max(1);
+        let over = (self.map.len() + room).saturating_sub(self.max);
+        if over == 0 {
             return;
         }
-        let oldest = self.map.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k);
-        if let Some(key) = oldest {
-            self.map.remove(&key);
-        }
+        let mut ats: Vec<Instant> = self.map.values().map(|b| b.at).collect();
+        let (_, &mut cut, _) = ats.select_nth_unstable(over - 1);
+        // Those before the cut, then of those at it as many as are missing.
+        self.map.retain(|_, b| b.at >= cut);
+        let mut left = (self.map.len() + room).saturating_sub(self.max);
+        self.map.retain(|_, b| {
+            if left > 0 && b.at == cut {
+                left -= 1;
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -227,6 +241,27 @@ mod tests {
         assert!(b.take(1, t0));
         assert!(!b.take(1, later + Duration::from_millis(100)));
         assert!(b.take(1, later + Duration::from_millis(260)));
+    }
+
+    /// A full table makes room for several new buckets at once (those
+    /// unused longest go): the next ones cost no pass over all of them.
+    #[test]
+    fn a_full_table_makes_room_for_several_at_once() {
+        let mut b = Buckets::new(Rate::per_minute(5), 64);
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        for key in 0..64u32 {
+            assert!(b.take(key, at(u64::from(key))));
+        }
+        assert!(b.take(100, at(100)));
+        assert_eq!(b.map.len(), 64 - 64 / 8 + 1);
+        assert!((0..8).all(|key| !b.map.contains_key(&key)));
+        assert!(b.map.contains_key(&8));
+        // Room for the next ones without a pass.
+        for key in 101..108 {
+            assert!(b.take(key, at(101)));
+        }
+        assert_eq!(b.map.len(), 64);
     }
 
     #[test]
