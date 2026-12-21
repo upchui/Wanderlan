@@ -51,7 +51,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt as _;
@@ -210,11 +210,17 @@ struct View {
 /// whether it is that of IPv6.
 type ListenerKey = ((u32, u16), bool);
 
-/// The accept of a listener.
+/// The accept of a listener: its task ends when this goes.
 #[derive(Debug)]
 struct Accept {
     listener: Arc<OwnedFd>,
     task: JoinHandle<()>,
+}
+
+impl Drop for Accept {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// The splits of a run.
@@ -418,13 +424,9 @@ impl Splitter {
             .collect();
         let mut accepts = lock(&self.accepts);
         accepts.retain(|key, a| {
-            let same = listeners
+            listeners
                 .get(key)
-                .is_some_and(|l| Arc::ptr_eq(l, &a.listener));
-            if !same {
-                a.task.abort();
-            }
-            same
+                .is_some_and(|l| Arc::ptr_eq(l, &a.listener))
         });
         for ((key, v6), listener) in listeners {
             if accepts.contains_key(&(key, v6)) {
@@ -432,7 +434,7 @@ impl Splitter {
             }
             match watch(listener.clone()) {
                 Ok(fd) => {
-                    let task = tokio::spawn(self.clone().accept(fd, key));
+                    let task = tokio::spawn(Self::accept(Arc::downgrade(self), fd, key));
                     accepts.insert((key, v6), Accept { listener, task });
                 }
                 Err(e) => warn!(
@@ -777,9 +779,7 @@ impl Splitter {
 
     /// At the stop: nothing accepted any more, every split reset.
     pub fn stop(&self) {
-        for (_, a) in std::mem::take(&mut *lock(&self.accepts)) {
-            a.task.abort();
-        }
+        lock(&self.accepts).clear();
         self.engine.stop();
     }
 
@@ -810,15 +810,22 @@ impl Splitter {
     }
 
     /// The listener of the network VLAN `key` (bridge, VLAN): every
-    /// connection it accepts begins a split.
-    async fn accept(self: Arc<Self>, fd: AsyncFd<Arc<OwnedFd>>, key: (u32, u16)) {
+    /// connection it accepts begins a split, while the splits are there.
+    async fn accept(splitter: Weak<Self>, fd: AsyncFd<Arc<OwnedFd>>, key: (u32, u16)) {
         let e = accept_all(
             &fd,
             accept4,
-            |conn| {
-                tokio::spawn(self.clone().begin_a(conn, key));
+            |conn| match splitter.upgrade() {
+                Some(s) => {
+                    tokio::spawn(s.begin_a(conn, key));
+                }
+                None => reset(std::net::TcpStream::from(conn)),
             },
-            |e| self.accept_failed(key.1, e),
+            |e| {
+                if let Some(s) = splitter.upgrade() {
+                    s.accept_failed(key.1, e);
+                }
+            },
         )
         .await;
         warn!(
@@ -1620,6 +1627,30 @@ mod tests {
         assert_eq!(leg_cap(1024, 1), 128);
         assert_eq!(leg_cap(1024, 3), LEGS_MIN);
         assert_eq!(leg_cap(100, 1), LEGS_MIN, "fewer than the spare ones");
+    }
+
+    /// The accept of a listener that goes (dropped) ends its task.
+    #[tokio::test]
+    async fn an_accept_that_goes_ends_its_task() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Arc::new(OwnedFd::from(listener));
+        let held = Arc::new(());
+        let task = {
+            let held = held.clone();
+            tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            })
+        };
+        tokio::task::yield_now().await;
+        drop(Accept { listener, task });
+        for _ in 0..100 {
+            if Arc::strong_count(&held) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&held), 1, "the task ended");
     }
 
     /// A device whose connection the other box's restart reset may connect
