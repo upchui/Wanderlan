@@ -845,9 +845,9 @@ that is neither TCP nor UDP or carries IP options or extension headers:
 the kernel keeps the path MTU per destination, and such a message from
 anywhere would lower it towards a peer for ten minutes. The floor moves
 only by 8 bytes or more. Where the rules drop one, the daemon measures
-the paths again at once: a path that really got narrower is found that
-way. A message that quotes another service's UDP port on the box is not
-dropped. TCP SYNs (and SYN-ACKs)
+the paths again (at most once in 5 minutes): a path that really got
+narrower is found that way. A message that quotes another service's UDP
+port on the box is not dropped. TCP SYNs (and SYN-ACKs)
 entering or leaving a tunnel port are clamped to
 
 `MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`

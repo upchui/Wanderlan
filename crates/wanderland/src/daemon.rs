@@ -672,9 +672,9 @@ struct Controller {
     /// The broadcasts the tunnels dropped beyond the limits (`storm`), as
     /// the rounds read them.
     storm: crate::storm::StormWatch,
-    /// The ICMP messages the guard of the path MTU dropped, as the last
-    /// round read them ([`Self::watch_pmtu`]).
-    pmtu_drops: u64,
+    /// The ICMP messages the guard of the path MTU dropped, as the rounds
+    /// read them ([`Self::watch_pmtu`]).
+    pmtu: PmtuWatch,
     inputs: mpsc::Sender<Input>,
     /// What the configuration sync knows (see [`SyncState`]).
     sync: SyncState,
@@ -1484,7 +1484,7 @@ impl Controller {
             client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
             storm: crate::storm::StormWatch::default(),
-            pmtu_drops: 0,
+            pmtu: PmtuWatch::default(),
             inputs: inputs_tx,
             sync: SyncState::new(Instant::now()),
             signing: Signing::default(),
@@ -6290,10 +6290,9 @@ impl Controller {
 
     /// The ICMP messages that would have lowered the path MTU of the box's
     /// ports below the floor ([`wanderlan_core::sys::nft_ip::PmtuGuard`]):
-    /// where more were dropped since the last round, the paths to the peers
-    /// are measured again at once (one that got narrower than the floor
-    /// would be dropped too). A lower count (the table was written anew)
-    /// counts from there.
+    /// where more were dropped, the paths to the peers are measured again
+    /// (one that got narrower than the floor would be dropped too), at most
+    /// once in [`PMTU_AGAIN`] ([`PmtuWatch`]).
     async fn watch_pmtu(&mut self) {
         let drops = match self.sys.pmtu_drops().await {
             Ok(drops) => drops,
@@ -6302,11 +6301,9 @@ impl Controller {
                 return;
             }
         };
-        let before = std::mem::replace(&mut self.pmtu_drops, drops);
-        if drops > before {
+        if let Some(n) = self.pmtu.feed(drops, std::time::Instant::now()) {
             info!(
-                "{} ICMP messages that would lower the path MTU below the measured paths were dropped; measuring the paths again",
-                drops - before
+                "{n} ICMP messages that would lower the path MTU below the measured paths were dropped; measuring the paths again"
             );
             self.generation += 1;
             self.publish();
@@ -7049,9 +7046,67 @@ fn pacer_lanes(
         .collect()
 }
 
+/// The least time between two measurements of the paths that the drops of
+/// the guard of the path MTU ask for ([`PmtuWatch`]).
+const PMTU_AGAIN: Duration = Duration::from_secs(300);
+
+/// The drops of the guard of the path MTU as the rounds read them: where
+/// more were dropped, the paths are measured again, at most once in
+/// [`PMTU_AGAIN`]; what is dropped meanwhile asks for the next one. A
+/// forged message each round so costs a measurement every few minutes at
+/// most.
+#[derive(Debug, Default)]
+struct PmtuWatch {
+    /// The count read last.
+    seen: u64,
+    /// The drops since the last measurement asked for.
+    pending: u64,
+    /// When one was asked for last.
+    asked: Option<std::time::Instant>,
+}
+
+impl PmtuWatch {
+    /// The count as read at `now` (lower than before: the rules are new
+    /// and count from 0): the drops since the last measurement where the
+    /// paths are to be measured again now.
+    fn feed(&mut self, drops: u64, now: std::time::Instant) -> Option<u64> {
+        let new = drops.checked_sub(self.seen).unwrap_or(drops);
+        self.seen = drops;
+        self.pending = self.pending.saturating_add(new);
+        if self.pending == 0
+            || self
+                .asked
+                .is_some_and(|at| now.duration_since(at) < PMTU_AGAIN)
+        {
+            return None;
+        }
+        self.asked = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_icmp_measures_the_paths_again_at_most_every_few_minutes() {
+        let start = std::time::Instant::now();
+        let mut watch = PmtuWatch::default();
+        assert_eq!(watch.feed(0, start), None, "nothing dropped");
+        assert_eq!(watch.feed(1, start), Some(1));
+        // One more each round (30 s): told only after the pause, with all
+        // that came meanwhile.
+        let mut asked = Vec::new();
+        for round in 1..=12u64 {
+            let at = start + Duration::from_secs(30 * round);
+            asked.extend(watch.feed(1 + round, at).map(|n| (round, n)));
+        }
+        assert_eq!(asked, [(10, 10)]);
+        // New rules count from 0.
+        let later = start + PMTU_AGAIN * 3;
+        assert_eq!(watch.feed(2, later), Some(4));
+    }
 
     /// A peer set anew at its restart that has not shaken hands since (its
     /// first handshake came before it knew this site's key) is set anew

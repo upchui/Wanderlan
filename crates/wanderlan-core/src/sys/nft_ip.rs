@@ -372,7 +372,8 @@ impl Senders {
 /// per destination: a forged message from anywhere lowered it towards a
 /// peer for every tunnel there for ten minutes. Each dropped message is
 /// counted ([`pmtu_drops`]): a real path that got narrower would be
-/// dropped too, so the daemon measures the paths again at once.
+/// dropped too, so the daemon measures the paths again (at most once in a
+/// few minutes).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PmtuGuard {
     /// The UDP ports of the box's sockets of wanderlan: the control, tunnel,
