@@ -211,7 +211,7 @@ ENTRYPOINT ["modprobe", "-a"]
 # Tools to build and sign the APT repository (apt-ftparchive, gpg).
 FROM ${DEBIAN_IMAGE} AS aptrepo
 RUN apt-get update \
- && apt-get install -y --no-install-recommends apt-utils gnupg gzip ca-certificates \
+ && apt-get install -y --no-install-recommends apt-utils gnupg gpgv gzip ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # A fresh Debian/Ubuntu that installs wanderlan from the published APT

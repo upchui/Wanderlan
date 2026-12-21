@@ -25,7 +25,15 @@ export GNUPGHOME="$work/gnupg"
 mkdir -m 700 "$GNUPGHOME"
 gpg --batch --quiet --passphrase '' --quick-gen-key 'wanderlan test <test@example.invalid>' ed25519 sign never
 APT_GPG_PRIVATE_KEY=$(gpg --batch --armor --export-secret-keys)
-export APT_GPG_PRIVATE_KEY KEEP=3 KEEP_FOREVER="0.1.0 1.0.5"
+APT_KEY_FPR=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
+APT_KEY_FILE="$work/key.gpg"
+gpg --batch --armor --export "$APT_KEY_FPR" > "$APT_KEY_FILE"
+export APT_GPG_PRIVATE_KEY APT_KEY_FPR APT_KEY_FILE KEEP=3 KEEP_FOREVER="0.1.0 1.0.5"
+# Another key, of no one the repository trusts.
+other="$work/other"
+mkdir -m 700 "$other"
+gpg --homedir "$other" --batch --quiet --passphrase '' --quick-gen-key 'other <other@example.invalid>' ed25519 sign never
+other_fpr=$(gpg --homedir "$other" --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
 
 # Builds a minimal package wanderlan_<version>_<arch>.deb.
 mkdeb() {
@@ -113,12 +121,69 @@ grep -q 'is not newer than 1.0.12' "$work/publish.log" || { cat "$work/publish.l
 [ "$before" = "$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)" ] || fail "a refused version changed the repository"
 echo "versions OK: an older version is refused"
 
+# The published repository is checked against the signing key first: a
+# publication never signs what the key did not sign before.
+rel="$pages/apt/dists/stable"
+refused() { # <reason> <deb>...: refused for <reason>, the repository unchanged
+  local reason="$1" before
+  shift
+  before=$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)
+  if (cd "$work" && /w/scripts/apt-repo.sh pages "$@") > "$work/publish.log" 2>&1; then
+    fail "published although $reason"
+  fi
+  grep -qF "$reason" "$work/publish.log" || { cat "$work/publish.log" >&2; fail "no reason given: $reason"; }
+  [ "$before" = "$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)" ] \
+    || fail "a refused publication changed the repository ($reason)"
+}
+next=$(mkdeb 1.0.13 amd64)
+unlisted="not one the signed indices list"
+cp "$(mkdeb 1.0.4 amd64)" "$pool/"
+refused "$unlisted" "$next"
+rm "$pool/wanderlan_1.0.4_amd64.deb"
+cp "$pool/wanderlan_1.0.12_amd64.deb" "$work/published.deb"
+cp "$work/rebuilt/wanderlan_1.0.12_amd64.deb" "$pool/"
+refused "$unlisted" "$next"
+cp "$work/published.deb" "$pool/wanderlan_1.0.12_amd64.deb"
+mkdir "$pages/apt/pool/main/x"
+cp "$(mkdeb 1.0.99 amd64)" "$pages/apt/pool/main/x/"
+refused "$unlisted" "$next"
+rm -r "$pages/apt/pool/main/x"
+ln -s ../../../../../key.gpg "$pool/wanderlan_1.0.98_amd64.deb"
+refused "symbolic link" "$next"
+rm "$pool/wanderlan_1.0.98_amd64.deb"
+cp "$rel/main/binary-amd64/Packages.gz" "$rel/main/binary-amd64/Packages.xz"
+refused "files no publication makes" "$next"
+rm "$rel/main/binary-amd64/Packages.xz"
+cp "$rel/main/binary-amd64/Packages" "$work/Packages"
+printf '\n' >> "$rel/main/binary-amd64/Packages"
+refused "is not the one InRelease signs" "$next"
+cp "$work/Packages" "$rel/main/binary-amd64/Packages"
+cp "$rel/InRelease" "$work/InRelease"
+gpg --homedir "$other" --batch --yes --clearsign -o "$rel/InRelease" "$rel/Release" 2>/dev/null
+refused "exactly one good signature of $APT_KEY_FPR" "$next"
+both="$work/both"
+mkdir -m 700 "$both"
+gpg --batch --armor --export-secret-keys | gpg --homedir "$both" --batch --quiet --import
+gpg --homedir "$other" --batch --armor --export-secret-keys | gpg --homedir "$both" --batch --quiet --import
+gpg --homedir "$both" --batch --yes -u "$APT_KEY_FPR" -u "$other_fpr" --clearsign -o "$rel/InRelease" "$rel/Release" 2>/dev/null
+refused "exactly one good signature of $APT_KEY_FPR" "$next"
+rm "$rel/InRelease"
+refused "packages but no InRelease" "$next"
+cp -a "$pages" "$work/bootstrap"
+(cd "$work" && APT_BOOTSTRAP=1 /w/scripts/apt-repo.sh bootstrap "$next") > "$work/publish.log" 2>&1 \
+  || { cat "$work/publish.log" >&2; fail "APT_BOOTSTRAP=1 did not take the packages there"; }
+rm -r "$work/bootstrap"
+cp "$work/InRelease" "$rel/InRelease"
+APT_KEY_FPR=$other_fpr refused "holds other keys than $other_fpr" "$next"
+APT_GPG_PRIVATE_KEY=$(gpg --homedir "$other" --batch --armor --export-secret-keys) \
+  refused "is not $APT_KEY_FPR" "$next"
+echo "trust OK: only what the key signed is signed again"
+
 # Signatures, checked in a keyring that holds only the exported public key.
 verify_home="$work/verify"
 mkdir -m 700 "$verify_home"
 gpg --homedir "$verify_home" --batch --quiet --import "$pages/key.gpg" 2>/dev/null
 good() { gpg --homedir "$verify_home" --batch --status-fd 1 --verify "$@" 2>/dev/null | grep -q '^\[GNUPG:\] GOODSIG '; }
-rel="$pages/apt/dists/stable"
 good "$rel/InRelease" || fail "InRelease signature"
 good "$rel/Release.gpg" "$rel/Release" || fail "Release.gpg signature"
 grep -qx 'Suite: stable' "$rel/Release" || fail "Release lacks Suite: stable"

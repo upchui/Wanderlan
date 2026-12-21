@@ -31,6 +31,9 @@ set -euo pipefail
 # As in packaging/debian/preinst (compared by scripts/test-apt-repo.sh) and
 # crates/wanderlan-core/src/kernel.rs (its test compares it with preinst).
 LAST_FOR_OLDER=1.3.31
+# The signing key (docs/releases.md); key.gpg in the repository holds its
+# public part.
+KEY_FPR=F6C400CF318BFD47E3A6B8A77BC2D7AE669982D4
 
 pages="${1:?usage: apt-repo.sh <pages-dir> <deb>...}"
 shift
@@ -39,8 +42,81 @@ pages=$(cd "$pages" && pwd)   # absolute: the script changes directories below
 : "${APT_GPG_PRIVATE_KEY:?the armored private signing key must be in APT_GPG_PRIVATE_KEY}"
 keep="${KEEP:-20}"
 forever=" ${KEEP_FOREVER:-} $LAST_FOR_OLDER "
+key_fpr="${APT_KEY_FPR:-$KEY_FPR}"
+key_file="${APT_KEY_FILE:-$(dirname "$0")/../key.gpg}"
+# (Names from the branch may hold control characters: not printed as such.)
+die() { echo "error: ${*//[^[:print:]]/?}; nothing was published" >&2; exit 1; }
+[[ $key_fpr =~ ^[0-9A-F]{40}$ ]] || die "APT_KEY_FPR is no fingerprint (40 hexadecimal digits)"
 
 pool="$pages/apt/pool/main/w/wanderlan"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -m 700 "$work/anchor" "$work/gnupg"
+export GNUPGHOME="$work/gnupg"
+
+# The trust anchor: key.gpg holds the signing key and nothing else.
+[ -f "$key_file" ] || die "no public key $key_file"
+gpg --homedir "$work/anchor" --batch --quiet --import "$key_file"
+anchors=$(gpg --homedir "$work/anchor" --batch --with-colons --list-keys \
+  | awk -F: '$1 == "pub" {p = 1; next} p && $1 == "fpr" {print $10; p = 0}')
+[ "$anchors" = "$key_fpr" ] || die "$key_file holds other keys than $key_fpr"
+gpg --homedir "$work/anchor" --batch --export "$key_fpr" > "$work/keyring.gpg"
+
+# The repository as published must be the one this key signed: the next
+# signature would vouch for whatever else is there. InRelease carries
+# exactly one good signature of the key; the indices it names have the
+# hashes it gives; every file in the pool is one of the packages they list,
+# with its hash; nothing else is in the indices' directories, and nothing
+# is a symbolic link. Without an InRelease (a new repository) the pool must
+# be empty, or the maintainer takes its packages as they are with
+# APT_BOOTSTRAP=1.
+apt="$pages/apt"
+[ -z "$(find "$pages" -type l -print -quit)" ] || die "the repository holds a symbolic link"
+unknown=$( (cd "$apt" && find dists -type f 2>/dev/null) | grep -Ev \
+  '^dists/stable/(Release|InRelease|Release\.gpg|main/binary-(amd64|arm64)/(Packages|Packages\.gz|by-hash/SHA256/[0-9a-f]{64}))$' || true)
+[ -z "$unknown" ] || die "the repository holds files no publication makes: $(head -n 3 <<<"$unknown" | tr '\n' ' ')"
+declare -A signed=()
+if [ -e "$apt/dists/stable/InRelease" ]; then
+  unsigned="InRelease does not carry exactly one good signature of $key_fpr"
+  status=$(gpgv --keyring "$work/keyring.gpg" --status-fd 1 --output "$work/Release" \
+    "$apt/dists/stable/InRelease" 2>/dev/null) || die "$unsigned"
+  if grep -Eq '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY) ' <<<"$status" \
+    || [ "$(awk -v k="$key_fpr" '$2 == "VALIDSIG" && $NF == k {n++} $2 == "VALIDSIG" {all++} END {print n "/" all}' <<<"$status")" != 1/1 ]; then
+    die "$unsigned"
+  fi
+  for arch in amd64 arm64; do
+    index="main/binary-$arch/Packages"
+    want=$(awk -v f="$index" '/^SHA256:/ {s = 1; next} /^[^ ]/ {s = 0} s && $3 == f {print $1}' "$work/Release")
+    have=$(sha256sum < "$apt/dists/stable/$index" 2>/dev/null | cut -d' ' -f1)
+    [ -n "$want" ] && [ "$want" = "$have" ] || die "$index is not the one InRelease signs"
+    while read -r hash file; do
+      [[ $hash =~ ^[0-9a-f]{64}$ && $file =~ ^pool/main/w/wanderlan/wanderlan_[^/]+_(amd64|arm64)\.deb$ ]] \
+        || die "the signed $index lists a file that is no package of wanderlan"
+      signed[$file]=$hash
+    done < <(awk 'BEGIN {RS = ""; FS = "\n"} {
+        f = ""; h = ""
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^Filename: /) f = substr($i, 11)
+          if ($i ~ /^SHA256: /) h = substr($i, 9)
+        }
+        print h, f
+      }' "$apt/dists/stable/$index")
+  done
+elif [ -n "$(find "$apt/pool" -type f -print -quit 2>/dev/null)" ] && [ "${APT_BOOTSTRAP:-}" != 1 ]; then
+  die "the repository has packages but no InRelease (APT_BOOTSTRAP=1 takes them as they are)"
+fi
+if [ -e "$apt/dists/stable/InRelease" ] || [ "${APT_BOOTSTRAP:-}" != 1 ]; then
+  while IFS= read -r -d '' path; do
+    file=${path#"$apt/"}
+    [ -f "$path" ] || die "$file in the pool is no file"
+    [ "${signed[$file]:-}" = "$(sha256sum < "$path" | cut -d' ' -f1)" ] \
+      || die "$file in the pool is not one the signed indices list with its hash"
+  done < <(find "$apt/pool" -mindepth 1 ! -type d -print0 2>/dev/null)
+fi
+printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+gpg --batch --list-secret-keys "$key_fpr" >/dev/null 2>&1 \
+  || die "the private key in APT_GPG_PRIVATE_KEY is not $key_fpr"
 mkdir -p "$pool"
 
 # Reads versions (one per line) and prints them newest first, in dpkg order.
@@ -116,17 +192,11 @@ for arch in amd64 arm64; do
   done < <(in_pool "$arch")
 done
 
-export GNUPGHOME
-GNUPGHOME=$(mktemp -d)
-trap 'rm -rf "$GNUPGHOME"' EXIT
-chmod 700 "$GNUPGHOME"
-printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
-keyid=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^sec/ { print $5; exit }')
 sign() {
   if [ -n "${APT_GPG_PASSPHRASE:-}" ]; then
-    gpg --batch --yes --pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE" --default-key "$keyid" --digest-algo SHA512 "$@"
+    gpg --batch --yes --pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE" --default-key "$key_fpr" --digest-algo SHA512 "$@"
   else
-    gpg --batch --yes --default-key "$keyid" --digest-algo SHA512 "$@"
+    gpg --batch --yes --default-key "$key_fpr" --digest-algo SHA512 "$@"
   fi
 }
 
@@ -134,7 +204,7 @@ cd "$pages/apt"
 for arch in amd64 arm64; do
   dir="dists/stable/main/binary-$arch"
   mkdir -p "$dir"
-  apt-ftparchive --arch "$arch" packages pool/main > "$dir/Packages"
+  apt-ftparchive --arch "$arch" packages pool/main/w/wanderlan > "$dir/Packages"
   gzip -9 -n -k -f "$dir/Packages"
 done
 # The indices also by hash (Acquire-By-Hash): apt fetches Packages(.gz)
@@ -158,8 +228,8 @@ apt-ftparchive \
   -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
   -o APT::FTPArchive::Release::Components=main \
   -o APT::FTPArchive::Release::Description="wanderlan APT repository" \
-  release dists/stable > /tmp/Release
-mv /tmp/Release dists/stable/Release
+  release dists/stable > "$work/Release.new"
+mv "$work/Release.new" dists/stable/Release
 sign --clearsign -o dists/stable/InRelease dists/stable/Release
 sign --armor --detach-sign -o dists/stable/Release.gpg dists/stable/Release
 
@@ -189,7 +259,7 @@ done < <(find dists -path '*/by-hash/*' -type f | sort) > by-hash.replaced.new
 mv by-hash.replaced.new by-hash.replaced
 
 cd "$pages"
-gpg --batch --armor --export "$keyid" > key.gpg
+gpg --batch --armor --export "$key_fpr" > key.gpg
 touch .nojekyll
 cat > index.html <<HTML
 <!doctype html>

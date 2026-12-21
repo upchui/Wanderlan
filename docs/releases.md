@@ -25,7 +25,15 @@ tests, systemd test) is published by `publish.yml`:
   compare them); apt fetches the indices by their hash
   (`Acquire-By-Hash`), so a cache that still serves the `InRelease` of the
   publication before never mixes it with newer indices (those of the last
-  hour stay);
+  hour stay). Before it adds anything, `scripts/apt-repo.sh` checks the
+  repository as published against the signing key (`KEY_FPR` there,
+  `key.gpg` in this repository): `InRelease` must carry exactly one good
+  signature of it, the indices must have the hashes it signs, and every
+  file in the pool must be a package they list with its hash; no other
+  index and no symbolic link may be there. Otherwise nothing is published.
+  A new repository starts from an empty branch; to take over packages of
+  a branch without `InRelease`, run it by hand with `APT_BOOTSTRAP=1`
+  after checking them;
 * `verify-apt.yml` then installs it from GitHub Pages with the [commands of the
   README](../README.md#installation)
   on Debian 13 and Ubuntu 24.04, also exactly this version and a
