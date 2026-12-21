@@ -492,13 +492,20 @@ fn a_client_takes_on_trust_only_what_its_uplink_gives() {
     let found = check(&change(&view, &mss, &received, &stored, 3));
     assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
     // A server without a valid record of its own (a file put back by hand)
-    // judges by the rights in the new network: not the settings either.
+    // judges by the rights in the new network: the settings too, but not
+    // from a client that passes on a change.
     let mut settings = network();
     settings.revision = 11;
     settings.mss = Some(1300);
     let mut received = Records::default();
     received.insert(sign(&settings, Unit::Network, 11, 2));
-    let found = check(&change(&network(), &settings, &received, &NO_RECORDS, 4));
+    let plain = network();
+    let put_back = change(&plain, &settings, &received, &NO_RECORDS, 4);
+    assert!(check(&put_back).problems.is_empty());
+    let found = check(&Change {
+        relayed: true,
+        ..put_back
+    });
     assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
     let mut vlans = network();
     vlans.revision = 11;
@@ -1115,4 +1122,28 @@ fn a_part_comes_back_only_with_a_newer_signature() {
     received.insert(sign(&other, Unit::Tunnel(id(3)), 12, 1));
     let found = check(&change(&offline, &other, &received, &here, 2));
     assert!(found.problems.is_empty(), "{:?}", found.problems);
+}
+
+/// A site whose own state of the network is not signed (an old copy of
+/// `network.toml` put back by hand, without the settings of the network)
+/// takes the network of a server or its uplink as it is, its settings too;
+/// not from a client that passes on a change.
+#[test]
+fn an_old_copy_put_back_takes_the_network_with_its_settings() {
+    let mut network = network();
+    network.revision = 11;
+    network.mss = Some(1300);
+    network.commit_timeout = std::time::Duration::from_secs(90);
+    let received = signed(&network, 11);
+    let mut copy = crate::config::Network::new(VlanSet::from_range(10, 50));
+    copy.sites = network.sites.clone();
+    copy.set_tunnel_limit(id(1), id(2), Some(VlanSet::from_range(10, 20)));
+    let stored = signed(&network, 11);
+    let found = check(&change(&copy, &network, &received, &stored, 4));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    let passed_on = check(&Change {
+        relayed: true,
+        ..change(&copy, &network, &received, &stored, 4)
+    });
+    assert!(!passed_on.problems.is_empty());
 }

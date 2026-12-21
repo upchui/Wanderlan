@@ -1554,9 +1554,10 @@ pub fn check(c: &Change<'_>) -> Checked {
         }
         // Judged by the rights in the network this site has where its own
         // state of the unit is signed; else (a file put back by hand, a
-        // change of an older version taken over) also by those in the new,
-        // as far as they go: nobody changes the settings of `[network]`
-        // besides its VLANs. On trust only what its uplink gives a client
+        // change of an older version taken over) also by those in the new:
+        // its server or uplink gives it the network as it is, the settings
+        // of `[network]` too, but no client below changes those (nobody
+        // does). On trust only what its uplink gives a client
         // (see `Change::uplinks_word`). A key that no site has (the rights
         // take it for a server) changes nothing else.
         let signed_here = stored.is_some_and(|r| r.verifies(old));
@@ -1568,7 +1569,7 @@ pub fn check(c: &Change<'_>) -> Checked {
             || (known && policy::authorized(&base, new, &unit, record.signer))
             || (!signed_here
                 && new.site(record.signer).is_some()
-                && keeps_settings(&base, new, &unit)
+                && (!c.relayed || keeps_settings(&base, new, &unit))
                 && policy::authorized(new, new, &unit, record.signer))
             || trusted;
         // Taken back by the uplink (or by what replaces this site's change):
