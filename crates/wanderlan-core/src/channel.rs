@@ -171,7 +171,9 @@ impl Handshake {
         Ok(out)
     }
 
-    /// Reads the peer's next message; it must carry an empty payload.
+    /// Reads the peer's next message; it must carry an empty payload, and
+    /// a static key in it must be an identity: the initiator stops before
+    /// it sends its own.
     pub fn read_message(&mut self, message: &[u8]) -> Result<(), ChannelError> {
         if self.is_my_turn() || self.is_finished() {
             return Err(ChannelError::State);
@@ -180,10 +182,13 @@ impl Handshake {
             return Err(ChannelError::Handshake);
         }
         let mut payload = [0u8; HANDSHAKE_MAX];
-        match self.state.read_message(message, &mut payload) {
-            Ok(0) => Ok(()),
-            _ => Err(ChannelError::Handshake),
+        if !matches!(self.state.read_message(message, &mut payload), Ok(0)) {
+            return Err(ChannelError::Handshake);
         }
+        if self.state.get_remote_static().is_some() && self.remote().is_none() {
+            return Err(ChannelError::NoIdentity);
+        }
+        Ok(())
     }
 
     /// The peer's identity, once its message with it was read (the
@@ -463,6 +468,102 @@ mod tests {
         assert_eq!(
             run(hs(&a, true), hs(&c, false), |id| id == b.id()).err(),
             Some(ChannelError::NoIdentity)
+        );
+    }
+
+    /// A Diffie-Hellman whose public key has the top bit set: X25519
+    /// ignores that bit, so the key works, but it is no identity.
+    struct TopBit {
+        dh: Box<dyn snow::types::Dh>,
+        public: [u8; KEY_LEN],
+    }
+
+    impl TopBit {
+        fn update(&mut self) {
+            self.public.copy_from_slice(self.dh.pubkey());
+            self.public[KEY_LEN - 1] |= 0x80;
+        }
+    }
+
+    impl snow::types::Dh for TopBit {
+        fn name(&self) -> &'static str {
+            self.dh.name()
+        }
+        fn pub_len(&self) -> usize {
+            self.dh.pub_len()
+        }
+        fn priv_len(&self) -> usize {
+            self.dh.priv_len()
+        }
+        fn set(&mut self, privkey: &[u8]) {
+            self.dh.set(privkey);
+            self.update();
+        }
+        fn generate(&mut self, rng: &mut dyn snow::types::Random) -> Result<(), snow::Error> {
+            self.dh.generate(rng)?;
+            self.update();
+            Ok(())
+        }
+        fn pubkey(&self) -> &[u8] {
+            &self.public
+        }
+        fn privkey(&self) -> &[u8] {
+            self.dh.privkey()
+        }
+        fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
+            self.dh.dh(pubkey, out)
+        }
+    }
+
+    /// The default primitives, with [`TopBit`] keys.
+    struct TopBitResolver(snow::resolvers::DefaultResolver);
+
+    impl snow::resolvers::CryptoResolver for TopBitResolver {
+        fn resolve_rng(&self) -> Option<Box<dyn snow::types::Random>> {
+            self.0.resolve_rng()
+        }
+        fn resolve_dh(&self, choice: &snow::params::DHChoice) -> Option<Box<dyn snow::types::Dh>> {
+            let dh = self.0.resolve_dh(choice)?;
+            Some(Box::new(TopBit {
+                dh,
+                public: [0; KEY_LEN],
+            }))
+        }
+        fn resolve_hash(
+            &self,
+            choice: &snow::params::HashChoice,
+        ) -> Option<Box<dyn snow::types::Hash>> {
+            self.0.resolve_hash(choice)
+        }
+        fn resolve_cipher(
+            &self,
+            choice: &snow::params::CipherChoice,
+        ) -> Option<Box<dyn snow::types::Cipher>> {
+            self.0.resolve_cipher(choice)
+        }
+    }
+
+    /// A responder whose static key is no identity: the initiator refuses
+    /// it on reading, before it sends its own identity.
+    #[test]
+    fn a_key_that_is_no_identity_ends_the_handshake_before_this_side_answers() {
+        let a = Identity::from_secret([1; 32]);
+        let b = Identity::from_secret([2; 32]);
+        let builder = snow::Builder::with_resolver(
+            CONTROL_PATTERN.parse().unwrap(),
+            Box::new(TopBitResolver(snow::resolvers::DefaultResolver)),
+        )
+        .local_private_key(b.secret_bytes())
+        .and_then(|b| b.prologue(CONTROL_PROLOGUE))
+        .unwrap();
+        let mut responder = Handshake::build(builder, false).unwrap();
+        let mut initiator = Handshake::control_initiator(&a).unwrap();
+        responder
+            .read_message(&initiator.write_message().unwrap())
+            .unwrap();
+        assert_eq!(
+            initiator.read_message(&responder.write_message().unwrap()),
+            Err(ChannelError::NoIdentity)
         );
     }
 
