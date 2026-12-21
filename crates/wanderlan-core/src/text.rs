@@ -11,22 +11,43 @@
 
 use serde_json::Value;
 
+mod emoji;
+
 /// Whether a character goes to a terminal as it is: no control character
-/// (Cc), bidi control (`Bidi_Control`: they reorder the rest of the line),
-/// line or paragraph separator, or invisible format character
-/// (`et\u{200b}h0` looks like `eth0`): zero width space and (non-)joiner,
-/// all of U+2060–206F (word joiner, invisible operators, deprecated format
-/// characters), byte order mark, tag characters.
+/// (Cc), line or paragraph separator, format character (Cf: a bidi control
+/// reorders the rest of the line, `et\u{200b}h0` looks like `eth0`) or other
+/// default ignorable code point (`Default_Ignorable_Code_Point`, shown as
+/// nothing: variation selectors, Hangul fillers, the tags and what Unicode
+/// keeps free next to them), as of Unicode 17.
 pub fn shown_as_is(c: char) -> bool {
     !c.is_control()
         && !matches!(
             c,
-            '\u{061c}'
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
-                | '\u{e0000}'..='\u{e007f}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
         )
 }
 
@@ -38,23 +59,66 @@ pub fn shown(c: char) -> char {
 /// `text` on one line, each character as [`shown`] gives it; a line break
 /// or a tab is a space.
 pub fn line(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\n' | '\r' | '\t' => ' ',
-            c => shown(c),
-        })
-        .collect()
+    showing(text, |c| match c {
+        '\n' | '\r' | '\t' => ' ',
+        c => shown(c),
+    })
 }
 
 /// `text` with its lines and tabs, each other character as [`shown`] gives
 /// it.
 pub fn lines(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\n' | '\t' => c,
-            c => shown(c),
+    showing(text, |c| match c {
+        '\n' | '\t' => c,
+        c => shown(c),
+    })
+}
+
+/// `text` with each character as `each` makes it, but for the variation
+/// selectors and zero width joiners within an emoji sequence: the text
+/// (VS15) or emoji style (VS16) of an emoji or a keycap, and the joiner
+/// between two emoji (`\u{1f469}\u{200d}\u{1f4bb}` is one).
+fn showing(text: &str, each: impl Fn(char) -> char) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    // The character before, as it went out.
+    let mut before = None;
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        let within = match c {
+            '\u{fe0e}' | '\u{fe0f}' => {
+                before.is_some_and(pictographic)
+                    || (before.is_some_and(|b: char| matches!(b, '0'..='9' | '#' | '*'))
+                        && next == Some('\u{20e3}'))
+            }
+            // After an emoji, its style or its skin tone.
+            '\u{200d}' => {
+                before.is_some_and(|b| {
+                    pictographic(b) || matches!(b, '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}')
+                }) && next.is_some_and(pictographic)
+            }
+            _ => false,
+        };
+        let shown = if within { c } else { each(c) };
+        out.push(shown);
+        before = Some(shown);
+    }
+    out
+}
+
+/// Whether `c` is an emoji (`Extended_Pictographic`).
+fn pictographic(c: char) -> bool {
+    emoji::PICTOGRAPHIC
+        .binary_search_by(|&(first, last)| {
+            if last < c {
+                std::cmp::Ordering::Less
+            } else if first > c {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
         })
-        .collect()
+        .is_ok()
 }
 
 /// Puts every text in `value` through `clean_text`, wherever it is (also
@@ -92,8 +156,32 @@ mod tests {
         // the edges of what is replaced; the characters next to it stay.
         let hidden = "\u{061c}\u{200b}\u{200d}\u{200e}\u{2029}\u{2060}\u{2064}\u{2065}\u{206a}\u{206f}\u{feff}\u{e0000}\u{e007f}";
         assert!(!hidden.chars().any(shown_as_is));
-        let next = "\u{200a}\u{2010}\u{2027}\u{202f}\u{205f}\u{2070}\u{e0080}";
+        let next = "\u{200a}\u{2010}\u{2027}\u{202f}\u{205f}\u{2070}\u{e1000}";
         assert!(next.chars().all(shown_as_is));
+    }
+
+    /// Format characters (Cf) and the other default ignorable code points
+    /// (shown as nothing) are not shown either, but a variation selector
+    /// or a zero width joiner within an emoji sequence is.
+    #[test]
+    fn nothing_ignorable_but_what_makes_an_emoji() {
+        // Soft hyphen, Arabic number sign, Mongolian vowel separator,
+        // Hangul filler, variation selector 1, interlinear annotation,
+        // shorthand format, language tag, variation selector 17.
+        let hidden = "a\u{ad}\u{600}\u{180e}\u{3164}\u{fe00}\u{fff9}\u{1bca0}\u{e0001}\u{e0100}b";
+        assert_eq!(line(hidden), "a?????????b");
+        assert_eq!(lines(hidden), "a?????????b");
+        // A heart in emoji style, a woman and a laptop joined, with a skin
+        // tone, a rainbow flag, a keycap.
+        let emoji = "\u{2764}\u{fe0f} \u{1f469}\u{200d}\u{1f4bb} \u{1f469}\u{1f3fd}\u{200d}\u{1f4bb} \u{1f3f3}\u{fe0f}\u{200d}\u{1f308} 1\u{fe0f}\u{20e3}";
+        assert_eq!(line(emoji), emoji);
+        assert_eq!(lines(emoji), emoji);
+        // Elsewhere they join or change what is no emoji.
+        let rogue = "e\u{200d}th0 e\u{fe0f}th0 \u{1f469}\u{200d}x \u{200d}\u{1f4bb} \u{2764}\u{fe0f}\u{fe0f} \u{2764}\u{fe00}";
+        assert_eq!(
+            line(rogue),
+            "e?th0 e?th0 \u{1f469}?x ?\u{1f4bb} \u{2764}\u{fe0f}? \u{2764}?"
+        );
     }
 
     #[test]
