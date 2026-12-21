@@ -970,7 +970,7 @@ impl Split {
     /// tells of it), and its subflows drop what comes: the connection stood
     /// for seconds once its device took again. (A cut beneath it would give
     /// no memory back anyway.) A fixed share keeps the buffers, as before
-    /// 1.4.1, but where its device lags ([`Self::lags`]).
+    /// 1.5.0, but where its device lags ([`Self::lags`]).
     ///
     /// Whatever is left, a leg that is full with nothing in order gets room
     /// for as much again ([`Self::room`]).

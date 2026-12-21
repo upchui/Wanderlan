@@ -2088,15 +2088,16 @@ second mark it clamps the windows of all of them to a few segments until
 they hold less than the first; beyond the third it refuses every socket to
 send, while MPTCP goes on receiving. A connection's buffers are only
 limits, but a receive buffer cut below what it holds and what is on the way
-makes its subflows drop segments, and the connection stands for seconds.
-Up to 1.4.0 a leg received with 32 MiB as set (64 in the kernel), more than
+makes its subflows drop segments, and the connection stands for seconds. Up
+to 1.4.0 a leg received with 32 MiB as set (64 in the kernel), more than
 the first mark of a box with 1 GB: one connection at 3 Gbit/s whose device
 lagged held 45 MiB within a second there, the relay cut the leg, and the
 connection stood for 1 s or more in 2 of 6 runs (and for 0.75 s in the
 others). Eight at once took the box beyond the second mark, where each
 waited for a segment the kernel no longer took: all stood until the end of
-the run. So since 1.4.1 the relay sizes its buffers by what they need and
-by the marks, not by fixed numbers:
+the run. A box with 2 GB stood in the same way, for up to 1.25 s in 2 of 3
+runs with one connection. So since 1.5.0 the relay sizes its buffers by
+what they need and by the marks, not by fixed numbers:
 
 * A leg receives with 8 times what it delivered into the LAN in a round
   trip (twice the floor of its lanes and 2 ms; 20 ms until a floor is

@@ -1987,7 +1987,7 @@ pub struct RelayStatus {
     /// the first mark of `net.ipv4.tcp_mem` (the kernel limits none of
     /// them below it), and of the budget of the splits' buffers (half of
     /// that mark, as set; the kernel doubles them) what their legs have;
-    /// none from a daemon before 1.4.1, or before the relay's first look.
+    /// none from a daemon before 1.5.0, or before the relay's first look.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<RelayMemory>,
 }

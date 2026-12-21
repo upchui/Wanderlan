@@ -578,7 +578,7 @@ the first mark. Before 1.3.27 the relay itself could fill that memory on a
 box with little RAM: `on, not ready (no leg to the peer: no answer to the
 hello within 5 s)` for about a quarter of an hour, with a `mem` beyond the
 third mark at one end; up to 1.4.0 one fast connection could stand for a
-second or two on a box with 1 GB. See *Memory* in [The lane
+second or two on a box with 1 or 2 GB. See *Memory* in [The lane
 relay](how-it-works.md#the-lane-relay).
 
 A device's connection that is reset right after it opened went to a

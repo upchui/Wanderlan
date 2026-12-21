@@ -14,7 +14,7 @@
 //! their devices' connections timed out.
 //!
 //! What the relay holds is sized by what each leg needs and by the marks,
-//! not by fixed numbers. (Before 1.4.1 a leg received with 32 MiB, 64 in
+//! not by fixed numbers. (Before 1.5.0 a leg received with 32 MiB, 64 in
 //! the kernel: more than the first mark of a box of 1 GB, 40 MiB; one
 //! connection at 3 Gbit/s whose splice lagged took 45 MiB within a
 //! second, the connections in the LAN of eight that were slower than

@@ -10,9 +10,10 @@ All notable changes to wanderlan are documented in this file.
   with 1 GB: one connection at 3 Gbit/s whose device lagged held 45 MiB
   within a second, the relay cut its leg for it, and the connection stood
   for 1 s or more in 2 of 6 runs; eight at once stood until the end of the
-  run. Now each leg receives with what it needs (8 times what it delivered
-  in a round trip lately), and the connections in the LAN with twice what
-  their legs send with (4 MiB at most).
+  run. With 2 GB one connection stood for up to 1.25 s in 2 of 3 runs. Now
+  each leg receives with what it needs (8 times what it delivered in a
+  round trip lately), and the connections in the LAN with twice what their
+  legs send with (4 MiB at most).
 - The other box sends with a quarter of the window it is offered, but only
   once that window says what buffer the leg has now: a warm leg offers its
   full 32 MiB before any connection has it, and what is offered is never
