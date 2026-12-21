@@ -1146,11 +1146,16 @@ async fn ask_controller(
 
 /// Asks the inviting site at `target` to let this box (`me`) join with
 /// the code in `request` (see the module doc). Its answer, and the identity
-/// of the inviting site, which the exchange over the code proved.
+/// of the inviting site, which the exchange over the code proved. A site
+/// that closes the connection at once is busy, or a firewall closes it
+/// ([`CLOSED`]), or it runs an older version where `version`, what the
+/// probes of this box say it runs (a box that joins again knows it), says
+/// so ([`with_version`]).
 pub async fn join(
     target: SocketAddr,
     me: &Identity,
     request: &JoinRequest,
+    version: Option<&str>,
 ) -> Result<(JoinReply, SiteId)> {
     let chars = selector(&request.code).context("not an invitation code")?;
     // A private address (the one an invitation shows of a server behind a
@@ -1176,6 +1181,10 @@ pub async fn join(
         Err(_) => return Err(hint(format!("timeout while connecting to {target}"))),
     };
     let older = || {
+        let closed = format!("the site at {target} {CLOSED}");
+        if with_version(closed.clone(), version) == closed {
+            return anyhow!(closed);
+        }
         anyhow!(
             "the site at {target} closed the connection: it runs an older wanderlan that does not join encrypted (join protocol {}); update it first",
             wanderlan_core::join::PROTOCOL
@@ -1886,6 +1895,46 @@ mod tests {
         server.abort();
     }
 
+    /// An inviting site that closes the connection at once is busy, or a
+    /// firewall closes it: the joining box does not say that it runs an
+    /// older version.
+    #[tokio::test]
+    async fn an_inviting_site_that_closes_at_once_is_not_called_older() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let me = Identity::from_secret([3; 32]);
+        let request = JoinRequest {
+            protocol: wanderlan_core::join::PROTOCOL,
+            code: "AB234-CDEFG".into(),
+            name: "x".into(),
+            name_is_default: false,
+            version: "1.4.1".into(),
+            id: me.id().to_string(),
+            proof: None,
+            takeover: None,
+        };
+        let err = join(addr, &me, &request, None).await.unwrap_err();
+        assert_eq!(format!("{err:#}"), format!("the site at {addr} {CLOSED}"));
+        let err = join(addr, &me, &request, Some("1.4.0 (e666b68)"))
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{err:#}"), format!("the site at {addr} {CLOSED}"));
+        // Where the probes of this box say that it runs a version before.
+        let err = join(addr, &me, &request, Some("1.1.5")).await.unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "the site at {addr} closed the connection: it runs an older wanderlan that does not join encrypted (join protocol {}); update it first",
+                wanderlan_core::join::PROTOCOL
+            )
+        );
+    }
+
     #[tokio::test]
     async fn only_the_code_opens_the_join_and_a_wrong_one_counts() {
         let inviter = Arc::new(Identity::from_secret([1; 32]));
@@ -1946,7 +1995,7 @@ mod tests {
             takeover: None,
         };
         // Written another way, the same code.
-        let (reply, proved) = join(addr, &joiner, &request("ab7k mn3p qr8t"))
+        let (reply, proved) = join(addr, &joiner, &request("ab7k mn3p qr8t"), None)
             .await
             .unwrap();
         assert!(matches!(reply, JoinReply::Ok { site, .. } if site == "lab"));
@@ -1954,7 +2003,7 @@ mod tests {
         assert!(failed.try_recv().is_err());
         // The same first characters, another code: the exchange fails, and
         // it counts as a wrong code.
-        let err = join(addr, &joiner, &request("AB7K-MN3P-QR8X"))
+        let err = join(addr, &joiner, &request("AB7K-MN3P-QR8X"), None)
             .await
             .unwrap_err();
         assert!(
@@ -1965,7 +2014,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(failed.try_recv().ok(), Some(IpAddr::from([127, 0, 0, 1])));
         // Other first characters: the site says why not, in the clear.
-        let err = join(addr, &joiner, &request("ZZ7K-MN3P-QR8T"))
+        let err = join(addr, &joiner, &request("ZZ7K-MN3P-QR8T"), None)
             .await
             .unwrap_err();
         assert!(

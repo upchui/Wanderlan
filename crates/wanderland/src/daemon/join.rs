@@ -529,13 +529,20 @@ impl Controller {
             proof: None,
             takeover: None,
         };
+        // What the probes of this box say the site there runs (a box that
+        // joins again knows it).
+        let version = self
+            .config
+            .as_ref()
+            .and_then(|cfg| cfg.network.sites.iter().find(|s| s.address == target.ip()))
+            .and_then(|s| self.runtime.peer_versions.get(&s.id).cloned());
         let inputs = self.inputs.clone();
         let mut request = request;
         tokio::spawn(async move {
             let start = Instant::now();
             let mut proved = false;
             let result = loop {
-                match sync_net::join(target, &identity, &request).await {
+                match sync_net::join(target, &identity, &request, version.as_deref()).await {
                     // The box would take over the entry of another identity:
                     // its consent, with its key (once).
                     Ok((

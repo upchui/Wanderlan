@@ -635,9 +635,11 @@ over IPv4 and IPv6 alike. Only the first two characters of the code go
 in the clear (they choose the invitation); the exchange runs over the
 whole code, so only a box with the code gets through the handshake, and
 a wrong code counts like one typed wrong ("… did not accept the
-invitation code: wrong, expired or already used"). An inviting site of
-an older version closes the connection ("… runs an older wanderlan that
-does not join encrypted (join protocol 5); update it first"); an
+invitation code: wrong, expired or already used"). An inviting site that
+closes the connection at once is busy or behind a firewall ("… closed the
+connection at once (busy or a firewall)"), or, where the probes of the
+joining box say so, runs an older wanderlan ("… runs an older wanderlan
+that does not join encrypted (join protocol 5); update it first"); an
 inviting site refuses a joining box of an older version (it asks in the
 clear) and an identity of the joining box that is no key (the
 placeholder of a site named by hand, a point of small order).
