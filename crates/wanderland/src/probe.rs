@@ -155,6 +155,13 @@ const RTT_SIZE: u16 = (wire::IP_UDP + wire::REQUEST_MAX) as u16;
 /// Identities claimed in requests whose keys are kept (peers this site has
 /// no identity for yet).
 const CLAIMED_MAX: usize = 64;
+/// Keys towards identities claimed in requests derived per second at most
+/// for one network of the source ([`Prefix::NETWORK`]), and in all: each
+/// costs curve math, and anyone may claim one from the address of a peer.
+const CLAIMED_PER_NETWORK: Rate = Rate::per_second(8);
+const CLAIMED_ALL: Rate = Rate::per_second(64);
+/// Networks whose derivations are counted at most.
+const CLAIMED_SOURCES: usize = 4096;
 /// How long a client listens for the test frame of its server.
 const TEST_WAIT: Duration = Duration::from_secs(2);
 /// A test of a client whose server reaches it directly, to see that this
@@ -861,6 +868,10 @@ impl Default for ChallengeLimits {
     }
 }
 
+/// The keys towards an identity claimed in requests (`None`: it is no
+/// key), and when they were used last.
+type Claimed = (Option<Arc<PairKeys>>, Instant);
+
 struct Shared {
     socket: Arc<UdpSocket>,
     /// Held while a probe of the path MTU leaves (with DF), and while the
@@ -880,8 +891,12 @@ struct Shared {
     /// one once that one has been quiet for [`NONCE_SWITCH`].
     began: Instant,
     /// Keys for identities claimed in requests of peers whose identity this
-    /// site does not know yet (bounded).
-    claimed: Mutex<HashMap<SiteId, Option<Arc<PairKeys>>>>,
+    /// site does not know yet, with when they were used last (at most
+    /// [`CLAIMED_MAX`]: the one unused longest goes first).
+    claimed: Mutex<HashMap<SiteId, Claimed>>,
+    /// What may still be derived of them ([`CLAIMED_PER_NETWORK`],
+    /// [`CLAIMED_ALL`]).
+    derivations: Mutex<SourceLimits>,
     /// Where the passive peers are probed (confirmed by a challenge).
     endpoints: Mutex<HashMap<SiteId, SocketAddr>>,
     /// Where a passive peer was that does not answer any more, and since
@@ -976,16 +991,28 @@ impl Shared {
         fresh.entry(peer).or_default().confirm(tag);
     }
 
-    /// The keys towards a peer that claims `id`, derived once.
-    fn claimed_keys(&self, me: &Identity, id: SiteId) -> Option<Arc<PairKeys>> {
+    /// The keys towards a peer that claims `id` in a request from `from`:
+    /// derived once, new ones only so often ([`CLAIMED_PER_NETWORK`],
+    /// [`CLAIMED_ALL`]).
+    fn claimed_keys(&self, me: &Identity, id: SiteId, from: IpAddr) -> Option<Arc<PairKeys>> {
+        let now = Instant::now();
         let mut claimed = self.claimed.lock().ok()?;
-        if !claimed.contains_key(&id) && claimed.len() >= CLAIMED_MAX {
-            claimed.clear();
+        if let Some((keys, used)) = claimed.get_mut(&id) {
+            *used = now;
+            return keys.clone();
         }
-        claimed
-            .entry(id)
-            .or_insert_with(|| me.pair(&id).map(Arc::new))
-            .clone()
+        if !self.derivations.lock().ok()?.take(from, now) {
+            return None;
+        }
+        if claimed.len() >= CLAIMED_MAX {
+            let unused = claimed.iter().min_by_key(|(_, (_, used))| *used);
+            if let Some(unused) = unused.map(|(id, _)| *id) {
+                claimed.remove(&unused);
+            }
+        }
+        let keys = me.pair(&id).map(Arc::new);
+        claimed.insert(id, (keys.clone(), now));
+        keys
     }
 }
 
@@ -1287,6 +1314,7 @@ async fn run(
             nonce,
             began,
             claimed: Mutex::new(HashMap::new()),
+            derivations: Mutex::new(derivation_limits()),
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
@@ -1711,6 +1739,15 @@ async fn test_socket(avoid: &[u16], local: IpAddr) -> std::io::Result<UdpSocket>
     ))
 }
 
+/// The limits of the derivations of keys towards claimed identities.
+fn derivation_limits() -> SourceLimits {
+    SourceLimits::new(
+        &[(Prefix::NETWORK, CLAIMED_PER_NETWORK)],
+        Some(CLAIMED_ALL),
+        CLAIMED_SOURCES,
+    )
+}
+
 /// The nonce of a new run ([`random_nonce`]), marked as that of a run that
 /// reads the second byte of flags of the replies ([`wire::reads_more`]).
 fn new_nonce() -> wire::Nonce {
@@ -1927,7 +1964,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             continue;
         };
         let Some(me) = me else { continue };
-        let Some(keys) = request_keys(&shared, &me.0, peer, header.sender) else {
+        let Some(keys) = request_keys(&shared, &me.0, peer, header.sender, from.ip()) else {
             continue;
         };
         // A request that does not open is answered too (the reply is
@@ -2466,15 +2503,17 @@ fn report_direct(
     }
 }
 
-/// The keys to check and answer a request of `peer` that claims
-/// the identity `sender`: the keys of its known identity, or (if this site
-/// does not know it yet) those of the claimed one. `None` if the claim
+/// The keys to check and answer a request from `from` of `peer` that
+/// claims the identity `sender`: the keys of its known identity, or (if
+/// this site does not know it yet) those of the claimed one, where they
+/// may be derived ([`Shared::claimed_keys`]). `None` if the claim
 /// contradicts the known identity.
 fn request_keys(
     shared: &Shared,
     me: &Identity,
     peer: SiteId,
     sender: SiteId,
+    from: IpAddr,
 ) -> Option<Arc<PairKeys>> {
     let known = shared.config.borrow().keys.get(&peer).cloned();
     match known {
@@ -2488,7 +2527,7 @@ fn request_keys(
             );
             None
         }
-        None => shared.claimed_keys(me, sender),
+        None => shared.claimed_keys(me, sender, from),
     }
 }
 
@@ -3839,6 +3878,7 @@ mod tests {
             nonce: crate::random::bytes().unwrap(),
             began: Instant::now(),
             claimed: Mutex::new(HashMap::new()),
+            derivations: Mutex::new(derivation_limits()),
             endpoints: Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
@@ -4853,6 +4893,24 @@ mod tests {
             !told.iter().any(|e| matches!(e, ProbeEvent::Older { .. })),
             "{told:?}"
         );
+    }
+
+    /// The keys towards identities that requests claim are derived only so
+    /// often per network of the source.
+    #[tokio::test]
+    async fn claimed_identities_are_derived_only_so_often_per_network() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let (sa, _, _) = service_with(&a, None, "127.0.0.1:0", |_| {}).await.unwrap();
+        let asker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for i in 0..12u8 {
+            let claimed = Identity::from_secret([100 + i; 32]);
+            let keys = claimed.pair(&a.id()).unwrap();
+            let request = own_request(1, 0, wire::Announce::default(), &claimed, [i; 16], None);
+            let packet = request_packet(&request, RTT_SIZE, &keys).unwrap();
+            asker.send_to(&packet, port(&sa)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(sa.claimed.lock().unwrap().len(), 8);
     }
 
     #[tokio::test]

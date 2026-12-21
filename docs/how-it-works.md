@@ -510,7 +510,10 @@ of a neighbour, it sends it requests with a tag only; a request with a
 tag of a neighbour whose identity the receiver does not know yet is
 answered with the keys of the identity it claims, and of it too only what
 it announces counts (anyone may send one from the neighbour's address,
-with a key of its own).
+with a key of its own). The keys of a new claimed identity cost curve
+math: a site derives them at most 8 times a second per network of the
+source (an IPv4 /24, an IPv6 /64) and 64 times in all, and keeps those of
+the last 64.
 
 The probes are version 4 (`WLP4`) and encrypted: XChaCha20-Poly1305 with
 the probe key of the pair (see [Identities and

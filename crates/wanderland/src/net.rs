@@ -29,6 +29,8 @@ impl Prefix {
     pub const HOST: Self = Self { v4: 32, v6: 64 };
     /// The network of a site over IPv6, a /48 (over IPv4 the address).
     pub const SITE: Self = Self { v4: 32, v6: 48 };
+    /// A network of hosts: an IPv4 /24, an IPv6 /64.
+    pub const NETWORK: Self = Self { v4: 24, v6: 64 };
 }
 
 /// The `prefix` of the source address `from` (an IPv4-mapped address as
@@ -184,7 +186,7 @@ mod tests {
         let site = |s| source_prefix(ip(s), Prefix::SITE);
         assert_eq!(site("2001:db8:1:2::1"), ip("2001:db8:1::"));
         assert_eq!(site("192.0.2.7"), ip("192.0.2.7"));
-        let network = |s| source_prefix(ip(s), Prefix { v4: 24, v6: 64 });
+        let network = |s| source_prefix(ip(s), Prefix::NETWORK);
         assert_eq!(network("::ffff:192.0.2.7"), ip("192.0.2.0"));
         assert_eq!(network("2001:db8:1:2::1"), ip("2001:db8:1:2::"));
         let all = Prefix { v4: 0, v6: 0 };
