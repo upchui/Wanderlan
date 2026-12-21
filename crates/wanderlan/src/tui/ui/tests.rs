@@ -71,6 +71,27 @@ fn overview() {
     insta::assert_snapshot!(render(&connected()));
 }
 
+/// The overview names every problem of the site: identities that
+/// collide, other users the box does not keep from the tunnels, and
+/// identities a box offers that are not confirmed yet.
+#[test]
+fn the_overview_shows_collisions_the_guard_and_unconfirmed_identities() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.collisions = vec!["\"lab\": the VNI of \"office\"".into()];
+    status.guard_problem = Some("no cgroup v2 hierarchy".into());
+    status.peers[0].offered_identity = Some("x".repeat(44));
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let screen = render_size(&app, 160, 40);
+    for text in [
+        "Tunnel not built, its identity collides: \"lab\": the VNI of \"office\"",
+        "Other users of the box are not kept from the tunnels: no cgroup v2 hierarchy",
+        "office offers an identity, not confirmed yet",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+}
+
 /// Many problems at once (here VLANs that another network of the box
 /// has) take about a third of the overview at most, more only where the
 /// lists leave room: the peers stay in view, and the header says that

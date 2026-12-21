@@ -331,6 +331,13 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
             Span::styled("  (full load on the transport meanwhile)", theme::dim()),
         ]));
     }
+    // Tunnels not built: an identity collides with another one.
+    for collision in &status.collisions {
+        lines.push(Line::styled(
+            format!(" Tunnel not built, its identity collides: {collision}"),
+            theme::bad(),
+        ));
+    }
     // Tunnel ports are unblocked at their peer row, trunk ports with U.
     let (tunnels, trunks): (Vec<&String>, Vec<&String>) = status
         .blocked
@@ -367,6 +374,36 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
     {
         lines.push(Line::styled(
             format!(" {}", wanderlan_core::api::sentence(&problem)),
+            theme::warn(),
+        ));
+    }
+    if let Some(why) = &status.guard_problem {
+        lines.push(Line::styled(
+            format!(" Other users of the box are not kept from the tunnels: {why}"),
+            theme::warn(),
+        ));
+    }
+    // Sites added by hand: the identity their box offers waits for a user
+    // to confirm it; one online without any came from before 1.4.1.
+    for peer in status.peers.iter().filter(|p| p.offered_identity.is_some()) {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} offers an identity, not confirmed yet", peer.name),
+                theme::warn(),
+            ),
+            Span::styled("  (Sites: o shows it)", theme::dim()),
+        ]));
+    }
+    for site in status
+        .sites
+        .iter()
+        .filter(|s| s.online && !s.is_self && s.id.is_none())
+    {
+        lines.push(Line::styled(
+            format!(
+                " {0} is online without a confirmed identity (`wanderlan online {0} --identity <key>`)",
+                site.name
+            ),
             theme::warn(),
         ));
     }
