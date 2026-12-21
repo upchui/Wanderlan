@@ -1104,7 +1104,8 @@ fn a_part_comes_back_only_with_a_newer_signature() {
     }
     let found = back(&received);
     assert!(found.problems.is_empty(), "{:?}", found.problems);
-    // c's tunnel at 11 here; the network with another state at 11.
+    // c's tunnel, signed here (a) at 11; the network with another state
+    // at 11.
     let base = network();
     let mut offline = base.clone();
     offline.revision = 11;
@@ -1116,11 +1117,11 @@ fn a_part_comes_back_only_with_a_newer_signature() {
     other.site_mut(id(3)).unwrap().vlans = Some(VlanSet::from_range(10, 20));
     let mut received = here.clone();
     received.insert(sign(&other, Unit::Tunnel(id(3)), 11, 1));
-    let found = check(&change(&offline, &other, &received, &here, 2));
+    let found = check(&change(&offline, &other, &received, &here, 1));
     assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
     // A newer number: taken.
     received.insert(sign(&other, Unit::Tunnel(id(3)), 12, 1));
-    let found = check(&change(&offline, &other, &received, &here, 2));
+    let found = check(&change(&offline, &other, &received, &here, 1));
     assert!(found.problems.is_empty(), "{:?}", found.problems);
 }
 
@@ -1146,4 +1147,31 @@ fn an_old_copy_put_back_takes_the_network_with_its_settings() {
         ..change(&copy, &network, &received, &stored, 4)
     });
     assert!(!passed_on.problems.is_empty());
+}
+
+/// Two servers change one part from the same revision and sign it with the
+/// same number; the one that merges both keeps the other's. A third server
+/// that took the first takes the merged network: the same number, signed
+/// elsewhere, is no state it signed and took back.
+#[test]
+fn a_merge_of_two_changes_with_the_same_number_is_taken_elsewhere() {
+    let base = network();
+    let mut by_a = base.clone();
+    by_a.revision = 11;
+    by_a.site_mut(id(4)).unwrap().online = false;
+    let mut by_b = base.clone();
+    by_b.revision = 11;
+    by_b.site_mut(id(4)).unwrap().vlans = Some(VlanSet::from_range(10, 20));
+    // d took a's change.
+    let mut here = signed(&base, 10);
+    here.insert(sign(&by_a, Unit::Tunnel(id(4)), 11, 1));
+    let mut merged = by_b.clone();
+    merged.revision = 12;
+    let mut received = here.clone();
+    received.insert(sign(&by_b, Unit::Tunnel(id(4)), 11, 2));
+    let found = check(&change(&by_a, &merged, &received, &here, 4));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // Where this site signed that number for another state: not newer.
+    let found = check(&change(&by_a, &merged, &received, &here, 1));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
 }

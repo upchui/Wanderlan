@@ -1533,14 +1533,16 @@ pub fn check(c: &Change<'_>) -> Checked {
             ));
             continue;
         }
-        // Numbered as what this site has signed, for another state (one
-        // taken back since), or, at a server (which sees every site), no
-        // later than the history it let go for a part added anew (its
-        // records before it was removed): not newer.
+        // Numbered as what this site (or a site below it) signed, for
+        // another state (one taken back since), or, at a server (which sees
+        // every site), no later than the history it let go for a part added
+        // anew (its records before it was removed): not newer. Two changes
+        // of other sites with the same number are no such state: a merge
+        // keeps one of them.
         let same_number = floor.is_none()
             && have > 0
             && record.seq == have
-            && stored.is_some_and(|r| !r.same(record));
+            && stored.is_some_and(|r| !r.same(record) && mine(r.signer));
         let let_go =
             up_base.is_none() && stored.is_none() && before.is_none() && record.seq <= c.pruned;
         if same_number || let_go {
