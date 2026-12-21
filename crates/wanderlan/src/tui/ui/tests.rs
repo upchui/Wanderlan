@@ -92,6 +92,29 @@ fn the_overview_shows_collisions_the_guard_and_unconfirmed_identities() {
     }
 }
 
+/// Where the header does not fit, it keeps the site and its problems and
+/// leaves out lines about what runs first; it says how many it leaves
+/// out.
+#[test]
+fn a_capped_header_keeps_the_problems() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.sync_problem =
+        Some("Your change was not taken over by \"office\": site \"depot\" is already used".into());
+    status.conflicts = vec!["VLANs 20 in bridge br0: network \"iot\" has them there".into()];
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let screen = render(&app);
+    for text in [
+        " hq  server",
+        "Blocked by the loop guard",
+        "Your change was not taken over",
+        "Left out, another network of this box has it",
+        "more lines: `wanderlan status` shows all of them",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+}
+
 /// Many problems at once (here VLANs that another network of the box
 /// has) take about a third of the overview at most, more only where the
 /// lists leave room: the peers stay in view, and the header says that
