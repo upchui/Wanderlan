@@ -382,10 +382,12 @@ their identities; no key travels over the network or is written to a file:
 
 Joins tell boxes apart the same way. The same box joins again (also from a
 new address). A box that was reset (`wanderlan reset` deletes the identity:
-it is a new box afterwards) takes over its old entry, with all its rules,
-only if the old box does not answer any more (a client through its server:
-once the network takes only signed changes, another server may not give
-it another key); a second box at the address
+it is a new box afterwards) takes over its old entry, with all its rules
+and the role of a server where it was one, only with an invitation that
+names that site (`wanderlan invite --name <site>`, nothing else: the entry
+keeps its rules) and only if the old box does not answer any more (a client
+through its server: once the network takes only signed changes, another
+server may not give it another key); a second box at the address
 of a site that is still running is refused. A box with the identity of a
 site that runs elsewhere (a cloned machine) is refused too: run `wanderlan
 reset` on it first. Identities are never edited by hand: a site written

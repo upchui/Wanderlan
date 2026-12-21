@@ -208,8 +208,16 @@
   (see [above](#control-probes)), or the neighbour runs an older version (update it).
 * **"answers with another key"** / **"wrong key"**: another box answers at
   the neighbour's address, e.g. one that was reset or a second box behind
-  the same NAT. A reset box joins again with an invitation; every box needs
-  its own address in the transport network.
+  the same NAT. A reset box joins again with an invitation that names its
+  site (`wanderlan invite --name <site>`); every box needs its own address
+  in the transport network.
+* **"belongs to another box; a box takes it over only with an invitation
+  for it"** when joining: the box joins at the address of a site that has
+  another box's key, with an invitation that does not name that site. If
+  the box takes the place of that site (it was reset or replaced), create
+  an invitation for it: `wanderlan invite --name <site>`; it takes the entry
+  with the rules it has (and the role of a server where it is one), so it
+  carries no other options.
 * **"another box joined as …"** on a site: its entry now belongs to another
   box (a reset copy, a cloned machine). Reset this box and join again, or
   remove the other one.
@@ -221,7 +229,8 @@
   remove them with it. Then reset each of those clients (`wanderlan reset`)
   and let it join again, through any server, with an invitation: it is a
   new site. A reset server joins again the same way, or through another
-  server that takes over its entry with its clients (the joining box
+  server that takes over its entry with its clients, with an invitation
+  that names it (`wanderlan invite --name <server>`; the joining box
   consents with its new key).
 * **"not signed as it must be"** in the log or `wanderlan status`
   (`Signed changes: stage 1`): a change came without the signature of a

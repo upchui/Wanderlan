@@ -198,7 +198,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (invite)
 _arguments "${_arguments_options[@]}" : \
-'--name=[Name of the new site (default\: its host name)]:NAME:_default' \
+'--name=[Name of the new site (default\: its host name). The name of an existing site lets a box at its address take that site over once its box no longer answers (it was reset), with its rules and its role\: then without other rules]:NAME:_default' \
 '--vlans=[VLANs of the new site, e.g. native,10-50 (default\: the network'\''s)]:VLANS:_default' \
 '--native=[Source VLAN for the untagged traffic of the new site]:NATIVE:_default' \
 '*--map=[Mapping SOURCE\:MAPPED, e.g. 30\:130\: source VLAN 30 is VLAN 130 on the new site'\''s trunk (repeatable)]:SOURCE:MAPPED:_default' \

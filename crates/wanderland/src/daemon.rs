@@ -4498,10 +4498,22 @@ impl Controller {
                 format!("wanderlan {net}join {target} {}", invite.code)
             })
             .unwrap_or_default();
-        // A private address: where a box outside the LAN or VPN joins.
+        // An existing site it names: that the box takes it over. A private
+        // address: where a box outside the LAN or VPN joins.
         let note = self.confirmed.as_ref().and_then(|c| {
             let own = c.self_site()?;
-            wanderlan_core::join::invitation_note(own.address, c.control_port(), c.tunnel_port())
+            let notes: Vec<String> = [
+                wanderlan_core::join::takeover_note(&c.network, &invite.rules),
+                wanderlan_core::join::invitation_note(
+                    own.address,
+                    c.control_port(),
+                    c.tunnel_port(),
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            (!notes.is_empty()).then(|| notes.join(" "))
         });
         Invitation {
             code: invite.code.clone(),

@@ -197,8 +197,10 @@ that this site may not sign is refused (see
 bridges, tunnels, all rules, the configuration and the invitations are
 removed and the site is unconfigured again, like after the installation.
 Join again with a new
-invitation; a client that joins through another site becomes that site's
-client. If the site leaves for good, delete it on its server (Sites, `d`).
+invitation that names the site (`wanderlan invite --name <site>`): only
+such an invitation lets the new box take over the entry, with its rules
+and the role of a server where it was one; a client that joins through
+another site becomes that site's client. If the site leaves for good, delete it on its server (Sites, `d`).
 
 **Edit the files by hand.** Edit `/etc/wanderlan/network.toml` or `local.toml`,
 check with `wanderlan validate /etc/wanderlan/network.toml --local

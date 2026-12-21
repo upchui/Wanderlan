@@ -248,11 +248,16 @@ impl Controller {
             return error(format!("{why}{server}"));
         }
         if let Some(old) = admission.took_over {
+            let role = confirmed
+                .network
+                .site(old)
+                .filter(|s| topology::is_server(s))
+                .map_or("", |_| ", with its role as a server,");
             self.events.emit(
                 Level::Warn,
                 Some(&admission.name),
                 format!(
-                    "A new box ({}) at {from} takes over site \"{}\" from the box that does not answer any more ({})",
+                    "A new box ({}) at {from} takes over site \"{}\"{role} from the box that does not answer any more ({})",
                     id.fingerprint(),
                     admission.name,
                     old.fingerprint()

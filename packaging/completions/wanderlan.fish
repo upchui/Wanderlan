@@ -147,7 +147,7 @@ complete -c wanderlan -n "__fish_wanderlan_using_subcommand speedtest" -l socket
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand speedtest" -l net -d 'The network of this box to work on (`wanderlan networks` lists them); without it the default network' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand speedtest" -l json -d 'Print JSON'
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand speedtest" -s h -l help -d 'Print help (see more with \'--help\')'
-complete -c wanderlan -n "__fish_wanderlan_using_subcommand invite; and not __fish_seen_subcommand_from list delete help" -l name -d 'Name of the new site (default: its host name)' -r
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand invite; and not __fish_seen_subcommand_from list delete help" -l name -d 'Name of the new site (default: its host name). The name of an existing site lets a box at its address take that site over once its box no longer answers (it was reset), with its rules and its role: then without other rules' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand invite; and not __fish_seen_subcommand_from list delete help" -l vlans -d 'VLANs of the new site, e.g. native,10-50 (default: the network\'s)' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand invite; and not __fish_seen_subcommand_from list delete help" -l native -d 'Source VLAN for the untagged traffic of the new site' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand invite; and not __fish_seen_subcommand_from list delete help" -l map -d 'Mapping SOURCE:MAPPED, e.g. 30:130: source VLAN 30 is VLAN 130 on the new site\'s trunk (repeatable)' -r

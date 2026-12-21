@@ -1080,7 +1080,10 @@ pub enum NetworksAction {
 /// Rules for the site that joins with a new invitation.
 #[derive(Debug, clap::Args)]
 pub struct RuleArgs {
-    /// Name of the new site (default: its host name).
+    /// Name of the new site (default: its host name). The name of an
+    /// existing site lets a box at its address take that site over once its
+    /// box no longer answers (it was reset), with its rules and its role:
+    /// then without other rules.
     #[arg(long)]
     name: Option<String>,
     /// VLANs of the new site, e.g. native,10-50 (default: the network's).
