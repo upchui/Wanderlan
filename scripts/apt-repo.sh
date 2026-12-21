@@ -73,7 +73,7 @@ gpg --homedir "$work/anchor" --batch --export "$key_fpr" > "$work/keyring.gpg"
 # APT_BOOTSTRAP=1.
 apt="$pages/apt"
 [ -z "$(find "$pages" -type l -print -quit)" ] || die "the repository holds a symbolic link"
-unknown=$( (cd "$apt" && find dists -type f 2>/dev/null) | grep -Ev \
+unknown=$( (cd "$apt" 2>/dev/null && find dists -type f) | grep -Ev \
   '^dists/stable/(Release|InRelease|Release\.gpg|main/binary-(amd64|arm64)/(Packages|Packages\.gz|by-hash/SHA256/[0-9a-f]{64}))$' || true)
 [ -z "$unknown" ] || die "the repository holds files no publication makes: $(head -n 3 <<<"$unknown" | tr '\n' ' ')"
 declare -A signed=()
@@ -88,8 +88,10 @@ if [ -e "$apt/dists/stable/InRelease" ]; then
   for arch in amd64 arm64; do
     index="main/binary-$arch/Packages"
     want=$(awk -v f="$index" '/^SHA256:/ {s = 1; next} /^[^ ]/ {s = 0} s && $3 == f {print $1}' "$work/Release")
-    have=$(sha256sum < "$apt/dists/stable/$index" 2>/dev/null | cut -d' ' -f1)
-    [ -n "$want" ] && [ "$want" = "$have" ] || die "$index is not the one InRelease signs"
+    have=$(sha256sum 2>/dev/null < "$apt/dists/stable/$index" | cut -d' ' -f1)
+    if [ -z "$want" ] || [ "$want" != "$have" ]; then
+      die "$index is not the one InRelease signs"
+    fi
     while read -r hash file; do
       [[ $hash =~ ^[0-9a-f]{64}$ && $file =~ ^pool/main/w/wanderlan/wanderlan_[^/]+_(amd64|arm64)\.deb$ ]] \
         || die "the signed $index lists a file that is no package of wanderlan"
