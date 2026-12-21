@@ -137,15 +137,19 @@ wait_eq() {
   pass "$what ($((SECONDS - start))s)"
 }
 
-# check <description> <command...>
+# check <description> <command...>: where it fails, with what the command said
+# last. (By way of a file: a function runs in this shell, and x copies its
+# output there as into /dev/null.)
 check() {
-  local what="$1"
+  local what="$1" out="$RUN_DIR/check.$BASHPID"
   shift
-  if "$@" >/dev/null 2>&1; then
+  if "$@" >"$out" 2>&1; then
     pass "$what"
   else
     fail "$what"
+    tail -n 5 "$out" | cut -c1-500 | sed 's/^/         /'
   fi
+  rm -f "$out"
 }
 
 # ---- configuration -------------------------------------------------------
