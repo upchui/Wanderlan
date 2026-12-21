@@ -6,7 +6,9 @@ use std::cell::Cell;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState};
-use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::tui::format::fitting;
 
 /// Scroll position of one list, kept from frame to frame (the frame only
 /// reads the [`App`](crate::tui::app::App), hence `Cell`).
@@ -178,20 +180,11 @@ pub fn fit_widths(
 /// takes two), with `…` where it is cut.
 pub fn fit(text: &str, width: u16) -> String {
     let width = usize::from(width);
-    if text.width() <= width {
+    if fitting(text, width).0 == text.len() {
         return text.to_string();
     }
-    let room = width.saturating_sub(1);
-    let mut used = 0;
-    let mut out: String = text
-        .chars()
-        .take_while(|c| {
-            used += c.width().unwrap_or_default();
-            used <= room
-        })
-        .collect();
-    out.push('…');
-    out
+    let (end, _) = fitting(text, width.saturating_sub(1));
+    format!("{}…", &text[..end])
 }
 
 /// `text` [`fit`] into `width` columns, filled up to them with spaces.

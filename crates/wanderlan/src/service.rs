@@ -23,15 +23,23 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
 
 /// Asks systemd about the daemon; blocking (runs two short commands).
 pub fn diagnose(lines: usize) -> Diagnosis {
-    let state = output("systemctl", &["is-active", SERVICE]).filter(|s| !s.is_empty());
+    let state = output("systemctl", &["is-active", SERVICE])
+        .filter(|s| !s.is_empty())
+        .map(|s| wanderlan_core::text::line(&s));
     let count = lines.to_string();
     let journal = output(
         "journalctl",
         &["-u", SERVICE, "-n", &count, "-o", "cat", "--no-pager", "-q"],
     )
-    .map(|text| text.lines().map(str::to_string).collect())
+    .map(|text| journal_lines(&text))
     .unwrap_or_default();
     Diagnosis { state, journal }
+}
+
+/// The lines of the journal as the screen shows them: each on one line,
+/// without anything a terminal acts on (they quote what other sites sent).
+fn journal_lines(text: &str) -> Vec<String> {
+    text.lines().map(wanderlan_core::text::line).collect()
 }
 
 impl Diagnosis {
@@ -68,5 +76,13 @@ mod tests {
         assert!(d("inactive").summary().unwrap().contains("systemctl start"));
         assert!(d("active").summary().unwrap().contains("socket"));
         assert_eq!(Diagnosis::default().summary(), None);
+    }
+
+    /// What the journal quotes of other sites reaches the screen without
+    /// anything a terminal acts on.
+    #[test]
+    fn the_journal_holds_nothing_for_the_terminal() {
+        let text = "a\u{1b}[2J\u{202e}b\r\nnext\tline\n";
+        assert_eq!(journal_lines(text), ["a?[2J?b", "next line"]);
     }
 }
