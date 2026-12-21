@@ -2127,8 +2127,8 @@ by the marks, not by fixed numbers:
   doubles it). A split costs its leg's receive buffer and four times its
   send buffer. A new split starts with a share of what is left below three
   quarters of the budget, divided by the splits that count and two (alone
-  4 MiB with 512 MB of RAM, 16 MiB with 2 GB, 32 MiB with 4 GB), and 64 KiB
-  at least. Where all splits together need more than the budget, each gets
+  2 MiB with 512 MB of RAM, 4 MiB with 1 GB, 16 MiB with 2 GB, 32 MiB with
+  4 GB), and 64 KiB at least. Where all splits together need more than the budget, each gets
   that part of its need, 64 KiB to receive and 16 KiB to send at least, and
   the others give up what they hold beyond it. A buffer grows at once, by
   what is left, and shrinks by half at most once a second, and only while it

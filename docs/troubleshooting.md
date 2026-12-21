@@ -566,20 +566,19 @@ the log has `Lane relay: the TCP memory of this box is short (…)`. Where
 of this box is short` (or that they went so a number of times since the
 start), the relay had no room beside the connections that carry data at the
 same time (idle ones and those that carry little do not count), or the
-kernel was
-under pressure: those connections went through the tunnel as without the
-relay, the others stayed on it. The line says what all TCP of the box held
-and the first mark of `net.ipv4.tcp_mem`; `grep ^TCP: /proc/net/sockstat`
-shows what all TCP of the box holds (`mem`, in pages), `sysctl
-net.ipv4.tcp_mem` the kernel's three marks in the same pages (by default by
-the RAM): beyond the second the relay resets connections that stand still,
-beyond the third no TCP of the box sends any more. Where it comes back,
-more RAM or higher marks help: the relay's budget is half of the first
-mark. Before 1.3.27 the relay itself could fill that memory on a box with
-little RAM: `on, not ready (no leg to the peer: no answer to the hello
-within 5 s)` for about a quarter of an hour, with a `mem` beyond the third
-mark at one end; up to 1.4.0 one fast connection could stand for a second
-or two on a box with 1 GB. See *Memory* in [The lane
+kernel was under pressure: those connections went through the tunnel as
+without the relay, the others stayed on it. The line says what all TCP of
+the box held and the first mark of `net.ipv4.tcp_mem`; `grep ^TCP:
+/proc/net/sockstat` shows what all TCP of the box holds (`mem`, in pages),
+`sysctl net.ipv4.tcp_mem` the kernel's three marks in the same pages (by
+default by the RAM): beyond the second the relay resets connections that
+stand still, beyond the third no TCP of the box sends any more. Where it
+comes back, more RAM or higher marks help: the relay's budget is half of
+the first mark. Before 1.3.27 the relay itself could fill that memory on a
+box with little RAM: `on, not ready (no leg to the peer: no answer to the
+hello within 5 s)` for about a quarter of an hour, with a `mem` beyond the
+third mark at one end; up to 1.4.0 one fast connection could stand for a
+second or two on a box with 1 GB. See *Memory* in [The lane
 relay](how-it-works.md#the-lane-relay).
 
 A device's connection that is reset right after it opened went to a
