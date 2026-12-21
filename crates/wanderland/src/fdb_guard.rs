@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use wanderlan_core::api::BlockedRetry;
 use wanderlan_core::loopguard::{self, Finding, LoopGuard};
+use wanderlan_core::sys::SysResult;
 use wanderlan_core::sys::hook::Count;
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::observe::{FdbEvent, ObserveOps as _};
@@ -48,8 +49,11 @@ pub struct LoopReport {
     pub hint: String,
     /// Description for the log.
     pub message: String,
+    /// A loop was found (else an address most likely at two sites).
+    pub loop_found: bool,
     /// Of a loop: the broadcast and multicast frames that came in through
-    /// the port in a second ([`storm_rate`]).
+    /// the port in a second ([`storm_rate`]; `None` where they could not be
+    /// counted).
     pub storm: Option<u64>,
 }
 
@@ -137,18 +141,26 @@ const STORM_SAMPLE: Duration = Duration::from_secs(1);
 
 /// The broadcast and multicast frames that come in through the port with
 /// `index` within [`STORM_SAMPLE`], as its program counts them
-/// ([`Count::Flood`]; 0 without a program that counts).
-async fn storm_rate(sys: &LinuxSystem, index: u32) -> u64 {
-    let flood = async || {
-        sys.hook_counts()
-            .await
-            .ok()
-            .and_then(|c| c.get(&(index, Count::Flood)).copied())
-            .unwrap_or(0)
-    };
-    let before = flood().await;
+/// ([`Count::Flood`]); `None` where a read of the counters failed.
+async fn storm_rate(sys: &LinuxSystem, index: u32) -> Option<u64> {
+    let before = sys.hook_counts().await;
     tokio::time::sleep(STORM_SAMPLE).await;
-    flood().await.saturating_sub(before)
+    flood_between(index, before, sys.hook_counts().await)
+}
+
+/// The broadcasts counted for the port with `index` between the reads
+/// `before` and `after` of the counters (no count yet: none came); `None`
+/// where either failed, as the count is since the program was put in
+/// place, not since the read before.
+fn flood_between(
+    index: u32,
+    before: SysResult<BTreeMap<(u32, Count), u64>>,
+    after: SysResult<BTreeMap<(u32, Count), u64>>,
+) -> Option<u64> {
+    let flood = |counts: &BTreeMap<(u32, Count), u64>| {
+        counts.get(&(index, Count::Flood)).copied().unwrap_or(0)
+    };
+    Some(flood(&after.ok()?).saturating_sub(flood(&before.ok()?)))
 }
 
 /// How long the status names a suspect address after its last warning
@@ -232,7 +244,7 @@ async fn handle(
     event: FdbEvent,
     map: &PortMap,
     inputs: &mpsc::Sender<Input>,
-    rate: impl AsyncFnOnce(u32) -> u64,
+    rate: impl AsyncFnOnce(u32) -> Option<u64>,
 ) -> bool {
     let entry = match event {
         FdbEvent::Learned(entry) => entry,
@@ -310,13 +322,12 @@ async fn handle(
         )
     };
     // A loop sends the broadcasts round: a storm comes in through the port.
-    let storm = if found_loop {
-        Some(rate(index).await)
-    } else {
-        None
-    };
+    let storm = if found_loop { rate(index).await } else { None };
     let block = storm.is_some_and(|r| r >= loopguard::STORM_RATE);
     let message = match storm {
+        None if found_loop => format!(
+            "{moved}, {hint} ({within}), but the broadcasts through {port} could not be counted: {port} stays up"
+        ),
         None => format!(
             "{hint} ({within}), the other addresses stay put: the same MAC address at two sites? \
              If it is a loop, more addresses will follow and the port is blocked"
@@ -335,6 +346,7 @@ async fn handle(
         vlan: detected.vlan,
         hint,
         message,
+        loop_found: found_loop,
         storm,
     };
     inputs.send(Input::Loop(report)).await.is_ok()
@@ -342,6 +354,7 @@ async fn handle(
 
 #[cfg(test)]
 mod tests {
+    use wanderlan_core::sys::SysError;
     use wanderlan_core::sys::observe::FdbEntry;
 
     use super::*;
@@ -349,7 +362,7 @@ mod tests {
     /// Three MACs that keep moving between `a` and `b` of bridge 1, with a
     /// storm through the port: the port shut down.
     async fn moves(map: PortMap, a: u32, b: u32) -> Option<String> {
-        report(map, a, b, 5000)
+        report(map, a, b, Some(5000))
             .await
             .filter(|r| r.block)
             .map(|r| r.port)
@@ -357,8 +370,8 @@ mod tests {
 
     /// What the guard reports of three MACs that keep moving between `a`
     /// and `b` of bridge 1, with `storm` broadcasts a second through a
-    /// port.
-    async fn report(map: PortMap, a: u32, b: u32, storm: u64) -> Option<LoopReport> {
+    /// port (`None`: they could not be counted).
+    async fn report(map: PortMap, a: u32, b: u32, storm: Option<u64>) -> Option<LoopReport> {
         let (inputs, mut out) = mpsc::channel(4);
         let mut guards = BTreeMap::new();
         for mac in 1..=3 {
@@ -413,16 +426,49 @@ mod tests {
     async fn addresses_that_move_without_a_storm_only_warn() {
         // A tunnel and a trunk port alike.
         for (a, b, port) in [(2, 10, "vx-lab"), (2, 3, "ens20")] {
-            let quiet = report(map(), a, b, loopguard::STORM_RATE - 1)
+            let quiet = report(map(), a, b, Some(loopguard::STORM_RATE - 1))
                 .await
                 .unwrap();
             assert!(!quiet.block && quiet.port == port, "{quiet:?}");
             assert_eq!(quiet.storm, Some(loopguard::STORM_RATE - 1));
             assert!(quiet.message.contains("stays up"), "{}", quiet.message);
-            let storm = report(map(), a, b, loopguard::STORM_RATE).await.unwrap();
+            let storm = report(map(), a, b, Some(loopguard::STORM_RATE))
+                .await
+                .unwrap();
             assert!(storm.block && storm.port == port, "{storm:?}");
             assert!(storm.message.contains("shutting down"), "{}", storm.message);
         }
+    }
+
+    #[tokio::test]
+    async fn a_loop_whose_broadcasts_cannot_be_counted_only_warns() {
+        let unknown = report(map(), 2, 10, None).await.unwrap();
+        assert!(!unknown.block && unknown.loop_found, "{unknown:?}");
+        assert!(
+            unknown.message.contains("could not be counted"),
+            "{}",
+            unknown.message
+        );
+    }
+
+    #[test]
+    fn a_failed_read_of_the_counters_gives_no_rate() {
+        let counts = |n: u64| -> SysResult<BTreeMap<(u32, Count), u64>> {
+            Ok([((10, Count::Flood), n)].into())
+        };
+        let failed = || -> SysResult<BTreeMap<(u32, Count), u64>> {
+            Err(SysError::new(
+                "read the counters",
+                "No such file or directory",
+            ))
+        };
+        // (The count is since the program was put in place: a failed read
+        // before would make all of it one second's.)
+        assert_eq!(flood_between(10, failed(), counts(1_000_000)), None);
+        assert_eq!(flood_between(10, counts(5), failed()), None);
+        assert_eq!(flood_between(10, counts(5), counts(4005)), Some(4000));
+        // No count yet: none came before.
+        assert_eq!(flood_between(10, Ok(BTreeMap::new()), counts(30)), Some(30));
     }
 
     #[test]

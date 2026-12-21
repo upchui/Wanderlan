@@ -3933,7 +3933,9 @@ impl Controller {
                     let to = peer
                         .as_deref()
                         .map_or_else(String::new, |p| format!(" (the tunnel to {p})"));
-                    let why = if report.storm.is_some() {
+                    let why = if report.loop_found && report.storm.is_none() {
+                        "several addresses move, but the broadcasts through the port could not be counted; it stays up"
+                    } else if report.loop_found {
                         "several addresses move, but no storm of broadcasts comes with them (forged ones?); the port is blocked once one does"
                     } else {
                         "the same MAC address at two sites? (a loop moves more addresses; the port is blocked then)"
