@@ -140,7 +140,7 @@ impl Daemon {
     }
 
     /// The change its client sent waits for its confirmation here.
-    fn takes(&mut self, client: &TestBox, text: &str) {
+    pub(super) fn takes(&mut self, client: &TestBox, text: &str) {
         let own = self.network();
         let pushed = config::parse_network(text).unwrap().network.unwrap();
         let known = &self.ctl.sync.known;

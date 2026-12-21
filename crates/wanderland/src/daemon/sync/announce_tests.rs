@@ -131,3 +131,26 @@ async fn a_fetched_revision_far_ahead_is_not_taken() {
     client.ctl.maybe_sync();
     assert!(!client.ctl.fetching);
 }
+
+/// A client whose revision went past its server's with the same content
+/// (it counted on for its signatures, say) takes the revision its server
+/// gave that content (one on at most, see `view::merge`), and so fetches
+/// the next network of its server.
+#[tokio::test]
+async fn a_client_ahead_of_its_server_takes_the_revision_its_change_got() {
+    let (s, c, network) = boxes("behind");
+    let mut server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    client.changes(|n| n.revision = 7);
+    assert_eq!(client.network().revision, 7);
+    server.takes(&c, &client.sends(s.id));
+    server.ctl.confirm(false).unwrap();
+    let theirs = server.network().revision;
+    assert_eq!(theirs, 6, "{}", server.said());
+    // (Its signatures went up with the push.)
+    client.ctl.signing.bump_wanted = false;
+    let view = config::fingerprint(&client.network());
+    announces(&client, s.id, theirs, &view, true);
+    client.ctl.maybe_sync();
+    assert_eq!(client.network().revision, theirs, "{}", client.said());
+}

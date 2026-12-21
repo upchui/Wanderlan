@@ -132,3 +132,32 @@ async fn a_key_that_no_site_has_replaces_no_valid_record_on_the_way() {
     assert_eq!(other.network().revision, ahead.revision, "{}", other.said());
     assert_eq!(signers(&other), before);
 }
+
+/// A client counts the revision of its server on by one at most with a
+/// push of the same content, also one that sends its own part signed anew
+/// further ahead, and a view far ahead is refused: another server that did
+/// not fetch in between stays within a step of it.
+#[tokio::test]
+async fn a_push_counts_the_revision_of_the_server_on_by_one_at_most() {
+    let ([_s, c, _t], [mut server, client, other]) = servers("one-step");
+    let me = client.ctl.identity.clone().unwrap();
+    for (round, ahead) in [view::CLIENT_AHEAD, config::MAX_REVISION_STEP]
+        .into_iter()
+        .enumerate()
+    {
+        let before = server.network().revision;
+        let mut view = client.network();
+        view.revision = before + ahead;
+        let random = [u8::try_from(round).unwrap(); RANDOM_LEN];
+        let ports = Record::sign(&me, Unit::Ports(c.id), view.revision, &view, &random);
+        let text = with_records(render_network(&view), &client.ctl.signing.records);
+        let text = format!("# wanderlan: {}\n{text}", ports.line());
+        let answer = server.ctl.pushed_to_us(c.id, text).await;
+        assert!(
+            server.network().revision <= before + 1,
+            "{answer:?} {}",
+            server.said()
+        );
+    }
+    assert!(server.network().revision <= other.network().revision + config::MAX_REVISION_STEP);
+}

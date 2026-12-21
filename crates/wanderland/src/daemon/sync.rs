@@ -562,7 +562,16 @@ impl Controller {
                     let signs = probe.signs && keyed;
                     let bumped = self.signing.bumped == Some(ours.revision)
                         && !self.signing.fetched_same.contains(&(*name, ours.revision));
-                    if theirs.revision > ours.revision && keyed && !signs && adopt.is_none() {
+                    // The uplink has the content of this site at a lower
+                    // revision than this site counted on (it counts on by
+                    // one with the same content, see `view::merge`): its
+                    // revision, once the signatures made here went there.
+                    let taken = *kind == TunnelKind::Uplink
+                        && !self.signing.unsent
+                        && !self.signing.bump_wanted;
+                    let lower = taken && theirs.revision < ours.revision;
+                    let higher = theirs.revision > ours.revision && !signs;
+                    if keyed && (lower || higher) && adopt.is_none() {
                         adopt = Some((*name, theirs.revision));
                     } else if (signs || !keyed)
                         && (theirs.revision > ours.revision
