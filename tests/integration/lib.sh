@@ -212,7 +212,11 @@ site_id() {
 
 # identities <service>...: each box has an identity, known to `site_id`: a
 # daemon that does not run is started (not configured yet, it makes its
-# identity when asked) and stopped again.
+# identity when asked, as `wanderlan status` shows it before a box is set
+# up) and stopped again. That run is the lab's, not one of the box: its
+# note of the boot goes with it, so the start that follows is still the
+# first since the boot (the table of the compression does not wait its
+# hold).
 identities() {
   local s
   for s in "$@"; do
@@ -224,6 +228,7 @@ identities() {
     wait_for 30 "$s tells the identity of its box" eval "[ -n \"\$(status_json $s | jq -r '.site_id // empty')\" ]"
     IDS[$s]=$(status_json "$s" | jq -r '.site_id // empty')
     x "$s" "wl-daemon stop"
+    x "$s" "rm -f /var/lib/wanderlan/compress-table"
   done
 }
 
