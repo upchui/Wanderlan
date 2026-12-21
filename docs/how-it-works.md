@@ -683,9 +683,11 @@ most 10,000 VLAN mappings, tunnel limits, encrypted tunnels and port
 forwards together: a larger one is refused before anything is done with
 it, so that no site can keep another one busy with it. (1 MiB, the most
 the sites send each other, has room for some 600 sites with their
-signatures.) A join or a change that would make the network larger is
-refused too. A site whose own network is larger already goes on with it,
-and takes one as large.
+signatures.) A network text that nests tables, keys and arrays deeper than
+32 levels is refused before it is read (the files of wanderlan take five).
+A join or a change that would make the network larger is refused too. A
+site whose own network is larger already goes on with it, and takes one as
+large.
 
 A change that is based on an outdated revision of this site is refused
 ("reload it and try again"). One made while a peer has a newer network
