@@ -12,7 +12,13 @@
 //!   [`Status::Policy`]. A leg answered with OK then waits for a split
 //!   (and is reset when this box stops serving the peer); or a split at
 //!   once (a leg dialed for it). A split goes to the splits
-//!   ([`super::split::Splitter::begin_b`]).
+//!   ([`super::split::Splitter::begin_b`]). Each header comes within
+//!   [`HEADER_WAIT`] once its first byte did.
+//! - A peer with as many splits and legs with this box as it may
+//!   ([`super::split::Splitter::leg_cap`]: those of both ends, and the
+//!   warm legs to it) has the legs it opens beyond them reset at once; the
+//!   status counts them. Its legs count from the accept until their split
+//!   runs or they go ([`Held`]).
 //! - The pool keeps warm legs to every peer: as many as the environment
 //!   sets ([`super::Settings::pool`]), else as many as splits to the peer
 //!   began within a second at most over the last [`relay::POOL_HOLD`]
@@ -125,7 +131,7 @@ use wanderlan_core::relay::{
     self, HEADER_LEN, Header, Kind, PORT_FIRST, REPLY_LEN, Reply, Status, Takes, network_id,
 };
 
-use super::split::Splitter;
+use super::split::{LEGS_MIN, Splitter};
 use super::{NetInput, Settings, sock};
 
 /// How long a header (and its reply) may take.
@@ -210,8 +216,12 @@ struct State {
     allowed: BTreeSet<Ipv4Addr>,
     /// The pools by peer.
     pools: BTreeMap<Ipv4Addr, Pool>,
-    /// The legs accepted from each peer that wait for a split.
-    waiting: BTreeMap<Ipv4Addr, usize>,
+    /// The legs each peer opened that this box holds, until their split
+    /// runs or they go ([`Held`]).
+    held: BTreeMap<Ipv4Addr, usize>,
+    /// The legs of each peer reset since the start because it had as many
+    /// splits and legs with this box as it may (for the status).
+    capped: BTreeMap<Ipv4Addr, u64>,
     /// The warm legs to each peer closed since the start because they
     /// lacked a lane (for the status).
     replaced: BTreeMap<Ipv4Addr, u64>,
@@ -439,6 +449,11 @@ impl Pool {
     /// A split may take a leg (one with its subflows, or a fallback).
     fn usable(&self) -> bool {
         !self.fallbacks.is_empty() || self.legs.iter().any(|l| l.settled)
+    }
+
+    /// Its legs: the warm ones, the fallbacks, the dials under way.
+    fn legs(&self) -> usize {
+        self.legs.len() + self.fallbacks.len() + self.dialing
     }
 
     /// Degraded: splits take only fallbacks, the best of which lacks these
@@ -1078,7 +1093,6 @@ impl Legs {
             for pool in std::mem::take(&mut s.pools).into_values() {
                 pool.abort_all();
             }
-            s.waiting.clear();
             s.listener_told = None;
             s.own = own;
             self.epoch.send_modify(|e| *e += 1);
@@ -1297,6 +1311,22 @@ impl Legs {
         }
     }
 
+    /// The legs this box holds outside the splits: the warm ones and those
+    /// dialed (its pools), and those the peers opened ([`Held`]).
+    pub fn held(&self) -> usize {
+        let s = self.lock();
+        s.pools
+            .values()
+            .map(Pool::legs)
+            .chain(s.held.values().copied())
+            .sum()
+    }
+
+    /// Of [`Self::held`], those with `peer`.
+    pub fn held_with(&self, peer: Ipv4Addr) -> usize {
+        held_with(&self.lock(), peer)
+    }
+
     /// The peer has a warm leg with its subflows, or a fallback of a
     /// degraded pool (seen within [`READY_HOLD`]).
     pub fn ready(&self, peer: Ipv4Addr) -> bool {
@@ -1322,6 +1352,7 @@ impl Legs {
                     settled: p.legs.iter().filter(|l| l.settled).count(),
                     failed: p.failed.clone(),
                     replaced: 0,
+                    capped: 0,
                     lacking: p.lacking,
                     next_dial: (next > now).then(|| next - now),
                     degraded: p.degraded(),
@@ -1329,6 +1360,7 @@ impl Legs {
             })
             .unwrap_or_default();
         view.replaced = s.replaced.get(&peer).copied().unwrap_or_default();
+        view.capped = s.capped.get(&peer).copied().unwrap_or_default();
         view
     }
 
@@ -1480,6 +1512,9 @@ pub struct PoolView {
     pub failed: Option<String>,
     /// The warm legs closed since the start because they lacked a lane.
     pub replaced: u64,
+    /// The legs of the peer reset since the start because it had as many
+    /// splits and legs with this box as it may.
+    pub capped: u64,
     /// The ticks in a row that found a leg lacking a lane.
     pub lacking: u32,
     /// How long until the pool may dial again, where it waits.
@@ -1491,6 +1526,42 @@ pub struct PoolView {
 
 fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The legs with `peer` that this box holds outside the splits
+/// ([`Legs::held_with`]).
+fn held_with(s: &State, peer: Ipv4Addr) -> usize {
+    s.pools.get(&peer).map_or(0, Pool::legs) + s.held.get(&peer).copied().unwrap_or(0)
+}
+
+/// A leg a peer opened: it counts for the peer ([`State::held`]) until
+/// this drops (its split runs, or it goes).
+#[derive(Debug)]
+pub struct Held {
+    state: Arc<Mutex<State>>,
+    peer: Ipv4Addr,
+}
+
+impl Held {
+    fn new(state: &Arc<Mutex<State>>, peer: Ipv4Addr) -> Self {
+        *lock(state).held.entry(peer).or_default() += 1;
+        Self {
+            state: state.clone(),
+            peer,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut s = lock(&self.state);
+        if let Some(n) = s.held.get_mut(&self.peer) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                s.held.remove(&self.peer);
+            }
+        }
+    }
 }
 
 /// Dials a warm leg to `peer` (whose tunnel has `lanes` lanes now; `probe`:
@@ -1700,8 +1771,31 @@ fn accept(
             continue;
         };
         let peer = *from.ip();
-        if !lock(state).allowed.contains(&peer) {
+        let (allowed, held, splitter) = {
+            let s = lock(state);
+            let splitter = s.splitter.as_ref().and_then(Weak::upgrade);
+            (s.allowed.contains(&peer), held_with(&s, peer), splitter)
+        };
+        if !allowed {
             debug!("Lane relay: a leg from {from}, not a peer of the relay: reset");
+            sock::reset_on_close(&stream);
+            continue;
+        }
+        let (cap, splits) = splitter.map_or((LEGS_MIN, 0), |s| (s.leg_cap(), s.splits_with(peer)));
+        if held + splits >= cap {
+            let first = {
+                let mut s = lock(state);
+                let n = s.capped.entry(peer).or_default();
+                *n += 1;
+                *n == 1
+            };
+            if first {
+                info!(
+                    "Lane relay: {peer} has {cap} splits and legs with this box, as many as a peer may: its legs beyond them are reset"
+                );
+            } else {
+                debug!("Lane relay: a leg from {from} beyond its {cap} splits and legs: reset");
+            }
             sock::reset_on_close(&stream);
             continue;
         }
@@ -1715,6 +1809,7 @@ fn accept(
             sock::reset_on_close(&stream);
             continue;
         }
+        let held = Held::new(state, peer);
         let mut epoch = epoch.clone();
         let state = state.clone();
         rt.spawn(async move {
@@ -1726,7 +1821,7 @@ fn accept(
                 }
             };
             tokio::select! {
-                () = serve(stream, peer, own, &state) => {}
+                () = serve(stream, peer, own, &state, held) => {}
                 _ = epoch.changed() => {}
             }
         });
@@ -1739,8 +1834,16 @@ fn own_receive() -> u32 {
     super::memory::power_below(relay::leg_buffers().1)
 }
 
-/// A leg a peer opened: its hello answered, then the split it waits for.
-async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mutex<State>) {
+/// A leg a peer opened (`held` for it): its hello answered, then the split
+/// it waits for, whose header comes within [`HEADER_WAIT`] once its first
+/// byte did.
+async fn serve(
+    mut stream: TcpStream,
+    peer: Ipv4Addr,
+    own: Ipv4Addr,
+    state: &Mutex<State>,
+    held: Held,
+) {
     let mut b = [0u8; HEADER_LEN];
     match timeout(HEADER_WAIT, stream.read_exact(&mut b)).await {
         Ok(Ok(_)) => {}
@@ -1762,7 +1865,7 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
         }
     };
     if header.kind == Kind::Split {
-        split(stream, header, peer, state).await;
+        split(stream, header, peer, state, held).await;
         return;
     }
     if let Some(pool) = lock(state).pools.get_mut(&peer) {
@@ -1788,7 +1891,6 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
     );
     // (Dropped, it resets, while its routes are there.)
     sock::reset_on_close(&stream);
-    *lock(state).waiting.entry(peer).or_default() += 1;
     // The split it waits for (or its end); reset where this box stops
     // serving the peer meanwhile (its pool dials anew and hears why).
     let serving = loop {
@@ -1802,19 +1904,16 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
         }
     };
     let r = if serving {
-        stream.read_exact(&mut b).await.map(drop)
+        rest_of_header(&mut stream, &mut b, HEADER_WAIT).await
     } else {
         debug!("Lane relay: a warm leg from {peer} reset: this box no longer serves it");
         sock::abort(&stream);
         Err(std::io::ErrorKind::ConnectionAborted.into())
     };
-    if let Some(n) = lock(state).waiting.get_mut(&peer) {
-        *n = n.saturating_sub(1);
-    }
     if r.is_ok() {
         let (status, id) = match check(&b, peer, own) {
             Ok(h) if h.kind == Kind::Split => {
-                split(stream, h, peer, state).await;
+                split(stream, h, peer, state, held).await;
                 return;
             }
             Ok(h) => (Status::Version, h.split_id),
@@ -1824,13 +1923,33 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
     }
 }
 
-/// A split header on a leg of `peer`: to the splits, in a task of its own
-/// (a change of the claim does not cut it); without them, busy.
-async fn split(stream: TcpStream, header: Header, peer: Ipv4Addr, state: &Mutex<State>) {
+/// The rest of a header whose first byte came (`b`): within `wait`
+/// ([`HEADER_WAIT`]), else the leg goes.
+async fn rest_of_header(
+    stream: &mut TcpStream,
+    b: &mut [u8; HEADER_LEN],
+    wait: Duration,
+) -> std::io::Result<()> {
+    match timeout(wait, stream.read_exact(b)).await {
+        Ok(r) => r.map(drop),
+        Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// A split header on a leg of `peer` (`held` for it): to the splits, in a
+/// task of its own (a change of the claim does not cut it); without them,
+/// busy.
+async fn split(
+    stream: TcpStream,
+    header: Header,
+    peer: Ipv4Addr,
+    state: &Mutex<State>,
+    held: Held,
+) {
     let splitter = lock(state).splitter.as_ref().and_then(Weak::upgrade);
     match splitter {
         Some(s) => {
-            tokio::spawn(s.begin_b(stream, header, peer));
+            tokio::spawn(s.begin_b(stream, header, peer, held));
         }
         None => refuse(stream, Reply::new(Status::Busy, header.split_id)).await,
     }
@@ -2541,6 +2660,82 @@ mod tests {
             .await
             .expect("it ends with the peer")
             .unwrap();
+    }
+
+    /// A peer that holds as many legs here as one may (the least without
+    /// the splits) has its next leg reset at once, counted; once one of
+    /// them went, its next leg is taken again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_legs_a_peer_opens_beyond_its_cap_are_reset() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let at = listener.local_addr().unwrap();
+        let own = Ipv4Addr::LOCALHOST;
+        let state = Arc::new(Mutex::new(State::default()));
+        lock(&state).allowed.insert(own);
+        let (epoch, rx) = watch::channel(0u64);
+        let rt = tokio::runtime::Handle::current();
+        let thread = {
+            let state = state.clone();
+            std::thread::spawn(move || accept(&listener, &state, own, settings(), &rx, &rt))
+        };
+        let held = || held_with(&lock(&state), own);
+        let mut legs = Vec::new();
+        for _ in 0..LEGS_MIN {
+            legs.push(TcpStream::connect(at).await.unwrap());
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        while held() < LEGS_MIN && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(held(), LEGS_MIN);
+        // (A reset reads as an error, or as the end; on a busy box the
+        // connect may see it already.)
+        let reset = |s: std::io::Result<TcpStream>| async move {
+            let Ok(mut s) = s else {
+                return true;
+            };
+            let read = timeout(Duration::from_millis(500), s.read(&mut [0u8; 1])).await;
+            matches!(read, Ok(Ok(0) | Err(_)))
+        };
+        let over = TcpStream::connect(at).await;
+        assert!(reset(over).await, "the leg beyond the cap is reset");
+        assert_eq!(lock(&state).capped.get(&own), Some(&1));
+        assert_eq!(held(), LEGS_MIN, "a reset one does not count");
+        drop(legs.pop());
+        let until = Instant::now() + Duration::from_secs(2);
+        while held() == LEGS_MIN && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(held(), LEGS_MIN - 1, "a leg that went counts no more");
+        let next = TcpStream::connect(at).await;
+        assert!(next.is_ok() && !reset(next).await, "the next leg is taken");
+        drop(legs);
+        epoch.send(1).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// A header whose first byte came but not the rest ends the leg after
+    /// the wait ([`HEADER_WAIT`]); one that comes whole is read.
+    #[tokio::test]
+    async fn a_header_that_stops_halfway_ends_its_leg() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let mut far = TcpStream::connect(at).await.unwrap();
+        let mut near = listener.accept().await.unwrap().0;
+        let wait = Duration::from_millis(100);
+        let mut b = [0u8; HEADER_LEN];
+        far.write_all(&[1]).await.unwrap();
+        let r = timeout(10 * wait, rest_of_header(&mut near, &mut b, wait))
+            .await
+            .expect("within the wait");
+        assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
+        let hello = Header::hello(7, [1; 8], None).encode();
+        let mut far = TcpStream::connect(at).await.unwrap();
+        let mut near = listener.accept().await.unwrap().0;
+        far.write_all(&hello).await.unwrap();
+        rest_of_header(&mut near, &mut b, wait).await.unwrap();
+        assert_eq!(b, hello);
     }
 
     /// The hello came while a dial still waited for its answer.
