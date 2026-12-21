@@ -1105,40 +1105,9 @@ pub fn write_private(path: &Path, content: &str) -> Result<()> {
 fn write_file(path: &Path, content: &str, mode: Option<u32>) -> Result<()> {
     #[cfg(test)]
     cut::write();
-    let dir = path.parent().unwrap_or(Path::new("."));
-    create_dir(dir)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.tmp"));
-    // On the disk before the rename, and the rename itself too: after a
-    // power loss the old or the new file, never an empty one.
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        let _ = std::fs::remove_file(&tmp);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        if let Some(mode) = mode {
-            options.mode(mode);
-        }
-        let mut file = options
-            .open(&tmp)
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-        if let Some(mode) = mode {
-            file.set_permissions(std::fs::Permissions::from_mode(mode))
-                .with_context(|| format!("cannot protect {}", tmp.display()))?;
-        }
-        file.write_all(content.as_bytes())
-            .and_then(|()| file.sync_all())
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
+    create_dir(path.parent().unwrap_or(Path::new(".")))?;
+    wanderlan_core::sys::record::write_file(path, content.as_bytes(), mode)
+        .with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// Where a test lets the daemon die while it writes its files.

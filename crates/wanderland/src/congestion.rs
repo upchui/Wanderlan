@@ -42,7 +42,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use tracing::debug;
+use tracing::{debug, warn};
 use wanderlan_core::api::CongestionStatus;
 use wanderlan_core::config::TcpCongestion;
 
@@ -523,12 +523,19 @@ fn save(path: &Path, record: Option<&Record>) -> std::io::Result<()> {
             _ => Ok(()),
         };
     };
-    let tmp = path.with_extension("new");
-    path.parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| serde_json::to_string_pretty(record).map_err(std::io::Error::other))
-        .and_then(|text| std::fs::write(&tmp, text))
-        .and_then(|()| std::fs::rename(&tmp, path))
+    serde_json::to_string_pretty(record)
+        .map_err(std::io::Error::other)
+        .and_then(|text| wanderlan_core::sys::record::write(path, text.as_bytes()))
+}
+
+/// True if `name` can be the name of a congestion control (the kernel's
+/// `TCP_CA_NAME_MAX` is 16 with the terminating zero). The record is not
+/// trusted beyond that: older versions wrote it writable by the group.
+fn is_algorithm(name: &str) -> bool {
+    (1..16).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// What an earlier run wrote down and could not put back itself, put back
@@ -540,6 +547,11 @@ fn restore_from(knob: &impl Knob, path: &Path) -> (Option<String>, Option<Record
         return (None, None);
     };
     match serde_json::from_str::<Record>(&text) {
+        Ok(r) if !is_algorithm(&r.before) || !is_algorithm(&r.set) => {
+            warn!("{}: not a record of wanderlan, ignored", path.display());
+            let _ = save(path, None);
+            (None, None)
+        }
         Ok(r) if r.boot_id == crate::tuning::boot_id() && r.netns == netns() => {
             let (said, done) = match knob.read() {
                 Ok(now) => put_back(knob, &r, &now, true),
@@ -862,6 +874,21 @@ mod tests {
             assert_eq!(restore_from(&knob, &path), (None, None));
             assert_eq!((knob.now().as_str(), path.exists()), ("cubic", false));
         }
+    }
+
+    #[test]
+    fn a_record_of_the_congestion_control_with_a_foreign_value_is_not_put_back() {
+        let path = record_path("foreign");
+        let knob = Fake::new("bbr");
+        let record = Record {
+            boot_id: crate::tuning::boot_id(),
+            netns: netns(),
+            before: "cubic modprobe".into(),
+            set: "bbr".into(),
+        };
+        save(&path, Some(&record)).unwrap();
+        assert_eq!(restore_from(&knob, &path), (None, None));
+        assert_eq!((knob.now().as_str(), path.exists()), ("bbr", false));
     }
 
     #[test]

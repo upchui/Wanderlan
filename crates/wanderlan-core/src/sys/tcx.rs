@@ -409,8 +409,7 @@ pub fn write_names(path: &Path, names: &std::collections::BTreeMap<u32, String>)
         .iter()
         .map(|(hash, name)| format!("{hash:08x} {name}\n"))
         .collect();
-    let tmp = path.with_extension("new");
-    if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
+    if let Err(e) = super::record::write(path, text.as_bytes()) {
         tracing::debug!("cannot write {}: {e}", path.display());
     }
 }
