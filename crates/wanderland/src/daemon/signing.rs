@@ -599,6 +599,7 @@ impl Controller {
             added,
         }) = incoming
         {
+            // On trust only from upstream: a client's is its uplink.
             self.signing.records.take(
                 &records,
                 network,
@@ -606,7 +607,7 @@ impl Controller {
                 network.revision,
                 |r| {
                     checked.as_ref().is_none_or(|c| c.contains(&r.unit))
-                        || signed::may_sign(network, me, r)
+                        || signed::may_sign(network, me, r, upstream)
                 },
             );
             if upstream {
@@ -965,6 +966,8 @@ impl Controller {
 
     /// A network with the content of the one in effect came from `peer`:
     /// its records are taken over (where they win), its revision if higher.
+    /// Records a client takes on trust come only from its uplink (not from a
+    /// client below it).
     pub(super) fn take_records(&mut self, peer: SiteId, revision: u64, received: &Records) {
         // Its revision first: the records may be numbered up to it.
         if self
@@ -979,12 +982,13 @@ impl Controller {
         };
         let network = &cfg.network;
         let me = cfg.self_id();
+        let uplink = cfg.self_site().and_then(|s| s.uplink) == Some(peer);
         let names = &self.signing.names;
         let taken = self
             .signing
             .records
             .take(received, network, names, revision, |r| {
-                signed::may_sign(network, me, r)
+                signed::may_sign(network, me, r, uplink)
             });
         if taken {
             // The history stays bounded.

@@ -1040,10 +1040,18 @@ fn uplinks_word(network: &Network, me: SiteId, unit: &Unit) -> bool {
 
 /// True if this site (`me`) takes `record` for a unit of `network` that did
 /// not change: a site that may sign it signed it, or one a client takes on
-/// trust ([`on_trust`]).
-pub fn may_sign(network: &Network, me: SiteId, record: &Record) -> bool {
+/// trust from its uplink (`uplink`: the record came from there, see
+/// [`on_trust`]).
+pub fn may_sign(network: &Network, me: SiteId, record: &Record, uplink: bool) -> bool {
     policy::authorized(network, network, &record.unit, record.signer)
-        || on_trust(network, me, &record.unit, record.signer)
+        || (uplink && on_trust(network, me, &record.unit, record.signer))
+}
+
+/// True unless `unit` is the network and its settings besides the VLANs
+/// differ from `old` to `new`: nobody changes those
+/// ([`policy::same_settings`]).
+fn keeps_settings(old: &Network, new: &Network, unit: &Unit) -> bool {
+    *unit != Unit::Network || policy::same_settings(old, new)
 }
 
 /// True if `network` is another one than that of `records` (what a site,
@@ -1226,16 +1234,25 @@ pub struct Change<'a> {
 }
 
 impl Change<'_> {
+    /// True if `unit` is the word of the uplink of this site (`me` in
+    /// `base`, see [`uplinks_word`]) in this change: in a network its uplink
+    /// gives it, not in the change of a client below it that it passes on,
+    /// and never where the settings of `[network]` besides its VLANs change
+    /// (nobody changes those).
+    fn uplinks_word(&self, base: &Network, me: SiteId, unit: &Unit) -> bool {
+        !self.relayed && keeps_settings(base, self.new, unit) && uplinks_word(base, me, unit)
+    }
+
     /// The servers whose names of the network `record`, the signature of a
     /// change, lacks; empty if it counts without or has one of them. `base`
     /// is the network this site has, `me` this site in it.
     ///
     /// It counts without where this site has it already, where its unit is
-    /// its uplink's word anyway ([`on_trust`]), and where the server of its
-    /// signer gave the network no name: it runs an older version, or this
-    /// site never reached it (nothing it could tell a signature of another
-    /// network by). Of a signer that another server had before, both must
-    /// have given one.
+    /// its uplink's word anyway ([`Self::uplinks_word`]), and where the
+    /// server of its signer gave the network no name: it runs an older
+    /// version, or this site never reached it (nothing it could tell a
+    /// signature of another network by). Of a signer that another server
+    /// had before, both must have given one.
     fn lacks_name(&self, record: &Record, base: &Network, me: SiteId) -> BTreeSet<SiteId> {
         let none = BTreeSet::new();
         let Some(names) = self.names else {
@@ -1245,7 +1262,7 @@ impl Change<'_> {
         if here
             .iter()
             .any(|records| records.get(&record.unit).is_some_and(|r| r.same(record)))
-            || uplinks_word(base, me, &record.unit)
+            || self.uplinks_word(base, me, &record.unit)
         {
             return none;
         }
@@ -1501,12 +1518,20 @@ pub fn check(c: &Change<'_>) -> Checked {
         }
         // Judged by the rights in the network this site has where its own
         // state of the unit is signed; else (a file put back by hand, a
-        // change of an older version taken over) also by those in the new.
+        // change of an older version taken over) also by those in the new,
+        // as far as they go: nobody changes the settings of `[network]`
+        // besides its VLANs. On trust only what its uplink gives a client
+        // (see `Change::uplinks_word`).
         let signed_here = stored.is_some_and(|r| r.verifies(old));
+        let trusted = c.uplinks_word(&base, me_now, &unit)
+            && new.site(record.signer).is_none()
+            && on_trust(&base, me_now, &unit, record.signer);
         let allowed = earlier == Some(record)
             || policy::authorized(&base, new, &unit, record.signer)
-            || (!signed_here && policy::authorized(new, new, &unit, record.signer))
-            || (new.site(record.signer).is_none() && on_trust(&base, me_now, &unit, record.signer));
+            || (!signed_here
+                && keeps_settings(&base, new, &unit)
+                && policy::authorized(new, new, &unit, record.signer))
+            || trusted;
         // Taken back by the uplink (or by what replaces this site's change):
         // what this site itself had before, with or without the name.
         let taken_back = back_ok

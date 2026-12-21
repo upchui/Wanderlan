@@ -448,6 +448,65 @@ fn a_client_checks_its_view_and_takes_back_its_own_change() {
     );
 }
 
+/// What a client takes on trust is its uplink's word: not a change that a
+/// client below it passes on, and never other settings of `[network]` than
+/// its VLANs (nobody changes those, also by the rights in a new network).
+#[test]
+fn a_client_takes_on_trust_only_what_its_uplink_gives() {
+    // x (5), a client of c.
+    let mut full = network();
+    full.sites.push(Site {
+        id: id(5),
+        uplink: Some(id(3)),
+        ..Site::new("x", Ipv4Addr::new(10, 0, 0, 5))
+    });
+    let view = crate::view::view_for(&full, id(3));
+    let stored = signed(&full, 10).for_view(&view, id(3));
+    // The VLANs of the network, signed by a key no site has.
+    let mut vlans = view.clone();
+    vlans.revision = 11;
+    vlans.vlans = VlanSet::from_range(10, 30);
+    let mut received = stored.clone();
+    received.insert(sign(&vlans, Unit::Network, 11, 9));
+    let from_uplink = change(&view, &vlans, &received, &stored, 3);
+    assert!(check(&from_uplink).problems.is_empty());
+    let passed_on = Change {
+        relayed: true,
+        ..from_uplink
+    };
+    let found = check(&passed_on);
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert!(
+        found.problems[0].ends_with("may not change the VLANs and settings of the network"),
+        "{:?}",
+        found.problems
+    );
+    assert!(!found.signed.contains(&Unit::Network));
+    // Its MSS, signed by b (a server it does not see), from its uplink.
+    let mut mss = view.clone();
+    mss.revision = 11;
+    mss.mss = Some(1300);
+    let mut received = stored.clone();
+    received.insert(sign(&mss, Unit::Network, 11, 2));
+    let found = check(&change(&view, &mss, &received, &stored, 3));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    // A server without a valid record of its own (a file put back by hand)
+    // judges by the rights in the new network: not the settings either.
+    let mut settings = network();
+    settings.revision = 11;
+    settings.mss = Some(1300);
+    let mut received = Records::default();
+    received.insert(sign(&settings, Unit::Network, 11, 2));
+    let found = check(&change(&network(), &settings, &received, &NO_RECORDS, 4));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    let mut vlans = network();
+    vlans.revision = 11;
+    vlans.vlans = VlanSet::from_range(10, 30);
+    received.insert(sign(&vlans, Unit::Network, 11, 2));
+    let found = check(&change(&network(), &vlans, &received, &NO_RECORDS, 4));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+}
+
 #[test]
 fn records_are_taken_from_sites_that_may_sign_them() {
     let mut network = network();
@@ -785,7 +844,7 @@ fn a_client_takes_the_removal_of_the_limit_of_its_tunnel() {
 fn made_up_tombstones_of_a_client_are_not_taken() {
     let network = network();
     let mut have = signed(&network, 10);
-    let may = |r: &Record| signed::may_sign(&network, id(1), r);
+    let may = |r: &Record| signed::may_sign(&network, id(1), r, false);
     let mut flood = Records::default();
     for n in 0..20u16 {
         let mut bytes = [7u8; 32];
@@ -903,7 +962,7 @@ fn many_sites_removed_at_once_keep_all_their_tombstones() {
     assert_eq!(takes(&records), [""; 0]);
     // b passes it on.
     let mut passed_on = stored.clone();
-    let may = |r: &Record| signed::may_sign(&new, id(2), r);
+    let may = |r: &Record| signed::may_sign(&new, id(2), r, false);
     assert!(passed_on.take(&records, &new, &Names::default(), 11, may));
     passed_on.settle(&new);
     assert_eq!(takes(&passed_on), [""; 0]);

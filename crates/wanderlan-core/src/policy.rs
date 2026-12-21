@@ -577,7 +577,7 @@ fn check_changes(
     }
     // The settings of `[network]` would change those of every other site
     // (where it has none of its own): each site sets its own.
-    if settings(old) != settings(new) {
+    if !same_settings(old, new) {
         return Err(
             "the ports, the commit timeout, the path MTU check and the MSS are set per site, each on itself (`wanderlan settings`, or Settings in the terminal UI); the values of [network] are only the defaults"
                 .to_string(),
@@ -699,6 +699,12 @@ fn settings(n: &Network) -> (u16, Option<u16>, Duration, Duration, Option<u16>) 
     )
 }
 
+/// True if `old` and `new` have the same settings of `[network]` besides
+/// its VLANs (which nobody changes).
+pub fn same_settings(old: &Network, new: &Network) -> bool {
+    settings(old) == settings(new)
+}
+
 /// True if `signer` may sign `unit` as it is in `new` ([`crate::signed`]):
 /// the rules above, judged by the sites and rights in `old`, cut along the
 /// units.
@@ -728,7 +734,7 @@ pub fn authorized(old: &Network, new: &Network, unit: &Unit, signer: SiteId) -> 
         Unit::Network => {
             old.site(signer).is_some()
                 && may_change_network_vlans_from(old, signer)
-                && settings(old) == settings(new)
+                && same_settings(old, new)
         }
         Unit::Site(id) => match (old.site(id), new.site(id)) {
             (Some(site), Some(_)) => may_manage(old, site, signer),

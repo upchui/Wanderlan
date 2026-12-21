@@ -2042,6 +2042,9 @@ fn trusted(
 mod lost_tests;
 
 #[cfg(test)]
+mod signed_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

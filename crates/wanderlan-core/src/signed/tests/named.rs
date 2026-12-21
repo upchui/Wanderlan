@@ -361,6 +361,46 @@ fn a_client_takes_its_state_back_without_the_name() {
     assert_eq!(problems(&server, &received, &names), 1);
 }
 
+/// A change of the network that a client below passes on is no word of the
+/// uplink: its signature counts only with the name of the network.
+#[test]
+fn a_change_a_client_passes_on_carries_the_name() {
+    // x (5), a client of c, which changes itself.
+    let mut full = network();
+    full.site_mut(id(3)).unwrap().changes = Changes::Both;
+    full.sites.push(Site {
+        id: id(5),
+        uplink: Some(id(3)),
+        ..Site::new("x", Ipv4Addr::new(10, 0, 0, 5))
+    });
+    let view = crate::view::view_for(&full, id(3));
+    let stored = signed(&full, 10).for_view(&view, id(3));
+    let mut names = Names::default();
+    names.learn_from_uplink(id(1), &names_text(&[name(1, 1)]));
+    let mut vlans = view.clone();
+    vlans.revision = 11;
+    vlans.vlans = VlanSet::from_range(10, 30);
+    let mut plain = stored.clone();
+    let mut record = sign(&vlans, Unit::Network, 11, 5);
+    plain.insert(record.clone());
+    let passed_on = Change {
+        relayed: true,
+        names: Some(&names),
+        ..change(&view, &vlans, &plain, &stored, 3)
+    };
+    let found = check(&passed_on);
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert!(found.unnamed.contains(&id(1)));
+    let mut named = stored.clone();
+    record.name(&key(5), &name(1, 1), &vlans, &RANDOM);
+    named.insert(record);
+    let found = check(&Change {
+        received: &named,
+        ..passed_on
+    });
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+}
+
 /// Sites of the versions before read, check, keep and pass on a record with
 /// the name as any other, and it comes back as it was.
 #[test]
