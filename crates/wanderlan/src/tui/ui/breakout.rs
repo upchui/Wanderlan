@@ -545,6 +545,7 @@ fn as_status(b: &ReportedBreakout) -> BreakoutStatus {
         traffic: wanderlan_core::api::Traffic::default(),
         upnp: None,
         routers6: Vec::new(),
+        routers6_full: None,
         fastpath: None,
         check: b.check.clone(),
         notes: b.notes.clone(),

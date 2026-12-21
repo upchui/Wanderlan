@@ -37,8 +37,9 @@ and until a router was seen IPv6 stays in the tunnel (also for a while
 after the service restarted: it learns them anew). The router's own public
 address breaks out too; add it to the exceptions if it must be reached
 through the tunnel. The routers of all VLANs share one map of 1024
-entries, a VLAN learns at most 16 new routers an hour, and when the map is
-full the oldest go (1.1.x kept 64 per VLAN in nftables and took no more).
+entries, a VLAN learns at most 16 new routers an hour (the status says
+when it learned as many: `routers6_full`), and when the map is full the
+oldest go (1.1.x kept 64 per VLAN in nftables and took no more).
 
 Which frames go to the router is decided by the BPF program of the trunk
 port as they come in, the routers of IPv6 are learned by the programs of

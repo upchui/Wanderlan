@@ -1933,6 +1933,9 @@ pub trait BreakoutOps: Send + Sync {
 }
 
 /// An IPv6 router learned in the VLAN of a breakout: IPv6 to it breaks out.
+/// With the MAC [`super::hook::ROUTERS6_FULL`], the VLAN learned its share
+/// of new routers and takes no new one for now (`age`: since its time
+/// began).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Router6 {
     /// The number of the breakout ([`BreakoutSpec::id`]).

@@ -597,6 +597,9 @@ pub const ROUTERS6_TIMEOUT_SECS: u64 = 7200;
 /// devices of one VLAN push the routers of the others out of the map no
 /// more.
 pub const ROUTERS6_PER_VLAN: u16 = 16;
+/// The MAC of a [`super::breakout::Router6`] that stands for the share of
+/// its VLAN used up ([`ROUTERS6_PER_VLAN`]): no router has it.
+pub const ROUTERS6_FULL: [u8; 6] = [0xff; 6];
 
 /// Name of the map of the learned endpoints (LRU hash, owned by the daemon,
 /// not pinned): key [`LearnKey`], value the time of the last keepalive (u64,

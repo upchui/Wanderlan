@@ -1174,9 +1174,15 @@ impl Controller {
             .map(|b| {
                 let runs = self.runs(b);
                 let router = links.iter().find(|l| runs && l.name == b.router);
+                let full = wanderlan_core::sys::hook::ROUTERS6_FULL;
                 let mut learned: Vec<&wanderlan_core::sys::breakout::Router6> =
                     routers6.iter().filter(|r| runs && r.id == b.id).collect();
                 learned.sort_by_key(|r| r.age);
+                let routers6_full = learned
+                    .iter()
+                    .find(|r| r.mac == full)
+                    .map(|r| routers6_full_text(r.age));
+                learned.retain(|r| r.mac != full);
                 let rate = rates.get(&b.router).filter(|_| runs);
                 let (rx_bps, tx_bps) = rate.copied().unwrap_or_default();
                 BreakoutStatus {
@@ -1210,6 +1216,7 @@ impl Controller {
                             age_secs: r.age.as_secs(),
                         })
                         .collect(),
+                    routers6_full,
                     fastpath: Some(super::fastpath_status(
                         b.fastpath,
                         cfg.local.breakout_fastpath,
@@ -1536,4 +1543,16 @@ impl Controller {
             .map(|(key, state)| state.status(key, self.runtime.dhcp_broadcast.contains(key)))
             .collect()
     }
+}
+
+/// Why a VLAN learns no new IPv6 router for now, its share used up `since`
+/// ago ([`wanderlan_core::sys::hook::ROUTERS6_PER_VLAN`] in half of
+/// [`wanderlan_core::sys::hook::ROUTERS6_TIMEOUT_SECS`]).
+fn routers6_full_text(since: std::time::Duration) -> String {
+    let window = wanderlan_core::sys::hook::ROUTERS6_TIMEOUT_SECS / 2;
+    let left = window.saturating_sub(since.as_secs()).div_ceil(60);
+    format!(
+        "{} new IPv6 routers learned within the hour (forged advertisements?): no new one is learned for {left} more minutes",
+        wanderlan_core::sys::hook::ROUTERS6_PER_VLAN
+    )
 }

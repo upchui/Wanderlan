@@ -169,6 +169,14 @@ An example request of each:
 {"id":33,"method":"breakout_forget","params":{"vlans":[20],"cut":false}}
 ```
 
+## IPv6 routers of a breakout
+
+Each breakout of `status` (`breakout`) has `routers6`, the IPv6 routers
+its VLAN learned (`mac`, `age_secs`), and `routers6_full` where the VLAN
+learned 16 new routers within the hour, as many as a VLAN may: a text that
+says for how many more minutes no new router is learned (missing where it
+learns them, and from a daemon before 1.4.1).
+
 ## Breakout check
 
 Each breakout of `status` (`breakout`) with the [breakout

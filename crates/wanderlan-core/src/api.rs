@@ -3528,6 +3528,11 @@ pub struct BreakoutStatus {
     /// out): IPv6 to them breaks out, the youngest first.
     #[serde(default)]
     pub routers6: Vec<Router6>,
+    /// Why the VLAN learns no new IPv6 router for now: it learned as many
+    /// new ones within the hour as a VLAN may (forged advertisements?);
+    /// missing where it learns them, and from a daemon before 1.4.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routers6_full: Option<String>,
     /// Its fast path: "on" (established connections skip connection
     /// tracking, routing and the firewall of the box), or "off: <why>"
     /// (the setting, the kernel); `None` from an older daemon.
