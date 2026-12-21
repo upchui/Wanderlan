@@ -44,6 +44,7 @@ mod secure;
 mod sendlimit;
 mod shaping;
 mod shared_switch;
+mod sockdiag;
 mod sockopt;
 mod speedtest;
 mod stats;
