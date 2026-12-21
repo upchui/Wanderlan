@@ -325,12 +325,14 @@ fn lock(path: &Path) -> anyhow::Result<File> {
     let dir = path.parent().unwrap_or_else(|| Path::new("/run"));
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     // Only root: whoever can open the lock can hold it and keep the daemon
-    // from starting. Older versions left it writable by the group.
+    // from starting. Older versions left it writable by the group. (A
+    // symbolic link there is refused: the mode would go to its target.)
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .and_then(|file| {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -379,6 +381,23 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_symbolic_link_in_place_of_the_lock_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wl-lock-link-{}", std::process::id()));
+        let path = dir.join("wanderland.lock");
+        let target = dir.join("elsewhere");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let e = lock(&path).unwrap_err();
+        assert!(format!("{e:#}").contains("cannot open"), "{e:#}");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "the target stays as it was");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
