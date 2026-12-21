@@ -328,10 +328,7 @@ impl PushAnswer {
             "busy" => Self::Busy,
             other => {
                 let reason = other.strip_prefix("refused: ").unwrap_or(other);
-                Self::Refused(wanderlan_core::text::cut_bytes(
-                    reason,
-                    wanderlan_core::text::REASON_BYTES,
-                ))
+                Self::Refused(wanderlan_core::text::said(reason))
             }
         }
     }
@@ -620,7 +617,10 @@ async fn serve(
     // shows it.
     let word = line.split_whitespace().next().unwrap_or_default();
     let Some(text) = in_the_clear(word, wanderlan_core::version_line())? else {
-        bail!("unknown request {line:?}");
+        bail!(
+            "unknown request {:?}",
+            wanderlan_core::text::cut(&wanderlan_core::text::line(line), 64)
+        );
     };
     stream.write_all(text.as_bytes()).await?;
     stream.shutdown().await?;
@@ -1506,7 +1506,10 @@ async fn exchange_steps(
     let line = read_line(&mut reader, TIMEOUT).await?;
     let line = line.trim();
     if let Some(reason) = line.strip_prefix("NO ") {
-        bail!("{peer} refused the authenticated sync: {reason}");
+        bail!(
+            "{peer} refused the authenticated sync: {}",
+            wanderlan_core::text::said(reason)
+        );
     }
     let mut parts = line
         .strip_prefix("OK ")
@@ -1563,6 +1566,14 @@ mod tests {
     /// A peer server asks from its address in the network or from where
     /// this box reaches it (a router in front of it that masquerades what it
     /// sends); a client from anywhere.
+    /// Why the uplink refuses a change goes to the log on one line and
+    /// without anything a terminal acts on.
+    #[test]
+    fn a_refusal_holds_nothing_for_the_terminal() {
+        let answer = PushAnswer::parse("refused: a\u{1b}[2J\u{202e}b\tc");
+        assert_eq!(answer, PushAnswer::Refused("a?[2J?b c".into()));
+    }
+
     /// Why the uplink refuses a change takes 1 KiB at most here, however
     /// long it says it.
     #[test]

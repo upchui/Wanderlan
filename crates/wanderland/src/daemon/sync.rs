@@ -1377,10 +1377,7 @@ impl Controller {
         };
         match header(text, REFUSED_FP_MARKER) {
             Some(fp) if Some(fp.trim()) != ours.as_deref() => answered(),
-            _ => Some(wanderlan_core::text::cut_bytes(
-                reason,
-                wanderlan_core::text::REASON_BYTES,
-            )),
+            _ => Some(wanderlan_core::text::said(reason)),
         }
     }
 

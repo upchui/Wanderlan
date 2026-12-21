@@ -180,6 +180,12 @@ fn whole(kept: &str) -> &str {
     kept
 }
 
+/// What another site said (why it refuses, say) as a log line or a
+/// message takes it: on one line ([`line`]), [`REASON_BYTES`] at most.
+pub fn said(text: &str) -> String {
+    cut_bytes(&line(text), REASON_BYTES)
+}
+
 /// Puts every text in `value` through `clean_text`, wherever it is (also
 /// the keys: some are names).
 pub fn clean(value: &mut Value, clean_text: &impl Fn(&str) -> String) {
