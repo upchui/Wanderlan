@@ -819,6 +819,12 @@ impl Shared {
         fresh.check(request.nonce, request.seq, Instant::now())
     }
 
+    /// The run of the daemon of `peer` whose requests count.
+    fn run(&self, peer: SiteId) -> Option<wire::Nonce> {
+        let fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
+        fresh.get(&peer)?.run.as_ref().map(|r| r.nonce)
+    }
+
     /// The keys towards a peer that claims `id`, derived once.
     fn claimed_keys(&self, me: &Identity, id: SiteId) -> Option<Arc<PairKeys>> {
         let mut claimed = self.claimed.lock().ok()?;
@@ -935,12 +941,7 @@ async fn send_table(shared: &Shared, tell: &Tell) {
     let (Some(me), Some(PeerKeys { keys, .. }), Some(to)) = (me, keys, to) else {
         return;
     };
-    let run = shared
-        .fresh
-        .lock()
-        .ok()
-        .and_then(|f| f.get(&peer).and_then(|f| f.run.as_ref().map(|r| r.nonce)));
-    let Some(run) = run else { return };
+    let Some(run) = shared.run(peer) else { return };
     let Some(nonce) = aead_nonce() else { return };
     let Some(packet) = wire::table(plain, &me.0.id(), &run, &keys, &nonce) else {
         return;
@@ -1830,6 +1831,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             note_hello(&table, &events, peer, request.announce);
             note_request(&table, &events, peer, None, false);
         }
+        let before = shared.run(peer);
         let seen = (counts && keyed).then(|| shared.seen(peer, &request));
         let fresh = matches!(seen, Some(Seen::Fresh | Seen::Restarted));
         // A client is told how its tunnel runs also in the answer to a copy
@@ -1868,7 +1870,8 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             let restarted = seen == Some(Seen::Restarted);
             note_request(&table, &events, peer, Some(&request), restarted);
             note_announce(&table, &events, peer, request.announce);
-            if requested_by_run(&table, peer, wire::run_tag(&request.nonce), restarted) {
+            let tag = wire::run_tag(&request.nonce);
+            if requested_by_run(&table, peer, tag, restarted, before.is_none()) {
                 let _ = events.try_send(ProbeEvent::Restarted { peer });
             }
             if !passive && let Ok(mut t) = table.write() {
@@ -3162,14 +3165,30 @@ fn mtu_wait(
 /// A request of `peer` that counts, of the run with the tag `tag`, the
 /// first of a new run where `restarted`: whether that is a start of its
 /// daemon not counted yet (one its answers showed before was counted then,
-/// [`answered_by_run`]); the tag of the run that counts noted.
-fn requested_by_run(table: &ProbeTable, peer: SiteId, tag: u8, restarted: bool) -> bool {
+/// [`answered_by_run`]); the tag of the run that counts noted. `first`: no
+/// run of the peer counted before (this daemon started, or knew the peer
+/// anew).
+fn requested_by_run(
+    table: &ProbeTable,
+    peer: SiteId,
+    tag: u8,
+    restarted: bool,
+    first: bool,
+) -> bool {
     let Ok(mut t) = table.write() else {
         return false;
     };
     let entry = t.entry(peer).or_default();
     if !restarted {
         entry.run_tag.get_or_insert(tag);
+        // (The run its answers showed is the one that counts now: none
+        // of its requests will come as the first of a new run. Kept, this
+        // would take the next start with the same tag for this one, and
+        // nothing would say so: a client's WireGuard then goes on with a
+        // key the peer does not have, up to two minutes.)
+        if first && entry.noticed == Some(tag) {
+            entry.noticed = None;
+        }
         return false;
     }
     entry.run_tag = Some(tag);
@@ -3741,7 +3760,7 @@ mod tests {
         let table = ProbeTable::default();
         let starts = || peer_starts(&table, OTHER);
         // The run that counts, by its requests; its answers alike.
-        assert!(!requested_by_run(&table, OTHER, 3, false));
+        assert!(!requested_by_run(&table, OTHER, 3, false, true));
         assert!(!answered_by_run(&table, OTHER, 3));
         assert_eq!(starts(), 0);
         // It starts again: its first answer says so, its first request
@@ -3749,18 +3768,35 @@ mod tests {
         assert!(answered_by_run(&table, OTHER, 7));
         assert_eq!(starts(), 1);
         assert!(!answered_by_run(&table, OTHER, 7));
-        assert!(!requested_by_run(&table, OTHER, 7, false), "still stale");
-        assert!(!requested_by_run(&table, OTHER, 7, true));
+        assert!(
+            !requested_by_run(&table, OTHER, 7, false, false),
+            "still stale"
+        );
+        assert!(!requested_by_run(&table, OTHER, 7, true, false));
         assert_eq!(starts(), 1);
         // Its requests first (it was away longer): its answers then are of
         // the run that counts.
-        assert!(requested_by_run(&table, OTHER, 9, true));
+        assert!(requested_by_run(&table, OTHER, 9, true, false));
         assert_eq!(starts(), 2);
         assert!(!answered_by_run(&table, OTHER, 9));
         assert_eq!(starts(), 2);
         // The same tag again: its requests tell.
-        assert!(requested_by_run(&table, OTHER, 9, true));
+        assert!(requested_by_run(&table, OTHER, 9, true, false));
         assert_eq!(starts(), 3);
+        // A daemon that starts just before the peer's: the answers show the
+        // new run, and its first request is the first that counts here. It
+        // starts again with the same tag: its requests tell, though an
+        // answer had told of a start before.
+        let table = ProbeTable::default();
+        let starts = || peer_starts(&table, OTHER);
+        assert!(!answered_by_run(&table, OTHER, 5));
+        assert!(answered_by_run(&table, OTHER, 8));
+        assert!(!requested_by_run(&table, OTHER, 8, false, true));
+        assert!(!requested_by_run(&table, OTHER, 8, false, false));
+        assert_eq!(starts(), 1);
+        assert!(!answered_by_run(&table, OTHER, 8));
+        assert!(requested_by_run(&table, OTHER, 8, true, false));
+        assert_eq!(starts(), 2);
         // A version before says no tag: nothing from its answers.
         assert_eq!(
             wire::run_tag_of(wire::FLAG_DECODES | wire::FLAG_DIRECT),
