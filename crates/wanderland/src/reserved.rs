@@ -70,6 +70,9 @@ pub fn set(ports: &BTreeSet<u16>) -> Result<(), String> {
         before,
         set: value.clone(),
     };
+    if in_place(set.as_ref(), &record, &now) {
+        return Ok(());
+    }
     let path = crate::tuning::state_file(RECORD);
     let saved = serde_json::to_string_pretty(&record)
         .map_err(std::io::Error::other)
@@ -84,6 +87,12 @@ pub fn set(ports: &BTreeSet<u16>) -> Result<(), String> {
     }
     *set = Some(record);
     Ok(())
+}
+
+/// True if this run wrote `record` already and the kernel still has its
+/// value (`now`): nothing to write (each reconcile asks again).
+fn in_place(written: Option<&Record>, record: &Record, now: &str) -> bool {
+    written == Some(record) && record.set == now
 }
 
 /// Puts back the value before (when the daemon stops).
@@ -191,6 +200,27 @@ mod tests {
         let e = set(&[51821].into()).unwrap_err();
         assert!(!e.is_empty());
         assert!(SET.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_record_is_written_only_when_it_changes() {
+        let record = Record {
+            boot_id: "b".into(),
+            netns: Some(1),
+            before: "8080".into(),
+            set: "8080,51821".into(),
+        };
+        assert!(in_place(Some(&record), &record, "8080,51821"));
+        assert!(!in_place(None, &record, "8080,51821"), "not written yet");
+        assert!(
+            !in_place(Some(&record), &record, "8080"),
+            "the kernel lost the value"
+        );
+        let other = Record {
+            set: "8080,51821,51822".into(),
+            ..record.clone()
+        };
+        assert!(!in_place(Some(&record), &other, "8080,51821"), "new ports");
     }
 
     #[test]
