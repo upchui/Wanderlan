@@ -137,6 +137,9 @@ const SOCKET_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
 /// Longest request line: a restore carries a network of up to the 1 MiB
 /// the sync takes, its signatures and the other files, escaped in JSON.
 const MAX_REQUEST: u64 = 4 * 1024 * 1024;
+/// Memory of its request lines that a connection keeps at most between
+/// two of them (a long one takes more only while it is read and handled).
+const KEPT_BUFFER: usize = 64 * 1024;
 /// Messages waiting for a client at most; a client that does not read is
 /// dropped instead of filling the memory.
 const OUT_QUEUE: usize = 1024;
@@ -521,9 +524,10 @@ enum Read {
 
 /// Reads the next request line into `buf`. Waiting for one to start takes
 /// as long as it takes; once it started, the rest must come within
-/// [`LINE_TIMEOUT`].
+/// [`LINE_TIMEOUT`]. Between two lines `buf` keeps [`KEPT_BUFFER`] at most.
 async fn next_line(reader: &mut BufReader<OwnedReadHalf>, buf: &mut Vec<u8>) -> Read {
     buf.clear();
+    buf.shrink_to(KEPT_BUFFER);
     match reader.fill_buf().await {
         Ok(started) if !started.is_empty() => {}
         _ => return Read::End,
@@ -853,6 +857,26 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let got = until_closed(&mut read).await.expect("closed");
         assert!(got.len() < 9 << 20, "{}", got.len());
+    }
+
+    /// A line takes up to 4 MiB while it is read, but a connection that
+    /// waits for its next request keeps little of that.
+    #[tokio::test]
+    async fn an_idle_connection_keeps_no_buffer_of_a_large_line() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (read, _write) = theirs.into_split();
+        let mut reader = BufReader::new(read);
+        let mut lines = vec![b'x'; 3 << 20];
+        lines.push(b'\n');
+        lines.extend_from_slice(b"{}\n");
+        let (_read, mut write) = ours.into_split();
+        tokio::spawn(async move { write.write_all(&lines).await });
+        let mut buf = Vec::new();
+        assert!(matches!(next_line(&mut reader, &mut buf).await, Read::Line));
+        assert_eq!(buf.len(), (3 << 20) + 1);
+        assert!(matches!(next_line(&mut reader, &mut buf).await, Read::Line));
+        assert_eq!(buf, b"{}\n");
+        assert!(buf.capacity() <= 64 << 10, "capacity {}", buf.capacity());
     }
 
     /// One user gets 16 connections (root 20, and 4 more than all the
