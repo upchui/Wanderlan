@@ -49,7 +49,7 @@ use wanderlan_core::sys::breakout::BreakoutOps as _;
 use wanderlan_core::sys::hook;
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::nft::PortDir;
-use wanderlan_core::sys::nft_ip::LearnOps as _;
+use wanderlan_core::sys::nft_ip::{LearnOps as _, PmtuDrops};
 use wanderlan_core::sys::observe::ObserveOps as _;
 use wanderlan_core::sys::pacer::PacerMaps;
 use wanderlan_core::sys::shape::{Owner, RootQdisc, ShapeState};
@@ -7057,8 +7057,8 @@ const PMTU_AGAIN: Duration = Duration::from_secs(300);
 /// most.
 #[derive(Debug, Default)]
 struct PmtuWatch {
-    /// The count read last.
-    seen: u64,
+    /// The counters read last.
+    seen: PmtuDrops,
     /// The drops since the last measurement asked for.
     pending: u64,
     /// When one was asked for last.
@@ -7066,11 +7066,18 @@ struct PmtuWatch {
 }
 
 impl PmtuWatch {
-    /// The count as read at `now` (lower than before: the rules are new
-    /// and count from 0): the drops since the last measurement where the
-    /// paths are to be measured again now.
-    fn feed(&mut self, drops: u64, now: std::time::Instant) -> Option<u64> {
-        let new = drops.checked_sub(self.seen).unwrap_or(drops);
+    /// The counters as read at `now` (written anew since the read before,
+    /// or lower than then: they count from 0): the drops since the last
+    /// measurement where the paths are to be measured again now.
+    fn feed(&mut self, drops: PmtuDrops, now: std::time::Instant) -> Option<u64> {
+        let new = if drops.written == self.seen.written {
+            drops
+                .dropped
+                .checked_sub(self.seen.dropped)
+                .unwrap_or(drops.dropped)
+        } else {
+            drops.dropped
+        };
         self.seen = drops;
         self.pending = self.pending.saturating_add(new);
         if self.pending == 0
@@ -7093,19 +7100,22 @@ mod tests {
     fn dropped_icmp_measures_the_paths_again_at_most_every_few_minutes() {
         let start = std::time::Instant::now();
         let mut watch = PmtuWatch::default();
-        assert_eq!(watch.feed(0, start), None, "nothing dropped");
-        assert_eq!(watch.feed(1, start), Some(1));
+        let drops = |dropped, written| PmtuDrops { dropped, written };
+        assert_eq!(watch.feed(drops(0, 1), start), None, "nothing dropped");
+        assert_eq!(watch.feed(drops(1, 1), start), Some(1));
         // One more each round (30 s): told only after the pause, with all
         // that came meanwhile.
         let mut asked = Vec::new();
         for round in 1..=12u64 {
             let at = start + Duration::from_secs(30 * round);
-            asked.extend(watch.feed(1 + round, at).map(|n| (round, n)));
+            asked.extend(watch.feed(drops(1 + round, 1), at).map(|n| (round, n)));
         }
         assert_eq!(asked, [(10, 10)]);
-        // New rules count from 0.
+        // New rules count from 0, also where they passed the count before.
         let later = start + PMTU_AGAIN * 3;
-        assert_eq!(watch.feed(2, later), Some(4));
+        assert_eq!(watch.feed(drops(2, 1), later), Some(4));
+        let later = later + PMTU_AGAIN;
+        assert_eq!(watch.feed(drops(5, 2), later), Some(5));
     }
 
     /// A peer set anew at its restart that has not shaken hands since (its

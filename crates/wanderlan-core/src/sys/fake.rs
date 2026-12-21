@@ -97,7 +97,7 @@ pub struct FakeState {
     /// What the map of the learned endpoints holds.
     pub learned: Vec<super::nft_ip::Seen>,
     /// The ICMP messages the guard of the path MTU dropped.
-    pub pmtu_drops: u64,
+    pub pmtu_drops: super::nft_ip::PmtuDrops,
     /// The other end of each veth, by index.
     pub peers: BTreeMap<u32, u32>,
     /// The links with an IPv4 address, by index.
@@ -1649,7 +1649,7 @@ impl super::nft_ip::LearnOps for FakeNet {
         Ok(self.lock().learned.clone())
     }
 
-    async fn pmtu_drops(&self) -> SysResult<u64> {
+    async fn pmtu_drops(&self) -> SysResult<super::nft_ip::PmtuDrops> {
         Ok(self.lock().pmtu_drops)
     }
 }

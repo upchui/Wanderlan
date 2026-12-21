@@ -791,7 +791,7 @@ pub trait LearnOps: Send + Sync {
 
     /// The ICMP messages the guard of the path MTU dropped so far
     /// ([`pmtu_drops`]).
-    fn pmtu_drops(&self) -> impl Future<Output = SysResult<u64>> + Send;
+    fn pmtu_drops(&self) -> impl Future<Output = SysResult<PmtuDrops>> + Send;
 
     /// The keepalives the programs of the uplinks saw within
     /// [`ENDPOINT_TIMEOUT_SECS`] (map [`LEARN_MAP`]); older ones are
@@ -1393,17 +1393,32 @@ fn pmtu_drops_of(json: &str) -> u64 {
         .sum()
 }
 
-/// The ICMP messages the guard of the path MTU dropped ([`PmtuGuard`]),
-/// both tables; 0 without them.
-pub async fn pmtu_drops() -> SysResult<u64> {
+/// The writes of the rules of [`PmtuGuard`] by this process: each starts
+/// their counters anew.
+static PMTU_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// What the counters of the guard of the path MTU say ([`pmtu_drops`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PmtuDrops {
+    /// The ICMP messages dropped, both tables (0 without them).
+    pub dropped: u64,
+    /// How often the rules were written: where this differs from the read
+    /// before, the counters started anew in between (so a count above the
+    /// one before is not more drops).
+    pub written: u64,
+}
+
+/// The ICMP messages the guard of the path MTU dropped ([`PmtuGuard`]).
+pub async fn pmtu_drops() -> SysResult<PmtuDrops> {
+    let written = PMTU_WRITES.load(Ordering::SeqCst);
     let (ip, ip6) = present().await?;
-    let mut drops = 0;
+    let mut dropped = 0;
     for (family, there) in [("ip", ip), ("ip6", ip6)] {
         if there {
-            drops += pmtu_drops_of(&read_table(family).await?);
+            dropped += pmtu_drops_of(&read_table(family).await?);
         }
     }
-    Ok(drops)
+    Ok(PmtuDrops { dropped, written })
 }
 
 /// How long the state read from (or written to) the table is trusted while
@@ -1488,6 +1503,7 @@ impl LearnCli {
         // same; the refusal is reported (and the whole tried again with
         // the next reconcile).
         let mut shielded = Ok(());
+        PMTU_WRITES.fetch_add(1, Ordering::SeqCst);
         for script in shield_scripts(table) {
             let what = "apply the nftables chains that keep the tunnels";
             match apply_script(what, &script).await {
