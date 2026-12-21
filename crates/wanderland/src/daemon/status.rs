@@ -599,7 +599,15 @@ impl Controller {
                 })
                 .map(|(direction, what)| counted(l.index, direction, what))
                 .collect();
+                // What its guard against VLAN hopping saw, where it has one.
+                let hops = |what| {
+                    wanderlan_core::datapath::guards_hops(t)
+                        .then(|| counted(l.index, Direction::Egress, what))
+                        .flatten()
+                };
                 PortTraffic {
+                    hop_drops: hops(hook::Count::HopDrop),
+                    hop_seen: hops(hook::Count::HopSeen),
                     name: l.name.clone(),
                     rx_bps,
                     tx_bps,
@@ -1416,7 +1424,7 @@ impl Controller {
     ) -> impl Fn(u32, Direction, hook::Count) -> Option<u64> + use<> {
         let counts = view.counts.clone();
         // Where something is counted: the tunnels that split, the trunk
-        // ports whose VLAN rules drop.
+        // ports whose VLAN rules drop or that guard against VLAN hopping.
         let places: BTreeSet<(&str, Direction)> = desired
             .frag
             .keys()
@@ -1426,6 +1434,13 @@ impl Controller {
                     .filter(|r| r.action == TcAction::Drop)
                     .map(|r| (t.name.as_str(), r.direction))
             }))
+            .chain(
+                desired
+                    .trunks
+                    .iter()
+                    .filter(|t| wanderlan_core::datapath::guards_hops(t))
+                    .map(|t| (t.name.as_str(), Direction::Egress)),
+            )
             .collect();
         let mut own = BTreeSet::new();
         for (name, direction) in places {

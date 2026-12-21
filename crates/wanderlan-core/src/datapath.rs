@@ -58,6 +58,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::breakout::is_breakout_name;
 use crate::desired::{Desired, TrunkSpec, TunnelSpec};
+
+/// True for a trunk port that carries tagged VLANs beside an untagged one:
+/// its program drops what the bridge would forward out untagged with a
+/// VLAN tag inside ([`crate::sys::vlan::emit_hops`]).
+pub fn guards_hops(trunk: &TrunkSpec) -> bool {
+    trunk.vlans.values().any(|f| f.untagged) && trunk.vlans.values().any(|f| !f.untagged)
+}
 use crate::reconcile::{Actual, is_owned};
 use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, keep_ranges};
@@ -683,6 +690,11 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                     .or_insert_with(|| HookSpec::new(direction))
                     .vlan = rules;
             }
+        }
+        if guards_hops(trunk) {
+            out.entry((trunk.name.clone(), Direction::Egress))
+                .or_insert_with(|| HookSpec::new(Direction::Egress))
+                .hops = true;
         }
     }
     for tunnel in desired
@@ -3705,6 +3717,23 @@ mod tests {
         assert_eq!(trunk.neigh, Some(Neigh { untagged_vid: None }));
         there.hooks_refused = [(trunk.hash(), "refused".into())].into();
         assert!(!hooks(&d, &there).contains_key(&("ens19".to_string(), Direction::Ingress)));
+    }
+
+    #[test]
+    fn a_trunk_with_tagged_vlans_beside_its_untagged_one_guards_its_egress() {
+        use crate::sys::VlanFlags;
+        let mut d = desired("heim");
+        let trunk = |d: &Desired| {
+            hooks(d, &actual(d, &[]))
+                .get(&("ens19".to_string(), Direction::Egress))
+                .is_some_and(|s| s.hops)
+        };
+        d.trunks[0].vlans = [(1, VlanFlags::NATIVE), (20, VlanFlags::TAGGED)].into();
+        assert!(guards_hops(&d.trunks[0]) && trunk(&d), "native and tagged");
+        d.trunks[0].vlans = [(20, VlanFlags::TAGGED), (30, VlanFlags::TAGGED)].into();
+        assert!(!trunk(&d), "only tagged: nothing leaves untagged");
+        d.trunks[0].vlans = [(1, VlanFlags::NATIVE)].into();
+        assert!(!trunk(&d), "only untagged");
     }
 
     #[test]

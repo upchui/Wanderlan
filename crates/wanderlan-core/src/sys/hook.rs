@@ -111,6 +111,11 @@ pub struct HookSpec {
     /// Limit the broadcast and multicast frames per VLAN (outgoing frames
     /// of a tunnel, [`super::storm`]).
     pub storm: Option<super::storm::StormLimits>,
+    /// Drop the frames the bridge forwards out untagged that carry a tag
+    /// of 802.1Q (or 0x9100) inside, and count those with one of 802.1ad
+    /// (outgoing frames of a trunk port that carries tagged VLANs beside
+    /// its untagged one, [`super::vlan::emit_hops`]).
+    pub hops: bool,
     /// The classes of VLANs in the shaper, sorted by VLAN: every frame gets
     /// the priority of its class, the others best effort (outgoing frames
     /// of a tunnel with a shaper, [`super::prio`]). Empty: none.
@@ -697,6 +702,13 @@ pub enum Count {
     /// One whose headers were rewritten only halfway, dropped (outgoing
     /// frames of a WireGuard device, [`super::headers`]).
     HeadersFailed,
+    /// A forwarded frame that would have left untagged with a tag of
+    /// 802.1Q (or 0x9100) inside, dropped: another switch would take it
+    /// into that VLAN (outgoing frames of a trunk port,
+    /// [`super::vlan::emit_hops`]).
+    HopDrop,
+    /// One that left untagged with a tag of 802.1ad inside (counted only).
+    HopSeen,
     /// A broadcast or multicast frame that came in (incoming frames of a
     /// trunk port or a tunnel, [`super::neigh`]): the loop guard shuts a
     /// port down only while a storm of them comes in there.
@@ -723,6 +735,8 @@ impl Count {
             Self::HeadersRefused => 13,
             Self::HeadersFailed => 14,
             Self::Flood => 15,
+            Self::HopDrop => 16,
+            Self::HopSeen => 17,
         }
     }
 
@@ -746,6 +760,8 @@ impl Count {
             Self::HeadersRefused,
             Self::HeadersFailed,
             Self::Flood,
+            Self::HopDrop,
+            Self::HopSeen,
         ]
         .into_iter()
         .find(|c| c.code() == kind)
@@ -881,6 +897,7 @@ impl HookSpec {
             detour: None,
             cut_later: false,
             storm: None,
+            hops: false,
             prio: Vec::new(),
             count: false,
             access: Access::Helper,
@@ -927,6 +944,7 @@ impl HookSpec {
             && self.breakout == BreakoutHook::default()
             && self.frag.is_none()
             && self.storm.is_none()
+            && !self.hops
             && self.prio.is_empty()
             && self.neigh.is_none()
             && !self.pacer
@@ -1099,6 +1117,9 @@ impl HookSpec {
         if let Some(storm) = &self.storm {
             rest.push(storm.token());
         }
+        if self.hops {
+            rest.push("hops".into());
+        }
         if !self.prio.is_empty() {
             rest.push(super::prio::token(&self.prio));
         }
@@ -1258,6 +1279,12 @@ impl HookSpec {
                 .to_string()
             })
             .collect();
+        if self.hops {
+            parts.push(
+                "forwarded frames that would leave untagged with a VLAN tag inside are dropped"
+                    .into(),
+            );
+        }
         for d in &self.breakout.divert {
             parts.push(format!(
                 "frames of VLAN {} to the internet go to its router (local breakout)",

@@ -1140,6 +1140,16 @@ pub struct PortTraffic {
     /// changes).
     #[serde(default)]
     pub mapped_drops: Option<u64>,
+    /// Frames the bridge would have forwarded out of it untagged with a
+    /// VLAN tag (802.1Q or 0x9100) inside, dropped (another switch would
+    /// take them into that VLAN), since this daemon put its program in
+    /// place. `None`: it carries no tagged VLAN beside its untagged one, or
+    /// a daemon before 1.4.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_drops: Option<u64>,
+    /// The same with a tag of 802.1ad inside: passed, counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_seen: Option<u64>,
 }
 
 impl PortTraffic {
@@ -1150,6 +1160,26 @@ impl PortTraffic {
             "{n} frame{} tagged with a mapped source VLAN dropped",
             if n == 1 { "" } else { "s" }
         ))
+    }
+
+    /// The frames with a VLAN tag inside that would have left untagged,
+    /// where there were any.
+    pub fn hop_note(&self) -> Option<String> {
+        let plural = |n: u64| if n == 1 { "" } else { "s" };
+        let dropped = self.hop_drops.filter(|n| *n > 0).map(|n| {
+            format!(
+                "{n} frame{} with a VLAN tag inside dropped as they would have left untagged (VLAN hopping)",
+                plural(n)
+            )
+        });
+        let seen = self.hop_seen.filter(|n| *n > 0).map(|n| {
+            format!(
+                "{n} frame{} with an 802.1ad tag inside left untagged",
+                plural(n)
+            )
+        });
+        let notes: Vec<String> = dropped.into_iter().chain(seen).collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 }
 
@@ -4625,6 +4655,8 @@ mod tests {
             tx_bps: 0,
             traffic: Traffic::default(),
             mapped_drops,
+            hop_drops: None,
+            hop_seen: None,
         };
         assert_eq!(trunk(None).mapped_drops_note(), None);
         assert_eq!(trunk(Some(0)).mapped_drops_note(), None);
@@ -4636,6 +4668,23 @@ mod tests {
             trunk(Some(7)).mapped_drops_note().as_deref(),
             Some("7 frames tagged with a mapped source VLAN dropped")
         );
+        // The guard against VLAN hopping: only what it saw, missing from a
+        // daemon before.
+        let hops = |hop_drops, hop_seen| PortTraffic {
+            hop_drops,
+            hop_seen,
+            ..trunk(None)
+        };
+        assert_eq!(hops(None, None).hop_note(), None);
+        assert_eq!(hops(Some(0), Some(0)).hop_note(), None);
+        assert_eq!(
+            hops(Some(2), Some(1)).hop_note().as_deref(),
+            Some(
+                "2 frames with a VLAN tag inside dropped as they would have left untagged (VLAN hopping); 1 frame with an 802.1ad tag inside left untagged"
+            )
+        );
+        let json = serde_json::to_string(&hops(None, None)).unwrap();
+        assert!(!json.contains("hop_"), "{json}");
     }
 
     /// The pacer in words: why it measures nothing, nothing to measure yet,

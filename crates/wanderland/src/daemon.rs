@@ -674,6 +674,9 @@ struct Controller {
     storm: crate::storm::StormWatch,
     /// When the ports the loop guard shut down come up again.
     loop_retries: fdb_guard::Retries,
+    /// The frames with a VLAN tag inside the trunk ports dropped, as the
+    /// rounds read them.
+    hops: crate::storm::HopWatch,
     /// The ICMP messages the guard of the path MTU dropped, as the rounds
     /// read them ([`Self::watch_pmtu`]).
     pmtu: PmtuWatch,
@@ -1487,6 +1490,7 @@ impl Controller {
             suspects: BTreeMap::new(),
             storm: crate::storm::StormWatch::default(),
             loop_retries: fdb_guard::Retries::default(),
+            hops: crate::storm::HopWatch::default(),
             pmtu: PmtuWatch::default(),
             inputs: inputs_tx,
             sync: SyncState::new(Instant::now()),
@@ -4805,6 +4809,7 @@ impl Controller {
         self.tell_bundles();
         self.watch_storms().await;
         self.watch_pmtu().await;
+        self.watch_hops().await;
         self.watch_guard();
         if let Err(e) = result {
             let msg = e.to_string();
@@ -6319,6 +6324,37 @@ impl Controller {
             if let Some(peer) = peer {
                 let text = crate::storm::warning(&storm, &peer, limits.of_vlan(storm.vlan));
                 self.events.emit(Level::Warn, Some(&peer), text);
+            }
+        }
+    }
+
+    /// The frames the trunk ports of this network dropped as they would have
+    /// left untagged with a VLAN tag inside: an event per port at most once
+    /// an hour ([`crate::storm::HopWatch`]).
+    async fn watch_hops(&mut self) {
+        let Ok(counts) = self.sys.hook_counts().await else {
+            return;
+        };
+        let due = self.hops.feed(&counts, std::time::Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        let trunks: Vec<String> = self
+            .config
+            .as_ref()
+            .map(|cfg| cfg.local.trunk.clone())
+            .unwrap_or_default();
+        let links = self.links(Duration::from_secs(5)).await.unwrap_or_default();
+        for (index, dropped) in due {
+            let Some(link) = links.iter().find(|l| l.index == index) else {
+                continue;
+            };
+            if trunks.contains(&link.name) {
+                self.events.warn(format!(
+                    "Trunk {}: {dropped} frame{} with a VLAN tag inside dropped as they would have left untagged (a sender in the untagged VLAN tried to reach a tagged one)",
+                    link.name,
+                    if dropped == 1 { "" } else { "s" }
+                ));
             }
         }
     }

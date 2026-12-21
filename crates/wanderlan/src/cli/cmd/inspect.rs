@@ -192,7 +192,7 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         println!("{} open invitation(s) ({})", st.invites, wl("invite list"));
     }
     for t in &st.trunks {
-        if let Some(note) = t.mapped_drops_note() {
+        for note in t.mapped_drops_note().into_iter().chain(t.hop_note()) {
             println!("Trunk {}: {note}", t.name);
         }
     }

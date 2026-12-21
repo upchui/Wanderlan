@@ -293,6 +293,11 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         split::emit(&mut a, spec.access, &spec.split, next, drop);
         a.bind(next);
     }
+    if spec.hops && spec.direction == Direction::Egress {
+        let next = a.label();
+        vlan::emit_hops(&mut a, counts(spec), next, drop);
+        a.bind(next);
+    }
     let next = a.label();
     breakout_hook::emit_egress(&mut a, spec.access, &spec.breakout, next, drop);
     a.bind(next);
@@ -436,6 +441,7 @@ pub fn counts(spec: &HookSpec) -> bool {
         && (spec.frag.is_some()
             || spec.storm.is_some()
             || spec.neigh.is_some()
+            || spec.hops
             || spec
                 .compress
                 .as_ref()

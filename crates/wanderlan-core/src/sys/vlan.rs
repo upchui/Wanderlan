@@ -19,6 +19,9 @@
 //! ([`super::hook::HookSpec::count`]), a frame a rule drops adds one to the
 //! counter of the port and direction first ([`super::hookgen::count`]).
 //!
+//! A trunk port that carries tagged VLANs beside its untagged one has a
+//! guard on its egress against VLAN hopping ([`emit_hops`]).
+//!
 //! Older versions had a filter of their own per direction, at the place of
 //! the programs now, named after its rules: `wl-vlan i5a0c11f3 130>30 30x`
 //! (the direction, a hash of the rules, the rules). It is recognised by
@@ -34,6 +37,9 @@ const NAME_MAX: usize = 255;
 /// The protocol of the tags the rules act on (802.1Q; that of `__sk_buff`
 /// is in network order).
 const ETH_P_8021Q: u16 = 0x8100;
+/// The tag of 802.1ad (a service tag) and the one of QinQ before it.
+const ETH_P_8021AD: u16 = 0x88a8;
+const ETH_P_QINQ_OLD: u16 = 0x9100;
 
 /// The rules of one direction: (VLAN ID, action), sorted.
 pub fn rules_of(direction: Direction, rules: &[TcRule]) -> Vec<(u16, TcAction)> {
@@ -173,6 +179,36 @@ pub(super) fn emit(
         super::hookgen::count(a, what);
         a.ja(drop);
     }
+}
+
+/// The guard of a trunk port's untagged egress against VLAN hopping, r6
+/// the skb: a frame the bridge forwards (`ingress_ifindex`) that leaves
+/// without a tag in its metadata but with a tag of 802.1Q or 0x9100 as its
+/// Ethernet type (`protocol`: what follows the tag the bridge took off)
+/// goes to `drop`, counted with `count`; one with a tag of 802.1ad there is
+/// only counted. A sender that put two tags on a frame of the untagged
+/// VLAN would else reach the VLAN of the inner one on the next switch. A
+/// frame of the box itself, a tagged one and any other leave after 2 to 6
+/// instructions, from the metadata; r2 to r5 and r0 used.
+pub(super) fn emit_hops(a: &mut Asm, count: bool, next: Label, drop: Label) {
+    let hop = a.label();
+    a.ldx(Size::W, R2, R6, SKB_INGRESS_IFINDEX);
+    a.jmpi(JEQ, R2, 0, next);
+    a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
+    a.jmpi(JNE, R2, 0, next);
+    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    a.jmpi(JEQ, R2, be16(ETH_P_8021Q), hop);
+    a.jmpi(JEQ, R2, be16(ETH_P_QINQ_OLD), hop);
+    a.jmpi(JNE, R2, be16(ETH_P_8021AD), next);
+    if count {
+        super::hookgen::count(a, Count::HopSeen);
+    }
+    a.ja(next);
+    a.bind(hop);
+    if count {
+        super::hookgen::count(a, Count::HopDrop);
+    }
+    a.ja(drop);
 }
 
 /// The program of an older version (a filter of its own per direction,
@@ -553,6 +589,179 @@ mod tests {
                 assert_eq!(ret, want, "{what}");
                 if ret != TC_ACT_SHOT as u32 {
                     assert_eq!(out, sent, "{what}: as it was");
+                }
+            }
+        }
+
+        /// The frame `inner` behind an outer 802.1Q tag of `outer` and, where
+        /// `ethertype` is a tag, a tag of that protocol with VLAN 30.
+        fn double(outer: u16, ethertype: u16) -> Vec<u8> {
+            let inner = frame(1);
+            let mut f = inner[..12].to_vec();
+            f.extend_from_slice(&0x8100u16.to_be_bytes());
+            f.extend_from_slice(&outer.to_be_bytes());
+            f.extend_from_slice(&ethertype.to_be_bytes());
+            f.extend_from_slice(&30u16.to_be_bytes());
+            f.extend_from_slice(&inner[12..]);
+            f
+        }
+
+        /// The guard against VLAN hopping (`BPF_PROG_TEST_RUN`, with the
+        /// capabilities of the service): a forwarded frame without a tag
+        /// in its metadata whose type is a tag of 802.1Q or 0x9100 is
+        /// dropped and counted, one of 802.1ad counted; one of the box, one
+        /// tagged in its metadata and any other pass as they were.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn frames_with_a_tag_inside_do_not_leave_untagged() {
+            use std::collections::BTreeMap;
+
+            use crate::sys::bpf::{Map, test_run_from};
+            use crate::sys::hook::{COUNT_MAP, COUNT_MAP_SIZE};
+            restricted(|| {
+                let count = Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap();
+                let spec = HookSpec {
+                    hops: true,
+                    count: true,
+                    ..HookSpec::new(Direction::Egress)
+                };
+                let load = |tag| {
+                    let mut insns = tagged_first(&spec, tag);
+                    set_maps(&mut insns, &[(MAP_COUNTERS, count.fd().as_raw_fd())]);
+                    crate::sys::bpf::load(&insns, "test_hops").unwrap()
+                };
+                let (plain, tagged) = (load(None), load(Some((0x8100, 30))));
+                let shot = TC_ACT_SHOT as u32;
+                let pass = TC_ACT_UNSPEC as u32;
+                // (A test run's frame without a tag in its metadata: its
+                // type is the first tag, as after the bridge took the
+                // outer one off.)
+                let inside = |proto: u16| {
+                    let mut f = frame(1);
+                    f.splice(12..12, proto.to_be_bytes().into_iter().chain([0, 30]));
+                    f
+                };
+                for (what, prog, f, came_in_on, want) in [
+                    ("802.1Q inside", &plain, inside(0x8100), 7, shot),
+                    ("0x9100 inside", &plain, inside(0x9100), 7, shot),
+                    ("802.1ad inside", &plain, inside(0x88a8), 7, pass),
+                    ("of the box", &plain, inside(0x8100), 0, pass),
+                    ("plain IPv4", &plain, frame(1), 7, pass),
+                    ("tagged in the metadata", &tagged, inside(0x8100), 7, pass),
+                ] {
+                    let (ret, out) = test_run_from(prog, &f, came_in_on).unwrap();
+                    assert_eq!(ret, want, "{what}");
+                    if ret == pass && what != "tagged in the metadata" {
+                        assert_eq!(out, f, "{what}: as it was");
+                    }
+                }
+                let counted: BTreeMap<Count, u64> = count
+                    .entries()
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|(key, values)| {
+                        let key = u64::from_ne_bytes(key[..].try_into().unwrap());
+                        let what = Count::from_u32(u32::try_from(key >> 32).unwrap())?;
+                        let n = values
+                            .chunks(8)
+                            .map(|v| u64::from_ne_bytes(v.try_into().unwrap()))
+                            .sum();
+                        Some((what, n))
+                    })
+                    .collect();
+                assert_eq!(counted, [(Count::HopDrop, 2), (Count::HopSeen, 1)].into());
+            });
+        }
+
+        /// Turns the offload of the VLAN tags on sending off on `dev` (as
+        /// `ethtool -K <dev> txvlan off`).
+        fn txvlan_off(dev: &str) {
+            const ETHTOOL_GFLAGS: u32 = 0x25;
+            const ETHTOOL_SFLAGS: u32 = 0x26;
+            const ETH_FLAG_TXVLAN: u32 = 1 << 7;
+            let socket = crate::sys::detour::ethtool_socket().unwrap();
+            let flags = crate::sys::detour::ethtool_value(&socket, dev, ETHTOOL_GFLAGS, 0).unwrap();
+            crate::sys::detour::ethtool_value(
+                &socket,
+                dev,
+                ETHTOOL_SFLAGS,
+                flags & !ETH_FLAG_TXVLAN,
+            )
+            .unwrap();
+            let now = crate::sys::detour::ethtool_value(&socket, dev, ETHTOOL_GFLAGS, 0).unwrap();
+            assert_eq!(now & ETH_FLAG_TXVLAN, 0, "txvlan of {dev} off");
+        }
+
+        /// A bridge with the port A (untagged VLAN 1, tagged 30) and the
+        /// trunk port T (the same) with the guard on its egress: a frame of
+        /// A with two tags (1 outside, 30 inside) is dropped where it would
+        /// leave T untagged; one tagged 30 leaves T tagged, an untagged one
+        /// untagged; also with the offload of the tags off on T (the guard
+        /// sees the tag in the metadata before the kernel writes it into
+        /// the frame).
+        #[tokio::test]
+        #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
+        async fn a_frame_with_two_tags_does_not_hop_into_the_inner_vlan() {
+            use crate::sys::{BridgeOptions, VlanFlags};
+            for offload in [true, false] {
+                let net = Netlink::connect().unwrap();
+                let (a0, a) = pair(&net, "wlha0", "wlha").await;
+                let (t0, t) = pair(&net, "wlht0", "wlht").await;
+                if !offload {
+                    txvlan_off("wlht");
+                }
+                let options = BridgeOptions {
+                    vlan_filtering: true,
+                    stp: false,
+                    default_pvid: 0,
+                    nf_call: false,
+                    vlan_stats: false,
+                };
+                net.create_bridge("wlhbr", &options).await.unwrap();
+                let bridge = index(&net, "wlhbr").await;
+                for port in [a, t] {
+                    let update = LinkUpdate {
+                        master: Some(Some(bridge)),
+                        ..LinkUpdate::default()
+                    };
+                    net.update_link(port, &update).await.unwrap();
+                    let vlans = [(1, VlanFlags::NATIVE), (30, VlanFlags::TAGGED)];
+                    net.add_vlans(port, false, &vlans).await.unwrap();
+                }
+                up(&net, bridge).await;
+                net.add_clsact(t).await.unwrap();
+                let spec = HookSpec {
+                    hops: true,
+                    count: true,
+                    ..HookSpec::new(Direction::Egress)
+                };
+                net.set_hook(t, &spec).await.unwrap();
+                vlans(&net, "wlht0", &[30]).await;
+                let (at_a, at_t, at_t30) = (socket(a0), socket(t0), on(&net, "wlht0", 30).await);
+                // As soon as the ports forward: an untagged frame.
+                let mut got = Vec::new();
+                for _ in 0..20 {
+                    send(&at_a, &frame(1));
+                    got = marks(&at_t);
+                    if !got.is_empty() {
+                        break;
+                    }
+                }
+                assert!(got.contains(&1), "untagged: forwarded ({offload})");
+                send(&at_a, &double(1, 0x8100));
+                send(&at_a, &double(1, 0x9100));
+                assert!(
+                    marks(&at_t30).is_empty(),
+                    "two tags: not in VLAN 30 ({offload})"
+                );
+                let mut tagged = frame(2);
+                tagged.splice(12..12, [0x81, 0, 0, 30]);
+                send(&at_a, &tagged);
+                assert_eq!(marks(&at_t30), [2], "tagged 30: tagged ({offload})");
+                let counts = net.hook_counts().await.unwrap();
+                assert_eq!(counts.get(&(t, Count::HopDrop)), Some(&2), "{offload}");
+                for link in [a0, t0, bridge] {
+                    net.delete_link(link).await.unwrap();
                 }
             }
         }
