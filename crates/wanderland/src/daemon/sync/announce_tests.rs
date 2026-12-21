@@ -154,3 +154,54 @@ async fn a_client_ahead_of_its_server_takes_the_revision_its_change_got() {
     client.ctl.maybe_sync();
     assert_eq!(client.network().revision, theirs, "{}", client.said());
 }
+
+/// The uplink refused the change of this site and has a revision too far
+/// ahead of this one: its network is not taken, but the refusal is learned.
+#[tokio::test]
+async fn a_refusal_comes_also_from_an_uplink_far_ahead() {
+    let (s, c, network) = boxes("refused-ahead");
+    let server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    client.changes(|n| n.site_mut(c.id).unwrap().online = false);
+    let _ = client.sends(s.id);
+    let refusal = Refusal {
+        reason: "a test".into(),
+        fingerprint: Some(config::fingerprint(&client.network())),
+        at: std::time::Instant::now(),
+    };
+    let mut far = config::parse_network(&server.view_of(c.id))
+        .unwrap()
+        .network
+        .unwrap();
+    far.revision += config::MAX_REVISION_STEP + 10;
+    let text = format!("{}{}", refusal.header(), render_network(&far));
+    client.ctl.fetched(s.id, FetchMode::Resync, Ok(text)).await;
+    assert_eq!(client.network().revision, 6, "{}", client.said());
+    let problem = client.ctl.sync.sync_problem.clone().unwrap_or_default();
+    assert!(problem.contains("a test"), "{}", client.said());
+}
+
+/// A server here whose network, fetched, was too far ahead and that pushes
+/// to this site (it takes this site for its server) is refused, not told
+/// to send again forever.
+#[tokio::test]
+async fn a_push_of_a_server_far_ahead_is_refused() {
+    let (s, c, network) = boxes("push-ahead");
+    let t = Identity::from_secret([7; 32]).id();
+    let mut server = s.first(&network);
+    let ours = server.network();
+    announces(&server, t, ours.revision + 1, &"cd".repeat(32), true);
+    server.ctl.sync.ahead.insert(
+        t,
+        (
+            ours.revision + 1,
+            ours.revision + config::MAX_REVISION_STEP + 2,
+        ),
+    );
+    let answer = server.ctl.pushed_to_us(t, render_network(&ours)).await;
+    assert!(
+        matches!(answer, sync_net::PushAnswer::Refused(_)),
+        "{answer:?}"
+    );
+    let _ = c;
+}

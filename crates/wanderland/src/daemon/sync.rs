@@ -1163,6 +1163,10 @@ impl Controller {
         let Some(confirmed) = &self.confirmed else {
             return Ok(());
         };
+        // Its network, fetched, was too far ahead: not fetched again.
+        if let Some((_, theirs)) = self.sync.ahead.get(&peer) {
+            return Err(too_far_ahead(confirmed.network.revision, *theirs));
+        }
         let announced = self
             .probes
             .read()
@@ -1620,6 +1624,12 @@ impl Controller {
             && matches!(mode, FetchMode::Replace | FetchMode::Resync)
             && !within_step(ours, announced)
         {
+            // The refusal of this site's change it tells all the same.
+            if mode == FetchMode::Resync
+                && let Some(reason) = self.refusal_of_ours(&text)
+            {
+                self.uplink_refused(&peer, &reason);
+            }
             return self.fetched_ahead(id, ours, announced);
         }
         let received = Records::parse(&text);
