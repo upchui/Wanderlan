@@ -1060,6 +1060,31 @@ fn what_is_lent_for_a_loss_at_any_rate_is_given_back() {
     assert!(checked > 0);
 }
 
+/// What another tunnel loses anyway, or its peer says it loses, is not what
+/// it gave way to a try with: the try goes on.
+#[test]
+fn what_another_loses_anyway_does_not_end_a_try() {
+    for (b, fair) in [(15.0, 84.0), (30.0, 68.5)] {
+        for share in [0.0, 0.05, 0.1] {
+            let mut p = Path::new(100.0, 100e3, 0.0)
+                .with(1, Wants::Steady(150.0), Some(98.0))
+                .with(2, Wants::Steady(0.0), None);
+            p.lies = Some((2, share));
+            p.run(10.0);
+            p.begin(2, Wants::Steady(b));
+            p.run(30.0);
+            let got = p.senders[&1].got;
+            p.run(120.0);
+            let a = (p.senders[&1].got - got) / 120.0 / MBIT;
+            println!(
+                "beside {b} that says it loses {share}: {a:.1} Mbit/s: {:?}",
+                p.limit(1)
+            );
+            assert!(a > fair * 0.93, "{b} {share}: {a}");
+        }
+    }
+}
+
 /// A path dead for some seconds leaves the limit as it was.
 #[test]
 fn a_dead_path_says_nothing() {

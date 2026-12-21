@@ -2146,7 +2146,10 @@ impl<K: Ord + Clone> Law<K> {
             .filter(|(k, _)| *k != key)
             .map(|(_, t)| {
                 let sends = t.sending(now).min(t.limit.unwrap_or(f64::INFINITY));
-                t.arrived_lately(since).map_or(sends, |got| got.min(sends))
+                // (But for what it loses anyway.)
+                let keeps = 1.0 - t.base.min(0.5);
+                t.arrived_lately(since)
+                    .map_or(sends, |got| (got / keeps).min(sends))
             })
             .sum()
     }
