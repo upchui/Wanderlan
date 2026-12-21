@@ -2428,4 +2428,29 @@ mod tests {
             "a refused change left identity {key} confirmed for b"
         );
     }
+
+    /// A WireGuard key that another peer holds is not taken; once that
+    /// peer announces another one, or leaves the network, the peer that
+    /// was refused gets its key.
+    #[tokio::test]
+    async fn a_refused_wireguard_key_is_taken_once_its_holder_lets_it_go() {
+        let mut site = TestBox::new("wg-keys", &load(5, true, ""), ChangeSource::Local);
+        let (b, c) = (SiteId::provisional("b"), SiteId::provisional("c"));
+        let wg = |peer, n| Input::Probe(ProbeEvent::WireguardKey { peer, key: [n; 32] });
+        site.ctl.handle(wg(c, 7)).await;
+        site.ctl.handle(wg(b, 7)).await;
+        assert_eq!(site.ctl.runtime.wg_keys.get(&b), None, "c holds it");
+        // c moves to another key.
+        site.ctl.handle(wg(c, 8)).await;
+        assert_eq!(site.ctl.runtime.wg_keys.get(&b), Some(&[7; 32]));
+        assert!(!site.ctl.wg_key_refused.contains_key(&b));
+        // c announces b's again: refused; c leaves the network.
+        site.ctl.handle(wg(c, 9)).await;
+        site.ctl.handle(wg(b, 9)).await;
+        assert_eq!(site.ctl.runtime.wg_keys.get(&b), None, "c holds 9");
+        site.ctl.config = Some(load(5, false, ""));
+        site.ctl.update_keys();
+        assert_eq!(site.ctl.runtime.wg_keys.get(&c), None, "gone");
+        assert_eq!(site.ctl.runtime.wg_keys.get(&b), Some(&[9; 32]));
+    }
 }

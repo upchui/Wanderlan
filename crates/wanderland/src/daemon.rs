@@ -573,6 +573,9 @@ struct Controller {
     conflicts: Vec<String>,
     /// Of those, the inner addresses an earlier network of the box has.
     box_collisions: Vec<String>,
+    /// The keys of their WireGuard devices the peers announced last
+    /// ([`Self::settle_wg_keys`] takes them).
+    wg_announced: BTreeMap<SiteId, wanderlan_core::sys::WgKey>,
     /// The peers whose WireGuard key was not taken (another peer, or this
     /// box, has it), with why.
     wg_key_refused: BTreeMap<SiteId, String>,
@@ -1404,6 +1407,7 @@ impl Controller {
             segments: BTreeMap::new(),
             conflicts: Vec::new(),
             box_collisions: Vec::new(),
+            wg_announced: BTreeMap::new(),
             wg_key_refused: BTreeMap::new(),
             breakouts: None,
             breakouts_lost_to: None,
@@ -3118,6 +3122,61 @@ impl Controller {
             .collect();
         self.runtime.wg_private = wg_private;
         self.peer_keys = keys;
+        // Peers that left give their WireGuard keys free (this box's own
+        // may have changed too).
+        self.settle_wg_keys();
+    }
+
+    /// The WireGuard keys of the peers, one peer per key, from those they
+    /// announced: a key this box has goes to none, one that another peer
+    /// holds stays with it until it announces another one or leaves the
+    /// network; then the next peer that announced it gets it. The tunnel of
+    /// a peer without its key is not built, and the status says why. The
+    /// peers that left are forgotten. True if the keys changed.
+    fn settle_wg_keys(&mut self) -> bool {
+        if let Some(cfg) = &self.config {
+            let network = &cfg.network;
+            self.wg_announced.retain(|p, _| network.site(*p).is_some());
+        }
+        let own = self.runtime.wg_private.as_ref().map(WgSecret::public_key);
+        let before = std::mem::take(&mut self.runtime.wg_keys);
+        // Those that hold their key keep it, the others come after them.
+        let mut order: Vec<(SiteId, wanderlan_core::sys::WgKey)> =
+            self.wg_announced.iter().map(|(p, k)| (*p, *k)).collect();
+        order.sort_by_key(|(p, k)| before.get(p) != Some(k));
+        let mut holder: BTreeMap<wanderlan_core::sys::WgKey, SiteId> = BTreeMap::new();
+        let mut refused = BTreeMap::new();
+        for (peer, key) in order {
+            let of = if own == Some(key) {
+                Some("this box".to_string())
+            } else {
+                holder
+                    .get(&key)
+                    .map(|h| format!("site \"{}\"", self.peer_label(*h)))
+            };
+            match of {
+                Some(of) => {
+                    refused.insert(
+                        peer,
+                        format!(
+                            "it announces the WireGuard key of {of}: not taken, no tunnel with that key is built"
+                        ),
+                    );
+                }
+                None => {
+                    holder.insert(key, peer);
+                    self.runtime.wg_keys.insert(peer, key);
+                }
+            }
+        }
+        for (peer, why) in &refused {
+            if self.wg_key_refused.get(peer) != Some(why) {
+                let label = self.peer_label(*peer);
+                self.error_once(format!("Site \"{label}\": {why}"));
+            }
+        }
+        self.wg_key_refused = refused;
+        self.runtime.wg_keys != before
     }
 
     /// `peer` started again, with a new WireGuard device: its peer in the
@@ -3737,36 +3796,13 @@ impl Controller {
                 }
             }
             Input::Probe(ProbeEvent::WireguardKey { peer, key }) => {
-                // One device key per peer: a key this box or another peer
-                // has is not taken (the peer of the device would go to
-                // it), the tunnel of the peer that tells it is not built.
-                let own = self.runtime.wg_private.as_ref().map(WgSecret::public_key);
-                let holder = self
-                    .runtime
-                    .wg_keys
-                    .iter()
-                    .find(|(p, k)| **p != peer && **k == key)
-                    .map(|(p, _)| *p);
-                if own == Some(key) || holder.is_some() {
-                    let label = self.peer_label(peer);
-                    let of = holder.map_or_else(
-                        || "this box".to_string(),
-                        |p| format!("site \"{}\"", self.peer_label(p)),
-                    );
-                    let why = format!(
-                        "it announces the WireGuard key of {of}: not taken, no tunnel with that key is built"
-                    );
-                    self.error_once(format!("Site \"{label}\": {why}"));
-                    self.wg_key_refused.insert(peer, why);
-                    if self.runtime.wg_keys.remove(&peer).is_some() {
-                        self.reconcile().await;
-                    }
-                } else if self.runtime.wg_keys.insert(peer, key) != Some(key) {
-                    self.wg_key_refused.remove(&peer);
+                if self.wg_announced.insert(peer, key) != Some(key) {
                     debug!(
                         "\"{}\" told the key of its WireGuard device",
                         self.peer_label(peer)
                     );
+                }
+                if self.settle_wg_keys() {
                     self.reconcile().await;
                 }
             }
