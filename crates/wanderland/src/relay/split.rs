@@ -1218,7 +1218,9 @@ impl Splitter {
         } else {
             0
         };
-        let share = memory::Share::start(limit, send);
+        // (Of what it sends only the least at first: which way it moves
+        // shows soon.)
+        let share = memory::Share::start(limit, memory::SEND_MIN);
         if !memory::room() {
             for (p, _) in self.maps.ready_peers().unwrap_or_default() {
                 let _ = self.maps.clear_ready(p);

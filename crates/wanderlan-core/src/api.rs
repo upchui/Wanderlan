@@ -2002,7 +2002,8 @@ pub struct RelayMemory {
     /// New connections go the plain way now (through the tunnel as without
     /// the relay): the kernel is under pressure (its TCP holds more than
     /// the second mark, until less than the first), or the budget has no
-    /// room for one more split with the least buffers (128 KiB) each.
+    /// room for one more split with the least buffers (128 KiB) beside
+    /// those that carry data (idle ones do not count).
     /// Those the relay carries go on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain: bool,

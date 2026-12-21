@@ -26,7 +26,7 @@
 //!   the floor of its lanes and [`RTT_ALLOWANCE`]; until one is known
 //!   [`RTT_DEFAULT`]), as its worker measures it every 100 ms, and at least
 //!   with an equal share of the budget among the legs that move something
-//!   ([`floor_now`]: a quarter of the budget at most). The other box has a
+//!   ([`floor_now`]: half of the budget at most). The other box has a
 //!   quarter of that window on the way at most (see below), so where the
 //!   path or the cap is the limit the window is several times what that has
 //!   on the way. It sends with what it needs where the budget is short
@@ -39,21 +39,34 @@
 //!   never comes, so an idle one that was cut would be slow for good once
 //!   it is busy again. For the same reason a leg keeps its full buffer until
 //!   its first data came, and only then takes the size it told.
+//! - **Only splits that carry data count** ([`Share::active`]): a site has
+//!   hundreds of connections open that carry nothing for minutes. An idle
+//!   one holds nothing and counts nothing; it joins again with its first
+//!   data, with a share like a new one's ([`start_now`]). Its window stays
+//!   offered, though, so what the other box may send at once is bounded
+//!   there: a leg that sent nothing for [`SLEEP_AFTER`] sends with
+//!   [`WAKE_SEND`] until the window it is offered moves on
+//!   ([`super::sock::Window::moved`]).
 //! - **The splits share a budget** ([`Share`]): half of the first mark, as
 //!   set (the kernel doubles it: all buffers full hold the mark, below
 //!   which the kernel limits none). A split costs its leg's receive buffer
 //!   and [`SEND_COST`] times its send buffer ([`cost`]). Where the needs of
 //!   all of them are more, each gets that part of its need, [`COST_MIN`] at
-//!   least ([`part_of`]). A new split starts with an equal share among
-//!   those that move something ([`start_of`]: a quarter of the budget at
-//!   most, [`START_MIN`] at least, the legs' own buffer at most,
-//!   [`LEG_RCVBUF`](wanderlan_core::relay::LEG_RCVBUF) or what the environment sets), its worker sizes
-//!   it by its need from then on, and the others give up what they hold beyond
-//!   their part: a buffer grows at once, and shrinks by half at most a
-//!   [`HELD`], and only while it holds less than a quarter of itself (what
-//!   the other box may still have on the way then fits: nothing is
-//!   dropped). A peer of 1.4.0 or older says nothing and sends with its own
-//!   buffer: there the leg keeps its buffers, and its share counts them.
+//!   least ([`part_of`]). A new split starts with a share of what is left
+//!   below three quarters of the budget ([`start_of`]; the legs' own buffer
+//!   at most, [`LEG_RCVBUF`](wanderlan_core::relay::LEG_RCVBUF) or what the
+//!   environment sets), its worker sizes it by its need from then on, and
+//!   the others give up what they hold beyond their part. A buffer grows at
+//!   once, as far as the budget has it left ([`grown`]), and shrinks by half
+//!   at most a [`HELD`], and only while it holds less than a quarter of
+//!   itself (what the other box may still have on the way then fits:
+//!   nothing is dropped), or where little of the budget is left ([`tight`])
+//!   and its device is slower than the path. So the buffers stay within the
+//!   budget but for the least of those that begin while it is all given
+//!   out, and however many devices stop at once, the splits hold less than
+//!   the second mark. A peer of 1.4.0 or older says nothing and sends with
+//!   its own buffer: there the leg keeps its buffers, and its share counts
+//!   them.
 //! - **The other box sends with a quarter of the window it is offered**:
 //!   the split's header or its OK tells what the leg receives with at the
 //!   start ([`send_buffer_to`](wanderlan_core::relay::send_buffer_to)), then the window its subflows see
@@ -62,20 +75,21 @@
 //!   it is less. (Up to 7.4 MPTCP may send past the window its peer
 //!   announced, see [`LEG_SNDBUF`](wanderlan_core::relay::LEG_SNDBUF).)
 //! - **New connections go the plain way** ([`plain_now`]) only where one
-//!   more split would not find [`COST_MIN`] in the budget beside the
-//!   others ([`room`]: about 80 splits at once on a box of 512 MB, 160 at
-//!   1 GB, 360 at 2 GB, 730 at 4 GB), or the kernel is under pressure
-//!   already (the box's TCP holds more than the second mark, until less
-//!   than the first: [`TcpMemory::short`]): the interception lets them pass
-//!   (where the budget ran out at once, else at its next tick), and the
-//!   tunnel carries them as any other traffic. Those the relay carries go
-//!   on. The status and the log say so ([`observe`], [`state`]).
-//! - **A leg is cut down only where its device takes nothing**: the
+//!   more split would not find [`COST_MIN`] in the budget beside those that
+//!   carry data ([`room`]: about 78 at the same time on a box of 512 MB, 160
+//!   at 1 GB, 350 at 2 GB, 700 at 4 GB), or the kernel is under pressure
+//!   already (the box's TCP holds more than the second mark, or than the
+//!   first where the budget is all given out: [`TcpMemory::closes`]): the
+//!   interception lets them pass (where the budget ran out at once, else at
+//!   its next tick), and the tunnel carries them as any other traffic. Those
+//!   the relay carries go on. The status and the log say so ([`observe`],
+//!   [`state`]).
+//! - **A leg is cut at once only where its device takes nothing**: the
 //!   connection in the LAN took nothing for [`HELD`] while the leg had bytes
 //!   for it. Then it gets at most what is left below half of the first mark
-//!   ([`TcpMemory::waiting_leg`]), at once, but never less than it holds.
-//!   A leg that moves keeps its buffer, also where its splice is slower
-//!   than the path. MPTCP takes nothing from its subflows while it holds
+//!   ([`TcpMemory::waiting_leg`]), but never less than it holds. A leg that
+//!   moves keeps what it needs, also where its splice is slower than the
+//!   path. MPTCP takes nothing from its subflows while it holds
 //!   more than its buffer, not even the one segment all it holds waits for
 //!   (`__mptcp_move_skbs_from_subflow`): legs cut to 4 MiB and to 128 KiB
 //!   under what they held (8 to 33 MiB) stood still at that, their subflows
@@ -128,13 +142,23 @@ pub const RTT_DEFAULT: Duration = Duration::from_millis(20);
 pub const LAN_MIN: u32 = 128 << 10;
 pub const LAN_MAX: u32 = 4 << 20;
 /// A leg that moves something gets this part of the budget at most as its
-/// least ([`floor_now`]), and a new split starts with the same share, with
-/// [`START_MIN`] at least.
-const START_PART: u64 = 4;
-pub const START_MIN: u32 = 256 << 10;
-/// A leg counts as moving something for this long after its last byte
-/// ([`Share::active`]).
+/// least ([`floor_now`]: alone it leaves as much for the next).
+const START_PART: u64 = 2;
+/// A way of a split counts as moving something for this long after its last
+/// byte ([`Share::active`]).
 pub const ACTIVE_FOR: Duration = Duration::from_secs(5);
+/// A leg that sent nothing for this long sleeps: it sends with [`WAKE_SEND`]
+/// at most from then on, until the window of the other box moves
+/// ([`super::splice`]). (Earlier than [`ACTIVE_FOR`]: the other box takes
+/// the share of a way back only that is surely sent so.)
+pub const SLEEP_AFTER: Duration = Duration::from_secs(3);
+/// The send buffer of a leg that sleeps (as set): what it sends at once when
+/// it wakes is the least a leg receives with ([`RECEIVE_MIN`]; about what
+/// its lanes send at once after a pause anyway).
+pub const WAKE_SEND: u32 = RECEIVE_MIN;
+/// The bytes of a connection in the LAN that its device did not make room
+/// for yet, at least ([`lan_unsent`]).
+pub const UNSENT_MIN: u32 = RECEIVE_MIN / 4;
 /// How often a closing of the gate is said at most ([`observe`]).
 const TELL_EVERY: Duration = Duration::from_secs(60);
 
@@ -211,12 +235,33 @@ pub fn floor_of(active: u64, budget: u64, most: u32) -> u32 {
         .clamp(RECEIVE_MIN, most.max(RECEIVE_MIN))
 }
 
-/// The receive buffer a new split's leg starts with (and tells) where
-/// `active` legs move something and the budget is `budget`: its share with
-/// them ([`floor_of`]), as a power of two, [`START_MIN`] to `most`.
-pub fn start_of(active: u64, budget: u64, most: u32) -> u32 {
-    let least = START_MIN.min(most);
-    power_below(floor_of(active.saturating_add(1), budget, most)).clamp(least, most.max(least))
+/// The bytes a connection in the LAN holds at most that its device has no
+/// room for yet (`TCP_NOTSENT_LOWAT`), where the leg receives with
+/// `receive`: a quarter of that, [`UNSENT_MIN`] at least. (Else the kernel
+/// lets a connection that was fast hold up to 4 MiB for a device that
+/// stopped, beside what the leg holds, and no budget counts it.)
+pub fn lan_unsent(receive: u32) -> u32 {
+    (receive / 4).max(UNSENT_MIN)
+}
+
+/// What of the budget is for the starts of new splits: three quarters. (So
+/// many that begin at once and whose devices all stop hold less than the
+/// second mark together, however many the budget has room for.)
+fn for_starts(budget: u64) -> u64 {
+    budget - budget / 4
+}
+
+/// The receive buffer a new split's leg starts with (and tells), and one
+/// that slept wakes with, where `active` splits move something, `granted` is
+/// given to them and the budget is `budget`: what is left below three
+/// quarters of it ([`for_starts`]), shared with as many more as there are
+/// and one, its share with them at most ([`floor_of`]), as a power of two,
+/// [`RECEIVE_MIN`] to `most`. (Alone: 32 MiB on a box of 4 GB.)
+pub fn start_of(active: u64, granted: u64, budget: u64, most: u32) -> u32 {
+    let left = for_starts(budget).saturating_sub(granted) / active.saturating_add(2);
+    let left = u32::try_from(left).unwrap_or(u32::MAX);
+    let share = floor_of(active.saturating_add(1), budget, most);
+    power_below(share.min(left)).clamp(RECEIVE_MIN.min(most), most)
 }
 
 /// A power of two at most `n` (`n` itself where it is one), what a header
@@ -226,9 +271,9 @@ pub fn power_below(n: u32) -> u32 {
 }
 
 /// The budget of the splits' receive buffers (as set; none known yet: no
-/// bound), what is given out of it, what the splits need together, how
-/// many there are, and how many of them move something
-/// ([`Share::active`]).
+/// bound), how many splits there are, and of those that move something
+/// ([`Share::active`]): what is given to them, what they need together, how
+/// many they are.
 static BUDGET: AtomicU64 = AtomicU64::new(u64::MAX);
 static GRANTED: AtomicU64 = AtomicU64::new(0);
 static NEEDS: AtomicU64 = AtomicU64::new(0);
@@ -237,7 +282,9 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 /// A split's part of the budget: what it costs now (its leg's receive
 /// buffer and [`SEND_COST`] times its send buffer, as set), and what it
-/// needs; given back when it ends.
+/// needs. It counts while the split moves something or holds bytes for its
+/// device ([`Self::active`]), and is given back when it ends. (An idle one
+/// holds nothing: a site has hundreds of them open for one that moves.)
 #[derive(Debug)]
 pub struct Share {
     has: u64,
@@ -260,17 +307,18 @@ impl Share {
         Self::new(receive, send, Some(receive))
     }
 
+    /// (It is about to move something.)
     fn new(receive: u32, send: u32, fixed: Option<u32>) -> Self {
         let has = cost(receive, send);
-        GRANTED.fetch_add(has, Ordering::Relaxed);
-        NEEDS.fetch_add(has, Ordering::Relaxed);
         SPLITS.fetch_add(1, Ordering::Relaxed);
-        Self {
+        let mut share = Self {
             has,
             need: has,
             fixed,
             active: false,
-        }
+        };
+        share.active(true);
+        share
     }
 
     /// The receive buffer it keeps, where it keeps its buffers.
@@ -285,25 +333,30 @@ impl Share {
             return 1.0;
         }
         let need = cost(receive, send);
-        if need != self.need {
+        if self.active && need != self.need {
             NEEDS.fetch_add(need, Ordering::Relaxed);
             NEEDS.fetch_sub(self.need, Ordering::Relaxed);
-            self.need = need;
         }
+        self.need = need;
         part_of(
             NEEDS.load(Ordering::Relaxed),
             BUDGET.load(Ordering::Relaxed),
         )
     }
 
-    /// Whether its leg moved something lately ([`ACTIVE_FOR`]): it counts
-    /// among those that share the budget ([`floor_now`]).
+    /// Whether it moved something lately ([`ACTIVE_FOR`]) or holds bytes for
+    /// its device: it counts among those that share the budget
+    /// ([`floor_now`]), with what it has and needs.
     pub fn active(&mut self, active: bool) {
         if active != self.active {
             self.active = active;
             if active {
+                GRANTED.fetch_add(self.has, Ordering::Relaxed);
+                NEEDS.fetch_add(self.need, Ordering::Relaxed);
                 ACTIVE.fetch_add(1, Ordering::Relaxed);
             } else {
+                GRANTED.fetch_sub(self.has, Ordering::Relaxed);
+                NEEDS.fetch_sub(self.need, Ordering::Relaxed);
                 ACTIVE.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -312,20 +365,18 @@ impl Share {
     /// Its leg receives with `receive` now and sends with `send`.
     pub fn has_now(&mut self, receive: u32, send: u32) {
         let has = cost(receive, send);
-        GRANTED.fetch_add(has, Ordering::Relaxed);
-        GRANTED.fetch_sub(self.has, Ordering::Relaxed);
+        if self.active {
+            GRANTED.fetch_add(has, Ordering::Relaxed);
+            GRANTED.fetch_sub(self.has, Ordering::Relaxed);
+        }
         self.has = has;
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
-        GRANTED.fetch_sub(self.has, Ordering::Relaxed);
-        NEEDS.fetch_sub(self.need, Ordering::Relaxed);
+        self.active(false);
         SPLITS.fetch_sub(1, Ordering::Relaxed);
-        if self.active {
-            ACTIVE.fetch_sub(1, Ordering::Relaxed);
-        }
     }
 }
 
@@ -335,13 +386,31 @@ pub fn cost(receive: u32, send: u32) -> u64 {
     u64::from(receive) + SEND_COST * u64::from(send)
 }
 
-/// The receive buffer a new split's leg starts with now ([`start_of`]).
+/// The receive buffer a leg starts or wakes with now ([`start_of`]).
 pub fn start_now(most: u32) -> u32 {
     start_of(
         ACTIVE.load(Ordering::Relaxed),
+        GRANTED.load(Ordering::Relaxed),
         BUDGET.load(Ordering::Relaxed),
         most,
     )
+}
+
+/// How far a receive buffer of `has` may grow toward `want` now: by what is
+/// left of the budget.
+pub fn grown(has: u32, want: u32) -> u32 {
+    let left = BUDGET
+        .load(Ordering::Relaxed)
+        .saturating_sub(GRANTED.load(Ordering::Relaxed));
+    want.min(has.saturating_add(u32::try_from(left).unwrap_or(u32::MAX)))
+}
+
+/// Whether little of the budget is left (what is given out is more than
+/// the part for new splits, [`for_starts`]): a leg whose device is slower
+/// than the path gives up what it does not need then, else it keeps it
+/// ([`super::splice`]).
+pub fn tight() -> bool {
+    GRANTED.load(Ordering::Relaxed) > for_starts(BUDGET.load(Ordering::Relaxed))
 }
 
 /// The least receive buffer of a leg that moves something now
@@ -355,10 +424,11 @@ pub fn floor_now(most: u32) -> u32 {
 }
 
 /// Whether one more split finds what it costs at least ([`COST_MIN`]) in
-/// the budget, as every split that runs.
+/// the budget, as every split that moves something. (Not the idle ones: up
+/// to 1.4.0 only the file descriptors bounded how many there are.)
 pub fn room() -> bool {
     fits(
-        SPLITS.load(Ordering::Relaxed),
+        ACTIVE.load(Ordering::Relaxed),
         BUDGET.load(Ordering::Relaxed),
     )
 }
@@ -424,10 +494,25 @@ impl TcpMemory {
     pub fn short(&self, was: bool) -> bool {
         self.used > if was { self.low } else { self.pressure }
     }
+
+    /// Whether new connections go the plain way for it: where it is short
+    /// ([`Self::short`]), and from the first mark on where the budget is
+    /// `spent` (one more split only adds to it); until an eighth below the
+    /// first (`was`: they went so before).
+    pub fn closes(&self, was: bool, spent: bool) -> bool {
+        let from = if was {
+            self.low - self.low / 8
+        } else if spent {
+            self.low
+        } else {
+            self.pressure
+        };
+        self.used > from
+    }
 }
 
-/// The gate of new connections by the box's TCP memory (the kernel is
-/// under pressure: [`TcpMemory::short`]), as the last look found it;
+/// The gate of new connections by the box's TCP memory
+/// ([`TcpMemory::closes`]), as the last look found it;
 /// whether the gate was closed at the last look (by it or by the budget);
 /// how often it closed since the start.
 static PRESSED: AtomicBool = AtomicBool::new(false);
@@ -450,7 +535,8 @@ pub fn observe(memory: Option<TcpMemory>) -> bool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m);
         let was = PRESSED.load(Ordering::Relaxed);
-        PRESSED.store(m.short(was), Ordering::Relaxed);
+        let spent = GRANTED.load(Ordering::Relaxed) >= BUDGET.load(Ordering::Relaxed);
+        PRESSED.store(m.closes(was, spent), Ordering::Relaxed);
     }
     let now = plain_now();
     if CLOSED_NOW.swap(now, Ordering::Relaxed) == now {
@@ -476,14 +562,14 @@ pub fn observe(memory: Option<TcpMemory>) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let why = match last {
         Some(m) if PRESSED.load(Ordering::Relaxed) => format!(
-            "its TCP holds {} MiB, beyond the second mark of net.ipv4.tcp_mem, {} MiB: until it holds less than the first, {} MiB",
+            "its TCP holds {} MiB, and the marks of net.ipv4.tcp_mem are {} and {} MiB: until it holds less than the first again",
             m.used >> 20,
-            m.pressure >> 20,
-            m.low >> 20
+            m.low >> 20,
+            m.pressure >> 20
         ),
         _ => format!(
-            "{} splits run, and with {} KiB each one more would not fit in the {} MiB of their budget: until splits end",
-            SPLITS.load(Ordering::Relaxed),
+            "{} splits move something, and with {} KiB each one more would not fit in the {} MiB of their budget: until fewer do",
+            ACTIVE.load(Ordering::Relaxed),
             COST_MIN >> 10,
             BUDGET.load(Ordering::Relaxed) >> 20
         ),
@@ -660,31 +746,33 @@ mod tests {
         assert_eq!(scaled(MOST, 2.0, RECEIVE_MIN, MOST), MOST);
         assert_eq!(cost(RECEIVE_MIN, SEND_MIN), COST_MIN);
         assert_eq!(COST_MIN, 128 << 10);
-        // A leg that moves something gets an equal share at least, a
-        // quarter of the budget at most: the marks of a VM of 1 GiB as its
+        // A leg that moves something gets an equal share at least, half of
+        // the budget at most: the marks of a VM of 1 GiB as its
         // kernel set them (40 MiB), and of a Raspberry Pi 5 of 1 GiB with
         // pages of 16 KiB (46 MiB); boxes by their RAM.
         let vm = budget_of(TcpMemory::of(0, (10323, 13766), 4096).low);
-        assert_eq!(u64::from(floor_of(1, vm, MOST)), vm / 4);
+        assert_eq!(u64::from(floor_of(1, vm, MOST)), vm / 2);
         assert_eq!(u64::from(floor_of(4, vm, MOST)), vm / 4);
         assert_eq!(u64::from(floor_of(8, vm, MOST)), vm / 8);
         assert_eq!(u64::from(floor_of(60, vm, MOST)), vm / 60);
         assert_eq!(floor_of(10_000, vm, MOST), RECEIVE_MIN);
         assert_eq!(floor_of(0, u64::MAX, MOST), MOST);
-        // A new split starts with the same (it counted too), a power of two.
-        assert_eq!(start_of(0, vm, MOST), 4 << 20);
-        assert_eq!(start_of(7, vm, MOST), 2 << 20);
-        assert_eq!(start_of(59, vm, MOST), START_MIN);
-        assert_eq!(start_of(200, vm, MOST), START_MIN);
-        assert_eq!(start_of(59, vm, 128 << 10), 128 << 10);
+        // A new split starts with its share of what is left below three
+        // quarters of the budget, as many more counted as there are.
+        assert_eq!(start_of(0, 0, vm, MOST), 4 << 20);
+        assert_eq!(start_of(1, 4 << 20, vm, MOST), 2 << 20);
+        assert_eq!(start_of(7, 0, vm, MOST), 1 << 20);
+        assert_eq!(start_of(1, 2 * vm, vm, MOST), RECEIVE_MIN);
+        assert_eq!(start_of(200, 0, vm, MOST), RECEIVE_MIN);
+        assert_eq!(start_of(59, 0, vm, 32 << 10), 32 << 10);
         let pi5 = budget_of(TcpMemory::of(0, (2952, 3936), 16384).low);
-        assert_eq!(start_of(0, pi5, MOST), 4 << 20);
-        let start = |mib: u64| start_of(0, budget_of(of_ram_mib(mib).low), MOST) >> 10;
+        assert_eq!(start_of(0, 0, pi5, MOST), 8 << 20);
+        let start = |mib: u64| start_of(0, 0, budget_of(of_ram_mib(mib).low), MOST) >> 10;
         assert_eq!(
             [512, 1024, 2048, 4096, 8192, 65536].map(start),
-            [2048, 4096, 8192, 16384, 32768, 32768]
+            [4096, 8192, 16384, 32768, 32768, 32768]
         );
-        assert_eq!(start_of(0, u64::MAX, MOST), MOST);
+        assert_eq!(start_of(0, 0, u64::MAX, MOST), MOST);
         // How many splits fit with the least each: 161 at 1 GiB.
         assert!(fits(160, vm) && !fits(161, vm));
         assert!(fits(0, COST_MIN) && !fits(0, COST_MIN - 1));
@@ -710,14 +798,35 @@ mod tests {
         share.has_now(1 << 20, SEND_MIN);
         let part = share.needs(1 << 20, SEND_MIN);
         assert!(part > 0.0 && part <= 1.0);
-        assert!((START_MIN..=MOST).contains(&start_now(MOST)));
-        // One that moves something counts among those that share.
-        share.active(true);
+        assert!((RECEIVE_MIN..=MOST).contains(&start_now(MOST)));
         assert!(floor_now(MOST) >= RECEIVE_MIN);
-        share.active(true);
-        share.active(false);
         drop(share);
         drop(fixed);
+    }
+
+    /// An idle split counts nothing, however many there are, and counts
+    /// again when it moves something. (What the statics hold is of all
+    /// tests: a budget no other test comes near.)
+    #[test]
+    fn idle_splits_count_nothing() {
+        const EACH: u32 = 1 << 30;
+        let near = |granted: u64, splits: u64| granted / u64::from(EACH) == splits;
+        let mut idle: Vec<Share> = (0..1000).map(|_| Share::start(EACH, 0)).collect();
+        assert!(near(shared().0, 1000), "{}", shared().0);
+        assert!(ACTIVE.load(Ordering::Relaxed) >= 1000);
+        for s in &mut idle {
+            s.active(false);
+            s.active(false);
+            // (What it has and needs may change meanwhile.)
+            s.has_now(EACH, 0);
+            let _ = s.needs(EACH, 0);
+        }
+        assert!(near(shared().0, 0), "{}", shared().0);
+        assert!(ACTIVE.load(Ordering::Relaxed) < 500);
+        idle[0].active(true);
+        assert!(near(shared().0, 1), "{}", shared().0);
+        drop(idle);
+        assert!(near(shared().0, 0), "{}", shared().0);
     }
 
     #[test]
@@ -725,6 +834,41 @@ mod tests {
         let short = |used, was| of_ram(2, used).short(was);
         assert!(!short(127, false) && short(129, false));
         assert!(short(127, true) && short(97, true) && !short(95, true));
+        // (New connections: also from the first on where all of the budget
+        // is given out, and until an eighth below it.)
+        let closes = |used, was, spent| of_ram(2, used).closes(was, spent);
+        assert!(!closes(127, false, false) && closes(129, false, false));
+        assert!(!closes(95, false, true) && closes(97, false, true));
+        assert!(closes(85, true, false) && !closes(83, true, true));
+    }
+
+    /// As many splits as the budget has room for begin at once and none of
+    /// their devices takes anything: what they hold (the kernel's twice of
+    /// each buffer, and what the connections in the LAN hold beside it)
+    /// stays below the second mark, from which on the kernel refuses all.
+    #[test]
+    fn a_burst_of_splits_whose_devices_stop_stays_below_the_second_mark() {
+        let boxes = [
+            // (Of 512 MiB, 1 and 4 GiB, as their kernels set them; a
+            // Raspberry Pi 5 of 2 and of 1 GiB with pages of 16 KiB.)
+            ((5031, 6709), 4096),
+            ((10323, 13766), 4096),
+            ((45384, 60515), 4096),
+            ((5994, 7993), 16384),
+            ((2952, 3936), 16384),
+        ];
+        for (marks, page) in boxes {
+            let m = TcpMemory::of(0, marks, page);
+            let budget = budget_of(m.low);
+            let (mut granted, mut held, mut splits) = (0, 0, 0);
+            while fits(splits, budget) {
+                let receive = start_of(splits, granted, budget, MOST);
+                granted += cost(receive, SEND_MIN);
+                held += 2 * u64::from(receive) + u64::from(lan_unsent(receive));
+                splits += 1;
+            }
+            assert!(splits >= 70 && held < m.pressure, "{splits}: {held} {m:?}");
+        }
     }
 
     /// Legs that fill their buffers (each up to twice what is set, the

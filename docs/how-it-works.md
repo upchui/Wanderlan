@@ -2091,16 +2091,18 @@ limits, but a receive buffer cut below what it holds and what is on the way
 makes its subflows drop segments, and the connection stands for seconds.
 Up to 1.4.0 a leg received with 32 MiB as set (64 in the kernel), more than
 the first mark of a box with 1 GB: one connection at 3 Gbit/s whose device
-lagged held 45 MiB within a second there, the box went beyond the second
-mark, the relay cut the leg, and the connection stood for 1 s or more in 4
-of 6 runs. So since 1.4.1 the relay sizes its buffers by what they need and
+lagged held 45 MiB within a second there, the relay cut the leg, and the
+connection stood for 1 s or more in 2 of 6 runs (and for 0.75 s in the
+others). Eight at once took the box beyond the second mark, where each
+waited for a segment the kernel no longer took: all stood until the end of
+the run. So since 1.4.1 the relay sizes its buffers by what they need and
 by the marks, not by fixed numbers:
 
 * A leg receives with 8 times what it delivered into the LAN in a round
   trip (twice the floor of its lanes and 2 ms; 20 ms until a floor is
   known), as its worker measures it every 100 ms, but at least with an equal
-  share of the budget (below) among the legs that moved something in the
-  last 5 s, a quarter of the budget at most; its full buffer is the limit
+  share of the budget (below) among the splits that moved something in the
+  last 5 s, half of the budget at most; its full buffer is the limit
   (32 MiB as set, `WANDERLAN_LANE_RELAY_RCVBUF`). A leg that moves nothing
   holds nothing and keeps its buffer. Up to Linux 6.18 a window can grow no
   further than the kernel measured last, with the first data and after a
@@ -2116,19 +2118,37 @@ by the marks, not by fixed numbers:
   box of 1 GB).
 * The splits share a budget: half of the first mark as set (the kernel
   doubles it). A split costs its leg's receive buffer and four times its
-  send buffer. A new split starts with the equal share above, 256 KiB at
-  least; where all splits together need more than the budget, each gets that
-  part of its need, 64 KiB to receive and 16 KiB to send at least, and the
-  others give up what they hold beyond it. A buffer grows at once and
-  shrinks by half at most once a second, and only while it holds less than
-  a quarter of itself: what the other box may still have on the way fits,
-  nothing is dropped.
+  send buffer. A new split starts with a share of what is left below three
+  quarters of the budget, divided by the splits that carry data and two
+  (alone 4 MiB with 512 MB of RAM, 16 MiB with 2 GB, 32 MiB with 4 GB), and
+  64 KiB at least. Where all splits together need more than the budget, each
+  gets that part of its need, 64 KiB to receive and 16 KiB to send at least,
+  and the others give up what they hold beyond it. A buffer grows at once,
+  by what is left, and shrinks by half at most once a second, and only while
+  it holds less than a quarter of itself: what the other box may still have
+  on the way fits, nothing is dropped. (Where more than three quarters of
+  the budget are given out, one whose device is slower than the path shrinks
+  so too, full as it is.) So however many connections begin at once and
+  however slow their devices are, they hold less than the second mark
+  together.
+* The connection in the LAN holds a quarter of what the leg receives with
+  for a device that has no room for it yet, at least 16 KiB
+  (`TCP_NOTSENT_LOWAT`): the kernel lets it hold up to 4 MiB, which no
+  budget counted.
+* Only splits that carry data count: those that moved something in the last
+  5 s, or hold bytes their device does not take. An idle one holds nothing
+  and counts nothing, however many are open. With its next data it gets a
+  share like a new split. The window it offered before stays offered and may
+  be larger, so the box that sends sleeps with it: after 3 s without data it
+  sends with 64 KiB at most, until the window it is offered ends later than
+  it did then.
 * A new connection goes the plain way, through the tunnel as without the
-  relay, only where one more split would not find 128 KiB in the budget (on
-  a box with 512 MB of RAM about 75 splits at once, with 1 GB 160, with 2
-  GB 350, with 4 GB 720), or where the box's TCP holds more than the second
-  mark already, until it holds less than the first. The connections the
-  relay carries go on. `wanderlan status` says so (`new connections go the
+  relay, only where one more split would not find 128 KiB in the budget
+  beside those that carry data (about 78 at the same time on a box with 512
+  MB of RAM, 160 with 1 GB, 350 with 2 GB, 700 with 4 GB), or where the
+  box's TCP holds more than the second mark already (or than the first,
+  where the budget is all given out), until it holds an eighth less than the
+  first. The connections the relay carries go on. `wanderlan status` says so (`new connections go the
   plain way: the TCP memory of this box is short`, and how often that
   happened since the start), and so does the log (`Lane relay: the TCP
   memory of this box is short for more splits (…)`, once a minute at most,

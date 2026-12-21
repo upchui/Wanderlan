@@ -53,8 +53,8 @@ longer turns MPTCP off for an hour), and a
 restart or an update of the daemon resets the connections it splits.
 Its buffers follow what each connection needs, within a budget of half of
 the first mark of the box's TCP memory (\fBnet.ipv4.tcp_mem\fR): where one
-more connection would not find 128 KiB in it (about 160 at once with 1 GB
-of RAM), or the kernel is under pressure, new connections go the plain way
+more connection would not find 128 KiB in it (beside about 160 that carry
+data at the same time with 1 GB of RAM; idle ones do not count), or the kernel is under pressure, new connections go the plain way
 through the tunnel, and the status and the log say so.
 Where the TCP memory runs short all the same, it
 resets connections whose device took nothing for 10 s, the one that holds

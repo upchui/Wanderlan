@@ -78,6 +78,9 @@ pub const REPLY_WAIT: Duration = Duration::from_secs(15);
 const EVENTS: usize = 64;
 /// The token of a worker's wake-up.
 const WAKE: u64 = u64::MAX;
+/// The memory of the last segment a full buffer takes, half of it (as a
+/// buffer is set).
+const LAST_SEGMENT: u32 = 128 << 10;
 /// How long a worker waits at most (for the deadlines of the replies).
 const TICK_MS: i32 = 1000;
 /// How long it waits at most while a leg is cut ([`Split::share`]).
@@ -661,9 +664,17 @@ struct Split {
     /// whether it did ([`Self::limit_leg`]).
     limit: u32,
     limited: bool,
-    /// The bytes it had moved when the worker last saw it move, and when:
-    /// it counts as moving something for [`memory::ACTIVE_FOR`] after it.
-    busy: (u64, Instant),
+    /// The bytes each way had moved when the worker last saw it move (the
+    /// way back, the way out), and when: it counts as moving something for
+    /// [`memory::ACTIVE_FOR`] after it. Whether the way back does
+    /// ([`Self::join`]).
+    came: (u64, Instant),
+    went: (u64, Instant),
+    comes: bool,
+    /// It sent nothing for [`memory::SLEEP_AFTER`] and sends with
+    /// [`memory::WAKE_SEND`] at most since: until the other box's window
+    /// ends later than here ([`Self::sleep`]).
+    asleep: Option<u64>,
     /// What the way back delivers into the LAN and the way out takes from
     /// it (bytes a second; up at once, down slowly), from their bytes when
     /// the worker last looked, and when.
@@ -676,6 +687,9 @@ struct Split {
     send_budget: u32,
     lan_receive: u32,
     lan_shrunk: Instant,
+    /// What the connection in the LAN holds at most beyond what its device
+    /// has room for ([`Self::unsent`]; 0: as the kernel bounds it).
+    lan_unsent: u32,
     /// The bytes it had moved when the worker last saw it move, and when.
     moved: (u64, Instant),
     /// The bytes the way back had moved into the LAN when the worker last
@@ -715,7 +729,16 @@ impl Split {
     /// did. What it moved is counted ([`Counts`]).
     fn step(&mut self, pipes: &mut Pipes) -> Option<How> {
         self.cap();
+        if self.asleep.is_some() && self.out.fill > 0 {
+            // (It woke, and what it may send at once is on the way: more as
+            // soon as the other box offers more.)
+            self.offered(Instant::now());
+        }
+        let had = self.back.bytes;
         let how = self.moves(pipes);
+        if self.back.bytes != had && !self.comes {
+            self.join();
+        }
         self.limit_leg();
         self.count();
         how
@@ -737,6 +760,74 @@ impl Split {
         {
             self.receive = self.limit;
             self.shrunk = Instant::now();
+        }
+        self.unsent();
+    }
+
+    /// What the connection in the LAN holds at most beyond what its device
+    /// has room for, by what the leg receives with now
+    /// ([`memory::lan_unsent`]). A leg that keeps its buffers has it as the
+    /// kernel does.
+    fn unsent(&mut self) {
+        let bytes = memory::lan_unsent(self.receive);
+        if self.share.kept().is_none()
+            && bytes != self.lan_unsent
+            && super::sock::set_lan_unsent(&self.lan, bytes).is_ok()
+        {
+            self.lan_unsent = bytes;
+        }
+    }
+
+    /// The way back of an idle leg moves again: it takes its share of the
+    /// budget like a new split, before more comes. It may have a larger
+    /// buffer from before (it held nothing, and counted nothing). What the
+    /// other box sends at once fits in the least of it: it slept too, and
+    /// longer ([`Self::sleep`]). A leg that keeps its buffer does.
+    fn join(&mut self) {
+        let now = Instant::now();
+        self.comes = true;
+        self.came = (self.back.bytes, now);
+        self.took = self.came;
+        self.rate = 0.0;
+        self.rated = (self.back.bytes, self.out.bytes, now);
+        let share = memory::start_now(relay::leg_buffers().1);
+        self.share.active(true);
+        if self.share.kept().is_none() {
+            self.limited = true;
+            // (Twice what it holds at least, as the kernel counts.)
+            let held = super::sock::receive_memory(&self.leg).unwrap_or(u32::MAX);
+            let bytes = share.max(held);
+            if bytes < self.receive && super::sock::set_receive_buffer(&self.leg, bytes).is_ok() {
+                self.receive = bytes;
+                self.shrunk = now;
+            }
+            self.unsent();
+        }
+        self.share.has_now(self.receive, memory::SEND_MIN);
+    }
+
+    /// A leg that sent nothing for [`memory::SLEEP_AFTER`] sends with
+    /// [`memory::WAKE_SEND`] at most from now on. The other box gives the
+    /// way back a new share when it wakes ([`Self::join`]), maybe a smaller
+    /// one, but the window it offered stays offered, however large: more
+    /// than its share would be dropped there. Once that window ends later
+    /// than now ([`super::sock::Window::moved`]) it is the one of the new
+    /// share, and the leg sends by it again ([`Self::offered`]).
+    fn sleep(&mut self, now: Instant) {
+        if self.asleep.is_some()
+            || self.share.kept().is_some()
+            || self.wait.is_some()
+            || self.out.fill > 0
+            || now.saturating_duration_since(self.went.1) < memory::SLEEP_AFTER
+        {
+            return;
+        }
+        // (One that fell back to TCP has no such end, and no overshoot.)
+        self.asleep = super::sock::peer_window(&self.leg).and_then(|w| w.end);
+        if self.asleep.is_some() {
+            self.send = self.send.min(memory::WAKE_SEND);
+            self.told = (0, now);
+            self.cap();
         }
     }
 
@@ -785,7 +876,12 @@ impl Split {
     /// `grow`), and shrinks by half at most a [`memory::HELD`], and only
     /// while it holds less than a quarter of it: what the other box may
     /// still have on the way then fits (a quarter of the window it was
-    /// offered, see [`Self::offered`]). A leg that waits for its device is
+    /// offered, see [`Self::offered`]). Where little of the budget is left
+    /// ([`memory::tight`]) one whose device is slower than the path (bytes
+    /// for it stand in the pipe) shrinks so too, full as it is, once what
+    /// it holds fits its buffer: what it holds is in order but for what the
+    /// other box had on the way, less than the half it keeps, so it goes on
+    /// as the device takes. A leg that waits for its device is
     /// cut at once, but never beneath what it holds: MPTCP takes nothing
     /// from its subflows while it holds more than its buffer, not even the
     /// one segment everything it holds waits for (up to Linux 6.18 no event
@@ -821,9 +917,11 @@ impl Split {
             us => Some(Duration::from_micros(u64::from(us))),
         };
         let rtt = memory::need_rtt(floor);
-        let bytes = self.back.bytes + self.out.bytes;
-        if bytes != self.busy.0 {
-            self.busy = (bytes, now);
+        if self.back.bytes != self.came.0 {
+            self.came = (self.back.bytes, now);
+        }
+        if self.out.bytes != self.went.0 || self.out.fill > 0 {
+            self.went = (self.out.bytes, now);
         }
         if self.back.bytes != self.took.0 || self.back.fill == 0 {
             self.took = (self.back.bytes, now);
@@ -832,28 +930,37 @@ impl Split {
             Some(most) => self.lags(memory, most),
             None => now.saturating_duration_since(self.took.1) >= memory::HELD,
         };
-        // (One that moves nothing holds nothing: it keeps its buffer, and
-        // counts only its least.)
-        let active = waits || now.saturating_duration_since(self.busy.1) < memory::ACTIVE_FOR;
-        self.share.active(active);
-        let (receive, send) = if active {
-            (
-                memory::need_of(self.rate, rtt, most).max(memory::floor_now(most)),
-                memory::send_need_of(self.rate_out, rtt, most_send),
-            )
+        // (A way that moves nothing holds nothing: its buffer stays as it
+        // is, and counts only the least. Nothing at all: neither.)
+        let lately = |at: Instant| now.saturating_duration_since(at) < memory::ACTIVE_FOR;
+        self.comes = waits || self.back.fill > 0 || lately(self.came.1);
+        let goes = lately(self.went.1);
+        self.sleep(now);
+        self.share.active(self.comes || goes);
+        if !self.comes && !goes {
+            return false;
+        }
+        let least = memory::floor_now(most);
+        let receive = if self.comes {
+            memory::need_of(self.rate, rtt, most).max(least)
         } else {
-            (memory::RECEIVE_MIN, memory::SEND_MIN)
+            memory::RECEIVE_MIN
+        };
+        let send = if goes {
+            memory::send_need_of(self.rate_out, rtt, most_send).max((least / 4).min(most_send))
+        } else {
+            memory::SEND_MIN
         };
         let part = self.share.needs(receive, send);
         let grant = match self.share.kept() {
             Some(kept) => kept,
-            None if !self.limited || !active => self.receive,
+            None if !self.limited || !self.comes => self.receive,
             None => memory::scaled(receive, part, memory::RECEIVE_MIN, most),
         };
-        self.send_budget = if part >= 1.0 || !active {
-            most_send
-        } else {
+        self.send_budget = if goes {
             memory::scaled(send, part, memory::SEND_MIN, most_send)
+        } else {
+            most_send
         };
         let has = self.receive;
         let want = match memory {
@@ -867,12 +974,26 @@ impl Split {
             _ => grant,
         };
         let to = if want > has {
-            (grow || !waits).then_some(want)
+            // (By what is left of the budget: the others give up what they
+            // do not need within seconds.)
+            let bytes = match self.share.kept() {
+                Some(_) => want,
+                None => memory::grown(has, want),
+            };
+            ((grow || !waits) && bytes > has).then_some(bytes)
         } else if want < has && waits {
             Some(want)
         } else if want < has
             && now.saturating_duration_since(self.shrunk) >= memory::HELD
-            && super::sock::receive_memory(&self.leg).is_some_and(|held| held <= has / 4)
+            && super::sock::receive_memory(&self.leg).is_some_and(|held| {
+                // (Its device the slower end: see above. The kernel doubles
+                // the buffer, and takes one more segment when it is full.)
+                if self.back.fill > 0 && memory::tight() {
+                    held / 2 <= has.saturating_add(LAST_SEGMENT)
+                } else {
+                    held <= has / 4
+                }
+            })
         {
             Some(want.max(has / 2))
         } else {
@@ -885,10 +1006,18 @@ impl Split {
                 self.shrunk = now;
             }
             self.receive = bytes;
+            self.unsent();
         }
         let was = std::mem::replace(&mut self.cut, waits && self.receive < grant);
         self.offered(now);
-        self.share.has_now(self.receive, self.applied);
+        self.share.has_now(
+            if self.comes {
+                self.receive
+            } else {
+                memory::RECEIVE_MIN
+            },
+            if goes { self.applied } else { memory::SEND_MIN },
+        );
         let more = was && self.receive > has;
         self.leg_ready.read |= more;
         more
@@ -923,7 +1052,18 @@ impl Split {
         if self.share.kept().is_some() || self.wait.is_some() {
             return;
         }
-        if let Some(window) = super::sock::peer_window(&self.leg) {
+        let window = super::sock::peer_window(&self.leg);
+        if let Some(end) = self.asleep {
+            match window {
+                Some(w) if w.moved(end) => {
+                    self.asleep = None;
+                    self.window = (0, now);
+                    self.window_before = 0;
+                }
+                _ => return,
+            }
+        }
+        if let Some(window) = window.map(|w| w.bytes) {
             if now.saturating_duration_since(self.window.1) >= memory::HELD / 2 {
                 self.window_before = self.window.0;
                 self.window = (window, now);
@@ -1192,13 +1332,17 @@ impl Loop {
             share: job.receive,
             shrunk: Instant::now(),
             cut: false,
-            busy: (0, Instant::now()),
+            came: (0, Instant::now()),
+            went: (0, Instant::now()),
+            comes: true,
+            asleep: None,
             rate: 0.0,
             rate_out: 0.0,
             rated: (0, 0, Instant::now()),
             send_budget: relay::leg_buffers().0,
             lan_receive: job.lan_receive,
             lan_shrunk: Instant::now(),
+            lan_unsent: 0,
             moved: (0, Instant::now()),
             took: (0, Instant::now()),
             window: (0, Instant::now()),
@@ -2323,6 +2467,139 @@ mod tests {
             let new = leg(&l).map(|_| ());
             e.stop();
             (held, new)
+        }
+
+        /// A split over two boxes as the splitter makes one, both here: the
+        /// device's end and the server's.
+        fn through(l: &tokio::net::TcpListener, at: [&Engine; 2], id: u64) -> [TcpStream; 2] {
+            let own = relay::LEG_RCVBUF;
+            let (here, there) = leg(l).unwrap();
+            let mut told = None;
+            [(at[0], here), (at[1], there)].map(|(e, leg)| {
+                let (end, lan) = pair();
+                relay_sock::set_receive_buffer(&end, 64 << 10).unwrap();
+                for s in [&lan, &leg] {
+                    s.set_nonblocking(true).unwrap();
+                    linger0(s);
+                }
+                let limit = memory::start_now(own);
+                let send = told.replace(limit).map_or(memory::SEND_MIN, |told| {
+                    relay::send_buffer_to(relay::LEG_SNDBUF, Some(told))
+                });
+                relay_sock::set_receive_buffer(&leg, own).unwrap();
+                relay_sock::set_send_buffer(&leg, send).unwrap();
+                let lan_receive = memory::lan_receive(send);
+                relay_sock::set_lan_receive(&lan, lan_receive).unwrap();
+                e.add(Job {
+                    id,
+                    lan: lan.into(),
+                    leg: leg.into(),
+                    reply_of: None,
+                    counts: Arc::default(),
+                    receive: memory::Share::start(limit, memory::SEND_MIN),
+                    leg_receive: own,
+                    leg_limit: limit,
+                    lan_receive,
+                    send,
+                })
+                .unwrap();
+                end
+            })
+        }
+
+        /// Every server sends `bytes`, every device takes `rate` bytes a
+        /// second (0: all it can) at the same time: the most the TCP of the
+        /// box held, and the longest any device waited for a byte.
+        fn carry(splits: &[[TcpStream; 2]], bytes: usize, rate: usize) -> (u64, Duration) {
+            let done = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                let mut gaps = Vec::new();
+                for [device, server] in splits {
+                    scope.spawn(move || {
+                        let mut server = server;
+                        server.write_all(&vec![7; bytes]).unwrap();
+                    });
+                    let done = &done;
+                    gaps.push(scope.spawn(move || {
+                        let mut device = device;
+                        device
+                            .set_read_timeout(Some(Duration::from_secs(60)))
+                            .unwrap();
+                        let (mut buf, mut got) = (vec![0; 32 << 10], 0);
+                        let (began, mut last) = (Instant::now(), Instant::now());
+                        let mut gap = Duration::ZERO;
+                        while got < bytes {
+                            let n = device.read(&mut buf).unwrap();
+                            assert!(n > 0, "it ended after {got} bytes");
+                            got += n;
+                            gap = gap.max(last.elapsed());
+                            if rate > 0 {
+                                let due = got as f64 / rate as f64;
+                                let ahead = due - began.elapsed().as_secs_f64();
+                                std::thread::sleep(Duration::from_secs_f64(ahead.max(0.0)));
+                            }
+                            last = Instant::now();
+                        }
+                        done.fetch_add(1, Ordering::Relaxed);
+                        gap
+                    }));
+                }
+                let mut most = 0;
+                while done.load(Ordering::Relaxed) < splits.len() as u64
+                    && !gaps.iter().all(std::thread::ScopedJoinHandle::is_finished)
+                {
+                    let now = TcpMemory::now().unwrap();
+                    most = most.max(now.used);
+                    memory::observe(Some(now));
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let gap = gaps.into_iter().map(|g| g.join().unwrap()).max();
+                (most, gap.unwrap_or_default())
+            })
+        }
+
+        /// As many connections as the budget has room for (both boxes are
+        /// this one: half as many), each with a device slower than the path:
+        /// the box's TCP stays below the second mark and none of them
+        /// stands. Idle they count nothing, and all of them awake again at
+        /// once are carried as well.
+        #[test]
+        #[ignore = "takes the TCP memory of the whole box"]
+        fn many_slow_devices_stay_below_the_marks_and_none_stands() {
+            wanderlan_core::relay::set_leg_cc("cubic".into());
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _in = rt.enter();
+            let l = relay_sock::listen("127.0.0.1:0".parse().unwrap(), false).unwrap();
+            let (a, _ended_a) = engine_on(true, Arc::new(TcpMemory::now));
+            let (b, _ended_b) = engine_on(true, Arc::new(TcpMemory::now));
+            let box_ = TcpMemory::now().unwrap();
+            assert!(!memory::observe(Some(box_)));
+            let mut splits = Vec::new();
+            for id in 0..150 {
+                if !memory::room() {
+                    break;
+                }
+                splits.push(through(&l, [&a, &b], id));
+            }
+            let n = splits.len();
+            println!("{n} splits on a box with {box_:?}: {:?}", memory::shared());
+            for (what, rate) in [("slow", 500_000), ("woken", 500_000), ("fast", 0)] {
+                let (most, gap) = carry(&splits, 2_000_000, rate);
+                println!(
+                    "{what}: {} MiB at most, {} ms without a byte, {:?}",
+                    most >> 20,
+                    gap.as_millis(),
+                    memory::shared()
+                );
+                assert!(most < box_.pressure, "{what}: {most} of {box_:?}");
+                assert!(gap < Duration::from_secs(1), "{what}: {gap:?}");
+                // (Idle for ACTIVE_FOR: they count nothing.)
+                std::thread::sleep(memory::ACTIVE_FOR + Duration::from_millis(1500));
+                assert_eq!(memory::shared().0, 0, "{what}: idle splits count");
+            }
+            for e in [&a, &b] {
+                e.stop();
+            }
         }
 
         #[test]

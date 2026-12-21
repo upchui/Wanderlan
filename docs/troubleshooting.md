@@ -564,7 +564,8 @@ download) may have been reset because the box's TCP memory ran short: then
 the log has `Lane relay: the TCP memory of this box is short (…)`. Where
 `wanderlan status` says `new connections go the plain way: the TCP memory
 of this box is short` (or that they went so a number of times since the
-start), the relay had no room for more connections, or the kernel was
+start), the relay had no room beside the connections that carry data at the
+same time (idle ones do not count), or the kernel was
 under pressure: those connections went through the tunnel as without the
 relay, the others stayed on it. The line says what all TCP of the box held
 and the first mark of `net.ipv4.tcp_mem`; `grep ^TCP: /proc/net/sockstat`
