@@ -86,6 +86,7 @@ fn change<'a>(
         changed: &NO_CHANGES,
         before: &NO_RECORDS,
         names: None,
+        pruned: 0,
     }
 }
 
@@ -1045,4 +1046,73 @@ fn many_sites_removed_at_once_keep_all_their_tombstones() {
     }
     flood.settle(&new);
     assert_eq!(flood.len(), units(&new).len() + HISTORY_MAX);
+}
+
+/// A site removed so long ago that its tombstone left the history comes
+/// back only with a newer signature than the history let go: not with its
+/// old records. And a part signed here comes only with a newer number: the
+/// same number with another content is another state (one taken back).
+#[test]
+fn a_part_comes_back_only_with_a_newer_signature() {
+    let x = Site {
+        id: id(5),
+        uplink: Some(id(1)),
+        ..Site::new("x", Ipv4Addr::new(10, 0, 0, 5))
+    };
+    let mut with_x = network();
+    with_x.sites.push(x.clone());
+    let old = signed(&with_x, 10);
+    // x is removed at 11, then many others: its tombstone goes.
+    let mut now = network();
+    now.revision = 11 + HISTORY as u64;
+    let mut stored = signed(&network(), 10);
+    stored.insert(sign(&now, Unit::Site(id(5)), 11, 1));
+    for (seq, n) in (12..).zip(0..HISTORY as u16) {
+        let mut bytes = [7u8; 32];
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        stored.insert(sign(&now, Unit::Site(SiteId::from_bytes(bytes)), seq, 1));
+    }
+    let pruned = stored.settle(&now);
+    assert_eq!(pruned, 11);
+    assert!(stored.get(&Unit::Site(id(5))).is_none(), "pruned");
+    // x again, as it was, with its old records.
+    let mut again = now.clone();
+    again.revision += 1;
+    again.sites.push(x);
+    let mut received = stored.clone();
+    for unit in Unit::of_site(id(5)) {
+        received.insert(old.get(&unit).unwrap().clone());
+    }
+    let back = |received: &Records| {
+        check(&Change {
+            pruned,
+            ..change(&now, &again, received, &stored, 2)
+        })
+    };
+    let found = back(&received);
+    assert_eq!(found.problems.len(), 5, "{:?}", found.problems);
+    // Added anew, it is signed anew.
+    for unit in Unit::of_site(id(5)) {
+        received.insert(sign(&again, unit, again.revision, 1));
+    }
+    let found = back(&received);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // c's tunnel at 11 here; the network with another state at 11.
+    let base = network();
+    let mut offline = base.clone();
+    offline.revision = 11;
+    offline.site_mut(id(3)).unwrap().online = false;
+    let mut here = signed(&base, 10);
+    here.insert(sign(&offline, Unit::Tunnel(id(3)), 11, 1));
+    let mut other = base.clone();
+    other.revision = 12;
+    other.site_mut(id(3)).unwrap().vlans = Some(VlanSet::from_range(10, 20));
+    let mut received = here.clone();
+    received.insert(sign(&other, Unit::Tunnel(id(3)), 11, 1));
+    let found = check(&change(&offline, &other, &received, &here, 2));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    // A newer number: taken.
+    received.insert(sign(&other, Unit::Tunnel(id(3)), 12, 1));
+    let found = check(&change(&offline, &other, &received, &here, 2));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
 }

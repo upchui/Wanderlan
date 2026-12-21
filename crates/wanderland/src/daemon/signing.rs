@@ -45,6 +45,9 @@ const ADDED: &str = "added ";
 const CHANGED: &str = "changed ";
 /// Before a record a change of this site replaced (in the file).
 const BEFORE: &str = "before ";
+/// Before the highest number of the history this site let go (versions
+/// before leave the line out and write the file without it).
+const PRUNED: &str = "pruned ";
 /// Networks refused for their signatures, remembered at most.
 const REFUSED: usize = 64;
 /// Problems kept for the status.
@@ -144,6 +147,9 @@ pub(super) struct Signing {
     pub(super) refused: BTreeSet<String>,
     /// The names of the network.
     pub(super) names: Names,
+    /// The highest number of the history the records let go (see
+    /// `signed::Change::pruned`).
+    pub(super) pruned: u64,
     /// When each peer was asked for its names last (or told them with its
     /// network), and the version it ran then (after an update it is asked
     /// at once).
@@ -188,6 +194,9 @@ impl Controller {
                     if let Some(record) = line.strip_prefix(BEFORE).and_then(Record::parse_line) {
                         self.signing.before.insert(record);
                     }
+                    if let Some(seq) = line.strip_prefix(PRUNED).and_then(|t| t.parse().ok()) {
+                        self.signing.pruned = seq;
+                    }
                 }
             }
             Err(e) => self.events.error(format!("{e:#}")),
@@ -227,6 +236,9 @@ impl Controller {
             text.push_str(&format!("{CHANGED}{seq} {unit}\n"));
         }
         text.push_str(&self.signing.before.render(BEFORE));
+        if self.signing.pruned > 0 {
+            text.push_str(&format!("{PRUNED}{}\n", self.signing.pruned));
+        }
         text.push_str(&self.signing.records.render(""));
         if let Err(e) = crate::files::write_atomic(&self.paths.signatures(), &text) {
             warn!("{e:#}");
@@ -718,7 +730,8 @@ impl Controller {
         // And all it signed with the name of the network (an older version
         // signs without).
         let renamed = self.name_signatures(network);
-        self.signing.records.settle(network);
+        let pruned = self.signing.records.settle(network);
+        self.signing.pruned = self.signing.pruned.max(pruned);
         // Only what the network has can be set back: the rest goes (but
         // not all of it, else the uplink could not refuse a change that
         // added that many).
@@ -914,6 +927,7 @@ impl Controller {
             changed: &self.signing.changed,
             before: &self.signing.before,
             names: (now_secs() >= signed::NAMED_FROM).then_some(&self.signing.names),
+            pruned: self.signing.pruned,
         });
         self.signing.names_wanted.extend(&found.unnamed);
         // A client's additions this site passes on to its uplink.
@@ -1002,7 +1016,8 @@ impl Controller {
         // The history stays bounded, and nothing is numbered after the
         // revision (where it could not be written).
         if let Some(cfg) = &self.confirmed {
-            self.signing.records.settle(&cfg.network);
+            let pruned = self.signing.records.settle(&cfg.network);
+            self.signing.pruned = self.signing.pruned.max(pruned);
         }
         debug!(
             "Took over signatures of the network from \"{}\"",

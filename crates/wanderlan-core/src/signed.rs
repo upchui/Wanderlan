@@ -953,8 +953,10 @@ impl Records {
     /// Keeps the records of the units of `network` and the history (the
     /// tombstones and identity changes that hold for it, the newest
     /// [`HISTORY`] with all of the same change).
-    /// None is numbered after the revision of `network`.
-    pub fn settle(&mut self, network: &Network) {
+    /// None is numbered after the revision of `network`. Returns the
+    /// highest number of the history it let go (0 for none): a part it
+    /// tells of comes back only signed anew (see [`Change::pruned`]).
+    pub fn settle(&mut self, network: &Network) -> u64 {
         let present: BTreeSet<Unit> = units(network).into_iter().collect();
         let mut history: Vec<(u64, Unit)> = Vec::new();
         self.0.retain(|unit, record| {
@@ -976,18 +978,20 @@ impl Records {
             }
             keep
         });
-        if history.len() > HISTORY {
-            history.sort();
-            // All with the number of the oldest that stays: others take the
-            // change that removed them only with every one.
-            let (oldest, _) = history[history.len() - HISTORY];
-            let gone = history
-                .partition_point(|(seq, _)| *seq < oldest)
-                .max(history.len().saturating_sub(HISTORY_MAX));
-            for (_, unit) in &history[..gone] {
-                self.0.remove(unit);
-            }
+        if history.len() <= HISTORY {
+            return 0;
         }
+        history.sort();
+        // All with the number of the oldest that stays: others take the
+        // change that removed them only with every one.
+        let (oldest, _) = history[history.len() - HISTORY];
+        let gone = history
+            .partition_point(|(seq, _)| *seq < oldest)
+            .max(history.len().saturating_sub(HISTORY_MAX));
+        for (_, unit) in &history[..gone] {
+            self.0.remove(unit);
+        }
+        history[..gone].last().map_or(0, |(seq, _)| *seq)
     }
 
     /// What the client `client` gets with its view `view`: the records of
@@ -1240,6 +1244,10 @@ pub struct Change<'a> {
     /// that has one of them (from [`NAMED_FROM`] on); `None`: one without
     /// counts too.
     pub names: Option<&'a Names>,
+    /// The highest number of the history this site let go
+    /// ([`Records::settle`], 0 for none): a part it adds anew counts only
+    /// numbered after it, not with the records it had before its removal.
+    pub pruned: u64,
 }
 
 impl Change<'_> {
@@ -1522,6 +1530,25 @@ pub fn check(c: &Change<'_>) -> Checked {
                 "{} goes back to an older signed state (number {}, here {have})",
                 what(),
                 record.seq
+            ));
+            continue;
+        }
+        // Numbered as what this site has signed, for another state (one
+        // taken back since), or, at a server (which sees every site), no
+        // later than the history it let go for a part added anew (its
+        // records before it was removed): not newer.
+        let same_number = floor.is_none()
+            && have > 0
+            && record.seq == have
+            && stored.is_some_and(|r| !r.same(record));
+        let let_go =
+            up_base.is_none() && stored.is_none() && before.is_none() && record.seq <= c.pruned;
+        if same_number || let_go {
+            out.problems.push(format!(
+                "{} is signed with a number that is not newer than here (number {}, here {})",
+                what(),
+                record.seq,
+                if let_go { c.pruned } else { have }
             ));
             continue;
         }
