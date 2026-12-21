@@ -19,7 +19,9 @@ All notable changes to wanderlan are documented in this file.
   budget at most), and where all of them need more, each gets that part of
   its need and the others give up what they hold beyond it, without
   dropping what is on the way. One that moves nothing keeps its buffer.
-  A leg is cut down only where its device took nothing for a second.
+  A leg is cut down only where its device took nothing for a second, and
+  never beneath what it holds (MPTCP takes nothing from the lanes then, not
+  even the one segment the rest waits for: that was the standstill).
 - A new connection goes the plain way, through the tunnel as without the
   relay, only where one more would not find 128 KiB in the budget (about 75
   connections through the relay at once with 512 MB of RAM, 160 with 1 GB,

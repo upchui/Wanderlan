@@ -2139,7 +2139,12 @@ by the marks, not by fixed numbers:
   gets half of what is left below half of the first mark as its receive
   buffer, in powers of two, at least 128 KiB, at once. On a box with plenty
   of memory that is its full need. Once its device takes again, it grows
-  again.
+  again. It is never cut beneath what it holds: MPTCP takes nothing from
+  the lanes while a connection holds more than its buffer, not even the one
+  segment all the rest waits for, so such a leg stood still for seconds.
+  (Toward a peer of 1.4.0 or older, whose buffers no budget bounds, a leg
+  with 1 MiB or more in order for a device that lags is cut so at once
+  while the memory is short.)
 * Beyond the second mark all the same, until less than the first is held,
   each splice worker resets one split a second that moved nothing for 10
   s, the one whose leg holds the most first, and the log says so.

@@ -73,10 +73,16 @@
 //! - **A leg is cut down only where its device takes nothing**: the
 //!   connection in the LAN took nothing for [`HELD`] while the leg had bytes
 //!   for it. Then it gets at most what is left below half of the first mark
-//!   ([`TcpMemory::waiting_leg`]), at once. A leg that moves keeps its buffer, also where its splice is
-//!   slower than the path: one cut to 128 KiB under 33 MiB in order took
-//!   nothing more from its subflows, which dropped 4,000 segments in half a
-//!   second, and the connection stood for seconds.
+//!   ([`TcpMemory::waiting_leg`]), at once, but never less than it holds.
+//!   A leg that moves keeps its buffer, also where its splice is slower
+//!   than the path. MPTCP takes nothing from its subflows while it holds
+//!   more than its buffer, not even the one segment all it holds waits for
+//!   (`__mptcp_move_skbs_from_subflow`): legs cut to 4 MiB and to 128 KiB
+//!   under what they held (8 to 33 MiB) stood still at that, their subflows
+//!   dropped 4,000 segments in half a second, and the connections stood for
+//!   seconds. (A leg of a peer of 1.4.0 or older, which keeps its buffer, is
+//!   cut so as soon as its device lags while the memory is short: no budget
+//!   bounds it.)
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,6 +93,9 @@ use tracing::{info, warn};
 /// The receive buffer of a leg that waits for its device at least
 /// (`SO_RCVBUF` as set; each of its subflows holds as much once more).
 const WAITING_MIN: u32 = 128 << 10;
+/// What a leg that keeps its buffer (of a peer of 1.4.0 or older) holds in
+/// order at least where it is cut before [`HELD`] went by.
+pub const WAITING: usize = 1 << 20;
 /// A leg waits for its device where the connection in the LAN took nothing
 /// for this long while the leg had bytes for it (its splice into the LAN
 /// stood). One that only lags takes some every few milliseconds. A leg

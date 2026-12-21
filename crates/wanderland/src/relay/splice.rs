@@ -80,6 +80,8 @@ const EVENTS: usize = 64;
 const WAKE: u64 = u64::MAX;
 /// How long a worker waits at most (for the deadlines of the replies).
 const TICK_MS: i32 = 1000;
+/// How long it waits at most while a leg is cut ([`Split::share`]).
+const CUT_MS: i32 = 100;
 /// How often a worker looks at the box's TCP memory while bytes move (on a
 /// line of 1 Gbit/s the legs get 12 MB meanwhile).
 const SHARE_EVERY: Duration = Duration::from_millis(100);
@@ -653,6 +655,8 @@ struct Split {
     receive: u32,
     share: memory::Share,
     shrunk: Instant,
+    /// It is cut while it waits for its device ([`Self::share`]).
+    cut: bool,
     /// The receive buffer the leg takes once its first data came, and
     /// whether it did ([`Self::limit_leg`]).
     limit: u32,
@@ -782,10 +786,17 @@ impl Split {
     /// while it holds less than a quarter of it: what the other box may
     /// still have on the way then fits (a quarter of the window it was
     /// offered, see [`Self::offered`]). A leg that waits for its device is
-    /// cut at once. (Cut beneath what it holds and what comes, its subflows
-    /// drop it, and the connection stands: a leg that only lags is never
-    /// cut so.) A fixed share keeps the buffers, as before 1.4.1.
-    fn share(&mut self, memory: Option<TcpMemory>, now: Instant, grow: bool) {
+    /// cut at once, but never beneath what it holds: MPTCP takes nothing
+    /// from its subflows while it holds more than its buffer, not even the
+    /// one segment everything it holds waits for (up to Linux 6.18 no event
+    /// tells of it), and its subflows drop what comes: the connection stood
+    /// for seconds once its device took again. (A cut beneath it would give
+    /// no memory back anyway.) A fixed share keeps the buffers, as before
+    /// 1.4.1, but where its device lags ([`Self::lags`]).
+    ///
+    /// Whether the leg got more than it was cut to: it is to be read then
+    /// (what its subflows hold goes on only when it is).
+    fn share(&mut self, memory: Option<TcpMemory>, now: Instant, grow: bool) -> bool {
         let (most_send, most) = relay::leg_buffers();
         let since = now.saturating_duration_since(self.rated.2).as_secs_f64();
         if since >= 0.05 {
@@ -817,7 +828,10 @@ impl Split {
         if self.back.bytes != self.took.0 || self.back.fill == 0 {
             self.took = (self.back.bytes, now);
         }
-        let waits = now.saturating_duration_since(self.took.1) >= memory::HELD;
+        let waits = match self.share.kept() {
+            Some(most) => self.lags(memory, most),
+            None => now.saturating_duration_since(self.took.1) >= memory::HELD,
+        };
         // (One that moves nothing holds nothing: it keeps its buffer, and
         // counts only its least.)
         let active = waits || now.saturating_duration_since(self.busy.1) < memory::ACTIVE_FOR;
@@ -841,11 +855,17 @@ impl Split {
         } else {
             memory::scaled(send, part, memory::SEND_MIN, most_send)
         };
+        let has = self.receive;
         let want = match memory {
-            Some(m) if waits => m.waiting_leg(grant),
+            Some(m) if waits => match m.waiting_leg(grant) {
+                least if least < has => {
+                    let held = super::sock::receive_memory(&self.leg).unwrap_or(u32::MAX);
+                    least.max(held.div_ceil(2)).min(has)
+                }
+                more => more,
+            },
             _ => grant,
         };
-        let has = self.receive;
         let to = if want > has {
             (grow || !waits).then_some(want)
         } else if want < has && waits {
@@ -866,8 +886,25 @@ impl Split {
             }
             self.receive = bytes;
         }
+        let was = std::mem::replace(&mut self.cut, waits && self.receive < grant);
         self.offered(now);
         self.share.has_now(self.receive, self.applied);
+        let more = was && self.receive > has;
+        self.leg_ready.read |= more;
+        more
+    }
+
+    /// Whether the device of a leg that keeps its buffer of `most` lags (the
+    /// other box is of 1.4.0 or older and may send as much as ever): bytes
+    /// for the LAN stand in the pipe, and the leg holds [`memory::WAITING`]
+    /// or more in order where the box's TCP memory leaves it less than its
+    /// buffer (or it was cut already). Such legs are not bounded by the
+    /// budget, so they are cut before a second went by, as 1.4.0 did.
+    fn lags(&self, memory: Option<TcpMemory>, most: u32) -> bool {
+        self.back.fill > 0
+            && (self.receive < most
+                || memory.is_some_and(|m| m.waiting_leg(most) < most)
+                    && readable_bytes(self.leg.as_raw_fd()).is_some_and(|n| n >= memory::WAITING))
     }
 
     /// The send buffer of a leg whose share is not fixed: a quarter of the
@@ -1021,6 +1058,8 @@ struct Loop {
     /// short ([`TcpMemory::short`]).
     shared: Instant,
     short: bool,
+    /// Whether a leg is cut ([`Split::share`]): it looks more often then.
+    cut: bool,
     ended: Ended,
 }
 
@@ -1043,6 +1082,7 @@ impl Loop {
             memory,
             shared: Instant::now(),
             short: false,
+            cut: false,
             ended,
         })
     }
@@ -1054,7 +1094,10 @@ impl Loop {
         let mut queue: Vec<(usize, u32)> = Vec::with_capacity(EVENTS);
         let mut checked = Instant::now();
         loop {
-            let n = epoll_wait(&self.ep, &mut events, TICK_MS)?;
+            // (A leg that is cut gets its buffer back soon after its device
+            // took again, also where no event tells.)
+            let wait = if self.cut { CUT_MS } else { TICK_MS };
+            let n = epoll_wait(&self.ep, &mut events, wait)?;
             for ev in &events[..n] {
                 let (token, mask) = (ev.u64, ev.events);
                 if token == WAKE {
@@ -1148,6 +1191,7 @@ impl Loop {
             limited: job.receive.kept().is_some() || job.leg_limit >= job.leg_receive,
             share: job.receive,
             shrunk: Instant::now(),
+            cut: false,
             busy: (0, Instant::now()),
             rate: 0.0,
             rate_out: 0.0,
@@ -1213,8 +1257,19 @@ impl Loop {
         }
         let memory = (self.memory)();
         let now = Instant::now();
-        for s in self.slots.iter_mut().flatten() {
-            s.share(memory, now, grow);
+        self.cut = false;
+        let mut ended = Vec::new();
+        for (slot, s) in self.slots.iter_mut().enumerate() {
+            let Some(s) = s else { continue };
+            if s.share(memory, now, grow)
+                && let Some(how) = s.step(&mut self.pipes)
+            {
+                ended.push((slot, how));
+            }
+            self.cut |= s.cut;
+        }
+        for (slot, how) in ended {
+            self.finish(slot, how);
         }
         memory
     }
@@ -1662,13 +1717,33 @@ mod tests {
         };
         // One device takes nothing, the other what comes (nothing).
         let (waits, moves) = (add(1), add(2));
-        fill(&waits.2);
+        // (Half of what its leg takes, what the LAN takes besides.)
+        crate::relay::sock::set_receive_buffer(&waits.1, 64 << 10).unwrap();
+        waits
+            .2
+            .set_write_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let sent = (&waits.2).write_all(&vec![7; 6 << 20]);
+        eprintln!("sent all: {}", sent.is_ok());
         // Room enough: as they were made.
         std::thread::sleep(Duration::from_millis(1200));
         is(&waits.0, made(MADE), "with room");
-        // Little left: less for the one that waits, only for it.
+        // Little left: less for the one that waits, only for it, but not
+        // beneath what it holds.
         used.store(500 << 20, Ordering::Relaxed);
-        is(&waits.0, made(128 << 10), "with little left");
+        let held = || {
+            let held = crate::relay::sock::receive_memory(&waits.0).unwrap();
+            libc::c_int::try_from(held).unwrap()
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while buffer(&waits.0, libc::SO_RCVBUF) == made(MADE) {
+            assert!(Instant::now() < end, "never cut: it holds {}", held());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        let (now, held) = (buffer(&waits.0, libc::SO_RCVBUF), held());
+        assert!(held <= now && now < made(MADE), "{now}, it holds {held}");
+        assert!(now > made(128 << 10), "{now}, it holds {held}");
         assert_eq!(buffer(&moves.0, libc::SO_RCVBUF), made(MADE));
         // Its device takes it all: its full buffer again, however little
         // is left.
