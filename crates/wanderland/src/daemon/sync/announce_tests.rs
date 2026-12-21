@@ -104,3 +104,30 @@ async fn a_change_made_here_waits_only_for_a_network_a_fetch_brings() {
         .count();
     assert_eq!(told, 2, "{}", server.said());
 }
+
+/// A network fetched from a server or the uplink counts as announced: one
+/// whose revision is more than `MAX_REVISION_STEP` above this one is not
+/// taken (the same content neither), nor fetched again while the peer
+/// announces the same, and the status says how to go on.
+#[tokio::test]
+async fn a_fetched_revision_far_ahead_is_not_taken() {
+    let (s, c, network) = boxes("ahead");
+    let server = s.first(&network);
+    let mut client = c.first(&server.view_of(c.id));
+    let mut view = client.network();
+    let announced = view.revision + 1;
+    announces(&client, s.id, announced, &config::fingerprint(&view), true);
+    view.revision += config::MAX_REVISION_STEP + 1;
+    let records = server.ctl.signing.records.for_view(&view, c.id);
+    let text = with_records(render_network(&view), &records);
+    client.ctl.fetched(s.id, FetchMode::Replace, Ok(text)).await;
+    assert_eq!(client.network().revision, 5, "{}", client.said());
+    // Another content.
+    view.site_mut(c.id).unwrap().online = false;
+    let text = with_records(render_network(&view), &records);
+    client.ctl.fetched(s.id, FetchMode::Replace, Ok(text)).await;
+    assert!(client.ctl.pending.is_none(), "{}", client.said());
+    assert!(client.network().site(c.id).unwrap().online);
+    client.ctl.maybe_sync();
+    assert!(!client.ctl.fetching);
+}

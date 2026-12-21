@@ -251,6 +251,11 @@ pub(super) struct SyncState {
     /// Peers whose newer network a change made here did not wait for, and
     /// when that was said (see [`Controller::waits_for`]).
     pub(super) not_waited: BTreeMap<SiteId, Instant>,
+    /// Servers and the uplink whose network, fetched, had a revision too far
+    /// ahead of this one: the revision they announced then, and that one.
+    /// It counts as announced (not fetched again while they announce the
+    /// same).
+    pub(super) ahead: BTreeMap<SiteId, (u64, u64)>,
 }
 
 impl SyncState {
@@ -348,6 +353,7 @@ impl SyncState {
             too_long: BTreeSet::new(),
             push_too_long: None,
             not_waited: BTreeMap::new(),
+            ahead: BTreeMap::new(),
         }
     }
 }
@@ -484,6 +490,12 @@ impl Controller {
             .retain(|id, (o, _)| *o == ours.fingerprint && tunnels.iter().any(|(n, _)| n == id));
         let now = Instant::now();
         let table = self.probes.read().map(|t| t.clone()).unwrap_or_default();
+        // A network fetched too far ahead counts as announced while the peer
+        // announces the same (and is one).
+        self.sync.ahead.retain(|id, (at, _)| {
+            tunnels.iter().any(|(n, _)| n == id)
+                && table.get(id).and_then(|p| p.announce).map(|a| a.revision) == Some(*at)
+        });
         let rejected = self.sync.rejected.active(now);
         let mut upstream: Vec<(SiteId, Version)> = Vec::new();
         let mut client_changes: Option<(SiteId, Version)> = None;
@@ -520,8 +532,10 @@ impl Controller {
                 continue;
             }
             // A revision that no network.toml can hold, or a jump far
-            // ahead (written by hand somewhere), is not adopted.
-            if !within_step(ours.revision, announce.revision) {
+            // ahead (written by hand somewhere), is not adopted: announced,
+            // or fetched while it announced this one.
+            if !within_step(ours.revision, announce.revision) || self.sync.ahead.contains_key(name)
+            {
                 continue;
             }
             let theirs = Version {
@@ -919,7 +933,28 @@ impl Controller {
         };
         fetched
             && within_step(cfg.network.revision, theirs.revision)
+            && !self.sync.ahead.contains_key(&peer)
             && !rejects(&self.sync.rejected.active(Instant::now()), theirs)
+    }
+
+    /// Why the network of `peer` (which announces `announced`) is not taken
+    /// here, for the status: its revision is too far ahead of this one
+    /// (announced, or fetched as announced), or it came and cannot be
+    /// applied here (changes here wait for it).
+    pub(super) fn sync_error(&self, peer: SiteId, announced: Option<u64>) -> Option<String> {
+        let ours = self.confirmed.as_ref()?.network.revision;
+        let ahead = announced
+            .filter(|r| !within_step(ours, *r))
+            .or_else(|| self.sync.ahead.get(&peer).map(|(_, theirs)| *theirs));
+        if let Some(theirs) = ahead {
+            return Some(too_far_ahead(ours, theirs));
+        }
+        self.sync.sync_failed.get(&peer).map(|f| {
+            format!(
+                "its configuration (revision {}) cannot be applied here: {} (changes here wait for it)",
+                f.revision, f.why
+            )
+        })
     }
 
     /// Takes over a newer revision number with the same content, without a
@@ -1498,6 +1533,29 @@ impl Controller {
         config::Limits::for_site_with(self.confirmed.as_ref().map(|c| &c.network))
     }
 
+    /// The network fetched from `peer`, a server or the uplink here, has the
+    /// revision `theirs`, too far ahead of this one (`ours`): it counts as
+    /// announced, not fetched again while the peer announces the same (see
+    /// [`SyncState::ahead`]), and said once.
+    fn fetched_ahead(&mut self, peer: SiteId, ours: u64, theirs: u64) -> TakeOver {
+        let why = too_far_ahead(ours, theirs);
+        let announced = self
+            .probes
+            .read()
+            .ok()
+            .and_then(|t| t.get(&peer).and_then(|p| p.announce))
+            .map_or(theirs, |a| a.revision);
+        if self.sync.ahead.insert(peer, (announced, theirs)).is_none() {
+            let label = self.peer_label(peer);
+            self.events.emit(
+                Level::Warn,
+                Some(&label),
+                format!("Not using the configuration from \"{label}\": {why}"),
+            );
+        }
+        TakeOver::Failed(why)
+    }
+
     /// Takes over a network from `peer` (fetched, or pushed by a client);
     /// `announced_as` is the version it announced (fetched as newer).
     async fn take_over(
@@ -1546,6 +1604,15 @@ impl Controller {
         // As the peer announces it (a merge or an identity claimed here
         // gives the result another one).
         let announced = network.revision;
+        // From a server or the uplink, a revision too far ahead of this one
+        // counts as announced: not taken, whatever the content (a client's
+        // view is held to the same, see `view::merge`).
+        if let Some(ours) = self.confirmed.as_ref().map(|c| c.network.revision)
+            && matches!(mode, FetchMode::Replace | FetchMode::Resync)
+            && !within_step(ours, announced)
+        {
+            return self.fetched_ahead(id, ours, announced);
+        }
         let received = Records::parse(&text);
         let mut lineage = None;
         // This site's change (or a part of it) was lost: what it signed may
@@ -1887,6 +1954,15 @@ impl Controller {
 /// fingerprint to tell networks apart).
 fn within_step(ours: u64, theirs: u64) -> bool {
     theirs <= config::MAX_REVISION && theirs <= ours.saturating_add(config::MAX_REVISION_STEP)
+}
+
+/// Why the revision `theirs` of a peer is not taken at a site at `ours`
+/// (see [`within_step`]), and how to go on.
+fn too_far_ahead(ours: u64, theirs: u64) -> String {
+    format!(
+        "its revision {theirs} is more than {} above the one here ({ours}) and is not taken; reset the site whose revision is wrong (`wanderlan reset`) and let it join again",
+        config::MAX_REVISION_STEP
+    )
 }
 
 /// Whether a site with `ours` fetches `theirs`, announced by a server or

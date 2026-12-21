@@ -1141,8 +1141,9 @@ pub struct PeerStatus {
     /// For a client of this site: why its last change was not taken over.
     #[serde(default)]
     pub refused: Option<String>,
-    /// Its configuration came but cannot be applied here, and why (changes
-    /// here wait for it).
+    /// Its configuration came but cannot be applied here (changes here wait
+    /// for it), or its revision is too far ahead of this one to be taken,
+    /// and why.
     #[serde(default)]
     pub sync_error: Option<String>,
     /// The peer answers control probes.

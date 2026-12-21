@@ -180,10 +180,7 @@ pub fn problems(status: &Status) -> Vec<Problem> {
         out.push(Problem::new(
             Warning,
             format!("{} not applied", not_applied.len()),
-            format!(
-                "sync failed (changes here wait for it): {}",
-                not_applied.join("; ")
-            ),
+            format!("sync failed: {}", not_applied.join("; ")),
         ));
     }
     // Sites added by hand: a box offers an identity, or one is online
@@ -419,7 +416,7 @@ mod tests {
         assert_eq!(failed.severity, Severity::Warning);
         assert_eq!(
             failed.text,
-            "sync failed (changes here wait for it): office: its configuration (revision 8) cannot be applied here: no module vxlan"
+            "sync failed: office: its configuration (revision 8) cannot be applied here: no module vxlan"
         );
     }
 

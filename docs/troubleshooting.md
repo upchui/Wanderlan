@@ -33,6 +33,12 @@
   module). Changes here wait for it, so nothing is lost on either side; it
   is tried again by itself, less and less often (at most every 10 minutes,
   at once when the peer has another revision).
+* **"its revision … is more than 1048576 above the one here"** (the peer
+  details, `wanderlan status`): the network of that peer has a revision far
+  ahead of this one (written by hand, say), which no site takes, announced
+  or fetched; nor does that site take the networks of the others. Reset
+  the site whose revision is wrong (`wanderlan reset` there) and let it
+  join again.
 * **The box is not reached at its address in a VLAN**: `wanderlan
   interface` says from where it is reached. From another subnet only with
   that one in `routes` (`wanderlan interface set <vlan> --routes
