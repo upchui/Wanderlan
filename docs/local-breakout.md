@@ -454,6 +454,13 @@ More to know:
   second for a while) is refused beyond that; the others keep their share.
 * A connection that started in fast mode is not stopped by the switch to
   strict (`--forget <vlan> --cut` does).
+* Strict mode is about the devices behind the box. What the box opens itself
+  is neither held nor tested, also where it has an
+  [address of its own in the VLAN](box-interfaces.md#with-a-local-breakout):
+  it leaves by its uplink, or, with the default route of that interface,
+  goes through the tunnel to the gateway of the VLAN, whose firewall sees the
+  connection itself. The devices reach the box at that address also while the
+  breakout is closed.
 * While the daemon is stopped or restarts, new connections to targets
   without a verdict wait in vain; running ones go on. The same where
   someone deletes the rules: nothing passes until they are back.

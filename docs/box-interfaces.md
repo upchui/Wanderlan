@@ -227,6 +227,21 @@ They do not get in each other's way: the devices break out, while the
 box's own connections out of the interface go to the gateway of the VLAN.
 Devices also reach the box where its address in the VLAN is a public one.
 
+The [breakout check](local-breakout.md#breakout-check) is about the devices
+behind the box, not about the box: what the box opens itself is never held,
+tested or cut, in [strict mode](local-breakout.md#strict-mode) neither.
+Which way it takes, and which firewall sees it, is up to `default_route`:
+
+| | New connections of the box to the internet | The firewall at the server site |
+|--|--------------------------------------------|---------------------------------|
+| `default_route = false` | leave by the uplink of the box, as without a box interface | does not see them |
+| `default_route = true` | go through the tunnel to the gateway of the VLAN | decides on them itself, as on those of any device there without a breakout |
+| `default_route = true`, no tunnel with the VLAN up | leave by the uplink again | does not see them, also while a strict breakout of that VLAN is closed |
+
+And the devices reach the box at its address in the VLAN also while a strict
+breakout is closed: those behind the box always, those at the other site as
+soon as the tunnel is up.
+
 A [port forward](port-forwards.md) to the address of the box itself does not
 work; the check of the configuration warns.
 
@@ -270,5 +285,6 @@ restarts; wanderlan puts its own back within 30 s
 (`ManageForeignRoutingPolicyRules=no` and `ManageForeignRoutes=no` in the
 section `[Network]` of `/etc/systemd/networkd.conf` avoid the gap).
 
-Versions before box interfaces refuse a `local.toml` with them: remove them
-before a downgrade (`wanderlan interface remove <vlan>`).
+1.4.0 and older refuse a `local.toml` with them: remove them before a
+downgrade (`wanderlan interface remove <vlan>`, see
+[Versions and updates](installation.md#versions-and-updates)).
