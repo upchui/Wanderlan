@@ -740,8 +740,13 @@ struct Fresh {
     run: Option<Run>,
     /// The runs replaced, the last first (at most [`OLD_NONCES`]).
     old: VecDeque<wire::Nonce>,
-    /// The tag of the run of the peer's daemon that answered a probe last.
-    confirmed: Option<u8>,
+    /// The tag of the run of the peer's daemon that answered a probe last,
+    /// and when that run was last heard (an answer, or a request of it that
+    /// counted): a run with another tag counts only once that one has been
+    /// quiet for [`NONCE_SWITCH`], as a run that still sends would keep it
+    /// out (its daemon may have died, and the new one answer at a port the
+    /// peer does not probe).
+    confirmed: Option<(u8, Instant)>,
 }
 
 /// How a verified request stands against those before it.
@@ -757,13 +762,27 @@ enum Seen {
 
 impl Fresh {
     fn check(&mut self, nonce: wire::Nonce, seq: u32, now: Instant) -> Seen {
+        let tag = wire::run_tag(&nonce);
         if self.old.contains(&nonce)
-            || self
-                .confirmed
-                .is_some_and(|tag| tag != wire::run_tag(&nonce))
+            || self.confirmed.is_some_and(|(confirmed, at)| {
+                confirmed != tag && now.saturating_duration_since(at) < NONCE_SWITCH
+            })
         {
             return Seen::Stale;
         }
+        let seen = self.check_run(nonce, seq, now);
+        if seen != Seen::Stale {
+            match &mut self.confirmed {
+                Some((confirmed, at)) if *confirmed == tag => *at = (*at).max(now),
+                // (Another run counts: the one that answered is gone.)
+                confirmed => *confirmed = None,
+            }
+        }
+        seen
+    }
+
+    /// [`Self::check`] against the run that counts and those it replaced.
+    fn check_run(&mut self, nonce: wire::Nonce, seq: u32, now: Instant) -> Seen {
         let Some(run) = &mut self.run else {
             self.run = Some(Run::new(nonce, seq, now));
             // (After a run that [`Self::confirm`] replaced: a new one.)
@@ -791,10 +810,11 @@ impl Fresh {
         Seen::Restarted
     }
 
-    /// The run of the peer's daemon with `tag` answered a probe: only its
-    /// requests count from now on, the first one at once.
-    fn confirm(&mut self, tag: u8) {
-        self.confirmed = Some(tag);
+    /// The run of the peer's daemon with `tag` answered a probe at `now`:
+    /// only its requests count from now on (the first one at once), until
+    /// it has been quiet for [`NONCE_SWITCH`].
+    fn confirm(&mut self, tag: u8, now: Instant) {
+        self.confirmed = Some((tag, now));
         if let Some(run) = self.run.take_if(|run| wire::run_tag(&run.nonce) != tag) {
             self.old.push_front(run.nonce);
             self.old.truncate(OLD_NONCES);
@@ -1015,7 +1035,7 @@ impl Shared {
     /// ([`Fresh::confirm`]).
     fn confirm_run(&self, peer: SiteId, tag: u8) {
         let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
-        fresh.entry(peer).or_default().confirm(tag);
+        fresh.entry(peer).or_default().confirm(tag, Instant::now());
     }
 
     /// Whether `id` is the identity the box at the address of `peer` named
@@ -5471,6 +5491,28 @@ mod tests {
         assert_eq!(f.check(a, 100, t3), Seen::Stale);
         assert_eq!(f.check(c, 1, t3), Seen::Restarted);
         assert_eq!(f.check(b, 4, t3 + NONCE_SWITCH), Seen::Stale);
+    }
+
+    /// A run that answered a probe and then went quiet (its daemon died)
+    /// keeps a new run of the peer out only as long as a run that still
+    /// sends would: a server that came back at a port its client does not
+    /// probe is heard there by its requests.
+    #[test]
+    fn a_confirmed_run_that_went_quiet_keeps_no_new_run_out() {
+        let a = [1; wire::NONCE_LEN];
+        let b = [2; wire::NONCE_LEN];
+        assert_ne!(wire::run_tag(&a), wire::run_tag(&b));
+        let t0 = Instant::now();
+        let mut f = Fresh::default();
+        assert_eq!(f.check(a, 1, t0), Seen::Fresh);
+        f.confirm(wire::run_tag(&a), t0);
+        // Another run while the one that answered is there: stale.
+        assert_eq!(f.check(b, 1, t0 + Duration::from_secs(1)), Seen::Stale);
+        // Once it has been quiet for NONCE_SWITCH, the new run counts.
+        let later = t0 + NONCE_SWITCH + Duration::from_secs(1);
+        assert_eq!(f.check(b, 2, later), Seen::Restarted);
+        assert_eq!(f.check(b, 3, later), Seen::Fresh);
+        assert_eq!(f.check(a, 2, later), Seen::Stale);
     }
 
     #[test]
