@@ -23,7 +23,7 @@ mkdir -p "$pages" "$debs"
 # Throwaway signing key, generated for this run only.
 export GNUPGHOME="$work/gnupg"
 mkdir -m 700 "$GNUPGHOME"
-gpg --batch --quiet --passphrase '' --quick-gen-key 'wanderlan test <test@example.invalid>' ed25519 sign never
+gpg --batch --quiet --passphrase '' --quick-gen-key 'wanderlan test <test@example.org>' ed25519 sign never
 APT_GPG_PRIVATE_KEY=$(gpg --batch --armor --export-secret-keys)
 APT_KEY_FPR=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
 APT_KEY_FILE="$work/key.gpg"
@@ -32,7 +32,7 @@ export APT_GPG_PRIVATE_KEY APT_KEY_FPR APT_KEY_FILE KEEP=3 KEEP_FOREVER="0.1.0 1
 # Another key, of no one the repository trusts.
 other="$work/other"
 mkdir -m 700 "$other"
-gpg --homedir "$other" --batch --quiet --passphrase '' --quick-gen-key 'other <other@example.invalid>' ed25519 sign never
+gpg --homedir "$other" --batch --quiet --passphrase '' --quick-gen-key 'other <other@example.org>' ed25519 sign never
 other_fpr=$(gpg --homedir "$other" --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
 
 # Builds a minimal package wanderlan_<version>_<arch>.deb.
@@ -44,7 +44,7 @@ mkdeb() {
 Package: wanderlan
 Version: $version
 Architecture: $arch
-Maintainer: test <test@example.invalid>
+Maintainer: test <test@example.org>
 Description: dummy package for the repository test
 EOF
   dpkg-deb --root-owner-group -b "$dir" "$debs/wanderlan_${version}_${arch}.deb" >/dev/null
@@ -219,7 +219,8 @@ install_key "$work/both.asc" && fail "the install commands of index.html took a 
 echo "install commands OK: only the signing key"
 
 # One signing key everywhere: key.gpg, apt-repo.sh, the install commands of
-# the README and of the repository test, docs/releases.md.
+# the README and of docker/Dockerfile, and the fingerprint in the README,
+# docs/releases.md and docs/installation.md.
 fpr=$(sed -n 's/^KEY_FPR=//p' scripts/apt-repo.sh)
 spaced=$(sed -E 's/(.{4})/\1 /g; s/ $//; s/^(.{24}) /\1  /' <<<"$fpr")
 repo_key="$work/repo-key"
