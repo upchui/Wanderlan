@@ -480,11 +480,11 @@ pub struct Window {
 }
 
 impl Window {
-    /// Whether it ends later than at `end`: the other end offered more
-    /// since.
-    pub fn moved(&self, end: u64) -> bool {
+    /// Whether it ends more than `by` bytes later than at `end`: the other
+    /// end offered more since.
+    pub fn moved(&self, end: u64, by: u64) -> bool {
         self.end
-            .is_some_and(|now| (1..1 << 63).contains(&now.wrapping_sub(end)))
+            .is_some_and(|now| (by + 1..1 << 63).contains(&now.wrapping_sub(end)))
     }
 }
 
@@ -625,23 +625,25 @@ mod tests {
             eprintln!("the connection fell back to TCP: skipped");
             return;
         };
-        assert!(!before.moved(end));
+        assert!(!before.moved(end, 0));
         for _ in 0..20 {
             client.write_all(&buf).await.unwrap();
             server.read_exact(&mut buf).await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         let after = peer_window(&client).unwrap();
-        assert!(after.moved(end), "{before:?}, {after:?}");
-        assert!(!before.moved(after.end.unwrap()));
+        assert!(after.moved(end, 0), "{before:?}, {after:?}");
+        assert!(!before.moved(after.end.unwrap(), 0));
     }
 
     #[test]
     fn a_window_moved_only_where_it_ends_later() {
         let w = |end| Window { bytes: 5, end };
-        assert!(w(Some(7)).moved(6) && !w(Some(7)).moved(7) && !w(Some(6)).moved(7));
-        assert!(w(Some(3)).moved(u64::MAX - 3), "the sequence wraps");
-        assert!(!w(None).moved(0));
+        assert!(w(Some(7)).moved(6, 0) && !w(Some(7)).moved(7, 0));
+        assert!(!w(Some(6)).moved(7, 0));
+        assert!(w(Some(17)).moved(7, 9) && !w(Some(17)).moved(7, 10));
+        assert!(w(Some(3)).moved(u64::MAX - 3, 0), "the sequence wraps");
+        assert!(!w(None).moved(0, 0));
     }
 
     /// An MPTCP connection on the loopback lists its one subflow at both

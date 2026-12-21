@@ -32,21 +32,27 @@
 //!   on the way. It sends with what it needs where the budget is short
 //!   ([`send_need_of`]), else as before, and the connection in the LAN
 //!   receives with twice that ([`lan_receive`]).
-//! - **A leg that moves nothing keeps its buffer** (nothing for
-//!   [`ACTIVE_FOR`]): it holds nothing, and counts only its least cost. Up to
-//!   Linux 6.18 a window grown larger than the buffer when the kernel last
-//!   measured the segments (the first data, and after a run of small ones)
-//!   never comes, so an idle one that was cut would be slow for good once
-//!   it is busy again. For the same reason a leg keeps its full buffer until
-//!   its first data came, and only then takes the size it told.
-//! - **Only splits that carry data count** ([`Share::active`]): a site has
-//!   hundreds of connections open that carry nothing for minutes. An idle
-//!   one holds nothing and counts nothing; it joins again with its first
-//!   data, with a share like a new one's ([`start_now`]). Its window stays
-//!   offered, though, so what the other box may send at once is bounded
-//!   there: a leg that sent nothing for [`SLEEP_AFTER`] sends with
-//!   [`WAKE_SEND`] until the window it is offered moves on
-//!   ([`super::sock::Window::moved`]).
+//! - **A leg that moves little keeps its buffer**: up to Linux 6.18 a
+//!   window grown larger than the buffer when the kernel last measured the
+//!   segments (the first data, and after a run of small ones) never comes,
+//!   so an idle one that was cut would be slow for good once it is busy
+//!   again. For the same reason a leg keeps its full buffer until
+//!   [`JOIN_BYTES`] came, and only then takes the size it told.
+//! - **Only splits that need more than the least count** ([`light`],
+//!   [`Share::active`]): a site has hundreds of connections open that carry
+//!   nothing for minutes, or little. What such a one holds is what it has on
+//!   the way. It joins again as soon as it moves more, or its device takes
+//!   nothing, with a share like a new one's ([`wake_now`]).
+//! - **A window offered stays offered**, whatever buffer the leg has since:
+//!   a warm leg offers 32 MiB before any split has it, an idle one what it
+//!   had when it was busy. A leg that sent by such a window sent 1.3 MB to
+//!   one that had 64 KiB: the lanes dropped it there and waited longer and
+//!   longer to send it again (connections stood up to 39 s). So a leg sends
+//!   by the window only once that ends later than what was offered before
+//!   ([`super::sock::Window::moved`]). Until then it sends with a quarter of
+//!   what the other box told, after [`SLEEP_AFTER`] without much to send
+//!   with [`WAKE_SEND`], and in both cases with what it needs by its own
+//!   rate, which the other box gives a leg whatever is left ([`always_of`]).
 //! - **The splits share a budget** ([`Share`]): half of the first mark, as
 //!   set (the kernel doubles it: all buffers full hold the mark, below
 //!   which the kernel limits none). A split costs its leg's receive buffer
@@ -144,14 +150,20 @@ pub const LAN_MAX: u32 = 4 << 20;
 /// A leg that moves something gets this part of the budget at most as its
 /// least ([`floor_now`]: alone it leaves as much for the next).
 const START_PART: u64 = 2;
-/// A way of a split counts as moving something for this long after its last
-/// byte ([`Share::active`]).
-pub const ACTIVE_FOR: Duration = Duration::from_secs(5);
-/// A leg that sent nothing for this long sleeps: it sends with [`WAKE_SEND`]
-/// at most from then on, until the window of the other box moves
-/// ([`super::splice`]). (Earlier than [`ACTIVE_FOR`]: the other box takes
-/// the share of a way back only that is surely sent so.)
-pub const SLEEP_AFTER: Duration = Duration::from_secs(3);
+/// A way of a split counts for this long after it last moved more than any
+/// may ([`light`]) or stood ([`Share::active`]).
+pub const ACTIVE_FOR: Duration = Duration::from_secs(2);
+/// A new split counts for this long, whatever it moves: those that begin
+/// together get no more together than there is.
+pub const START_FOR: Duration = Duration::from_millis(200);
+/// What a way that did not count may move before its worker looks again,
+/// before it counts at once.
+pub const JOIN_BYTES: u64 = RECEIVE_MIN as u64 / 2;
+/// A leg that sent little for this long sleeps: it sends with [`WAKE_SEND`]
+/// at most from then on, until the window of the other box says what buffer
+/// it has there ([`super::splice`]). (Earlier than [`ACTIVE_FOR`]: the other
+/// box takes the share of a way back only that is surely sent so.)
+pub const SLEEP_AFTER: Duration = Duration::from_secs(1);
 /// The send buffer of a leg that sleeps (as set): what it sends at once when
 /// it wakes is the least a leg receives with ([`RECEIVE_MIN`]; about what
 /// its lanes send at once after a pause anyway).
@@ -196,6 +208,21 @@ pub fn need_of(rate: f64, rtt: Duration, most: u32) -> u32 {
 /// [`SEND_MIN`] to `most`.
 pub fn send_need_of(rate: f64, rtt: Duration, most: u32) -> u32 {
     sized(rate, rtt, SEND_PER_BYTE, SEND_MIN, most)
+}
+
+/// Whether a way that moves `rate` bytes a second needs no more than the
+/// least every split has ([`RECEIVE_MIN`]): it counts nothing (all of them
+/// together hold no more than what they have on the way).
+pub fn light(rate: f64, rtt: Duration) -> bool {
+    rate.max(0.0) * rtt.as_secs_f64() * NEED_PER_BYTE <= f64::from(RECEIVE_MIN)
+}
+
+/// What a leg that delivers `rate` bytes a second receives with whatever is
+/// left of the budget: twice what the other box sends with by the same rate
+/// ([`send_need_of`]). (All of them together: four times what the box's
+/// lines have on the way.)
+pub fn always_of(rate: f64, rtt: Duration, most: u32) -> u32 {
+    sized(rate, rtt, 2.0 * SEND_PER_BYTE, RECEIVE_MIN, most)
 }
 
 /// The part of their needs the splits get where all of them together need
@@ -394,6 +421,19 @@ pub fn start_now(most: u32) -> u32 {
         BUDGET.load(Ordering::Relaxed),
         most,
     )
+}
+
+/// The receive buffer a leg that counted nothing and had `has` goes on with
+/// now ([`start_now`]). Where no other moves something it keeps up to half
+/// of the budget: the window it offered is that of its buffer then, and the
+/// other box sends by it at once.
+pub fn wake_now(has: u32, most: u32) -> u32 {
+    let share = start_now(most);
+    if ACTIVE.load(Ordering::Relaxed) > 0 {
+        return share;
+    }
+    has.min(floor_of(1, BUDGET.load(Ordering::Relaxed), most))
+        .max(share)
 }
 
 /// How far a receive buffer of `has` may grow toward `want` now: by what is
@@ -728,6 +768,16 @@ mod tests {
         assert_eq!(send_need_of(0.0, ms(40), MOST), SEND_MIN);
         assert_eq!(need_of(1e9, ms(1000), MOST), MOST);
         assert_eq!(need_of(1e9, ms(1000), 1 << 20), 1 << 20);
+        // What it gets whatever is left: half of that, twice what the other
+        // box sends with by the same rate.
+        assert!(near(always_of(312.5e6, vm, MOST), 3_250_000));
+        assert_eq!(always_of(0.0, vm, MOST), RECEIVE_MIN);
+        // One that needs no more than the least counts nothing: 25 Mbit/s
+        // in a LAN, 1 Mbit/s on a line of 30 ms, none that stands still.
+        let line = need_rtt(Some(ms(30)));
+        assert!(light(3.0e6, vm) && !light(3.3e6, vm));
+        assert!(light(130e3, line) && !light(134e3, line));
+        assert!(light(0.0, line) && light(-1.0, line));
         // The connection in the LAN: twice the leg's send buffer.
         assert_eq!(lan_receive(1 << 20), 2 << 20);
         assert_eq!(lan_receive(SEND_MIN), LAN_MIN);
@@ -799,6 +849,9 @@ mod tests {
         let part = share.needs(1 << 20, SEND_MIN);
         assert!(part > 0.0 && part <= 1.0);
         assert!((RECEIVE_MIN..=MOST).contains(&start_now(MOST)));
+        assert!((RECEIVE_MIN..=MOST).contains(&wake_now(RECEIVE_MIN, MOST)));
+        // (What it needs by its rate comes whatever is left.)
+        assert!(grown(1 << 20, 1 << 20) == 1 << 20);
         assert!(floor_now(MOST) >= RECEIVE_MIN);
         drop(share);
         drop(fixed);
