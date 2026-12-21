@@ -57,16 +57,25 @@ invalid, its `diagnostics`: each with `severity` (`error` or `warning`),
 `file` (`network` or `local`), `path` (where in the file), `line` (or
 `null`) and `message`. A line that is no request (not JSON, an unknown
 method, a missing parameter) gets an error with `id` 0, `invalid request:
-…`; the connection stays open.
+…`; the connection stays open. An error with `closed` (`true`; missing:
+`false`) is the last line of its connection: the daemon closes the
+connection after it.
 
 * The requests of one connection are answered one after the other, in
   their order. A method that takes long (`speedtest`, `tune`, `perf`,
   `join`) holds the connection meanwhile: use another one for the rest.
-* A line may be 4 MiB at most; a longer one is answered with an error and
-  the connection is closed.
-* At most 1024 lines wait for a client. One that does not read gets no
-  more events, and its connection is closed at the next answer that does
-  not fit.
+* The daemon takes 64 connections at most, and 16 of one user; root gets
+  4 more of both, so that it still gets in. One more gets an error with
+  `id` 0 and `closed` at once, and is closed (`wanderlan check` is
+  CRITICAL then).
+* A line may be 4 MiB at most, and once it started it must end within
+  10 s; between two requests a connection may wait as long as it likes.
+  A longer or slower line gets an error with `id` 0 and `closed`, and the
+  connection is closed.
+* At most 1024 lines and 8 MiB (a larger answer only on its own) wait for
+  a client, none of them longer than 30 s: a client that does not keep up
+  is closed, without more events. `wanderlan log -f` and the terminal UI
+  connect again.
 * Newer versions add fields (with defaults, so older clients still read
   the answers): a client should ignore fields it does not know.
 * Many texts hold what other sites sent. In every answer and event a

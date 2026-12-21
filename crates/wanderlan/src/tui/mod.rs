@@ -317,10 +317,10 @@ async fn event_loop(
             Wake::Answer(..) => continue,
             Wake::Local(msg) => msg,
             Wake::DaemonEvent(Some(event)) => Msg::Event(event),
-            Wake::DaemonEvent(None) => {
-                conn = None;
-                Msg::Disconnected(ClientError::Closed)
-            }
+            Wake::DaemonEvent(None) => match conn.take() {
+                Some(c) => Msg::Disconnected(c.client.why_closed().await),
+                None => Msg::Disconnected(ClientError::Closed),
+            },
             Wake::Tick => Msg::Tick,
         };
         // The keys act only where the screen shows the views.

@@ -53,6 +53,10 @@ pub enum ClientError {
     /// The connection broke.
     #[error("the connection to the daemon was closed")]
     Closed,
+    /// The daemon closed the connection and said why (it takes no more
+    /// connections, say).
+    #[error("the daemon closed the connection: {0}")]
+    Refused(ApiError),
     /// The daemon answered with an error.
     #[error(transparent)]
     Api(#[from] ApiError),
@@ -61,9 +65,28 @@ pub enum ClientError {
     Protocol(String),
 }
 
-/// The waiting requests by id. A reply the client cannot read reaches its
-/// request as the reason, so that it does not wait forever.
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<ResponseEnvelope, String>>>>>;
+/// The requests waiting for their answers, and how the connection ended.
+#[derive(Debug, Default)]
+struct Waiting {
+    /// By id. A reply the client cannot read reaches its request as the
+    /// reason, so that it does not wait forever.
+    requests: HashMap<u64, oneshot::Sender<Result<ResponseEnvelope, String>>>,
+    /// No answer comes any more.
+    closed: bool,
+    /// Why the daemon closes the connection, where it said so.
+    why: Option<ApiError>,
+}
+
+impl Waiting {
+    /// The error of a request that gets no answer on this connection.
+    fn ended(&self) -> ClientError {
+        self.why
+            .clone()
+            .map_or(ClientError::Closed, ClientError::Refused)
+    }
+}
+
+type Pending = Arc<Mutex<Waiting>>;
 
 /// A connection to the daemon. Cheap to clone; requests can be issued
 /// concurrently.
@@ -101,7 +124,7 @@ impl Client {
             }
         };
         let (read, write) = stream.into_split();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::default();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let reader_pending = pending.clone();
         tokio::spawn(async move {
@@ -112,15 +135,20 @@ impl Client {
                         let _ = events_tx.send(event);
                     }
                     Ok(ServerMessage::Response(resp)) => {
-                        let mut pending = reader_pending.lock().await;
+                        let mut waiting = reader_pending.lock().await;
                         if resp.id == 0 {
                             // The daemon could not read a request (an older
                             // version, say, that does not know it) and cannot
                             // tell which one: every waiting request gets it.
-                            for (_, tx) in pending.drain() {
+                            // Or it closes the connection: then also every
+                            // request sent from now on.
+                            if let Some(e) = resp.error.as_ref().filter(|e| e.closed) {
+                                waiting.why = Some(e.clone());
+                            }
+                            for (_, tx) in waiting.requests.drain() {
                                 let _ = tx.send(Ok(resp.clone()));
                             }
-                        } else if let Some(tx) = pending.remove(&resp.id) {
+                        } else if let Some(tx) = waiting.requests.remove(&resp.id) {
                             let _ = tx.send(Ok(resp));
                         }
                     }
@@ -130,7 +158,7 @@ impl Client {
                         Ok(value) => {
                             let id = value.get("id").and_then(serde_json::Value::as_u64);
                             if let Some(id) = id
-                                && let Some(tx) = reader_pending.lock().await.remove(&id)
+                                && let Some(tx) = reader_pending.lock().await.requests.remove(&id)
                             {
                                 let _ = tx.send(Err(e.to_string()));
                             }
@@ -139,15 +167,17 @@ impl Client {
                         }
                         // Not JSON at all: no telling whose reply it was.
                         Err(_) => {
-                            for (_, tx) in reader_pending.lock().await.drain() {
+                            for (_, tx) in reader_pending.lock().await.requests.drain() {
                                 let _ = tx.send(Err(format!("a line that is not JSON: {e}")));
                             }
                         }
                     },
                 }
             }
-            // Dropping the senders wakes all waiting requests with `Closed`.
-            reader_pending.lock().await.clear();
+            // Dropping the senders wakes all waiting requests.
+            let mut waiting = reader_pending.lock().await;
+            waiting.closed = true;
+            waiting.requests.clear();
         });
         Ok((
             Self {
@@ -167,11 +197,23 @@ impl Client {
         self
     }
 
+    /// Why the connection ended: what the daemon said, or
+    /// [`ClientError::Closed`].
+    pub async fn why_closed(&self) -> ClientError {
+        self.pending.lock().await.ended()
+    }
+
     /// Sends a request and decodes the result.
     pub async fn call<T: DeserializeOwned>(&self, request: Request) -> Result<T, ClientError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        {
+            let mut waiting = self.pending.lock().await;
+            if waiting.closed || waiting.why.is_some() {
+                return Err(waiting.ended());
+            }
+            waiting.requests.insert(id, tx);
+        }
         let envelope = RequestEnvelope {
             id,
             network: self.network.clone(),
@@ -183,18 +225,63 @@ impl Client {
         {
             let mut writer = self.writer.lock().await;
             if writer.write_all(line.as_bytes()).await.is_err() {
-                self.pending.lock().await.remove(&id);
-                return Err(ClientError::Closed);
+                let mut waiting = self.pending.lock().await;
+                waiting.requests.remove(&id);
+                return Err(waiting.ended());
             }
         }
-        let resp = rx
-            .await
-            .map_err(|_| ClientError::Closed)?
-            .map_err(ClientError::Protocol)?;
+        let resp = match rx.await {
+            Ok(resp) => resp.map_err(ClientError::Protocol)?,
+            Err(_) => return Err(self.why_closed().await),
+        };
         if let Some(err) = resp.error {
-            return Err(ClientError::Api(err));
+            return Err(if err.closed {
+                ClientError::Refused(err)
+            } else {
+                ClientError::Api(err)
+            });
         }
         let value = resp.result.unwrap_or(serde_json::Value::Null);
         serde_json::from_value(value).map_err(|e| ClientError::Protocol(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A daemon that takes no more connections says so in an error with
+    /// id 0, then closes the connection.
+    pub(crate) fn refusing(socket: &Path) {
+        let _ = std::fs::remove_file(socket);
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let refusal =
+                "{\"id\":0,\"error\":{\"message\":\"too many connections\",\"closed\":true}}\n";
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(refusal.as_bytes()).await;
+            }
+        });
+    }
+
+    /// The client keeps why the daemon closed the connection, for the
+    /// requests sent before the reason came and for those sent after.
+    #[tokio::test]
+    async fn a_refused_connection_says_why() {
+        let dir = std::env::temp_dir().join(format!("wanderlan-client-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api.sock");
+        refusing(&socket);
+        let why = "the daemon closed the connection: too many connections";
+        let (client, _) = Client::connect(&socket).await.unwrap();
+        let at_once = client.call::<serde_json::Value>(Request::Status).await;
+        let (client, _) = Client::connect(&socket).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let later = client.call::<serde_json::Value>(Request::Status).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(at_once.unwrap_err().to_string(), why);
+        assert_eq!(later.unwrap_err().to_string(), why);
     }
 }

@@ -1,13 +1,17 @@
 //! Unix socket server for the TUI and CLI (JSON lines).
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use wanderlan_core::api::{
@@ -136,6 +140,23 @@ const MAX_REQUEST: u64 = 4 * 1024 * 1024;
 /// Messages waiting for a client at most; a client that does not read is
 /// dropped instead of filling the memory.
 const OUT_QUEUE: usize = 1024;
+/// Bytes of the messages waiting for a client at most (one alone may be
+/// more).
+const OUT_BUDGET: usize = 8 * 1024 * 1024;
+/// How long a message may wait for the client to read it; then the
+/// connection is closed (`wanderlan log -f` connects again).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the rest of a request line may take once it started. Before
+/// that a connection may wait as long as it likes: for events, or for the
+/// next request.
+const LINE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections at most, of all users and of one; root has [`ROOT_EXTRA`]
+/// more of both, so that it still gets in when the others took them all.
+const MAX_CONNECTIONS: usize = 64;
+const MAX_PER_USER: usize = 16;
+const ROOT_EXTRA: usize = 4;
+/// How often the log says at most that connections were refused.
+const REFUSED_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// Identity of a socket file (device and inode).
 type FileId = (u64, u64);
@@ -152,14 +173,32 @@ fn file_id(path: &Path) -> Option<FileId> {
 /// it over), the server creates it again within a few seconds.
 pub fn spawn(path: PathBuf, registry: Arc<Registry>) -> Result<JoinHandle<()>> {
     let (mut listener, mut id) = bind(&path)?;
+    let admission = Arc::new(Admission::default());
     Ok(tokio::spawn(async move {
         let mut check = tokio::time::interval(SOCKET_CHECK);
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut refused_logged: Option<Instant> = None;
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
-                        tokio::spawn(serve(stream, registry.clone()));
+                        let uid = stream.peer_cred().ok().map(|c| c.uid());
+                        match admission.admit(uid) {
+                            Ok(slot) => {
+                                let registry = registry.clone();
+                                tokio::spawn(async move {
+                                    serve(stream, registry).await;
+                                    drop(slot);
+                                });
+                            }
+                            Err(why) => {
+                                if refused_logged.is_none_or(|t| t.elapsed() >= REFUSED_LOG_EVERY) {
+                                    refused_logged = Some(Instant::now());
+                                    warn!("The API refused a connection: {why}");
+                                }
+                                refuse(&stream, why);
+                            }
+                        }
                     }
                     Err(e) => {
                         warn!("API socket accept failed: {e}");
@@ -209,6 +248,80 @@ fn bind(path: &Path) -> Result<(UnixListener, FileId)> {
     Ok((listener, id))
 }
 
+/// The open connections of the API by user (`None`: not known).
+#[derive(Debug, Default)]
+struct Admission(std::sync::Mutex<HashMap<Option<u32>, usize>>);
+
+impl Admission {
+    /// A slot for a connection of `uid`, or why it gets none.
+    fn admit(self: &Arc<Self>, uid: Option<u32>) -> Result<Slot, String> {
+        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let extra = if uid == Some(0) { ROOT_EXTRA } else { 0 };
+        let theirs = open.get(&uid).copied().unwrap_or_default();
+        if theirs >= MAX_PER_USER + extra {
+            return Err(format!(
+                "this user has {theirs} connections to the daemon, the most it takes: close one (a terminal UI, `wanderlan log -f`)"
+            ));
+        }
+        let all: usize = open.values().sum();
+        if all >= MAX_CONNECTIONS + extra {
+            return Err(format!(
+                "the daemon has {all} connections, the most it takes (root gets {ROOT_EXTRA} more): close one (a terminal UI, `wanderlan log -f`)"
+            ));
+        }
+        *open.entry(uid).or_default() += 1;
+        Ok(Slot {
+            admission: self.clone(),
+            uid,
+        })
+    }
+}
+
+/// A connection the API took; its slot is free again when this is dropped.
+#[derive(Debug)]
+struct Slot {
+    admission: Arc<Admission>,
+    uid: Option<u32>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = self
+            .admission
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = open.get_mut(&self.uid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                open.remove(&self.uid);
+            }
+        }
+    }
+}
+
+/// Tells a client that the API has no room for it, without waiting for it
+/// to read, and closes the connection.
+fn refuse(stream: &UnixStream, why: String) {
+    if let Ok(mut line) = serde_json::to_string(&closing(why)) {
+        line.push('\n');
+        let _ = stream.try_write(line.as_bytes());
+    }
+}
+
+/// An error for no request (id 0) after which the daemon closes the
+/// connection.
+fn closing(why: String) -> ServerMessage {
+    ServerMessage::Response(ResponseEnvelope {
+        id: 0,
+        result: None,
+        error: Some(ApiError {
+            closed: true,
+            ..ApiError::new(why)
+        }),
+    })
+}
+
 /// Socket permissions: owner root, group wanderlan, mode 0660; the same
 /// group and mode 0750 for its directory where it is wanderlan's own
 /// (`own_dir`).
@@ -242,16 +355,8 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
     // restore are for root only.
     let uid = stream.peer_cred().ok().map(|c| c.uid());
     let mut user: Option<String> = None;
-    let (read, mut write) = stream.into_split();
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(OUT_QUEUE);
-    let writer = tokio::spawn(async move {
-        while let Some(mut line) = out_rx.recv().await {
-            line.push('\n');
-            if write.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (read, write) = stream.into_split();
+    let (out, writer) = Out::start(write);
     let mut reader = BufReader::new(read);
     let mut buf = Vec::new();
     let mut forwarder: Option<JoinHandle<()>> = None;
@@ -263,25 +368,30 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
         })
     };
     loop {
-        buf.clear();
-        match (&mut reader)
-            .take(MAX_REQUEST + 1)
-            .read_until(b'\n', &mut buf)
-            .await
-        {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if buf.len() as u64 > MAX_REQUEST {
-            let _ = send(
-                &out_tx,
-                &invalid(format!("longer than {MAX_REQUEST} bytes")),
-                text::line,
-            );
-            break;
+        let read = tokio::select! {
+            read = next_line(&mut reader, &mut buf) => read,
+            // The writer gave up on the client.
+            () = out.tx.closed() => break,
+        };
+        match read {
+            Read::Line => {}
+            Read::End => break,
+            Read::TooLong => {
+                let why = format!("invalid request: longer than {MAX_REQUEST} bytes");
+                let _ = out.send(&closing(why), text::line);
+                break;
+            }
+            Read::Slow => {
+                let why = format!(
+                    "invalid request: not complete within {} s",
+                    LINE_TIMEOUT.as_secs()
+                );
+                let _ = out.send(&closing(why), text::line);
+                break;
+            }
         }
         let Ok(line) = std::str::from_utf8(&buf) else {
-            if !send(&out_tx, &invalid("not UTF-8".into()), text::line) {
+            if !out.send(&invalid("not UTF-8".into()), text::line) {
                 break;
             }
             continue;
@@ -292,7 +402,7 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
         let envelope: RequestEnvelope = match serde_json::from_str(line) {
             Ok(e) => e,
             Err(e) => {
-                if !send(&out_tx, &invalid(e.to_string()), text::line) {
+                if !out.send(&invalid(e.to_string()), text::line) {
                     break;
                 }
                 continue;
@@ -327,16 +437,16 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
             (_, Err(e)) => Err(e),
             (Request::Subscribe, Ok(route)) => {
                 let (history, mut rx) = route.events.subscribe();
-                let tx = out_tx.clone();
+                let out = out.clone();
                 if let Some(f) = forwarder.take() {
                     f.abort();
                 }
                 forwarder = Some(tokio::spawn(async move {
                     loop {
                         match rx.recv().await {
-                            // A client that does not read gets no more events.
+                            // A client that does not keep up is closed.
                             Ok(event) => {
-                                if !send(&tx, &ServerMessage::Event { event }, text::line) {
+                                if !out.send(&ServerMessage::Event { event }, text::line) {
                                     break;
                                 }
                             }
@@ -385,15 +495,125 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
                 error: Some(error),
             },
         };
-        if !send(&out_tx, &ServerMessage::Response(resp), clean) {
+        if !out.send(&ServerMessage::Response(resp), clean) {
             break;
         }
     }
     if let Some(f) = forwarder {
         f.abort();
     }
-    drop(out_tx);
+    drop(out);
     let _ = writer.await;
+}
+
+/// How reading a request line ended.
+#[derive(Debug)]
+enum Read {
+    /// A line is in the buffer (the last one may end without a newline).
+    Line,
+    /// The client closed the connection, or it broke.
+    End,
+    /// It is longer than [`MAX_REQUEST`].
+    TooLong,
+    /// It did not end within [`LINE_TIMEOUT`].
+    Slow,
+}
+
+/// Reads the next request line into `buf`. Waiting for one to start takes
+/// as long as it takes; once it started, the rest must come within
+/// [`LINE_TIMEOUT`].
+async fn next_line(reader: &mut BufReader<OwnedReadHalf>, buf: &mut Vec<u8>) -> Read {
+    buf.clear();
+    match reader.fill_buf().await {
+        Ok(started) if !started.is_empty() => {}
+        _ => return Read::End,
+    }
+    let mut line = (&mut *reader).take(MAX_REQUEST + 1);
+    match tokio::time::timeout(LINE_TIMEOUT, line.read_until(b'\n', buf)).await {
+        Err(_) => Read::Slow,
+        Ok(Ok(0) | Err(_)) => Read::End,
+        Ok(Ok(_)) if buf.len() as u64 > MAX_REQUEST => Read::TooLong,
+        Ok(Ok(_)) => Read::Line,
+    }
+}
+
+/// The way of the messages to a client: they wait in a queue of
+/// [`OUT_QUEUE`] lines and [`OUT_BUDGET`] bytes at most.
+#[derive(Debug, Clone)]
+struct Out {
+    tx: mpsc::Sender<String>,
+    /// The bytes waiting.
+    waiting: Arc<AtomicUsize>,
+    /// Stops the writer: the client does not keep up.
+    behind: Arc<Notify>,
+}
+
+impl Out {
+    /// The way to the client at `write`, and the task that writes to it.
+    fn start(write: OwnedWriteHalf) -> (Self, JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel(OUT_QUEUE);
+        let out = Self {
+            tx,
+            waiting: Arc::default(),
+            behind: Arc::default(),
+        };
+        let writer = tokio::spawn(write_out(
+            write,
+            rx,
+            out.waiting.clone(),
+            out.behind.clone(),
+        ));
+        (out, writer)
+    }
+
+    /// Queues a message for the client, its texts as `clean` makes them;
+    /// false if the client does not keep up (or is gone): then its
+    /// connection is closed.
+    fn send(&self, msg: &ServerMessage, clean: fn(&str) -> String) -> bool {
+        let Ok(mut value) = serde_json::to_value(msg) else {
+            return true;
+        };
+        text::clean(&mut value, &clean);
+        let mut line = value.to_string();
+        line.push('\n');
+        let size = line.len();
+        let before = self.waiting.fetch_add(size, Ordering::Relaxed);
+        if (before == 0 || before + size <= OUT_BUDGET) && self.tx.try_send(line).is_ok() {
+            return true;
+        }
+        self.waiting.fetch_sub(size, Ordering::Relaxed);
+        self.behind.notify_one();
+        false
+    }
+}
+
+/// Writes the messages to the client until it is gone, does not keep up,
+/// or leaves one unread for [`WRITE_TIMEOUT`]; then the connection closes.
+async fn write_out(
+    mut write: OwnedWriteHalf,
+    mut rx: mpsc::Receiver<String>,
+    waiting: Arc<AtomicUsize>,
+    behind: Arc<Notify>,
+) {
+    loop {
+        let line = tokio::select! {
+            line = rx.recv() => line,
+            () = behind.notified() => None,
+        };
+        let Some(line) = line else {
+            break;
+        };
+        let written = tokio::select! {
+            done = tokio::time::timeout(WRITE_TIMEOUT, write.write_all(line.as_bytes())) => {
+                matches!(done, Ok(Ok(())))
+            }
+            () = behind.notified() => false,
+        };
+        waiting.fetch_sub(line.len(), Ordering::Relaxed);
+        if !written {
+            break;
+        }
+    }
 }
 
 /// The answer of the daemon to a [`Control`] request.
@@ -474,22 +694,11 @@ fn clean_for(request: &Request) -> fn(&str) -> String {
     }
 }
 
-/// Queues a message for the client, its texts as `clean` makes them; false
-/// if the client does not keep up (or is gone): then it is dropped.
-fn send(tx: &mpsc::Sender<String>, msg: &ServerMessage, clean: fn(&str) -> String) -> bool {
-    match serde_json::to_value(msg) {
-        Ok(mut line) => {
-            text::clean(&mut line, &clean);
-            tx.try_send(line.to_string()).is_ok()
-        }
-        Err(_) => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::time::Duration;
     use wanderlan_core::config::{ConfigFile, Diagnostic, FieldPath};
 
     /// What a controller of the test answers, and what the client gets.
@@ -519,6 +728,202 @@ mod tests {
         serde_json::from_str(&line.unwrap()).unwrap()
     }
 
+    /// One user gets 16 connections and all of them together 64; root
+    /// gets 4 more of each. A slot is free again with its connection.
+    #[test]
+    fn connections_are_taken_up_to_the_limits() {
+        let admission = Arc::new(Admission::default());
+        let take = |uid: u32, n: usize| -> Vec<Slot> {
+            (0..n)
+                .map_while(|_| admission.admit(Some(uid)).ok())
+                .collect()
+        };
+        let one = take(1000, 20);
+        assert_eq!(one.len(), MAX_PER_USER);
+        let others: Vec<Slot> = (1001..1004).flat_map(|uid| take(uid, 16)).collect();
+        assert_eq!(others.len(), 48);
+        let why = admission.admit(Some(1004)).unwrap_err();
+        assert!(why.starts_with("the daemon has 64 connections"), "{why}");
+        let root = take(0, 20);
+        assert_eq!(root.len(), ROOT_EXTRA);
+        // With the 4 it has: 20 of root, 68 in all.
+        drop(one);
+        assert_eq!(take(0, 20).len(), MAX_PER_USER);
+        drop(root);
+        assert!(admission.admit(None).is_ok());
+    }
+
+    /// A connection to a daemon whose controller answers every request
+    /// with `answer`, and the events of its network.
+    fn served(answer: Value) -> (UnixStream, Arc<EventLog>) {
+        let (inputs, mut rx) = mpsc::channel(1);
+        let (control, _) = mpsc::channel(1);
+        let events = EventLog::new();
+        let route = Route {
+            name: DEFAULT_NETWORK.into(),
+            tag: 'x',
+            inputs,
+            events: events.clone(),
+            site: Arc::default(),
+        };
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(theirs, Registry::new(vec![route], control)));
+        tokio::spawn(async move {
+            while let Some(Input::Api { reply, .. }) = rx.recv().await {
+                let _ = reply.send(Ok(answer.clone()));
+            }
+        });
+        (ours, events)
+    }
+
+    /// Reads what comes until the connection is closed; `None` if it is
+    /// still open after a minute.
+    async fn until_closed(read: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<Vec<u8>> {
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), read.read_to_end(&mut got))
+            .await
+            .ok()
+            .map(|_| got)
+    }
+
+    /// A connection may wait idle between two requests as long as it
+    /// likes, but a request line that started must end within 10 s: else
+    /// it gets an error with id 0 that says so, and is closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_started_request_line_must_end_within_10_s() {
+        let (ours, _events) = served(json!({}));
+        let (read, mut write) = ours.into_split();
+        let mut read = BufReader::new(read);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        write
+            .write_all(b"{\"id\":1,\"method\":\"status\"}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        read.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 1);
+        write.write_all(b"{\"id\":2,").await.unwrap();
+        let got = until_closed(&mut read).await.expect("closed");
+        let got: Value = serde_json::from_slice(&got).unwrap();
+        assert_eq!(got["id"], 0, "{got}");
+        assert_eq!(got["error"]["closed"], true, "{got}");
+        assert_eq!(
+            got["error"]["message"],
+            "invalid request: not complete within 10 s"
+        );
+    }
+
+    /// A client that leaves what is sent to it unread for 30 s (here a
+    /// subscriber whose output waits) is disconnected; it connects again
+    /// (`wanderlan log -f` does).
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_read_for_30_s_is_disconnected() {
+        let (ours, events) = served(json!({}));
+        let (read, mut write) = ours.into_split();
+        let mut read = BufReader::new(read);
+        write
+            .write_all(b"{\"id\":1,\"method\":\"subscribe\"}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        read.read_line(&mut line).await.unwrap();
+        // Far more than the socket holds, far less than the queue takes.
+        for _ in 0..4 {
+            for _ in 0..200 {
+                events.info("x".repeat(1500));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let got = until_closed(&mut read).await.expect("closed");
+        let lines = got.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count();
+        assert!(lines < 800, "{lines}");
+    }
+
+    /// The answers waiting for a client take 8 MiB at most (one alone
+    /// may be larger): a client that leaves more unread is disconnected.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_is_disconnected_once_8_mib_wait_for_it() {
+        let (ours, _events) = served(json!({"text": "x".repeat(3 << 20)}));
+        let (mut read, mut write) = ours.into_split();
+        for id in 1..=4 {
+            let request = format!("{{\"id\":{id},\"method\":\"status\"}}\n");
+            write.write_all(request.as_bytes()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let got = until_closed(&mut read).await.expect("closed");
+        assert!(got.len() < 9 << 20, "{}", got.len());
+    }
+
+    /// One user gets 16 connections (root 20, and 4 more than all the
+    /// others together): the next gets an error with id 0 that says why,
+    /// and is closed. Once one of them closes, its slot is free again.
+    #[tokio::test]
+    async fn the_connections_of_a_user_are_limited() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::env::temp_dir().join(format!("wanderland-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let (inputs, mut rx) = mpsc::channel(1);
+        let (control, _) = mpsc::channel(1);
+        let route = Route {
+            name: DEFAULT_NETWORK.into(),
+            tag: 'x',
+            inputs,
+            events: EventLog::new(),
+            site: Arc::default(),
+        };
+        tokio::spawn(async move {
+            while let Some(Input::Api { reply, .. }) = rx.recv().await {
+                let _ = reply.send(Ok(json!({})));
+            }
+        });
+        let server = spawn(path.clone(), Registry::new(vec![route], control)).unwrap();
+        let mine = if std::fs::metadata(&path).unwrap().uid() == 0 {
+            20
+        } else {
+            16
+        };
+        // The first line a connection gets after a status request.
+        async fn first_line(path: &Path) -> Option<(Value, UnixStream)> {
+            let mut stream = UnixStream::connect(path).await.unwrap();
+            let _ = stream
+                .write_all(b"{\"id\":1,\"method\":\"status\"}\n")
+                .await;
+            let mut line = String::new();
+            let mut read = BufReader::new(&mut stream);
+            tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line))
+                .await
+                .ok()?
+                .ok()?;
+            Some((serde_json::from_str(&line).unwrap(), stream))
+        }
+        let mut open = Vec::new();
+        for _ in 0..mine {
+            let (answer, stream) = first_line(&path).await.expect("an answer");
+            assert_eq!(answer["id"], 1, "{answer}");
+            open.push(stream);
+        }
+        let refused = first_line(&path).await.map(|(answer, _)| answer);
+        let refused = refused.expect("an answer");
+        assert_eq!(refused["id"], 0, "{refused}");
+        assert_eq!(refused["error"]["closed"], true, "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("connections"), "{message}");
+        open.pop();
+        let mut again = None;
+        for _ in 0..100 {
+            again = first_line(&path).await.map(|(answer, _)| answer);
+            if again.as_ref().is_some_and(|a| a["id"] == 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(again.expect("an answer")["id"], 1);
+    }
+
     /// What another site sent (here the reason of a refused change, the
     /// name of an uplink) goes to a client without anything a terminal
     /// acts on, wherever it is in the answer, and on one line.
@@ -540,12 +945,12 @@ mod tests {
         assert_eq!(got, expected);
         // An error alike, with its diagnostics.
         let error = ApiError {
-            message: rogue.into(),
             diagnostics: vec![Diagnostic::error(
                 ConfigFile::Network,
                 FieldPath::root(),
                 rogue,
             )],
+            ..ApiError::new(rogue)
         };
         let got = asked(json!({"id": 2, "method": "probe_now"}), Err(error)).await;
         assert_eq!(got["error"]["message"], clean);

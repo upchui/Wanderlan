@@ -681,6 +681,11 @@ pub struct ApiError {
     /// Validation problems, if the error is about an invalid configuration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<Diagnostic>,
+    /// The daemon closes the connection after this error, which is for no
+    /// request (id 0): it has no room for the connection, or a request
+    /// line was too long or did not end in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 impl ApiError {
@@ -689,6 +694,7 @@ impl ApiError {
         Self {
             message: message.into(),
             diagnostics: Vec::new(),
+            closed: false,
         }
     }
 }

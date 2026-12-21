@@ -653,7 +653,8 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
                     ClientError::NotRunning { .. }
                     | ClientError::KernelTooOld { .. }
                     | ClientError::Connect { .. }
-                    | ClientError::Closed,
+                    | ClientError::Closed
+                    | ClientError::Refused(_),
                 ) => Level::Critical,
                 _ => Level::Unknown,
             };

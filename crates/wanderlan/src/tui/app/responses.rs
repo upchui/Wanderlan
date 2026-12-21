@@ -23,8 +23,8 @@ impl App {
         result: Result<Reply, ClientError>,
         fx: &mut Vec<Effect>,
     ) {
-        if let Err(ClientError::Closed) = result {
-            self.on_down(&ClientError::Closed, fx);
+        if let Err(e @ (ClientError::Closed | ClientError::Refused(_))) = &result {
+            self.on_down(e, fx);
             fx.push(Effect::Disconnect);
             return;
         }

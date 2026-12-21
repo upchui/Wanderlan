@@ -407,4 +407,17 @@ mod tests {
             "the daemon cannot choose a network: the connection to the daemon was closed"
         );
     }
+
+    /// A daemon that takes no more connections makes `wanderlan check`
+    /// CRITICAL: the site cannot be told from one that does not answer.
+    #[tokio::test]
+    async fn a_refused_check_is_critical() {
+        let dir = std::env::temp_dir().join(format!("wanderlan-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api.sock");
+        crate::client::tests::refusing(&socket);
+        let level = cmd::inspect::check(&socket, true, std::time::Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(level, ExitCode::from(2));
+    }
 }
