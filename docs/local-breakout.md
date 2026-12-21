@@ -368,6 +368,11 @@ each run until the verdict. `check_mode = "strict"` turns that around:
 | The server, or the gateway that decides, does not answer | passes untested | the breakout is **closed** for new connections |
 | Running connections | never tested again | never tested again, also while it is closed |
 
+What strict costs beside that wait: where the processor is the limit (in the
+lab, at tens of Gbit/s), some of the downloads ran about 7 % slower than in
+fast mode and took 7 to 8 % more processor time per gigabyte; uploads and
+connections to known targets showed no clear difference.
+
 ```toml
 breakout = { 20 = { check = "firewall", check_mode = "strict", check_gateway = "10.20.0.1" } }
 ```
