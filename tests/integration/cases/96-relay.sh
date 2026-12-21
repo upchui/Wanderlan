@@ -296,19 +296,26 @@ if ! x site2 'v=$(uname -r); maj=${v%%.*}; min=${v#*.}; min=${min%%[!0-9]*}
 fi
 limits_natc1=$(x natc1 "ip mptcp limits show")
 limits_site2=$(x site2 "ip mptcp limits show")
-# The kernel's detection of MPTCP blackholes is off on both boxes, as the
-# relay makes it where the unit runs it (tests/systemd checks that): here
-# /proc/sys is read-only for the daemon, so the test writes it through a
-# proc of its own. Else the leg SYNs that a restart of the peer leaves
-# unanswered turn MPTCP off for an hour, and the legs ride one lane.
-# blackhole96 <box> <seconds>
-blackhole96() {
-  xp "$1" "d=\$(mktemp -d) && mount -t proc proc \$d && echo $2 > \$d/sys/net/mptcp/blackhole_timeout; s=\$?; umount \$d; rmdir \$d; exit \$s"
+# The two MPTCP settings of the relay on both boxes, as it makes them where
+# the unit runs it (tests/systemd checks that): here /proc/sys is read-only
+# for the daemon, so the test writes them through a proc of its own.
+# - The kernel's detection of MPTCP blackholes off: else the leg SYNs that a
+#   restart of the peer leaves unanswered turn MPTCP off for an hour, and the
+#   legs ride one lane.
+# - An announcement the other kernel dropped again after 1 s: else Linux 6.12
+#   takes the 120 s of its default, and the leg lacks that lane so long
+#   (6.18 takes about 1 s by itself).
+# mptcp96 <box> <setting> <seconds>
+mptcp96() {
+  xp "$1" "d=\$(mktemp -d) && mount -t proc proc \$d && echo $3 > \$d/sys/net/mptcp/$2; s=\$?; umount \$d; rmdir \$d; exit \$s"
 }
-blackhole_natc1=$(x natc1 "cat /proc/sys/net/mptcp/blackhole_timeout")
-blackhole_site2=$(x site2 "cat /proc/sys/net/mptcp/blackhole_timeout")
+declare -A mptcp_before96
 for s in natc1 site2; do
-  check "$s: the kernel's detection of MPTCP blackholes is off" blackhole96 "$s" 0
+  for v in blackhole_timeout add_addr_timeout; do
+    mptcp_before96[$s:$v]=$(x "$s" "cat /proc/sys/net/mptcp/$v")
+  done
+  check "$s: the kernel's detection of MPTCP blackholes is off" mptcp96 "$s" blackhole_timeout 0
+  check "$s: its kernel repeats an unanswered announcement of a lane after 1 s" mptcp96 "$s" add_addr_timeout 1
 done
 # (Each split goes to the log at debug.)
 # (The table of the compression waits 5 s after a start, not 150.)
@@ -1738,5 +1745,7 @@ xq natc1 "wanderlan reset --yes"
 check "site2 removes natc1" x site2 "wanderlan site remove natc1 --confirm"
 wait_eq 60 "site2 has no tunnel to natc1 any more" "" eval "x site2 'tun natc1'"
 client_vlan_del c-natc1 20
-blackhole96 natc1 "${blackhole_natc1:-3600}" || true
-blackhole96 site2 "${blackhole_site2:-3600}" || true
+for s in natc1 site2; do
+  mptcp96 "$s" blackhole_timeout "${mptcp_before96[$s:blackhole_timeout]:-3600}" || true
+  mptcp96 "$s" add_addr_timeout "${mptcp_before96[$s:add_addr_timeout]:-120}" || true
+done

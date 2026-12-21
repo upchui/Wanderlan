@@ -383,6 +383,8 @@ if [ "$RELAY" = 1 ]; then
     eval 'grep -q "^relay rule -4 " <<<"$relay_out" && grep -q "^file /var/lib/wanderlan/relay.json$" <<<"$relay_out"'
   check "alpha: the kernel's detection of MPTCP blackholes is off (the unit lets it write blackhole_timeout)" \
     eval 'grep -q "^relay mptcp blackhole_timeout 0 " <<<"$relay_out"'
+  check "alpha: an unanswered announcement of a lane is repeated after 1 s (the unit lets it write add_addr_timeout)" \
+    eval 'grep -q "^relay mptcp add_addr_timeout 1 " <<<"$relay_out"'
   wait_for 30 "VLAN 20: the clients reach each other with the relay on" ping_ok
 else
   echo "  info  the kernel is below the lane relay's gates: skipped"
