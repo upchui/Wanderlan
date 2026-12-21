@@ -42,8 +42,8 @@ use crate::sockopt;
 
 /// HTTP connections of one gateway at once (more are closed).
 const HTTP_CONNECTIONS: usize = 16;
-/// HTTP connections of one device at once (more are told to come back:
-/// one device keeps the others from none).
+/// HTTP connections of one device at once, all its addresses together
+/// (more are told to come back: one device cannot keep the others out).
 const HTTP_PER_DEVICE: usize = 4;
 /// How long one HTTP request may take.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1044,7 +1044,7 @@ async fn gateway(
         let ssdp = sockets.ssdp.clone();
         let mut tasks = vec![
             tokio::spawn(answer_searches(sockets.ssdp.clone(), base.clone())),
-            tokio::spawn(serve_http(sockets.http, shared.clone())),
+            tokio::spawn(serve_http(sockets.http, shared.clone(), net.clone(), index)),
         ];
         if let Some((socket, tap)) = sockets.natpmp {
             tasks.push(tokio::spawn(serve_natpmp(
@@ -1192,9 +1192,10 @@ async fn answer_searches(socket: Arc<UdpSocket>, base: String) {
     }
 }
 
-/// The descriptions and the control of the gateway: a few connections at
-/// once ([`HTTP_PER_DEVICE`] of one device), each for a few seconds.
-async fn serve_http(listener: TcpListener, shared: Shared) {
+/// The descriptions and the control of the gateway at the router end
+/// `index`: a few connections at once ([`HTTP_PER_DEVICE`] of one device),
+/// each for a few seconds.
+async fn serve_http(listener: TcpListener, shared: Shared, net: Option<Netlink>, index: u32) {
     let limit = Arc::new(Semaphore::new(HTTP_CONNECTIONS));
     let serving = Serving::default();
     // The connections end with the server (and the server with its
@@ -1210,8 +1211,13 @@ async fn serve_http(listener: TcpListener, shared: Shared) {
             continue;
         };
         // More of one device: it is told to come back (the answer fits the
-        // buffer of a new connection).
-        let Some(slot) = Slot::take(&serving, *peer.ip()) else {
+        // buffer of a new connection). A device by the MAC address the box
+        // knows for the address (its addresses are one device), else by
+        // the address.
+        let who = known_mac(&shared.state, net.as_ref(), index, *peer.ip())
+            .await
+            .map_or(Who::Address(*peer.ip()), Who::Mac);
+        let Some(slot) = Slot::take(&serving, who) else {
             let _ = stream.try_write(BUSY.as_bytes());
             continue;
         };
@@ -1235,18 +1241,26 @@ async fn serve_http(listener: TcpListener, shared: Shared) {
 const BUSY: &str =
     "HTTP/1.1 503 Service Unavailable\r\nCONTENT-LENGTH: 0\r\nCONNECTION: close\r\n\r\n";
 
+/// A device with connections: by its MAC address, or where the box knows
+/// none, by its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Who {
+    Mac([u8; 6]),
+    Address(Ipv4Addr),
+}
+
 /// The connections of each device served now.
-type Serving = Arc<Mutex<BTreeMap<Ipv4Addr, usize>>>;
+type Serving = Arc<Mutex<BTreeMap<Who, usize>>>;
 
 /// A connection of a device, counted while it is served.
 struct Slot {
     serving: Serving,
-    device: Ipv4Addr,
+    device: Who,
 }
 
 impl Slot {
     /// One of `device`; `None` where it has [`HTTP_PER_DEVICE`] already.
-    fn take(serving: &Serving, device: Ipv4Addr) -> Option<Self> {
+    fn take(serving: &Serving, device: Who) -> Option<Self> {
         let mut count = lock(serving);
         let n = count.entry(device).or_default();
         if *n >= HTTP_PER_DEVICE {
@@ -3392,7 +3406,7 @@ mod tests {
     /// The address of the server at `listener`, which it serves now.
     async fn serving(listener: TcpListener, shared: Shared) -> (SocketAddr, JoinHandle<()>) {
         let at = listener.local_addr().unwrap();
-        (at, tokio::spawn(serve_http(listener, shared)))
+        (at, tokio::spawn(serve_http(listener, shared, None, 0)))
     }
 
     /// A connection to `at` from `from`.
@@ -3502,5 +3516,40 @@ mod tests {
         assert_eq!(pace.due, None);
         pace.changed(t + ms(5000));
         assert_eq!(pace.due, Some(t + ms(5000)));
+    }
+
+    /// One host with several addresses (one MAC address for all of them)
+    /// holds a few connections in all: another device still gets its own.
+    #[tokio::test]
+    async fn a_host_with_several_addresses_holds_a_few_connections() {
+        let shared = shared();
+        let host = [0x02, 0, 0, 0, 0x44, 0x07];
+        let addresses: Vec<Ipv4Addr> = (1..=4).map(|k| Ipv4Addr::new(127, 0, 0, k)).collect();
+        for address in &addresses {
+            lock(&shared.state).devices.insert(
+                *address,
+                Device {
+                    mac: Some(host),
+                    ..Device::default()
+                },
+            );
+        }
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let (_, server) = serving(listener, shared).await;
+        let mut held = Vec::new();
+        for address in &addresses {
+            for _ in 0..HTTP_PER_DEVICE {
+                held.push(connect(*address, at).await);
+            }
+        }
+        let mut other = connect(Ipv4Addr::new(127, 0, 0, 5), at).await;
+        let _ = other.write_all(b"GET /rootDesc.xml HTTP/1.1\r\n\r\n").await;
+        let mut answer = String::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), other.read_to_string(&mut answer)).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
+        server.abort();
     }
 }
