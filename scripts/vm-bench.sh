@@ -26,11 +26,12 @@
 #                        runs (TCP -P 1 four times, -P 8, -P 60, 7 s each, two
 #                        rounds, no UDP) reported per 0.25 s; the script fails
 #                        where one carried less than 10 Mbit/s in a quarter
-#                        after its first second (STALL_MBIT, tests/vm/run). On
-#                        sites of 1 GiB 1.4.0 fails it: its relay cut the
-#                        receive buffer of a busy leg where the box's TCP
-#                        memory was short, and the connection stood for
-#                        seconds
+#                        after its first second (STALL_MBIT, tests/vm/run),
+#                        one of its connections stood for a second, or it
+#                        went past the lane relay. On sites of 1 GiB 1.4.0
+#                        fails it: its relay cut the receive buffer of a
+#                        busy leg where the box's TCP memory was short, and
+#                        the connection stood for seconds
 #
 # Measured: iperf3 TCP -P 1, -P 4, -P 8 and -R, UDP with 1400 B datagrams at
 # a few rates, each once per round; before and after every run the counters
