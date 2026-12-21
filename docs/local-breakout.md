@@ -392,7 +392,7 @@ What it needs:
   forwards](port-forwards.md) of your own stay possible: they are your
   decision.
 * **Neither `check_silent = "allow"`**: without an answer nothing leaves.
-* **A version after 1.4.0 on every site**: 1.4.0 and older do not read these
+* **1.5.0 or later on every site**: 1.4.0 and older do not read these
   keys. `wanderlan breakout` and the terminal UI refuse it while a
   neighbour runs an older one. Where a file sets it all the same, that
   neighbour goes on with the network it has, and `wanderlan breakout` on the

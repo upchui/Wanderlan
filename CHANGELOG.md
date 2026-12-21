@@ -2,7 +2,7 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [Unreleased]
+## [1.5.0] - 2026-12-22
 
 - A box can have an address of its own in VLANs of its network: a [box
   interface](docs/box-interfaces.md). It is reached there like any device,
@@ -27,6 +27,11 @@ All notable changes to wanderlan are documented in this file.
   image or on another board), `random` (drawn once and kept), or one of
   your own.
 - When wanderlan stops, the box interfaces go with everything else.
+- With Linux 6.6.47 or an older 6.6, a box interface lets no answer in to a
+  UDP request over IPv4 of less than 6 bytes (DNS, DHCP and NTP send more).
+  With 6.6.62, leave the removal of a box interface to wanderlan: that
+  kernel panics where one is deleted by hand (`ip link del`), with its
+  filter still on it.
 - The VLANs of the terminal UI have no key `o` for the own VLANs of this
   site any more and name them only where it has some; `wanderlan own-vlans`
   still sets them.
@@ -73,9 +78,12 @@ All notable changes to wanderlan are documented in this file.
 - The kernel log of a box with a Linux 6.18 before 6.18.17 no longer has a warning
   `REG INVARIANTS VIOLATION` when the lane relay starts (a harmless fault of
   the kernel's BPF verifier, which the relay's program set off).
-- A fast connection through the lane relay no longer stands still for a
-  second or two on a box with little RAM (seen with 2 GB, and at 3 Gbit/s
-  with 1 GB, where eight at once stood until the end). The relay gave every
+- A fast connection through the lane relay stands still far less often on a
+  box with little RAM (seen with 2 GB, and at 3 Gbit/s with 1 GB, where eight
+  at once stood until the end). In the lab with 1 GB, one of 36 single
+  connections at 3 Gbit/s still sent less than 1 Mbit/s in three
+  quarter-second intervals in a row and in one more soon after, where with
+  1.4.0 each one stood for a second or more. The relay gave every
   connection the same large buffers. Now each gets what it needs, and all
   together stay within half of what the kernel allows TCP before it steps in
   (the first mark of `net.ipv4.tcp_mem`). Connections that are idle or carry

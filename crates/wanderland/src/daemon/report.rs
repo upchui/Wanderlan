@@ -304,11 +304,11 @@ mod tests {
             ..Default::default()
         };
         let said = |site: &config::Site, version, mode| notes(site, version, &reported(mode));
-        assert!(said(&site, Some("1.4.1"), Some("strict")).is_empty());
+        assert!(said(&site, Some("1.5.0"), Some("strict")).is_empty());
         let old = said(&site, Some("1.4.0 (c463aa1)"), None);
         assert_eq!(old, ["it runs fast: 1.4.0 does not know strict"]);
         assert!(said(&site, Some(""), None)[0].contains("does not know strict"));
-        assert!(said(&site, Some("1.4.1"), Some("fast"))[0].contains("not taken over"));
+        assert!(said(&site, Some("1.5.0"), Some("fast"))[0].contains("not taken over"));
         // Without any check, where it lets something out.
         let mut none = ReportedBreakout {
             ready: true,
@@ -323,7 +323,7 @@ mod tests {
         assert!(notes(&site, Some("1.4.0"), &none).is_empty());
         // It may change its own tunnel.
         site.changes = config::Changes::Both;
-        let left = said(&site, Some("1.4.1"), Some("strict"));
+        let left = said(&site, Some("1.5.0"), Some("strict"));
         assert!(
             left.len() == 1 && left[0].contains("changes = \"server\""),
             "{left:?}"
