@@ -3,8 +3,9 @@
 //! namespace. A peer takes what comes through its WireGuard tunnel from this
 //! box's inner address, or at a plain tunnel's port from this box's
 //! address, as this box's own traffic (VXLAN frames, relay legs). So only
-//! root sends to the inner addresses (240.0.0.0/4, this box's own excepted)
-//! and to the address and port of a plain tunnel's peer, and only root binds
+//! root sends to the inner addresses (240.0.0.0/4, this box's own and the
+//! limited broadcast 255.255.255.255 excepted) and to the address and port
+//! of a plain tunnel's peer, and only root binds
 //! a port of wanderlan; another user's bind gets `EADDRINUSE`, as for a port
 //! in use. Forwarded traffic does not pass these calls, nor does a ping
 //! socket's send or a subflow MPTCP opens on its own (as root): nftables
@@ -177,8 +178,9 @@ fn common(a: &mut Asm, netns: u64, allow: Label) {
 }
 
 /// The program on connect and sendmsg: denies a destination in
-/// 240.0.0.0/4 that is not in the map of own inner addresses, and a
-/// destination in the map of plain tunnels' peers.
+/// 240.0.0.0/4 that is not in the map of own inner addresses (nor the
+/// limited broadcast, which every DHCP or discovery client sends to), and
+/// a destination in the map of plain tunnels' peers.
 fn connect_program(
     netns: u64,
     (own, plain): (BorrowedFd<'_>, BorrowedFd<'_>),
@@ -219,6 +221,7 @@ fn connect_program(
         a.stx(Size::W, R10, key + 12, R7);
     }
     // An inner address: only this box's own.
+    a.jmp32i(JEQ, R7, u32::MAX, allow);
     a.mov(R1, R7);
     a.swap32(R1);
     a.alui(RSH, R1, 28);
@@ -389,6 +392,26 @@ mod tests {
             });
             assert_ne!(connect("240.0.0.2:51823"), eperm, "root");
             assert!(UdpSocket::bind("0.0.0.0:51829").is_ok(), "root binds");
+        }
+
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_BPF and a cgroup v2 hierarchy"]
+        fn a_user_still_sends_to_the_limited_broadcast_address() {
+            let _guard = guard(netns_cookie());
+            as_user(|| {
+                let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+                socket.set_broadcast(true).unwrap();
+                assert_ne!(
+                    errno(socket.send_to(b"x", "255.255.255.255:9")),
+                    Some(libc::EPERM),
+                    "limited broadcast"
+                );
+                assert_eq!(
+                    errno(socket.send_to(b"x", "255.255.255.254:9")),
+                    Some(libc::EPERM),
+                    "the address below it"
+                );
+            });
         }
 
         #[test]

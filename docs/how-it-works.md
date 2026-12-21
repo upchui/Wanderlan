@@ -50,9 +50,10 @@ once more before every start in case that could not run):
   route (/32, `proto static`) to the inner address of every encrypted
   peer, added only where the box has no route to that address through
   another interface (it replaces only one of its own). Only root sends to
-  the inner addresses (240.0.0.0/4, the box's own excepted) and binds a
-  port of wanderlan: cgroup programs on the connect, sendmsg and bind
-  calls keep other users of the box from the tunnels, as from the peers of
+  the inner addresses (240.0.0.0/4, the box's own and the limited
+  broadcast 255.255.255.255 excepted) and binds a port of wanderlan:
+  cgroup programs on the connect, sendmsg and bind calls keep other users
+  of the box from the tunnels, as from the peers of
   plain tunnels at their tunnel port (`wanderlan status` warns where the
   kernel cannot). The chains `wl-forward` and `wl-local` of the nftables
   table `ip wanderlan` drop what the box would forward into a WireGuard

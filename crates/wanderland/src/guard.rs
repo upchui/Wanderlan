@@ -145,13 +145,14 @@ fn unescape(text: &str) -> String {
     out
 }
 
-/// True for an address of the tunnels' inner network (240.0.0.0/4).
+/// True for an address of the tunnels' inner network (240.0.0.0/4 but the
+/// limited broadcast, as [`wanderlan_core::sys::sock_guard`] has it).
 fn is_inner(ip: IpAddr) -> bool {
     let v4 = match ip {
         IpAddr::V4(v4) => Some(v4),
         IpAddr::V6(v6) => v6.to_ipv4_mapped(),
     };
-    v4.is_some_and(|v4| v4.octets()[0] >= 240)
+    v4.is_some_and(|v4| v4.octets()[0] >= 240 && v4 != Ipv4Addr::BROADCAST)
 }
 
 /// One socket of a dump: its id for a destroy, its user and its ends.
@@ -249,9 +250,11 @@ mod tests {
     }
 
     #[test]
-    fn the_inner_network_is_all_of_240_0_0_0_4() {
+    fn the_inner_network_is_240_0_0_0_4_but_the_limited_broadcast() {
         assert!(is_inner("240.0.0.1".parse().unwrap()));
         assert!(is_inner("255.255.255.254".parse().unwrap()));
+        assert!(!is_inner("255.255.255.255".parse().unwrap()));
+        assert!(!is_inner("::ffff:255.255.255.255".parse().unwrap()));
         assert!(is_inner("::ffff:248.1.2.3".parse().unwrap()));
         assert!(!is_inner("239.255.255.255".parse().unwrap()));
         assert!(!is_inner("2001:db8::1".parse().unwrap()));

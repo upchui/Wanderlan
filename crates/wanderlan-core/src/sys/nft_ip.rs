@@ -111,8 +111,10 @@ const USERS: &str = "wl users";
 /// Comment prefix of the rules that drop what the box sends to itself at
 /// the port of a plain tunnel: the port.
 const PLAIN_PREFIX: &str = "wl plain ";
-/// The inner addresses of the tunnels and of the relay's legs.
-const INNER: &str = "240.0.0.0/4";
+/// The inner addresses of the tunnels and of the relay's legs: 240.0.0.0/4
+/// but the limited broadcast, which is no address of a tunnel (as for the
+/// cgroup programs of [`super::sock_guard`]).
+const INNER: &str = "240.0.0.0-255.255.255.254";
 /// The base chain of [`Shield`] on what comes in to the box, after the
 /// reassembly of fragments.
 const INPUT_CHAIN: &str = "wl-input";
@@ -1698,8 +1700,8 @@ mod tests {
              flush chain ip wanderlan wl-local\n\
              flush chain ip wanderlan wl-input\n\
              add rule ip wanderlan wl-forward oifname \"wlg*\" drop comment \"wl forward\"\n\
-             add rule ip wanderlan wl-local ip daddr 240.0.0.0/4 ip hdrlength != 5 drop comment \"wl options\"\n\
-             add rule ip wanderlan wl-local ip daddr 240.0.0.0/4 oifname != \"lo\" meta skuid != 0 drop comment \"wl users\"\n\
+             add rule ip wanderlan wl-local ip daddr 240.0.0.0-255.255.255.254 ip hdrlength != 5 drop comment \"wl options\"\n\
+             add rule ip wanderlan wl-local ip daddr 240.0.0.0-255.255.255.254 oifname != \"lo\" meta skuid != 0 drop comment \"wl users\"\n\
              add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
              add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n\
              add rule ip wanderlan wl-input icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,64,8 . @th,136,8 != { 69 . 6, 69 . 17 } counter drop comment \"wl pmtu 1420 other\"\n\
