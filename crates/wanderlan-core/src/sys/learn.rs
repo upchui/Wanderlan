@@ -1497,7 +1497,7 @@ mod tests {
                 a.movi(R3, i32::from(vid));
                 a.call(SKB_VLAN_PUSH);
                 a.mov(R1, R6);
-                insns = a.finish();
+                insns = a.finish().unwrap();
             }
             insns.extend(hookgen::program(spec));
             assert_eq!(set_map(&mut insns, map.fd().as_raw_fd()), 1);

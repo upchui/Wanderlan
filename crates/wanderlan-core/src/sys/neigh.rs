@@ -630,7 +630,7 @@ mod tests {
                 a.call(SKB_CHANGE_TYPE);
                 a.mov(R1, R6);
             }
-            let mut insns = a.finish();
+            let mut insns = a.finish().unwrap();
             insns.extend(hookgen::program(&spec));
             set_maps(
                 &mut insns,
@@ -639,7 +639,8 @@ mod tests {
                     (MAP_DHCP_SEEN, maps.dhcp.fd().as_raw_fd()),
                     (MAP_DHCP_SCRATCH, maps.scratch.fd().as_raw_fd()),
                 ],
-            );
+            )
+            .unwrap();
             restricted(|| crate::sys::bpf::load(&insns, "test_neigh"))
                 .unwrap_or_else(|e| panic!("{e}"))
         }
@@ -799,7 +800,7 @@ mod tests {
                         a.call(SKB_CHANGE_TYPE);
                         a.mov(R1, R6);
                     }
-                    let mut insns = a.finish();
+                    let mut insns = a.finish().unwrap();
                     insns.extend(hookgen::program(&spec));
                     set_maps(
                         &mut insns,
@@ -809,7 +810,8 @@ mod tests {
                             (MAP_DHCP_SCRATCH, maps.scratch.fd().as_raw_fd()),
                             (MAP_COUNTERS, counts.fd().as_raw_fd()),
                         ],
-                    );
+                    )
+                    .unwrap();
                     let prog = restricted(|| crate::sys::bpf::load(&insns, "test_flood"))
                         .unwrap_or_else(|e| panic!("{e}"));
                     assert_eq!(

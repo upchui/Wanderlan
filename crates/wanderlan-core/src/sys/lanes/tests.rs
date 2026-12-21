@@ -508,7 +508,8 @@ mod in_kernel {
                         (MAP_LANE_W, maps.weights.fd().as_raw_fd()),
                         (MAP_LANE_TRIAL, maps.trials.fd().as_raw_fd()),
                     ],
-                );
+                )
+                .unwrap();
                 let load = || crate::sys::bpf::load(&insns, "test_lanes").unwrap();
                 let fd = restricted(load);
                 (access, fd)
@@ -911,13 +912,13 @@ mod in_kernel {
         a.call(SET_HASH);
         a.bind(ok);
         a.mov(R1, R6);
-        let mut insns = a.finish();
+        let mut insns = a.finish().unwrap();
         let rest = program(&spec);
         insns.extend(rest.into_iter().skip(1));
         if redirects {
             let mut a = Asm::default();
             a.mov(R0, R1);
-            let ifindex = a.finish()[0];
+            let ifindex = a.finish().unwrap()[0];
             for i in insns
                 .iter_mut()
                 .filter(|i| i.code == JMP | CALL && i.imm == REDIRECT)
@@ -932,7 +933,8 @@ mod in_kernel {
                 (MAP_LANE_W, maps.weights.fd().as_raw_fd()),
                 (MAP_LANE_TRIAL, maps.trials.fd().as_raw_fd()),
             ],
-        );
+        )
+        .unwrap();
         let load = || crate::sys::bpf::load(&insns, "test_steer").unwrap();
         restricted(load)
     }

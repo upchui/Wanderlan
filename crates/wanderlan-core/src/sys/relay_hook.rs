@@ -1282,7 +1282,7 @@ pub(super) fn emit_skip(a: &mut Asm, next: Label) {
 /// sockets): a frame of a flow in [`INJ_MAP`] gets its MACs and VLAN and
 /// goes, marked ([`RELAY_MARK`]), to the ingress of its tunnel; every other
 /// is dropped.
-pub fn inject_program(access: Access) -> Vec<Insn> {
+pub fn inject_program(access: Access) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let drop = a.label();
     let v6 = a.label();
@@ -1369,7 +1369,7 @@ pub fn inject_program(access: Access) -> Vec<Insn> {
 /// takes the device the frame came in on) and passes, or is dropped where
 /// there is none; other segments pass (the stack resets them). Everything
 /// but TCP (of IPv6: right after its header) is dropped.
-pub fn assign_program(access: Access, port: u16) -> Vec<Insn> {
+pub fn assign_program(access: Access, port: u16) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let drop = a.label();
     let pass = a.label();
@@ -2006,7 +2006,8 @@ fn access() -> Access {
 
 /// Loads B3 with the maps `maps`.
 pub fn load_inject(maps: &RelayMaps) -> Result<OwnedFd, LoadError> {
-    let mut insns = inject_program(access());
+    let mut insns = inject_program(access())
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     set_maps(
         &mut insns,
         &[
@@ -2014,14 +2015,17 @@ pub fn load_inject(maps: &RelayMaps) -> Result<OwnedFd, LoadError> {
             (MAP_RL_INJ6, maps.inj6.fd().as_raw_fd()),
             (MAP_RL_CNT, maps.cnt.fd().as_raw_fd()),
         ],
-    );
+    )
+    .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     load_program(&insns, "wl_rl_inject")
 }
 
 /// Loads B4 for the listeners at `port` with the maps `maps`.
 pub fn load_assign(maps: &RelayMaps, port: u16) -> Result<OwnedFd, LoadError> {
-    let mut insns = assign_program(access(), port);
-    set_maps(&mut insns, &[(MAP_RL_CNT, maps.cnt.fd().as_raw_fd())]);
+    let mut insns = assign_program(access(), port)
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
+    set_maps(&mut insns, &[(MAP_RL_CNT, maps.cnt.fd().as_raw_fd())])
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     load_program(&insns, "wl_rl_assign")
 }
 

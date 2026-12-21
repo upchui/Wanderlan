@@ -120,7 +120,7 @@ fn a_test_of_the_breakout_check_is_never_split() {
         a.bind(drop);
         a.movi(R0, 2);
         a.exit();
-        let insns = a.finish();
+        let insns = a.finish().unwrap();
         let at = insns
             .windows(2)
             .position(|w| {
@@ -953,8 +953,8 @@ mod in_kernel {
         let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
         for access in Access::ALL {
             for (what, mut insns) in [
-                ("inject", inject_program(access)),
-                ("assign", assign_program(access, LISTEN_PORT)),
+                ("inject", inject_program(access).unwrap()),
+                ("assign", assign_program(access, LISTEN_PORT).unwrap()),
             ] {
                 set_maps(
                     &mut insns,
@@ -963,7 +963,8 @@ mod in_kernel {
                         (MAP_RL_INJ6, maps.fds().inj6.as_raw_fd()),
                         (MAP_RL_CNT, maps.fds().cnt.as_raw_fd()),
                     ],
-                );
+                )
+                .unwrap();
                 let load = || crate::sys::bpf::load(&insns, "test_relay");
                 let got = if access == Access::Direct && !direct_without {
                     restricted_perfmon(load)

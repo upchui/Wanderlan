@@ -1809,14 +1809,15 @@ mod tests {
             a.bind(done);
             a.movi(R0, TC_ACT_UNSPEC);
             a.exit();
-            let mut insns = a.finish();
+            let mut insns = a.finish().unwrap();
             set_maps(
                 &mut insns,
                 &[
                     (MAP_TUN_CTL, ctl.fd().as_raw_fd()),
                     (MAP_COUNT, count.fd().as_raw_fd()),
                 ],
-            );
+            )
+            .unwrap();
             load_program(&insns, "wl_k6").unwrap()
         }
 

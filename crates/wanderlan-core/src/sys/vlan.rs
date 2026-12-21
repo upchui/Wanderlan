@@ -226,7 +226,7 @@ pub(super) fn legacy_program(rules: &[(u16, TcAction)]) -> Vec<Insn> {
     a.bind(ok);
     a.movi(R0, TC_ACT_OK);
     a.exit();
-    a.finish()
+    a.finish().unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[cfg(test)]
@@ -565,7 +565,7 @@ mod tests {
                 a.call(SKB_VLAN_PUSH);
                 a.mov(R1, R6);
             }
-            let mut insns = a.finish();
+            let mut insns = a.finish().unwrap();
             insns.extend(hookgen::program(spec));
             insns
         }
@@ -627,7 +627,7 @@ mod tests {
                 };
                 let load = |tag| {
                     let mut insns = tagged_first(&spec, tag);
-                    set_maps(&mut insns, &[(MAP_COUNTERS, count.fd().as_raw_fd())]);
+                    set_maps(&mut insns, &[(MAP_COUNTERS, count.fd().as_raw_fd())]).unwrap();
                     crate::sys::bpf::load(&insns, "test_hops").unwrap()
                 };
                 let (plain, tagged) = (load(None), load(Some((0x8100, 30))));

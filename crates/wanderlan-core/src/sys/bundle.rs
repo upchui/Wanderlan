@@ -982,7 +982,7 @@ fn send_mark(a: &mut Asm, to: u32, drop: Label) {
 /// the lock is held, so that no small packet of its flow passes it); one
 /// not due sends the packet round again, out of device `to`; none ends it.
 /// Anything else is dropped.
-pub fn back_program(to: u32) -> Vec<Insn> {
+pub fn back_program(to: u32) -> Result<Vec<Insn>, String> {
     let mut a = Asm::default();
     let a = &mut a;
     let drop = a.label();
@@ -1550,7 +1550,7 @@ fn back_name(to: u32) -> String {
         u32::try_from(random.build_hasher().finish() & 0xffff_ffff).unwrap_or(0)
     });
     let mut hash: u32 = 0x811c_9dc5;
-    for insn in back_program(to) {
+    for insn in back_program(to).into_iter().flatten() {
         for byte in insn.bytes() {
             hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
         }
@@ -1588,8 +1588,8 @@ pub async fn ensure(net: &Netlink) -> Result<(u32, bool), String> {
 fn load_back(to: u32) -> Result<std::os::fd::OwnedFd, String> {
     use std::os::fd::AsRawFd as _;
     let maps = kernel_maps()?;
-    let mut insns = back_program(to);
-    set_maps(&mut insns, &[(MAP_BU_TX, maps.tx.fd().as_raw_fd())]);
+    let mut insns = back_program(to)?;
+    set_maps(&mut insns, &[(MAP_BU_TX, maps.tx.fd().as_raw_fd())])?;
     load(&insns, "wl_rest")
 }
 
