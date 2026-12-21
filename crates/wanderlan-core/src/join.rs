@@ -369,16 +369,6 @@ pub fn add_site(
     if let Some(msg) = site_name_error(name) {
         return Err(JoinError::InvalidName(msg));
     }
-    // A new identity: none with the inner address of a site (WireGuard
-    // gives an address to one peer only).
-    if network.site(id).is_none()
-        && let Some(twin) = crate::topology::inner_twin(network, id)
-    {
-        return Err(JoinError::Collides {
-            site: twin.name.clone(),
-            address: crate::topology::inner_address(&id),
-        });
-    }
     // The same box (its identity). The inviting site itself never joins
     // (it never counts as alive here): a copy of it is refused.
     if let Some(existing) = network.site(id) {
@@ -437,7 +427,9 @@ pub fn add_site(
                     address,
                 });
             }
-            return checked(join_again(network, inviter, existing.id, id, address));
+            let admission = join_again(network, inviter, existing.id, id, address);
+            no_twin(&admission.network, id)?;
+            return checked(admission);
         }
         if !shared {
             return Err(JoinError::AddressTaken {
@@ -487,6 +479,7 @@ pub fn add_site(
             shared: t.shared,
         });
     }
+    no_twin(&new, id)?;
     // The other sites would not take it.
     Limits::for_site_with(Some(network))
         .check(&new)
@@ -508,6 +501,19 @@ pub fn add_site(
         changed: true,
         took_over: None,
     })
+}
+
+/// Refuses the new identity `id` of `network` if another site of it has
+/// its inner address (WireGuard gives an address to one peer only). The
+/// entry it takes over is not in that network any more.
+fn no_twin(network: &Network, id: SiteId) -> Result<(), JoinError> {
+    match crate::topology::inner_twin(network, id) {
+        Some(twin) => Err(JoinError::Collides {
+            site: twin.name.clone(),
+            address: crate::topology::inner_address(&id),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Checks the rules of a new invitation against the network as it is now,
@@ -1252,6 +1258,41 @@ mod tests {
         assert!(!branch.contains("server"), "{branch}");
         assert_eq!(takeover_note(&base, &named("new")), None);
         assert_eq!(takeover_note(&base, &none()), None);
+    }
+
+    #[test]
+    fn a_box_takes_over_the_site_whose_inner_address_its_identity_has() {
+        // The identity of the reset box gives the inner address of the
+        // entry it takes over (found by a search): no other site has it.
+        let mut seen = std::collections::HashMap::new();
+        let (old, reset) = (0u32..)
+            .find_map(|n| {
+                let mut bytes = [9u8; 32];
+                bytes[28..].copy_from_slice(&n.to_be_bytes());
+                let id = SiteId::from_bytes(bytes);
+                seen.insert(crate::topology::inner_address(&id), id)
+                    .map(|other| (other, id))
+            })
+            .unwrap();
+        let mut base = network();
+        base.sites.push(Site {
+            id: old,
+            uplink: Some(site1()),
+            ..Site::new("site2", NEW)
+        });
+        let joiner = Joiner {
+            name: "box",
+            name_is_default: true,
+            address: NEW.into(),
+            id: reset,
+        };
+        let for_site2 = SiteRules {
+            name: Some("site2".into()),
+            ..SiteRules::default()
+        };
+        let took = add_site(&base, site1(), joiner, &BTreeSet::new(), &for_site2).unwrap();
+        assert_eq!(took.took_over, Some(old));
+        assert_eq!(took.site, reset);
     }
 
     #[test]
