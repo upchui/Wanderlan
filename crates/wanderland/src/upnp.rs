@@ -422,6 +422,8 @@ struct State {
     at_router: Option<(String, Ipv4Addr)>,
     /// Why the router in front refused one, by port.
     refused: BTreeMap<(Proto, u16), String>,
+    /// Why NAT-PMP does not listen, where it is on.
+    natpmp_down: Option<String>,
     /// The devices with ports.
     devices: BTreeMap<Ipv4Addr, Device>,
     /// What went by itself since the last report (for the log).
@@ -645,32 +647,57 @@ fn publish(claims: &mut BTreeMap<(String, u64), (String, Ports)>, state: &State,
 struct Sockets {
     ssdp: Arc<UdpSocket>,
     http: TcpListener,
-    /// NAT-PMP, and the tap that sees who sends its requests.
-    natpmp: Option<(UdpSocket, Tap)>,
+    /// NAT-PMP, and the tap that sees who sends its requests; an error
+    /// where it cannot listen (UPnP runs all the same), `None` where it is
+    /// off.
+    natpmp: Option<std::io::Result<(UdpSocket, Tap)>>,
 }
 
 fn open(target: &Target) -> std::io::Result<Sockets> {
-    let mark = Some(target.mark);
+    // (No mark: none set.)
+    let mark = (target.mark != 0).then_some(target.mark);
     // SSDP shares its port with the other services of the box that listen
     // to the group.
     let ssdp = sockopt::bound_socket(false, upnp::SSDP_PORT, &target.router, mark, true)?;
     sockopt::join_group(&ssdp, upnp::SSDP_GROUP, sockopt::ifindex(&target.router))?;
     let http = sockopt::bound_socket(true, upnp::IGD_PORT, &target.router, mark, true)?;
-    let natpmp = if target.natpmp {
-        // The tap first: it sees every request the socket gets.
-        let tap = Tap::open_natpmp(&target.router)?;
-        // Its port alone: no socket of another program gets the requests
-        // of the devices, or answers them.
-        let socket = sockopt::bound_socket(false, upnp::NATPMP_PORT, &target.router, mark, false)?;
-        Some((UdpSocket::from_std(std::net::UdpSocket::from(socket))?, tap))
-    } else {
-        None
-    };
     Ok(Sockets {
         ssdp: Arc::new(UdpSocket::from_std(std::net::UdpSocket::from(ssdp))?),
         http: TcpListener::from_std(std::net::TcpListener::from(http))?,
-        natpmp,
+        natpmp: target.natpmp.then(|| open_natpmp(target)),
     })
+}
+
+/// The socket of NAT-PMP at the router end of `target`, and the tap that
+/// sees who sends its requests.
+fn open_natpmp(target: &Target) -> std::io::Result<(UdpSocket, Tap)> {
+    // The tap first: it sees every request the socket gets.
+    let tap = Tap::open_natpmp(&target.router)?;
+    // Its port alone: no socket of another program gets the requests of
+    // the devices, or answers them.
+    let mark = (target.mark != 0).then_some(target.mark);
+    let socket = sockopt::bound_socket(false, upnp::NATPMP_PORT, &target.router, mark, false)?;
+    Ok((UdpSocket::from_std(std::net::UdpSocket::from(socket))?, tap))
+}
+
+/// Notes why NAT-PMP does not listen (`None`: it does, or it is off): in
+/// the status, and in the log where that is new.
+fn natpmp_down(state: &Mutex<State>, why: Option<String>) {
+    let mut s = lock(state);
+    if let Some(why) = &why
+        && s.natpmp_down.as_ref() != Some(why)
+    {
+        s.notes.push(why.clone());
+    }
+    s.natpmp_down = why;
+}
+
+/// Why NAT-PMP cannot listen at the router end of `target`.
+fn natpmp_why(target: &Target, e: &std::io::Error) -> String {
+    format!(
+        "NAT-PMP cannot listen at {} ({e}); UPnP answers all the same",
+        target.router
+    )
 }
 
 /// Tells the controller the mappings, the state, and what went by itself.
@@ -680,6 +707,9 @@ async fn report(inputs: &mpsc::Sender<Input>, target: &Target, state: &Mutex<Sta
         let mut upstream = s.upstream.clone();
         for (port, why) in &s.refused {
             upstream.push_str(&format!("; {} {}: {why}", port.0.upper(), port.1));
+        }
+        if let Some(why) = &s.natpmp_down {
+            upstream.push_str(&format!("; {why}"));
         }
         let devices = s
             .devices
@@ -1045,16 +1075,24 @@ async fn gateway(
             tokio::spawn(answer_searches(sockets.ssdp.clone(), base.clone())),
             tokio::spawn(serve_http(sockets.http, shared.clone(), net.clone(), index)),
         ];
-        if let Some((socket, tap)) = sockets.natpmp {
-            tasks.push(tokio::spawn(serve_natpmp(
-                socket,
-                tap,
-                shared.clone(),
-                net.clone(),
-                index,
-            )));
+        // NAT-PMP where it can listen (else tried again every 30 s).
+        let mut natpmp_runs = false;
+        match sockets.natpmp {
+            Some(Ok((socket, tap))) => {
+                tasks.push(tokio::spawn(serve_natpmp(
+                    socket,
+                    tap,
+                    shared.clone(),
+                    net.clone(),
+                    index,
+                )));
+                natpmp_runs = true;
+                natpmp_down(&state, None);
+            }
+            Some(Err(e)) => natpmp_down(&state, Some(natpmp_why(&target, &e))),
+            None => natpmp_down(&state, None),
         }
-        let tasks = Tasks(tasks);
+        let mut tasks = Tasks(tasks);
         outward(&target, &state).await;
         notify(&ssdp, &base, true).await;
         report(&inputs, &target, &state).await;
@@ -1136,6 +1174,23 @@ async fn gateway(
                     if last_notify.elapsed() >= Duration::from_secs(900) {
                         last_notify = Instant::now();
                         notify(&ssdp, &base, true).await;
+                    }
+                    if target.natpmp && !natpmp_runs {
+                        match open_natpmp(&target) {
+                            Ok((socket, tap)) => {
+                                tasks.0.push(tokio::spawn(serve_natpmp(
+                                    socket,
+                                    tap,
+                                    shared.clone(),
+                                    net.clone(),
+                                    index,
+                                )));
+                                natpmp_runs = true;
+                                natpmp_down(&state, None);
+                            }
+                            Err(e) => natpmp_down(&state, Some(natpmp_why(&target, &e))),
+                        }
+                        report(&inputs, &target, &state).await;
                     }
                     // The router end created anew: its sockets are dead.
                     if sockopt::ifindex(&target.router) != index {
@@ -3564,5 +3619,31 @@ mod tests {
         let _ = shared.with_table(device, false, |ctx| upnp::handle(&add, ctx));
         assert_eq!(lock(&shared.state).table.mappings.len(), 1);
         assert_eq!(lock(&shared.state).devices[&device], missing);
+    }
+
+    /// Where NAT-PMP cannot listen (its port is another program's), SSDP
+    /// and the control of UPnP still do, and the gateway says why NAT-PMP
+    /// does not answer.
+    #[tokio::test]
+    async fn a_taken_port_of_nat_pmp_leaves_upnp_running() {
+        let _taken = std::net::UdpSocket::bind(("0.0.0.0", upnp::NATPMP_PORT)).unwrap();
+        let target = Target {
+            router: "lo".into(),
+            natpmp: true,
+            ..target()
+        };
+        let opened = open(&target);
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert!(opened.is_ok_and(|s| matches!(s.natpmp, Some(Err(_)))));
+        let state = Mutex::new(State::default());
+        let why = natpmp_why(
+            &target,
+            &std::io::Error::from_raw_os_error(libc::EADDRINUSE),
+        );
+        natpmp_down(&state, Some(why.clone()));
+        natpmp_down(&state, Some(why.clone()));
+        assert_eq!(lock(&state).notes, [why]);
+        natpmp_down(&state, None);
+        assert_eq!(lock(&state).natpmp_down, None);
     }
 }
