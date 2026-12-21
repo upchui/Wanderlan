@@ -87,6 +87,12 @@ fn main() -> ExitCode {
         eprintln!("{TERMINAL_HINT}");
         return ExitCode::from(2);
     }
+    // No program the daemon starts gets more than it has (as under the
+    // unit's NoNewPrivileges, also without it): before any other thread.
+    if let Err(e) = caps::no_new_privs() {
+        eprintln!("wanderland: {e}");
+        return ExitCode::FAILURE;
+    }
     // First of all: on a kernel too old nothing of the box is touched. (The
     // cleanup runs on any.)
     if !args.cleanup
