@@ -37,7 +37,7 @@ const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const CODE_LEN: usize = 10;
 
 /// The request a joining site sends (one JSON line after `JOIN `).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinRequest {
     /// Protocol version, [`PROTOCOL`].
     pub protocol: u32,
@@ -63,6 +63,22 @@ pub struct JoinRequest {
     /// base64. Only sent when asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<String>,
+}
+
+/// Without the code and what proves to know it.
+impl std::fmt::Debug for JoinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("protocol", &self.protocol)
+            .field("code", &"(secret)")
+            .field("name", &self.name)
+            .field("name_is_default", &self.name_is_default)
+            .field("version", &self.version)
+            .field("id", &self.id)
+            .field("proof", &self.proof.as_ref().map(|_| "(secret)"))
+            .field("takeover", &self.takeover)
+            .finish()
+    }
 }
 
 /// The proof of a joining box: the tag over [`proof_parts`] with the keys of
@@ -833,6 +849,56 @@ pub fn target_text(address: IpAddr, port: u16, default_port: u16) -> String {
 mod tests {
     use super::*;
     use crate::config::VlanSet;
+
+    /// The Debug of a join request shows no code, nor what proves it.
+    #[test]
+    fn a_join_request_shows_no_code() {
+        let request = JoinRequest {
+            protocol: PROTOCOL,
+            code: "K7F3Q-9QX2M".into(),
+            name: "lab".into(),
+            name_is_default: false,
+            version: "1.4.0".into(),
+            id: "x".into(),
+            proof: Some(JoinProof {
+                nonce: "ab".into(),
+                tag: "cd".into(),
+            }),
+            takeover: None,
+        };
+        let shown = format!("{request:?}");
+        assert!(
+            !shown.contains("K7F3Q") && !shown.contains("cd\""),
+            "{shown}"
+        );
+        assert!(shown.contains("lab"), "{shown}");
+        let params = crate::api::JoinParams {
+            target: "192.0.2.1".into(),
+            code: "K7F3Q-9QX2M".into(),
+            name: "lab".into(),
+            name_is_default: false,
+            trunk: "ens19".into(),
+        };
+        let invitation = crate::api::Invitation {
+            code: "K7F3Q-9QX2M".into(),
+            command: "wanderlan join 192.0.2.1 K7F3Q-9QX2M".into(),
+            note: None,
+            created_secs: 1,
+            in_use: false,
+            rules: Default::default(),
+            expires_secs: None,
+        };
+        let delete = crate::api::InviteParams {
+            code: "K7F3Q-9QX2M".into(),
+        };
+        for shown in [
+            format!("{:?}", crate::api::Request::Join(params)),
+            format!("{invitation:?}"),
+            format!("{:?}", crate::api::Request::DeleteInvite(delete)),
+        ] {
+            assert!(!shown.contains("K7F3Q"), "{shown}");
+        }
+    }
 
     /// The identity of the test box at `address`: one box per address.
     fn id_of(address: Ipv4Addr) -> SiteId {

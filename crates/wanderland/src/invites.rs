@@ -34,7 +34,7 @@ pub enum Chosen<'a> {
 }
 
 /// One stored invitation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
     /// The code as shown, e.g. `K7F3Q-9QX2M`.
     pub code: String,
@@ -47,6 +47,18 @@ pub struct Invite {
     /// none (an invitation of an earlier version): [`INVITE_VALID_SECS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_secs: Option<u64>,
+}
+
+/// Without the code.
+impl std::fmt::Debug for Invite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invite")
+            .field("code", &"(secret)")
+            .field("created_secs", &self.created_secs)
+            .field("rules", &self.rules)
+            .field("valid_secs", &self.valid_secs)
+            .finish()
+    }
 }
 
 impl Invite {
@@ -64,7 +76,6 @@ impl Invite {
 }
 
 /// The invitations of this site.
-#[derive(Debug)]
 pub struct Invites {
     path: PathBuf,
     list: Vec<Invite>,
@@ -73,6 +84,18 @@ pub struct Invites {
     /// server of this site has the new site already): back if it is rolled
     /// back.
     taken: Option<Invite>,
+}
+
+/// Without the codes.
+impl std::fmt::Debug for Invites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invites")
+            .field("path", &self.path)
+            .field("list", &self.list)
+            .field("reserved", &self.reserved.as_ref().map(|_| "(secret)"))
+            .field("taken", &self.taken)
+            .finish()
+    }
 }
 
 impl Invites {
@@ -265,6 +288,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wl-inv-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("invites.json")
+    }
+
+    /// The Debug of the invitations shows no code.
+    #[test]
+    fn the_invitations_show_no_code() {
+        let path = temp("debug");
+        let mut inv = Invites::load(path.clone());
+        let invite = inv.create(1, SiteRules::default(), 0).unwrap();
+        let shown = format!("{inv:?} {invite:?}");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(!shown.contains(&invite.code), "{shown}");
     }
 
     #[test]

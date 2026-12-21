@@ -535,14 +535,23 @@ impl SiteRules {
 }
 
 /// Parameters of [`Request::DeleteInvite`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteParams {
     /// The invitation code.
     pub code: String,
 }
 
+/// Without the code.
+impl std::fmt::Debug for InviteParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteParams")
+            .field("code", &"(secret)")
+            .finish()
+    }
+}
+
 /// Parameters of [`Request::Join`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinParams {
     /// Site that created the invitation: `<address>` or `<address>:<port>`.
     pub target: String,
@@ -558,8 +567,21 @@ pub struct JoinParams {
     pub trunk: String,
 }
 
+/// Without the code.
+impl std::fmt::Debug for JoinParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinParams")
+            .field("target", &self.target)
+            .field("code", &"(secret)")
+            .field("name", &self.name)
+            .field("name_is_default", &self.name_is_default)
+            .field("trunk", &self.trunk)
+            .finish()
+    }
+}
+
 /// An open invitation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
     /// The code, e.g. `K7F3Q-9QX2M`.
     pub code: String,
@@ -583,6 +605,21 @@ pub struct Invitation {
     /// Unix time it expires; none: valid until it is used or deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_secs: Option<u64>,
+}
+
+/// Without the code (also in the command).
+impl std::fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invitation")
+            .field("code", &"(secret)")
+            .field("command", &"(secret)")
+            .field("note", &self.note)
+            .field("created_secs", &self.created_secs)
+            .field("in_use", &self.in_use)
+            .field("rules", &self.rules)
+            .field("expires_secs", &self.expires_secs)
+            .finish()
+    }
 }
 
 /// Result of [`Request::Join`].

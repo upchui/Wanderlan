@@ -613,8 +613,21 @@ async fn serve(
     // A site of an older version, in the clear: told why not, where it
     // shows it.
     let word = line.split_whitespace().next().unwrap_or_default();
-    let own = wanderlan_core::version_line();
-    let text = match word {
+    let Some(text) = in_the_clear(word, wanderlan_core::version_line())? else {
+        bail!("unknown request {line:?}");
+    };
+    stream.write_all(text.as_bytes()).await?;
+    stream.shutdown().await?;
+    bail!("{from} asked in the clear ({word}): a site of an older version");
+}
+
+/// What this site answers a request `word` in the clear, of a site of an
+/// older version: why not, with the release of this one (of `own`, its
+/// version line; the commit is none of the business of a site that proved
+/// nothing). `None`: no such request.
+fn in_the_clear(word: &str, own: &str) -> Result<Option<String>> {
+    let own = wanderlan_core::release(own);
+    Ok(Some(match word {
         "SYNC" | "STATE" | "SPEED" => format!(
             "NO this site runs wanderlan {own}, which talks to other sites only encrypted: update wanderlan on this site\n"
         ),
@@ -629,11 +642,8 @@ async fn serve(
             text.push('\n');
             text
         }
-        _ => bail!("unknown request {line:?}"),
-    };
-    stream.write_all(text.as_bytes()).await?;
-    stream.shutdown().await?;
-    bail!("{from} asked in the clear ({word}): a site of an older version");
+        _ => return Ok(None),
+    }))
 }
 
 /// Serves the requests inside the channel of a site whose identity the
@@ -1538,6 +1548,18 @@ mod tests {
     /// A peer server asks from its address in the network or from where
     /// this box reaches it (a router in front of it that masquerades what it
     /// sends); a client from anywhere.
+    /// A site that asks in the clear learns the release of this one, not
+    /// the commit it was built from.
+    #[test]
+    fn in_the_clear_a_site_tells_its_release_only() {
+        for word in ["SYNC", "STATE", "SPEED", "JOIN"] {
+            let text = in_the_clear(word, "1.4.0 (c463aa1)").unwrap().unwrap();
+            assert!(text.contains("wanderlan 1.4.0, which"), "{text}");
+            assert!(!text.contains("c463aa1"), "{text}");
+        }
+        assert!(in_the_clear("NETWORK", "1.4.0").unwrap().is_none());
+    }
+
     #[test]
     fn a_peer_asks_from_its_addresses() {
         let a = Identity::from_secret([1; 32]);

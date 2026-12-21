@@ -118,7 +118,7 @@ impl Controller {
         if let Some(why) = join::protocol_error(request.protocol) {
             return error(format!(
                 "this site (wanderland {}): {why}",
-                wanderlan_core::version_line()
+                wanderlan_core::release(wanderlan_core::version_line())
             ));
         }
         let Some(confirmed) = self.confirmed.clone() else {
@@ -312,7 +312,7 @@ impl Controller {
                 site: admission.name,
                 via,
                 network,
-                version: Some(wanderlan_core::version_line().into()),
+                version: Some(wanderlan_core::release(wanderlan_core::version_line()).into()),
             };
         }
         // The new site gets its view of the network only, in the form every
@@ -389,7 +389,7 @@ impl Controller {
                     site,
                     via,
                     network,
-                    version: Some(wanderlan_core::version_line().into()),
+                    version: Some(wanderlan_core::release(wanderlan_core::version_line()).into()),
                 }
             }
             Err(e) => error(format!("cannot add the site here: {}", e.message)),
