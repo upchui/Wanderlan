@@ -3,7 +3,11 @@
 
 begin "Two sites: tunnel, VLAN filtering and ping in VLAN 20"
 
+# The network names each site with the identity of its box.
+identities site1 site2
 network_toml "10-50" site1 site2 >"$RUN_DIR/network-2.toml"
+check "the network names site2 with the identity of its box" \
+  grep -q "^id = \"${IDS[site2]}\"" "$RUN_DIR/network-2.toml"
 for s in site1 site2; do
   configure "$s" "$RUN_DIR/network-2.toml"
   x "$s" "wl-daemon start"
@@ -16,8 +20,7 @@ done
 # their network, every 10 s, or 30 s after that failed.)
 wait_for 60 "the tunnel to site2 is up on site1" x site1 "ip -d link show dev \"\$(tun site2)\" | grep -q 'state UNKNOWN\|state UP'"
 wait_for 60 "the tunnel to site1 is up on site2" x site2 "ip -d link show dev \"\$(tun site1)\" | grep -q 'state UNKNOWN\|state UP'"
-# Until site2 has claimed its identity (at its first start) it is known by
-# its name, its tunnel too (vx-site2).
+# Named by the identity of site2.
 wait_for 60 "its name comes from the identity of site2" \
   x site1 "tun site2 | grep -Eq '^vx[a-z2-7]{13}\$'"
 

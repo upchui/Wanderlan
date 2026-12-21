@@ -562,14 +562,18 @@ channel encrypted between the two identities (Noise XX: `WLC1`, then the
 handshake; the identity a peer names must be the key it holds), with an
 authenticated exchange (`SYNC`): a site gives it to a neighbour whose
 identity it knows, which proves it holds its key. A site that does not
-know the identity of the neighbour yet (one written by hand with its name)
-takes the one the neighbour answers with; and a neighbour that a site
-knows only by its name gets what it may see from that site when it asks
-from its address, with the identity it claims (a key that no site of the
-network has, which it proves; the address is all such a site is known
-by). So two sites that know each other only by their names (the start of
-a network written by hand) exchange their claims; there is no
-unauthenticated request any more. Only a client sends its network to its
+know the identity of the neighbour yet (one added or written by hand with
+its name) learns the one the neighbour proves, and takes its network only
+where a user confirmed that identity (`wanderlan online <site> --identity
+<key>`); otherwise it only shows it (the log, the status) and asks again
+after a while. A neighbour that a site knows only by its name gets what it
+may see from that site when it asks from its address, with the identity
+it claims (a key that no site of the network has, which it proves; the
+address is all such a site is known by). So a network written by hand
+names the sites with the identities of their boxes (`[site."<key>"]`,
+which `wanderlan status` shows on each box before it is configured), or
+each site confirms those of its neighbours; there is no unauthenticated
+request any more. Only a client sends its network to its
 server (a client known only by its name sends nothing). Each
 neighbour is told the version it should have: servers and the uplink the
 whole configuration of this site, a client only its own part. A site that sees a newer version fetches it over

@@ -804,6 +804,7 @@ impl App {
             }
             AskAction::Reset => {}
             AskAction::Rollback => self.rollback(fx),
+            AskAction::ConfirmIdentity { site, key } => self.confirm_identity(site, key, fx),
             AskAction::EncryptAll(on) => self.encrypt_all(on),
             AskAction::DeleteBoxInterface(at) => self.remove_box_interface(at, fx),
             AskAction::DeleteInvite { code, .. } => {

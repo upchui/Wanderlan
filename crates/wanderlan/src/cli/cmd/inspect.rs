@@ -121,6 +121,32 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     for suspect in &st.suspect_macs {
         println!("WARNING: {suspect}");
     }
+    // Sites added by hand: the identity a box offers, in full on a line of
+    // its own, to compare with the one `wanderlan status` shows there.
+    for peer in &st.peers {
+        if let Some(key) = &peer.offered_identity {
+            println!(
+                "WARNING: site \"{}\" offers an identity that is not confirmed here:",
+                peer.name
+            );
+            println!("    {key}");
+            println!(
+                "  Compare it with the identity `wanderlan status` shows on that box, then {}",
+                wl(&format!("online {} --identity <key>", peer.name))
+            );
+        }
+    }
+    for site in st
+        .sites
+        .iter()
+        .filter(|s| s.online && !s.is_self && s.id.is_none())
+    {
+        println!(
+            "WARNING: site \"{}\" is online without a confirmed identity: its tunnels come up once a user confirms the key of its box ({})",
+            site.name,
+            wl(&format!("online {} --identity <key>", site.name))
+        );
+    }
     for other in st.peers.iter().filter_map(|p| p.other_version(&st.version)) {
         println!("WARNING: {other}; this site runs {}", st.version);
     }

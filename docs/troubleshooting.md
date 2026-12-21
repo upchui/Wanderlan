@@ -218,6 +218,14 @@
   an invitation for it: `wanderlan invite --name <site>`; it takes the entry
   with the rules it has (and the role of a server where it is one), so it
   carries no other options.
+* **"offers an identity that is not confirmed here"** in `wanderlan status`
+  (`offers identity …` in the log): a site added by hand, whose box
+  answered with the key shown in full. No key is taken on trust: compare
+  it with the identity `wanderlan status` shows on that box, then
+  `wanderlan online <site> --identity <key>` (or `o` on it in Sites). A
+  key that differs is another box at its address. **"is online without a
+  confirmed identity"**: a site added by hand before 1.4.1; its tunnels
+  come up once its key is confirmed the same way.
 * **"another box joined as …"** on a site: its entry now belongs to another
   box (a reset copy, a cloned machine). Reset this box and join again, or
   remove the other one.

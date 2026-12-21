@@ -174,6 +174,13 @@ pub(super) struct SyncState {
     /// The configurations of peers that could not be applied here (until one
     /// can, or they have another).
     pub(super) sync_failed: BTreeMap<SiteId, SyncFailed>,
+    /// The identities a user confirmed for sites known by their names only
+    /// (added by hand), by their placeholders: the network of such a site
+    /// is taken only from the box that proves this one.
+    pub(super) confirmed_keys: BTreeMap<SiteId, SiteId>,
+    /// The identities such sites proved without one confirmed (or with
+    /// another one): told, not taken.
+    pub(super) offered: BTreeMap<SiteId, SiteId>,
     pub(super) grace: BTreeMap<SiteId, (IpAddr, Instant)>,
     /// The keys of the peers in `grace`: with them they still fetch the new
     /// network (authenticated), e.g. a server that became a client of
@@ -291,6 +298,13 @@ impl SyncState {
         }
     }
 
+    /// `peer` is asked again at once, whatever failed before (a user
+    /// confirmed its identity).
+    pub(super) fn ask_again(&mut self, peer: SiteId) {
+        self.fetch_failures.remove(&peer);
+        self.fetch_backoff.remove(&peer);
+    }
+
     /// Nothing known yet (the start, a reset): a push may go at once (`now`).
     pub(super) fn new(now: Instant) -> Self {
         Self {
@@ -304,6 +318,8 @@ impl SyncState {
             fetch_backoff: BTreeMap::new(),
             fetch_failures: BTreeMap::new(),
             sync_failed: BTreeMap::new(),
+            confirmed_keys: BTreeMap::new(),
+            offered: BTreeMap::new(),
             grace: BTreeMap::new(),
             grace_keys: BTreeMap::new(),
             grace_added: Vec::new(),
@@ -753,8 +769,10 @@ impl Controller {
         // Authenticated with the key of the peer; one whose identity this
         // site does not know yet (named by hand) gives it (and serves this
         // site only if it knows this one's), and its network must give that
-        // site this identity (see `trusted`).
+        // site this identity (see `trusted`). Taken only where a user
+        // confirmed that identity, else only told.
         let keys = self.peer_keys.get(&peer).cloned();
+        let confirmed = self.sync.confirmed_keys.get(&peer).copied();
         let Some(ours) = self.confirmed.as_ref().map(|c| c.network.clone()) else {
             return;
         };
@@ -764,7 +782,14 @@ impl Controller {
         tokio::spawn(async move {
             let result = match keys {
                 Some(k) => sync_net::fetch_sync(target, local, &me, k.id, &k.keys).await,
-                None => fetch_trusting(target, local, &me, peer, &ours).await,
+                None => match fetch_trusting(target, local, &me, peer, &ours).await {
+                    Ok((key, text)) if confirmed == Some(key) => Ok(text),
+                    Ok((key, _)) => {
+                        let _ = inputs.send(Input::Offered { peer, key }).await;
+                        return;
+                    }
+                    Err(e) => Err(e),
+                },
             }
             .map_err(|e| format!("{e:#}"));
             let _ = inputs.send(Input::Fetched { peer, mode, result }).await;
@@ -897,6 +922,42 @@ impl Controller {
             ..Origin::new(api::ChangeKind::Sync)
         }));
         self.set_config(Some(cfg));
+    }
+
+    /// `peer`, known by its name only, proved the identity `key` in a
+    /// fetch that no user confirmed for it: nothing of its network is taken
+    /// (no key is taken on trust). The key is shown in full (the status,
+    /// once in the log) for a user to compare with the one its box shows;
+    /// the site is asked again after the pause of a failed fetch.
+    pub(super) async fn offered(&mut self, peer: SiteId, key: SiteId) {
+        self.fetching = false;
+        self.sync.fetch_announced = None;
+        self.sync.fetch_for = None;
+        self.sync.fetch_failed(peer);
+        let label = self.peer_label(peer);
+        let why = match self.sync.confirmed_keys.get(&peer) {
+            Some(confirmed) => format!(
+                "the box at its address offers identity {key}, not the one confirmed for it ({confirmed}); nothing is taken from it"
+            ),
+            None => format!(
+                "it offers identity {key}, which is taken only once a user confirms it: compare it with the identity `wanderlan status` shows on that box, then `wanderlan online {label} --identity {key}`"
+            ),
+        };
+        if self.sync.offered.insert(peer, key) != Some(key) {
+            self.events.emit(
+                Level::Warn,
+                Some(&label),
+                format!("Site \"{label}\": {why}"),
+            );
+        }
+        // Only the sites known by their names keep theirs.
+        if let Some(c) = &self.confirmed {
+            let network = &c.network;
+            self.sync
+                .offered
+                .retain(|id, _| network.site(*id).is_some_and(|s| !s.has_identity()));
+        }
+        self.retry_apply(Some((peer, &why))).await;
     }
 
     pub(super) async fn fetched(
@@ -1914,21 +1975,22 @@ fn keep_claims(old: &Network, network: &mut Network, received: &Records) -> bool
     changed
 }
 
-/// [`sync_net::fetch_trusting`] from `peer` at `target`: its network only
-/// if it gives that site the identity that answered (see [`trusted`]).
+/// [`sync_net::fetch_trusting`] from `peer` at `target`: the identity
+/// that answered with its network, only if that gives the site this
+/// identity (see [`trusted`]).
 async fn fetch_trusting(
     target: SocketAddr,
     local: Option<IpAddr>,
     me: &Identity,
     peer: SiteId,
     ours: &Network,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(SiteId, String)> {
     let (server, text) = sync_net::fetch_trusting(target, local, me).await?;
     // Its own network has it at its address in ours, not at the one this
     // box may reach it at (`local.toml`).
     let at = ours.site(peer).map_or(target.ip(), |s| s.address);
     trusted(ours, peer, server, at, &text)?;
-    Ok(text)
+    Ok((server, text))
 }
 
 /// Whether the network `text`, fetched from `peer` (a site whose identity
@@ -2093,6 +2155,24 @@ mod tests {
         let gone = "[network]\nvlans = \"10\"\nrevision = 4\n\n[site.b]\naddress = \"10.0.0.2\"\n";
         let err = trusted(&ours, a, proved, at, gone).unwrap_err();
         assert!(err.to_string().contains("no entry"), "{err:#}");
+    }
+
+    #[test]
+    fn files_edited_by_hand_give_a_site_added_by_hand_no_key() {
+        let text = "[network]\nvlans = \"10\"\nrevision = 3\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nserver = \"a\"\n";
+        let old = config::parse_network(text).unwrap().network.unwrap();
+        let (a, b) = (SiteId::provisional("a"), SiteId::provisional("b"));
+        let mine = Identity::from_secret([1; 32]).id();
+        let key = Identity::from_secret([2; 32]).id();
+        let mut new = old.clone();
+        new.rekey(a, mine);
+        new.rekey(b, key);
+        let mut local = config::Local::default();
+        // This box claims its own; the key written for b is not taken.
+        let undone = super::super::unconfirmed_keys(&old, &mut new, &mut local, Some(mine));
+        assert_eq!(undone, vec![("b".to_string(), key)]);
+        assert!(new.site(mine).is_some());
+        assert!(new.site(b).is_some() && new.site(key).is_none());
     }
 
     /// A server here that pushes is a client of this site in its network:

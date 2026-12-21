@@ -281,6 +281,7 @@ fn a_change_that_was_rolled_back_comes_back_into_the_draft() {
             },
             base_revision: None,
             timeout_secs: None,
+            identity: None,
         }),
         Reply::Applied(Applied {
             confirm_within_secs: 60,
@@ -610,6 +611,7 @@ fn edits_made_during_the_countdown_survive_a_rollback() {
             },
             base_revision: None,
             timeout_secs: None,
+            identity: None,
         }),
         Reply::Applied(Applied {
             confirm_within_secs: 60,
@@ -755,6 +757,7 @@ fn a_failed_confirm_after_the_countdown_brings_the_change_back() {
             },
             base_revision: None,
             timeout_secs: None,
+            identity: None,
         }),
         Reply::Applied(Applied {
             confirm_within_secs: 60,
@@ -1061,6 +1064,7 @@ fn a_shows_what_the_unconfirmed_change_did() {
             },
             base_revision: Some(7),
             timeout_secs: None,
+            identity: None,
         }),
         Reply::Applied(applied.clone()),
     ));
@@ -1106,6 +1110,7 @@ fn a_change_in_place_of_the_one_applied_here_does_not_get_its_label() {
             },
             base_revision: Some(7),
             timeout_secs: None,
+            identity: None,
         }),
         Reply::Applied(Applied {
             confirm_within_secs: 60,
@@ -1766,8 +1771,15 @@ fn own_vlans_stay_when_other_changes_are_saved() {
     typed(&mut app, "10-30");
     app.update(key(KeyCode::Enter));
     changed(&app, "the VLANs of a site");
+    // No box has joined as shop: it stays offline without a confirmed
+    // identity. hq, online, goes offline.
+    let before = app.draft.as_ref().unwrap().network_text();
     app.update(ch('o'));
-    changed(&app, "a site online");
+    assert_eq!(app.draft.as_ref().unwrap().network_text(), before);
+    app.sites_selected = 0;
+    assert_eq!(app.draft.as_ref().unwrap().network.sites[0].name, "hq");
+    app.update(ch('o'));
+    changed(&app, "a site offline");
     // What goes to the daemon, with the key older versions know.
     app.update(ch('a'));
     let fx = app.update(key(KeyCode::Enter));

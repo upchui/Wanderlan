@@ -267,8 +267,9 @@ pub(crate) async fn new_network(
         "Network started: site \"{name}\" at {address}, trunk {trunk}, VLANs {}",
         cfg.network.vlans
     );
+    let dry_run = change.dry_run;
     let code = send_edit(&client, None, &cfg.network, local, change, &done).await?;
-    if !change.dry_run {
+    if !dry_run {
         println!("The other sites join with an invitation: {}.", wl("invite"));
     }
     Ok(code)

@@ -19,7 +19,9 @@ check "site5 is unconfigured" x site5 "wanderlan status --json | jq -e '.state =
 check "no bridge, no tunnels and no nftables table are left" \
   x site5 "! ip link show br0 2>/dev/null && ! ip -o link show | grep -q ' vx' && ! nft list table bridge wanderlan 2>/dev/null"
 check "no tc rules are left on the trunk" x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(wl-hooks trunk0 ingress)\" ]"
-check "the identity is gone (the box is a new box now)" x site5 "[ ! -e /var/lib/wanderlan/identity ]"
+# (Asked for its status, a box not configured makes an identity of its own.)
+check "the identity is gone (the box is a new box now)" \
+  test "$(jqs site5 .site_id)" != "$old_id"
 
 # The other sites remove site5 (and its VLAN mappings).
 network_toml "10-50" site1 site2 site3 site4 >"$RUN_DIR/network-4.toml"

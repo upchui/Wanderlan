@@ -358,6 +358,21 @@ pub struct ValidateParams {
     /// run is refused where the change would be.
     #[serde(default)]
     pub base_revision: Option<u64>,
+    /// The identity a user confirms with the change, as for
+    /// [`ApplyParams`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SiteIdentity>,
+}
+
+/// The identity of the box of a site added by hand, confirmed by a user
+/// (`wanderlan online <site> --identity <key>`): the daemon takes the
+/// network and the tunnels of that site only from the box that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteIdentity {
+    /// The site (its name: no box has joined as it yet).
+    pub site: String,
+    /// The identity ([`crate::identity::SiteId`] as text).
+    pub identity: String,
 }
 
 /// Parameters of [`Request::Apply`].
@@ -375,6 +390,11 @@ pub struct ApplyParams {
     /// Confirmation timeout in seconds; defaults to `commit_timeout`.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// The identity of the box of a site added by hand that a user
+    /// confirms with the change; none: none. A daemon before 1.4.1 ignores
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SiteIdentity>,
 }
 
 /// Parameters of [`Request::ApplyFiles`].
@@ -1192,6 +1212,12 @@ pub struct PeerStatus {
     /// The short form of the peer's identity, if it has one.
     #[serde(default)]
     pub identity: Option<String>,
+    /// For a peer known by its name only (added by hand): the identity its
+    /// box proved in full, which this site takes only once a user confirms
+    /// it (`wanderlan online <site> --identity <key>`). Missing where none
+    /// was offered, and from a daemon before 1.4.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_identity: Option<String>,
     /// For a tunnel with a key: whether the peer proved its identity.
     #[serde(default)]
     pub identity_state: Option<IdentityState>,
@@ -4358,11 +4384,13 @@ mod tests {
             Request::Validate(ValidateParams {
                 config: texts.clone(),
                 base_revision: None,
+                identity: None,
             })
         );
         let with_base = Request::Validate(ValidateParams {
             config: texts.clone(),
             base_revision: Some(7),
+            identity: None,
         });
         let text = serde_json::to_string(&with_base).unwrap();
         assert_eq!(

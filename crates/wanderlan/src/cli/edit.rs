@@ -250,6 +250,7 @@ pub(super) async fn finish(
             .call(Request::Validate(ValidateParams {
                 config,
                 base_revision: Some(base_revision),
+                identity: change.identity.clone(),
             }))
             .await?;
         let (errors, rest): (Vec<_>, Vec<_>) =
@@ -271,6 +272,7 @@ pub(super) async fn finish(
             config,
             base_revision: Some(base_revision),
             timeout_secs: change.timeout.map(|t| t.as_secs().max(1)),
+            identity: change.identity.clone(),
         },
     )
     .await?;

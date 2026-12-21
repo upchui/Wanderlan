@@ -202,6 +202,48 @@ impl Controller {
         .find_map(|p| Some((p, taken.get(&p)?.clone())))
     }
 
+    /// The identity a user confirms for a site added by hand (`wanderlan
+    /// online <site> --identity <key>`), checked: the site, known by its
+    /// name only, with the identity to take from its box (none: the site
+    /// has it already).
+    pub(super) fn confirmed_key(
+        &self,
+        confirming: &api::SiteIdentity,
+    ) -> Result<Option<(SiteId, SiteId)>, String> {
+        let Some(c) = &self.confirmed else {
+            return Err("this site is not part of a network".into());
+        };
+        let key = confirming
+            .identity
+            .parse::<SiteId>()
+            .ok()
+            .filter(|k| !k.is_provisional() && wanderlan_core::xeddsa::is_key(k.as_bytes()))
+            .ok_or_else(|| {
+                format!(
+                    "\"{}\" is not the identity of a box (44 characters of base64, as `wanderlan status` shows it there)",
+                    confirming.identity
+                )
+            })?;
+        let site = c.network.find(&confirming.site)?;
+        let name = c.network.label(site.id);
+        if site.id == key {
+            return Ok(None);
+        }
+        if site.has_identity() {
+            return Err(format!(
+                "site \"{name}\" has identity {} already: it changes only when another box joins as it with an invitation for it",
+                site.id
+            ));
+        }
+        if let Some(other) = c.network.site(key) {
+            return Err(format!(
+                "identity {key} is that of site \"{}\"",
+                c.network.label(other.id)
+            ));
+        }
+        Ok(Some((site.id, key)))
+    }
+
     /// What refuses `cfg` as a change made here (its identities kept, see
     /// [`Self::apply`]), the same for a dry run: who may change what, what
     /// this site could not sign, what another network of the box has. A
@@ -563,6 +605,7 @@ impl Controller {
         &self,
         input: &ConfigInput,
         base_revision: Option<u64>,
+        identity: Option<&api::SiteIdentity>,
     ) -> Validation {
         let known = self.confirmed.as_ref().map(|c| &c.network);
         match self.load_input(&input.network, &input.local, known) {
@@ -596,9 +639,15 @@ impl Controller {
                         ),
                     ));
                 }
-                let refused = match bridge {
-                    Err(e) => Some(e),
-                    Ok(()) => self
+                let confirmed = identity.map(|c| self.confirmed_key(c)).transpose();
+                let refused = match (bridge, confirmed) {
+                    (Err(e), _) => Some(e),
+                    (Ok(()), Err(why)) => Some(Diagnostic::error(
+                        ConfigFile::Network,
+                        config::FieldPath::root(),
+                        why,
+                    )),
+                    (Ok(()), Ok(_)) => self
                         .refuse_dry_run(&mut cfg, base_revision)
                         .await
                         .err()
@@ -997,6 +1046,24 @@ impl Controller {
                 "another change made here waits for the newer network of a peer; try again in a moment",
             )));
             return;
+        }
+        // The identity a user confirms with it: from now on the network of
+        // that site is taken from the box that proves it.
+        match params.identity.as_ref().map(|c| self.confirmed_key(c)) {
+            Some(Err(why)) => {
+                let _ = reply.send(Err(ApiError::new(why)));
+                return;
+            }
+            Some(Ok(Some((placeholder, key)))) => {
+                let label = self.peer_label(placeholder);
+                self.sync.confirmed_keys.insert(placeholder, key);
+                // Asked at once, not after the pause of an earlier offer.
+                self.sync.ask_again(placeholder);
+                self.events.info(format!(
+                    "Identity {key} confirmed for site \"{label}\": its network and its tunnels are taken from the box that holds it"
+                ));
+            }
+            Some(Ok(None)) | None => {}
         }
         let cfg = match self.candidate(&params.config) {
             Ok(cfg) => cfg,

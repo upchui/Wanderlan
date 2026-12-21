@@ -400,18 +400,28 @@ the way, and its VNI tells boxes apart but does not stop someone who can
 see the traffic.
 
 A tunnel needs the identities of both sites: until a site knows that of a
-neighbour (a site no box has joined as yet, or right after the start of a
-site written by hand, until the sites have exchanged their identities)
-there is no tunnel between them, and the status says why; nor is the
-neighbour probed: it only gets a hello now and then, which proves nothing
-and tells the revision of the network (its own probes are answered). A
-site written by hand with its name takes the network from that neighbour
-with the identity the neighbour gives; the neighbour gives it to sites
-whose identity it knows, and to a site it knows only by its name when that
-one asks from its address with the key it claims (no site of the network
-has that key). So the claims of two sites written by hand reach each
-other. Sites of older versions without identities get no tunnel until
-they are updated (update all sites).
+neighbour (a site no box has joined as yet, a site added or written by
+hand without the key of its box) there is no tunnel between them, and the
+status says why; nor is the neighbour probed: it only gets a hello now and
+then, which proves nothing and tells the revision of the network (its own
+probes are answered). **No key is taken on trust.** A site added by hand
+gets the key of its box in one of two ways: given when it is added
+(`wanderlan site add <name> <address> --identity <key>`, or written in the
+file as its table name `[site."<key>"]`; it starts online), or confirmed
+later (`wanderlan online <site> --identity <key>`, or `o` in the terminal
+UI, which shows the key and asks; until then it stays offline). The box
+shows its identity with `wanderlan status`, also before it is configured.
+A site known by its name only proves the key it holds when this site asks
+it for its network; that key is shown in full (the log, `wanderlan
+status`, the details of the peer in the terminal UI) for a user to compare
+with the one its box shows, and the network of that site is taken only
+from the box that proves the confirmed key, never by itself. An edit (the
+files, `wanderlan apply`) gives no site a key; a box claims its own. A
+neighbour gives its network to sites whose identity it knows, and to a
+site it knows only by its name when that one asks from its address with
+the key it claims (no site of the network has that key). Sites of older
+versions without identities get no tunnel until they are updated (update
+all sites).
 
 ## Encryption
 

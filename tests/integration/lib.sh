@@ -9,6 +9,8 @@ CASE=""
 # Site name -> transport address and VLAN host number.
 declare -A ADDR=([site1]=10.100.1.10 [site2]=10.100.2.10 [site3]=10.100.11.10 [site4]=10.100.12.10 [site5]=10.100.13.10)
 declare -A HOSTNUM=([site1]=1 [site2]=2 [site3]=11 [site4]=12 [site5]=13)
+# The identities of the boxes (see `identities`), by service.
+declare -A IDS=()
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
@@ -180,12 +182,17 @@ network_toml() {
   next_revision
   printf '[network]\nrevision = %s\nvlans = "%s"\nmtu_probe_interval = "%s"\ncommit_timeout = "%s"\n' \
     "${REVISION:-$NETWORK_REVISION}" "$vlans" "${PROBE_INTERVAL:-15s}" "${COMMIT_TIMEOUT:-60s}"
-  local spec name site_vlans
+  local spec name site_vlans id
   for spec in "$@"; do
     name="${spec%%=*}"
     site_vlans=""
     [[ "$spec" == *=* ]] && site_vlans="${spec#*=}"
     printf '\n[[site]]\nname = "%s"\naddress = "%s"\n' "$name" "${ADDR[$name]}"
+    # The identity of its box: no daemon takes a key it was not given.
+    id=$(site_id "$name")
+    if [ -n "$id" ]; then
+      printf 'id = "%s"\n' "$id"
+    fi
     if [ -n "$site_vlans" ]; then
       printf 'vlans = "%s"\n' "$site_vlans"
     fi
@@ -193,6 +200,31 @@ network_toml() {
   if [ -n "${NETWORK_EXTRA:-}" ]; then
     printf '\n%s\n' "$NETWORK_EXTRA"
   fi
+}
+
+# site_id <site>: the identity of the box of <site>: from its daemon, else
+# as `identities` found it; empty where neither knows it.
+site_id() {
+  local id
+  id=$(status_json "$1" 2>/dev/null | jq -r '.site_id // empty' 2>/dev/null)
+  echo "${id:-${IDS[$1]:-}}"
+}
+
+# identities <service>...: each box has an identity, known to `site_id`: a
+# daemon that does not run is started (not configured yet, it makes its
+# identity when asked) and stopped again.
+identities() {
+  local s
+  for s in "$@"; do
+    if x "$s" "wl-daemon status" >/dev/null 2>&1; then
+      IDS[$s]=$(site_id "$s")
+      continue
+    fi
+    x "$s" "wl-daemon start"
+    wait_for 30 "$s tells the identity of its box" eval "[ -n \"\$(status_json $s | jq -r '.site_id // empty')\" ]"
+    IDS[$s]=$(status_json "$s" | jq -r '.site_id // empty')
+    x "$s" "wl-daemon stop"
+  done
 }
 
 # keyed <site>...: waits until each site has confirmed the identity of all

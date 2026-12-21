@@ -2147,8 +2147,10 @@ impl Form {
         };
         let address = address?;
         let vlans = vlans?;
+        // Offline until the identity of its box is confirmed (o).
         name_ok.then(|| Site {
             vlans,
+            online: false,
             ..Site::new(&name, address)
         })
     }

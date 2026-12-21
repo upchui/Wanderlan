@@ -194,6 +194,14 @@ pub enum Input {
         /// The network text or an error.
         result: Result<String, String>,
     },
+    /// A peer known by its name only proved an identity that no user
+    /// confirmed for it: nothing of its network is taken.
+    Offered {
+        /// The peer.
+        peer: SiteId,
+        /// The identity it proved.
+        key: SiteId,
+    },
     /// The loop guard detected a loop, or an address that is most likely
     /// at two sites (only a warning).
     Loop(LoopReport),
@@ -2183,6 +2191,30 @@ fn keep_ids(old: &Network, new: &mut Network, local: &mut config::Local) {
     }
 }
 
+/// Gives the sites that had no identity in `old` and got one in the files
+/// (`new`, edited by hand) their placeholders back: no edit gives a site a
+/// key (see [`wanderlan_core::policy::check_edit`]); a user confirms the one of its box
+/// (`wanderlan online <site> --identity <key>`). Not the entry of this box
+/// (`me`), which claims its own. Returns their names with the keys written.
+fn unconfirmed_keys(
+    old: &Network,
+    new: &mut Network,
+    local: &mut config::Local,
+    me: Option<SiteId>,
+) -> Vec<(String, SiteId)> {
+    let mut out = Vec::new();
+    for (from, to) in wanderlan_core::rename::rekeys(old, new) {
+        let placeholder = old.site(from).is_some_and(|s| !s.has_identity());
+        if Some(to) == me || to.is_provisional() || !placeholder {
+            continue;
+        }
+        new.rekey(to, from);
+        local.rekey(to, from);
+        out.push((old.label(from), to));
+    }
+    out
+}
+
 fn api_err(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(e.to_string())
 }
@@ -2243,6 +2275,7 @@ impl Controller {
             let before = cfg.clone();
             if let Some(saved) = &saved {
                 keep_ids(saved, &mut cfg.network, &mut cfg.local);
+                self.no_keys_by_hand(saved, cfg);
                 edit = self.edited_by_hand(saved, &mut cfg.network);
             }
             // As written by the daemon: else the identities that were
@@ -2355,6 +2388,17 @@ impl Controller {
             }
             Ok(false) => {}
             Err(e) => self.events.error(format!("{e:#}")),
+        }
+    }
+
+    /// The keys files edited by hand give sites known by their names only
+    /// are not taken ([`unconfirmed_keys`]), with a warning.
+    fn no_keys_by_hand(&self, confirmed: &Network, cfg: &mut Config) {
+        let me = self.own_id();
+        for (site, key) in unconfirmed_keys(confirmed, &mut cfg.network, &mut cfg.local, me) {
+            self.events.warn(format!(
+                "The files give site \"{site}\" identity {key}: not taken, no edit gives a site a key; a user confirms the one of its box: `wanderlan online {site} --identity <key>`"
+            ));
         }
     }
 
@@ -2805,6 +2849,7 @@ impl Controller {
             let mut edit = false;
             if let Some(old) = &known {
                 keep_ids(old, &mut cfg.network, &mut cfg.local);
+                self.no_keys_by_hand(old, &mut cfg);
                 edit = self.edited_by_hand(old, &mut cfg.network);
             }
             // Written back as the daemon writes them (with the identities
@@ -3702,6 +3747,7 @@ impl Controller {
                 self.maybe_sync();
             }
             Input::Fetched { peer, mode, result } => self.fetched(peer, mode, result).await,
+            Input::Offered { peer, key } => self.offered(peer, key).await,
             Input::SyncServed { text } => self.fetched_from_here(&text),
             Input::SyncPush { peer, text, reply } => {
                 let answer = self.pushed_to_us(peer, text).await;
@@ -4323,10 +4369,21 @@ impl Controller {
 
     async fn api(&mut self, request: Request) -> Result<serde_json::Value, ApiError> {
         match request {
-            Request::Status => to_value(&self.status().await),
+            Request::Status => {
+                // A box not configured yet shows its identity too: a site
+                // added by hand elsewhere takes it (`--identity`).
+                if self.config.is_none() {
+                    self.ensure_identity();
+                }
+                to_value(&self.status().await)
+            }
             Request::Subscribe => to_value(&self.events.subscribe().0),
             Request::GetConfig => to_value(&self.config_texts()),
-            Request::Validate(p) => to_value(&self.validate(&p.config, p.base_revision).await),
+            Request::Validate(p) => to_value(
+                &self
+                    .validate(&p.config, p.base_revision, p.identity.as_ref())
+                    .await,
+            ),
             Request::ApplyFiles(params) => {
                 let (network, local) = self.paths.read().map_err(api_err)?;
                 let files = (network.clone(), local.clone());

@@ -349,13 +349,16 @@ Delete an open invitation.
 The code.
 .SS "wanderlan online"
 .SY "wanderlan online"
-\fISITE\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+\fISITE\fR [\fB\-\-identity\fR\ \fIKEY\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
-Take a site online: its tunnels come up (sites that joined with an invitation start offline).
+Take a site online: its tunnels come up (sites that joined with an invitation start offline). A site added by hand goes online with the key of its box (\-\-identity).
 .TP
 \fISITE\fR
 The site.
+.TP
+\fB\-\-identity\fR\ \fIKEY\fR
+The identity of the box of a site added by hand, confirmed: the key \fBwanderlan status\fR shows on that box (44 characters). Its network and its tunnels are taken only from the box that holds it; the status here shows the key the site offers.
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
@@ -563,10 +566,10 @@ Sites by hand: add one, remove one, or set its VLANs. A new site usually joins w
 Examples: \fBwanderlan site add lab 10.8.0.5 \-\-server hq \-\-vlans 10,20\fR, \fBwanderlan site vlans lab default\fR, \fBwanderlan site remove lab\fR.
 .SS "wanderlan site add"
 .SY "wanderlan site add"
-\fINAME\fR \fIADDRESS\fR [\fB\-\-server\fR\ \fISERVER\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-plain\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+\fINAME\fR \fIADDRESS\fR [\fB\-\-server\fR\ \fISERVER\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-plain\fR] [\fB\-\-identity\fR\ \fIKEY\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
-Add a site by hand: online right away and managed by this site.
+Add a site by hand, managed by this site: online with the key of its box (\-\-identity), else offline until that key is confirmed (\fBwanderlan online <name> \-\-identity <key>\fR).
 .TP
 \fINAME\fR
 Its name (a\-z, 0\-9 and \-, at most 12 characters).
@@ -582,6 +585,9 @@ Its VLANs, e.g. 10,20; default: those of the network.
 .TP
 \fB\-\-plain\fR
 Its tunnel runs in the clear, not through WireGuard (a server: its tunnels to the other servers).
+.TP
+\fB\-\-identity\fR\ \fIKEY\fR
+The identity of its box: the key \fBwanderlan status\fR shows on that box (44 characters). Without it the site starts offline, and no key is taken for it until a user confirms one.
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.

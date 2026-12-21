@@ -33,8 +33,14 @@ the sites that are offline.
 
 **Add or remove a site by hand.** Sites, `n` (a client of this site unless
 "Server" says otherwise) or `d` (not while it has clients). CLI:
-`wanderlan site add lab 10.8.0.5 --server hq --vlans 10,20`,
-`wanderlan site remove lab`. A server that is gone for good goes with its
+`wanderlan site add lab 10.8.0.5 --server hq --vlans 10,20 --identity
+<key>`, `wanderlan site remove lab`. The key is the identity of the box of
+`lab`: `wanderlan status` there shows it, also before that box is
+configured. Without it the site starts offline, and no key is taken for
+it on trust: once its box answers, `wanderlan status` here shows the key
+it offers in full; compare it with the one its box shows, then `wanderlan
+online lab --identity <key>` (or `o` on it in Sites, which shows the key
+and asks). A server that is gone for good goes with its
 clients: `wanderlan site remove <server> --with-clients` (see
 [Troubleshooting](troubleshooting.md#server-gone)).
 

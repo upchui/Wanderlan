@@ -87,11 +87,16 @@ only `hq` (as its server) and `lab`.
 
 Names are for people. The daemon writes, sends and compares only this form;
 a site without a box yet (added by hand) has a placeholder instead of an
-identity (marked with a comment) until a box joins as it. Edited by hand,
-a file may name sites by their names: `server = "hq"` (a name only one site
-has), `self = "hq"`, or a new site as `[site.hq]` with its address. The
-daemon replaces them with the identities when it applies or loads the file
-(also after `systemctl reload wanderland`) and writes it back in this form.
+identity (marked with a comment) until a box joins as it, or a user
+confirms the key of its box (`wanderlan online <site> --identity <key>`).
+Edited by hand, a file may name sites by their names: `server = "hq"` (a
+name only one site has), `self = "hq"`, or a new site as `[site.hq]` with
+its address. The daemon replaces them with the identities when it applies
+or loads the file (also after `systemctl reload wanderland`) and writes it
+back in this form. A new site written with the key of its box
+(`[site."<key>"]` with `name`) has that key; an edit gives no other site a
+key: a key written for a site that has a placeholder is not taken (the log
+says so), and `wanderlan apply` refuses it.
 The forms of older versions are read the same way: `[site.<name>]` tables
 (1.0.21 and later) and `[[site]]` with `name`, `[[map]]`, `[[tunnel]]`
 (1.0.20 and older); where the daemon starts with such a file, the file as

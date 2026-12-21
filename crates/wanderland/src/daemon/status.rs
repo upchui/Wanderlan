@@ -505,6 +505,7 @@ impl Controller {
                         )
                     }),
                     identity: t.peer.own_id().map(|id| id.fingerprint()),
+                    offered_identity: self.sync.offered.get(&id).map(ToString::to_string),
                     version: self.runtime.peer_versions.get(&id).cloned(),
                     identity_state: self.peer_keys.contains_key(&id).then(|| {
                         self.runtime
