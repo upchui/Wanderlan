@@ -139,11 +139,12 @@ fn many_problems_leave_the_peers_in_view() {
 }
 
 /// A port the loop guard blocked, when it comes back and how to unblock
-/// it take one row of 80 columns.
+/// it take one row of 80 columns, also with the longest name of an
+/// interface and the longest wait.
 #[test]
 fn a_blocked_port_takes_one_row() {
     let app = connected();
-    let line = " Blocked by the loop guard: vx-lab, again in 4m (3rd)  (select its peer, u)";
+    let line = " Blocked by the loop guard: vx-lab, again in 4m (3rd)  (peer row: u)";
     for (name, width, height) in [
         ("a_blocked_port_80x24", 80, 24),
         ("a_blocked_port_160x40", 160, 40),
@@ -152,6 +153,21 @@ fn a_blocked_port_takes_one_row() {
         assert!(screen.lines().any(|l| l.contains(line)), "{screen}");
         insta::assert_snapshot!(name, screen);
     }
+    let mut app = connected();
+    let mut status = fixtures::status();
+    let port = "vx-abcdefghijkl";
+    status.peers[0].port = port.into();
+    status.blocked = vec![port.into()];
+    status.blocked_retry = vec![wanderlan_core::api::BlockedRetry {
+        port: port.into(),
+        seconds: 3600,
+        count: 12,
+    }];
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let line = format!(" Blocked by the loop guard: {port}, again in 60m (12th)  (peer row: u)");
+    assert!(line.len() <= 80);
+    let screen = render(&app);
+    assert!(screen.lines().any(|l| l.contains(&line)), "{screen}");
 }
 
 #[test]

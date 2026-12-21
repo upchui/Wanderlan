@@ -296,8 +296,8 @@ that would leave untagged with an 802.1Q tag (or one of 0x9100) inside is
 dropped, else a sender in the untagged VLAN that puts two tags on a frame
 would reach the VLAN of the inner one on the next switch. One with an
 802.1ad tag inside leaves and is counted. `wanderlan status` and the
-overview say `Trunk ens19: 2 frames with a VLAN tag inside dropped as
-they would have left untagged (VLAN hopping)` where there were any
+overview say `Trunk ens19: 2 frames with an inner VLAN tag dropped (VLAN
+hopping)` where there were any
 (`--json`: `hop_drops` and `hop_seen` of the trunk), and the event log
 tells it once an hour per trunk while more come.
 

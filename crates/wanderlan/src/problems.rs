@@ -69,9 +69,17 @@ pub fn problems(status: &Status) -> Vec<Problem> {
     if !status.collisions.is_empty() {
         out.push(Problem::new(
             Critical,
-            format!("{} collision", status.collisions.len()),
             format!(
-                "identities that collide, their tunnels not built: {}",
+                "{} collision{}",
+                status.collisions.len(),
+                if status.collisions.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ),
+            format!(
+                "identities that collide (their tunnels are not built): {}",
                 status.collisions.join("; ")
             ),
         ));
@@ -117,7 +125,7 @@ pub fn problems(status: &Status) -> Vec<Problem> {
     if let Some(why) = &status.guard_problem {
         out.push(Problem::new(
             Warning,
-            "guard",
+            "user guard",
             format!("other users of the box are not kept from the tunnels: {why}"),
         ));
     }
@@ -213,7 +221,7 @@ pub fn problems(status: &Status) -> Vec<Problem> {
     if !unconfirmed.is_empty() {
         out.push(Problem::new(
             Warning,
-            format!("{} identity not confirmed", unconfirmed.len()),
+            format!("{} unconfirmed", unconfirmed.len()),
             format!(
                 "sites added by hand without a confirmed identity: {} (`wanderlan status` shows the key; `wanderlan online <site> --identity <key>`)",
                 unconfirmed.join("; ")
@@ -495,7 +503,7 @@ mod tests {
             Some("YeWr6CBY3LsKwD4DLOsL/LX5AT0Fc0ICaFOYuETS1DQ=".into());
         let offered = problems(&status)
             .into_iter()
-            .find(|p| p.short == "1 identity not confirmed")
+            .find(|p| p.short == "1 unconfirmed")
             .expect("a problem");
         assert_eq!(offered.severity, Severity::Warning);
         assert!(

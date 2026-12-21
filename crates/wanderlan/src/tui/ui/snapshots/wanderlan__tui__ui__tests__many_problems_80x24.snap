@@ -4,7 +4,7 @@ expression: screen
 ---
 " 1 Overview 2 Sites 3 VLANs 4 Breakout 5 NAT 6 MACs 7 Log 8 Settings 9 Setup    "
 " hq  server  address 10.8.0.1  trunk ens19  VLANs 10-50                         "
-" Blocked by the loop guard: vx-lab, again in 4m (3rd)  (select its peer, u)     "
+" Blocked by the loop guard: vx-lab, again in 4m (3rd)  (peer row: u)            "
 " Left out, another network of this box has it: VLANs 1 in bridge br0: network   "
 ""iot" has them there                                                            "
 " Left out, another network of this box has it: VLANs 2 in bridge br0: network   "

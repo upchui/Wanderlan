@@ -139,6 +139,9 @@ pub enum Conn {
     Down {
         /// Why (user-friendly message of the client).
         error: String,
+        /// The daemon answered and refused the connection (it takes no
+        /// more).
+        refused: bool,
         /// Ticks until the next attempt.
         retry_in: u32,
     },

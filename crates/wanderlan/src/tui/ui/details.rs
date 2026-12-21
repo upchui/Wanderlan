@@ -583,7 +583,7 @@ fn offered_lines(offered: Option<&str>, width: usize) -> Vec<Line<'static>> {
         return Vec::new();
     };
     let mut lines = vec![Line::from(vec![
-        label("Offered"),
+        label("Offers"),
         Span::styled(key.to_string(), theme::warn()),
     ])];
     lines.extend(labelled(

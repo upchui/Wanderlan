@@ -57,7 +57,7 @@ impl App {
                     self.modal = Some(Modal::Ask(Ask {
                         title: "Confirm identity".into(),
                         text: format!(
-                            "Take {name} online with the identity its box offers?\n\n{key}\n\nCompare it with the identity `wanderlan status` shows on that box: the network and the tunnels of {name} come only from the box that holds it."
+                            "Take {name} online with the identity its box offers?\n\n{key}\n\nCompare it with the identity `wanderlan status` shows on that box: only the box that holds this key can then speak for {name}."
                         ),
                         action: AskAction::ConfirmIdentity { site: id, key },
                     }));
@@ -65,7 +65,7 @@ impl App {
                 None => self.say(
                     MessageKind::Error,
                     format!(
-                        "{name} has offered no identity yet: it goes online with the key of its box (`wanderlan online {name} --identity <key>`, the key `wanderlan status` shows there)."
+                        "{name} has offered no identity yet: take it online with `wanderlan online {name} --identity <key>` (the key `wanderlan status` shows on its box)."
                     ),
                 ),
             }

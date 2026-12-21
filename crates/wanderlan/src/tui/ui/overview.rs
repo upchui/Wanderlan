@@ -409,10 +409,7 @@ fn header_lines(app: &App, status: &Status) -> Vec<(Weight, Line<'static>)> {
         .blocked
         .iter()
         .partition(|b| status.peers.iter().any(|p| p.port == **b));
-    for (ports, how) in [
-        (tunnels, "  (select its peer, u)"),
-        (trunks, "  (trunk port: U unblocks)"),
-    ] {
+    for (ports, how) in [(tunnels, "  (peer row: u)"), (trunks, "  (trunk: U)")] {
         if !ports.is_empty() {
             let names: Vec<String> = ports.iter().map(|p| status.blocked_label(p)).collect();
             lines.push((
