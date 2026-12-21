@@ -132,7 +132,6 @@ pub const SECTIONS: &[Section] = &[
         title: "3 VLANs",
         keys: &[
             ("v", "VLANs of the network (empty: all; e.g. native,10-50)"),
-            ("o", "own VLANs of this site: trunk and own clients only"),
             ("n", "new mapping on a tunnel (source -> mapped or native)"),
             ("e, Enter", "edit the mapping"),
             ("d, Del", "delete the mapping"),
@@ -156,7 +155,9 @@ pub const SECTIONS: &[Section] = &[
                whether a tunnel runs through WireGuard (encrypted) or in the clear, \
                * where the draft differs; w switches it, W all this site may change. \
                WireGuard listens on the tunnel port + 1 (UDP, open it there): at the \
-               server of a client, at both servers between servers.",
+               server of a client, at both servers between servers. Where this site \
+               has own VLANs (only on its trunk and towards its own clients), a line \
+               above names them; wanderlan own-vlans changes them.",
     },
     Section {
         title: "Addresses of this box in VLANs (b in VLANs)",
@@ -682,7 +683,6 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("w", "encrypt"),
                 ("b", "this box"),
                 ("v", "VLANs"),
-                ("o", "own VLANs"),
                 ("/", "search"),
             ],
             View::Vlans => vec![
@@ -693,7 +693,6 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("f", "tunnel"),
                 ("b", "this box"),
                 ("v", "VLANs"),
-                ("o", "own VLANs"),
                 ("/", "search"),
             ],
             View::Macs => vec![

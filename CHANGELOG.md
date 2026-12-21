@@ -28,6 +28,9 @@ All notable changes to wanderlan are documented in this file.
   your own.
 - When wanderlan stops, the box interfaces go with everything else. Older
   versions refuse a `local.toml` with them: remove them before a downgrade.
+- The VLANs of the terminal UI have no key `o` for the own VLANs of this
+  site any more and name them only where it has some; `wanderlan own-vlans`
+  still sets them.
 
 ## [1.4.0] - 2026-12-20
 

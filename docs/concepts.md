@@ -234,7 +234,8 @@ the TUI warn about that. Both rules together keep the network free of loops.
 Besides the VLANs its server gives it, a site can have **own VLANs**: they
 are on its trunk and go to its own clients, but never up to its server. So a
 client can build its own VLANs below it without touching what its server
-decided.
+decided. `wanderlan own-vlans <site> 50,60-70` sets them (`none` takes them
+away).
 
 ## VLAN mappings
 
