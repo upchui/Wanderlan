@@ -47,7 +47,9 @@
 #   SITE_MEM    MiB of site-a and site-b (default MEM, 1024)
 #   STALL_MBIT  the check of stalls: every TCP run reports per 0.25 s, and
 #               one that carried less than this many Mbit/s in any quarter
-#               after its first second fails (the run exits 1 at the end).
+#               after its first second fails, as does one of whose
+#               connections any stood for a second, or that went past the
+#               lane relay (the run exits 1 at the end).
 #               A box short of TCP memory whose relay cut a busy leg stood
 #               for seconds so (1.4.0 on 1 GiB).
 set -euo pipefail
@@ -369,13 +371,15 @@ vm site-b "wanderlan join 10.152.0.1 $code --name site-b --trunk eth1" >>"$RAW/s
   { cat "$RAW/setup.log" >&2; give_up; }
 vm site-a "wanderlan online site-b --confirm" >>"$RAW/setup.log" 2>&1 || { cat "$RAW/setup.log" >&2; give_up; }
 
-# ready <site>: its peer confirmed, the tunnel up and direct, the MSS clamped
-# (after the first path MTU measurement); for the check of stalls also the
+# ready <site>: its peer confirmed, the tunnel up and direct (an encrypted
+# one says "nat" where nothing is between: its VXLAN is that of the NAT
+# tunnels, inside WireGuard), the MSS clamped (after the first path MTU
+# measurement); for the check of stalls also the
 # lane relay ready with its four warm legs (else the first runs go the
 # plain way).
 ready() {
   vm "$1" "wanderlan status --json" | jq -e --arg relay "${STALL_MBIT:+1}" '[.peers[] | .identity_state == "confirmed" and .port_state == "up"
-    and .mss != null and .tunnel == "direct"
+    and .mss != null and (.tunnel == "direct" or .encrypted)
     and ($relay == "" or (.relay.ready and .relay.warm >= 4))] | length > 0 and all' >/dev/null
 }
 for s in "${SITES[@]}"; do
@@ -593,12 +597,34 @@ measure() {
       if [ "$stalled" != 0 ]; then
         fail_note "round $ROUND: $test stood: $stalled quarters of a second below $STALL_MBIT Mbit/s (Mbit/s per quarter: $rates)"
       fi
+      # Each connection by itself: the sum looks good where a few of many
+      # stand (11 of 60 did with 2.4 Gbit/s together).
+      stalled=$(jq '[.intervals[:-1][] | select(.sum.omitted != true) | .streams] | transpose
+        | map(reduce .[] as $q ({n: 0, most: 0};
+            if $q.bytes == 0 then .n += 1 | .most = ([.most, .n] | max) else .n = 0 end) | .most)
+        | map(select(. >= 4)) | length' "$file")
+      record "$test: connections that stood for a second" n "$stalled"
+      [ "$stalled" = 0 ] || fail_note "round $ROUND: $test: $stalled connections stood for a second or more"
+      # (Past the relay it would prove nothing.)
+      local splits
+      splits=$(splits)
+      [ "$splits" -gt "$SPLITS" ] || fail_note "round $ROUND: $test went past the lane relay ($SPLITS splits before it, $splits after)"
+      SPLITS=$splits
     fi
   else
     record "$test: received" Mbit/s "$(jq '.end.sum_received.bits_per_second / 1e6' "$file")"
     record "$test: lost" % "$(jq '.end.sum_received.lost_percent // .end.sum.lost_percent' "$file")"
   fi
   sleep 2
+}
+
+# splits: the connections the lane relay split since the start, of the site
+# that counts fewer.
+splits() {
+  local s
+  for s in "${SITES[@]}"; do
+    vm "$s" "wanderlan status --json" | jq '[.peers[] | .relay.splits // 0] | add // 0'
+  done | sort -n | head -n 1
 }
 
 round() {
@@ -622,6 +648,18 @@ round() {
 
 log "Warming up (not counted)"
 iperf "$RAW/iperf/warmup.json" -t 3 || true
+if [ -n "$STALL_MBIT" ]; then
+  # (The bridges forget their MACs at each change of the topology after the
+  # start: a connection in between goes the plain way.)
+  for _ in 1 2 3 4 5 6; do
+    SPLITS=$(splits)
+    [ "$SPLITS" = 0 ] || break
+    sleep 10
+    iperf "$RAW/iperf/warmup.json" -t 3 || true
+    sleep 2
+  done
+  log "The lane relay split $SPLITS connections before the runs"
+fi
 load_before=$(cut -d' ' -f1-3 /proc/loadavg)
 started=$SECONDS
 for ((ROUND = 1; ROUND <= ROUNDS; ROUND++)); do
