@@ -292,17 +292,17 @@
   reaches the mounts of that thread. So the unit grants
   `CAP_SYS_ADMIN` beside `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_BPF`,
   allows those two namespaces (`RestrictNamespaces=net mnt`) and the calls
-  `mount` and `umount2`; the daemon makes the namespace first of all, in a thread of its
-  own, before any other thread, and then that thread and the main one
-  drop the capability for good (effective, permitted, inheritable, and so
-  ambient); every thread made afterwards has none of it. It drops it also
-  where the relay is off or cannot run, and a daemon that cannot drop it
-  does not run. `NoNewPrivileges=yes` keeps a program the daemon runs
-  (`nft`) from getting it back from the bounding set. The systemd test
-  checks the effective and permitted sets of every thread of the running
-  daemon for it, as for `CAP_PERFMON`. A unit or drop-in that does not
-  grant it (a container, `RestrictNamespaces=yes`) keeps the relay off:
-  it says why, and everything else runs as before.
+  `mount` and `umount2`; the daemon makes the namespace first of all, in a
+  thread of its own, before any other thread, and then that thread and the
+  main one drop the capability for good (effective, permitted,
+  inheritable, and so ambient); every thread made afterwards has none of
+  it. It drops it also where the relay is off or cannot run, and a daemon
+  that cannot drop it does not run. `NoNewPrivileges=yes` keeps a program
+  the daemon runs (`nft`) from getting it back from the bounding set. The
+  systemd test checks the effective and permitted sets of every thread of
+  the running daemon for it, as for `CAP_PERFMON`. A unit or drop-in that
+  does not grant it (a container, `RestrictNamespaces=yes`) keeps the
+  relay off: it says why, and everything else runs as before.
 * **What needs connection tracking stays in nftables**: the IP part of a
   local breakout (marks for the way back, masquerade, the MSS towards its
   uplink, the filters of its router), UPnP/NAT-PMP (port forwardings) and

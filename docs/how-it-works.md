@@ -60,36 +60,36 @@ once more before every start in case that could not run):
   device (comment `wl forward`), and what it sends to an inner address
   with IP options (`wl options`) or from a socket of another user than
   root (`wl users`: also where the cgroup programs are missing, and for
-  what they do not see, such as a ping socket). The chain
-  `wl-input` takes at the inner port only what comes to the box's inner
-  address from the inner address of a peer with the VNI of the tunnel to
-  that peer (comment `wl senders 51824`, after the reassembly of
-  fragments): a VXLAN socket tells its tunnels apart by the VNI alone, and
-  a peer could otherwise send into the tunnel to another peer. Where
-  nftables refuses that rule (it reads the VNI as raw payload), the other
-  chains go in all the same and the reconcile reports the error. Its private key is derived from the identity; each peer has the
-  public key from its probes, the preshared key of the pair and its inner
-  address as allowed IP (/32). A server or a client has the address and WireGuard
-  port of its server as endpoint (a client with a keepalive every 25 s),
-  as do servers among each other; a server has none for its clients and
-  takes the address their packets come from. WireGuard also follows a
-  server whose packets come from elsewhere (a NAT in front of it that
-  gives them another source port): the endpoint is left there while the
-  session lives, and set again at once where another one is wanted, or
-  once there was no handshake for three minutes. (A server that moves its
-  ports says so a moment before it moves: what it still sent from the old
-  one draws the endpoint back there. So it is set once more three seconds
-  later, where it is the one it was before.) A peer whose probes say
-  it restarted is set anew at once (no wait for the next handshake), and
-  again every second for 10 s, where no handshake followed: the peer
-  learns this site's key from the same probe whose answer tells of its new
-  run, so the first handshake may come before it put this site into its
-  device, and WireGuard itself would try again only 5 s later. (Where the
-  round trip is more than half a second, twice that apart: set anew, the
-  peer drops the answer on its way.) A device of the run before is taken
-  over as it is, its sessions kept. A rule in
-  the chain `pre` of the nftables table `ip wanderlan` drops UDP to the
-  tunnel port + 2 that did not come in at the device or, with
+  what they do not see, such as a ping socket). The chain `wl-input` takes
+  at the inner port only what comes to the box's inner address from the
+  inner address of a peer with the VNI of the tunnel to that peer (comment
+  `wl senders 51824`, after the reassembly of fragments): a VXLAN socket
+  tells its tunnels apart by the VNI alone, and a peer could otherwise
+  send into the tunnel to another peer. Where nftables refuses that rule
+  (it reads the VNI as raw payload), the other chains go in all the same
+  and the reconcile reports the error. Its private key is derived from the
+  identity; each peer has the public key from its probes, the preshared
+  key of the pair and its inner address as allowed IP (/32). A server or a
+  client has the address and WireGuard port of its server as endpoint (a
+  client with a keepalive every 25 s), as do servers among each other; a
+  server has none for its clients and takes the address their packets come
+  from. WireGuard also follows a server whose packets come from elsewhere
+  (a NAT in front of it that gives them another source port): the endpoint
+  is left there while the session lives, and set again at once where
+  another one is wanted, or once there was no handshake for three minutes.
+  (A server that moves its ports says so a moment before it moves: what it
+  still sent from the old one draws the endpoint back there. So it is set
+  once more three seconds later, where it is the one it was before.) A
+  peer whose probes say it restarted is set anew at once (no wait for the
+  next handshake), and again every second for 10 s, where no handshake
+  followed: the peer learns this site's key from the same probe whose
+  answer tells of its new run, so the first handshake may come before it
+  put this site into its device, and WireGuard itself would try again only
+  5 s later. (Where the round trip is more than half a second, twice that
+  apart: set anew, the peer drops the answer on its way.) A device of the
+  run before is taken over as it is, its sessions kept. A rule in the
+  chain `pre` of the nftables table `ip wanderlan` drops UDP to the tunnel
+  port + 2 that did not come in at the device or, with
   [lanes](#wireguard-lanes), at one of its lane devices that takes in what
   it decrypts (comment `wl guard 51824 wlgx`, `wl guard 51824
   wlgx,wlgx1,wlgx2`). Nothing of it needs IPv6, nor a sysctl: a box with IPv6
@@ -588,23 +588,24 @@ version answers none of theirs: it reads only the version a `WLP3` probe
 names, for the status and the log ("… runs wanderlan 1.1.N, which sends
 its control traffic in the clear …"). Anyone may send such a probe from
 the address of a neighbour: while the probes of version 4 of a neighbour
-count (one counted within the last minute), those of an older version
-say nothing of it, and one that names no version is only logged. A request counts only if it is
-newer than every one of the same run of the peer before it (nonce and
-sequence number), so a copy sent again changes nothing; after a change of
-the control port the old socket answers on and sends the peer a request
-with the new ports, until every neighbour uses them (over a restart of
-the daemon too: a neighbour that is off finds the site there when it comes
-back). Where the site needs the old port for its tunnels now, it tells the
-clients the new ports from there and closes it at once. A server never
-contacts a client first, so a client looks for a server that did not
-answer two probes in a row: it also asks (with every probe for a minute,
-then with every sixth) at the control port of the server's entry in its
-own network and at the last eight where it knew the server (it keeps them
-over a restart), where a server is that took a change back, and at the
-ports (up to six below) from which a site needs the one it was at for its
-tunnels, where a server is that moved while the client was off. Where the
-server is, it answers with a request of its own, with the ports it uses.
+count (one counted within the last minute), those of an older version say
+nothing of it, and one that names no version is only logged. A request
+counts only if it is newer than every one of the same run of the peer
+before it (nonce and sequence number), so a copy sent again changes
+nothing; after a change of the control port the old socket answers on and
+sends the peer a request with the new ports, until every neighbour uses
+them (over a restart of the daemon too: a neighbour that is off finds the
+site there when it comes back). Where the site needs the old port for its
+tunnels now, it tells the clients the new ports from there and closes it
+at once. A server never contacts a client first, so a client looks for a
+server that did not answer two probes in a row: it also asks (with every
+probe for a minute, then with every sixth) at the control port of the
+server's entry in its own network and at the last eight where it knew the
+server (it keeps them over a restart), where a server is that took a
+change back, and at the ports (up to six below) from which a site needs
+the one it was at for its tunnels, where a server is that moved while the
+client was off. Where the server is, it answers with a request of its own,
+with the ports it uses.
 
 ## Synchronisation
 
@@ -651,9 +652,10 @@ ports): 8 from one source (an IPv4 address, an IPv6 /64), 32 from one IPv6
 /48, and the last 16 only for connections from the address of a known
 peer. Until it named its request in the channel (or sent the first message
 of a join), a connection has 5 s; a site closes one beyond the limits at
-once and logs that once a minute. A site that finds the connection closed
-at once says so ("… closed the connection at once (busy or a firewall)"),
-or that the peer runs an older wanderlan where its probes say so.
+once and logs that once a minute at most. A site that finds the
+connection closed at once says so ("… closed the connection at once (busy
+or a firewall)"), or that the peer runs an older wanderlan where its
+probes say so.
 
 Over IPv6 every site listens on its address, and its probes and
 connections leave from there (not from a temporary address of the privacy
