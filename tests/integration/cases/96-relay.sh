@@ -45,7 +45,9 @@
 # compression and the split between the boxes off at site2 and fragments
 # lost the same, through the detour of the box. There both boxes bundle
 # the rests of those tunnel packets: datagrams of mixed sizes both ways at
-# once arrive with their content, in order and once (udp-check), also
+# once arrive with their content, in order and once (udp-check; where the
+# kernel of the box that receives changes the order behind WireGuard, before
+# Linux 6.16, the bundles in order and at most 2 % late), also
 # while either box restarts; with it off at site2 (WANDERLAN_BUNDLE=0)
 # both boxes' kernels fragment as before. A restart leaves nothing
 # twice, and the compression runs both ways again. The compression of the
@@ -1018,7 +1020,7 @@ relay_fit96() {
   dev=$(dev96 natc1 10.100.2.10)
   me=$(x natc1 "ip -o -4 addr show dev $dev | awk '{print \$4; exit}'")
   me=${me%/*}
-  x natc1 "rm -f /tmp/fit96.txt; (timeout 300 tcpdump -nli $dev 'udp and host 10.100.2.10 and ip[2:2] > 1000' > /tmp/fit96.txt 2>/dev/null &); sleep 1"
+  x natc1 "rm -f /tmp/fit96.txt; (timeout 300 tcpdump -nli $dev 'udp and host 10.100.2.10 and not port 51821 and ip[2:2] > 1000' > /tmp/fit96.txt 2>/dev/null &); sleep 1"
   x c-site2 "rm -f /tmp/fit96.out; (timeout 120 nc -l 5186 > /tmp/fit96.out) >/dev/null 2>&1 & sleep 1"
   check "path $pmtu ($tag): VLAN 20: 16 MiB from natc1's client to site2's" \
     x c-natc1 "timeout 120 nc -N 10.20.0.2 5186 < /tmp/fit96.bin"
@@ -1045,8 +1047,14 @@ relay_fit96() {
   check "path $pmtu ($tag): natc1, site2, the router and the NAT fragmented none of the legs' packets" \
     test "$made" -le 100
   # Each way: the UDP payload most of the large packets had (the legs'
-  # full segments), how many, and how many were larger: only the probes of
-  # the path MTU (a full frame through WireGuard, two per measurement).
+  # full segments), how many, and how many were larger: none. The capture
+  # leaves out the control port (51821): the boxes measure the path with
+  # packets larger than it takes, whenever a measurement is due. One that
+  # finds the path as it was sends five that count here (1464 and 1465 with
+  # DF, three of 1586 without: 1464 is a packet of 1492, larger than the
+  # legs' 1456 since these go without the MPTCP option), a search from the
+  # start sixteen. Up to four larger ones were allowed for them before, and
+  # the check failed when a measurement fell into the transfer.
   sizes=$(x natc1 "awk -v me=$me -v top=$((mtu + 32)) '{ l = 0; for (i = 1; i < NF; i++) if (\$i == \"length\") l = \$(i + 1) + 0
       w = index(\$3, me \".\") == 1 ? \"out\" : \"in\"
       c[w \" \" l]++; if (l > top) big[w]++ }
@@ -1054,10 +1062,10 @@ relay_fit96() {
       print m[\"out\"] + 0, n[\"out\"] + 0, big[\"out\"] + 0, m[\"in\"] + 0, n[\"in\"] + 0, big[\"in\"] + 0 }' /tmp/fit96.txt")
   info "path $pmtu: the legs' packets on natc1's way out: UDP payload of most, how many, how many larger; on its way in: $sizes"
   read -r -a sizes <<<"$sizes"
-  check "path $pmtu ($tag): natc1's legs send packets of $((mtu + 60)) bytes on the path (UDP payload $((mtu + 32))), none larger but the probes" \
-    test "${sizes[0]:-0}" = $((mtu + 32)) -a "${sizes[1]:-0}" -ge 1000 -a "${sizes[2]:-9}" -le 4
+  check "path $pmtu ($tag): natc1's legs send packets of $((mtu + 60)) bytes on the path (UDP payload $((mtu + 32))), none larger" \
+    test "${sizes[0]:-0}" = $((mtu + 32)) -a "${sizes[1]:-0}" -ge 1000 -a "${sizes[2]:-9}" = 0
   check "path $pmtu ($tag): site2's too" \
-    test "${sizes[3]:-0}" = $((mtu + 32)) -a "${sizes[4]:-0}" -ge 1000 -a "${sizes[5]:-9}" -le 4
+    test "${sizes[3]:-0}" = $((mtu + 32)) -a "${sizes[4]:-0}" -ge 1000 -a "${sizes[5]:-9}" = 0
 }
 relay_fit96 1500 1440 "fragments pass"
 
@@ -1135,18 +1143,59 @@ bundle_udp96() {
   echo "$(cat "$RUN_DIR/bundle96-out") $(x c-site2 "cat /tmp/bundle96.txt")"
   echo "$(cat "$RUN_DIR/bundle96-back") $(x c-natc1 "cat /tmp/bundle96.txt")"
 }
+# napi96 <box>: how WireGuard hands on there what it decrypted: "1" in a
+# kernel thread per peer (threaded NAPI, the default from Linux 6.16 on),
+# "0" in softirq; anything else is what came instead of an answer.
+napi96() {
+  x "$1" "cat /sys/class/net/wlgx*/threaded 2>&1 | sort -u | paste -sd ' '"
+}
+# order96 <what> <box that received> <its napi96> <arrived> <behind a later
+# one> <its count of late bundles before> <after>: the order of the
+# datagrams. In softirq WireGuard's delivery moves between the CPUs, and the
+# queues behind it are one per CPU: two CPUs empty theirs each in its own
+# time, bundled or not (docs/how-it-works.md). In the lab that put up to
+# 0.5 % of a round behind a later one; a flow spread over two CPUs had 8 %
+# and more. So there the box's own count has to stay (the bundles are still
+# in order where it counts them), and at most 2 % may come late.
+order96() {
+  local got=${4:-0}
+  local behind=${5:-$got}
+  case $3 in
+    1) check "$1: in order" test "$got" -gt 0 -a "$behind" = 0 ;;
+    0)
+      check "$1: at most 2 % behind a later one ($2's WireGuard receives in softirq)" \
+        test "$got" -gt 0 -a $((behind * 100)) -le $((got * 2))
+      check "$1: no bundle came to $2 behind a later one (its count: ${6:-none} before, ${7:-none} after)" \
+        test "${7:-none}" -eq "${6:-none}"
+      ;;
+    *) fail "$1: in order: cannot tell how $2's WireGuard receives (/sys/class/net/wlgx*/threaded there: '$3', not 0 or 1)" ;;
+  esac
+}
 # bundle_check96 <tag> <seconds> <idle> <percent lost at most> [<command>]
 # (BEHIND=1: the order is not checked, only told.)
 bundle_check96() {
-  local to sent got wrong behind twice gap from want
-  while read -r to want sent got wrong behind twice gap from; do
-    info "$1: to $to: $sent sent, $got arrived, $wrong wrong, $behind behind a later one, $twice twice, at most ${gap} ms without one"
+  local to sent got wrong behind twice gap from want b line
+  local -a lines
+  local -A napi late0 late1
+  for b in site2:natc1 natc1:site2; do
+    napi[${b%:*}]=$(napi96 "${b%:*}")
+    late0[${b%:*}]=$(relay_peer96 "${b%:*}" "${b#*:}" '.wireguard.bundle.behind')
+  done
+  mapfile -t lines < <(bundle_udp96 "$2" "$3" "${5:-}" | sed -e '1s/^/c-site2 10.20.0.31 /' -e '2s/^/c-natc1 10.20.0.2 /')
+  for b in site2:natc1 natc1:site2; do
+    late1[${b%:*}]=$(relay_peer96 "${b%:*}" "${b#*:}" '.wireguard.bundle.behind')
+  done
+  for line in "${lines[@]}"; do
+    read -r to want sent got wrong behind twice gap from <<<"$line"
+    b=${to#c-}
+    info "$1: to $to: $sent sent, $got arrived, $wrong wrong, $behind behind a later one, $twice twice, at most ${gap} ms without one; $b: threaded NAPI ${napi[$b]}, late bundles ${late0[$b]} before, ${late1[$b]} after"
     check "$1: to $to: at most $4 % of the datagrams of mixed sizes lost" \
       test "${sent:-0}" -ge 1000 -a $((${got:-0} * 100)) -ge $((${sent:-0} * (100 - $4)))
     check "$1: to $to: each with its content, once, from its sender${BEHIND:+ (the order unchecked)}" \
       test "${wrong:-x} ${twice:-x} ${from:-x}" = "0 0 ::ffff:$want"
-    [ -n "${BEHIND:-}" ] || check "$1: to $to: in order" test "${behind:-x}" = 0
-  done < <(bundle_udp96 "$2" "$3" "${5:-}" | sed -e '1s/^/c-site2 10.20.0.31 /' -e '2s/^/c-natc1 10.20.0.2 /')
+    [ -n "${BEHIND:-}" ] ||
+      order96 "$1: to $to" "$b" "${napi[$b]}" "$got" "$behind" "${late0[$b]}" "${late1[$b]}"
+  done
 }
 for b in natc1:site2 site2:natc1; do
   wait_eq 60 "path 1492 (fragments lost): ${b%%:*} bundles the rests to ${b#*:}" "true true true true" \
@@ -1199,7 +1248,7 @@ wait_for 30 "natc1: the route to site2's address in WireGuard has its MTU again"
 for c in "c-natc1 10.20.0.2" "c-site2 10.20.0.31"; do
   wait_for 60 "bundling off at site2: pings pass from ${c% *}" x "${c% *}" "ping -c 3 -i 0.2 -W 1 ${c#* }"
 done
-BEHIND=1 bundle_check96 "bundling off at site2" 4 2 1
+bundle_check96 "bundling off at site2" 4 2 1
 udp_sizes96 "bundling off at site2, compressed" whole
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "site2: the daemon runs again" x site2 "wanderlan status --json"

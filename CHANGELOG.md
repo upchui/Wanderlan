@@ -2,6 +2,13 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [Unreleased]
+
+- `docs/how-it-works.md` says why some UDP datagrams reach a device behind a
+  later one on a box with a kernel before 6.16 (about 1 in 1,000, mostly by
+  one place), with the bundling and without: the kernel changes their order
+  behind WireGuard. Nothing changed in the program.
+
 ## [1.4.0] - 2026-12-20
 
 - wanderlan needs Linux 6.6 or later; what counts is the kernel that runs
