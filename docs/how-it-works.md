@@ -935,6 +935,25 @@ it was, so the rules of the table hold for it as for any other: one frame
 never gets to the device or VLAN of another. A box that starts again has
 another epoch, and pieces of two runs never meet.
 
+**The order behind WireGuard.** Where the kernel of the box that receives
+lets WireGuard receive in softirq (the default before Linux 6.16:
+`/sys/class/net/wlg*/threaded` says 0), some datagrams reach the devices
+behind a later one, bundled or not. WireGuard decrypts on every core, and the
+core that finished last hands on what is ready, so its delivery moves from
+core to core. The queues behind it (the GRO cells of the VXLAN interface, the
+backlogs of the veths) are one per core, and two cores empty theirs each in
+its own time. The bundles are still in order where the program puts them
+together: `behind` in the status stays 0. In VMs of three cores it was some
+10 of 10,000 datagrams at 50 Mbit/s (6.6 and 6.12) and 70 at 1.4 Gbit/s
+(6.12), four of five by one place, half of them by less than 10 µs. TCP, QUIC
+and the jitter buffer of a call take that nearly always without a loss;
+`iperf3 -u` counts it as out of order. From 6.16 on WireGuard receives in a
+kernel thread per peer (threaded NAPI, `threaded` says 1): with it none of
+1.9 million datagrams came late (6.18, and 6.6 and 6.12 with it switched on
+by hand). The daemon leaves the setting as the kernel has it: 6.6 and 6.12
+had the thread by default for some releases and took it back, since under
+heavy load the packets of a peer could stop for good (CVE-2026-52945).
+
 **Loss.** A lost packet costs the frames that had a piece in it, two at most;
 the next packet stands for itself. Of packets lost at random that is as many
 as with the kernel's fragments, whose loss costs the frame too. It differs
