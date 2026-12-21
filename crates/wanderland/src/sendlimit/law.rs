@@ -2091,7 +2091,8 @@ impl<K: Ord + Clone> Law<K> {
             // not.)
             let checks = |t: &Tunnel| t.checking() && t.sending(now) > 0.0;
             if !self.tunnels.values().any(checks) {
-                self.lent = None;
+                // (What was lent for a check that did not end goes back.)
+                self.give_back_any(now);
                 if !keys.iter().any(|k| self.full_for(k, now)) {
                     self.next_try(&keys, now);
                 }
@@ -2201,8 +2202,16 @@ impl<K: Ord + Clone> Law<K> {
                 } else {
                     self.share(key, now);
                 }
-            } else if self.tunnels.get(key).is_some_and(|t| !t.checking()) {
-                self.keep_lent(key);
+            } else if let Some(t) = self.tunnels.get(key)
+                && !t.checking()
+            {
+                // (A loss that stayed at any rate did not go with what was
+                // lent.)
+                if matches!(t.said.last(), Some(Said::Random { .. })) {
+                    self.give_back(key, now);
+                } else {
+                    self.keep_lent(key);
+                }
                 let others = self.others(key, now);
                 if let Some(t) = self.tunnels.get_mut(key) {
                     t.along = Some(t.along.map_or(others, |a| a.max(others)));
@@ -2305,7 +2314,7 @@ impl<K: Ord + Clone> Law<K> {
             }
             return;
         }
-        self.lent = None;
+        self.give_back_any(now);
         // Those that want less than their share first: the rest is for the
         // others.
         got.sort_by(|a, b| a.3.total_cmp(&b.3));
@@ -2457,6 +2466,11 @@ impl<K: Ord + Clone> Law<K> {
             self.apart.insert(pair, now + APART);
             return false;
         }
+        // (Once again for one that carries more by now, then not for a while:
+        // what it carries is what its peer says.)
+        if before.is_some_and(|(t, _)| now - t < APART) {
+            self.apart.insert(pair, now + APART);
+        }
         // (If they share an upload, it carries what that found, and not what
         // both seem to get through now: a part of it fills the buffer, and
         // with more than there is the loss would stay.)
@@ -2510,6 +2524,13 @@ impl<K: Ord + Clone> Law<K> {
             *cuts = 0;
         }
         self.apart.insert((lent.to, lent.by), now + APART);
+    }
+
+    /// What is lent goes back, whoever it went to.
+    fn give_back_any(&mut self, now: f64) {
+        if let Some(to) = self.lent.as_ref().map(|l| l.to.clone()) {
+            self.give_back(&to, now);
+        }
     }
 
     /// The next try, where one is due: the tunnel with the least limit of
