@@ -15,7 +15,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use wanderlan_core::api::{
-    ApiError, DEFAULT_NETWORK, NetworkInfo, Request, RequestEnvelope, ResetReport,
+    ApiError, DEFAULT_NETWORK, Event, Level, NetworkInfo, Request, RequestEnvelope, ResetReport,
     ResponseEnvelope, ServerMessage,
 };
 use wanderlan_core::text;
@@ -146,6 +146,11 @@ const OUT_QUEUE: usize = 1024;
 /// Bytes of the messages waiting for a client at most (one alone may be
 /// more).
 const OUT_BUDGET: usize = 8 * 1024 * 1024;
+/// Bytes of the history that `subscribe` answers with at most: half of
+/// [`OUT_BUDGET`], so that the events that come while it is on its way
+/// still fit (1000 events of long texts in characters of several bytes
+/// take more than all of it).
+const HISTORY_BUDGET: usize = OUT_BUDGET / 2;
 /// How long a message may wait for the client to read it; then the
 /// connection is closed (`wanderlan log -f` connects again).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -460,7 +465,8 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
                         }
                     }
                 }));
-                serde_json::to_value(history).map_err(|e| ApiError::new(e.to_string()))
+                serde_json::to_value(newest_within(history, HISTORY_BUDGET))
+                    .map_err(|e| ApiError::new(e.to_string()))
             }
             (request, Ok(route)) => {
                 if user.is_none()
@@ -507,6 +513,37 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
     }
     drop(out);
     let _ = writer.await;
+}
+
+/// The newest events of `history` that take `budget` bytes at most in
+/// JSON, after an event that says how many older ones are left out (if
+/// any are).
+fn newest_within(mut history: Vec<Event>, budget: usize) -> Vec<Event> {
+    let mut size = 0;
+    let kept = history
+        .iter()
+        .rev()
+        .take_while(|event| {
+            size += serde_json::to_string(event).map_or(0, |e| e.len() + 1);
+            size <= budget
+        })
+        .count();
+    let left_out = history.len() - kept;
+    if left_out == 0 {
+        return history;
+    }
+    let note = Event {
+        // That of the newest left out: the history stays in order.
+        time_ms: history[left_out - 1].time_ms,
+        level: Level::Warn,
+        peer: None,
+        message: format!(
+            "Older events left out: {left_out} (the history sent takes {} MiB at most)",
+            budget >> 20
+        ),
+    };
+    history.splice(..left_out, [note]);
+    history
 }
 
 /// How reading a request line ended.
@@ -857,6 +894,71 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let got = until_closed(&mut read).await.expect("closed");
         assert!(got.len() < 9 << 20, "{}", got.len());
+    }
+
+    /// A history of long texts of several bytes a character takes more
+    /// than the 8 MiB that may wait for a client. A subscriber still gets
+    /// it while events come: the newest events that fit, after one that
+    /// says how many older ones are left out; then the new events.
+    #[tokio::test]
+    async fn a_subscriber_gets_its_history_while_events_come() {
+        let (ours, events) = served(json!({}));
+        let long = "\u{20ac}".repeat(4000);
+        for n in 0..1000 {
+            events.emit(Level::Warn, Some(&long), format!("{n} {long}"));
+        }
+        let flowing = events.clone();
+        let emitter = tokio::spawn(async move {
+            loop {
+                flowing.info("new");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let (read, mut write) = ours.into_split();
+        let mut read = BufReader::new(read);
+        write
+            .write_all(b"{\"id\":1,\"method\":\"subscribe\"}\n")
+            .await
+            .unwrap();
+        let mut answer = None;
+        let mut after = 0;
+        while after < 10 {
+            let mut line = String::new();
+            let read = tokio::time::timeout(Duration::from_secs(10), read.read_line(&mut line));
+            if !matches!(read.await, Ok(Ok(1..))) {
+                break;
+            }
+            // A line cut off where the connection closed.
+            let Ok(got) = serde_json::from_str::<Value>(&line) else {
+                break;
+            };
+            if got["id"] == 1 {
+                answer = Some(got);
+            } else if answer.is_some() {
+                assert_eq!(got["event"]["message"], "new", "{got}");
+                after += 1;
+            }
+        }
+        emitter.abort();
+        let answer = answer.expect("the history");
+        assert_eq!(after, 10, "the connection was closed");
+        let history = answer["result"].as_array().expect("events");
+        // The log holds 1000 events, some of them new already.
+        let kept = history.len() - 1;
+        assert!((100..1000).contains(&kept), "{kept}");
+        assert_eq!(
+            history[0]["message"],
+            format!(
+                "Older events left out: {} (the history sent takes 4 MiB at most)",
+                1000 - kept
+            )
+        );
+        let texts: Vec<&str> = history[1..]
+            .iter()
+            .filter_map(|e| e["message"].as_str())
+            .filter(|m| *m != "new")
+            .collect();
+        assert!(texts.last().unwrap().starts_with("999 \u{20ac}"));
     }
 
     /// A line takes up to 4 MiB while it is read, but a connection that

@@ -101,8 +101,10 @@ one is cut, its last character `…`. The reason another site gives for a
 refusal is cut so at 1 KiB, in the events and in `status` (`sync_problem`,
 `refused` of a peer). An event line may come right before the answer to
 `subscribe`; no event is lost between the two. A second `subscribe` on
-the same connection replaces the first. `wanderlan log --json` prints the
-same objects, one per line.
+the same connection replaces the first. The history takes 4 MiB at
+most: where long texts make it more, it holds the newest events that
+fit, after a `warn` event that says how many older ones are left out.
+`wanderlan log --json` prints the same objects, one per line.
 
 ## Methods
 
