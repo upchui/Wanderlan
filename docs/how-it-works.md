@@ -59,7 +59,14 @@ once more before every start in case that could not run):
   device (comment `wl forward`), and what it sends to an inner address
   with IP options (`wl options`) or from a socket of another user than
   root (`wl users`: also where the cgroup programs are missing, and for
-  what they do not see, such as a ping socket). Its private key is derived from the identity; each peer has the
+  what they do not see, such as a ping socket). The chain
+  `wl-input` takes at the inner port only what comes to the box's inner
+  address from the inner address of a peer with the VNI of the tunnel to
+  that peer (comment `wl senders 51824`, after the reassembly of
+  fragments): a VXLAN socket tells its tunnels apart by the VNI alone, and
+  a peer could otherwise send into the tunnel to another peer. Where
+  nftables refuses that rule (it reads the VNI as raw payload), the other
+  chains go in all the same and the reconcile reports the error. Its private key is derived from the identity; each peer has the
   public key from its probes, the preshared key of the pair and its inner
   address as allowed IP (/32). A server or a client has the address and WireGuard
   port of its server as endpoint (a client with a keepalive every 25 s),
@@ -349,7 +356,7 @@ What it does is constants in
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
   (those of the tunnels inside WireGuard, which run over IPv4, and their
   guard in `ip wanderlan`; each table, and each of its chains `pre`, `out`,
-  `wl-forward` and `wl-local`, only while it has rules: a base chain hooks
+  `wl-forward`, `wl-local` and `wl-input`, only while it has rules: a base chain hooks
   every packet, even an empty one). With plain tunnels, a rule in the chain
   `wl-local` drops what the box sends to itself at their tunnel port
   (comment `wl plain 51822`): their VXLAN socket takes every packet to

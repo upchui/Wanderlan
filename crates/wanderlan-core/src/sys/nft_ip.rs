@@ -39,7 +39,10 @@
 //! [`super::sock_guard`] do not see: nothing is forwarded into a WireGuard
 //! device, nothing the box sends to an inner address carries IP options or
 //! comes from a socket of another user than root, and nothing the box
-//! sends to itself reaches the port of a plain tunnel.
+//! sends to itself reaches the port of a plain tunnel. At an inner port
+//! only the peers' own tunnels come in ([`Senders`]): WireGuard lets a peer
+//! send only from its inner address, but a VXLAN socket tells its tunnels
+//! apart by the VNI alone.
 //!
 //! Older versions learned the endpoints here too (a rule per client that put
 //! the keepalives into a set `ep-<tunnel>`, behind a gate per tunnel port),
@@ -53,7 +56,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -108,6 +111,11 @@ const USERS: &str = "wl users";
 const PLAIN_PREFIX: &str = "wl plain ";
 /// The inner addresses of the tunnels and of the relay's legs.
 const INNER: &str = "240.0.0.0/4";
+/// The base chain of [`Shield`] on what comes in to the box, after the
+/// reassembly of fragments.
+const INPUT_CHAIN: &str = "wl-input";
+/// Comment prefix of the rule of [`Senders`]: the inner port.
+const SENDERS_PREFIX: &str = "wl senders ";
 /// How long a learned endpoint stays without a new keepalive.
 pub const ENDPOINT_TIMEOUT_SECS: u32 = 90;
 /// Endpoints kept per client (a NAT that rebinds leaves the old one), as
@@ -214,7 +222,7 @@ impl Guard {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FragGuard {
     /// The address of the box inside WireGuard (of a network).
-    pub address: std::net::Ipv4Addr,
+    pub address: Ipv4Addr,
     /// Its WireGuard device.
     pub dev: String,
     /// Its lane devices that hand on what they decrypt where it comes in.
@@ -254,6 +262,87 @@ impl FragGuard {
     }
 }
 
+/// Who sends to an inner port (table `ip wanderlan`, chain
+/// [`INPUT_CHAIN`]): the packets to it pass where they come to the box's
+/// inner address from the inner address of a peer with the VNI of the
+/// tunnel to that peer (in the VXLAN header, 12 bytes into UDP); all
+/// others are dropped. WireGuard lets a peer send only from its own inner
+/// address, and the guard of the port ([`Guard`]) only what came out of
+/// WireGuard; without this a peer could still send into the tunnel to
+/// another peer, whose VNI the VXLAN socket takes from anyone. Checked
+/// after the reassembly (in fragments of a few bytes the VNI is past the
+/// first one); the relay's legs (TCP) and ICMP pass.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Senders {
+    /// The inner port of a network.
+    pub port: u16,
+    /// The inner address of the box in it.
+    pub address: Ipv4Addr,
+    /// The inner address of each peer with an encrypted tunnel, and the
+    /// VNI of that tunnel (never empty: a network without one has none).
+    pub peers: BTreeMap<Ipv4Addr, u32>,
+}
+
+impl Senders {
+    /// The rule (after `add rule <table> wl-input`).
+    fn rule(&self) -> String {
+        let elements: Vec<String> = self
+            .peers
+            .iter()
+            .map(|(peer, vni)| format!("{} . {peer} . {vni}", self.address))
+            .collect();
+        format!(
+            "udp dport {port} ip daddr . ip saddr . @th,96,24 != {{ {} }} drop comment \"{SENDERS_PREFIX}{port}\"",
+            elements.join(", "),
+            port = self.port
+        )
+    }
+
+    /// The senders of the inner port `port` (the comment of a rule) as
+    /// nftables lists that rule (JSON): its set of address, peer and VNI.
+    /// Anything else gives senders that are never wanted (no peers), so
+    /// that the rule is written anew.
+    fn from_rule(port: u16, rule: &serde_json::Value) -> Self {
+        let read = || {
+            let right = rule.get("expr")?.as_array()?.iter().find_map(|e| {
+                let m = e.get("match")?;
+                (m.get("op")?.as_str()? == "!=" && m.get("left")?.get("concat").is_some())
+                    .then(|| m.get("right"))?
+            })?;
+            let elements = match right.get("set") {
+                Some(set) => set.as_array()?.iter().collect(),
+                None => vec![right],
+            };
+            let mut address = None;
+            let mut peers = BTreeMap::new();
+            for element in elements {
+                let [to, from, vni] = element.get("concat")?.as_array()?.as_slice() else {
+                    return None;
+                };
+                let to: Ipv4Addr = to.as_str()?.parse().ok()?;
+                if *address.get_or_insert(to) != to {
+                    return None;
+                }
+                let vni = match vni.as_str() {
+                    Some(hex) => u32::from_str_radix(hex.strip_prefix("0x")?, 16).ok()?,
+                    None => u32::try_from(vni.as_u64()?).ok()?,
+                };
+                peers.insert(from.as_str()?.parse().ok()?, vni);
+            }
+            Some(Self {
+                port,
+                address: address?,
+                peers,
+            })
+        };
+        read().unwrap_or(Self {
+            port,
+            address: Ipv4Addr::UNSPECIFIED,
+            peers: BTreeMap::new(),
+        })
+    }
+}
+
 /// What nftables keeps from the tunnels beside the cgroup programs of
 /// [`super::sock_guard`], which see only the calls of local processes: in
 /// base chains of their own, written in a transaction of their own
@@ -272,12 +361,15 @@ pub struct Shield {
     pub plain: BTreeSet<u16>,
     /// The same over IPv6.
     pub plain6: BTreeSet<u16>,
+    /// Who sends to the inner ports, one per network with encrypted
+    /// tunnels.
+    pub senders: BTreeSet<Senders>,
 }
 
 impl Shield {
     /// It has rules for the table `ip wanderlan`.
     fn has_v4(&self) -> bool {
-        self.wireguard || !self.plain.is_empty()
+        self.wireguard || !self.plain.is_empty() || !self.senders.is_empty()
     }
 
     /// Takes over the rules of `other` (another network).
@@ -285,6 +377,17 @@ impl Shield {
         self.wireguard |= other.wireguard;
         self.plain.extend(&other.plain);
         self.plain6.extend(&other.plain6);
+        self.senders.extend(other.senders.iter().cloned());
+    }
+
+    /// Without the rules that look into the packets past their headers
+    /// (raw payload, which an older nftables may refuse): what is written
+    /// where nftables refuses the whole.
+    pub fn essential(&self) -> Self {
+        Self {
+            senders: BTreeSet::new(),
+            ..self.clone()
+        }
     }
 }
 
@@ -651,30 +754,45 @@ fn family_script(
 /// goes after its flush.
 pub fn shield_script(table: &LearnTable) -> String {
     let mut out = String::new();
-    let shield = &table.shield;
     if table.has_v4() {
-        shield_family(&mut out, "ip", shield.wireguard, &shield.plain);
+        shield_family(&mut out, "ip", &table.shield);
     }
     if table.has_v6() {
-        // (WireGuard carries the inner addresses over IPv4 only.)
-        shield_family(&mut out, "ip6", false, &shield.plain6);
+        shield_family(&mut out, "ip6", &table.shield);
     }
     out
 }
 
 /// The part of [`shield_script`] for the table of `family`.
-fn shield_family(out: &mut String, family: &str, wireguard: bool, plain: &BTreeSet<u16>) {
+fn shield_family(out: &mut String, family: &str, shield: &Shield) {
     let t = format!("{family} {TABLE}");
-    let _ = writeln!(
-        out,
-        "add chain {t} {FORWARD_CHAIN} {{ type filter hook forward priority 0; policy accept; }}"
-    );
-    let _ = writeln!(
-        out,
-        "add chain {t} {LOCAL_CHAIN} {{ type filter hook output priority 0; policy accept; }}"
-    );
-    for chain in [FORWARD_CHAIN, LOCAL_CHAIN] {
+    // (WireGuard carries the inner addresses over IPv4 only.)
+    let v4 = family == "ip";
+    let wireguard = v4 && shield.wireguard;
+    let plain = if v4 { &shield.plain } else { &shield.plain6 };
+    let senders: Vec<&Senders> = shield
+        .senders
+        .iter()
+        .filter(|s| v4 && !s.peers.is_empty())
+        .collect();
+    let chains = [
+        (FORWARD_CHAIN, "forward", wireguard),
+        (LOCAL_CHAIN, "output", wireguard || !plain.is_empty()),
+        (INPUT_CHAIN, "input", !senders.is_empty()),
+    ];
+    for (chain, hook, _) in chains {
+        let _ = writeln!(
+            out,
+            "add chain {t} {chain} {{ type filter hook {hook} priority 0; policy accept; }}"
+        );
+    }
+    for (chain, _, _) in chains {
         let _ = writeln!(out, "flush chain {t} {chain}");
+    }
+    for (chain, _, used) in chains {
+        if !used {
+            let _ = writeln!(out, "delete chain {t} {chain}");
+        }
     }
     if wireguard {
         let _ = writeln!(
@@ -691,8 +809,6 @@ fn shield_family(out: &mut String, family: &str, wireguard: bool, plain: &BTreeS
             out,
             "add rule {t} {LOCAL_CHAIN} ip daddr {INNER} oifname != \"lo\" meta skuid != 0 drop comment \"{USERS}\""
         );
-    } else {
-        let _ = writeln!(out, "delete chain {t} {FORWARD_CHAIN}");
     }
     // What the box sends to one of its own addresses leaves by `lo`.
     for port in plain {
@@ -701,9 +817,26 @@ fn shield_family(out: &mut String, family: &str, wireguard: bool, plain: &BTreeS
             "add rule {t} {LOCAL_CHAIN} oifname \"lo\" udp dport {port} drop comment \"{PLAIN_PREFIX}{port}\""
         );
     }
-    if !wireguard && plain.is_empty() {
-        let _ = writeln!(out, "delete chain {t} {LOCAL_CHAIN}");
+    for s in senders {
+        let _ = writeln!(out, "add rule {t} {INPUT_CHAIN} {}", s.rule());
     }
+}
+
+/// The scripts of [`shield_script`] to try in turn: the whole, then (where
+/// it has rules that look into the packets) without those
+/// ([`Shield::essential`]), so that an nftables that refuses them keeps
+/// the rest.
+pub fn shield_scripts(table: &LearnTable) -> Vec<String> {
+    let mut out = vec![shield_script(table)];
+    let essential = table.shield.essential();
+    if essential != table.shield {
+        out.push(shield_script(&LearnTable {
+            shield: essential,
+            ..table.clone()
+        }));
+    }
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 /// How long one `nft` call may take (a stuck lock would block the
@@ -867,6 +1000,12 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
                 }
             } else if let Some(rule) = LearnRule::from_comment(comment) {
                 state.table.rules.insert(rule);
+            } else if let Some(port) = comment.strip_prefix(SENDERS_PREFIX)
+                && let Ok(port) = port.parse()
+                && !v6
+            {
+                let senders = Senders::from_rule(port, rule);
+                state.table.shield.senders.insert(senders);
             } else if [FORWARD, OPTIONS, USERS].contains(&comment) && !v6 {
                 state.table.shield.wireguard = true;
             } else if let Some(port) = comment.strip_prefix(PLAIN_PREFIX) {
@@ -890,7 +1029,7 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
             } else if name == FRAG_CHAIN {
                 state.frag_chain = true;
                 base.insert((family(chain), name.to_string()));
-            } else if [CHAIN, OUT_CHAIN, FORWARD_CHAIN, LOCAL_CHAIN].contains(&name) {
+            } else if [CHAIN, OUT_CHAIN, FORWARD_CHAIN, LOCAL_CHAIN, INPUT_CHAIN].contains(&name) {
                 base.insert((family(chain), name.to_string()));
             }
         }
@@ -977,12 +1116,19 @@ impl LearnCli {
             self.store(None);
             return Err(e);
         }
-        let shield = shield_script(table);
-        let shielded = if shield.is_empty() {
-            Ok(())
-        } else {
-            apply_script("apply the nftables chains that keep the tunnels", &shield).await
-        };
+        // Where nftables refuses the whole, what it takes goes in all the
+        // same; the refusal is reported (and the whole tried again with
+        // the next reconcile).
+        let mut shielded = Ok(());
+        for script in shield_scripts(table) {
+            let what = "apply the nftables chains that keep the tunnels";
+            match apply_script(what, &script).await {
+                Ok(()) => break,
+                Err(e) => {
+                    shielded = shielded.and(Err(e));
+                }
+            }
+        }
         self.store(shielded.is_ok().then(|| Some(LearnState::written(table))));
         shielded
     }
@@ -1257,8 +1403,22 @@ mod tests {
                 wireguard: true,
                 plain: [51822].into(),
                 plain6: [52822].into(),
+                senders: [senders()].into(),
             },
             ..LearnTable::default()
+        }
+    }
+
+    /// Two peers at the inner port 51824, one with the largest VNI.
+    fn senders() -> Senders {
+        Senders {
+            port: 51824,
+            address: "240.1.2.3".parse().unwrap(),
+            peers: [
+                ("240.0.0.2".parse().unwrap(), 100),
+                ("247.1.2.3".parse().unwrap(), 0xff_ffff),
+            ]
+            .into(),
         }
     }
 
@@ -1272,17 +1432,23 @@ mod tests {
             shield_script(&table),
             "add chain ip wanderlan wl-forward { type filter hook forward priority 0; policy accept; }\n\
              add chain ip wanderlan wl-local { type filter hook output priority 0; policy accept; }\n\
+             add chain ip wanderlan wl-input { type filter hook input priority 0; policy accept; }\n\
              flush chain ip wanderlan wl-forward\n\
              flush chain ip wanderlan wl-local\n\
+             flush chain ip wanderlan wl-input\n\
              add rule ip wanderlan wl-forward oifname \"wlg*\" drop comment \"wl forward\"\n\
              add rule ip wanderlan wl-local ip daddr 240.0.0.0/4 ip hdrlength != 5 drop comment \"wl options\"\n\
              add rule ip wanderlan wl-local ip daddr 240.0.0.0/4 oifname != \"lo\" meta skuid != 0 drop comment \"wl users\"\n\
              add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
+             add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n\
              add chain ip6 wanderlan wl-forward { type filter hook forward priority 0; policy accept; }\n\
              add chain ip6 wanderlan wl-local { type filter hook output priority 0; policy accept; }\n\
+             add chain ip6 wanderlan wl-input { type filter hook input priority 0; policy accept; }\n\
              flush chain ip6 wanderlan wl-forward\n\
              flush chain ip6 wanderlan wl-local\n\
+             flush chain ip6 wanderlan wl-input\n\
              delete chain ip6 wanderlan wl-forward\n\
+             delete chain ip6 wanderlan wl-input\n\
              add rule ip6 wanderlan wl-local oifname \"lo\" udp dport 52822 drop comment \"wl plain 52822\"\n"
         );
         // Read back as written, whichever version of nft prints it.
@@ -1293,7 +1459,13 @@ mod tests {
             assert!(state.holds(&table), "{state:?}");
         }
         // Older versions take none of its rules for theirs.
-        for comment in [FORWARD, OPTIONS, USERS, "wl plain 51822"] {
+        for comment in [
+            FORWARD,
+            OPTIONS,
+            USERS,
+            "wl plain 51822",
+            "wl senders 51824",
+        ] {
             assert_eq!(LearnRule::from_comment(comment), None);
             assert_eq!(Guard::from_comment(comment), None);
             assert_eq!(FragGuard::from_comment(comment), None);
@@ -1332,11 +1504,78 @@ mod tests {
         });
         assert!(
             bare.ends_with(
-                "delete chain ip wanderlan wl-forward\ndelete chain ip wanderlan wl-local\n"
+                "delete chain ip wanderlan wl-forward\ndelete chain ip wanderlan wl-local\ndelete chain ip wanderlan wl-input\n"
             ),
             "{bare}"
         );
         assert_eq!(shield_script(&LearnTable::default()), "");
+    }
+
+    #[test]
+    fn a_peer_sends_to_the_inner_port_only_in_its_own_tunnel() {
+        let table = shielded();
+        // One rule per inner port: to the box's inner address, from a peer's
+        // with the VNI of its tunnel; anything else at the port drops.
+        let script = shield_script(&table);
+        assert!(
+            script.contains("add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n"),
+            "{script}"
+        );
+        assert!(!script.contains("rule ip6 wanderlan wl-input"), "{script}");
+        // Read back by its set, whichever version of nft prints it.
+        for (ip, _) in SHIELDED {
+            let state = parse_state(ip).unwrap();
+            assert_eq!(state.table.shield.senders, [senders()].into());
+            assert!(!state.empty_chain, "{state:?}");
+        }
+        // Another peer, another VNI, a rule listed otherwise: written anew.
+        let other = |change: fn(&mut Senders)| {
+            let mut want = table.clone();
+            let mut senders = senders();
+            change(&mut senders);
+            want.shield.senders = [senders].into();
+            want
+        };
+        let (ip, ip6) = SHIELDED[2];
+        let mut read = parse_state(ip).unwrap();
+        read.absorb(parse_state(ip6).unwrap());
+        assert!(read.holds(&table));
+        assert!(!read.holds(&other(|s| {
+            s.peers.insert("240.0.0.9".parse().unwrap(), 7);
+        })));
+        assert!(!read.holds(&other(|s| {
+            s.peers.insert("240.0.0.2".parse().unwrap(), 101);
+        })));
+        assert!(!read.holds(&other(|s| s.address = "240.1.2.4".parse().unwrap())));
+        let listed = r#"{"nftables": [
+            {"table": {"family": "ip", "name": "wanderlan", "handle": 1}},
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 2, "comment": "wl senders 51824", "expr": [{"match": {"op": "!=", "left": {"concat": []}, "right": {"concat": ["240.1.2.3", "240.0.0.2", "0x64"]}}}]}},
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-input", "handle": 3, "comment": "wl senders 51834", "expr": [{"drop": null}]}}
+        ]}"#;
+        let read = parse_state(listed).unwrap().table.shield.senders;
+        let one = Senders {
+            peers: [("240.0.0.2".parse().unwrap(), 100)].into(),
+            ..senders()
+        };
+        let unknown = Senders {
+            port: 51834,
+            address: Ipv4Addr::UNSPECIFIED,
+            peers: BTreeMap::new(),
+        };
+        assert_eq!(read, [one, unknown].into());
+        // Where nftables refuses the rule, the rest of the shield goes in
+        // all the same (and a chain of the rule written before goes).
+        let scripts = shield_scripts(&table);
+        assert_eq!(scripts.len(), 2);
+        assert_eq!(scripts[0], shield_script(&table));
+        assert!(!scripts[1].contains("@th") && scripts[1].contains("wl users"));
+        assert!(scripts[1].contains("flush chain ip wanderlan wl-input\n"));
+        assert!(scripts[1].contains("delete chain ip wanderlan wl-input\n"));
+        let plain = LearnTable {
+            shield: table.shield.essential(),
+            ..table.clone()
+        };
+        assert_eq!(shield_scripts(&plain), [shield_script(&plain)]);
     }
 
     #[test]

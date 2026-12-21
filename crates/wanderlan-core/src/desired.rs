@@ -15,7 +15,7 @@ use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf, nameable};
 use crate::sys::hook::BundlePeer;
 use crate::sys::nft::{DhcpRule, MssRule, PortDir, SplitRule};
 use crate::sys::nft_ip::{FixedRule, LearnRule, LearnTable};
-use crate::sys::nft_ip::{FragGuard, Guard, Shield};
+use crate::sys::nft_ip::{FragGuard, Guard, Senders, Shield};
 use crate::sys::tc::{Direction, TcAction, TcRule};
 use crate::sys::{BridgeOptions, PortVlans, VlanFlags, VxlanParams, WgKey, WgPeerSet};
 use crate::topology::{self, TunnelKind};
@@ -1377,10 +1377,29 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     } else {
         (plain, BTreeSet::new())
     };
+    // At the inner port only the peers' own tunnels: each from its inner
+    // address with the VNI of its tunnel.
+    let peers: BTreeMap<Ipv4Addr, u32> = tunnels
+        .iter()
+        .filter(|t| t.encap.wireguard)
+        .filter_map(|t| match t.remote {
+            Some(SocketAddr::V4(at)) => Some((*at.ip(), t.params.vni)),
+            _ => None,
+        })
+        .collect();
+    let senders = (!peers.is_empty())
+        .then_some(Senders {
+            port: inner_port,
+            address: inner,
+            peers,
+        })
+        .into_iter()
+        .collect();
     let shield = Shield {
         wireguard: encrypted,
         plain,
         plain6,
+        senders,
     };
     let frag = frag_limits(cfg, &tunnels, runtime);
     let whole_split = whole_tunnels(&tunnels, &frag, runtime);
@@ -2995,6 +3014,40 @@ mod tests {
             .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
         let shield = derive(&cfg, &keyed(&cfg, &Runtime::default())).learn.shield;
         assert!(shield.wireguard && shield.plain.is_empty(), "{shield:?}");
+    }
+
+    #[test]
+    fn each_peer_sends_to_the_inner_port_only_in_its_own_tunnel() {
+        let mut cfg = config("heim");
+        for peer in ["buero", "haus2"] {
+            cfg.network
+                .set_tunnel_encrypted("heim".into(), peer.into(), true);
+        }
+        let runtime = keyed(&cfg, &Runtime::default());
+        // From the inner address of each peer, with the VNI of the tunnel
+        // to it (as the peer derives both), to that of this box.
+        let peer = |site: &str| {
+            let id = SiteId::from(site);
+            (topology::inner_address(&id), runtime.vnis[&id])
+        };
+        let shield = derive(&cfg, &runtime).learn.shield;
+        assert_eq!(
+            shield.senders,
+            [Senders {
+                port: 51824,
+                address: topology::inner_address(&SiteId::from("heim")),
+                peers: [peer("buero"), peer("haus2")].into(),
+            }]
+            .into()
+        );
+        // Only the encrypted ones; none without.
+        cfg.network
+            .set_tunnel_encrypted("heim".into(), "haus2".into(), false);
+        let senders = derive(&cfg, &runtime).learn.shield.senders;
+        let peers: Vec<_> = senders.iter().map(|s| s.peers.clone()).collect();
+        assert_eq!(peers, [[peer("buero")].into()]);
+        let plain = derive(&config("heim"), &runtime).learn.shield;
+        assert!(plain.senders.is_empty());
     }
 
     #[test]

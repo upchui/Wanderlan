@@ -795,6 +795,13 @@ impl fmt::Display for Change {
                         list(plain)
                     ));
                 }
+                let senders: BTreeSet<u16> = shield.senders.iter().map(|s| s.port).collect();
+                if !senders.is_empty() {
+                    parts.push(format!(
+                        "taking only each peer's own tunnel at UDP {}",
+                        list(senders)
+                    ));
+                }
                 let notrack: BTreeSet<u16> = [
                     &table.notrack,
                     &table.notrack6,
