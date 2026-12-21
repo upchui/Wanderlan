@@ -289,6 +289,9 @@ impl LearnOps for LinuxSystem {
     async fn set_learn(&self, table: &LearnTable) -> SysResult<()> {
         self.learn.set_learn(table).await
     }
+    async fn set_pmtu(&self, table: &LearnTable) -> SysResult<()> {
+        self.learn.set_pmtu(table).await
+    }
     async fn delete_learn(&self) -> SysResult<()> {
         self.learn.delete_learn().await
     }

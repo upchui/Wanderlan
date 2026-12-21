@@ -1636,6 +1636,16 @@ impl super::nft_ip::LearnOps for FakeNet {
         Ok(())
     }
 
+    async fn set_pmtu(&self, table: &super::nft_ip::LearnTable) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push("set_pmtu".into());
+        if let Some(learn) = s.learn.as_mut() {
+            learn.table.shield.pmtu.clone_from(&table.shield.pmtu);
+            learn.table.shield.pmtu6.clone_from(&table.shield.pmtu6);
+        }
+        Ok(())
+    }
+
     async fn delete_learn(&self) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push("delete_learn".into());

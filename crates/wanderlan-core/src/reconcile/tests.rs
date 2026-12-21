@@ -1568,6 +1568,46 @@ async fn teardown_removes_what_older_versions_left_on_the_trunk() {
     );
 }
 
+/// A new floor of the guard of the path MTU (the paths measured anew)
+/// rewrites its rules alone, not the rest of the tables.
+#[tokio::test]
+async fn a_new_floor_of_the_path_mtu_rewrites_its_rules_alone() {
+    let all = |pmtu: u16| {
+        let mut runtime = Runtime::default();
+        for peer in ["buero", "haus2", "haus3"] {
+            runtime.pmtu.insert(peer.into(), pmtu);
+        }
+        derive(&config_from(NETWORK, "heim"), &runtime)
+    };
+    // (The clamping of the MSS follows the paths too: only the changes of
+    // the tables count here.)
+    let tables = |changes: Vec<Change>| -> Vec<Change> {
+        changes
+            .into_iter()
+            .filter(|c| c.to_string().contains("wanderlan)"))
+            .collect()
+    };
+    let net = fresh();
+    run(&net, &all(1500)).await;
+    // Within 8 bytes: nothing; more: the rules of the floor alone.
+    assert!(tables(run(&net, &all(1495)).await).is_empty());
+    let changes = tables(run(&net, &all(1400)).await);
+    let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
+    assert!(
+        !changes.iter().any(|c| matches!(c, Change::SetLearn { .. })),
+        "the tables are not written anew: {text:#?}"
+    );
+    assert!(
+        matches!(&changes[..], [Change::SetPmtu { .. }]),
+        "{text:#?}"
+    );
+    assert!(
+        text[0].contains("path MTU of its ports below 1320 bytes"),
+        "{text:#?}"
+    );
+    assert!(tables(run(&net, &all(1400)).await).is_empty());
+}
+
 #[tokio::test]
 async fn mss_clamping_follows_measurements() {
     let net = fresh();

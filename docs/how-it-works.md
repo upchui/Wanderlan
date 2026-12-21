@@ -357,8 +357,8 @@ What it does is constants in
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
   (those of the tunnels inside WireGuard, which run over IPv4, and their
   guard in `ip wanderlan`; each table, and each of its chains `pre`, `out`,
-  `wl-forward`, `wl-local` and `wl-input`, only while it has rules: a base
-  chain hooks every packet, even an empty one). With plain tunnels, a rule
+  `wl-forward`, `wl-local`, `wl-input` and `wl-pmtu`, only while it has
+  rules: a base chain hooks every packet, even an empty one). With plain tunnels, a rule
   in the chain `wl-local` drops what the box sends to itself at their
   tunnel port (comment `wl plain 51822`): their VXLAN socket takes every
   packet to that port. The rules `wl peers` in `wl-forward` and `wl-local`
@@ -838,8 +838,9 @@ to `mtu_probe_interval`, so that a value lowered by losses that were not
 the path's comes back up. An ICMP "fragmentation needed" (ICMPv6
 "packet too big") to the box that reports less than 80 bytes below the
 narrowest path measured (at least 553 bytes, over IPv6 1281, never above
-the path itself; 1280 before a measurement) is dropped in the chain `wl-input` (comments `wl pmtu
-<floor> ports` and `wl pmtu <floor> other`) where it quotes a UDP packet
+the path itself; 1280 before a measurement) is dropped in the chain `wl-pmtu` (comments `wl pmtu
+<floor> ports` and `wl pmtu <floor> other`; a new floor writes this chain
+alone, in a transaction of its own) where it quotes a UDP packet
 from a port of wanderlan (control, tunnel, WireGuard, lanes), or a packet
 that is neither TCP nor UDP or carries IP options or extension headers:
 the kernel keeps the path MTU per destination, and such a message from

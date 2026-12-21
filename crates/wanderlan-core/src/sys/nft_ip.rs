@@ -126,6 +126,9 @@ const INNER: &str = "240.0.0.0-255.255.255.254";
 const INPUT_CHAIN: &str = "wl-input";
 /// Comment prefix of the rule of [`Senders`]: the inner port.
 const SENDERS_PREFIX: &str = "wl senders ";
+/// The base chain of [`PmtuGuard`] (input): its rules alone, so that a new
+/// floor rewrites them alone ([`pmtu_script`]).
+const PMTU_CHAIN: &str = "wl-pmtu";
 /// Comment prefix of the rules of [`PmtuGuard`]: the floor, then `ports`
 /// or `other`.
 const PMTU_PREFIX: &str = "wl pmtu ";
@@ -704,6 +707,15 @@ impl LearnState {
             && self.ip6 == want.has_v6()
     }
 
+    /// [`Self::holds`] but for the rules of [`PmtuGuard`] (a new floor or
+    /// other ports): [`pmtu_script`] writes those alone.
+    pub fn holds_but_pmtu(&self, want: &LearnTable) -> bool {
+        let mut want = want.clone();
+        want.shield.pmtu.clone_from(&self.table.shield.pmtu);
+        want.shield.pmtu6.clone_from(&self.table.shield.pmtu6);
+        self.holds(&want)
+    }
+
     /// Takes over what `other` read (the other table).
     fn absorb(&mut self, other: Self) {
         self.table.extend(&other.table);
@@ -785,6 +797,10 @@ pub trait LearnOps: Send + Sync {
     /// versions had there (their rules, gates and sets) and a chain or a
     /// table without rules.
     fn set_learn(&self, table: &LearnTable) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Writes the rules of the guard of the path MTU of `table` alone, in a
+    /// transaction of their own ([`pmtu_script`]): all else holds.
+    fn set_pmtu(&self, table: &LearnTable) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Deletes the tables.
     fn delete_learn(&self) -> impl Future<Output = SysResult<()>> + Send;
@@ -952,8 +968,6 @@ fn shield_family(out: &mut String, family: &str, shield: &Shield) {
         .iter()
         .filter(|s| v4 && !s.peers.is_empty())
         .collect();
-    let pmtu = if v4 { &shield.pmtu } else { &shield.pmtu6 };
-    let pmtu = pmtu.as_ref().filter(|g| !g.ports.is_empty());
     let peers: Vec<String> = shield
         .peers
         .iter()
@@ -972,7 +986,7 @@ fn shield_family(out: &mut String, family: &str, shield: &Shield) {
             "output",
             wireguard || !plain.is_empty() || peers.is_some() || ports.is_some(),
         ),
-        (INPUT_CHAIN, "input", !senders.is_empty() || pmtu.is_some()),
+        (INPUT_CHAIN, "input", !senders.is_empty()),
     ];
     for (chain, hook, _) in chains {
         let _ = writeln!(
@@ -1031,8 +1045,44 @@ fn shield_family(out: &mut String, family: &str, shield: &Shield) {
     for s in senders {
         let _ = writeln!(out, "add rule {t} {INPUT_CHAIN} {}", s.rule());
     }
-    for rule in pmtu.iter().flat_map(|g| g.rules(!v4)) {
-        let _ = writeln!(out, "add rule {t} {INPUT_CHAIN} {rule}");
+    pmtu_family(out, family, shield);
+}
+
+/// The script that writes the rules of [`PmtuGuard`] alone, into the
+/// tables there are ([`PMTU_CHAIN`]): a new floor or other ports, where
+/// all else holds ([`LearnState::holds_but_pmtu`]). [`shield_script`] has
+/// it at its end.
+pub fn pmtu_script(table: &LearnTable) -> String {
+    let mut out = String::new();
+    if table.has_v4() {
+        pmtu_family(&mut out, "ip", &table.shield);
+    }
+    if table.has_v6() {
+        pmtu_family(&mut out, "ip6", &table.shield);
+    }
+    out
+}
+
+/// The part of [`pmtu_script`] for the table of `family`.
+fn pmtu_family(out: &mut String, family: &str, shield: &Shield) {
+    let t = format!("{family} {TABLE}");
+    let v6 = family == "ip6";
+    let pmtu = if v6 { &shield.pmtu6 } else { &shield.pmtu };
+    let pmtu = pmtu.as_ref().filter(|g| !g.ports.is_empty());
+    let _ = writeln!(
+        out,
+        "add chain {t} {PMTU_CHAIN} {{ type filter hook input priority 0; policy accept; }}"
+    );
+    let _ = writeln!(out, "flush chain {t} {PMTU_CHAIN}");
+    match pmtu {
+        Some(guard) => {
+            for rule in guard.rules(v6) {
+                let _ = writeln!(out, "add rule {t} {PMTU_CHAIN} {rule}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "delete chain {t} {PMTU_CHAIN}");
+        }
     }
 }
 
@@ -1224,6 +1274,11 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
                 let senders = Senders::from_rule(port, rule);
                 state.table.shield.senders.insert(senders);
             } else if let Some(rest) = comment.strip_prefix(PMTU_PREFIX) {
+                // (Built before the rules had a chain of their own: written
+                // anew.)
+                if rule.get("chain").and_then(|c| c.as_str()) != Some(PMTU_CHAIN) {
+                    state.empty_chain = true;
+                }
                 let read = pmtu.entry(v6).or_default();
                 let mut parts = rest.split_whitespace();
                 read.floors
@@ -1260,7 +1315,16 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
             } else if name == FRAG_CHAIN {
                 state.frag_chain = true;
                 base.insert((family(chain), name.to_string()));
-            } else if [CHAIN, OUT_CHAIN, FORWARD_CHAIN, LOCAL_CHAIN, INPUT_CHAIN].contains(&name) {
+            } else if [
+                CHAIN,
+                OUT_CHAIN,
+                FORWARD_CHAIN,
+                LOCAL_CHAIN,
+                INPUT_CHAIN,
+                PMTU_CHAIN,
+            ]
+            .contains(&name)
+            {
                 base.insert((family(chain), name.to_string()));
             }
         }
@@ -1515,6 +1579,23 @@ impl LearnCli {
         }
         self.store(shielded.is_ok().then(|| Some(LearnState::written(table))));
         shielded
+    }
+
+    /// See [`LearnOps::set_pmtu`].
+    pub async fn set_pmtu(&self, table: &LearnTable) -> SysResult<()> {
+        PMTU_WRITES.fetch_add(1, Ordering::SeqCst);
+        let what = "apply the nftables chain that guards the path MTU";
+        let result = apply_script(what, &pmtu_script(table)).await;
+        match &result {
+            Ok(()) => {
+                if let Some((_, _, Some(state))) = self.lock().as_mut() {
+                    state.table.shield.pmtu.clone_from(&table.shield.pmtu);
+                    state.table.shield.pmtu6.clone_from(&table.shield.pmtu6);
+                }
+            }
+            Err(_) => self.store(None),
+        }
+        result
     }
 
     /// Deletes the tables (`ip wanderlan` also where neither seems there).
@@ -1843,20 +1924,25 @@ mod tests {
              add rule ip wanderlan wl-local meta l4proto { tcp, udp } th sport { 51821, 51822, 51824 } meta skuid != 0 drop comment \"wl ports\"\n\
              add rule ip wanderlan wl-local oifname \"lo\" udp dport 51822 drop comment \"wl plain 51822\"\n\
              add rule ip wanderlan wl-input udp dport 51824 ip daddr . ip saddr . @th,96,24 != { 240.1.2.3 . 240.0.0.2 . 100, 240.1.2.3 . 247.1.2.3 . 16777215 } drop comment \"wl senders 51824\"\n\
-             add rule ip wanderlan wl-input icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,64,8 . @th,136,8 != { 69 . 6, 69 . 17 } counter drop comment \"wl pmtu 1420 other\"\n\
-             add rule ip wanderlan wl-input icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,136,8 17 @th,224,16 { 51821, 51822, 51823, 51825 } counter drop comment \"wl pmtu 1420 ports\"\n\
+             add chain ip wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
+             flush chain ip wanderlan wl-pmtu\n\
+             add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,64,8 . @th,136,8 != { 69 . 6, 69 . 17 } counter drop comment \"wl pmtu 1420 other\"\n\
+             add rule ip wanderlan wl-pmtu icmp type destination-unreachable icmp code frag-needed icmp mtu < 1420 @th,136,8 17 @th,224,16 { 51821, 51822, 51823, 51825 } counter drop comment \"wl pmtu 1420 ports\"\n\
              add chain ip6 wanderlan wl-forward { type filter hook forward priority 0; policy accept; }\n\
              add chain ip6 wanderlan wl-local { type filter hook output priority 0; policy accept; }\n\
              add chain ip6 wanderlan wl-input { type filter hook input priority 0; policy accept; }\n\
              flush chain ip6 wanderlan wl-forward\n\
              flush chain ip6 wanderlan wl-local\n\
              flush chain ip6 wanderlan wl-input\n\
+             delete chain ip6 wanderlan wl-input\n\
              add rule ip6 wanderlan wl-forward ip6 daddr . udp dport { 2001:db8::7 . 52822 } drop comment \"wl peers\"\n\
              add rule ip6 wanderlan wl-local ip6 daddr . udp dport { 2001:db8::7 . 52822 } meta skuid != 0 drop comment \"wl peers\"\n\
              add rule ip6 wanderlan wl-local meta l4proto { tcp, udp } th sport { 51821, 51822, 51824 } meta skuid != 0 drop comment \"wl ports\"\n\
              add rule ip6 wanderlan wl-local oifname \"lo\" udp dport 52822 drop comment \"wl plain 52822\"\n\
-             add rule ip6 wanderlan wl-input icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 != { 6, 17 } counter drop comment \"wl pmtu 1281 other\"\n\
-             add rule ip6 wanderlan wl-input icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 17 @th,384,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n"
+             add chain ip6 wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
+             flush chain ip6 wanderlan wl-pmtu\n\
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 != { 6, 17 } counter drop comment \"wl pmtu 1281 other\"\n\
+             add rule ip6 wanderlan wl-pmtu icmpv6 type packet-too-big icmpv6 mtu < 1281 @th,112,8 17 @th,384,16 { 52821, 52822 } counter drop comment \"wl pmtu 1281 ports\"\n"
         );
         // Read back as written, whichever version of nft prints it.
         for (ip, ip6) in SHIELDED {
@@ -1918,7 +2004,9 @@ mod tests {
         });
         assert!(
             bare.ends_with(
-                "delete chain ip wanderlan wl-forward\ndelete chain ip wanderlan wl-local\ndelete chain ip wanderlan wl-input\n"
+                "delete chain ip wanderlan wl-forward\ndelete chain ip wanderlan wl-local\ndelete chain ip wanderlan wl-input\n\
+                 add chain ip wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
+                 flush chain ip wanderlan wl-pmtu\ndelete chain ip wanderlan wl-pmtu\n"
             ),
             "{bare}"
         );
@@ -2074,6 +2162,36 @@ mod tests {
             {"rule": {"family": "ip", "table": "wanderlan", "chain": "wl-local", "handle": 9, "comment": "wl users", "expr": [{"counter": {"packets": 5, "bytes": 300}}, {"drop": null}]}}
         ]}"#;
         assert_eq!(pmtu_drops_of(counted), 5);
+        // A new floor: its rules alone are written anew, in their chain.
+        let mut lower = table.clone();
+        lower.shield.pmtu.as_mut().unwrap().floor = Some(1320);
+        assert!(!read.holds(&lower) && read.holds_but_pmtu(&lower));
+        let script = pmtu_script(&lower);
+        assert!(
+            script.starts_with(
+                "add chain ip wanderlan wl-pmtu { type filter hook input priority 0; policy accept; }\n\
+                 flush chain ip wanderlan wl-pmtu\n"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("icmp mtu < 1320") && script.contains("rule ip6 wanderlan wl-pmtu")
+        );
+        for other in ["wl-input", "wl-local", "wl-forward", " pre ", " out "] {
+            assert!(!script.contains(other), "{other} in {script}");
+        }
+        // (The whole writes them too, after the other chains of each table.)
+        let whole = shield_script(&table);
+        assert!(pmtu_script(&table).lines().all(|l| whole.contains(l)));
+        // Anything else that differs: the whole.
+        let mut more = lower.clone();
+        more.shield.plain.insert(51900);
+        assert!(!read.holds_but_pmtu(&more));
+        // Rules of the floor outside their chain (written before they had
+        // it): the whole is written anew.
+        let elsewhere = ip.replace(r#""chain": "wl-pmtu""#, r#""chain": "wl-input""#);
+        assert_ne!(elsewhere, ip);
+        assert!(parse_state(&elsewhere).unwrap().empty_chain);
     }
 
     #[test]

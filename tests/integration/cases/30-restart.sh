@@ -118,7 +118,9 @@ else
 fi
 check "the API socket is still there" x site4 "test -S /run/wanderlan/wanderlan.sock"
 check "the tunnels are still there" x site4 "[ -n \"\$(tun site5)\" ]"
-expect_no_changes site4 "$mark" "the running daemon changed nothing"
+# (A measurement of a path may end meanwhile and move the floor of the
+# guard of the path MTU: that writes its rules alone.)
+expect_no_changes site4 "$mark" "the running daemon changed nothing" 'Dropping ICMP that would lower the path MTU'
 expect_ping c-site4 10.20.0.13 "VLAN 20: site4 still reaches site5"
 
 begin "A deleted API socket is created again"
