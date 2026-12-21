@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 19] = [
+pub const ROWS: [SettingRow; 21] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -119,6 +119,18 @@ pub const ROWS: [SettingRow; 19] = [
         label: "Breakout fast path",
         scope: Scope::Local,
         help: "A fast path for the local breakouts (a flowtable of nftables, in software): once a connection of a device is established and the firewall of the box let it through, its packets skip connection tracking, routing and the firewall rules (several times faster per core) until it ends or has been idle for 30 s. on: where the kernel has flowtables (the breakout's status says whether). off: every packet the full way.",
+    },
+    SettingRow {
+        key: "breakout_check_mode",
+        label: "Breakout checks",
+        scope: Scope::Local,
+        help: "The mode of the breakout checks on this box. network: as each VLAN says it (Breakout, 4). strict: every check of this box holds the first packet of a new connection until the firewall at the server site has answered; what it refuses never leaves, and without an answer nothing leaves. A box can only be stricter than the network, never less. A VLAN whose check names no gateway (check_gateway), or with UPnP, then stays in the tunnel; its status says so.",
+    },
+    SettingRow {
+        key: "breakout_check_outage",
+        label: "Check outage",
+        scope: Scope::Local,
+        help: "With a strict breakout check: how long after its last test a target the firewall allowed still counts while the server is away, at most on this box, in seconds. 0: every new connection is refused as soon as the server counts as away. Empty: as the network says (check_outage of the VLAN). A box can only shorten it. It works only as long as the device still knows the address of its gateway, in the lab about 12 s after the outage began: nobody tells it that address while the server is away.",
     },
     SettingRow {
         key: "tcp_congestion",

@@ -212,9 +212,40 @@ pub fn mac_text(mac: &[u8; 6]) -> String {
         .join(":")
 }
 
+/// A MAC address as written: `aa:bb:cc:dd:ee:ff`, also with `-`.
+pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let mut parts = text.split([':', '-']);
+    for byte in &mut out {
+        let part = parts.next()?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(part, 16).ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_addresses_are_read() {
+        let mac = [2, 0, 0x5e, 0, 1, 0xfa];
+        assert_eq!(parse_mac(&mac_text(&mac)), Some(mac));
+        assert_eq!(parse_mac("02-00-5E-00-01-FA"), Some(mac));
+        for bad in [
+            "",
+            "2:0:5e:0:1:fa",
+            "02:00:5e:00:01",
+            "02:00:5e:00:01:fa:00",
+            "fe80::1",
+            "+2:00:5e:00:01:fa",
+        ] {
+            assert_eq!(parse_mac(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn public_and_private_destinations() {

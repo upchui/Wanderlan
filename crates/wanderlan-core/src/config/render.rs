@@ -18,6 +18,7 @@ use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
     RelayQueue, RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
+use super::strict::OwnPace;
 use crate::identity::SiteId;
 
 const NETWORK_HEADER: &str = "\
@@ -330,14 +331,30 @@ fn check_fields(check: &super::BreakoutCheck) -> Vec<String> {
     if check.mode != default.mode {
         fields.push(format!("check = {}", quote(check.mode.as_str())));
     }
+    if check.pace != default.pace {
+        fields.push(format!("check_mode = {}", quote(check.pace.as_str())));
+    }
     if check.silent != default.silent {
         fields.push(format!("check_silent = {}", quote(check.silent.as_str())));
     }
     if check.remember_secs != default.remember_secs {
         fields.push(format!("check_remember = {}", check.remember_secs));
     }
+    if let Some(secs) = check.outage_secs {
+        fields.push(format!("check_outage = {secs}"));
+    }
     if check.wait_ms != default.wait_ms {
         fields.push(format!("check_wait = {}", check.wait_ms));
+    }
+    let gateways: Vec<String> = check
+        .gateway
+        .iter()
+        .map(|g| quote(&g.to_string()))
+        .collect();
+    match &gateways[..] {
+        [] => {}
+        [one] => fields.push(format!("check_gateway = {one}")),
+        more => fields.push(format!("check_gateway = [{}]", more.join(", "))),
     }
     fields
 }
@@ -446,6 +463,16 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
             "breakout_fastpath = \"{}\"",
             local.breakout_fastpath.as_str()
         );
+    }
+    if local.breakout_check_mode != OwnPace::default() {
+        let _ = writeln!(
+            out,
+            "breakout_check_mode = \"{}\"",
+            local.breakout_check_mode.as_str()
+        );
+    }
+    if let Some(secs) = local.breakout_check_outage.0 {
+        let _ = writeln!(out, "breakout_check_outage = {secs}");
     }
     if local.tcp_congestion != TcpCongestion::default() {
         let _ = writeln!(

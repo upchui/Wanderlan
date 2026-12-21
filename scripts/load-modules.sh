@@ -22,6 +22,9 @@ NAT_MODULES+=(nft_reject nft_reject_ipv4 inet_diag tcp_diag mptcp_diag)
 # NFLOG and cuts refused ones with a reset (inet), the gateway rejects
 # as a firewall (ipv4).
 NAT_MODULES+=(nft_log nfnetlink_log nft_reject_inet nf_reject_ipv6)
+# For its strict mode: the queue in which new connections wait, and the
+# limits per device.
+NAT_MODULES+=(nft_queue nfnetlink_queue nft_limit)
 
 modprobe_host() { # modprobe_host <modprobe arguments...>
   if [ "${GITHUB_ACTIONS:-}" = true ]; then

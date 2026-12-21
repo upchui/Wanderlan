@@ -72,6 +72,17 @@ check "the program of trunk0 sends VLAN 44 to its router, no table of the bridge
   x site3 "wl-hooks trunk0 ingress | grep -q ' bo=44' && ! nft list table bridge wanderlan-breakout 2>/dev/null"
 check "the internet sees site3's uplink address, nothing unmasked" \
   eval '[ "$(seen uplink)" -gt 0 ] && [ "$(seen unmasked)" = 0 ]'
+# Packets that belong to no connection (a reset and an answer to nothing,
+# flags no TCP sends) have no address translation: they do not leave. A
+# ping goes between them, so the counter saw what came.
+wan=$(x c-site2 "cat /sys/class/net/trunk0.44/address")
+dev=$(x c-site3 "cat /sys/class/net/trunk0.44/address")
+for flags in R SF SA; do
+  x c-site3 "wl-frame trunk0.44 from=$dev to=$wan src=10.44.0.3 dst=203.0.113.1 dport=80 flags=$flags count=5"
+done
+expect_ping c-site3 203.0.113.1 "VLAN 44: IPv4 to the internet after packets without a connection"
+check "packets without a connection do not leave (unmasked: $(seen unmasked))" \
+  eval '[ "$(seen unmasked)" = 0 ]'
 # IPv6 breaks out by the router of the VLAN, learned from its neighbour
 # advertisement (asked for anew here).
 x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
@@ -421,6 +432,29 @@ x c-site3 "for i in 1 2 3 4 5 6 7 8 9 10; do echo u\$i; sleep 0.2; done | timeou
 after=$(jqs site3 '.breakout[0].check | "\(.checked) \(.cut)"')
 check "a UDP stream is checked once and passes (checked $before, then $after)" \
   eval 'got 8084 u10 && [ "${after% *}" = $((before + 1)) ] && [ "${after#* }" -ge 2 ]'
+# A time exceeded that comes for a test but quotes another sequence number
+# is no answer to it: the test waits on, and gets none.
+x c-site2 "nft add rule ip pf pre tcp dport 8087 drop"
+x router "(timeout 60 nc -lk 8087 >/tmp/got8087.txt) >/dev/null 2>&1 & sleep 1"
+mac1=$(x c-site1 "cat /sys/class/net/trunk0.44/address")
+x c-site1 "(wl-frame trunk0.44 from=$mac1 to=$dev proto=exceeded src=10.44.0.1 dst=10.44.0.3 qsrc=10.44.0.3 qdst=203.0.113.1 sport=45555 dport=8087 seq=1 count=1500 every=0.003) >/dev/null 2>&1 &"
+x c-site3 "{ echo one; sleep 4; echo two; } | timeout 8 nc -N -p 45555 203.0.113.1 8087" >/dev/null 2>&1 || true
+check "a time exceeded about another segment is no answer to a test" \
+  eval 'got 8087 one && ! got 8087 two'
+# IPv6 with an extension header in front of UDP opens no connection (the
+# same without one does).
+x router "nft 'add rule inet bo in udp dport 8086 counter comment \"headers\"'"
+# (The router of the VLAN learned anew: it went with its time.)
+x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
+expect_ping c-site3 2001:db8:ffff::1 "VLAN 44: IPv6 to the internet with the check"
+for ext in 1 0; do
+  x c-site3 "wl-frame trunk0.44 from=$dev to=$wan src=2001:db8:44::3 dst=2001:db8:ffff::1 proto=udp sport=4008$ext dport=8086 ext=$ext count=3"
+  sleep 1
+  [ "$ext" = 1 ] && before=$(seen headers)
+done
+after=$(seen headers)
+check "IPv6 with extension headers opens no connection ($before, without them $after)" \
+  eval '[ "$before" = 0 ] && [ "$after" -gt 0 ]'
 # No answer to a test means nothing while the server is gone (here: nothing
 # of it arrives for a while).
 check "a verdict holds for 3 s only" x site3 "wanderlan breakout site3 44 on --check-remember 3 --confirm"
@@ -449,6 +483,26 @@ check "it stays blocked while it keeps sending ($before, then $after)" test "$af
 x c-site2 "nft flush chain ip pf pre"
 later() { [ "$(seen late)" -gt "$after" ]; }
 wait_for 10 "the firewall lets it out now: the block goes though it keeps sending" later
+# With check_gateway the tests go to the gateway set, also for a device that
+# has another one for a destination (c-site1), and that one's answer counts.
+x c-site2 "nft add rule ip pf pre tcp dport 8089 reject with tcp reset"
+x router "(timeout 60 nc -lk 8089 >/tmp/got8089.txt) >/dev/null 2>&1 & sleep 1"
+check "the gateway of the check: 10.44.0.1" \
+  x site3 "wanderlan breakout site3 44 on --check-gateway 10.44.0.1 --confirm"
+wait_eq 30 "site3 asked for its MAC address through the tunnel" "10.44.0.1 $wan" \
+  jqs site3 '.breakout[0].check.gateways[0] | "\(.gateway) \(.mac)"'
+x c-site3 "ip route replace 203.0.113.1/32 via 10.44.0.11 dev trunk0.44"
+talk 8089 1
+check "the gateway set refuses TCP 8089: the connection is cut" eval '! got 8089 two'
+wait_eq 10 "by its answer" "203.0.113.1:8089 tcp reset" \
+  jqs site3 '.breakout[0].check.recent[0] | "\(.destination) \(.answer)"'
+x c-site3 "ip route del 203.0.113.1/32"
+check "a gateway nobody has" \
+  x site3 "wanderlan breakout site3 44 on --check-gateway 10.44.0.77 --confirm"
+wait_for 30 "site3 says that it does not answer" \
+  x site3 "wanderlan breakout --json | jq -e '.breakout[0].check | .gateways[0].mac == null and (.paused | contains(\"10.44.0.77 does not answer\"))'"
+check "the gateway each device uses again" \
+  x site3 "wanderlan breakout site3 44 on --check-gateway none --confirm"
 # The rules of someone else written anew take the table away.
 x site3 "nft delete table inet wanderlan-fwcheck"
 wait_for 45 "the table of the check comes back" x site3 "nft list table inet wanderlan-fwcheck"

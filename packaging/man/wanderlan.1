@@ -449,12 +449,12 @@ VLANs, e.g. 50,60\-70, or "none".
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan breakout"
 .SY "wanderlan breakout"
-[\fISITE\fR] [\fIVLANS\fR] [\fBon\fR|\fBoff\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-except\fR\ \fIEXCEPT\fR] [\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-check\fR\ \fICHECK\fR] [\fB\-\-check\-silent\fR\ \fBblock\fR|\fBallow\fR] [\fB\-\-check\-remember\fR\ \fISECONDS\fR] [\fB\-\-check\-wait\fR\ \fIMS\fR] [\fB\-\-json\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+[\fISITE\fR] [\fIVLANS\fR] [\fBon\fR|\fBoff\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-except\fR\ \fIEXCEPT\fR] [\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-check\fR\ \fICHECK\fR] [\fB\-\-check\-mode\fR\ \fBfast\fR|\fBstrict\fR] [\fB\-\-check\-silent\fR\ \fBblock\fR|\fBallow\fR] [\fB\-\-check\-remember\fR\ \fISECONDS\fR] [\fB\-\-check\-outage\fR\ \fISECONDS\fR] [\fB\-\-check\-wait\fR\ \fIMS\fR] [\fB\-\-check\-gateway\fR\ \fIGATEWAYS\fR] [\fB\-\-forget\fR\ \fIVLANS\fR] [\fB\-\-cut\fR] [\fB\-\-json\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
 The local internet breakout of VLANs of a client: their public IPv4 and IPv6 destinations leave through that site's own uplink (masqueraded) instead of the tunnel to its server; private destinations and the exceptions still go through the tunnel. "off": all through the tunnel again. A server breaks out nothing (the gateways are there). Without arguments: the breakouts of this site.
 .PP
-Examples: \fBwanderlan breakout office 10,20 on\fR, \fBwanderlan breakout office 20 on \-\-uplink ens20 \-\-except 203.0.113.0/24\fR, \fBwanderlan breakout office 20 off\fR.
+Examples: \fBwanderlan breakout office 10,20 on\fR, \fBwanderlan breakout office 20 on \-\-uplink ens20 \-\-except 203.0.113.0/24\fR, \fBwanderlan breakout office 20 off\fR, \fBwanderlan breakout \-\-forget 20\fR.
 .TP
 \fISITE\fR
 The site (none: show the breakouts of this site).
@@ -483,14 +483,29 @@ The breakout check: every new connection of the breakout passes at once, a test 
 Set the firewall's Block rules to Reject: then it answers what it refuses, and wanderlan sees a refusal at once and unambiguously.
 One of \fBfirewall\fR, \fBbehind\fR, \fBdestination\fR, \fBoff\fR.
 .TP
+\fB\-\-check\-mode\fR\ \fBfast\fR|\fBstrict\fR
+What a new connection does until the firewall has answered: "fast" (it passes at once and is cut shortly after when the firewall refuses it; while the server does not answer, everything passes untested; the default) or "strict" (its first packet waits in the box, one round through the tunnel; without a verdict nothing leaves, and while the server does not answer the breakout is closed for new connections). "strict" needs \-\-check\-gateway and goes neither with \-\-upnp on nor with \-\-check\-silent allow.
+.TP
 \fB\-\-check\-silent\fR\ \fBblock\fR|\fBallow\fR
 What a test without an answer means: "block" (refused, as a Block rule drops silently; the default) or "allow" (only an answer that refuses cuts).
 .TP
 \fB\-\-check\-remember\fR\ \fISECONDS\fR
 How long a verdict holds for new connections of the same device to the same destination and port, 1 to 86400 seconds (default 60).
 .TP
+\fB\-\-check\-outage\fR\ \fISECONDS\fR
+With \-\-check\-mode strict: how long after its last test a target the firewall let through still works while the server does not answer, 0 to 86400 seconds (0: nothing new leaves any more as soon as it is away), or "default" (as long as \-\-check\-remember). It works only as long as the device still knows the address of its gateway, in the lab about 12 seconds after the outage began: nobody tells it that address while the server is away. As soon as the server answers again only \-\-check\-remember counts.
+.TP
 \fB\-\-check\-wait\fR\ \fIMS\fR
 How long a test waits for an answer, 100 to 10000 milliseconds (default 1000).
+.TP
+\fB\-\-check\-gateway\fR\ \fIGATEWAYS\fR
+The gateways of the VLAN at the server site whose firewall decides, with commas: addresses in the VLAN or MAC addresses, e.g. 10.20.0.1 or, for a pair of firewalls, the shared address and those of both. The tests go to the first one, and only they answer. "none": the gateway each device uses (the default).
+.TP
+\fB\-\-forget\fR\ \fIVLANS\fR
+The breakout checks of these VLANs of this site forget their verdicts now, e.g. 20,30 or "all": after a change at the firewall, the next connection of every device is tested anew.
+.TP
+\fB\-\-cut\fR
+With \-\-forget: end the connections that run through these breakouts too (the devices open them again, then tested).
 .TP
 \fB\-\-json\fR
 Print the breakouts of this site as JSON (without arguments).
@@ -722,6 +737,12 @@ What this box sends into a tunnel at most, counted as IP packets on the path: of
 .TP
 \fBbreakout\-fastpath\fR
 The fast path of the local breakouts of this box (a flowtable): on (established connections skip connection tracking, routing and the firewall of the box) or off.
+.TP
+\fBbreakout\-check\-mode\fR
+The mode of the breakout checks on this box: network (as each VLAN says it there) or strict (every check of this box holds a new connection until the firewall at the server site has answered). A box can only be stricter than the network. A VLAN whose check has no check_gateway, or with UPnP, stays in the tunnel with it.
+.TP
+\fBbreakout\-check\-outage\fR
+How long after its last test a target the firewall allowed still counts while the server is away, with a strict breakout check: network (check_outage of each VLAN) or seconds, 0 to 86400 (0: every new connection is refused then). A box can only shorten the time of the network. It works only as long as the device still knows the address of its gateway, in the lab about 12 seconds after the outage began.
 .TP
 \fBtcp\-congestion\fR
 The TCP congestion control of this box itself, not of the devices behind it: bbr (in place of the kernel's own default, cubic) or system (the box's own).
@@ -1334,14 +1355,23 @@ With \fBupnp\fR: NAT\-PMP too, or UPnP alone (\fBfalse\fR; NAT\-PMP takes the se
 \fBcheck\fR = \fI"firewall", "behind", "destination" or "off"\fR
 The breakout check: every new connection of the breakout passes at once, a test packet of the same device to the same destination goes through the tunnel and the firewall of the server site, and what that firewall refuses is cut. Where the test ends: \fB"firewall"\fR (TTL 1, at the gateway; right only for pfSense and OPNsense, which filter before they look at the TTL), \fB"behind"\fR (TTL 2, at the router behind it; any firewall), \fB"destination"\fR (a real attempt without payload, closed again; the destination sees it), \fB"off"\fR; \fB"on"\fR is \fB"firewall"\fR. Set the Block rules of the firewall to Reject, so a refusal is seen at once. Older sites do not read a network with it: update all sites first. Default: \fB"off"\fR.
 .TP
+\fBcheck_mode\fR = \fI"fast" or "strict"\fR
+What a new connection does until the firewall at the server site has answered. \fB"fast"\fR: it passes at once and is cut when that firewall refuses it; while the server is away everything passes. \fB"strict"\fR: its first packet waits in the box, one round through the tunnel, and leaves only once the firewall let the test through; without an answer within \fBcheck_wait\fR, and while the server is away, new connections are refused. Running connections never wait. Strict needs \fBcheck_gateway\fR and goes neither with \fBupnp\fR nor with \fBcheck_silent = "allow"\fR. With strict, set the Block rules of the firewall to Reject: else every refused connection waits for all of \fBcheck_wait\fR. Older sites do not read a network with it: update all sites first. Default: \fB"fast"\fR.
+.TP
 \fBcheck_silent\fR = \fI"block" or "allow"\fR
 What a test of the breakout check without an answer within \fBcheck_wait\fR means: \fB"block"\fR refused (a Block rule drops silently), \fB"allow"\fR passed (only an answer that refuses cuts). Default: \fB"block"\fR.
 .TP
 \fBcheck_remember\fR = \fIinteger, 1 to 86400 (seconds)\fR
 How long a verdict of the breakout check holds for new connections of the same device, protocol, destination and port. Default: \fB60\fR.
 .TP
+\fBcheck_outage\fR = \fIinteger, 0 to 86400 (seconds)\fR
+With \fBcheck_mode = "strict"\fR: how long after its last test a target the firewall allowed still counts while the server is away. \fB0\fR: every new connection is refused as soon as the server counts as away. It may be longer than \fBcheck_remember\fR: such a verdict counts only during the outage; once the server is back the next connection is tested again. Older sites do not read a network with it: update all sites first. Default: \fBas `check_remember`\fR.
+.TP
 \fBcheck_wait\fR = \fIinteger, 100 to 10000 (milliseconds)\fR
 How long a test of the breakout check waits for an answer. Default: \fB1000\fR.
+.TP
+\fBcheck_gateway\fR = \fIaddress or MAC address, or array of them\fR
+The gateways of the VLAN at the server site whose firewall the breakout check asks, at most 8, e.g. \fB"10.20.0.1"\fR; of a pair of firewalls the shared address, then those of both: \fB["10.20.0.1", "10.20.0.2", "10.20.0.3"]\fR. The tests go to the first one, and only they answer. The box asks for the MAC address of an address through the tunnel to the server; one named by its MAC address needs no question. Older sites do not read a network with it: update all sites first. Default: \fBthe gateway each device uses\fR.
 .SS "network.toml: forward = [ { \[u2026] } ]"
 A port forward of a client: a port of its uplink leads to a device of one of its VLANs, as a router at home does it (also without a local breakout), e.g. \fB{ name = "camera", vlan = 30, proto = "tcp", port = 443, to = "10.30.0.5:8443" }\fR.
 .TP
@@ -1415,6 +1445,12 @@ The most this box sends into each of its tunnels that has no \fBshape\fR of its 
 .TP
 \fBbreakout_fastpath\fR = \fI"on" or "off"\fR
 The fast path of the local breakouts of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s (where the kernel has flowtables). Default: \fBon\fR.
+.TP
+\fBbreakout_check_mode\fR = \fI"network" or "strict"\fR
+The mode of the breakout checks on this box: \fB"network"\fR as \fBcheck_mode\fR of each VLAN says, \fB"strict"\fR every check of this box is strict. A box can only be stricter than the network. A VLAN whose check has no \fBcheck_gateway\fR, or with \fBupnp\fR, stays in the tunnel with it. Default: \fBnetwork\fR.
+.TP
+\fBbreakout_check_outage\fR = \fIinteger, 0 to 86400 (seconds), or "network"\fR
+The longest \fBcheck_outage\fR of the strict breakout checks on this box: the shorter one of the two counts. Default: \fBnetwork\fR.
 .TP
 \fBtcp_congestion\fR = \fI"bbr" or "system"\fR
 The TCP congestion control with which this box itself sends (the default of net.ipv4.tcp_congestion_control of its network namespace), over the TCP connections that start or end on the box: "bbr" in place of the kernel's own default (nearly always cubic), where the kernel has BBR and no sysctl file sets it; "system" leaves the box its own. The devices behind the trunk keep theirs. The value before comes back at a stop, a reset and with "system" (with several networks, "system" in one of them is enough). Default: \fBbbr\fR.

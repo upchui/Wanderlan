@@ -632,7 +632,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__breakout)
-            opts="-h --uplink --except --upnp --natpmp --check --check-silent --check-remember --check-wait --json --confirm --dry-run --timeout --socket --net --help on off"
+            opts="-h --uplink --except --upnp --natpmp --check --check-mode --check-silent --check-remember --check-outage --check-wait --check-gateway --forget --cut --json --confirm --dry-run --timeout --socket --net --help on off"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -658,6 +658,10 @@ _wanderlan() {
                     COMPREPLY=($(compgen -W "firewall behind destination off" -- "${cur}"))
                     return 0
                     ;;
+                --check-mode)
+                    COMPREPLY=($(compgen -W "fast strict" -- "${cur}"))
+                    return 0
+                    ;;
                 --check-silent)
                     COMPREPLY=($(compgen -W "block allow" -- "${cur}"))
                     return 0
@@ -666,7 +670,19 @@ _wanderlan() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --check-outage)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --check-wait)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --check-gateway)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --forget)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -3296,7 +3312,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__settings)
-            opts="-h --json --confirm --dry-run --timeout --socket --net --help commit-timeout mtu-check mss control-port tunnel-port rps-transport rps-trunk rps-tunnel skip-conntrack fragments shape breakout-fastpath tcp-congestion bridge storm storm-vlan priority tunnel-mode tunnel-address loss-budget relay-queue lanes"
+            opts="-h --json --confirm --dry-run --timeout --socket --net --help commit-timeout mtu-check mss control-port tunnel-port rps-transport rps-trunk rps-tunnel skip-conntrack fragments shape breakout-fastpath breakout-check-mode breakout-check-outage tcp-congestion bridge storm storm-vlan priority tunnel-mode tunnel-address loss-budget relay-queue lanes"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

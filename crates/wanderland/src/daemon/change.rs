@@ -1989,6 +1989,7 @@ mod tests {
                 vid: 10,
                 router: "wlbo10".into(),
                 way: None,
+                source: [2, 0, 0, 0, 0, 9],
                 check: config::BreakoutCheck::default(),
             }],
         };

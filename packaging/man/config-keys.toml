@@ -273,6 +273,23 @@ of the firewall to Reject, so a refusal is seen at once. Older sites do \
 not read a network with it: update all sites first."""
 
 [[table.key]]
+key = "check_mode"
+type = "\"fast\" or \"strict\""
+default = "\"fast\""
+meaning = """
+What a new connection does until the firewall at the server site has \
+answered. `"fast"`: it passes at once and is cut when that firewall refuses \
+it; while the server is away everything passes. `"strict"`: its first packet \
+waits in the box, one round through the tunnel, and leaves only once the \
+firewall let the test through; without an answer within `check_wait`, and \
+while the server is away, new connections are refused. Running connections \
+never wait. Strict needs `check_gateway` and goes neither with `upnp` nor \
+with `check_silent = "allow"`. With strict, set the Block rules of the \
+firewall to Reject: else every refused connection waits for all of \
+`check_wait`. Older sites do not read a network with it: update all sites \
+first."""
+
+[[table.key]]
 key = "check_silent"
 type = "\"block\" or \"allow\""
 default = "\"block\""
@@ -290,10 +307,35 @@ How long a verdict of the breakout check holds for new connections of the \
 same device, protocol, destination and port."""
 
 [[table.key]]
+key = "check_outage"
+type = "integer, 0 to 86400 (seconds)"
+default = "as `check_remember`"
+meaning = """
+With `check_mode = "strict"`: how long after its last test a target the \
+firewall allowed still counts while the server is away. `0`: every new \
+connection is refused as soon as the server counts as away. It may be longer \
+than `check_remember`: such a verdict counts only during the outage; once the \
+server is back the next connection is tested again. Older sites do not read a \
+network with it: update all sites first."""
+
+[[table.key]]
 key = "check_wait"
 type = "integer, 100 to 10000 (milliseconds)"
 default = "1000"
 meaning = "How long a test of the breakout check waits for an answer."
+
+[[table.key]]
+key = "check_gateway"
+type = "address or MAC address, or array of them"
+default = "the gateway each device uses"
+meaning = """
+The gateways of the VLAN at the server site whose firewall the breakout check \
+asks, at most 8, e.g. `"10.20.0.1"`; of a pair of firewalls the shared \
+address, then those of both: `["10.20.0.1", "10.20.0.2", "10.20.0.3"]`. The \
+tests go to the first one, and only they answer. The box asks for the MAC \
+address of an address through the tunnel to the server; one named by its MAC \
+address needs no question. Older sites do not read a network with it: update \
+all sites first."""
 
 [[table]]
 file = "network.toml"
@@ -495,6 +537,24 @@ The fast path of the local breakouts of this box: their established \
 connections skip connection tracking, routing and the firewall rules of \
 the box until they end or have been idle for 30 s (where the kernel has \
 flowtables)."""
+
+[[table.key]]
+key = "breakout_check_mode"
+type = "\"network\" or \"strict\""
+default = "network"
+meaning = """
+The mode of the breakout checks on this box: `"network"` as `check_mode` of \
+each VLAN says, `"strict"` every check of this box is strict. A box can only \
+be stricter than the network. A VLAN whose check has no `check_gateway`, or \
+with `upnp`, stays in the tunnel with it."""
+
+[[table.key]]
+key = "breakout_check_outage"
+type = "integer, 0 to 86400 (seconds), or \"network\""
+default = "network"
+meaning = """
+The longest `check_outage` of the strict breakout checks on this box: the \
+shorter one of the two counts."""
 
 [[table.key]]
 key = "tcp_congestion"

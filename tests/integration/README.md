@@ -64,7 +64,8 @@ it like a client behind NAT until the firewall opens the tunnel port. Their
 trunks are veth pairs: the other end, `trunk0p`, stands in for the devices.
 
 Options: `KEEP=1` keeps the containers running, `CASES="10 20"` runs only
-some cases.
+some cases. Case 95 is two files: the breakout, and its check in strict mode
+(`95-strict.sh`, which needs the first: site3 becomes a client there).
 
 The containers have no BPF file system, so the daemons hang their BPF
 programs on filters of cls_bpf, not on TCX links (the systemd test and the

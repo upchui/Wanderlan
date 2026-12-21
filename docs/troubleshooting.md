@@ -246,7 +246,9 @@
   (`4`) name such a chain. Docker's chain wanderlan opens itself where
   iptables runs on nftables ([Local breakout](local-breakout.md)). Where
   `/proc/sys` is read-only (a container), forwarding must be on already and
-  the source checks loose (`net.ipv4.conf.all.rp_filter = 2`). A VLAN with
+  the source checks loose (`net.ipv4.conf.all.rp_filter = 2`); a breakout
+  with `check_mode = "strict"` also needs
+  `net.ipv4.conf.all.src_valid_mark = 1` there. A VLAN with
   public addresses of its own (a DMZ) needs its network as an exception.
   Two segments of one box with a breakout must not use the same addresses.
 * **Large transfers stall**: compare the path MTU in `wanderlan status` with

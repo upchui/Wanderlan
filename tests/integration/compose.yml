@@ -213,9 +213,11 @@ services:
     # The gateway of VLAN 44: a router for IPv6 (its neighbour
     # advertisements carry the router flag), it routes nowhere though (it
     # has no route out). IPv4 forwarding on for the breakout check, as a
-    # firewall: a test of TTL 1 it passes ends there (time exceeded).
+    # firewall: a test of TTL 1 it passes ends there (time exceeded; as
+    # many as there are tests, where Linux would send a device one a second).
     sysctls:
       net.ipv4.ip_forward: "1"
+      net.ipv4.icmp_ratelimit: "0"
       net.ipv6.conf.all.disable_ipv6: "0"
       net.ipv6.conf.default.disable_ipv6: "0"
       net.ipv6.conf.all.forwarding: "1"
@@ -226,7 +228,8 @@ services:
   # Breaks out VLAN 44 to "the internet": by its default route (IPv4 and
   # IPv6) or a second uplink with a default route of its own (metric 500).
   # /proc/sys is read-only in a container: forwarding is on and the source
-  # checks are loose from the start.
+  # checks are loose and go by the mark (for the strict breakout check) from
+  # the start.
   site3:
     <<: *common
     hostname: site3
@@ -243,6 +246,7 @@ services:
       net.ipv4.ip_forward: "1"
       net.ipv4.conf.all.rp_filter: "2"
       net.ipv4.conf.default.rp_filter: "2"
+      net.ipv4.conf.all.src_valid_mark: "1"
       net.ipv6.conf.all.forwarding: "1"
       net.ipv6.conf.all.disable_ipv6: "0"
       net.ipv6.conf.default.disable_ipv6: "0"

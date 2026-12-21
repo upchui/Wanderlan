@@ -2197,7 +2197,7 @@ breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = "ens20", exce
 
 #[test]
 fn the_breakout_check_is_read_written_and_checked() {
-    use crate::config::{BreakoutCheck, CheckMode, CheckSilent};
+    use crate::config::{BreakoutCheck, CheckGateway, CheckMode, CheckSilent};
     let text = r#"
 [network]
 vlans = "native,10-20"
@@ -2208,7 +2208,7 @@ address = "10.13.0.103"
 [site.site2]
 address = "10.13.0.104"
 server = "alex"
-breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent = "allow", check_remember = 300, check_wait = 2000 } }
+breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent = "allow", check_remember = 300, check_wait = 2000, check_gateway = ["10.20.0.1", "fe80::1"] }, 11 = { check_gateway = "02-00-5E-00-01-0A" } }
 "#;
     let network = parse_network(text).unwrap().network.unwrap();
     let site2 = network.by_name("site2").unwrap();
@@ -2227,13 +2227,19 @@ breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent =
             silent: CheckSilent::Allow,
             remember_secs: 300,
             wait_ms: 2000,
+            gateway: CheckGateway::parse("10.20.0.1, fe80::1").unwrap(),
+            ..BreakoutCheck::default()
         }
+    );
+    assert_eq!(
+        site2.breakout[&11].check.gateway.to_string(),
+        "02:00:5e:00:01:0a"
     );
     // Written back only where it differs from the default, and read back
     // the same.
     let rendered = render_network(&network);
     assert!(
-        rendered.contains("10 = { check = \"firewall\" }, 20 = { check = \"destination\", check_silent = \"allow\", check_remember = 300, check_wait = 2000 }"),
+        rendered.contains("10 = { check = \"firewall\" }, 11 = { check_gateway = \"02:00:5e:00:01:0a\" }, 20 = { check = \"destination\", check_silent = \"allow\", check_remember = 300, check_wait = 2000, check_gateway = [\"10.20.0.1\", \"fe80::1\"] }"),
         "{rendered}"
     );
     assert_eq!(
@@ -2262,9 +2268,122 @@ breakout = { 10 = { check = "on" }, 20 = { check = "destination", check_silent =
             "check_wait = 20000",
             "breakout 20: check_wait 20000 is not between 100 and 10000 milliseconds",
         ),
+        (
+            "[\"10.20.0.1\", \"fe80::1\"]",
+            "[\"10.20.0.1\", \"pfsense\"]",
+            "breakout 20: check_gateway: \"pfsense\" is neither an address nor a MAC address",
+        ),
     ] {
         let err = single_error(&text.replace(from, to), local);
         assert!(err.message.contains(message), "{err}");
+    }
+}
+
+#[test]
+fn strict_breakout_checks_are_read_written_and_checked() {
+    use crate::config::{CheckPace, OwnOutage, OwnPace, parse_local};
+    let text = r#"
+[network]
+vlans = "native,10-20"
+
+[site.hq]
+address = "192.0.2.3"
+
+[site.site2]
+address = "192.0.2.4"
+server = "hq"
+changes = "server"
+breakout = { 10 = { check = "firewall", check_mode = "fast" }, 20 = { check = "firewall", check_mode = "strict", check_outage = 600, check_gateway = "10.20.0.1" } }
+"#;
+    let local = "self = \"site2\"\ntrunk = \"ens19\"\n";
+    let network = parse_network(text).unwrap().network.unwrap();
+    let site2 = network.by_name("site2").unwrap();
+    assert_eq!(site2.breakout[&10].check.pace, CheckPace::Fast);
+    let strict = site2.breakout[&20].check;
+    assert!(strict.strict());
+    assert_eq!((strict.outage_secs, strict.outage()), (Some(600), 600));
+    let rendered = render_network(&network);
+    assert!(
+        rendered.contains("10 = { check = \"firewall\" }, 20 = { check = \"firewall\", check_mode = \"strict\", check_outage = 600, check_gateway = \"10.20.0.1\" }"),
+        "{rendered}"
+    );
+    assert_eq!(
+        parse_network(&rendered).unwrap().network.unwrap().sites,
+        network.sites
+    );
+    for (from, to, message) in [
+        (
+            "\"strict\"",
+            "\"slow\"",
+            "breakout 20: check_mode \"slow\" is neither fast nor strict",
+        ),
+        (
+            "check_outage = 600",
+            "check_outage = 90000",
+            "breakout 20: check_outage 90000 is not between 0 and 86400 seconds",
+        ),
+        (
+            ", check_gateway = \"10.20.0.1\"",
+            "",
+            "breakout 20: check_mode \"strict\" needs check_gateway",
+        ),
+        (
+            "check_outage = 600",
+            "upnp = true",
+            "breakout 20: check_mode \"strict\" does not go with upnp",
+        ),
+        (
+            "check_outage = 600",
+            "check_silent = \"allow\"",
+            "breakout 20: check_silent \"allow\" does not go with check_mode \"strict\"",
+        ),
+        (
+            "20 = { check = \"firewall\"",
+            "20 = { check = \"off\"",
+            "breakout 20: check_mode \"strict\" needs a check",
+        ),
+    ] {
+        let err = single_error(&text.replace(from, to), local);
+        assert!(err.message.contains(message), "{err}");
+    }
+    // A client that may change its own tunnel can end strict by itself:
+    // said wherever the network is read, so at both ends.
+    let warnings = |text: &str, local: &str| -> Vec<String> {
+        load(text, local)
+            .unwrap()
+            .warnings
+            .into_iter()
+            .map(|d| d.message)
+            .filter(|m| m.contains("strict"))
+            .collect()
+    };
+    assert!(warnings(text, local).is_empty());
+    let both = text.replace("changes = \"server\"", "changes = \"both\"");
+    for local in [local, "self = \"hq\"\ntrunk = \"ens19\"\n"] {
+        let said = warnings(&both, local);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("can switch strict off by itself"),
+            "{said:?}"
+        );
+    }
+    // The box's own settings.
+    let own = format!("{local}breakout_check_mode = \"strict\"\nbreakout_check_outage = 0\n");
+    let parsed = parse_local(&own, None).unwrap().local;
+    assert_eq!(parsed.breakout_check_mode, OwnPace::Strict);
+    assert_eq!(parsed.breakout_check_outage, OwnOutage(Some(0)));
+    let again = parse_local(&render_local(&parsed, None), None)
+        .unwrap()
+        .local;
+    assert_eq!(again, parsed);
+    for wrong in [
+        "breakout_check_mode = \"fast\"",
+        "breakout_check_outage = -1",
+    ] {
+        assert!(
+            parse_local(&format!("{local}{wrong}\n"), None).is_err(),
+            "{wrong}"
+        );
     }
 }
 

@@ -31,6 +31,35 @@ All notable changes to wanderlan are documented in this file.
 - The VLANs of the terminal UI have no key `o` for the own VLANs of this
   site any more and name them only where it has some; `wanderlan own-vlans`
   still sets them.
+- The breakout check has a strict mode: with `check_mode = "strict"` the
+  first packet of a new connection waits in the client until the firewall at
+  the server site has let its test through. What it refuses is refused at
+  once and never leaves, and without an answer nothing leaves. Verdicts that
+  are remembered count without waiting, and running connections are never
+  held. `"fast"` stays the default. Per VLAN, or for every check of a box
+  with `wanderlan settings breakout-check-mode strict` (see [Strict
+  mode](docs/local-breakout.md#strict-mode)).
+- While the server does not answer, a strict breakout is closed for new
+  connections, and the status says why and since when. What the firewall let
+  through before still works for `check_outage` seconds after its last test.
+  This works only as long as the device still knows the address of its
+  gateway, in the lab about 12 s after the outage began.
+- `check_gateway` names the gateway at the server site whose firewall decides
+  (several for a pair of firewalls). Strict mode needs it, fast mode can have
+  it.
+- `wanderlan breakout --forget <vlans>` tests every device anew after a change
+  at the firewall, with `--cut` the running connections end too.
+- The breakout check, in both modes: an answer counts where it comes back
+  through the tunnel its test went into and is about that very test; the
+  tests are shared between the devices; at most 65536 verdicts of a kind are
+  remembered; the check is ready before a new breakout runs; new connections
+  with IPv6 extension headers are refused.
+- A local breakout sends out only packets that belong to a connection.
+- Every site of a network needs this version before one of `check_mode`,
+  `check_gateway` and `check_outage` is set: 1.4.0 and older do not read them
+  (`wanderlan breakout` and the terminal UI refuse it until then). Before a
+  box goes back to 1.4.0 or older they must go (see [Versions and
+  updates](docs/installation.md#versions-and-updates)).
 - `docs/how-it-works.md` says why some UDP datagrams reach a device behind a
   later one on a box with a kernel before 6.16 (about 1 in 1,000, mostly by
   one place), with the bundling and without: the kernel changes their order

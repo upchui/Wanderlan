@@ -1,0 +1,108 @@
+#!/usr/bin/perl
+# Sends a packet made by hand in an Ethernet frame out of an interface (a
+# packet socket: neither the IP stack of the host nor its connections are
+# asked): for what no ordinary program sends.
+# Usage: wl-frame <interface> <key>=<value>...
+#   from, to      MAC addresses
+#   src, dst      addresses (both IPv4 or both IPv6)
+#   proto         tcp (default), udp, gre, or exceeded: an ICMP time exceeded
+#                 about a packet to what the other end tested
+#   sport, dport  ports (exceeded: those of the packet it quotes)
+#   flags         of TCP, letters of FSRPA (default S)
+#   seq, ack      numbers of TCP (exceeded: seq of the quoted one)
+#   qsrc, qdst, qproto  exceeded: addresses and protocol of the quoted one
+#   data          the payload (text)
+#   ext           1: IPv6 with a destination options header in front
+#   count, every  how often (default 1), and the seconds between them
+use strict;
+use warnings;
+use Socket qw(SOCK_RAW AF_INET AF_INET6 inet_pton);
+
+my $dev = shift // die "usage: wl-frame <interface> <key>=<value>...\n";
+my %o = (proto => 'tcp', flags => 'S', seq => 1, ack => 0, data => '', ext => 0,
+  sport => 40000, dport => 9, count => 1, every => 0, qproto => 'tcp');
+for (@ARGV) {
+  /^(\w+)=(.*)$/s or die "not <key>=<value>: $_\n";
+  $o{$1} = $2;
+}
+my $mac = sub { my $m = $o{ $_[0] } // die "$_[0]= is missing\n"; $m =~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i or die "MAC address: $m\n"; pack 'H12', $m =~ s/://gr };
+my $address = sub { my $a = $o{ $_[0] } // die "$_[0]= is missing\n"; inet_pton($a =~ /:/ ? AF_INET6 : AF_INET, $a) // die "address: $a\n" };
+
+sub checksum {
+  my $d = shift;
+  $d .= "\0" if length($d) % 2;
+  my $sum = 0;
+  $sum += $_ for unpack 'n*', $d;
+  $sum = ($sum >> 16) + ($sum & 0xffff) while $sum >> 16;
+  return ~$sum & 0xffff;
+}
+
+my %number = (tcp => 6, udp => 17, gre => 47, icmp => 1, icmp6 => 58);
+
+# The transport part of a packet from $src to $dst, with its checksum.
+sub transport {
+  my ($proto, $src, $dst, $flags, $data) = @_;
+  my ($t, $at);
+  if ($proto eq 'tcp') {
+    my $f = 0;
+    $f |= { F => 1, S => 2, R => 4, P => 8, A => 16 }->{$_} // die "flag $_\n" for split //, $flags;
+    $t = pack('nnNNCCnnn', $o{sport}, $o{dport}, $o{seq}, $o{ack}, 5 << 4, $f, 64240, 0, 0) . $data;
+    $at = 16;
+  } elsif ($proto eq 'udp') {
+    $t = pack('nnnn', $o{sport}, $o{dport}, 8 + length $data, 0) . $data;
+    $at = 6;
+  } else {
+    return pack('nn', 0, 0x0800) . $data;    # GRE
+  }
+  my $pseudo = length($src) == 4
+    ? $src . $dst . pack('CCn', 0, $number{$proto}, length $t)
+    : $src . $dst . pack('NN', length $t, $number{$proto});
+  substr($t, $at, 2) = pack 'n', checksum($pseudo . $t);
+  return $t;
+}
+
+# The packet around it.
+sub packet {
+  my ($proto, $src, $dst, $ttl, $l4) = @_;
+  if (length($src) == 4) {
+    my $ip = pack('CCnnnCCn', 0x45, 0, 20 + length $l4, int rand 65536, 0x4000, $ttl, $number{$proto}, 0) . $src . $dst;
+    substr($ip, 10, 2) = pack 'n', checksum($ip);
+    return $ip . $l4;
+  }
+  my $next = $number{$proto};
+  if ($o{ext}) {
+    # Destination options: nothing but padding.
+    $l4 = pack('CCCCN', $next, 0, 1, 4, 0) . $l4;
+    $next = 60;
+  }
+  return pack('NnCC', 6 << 28, length $l4, $next, $ttl) . $src . $dst . $l4;
+}
+
+my ($src, $dst) = ($address->('src'), $address->('dst'));
+length($src) == length($dst) or die "src and dst of one family\n";
+my $v6 = length($src) == 16;
+my $packet;
+if ($o{proto} eq 'exceeded') {
+  my ($qsrc, $qdst) = ($address->('qsrc'), $address->('qdst'));
+  my $quoted = packet($o{qproto}, $qsrc, $qdst, 1, transport($o{qproto}, $qsrc, $qdst, 'S', ''));
+  $quoted = substr $quoted, 0, ($v6 ? 40 : 20) + 8;
+  my $icmp = pack('CCnN', $v6 ? 3 : 11, 0, 0, 0) . $quoted;
+  my $pseudo = $v6 ? $src . $dst . pack('NN', length $icmp, 58) : '';
+  substr($icmp, 2, 2) = pack 'n', checksum($pseudo . $icmp);
+  $packet = packet($v6 ? 'icmp6' : 'icmp', $src, $dst, 64, $icmp);
+} else {
+  exists $number{ $o{proto} } or die "proto: $o{proto}\n";
+  $packet = packet($o{proto}, $src, $dst, 64, transport($o{proto}, $src, $dst, $o{flags}, $o{data}));
+}
+my $type = $v6 ? 0x86dd : 0x0800;
+my $frame = $mac->('to') . $mac->('from') . pack('n', $type) . $packet;
+
+open(my $f, '<', "/sys/class/net/$dev/ifindex") or die "$dev: $!\n";
+chomp(my $index = <$f>);
+# AF_PACKET (17), protocol 0: it receives nothing. struct sockaddr_ll.
+socket(my $s, 17, SOCK_RAW, 0) or die "socket: $!\n";
+my $sll = pack 'SnlSCCa8', 17, $type, $index, 0, 0, 6, $mac->('to');
+for my $n (1 .. $o{count}) {
+  send($s, $frame, 0, $sll) or die "send: $!\n";
+  select undef, undef, undef, $o{every} if $o{every} && $n < $o{count};
+}

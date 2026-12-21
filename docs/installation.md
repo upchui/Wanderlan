@@ -79,7 +79,9 @@ The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
 `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
 have them; the service loads them when it starts); for encrypted tunnels
 `wireguard` (part of the kernel since 5.6); for a local breakout
-also the NAT modules of nftables, for the setting `shape` the module
+also the NAT modules of nftables (for its check in [strict
+mode](local-breakout.md#strict-mode) `nft_queue` and `nfnetlink_queue`), for
+the setting `shape` the module
 `sch_cake`, and for the TCP of the box itself `tcp_bbr` (setting
 `tcp_congestion`; without it the box keeps its own), which the kernel loads
 by itself. The service also loads `sch_fq`, for the pacing of the tunnels
@@ -218,6 +220,26 @@ the network stay plain after the update; `wanderlan encrypt --all on
 **Back to 1.1** only once every tunnel is plain again: `wanderlan encrypt
 --all off --confirm` first (1.1 does not read a network with encrypted
 tunnels), then downgrade every site together.
+
+**Back to 1.4.0 or older**, take these settings of the
+[breakout check](local-breakout.md) back first, while every site still
+runs the newer version: 1.4.0 and older do not read `check_mode`,
+`check_gateway` and `check_outage` of a breakout, nor `breakout_check_mode`
+and `breakout_check_outage` of a box. A box that goes back with one of them has
+no configuration it can read: it carries no tunnel and breaks out nothing,
+and its journal names the setting.
+
+1. On a server, for each client that has them (`wanderlan breakout` shows
+   them): `wanderlan breakout <site> <vlans> on --check-mode fast
+   --check-gateway none --check-outage default --confirm`.
+2. On each box that set them for itself: `wanderlan settings
+   breakout-check-mode default --confirm` and `wanderlan settings
+   breakout-check-outage default --confirm`.
+3. Once `wanderlan status` shows every site in sync, downgrade.
+
+The check then runs fast, as the older version knows it, and asks the
+gateway each device uses. A box that went back too early works again once it
+is updated.
 
 ## What the package installs
 

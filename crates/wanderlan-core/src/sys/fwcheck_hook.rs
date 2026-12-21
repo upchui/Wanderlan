@@ -21,7 +21,10 @@
 //!   the key of the test it answers ([`ProbeKey`], built as
 //!   [`crate::fwcheck`] says it); one found is dropped (the device never
 //!   sees an answer to a test of its own), and the first answer of a test
-//!   goes into its value ([`ProbeAnswer`]: what it was, the time last).
+//!   goes into its value ([`ProbeAnswer`]: what it was, the tunnel, the
+//!   source MAC and the number it came with, the time last). Whether it is
+//!   an answer to that test, the daemon says: where not, it makes the entry
+//!   anew and waits on.
 //!   Every other frame passes as it was, also an answer that comes after
 //!   the daemon removed its test.
 //!
@@ -42,7 +45,7 @@
 //! segment 2 instructions more, one from a tunnel while no test waits one
 //! lookup of the array (12); while tests wait, a frame from a tunnel one
 //! load of its headers (the longest first: up to three tries for a frame
-//! shorter than 70 bytes) and one lookup of the hash, 120 to 150
+//! shorter than 70 bytes) and one lookup of the hash, 120 to 155
 //! instructions. Incoming, a frame to the router of a VLAN with the check
 //! one lookup in the map of the gateways more (18 instructions; 24 with
 //! the update where it is new).
@@ -82,6 +85,8 @@ const V4_PROTO: i16 = 23;
 const V4_SRC: i16 = 26;
 const V4_DST: i16 = 30;
 const V4_TH: i16 = 34;
+/// What a TCP segment acknowledges, from its transport header on.
+const TCP_ACK: i16 = 8;
 const V4_IN: i16 = V4_TH + 8;
 const V4_IN_PROTO: i16 = V4_IN + 9;
 const V4_IN_SRC: i16 = V4_IN + 12;
@@ -123,6 +128,9 @@ const S_INNER: i16 = -40;
 /// splits of [`super::frag`] from -456 on).
 const S_PROBE: i16 = -512;
 const S_PEND: i16 = -472;
+/// The number of the answer ([`ProbeAnswer::number`]), as on the wire:
+/// written and read with 8 bytes, above the key of [`PENDING_MAP`].
+const S_NUM: i16 = -464;
 /// The key and the value of [`GW_MAP`] (incoming): the slots of the router
 /// key and the rewrite of [`super::breakout_hook`] (`S_VAL`, `S_KEY`,
 /// `S_MAC`), written with stores of 8 bytes only there too.
@@ -214,6 +222,7 @@ pub(super) fn emit_catch(a: &mut Asm, tunnels: &[u32], next: Label, drop: Label)
     // byte 8 of the value: kind, type, code, TTL).
     let v6 = a.label();
     let lookup = a.label();
+    a.sti(Size::DW, R10, S_NUM, 0);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JEQ, R2, be16(ETH_P_IPV6), v6);
     a.jmpi(JNE, R2, be16(ETH_P_IP), next);
@@ -251,6 +260,15 @@ pub(super) fn emit_catch(a: &mut Asm, tunnels: &[u32], next: Label, drop: Label)
     h.ldx(a, Size::W, R2, V4_SRC);
     a.stx(Size::W, R8, 24, R2);
     a.bind(source);
+    // The tunnel, the source MAC, the number.
+    a.ldx(Size::W, R2, R6, SKB_INGRESS_IFINDEX);
+    a.stx(Size::W, R8, 28, R2);
+    h.ldx(a, Size::W, R2, 6);
+    a.stx(Size::W, R8, 32, R2);
+    h.ldx(a, Size::H, R2, 10);
+    a.stx(Size::H, R8, 36, R2);
+    a.ldx(Size::DW, R2, R10, S_NUM);
+    a.stx(Size::W, R8, 40, R2);
     a.call(KTIME_GET_NS);
     a.stx(Size::DW, R8, 0, R0);
     a.ja(drop);
@@ -291,11 +309,19 @@ fn type_code(a: &mut Asm) {
     a.alu(OR, R9, R4);
 }
 
-/// The kind of a TCP segment (its flags at `flags`) into r9: on to `ports`.
-fn tcp_kind(a: &mut Asm, h: Bytes, flags: i16, ports: Label) {
+/// The number of the answer, in r5 as on the wire, for its value.
+fn number(a: &mut Asm) {
+    a.stx(Size::DW, R10, S_NUM, R5);
+}
+
+/// The kind of a TCP segment (its header at `th`) into r9, the number it
+/// acknowledges beside: on to `ports`.
+fn tcp_kind(a: &mut Asm, h: Bytes, th: i16, ports: Label) {
     let reset = a.label();
     let syn_ack = a.label();
-    h.ldx(a, Size::B, R3, flags);
+    h.ldx(a, Size::W, R5, th + TCP_ACK);
+    number(a);
+    h.ldx(a, Size::B, R3, th + 13);
     a.mov(R4, R3);
     a.alui(AND, R4, TCP_RST);
     a.jmpi(JNE, R4, 0, reset);
@@ -395,7 +421,7 @@ fn answer4(a: &mut Asm, lookup: Label, next: Label) {
     a.movi(R4, 0);
     a.ja(outer);
     a.bind(tcp);
-    tcp_kind(a, h, V4_TH + 13, ports);
+    tcp_kind(a, h, V4_TH, ports);
     a.bind(udp);
     kind(a, AnswerKind::Udp);
     // From the destination to the device.
@@ -419,6 +445,8 @@ fn answer4(a: &mut Asm, lookup: Label, next: Label) {
     a.mov(R2, R5);
     a.alui(ADD, R2, i32::from(V4_IN));
     load_at(a, S_INNER, 8, next);
+    a.ldx(Size::W, R5, R10, S_INNER + 4);
+    number(a);
     let icmp = a.label();
     let inner = a.label();
     h.ldx(a, Size::B, R2, V4_IN_PROTO);
@@ -475,7 +503,7 @@ fn answer6(a: &mut Asm, lookup: Label, next: Label) {
     a.movi(R4, 0);
     a.ja(outer);
     a.bind(tcp);
-    tcp_kind(a, h, V6_TH + 13, ports);
+    tcp_kind(a, h, V6_TH, ports);
     a.bind(udp);
     kind(a, AnswerKind::Udp);
     a.bind(ports);
@@ -490,6 +518,8 @@ fn answer6(a: &mut Asm, lookup: Label, next: Label) {
     h.ldx(a, Size::B, R3, V6_IN);
     a.alui(RSH, R3, 4);
     a.jmpi(JNE, R3, 6, next);
+    h.ldx(a, Size::W, R5, V6_IN_TH + 4);
+    number(a);
     let icmp = a.label();
     let inner = a.label();
     h.ldx(a, Size::B, R2, V6_IN_NEXT);

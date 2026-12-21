@@ -228,6 +228,7 @@ impl App {
             Request::Unblock(_) => "unblock",
             Request::UpnpClose(_) => "closing a port",
             Request::RenewBoxInterface(_) => "asking for an address",
+            Request::BreakoutForget(_) => "forgetting the verdicts of the breakout check",
             Request::Backup | Request::Restore(_) => "backup",
             Request::ProbeNow => "MTU probe",
             Request::Perf(_) | Request::Speedtest(_) => {

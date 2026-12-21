@@ -618,6 +618,27 @@ impl Validator {
                     ),
                 );
             }
+            self.strict_check(i, site, *vid, b);
+        }
+    }
+
+    /// Strict mode of the breakout check of VLAN `vid`: what it does not go
+    /// with, and what is worth a warning ([`super::strict`]).
+    fn strict_check(&mut self, i: usize, site: &Site, vid: u16, b: &super::Breakout) {
+        let name = &site.name;
+        let path = |key: &str| FieldPath::site_field(i, &format!("breakout.{vid}.{key}"));
+        if let Some((key, why)) = b.check.strict_error(b.upnp) {
+            self.error(path(key), format!("site \"{name}\": breakout {vid}: {why}"));
+            return;
+        }
+        for (key, what) in b.check.strict_warnings() {
+            self.warning(
+                path(key),
+                format!("site \"{name}\": breakout {vid}: {what}"),
+            );
+        }
+        if let Some(what) = b.check.left_to(site) {
+            self.warning(path("check_mode"), format!("breakout {vid}: {what}"));
         }
     }
 

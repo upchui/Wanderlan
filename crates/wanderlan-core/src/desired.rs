@@ -581,6 +581,10 @@ pub struct Runtime {
     /// Why this kernel runs no BPF programs of wanderlan, once that turned
     /// out: nothing breaks out (which frames go to a router is up to them).
     pub bpf_unavailable: Option<String>,
+    /// Why this box cannot hold new connections
+    /// ([`crate::fwcheck::strict`]), once that turned out: a strict
+    /// breakout stays in the tunnel.
+    pub strict_unavailable: Option<String>,
     /// The ports (control, tunnel) the direct peers say they use now, in
     /// their probes: they win over their entries in the network, which
     /// learn a change only with the sync.
@@ -1660,9 +1664,26 @@ fn breakouts(
                 .filter(|f| f.enabled && f.vlan == *vid)
                 .cloned()
                 .collect();
+            // The breakout check as this box runs it.
+            let checked = b.map(|b| b.check).unwrap_or_default().on_box(
+                cfg.local.breakout_check_mode,
+                cfg.local.breakout_check_outage,
+            );
+            let conflict = checked.strict_conflict(b.is_some_and(|b| b.upnp));
             let check = |v6| -> Result<Egress, String> {
                 if v6 && b.is_none() {
                     return Err("only port forwards: IPv6 needs a breakout of the VLAN".into());
+                }
+                // (The network cannot say it; the box's own setting can.)
+                if let Some((_, why)) = conflict {
+                    return Err(format!("{why}: the VLAN stays in the tunnel"));
+                }
+                if checked.strict()
+                    && let Some(why) = &runtime.strict_unavailable
+                {
+                    return Err(format!(
+                        "check_mode \"strict\" needs the kernel modules nft_queue and nfnetlink_queue, which this box does not run ({why}): the VLAN stays in the tunnel"
+                    ));
                 }
                 if let Some(why) = &runtime.bpf_unavailable {
                     return Err(format!(
@@ -1685,7 +1706,7 @@ fn breakouts(
                     return Err("IPv6 is disabled on this box".into());
                 }
                 let egress = egress(v6, uplink, &runtime.uplinks)?;
-                forwarding(v6, egress.dev(), &router, runtime)?;
+                forwarding(v6, egress.dev(), &router, checked.strict(), runtime)?;
                 Ok(egress)
             };
             let v4 = check(false);
@@ -1694,7 +1715,15 @@ fn breakouts(
             // trunk ports, those wanderlan names (the bridge of the default
             // trunk may hold the box's own address).
             let not_taking = |d: &str| trunk_ports.contains(d) || is_own_name(d);
-            let sysctls = breakout_sysctls(&v4, &v6, &router, &port, runtime, &not_taking);
+            let sysctls = breakout_sysctls(
+                &v4,
+                &v6,
+                &router,
+                &port,
+                checked.strict(),
+                runtime,
+                &not_taking,
+            );
             let next_hops = [(false, &v4), (true, &v6)]
                 .into_iter()
                 .filter_map(|(v6, e)| next_hop(v6, e.as_ref().ok()?, &runtime.uplinks))
@@ -1731,7 +1760,7 @@ fn breakouts(
                 public: b.is_some(),
                 forwards,
                 next_hops,
-                check: b.map(|b| b.check).unwrap_or_default(),
+                check: checked,
             });
         }
     }
@@ -1842,8 +1871,16 @@ fn next_hop(v6: bool, egress: &Egress, uplinks: &Uplinks) -> Option<String> {
 }
 
 /// Whether the box can forward a family for the router `router` leaving by
-/// `dev`: it is on already, or the sysctls can be written.
-fn forwarding(v6: bool, dev: &str, router: &str, runtime: &Runtime) -> Result<(), String> {
+/// `dev`: it is on already, or the sysctls can be written. With `strict`
+/// also whether the source checks of both go by the mark of a packet (see
+/// [`breakout_sysctls`]).
+fn forwarding(
+    v6: bool,
+    dev: &str,
+    router: &str,
+    strict: bool,
+    runtime: &Runtime,
+) -> Result<(), String> {
     if runtime.sysctl_writable {
         return Ok(());
     }
@@ -1885,18 +1922,31 @@ fn forwarding(v6: bool, dev: &str, router: &str, runtime: &Runtime) -> Result<()
                     .into(),
             );
         }
+        let everywhere = value(&conf(false, "all", "src_valid_mark")) == Some("1");
+        let by_mark = |own: Option<&str>| everywhere || own == Some("1");
+        let dev_rp = all.max(level(value(&conf(false, dev, "rp_filter"))));
+        if strict
+            && (dev_rp != 0 && !by_mark(value(&conf(false, dev, "src_valid_mark")))
+                || router_rp != 0 && !by_mark(own_or_default("src_valid_mark", false)))
+        {
+            return Err(format!(
+                "check_mode \"strict\": reverse path filtering would drop the answers and the sysctls cannot be written (net.ipv4.conf.{dev}.src_valid_mark = 1 and net.ipv4.conf.default.src_valid_mark = 1 are needed)"
+            ));
+        }
     }
     Ok(())
 }
 
 /// The sysctls of a breakout: forwarding on the router and the uplink,
 /// IPv6 forwarding; where the sysctls can be written also what keeps the
-/// router quiet and the uplink taking its IPv6 router advertisements.
+/// router quiet and the uplink taking its IPv6 router advertisements. With
+/// `strict` the source checks of both go by the mark of a packet.
 fn breakout_sysctls(
     v4: &Result<Egress, String>,
     v6: &Result<Egress, String>,
     router: &str,
     port: &str,
+    strict: bool,
     runtime: &Runtime,
     not_taking: &dyn Fn(&str) -> bool,
 ) -> BTreeMap<String, String> {
@@ -1917,14 +1967,24 @@ fn breakout_sysctls(
             // The router answers no ARP request (it asks only).
             set(conf(false, router, "arp_ignore"), "8");
             set(conf(false, router, "arp_announce"), "2");
-            let strict = |d: &str| value(&conf(false, d, "rp_filter")) == Some("1");
+            let strict_source = |d: &str| value(&conf(false, d, "rp_filter")) == Some("1");
             let all = value(&conf(false, "all", "rp_filter"))
                 .and_then(|v| v.parse::<u8>().ok())
                 .unwrap_or(0);
-            if matches!(egress, Egress::Fixed { .. }) && (strict(dev) || all == 1) {
+            if matches!(egress, Egress::Fixed { .. }) && (strict_source(dev) || all == 1) {
                 // The answers of a second uplink come in where the main
                 // table does not lead.
                 set(conf(false, dev, "rp_filter"), "2");
+            }
+            if strict {
+                // The kernel checks the source of a packet by the route
+                // back to it, for an answer (and for what a device sends
+                // to a forwarded port of its own box) from the router.
+                // Without a mark that route is the blackhole for what has
+                // no verdict, so the check takes the mark of the packet.
+                for d in [dev, router] {
+                    set(conf(false, d, "src_valid_mark"), "1");
+                }
             }
         }
     }
@@ -1987,7 +2047,7 @@ pub fn breakout_sysctl_paths<'a>(
 ) -> Vec<String> {
     let mut out = BTreeSet::new();
     for dev in devs.into_iter().chain(["all", "default"]) {
-        for key in ["forwarding", "rp_filter"] {
+        for key in ["forwarding", "rp_filter", "src_valid_mark"] {
             out.insert(conf(false, dev, key));
         }
         for key in ["forwarding", "accept_ra", "disable_ipv6"] {

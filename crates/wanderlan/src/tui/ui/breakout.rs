@@ -7,7 +7,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 use wanderlan_core::api::{BreakoutFamily, BreakoutStatus, ClientBreakouts, ReportedBreakout};
-use wanderlan_core::config::{CheckMode, FieldPath};
+use wanderlan_core::config::{BreakoutCheck, CheckMode, FieldPath};
 use wanderlan_core::identity::SiteId;
 
 use super::{diagnostic_line, list, not_configured, severity_style, titled};
@@ -19,13 +19,21 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         not_configured(frame, area);
         return;
     };
-    // With a breakout check somewhere, room for its lines below.
-    let checks = draft
-        .network
-        .sites
-        .iter()
-        .any(|s| s.breakout.values().any(|b| b.check.on()));
-    let detail_height: u16 = if checks { 7 } else { 3 };
+    // With a breakout check somewhere, room for its lines below (a strict
+    // one has more to say).
+    let checks = |which: fn(&BreakoutCheck) -> bool| {
+        let sites = &draft.network.sites;
+        sites
+            .iter()
+            .any(|s| s.breakout.values().any(|b| which(&b.check)))
+    };
+    let detail_height: u16 = if checks(BreakoutCheck::strict) {
+        9
+    } else if checks(BreakoutCheck::on) {
+        7
+    } else {
+        3
+    };
     let [uplinks, table_rect, detail] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(4),
@@ -93,6 +101,14 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         .is_some_and(|s| s.client_reports_awaited);
     let client_here = |site: SiteId| {
         me.is_some_and(|me| network.site(site).is_some_and(|s| s.uplink == Some(me)))
+    };
+    // A breakout as the draft has it runs: what it reports is of these
+    // settings.
+    let unchanged = |site: SiteId, vid: u16| {
+        let of = |n: &wanderlan_core::config::Network| {
+            n.site(site).and_then(|s| s.breakout.get(&vid)).cloned()
+        };
+        running.is_some_and(|n| of(n) == of(network))
     };
     let vlan = |vid: u16| format!("  {}", format::vlan_id(vid));
     let head = |site| format::tunnel(network, site);
@@ -168,20 +184,27 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 reported.iter().collect()
             };
-            // The breakout check: its way, or that it pauses.
+            // The breakout check: fast or strict, that it is closed or
+            // pauses; one that runs fast where it is to be strict stands
+            // out.
             let check = match entry.map(|b| b.check).filter(|c| c.on()) {
                 None => Span::styled("-", theme::dim()),
-                Some(_)
-                    if states
-                        .iter()
-                        .any(|s| s.check.as_ref().is_some_and(|c| c.paused.is_some())) =>
-                {
-                    Span::styled("paused", theme::warn())
+                Some(c) => {
+                    let mut runs = states.iter().filter_map(|s| s.check.as_ref());
+                    if runs.clone().any(|c| c.closed.is_some()) {
+                        Span::styled("CLOSED", theme::bad())
+                    } else if runs.clone().any(|c| c.paused.is_some()) {
+                        Span::styled("paused", theme::warn())
+                    } else if !unchanged(site, vid) || runs.clone().next().is_none() {
+                        Span::raw(c.pace.as_str())
+                    } else if runs.all(wanderlan_core::api::BreakoutCheckStatus::strict) {
+                        Span::raw("strict")
+                    } else if c.strict() {
+                        Span::styled("fast", theme::warn())
+                    } else {
+                        Span::raw("fast")
+                    }
                 }
-                Some(c) => Span::raw(match c.mode {
-                    CheckMode::Destination => "dest.",
-                    other => other.as_str(),
-                }),
             };
             let (v4, v6, traffic) = match states.first() {
                 Some(b) => (
@@ -353,6 +376,11 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         }
         // What does not work first, then its UPnP, its breakout check, how
         // it leaves.
+        let runs = states
+            .iter()
+            .find_map(|b| b.check.as_ref())
+            .filter(|_| unchanged(*site, *vid))
+            .map(format::check_runs);
         let mut info = Vec::new();
         let mut checked = Vec::new();
         let now = std::time::SystemTime::now()
@@ -410,9 +438,17 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     theme::dim(),
                 ));
             }
-            // The breakout check: why it pauses, what it did, the advice
-            // to reject, the connections it cut lately.
+            // The breakout check: why it is closed or pauses, what it did,
+            // the advice to reject, the connections it cut lately.
+            checked.extend(
+                b.notes
+                    .iter()
+                    .map(|note| Line::styled(format!("{at} {note}"), theme::warn())),
+            );
             if let Some(c) = &b.check {
+                if let Some(closed) = format::check_closed(c, now) {
+                    lines.push(Line::styled(format!("{at} {closed}"), theme::bad()));
+                }
                 if let Some(why) = &c.paused {
                     checked.push(Line::styled(
                         format!(
@@ -421,38 +457,52 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                         theme::warn(),
                     ));
                 }
-                checked.push(Line::styled(
-                    format!("{at} {}", format::check_counters(c)),
-                    theme::dim(),
-                ));
-                if c.unanswered > 0 {
-                    checked.push(Line::styled(
-                        format!("{at} {}", format::CHECK_REJECT_TIP),
-                        theme::warn(),
-                    ));
+                if let Some(gateways) = format::check_gateways(c) {
+                    checked.push(Line::styled(format!("{at} {gateways}"), theme::dim()));
                 }
+                let counted = [
+                    Some(format::check_counters(c)),
+                    format::check_held(c),
+                    format::check_refusals(c),
+                ];
+                checked.extend(
+                    counted
+                        .into_iter()
+                        .flatten()
+                        .map(|l| Line::styled(format!("{at} {l}"), theme::dim())),
+                );
+                let tip = if c.strict() {
+                    c.silent_firewall
+                        .then(|| format::check_strict_tip(c.wait_ms))
+                } else {
+                    (c.unanswered > 0).then(|| format::CHECK_REJECT_TIP.to_string())
+                };
+                checked.extend(tip.map(|tip| Line::styled(format!("{at} {tip}"), theme::warn())));
                 for f in c.recent.iter().take(2) {
                     checked.push(Line::styled(
-                        format!("{at} {}", format::check_cut(f, now)),
+                        format!("{at} {}", format::check_cut(f, c.strict(), now)),
                         theme::dim(),
                     ));
                 }
             }
         }
-        // The breakout check as set (in the draft) first; which firewalls
-        // its way suits, last.
+        // The breakout check as it runs (a changed one: as the draft has
+        // it) first; which firewalls its way suits, last.
         if let Some(c) = network
             .site(*site)
             .and_then(|s| s.breakout.get(vid))
             .map(|b| b.check)
             .filter(|c| c.on())
         {
-            let setting = format::check_setting(
-                c.mode.as_str(),
-                c.silent.as_str(),
-                c.remember_secs,
-                c.wait_ms,
-            );
+            let setting = runs.unwrap_or_else(|| {
+                format::check_setting(
+                    c.mode.as_str(),
+                    c.silent.as_str(),
+                    c.remember_secs,
+                    c.wait_ms,
+                    c.strict().then(|| c.outage()),
+                )
+            });
             checked.insert(
                 0,
                 Line::styled(format!(" Breakout check {setting}"), theme::dim()),
@@ -497,6 +547,7 @@ fn as_status(b: &ReportedBreakout) -> BreakoutStatus {
         routers6: Vec::new(),
         fastpath: None,
         check: b.check.clone(),
+        notes: b.notes.clone(),
     }
 }
 

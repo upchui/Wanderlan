@@ -508,3 +508,14 @@
   stays, and the serial number of the hardware tells two boxes from one
   image apart; so the medium in another board gives another address, as
   another network card would.
+* **Strict mode holds the packet in the kernel, not the connection in the
+  daemon.** `check_mode = "strict"` is for who needs the opposite of the
+  optimistic way: nothing leaves without a verdict. The first packet waits
+  in a queue of the kernel and goes on as it came, with its options and its
+  data; no proxy stands between the two ends. Whatever fails, fails closed:
+  no daemon, no table, no answer, a full queue, a device beyond its limit.
+  Only the gateway named in `check_gateway` may say yes. All of it is in the
+  way of new connections only; a running one, on the fast path or off it,
+  meets a comparison of its mark. It is a setting per VLAN and not the
+  default: every connection to a new target waits a round trip, and an
+  outage of the server closes the breakout.

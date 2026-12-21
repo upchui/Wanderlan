@@ -16,8 +16,8 @@ const NFNL_SUBSYS_ULOG: u16 = 4;
 const NFULNL_MSG_PACKET: u16 = NFNL_SUBSYS_ULOG << 8;
 const NFULNL_MSG_CONFIG: u16 = NFNL_SUBSYS_ULOG << 8 | 1;
 const NLMSG_ERROR: u16 = 2;
-const NLM_F_REQUEST: u16 = 1;
-const NLM_F_ACK: u16 = 4;
+pub(super) const NLM_F_REQUEST: u16 = 1;
+pub(super) const NLM_F_ACK: u16 = 4;
 // Attributes of a configuration,
 const NFULA_CFG_CMD: u16 = 1;
 const NFULA_CFG_MODE: u16 = 2;
@@ -57,34 +57,9 @@ pub struct Nflog {
 impl Nflog {
     /// Binds the group `group`: copies of up to `snaplen` bytes, each
     /// packet sent at once. `wait`: how long [`Nflog::receive`] waits.
-    #[allow(unsafe_code)]
     pub fn bind(group: u16, snaplen: u32, wait: Duration) -> io::Result<Self> {
-        // SAFETY: socket(2) with constant arguments.
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                NETLINK_NETFILTER,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the kernel just returned this descriptor; nobody else owns
-        // it.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let timeout = libc::timeval {
-            tv_sec: libc::time_t::try_from(wait.as_secs()).unwrap_or(1),
-            tv_usec: libc::suseconds_t::from(wait.subsec_micros()),
-        };
-        setsockopt(&fd, libc::SO_RCVTIMEO, &timeout)?;
-        // Past the limit of the box where the daemon may (CAP_NET_ADMIN);
-        // the ordinary size otherwise.
-        if setsockopt(&fd, libc::SO_RCVBUFFORCE, &RCVBUF).is_err() {
-            setsockopt(&fd, libc::SO_RCVBUF, &RCVBUF)?;
-        }
         let mut nflog = Self {
-            fd,
+            fd: open(wait)?,
             buf: vec![0u8; 1 << 16],
         };
         nflog.config(group, &attr(NFULA_CFG_CMD, &[NFULNL_CFG_CMD_BIND]))?;
@@ -106,53 +81,18 @@ impl Nflog {
     fn config(&mut self, group: u16, attrs: &[u8]) -> io::Result<()> {
         send(&self.fd, &config_message(group, attrs))?;
         loop {
-            let n = self.recv()?;
-            let mut got = &self.buf[..n];
-            while got.len() >= 16 {
-                let len = usize::try_from(u32::from_ne_bytes([got[0], got[1], got[2], got[3]]))
-                    .unwrap_or(usize::MAX);
-                if len < 16 || len > got.len() {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                if u16::from_ne_bytes([got[4], got[5]]) == NLMSG_ERROR {
-                    let code = got
-                        .get(16..20)
-                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                        .map_or(0, i32::from_ne_bytes);
-                    return if code == 0 {
-                        Ok(())
-                    } else {
-                        Err(io::Error::from_raw_os_error(-code))
-                    };
-                }
-                got = &got[len.next_multiple_of(4).min(got.len())..];
+            let n = recv(&self.fd, &mut self.buf)?;
+            if let Some(done) = acknowledged(&self.buf[..n]) {
+                return done;
             }
         }
-    }
-
-    #[allow(unsafe_code)]
-    fn recv(&mut self) -> io::Result<usize> {
-        // SAFETY: `buf` is alive for the call, with its length.
-        let n = unsafe {
-            libc::recv(
-                self.fd.as_raw_fd(),
-                self.buf.as_mut_ptr().cast(),
-                self.buf.len(),
-                0,
-            )
-        };
-        let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(n)
     }
 
     /// The packets that came, waiting at most as long as [`Nflog::bind`]
     /// said: empty after that. `ENOBUFS`: the kernel dropped reports (the
     /// buffer was full); the caller counts them and goes on.
     pub fn receive(&mut self) -> io::Result<Vec<Logged>> {
-        let n = match self.recv() {
+        let n = match recv(&self.fd, &mut self.buf) {
             Ok(n) => n,
             Err(e)
                 if matches!(
@@ -168,8 +108,52 @@ impl Nflog {
     }
 }
 
-/// The packets in what one receive got.
-pub fn parse_packets(mut got: &[u8]) -> Vec<Logged> {
+/// A netlink socket of netfilter whose receive waits at most `wait`, with
+/// room for a burst of new connections.
+#[allow(unsafe_code)]
+pub(super) fn open(wait: Duration) -> io::Result<OwnedFd> {
+    // SAFETY: socket(2) with constant arguments.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            NETLINK_NETFILTER,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this descriptor; nobody else owns
+    // it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let timeout = libc::timeval {
+        tv_sec: libc::time_t::try_from(wait.as_secs()).unwrap_or(1),
+        tv_usec: libc::suseconds_t::from(wait.subsec_micros()),
+    };
+    setsockopt(&fd, libc::SO_RCVTIMEO, &timeout)?;
+    // Past the limit of the box where the daemon may (CAP_NET_ADMIN); the
+    // ordinary size otherwise.
+    if setsockopt(&fd, libc::SO_RCVBUFFORCE, &RCVBUF).is_err() {
+        setsockopt(&fd, libc::SO_RCVBUF, &RCVBUF)?;
+    }
+    Ok(fd)
+}
+
+/// Receives once into `buf`: how many bytes.
+#[allow(unsafe_code)]
+pub(super) fn recv(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `buf` is alive for the call, with its length.
+    let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    if n == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(n)
+}
+
+/// The netlink messages in what one receive got: their type and the whole
+/// message.
+pub(super) fn messages(mut got: &[u8]) -> Vec<(u16, &[u8])> {
     let mut out = Vec::new();
     while got.len() >= 16 {
         let len = usize::try_from(u32::from_ne_bytes([got[0], got[1], got[2], got[3]]))
@@ -177,9 +161,42 @@ pub fn parse_packets(mut got: &[u8]) -> Vec<Logged> {
         if len < 16 || len > got.len() {
             break;
         }
-        let kind = u16::from_ne_bytes([got[4], got[5]]);
+        out.push((u16::from_ne_bytes([got[4], got[5]]), &got[..len]));
+        got = &got[len.next_multiple_of(4).min(got.len())..];
+    }
+    out
+}
+
+/// The acknowledgement in what one receive got: fine, or the error of the
+/// kernel.
+pub(super) fn acknowledged(got: &[u8]) -> Option<io::Result<()>> {
+    let (_, message) = messages(got).into_iter().find(|(k, _)| *k == NLMSG_ERROR)?;
+    let code = message
+        .get(16..20)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, i32::from_ne_bytes);
+    Some(if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(-code))
+    })
+}
+
+/// The MAC address in the attribute of a reported packet (its length, two
+/// bytes of nothing, the address).
+pub(super) fn hwaddr(attribute: &[u8]) -> Option<[u8; 6]> {
+    let len = u16::from_be_bytes(attribute.get(0..2)?.try_into().ok()?);
+    (len == 6)
+        .then(|| attribute.get(4..10)?.try_into().ok())
+        .flatten()
+}
+
+/// The packets in what one receive got.
+pub fn parse_packets(got: &[u8]) -> Vec<Logged> {
+    let mut out = Vec::new();
+    for (kind, message) in messages(got) {
         if kind == NFULNL_MSG_PACKET
-            && let Some(a) = got.get(20..len)
+            && let Some(a) = message.get(20..)
         {
             let a = attrs(a);
             let find = |k: u16| a.iter().find(|(t, _)| *t == k).map(|(_, v)| *v);
@@ -188,10 +205,7 @@ pub fn parse_packets(mut got: &[u8]) -> Vec<Logged> {
                     indev: find(NFULA_IFINDEX_INDEV)
                         .and_then(|v| <[u8; 4]>::try_from(v).ok())
                         .map_or(0, u32::from_be_bytes),
-                    hwaddr: find(NFULA_HWADDR).and_then(|v| {
-                        let len = u16::from_be_bytes(v.get(0..2)?.try_into().ok()?);
-                        (len == 6).then(|| v.get(4..10)?.try_into().ok()).flatten()
-                    }),
+                    hwaddr: find(NFULA_HWADDR).and_then(hwaddr),
                     packet: packet.to_vec(),
                     // (The kernel sends it with the NUL at its end.)
                     again: find(NFULA_PREFIX).is_some_and(|p| {
@@ -200,7 +214,6 @@ pub fn parse_packets(mut got: &[u8]) -> Vec<Logged> {
                 });
             }
         }
-        got = &got[len.next_multiple_of(4).min(got.len())..];
     }
     out
 }
@@ -213,7 +226,7 @@ fn config_message(group: u16, attrs: &[u8]) -> Vec<u8> {
     m
 }
 
-fn header(kind: u16, flags: u16, body: usize) -> Vec<u8> {
+pub(super) fn header(kind: u16, flags: u16, body: usize) -> Vec<u8> {
     let len = u32::try_from(16 + 4 + body).unwrap_or(u32::MAX);
     let mut m = Vec::with_capacity(20 + body);
     m.extend_from_slice(&len.to_ne_bytes());
@@ -227,7 +240,7 @@ fn header(kind: u16, flags: u16, body: usize) -> Vec<u8> {
 }
 
 /// An attribute, padded to 4 bytes.
-fn attr(kind: u16, payload: &[u8]) -> Vec<u8> {
+pub(super) fn attr(kind: u16, payload: &[u8]) -> Vec<u8> {
     let len = u16::try_from(4 + payload.len()).unwrap_or(u16::MAX);
     let mut a = Vec::new();
     a.extend_from_slice(&len.to_ne_bytes());
@@ -238,7 +251,7 @@ fn attr(kind: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 /// The attributes in `buf`: type (without its flags) and payload.
-fn attrs(mut buf: &[u8]) -> Vec<(u16, &[u8])> {
+pub(super) fn attrs(mut buf: &[u8]) -> Vec<(u16, &[u8])> {
     let mut out = Vec::new();
     while buf.len() >= 4 {
         let len = usize::from(u16::from_ne_bytes([buf[0], buf[1]]));
@@ -273,7 +286,7 @@ fn setsockopt<T>(fd: &OwnedFd, option: libc::c_int, value: &T) -> io::Result<()>
 }
 
 #[allow(unsafe_code)]
-fn send(fd: &OwnedFd, msg: &[u8]) -> io::Result<()> {
+pub(super) fn send(fd: &OwnedFd, msg: &[u8]) -> io::Result<()> {
     // SAFETY: `msg` is alive for the call, with its length.
     let n = unsafe { libc::send(fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
     if n < 0 {
@@ -301,6 +314,14 @@ pub fn cut(conns: &[Conn]) -> (usize, Option<io::Error>) {
     super::netlink_breakout::delete_check_conns(conns)
 }
 
+/// Ends the running connections of the breakout whose mark is `mark`
+/// ([`crate::breakout::MARK_BASE`] with its number): what they send next is
+/// new. Blocking, like [`cut`], and so is what it returns; `Err`: they
+/// could not be read.
+pub fn cut_marked(mark: u32) -> io::Result<(usize, Option<io::Error>)> {
+    super::netlink_breakout::delete_marked(mark)
+}
+
 /// Writes the table of the check anew (see [`crate::fwcheck::nft_script`]).
 pub async fn apply_table(script: &str) -> SysResult<()> {
     super::nft_ip::apply_script("apply the nftables table of the breakout check", script).await
@@ -318,11 +339,73 @@ pub async fn apply_verdicts(script: &str) -> SysResult<()> {
 /// True while the table of the check is there (a `nft flush ruleset` of
 /// someone else takes it away).
 pub async fn table_there() -> SysResult<bool> {
-    parse_table(&super::nft_ip::list_tables().await?)
+    parse_table(&super::nft_ip::list_tables().await?, crate::fwcheck::TABLE)
 }
 
-/// [`table_there`], from the output of `nft -j list tables`.
-fn parse_table(json: &str) -> SysResult<bool> {
+/// [`table_there`] for the table of strict mode
+/// ([`crate::fwcheck::strict::TABLE`]).
+pub async fn strict_table_there() -> SysResult<bool> {
+    let tables = super::nft_ip::list_tables().await?;
+    parse_table(&tables, crate::fwcheck::strict::TABLE)
+}
+
+/// Removes the table of strict mode (also when there is none).
+pub async fn delete_strict_table() -> SysResult<()> {
+    super::nft_ip::apply_script(
+        "delete the nftables table of the strict breakout check",
+        &crate::fwcheck::strict::delete_script(),
+    )
+    .await
+}
+
+/// What the rules of strict mode refused without a verdict
+/// ([`crate::fwcheck::strict::Counted`]), since the table was written.
+pub async fn strict_counters() -> SysResult<Vec<((crate::fwcheck::strict::Counted, u16), u64)>> {
+    let what = "read the counters of the strict breakout check";
+    let args = [
+        "list",
+        "counters",
+        "table",
+        "inet",
+        crate::fwcheck::strict::TABLE,
+    ];
+    let json = super::nft_ip::nft_json(what, &args).await?;
+    Ok(crate::fwcheck::strict::parse_counters(
+        &super::nft::read_json(what, &json)?,
+    ))
+}
+
+/// Whether this kernel and its nft can hold new connections: the rules
+/// (the queue, the refusals, a limit per device) and the queue itself; why
+/// not. (The kernel loads the modules it has for them.)
+pub async fn probe_strict() -> Result<(), String> {
+    super::nft_ip::apply_script(
+        "try the rules of the strict breakout check",
+        &crate::fwcheck::strict::probe_script(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    // (Another number than the one in use: a check may run.)
+    let bound = tokio::task::spawn_blocking(|| {
+        super::nfqueue::Queue::bind(
+            crate::fwcheck::strict::QUEUE + 1,
+            crate::fwcheck::strict::SNAPLEN,
+            1,
+            Duration::from_secs(1),
+        )
+    })
+    .await;
+    match bound {
+        Ok(Ok(_)) => Ok(()),
+        // The queue is there, only not free.
+        Ok(Err(e)) if super::nfqueue::taken(&e) => Ok(()),
+        Ok(Err(e)) => Err(format!("the queue of netfilter (nfnetlink_queue): {e}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Whether the table `name` is in the output of `nft -j list tables`.
+fn parse_table(json: &str, name: &str) -> SysResult<bool> {
     let value = super::nft::read_json("list nftables tables", json)?;
     let tables = value.get("nftables").and_then(|n| n.as_array());
     Ok(tables
@@ -331,7 +414,7 @@ fn parse_table(json: &str) -> SysResult<bool> {
         .filter_map(|object| object.get("table"))
         .any(|t| {
             let is = |what: &str, value: &str| t.get(what).and_then(|v| v.as_str()) == Some(value);
-            is("family", "inet") && is("name", crate::fwcheck::TABLE)
+            is("family", "inet") && is("name", name)
         }))
 }
 
@@ -410,8 +493,11 @@ mod tests {
                 {{"table": {{"family": "inet", "name": "{name}", "handle": 4}}}}]}}"#
             )
         };
-        assert!(parse_table(&list("wanderlan-fwcheck")).unwrap());
-        assert!(!parse_table(&list("wanderlan-breakout")).unwrap());
-        assert!(parse_table("").is_err());
+        let check = crate::fwcheck::TABLE;
+        assert!(parse_table(&list("wanderlan-fwcheck"), check).unwrap());
+        assert!(!parse_table(&list("wanderlan-breakout"), check).unwrap());
+        let strict = crate::fwcheck::strict::TABLE;
+        assert!(parse_table(&list("wanderlan-strict"), strict).unwrap());
+        assert!(parse_table("", check).is_err());
     }
 }

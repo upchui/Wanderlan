@@ -293,6 +293,39 @@ What it does is constants in
   daemon's, not pinned; the check needs `nft_log` (or `nfnetlink_log`),
   `nft_reject_inet` and `nf_reject_ipv6` and pauses without them. Nothing
   changes at the server;
+* with that check in [strict mode](local-breakout.md#strict-mode): the
+  nftables table `inet wanderlan-strict` instead, before a packet is
+  routed. A running connection has the connection mark of the breakout
+  (`0x5742…`) and passes its first rules: no counter, no limit and no set is
+  on its way, and on the fast path it meets none of it. A new one gets the
+  mark `0x574a…` ("held"). To a target in the set `allow` it passes, to one
+  in `block` it is refused; any other goes into a queue of the kernel
+  (NFQUEUE 22344), which keeps the packet whole and gives the daemon its
+  headers. The daemon sends the test as above and answers the queue: the
+  packet runs through the same chain once more, with a mark that lets it
+  through (the connection gets the mark of the breakout there) or has it
+  refused (a TCP reset or an ICMP message). Datagrams that waited behind the
+  first one of their connection keep its port at the uplink
+  (`masquerade to :<source port>`). Each device has limits there (new
+  targets, waiting packets, refusals a second), so one that scans leaves the
+  others their share. While the server does not answer, the router is in the
+  set `closed`: only what is in the sets `away…` passes, with a timeout of
+  `check_outage` from its test on. The daemon renews that entry every 3 s
+  for 10 s, and takes it out at the first answer. In the table of the
+  breakouts only a connection with the mark of the breakout, or of a port
+  forward, is forwarded, masqueraded and put on the fast path. And only
+  its packets get the packet mark that gives them a route, in the last
+  chain of that table before the route (`route`): what comes from the router
+  of such a VLAN without it meets a `blackhole` rule. So where either table
+  is gone (a `nft flush ruleset`), or nobody reads the queue, nothing new
+  leaves. A last chain (`masked`) drops what would leave without the address
+  of the box. The
+  source checks of the kernel (`rp_filter`) look up the way back to a server
+  from that router, so they go by the mark of the packet there
+  (`net.ipv4.conf.<interface>.src_valid_mark = 1` on the uplink and on
+  `wlbo<vid>`, put back like the other sysctls of a breakout): an answer has
+  one. It needs `nft_queue` and `nfnetlink_queue` besides; without them the
+  VLAN stays in the tunnel;
 * where connection tracking is loaded and tunnel packets skip it
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`

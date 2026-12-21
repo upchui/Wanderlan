@@ -43,6 +43,7 @@ mod netlink_relay;
 mod netlink_shape;
 mod netlink_tc;
 mod netlink_wg;
+pub mod nfqueue;
 pub mod nft;
 pub mod nft_ip;
 pub mod nft_watch;
