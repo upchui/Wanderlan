@@ -63,7 +63,9 @@ All notable changes to wanderlan are documented in this file.
   updates](docs/installation.md#versions-and-updates)).
 - Where a client behind NAT and its server had started at about the same time
   (an update of both), the client missed the server's next start 1 time in
-  15, and had no tunnel for up to two minutes after it. It notices it now.
+  15. The tunnel then came back only once WireGuard took a new key by
+  itself: some seconds later than otherwise, and up to two minutes where the
+  client's side sent nothing. It notices the start now.
 - `docs/how-it-works.md` says why some UDP datagrams reach a device behind a
   later one on a box with a kernel before 6.16 (about 1 in 1,000, mostly by
   one place), with the bundling and without: the kernel changes their order
