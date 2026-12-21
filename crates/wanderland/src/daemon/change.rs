@@ -41,6 +41,8 @@ pub(super) struct WaitingApply {
     until: Instant,
     /// The peer and the revision it waits for, once it was said.
     newer: Option<(SiteId, u64)>,
+    /// The identity a user confirms with it (see [`Controller::confirm_key`]).
+    confirming: Option<(SiteId, SiteId)>,
 }
 
 /// Why a local change is outdated (see [`Controller::outdated`]).
@@ -1060,24 +1062,16 @@ impl Controller {
             )));
             return;
         }
-        // The identity a user confirms with it: from now on the network of
-        // that site is taken from the box that proves it.
-        match params.identity.as_ref().map(|c| self.confirmed_key(c)) {
+        // The identity a user confirms with it, checked now and taken once
+        // the change is.
+        let confirming = match params.identity.as_ref().map(|c| self.confirmed_key(c)) {
             Some(Err(why)) => {
                 let _ = reply.send(Err(ApiError::new(why)));
                 return;
             }
-            Some(Ok(Some((placeholder, key)))) => {
-                let label = self.peer_label(placeholder);
-                self.sync.confirmed_keys.insert(placeholder, key);
-                // Asked at once, not after the pause of an earlier offer.
-                self.sync.ask_again(placeholder);
-                self.events.info(format!(
-                    "Identity {key} confirmed for site \"{label}\": its network and its tunnels are taken from the box that holds it"
-                ));
-            }
-            Some(Ok(None)) | None => {}
-        }
+            Some(Ok(confirming)) => confirming,
+            None => None,
+        };
         let cfg = match self.candidate(&params.config) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -1106,6 +1100,9 @@ impl Controller {
                 )
                 .await;
             self.api_user = None;
+            if applied.is_ok() {
+                self.confirm_key(confirming);
+            }
             let _ = reply.send(applied.and_then(|a| to_value(&a)));
             return;
         };
@@ -1117,6 +1114,7 @@ impl Controller {
             reply,
             until: Instant::now() + NEWER_WAIT,
             newer: None,
+            confirming,
         });
         self.retry_apply(None).await;
     }
@@ -1238,9 +1236,29 @@ impl Controller {
                     )
                     .await;
                 self.api_user = None;
+                if applied.is_ok() {
+                    self.confirm_key(w.confirming);
+                }
                 let _ = w.reply.send(applied.and_then(|a| to_value(&a)));
             }
         }
+    }
+
+    /// Takes the identity a user confirmed for a site known by its name
+    /// only (`placeholder`, `key`), with a change that was applied: from now
+    /// on the network of that site is taken from the box that proves it.
+    /// A refused change confirms nothing.
+    fn confirm_key(&mut self, confirming: Option<(SiteId, SiteId)>) {
+        let Some((placeholder, key)) = confirming else {
+            return;
+        };
+        let label = self.peer_label(placeholder);
+        self.sync.confirmed_keys.insert(placeholder, key);
+        // Asked at once, not after the pause of an earlier offer.
+        self.sync.ask_again(placeholder);
+        self.events.info(format!(
+            "Identity {key} confirmed for site \"{label}\": its network and its tunnels are taken from the box that holds it"
+        ));
     }
 
     /// Makes the pending change permanent.
@@ -2369,5 +2387,45 @@ mod tests {
         assert_eq!(new_port_clash(Some(&clash), &clash), None);
         // The first configuration of site a, which joined it.
         assert_eq!(new_port_clash(None, &clash), None);
+    }
+
+    /// A change that is refused (here: another one waits for its
+    /// confirmation) confirms no identity either: the user sees the
+    /// refusal, and nothing of the site may be taken from that box.
+    #[tokio::test]
+    async fn a_refused_change_confirms_no_identity() {
+        let mut site = TestBox::new("refused-identity", &load(5, false, ""), ChangeSource::Local);
+        let key = Identity::from_secret([42; 32]).id();
+        let b = SiteId::provisional("b");
+        assert!(
+            site.ctl
+                .confirmed
+                .as_ref()
+                .unwrap()
+                .network
+                .site(b)
+                .is_some()
+        );
+        let (reply, answer) = oneshot::channel();
+        let params = ApplyParams {
+            config: api::ConfigInput {
+                network: "[network]\nvlans = \"10\"\nrevision = 5\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nonline = true\n".into(),
+                local: "self = \"a\"\ntrunk = \"eth1\"\n".into(),
+            },
+            base_revision: None,
+            timeout_secs: None,
+            identity: Some(api::SiteIdentity {
+                site: "b".into(),
+                identity: key.to_string(),
+            }),
+        };
+        site.ctl.start_apply(params, reply, None).await;
+        let refused = answer.await.unwrap();
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(
+            site.ctl.sync.confirmed_keys.get(&b),
+            None,
+            "a refused change left identity {key} confirmed for b"
+        );
     }
 }
