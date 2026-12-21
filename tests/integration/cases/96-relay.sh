@@ -104,6 +104,24 @@ relay_legs96() {
     awk '$1 != cur { if (cur != "") print line; cur = $1; line = $2; next } { line = line " " $2 }
          END { if (cur != "") print line }' | sort
 }
+# relay_sent96 <box>: of the legs it dialed the one that sent the most by
+# now: per subflow "<lane>:<bytes sent>", sorted by lane.
+relay_sent96() {
+  local out
+  out=$(x "$1" "ss -tniH state established '( dport >= :51824 and dport <= :51827 ) or ( sport >= :51825 and sport <= :51827 )'")
+  awk '
+    /^[^ \t]/ { l = $(NF - 1); p = $NF; next }
+    match($0, /token:[0-9a-f]+\(id:[0-9]+\)\/[0-9a-f]+/) {
+      t = substr($0, RSTART, RLENGTH); sub(/.*\//, "", t)
+      n = split(l, la, ":"); lp = la[n]
+      n = split(p, pa, ":"); pp = pa[n]
+      port = (lp >= 51824 && lp <= 51827) ? lp : pp
+      sent = match($0, /bytes_sent:[0-9]+/) ? substr($0, RSTART + 11, RLENGTH - 11) : 0
+      if (pp == 51824) dialed[t] = 1
+      sum[t] += sent; line[t] = line[t] port - 51824 ":" sent "\n"
+    }
+    END { for (t in dialed) if (best == "" || sum[t] > sum[best]) best = t; if (best != "") printf "%s", line[best] }' <<<"$out" | sort
+}
 # relay_dev96 <box> <from> <to> <sport> <dport>: the device TCP between
 # them leaves by
 relay_dev96() {
@@ -631,19 +649,52 @@ relay_running96() {
   running=$(relay_st96 site2 natc1 '.')
   jq -e '.active >= 1 and ([.lanes[].tx_bytes] | add) >= 134217728' <<<"$running"
 }
+# A leg site2 dials can lack a lane in two ways. natc1's kernel dropped the
+# announcement: it comes again after 1 s, and the check waits for it. Or it
+# answered the announcement before natc1's daemon had accepted the leg, and
+# refused the join: that one never comes again, and only that is allowed.
+# refused96: the joins natc1's kernel refused so since it started.
+refused96() { x natc1 "nstat -asz MPTcpExtMPJoinSynTxCreatSkErr | awk '/CreatSkErr/ {print \$2}'"; }
+# relay_lanes96: no leg natc1 dialed lacks a lane, and every lane that one of
+# site2's lacks is one of those refused since refused_before (one for each
+# leg closed since closed_before for want of a lane is off: that leg is not
+# in the list any more). Sets legs, missing, refused, closed. (What allows a
+# lane is read before the legs, what forbids one after them: a change in
+# between only makes it look again.)
+relay_lanes96() {
+  refused=$(refused96)
+  legs=$(relay_legs96 site2)
+  closed=$(relay_st96 site2 natc1 '.replaced')
+  refused=$((refused - refused_before)) closed=$((closed - closed_before))
+  missing=$(awk '{ for (p = 51824; p <= 51827; p++) if (!index($0, p)) n[$NF]++; legs[$NF]++ }
+    END { print n["in"] ? "one of natc1\047s" : legs["out"] ? n["out"] + 0 : "no leg" }' <<<"$legs")
+  [ "$missing" -le $((refused - closed)) ]
+}
+# relay_all96: and each lane of the leg that carries it sent 1 MiB or more
+# of it, by ss and by the status. Sets sent, running.
+relay_all96() {
+  relay_lanes96 || return 1
+  sent=$(relay_sent96 site2)
+  running=$(relay_st96 site2 natc1 '.')
+  [ -n "$sent" ] && ! awk -F: '$2 < 1048576 { bad = 1 } END { exit !bad }' <<<"$sent" &&
+    jq -e --argjson on "[$(cut -d: -f1 <<<"$sent" | paste -sd ,)]" \
+      '[.lanes[] | select(.lane as $l | $on | index($l)) | .subflows >= 2 and .tx_bytes >= 1048576] | length == ($on | length) and all' <<<"$running"
+}
+wait_eq 60 "site2: one leg of its own waits, with every lane" "51824 51825 51826 51827 out" \
+  eval "relay_legs96 site2 | grep ' out\$'"
+refused_before=$(refused96)
+closed_before=$(relay_st96 site2 natc1 '.replaced')
 x c-natc1 "(timeout 120 iperf3 -s -1 -p 5290 >/dev/null 2>&1 &); sleep 1"
 x c-site2 "(timeout 120 iperf3 -c 10.20.0.31 -p 5290 -t 90 >/dev/null 2>&1 &)"
 wait_for 30 "site2: splits run now, 128 MiB of them sent" relay_running96
 info "site2: by lane while iperf3 runs (subflows, MiB out, MiB in): $(jq -r '[.lanes[] | "\(.lane): \(.subflows) \(.tx_bytes / 1048576 | floor) \(.rx_bytes / 1048576 | floor)"] | join(", ")' <<<"$running")"
-info "site2: its legs while iperf3 runs (ports of the subflows, who opened it): $(relay_legs96 site2 | paste -sd ';')"
 # (iperf3's control connection takes site2's one warm leg; its data
-# connection waits for the pool's refill, which site2 dials at once: a leg
-# site2 dials for a split and fills at once could lack lanes for good, as
-# natc1's kernel echoes site2's announcements but may fail to join them
-# (MPTcpExtMPJoinSynTxCreatSkErr), and they do not come again.)
-info "natc1: announcements of site2 its kernel could not join: $(x natc1 "nstat -az MPTcpExtMPJoinSynTxCreatSkErr | awk '/CreatSkErr/ {print \$2}'")"
-check "site2: its subflows on every lane sent at least 1 MiB of it" \
-  test "$(jq '[.lanes[] | select(.subflows >= 2 and .tx_bytes >= 1048576)] | length' <<<"$running")" = 4
+# connection waits for the pool's refill, which site2 dials at once and
+# fills at once.)
+wait_for 30 "site2: its legs have every lane but those natc1's kernel refused" relay_lanes96
+info "site2: its legs while iperf3 runs (ports of the subflows, who opened it): $(paste -sd ';' <<<"$legs"); lanes missing: $missing; joins natc1's kernel refused meanwhile: $refused, legs closed for want of a lane: $closed"
+wait_for 30 "site2: every lane of the leg that carries it sent at least 1 MiB of it" relay_all96
+info "site2: that leg, bytes sent by lane: $(paste -sd ' ' <<<"$sent")"
 xq c-site2 "pkill -x iperf3"
 wait_for 15 "site2: it split them (2 transfers, 3 iperf3 runs of 2 connections each), none runs any more" \
   eval "[ \"\$(relay_st96 site2 natc1 '.active == 0 and .splits >= $((before_a + 8))')\" = true ]"
