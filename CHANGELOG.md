@@ -13,6 +13,9 @@ All notable changes to wanderlan are documented in this file.
   box that joins: a client site, or the one of two servers with the smaller
   identity. A server that is also a client of the lanes of another one
   announces as before.
+- The kernel log of a box with a Linux 6.18 before 6.18.17 no longer has a warning
+  `REG INVARIANTS VIOLATION` when the lane relay starts (a harmless fault of
+  the kernel's BPF verifier, which the relay's program set off).
 - `docs/how-it-works.md` says why some UDP datagrams reach a device behind a
   later one on a box with a kernel before 6.16 (about 1 in 1,000, mostly by
   one place), with the bundling and without: the kernel changes their order

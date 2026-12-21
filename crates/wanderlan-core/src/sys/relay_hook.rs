@@ -854,6 +854,12 @@ pub(super) fn emit_divert(a: &mut Asm, access: Access, d: &RelayDivert, next: La
         // of the TCP header in the frame). A last byte alone (where 2
         // cannot be read) is no such option.
         a.alui(ADD, R8, IP + 20);
+        // (Through a byte of the stack that starts no slot of 8: the verifier
+        // forgets that r8 is a multiple of 4 and an offset. What it knew let
+        // it trip over itself at every load on a 6.18 before 6.18.17, where
+        // the log had a warning once a boot, "REG INVARIANTS VIOLATION".)
+        a.stx(Size::B, R10, S_OPT + 1, R8);
+        a.ldx(Size::B, R8, R10, S_OPT + 1);
         a.movi(R9, IP + 40);
         let opts_ok = a.label();
         for _ in 0..OPT_STEPS {
@@ -1117,6 +1123,9 @@ fn emit_divert6(
     a.jmp(JNE, R2, R8, next);
     // None of the options of OPT_NOT (the walk as IPv4's).
     a.alui(ADD, R8, IP + V6_HDR);
+    // (Through a byte of the stack, as there.)
+    a.stx(Size::B, R10, S_OPT + 1, R8);
+    a.ldx(Size::B, R8, R10, S_OPT + 1);
     a.movi(R9, IP + V6_HDR + 20);
     let opts_ok = a.label();
     for _ in 0..OPT_STEPS {
