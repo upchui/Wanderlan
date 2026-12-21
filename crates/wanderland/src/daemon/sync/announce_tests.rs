@@ -1,0 +1,57 @@
+//! What peers announce in their probes and hellos, and what this site does
+//! with it: what it fetches, takes over or waits for. The daemons of the
+//! boxes, each with its files (see `lost_tests`).
+
+use super::lost_tests::{Daemon, TestBox};
+use super::*;
+use crate::daemon::publish::fingerprint_bytes;
+
+/// `peer` announces the network with the fingerprint `fingerprint` at
+/// `revision` to the daemon `at`: in a probe that counted (`authenticated`,
+/// the peer is reachable), else in a hello.
+fn announces(at: &Daemon, peer: SiteId, revision: u64, fingerprint: &str, authenticated: bool) {
+    let mut table = at.ctl.probes.write().unwrap();
+    let entry = table.entry(peer).or_default();
+    entry.announce = Some(wire::Announce {
+        revision,
+        fingerprint: fingerprint_bytes(fingerprint),
+    });
+    entry.reachable = authenticated;
+    entry.signs = authenticated;
+}
+
+/// What a peer whose identity is not known (a site named by hand) announces
+/// proves nothing: anyone may send a hello from its address. The same
+/// content at a higher revision is not taken without a fetch, which proves
+/// its key.
+#[tokio::test]
+async fn a_hello_of_a_peer_without_a_key_counts_no_revision_on() {
+    let s = TestBox::new("hello", "s");
+    let network = format!(
+        "[network]\nvlans = \"10\"\nrevision = 5\n\n[site.s]\nid = \"{}\"\naddress = \"192.0.2.1\"\n\n[site.t]\naddress = \"192.0.2.3\"\n",
+        s.id
+    );
+    let mut server = s.first(&network);
+    let ours = config::fingerprint(&server.network());
+    let far = 5 + config::MAX_REVISION_STEP;
+    announces(&server, SiteId::provisional("t"), far, &ours, false);
+    server.ctl.maybe_sync();
+    assert_eq!(server.network().revision, 5, "{}", server.said());
+}
+
+/// Nor does the hello of such an uplink with the network a client has tell
+/// it that the uplink has what it sent.
+#[tokio::test]
+async fn a_hello_of_an_uplink_without_a_key_settles_nothing_sent() {
+    let c = TestBox::new("sent", "c");
+    let view = format!(
+        "[network]\nvlans = \"10\"\nrevision = 5\n\n[site.s]\naddress = \"192.0.2.1\"\n\n[site.c]\nid = \"{}\"\naddress = \"192.0.2.2\"\nserver = \"s\"\n",
+        c.id
+    );
+    let mut client = c.first(&view);
+    client.ctl.sync.own_change_up = true;
+    let ours = config::fingerprint(&client.network());
+    announces(&client, SiteId::provisional("s"), 5, &ours, false);
+    client.ctl.maybe_sync();
+    assert!(client.ctl.sync.own_change_up, "{}", client.said());
+}

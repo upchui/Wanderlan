@@ -537,15 +537,20 @@ impl Controller {
                     // Same content, only a newer revision number: no fetch,
                     // unless the peer signs (its signatures come along). A
                     // peer that may have counted on at the same time as this
-                    // site, for signatures too, is asked once.
-                    let signs = probe.signs && self.peer_keys.contains_key(name);
+                    // site, for signatures too, is asked once. What a peer
+                    // whose identity is not known announces proves nothing
+                    // (anyone may send its hello): its revision only with
+                    // its network, fetched (which proves its key), and it
+                    // tells nothing of what this site sent.
+                    let keyed = self.peer_keys.contains_key(name);
+                    let signs = probe.signs && keyed;
                     let bumped = self.signing.bumped == Some(ours.revision)
                         && !self.signing.fetched_same.contains(&(*name, ours.revision));
-                    if theirs.revision > ours.revision && !signs && adopt.is_none() {
+                    if theirs.revision > ours.revision && keyed && !signs && adopt.is_none() {
                         adopt = Some((*name, theirs.revision));
-                    } else if signs
+                    } else if (signs || !keyed)
                         && (theirs.revision > ours.revision
-                            || (theirs.revision == ours.revision && bumped))
+                            || (signs && theirs.revision == ours.revision && bumped))
                         && records_from.is_none()
                     {
                         records_from = Some(*name);
@@ -553,7 +558,7 @@ impl Controller {
                     if signs && self.signing.bump_wanted && theirs.revision <= ours.revision {
                         count_on = true;
                     }
-                    if *kind == TunnelKind::Uplink {
+                    if *kind == TunnelKind::Uplink && keyed {
                         self.sync.diverged_since = None;
                         // The uplink has what this site passed on.
                         self.sync.relayed.clear();
@@ -671,12 +676,13 @@ impl Controller {
         if republish {
             self.publish();
         }
-        // A newer revision number with the same content, from a peer that
-        // does not sign: taken over without a fetch. Not where a peer that
-        // signs has it too: then its signatures are fetched first (the
-        // revision comes with them, see `take_records`); taken over alone,
-        // this site would have the revision without the signatures numbered
-        // with it, and no peer announces anything newer to fetch them for.
+        // A newer revision number with the same content, from a peer with a
+        // key that does not sign: taken over without a fetch. Not where a
+        // peer that signs has it too: then its signatures are fetched first
+        // (the revision comes with them, see `take_records`); taken over
+        // alone, this site would have the revision without the signatures
+        // numbered with it, and no peer announces anything newer to fetch
+        // them for.
         if let Some((peer, revision)) = adopt.filter(|_| records_from.is_none()) {
             self.adopt_revision(peer, revision);
             return;
@@ -2037,6 +2043,9 @@ fn trusted(
         ),
     }
 }
+
+#[cfg(test)]
+mod announce_tests;
 
 #[cfg(test)]
 mod lost_tests;
