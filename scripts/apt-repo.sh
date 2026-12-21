@@ -43,7 +43,8 @@ pages=$(cd "$pages" && pwd)   # absolute: the script changes directories below
 keep="${KEEP:-20}"
 forever=" ${KEEP_FOREVER:-} $LAST_FOR_OLDER "
 key_fpr="${APT_KEY_FPR:-$KEY_FPR}"
-key_file="${APT_KEY_FILE:-$(dirname "$0")/../key.gpg}"
+key_file=$(realpath -e -- "${APT_KEY_FILE:-$(dirname "$0")/../key.gpg}" 2>/dev/null) \
+  || { echo "error: no public key ${APT_KEY_FILE:-key.gpg}; nothing was published" >&2; exit 1; }
 # (Names from the branch may hold control characters: not printed as such.)
 die() { echo "error: ${*//[^[:print:]]/?}; nothing was published" >&2; exit 1; }
 [[ $key_fpr =~ ^[0-9A-F]{40}$ ]] || die "APT_KEY_FPR is no fingerprint (40 hexadecimal digits)"
@@ -56,7 +57,6 @@ mkdir -m 700 "$work/anchor" "$work/gnupg"
 export GNUPGHOME="$work/gnupg"
 
 # The trust anchor: key.gpg holds the signing key and nothing else.
-[ -f "$key_file" ] || die "no public key $key_file"
 gpg --homedir "$work/anchor" --batch --quiet --import "$key_file"
 anchors=$(gpg --homedir "$work/anchor" --batch --with-colons --list-keys \
   | awk -F: '$1 == "pub" {p = 1; next} p && $1 == "fpr" {print $10; p = 0}')
@@ -259,7 +259,7 @@ done < <(find dists -path '*/by-hash/*' -type f | sort) > by-hash.replaced.new
 mv by-hash.replaced.new by-hash.replaced
 
 cd "$pages"
-gpg --batch --armor --export "$key_fpr" > key.gpg
+cp "$key_file" key.gpg
 touch .nojekyll
 cat > index.html <<HTML
 <!doctype html>
@@ -268,7 +268,13 @@ cat > index.html <<HTML
 <h1>wanderlan APT repository</h1>
 <p>Debian 13, Ubuntu 24.04, Proxmox VE 9, Raspberry Pi OS (amd64, arm64), with Linux 6.6 or later (<code>uname -r</code>):</p>
 <pre>
-curl -fsSL https://upchui.github.io/Wanderlan/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/wanderlan.gpg
+sudo sh -c 'set -e; dir=\$(mktemp -d); trap "rm -rf \$dir" EXIT
+  curl -fsSL https://upchui.github.io/Wanderlan/key.gpg -o \$dir/key.asc
+  gpg --homedir \$dir --batch --quiet --with-colons --show-keys \$dir/key.asc | awk -F: "
+    /^pub:/ {n++; p = 1; next} p &amp;&amp; /^fpr:/ {f = \\\$10; p = 0}
+    END {exit !(n == 1 &amp;&amp; f == \\"$key_fpr\\")}"
+  gpg --dearmor &lt;\$dir/key.asc &gt;\$dir/key.gpg
+  install -m 644 \$dir/key.gpg /usr/share/keyrings/wanderlan.gpg'
 echo "deb [signed-by=/usr/share/keyrings/wanderlan.gpg] https://upchui.github.io/Wanderlan/apt stable main" | sudo tee /etc/apt/sources.list.d/wanderlan.list
 sudo apt update &amp;&amp; sudo apt install wanderlan
 </pre>

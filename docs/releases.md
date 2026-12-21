@@ -78,6 +78,17 @@ One-time setup (done for this repository):
    keep a backup offline; without it a publication stops and changes nothing.
 3. GitHub Pages: "Deploy from a branch", branch `gh-pages`, folder `/`.
 
+A new signing key changes the fingerprint in every place that names it,
+in one commit: `key.gpg`, `KEY_FPR` in `scripts/apt-repo.sh`, the install
+commands and the text of the README, the stage `repotest` of
+`docker/Dockerfile`, `docs/installation.md` and this page
+(`scripts/test-apt-repo.sh` compares them). The publication refuses a
+repository the new key did not sign: check the published one with the old
+key, remove `apt/dists/stable/InRelease` and `Release.gpg` from `gh-pages`,
+and run the first publication by hand with `APT_BOOTSTRAP=1`. Every box
+then needs the first command of the README again (apt refuses the new
+signature until then); say so in the changelog.
+
 Locally: `scripts/build.sh` (with `WANDERLAN_VERSION=…` for a specific
 version), `scripts/smoke-test.sh dist <package version>`,
 `scripts/test-apt-repo.sh` (the repository script with a throwaway key),

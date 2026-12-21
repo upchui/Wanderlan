@@ -193,7 +193,47 @@ for arch in amd64 arm64; do
   grep -q " $sum .* main/binary-$arch/Packages\$" "$rel/Release" || fail "Release lacks the hash of Packages ($arch)"
 done
 test -f "$pages/index.html" -a -f "$pages/.nojekyll" || fail "index.html or .nojekyll missing"
+cmp -s "$pages/key.gpg" "$APT_KEY_FILE" || fail "key.gpg is not the key file of the repository"
 echo "indices and signatures OK"
+
+# The install commands of index.html install the signing key and refuse
+# any other (the download is a copy here: the image has no curl).
+install_key() { # <key file>
+  local commands
+  commands=$(sed -n "/^sudo sh -c 'set -e/,/wanderlan.gpg'\$/p" "$pages/index.html" \
+    | sed -e 's/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g; s/^sudo //' \
+      -e "s|curl -fsSL https://upchui.github.io/Wanderlan/key.gpg -o|cp $1|")
+  [ -n "$commands" ] || fail "index.html has no commands that install the key"
+  rm -f /usr/share/keyrings/wanderlan.gpg
+  bash -c "$commands" 2>/dev/null
+}
+install_key "$pages/key.gpg" || fail "the install commands of index.html failed"
+gpgv --keyring /usr/share/keyrings/wanderlan.gpg "$rel/InRelease" 2>/dev/null \
+  || fail "the key the install commands installed does not verify InRelease"
+gpg --homedir "$other" --batch --armor --export > "$work/other.asc"
+install_key "$work/other.asc" && fail "the install commands of index.html took another key"
+[ ! -e /usr/share/keyrings/wanderlan.gpg ] || fail "another key was installed"
+cat "$pages/key.gpg" "$work/other.asc" > "$work/both.asc"
+install_key "$work/both.asc" && fail "the install commands of index.html took a second key along"
+[ ! -e /usr/share/keyrings/wanderlan.gpg ] || fail "a second key was installed"
+echo "install commands OK: only the signing key"
+
+# One signing key everywhere: key.gpg, apt-repo.sh, the install commands of
+# the README and of the repository test, docs/releases.md.
+fpr=$(sed -n 's/^KEY_FPR=//p' scripts/apt-repo.sh)
+spaced=$(sed -E 's/(.{4})/\1 /g; s/ $//; s/^(.{24}) /\1  /' <<<"$fpr")
+repo_key="$work/repo-key"
+mkdir -m 700 "$repo_key"
+gpg --homedir "$repo_key" --batch --quiet --import key.gpg 2>/dev/null
+[ "$(gpg --homedir "$repo_key" --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10}')" = "$fpr" ] \
+  || fail "key.gpg is not only the key $fpr"
+for file in README.md docker/Dockerfile; do
+  grep -qF -- "f == \\\"$fpr\\\"" "$file" || fail "$file installs another key than $fpr"
+done
+for file in README.md docs/releases.md docs/installation.md; do
+  grep -qF -- "$spaced" "$file" || fail "$file names another fingerprint than $spaced"
+done
+echo "signing key OK: $spaced everywhere"
 
 # The indices by hash: Release says so and lists only SHA256 (not itself),
 # and each index is there under its hash.

@@ -8,6 +8,13 @@ the README, and the commands that add the APT repository and install the
 package under [Installation](../README.md#installation). This page has the
 details.
 
+The repository is signed with the key
+`F6C4 00CF 318B FD47 E3A6  B8A7 7BC2 D7AE 6699 82D4`; the commands of the
+README install it only after checking that fingerprint. A box set up with
+the commands of an earlier README (`gpg --dearmor` without a check) is fine
+where `gpg --show-keys /usr/share/keyrings/wanderlan.gpg` shows exactly
+that key; otherwise run the first command of the README again.
+
 ## Older kernels
 
 wanderlan needs **Linux 6.6 or later**; what counts is the kernel that runs
