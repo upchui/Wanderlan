@@ -287,6 +287,36 @@ fn a_new_run_seen_after_its_first_message_keeps_its_epoch() {
     );
 }
 
+/// A message of an epoch the receiver replaced long ago (a copy) changes
+/// nothing, also after a hundred epochs since: the epoch that counts
+/// stays.
+#[test]
+fn a_message_of_an_epoch_long_replaced_changes_nothing() {
+    let now = Instant::now();
+    let mut s = Sender::new(1, None);
+    s.active = true;
+    s.want(conv(1), WANT_MIN, now);
+    let h = handle(1, 0);
+    let right = [(0, false, conv(1))];
+    for epoch in 1..100 {
+        s.message(&msg(epoch, 1, &[], &[]));
+    }
+    assert_eq!(
+        states(&s.message(&msg(100, 1, &right, &[]))),
+        vec![(h, ST_CONFIRMED)]
+    );
+    assert!(
+        states(&s.message(&msg(1, 2, &[], &[0]))).is_empty(),
+        "the first epoch"
+    );
+    assert_eq!(s.counts(), (1, 0));
+    assert_eq!(
+        states(&s.message(&msg(100, 2, &[], &[0]))),
+        vec![(h, ST_DEFINING)],
+        "the epoch that counts"
+    );
+}
+
 /// An index freed waits [`HOLD`] and comes back with the other generation;
 /// a start that is not the first since the boot gives none for [`HOLD`];
 /// entries unused go where the table is full, and after a long time

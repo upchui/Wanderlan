@@ -179,8 +179,9 @@ pub const IDLE_SCANS: u32 = 3;
 /// The scans without a packet after which an entry goes anyway.
 pub const IDLE_SCANS_MAX: u32 = 60;
 /// The epochs of a receiver before that a sender keeps, so that their
-/// messages count no more.
-const OLD_EPOCHS: usize = 8;
+/// messages count no more (the oldest goes first): a copy of a message of
+/// one of them would make it the epoch that counts again.
+const OLD_EPOCHS: usize = 256;
 
 /// What a frame of a conversation has the same in every packet: the VNI,
 /// both MACs, the VLAN tag (its TCI) or none. What an entry stands for.
