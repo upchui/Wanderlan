@@ -20,10 +20,12 @@
 //! come from anywhere: it is challenged at once where its requests come
 //! from, with a probe no larger than the request, within limits per source
 //! and per client (see [`challenge_at`]), and its tunnel is tested only
-//! where it answered. Probes of older versions (`WLP1` to
-//! `WLP3`, in the clear) are never answered: the sync and the tunnels with
-//! such a peer stay stopped until it is updated; the version a `WLP3`
-//! request says its sender runs is told ([`ProbeEvent::Older`]).
+//! where it answered. Probes of older versions (`WLP1` to `WLP3`, in the
+//! clear) are never answered: the sync and the tunnels with such a peer
+//! stay stopped until it is updated; the version a `WLP3` request says its
+//! sender runs is told ([`ProbeEvent::Older`]). Anyone may send them from
+//! the address of a peer: while its authenticated probes count, they say
+//! nothing of it ([`speaks_wlp4`]).
 //!
 //! A peer whose identity this site does not know yet (a site written by
 //! hand with its name, or no box joined as it yet) gets a hello every few
@@ -178,6 +180,10 @@ const TEST_MIN_GAP: Duration = Duration::from_secs(20);
 const NONCE_SWITCH: Duration = Duration::from_secs(2 * RTT_INTERVAL.as_secs());
 /// Replaced runs kept per peer: copies of their requests never count again.
 const OLD_NONCES: usize = 8;
+/// How long the authenticated probes of a peer say what it runs after the
+/// last one counted: probes of an older version from it say nothing
+/// meanwhile ([`speaks_wlp4`]).
+const WLP4_COUNTS: Duration = LEFT;
 /// The requests from a former control port count their sequence numbers
 /// from here (the second lane, see [`Fresh`]).
 const FORMER_SEQ: u32 = 0x8000_0000;
@@ -1885,7 +1891,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             // Of an older version: never answered, told once per peer.
             None => {
                 if wire::older(packet) {
-                    note_older(&shared, &events, &mut older, from, packet);
+                    note_older(&shared, &table, &events, &mut older, from, packet);
                 }
                 continue;
             }
@@ -2140,9 +2146,12 @@ async fn challenge(
 /// tells which peer sends it, with the version its request says it runs
 /// where the request carries a valid tag of the peer's key (once per peer
 /// and version; a hello or a request of a version before says none, which
-/// never takes the place of one told).
+/// never takes the place of one told). Nothing while the authenticated
+/// probes of the peer count ([`speaks_wlp4`]): anyone may send it from the
+/// peer's address, or name its identity in it, or send an old one again.
 fn note_older(
     shared: &Shared,
+    table: &ProbeTable,
     events: &mpsc::Sender<ProbeEvent>,
     told: &mut HashMap<SiteId, Option<String>>,
     from: SocketAddr,
@@ -2162,6 +2171,13 @@ fn note_older(
             .map(|k| k.keys.clone());
         (peer, keys)
     };
+    if speaks_wlp4(table, peer, Instant::now()) {
+        debug!(
+            "a probe of an older version from {from} for \"{}\", whose authenticated probes count; ignored",
+            label(shared, peer)
+        );
+        return;
+    }
     let version = keys.and_then(|k| wire::legacy::version(packet, &k));
     match (told.get(&peer), &version) {
         (Some(before), now) if before == now => return,
@@ -2179,6 +2195,17 @@ fn note_older(
     if events.try_send(event).is_ok() {
         told.insert(peer, version);
     }
+}
+
+/// Whether the authenticated probes of `peer` say what it runs at `now`:
+/// one of its answers or requests counted within [`WLP4_COUNTS`].
+fn speaks_wlp4(table: &ProbeTable, peer: SiteId, now: Instant) -> bool {
+    let Ok(t) = table.read() else {
+        return false;
+    };
+    let recent = |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) < WLP4_COUNTS);
+    t.get(&peer)
+        .is_some_and(|p| p.signs && (recent(p.last_reply_at) || recent(p.requested_at)))
 }
 
 /// Answers a hello from the address of a peer (or of a former one that is
@@ -4793,6 +4820,39 @@ mod tests {
             })
             .collect();
         assert_eq!(endpoints, [port(&sc)]);
+    }
+
+    /// Probes of an older version say nothing of a peer whose authenticated
+    /// probes count: anyone may send them from its address, or name its
+    /// identity in them.
+    #[tokio::test]
+    async fn older_probes_count_for_nothing_while_the_authenticated_ones_do() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Identity::from_secret([2; 32]);
+        let (sa, table, mut events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |_| {})
+            .await
+            .unwrap();
+        {
+            let mut t = table.write().unwrap();
+            let entry = t.entry(OTHER).or_default();
+            entry.version = Some("1.4.0 (e666b68)".into());
+            entry.requested_at = Some(Instant::now());
+            entry.signs = true;
+        }
+        let forger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut wlp3 = b"WLP3\x01".to_vec();
+        wlp3.resize(50, 0);
+        wlp3.extend_from_slice(b.id().as_bytes());
+        wlp3.resize(250, 0);
+        for packet in [&b"WLP1 a request of an old version"[..], &wlp3] {
+            forger.send_to(packet, port(&sa)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let told = drain(&mut events);
+        assert!(
+            !told.iter().any(|e| matches!(e, ProbeEvent::Older { .. })),
+            "{told:?}"
+        );
     }
 
     #[tokio::test]

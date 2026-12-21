@@ -544,7 +544,10 @@ fingerprint of the configuration.
 Older versions (`WLP1` to `WLP3`) do not read them, and a site of this
 version answers none of theirs: it reads only the version a `WLP3` probe
 names, for the status and the log ("… runs wanderlan 1.1.N, which sends
-its control traffic in the clear …"). A request counts only if it is
+its control traffic in the clear …"). Anyone may send such a probe from
+the address of a neighbour: while the probes of version 4 of a neighbour
+count (one counted within the last minute), those of an older version
+say nothing of it, and one that names no version is only logged. A request counts only if it is
 newer than every one of the same run of the peer before it (nonce and
 sequence number), so a copy sent again changes nothing; after a change of
 the control port the old socket answers on and sends the peer a request

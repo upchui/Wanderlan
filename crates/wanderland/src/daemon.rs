@@ -4204,20 +4204,23 @@ impl Controller {
     /// A direct peer sends the probes of an older version, in the clear
     /// (`version`: the one they say it runs, where this site could read
     /// it): they are never answered, so the sync and the tunnels with it
-    /// stay stopped. Said once (again only with another version), and kept
-    /// for the status, where the problems name it.
+    /// stay stopped. Said once (again only with another version), and a
+    /// version read kept for the status, where the problems name it. A
+    /// probe that says none proves nothing (anyone may send it from the
+    /// address of the peer): it is said, but never taken for the version
+    /// of the peer.
     fn peer_older(&mut self, peer: SiteId, version: Option<String>) {
-        let version = version.unwrap_or_default();
-        let before = self.runtime.peer_versions.insert(peer, version.clone());
-        if before.as_ref() == Some(&version) {
-            return;
+        if let Some(version) = &version {
+            let before = self.runtime.peer_versions.insert(peer, version.clone());
+            if before.as_ref() == Some(version) {
+                return;
+            }
         }
         let label = self.peer_label(peer);
-        let theirs = if version.is_empty() {
-            "an older wanderlan".to_string()
-        } else {
-            format!("wanderlan {version}")
-        };
+        let theirs = version.map_or_else(
+            || "an older wanderlan".to_string(),
+            |version| format!("wanderlan {version}"),
+        );
         self.events.emit(
             Level::Warn,
             Some(&label),
@@ -7670,5 +7673,33 @@ mod tests {
         let status = ctl.breakout_status(&cfg, &lab, &[], &|_| true, &rates, &[]);
         assert!(status[0].ready);
         assert_eq!(status[0].rx_bps, 1000);
+    }
+}
+
+#[cfg(test)]
+mod older_tests {
+    use super::*;
+
+    /// Probes of an older version that say no version never make the
+    /// version of a peer empty: anyone may send them from its address.
+    #[tokio::test]
+    async fn older_probes_without_a_version_never_make_the_version_empty() {
+        let dir = std::env::temp_dir().join(format!("wl-older-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.join("etc"), dir.join("state"));
+        let shared = Shared::for_tests();
+        let (mut ctl, ..) = Controller::new("lab".into(), 'a', paths, &shared);
+        let _ = std::fs::remove_dir_all(&dir);
+        let (known, unknown) = (SiteId::from_bytes([9; 32]), SiteId::from_bytes([10; 32]));
+        ctl.peer_version(known, "1.4.0 (e666b68)".into());
+        ctl.peer_older(known, None);
+        ctl.peer_older(unknown, None);
+        let version = |ctl: &Controller, peer| ctl.runtime.peer_versions.get(&peer).cloned();
+        assert_eq!(version(&ctl, known).as_deref(), Some("1.4.0 (e666b68)"));
+        assert_eq!(version(&ctl, unknown), None);
+        // One that says its version (with the tag of the peer's key) is
+        // told.
+        ctl.peer_older(unknown, Some("1.1.5 (c463aa1)".into()));
+        assert_eq!(version(&ctl, unknown).as_deref(), Some("1.1.5 (c463aa1)"));
     }
 }
