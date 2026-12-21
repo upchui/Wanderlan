@@ -550,6 +550,7 @@ impl Controller {
                             handshake_ago: s.handshake.map(|h| h.elapsed().unwrap_or_default()),
                             rx: s.rx_bytes,
                             tx: s.tx_bytes,
+                            endpoint: s.endpoint,
                         })
                     });
                     Some((l.lane, (set_at, sample)))
