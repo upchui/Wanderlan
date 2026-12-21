@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use tracing::{debug, warn};
+use tracing::debug;
 
 const SYSCTL: &str = "/proc/sys/net/ipv4/ip_local_reserved_ports";
 /// The value before and wanderlan's own, in the state directory.
@@ -42,20 +42,25 @@ fn write(value: &str) -> std::io::Result<()> {
     std::fs::write(SYSCTL, format!("{value}\n"))
 }
 
-/// Reserves `ports` besides what the box reserved before.
-pub fn set(ports: &BTreeSet<u16>) {
+/// Reserves `ports` besides what the box reserved before; why not, where
+/// it cannot (the kernel may then give one of them to another socket that
+/// binds no port of its own).
+pub fn set(ports: &BTreeSet<u16>) -> Result<(), String> {
     let mut set = SET.lock().unwrap_or_else(PoisonError::into_inner);
-    let Ok(now) = read() else {
-        return;
-    };
+    let now = read().map_err(|e| format!("{SYSCTL}: {e}"))?;
     // Changed by someone else since: that is the value before now.
     let before = match set.as_ref() {
         Some(r) if r.set == now => r.before.clone(),
         _ => now.clone(),
     };
     let Some(mut wanted) = parse(&before) else {
-        warn!("{SYSCTL} holds what wanderlan does not read ({before}); its ports stay as they are");
-        return;
+        return Err(format!(
+            "{SYSCTL} holds what wanderlan does not read ({}); its ports stay as they are",
+            wanderlan_core::text::line(&before)
+                .chars()
+                .take(64)
+                .collect::<String>()
+        ));
     };
     wanted.extend(ports);
     let value = render(&wanted);
@@ -70,16 +75,15 @@ pub fn set(ports: &BTreeSet<u16>) {
         .map_err(std::io::Error::other)
         .and_then(|text| wanderlan_core::sys::record::write(&path, text.as_bytes()));
     if let Err(e) = saved {
-        debug!("Cannot write {}: {e}", path.display());
-        return;
+        return Err(format!("cannot write {}: {e}", path.display()));
     }
     if value != now
         && let Err(e) = write(&value)
     {
-        debug!("Cannot reserve the ports of wanderlan: {e}");
-        return;
+        return Err(format!("{SYSCTL}: {e}"));
     }
     *set = Some(record);
+    Ok(())
 }
 
 /// Puts back the value before (when the daemon stops).
@@ -103,7 +107,7 @@ fn restore_from(path: &Path) {
     };
     match serde_json::from_str::<Record>(&text) {
         Ok(r) if parse(&r.before).is_none() || parse(&r.set).is_none() => {
-            warn!("{}: not a record of wanderlan, ignored", path.display());
+            tracing::warn!("{}: not a record of wanderlan, ignored", path.display());
         }
         Ok(r) if r.boot_id == crate::tuning::boot_id() && r.netns == netns() => put_back(&r),
         Ok(_) => {}
@@ -174,6 +178,19 @@ mod tests {
         assert_eq!(parse("").unwrap(), BTreeSet::new());
         assert_eq!(render(&BTreeSet::new()), "");
         assert_eq!(render(&[65534, 65535].into()), "65534-65535");
+    }
+
+    #[test]
+    fn a_reservation_that_fails_says_why() {
+        use std::os::unix::fs::MetadataExt as _;
+        // (Only a user who cannot write the sysctl: root would reserve.)
+        if !std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() != 0) {
+            eprintln!("run as root: skipped");
+            return;
+        }
+        let e = set(&[51821].into()).unwrap_err();
+        assert!(!e.is_empty());
+        assert!(SET.lock().unwrap().is_none());
     }
 
     #[test]

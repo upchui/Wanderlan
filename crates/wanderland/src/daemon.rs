@@ -628,6 +628,9 @@ struct Controller {
     runtime: Runtime,
     applied_key: Option<ForwardingKey>,
     last_error: Option<String>,
+    /// What keeps local users from the tunnels and cannot, as told last
+    /// ([`crate::guard::problem`]).
+    guard_told: Option<String>,
     /// The address of this site (IPv6) is not on the box: why, and what it
     /// does instead (see [`Self::follow_own_address`]).
     address_problem: Option<String>,
@@ -1459,6 +1462,7 @@ impl Controller {
             runtime,
             applied_key: None,
             last_error: None,
+            guard_told: None,
             address_problem: None,
             flushes: BTreeSet::new(),
             probe_config: probe_tx,
@@ -4766,6 +4770,7 @@ impl Controller {
         self.tell_bundles();
         self.watch_storms().await;
         self.watch_pmtu().await;
+        self.watch_guard();
         if let Err(e) = result {
             let msg = e.to_string();
             if self.last_error.as_deref() != Some(msg.as_str()) {
@@ -4774,6 +4779,22 @@ impl Controller {
             }
             self.last_error = Some(msg);
         }
+    }
+
+    /// Tells a new reason why local users are not kept from the tunnels
+    /// (a failed sweep, a port another user holds, ports not reserved), as a
+    /// warning; the status has it ([`crate::guard::problem`]).
+    fn watch_guard(&mut self) {
+        let problem = crate::guard::problem();
+        if let Some(p) = problem
+            .as_ref()
+            .filter(|p| self.guard_told.as_ref() != Some(*p))
+        {
+            self.events.warn(format!(
+                "Other users of the box are not kept from the tunnels: {p}"
+            ));
+        }
+        self.guard_told = problem;
     }
 
     /// The slots of the table of the compression

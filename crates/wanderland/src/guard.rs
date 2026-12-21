@@ -25,6 +25,8 @@ struct State {
     /// What the last sweep left (why it failed): swept again with each
     /// [`set`] while there is something.
     left: Option<String>,
+    /// Why the ports are not reserved ([`crate::reserved`]).
+    unreserved: Option<String>,
     wanted: Option<Wanted>,
 }
 
@@ -62,9 +64,12 @@ pub fn start() {
 
 /// Why local users are not kept from the tunnels, if they are not.
 pub fn problem() -> Option<String> {
-    let state = state();
-    let state = state.as_ref()?;
-    let parts: Vec<&str> = [&state.problem, &state.left]
+    problem_of(state().as_ref()?)
+}
+
+/// [`problem`] of `state`.
+fn problem_of(state: &State) -> Option<String> {
+    let parts: Vec<&str> = [&state.problem, &state.left, &state.unreserved]
         .into_iter()
         .flatten()
         .map(String::as_str)
@@ -109,11 +114,19 @@ pub fn wanted(merged: &Merged) -> Wanted {
 pub fn hold(ports: impl IntoIterator<Item = u16>) {
     let mut binds: BTreeSet<u16> = ports.into_iter().collect();
     binds.extend(wanderlan_core::relay::PORTS);
-    crate::reserved::set(&binds);
+    reserve(&binds);
     set(Wanted {
         binds,
         ..Wanted::default()
     });
+}
+
+/// Reserves `ports` ([`crate::reserved`]); why not goes to the status.
+pub fn reserve(ports: &BTreeSet<u16>) {
+    let unreserved = crate::reserved::set(ports)
+        .err()
+        .map(|e| format!("the ports of wanderlan are not reserved: {e}"));
+    state().get_or_insert_with(State::default).unreserved = unreserved;
 }
 
 /// The ports the files of a network name for its site: none where it is
@@ -157,11 +170,8 @@ pub fn set(wanted: Wanted) {
             swept.closed
         );
     }
-    let left = swept.left();
-    if let Some(left) = left.as_ref().filter(|l| state.left.as_ref() != Some(*l)) {
-        warn!("Local users are not kept from the tunnels: {left}");
-    }
-    state.left = left;
+    // (Told by the networks' events, see `problem`.)
+    state.left = swept.left();
 }
 
 /// The mount point of the cgroup v2 hierarchy the daemon sees.
@@ -439,6 +449,19 @@ mod tests {
         let ports = ports_in_files(&paths);
         assert!(ports.contains(&51830), "{ports:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_reason_goes_into_the_problem() {
+        let mut state = State {
+            left: Some("left".into()),
+            unreserved: Some("unreserved".into()),
+            ..State::default()
+        };
+        assert_eq!(problem_of(&state).as_deref(), Some("left; unreserved"));
+        state.left = None;
+        state.unreserved = None;
+        assert_eq!(problem_of(&state), None);
     }
 
     #[test]
