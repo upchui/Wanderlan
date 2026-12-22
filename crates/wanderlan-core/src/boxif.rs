@@ -10,8 +10,8 @@
 //!
 //! The main routing table stays as it is, whatever the VLAN says (a subnet
 //! or a default route there could take the tunnel's own packets): every
-//! box interface has a routing table of its own, with its subnet, the
-//! networks of its `routes` and an `unreachable` at the end, and rules that
+//! box interface has a routing table of its own, with its subnet, its
+//! gateway for replies and an `unreachable` at the end, and rules that
 //! lead there ([`route`]). So an answer to a sender elsewhere never leaves
 //! by the uplink with the address of the VLAN either.
 //!

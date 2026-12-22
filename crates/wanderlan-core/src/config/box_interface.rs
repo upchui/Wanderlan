@@ -26,15 +26,15 @@ pub struct BoxInterface {
     pub mac: BoxMac,
     /// Its IPv4 address.
     pub ipv4: BoxIpv4,
-    /// The gateway of the VLAN, instead of the one DHCP names; only for
-    /// [`Self::routes`] and [`Self::default_route`].
+    /// The gateway for replies beyond the VLAN subnet and for outgoing
+    /// routes, instead of the one DHCP names.
     pub gateway: Option<Ipv4Addr>,
     /// Its IPv6 address.
     pub ipv6: BoxIpv6,
     /// As [`Self::gateway`], instead of the router that advertises itself.
     pub gateway6: Option<Ipv6Addr>,
-    /// Networks behind the gateway the box reaches through this interface
-    /// and answers there. Without them only the subnet of the VLAN.
+    /// Additional networks for new connections the box opens through this
+    /// interface.
     pub routes: BTreeSet<IpNet>,
     /// New connections of the box to everywhere else leave here too.
     pub default_route: bool,

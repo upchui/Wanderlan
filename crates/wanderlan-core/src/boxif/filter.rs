@@ -11,7 +11,7 @@
 //!   [`ASKED`]; an answer from there to there may come in.
 //! * ICMP: echo replies and errors may come in.
 //!
-//! Only from the networks the box answers ([`super::route::reach`]), and
+//! Only from the networks the box can answer through this interface, and
 //! only to the address of the interface. The daemon takes DHCP and the
 //! router advertisements from packet sockets, which see a frame before the
 //! filter.
@@ -28,7 +28,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use ipnet::IpNet;
 
-use super::route::{Live, reach};
+use super::route::Live;
 use super::{BoxSpec, Common};
 use crate::config::BoxService;
 
@@ -68,12 +68,6 @@ pub fn chain_in(name: &str) -> String {
 fn set<T: Display>(items: impl IntoIterator<Item = T>) -> String {
     let items: Vec<String> = items.into_iter().map(|i| i.to_string()).collect();
     format!("{{ {} }}", items.join(", "))
-}
-
-/// `ip6 saddr`-like match of networks, for one family; `None` where one of
-/// them is everything.
-fn sources(nets: &[IpNet]) -> Option<String> {
-    (!nets.iter().any(|n| n.prefix_len() == 0)).then(|| set(nets))
 }
 
 /// The link-local address the kernel gives an interface with `mac`.
@@ -132,17 +126,17 @@ fn interface(out: &mut String, spec: &BoxSpec, live: &Live, common: &Common) {
                 .into(),
         );
     }
-    if v4.is_some()
-        && let Some(nets) = sources(&reach(spec, live, false))
+    // With a return path through the gateway only allow_from narrows
+    // the senders of new connections. Without it stay on the link.
+    if let Some(net) = live.v4
+        && live.gateway(false).is_none()
     {
-        rule(format!("ip saddr != {nets} drop"));
+        rule(format!("ip saddr != {{ {} }} drop", net.trunc()));
     }
-    if v6.is_some() {
-        let mut nets = reach(spec, live, true);
-        nets.extend("fe80::/10".parse::<IpNet>());
-        if let Some(nets) = sources(&nets) {
-            rule(format!("ip6 saddr != {nets} drop"));
-        }
+    if let Some(net) = live.v6
+        && live.gateway(true).is_none()
+    {
+        rule(format!("ip6 saddr != {{ {}, fe80::/10 }} drop", net.trunc()));
     }
     // Later fragments: nothing without the first one, which the rules see.
     if v4.is_some() {
@@ -326,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn by_default_ssh_and_ping_from_the_subnet() {
+    fn by_default_ssh_and_ping_from_any_network_with_a_gateway() {
         let spec = spec(BoxInterface::default());
         assert_eq!(
             chain(&spec, &live()),
@@ -335,7 +329,6 @@ mod tests {
                 "ip daddr != 192.0.2.57 drop",
                 "meta protocol ip6 drop",
                 "icmp type { destination-unreachable, time-exceeded, parameter-problem } accept",
-                "ip saddr != { 192.0.2.0/24 } drop",
                 "ip frag-off & 0x1fff != 0 accept",
                 "icmp type echo-reply accept",
                 "tcp flags & (syn | ack) != syn accept",
@@ -375,10 +368,7 @@ mod tests {
             ..BoxInterface::default()
         });
         let rules = chain(&spec, &live());
-        assert!(
-            rules.contains(&"ip saddr != { 192.0.2.0/24, 198.51.100.0/24 } drop".into()),
-            "{rules:#?}"
-        );
+        assert!(!rules.iter().any(|r| r.contains("saddr !=")), "{rules:#?}");
         assert_eq!(
             rules[rules.len() - 2..],
             [
@@ -386,15 +376,37 @@ mod tests {
                 "ip saddr { 192.0.2.0/28 } udp dport { 161 } accept"
             ]
         );
-        // Everyone with a default route; a closed one lets in answers only.
+        // A closed one lets in answers only.
         spec.settings = BoxInterface {
-            default_route: true,
             allow: BTreeSet::new(),
             ..BoxInterface::default()
         };
         let rules = chain(&spec, &live());
         assert!(!rules.iter().any(|r| r.contains("saddr !=")), "{rules:#?}");
         assert_eq!(rules.last().unwrap(), "udp dport { 51821, 51822 } drop");
+    }
+
+    #[test]
+    fn each_family_needs_its_own_gateway_and_source_permission() {
+        let spec = spec(BoxInterface {
+            allow_from: parse_networks("198.51.100.0/24").unwrap(),
+            ..BoxInterface::default()
+        });
+        let mut both = Live {
+            v6: Some("2001:db8:10::57/64".parse().unwrap()),
+            ..live()
+        };
+        let rules = chain(&spec, &both);
+        assert!(rules.contains(&"ip saddr { 198.51.100.0/24 } tcp dport { 22 } accept".into()));
+        assert!(!rules.iter().any(|r| r.starts_with("ip saddr !=")));
+        assert!(rules.contains(&"ip6 saddr != { 2001:db8:10::/64, fe80::/10 } drop".into()));
+
+        both.gateway = None;
+        both.gateway6 = Some("fe80::1".parse().unwrap());
+        let rules = chain(&spec, &both);
+        assert!(rules.contains(&"ip saddr != { 192.0.2.0/24 } drop".into()));
+        assert!(!rules.iter().any(|r| r.starts_with("ip6 saddr !=")));
+        assert!(!rules.iter().any(|r| r.contains("ip6 tcp dport")));
     }
 
     #[test]

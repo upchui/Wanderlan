@@ -9,6 +9,7 @@ begin "Box interfaces: site2 gets addresses in VLANs from a DHCP server at site1
 
 takes_boxes site2
 main_before=$(x site2 "ip route show table main; ip rule show | grep -v 'proto 89'")
+rp_before=$(x site2 "cat /proc/sys/net/ipv4/conf/all/rp_filter")
 
 for vid in 35 36 37; do
   client_vlan c-site1 "$vid" "10.$vid.0.1/24"
@@ -55,7 +56,8 @@ begin "Box interfaces: a static address, SSH through the tunnel"
 
 x site2 "mkdir -p /run/sshd /root/.ssh && ssh-keygen -A >/dev/null && chmod 700 /root/.ssh"
 x c-site1 "rm -f /root/.ssh/id_ed25519*; mkdir -p -m 700 /root/.ssh; ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519"
-x c-site1 "cat /root/.ssh/id_ed25519.pub" | put site2 /root/.ssh/authorized_keys
+x c-site3 "rm -f /tmp/box-key{,.pub}; ssh-keygen -q -t ed25519 -N '' -f /tmp/box-key"
+{ x c-site1 "cat /root/.ssh/id_ed25519.pub"; x c-site3 "cat /tmp/box-key.pub"; } | put site2 /root/.ssh/authorized_keys
 x site2 "chmod 600 /root/.ssh/authorized_keys; /usr/sbin/sshd -o PidFile=/run/box-sshd.pid"
 # box_ssh <options and address>: a shell command on site2 from c-site1.
 ssh_options="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=4"
@@ -82,15 +84,20 @@ wait_for 60 "the session went on after the restart, to its end" x c-site1 "tail 
 check "nothing of it is missing" test "$(x c-site1 "grep -c . /tmp/session")" = 26
 for vid in 35 36 37; do box_ok "$vid" "VLAN $vid: there again"; done
 
-begin "Box interfaces: the main routing table stays, only the subnet is answered"
+begin "Box interfaces: a client in VLAN 11 through a router in VLAN 36, without NAT"
 
 check "the main table and the other rules are as before" \
   test "$(x site2 "ip route show table main; ip rule show | grep -v 'proto 89'")" = "$main_before"
-check "the status says from where site2 is reached" \
-  x site2 "wanderlan interface | grep -q 'reachable from its own subnet only'"
-# A device of another subnet behind the gateway of the VLAN (c-site1 has
-# both), and what site2 sends with an address of its VLANs by its uplink.
-x c-site1 "ip addr add 198.51.100.7/32 dev lo 2>/dev/null || true"
+check "the status distinguishes DHCP with a gateway and static without one" \
+  x site2 "wanderlan interface | grep -q 'wlh35: ssh, ping reachable from any network routed to the VLAN' &&
+    wanderlan interface | grep -q 'wlh36: ssh, ping reachable from its own subnet only'"
+# c-site2 already forwards. Only the router has both VLANs.
+client_vlan c-site2 11 198.51.100.1/24
+client_vlan c-site2 36 10.36.0.254/24
+client_vlan c-site3 11 198.51.100.7/24
+check "the client routes VLAN 36 through c-site2" \
+  x c-site3 "ip route add 10.36.0.0/24 via 198.51.100.1"
+expect_ping c-site3 10.36.0.254 "the client reaches the VLAN gateway"
 x router "nft -f - <<'NFT'
 table inet boxif {
   chain in {
@@ -104,23 +111,32 @@ by_uplink() { # packets of site2 by its uplink that belong to the VLANs
   x router "nft -j list chain inet boxif in" |
     jq '[.nftables[].rule? | .expr[]? | .counter? | select(.) | .packets] | add // 0'
 }
-other_ping() { x c-site1 "ping -c 2 -i 0.2 -W 1 -I 198.51.100.7 10.36.0.157"; }
-if other_ping >/dev/null 2>&1; then
-  fail "a device of another subnet gets no answer"
-else
-  pass "a device of another subnet gets no answer"
-fi
+expect_no_ping c-site3 10.36.0.157 "without a gateway site2 only answers its subnet"
 check "and none left by the uplink" test "$(by_uplink)" = 0
-check "its subnet in routes, with the gateway entered" \
-  x site2 "wanderlan interface set 36 --gateway 10.36.0.1 --routes 198.51.100.0/24 --confirm"
-wait_for 15 "now it is answered, through the gateway" other_ping
-# (Of `all` and the interface the larger number counts: that of the
-# interface is 2, loose.)
-x site2 "echo 1 >/proc/sys/net/ipv4/conf/all/rp_filter"
-check "SSH from there, also with strict reverse path filtering" \
-  box_ssh -b 198.51.100.7 10.36.0.157 true
-x site2 "echo 0 >/proc/sys/net/ipv4/conf/all/rp_filter"
+check "enter only the gateway" \
+  x site2 "wanderlan interface set 36 --gateway 10.36.0.254 --confirm"
+expect_ping c-site3 10.36.0.157 "site2 now answers through the gateway"
+check "SSH sees the original client address and the VLAN address" \
+  x c-site3 "ssh $ssh_options -i /tmp/box-key 10.36.0.157 'printenv SSH_CONNECTION' | grep -E '^198\.51\.100\.7 [0-9]+ 10\.36\.0\.157 22$'"
+dhcp_ip=$(box 35 '.addresses[0].address' | cut -d/ -f1)
+check "replies use each VLAN gateway, new connections still use the uplink" \
+  x site2 "ip route get 198.51.100.7 from 10.36.0.157 | grep -q 'via 10.36.0.254 dev wlh36 ' &&
+    ip route get 198.51.100.7 from $dhcp_ip | grep -q 'via 10.35.0.1 dev wlh35 ' &&
+    ip route get 198.51.100.7 | grep -q 'via 10.100.2.254 '"
+check "loose reverse path filtering on the interface, global setting unchanged" \
+  x site2 "test \$(cat /proc/sys/net/ipv4/conf/wlh36/rp_filter) = 2 && test \$(cat /proc/sys/net/ipv4/conf/all/rp_filter) = $rp_before"
 check "still nothing by the uplink" test "$(by_uplink)" = 0
+check "routes also sends new connections through the gateway" \
+  x site2 "wanderlan interface set 36 --routes 198.51.100.0/24 --confirm"
+wait_for 15 "site2 reaches the client itself" ping_once site2 198.51.100.7
+check "remove both the network and gateway" \
+  x site2 "wanderlan interface set 36 --routes none --gateway auto --confirm"
+wait_for 15 "the VLAN address has no fallback to the uplink" \
+  x site2 "! ip route get 198.51.100.7 from 10.36.0.157"
+expect_no_ping c-site3 10.36.0.157 "access stops when the gateway goes away"
+check "restore the gateway alone" \
+  x site2 "wanderlan interface set 36 --gateway 10.36.0.254 --confirm"
+expect_ping c-site3 10.36.0.157 "access returns with the gateway"
 x router "ip route add 10.36.0.0/24 via 10.100.2.10"
 expect_no_ping router 10.36.0.157 "from its uplink site2 does not answer with the address of the VLAN"
 x router "ip route del 10.36.0.0/24 via 10.100.2.10"
@@ -153,12 +169,21 @@ wait_for 10 "a service listens at port 8088 of site2" x site2 "nc -z -w 1 127.0.
 control=$(x site2 "ss -Hltn | awk '{print \$4}' | sed 's/.*://' | grep -x 51821 | sort -u")
 check "the control port of site2 listens" test "$control" = 51821
 check "SSH is open" open 10.36.0.157 22
+check "SSH is open from VLAN 11" x c-site3 "nc -z -w 2 10.36.0.157 22"
 for port in 8088 51821; do
   check "port $port is closed" eval "! open 10.36.0.157 $port"
+  check "port $port is closed from VLAN 11 too" x c-site3 "! nc -z -w 2 10.36.0.157 $port"
 done
+check "close all services" x site2 "wanderlan interface set 36 --allow none --confirm"
+wait_for 10 "VLAN 11 can no longer reach SSH" x c-site3 "! nc -z -w 2 10.36.0.157 22"
 check "port 8088 opened for one sender only" \
   x site2 "wanderlan interface set 36 --allow ssh,ping,tcp/8088 --allow-from 10.36.0.1/32 --confirm"
 wait_for 10 "it is open for it" open 10.36.0.157 8088
+check "allow_from keeps VLAN 11 out" x c-site3 "! nc -z -w 2 10.36.0.157 8088"
+client_vlan_del c-site3 11
+client_vlan_del c-site2 11
+client_vlan_del c-site2 36
+x c-site3 "rm -f /tmp/box-key{,.pub}"
 check "the control port stays closed" eval "! open 10.36.0.157 51821"
 x c-site1 "ip addr add 10.36.0.2/24 dev trunk0.36"
 check "another sender of the VLAN is not let in" \
@@ -276,7 +301,7 @@ check "site2 has no address in a VLAN any more" test -z "$(box_left)"
 x site2 "kill \$(cat /run/box-sshd.pid); pkill -x nc; true"
 xp site2 "mount -o remount,ro /proc/sys"
 x router "nft delete table inet boxif"
-x c-site1 "kill \$(cat /run/box-dhcp.pid); ip addr del 198.51.100.7/32 dev lo; ip addr del 203.0.113.99/32 dev lo; true"
+x c-site1 "kill \$(cat /run/box-dhcp.pid); ip addr del 203.0.113.99/32 dev lo; true"
 for vid in 35 36 37; do client_vlan_del c-site1 "$vid"; done
 keyed site2
 expect_ping c-site2 10.20.0.1 "VLAN 20: site2's client reaches site1's"

@@ -44,7 +44,7 @@ const ADDRESS6_HINT: &str = "with the prefix of the subnet, e.g. 2001:db8:10::57
 const ALLOW_HINT: &str = "what the VLAN reaches on this box: ssh, ping, http, https, snmp, \
                           tcp/8443, udp/5000-5010; none: nothing";
 const ALLOW_FROM_HINT: &str =
-    "only these senders, e.g. 192.0.2.10/32; empty: all the box answers there";
+    "limit sources, e.g. 192.0.2.0/24. Empty allows all routed networks with a gateway";
 
 /// The trunk of the tunnel to `peer`, in the choice of the trunk.
 fn trunk_label(network: &Network, peer: SiteId) -> String {
@@ -158,7 +158,12 @@ impl Form {
             ),
             Field::text("address6", "IPv6 address", "", address6),
             Field::text("gateway6", "IPv6 gateway", "", gateway_text(&i, "gateway6")),
-            Field::text("routes", "Other networks", "", list_text(&i, "routes")),
+            Field::text(
+                "routes",
+                "Other networks",
+                "new connections from this box through the gateway, e.g. 198.51.100.0/24",
+                list_text(&i, "routes"),
+            ),
             Field::choice(
                 "default_route",
                 "Default route",
@@ -288,32 +293,15 @@ impl Form {
             _ => "entered below".to_string(),
         };
         let (ipv4, ipv6) = (self.value("ipv4"), self.value("ipv6"));
-        let default_route = self.value("default_route") == "on";
-        let routed = !self.value("routes").is_empty() || default_route;
-        let gateway = |how: &str, from: &str| match how {
-            OFF => String::new(),
-            STATIC if routed => format!("the gateway of the VLAN{from}"),
-            STATIC => "only for other networks and the default route below".to_string(),
-            _ if routed => format!("empty: the one {from}"),
-            _ => format!(
-                "empty: the one {from}; only for other networks and the default route below"
-            ),
-        };
-        let gateway4 = match ipv4.as_str() {
-            STATIC => gateway(STATIC, ", e.g. 192.0.2.1"),
-            how => gateway(how, "DHCP names"),
-        };
-        let gateway6 = match ipv6.as_str() {
-            STATIC => gateway(STATIC, ", e.g. fe80::1"),
-            how => gateway(how, "that advertises itself"),
-        };
-        let routes = if default_route {
-            "with the default route: senders from everywhere are answered through the gateway"
-        } else if routed {
-            "reached and answered through the gateway, beside the subnet of the VLAN"
+        let gateway4 = if ipv4 == STATIC {
+            "for replies beyond the subnet, e.g. 192.0.2.1"
         } else {
-            "empty: this box is reachable from the subnet of the VLAN only; networks behind its \
-             gateway that are to reach it too, e.g. 198.51.100.0/24"
+            "for replies beyond the subnet. Leave empty to use the DHCP gateway"
+        };
+        let gateway6 = if ipv6 == STATIC {
+            "for replies beyond the subnet, e.g. fe80::1"
+        } else {
+            "for replies beyond the subnet. Leave empty to use the advertised router"
         };
         let only = |on: bool, hint: &str, why: &str| {
             (
@@ -340,13 +328,12 @@ impl Form {
                 "address",
                 only(ipv4 == STATIC, ADDRESS_HINT, "only with static"),
             ),
-            ("gateway", only(ipv4 != OFF, &gateway4, "only with IPv4")),
+            ("gateway", only(ipv4 != OFF, gateway4, "only with IPv4")),
             (
                 "address6",
                 only(ipv6 == STATIC, ADDRESS6_HINT, "only with static"),
             ),
-            ("gateway6", only(ipv6 != OFF, &gateway6, "only with IPv6")),
-            ("routes", (true, routes.to_string())),
+            ("gateway6", only(ipv6 != OFF, gateway6, "only with IPv6")),
         ];
         for (key, (enabled, hint)) in set {
             if let Some(field) = self.field_mut(key) {
@@ -499,7 +486,8 @@ mod tests {
             hint(&form, "vlan"),
             "in the network default; the interface is wlh20"
         );
-        assert!(hint(&form, "routes").contains("from the subnet of the VLAN only"));
+        assert!(hint(&form, "gateway").contains("replies beyond the subnet"));
+        assert!(hint(&form, "routes").contains("new connections from this box"));
         let new = form.submit(&draft).unwrap();
         assert_eq!(
             new.local.box_interface(None, 20),

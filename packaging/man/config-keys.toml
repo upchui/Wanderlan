@@ -741,8 +741,8 @@ key = "gateway"
 type = "IPv4 address"
 default = "what DHCP names"
 meaning = """
-The gateway of the VLAN. It is used only for `routes` and \
-`default_route`."""
+The gateway for replies beyond the VLAN subnet. Without a gateway only the \
+local subnet can reach the box."""
 
 [[table.key]]
 key = "ipv6"
@@ -762,9 +762,8 @@ meaning = "As `gateway`, for IPv6."
 key = "routes"
 type = "array of networks"
 meaning = """
-Networks behind the gateway that the box reaches through this interface and \
-answers there, e.g. `["198.51.100.0/24"]`. Without them it is reached from \
-the subnet of the VLAN only."""
+Additional networks for new connections from the box through the gateway, \
+e.g. `["198.51.100.0/24"]`. Replies need no entry."""
 
 [[table.key]]
 key = "default_route"
@@ -802,8 +801,8 @@ key = "allow_from"
 type = "array of networks"
 default = "all the box answers"
 meaning = """
-Who reaches `allow`, of the senders the box answers (its subnet and \
-`routes`)."""
+Limit access to the services in `allow` to these sources. With a gateway, \
+the default includes all routed networks, also on upgrade to 1.5.1."""
 
 [[table]]
 file = "local.toml"

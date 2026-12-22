@@ -214,7 +214,10 @@ impl Iface {
             }
         }
         out.gateway = s.gateway.or(out.gateway).filter(|_| out.v4.is_some());
-        out.gateway6 = s.gateway6.or(out.gateway6).filter(|_| out.v6.is_some());
+        out.gateway6 = s
+            .gateway6
+            .or(out.gateway6)
+            .filter(|g| out.v6.is_some() && *g != super::filter::link_local(self.mac));
         out
     }
 
@@ -568,18 +571,24 @@ impl Iface {
         let s = &self.spec.settings;
         let has_address = live.v4.is_some() || live.v6.is_some();
         for (v6, there) in [(false, live.v4.is_some()), (true, live.v6.is_some())] {
-            let gateway = if v6 {
-                live.gateway6.is_some()
+            if !there || live.gateway(v6).is_some() {
+                continue;
+            }
+            let configured = if v6 {
+                s.gateway6.map(|g| g.to_string())
             } else {
-                live.gateway.is_some()
+                s.gateway.map(|g| g.to_string())
             };
+            if let Some(g) = configured {
+                out.push(format!("gateway {g} cannot be used with this address"));
+            }
             let behind: Vec<String> = s
                 .routes
                 .iter()
                 .filter(|n| matches!(n, IpNet::V6(_)) == v6)
                 .map(ToString::to_string)
                 .collect();
-            if there && !gateway && !behind.is_empty() {
+            if !behind.is_empty() {
                 out.push(format!(
                     "no gateway is known: {} is not reached",
                     behind.join(", ")
@@ -587,7 +596,7 @@ impl Iface {
             }
         }
         if s.default_route && has_address {
-            if live.gateway.is_none() && live.gateway6.is_none() {
+            if live.gateway(false).is_none() && live.gateway(true).is_none() {
                 out.push("no gateway is known: the default route is not in use".into());
             } else if !self.spec.carried {
                 out.push(

@@ -170,9 +170,10 @@ pub const SECTIONS: &[Section] = &[
         text: "With an address in a VLAN this box is reached there like a device of it, \
                also through the tunnels (ssh from another site), and reaches the VLAN \
                itself; without one it only carries the frames. Open are ssh and ping, \
-               unless you choose other services, and only for senders in the subnet of \
-               the VLAN: for another network behind the gateway of the VLAN, enter it at \
-               Other networks. The route of this box to its uplink never changes, also \
+               unless you choose other services. With a gateway any network routed to \
+               the VLAN can reach them. Without one only the local subnet can. Use \
+               Only from to limit access. Other networks selects destinations for new \
+               connections from this box. The route to its uplink never changes, also \
                not with Default route on: the tunnels keep it. Nothing is forwarded \
                between such an address and the uplink. The derived MAC is computed from \
                the machine id and a serial number of the hardware: the DHCP server sees \

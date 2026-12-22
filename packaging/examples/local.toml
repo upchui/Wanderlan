@@ -14,7 +14,8 @@ trunk = "ens19"    # local interface carrying the VLANs (tagged trunk)
 # trunk = "ens20"
 # mode = "nat"
 
-# Optional: an address of this box itself in VLAN 10, reached by SSH and ping
-# from the subnet of that VLAN (the tunnels and the uplink stay as they are).
+# Optional address of this box in VLAN 10. With a gateway all networks
+# routed to the VLAN can reach SSH and ping unless allow_from limits access.
 # [interfaces.10]
 # ipv4 = "dhcp"    # or an address with its prefix, "192.0.2.57/24"
+# allow_from = ["192.0.2.0/24"]  # limit access to this subnet

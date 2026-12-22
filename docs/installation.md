@@ -221,6 +221,13 @@ the network stay plain after the update; `wanderlan encrypt --all on
 --all off --confirm` first (1.1 does not read a network with encrypted
 tunnels), then downgrade every site together.
 
+**Before upgrading to 1.5.1**, check existing [box interfaces](box-interfaces.md#who-reaches-the-box).
+With a VLAN gateway, all routed networks can now reach allowed services
+(SSH and ping by default), even with no `routes` and `default_route = false`.
+To keep access local, set `allow_from` to the VLAN subnet before updating.
+Include any additional sources you want to keep, for both address families.
+Existing `allow` and `allow_from` restrictions still apply.
+
 **Back to 1.4.0 or older**, take the settings back that those versions do not
 read, while every site still runs the newer version:
 

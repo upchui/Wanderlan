@@ -219,13 +219,17 @@ with `mac_kind` (`derived`, `random`, `manual`) and `mac_parts` (what a
 derived one was made from: `machine id`, and `serial number of the board`,
 `product UUID` or `identity of the site`), `ipv4` (`dhcp`, `static`,
 `off`) and `ipv6` (`off`, `slaac`, `static`), `addresses` (each with
-`address` and prefix, `from` and `valid_secs`), `gateways` (known, used only
-for `routes` and `default_route`), `dhcp_server`, `renew_secs`, `routes`,
-`default_route` and `default_route_active` (it is in use now), `dns`,
+`address` and prefix, `from` and `valid_secs`), `gateways` (for replies
+beyond the subnet, per address family), `dhcp_server`, `renew_secs`, `routes`,
+`default_route` and `default_route_active` (for new connections from the box), `dns`,
 `dns_domains` and `dns_applied` (the resolver of the box asks them),
 `allow`, `allow_from`, `state` (`ok`, `waiting`, `error`, `idle`) with
 `reason`, and `notes`. `wanderlan interface --json` prints the list. To set
 one, change `local.toml` (`[interfaces.<VLAN>]`) with `apply`.
+
+From 1.5.1 a gateway lets any routed source of its family reach the services
+in `allow` unless `allow_from` limits the sources. Without a gateway only
+the local subnet can reach them. An empty `allow` closes all services.
 
 ## Examples with socat
 

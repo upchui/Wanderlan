@@ -45,8 +45,10 @@ mechanics of plain tunnels (92, 93, the tunnel modes of 85) invite with
 `--plain`.
 
 In case 57 (addresses of the box itself in VLANs) site2 is the box and
-c-site1 the DHCP server, the gateway and the SSH client of the VLANs. Box
-interfaces need sysctls of their own: the case makes `/proc/sys` of site2
+c-site1 the DHCP server and local SSH client. A second SSH client on
+c-site3 in VLAN 11 reaches the box through c-site2, which routes between
+VLANs 11 and 36 without NAT. Box interfaces need sysctls of their own.
+The case makes `/proc/sys` of site2
 writable and read-only again at its end. Case 58 goes on with what can go
 wrong around them, at site2 (the default route leads into a VLAN and all
 tunnels are cut; a start without a tunnel) and at site3 (an IPv6 address

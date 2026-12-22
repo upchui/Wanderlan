@@ -184,15 +184,15 @@ was not restarted in between.
 | `[tunnels."<identity>".interfaces.<VLAN>]` (local) | none | The same in a VLAN of the trunk of its own of the tunnel to that site (only with `trunk` above). |
 | `interfaces.<VLAN>.mac` (local) | `"derived"` | Its MAC address: `"derived"` (from the machine id and the serial number of the hardware, the network and the VLAN: the same after a new installation, another one with a new image or on another board), `"random"` (drawn once, then kept here as `"random:<MAC>"`) or an address such as `"02:00:5e:00:53:1e"`. See [The MAC address](box-interfaces.md#the-mac-address). |
 | `interfaces.<VLAN>.ipv4` (local) | `"dhcp"` | `"dhcp"`, an address with the prefix of its subnet (`"192.0.2.57/24"`) or `"off"`. |
-| `interfaces.<VLAN>.gateway` (local) | what DHCP names | The gateway of the VLAN, used only for `routes` and `default_route`. |
+| `interfaces.<VLAN>.gateway` (local) | what DHCP names | The VLAN gateway for replies beyond the subnet and for outgoing routes. |
 | `interfaces.<VLAN>.ipv6` (local) | `"off"` | `"off"`, `"slaac"` (the prefix a router of the VLAN advertises) or an address with its prefix (`"2001:db8::57/64"`). |
 | `interfaces.<VLAN>.gateway6` (local) | the router that advertises itself | As `gateway`, for IPv6; may be link-local. |
-| `interfaces.<VLAN>.routes` (local) | none | Networks behind the gateway that the box reaches here and answers here, e.g. `["198.51.100.0/24"]`. Without them it is reached [from the subnet of the VLAN only](box-interfaces.md#who-reaches-the-box). |
+| `interfaces.<VLAN>.routes` (local) | none | Additional networks for new connections from the box through the gateway, e.g. `["198.51.100.0/24"]`. Replies need no entry. |
 | `interfaces.<VLAN>.default_route` (local) | `false` | `true`: new connections of the box to everywhere else leave here too, while a tunnel with the VLAN is up; the tunnels and what wanderlan itself sends stay on the uplink. One interface of the box can have it. |
 | `interfaces.<VLAN>.dns` (local) | what DHCP names | DNS servers for `dns_domains`. |
 | `interfaces.<VLAN>.dns_domains` (local) | none | The domains they are asked for, with systemd-resolved. Without them the servers are only shown; the DNS of the box is never replaced. |
 | `interfaces.<VLAN>.allow` (local) | `["ssh", "ping"]` | What the VLAN reaches on the box: `"ssh"`, `"ping"`, `"http"`, `"https"`, `"snmp"`, ports such as `"tcp/8443"` or `"udp/5000-5010"`; `[]`: nothing. The ports of wanderlan stay closed. |
-| `interfaces.<VLAN>.allow_from` (local) | everyone the box answers | Only these addresses or networks, e.g. `["192.0.2.10"]`. |
+| `interfaces.<VLAN>.allow_from` (local) | everyone the box answers | Limit services to these sources, e.g. `["192.0.2.0/24"]`. By default [all routed networks](box-interfaces.md#who-reaches-the-box) with a VLAN gateway, otherwise only the local subnet. |
 
 Every file is checked when it is loaded or applied; problems are reported
 with file and line:

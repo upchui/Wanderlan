@@ -316,9 +316,9 @@ mod tests {
                 "wlh10",
                 "0a:00:5e:00:53:01 (derived)",
                 "192.0.2.57/24",
-                "ssh, ping reachable from its own subnet only.",
+                "ssh, ping reachable from any network routed to the VLAN.",
                 "MAC address from: machine id and serial number",
-                "gateway 192.0.2.1: not used",
+                "gateway 192.0.2.1 for replies beyond the subnet",
                 "ok, renews in 5h 12m",
             ] {
                 assert!(list.contains(text), "{text}\n{list}");

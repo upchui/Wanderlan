@@ -34,9 +34,10 @@
   is tried again by itself, less and less often (at most every 10 minutes,
   at once when the peer has another revision).
 * **The box is not reached at its address in a VLAN**: `wanderlan
-  interface` says from where it is reached. From another subnet only with
-  that one in `routes` (`wanderlan interface set <vlan> --routes
-  198.51.100.0/24`), and only the services in `allow`. A note names another
+  interface` shows the gateway used for replies to other subnets. Check
+  that it belongs to the right VLAN and address family, that the router
+  permits the connection and that the service listens on the VLAN address.
+  Check `allow` and `allow_from`. Replies need no `routes` entry. A note names another
   firewall on the box that drops what it does not accept (ufw, Proxmox VE):
   allow it there too.
 * **A box interface waits for DHCP**: `no tunnel with this VLAN is up` in its

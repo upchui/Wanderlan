@@ -712,11 +712,15 @@ healthy
 begin "Box interfaces under the hardened unit: alpha itself in VLAN 20"
 mark=$(journal_cursor alpha)
 check "alpha gets an address in VLAN 20" \
-  x alpha "wanderlan interface add 20 --ipv4 10.20.0.200/24 --confirm"
+  x alpha "wanderlan interface add 20 --ipv4 10.20.0.200/24 --gateway 10.20.0.2 --confirm"
 wait_for 30 "alpha: it has it (the sysctls of the interface written under ProtectKernelTunables)" \
   x alpha "wanderlan status --json | jq -e '.box_interfaces[0] | .state == \"ok\" and .addresses[0].address == \"10.20.0.200/24\"'"
 check "alpha: it answers ARP only for itself" \
   test "$(x alpha "cat /proc/sys/net/ipv4/conf/wlh20/arp_ignore /proc/sys/net/ipv4/conf/wlh20/arp_announce" | tr -d '\n')" = 12
+check "alpha: the gateway carries replies only, with loose reverse path filtering on wlh20" \
+  x alpha "test \$(cat /proc/sys/net/ipv4/conf/wlh20/rp_filter) = 2 &&
+    ip route get 198.51.100.7 from 10.20.0.200 | grep -q 'via 10.20.0.2 dev wlh20 ' &&
+    ! ip route show table main default | grep -q wlh20"
 wait_for 15 "the client behind beta reaches alpha itself through the tunnel" \
   x c-beta "ping -c 2 -i 0.2 -W 1 10.20.0.200"
 # The unit hides neither the machine id nor the serial numbers: what the

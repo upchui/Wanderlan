@@ -116,7 +116,9 @@ refuse "the main table has no route of the interface" sh -c 'ip netns exec kc-bo
 expect "a new connection to the subnet leaves by the interface" leaves wlh10 route get 192.0.2.1
 expect "with its address" sh -c 'ip netns exec kc-box ip route get 192.0.2.1 | grep "src 192.0.2.57"'
 expect "a packet with the uplink's address stays on the uplink" leaves eth0 route get 192.0.2.1 from 198.51.100.20
-refuse "an answer to another subnet goes nowhere" box ip route get 198.18.5.5 from 192.0.2.57
+refuse "without a gateway an answer to another subnet goes nowhere" box ip route get 198.18.5.5 from 192.0.2.57
+box ip route add default via 192.0.2.1 dev wlh10 table $T src 192.0.2.57 proto 89
+expect "the gateway carries answers" leaves wlh10 route get 198.18.5.5 from 192.0.2.57
 expect "a new connection to another subnet stays on the uplink" leaves eth0 route get 198.18.5.5
 more add
 expect "with that subnet in routes an answer leaves by the interface" leaves wlh10 route get 198.18.5.5 from 192.0.2.57
@@ -128,7 +130,6 @@ expect "a route of the main table goes first" leaves eth0 route get 192.0.2.1
 box ip route del 192.0.2.0/25 dev eth0
 # The default route through the interface: the rules come before the main
 # table, a peer and WireGuard's own packets stay on the uplink.
-box ip route add default via 192.0.2.1 dev wlh10 table $T src 192.0.2.57 proto 89
 box ip rule add priority 1111 to 203.0.113.5 lookup main protocol 89
 box ip rule add priority 32700 iif lo ipproto udp sport 51823 lookup main protocol 89
 box ip rule add priority 32701 from 0.0.0.0/32 lookup main suppress_prefixlength 0 protocol 89
@@ -160,7 +161,12 @@ if [ $v6 = yes ]; then
   expect "a new connection to the subnet leaves by the interface" leaves wlh10 -6 route get 2001:db8:10::1
   expect "a packet with the uplink's address stays on the uplink" leaves eth0 -6 route get 2001:db8:10::1 from 2001:db8:1::20
   expect "an answer leaves by the interface" leaves wlh10 -6 route get 2001:db8:10::1 from 2001:db8:10::57
-  refuse "an answer to another subnet goes nowhere" box ip -6 route get 2001:db8:20::5 from 2001:db8:10::57
+  refuse "without a gateway an answer goes nowhere" box ip -6 route get 2001:db8:20::5 from 2001:db8:10::57
+  box ip -6 route add default via 2001:db8:10::1 dev wlh10 table $T proto 89
+  expect "the IPv6 gateway carries answers" leaves wlh10 -6 route get 2001:db8:20::5 from 2001:db8:10::57
+  expect "new connections stay on the uplink" leaves eth0 -6 route get 2001:db8:20::5
+  box ip -6 route del default via 2001:db8:10::1 dev wlh10 table $T
+  refuse "on gateway loss the answer cannot fall back" box ip -6 route get 2001:db8:20::5 from 2001:db8:10::57
   refuse "the main table has no route of the interface" sh -c 'ip netns exec kc-box ip -6 route show | grep -v fe80 | grep wlh10'
 else
   echo "== K2: left out (no IPv6)"
@@ -239,7 +245,9 @@ table arp kc {
   chain in { type filter hook input priority 0; arp saddr ip 192.0.2.57 counter; }
 }
 NFT
-refuse "one of another subnet does not" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
+refuse "without a gateway one of another subnet does not" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
+box ip route add default via 192.0.2.1 dev wlh10 table $T src 192.0.2.57 proto 89
+expect "with only the gateway it does, strict" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
 # counted: the packets of both counters, one per line.
 counted() { up nft list ruleset | sed -n 's/.*counter packets \([0-9]*\).*/\1/p'; }
 if [ "$(counted | tr '\n' ' ')" = "0 0 " ]; then
@@ -262,8 +270,7 @@ if [ "$(counted | head -n 1)" != 0 ]; then
 else bad "the counter at the uplink counts nothing"; fi
 up nft delete table ip kc
 up nft delete table arp kc
-more add
-expect "with its subnet in routes it does, strict" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
+box sysctl -qw net.ipv4.conf.wlh10.rp_filter=2
 expect "the uplink still answers" up python3 /tmp/kc.py tcp 198.51.100.1 198.51.100.20 22
 
 echo "== K4, K10: the filter on the device, without connection tracking"
@@ -296,7 +303,6 @@ table netdev wanderlan-box {
     ip6 daddr != { 2001:db8:10::57, fe80::85e:21ff:fe9c:44b7 } drop
     icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept
     icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
-    ip saddr != { 192.0.2.0/24, 198.18.5.0/24 } drop
     ip6 saddr != { 2001:db8:10::/64, fe80::/10 } drop
     ip frag-off & 0x1fff != 0 accept
     frag frag-off != 0 accept
@@ -344,7 +350,8 @@ expect "TCP to an allowed port" vlan python3 /tmp/kc.py tcp 192.0.2.1 192.0.2.57
 expect "also from another subnet" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
 refuse "TCP to another port" vlan python3 /tmp/kc.py tcp 192.0.2.1 192.0.2.57 23
 vlan ip addr add 203.0.113.9/32 dev lo
-refuse "a sender it could not answer" vlan python3 /tmp/kc.py tcp 203.0.113.9 192.0.2.57 22
+expect "a second routed subnet" vlan python3 /tmp/kc.py tcp 203.0.113.9 192.0.2.57 22
+refuse "a closed port from that subnet" vlan python3 /tmp/kc.py tcp 203.0.113.9 192.0.2.57 23
 refuse "UDP to a port of the box" vlan python3 /tmp/kc.py udp 192.0.2.1 192.0.2.57 23
 refuse "the address of the uplink from the VLAN" vlan python3 /tmp/kc.py tcp 192.0.2.1 198.51.100.20 22
 expect "the box's own TCP connection into the VLAN" box python3 /tmp/kc.py tcp - 192.0.2.1 53

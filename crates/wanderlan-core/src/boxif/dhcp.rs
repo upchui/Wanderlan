@@ -259,7 +259,7 @@ impl Reply {
                 .routers
                 .iter()
                 .copied()
-                .find(|r| *r != a && address.contains(r)),
+                .find(|r| super::route::gateway4(address, *r)),
             dns: self.dns.clone(),
             domain: self.domain.clone(),
             server,
