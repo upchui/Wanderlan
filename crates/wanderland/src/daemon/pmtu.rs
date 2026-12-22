@@ -9,7 +9,7 @@ use std::time::Instant;
 use tokio::time::timeout_at;
 use tracing::{debug, info};
 use wanderlan_core::config::Config;
-use wanderlan_core::desired::{Desired, TunnelSpec, WgSpec};
+use wanderlan_core::desired::{Desired, Runtime, TunnelSpec, WgSpec};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::sys::observe::RoutePath;
 use wanderlan_core::sys::{LinkState, WgDevice};
@@ -183,6 +183,50 @@ impl Recovery {
         }
         (limit, true, again)
     }
+
+    /// Publish the same budget to the relay, split, bundles and MSS. The
+    /// address-only lookup may differ from the actual UDP route. Use it
+    /// only to lower an incomplete observation, never to confirm a path.
+    /// Returns (derive the desired state again, probe again).
+    fn apply(
+        &mut self,
+        runtime: &mut Runtime,
+        peer: SiteId,
+        routes: Routes,
+        family: mtu::Family,
+        now: Instant,
+    ) -> (bool, bool) {
+        let old = runtime.pmtu.get(&peer).copied();
+        let was_held = runtime.mtu_held.contains(&peer);
+        let was_provisional = runtime.provisional_pmtu.contains(&peer);
+        let complete = routes.confirmed();
+        let measured = self.sample.is_some_and(|(to, _, _)| routes.target == Some(to));
+        let (mut limit, held, again) = self.update(routes, old, family, now);
+        if !complete
+            && let Some(&mtu) = runtime.underlay_mtu.get(&peer)
+        {
+            limit = limit.min(mtu);
+        }
+        // A successful initial measurement can leave the size unchanged.
+        // Derive the MSS again even then, to retire the preliminary clamp.
+        let provisional = (old.is_none() || was_provisional)
+            && !(complete && measured && self.confirm_after.is_none());
+        let changed = old != Some(limit) || held != was_held || provisional != was_provisional;
+        if changed {
+            runtime.pmtu.insert(peer, limit);
+            if held {
+                runtime.mtu_held.insert(peer);
+            } else {
+                runtime.mtu_held.remove(&peer);
+            }
+            if provisional {
+                runtime.provisional_pmtu.insert(peer);
+            } else {
+                runtime.provisional_pmtu.remove(&peer);
+            }
+        }
+        (changed, again)
+    }
 }
 
 impl Controller {
@@ -253,21 +297,19 @@ impl Controller {
                     routes.missing = true;
                 }
             }
-            let old = self.runtime.pmtu.get(&peer).copied();
             let state = self.path_mtus.entry(peer).or_default();
-            let (limit, held, again) =
-                state.update(routes, old, tunnel.encap.family, Instant::now());
+            let (updated, again) = state.apply(
+                &mut self.runtime,
+                peer,
+                routes,
+                tunnel.encap.family,
+                Instant::now(),
+            );
             if again && let Ok(mut probes) = self.probes.write() {
                 probes.entry(peer).or_default().mtu_again = true;
             }
-            let was_held = self.runtime.mtu_held.contains(&peer);
-            if old != Some(limit) || held != was_held {
-                if held {
-                    self.runtime.mtu_held.insert(peer);
-                } else {
-                    self.runtime.mtu_held.remove(&peer);
-                }
-                self.runtime.pmtu.insert(peer, limit);
+            if updated {
+                let limit = self.runtime.pmtu[&peer];
                 changed = true;
                 info!(
                     "Usable outer MTU to \"{}\" is {limit} bytes (DF {:?}, local {:?})",
@@ -300,6 +342,7 @@ mod tests {
 
     use super::*;
     use mtu::Family::V4;
+    use wanderlan_core::desired::derive;
 
     fn target(host: u8) -> SocketAddr {
         ([192, 0, 2, host], 51821).into()
@@ -401,13 +444,10 @@ mod tests {
         assert_eq!(Recovery::default().update(Routes::default(), None, V4, now).0, 1480);
     }
 
-    #[test]
-    fn learned_lane_endpoints_drive_the_limits_for_tcp_and_full_udp_frames() {
+    fn encrypted_tunnel() -> (Config, Runtime, SiteId) {
         use wanderlan_core::config::{Loaded, load};
-        use wanderlan_core::desired::{Runtime, derive};
         use wanderlan_core::identity::{PeerIdentity, WgSecret};
         use wanderlan_core::lanes::LaneOffer;
-        use wanderlan_core::sys::WgPeerState;
 
         let network = r#"
             [network]
@@ -435,6 +475,108 @@ mod tests {
         runtime.peer_lanes.insert(peer, LaneOffer::new(None, 4));
         runtime.reassemblers.insert(peer);
         runtime.unbundlers.insert(peer);
+        (cfg, runtime, peer)
+    }
+
+    #[test]
+    fn a_failed_initial_udp_lookup_preserves_the_smaller_interface_budget() {
+        let (cfg, mut runtime, peer) = encrypted_tunnel();
+        let mut state = Recovery::default();
+        let now = Instant::now();
+        runtime.underlay_mtu.insert(peer, 1420);
+        let before = derive(&cfg, &runtime);
+        assert_eq!(before.frag[&before.tunnels[0].name], 1306);
+        let missing = Routes {
+            target: Some(target(1)),
+            missing: true,
+            ..Routes::default()
+        };
+        assert_eq!(state.apply(&mut runtime, peer, missing, V4, now), (true, false));
+        assert_eq!(runtime.pmtu[&peer], 1420);
+        assert!(runtime.provisional_pmtu.contains(&peer));
+        assert!(runtime.mtu_held.contains(&peer));
+        let d = derive(&cfg, &runtime);
+        assert_eq!(d.frag[&d.tunnels[0].name], 1306);
+        assert!(d.mss.iter().any(|r| !r.ipv6 && r.mss == 1266));
+        assert_eq!(d.wireguard[0].bundle[0].room, 1360);
+        assert_eq!(d.wireguard[0].route_mtu.values().next(), Some(&1360));
+        assert_eq!(relay::leg_mtu(runtime.pmtu.get(&peer).copied(), false), 1360);
+    }
+
+    #[test]
+    fn a_new_underlay_bounds_a_partial_lookup_until_fresh_udp_and_df_evidence() {
+        let (cfg, mut runtime, peer) = encrypted_tunnel();
+        let mut state = Recovery::default();
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        let full = || routes(1, &[1500; 4]);
+        let partial = |size| {
+            let mut r = routes(1, &[size; 3]);
+            r.missing = true;
+            r
+        };
+        state.measured(target(1), now, 1500);
+        state.apply(&mut runtime, peer, full(), V4, at(1));
+        assert_eq!(runtime.pmtu[&peer], 1500);
+        runtime.underlay_mtu.insert(peer, 1420);
+        // A timeout before the very first UDP lookup on the new link.
+        let mut timeout = runtime.clone();
+        let mut previous = Recovery::default();
+        previous.measured(target(1), now, 1500);
+        previous.apply(&mut timeout, peer, full(), V4, at(1));
+        assert_eq!(timeout.pmtu[&peer], 1500);
+        let missing = Routes {
+            target: Some(target(1)),
+            missing: true,
+            ..Routes::default()
+        };
+        previous.apply(&mut timeout, peer, missing, V4, at(2));
+        assert_eq!(timeout.pmtu[&peer], 1420);
+        // Or the last lane could be missing while the rest still say 1500.
+        state.apply(&mut runtime, peer, partial(1500), V4, at(2));
+        assert_eq!(runtime.pmtu[&peer], 1420);
+        let d = derive(&cfg, &runtime);
+        assert_eq!(d.frag[&d.tunnels[0].name], 1306);
+        assert!(d.mss.iter().any(|r| !r.ipv6 && r.mss == 1266));
+        state.apply(&mut runtime, peer, partial(1380), V4, at(3));
+        assert_eq!(runtime.pmtu[&peer], 1380);
+        state.apply(&mut runtime, peer, Routes::default(), V4, at(4));
+        assert_eq!(runtime.pmtu[&peer], 1380);
+        state.measured(target(1), at(5), 1500);
+        assert!(state.apply(&mut runtime, peer, full(), V4, at(6)).1);
+        assert_eq!(runtime.pmtu[&peer], 1380);
+        // The address lookup still says 1420. The socket tuples have
+        // their own routes and now a search started after their return.
+        state.measured(target(1), at(7), 1500);
+        state.apply(&mut runtime, peer, full(), V4, at(8));
+        assert_eq!(runtime.pmtu[&peer], 1500);
+        assert!(!runtime.mtu_held.contains(&peer));
+        let d = derive(&cfg, &runtime);
+        assert_eq!(d.frag[&d.tunnels[0].name], 1386);
+        assert!(d.mss.iter().any(|r| !r.ipv6 && r.mss == 1346));
+    }
+
+    #[test]
+    fn the_first_confirmed_budget_retires_the_preliminary_mss_even_at_the_same_size() {
+        let (_, mut runtime, peer) = encrypted_tunnel();
+        let mut state = Recovery::default();
+        let now = Instant::now();
+        let full = || routes(1, &[1480; 4]);
+        state.apply(&mut runtime, peer, full(), V4, now);
+        assert!(runtime.provisional_pmtu.contains(&peer));
+        assert_eq!(runtime.pmtu[&peer], 1480);
+        state.measured(target(1), now, 1500);
+        assert!(state.apply(&mut runtime, peer, full(), V4, now).0);
+        assert!(!runtime.provisional_pmtu.contains(&peer));
+        assert!(runtime.mtu_held.contains(&peer));
+        assert_eq!(runtime.pmtu[&peer], 1480);
+    }
+
+    #[test]
+    fn learned_lane_endpoints_drive_the_limits_for_tcp_and_full_udp_frames() {
+        use wanderlan_core::sys::WgPeerState;
+
+        let (cfg, mut runtime, peer) = encrypted_tunnel();
         let d = derive(&cfg, &runtime);
         let wg = &d.wireguard[0];
         let mut devices = BTreeMap::new();
@@ -472,9 +614,10 @@ mod tests {
         let now = Instant::now();
         let mut state = Recovery::default();
         state.measured(target(1), now, 1500);
-        let (limit, held, _) = state.update(observation, Some(1500), V4, now);
-        assert!(held);
-        runtime.pmtu.insert(peer, limit);
+        runtime.pmtu.insert(peer, 1500);
+        state.apply(&mut runtime, peer, observation, V4, now);
+        assert!(runtime.mtu_held.contains(&peer));
+        let limit = runtime.pmtu[&peer];
         let capped = derive(&cfg, &runtime);
         assert_eq!(capped.frag[&d.tunnels[0].name], 1370);
         assert!(capped.mss.iter().any(|r| !r.ipv6 && r.mss == 1330));

@@ -518,14 +518,17 @@ pub struct Runtime {
     pub blocked: BTreeSet<String>,
     /// Usable outer MTU per peer, after the local route checks.
     pub pmtu: BTreeMap<SiteId, u16>,
+    /// Entries in `pmtu` that are only local budgets so far. They bound
+    /// their own tunnel but are not measurements for the preliminary MSS.
+    pub provisional_pmtu: BTreeSet<SiteId>,
     /// A smaller local limit still applies, even if the DF probes or
     /// the test of fragments would allow larger packets.
     pub mtu_held: BTreeSet<SiteId>,
     /// The peers whose path loses fragments: tunnel packets larger than
     /// the path, fragmented, do not arrive (the probes found out).
     pub fragments_lost: BTreeSet<SiteId>,
-    /// MTU of the interface the tunnel to a peer site leaves by: the path
-    /// MTU is at most that, so it gives an MSS until the path is measured.
+    /// Interface MTU from the preliminary address lookup. UDP policy and
+    /// learned endpoints can send the actual packets another way.
     pub underlay_mtu: BTreeMap<SiteId, u16>,
     /// The peers whose tunnel leaves by an Ethernet interface (as the kernel
     /// routes its packets now): their tunnels get a UDP checksum
@@ -2130,14 +2133,14 @@ pub(crate) fn keyed(cfg: &Config, runtime: &Runtime) -> Runtime {
 
 /// MSS clamping per tunnel port: a fixed value from the configuration, or
 /// the value derived from the measured path MTU of the peer (with the outer
-/// header of the tunnel's family). Ports without a measurement use the
-/// smaller of the smallest measured value and the MTU of the interface
-/// towards the peer (the path cannot be larger), so no TCP connection
-/// starts unclamped. Rules apply to SYNs entering and leaving through the
+/// header of the tunnel's family). Until then take the smallest measured
+/// path, the preliminary interface MTU and any local budget into account.
+/// Rules apply to SYNs entering and leaving through the
 /// port, so both ends of a connection see the smaller value.
 fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSet<MssRule> {
     let measured: BTreeMap<&str, u16> = tunnels
         .iter()
+        .filter(|t| !runtime.provisional_pmtu.contains(&t.peer))
         .filter_map(|t| runtime.pmtu.get(&t.peer).map(|p| (t.name.as_str(), *p)))
         .collect();
     // The smallest measured path, for tunnels not measured yet.
@@ -2146,9 +2149,14 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
     for t in tunnels {
         let encap = t.encap;
         let fallback = smallest.map(|p| encap.mss_for_pmtu(p));
+        // A provisional local cap may lower the preliminary MSS, but
+        // never replaces a smaller measurement on another tunnel.
         let underlay = runtime
             .underlay_mtu
             .get(&t.peer)
+            .into_iter()
+            .chain(runtime.pmtu.get(&t.peer))
+            .min()
             .map(|m| encap.mss_for_pmtu(*m));
         let preliminary = match (fallback, underlay) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -4017,6 +4025,32 @@ mod tests {
                 .iter()
                 .any(|r| r.comment() == "wl mss oif vx-buero ip 1306")
         );
+    }
+
+    #[test]
+    fn a_local_budget_is_not_a_measurement_for_the_preliminary_mss() {
+        let cfg = config("heim");
+        let mut runtime = Runtime::default();
+        let peer = SiteId::provisional("haus2");
+        runtime.provisional_pmtu.insert(peer);
+        runtime.pmtu.insert(peer, 1480);
+        runtime.pmtu.insert("buero".into(), 1400);
+        runtime.underlay_mtu.insert("haus3".into(), 1500);
+        let clamp = |runtime: &Runtime, port: &str| {
+            derive(&cfg, runtime)
+                .mss
+                .iter()
+                .find(|r| r.port == port && !r.ipv6)
+                .map(|r| r.mss)
+        };
+        assert_eq!(clamp(&runtime, "vx-haus2"), Some(1306));
+        runtime.pmtu.insert(peer, 1320);
+        assert_eq!(clamp(&runtime, "vx-haus2"), Some(1226));
+        // A low provisional limit belongs to that tunnel alone.
+        assert_eq!(clamp(&runtime, "vx-haus3"), Some(1306));
+        runtime.provisional_pmtu.remove(&peer);
+        assert_eq!(clamp(&runtime, "vx-haus3"), Some(1226));
+        assert_eq!(clamp(&runtime, "vx-buero"), Some(1306));
     }
 
     #[test]
