@@ -744,7 +744,7 @@ struct Controller {
     /// What the log said of the WireGuard of the encrypted peers.
     wg_watch: crate::wg_watch::WgWatch,
     /// When to look at WireGuard next.
-    wg_watch_next: Instant,
+    wg_watch_next: status::WatchAt,
     /// When [`Self::refresh_carrying`] looks next.
     carrying_next: Instant,
     /// The lowest WireGuard lane of the network that failed in a reconcile,
@@ -1494,7 +1494,7 @@ impl Controller {
             wg_ready: BTreeMap::new(),
             moved_at: None,
             wg_watch: crate::wg_watch::WgWatch::default(),
-            wg_watch_next: Instant::now(),
+            wg_watch_next: status::WatchAt::Regular(Instant::now()),
             carrying_next: Instant::now(),
             lane_failure: None,
             lanes_refused: None,
@@ -1596,6 +1596,7 @@ impl Controller {
         let mut applied = self.host.subscribe();
         let mut links = self.host.subscribe_links();
         loop {
+            let wg_due = self.wg_watch_next.wake();
             let next_flush = self.flushes.first().copied();
             let deadline = self.pending.as_ref().map(|p| p.deadline);
             tokio::select! {
@@ -1611,6 +1612,7 @@ impl Controller {
                 // uplink, say): what follows from it, now.
                 Ok(()) = links.changed() => self.reconcile().await,
                 _ = second.tick() => self.every_second().await,
+                () = sleep_until_opt(wg_due), if wg_due.is_some() => self.watch_wireguard(true).await,
                 Some(input) = inputs.recv() => self.handle(input).await,
                 Some(event) = probe_events.recv() => self.handle(Input::Probe(event)).await,
                 () = sleep_until_opt(deadline) => {
@@ -4294,7 +4296,7 @@ impl Controller {
         }
         self.learn_endpoints().await;
         self.recheck_wireguard_resets().await;
-        self.watch_wireguard().await;
+        self.watch_wireguard(false).await;
         self.refresh_carrying().await;
         // The names of the devices, for the next start.
         if self.names_at.elapsed() >= NAMES_EVERY {
