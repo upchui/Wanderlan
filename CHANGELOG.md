@@ -45,6 +45,10 @@ All notable changes to wanderlan are documented in this file.
   lane count and any explicit tunnel `auto` or count above four.
 - A box of 1.5.0 or older at the other end keeps what it had: four lanes at
   most, and no test.
+- With more than about 110 encrypted tunnels of four lanes, Linux 6.12 and
+  later refused the program that sends their packets, and wanderlan took that
+  for a lack of memory that passes. The program loads now, up to 16 lanes each
+  for 50 tunnels and 8 for 85.
 
 ## [1.5.0] - 2026-12-22
 

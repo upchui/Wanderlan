@@ -118,13 +118,16 @@ fn tunnels(n: u16, lanes: u8) -> Steer {
 /// The program of a network's WireGuard device with that steering, or why
 /// its jumps do not reach.
 fn steering_of(steer: Steer, access: Access) -> Result<Vec<Insn>, String> {
-    let spec = HookSpec {
+    assembled(steer, access).try_finish()
+}
+
+fn assembled(steer: Steer, access: Access) -> Asm {
+    crate::sys::hookgen::assemble(&HookSpec {
         steer: Some(steer),
         access,
         count: false,
         ..HookSpec::new(Direction::Egress)
-    };
-    crate::sys::hookgen::assemble(&spec).try_finish()
+    })
 }
 
 /// The jumps of the program reach over all tunnels with the lanes a box offers
@@ -140,7 +143,10 @@ fn the_steering_has_room_for_many_tunnels() {
             assert!(program.is_ok(), "{n} tunnels, {lanes} lanes, {access:?}");
         }
     }
-    assert!(steering_of(tunnels(70, 16), Access::Helper).is_err());
+    // (Twenty more have room only with steps on the way of the jumps.)
+    let more = || assembled(tunnels(70, 16), Access::Helper);
+    assert!(more().without_steps().is_err());
+    assert!(more().try_finish().is_ok());
 }
 
 #[test]

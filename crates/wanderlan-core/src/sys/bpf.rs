@@ -39,6 +39,68 @@ impl Insn {
         out[4..8].copy_from_slice(&self.imm.to_ne_bytes());
         out
     }
+
+    /// The most instructions the kernel makes of this one while it loads the
+    /// program (Linux 6.6 to 7.3): a field of the skb read or written as it
+    /// lies in there (`convert_ctx_accesses`), a lookup of a map inlined, a
+    /// division guarded, a sum that may be a pointer masked
+    /// (`do_misc_fixups`), a barrier behind a store to the stack
+    /// (`BPF_ST_NOSPEC`), and with `net.core.bpf_jit_harden = 2` every
+    /// constant hidden in two more (`bpf_jit_blind_constants`). r6 is the
+    /// skb ([`super::hookgen`]). (A barrier before an instruction is not in
+    /// it: newer kernels put one where Linux 6.12 refuses the program.)
+    pub(super) fn most(self) -> usize {
+        let (class, op) = (self.code & 0x07, self.code & 0xf0);
+        let (dst, src) = (self.regs & 0x0f, self.regs >> 4);
+        let by_register = self.code & X != 0;
+        let hidden = if by_register { 1 } else { 3 };
+        match class {
+            // (A value of 64 bits: its second half has the code 0.)
+            LD if self.code == 0 => 3,
+            LD => 4,
+            LDX if src == R6 => match self.off {
+                SKB_TSTAMP => 8,
+                SKB_VLAN_PRESENT => 7,
+                SKB_GSO_SIZE | SKB_GSO_SEGS | SKB_PKT_TYPE => 4,
+                SKB_IFINDEX => 2,
+                _ => 1,
+            },
+            LDX => 1,
+            STX if dst == R6 && self.off == SKB_TSTAMP => 6,
+            STX => 2,
+            ST => 4,
+            ALU | ALU64 => match op {
+                DIV | MOD if by_register => 6,
+                ADD | SUB if by_register && class == ALU64 => 13,
+                LSH | RSH | ARSH | END => 1,
+                _ => hidden,
+            },
+            _ => match (class, op) {
+                (JMP, CALL) if self.imm == MAP_LOOKUP_ELEM => 16,
+                (JMP, CALL | EXIT | JA) => 1,
+                _ => hidden,
+            },
+        }
+    }
+}
+
+/// How many instructions a jump reaches over: its offset has 16 bits.
+pub(super) const REACH: usize = i16::MAX as usize;
+/// What [`Asm::step_jumps`] keeps free of [`REACH`] for the steps that come
+/// into the way of a jump later (and so the most steps of a program).
+const SPARE: usize = 1024;
+
+/// Before each instruction (and behind the last) how many the kernel may
+/// have made of those before it ([`Insn::most`]).
+pub(super) fn grown(insns: &[Insn]) -> Vec<usize> {
+    let mut sum = 0;
+    let mut out = Vec::with_capacity(insns.len() + 1);
+    out.push(0);
+    for insn in insns {
+        sum += insn.most();
+        out.push(sum);
+    }
+    out
 }
 
 pub(super) const R0: u8 = 0;
@@ -526,17 +588,103 @@ impl Asm {
     /// mistake of the code, which the tests find ([`Asm::try_finish`] for
     /// the others).
     pub(super) fn finish(mut self) -> Vec<Insn> {
+        self.step_jumps();
         let resolved = self.resolve();
         debug_assert!(resolved.is_ok(), "{resolved:?}");
         self.insns
     }
 
-    /// The instructions, jumps resolved; an error where a jump does not
-    /// reach its place (an offset of 16 bits: the programs of some configs
-    /// are that large) or goes to a place never bound.
+    /// The instructions, jumps resolved, those of a large program with steps
+    /// on the way ([`Asm::step_jumps`]); an error where a jump does not
+    /// reach its place even so (an offset of 16 bits, and no place for a
+    /// step) or goes to a place never bound.
     pub(super) fn try_finish(mut self) -> Result<Vec<Insn>, String> {
+        self.step_jumps();
         self.resolve()?;
         Ok(self.insns)
+    }
+
+    /// [`Asm::try_finish`] without the steps.
+    #[cfg(test)]
+    pub(super) fn without_steps(mut self) -> Result<Vec<Insn>, String> {
+        self.resolve()?;
+        Ok(self.insns)
+    }
+
+    /// Gives every jump that would not reach its place once the kernel has
+    /// put its own instructions into the program ([`Insn::most`]) a step on
+    /// the way: a `ja` that goes on from there. Without it the kernel refuses
+    /// the whole program ("insn … cannot be patched due to 16-bit range",
+    /// [`PATCHED_TOO_FAR`]). A step lies behind a jump or an exit, where no
+    /// other way comes by; it costs the packets that take it one instruction
+    /// and no other packet anything. A program whose jumps all reach stays as
+    /// it is.
+    fn step_jumps(&mut self) {
+        let mut steps = 0;
+        loop {
+            let grown = grown(&self.insns);
+            let over = |at: usize, to: usize| grown[to].saturating_sub(grown[at + 1]);
+            let far: Vec<usize> = (0..self.jumps.len())
+                .filter(|&i| {
+                    let (at, to) = self.jumps[i];
+                    self.labels[to.0].is_some_and(|to| to > at && over(at, to) > REACH)
+                })
+                .collect();
+            // The last place the first of them reaches with room to spare,
+            // at least half as far as it could (one that only gets a little
+            // further is none: the jump stays, the kernel decides).
+            let place = far.iter().find_map(|&i| {
+                let at = self.jumps[i].0;
+                let last = grown.partition_point(|g| *g <= grown[at + 1] + REACH - SPARE) - 1;
+                (at + 2..=last)
+                    .rev()
+                    .take_while(|to| over(at, *to) >= REACH / 2)
+                    .find(|to| [JMP | JA, JMP | EXIT].contains(&self.insns[to - 1].code))
+            });
+            let Some(place) = place else {
+                return;
+            };
+            // One step for all that go to the same place (those close to it
+            // get a later one).
+            let mut new: Vec<(Label, Label)> = Vec::new();
+            for i in far {
+                let (at, to) = self.jumps[i];
+                if at < place && (REACH / 2..=REACH - SPARE).contains(&over(at, place)) {
+                    let step = match new.iter().find(|(there, _)| there.0 == to.0) {
+                        Some((_, step)) => *step,
+                        None => {
+                            let step = self.label();
+                            new.push((to, step));
+                            step
+                        }
+                    };
+                    self.jumps[i].1 = step;
+                }
+            }
+            steps += new.len();
+            for at in self.labels.iter_mut().flatten().filter(|at| **at >= place) {
+                *at += new.len();
+            }
+            for (at, _) in self.jumps.iter_mut().filter(|(at, _)| *at >= place) {
+                *at += new.len();
+            }
+            let ja = Insn {
+                code: JMP | JA,
+                regs: 0,
+                off: 0,
+                imm: 0,
+            };
+            self.insns
+                .splice(place..place, std::iter::repeat_n(ja, new.len()));
+            for (i, (to, step)) in new.into_iter().enumerate() {
+                self.labels[step.0] = Some(place + i);
+                self.jumps.push((place + i, to));
+            }
+            self.jumps.sort_unstable_by_key(|(at, _)| *at);
+            if steps > SPARE {
+                return;
+            }
+        }
     }
 
     /// Puts the offsets into the jumps (one too far as far as it goes, one
@@ -1455,19 +1603,33 @@ impl Map {
 
 /// The id of a loaded program (as `tc filter show` and `bpftool` say it).
 pub fn prog_id(fd: BorrowedFd<'_>) -> Result<u32, String> {
-    // The start of `struct bpf_prog_info`: its type, its id.
+    // Its type, its id.
     let mut info = [0u8; 8];
-    let mut attr = [0u8; ATTR_SIZE];
-    put32(
-        &mut attr,
-        0,
-        u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?,
-    );
-    put32(&mut attr, 4, 8);
-    put64(&mut attr, 8, info.as_mut_ptr() as u64);
-    sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)
-        .map_err(|e| format!("read the id of a BPF program: {e}"))?;
+    prog_info(fd, &mut info).map_err(|e| format!("read the id of a BPF program: {e}"))?;
     Ok(u32::from_ne_bytes([info[4], info[5], info[6], info[7]]))
+}
+
+/// The start of `struct bpf_prog_info` of a loaded program, as much of it as
+/// `info` has room for.
+fn prog_info(fd: BorrowedFd<'_>, info: &mut [u8]) -> Result<(), String> {
+    let mut attr = [0u8; ATTR_SIZE];
+    let fd = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
+    put32(&mut attr, 0, fd);
+    let len = u32::try_from(info.len()).map_err(|e| e.to_string())?;
+    put32(&mut attr, 4, len);
+    put64(&mut attr, 8, info.as_mut_ptr() as u64);
+    sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// How many instructions a loaded program has with those the kernel put into
+/// it (`xlated_prog_len` of `struct bpf_prog_info`).
+#[cfg(test)]
+pub(super) fn loaded_insns(fd: BorrowedFd<'_>) -> Result<usize, String> {
+    let mut info = [0u8; 24];
+    prog_info(fd, &mut info).map_err(|e| format!("read the size of a BPF program: {e}"))?;
+    let bytes = u32::from_ne_bytes([info[20], info[21], info[22], info[23]]);
+    Ok(usize::try_from(bytes).map_err(|e| e.to_string())? / 8)
 }
 
 /// Waits until every BPF program that runs now has ended
@@ -1532,6 +1694,10 @@ pub(super) fn sys_bpf(
     Ok(rc)
 }
 
+/// What the verifier says where a jump no longer reaches its place with the
+/// instructions the kernel puts into the program.
+const PATCHED_TOO_FAR: &str = "cannot be patched due to 16-bit range";
+
 /// Why a program was not loaded ([`load_program`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadError {
@@ -1560,6 +1726,16 @@ impl LoadError {
             errno: Some(libc::E2BIG),
             message,
         }
+    }
+
+    /// The kernel said `errno`, its verifier `log`. A program that got too
+    /// large for its jumps while the kernel loaded it is refused, though the
+    /// kernel says `ENOMEM`: it would say so each time.
+    fn refusal(errno: Option<i32>, log: &str, message: String) -> Self {
+        if log.contains(PATCHED_TOO_FAR) {
+            return Self::too_large(message);
+        }
+        Self { errno, message }
     }
 
     /// A failure of the moment: no memory (`ENOMEM`), a signal while the
@@ -1625,10 +1801,7 @@ pub fn load_program(insns: &[Insn], name: &str) -> Result<OwnedFd, LoadError> {
         // quirk to be found out.
         out.push_str("; with the verifier's log on it was taken");
     }
-    Err(LoadError {
-        errno: e.raw_os_error(),
-        message: out,
-    })
+    Err(LoadError::refusal(e.raw_os_error(), &text, out))
 }
 
 /// Whether this kernel runs BPF programs of wanderlan at all, with the
@@ -2034,6 +2207,89 @@ mod tests {
         a.jmp32i(JGE, R2, 0x8000_0000, before);
         a.bind(before);
         assert_eq!(a.finish()[0].bytes(), [0x36, 0x02, 0, 0, 0, 0, 0, 0x80]);
+    }
+
+    /// Where the jump at `at` leads: past the steps on its way.
+    fn lands(insns: &[Insn], at: usize) -> usize {
+        let next = |at: usize| at + 1 + usize::try_from(insns[at].off).unwrap();
+        let mut to = next(at);
+        while insns[to].code == JMP | JA {
+            to = next(to);
+        }
+        to
+    }
+
+    /// Far jumps of every kind (over the whole program, into its middle, a
+    /// step that needs one itself) come where they should, and none reaches
+    /// further than the kernel can put its instructions in between; without
+    /// steps they would. The code between them, and a program that is small
+    /// enough, stay as they are.
+    #[test]
+    fn a_far_jump_takes_steps_to_its_place() {
+        // `n` blocks of 100 instructions, each with a jump to the block
+        // `far` further on (the end at most) and one to the end.
+        let program = |n: usize, far: usize| {
+            let mut a = Asm::default();
+            let blocks: Vec<Label> = (0..=n).map(|_| a.label()).collect();
+            let mut jumps = Vec::new();
+            for (k, block) in blocks[..n].iter().enumerate() {
+                a.bind(*block);
+                a.movi(R1, i32::try_from(k).unwrap());
+                for to in [(k + far).min(n), n] {
+                    a.jmpi(JEQ, R1, i32::try_from(1_000_000 + to).unwrap(), blocks[to]);
+                    jumps.push(to);
+                }
+                for _ in 0..96 {
+                    a.alui(ADD, R2, 1);
+                }
+                a.exit();
+            }
+            a.bind(blocks[n]);
+            a.movi(R1, i32::try_from(n).unwrap());
+            a.exit();
+            (a, jumps)
+        };
+        for (n, far, steps) in [(20, 5, false), (300, 299, true), (600, 550, true)] {
+            let plain = program(n, far).0.insns;
+            let (a, jumps) = program(n, far);
+            let insns = a.try_finish().unwrap();
+            assert_eq!(insns.len() > plain.len(), steps, "{n} blocks");
+            let without: Vec<Insn> = insns
+                .iter()
+                .filter(|i| i.code != JMP | JA)
+                .map(|i| Insn { off: 0, ..*i })
+                .collect();
+            assert_eq!(without, plain, "{n} blocks");
+            let grown = grown(&insns);
+            let mut seen = Vec::new();
+            for (at, insn) in insns.iter().enumerate() {
+                if [JMP | JEQ | K, JMP | JA].contains(&insn.code) {
+                    let to = at + 1 + usize::try_from(insn.off).unwrap();
+                    assert!(grown[to] - grown[at + 1] <= REACH, "{n} blocks: at {at}");
+                }
+                if insn.code == JMP | JEQ | K {
+                    let to = usize::try_from(insns[lands(&insns, at)].imm).unwrap();
+                    assert_eq!(1_000_000 + to, usize::try_from(insn.imm).unwrap());
+                    seen.push(to);
+                }
+            }
+            assert_eq!(seen, jumps, "{n} blocks");
+        }
+    }
+
+    /// The kernel says `ENOMEM` where a jump no longer reaches its place with
+    /// what it put into the program: no lack of memory that passes, but a
+    /// program it will not take.
+    #[test]
+    fn a_program_the_kernel_made_too_large_is_refused_for_good() {
+        let log = "insn 26211 cannot be patched due to 16-bit range\nprocessed 382117 insns";
+        let e = LoadError::refusal(Some(libc::ENOMEM), log, "why".into());
+        assert!(e.refused() && !e.transient(), "{e:?}");
+        assert_eq!(e.message, "why");
+        let e = LoadError::refusal(Some(libc::ENOMEM), "", "why".into());
+        assert!(e.transient() && !e.refused(), "{e:?}");
+        let e = LoadError::refusal(Some(libc::EACCES), "R2 !read_ok", "why".into());
+        assert_eq!(e.errno, Some(libc::EACCES));
     }
 
     /// The buffer for the values of every CPU is never too small (the

@@ -49,18 +49,23 @@ pub const LANES_OLD: u8 = 4;
 
 /// The most lanes each of `tunnels` encrypted tunnels of a network may have on
 /// a box: the program that steers the flows ([`crate::sys::lanes`]) has code
-/// for every lane of every tunnel, and a jump in it reaches over 32,767
-/// instructions, those the kernel adds while it loads the program included.
-/// Linux 6.6 to 7.3 take 65 tunnels with 16 lanes, 111 with 8, 172 with 4 and
-/// 237 with 2; the numbers here leave room below that. A program that is too
-/// long is not loaded at all, and no tunnel has lanes then.
+/// for every lane of every tunnel, and the kernel's verifier follows a million
+/// instructions at most. A program with more is not loaded at all, and no
+/// tunnel has lanes then.
 ///
 /// The same program carries what else the tunnels do on their way out (the
-/// compression, the short headers, the bundling, the send limits). Without
-/// room for all of it the daemon leaves out some of that before it goes
-/// without lanes; more than four lanes are not worth that. With all of it
-/// there is room for 52 tunnels with 16 lanes and for 87 with 8 (for 122 with
-/// 4, Linux 6.12).
+/// compression, the short headers, the bundling, the send limits). With all
+/// of it Linux 6.6 and 6.12 take 67 tunnels with 16 lanes, 102 with 8, 118
+/// with 4 and 126 with 2, Linux 6.18 and 7.3 more than the numbers here. With
+/// more than four lanes there is room for all of it; with four and less the
+/// daemon leaves out the rest, one after the other, until the kernel takes the
+/// program, before it goes without lanes ([`crate::datapath::hooks`]). (Fewer
+/// lanes are no way around that: with none at all Linux 6.12 takes the rest of
+/// 130 tunnels.)
+///
+/// (A jump reaches over 32,767 instructions, those the kernel adds while it
+/// loads the program included. That is no limit here: a jump that has further
+/// to go takes steps on the way, [`crate::sys::hookgen`].)
 pub const fn most_for(tunnels: usize) -> u8 {
     match tunnels {
         0..=50 => LANES_MAX,
