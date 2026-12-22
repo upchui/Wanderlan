@@ -739,6 +739,17 @@ mod tests {
 
     /// An answer of the server to `xid`.
     fn reply(kind: Kind, xid: u32, address: Ipv4Addr, lease: u32) -> Vec<u8> {
+        reply_with(kind, xid, address, lease, &[SERVER])
+    }
+
+    /// The same with these routers.
+    fn reply_with(
+        kind: Kind,
+        xid: u32,
+        address: Ipv4Addr,
+        lease: u32,
+        routers: &[Ipv4Addr],
+    ) -> Vec<u8> {
         let mut m = vec![0u8; FIXED];
         m[..3].copy_from_slice(&[2, 1, 6]);
         m[4..8].copy_from_slice(&xid.to_be_bytes());
@@ -748,7 +759,10 @@ mod tests {
         m.extend([53, 1, kind.code(), 54, 4, 192, 0, 2, 1]);
         if kind != Kind::Nak {
             m.extend([1, 4, 255, 255, 255, 0]);
-            m.extend([3, 4, 192, 0, 2, 1]);
+            if !routers.is_empty() {
+                m.extend([3, u8::try_from(routers.len() * 4).unwrap()]);
+                m.extend(routers.iter().flat_map(Ipv4Addr::octets));
+            }
             m.extend([6, 8, 192, 0, 2, 53, 198, 51, 100, 53]);
             m.extend([0, 15, 12]);
             m.extend(b"corp.example");
@@ -824,6 +838,31 @@ mod tests {
             [Action::Bound(_)]
         ));
         assert_eq!(c.wake(), Some(now + secs(1800)));
+    }
+
+    #[test]
+    fn a_renewed_lease_can_name_another_gateway_or_none() {
+        let (mut c, t) = bound();
+        let mut now = t;
+        let other = Ipv4Addr::new(192, 0, 2, 2);
+        let far = Ipv4Addr::new(198, 51, 100, 1);
+        let cases: [(&[Ipv4Addr], Option<Ipv4Addr>); 4] = [
+            (&[other, SERVER], Some(other)),
+            (&[], None),
+            // (Only one in the subnet can be used.)
+            (&[far], None),
+            (&[far, SERVER], Some(SERVER)),
+        ];
+        for (routers, gateway) in cases {
+            now += secs(1800);
+            assert_eq!(sent(&c.step(now)).kind, 3);
+            let frame = reply_with(Kind::Ack, c.xid, ADDRESS, 3600, routers);
+            let actions = c.answered(&Reply::parse(&frame, MAC).unwrap(), now);
+            assert!(matches!(&actions[..], [Action::Bound(_)]), "{actions:?}");
+            let lease = c.lease().unwrap();
+            assert_eq!(lease.address.addr(), ADDRESS, "the address stays");
+            assert_eq!(lease.gateway, gateway, "{routers:?}");
+        }
     }
 
     #[test]

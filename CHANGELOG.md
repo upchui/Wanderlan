@@ -10,6 +10,11 @@ All notable changes to wanderlan are documented in this file.
   apply. To keep access local, set `allow_from = ["192.0.2.0/24"]` with
   your VLAN subnet before upgrading. Include any networks previously
   allowed through `routes` too. See [Who reaches the box](docs/box-interfaces.md#who-reaches-the-box).
+- A box interface with `ipv6 = "slaac"` takes the prefix that is in use where
+  the router advertises the one before it too, and keeps its address where
+  two routers of the VLAN advertise a prefix each. It took the first prefix
+  of every advertisement: none with an old one at the front, and with two
+  routers another address each time one of them spoke.
 - [Automatic receive steering](docs/performance.md#automatic-receive-steering)
   is the default for transport, trunk and tunnel interfaces. It follows
   local traffic and CPU load and waits for a quiet interval to switch.

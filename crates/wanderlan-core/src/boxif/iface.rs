@@ -642,6 +642,7 @@ pub fn foreign_route(route: &BoxRoute) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::super::route::tests::spec;
+    use super::super::slaac::tests::frame as advertisement;
     use super::*;
     use crate::config::BoxInterface;
 
@@ -795,6 +796,51 @@ mod tests {
         assert!(iface.step(later).is_empty(), "the next question is later");
         iface.update(spec(BoxInterface::default()), 9, later);
         assert_eq!(iface.step(later).len(), 1, "a tunnel came up: at once");
+    }
+
+    #[test]
+    fn the_ipv6_gateway_is_the_router_as_long_as_it_says_so() {
+        let now = Instant::now();
+        let router = "fe80::1".parse().unwrap();
+        let day = 86400;
+        let packet = advertisement("fe80::1", 1800, 0, &[("2001:db8:10::", day, day)]);
+        let mut iface = up(
+            BoxInterface {
+                ipv4: BoxIpv4::Off,
+                ipv6: BoxIpv6::Slaac,
+                ..BoxInterface::default()
+            },
+            now,
+        );
+        iface.frame(&packet, now);
+        let live = iface.live();
+        assert!(iface.changed() && live.v6.is_some());
+        assert_eq!(live.gateway6, Some(router));
+        iface.placed(live.clone(), None, None, Vec::new(), true);
+        // The router says nothing more: the address stays, without a way
+        // beyond the subnet.
+        iface.step(now + secs(1800));
+        assert!(iface.changed());
+        assert_eq!(
+            iface.live(),
+            Live {
+                gateway6: None,
+                ..live
+            }
+        );
+        // With an address that is entered the gateway is too.
+        let net = "2001:db8:10::57/64".parse().unwrap();
+        let mut iface = up(
+            BoxInterface {
+                ipv4: BoxIpv4::Off,
+                ipv6: BoxIpv6::Static(net),
+                ..BoxInterface::default()
+            },
+            now,
+        );
+        iface.frame(&packet, now);
+        let live = iface.live();
+        assert_eq!((live.v6, live.gateway6), (Some(net), None));
     }
 
     #[test]

@@ -57,7 +57,7 @@ allow = ["ssh", "ping", "https"]
 | `ipv4` | `"dhcp"` | `"dhcp"`, an address with the prefix of its subnet (`"192.0.2.57/24"`), or `"off"`. |
 | `gateway` | what DHCP names | The VLAN gateway for replies beyond the subnet and for outgoing routes. |
 | `ipv6` | `"off"` | `"off"`, `"slaac"` (from the router of the VLAN), or an address with its prefix. |
-| `gateway6` | the router that advertises itself | The same for IPv6. |
+| `gateway6` | with `"slaac"` the router that advertises itself | The same for IPv6; may be link-local. |
 | `routes` | none | Additional networks for new connections from the box through this gateway. |
 | `default_route` | `false` | `true`: new connections of the box to everywhere else leave here too. |
 | `dns`, `dns_domains` | what DHCP names; none | DNS servers, and the domains they are asked for. |
@@ -199,14 +199,30 @@ comes up; `wanderlan interface renew 10` (`g` in the terminal UI) asks now.
 When wanderlan stops, the lease is not given back: the server keeps the
 address for the next start.
 
+The gateway comes with the lease: the first router the server names that is
+in the subnet. Each renewal, as a rule after half of the lease, brings the
+one the server names then, or takes it away where it names none; the address
+and the connections in the subnet stay. `wanderlan interface renew` does not
+wait for that. A `gateway` you enter goes first. Routes the server gives by
+option 121 are not used.
+
 **Static.** Enter the address and prefix. For replies beyond the local
-subnet set `gateway` or `gateway6` as well.
+subnet set `gateway` or `gateway6` as well: with an address you enter,
+neither DHCP nor a router of the VLAN is asked for one.
 
 **IPv6.** `slaac` takes the prefix the router of the VLAN advertises and
 makes the address from the MAC address, or enter one. Addresses that only
 DHCPv6 gives are not asked for; the status says so where the router wants
 it. An advertised default router carries IPv6 replies in the routing table
 of this interface until its router lifetime expires.
+
+The interface has one address, also where several prefixes are advertised:
+the first that is not on its way out. It keeps it until the router names
+another instead, as after a new prefix of the provider. Of two routers with
+a prefix each, the first one heard counts, for the address and the replies,
+until its router lifetime is over. Which one that is cannot be set
+(router preferences are not looked at): enter address and `gateway6` where
+it matters.
 
 Before an address is used, the box asks in the VLAN whether another device
 has it. If one does, the interface is red and names the MAC address of the
