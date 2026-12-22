@@ -22,6 +22,14 @@ def trial(mode="auto", cores=(0, 1), rate=98, path="transport"):
         "case": "second burst", "mode": mode, "path": path, "cores": list(cores),
         "start_ms": 1000, "ping_ms": [2, 1, None, 6, 3], "queues": queues,
         "masks": [[t, values.copy()] for t in (500, 1000, 2000, 3000, 3500)],
+        "conditions": [
+            {"ms": [500, 1000], "phase": "gap", "limit_bps": 100_000_000,
+             "offered_bps": 0, "external": {}},
+            {"ms": [1000, 3000], "phase": "burst", "limit_bps": 100_000_000,
+             "offered_bps": "saturated", "external": {}},
+        ],
+        "load": [[1000 + k * 1000, [[10 * k, 0, 0, 80 * k, 0, 0, 10 * k, 0] for _ in cores],
+                  10000 * k, 12_500_000 * k] for k in range(3)],
         "iperf": {
             "start": {"test_start": {"protocol": "TCP", "num_streams": 1,
                                      "reverse": 0, "duration": 2, "blksize": 131072}},
@@ -44,6 +52,82 @@ def udp(reverse):
 
 
 class Comparison(unittest.TestCase):
+    def test_same_case_different_sender_limit_or_unknown_conditions(self):
+        runs = [trial(m, rate=r) for m, r in (("off", 95), ("on", 98), ("auto", 65))]
+        for run, cap in zip(runs, (100, 100, 65)):
+            run["conditions"][1]["limit_bps"] = cap * 1_000_000
+        result, = compare(runs)
+        self.assertIn("different limit_bps history", result["comparison_issues"])
+        self.assertIsNone(result["auto_vs_faster_fixed_pct"])
+        for run in runs:
+            run["limit_bps"] = run.pop("conditions")[1]["limit_bps"]
+            del run["load"]
+        result, = compare(runs)
+        self.assertIsNone(result["auto_vs_faster_fixed_pct"])
+        self.assertEqual([r["receiver_mbps"] for r in result["trials"].values()], [95, 98, 65])
+        self.assertIn("missing trial conditions", result["trials"]["on"]["issues"])
+
+    def test_equal_edges_do_not_hide_a_different_or_missing_middle(self):
+        for field, value in (("phase", "tail"), ("limit_bps", 65_000_000),
+                             ("offered_bps", 90_000_000), ("external", {"workers": 2})):
+            case = trial()
+            lead, burst = case["conditions"]
+            middle = dict(burst, ms=[1500, 2500])
+            case["conditions"] = [lead, dict(burst, ms=[1000, 1500]), middle,
+                                  dict(burst, ms=[2500, 3000])]
+            for replacement in (value, None):
+                middle[field] = replacement
+                result, = compare([case, trial("on"), trial("off")])
+                self.assertIsNone(result["auto_vs_faster_fixed_pct"])
+                if replacement is not None:
+                    self.assertIn(f"different {field} history", result["comparison_issues"])
+                else:
+                    self.assertEqual(len(result["trials"]["auto"]["conditions"]), 3)
+
+    def test_unknown_initial_state_gaps_and_missing_end_prevent_ranking(self):
+        for start, end in ((None, 3000), (1001, 3000), (999, 3000), (1000, 2999)):
+            runs = [trial(m) for m in ("auto", "on", "off")]
+            for run in runs:
+                if start is None:
+                    del run["conditions"][0]
+                else:
+                    run["conditions"][1]["ms"] = [start, end]
+            result, = compare(runs)
+            self.assertIsNone(result["auto_vs_faster_fixed_pct"])
+            self.assertTrue(result["trials"]["auto"]["issues"])
+
+    def test_relative_schedule_is_independent_of_sample_splits_and_measured_load(self):
+        case = trial()
+        lead, burst = case["conditions"]
+        case["start_ms"] += 5000
+        case["conditions"] = [dict(lead, ms=[5500, 6000]), dict(burst, ms=[6000, 7300]),
+                              dict(burst, ms=[7300, 8100])]
+        for row in case["load"] + case["masks"]:
+            row[0] += 5000
+        case["load"][-1][1][0][6] += 90
+        case["load"][-1][2] += 1234
+        result, = compare([case, trial("on", rate=100), trial("off")])
+        self.assertEqual(result["auto_vs_faster_fixed_pct"], -2)
+        self.assertEqual(result["trials"]["auto"]["conditions"][-1]["ms"], [7300, 8000])
+
+    def test_explicit_no_limit_and_known_offer_are_required_even_if_all_match(self):
+        runs = [trial(m) for m in ("auto", "on", "off")]
+        for limit, offer, expected in (("unlimited", 120_000_000, 0), (0, 120_000_000, None),
+                                       ("unlimited", 0, None), ("unlimited", None, None)):
+            for run in runs:
+                run["conditions"][1].update(limit_bps=limit, offered_bps=offer)
+            result, = compare(runs)
+            self.assertEqual(result["auto_vs_faster_fixed_pct"], expected)
+
+    def test_partial_cpu_rx_evidence_keeps_only_whole_deltas(self):
+        case = trial()
+        del case["load"][0]
+        result, = compare([case, trial("on"), trial("off")])
+        self.assertIsNone(result["auto_vs_faster_fixed_pct"])
+        self.assertEqual([s["ms"] for s in result["trials"]["auto"]["load"]], [[2000, 3000]])
+        case["load"][1][0] = 5100
+        self.assertIn("gap in CPU/RX samples", evaluate(case)[1]["issues"])
+
     def test_fixed_pair_and_auto_use_received_rate(self):
         for cores in ((0, 1), (0, 1, 2, 3)):
             for path in ("transport", "trunk", "tunnel"):
@@ -134,10 +218,37 @@ class Comparison(unittest.TestCase):
         case["iperf"]["server_output_text"] = (
             "[  5]  0.0-2.0 sec  4 datagrams received out-of-order\n"
             "[SUM]  0.0-2.0 sec  17 datagrams received out-of-order\n")
+        case["iperf"]["server_output_json"] = {"intervals": []}
         self.assertEqual(evaluate(case)[1]["udp"]["out_of_order"], 17)
         case["iperf"]["server_output_json"] = udp(1)["iperf"]
         case["iperf"]["server_output_json"]["end"]["streams"][0]["udp"]["out_of_order"] = 0
         self.assertEqual(evaluate(case)[1]["udp"]["out_of_order"], 0)
+
+    def test_udp_changes_keep_only_covered_receiver_intervals_and_separate_totals(self):
+        for reverse in (0, 1):
+            case = udp(reverse)
+            case["masks"][2][1]["eth0/rx-0"] = "0"
+            rx = case["iperf"]
+            if not reverse:
+                rx["server_output_json"] = udp(1)["iperf"]
+                rx = rx["server_output_json"]
+            rx["intervals"] = [
+                {"sum": {"sender": False, "start": 0, "end": 0.5,
+                         "lost_packets": 2, "out_of_order": 3}},
+                {"sum": {"sender": False, "start": 0.5, "end": 1.5, "out_of_order": 2}},
+                {"sum": {"sender": False, "start": 1.5, "end": 2, "lost_packets": -1}},
+            ]
+            report = evaluate(case)[1]
+            self.assertIn("mask changed during", report["issues"])
+            self.assertEqual(report["udp"], {"lost": 2, "out_of_order": 5,
+                                              "receiver_counter": 100})
+            first, second = report["steering"]["changes"]
+            self.assertEqual(first["udp_intervals"], [
+                {"ms": [1000, 1500], "lost": 2, "out_of_order": 3}])
+            self.assertEqual(second["udp_intervals"], [
+                {"ms": [2500, 3000], "lost": -1, "out_of_order": None}])
+            case["iperf"]["start"]["test_start"]["omit"] = 1
+            self.assertEqual(evaluate(case)[1]["steering"]["changes"][0]["udp_intervals"], [])
 
     def test_per_socket_deltas_are_never_imputed_from_host_totals(self):
         case = trial()

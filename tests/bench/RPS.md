@@ -34,6 +34,25 @@ pressure, resets, hold time and arbitration between transport and tunnel.
   at WireGuard input. Bundle sequence numbers, inner UDP sequence numbers
   and TCP duplicate acknowledgements describe different events.
 
+## Keep the guest comparison independent of the bench split
+
+The [bench script](../../scripts/bench.sh) can overwrite the masks under test.
+`rps_set` selects both site underlay interfaces and both router ports by IPv4
+address and writes every RX queue on them. The default split pins each to a
+single CPU when a spare or explicitly selected core is available. Even with
+`--no-split`, an encrypted side and available `PROBE_CORE` make WireGuard TX
+discovery set masks in every topology. The subsequent reset writes zero on
+the interfaces it set, without restoring their previous masks. `SPEEDTEST=0`
+only skips the active speed test.
+
+For the planned isolated guest run, leave that script and its probes out.
+Use the existing protected setup and teardown. Let the daemon alone change
+the masks. Start with one direction, one independent path and the other two
+off. For each CPU set replay the same controlled lead-in, pressure, quiet
+gap and next burst for off, on and auto. Read back the queues throughout.
+Record TCP goodput and concurrent ping. For packet order use a matching
+numbered UDP run including the low-rate tail around a possible switch.
+
 ## Offline use
 
 Only the Python standard library is needed. The scripts read recordings or
@@ -52,15 +71,59 @@ milliseconds per trial. Preserve the raw files for the comparison.
 
 | Input | Meaning |
 | --- | --- |
-| `case` | Matched scenario and repetition ID. Include background load, topology, shaper and phase in the pairing decision. |
+| `case` | Scenario and repetition ID. Keep peer, topology and relay state fixed. Equal names alone cannot establish equal conditions. |
 | `path`, `mode` | One of `transport`, `trunk`, `tunnel` and one of `off`, `on`, `auto`. Keep the other two paths off. |
 | `cores` | List of the two or four usable CPU numbers in the order of the load counters. |
 | `queues` | Map each path to its separate single RX queue, such as `eth0/rx-0`. Use the real lower interface. A shared card cannot isolate these choices. |
 | `start_ms`, `iperf` | Start of the measured interval after any omitted warm-up and the iperf3 JSON from the client. Include the server output for a UDP upload. Use a timed, unidirectional transfer. |
 | `ping_ms` | Concurrent probe results in this window. One number per reply and one `null` per missing reply. |
 | `masks` | Chronological pairs `[ms, {"eth0/rx-0":"f", "eth1/rx-0":"0", "vx0/rx-0":"0"}]`. Read actual `rps_cpus` values including any additional observed queues. Bracket the window. |
-| `load` | Optional chronological rows `[ms, [cpu0, cpu1, ...], rx_packets, rx_bytes]`. Each CPU is the first eight cumulative fields of its /proc/stat line. Use RX counters of the selected card. Only whole intervals within the transfer are reported. |
+| `conditions` | Chronological intervals of verified sender and external conditions, including the lead-in. See below. |
+| `load` | Chronological rows `[ms, [cpu0, cpu1, ...], rx_packets, rx_bytes]`. Each CPU is the first eight cumulative fields of its /proc/stat line. Use RX counters of the selected card. |
 | `tcp_info` | Optional matched per-socket observations described below. An empty list leaves per-socket attribution open. |
+
+### Matching the inputs
+
+An example `conditions` array for a transfer beginning at 1000 ms follows.
+
+```json
+[
+  {"ms":[500,1000], "phase":"gap", "limit_bps":100000000, "offered_bps":0, "external":{}},
+  {"ms":[1000,3000], "phase":"burst", "limit_bps":100000000, "offered_bps":"saturated", "external":{}}
+]
+```
+
+* Each `ms` pair covers one verified interval from the first timestamp up
+  to the second. Start before the transfer at the same known initial state,
+  including earlier pressure and pauses that could affect auto. Cover the
+  full receiver window. Split at every change. Use `idle`, `spike`, `burst`,
+  `steady`, `gap` or `tail` for `phase`. Leave gaps in the evidence visible.
+  Two matching endpoint samples alone cannot prove the intervening profile.
+* `limit_bps` is the effective sender limit in positive integer bit/s for
+  this direction, or `"unlimited"` when verified disabled. Record changes at
+  the sending peer, including during downloads. A configured maximum or a
+  single status value outside the interval is insufficient.
+* `offered_bps` is the independently verified offered rate in integer bit/s,
+  zero for a pause. Reserve `"saturated"` for a verified continuously backlogged
+  source. Neither an iperf target of zero nor receiver throughput proves this.
+  `external` maps independent background inputs to nonnegative numbers in
+  consistent units, e.g. `{"cpu_workers":1,"other_bps":5000000}`. Use `{}`
+  only for confirmed absence of extra load. Unknown inputs can be `null`.
+
+The tool compares the value and timing of every change relative to
+`start_ms`, including the lead-in. Extra samples of an unchanged value have
+no effect. Reported conditions stop at the actual receiver end. Missing,
+overlapping, unequal or incomplete histories leave the percentage `null`.
+Older records without this evidence still give per-run results. See
+`comparison_issues` and each trial's `issues` for exclusions.
+
+CPU and RX are measured responses that may change with steering. Their
+magnitudes do not need to match. For comparison, bracket the transfer with
+`load` samples and include at least one complete interval inside. Only whole
+intervals inside the window are shown. Gaps over the passive sampler's
+three-second upper bound exclude comparison.
+
+### Reading the results
 
 The result keeps each mode separately. It reports receiver Mbit/s, median
 and nearest-rank p99 ping with replies and losses, each observed queue mask,
@@ -72,7 +135,7 @@ exclude a brief switch between them.
 
 Only matched triples get a percentage difference of auto to the faster
 fixed receiver rate. The tool withholds that figure for changes in or
-across the window, missing coverage, sampling gaps over two seconds,
+across the window, missing coverage, mask sampling gaps over two seconds,
 unexpected masks, short transfers, missing ping replies altogether or
 unknown UDP order. It does not infer a CPU bottleneck or a performance
 win from that figure. Review p99 together with reply count. In a short
@@ -80,6 +143,15 @@ series p99 is often just the maximum. Examine loss separately from
 reordering. With reverse UDP use the local receiver stream counters. For
 forward UDP the server receiver JSON or its final `[SUM]` line supplies
 the order count. Missing evidence stays unknown.
+
+UDP loss and order totals survive a mask change. With synchronized receiver
+JSON and zero omitted warm-up, `udp_intervals` lists receiver `sum` intervals
+wholly inside both the transfer and the observed change bracket. Align
+`start_ms` with the receiver's time origin. Missing counters stay `null`,
+including order if only a final count is available. Negative interval loss
+corrections retain their sign. An empty list supplies no interval evidence.
+Totals are never apportioned to a bracket. Even a covered interval cannot
+establish that a switch caused the event.
 
 ## Attributing TCP retransmits and D-SACKs
 

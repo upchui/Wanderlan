@@ -82,13 +82,67 @@ def steering(trial, start, end, issues):
             "effective": effective if not issues else None}
 
 
-def load_intervals(trial, start, end):
+CONTROLS = ("phase", "limit_bps", "offered_bps", "external")
+
+
+def conditions(trial, start, end, issues):
+    """Keep only explicitly covered intervals, including the controlled lead-in."""
+    spans = []
+    rows = trial.get("conditions")
+    if not isinstance(rows, list) or not rows:
+        issues.append("missing trial conditions")
+        return spans
+    for index, row in enumerate(rows):
+        try:
+            a, b = map(number, row["ms"])
+            check(a < b, "empty interval")
+            if a >= end:
+                continue
+            check(row["phase"] in ("idle", "spike", "burst", "steady", "gap", "tail"),
+                  "unknown phase")
+            limit, offer = row["limit_bps"], row["offered_bps"]
+            check(limit == "unlimited" or counter(limit) > 0, "unknown limit")
+            if offer != "saturated":
+                counter(offer)
+            check(isinstance(row["external"], dict), "unknown external load")
+            for name, value in row["external"].items():
+                check(name, "missing external load name")
+                number(value)
+        except (KeyError, TypeError, ValueError):
+            issues.append(f"unknown trial conditions at index {index}")
+            continue
+        if spans and a != spans[-1]["ms"][1]:
+            issues.append("gap or overlap in trial conditions")
+        spans.append({"ms": [a, min(b, end)], **{k: row[k] for k in CONTROLS}})
+    if not spans or spans[0]["ms"][0] >= start:
+        issues.append("missing initial conditions")
+    if not spans or spans[-1]["ms"][1] < end:
+        issues.append("conditions end before the receiver")
+    if not any(s["offered_bps"] and s["ms"][1] > start for s in spans):
+        issues.append("no offered load during transfer")
+    return spans
+
+
+def profile(report, field):
+    """Compare change points relative to the measured start, ignoring sample splits."""
+    changes = []
+    for span in report["conditions"]:
+        if not changes or span[field] != changes[-1][1]:
+            changes.append((span["ms"][0] - report["start_ms"], span[field]))
+    return changes
+
+
+def load_intervals(trial, start, end, issues):
     """Keep simultaneous RX and CPU deltas. Do not combine peaks across cores."""
-    data = trial.get("load", [])
+    data = trial.get("load") or []
     intervals = []
     for (a, old, p, size), (b, new, q, total) in zip(data, data[1:]):
         dt = number(b) - number(a)
         check(dt > 0, "load samples out of order")
+        # Same maximum span as Baseline::load in tuning/passive.rs.
+        if a < end and b > start and dt > 3000:
+            issues.append("gap in CPU/RX samples")
+            continue
         if a < start or b > end:
             continue
         packets, octets = counter(q) - counter(p), counter(total) - counter(size)
@@ -104,6 +158,8 @@ def load_intervals(trial, start, end):
                          "softirq": 100 * ticks[6] / n, "steal": 100 * ticks[7] / n}
         intervals.append({"ms": [a, b], "cpu_pct": cpus, "rx_pps": packets * 1000 / dt,
                           "rx_mbps": octets * 0.008 / dt})
+    if not intervals or data[0][0] > start or data[-1][0] < end:
+        issues.append("incomplete CPU/RX evidence")
     return intervals
 
 
@@ -111,7 +167,7 @@ def order(iperf, reverse, count):
     """Out-of-order at the receiver. The sending iperf often reports zero."""
     result = iperf.get("server_output_json") if not reverse else iperf
     if result:
-        streams = result["end"]["streams"]
+        streams = result.get("end", {}).get("streams", [])
         values = [s["udp"].get("out_of_order") for s in streams
                   if s["udp"].get("sender") is False]
         if len(values) == count and None not in values:
@@ -122,6 +178,31 @@ def order(iperf, reverse, count):
         if len(matches) == 1:
             return int(matches[0])
     return None
+
+
+def udp_changes(iperf, reverse, start, end, changes):
+    """Keep receiver intervals wholly within a change bracket. Never prorate totals."""
+    receiver = iperf if reverse else iperf.get("server_output_json")
+    for change in changes:
+        if change["when"] == "outside":
+            continue
+        change["udp_intervals"] = []
+        if not receiver or iperf["start"]["test_start"].get("omit"):
+            continue
+        left, right = change["ms"]
+        for interval in receiver.get("intervals", []):
+            s = interval.get("sum", {})
+            if s.get("sender") is not False or s.get("omitted"):
+                continue
+            a, b = (start + 1000 * number(s[k]) for k in ("start", "end"))
+            if max(left, start) <= a < b <= min(right, end):
+                # iperf can correct an earlier loss with a negative delta.
+                loss, ooo = s.get("lost_packets"), s.get("out_of_order")
+                check(loss is None or type(loss) is int, "invalid UDP loss delta")
+                change["udp_intervals"].append({
+                    "ms": [a, b], "lost": loss,
+                    "out_of_order": counter(ooo) if ooo is not None else None,
+                })
 
 
 def tcp_flows(iperf, snapshots, start, end, changes):
@@ -184,7 +265,8 @@ def evaluate(trial):
         "mode": mode, "start_ms": start, "end_ms": end,
         "receiver_mbps": number(rx["bits_per_second"]) / 1e6,
         "steering": steering(trial, start, end, issues),
-        "load": load_intervals(trial, start, end),
+        "conditions": conditions(trial, start, end, issues),
+        "load": load_intervals(trial, start, end, issues),
         "issues": issues,
     }
     if rx["seconds"] < test["duration"] - 0.001:
@@ -207,6 +289,7 @@ def evaluate(trial):
             issues.append("no receiver order count")
         report["udp"] = {"out_of_order": ooo, "lost": counter(rx["lost_packets"]),
                          "receiver_counter": counter(rx["packets"])}
+        udp_changes(iperf, reverse, start, end, report["steering"]["changes"])
     key = (trial["case"], tuple(sorted(trial["cores"])), trial["path"], protocol,
            reverse, count, number(test["duration"]), counter(test["blksize"]),
            number(test.get("target_bitrate", 0)), number(test.get("omit", 0)),
@@ -228,11 +311,24 @@ def compare(trials):
                   "blksize": size, "target_bitrate": rate, "omit": omit,
                   "queues": dict(queues), "trials": reports,
                   "auto_vs_faster_fixed_pct": None}
-        if len(reports) == 3 and not any(r["issues"] for r in reports.values()):
+        reasons = []
+        if len(reports) != 3:
+            reasons.append("missing mode")
+        if any(r["issues"] for r in reports.values()):
+            reasons.append("see trial issues")
+        elif len(reports) == 3:
+            for field in CONTROLS:
+                reference = profile(reports["off"], field)
+                if any(profile(reports[m], field) != reference for m in ("on", "auto")):
+                    reasons.append("different " + field + " history")
+        result["comparison_issues"] = reasons
+        if not reasons:
             best = max(reports[m]["receiver_mbps"] for m in ("on", "off"))
             if best:
                 result["auto_vs_faster_fixed_pct"] = round(
                     100 * (reports["auto"]["receiver_mbps"] / best - 1), 3)
+            else:
+                reasons.append("zero fixed receiver rates")
         yield result
 
 
