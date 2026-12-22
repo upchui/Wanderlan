@@ -52,7 +52,7 @@
 //! | `WANDERLAN_LANE_RELAY_SUBFLOWS` | the most subflows of a leg (1 to 16; default 8, from Linux 7.2 on 16) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
 //! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; default 10 ms, latency first; `0`: no cap, the legs send from their buffer, throughput first); a tunnel's `relay_queue` in `local.toml` wins over it ([`PeerInput::queue_ms`]) |
-//! | `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after a short outage of the path the legs go on at once ([`resume`]); `0`: when the kernel's timers run out |
+//! | `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after a short outage of the path, or of one lane, the legs go on at once ([`resume`]); `0`: when the kernel's timers run out |
 //!
 //! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
 //! its log, at info, and in the status of every encrypted tunnel, and
@@ -366,7 +366,7 @@ pub struct Settings {
     /// taken): [`relay::IPV6_ENV`] is not `0` and, once the relay started,
     /// its namespace has IPv6 ([`relay_net::RelayNs::ipv6`]).
     pub ipv6: bool,
-    /// After an outage of the path the subflows go on at once
+    /// After an outage of the path, or of one lane, the subflows go on at once
     /// ([`resume`]): [`relay::RESUME_ENV`] is not `0`.
     pub resume: bool,
 }
@@ -862,6 +862,9 @@ impl Relay {
         let mut rtts = subflows::Rtts::new();
         let mut carried = None;
         let sample = input.map(|i| subflows::dump(i.own));
+        if let (Some(i), Some(Ok(sample)), Some(s)) = (input, &sample, &self.inner.splitter) {
+            s.lanes(i.own, sample);
+        }
         let network = self.inputs().claim.clone();
         let mut v = self.view();
         v.network = network;
