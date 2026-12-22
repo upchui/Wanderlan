@@ -1384,18 +1384,23 @@ sizes96() {
 }
 marks96() { mark_natc1=$(log_lines96 natc1) mark_site2=$(log_lines96 site2); }
 # early96: the MSS of the first connection between the clients (it keeps
-# it, whatever the tunnel finds later)
+# it, whatever the tunnel finds later). Its SYN may be lost while the relay
+# is not up yet: it has some seconds for the next.
 early96() {
   x c-natc1 "for i in \$(seq 150); do
-      timeout 1 nc -z -w 1 10.20.0.2 5199 && break; sleep 0.1
+      timeout 1 nc -z -w 1 10.20.0.2 5199 2>/dev/null && break; sleep 0.1
     done; sleep 0.2
-    (sleep 1 | timeout 3 nc 10.20.0.2 5199 >/dev/null 2>&1 &); sleep 0.4
-    ss -tinH state established 'dport = :5199' | grep -o ' mss:[0-9]*' | head -n 1 | cut -d: -f2"
+    timeout 12 nc -d 10.20.0.2 5199 >/dev/null 2>&1 &
+    for i in \$(seq 100); do
+      mss=\$(ss -tinH state established 'dport = :5199' | grep -o ' mss:[0-9]*' | head -n 1 | cut -d: -f2)
+      [ -n \"\$mss\" ] && break; sleep 0.1
+    done; echo \"\$mss\""
 }
 # restart96 <tag> <size> <least MSS> <box>...: these boxes restart at
 # once. From marks96 until 20 s after both are ready again no tunnel has
 # another size (a wrong one lasted for 14 to 20 s after the start), and
 # those that restarted say theirs. (Without a box: one was started before.)
+# grown96: what the size of a box that ran on may grow to meanwhile.
 restart96() {
   local tag=$1 want=$2 least=$3 s peer mark sizes mss jobs=()
   shift 3
@@ -1416,7 +1421,10 @@ restart96() {
     sizes=$(sizes96 "$s" "$peer" "${!mark}")
     case " $* " in
       *" $s "*) check "$tag: $s began and stayed with $want (said ${sizes:-nothing})" test "$sizes" = "$want" ;;
-      *) check "$tag: $s had no size but $want (said ${sizes:-nothing})" test "${sizes:-$want}" = "$want" ;;
+      *)
+        check "$tag: $s had no size but $want${grown96:+, then $grown96} (said ${sizes:-nothing})" \
+          test "${sizes:-$want}" = "$want" -o "$sizes" = "$want ${grown96:-$want}"
+        ;;
     esac
   done
 }
@@ -1446,7 +1454,7 @@ path96 1500
 xq site2 "wanderlan probe"
 check "natc1's kernel keeps 1492 while its daemon is stopped" test "$(outer_mtu96)" = 1492
 marks96
-restart96 "path 1500 since natc1's stop, its kernel keeps 1492" 1492 1318 natc1
+grown96=1500 restart96 "path 1500 since natc1's stop, its kernel keeps 1492" 1492 1318 natc1
 relay_fit96 1500 1424 "natc1 keeps 1492 after its start, fragments lost" 1440
 x natc1 'via=$(ip -4 route show default | head -n 1); ip -4 route del $via && ip -4 route add $via'
 check "natc1's kernel has forgotten 1492" outer_restored96

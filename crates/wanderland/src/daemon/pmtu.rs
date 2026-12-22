@@ -194,6 +194,14 @@ impl Recovery {
         self.adopted = true;
     }
 
+    /// The port of a tunnel is down until its peer proved who it is, and
+    /// nothing was measured by then: there is no size to tell. The round
+    /// that brings the port up tells one first ([`Self::apply`]), with a
+    /// search or without.
+    fn waits(&self, tunnel: &TunnelSpec, runtime: &Runtime) -> bool {
+        !tunnel.enabled && self.sample.is_none() && !runtime.pmtu.contains_key(&tunnel.peer)
+    }
+
     pub(super) fn measured(&mut self, to: SocketAddr, started: Instant, size: u16) -> bool {
         if self.sample.is_some_and(|(_, at, _)| at > started) {
             return false;
@@ -384,6 +392,10 @@ impl Controller {
             let Some(site) = cfg.network.site(peer) else {
                 continue;
             };
+            let state = self.path_mtus.entry(peer).or_default();
+            if state.waits(tunnel, &self.runtime) {
+                continue;
+            }
             let target = if site.uplink == Some(cfg.self_id()) {
                 self.control_endpoints.get(&peer).copied()
             } else {
@@ -929,6 +941,31 @@ mod tests {
         state.apply(&mut runtime, peer, partly(&[1500]), V4, at(2));
         assert_eq!(runtime.pmtu[&peer], 1500);
         assert!(!runtime.provisional_pmtu.contains(&peer));
+    }
+
+    /// The rounds before the peer proved who it is tell no size. The one
+    /// that brings the port up has one, measured or not, before the port is
+    /// up (the plan has the programs first).
+    #[test]
+    fn a_tunnel_that_is_down_and_not_measured_has_no_size() {
+        let (cfg, up, peer) = encrypted_tunnel();
+        let mut down = up.clone();
+        down.identity.remove(&peer);
+        let tunnel = |runtime: &Runtime| derive(&cfg, runtime).tunnels[0].clone();
+        assert!(!tunnel(&down).enabled && tunnel(&up).enabled);
+        let now = Instant::now();
+        let mut state = Recovery::default();
+        assert!(state.waits(&tunnel(&down), &down));
+        // Nothing answered the first sizes: the small budget from the start.
+        assert!(!state.waits(&tunnel(&up), &up));
+        // The search was through first.
+        state.measured(target(1), now, 1500);
+        assert!(!state.waits(&tunnel(&down), &down));
+        // One of a run before has the size of then, also while it is down.
+        down.pmtu.insert(peer, 1500);
+        let mut state = Recovery::default();
+        state.adopt();
+        assert!(!state.waits(&tunnel(&down), &down));
     }
 
     /// The size a run before left on a tunnel that stayed up (a crash).
