@@ -1553,3 +1553,6 @@ impl Controller {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod watch_tests;
