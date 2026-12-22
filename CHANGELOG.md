@@ -2,6 +2,108 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.5.0] - 2026-12-22
+
+- A box can have an address of its own in VLANs of its network: a [box
+  interface](docs/box-interfaces.md). It is reached there like any device,
+  also through the tunnels, for example by SSH from the main site, and
+  reaches the devices of the VLAN itself. `wanderlan interface add 10` (DHCP)
+  or `--ipv4 192.0.2.57/24`, `b` in the VLANs of the terminal UI,
+  `[interfaces.10]` in `local.toml`; in the status `box_interfaces`. `⌂`
+  marks the VLANs where the box has an address. Changes hold without a
+  restart.
+- The route of the box to its uplink never changes by it, whatever DHCP
+  or the settings say: each box interface has a routing table of its own.
+  The box is reached from the subnet of the VLAN only; `routes` names
+  networks behind its gateway that it answers and reaches too, and
+  `default_route` lets new connections of the box leave there, while the
+  tunnels stay on the uplink.
+- Open are SSH and ping; `allow` and `allow_from` open more, or less. The
+  filter needs no connection tracking, and the packets of the tunnels do
+  not pass it.
+- Its MAC address stays the same, so a DHCP server can always give it the
+  same address: `derived` from the machine id and the serial number of the
+  hardware (the same after a purge or a new join, another one with a new
+  image or on another board), `random` (drawn once and kept), or one of
+  your own.
+- When wanderlan stops, the box interfaces go with everything else.
+- With Linux 6.6.47 or an older 6.6, a box interface lets no answer in to a
+  UDP request over IPv4 of less than 6 bytes (DNS, DHCP and NTP send more).
+  With 6.6.62, leave the removal of a box interface to wanderlan: that
+  kernel panics where one is deleted by hand (`ip link del`), with its
+  filter still on it.
+- The VLANs of the terminal UI have no key `o` for the own VLANs of this
+  site any more and name them only where it has some; `wanderlan own-vlans`
+  still sets them.
+- The breakout check has a strict mode: with `check_mode = "strict"` the
+  first packet of a new connection waits in the client until the firewall at
+  the server site has let its test through. What it refuses is refused at
+  once and never leaves, and without an answer nothing leaves. Verdicts that
+  are remembered count without waiting, and running connections are never
+  held. `"fast"` stays the default. Per VLAN, or for every check of a box
+  with `wanderlan settings breakout-check-mode strict` (see [Strict
+  mode](docs/local-breakout.md#strict-mode)).
+- While the server does not answer, a strict breakout is closed for new
+  connections, and the status says why and since when. What the firewall let
+  through before still works for `check_outage` seconds after its last test.
+  This works only as long as the device still knows the address of its
+  gateway, in the lab about 12 s after the outage began.
+- `check_gateway` names the gateway at the server site whose firewall decides
+  (several for a pair of firewalls). Strict mode needs it, fast mode can have
+  it.
+- `wanderlan breakout --forget <vlans>` tests every device anew after a change
+  at the firewall, with `--cut` the running connections end too.
+- The breakout check, in both modes: an answer counts where it comes back
+  through the tunnel its test went into and is about that very test; the
+  tests are shared between the devices; at most 65536 verdicts of a kind are
+  remembered; the check is ready before a new breakout runs; new connections
+  with IPv6 extension headers are refused.
+- A local breakout sends out only packets that belong to a connection.
+- Every site of a network needs this version before one of `check_mode`,
+  `check_gateway` and `check_outage` is set: 1.4.0 and older do not read them
+  (`wanderlan breakout` and the terminal UI refuse it until then).
+- Before a box goes back to 1.4.0 or older, its box interfaces and the new
+  settings of the breakout check have to go: those versions refuse a
+  configuration with them (see [Versions and
+  updates](docs/installation.md#versions-and-updates)).
+- A new connection through the lane relay has all four WireGuard lanes at
+  once. Between a box with Linux 6.12 and one a real distance away, many
+  got one of them only after a second, and a short transfer was over by
+  then. The box that joins the lanes announced ports of its own too, which
+  nobody may use, and that brought the announcements of the other box out
+  of step; it announces none any more. This needs the new version on the
+  box that joins: a client site, or the one of two servers with the smaller
+  identity. A server that is also a client of the lanes of another one
+  announces as before.
+- The kernel log of a box with a Linux 6.18 before 6.18.17 no longer has a warning
+  `REG INVARIANTS VIOLATION` when the lane relay starts (a harmless fault of
+  the kernel's BPF verifier, which the relay's program set off).
+- A fast connection through the lane relay stands still far less often on a
+  box with little RAM (seen with 2 GB, and at 3 Gbit/s with 1 GB, where eight
+  at once stood until the end). In the lab with 1 GB, one of 36 single
+  connections at 3 Gbit/s still sent less than 1 Mbit/s in three
+  quarter-second intervals in a row and in one more soon after, where with
+  1.4.0 each one stood for a second or more. The relay gave every
+  connection the same large buffers. Now each gets what it needs, and all
+  together stay within half of what the kernel allows TCP before it steps in
+  (the first mark of `net.ipv4.tcp_mem`). Connections that are idle or carry
+  little count nothing, however many are open.
+- Where there is no room for one more, new connections go through the tunnel
+  as without the relay: with 1 GB of RAM beside about 160 that carry much at
+  the same time (78 with 512 MB, 350 with 2 GB, 700 with 4 GB). `wanderlan
+  status` says so (`memory` in `--json`), and the log too.
+- Buffers by need take the new version at both ends of a tunnel; towards
+  1.4.0 and older they stay as they were.
+- Where a client behind NAT and its server had started at about the same time
+  (an update of both), the client missed the server's next start 1 time in
+  15. The tunnel then came back only once WireGuard took a new key by
+  itself: some seconds later than otherwise, and up to two minutes where the
+  client's side sent nothing. It notices the start now.
+- `docs/how-it-works.md` says why some UDP datagrams reach a device behind a
+  later one on a box with a kernel before 6.16 (about 1 in 1,000, mostly by
+  one place), with the bundling and without: the kernel changes their order
+  behind WireGuard. Nothing changed in the program.
+
 ## [1.4.0] - 2026-12-20
 
 - wanderlan needs Linux 6.6 or later; what counts is the kernel that runs

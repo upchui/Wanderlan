@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -67,8 +67,10 @@ use wanderlan_core::sys::relay_net::{self, RelayNs};
 use super::cap::{self, Caps};
 use super::intercept::{Intercept, Shared};
 use super::leg::{self, Legs};
+use super::memory;
 use super::resume::{self, Answer, Outages, Paths, Tried};
 use super::splice::{Counts, End, Engine, How, Job};
+use super::trips::Trips;
 use super::{NetInput, Settings, TunnelPorts, sock};
 use crate::probe::RoundTrips;
 
@@ -156,6 +158,17 @@ impl Ctx {
     }
 }
 
+/// The buffers of a new split ([`Splitter::buffers`]).
+struct Buffers {
+    share: memory::Share,
+    /// The leg's receive buffer now, and what it takes once its first data
+    /// came (told to the peer; [`super::splice`]).
+    receive: u32,
+    limit: u32,
+    lan: u32,
+    send: u32,
+}
+
 /// What the splits of one peer did since the start (the status).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Count {
@@ -220,6 +233,12 @@ pub struct Splitter {
     count: AtomicU32,
     /// The send caps of the legs.
     caps: Mutex<Caps>,
+    /// The round trip floor of each peer's lanes (µs) at the last tick, for
+    /// what new legs need ([`super::splice::Counts::floor_us`]).
+    floors: Mutex<BTreeMap<Ipv4Addr, u32>>,
+    /// The round trip of the path to each peer lately, for what the legs
+    /// need too.
+    trips: Mutex<Trips>,
     /// What measures the round trip to each peer ([`Self::sample`]).
     round_trips: Mutex<BTreeMap<Ipv4Addr, RoundTrips>>,
     /// What those probes tell of the paths, and what makes the subflows go
@@ -297,6 +316,8 @@ impl Splitter {
                 caps.keep_in(kept);
                 caps
             }),
+            floors: Mutex::default(),
+            trips: Mutex::default(),
             round_trips: Mutex::default(),
             paths: Mutex::default(),
             resume: settings.resume.then(resume_kernel).flatten(),
@@ -363,6 +384,15 @@ impl Splitter {
                     .filter_map(|p| Some((p.inner, p.probed?)))
                     .collect(),
             );
+            {
+                let mut trips = lock(&self.trips);
+                trips.keep(&peers.iter().map(|p| p.inner).collect());
+                for p in peers {
+                    if let Some((at, rtt)) = p.probed {
+                        trips.answered(p.inner, at, rtt);
+                    }
+                }
+            }
             *lock(&self.round_trips) = peers
                 .iter()
                 .filter_map(|p| Some((p.inner, p.round_trips.clone()?)))
@@ -453,6 +483,23 @@ impl Splitter {
         waiting: BTreeSet<Ipv4Addr>,
     ) {
         let legs = self.running();
+        // (The floor of each peer's lanes, for what its legs need.)
+        let mut floor: BTreeMap<Ipv4Addr, u32> = BTreeMap::new();
+        for ((peer, _), us) in floors {
+            let f = floor.entry(*peer).or_insert(*us);
+            *f = (*f).min(*us);
+        }
+        {
+            let mut trips = lock(&self.trips);
+            trips.tick(legs.iter().map(|(id, peer, c)| {
+                let moved = |n: &AtomicU64| n.load(Ordering::Relaxed);
+                (*id, *peer, moved(&c.out) + moved(&c.back))
+            }));
+            for (_, peer, c) in &legs {
+                c.path(floor.get(peer).copied(), trips.mean(*peer));
+            }
+        }
+        *lock(&self.floors) = floor;
         if self.resume.is_some() {
             lock(&self.paths).tick(
                 legs.iter()
@@ -473,15 +520,18 @@ impl Splitter {
             .collect()
     }
 
-    /// Whether the caps want the round trip to a peer between the ticks, or
-    /// a path is watched ([`Self::sample`]).
+    /// Whether the caps want the round trip to a peer between the ticks, a
+    /// path is watched, or the legs to a peer move much ([`Self::sample`]).
     pub fn samples(&self) -> bool {
-        lock(&self.caps).wanted().next().is_some() || lock(&self.paths).watched().next().is_some()
+        lock(&self.caps).wanted().next().is_some()
+            || lock(&self.paths).watched().next().is_some()
+            || lock(&self.trips).busy()
     }
 
     /// Measures the round trip to every peer where the caps want it (they
-    /// hear of each answer once it is there) or whose path is watched: where
-    /// it is back after an outage its subflows go on ([`resume`]).
+    /// hear of each answer once it is there), whose path is watched (where
+    /// it is back after an outage its subflows go on, [`resume`]), or whose
+    /// legs move much (once a second, for what they need: [`super::trips`]).
     pub fn sample(self: &Arc<Self>) {
         let wanted: BTreeSet<Ipv4Addr> = lock(&self.caps).wanted().collect();
         let sent = std::time::Instant::now();
@@ -492,6 +542,13 @@ impl Splitter {
             peers.extend(paths.watched());
             peers.retain(|p| round_trips.contains_key(p));
             paths.asked(sent, &peers);
+        }
+        {
+            let mut trips = lock(&self.trips);
+            peers.extend(trips.wanted(sent).collect::<Vec<_>>());
+            for peer in &peers {
+                trips.asked(*peer, sent);
+            }
         }
         for peer in peers {
             let Some(to) = round_trips.get(&peer).cloned() else {
@@ -506,6 +563,7 @@ impl Splitter {
                 let Some(s) = splitter.upgrade() else {
                     return;
                 };
+                lock(&s.trips).answered(peer, std::time::Instant::now(), rtt);
                 let tried = s.path_answered(peer, sent);
                 if capped {
                     let legs = s.running();
@@ -848,7 +906,7 @@ impl Splitter {
                 mss: 0,
                 wscale: 0,
             });
-        let header = Header {
+        let mut header = Header {
             kind: relay::Kind::Split,
             syn_flags: syn.flags,
             split_id: id,
@@ -863,10 +921,11 @@ impl Splitter {
             mss: syn.mss,
             wscale: syn.wscale,
             tos: 0,
+            receive: None,
         };
         // A warm leg, else a new one (the device has its SYN-ACK: it only
         // waits for the bytes of the server).
-        let mut stream = match self.legs.take(ctx.peer).await {
+        let (mut stream, tells) = match self.legs.take(ctx.peer).await {
             Some(l) => {
                 debug!(
                     "Lane relay: {} takes a warm leg to {} ({:.0} s old)",
@@ -874,14 +933,14 @@ impl Splitter {
                     l.peer,
                     l.since.elapsed().as_secs_f64()
                 );
-                l.stream
+                (l.stream, self.legs.tells_receive(ctx.peer) == Some(true))
             }
             // (With a hello first, as a warm one, though it takes a round
             // trip: data sent at once would be lost with the third packet
             // of the handshake, and the kernel of the peer then takes the
             // whole connection for plain TCP, see `leg::open`.)
             None => match leg::open(own, ctx.peer, self.settings).await {
-                Ok((s, _)) => s,
+                Ok((s, takes)) => (s, takes.receive.is_some()),
                 Err(e) => {
                     reset(conn);
                     self.fail(&ctx, &format!("no leg: {}", e.why));
@@ -894,6 +953,9 @@ impl Splitter {
         {
             debug!("Lane relay: the options of the leg of {}: {e}", ctx.name());
         }
+        // (Its reply tells what the other box's leg receives with.)
+        let buffers = self.buffers(&stream, tells.then_some(None));
+        header.receive = tells.then_some(buffers.limit);
         let wrote = timeout(leg::HEADER_WAIT, stream.write_all(&header.encode())).await;
         if !matches!(wrote, Ok(Ok(()))) {
             sock::abort(&stream);
@@ -917,6 +979,11 @@ impl Splitter {
                 leg,
                 reply_of: Some(id),
                 counts: Arc::default(),
+                receive: buffers.share,
+                leg_receive: buffers.receive,
+                leg_limit: buffers.limit,
+                lan_receive: buffers.lan,
+                send: buffers.send,
             },
         );
     }
@@ -1056,6 +1123,9 @@ impl Splitter {
         {
             debug!("Lane relay: the options of {what}: {e}");
         }
+        // (What the header says the other box's leg receives with; one of
+        // 1.4.0 or older says nothing.)
+        let buffers = self.buffers(&stream, header.receive.map(Some));
         // The device's MSS toward the server (its own SYN's).
         if header.mss >= 536
             && let Err(e) = crate::sockopt::set_tcp_mss(&onward, header.mss)
@@ -1097,7 +1167,7 @@ impl Splitter {
         {
             debug!("Lane relay: the options of the leg of {what}: {e}");
         }
-        let ok = Reply::new(Status::Ok, header.split_id).encode();
+        let ok = Reply::split_ok(header.split_id, header.receive.map(|_| buffers.limit)).encode();
         let wrote = timeout(leg::HEADER_WAIT, stream.write_all(&ok)).await;
         if !matches!(wrote, Ok(Ok(()))) {
             sock::abort(&stream);
@@ -1126,15 +1196,88 @@ impl Splitter {
                 leg,
                 reply_of: None,
                 counts: Arc::default(),
+                receive: buffers.share,
+                leg_receive: buffers.receive,
+                leg_limit: buffers.limit,
+                lan_receive: buffers.lan,
+                send: buffers.send,
             },
         );
+    }
+
+    /// The buffers of a new split's leg `leg` and its connection in the LAN:
+    /// its part of the box's budget, the receive buffer of the leg now and
+    /// the one it takes at its first data, that in the LAN (0: as made),
+    /// the leg's send buffer (as set). Where the peer `tells` the receive
+    /// buffer of its leg (what it told; at the device's side its reply tells
+    /// it), the leg takes at its first data what the budget gives a new
+    /// split ([`memory::start_now`], told to the peer; its worker then sizes
+    /// it by what it needs; until then the full one it was made with, see
+    /// [`super::splice`]), and sends with a quarter of the peer's at most
+    /// ([`relay::send_buffer_to`]; until the reply the least,
+    /// [`memory::SEND_MIN`]); the connection in the LAN is to receive with
+    /// twice that ([`memory::lan_receive`]; [`Self::run`] sets it, which
+    /// knows the leg's cap). Else both keep the buffers they were made
+    /// with, and the share counts them. Where the budget has no room for
+    /// another split now, the interception lets new connections pass at
+    /// once (the relay's tick says so again within a second).
+    fn buffers(&self, leg: &impl std::os::fd::AsRawFd, tells: Option<Option<u32>>) -> Buffers {
+        let (own_send, own_receive) = relay::leg_buffers();
+        let Some(peer) = tells else {
+            let send = relay::send_buffer_to(own_send, None);
+            return Buffers {
+                share: memory::Share::fixed(own_receive, send),
+                receive: own_receive,
+                limit: own_receive,
+                lan: 0,
+                send,
+            };
+        };
+        let limit = memory::start_now(own_receive);
+        let send = peer.map_or(memory::SEND_MIN, |p| {
+            relay::send_buffer_to(own_send, Some(p))
+        });
+        let _ = sock::set_send_buffer(leg, send);
+        // (Of what it sends only the least at first: which way it moves
+        // shows soon.)
+        let share = memory::Share::start(limit, memory::SEND_MIN);
+        if !memory::room() {
+            for (p, _) in self.maps.ready_peers().unwrap_or_default() {
+                let _ = self.maps.clear_ready(p);
+            }
+            for (p, _) in self.maps.ready6_peers().unwrap_or_default() {
+                let _ = self.maps.clear_ready6(p);
+            }
+        }
+        Buffers {
+            share,
+            receive: own_receive,
+            limit,
+            lan: memory::lan_receive(send),
+            send,
+        }
     }
 
     /// Hands a split to the workers.
     fn run(&self, ctx: Ctx, mut job: Job) {
         let id = job.id;
         job.counts = ctx.counts.clone();
+        let floor = lock(&self.floors).get(&ctx.peer).copied();
+        job.counts.path(floor, lock(&self.trips).mean(ctx.peer));
         lock(&self.caps).start(ctx.peer, &job.counts);
+        if job.lan_receive > 0 {
+            // (By its cap from the first byte on: a full buffer does not
+            // shrink.)
+            let cap = match job.counts.cap.load(Ordering::Relaxed) {
+                0 => u32::MAX,
+                cap => cap,
+            };
+            let lan = memory::lan_receive(job.send.min(cap));
+            job.lan_receive = match sock::set_lan_receive(&job.lan, lan) {
+                Ok(()) => lan,
+                Err(_) => 0,
+            };
+        }
         debug!("Lane relay: {} begins", ctx.name());
         lock(&self.splits).insert(id, ctx);
         if let Err(job) = self.engine.add(job) {
@@ -1379,7 +1522,7 @@ fn tcp_info(conn: &std::net::TcpStream) -> Option<[u8; 104]> {
 /// The descriptors this process may open: as many as the box lets it (6
 /// per split). How many that is (unknown: unlimited).
 #[allow(unsafe_code)]
-fn raise_nofile() -> u64 {
+pub(super) fn raise_nofile() -> u64 {
     let mut r = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

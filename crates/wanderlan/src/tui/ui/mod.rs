@@ -4,6 +4,7 @@
 //! Screen layout (80×24 and up): tab bar, countdown banner (only while a
 //! change waits for confirmation), the view, a status line and the help bar.
 
+mod box_interfaces;
 mod breakout;
 mod details;
 mod firewall;
@@ -98,6 +99,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             Modal::UpnpPorts { router, selected } => {
                 breakout::ports(frame, app, router, *selected, body);
             }
+            Modal::BoxInterfaces { at } => box_interfaces::draw(frame, app, *at, body),
             Modal::Networks { selected } => details::networks(frame, app, *selected, body),
             Modal::Measurement { scroll } => popup::measurement(frame, app, *scroll, body),
             Modal::Change {

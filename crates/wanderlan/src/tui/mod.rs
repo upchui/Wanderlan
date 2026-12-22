@@ -341,14 +341,16 @@ async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError
             let _: api::KeptRevision = client.call(r).await?;
             Reply::Done
         }
-        // (Not asked by the terminal UI: `wanderlan backup`, `restore`.)
-        r @ (Request::Backup | Request::Restore(_)) => {
+        // (Not asked by the terminal UI: `wanderlan backup`, `restore`,
+        // `breakout --forget`.)
+        r @ (Request::Backup | Request::Restore(_) | Request::BreakoutForget(_)) => {
             let _: serde_json::Value = client.call(r).await?;
             Reply::Done
         }
         r @ (Request::Rollback
         | Request::Unblock(_)
         | Request::ProbeNow
+        | Request::RenewBoxInterface(_)
         | Request::DeleteInvite(_)) => {
             let _: api::Done = client.call(r).await?;
             Reply::Done

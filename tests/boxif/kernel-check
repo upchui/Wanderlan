@@ -1,0 +1,458 @@
+#!/bin/sh
+# What the box interfaces (docs/box-interfaces.md) take for granted of the
+# kernel and nftables, checked on the kernel that runs: routing rules by a
+# source not chosen yet, reverse path filtering, the filter on the device
+# itself (without connection tracking), packet sockets before it, the MAC
+# udev leaves alone, the source port of WireGuard in routing rules, the
+# events of a flushed ruleset.
+#
+# Needs root, ip, nft, wg and python3; everything happens in three network
+# namespaces of its own (kc-box, kc-vlan, kc-up), which it removes again.
+# scripts/box-interface-kernels.sh runs it on other kernels.
+# Exit status: 0 if every check passed.
+set -u
+
+failed=0
+ok() { echo "ok   $*"; }
+bad() { echo "FAIL $*"; failed=$((failed + 1)); }
+# expect <what> <command>...: the command succeeds.
+expect() {
+  what="$1"
+  shift
+  if "$@" >/tmp/kc-out 2>&1; then ok "$what"; else
+    bad "$what"
+    sed 's/^/     | /' /tmp/kc-out
+  fi
+}
+# refuse <what> <command>...: the command fails.
+refuse() {
+  what="$1"
+  shift
+  if "$@" >/tmp/kc-out 2>&1; then
+    bad "$what"
+    sed 's/^/     | /' /tmp/kc-out
+  else ok "$what"; fi
+}
+# until_true <what> <command>...: waits for it, up to 20 s (an emulated
+# kernel is slow). What is not there by then would let a refusal pass.
+until_true() {
+  what="$1"
+  shift
+  for _ in $(seq 200); do
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  bad "$what"
+  return 1
+}
+box() { ip netns exec kc-box "$@"; }
+vlan() { ip netns exec kc-vlan "$@"; }
+up() { ip netns exec kc-up "$@"; }
+clean() {
+  [ -z "${pids:-}" ] || kill $pids 2>/dev/null
+  for n in kc-box kc-vlan kc-up; do ip netns del "$n" 2>/dev/null; done
+}
+pids=""
+trap clean EXIT
+clean
+
+ip netns add kc-box && ip netns add kc-vlan && ip netns add kc-up || exit 1
+# (Where this does not work, every refusal below would pass.)
+box true || { echo "ip netns exec does not work here: nothing is checked"; exit 1; }
+ip link add eth0 netns kc-box type veth peer name u0 netns kc-up
+box ip link add wlh10 address 0a:5e:21:9c:44:b7 type veth peer name d10 netns kc-vlan
+for n in kc-box kc-vlan kc-up; do
+  ip netns exec "$n" ip link set lo up
+  ip netns exec "$n" sysctl -qw net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0 2>/dev/null
+done
+box ip link set eth0 up
+up ip link set u0 up
+vlan ip link set d10 up
+box ip addr add 198.51.100.20/24 dev eth0
+up ip addr add 198.51.100.1/24 dev u0
+box ip route add default via 198.51.100.1
+# The gateway of the VLAN, and behind it a device of another subnet.
+vlan ip addr add 192.0.2.1/24 dev d10
+vlan ip addr add 198.18.5.5/32 dev lo
+v6=no
+if [ -d /proc/sys/net/ipv6 ]; then
+  v6=yes
+  box ip -6 addr add 2001:db8:1::20/64 dev eth0 nodad
+  up ip -6 addr add 2001:db8:1::1/64 dev u0 nodad
+  box ip -6 route add default via 2001:db8:1::1
+  vlan ip -6 addr add 2001:db8:10::1/64 dev d10 nodad
+fi
+
+# The rules and routes as wanderlan sets them (crates/wanderlan-core/src/
+# boxif/route.rs): 1110 what has the address of the interface, 1111 what
+# never goes there, 1112 the main table but its default route, from 1113 on
+# the networks, the longest prefix first.
+T=1468141578 # 0x5782100a: the first network, VLAN 10
+box ip link set wlh10 up
+box ip rule add priority 1110 from 192.0.2.57 lookup $T protocol 89
+box ip rule add priority 1110 oif wlh10 lookup $T protocol 89
+box ip rule add priority 1112 from 0.0.0.0/32 to 192.0.2.0/24 lookup main suppress_prefixlength 0 protocol 89
+box ip rule add priority 1121 from 0.0.0.0/32 to 192.0.2.0/24 lookup $T protocol 89
+box ip route add unreachable default table $T metric 4294967295 proto 89
+box ip addr add 192.0.2.57/24 dev wlh10 noprefixroute
+box ip route add 192.0.2.0/24 dev wlh10 table $T src 192.0.2.57 proto 89
+
+# more <add|del>: the device's subnet as an entry of `routes`.
+more() {
+  box ip route "$1" 198.18.5.0/24 via 192.0.2.1 dev wlh10 table $T src 192.0.2.57 proto 89
+  box ip rule "$1" priority 1112 from 0.0.0.0/32 to 198.18.5.0/24 lookup main suppress_prefixlength 0 protocol 89
+  box ip rule "$1" priority 1121 from 0.0.0.0/32 to 198.18.5.0/24 lookup $T protocol 89
+}
+
+# leaves <device> <ip route get arguments>...
+leaves() {
+  dev="$1"
+  shift
+  box ip "$@" | tee /dev/stderr | grep -q " dev $dev "
+}
+
+echo "== K1: IPv4 rules by a source that is not chosen yet"
+refuse "the main table has no route of the interface" sh -c 'ip netns exec kc-box ip route show | grep wlh10'
+expect "a new connection to the subnet leaves by the interface" leaves wlh10 route get 192.0.2.1
+expect "with its address" sh -c 'ip netns exec kc-box ip route get 192.0.2.1 | grep "src 192.0.2.57"'
+expect "a packet with the uplink's address stays on the uplink" leaves eth0 route get 192.0.2.1 from 198.51.100.20
+refuse "an answer to another subnet goes nowhere" box ip route get 198.18.5.5 from 192.0.2.57
+expect "a new connection to another subnet stays on the uplink" leaves eth0 route get 198.18.5.5
+more add
+expect "with that subnet in routes an answer leaves by the interface" leaves wlh10 route get 198.18.5.5 from 192.0.2.57
+expect "and a new connection too" leaves wlh10 route get 198.18.5.5
+expect "the uplink's address still stays on the uplink" leaves eth0 route get 198.18.5.5 from 198.51.100.20
+more del
+box ip route add 192.0.2.0/25 dev eth0
+expect "a route of the main table goes first" leaves eth0 route get 192.0.2.1
+box ip route del 192.0.2.0/25 dev eth0
+# The default route through the interface: the rules come before the main
+# table, a peer and WireGuard's own packets stay on the uplink.
+box ip route add default via 192.0.2.1 dev wlh10 table $T src 192.0.2.57 proto 89
+box ip rule add priority 1111 to 203.0.113.5 lookup main protocol 89
+box ip rule add priority 32700 iif lo ipproto udp sport 51823 lookup main protocol 89
+box ip rule add priority 32701 from 0.0.0.0/32 lookup main suppress_prefixlength 0 protocol 89
+box ip rule add priority 32702 from 0.0.0.0/32 lookup $T protocol 89
+expect "with the default route a new connection to elsewhere leaves by the interface" leaves wlh10 route get 203.0.113.77
+expect "a peer stays on the uplink" leaves eth0 route get 203.0.113.5
+expect "a device of the uplink's subnet stays on the uplink" leaves eth0 route get 198.51.100.1
+expect "what has the uplink's address too" leaves eth0 route get 203.0.113.77 from 198.51.100.20
+expect "and WireGuard by its source port" leaves eth0 route get 203.0.113.77 ipproto udp sport 51823
+box ip rule del priority 32702
+box ip rule del priority 32701
+box ip rule del priority 32700
+box ip rule del priority 1111
+box ip route del default via 192.0.2.1 dev wlh10 table $T
+expect "without it elsewhere is the uplink's again" leaves eth0 route get 203.0.113.77
+
+if [ $v6 = yes ]; then
+  echo "== K2: IPv6 rules once a source is chosen"
+  box ip -6 rule add priority 1110 from 2001:db8:10::57 lookup $T protocol 89
+  box ip -6 rule add priority 1110 oif wlh10 lookup $T protocol 89
+  box ip -6 rule add priority 1111 from 2000::/3 to 2001:db8:10::/64 lookup main protocol 89
+  box ip -6 rule add priority 1111 from fc00::/7 to 2001:db8:10::/64 lookup main protocol 89
+  box ip -6 rule add priority 1112 iif lo to 2001:db8:10::/64 lookup main suppress_prefixlength 0 protocol 89
+  box ip -6 rule add priority 1177 iif lo to 2001:db8:10::/64 lookup $T protocol 89
+  # (A metric of its own: IPv6 keeps one default route per metric.)
+  box ip -6 route add unreachable default table $T metric 4278198272 proto 89
+  box ip -6 addr add 2001:db8:10::57/64 dev wlh10 noprefixroute nodad
+  box ip -6 route add 2001:db8:10::/64 dev wlh10 table $T proto 89
+  expect "a new connection to the subnet leaves by the interface" leaves wlh10 -6 route get 2001:db8:10::1
+  expect "a packet with the uplink's address stays on the uplink" leaves eth0 -6 route get 2001:db8:10::1 from 2001:db8:1::20
+  expect "an answer leaves by the interface" leaves wlh10 -6 route get 2001:db8:10::1 from 2001:db8:10::57
+  refuse "an answer to another subnet goes nowhere" box ip -6 route get 2001:db8:20::5 from 2001:db8:10::57
+  refuse "the main table has no route of the interface" sh -c 'ip netns exec kc-box ip -6 route show | grep -v fe80 | grep wlh10'
+else
+  echo "== K2: left out (no IPv6)"
+fi
+
+cat >/tmp/kc.py <<'PY'
+import os, socket, struct, sys, time
+what, *args = sys.argv[1:]
+def ready():                   # from now on it hears: the file KC_READY
+    if "KC_READY" in os.environ: open(os.environ["KC_READY"], "w").close()
+fam = lambda a: socket.AF_INET6 if ":" in a else socket.AF_INET
+if what == "serve":            # serve <port>: accepts and echoes, TCP and UDP
+    port = int(args[0])
+    t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    t.bind(("0.0.0.0", port)); t.listen()
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("0.0.0.0", port))
+    import select
+    ready()
+    while True:
+        for s in select.select([t, u], [], [])[0]:
+            if s is t:
+                c, _ = t.accept(); c.settimeout(2)
+                try: c.sendall(c.recv(100))
+                except OSError: pass
+                c.close()
+            else:
+                d, a = u.recvfrom(9000); u.sendto(d, a)
+elif what in ("tcp", "udp"):   # tcp|udp <from> <to> <port> [<bytes>]
+    src, dst, port = args[0], args[1], int(args[2])
+    data = b"x" * int(args[3] if len(args) > 3 else 4)
+    s = socket.socket(fam(dst), socket.SOCK_STREAM if what == "tcp" else socket.SOCK_DGRAM)
+    s.settimeout(2)
+    if src != "-": s.bind((src, 0))
+    s.connect((dst, port)); s.sendall(data)
+    got = s.recv(9000)
+    sys.exit(0 if got[:4] == data[:4] else 1)
+elif what == "stray":          # stray <from> <from port> <to> <port>: one datagram
+    s = socket.socket(fam(args[0]), socket.SOCK_DGRAM); s.bind((args[0], int(args[1])))
+    s.sendto(b"stray", (args[2], int(args[3])))
+elif what == "listen":         # listen <port> <secs>: 0 if a datagram comes
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", int(args[0])))
+    ready()
+    s.settimeout(float(args[1])); s.recv(100)
+elif what == "tap":            # tap <dev> <udp port> <secs>: 0 if a packet socket sees one
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)); s.bind((args[0], 3))
+    ready()
+    end = time.time() + float(args[2])
+    while time.time() < end:
+        s.settimeout(max(0.01, end - time.time()))
+        f = s.recv(2000)
+        if f[12:14] == b"\x08\x00" and f[23] == 17 and struct.unpack("!H", f[36:38])[0] == int(args[1]):
+            sys.exit(0)
+    sys.exit(1)
+PY
+
+echo "== K3: reverse path filtering, strict on every interface"
+box sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.wlh10.rp_filter=1 net.ipv4.conf.eth0.rp_filter=1
+rm -f /tmp/kc-ready.*
+KC_READY=/tmp/kc-ready.1 box python3 /tmp/kc.py serve 22 &
+pids="$pids $!"
+KC_READY=/tmp/kc-ready.2 box python3 /tmp/kc.py serve 23 &
+pids="$pids $!"
+KC_READY=/tmp/kc-ready.3 vlan python3 /tmp/kc.py serve 53 &
+pids="$pids $!"
+KC_READY=/tmp/kc-ready.4 up python3 /tmp/kc.py serve 53 &
+pids="$pids $!"
+for n in 1 2 3 4; do until_true "server $n listens" test -e /tmp/kc-ready.$n; done
+expect "a device of the subnet reaches the box" vlan python3 /tmp/kc.py tcp 192.0.2.1 192.0.2.57 22
+# (Only what has the address of the interface: the box sends other things by
+# the uplink at any time, router solicitations say.)
+up nft -f - <<'NFT' || bad "cannot count what leaves by the uplink"
+table ip kc {
+  chain in { type filter hook prerouting priority -300; ip saddr 192.0.2.57 counter; }
+}
+table arp kc {
+  chain in { type filter hook input priority 0; arp saddr ip 192.0.2.57 counter; }
+}
+NFT
+refuse "one of another subnet does not" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
+# counted: the packets of both counters, one per line.
+counted() { up nft list ruleset | sed -n 's/.*counter packets \([0-9]*\).*/\1/p'; }
+if [ "$(counted | tr '\n' ' ')" = "0 0 " ]; then
+  ok "and nothing of it left by the uplink"
+else
+  bad "something of it left by the uplink"
+  up nft list ruleset | sed 's/^/     | /'
+fi
+# (It does count: a packet with that address, sent there on purpose. The
+# uplink's router does not answer ARP requests of that address.)
+box ip neigh replace 198.51.100.1 lladdr "$(up cat /sys/class/net/u0/address)" dev eth0
+box ip route add 198.51.100.1/32 dev eth0 src 192.0.2.57 table 99
+box ip rule add priority 1 to 198.51.100.1 lookup 99
+box ping -c 1 -W 1 198.51.100.1 >/dev/null 2>&1
+box ip rule del priority 1
+box ip route flush table 99
+box ip neigh del 198.51.100.1 dev eth0
+if [ "$(counted | head -n 1)" != 0 ]; then
+  ok "(one sent there on purpose is counted)"
+else bad "the counter at the uplink counts nothing"; fi
+up nft delete table ip kc
+up nft delete table arp kc
+more add
+expect "with its subnet in routes it does, strict" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
+expect "the uplink still answers" up python3 /tmp/kc.py tcp 198.51.100.1 198.51.100.20 22
+
+echo "== K4, K10: the filter on the device, without connection tracking"
+loaded() { grep -q '^nf_conntrack ' /proc/modules; }
+was_loaded=no
+loaded && was_loaded=yes
+# (The text is that of crates/wanderlan-core/src/boxif/filter.rs.)
+cat >/tmp/kc.nft <<'NFT'
+add table netdev wanderlan-box
+delete table netdev wanderlan-box
+table netdev wanderlan-box {
+  comment "kernel-check"
+  set asked4_wlh10 {
+    type ipv4_addr . inet_service . inet_service
+    size 4096
+    flags dynamic,timeout
+    timeout 60s
+  }
+  set asked6_wlh10 {
+    type ipv6_addr . inet_service . inet_service
+    size 4096
+    flags dynamic,timeout
+    timeout 60s
+  }
+  chain in_wlh10 {
+    type filter hook ingress device "wlh10" priority 0; policy drop;
+    meta protocol arp accept
+    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query } accept
+    ip daddr != 192.0.2.57 drop
+    ip6 daddr != { 2001:db8:10::57, fe80::85e:21ff:fe9c:44b7 } drop
+    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept
+    icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+    ip saddr != { 192.0.2.0/24, 198.18.5.0/24 } drop
+    ip6 saddr != { 2001:db8:10::/64, fe80::/10 } drop
+    ip frag-off & 0x1fff != 0 accept
+    frag frag-off != 0 accept
+    icmp type echo-reply accept
+    icmpv6 type echo-reply accept
+    tcp flags & (syn | ack) != syn accept
+    ip saddr . udp sport . udp dport @asked4_wlh10 accept
+    ip6 saddr . udp sport . udp dport @asked6_wlh10 accept
+    tcp dport { 51821, 51822 } drop
+    udp dport { 51821, 51822 } drop
+    meta protocol ip icmp type echo-request accept
+    meta protocol ip tcp dport { 22 } accept
+    meta protocol ip6 icmpv6 type echo-request accept
+    meta protocol ip6 tcp dport { 22 } accept
+  }
+  chain out_wlh10 {
+    type filter hook egress device "wlh10" priority 0; policy accept;
+    meta protocol ip meta l4proto udp update @asked4_wlh10 { ip daddr . udp dport . udp sport }
+    meta protocol ip6 meta l4proto udp update @asked6_wlh10 { ip6 daddr . udp dport . udp sport }
+  }
+}
+NFT
+cat >/tmp/kc2.nft <<'NFT'
+table inet wanderlan-box {
+  chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+    iifname { "wlh10" } drop
+    oifname { "wlh10" } drop
+  }
+}
+NFT
+cat >/tmp/kc3.nft <<'NFT'
+table arp wanderlan-box {
+  chain input {
+    type filter hook input priority filter; policy accept;
+    iifname != "wlh10" arp operation request arp daddr ip 192.0.2.57 drop
+  }
+}
+NFT
+expect "nftables takes the filter of the device (netdev, ingress and egress)" box nft -f /tmp/kc.nft
+expect "the forward chain" box nft -f /tmp/kc2.nft
+expect "the ARP table (K4)" box nft -f /tmp/kc3.nft
+expect "ping of the box" vlan ping -c 1 -W 2 192.0.2.57
+expect "TCP to an allowed port" vlan python3 /tmp/kc.py tcp 192.0.2.1 192.0.2.57 22
+expect "also from another subnet" vlan python3 /tmp/kc.py tcp 198.18.5.5 192.0.2.57 22
+refuse "TCP to another port" vlan python3 /tmp/kc.py tcp 192.0.2.1 192.0.2.57 23
+vlan ip addr add 203.0.113.9/32 dev lo
+refuse "a sender it could not answer" vlan python3 /tmp/kc.py tcp 203.0.113.9 192.0.2.57 22
+refuse "UDP to a port of the box" vlan python3 /tmp/kc.py udp 192.0.2.1 192.0.2.57 23
+refuse "the address of the uplink from the VLAN" vlan python3 /tmp/kc.py tcp 192.0.2.1 198.51.100.20 22
+expect "the box's own TCP connection into the VLAN" box python3 /tmp/kc.py tcp - 192.0.2.1 53
+# (As long as a DNS request at least: 12 bytes and a name.)
+expect "the answer to its UDP request" box python3 /tmp/kc.py udp - 192.0.2.1 53 17
+expect "the shortest one that every kernel lets out as UDP (6 bytes)" box python3 /tmp/kc.py udp - 192.0.2.1 53 6
+# Up to 5 bytes over IPv4 the older kernels (6.6.20 and 6.6.47 do, 6.6.51
+# does not) take what goes out for a broken packet, so the filter does not
+# see that the box asked: docs/box-interfaces.md names it.
+case "$(uname -r)" in
+  6.6.[0-9][!0-9]* | 6.6.[1-3][0-9][!0-9]* | 6.6.4[0-7][!0-9]*)
+    refuse "a known limit of this kernel: no answer to a UDP request of 5 bytes" \
+      box python3 /tmp/kc.py udp - 192.0.2.1 53 5
+    ;;
+  *) expect "the answer to a UDP request of 1 and of 5 bytes" sh -c '
+    ip netns exec kc-box python3 /tmp/kc.py udp - 192.0.2.1 53 1 &&
+      ip netns exec kc-box python3 /tmp/kc.py udp - 192.0.2.1 53 5' ;;
+esac
+expect "an answer in fragments (4000 bytes)" box python3 /tmp/kc.py udp - 192.0.2.1 53 4000
+expect "the answer to its ping" box ping -c 1 -W 2 192.0.2.1
+KC_READY=/tmp/kc-ready.5 box python3 /tmp/kc.py listen 40000 2 &
+l=$!
+until_true "a listener at port 40000" test -e /tmp/kc-ready.5
+vlan python3 /tmp/kc.py stray 192.0.2.1 5000 192.0.2.57 40000
+if wait $l 2>/dev/null; then bad "an unasked datagram to a high port is dropped"; else ok "an unasked datagram to a high port is dropped"; fi
+if [ $was_loaded = no ]; then
+  if loaded; then bad "connection tracking was loaded by it"; else ok "connection tracking is not loaded"; fi
+else
+  echo "     (nf_conntrack was loaded before: whether the filter loads it is not shown here)"
+fi
+expect "no connection is tracked in the namespace" sh -c \
+  '! [ -e /proc/net/nf_conntrack ] || [ "$(ip netns exec kc-box cat /proc/net/nf_conntrack | wc -l)" = 0 ]'
+
+echo "== K5: a packet socket sees what the filter drops"
+KC_READY=/tmp/kc-ready.6 box python3 /tmp/kc.py tap wlh10 68 2 &
+l=$!
+until_true "a packet socket" test -e /tmp/kc-ready.6
+vlan python3 /tmp/kc.py stray 192.0.2.1 67 192.0.2.57 68
+if wait $l; then ok "an answer to port 68 reaches it"; else bad "an answer to port 68 reaches it"; fi
+
+echo "== K6: the MAC given at creation"
+t=$(box cat /sys/class/net/wlh10/addr_assign_type 2>/dev/null || ip netns exec kc-box sh -c 'mount -t sysfs s /sys 2>/dev/null; cat /sys/class/net/wlh10/addr_assign_type')
+if [ "$t" = 3 ]; then ok "the kernel says it was set (udev leaves such a MAC alone)"; else bad "addr_assign_type is \"$t\", not 3"; fi
+
+echo "== ARP: the uplink does not answer for the interface's address"
+box sysctl -qw net.ipv4.conf.wlh10.arp_ignore=1 net.ipv4.conf.wlh10.arp_announce=2
+up ip route add 192.0.2.57/32 dev u0
+up ping -c 1 -W 1 192.0.2.57 >/dev/null 2>&1
+if up ip neigh show 192.0.2.57 | grep -q lladdr; then bad "the uplink answered ARP for 192.0.2.57"; else ok "no answer"; fi
+
+echo "== K9: the source port of WireGuard in a routing rule"
+if box ip link add wgkc type wireguard 2>/tmp/kc-out; then
+  key=$(wg genkey)
+  echo "$key" >/tmp/kc-key
+  box wg set wgkc listen-port 51823 private-key /tmp/kc-key \
+    peer "$(wg genkey | wg pubkey)" endpoint 198.18.5.5:51823 allowed-ips 0.0.0.0/0 persistent-keepalive 1
+  box ip rule add priority 1114 iif lo ipproto udp sport 51823 lookup $T protocol 89
+  # (Counted behind the interface by what it is: other packets leave too.)
+  vlan nft 'add table ip kc9; add chain ip kc9 in { type filter hook prerouting priority -300; }; add rule ip kc9 in udp sport 51823 counter'
+  handshakes() { vlan nft list table ip kc9 | grep -qE 'counter packets [1-9]'; }
+  box ip link set wgkc up
+  if until_true "its handshakes do not follow the rule" handshakes; then ok "its handshakes follow the rule"; fi
+  vlan nft delete table ip kc9
+  box ip link del wgkc
+else
+  bad "no WireGuard device: $(cat /tmp/kc-out)"
+fi
+
+echo "== K11: the events of a flushed ruleset"
+box sh -c 'timeout 30 nft monitor tables >/tmp/kc-mon 2>&1' &
+m=$!
+# (It hears once it tells of a table that comes and goes.)
+hears() { box nft 'add table ip kcm; delete table ip kcm'; grep -q kcm /tmp/kc-mon; }
+until_true "nft monitor hears" hears
+box nft flush ruleset
+told() { grep -q "delete table netdev wanderlan-box" /tmp/kc-mon; }
+if until_true "the kernel tells nothing of the deleted table" told; then ok "the kernel tells of the deleted table"; fi
+kill $m 2>/dev/null
+
+echo "== K12: a device goes without its filter, as the daemon does it"
+# (crates/wanderlan-core/src/boxif/plan.rs: down, the filter, the device.)
+gone='add table netdev wanderlan-box; delete table netdev wanderlan-box'
+for n in 1 2 3; do
+  box ip link add wlh9$n type veth peer name wlhp9$n
+  box ip link set wlhp9$n up
+  box ip link set wlh9$n up
+  sed "s/wlh10/wlh9$n/g" /tmp/kc.nft | box nft -f -
+  box ip link set wlh9$n down
+  box nft "$gone"
+  box ip link del wlh9$n
+done
+# (What the kernel does later: a panic would end the check without a result.)
+sleep 2
+refuse "the devices are gone" sh -c 'ip netns exec kc-box ip -o link show | grep wlh9'
+
+echo "== K13: the filter goes with its device, the rest stays usable"
+case "$(uname -r)" in
+  6.6.62[!0-9]*) echo "     (left out: this kernel panics where a device goes that has a filter)" ;;
+  *)
+    box nft -f /tmp/kc.nft
+    box ip link del wlh10
+    expect "the table can be replaced afterwards" box nft "$gone"
+    ;;
+esac
+
+if [ $failed = 0 ]; then
+  echo "All checks passed on $(uname -r)."
+else
+  echo "$failed checks failed on $(uname -r)."
+fi
+[ $failed = 0 ]

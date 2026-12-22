@@ -9,6 +9,7 @@ rev_before=$(jqs site1 .revision)
 
 # Same network with VLANs reduced to 10-40.
 sed 's/^vlans = .*/vlans = "10-40"/' "$RUN_DIR/network-map.toml" | put site1 /tmp/network-40.toml
+rollback_since=$(x site1 "date +%s%3N")
 out=$(x site1 "wanderlan apply --network /tmp/network-40.toml --timeout 8s" 2>&1)
 if grep -q 'Run `wanderlan confirm` within 8 seconds' <<<"$out" && grep -q '^+vlans = "10-40"' <<<"$out"; then
   pass "apply shows the diff and the confirmation deadline"
@@ -22,7 +23,15 @@ check "a second change is refused while one is pending" \
   x site1 "! wanderlan apply --network /tmp/network-40.toml 2>/dev/null"
 wait_eq 20 "the change is rolled back after the deadline (VLANs 10-50 again)" "10-50" \
   vlan_summary site1 trunk0
-check "the rollback is in the event log" x site1 "wanderlan log | grep -q 'Rolled back to the previous configuration: the change was not confirmed in time'"
+# The trunk gets its VLANs back during reconciliation. Only afterwards does
+# the daemon log the rollback. An earlier rollback must not satisfy the wait.
+rollback_message="Rolled back to the previous configuration: the change was not confirmed in time"
+rollback_logged() {
+  x site1 "wanderlan log --json" | jq -se --argjson since "$rollback_since" --arg msg "$rollback_message" '
+    any(.[]; .time_ms > $since and .level == "warn" and .peer == null and .message == $msg)'
+}
+wait_for 5 "the rollback is in the event log" rollback_logged
+check "wanderlan log prints the rollback" x site1 "wanderlan log | grep -qF '$rollback_message'"
 check "the revision is unchanged" test "$(jqs site1 .revision)" = "$rev_before"
 check "network.toml on disk still has VLANs 10-50" x site1 "grep -q '^vlans = \"10-50\"' /etc/wanderlan/network.toml"
 

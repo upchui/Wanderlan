@@ -10,6 +10,8 @@ use super::vlan::NATIVE_VID;
 use crate::identity::SiteId;
 use crate::topology::{TUNNEL_PREFIX, Uplinks};
 
+mod box_interfaces;
+
 /// Smallest accepted fixed MSS.
 pub const MSS_MIN: u16 = 536;
 /// Largest accepted fixed MSS (1500 byte inner MTU minus 40).
@@ -157,7 +159,7 @@ pub fn bridge_name_error(name: &str) -> Option<String> {
     }
     if is_managed_name(name, "") {
         return Some(format!(
-            "\"{name}\" is a name wanderlan gives its other interfaces (wl-<trunk>, the tunnels, the breakouts)"
+            "\"{name}\" is a name wanderlan gives its other interfaces (wl-<trunk>, the tunnels, the breakouts, the box interfaces)"
         ));
     }
     None
@@ -616,6 +618,27 @@ impl Validator {
                     ),
                 );
             }
+            self.strict_check(i, site, *vid, b);
+        }
+    }
+
+    /// Strict mode of the breakout check of VLAN `vid`: what it does not go
+    /// with, and what is worth a warning ([`super::strict`]).
+    fn strict_check(&mut self, i: usize, site: &Site, vid: u16, b: &super::Breakout) {
+        let name = &site.name;
+        let path = |key: &str| FieldPath::site_field(i, &format!("breakout.{vid}.{key}"));
+        if let Some((key, why)) = b.check.strict_error(b.upnp) {
+            self.error(path(key), format!("site \"{name}\": breakout {vid}: {why}"));
+            return;
+        }
+        for (key, what) in b.check.strict_warnings() {
+            self.warning(
+                path(key),
+                format!("site \"{name}\": breakout {vid}: {what}"),
+            );
+        }
+        if let Some(what) = b.check.left_to(site) {
+            self.warning(path("check_mode"), format!("breakout {vid}: {what}"));
         }
     }
 
@@ -1169,6 +1192,9 @@ impl Validator {
                 );
             }
         }
+        for (path, msg) in box_interfaces::errors(network, local) {
+            push(&path, msg);
+        }
         let me = local.self_id;
         // The uplink of a breakout is never a trunk port.
         if let Some((i, site)) = network
@@ -1353,6 +1379,7 @@ impl Validator {
                 }
             }
         }
+        unused.extend(box_interfaces::unused(network, local));
         for (path, msg) in unused {
             self.diags.push(Diagnostic::warning(
                 ConfigFile::Local,
@@ -1370,6 +1397,7 @@ fn is_managed_name(name: &str, bridge: &str) -> bool {
         || name == bridge
         || name.starts_with(crate::desired::SEGMENT_PREFIX)
         || crate::breakout::is_breakout_name(name)
+        || crate::boxif::is_box_name(name)
 }
 
 /// Why `addr` cannot be the address of a site, if it cannot: not a

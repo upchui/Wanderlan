@@ -31,6 +31,7 @@ use super::netlink::Netlink;
 use super::nft_ip::{apply_script, list_tables, nft_json};
 use super::{SysError, SysResult};
 use crate::breakout::{ROUTER_ADDRESS, RT_PROTOCOL, is_breakout_name};
+use crate::fwcheck::strict::GUARD_BIT;
 
 /// Any public address: where the default routes lead (never contacted).
 const PROBE4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -244,6 +245,9 @@ impl Netlink {
                 }
             }
         }
+        // The interface of the best default route of the main table (IPv4,
+        // IPv6).
+        let mut main: [Option<(u32, u32)>; 2] = [None; 2];
         for v6 in [false, true] {
             let mut best: BTreeMap<u32, (u32, Option<IpAddr>)> = BTreeMap::new();
             for msg in self.dump_routes(v6).await? {
@@ -254,6 +258,10 @@ impl Netlink {
                 let metric = route_priority(&msg);
                 if best.get(&oif).is_none_or(|(m, _)| metric < *m) {
                     best.insert(oif, (metric, route_gateway(&msg)));
+                }
+                let best_of_all = &mut main[usize::from(v6)];
+                if best_of_all.is_none_or(|(m, _)| metric < m) {
+                    *best_of_all = Some((metric, oif));
                 }
             }
             for (oif, (_, gateway)) in best {
@@ -325,8 +333,14 @@ impl Netlink {
             }
         }
         let name_of = |i: Option<u32>| i.and_then(|i| links.get(&i)).map(|(n, ..)| n.clone());
-        let auto4 = name_of(self.route_to(IpAddr::V4(PROBE4)).await);
-        let auto6 = name_of(self.route_to(IpAddr::V6(PROBE6)).await);
+        // A box interface with the default route of the box is no uplink:
+        // behind it is one.
+        let auto = |found: Option<u32>, main: Option<(u32, u32)>| match name_of(found) {
+            Some(name) if crate::boxif::is_box_name(&name) => name_of(main.map(|(_, oif)| oif)),
+            other => other,
+        };
+        let auto4 = auto(self.route_to(IpAddr::V4(PROBE4)).await, main[0]);
+        let auto6 = auto(self.route_to(IpAddr::V6(PROBE6)).await, main[1]);
         Ok(Uplinks {
             by_name: by_index
                 .into_iter()
@@ -353,10 +367,17 @@ impl Netlink {
                 if !ours {
                     continue;
                 }
-                let fwmark = msg.attributes.iter().find_map(|a| match a {
-                    RuleAttribute::FwMark(m) => Some(*m),
-                    _ => None,
-                });
+                // (The kernel leaves out a mark of 0: what has its bit of
+                // the mask alone is the rule of strict mode.)
+                let unguarded = msg.attributes.contains(&RuleAttribute::FwMask(GUARD_BIT));
+                let fwmark = msg
+                    .attributes
+                    .iter()
+                    .find_map(|a| match a {
+                        RuleAttribute::FwMark(m) => Some(*m),
+                        _ => None,
+                    })
+                    .or(unguarded.then_some(0));
                 let iif = msg.attributes.iter().find_map(|a| match a {
                     RuleAttribute::Iifname(n) => Some(n.clone()),
                     _ => None,
@@ -508,7 +529,12 @@ impl Netlink {
             .table_id(rule.table)
             .priority(rule.priority)
             .action(RuleAction::ToTable);
-        if let Some(mark) = rule.fwmark {
+        if rule.drops() {
+            req = req.action(RuleAction::Blackhole);
+            let attributes = &mut req.message_mut().attributes;
+            attributes.push(RuleAttribute::FwMark(0));
+            attributes.push(RuleAttribute::FwMask(GUARD_BIT));
+        } else if let Some(mark) = rule.fwmark {
             req = req.fw_mark(mark);
         }
         if let Some(iif) = &rule.iif {
@@ -794,10 +820,14 @@ impl BreakoutOps for LinuxSystem {
         {
             errors.push(e.to_string());
         }
-        // The table of the breakout check (also when there is none).
+        // The tables of the breakout check (also when there are none).
         if let Err(e) = apply_script(
-            "delete the nftables table of the breakout check",
-            &crate::fwcheck::delete_script(),
+            "delete the nftables tables of the breakout check",
+            &format!(
+                "{}{}",
+                crate::fwcheck::delete_script(),
+                crate::fwcheck::strict::delete_script()
+            ),
         )
         .await
         {
@@ -967,6 +997,12 @@ pub(super) fn delete_check_conns(
     ct::delete_conns(conns)
 }
 
+/// Deletes the connections with the mark `mark` (see
+/// [`super::fwcheck::cut_marked`]).
+pub(super) fn delete_marked(mark: u32) -> std::io::Result<(usize, Option<std::io::Error>)> {
+    ct::delete_marked(mark)
+}
+
 /// Connection tracking over netlink (ctnetlink, `NETLINK_NETFILTER`): the
 /// connections of the port forwards and mappings, read by their marks, and
 /// deleted one by one.
@@ -1027,23 +1063,56 @@ mod ct {
     /// The connections with the marks of the port forwards and mappings
     /// ([`OPENED_MARKS`]), of both families.
     pub(super) fn opened() -> io::Result<Vec<Found>> {
-        let fd = socket()?;
         let (value, mask) = OPENED_MARKS;
+        let mut out = Vec::new();
+        dump(value, mask, |body| out.extend(parse(body)))?;
+        // (A kernel that does not filter by them sends all.)
+        out.retain(|f| f.conn.mark & mask == value);
+        Ok(out)
+    }
+
+    /// Reads the connections whose mark is `value` under `mask`, of both
+    /// families: each message (after the netlink header) goes to `take`.
+    fn dump(value: u32, mask: u32, mut take: impl FnMut(&[u8])) -> io::Result<()> {
+        let fd = socket()?;
         let attrs = [
             attr(CTA_MARK, &value.to_be_bytes()),
             attr(CTA_MARK_MASK, &mask.to_be_bytes()),
         ]
         .concat();
         send(&fd, &message(CT_GET, NLM_F_REQUEST | NLM_F_DUMP, 0, &attrs))?;
-        let mut out = Vec::new();
         receive(&fd, |kind, body| {
             if kind == CT_NEW {
-                out.extend(parse(body));
+                take(body);
             }
-        })?;
-        // (A kernel that does not filter by them sends all.)
-        out.retain(|f| f.conn.mark & mask == value);
-        Ok(out)
+        })
+    }
+
+    /// Deletes every connection with the mark `mark`, of whatever protocol:
+    /// how many went, and the first error of the others.
+    pub(super) fn delete_marked(mark: u32) -> io::Result<(usize, Option<io::Error>)> {
+        let mut found: Vec<(u8, Vec<u8>)> = Vec::new();
+        dump(mark, u32::MAX, |body| found.extend(original(body, mark)))?;
+        if found.is_empty() {
+            return Ok((0, None));
+        }
+        let fd = socket()?;
+        Ok(each(&found, |(family, orig)| {
+            let attrs = attr(CTA_TUPLE_ORIG | NLA_F_NESTED, orig);
+            send(
+                &fd,
+                &message(CT_DELETE, NLM_F_REQUEST | NLM_F_ACK, *family, &attrs),
+            )?;
+            receive(&fd, |_, _| {})
+        }))
+    }
+
+    /// The family and the original tuple of the connection in a message,
+    /// where it has the mark `mark`.
+    fn original(body: &[u8], mark: u32) -> Option<(u8, Vec<u8>)> {
+        let a = attrs(body.get(4..)?);
+        let its = u32::from_be_bytes(find(&a, CTA_MARK)?.try_into().ok()?);
+        (its == mark).then_some((*body.first()?, find(&a, CTA_TUPLE_ORIG)?.to_vec()))
     }
 
     /// Deletes the connections `found`, one after the other over one socket

@@ -79,7 +79,9 @@ The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
 `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
 have them; the service loads them when it starts); for encrypted tunnels
 `wireguard` (part of the kernel since 5.6); for a local breakout
-also the NAT modules of nftables, for the setting `shape` the module
+also the NAT modules of nftables (for its check in [strict
+mode](local-breakout.md#strict-mode) `nft_queue` and `nfnetlink_queue`), for
+the setting `shape` the module
 `sch_cake`, and for the TCP of the box itself `tcp_bbr` (setting
 `tcp_congestion`; without it the box keeps its own), which the kernel loads
 by itself. The service also loads `sch_fq`, for the pacing of the tunnels
@@ -219,6 +221,25 @@ the network stay plain after the update; `wanderlan encrypt --all on
 --all off --confirm` first (1.1 does not read a network with encrypted
 tunnels), then downgrade every site together.
 
+**Back to 1.4.0 or older**, take the settings back that those versions do not
+read, while every site still runs the newer version:
+
+| Where | Setting | How to take it back |
+|-------|---------|---------------------|
+| the network, per breakout of a client | `check_mode`, `check_gateway`, `check_outage` of its [breakout check](local-breakout.md#breakout-check) | on its server: `wanderlan breakout <site> <vlans> on --check-mode fast --check-gateway none --check-outage default --confirm` (`wanderlan breakout` shows which have them) |
+| each box | `breakout_check_mode`, `breakout_check_outage` | `wanderlan settings breakout-check-mode default --confirm`, `wanderlan settings breakout-check-outage default --confirm` |
+| each box | its [box interfaces](box-interfaces.md) (`[interfaces.<VLAN>]`, also those of a tunnel with a trunk of its own) | `wanderlan interface remove <vlan> --confirm` for each (`wanderlan interface` lists them; with several networks `--net <name>`, for a trunk of its own `--tunnel <site>`) |
+
+Then, once `wanderlan status` shows every site in sync, downgrade. The
+breakout check then runs fast, as the older version knows it, and asks the
+gateway each device uses. The box has no address in the VLANs any more: do
+the last step by its uplink, not by SSH to a box interface.
+
+A box that goes back with one of these settings has no configuration it can
+read: it carries no tunnel, breaks out nothing and has no box interface, and
+its journal names the setting. The files stay as they are, and it works again
+as before once it is updated.
+
 ## What the package installs
 
 The package installs the daemon `wanderland` (systemd service, enabled and
@@ -324,8 +345,10 @@ later installation; `sudo apt purge wanderlan` removes that too.
 NetworkManager and systemd-networkd leave the interfaces wanderlan makes
 alone: the drop-ins mark the bridges of further trunks (`wl-*`), the
 tunnels, the WireGuard devices (`wlg*`), both ends of the breakouts
-(`wlbo*`, `wlbp*`) and the lane relay's veths (`wlr*`) unmanaged, from
-the next start of the manager on (no reload at installation).
+(`wlbo*`, `wlbp*`) and of the [box interfaces](box-interfaces.md) (`wlh*`),
+and the lane relay's veths (`wlr*`) unmanaged, from the next start of the
+manager on (no reload at installation). The addresses of the box interfaces
+are wanderlan's: what another program puts on one is taken away.
 NetworkManager's patterns cannot tell the tunnels named after identities
 from other names of 15 characters, so its drop-in names only `vx-*` of
 them; it leaves the others alone anyway, as ports of a bridge it did not

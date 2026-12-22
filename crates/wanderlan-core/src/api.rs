@@ -7,6 +7,8 @@
 //! `subscribe` request the daemon also sends `{"event":{...}}` lines on that
 //! connection.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Changes, Diagnostic};
@@ -102,6 +104,13 @@ pub enum Request {
     /// Closes ports a device opened at a breakout of this site (UPnP,
     /// NAT-PMP) → [`UpnpClosed`].
     UpnpClose(UpnpCloseParams),
+    /// A box interface asks the DHCP server or router of its VLAN for its
+    /// address now → [`Done`].
+    RenewBoxInterface(BoxInterfaceParams),
+    /// The breakouts with the breakout check on this box forget their
+    /// verdicts: the next connections are tested again →
+    /// [`BreakoutForgotten`].
+    BreakoutForget(BreakoutForgetParams),
     /// The confirmed revisions of the network this site keeps, the newest
     /// first → [`Vec<ChangeEntry>`].
     Changes,
@@ -243,6 +252,8 @@ impl Request {
             Self::AddNetwork(_) => "add_network",
             Self::RemoveNetwork(_) => "remove_network",
             Self::UpnpClose(_) => "upnp_close",
+            Self::RenewBoxInterface(_) => "renew_box_interface",
+            Self::BreakoutForget(_) => "breakout_forget",
             Self::Changes => "changes",
             Self::ChangeDiff(_) => "change_diff",
             Self::RevisionText(_) => "revision_text",
@@ -277,6 +288,36 @@ pub struct UpnpCloseParams {
     /// Every port of this device (its address).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+}
+
+/// Parameters of [`Request::RenewBoxInterface`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxInterfaceParams {
+    /// The name of the interface
+    /// ([`crate::boxif::status::BoxInterfaceStatus::name`]).
+    pub name: String,
+}
+
+/// Parameters of [`Request::BreakoutForget`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakoutForgetParams {
+    /// The VLANs (in the network) whose breakouts forget their verdicts;
+    /// empty: all.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub vlans: BTreeSet<u16>,
+    /// End their running connections too: what the devices open anew is
+    /// tested.
+    #[serde(default)]
+    pub cut: bool,
+}
+
+/// Answer to [`Request::BreakoutForget`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakoutForgotten {
+    /// The VLANs of the breakouts with the check that forgot.
+    pub vlans: BTreeSet<u16>,
+    /// The connections that were ended.
+    pub cut: u64,
 }
 
 /// Parameters of [`Request::AddNetwork`] and [`Request::RemoveNetwork`].
@@ -1983,6 +2024,33 @@ pub struct RelayStatus {
     pub outages: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outage_ms: Option<u64>,
+    /// The box's TCP memory (of all its tunnels): what its sockets hold,
+    /// the first mark of `net.ipv4.tcp_mem` (the kernel limits none of
+    /// them below it), and of the budget of the splits' buffers (half of
+    /// that mark, as set; the kernel doubles them) what their legs have;
+    /// none from a daemon before 1.5.0, or before the relay's first look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<RelayMemory>,
+}
+
+/// The box's TCP memory as the lane relay sees it ([`RelayStatus::memory`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayMemory {
+    pub used_bytes: u64,
+    pub low_bytes: u64,
+    pub granted_bytes: u64,
+    pub budget_bytes: u64,
+    /// New connections go the plain way now (through the tunnel as without
+    /// the relay): the kernel is under pressure (its TCP holds more than
+    /// the second mark, until less than the first), or the budget has no
+    /// room for one more split with the least buffers (128 KiB) beside
+    /// those that carry data (idle ones do not count).
+    /// Those the relay carries go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain: bool,
+    /// How often that began since the start.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub plain_times: u64,
 }
 
 /// The subflows of one lane of the lane relay ([`RelayStatus`]).
@@ -2088,6 +2156,26 @@ impl RelayStatus {
         }
         if self.short_drops > 0 {
             out.push_str(&format!(" ({} that did not fit dropped)", self.short_drops));
+        }
+        if let Some(m) = &self.memory
+            && (m.plain || m.plain_times > 0)
+        {
+            let mib = |b: u64| b >> 20;
+            if m.plain {
+                out.push_str(&format!(
+                    "; new connections go the plain way: the TCP memory of this box is short ({} MiB held, {} MiB the first mark of net.ipv4.tcp_mem; the splits' legs have {} of {} MiB)",
+                    mib(m.used_bytes),
+                    mib(m.low_bytes),
+                    mib(m.granted_bytes),
+                    mib(m.budget_bytes)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "; new connections went the plain way {} time{} since the start (the TCP memory of this box was short)",
+                    m.plain_times,
+                    if m.plain_times == 1 { "" } else { "s" }
+                ));
+            }
         }
         if self.outages > 0 {
             out.push_str(&format!(
@@ -2949,6 +3037,10 @@ pub struct Status {
     /// older daemon, or while no network of the box is configured).
     #[serde(default)]
     pub tcp_congestion: Option<CongestionStatus>,
+    /// The addresses of the box itself in VLANs of this network (none from
+    /// an older daemon).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub box_interfaces: Vec<crate::boxif::status::BoxInterfaceStatus>,
 }
 
 /// The TCP congestion control of the box (`tcp_congestion`): the default
@@ -3283,6 +3375,10 @@ pub struct BreakoutStatus {
     /// Its breakout check, where it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<BreakoutCheckStatus>,
+    /// What to know of its settings: the site may switch strict mode off by
+    /// itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// The breakout check of one VLAN (see `wanderlan_core::fwcheck`): whether
@@ -3293,17 +3389,45 @@ pub struct BreakoutCheckStatus {
     /// Where the test packet ends: "firewall" (TTL 1), "behind" (TTL 2) or
     /// "destination".
     pub mode: String,
+    /// How it checks: "fast" (a connection runs while it is tested) or
+    /// "strict" (it waits for the verdict); `None` from an older daemon,
+    /// which knows only the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_mode: Option<String>,
     /// What no answer means: "block" or "allow".
     pub silent: String,
     /// How long a verdict holds for new connections (seconds).
     pub remember_secs: u32,
+    /// How long an "allowed" holds from its test on while the server is
+    /// away (seconds; strict only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outage_secs: Option<u32>,
     /// How long a test waits for an answer (milliseconds).
     pub wait_ms: u32,
+    /// The gateways of the server site that decide (`check_gateway`), in
+    /// their order; empty: the gateway each device uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<CheckedGateway>,
     /// Why new connections pass without a test right now (the tunnel to
     /// the server is down, the box lacks a kernel module, ...); `None`:
-    /// the check runs.
+    /// the check runs. Never in strict mode, where nothing passes without a
+    /// test ([`Self::closed`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+    /// Why the breakout is closed for new connections right now (strict
+    /// only); `None`: it is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<CheckClosed>,
+    /// The connections that wait for their verdict (strict only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<CheckHeld>,
+    /// New connections refused without a verdict (strict only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_closed: Option<CheckRefused>,
+    /// The firewall drops in silence what it does not let out (strict
+    /// only): each refused connection waits the whole `wait_ms`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent_firewall: bool,
     /// Connections tested.
     pub checked: u64,
     /// Of them let through by the firewall.
@@ -3323,9 +3447,141 @@ pub struct BreakoutCheckStatus {
     pub recent: Vec<CheckedFlow>,
 }
 
+impl Status {
+    /// The peers that run a version of wanderlan before `least`, each with
+    /// it (`site3 runs 1.4.0 (c463aa1)`): they refuse a network with keys
+    /// of that release. A peer whose version is not known is not among them.
+    pub fn before_release(&self, least: (u32, u32, u32)) -> Vec<String> {
+        self.peers
+            .iter()
+            .filter_map(|p| {
+                let version = p.version.as_deref()?;
+                if crate::at_least(version, least) {
+                    return None;
+                }
+                Some(if version.is_empty() {
+                    format!("{} runs an older version", p.name)
+                } else {
+                    format!("{} runs {version}", p.name)
+                })
+            })
+            .collect()
+    }
+
+    /// Why a network with `new` breakout checks is not to be applied yet,
+    /// where that `running` has none with the keys of release
+    /// [`crate::config::BreakoutCheck::KEYS_SINCE`]: the peers that cannot
+    /// read them.
+    pub fn strict_check_too_new(
+        &self,
+        running: &crate::config::Network,
+        new: &crate::config::Network,
+    ) -> Option<String> {
+        let has = |n: &crate::config::Network| {
+            n.sites
+                .iter()
+                .any(|s| s.breakout.values().any(|b| b.check.has_new_keys()))
+        };
+        if has(running) || !has(new) {
+            return None;
+        }
+        let old = self.before_release(crate::config::BreakoutCheck::KEYS_SINCE);
+        (!old.is_empty()).then(|| {
+            format!(
+                "{}, which cannot read check_mode, check_gateway and check_outage and would refuse the whole network: update it first",
+                old.join(", ")
+            )
+        })
+    }
+}
+
 impl BreakoutCheckStatus {
     /// The most connections in `recent`.
     pub const RECENT: usize = 8;
+
+    /// Whether new connections wait for their verdict.
+    pub fn strict(&self) -> bool {
+        self.check_mode.as_deref() == Some("strict")
+    }
+}
+
+/// A strict breakout that is closed for new connections
+/// ([`BreakoutCheckStatus::closed`]). Running ones go on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckClosed {
+    /// "server_away" (the server does not answer, no tunnel leads to it),
+    /// "no_gateway" (none of `check_gateway` answers) or "not_ready" (the
+    /// check does not run on this box).
+    pub reason: String,
+    /// The reason in words.
+    pub text: String,
+    /// Since when (seconds since the epoch).
+    pub since: u64,
+    /// So many targets still work: they were let through within
+    /// `outage_secs`.
+    pub remembered: u64,
+    /// The last of them does for that many seconds.
+    pub remembered_secs: u32,
+}
+
+/// The new connections of a strict breakout that wait
+/// ([`BreakoutCheckStatus::held`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckHeld {
+    /// Waiting now.
+    pub now: u64,
+    /// That waited, since the check began.
+    pub total: u64,
+    /// How long they waited in the last ten minutes, on average and at most
+    /// (milliseconds); `None`: none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_mean_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_max_ms: Option<u32>,
+}
+
+/// New connections a strict breakout refused without a verdict, by their
+/// reason ([`BreakoutCheckStatus::refused_closed`]). What a device sends
+/// again counts again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRefused {
+    /// The server was away, or the check did not run.
+    pub server_away: u64,
+    /// No gateway answered.
+    pub no_gateway: u64,
+    /// Too many at once.
+    pub too_many: u64,
+    /// Neither TCP, UDP nor a ping.
+    pub protocol: u64,
+    /// TCP that does not begin a connection (one from before a restart of
+    /// the box).
+    pub not_syn: u64,
+}
+
+impl CheckRefused {
+    /// Each reason in words with its count, those that occurred.
+    pub fn reasons(&self) -> Vec<(&'static str, u64)> {
+        [
+            ("server away", self.server_away),
+            ("no gateway", self.no_gateway),
+            ("too many", self.too_many),
+            ("protocol", self.protocol),
+            ("not a new connection", self.not_syn),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .collect()
+    }
+}
+
+/// A gateway the breakout check asks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckedGateway {
+    /// As configured: its address, or its MAC address.
+    pub gateway: String,
+    /// Its MAC address; `None`: it does not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 /// A connection the breakout check cut.
@@ -3369,6 +3625,11 @@ pub struct ReportedBreakout {
     /// Its breakout check ([`BreakoutStatus::check`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<BreakoutCheckStatus>,
+    /// What this site (the server) has to say of it: the client runs fast
+    /// where the network says strict, or may switch strict mode off by
+    /// itself. (Not from the client: it reports none.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl ReportedBreakout {
@@ -3383,6 +3644,7 @@ impl ReportedBreakout {
             ready: b.ready,
             blocked: b.blocked.clone(),
             check: b.check.clone(),
+            notes: Vec::new(),
         }
     }
 }
@@ -4452,6 +4714,43 @@ mod tests {
             replaced.text(),
             "on, ready; 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs (1 replaced: a lane lacked its subflow)"
         );
+        // The box's TCP memory: said where new connections go the plain
+        // way now or did.
+        let mut memory = RelayMemory {
+            used_bytes: 24 << 20,
+            low_bytes: 40 << 20,
+            granted_bytes: 9 << 20,
+            budget_bytes: 10 << 20,
+            plain: true,
+            plain_times: 1,
+        };
+        let short = RelayStatus {
+            ready: false,
+            why: Some(
+                "the TCP memory of this box is short: new connections go the plain way".into(),
+            ),
+            memory: Some(memory.clone()),
+            ..on.clone()
+        };
+        assert_eq!(
+            short.text(),
+            "on, not ready (the TCP memory of this box is short: new connections go the plain way); 1 split now, 7 since the start (1 failed); 64.0 MB to the peer, 1.2 MB from it; 2 warm legs; new connections go the plain way: the TCP memory of this box is short (24 MiB held, 40 MiB the first mark of net.ipv4.tcp_mem; the splits' legs have 9 of 10 MiB)"
+        );
+        memory.plain = false;
+        memory.plain_times = 3;
+        let was = RelayStatus {
+            memory: Some(memory.clone()),
+            ..on.clone()
+        };
+        assert!(was.text().ends_with(
+            "; new connections went the plain way 3 times since the start (the TCP memory of this box was short)"
+        ));
+        memory.plain_times = 0;
+        let fine = RelayStatus {
+            memory: Some(memory),
+            ..on.clone()
+        };
+        assert_eq!(fine.text(), on.text());
         let capped = RelayStatus {
             cap_bytes: Some(302_250),
             rate_bps: Some(100_000_000),

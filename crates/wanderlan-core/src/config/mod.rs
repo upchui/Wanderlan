@@ -5,15 +5,20 @@
 //! numbers), then [`validate`] checks the semantic rules. [`load`] combines
 //! both and attaches line numbers to all diagnostics.
 
+mod box_interface;
+mod check_gateway;
 mod diag;
 mod limits;
 mod model;
 mod raw;
 mod render;
 pub mod settings;
+mod strict;
 mod validate;
 mod vlan;
 
+pub use box_interface::*;
+pub use check_gateway::{CheckGateway, Gateway};
 pub use diag::{ConfigFile, Diagnostic, FieldPath, LineIndex, Severity, SpanMap, has_errors};
 pub use limits::{Limits, MAX_ENTRIES, MAX_SITES};
 pub use model::*;
@@ -22,6 +27,7 @@ pub use raw::{
     parse_network_in, parse_received,
 };
 pub use render::{fingerprint, local_fingerprint, render_local, render_network, unified_diff};
+pub use strict::{CheckPace, OwnOutage, OwnPace};
 pub use validate::{
     COMMIT_TIMEOUT_RANGE, IFNAME_MAX, MSS_MAX, MSS_MIN, PROBE_INTERVAL_MIN, address_error,
     bridge_name_error, control_port_clash, family_name, ifname_error, site_name_error, validate,

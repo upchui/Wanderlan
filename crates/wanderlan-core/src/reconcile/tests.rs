@@ -3491,6 +3491,67 @@ async fn without_writable_sysctls_a_family_breaks_out_only_if_forwarding_is_on()
     );
 }
 
+/// The answers of a strict breakout come in with its mark: the source
+/// checks of the uplink and the router go by it, or the VLAN stays in the
+/// tunnel.
+#[tokio::test]
+async fn a_strict_breakout_checks_sources_by_mark() {
+    let keys = ["eth0", "wlbo20"].map(|dev| format!("ipv4/conf/{dev}/src_valid_mark"));
+    let fast = config_from(&with_breakout("{ 20 = {} }"), "haus2");
+    let strict = config_from(
+        &with_breakout(
+            "{ 20 = { check = \"firewall\", check_mode = \"strict\", check_gateway = \"10.20.0.1\" } }",
+        ),
+        "haus2",
+    );
+    let mut runtime = breakout_runtime();
+    let paths = crate::desired::breakout_sysctl_paths(["eth0"], &runtime.uplinks);
+    assert!(paths.contains(&keys[0]), "{paths:?}");
+    let set = |cfg: &Config, runtime: &Runtime| {
+        let b = &derive(cfg, runtime).breakout[0];
+        assert!(b.v4.is_ok(), "{:?}", b.v4);
+        keys.clone().map(|key| b.sysctls.get(&key).cloned())
+    };
+    let one = Some("1".to_string());
+    assert_eq!(set(&fast, &runtime), [None, None]);
+    assert_eq!(set(&strict, &runtime), [one.clone(), one]);
+    // Nothing can be written: only what is there already serves.
+    runtime.sysctl_writable = false;
+    runtime.sysctls = [
+        ("ipv4/conf/eth0/forwarding".to_string(), "1".to_string()),
+        ("ipv4/conf/default/forwarding".to_string(), "1".to_string()),
+    ]
+    .into();
+    assert_eq!(set(&strict, &runtime), [None, None]);
+    runtime
+        .sysctls
+        .insert("ipv4/conf/all/rp_filter".into(), "2".into());
+    assert_eq!(set(&fast, &runtime), [None, None]);
+    let with = |devs: &[&str]| {
+        let mut runtime = runtime.clone();
+        for dev in devs {
+            runtime
+                .sysctls
+                .insert(format!("ipv4/conf/{dev}/src_valid_mark"), "1".into());
+        }
+        runtime
+    };
+    for devs in [&[][..], &["eth0"], &["default"]] {
+        let kept = derive(&strict, &with(devs));
+        assert!(
+            kept.breakout[0]
+                .v4
+                .as_ref()
+                .is_err_and(|why| why.contains("net.ipv4.conf.eth0.src_valid_mark")),
+            "{devs:?}: {:?}",
+            kept.breakout[0].v4
+        );
+    }
+    for devs in [&["all"][..], &["eth0", "default"]] {
+        assert_eq!(set(&strict, &with(devs)), [None, None], "{devs:?}");
+    }
+}
+
 /// The desired state of heim with every tunnel shaped to `rate` (bit/s),
 /// and a program on the egress of vx-buero (it splits packets).
 fn shaped(rate: Option<u64>) -> Desired {

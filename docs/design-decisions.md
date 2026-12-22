@@ -485,3 +485,37 @@
   the firewall as about the path, so it refuses only while the server
   answers the control probes: an outage of the tunnel must not cut what
   has nothing to do with it.
+* <a id="box-interfaces"></a>**A box interface never touches the main
+  routing table.** An address in a VLAN brings a subnet with it, and DHCP a
+  gateway; either in the main table could take the packets of the tunnel
+  the VLAN comes through, and the box would cut itself off. So each [box
+  interface](box-interfaces.md) has a routing table of its own, and rules
+  lead there only what belongs there. The box answers in the subnet of the
+  VLAN alone, unless `routes` names more: a box reachable through the
+  gateway of every VLAN would be reachable from more places than its owner
+  had in mind. The veth pair is an ordinary port of the bridge, so the BPF
+  programs know nothing of it. The filter is at the ingress of the interface
+  itself and works without connection tracking, which the kernel switches on
+  for the whole network namespace as soon as one rule asks for it, and
+  which would cost every packet of the tunnels. The price: an answer to UDP
+  is let in by address and ports for 60 s, and TCP by its flags (a packet
+  without a connection is answered with a reset by the kernel, as on every
+  open host). DHCP is done by the daemon: a client of the box's own would
+  write the gateway and the DNS servers into the box.
+* **The derived MAC address from the machine id and the hardware, not from
+  the identity.** A DHCP server knows the box by it, and the identity of
+  the site goes with `apt purge`, a reset and a new join. The machine id
+  stays, and the serial number of the hardware tells two boxes from one
+  image apart; so the medium in another board gives another address, as
+  another network card would.
+* **Strict mode holds the packet in the kernel, not the connection in the
+  daemon.** `check_mode = "strict"` is for who needs the opposite of the
+  optimistic way: nothing leaves without a verdict. The first packet waits
+  in a queue of the kernel and goes on as it came, with its options and its
+  data; no proxy stands between the two ends. Whatever fails, fails closed:
+  no daemon, no table, no answer, a full queue, a device beyond its limit.
+  Only the gateway named in `check_gateway` may say yes. All of it is in the
+  way of new connections only; a running one, on the fast path or off it,
+  meets a comparison of its mark. It is a setting per VLAN and not the
+  default: every connection to a new target waits a round trip, and an
+  outage of the server closes the breakout.

@@ -13,3 +13,8 @@ trunk = "ens19"    # local interface carrying the VLANs (tagged trunk)
 # [tunnels.heim]
 # trunk = "ens20"
 # mode = "nat"
+
+# Optional: an address of this box itself in VLAN 10, reached by SSH and ping
+# from the subnet of that VLAN (the tunnels and the uplink stay as they are).
+# [interfaces.10]
+# ipv4 = "dhcp"    # or an address with its prefix, "192.0.2.57/24"

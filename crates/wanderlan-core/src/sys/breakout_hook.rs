@@ -1571,9 +1571,15 @@ mod tests {
         [&[kind, code, 0, 0][..], &word, data].concat()
     }
 
-    /// A TCP header with `flags`.
+    /// The sequence number of [`tcp_flags`], and what it acknowledges.
+    const SEQ: u32 = 0x0102_0304;
+    const ACK: u32 = 0x0506_0708;
+
+    /// A TCP header with `flags`, [`SEQ`] and [`ACK`].
     fn tcp_flags(sport: u16, dport: u16, flags: u8) -> Vec<u8> {
         let mut t = tcp(sport, dport);
+        t[4..8].copy_from_slice(&SEQ.to_be_bytes());
+        t[8..12].copy_from_slice(&ACK.to_be_bytes());
         t[13] = flags;
         t
     }
@@ -1602,13 +1608,15 @@ mod tests {
         }
     }
 
-    /// An answer as the program writes it, `at` 1 (the time aside).
+    /// An answer as the program writes it, `at` 1 (the time aside), from
+    /// the gateway through the tunnel.
     fn answer(
         kind: AnswerKind,
         icmp_type: u8,
         icmp_code: u8,
         ttl: u8,
         from: IpAddr,
+        number: u32,
     ) -> ProbeAnswer {
         ProbeAnswer {
             at: 1,
@@ -1617,6 +1625,9 @@ mod tests {
             icmp_code,
             ttl,
             from,
+            tunnel: TUNNEL,
+            mac: GATEWAY,
+            number,
         }
     }
 
@@ -1649,6 +1660,8 @@ mod tests {
         let tcp6 = probe(FAMILY_V6, PROTO_TCP, 40000, 443);
         let udp6 = probe(FAMILY_V6, PROTO_UDP, 5000, 53);
         let ping6 = probe(FAMILY_V6, PROTO_ICMPV6, 0x5678, 0);
+        // The second word of UDP's header: its length, its checksum.
+        let quoted_udp = 12 << 16;
         vec![
             (
                 "IPv4: time exceeded, TCP quoted",
@@ -1661,7 +1674,7 @@ mod tests {
                     &icmp(11, 0, [0; 4], &quoted4(6, &[], syn4)),
                 )),
                 tcp4,
-                answer(AnswerKind::TimeExceeded, 11, 0, 62, hop4),
+                answer(AnswerKind::TimeExceeded, 11, 0, 62, hop4, SEQ),
             ),
             (
                 "IPv4: unreachable, UDP quoted with IP options",
@@ -1679,7 +1692,7 @@ mod tests {
                     ),
                 )),
                 udp4,
-                answer(AnswerKind::Unreachable, 3, 3, 60, public4),
+                answer(AnswerKind::Unreachable, 3, 3, 60, public4, quoted_udp),
             ),
             (
                 "IPv4: time exceeded, an echo quoted",
@@ -1692,7 +1705,7 @@ mod tests {
                     &icmp(11, 0, [0; 4], &quoted4(1, &[], &echo(8, 0x1234))),
                 )),
                 ping4,
-                answer(AnswerKind::TimeExceeded, 11, 0, 62, hop4),
+                answer(AnswerKind::TimeExceeded, 11, 0, 62, hop4, 0x1234_0001),
             ),
             (
                 "IPv4: TCP reset",
@@ -1705,7 +1718,7 @@ mod tests {
                     &tcp_flags(443, 40000, 0x14),
                 )),
                 tcp4,
-                answer(AnswerKind::TcpReset, 0, 0, 57, public4),
+                answer(AnswerKind::TcpReset, 0, 0, 57, public4, ACK),
             ),
             (
                 "IPv4: SYN-ACK",
@@ -1718,7 +1731,7 @@ mod tests {
                     &tcp_flags(443, 40000, 0x12),
                 )),
                 tcp4,
-                answer(AnswerKind::SynAck, 0, 0, 57, public4),
+                answer(AnswerKind::SynAck, 0, 0, 57, public4, ACK),
             ),
             (
                 "IPv4: another TCP segment",
@@ -1731,19 +1744,19 @@ mod tests {
                     &tcp_flags(443, 40000, 0x10),
                 )),
                 tcp4,
-                answer(AnswerKind::Other, 0, 0, 57, public4),
+                answer(AnswerKind::Other, 0, 0, 57, public4, ACK),
             ),
             (
                 "IPv4: UDP",
                 to_device(&ip4(PUBLIC4, DEVICE4, 57, 17, &[], &udp(53, 5000))),
                 udp4,
-                answer(AnswerKind::Udp, 0, 0, 57, public4),
+                answer(AnswerKind::Udp, 0, 0, 57, public4, 0),
             ),
             (
                 "IPv4: echo reply",
                 to_device(&ip4(PUBLIC4, DEVICE4, 57, 1, &[], &echo(0, 0x1234))),
                 ping4,
-                answer(AnswerKind::EchoReply, 0, 0, 57, public4),
+                answer(AnswerKind::EchoReply, 0, 0, 57, public4, 0),
             ),
             (
                 "IPv6: time exceeded, TCP quoted",
@@ -1755,7 +1768,7 @@ mod tests {
                     &icmp(3, 0, [0; 4], &quoted6(6, syn6)),
                 )),
                 tcp6,
-                answer(AnswerKind::TimeExceeded, 3, 0, 61, hop6),
+                answer(AnswerKind::TimeExceeded, 3, 0, 61, hop6, SEQ),
             ),
             (
                 "IPv6: unreachable, UDP quoted",
@@ -1767,7 +1780,7 @@ mod tests {
                     &icmp(1, 4, [0; 4], &quoted6(17, &udp(5000, 53)[..8])),
                 )),
                 udp6,
-                answer(AnswerKind::Unreachable, 1, 4, 55, public6),
+                answer(AnswerKind::Unreachable, 1, 4, 55, public6, quoted_udp),
             ),
             (
                 "IPv6: packet too big",
@@ -1779,7 +1792,7 @@ mod tests {
                     &icmp(2, 0, [0, 0, 5, 0], &quoted6(6, syn6)),
                 )),
                 tcp6,
-                answer(AnswerKind::Other, 2, 0, 61, hop6),
+                answer(AnswerKind::Other, 2, 0, 61, hop6, SEQ),
             ),
             (
                 "IPv6: time exceeded, an echo quoted",
@@ -1791,25 +1804,25 @@ mod tests {
                     &icmp(3, 0, [0; 4], &quoted6(58, &echo(128, 0x5678))),
                 )),
                 ping6,
-                answer(AnswerKind::TimeExceeded, 3, 0, 61, hop6),
+                answer(AnswerKind::TimeExceeded, 3, 0, 61, hop6, 0x5678_0001),
             ),
             (
                 "IPv6: TCP reset",
                 to_device(&ip6(PUBLIC6, DEVICE6, 55, 6, &tcp_flags(443, 40000, 0x04))),
                 tcp6,
-                answer(AnswerKind::TcpReset, 0, 0, 55, public6),
+                answer(AnswerKind::TcpReset, 0, 0, 55, public6, ACK),
             ),
             (
                 "IPv6: UDP",
                 to_device(&ip6(PUBLIC6, DEVICE6, 55, 17, &udp(53, 5000))),
                 udp6,
-                answer(AnswerKind::Udp, 0, 0, 55, public6),
+                answer(AnswerKind::Udp, 0, 0, 55, public6, 0),
             ),
             (
                 "IPv6: echo reply",
                 to_device(&ip6(PUBLIC6, DEVICE6, 55, 58, &echo(129, 0x5678))),
                 ping6,
-                answer(AnswerKind::EchoReply, 129, 0, 55, public6),
+                answer(AnswerKind::EchoReply, 129, 0, 55, public6, 0),
             ),
         ]
     }
@@ -2370,8 +2383,8 @@ mod tests {
         let (_, answer, key, _) = answers().swap_remove(0);
         let mut maps = check_maps(1, &[key]);
         for (what, frame, ret, insns, loads) in [
-            ("a test waits, a short frame", &public, pass, 153, 4),
-            ("its answer", &answer, shot, 178, 3),
+            ("a test waits, a short frame", &public, pass, 154, 4),
+            ("its answer", &answer, shot, 189, 3),
         ] {
             let skb = Skb {
                 came_in_on: TUNNEL,

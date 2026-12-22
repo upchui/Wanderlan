@@ -73,6 +73,15 @@ address (forward the port at the router in front too). CLI:
 `wanderlan forward off office camera`, `wanderlan forward remove office 1`;
 `wanderlan forward` lists them. See [Port forwards](port-forwards.md).
 
+**Reach the box itself in a VLAN.** VLANs (`3`), `b`, `n`: the VLAN, DHCP or
+an address, and what is open (SSH and ping); then `c`. CLI: `wanderlan
+interface add 10 --confirm` (DHCP), `wanderlan interface add 20 --ipv4
+192.0.2.57/24 --confirm`; `wanderlan interface` shows the address, `wanderlan
+interface remove 10` removes it. The box is reached there from the subnet of
+the VLAN only; from another one after `wanderlan interface set 10 --routes
+198.51.100.0/24`. The route of the box to its uplink never changes. See [Box
+interfaces](box-interfaces.md).
+
 **Let a client change its own tunnel, move it.** Sites, `e` on the site:
 "Changes" (only the server, only the client, or both) and "Server" (none: a
 server; or the site it is a client of). A site added by hand is a client of

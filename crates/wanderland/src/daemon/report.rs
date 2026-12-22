@@ -226,21 +226,113 @@ impl Controller {
             })
             .map(|(site, (at, breakouts))| {
                 let age = at.elapsed();
+                let mut breakouts = breakouts.clone();
+                if let Some(client) = cfg.network.site(*site) {
+                    let version = self.runtime.peer_versions.get(site).map(String::as_str);
+                    for b in &mut breakouts {
+                        b.notes = notes(client, version, b);
+                    }
+                }
                 ClientBreakouts {
                     site: cfg.network.label(*site),
                     site_id: site.to_string(),
                     age_secs: age.as_secs(),
                     stale: age > REPORT_STALE,
-                    breakouts: breakouts.clone(),
+                    breakouts,
                 }
             })
             .collect()
     }
 }
 
+/// What a server says of a breakout its client `site` (which runs
+/// `version`) reported: that it runs fast, or without the check, where the
+/// network says strict, and that the client may switch strict mode off by
+/// itself.
+fn notes(site: &config::Site, version: Option<&str>, b: &ReportedBreakout) -> Vec<String> {
+    let Some(wanted) = site.breakout.get(&b.vid).map(|w| w.check) else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    // (What has no way out yet, or none any more, lets nothing out.)
+    let runs = match &b.check {
+        Some(c) if c.strict() => None,
+        Some(_) => Some("runs fast"),
+        None => b.ready.then_some("runs without the check"),
+    };
+    if let Some(runs) = runs.filter(|_| wanted.strict()) {
+        let old = version
+            .is_some_and(|v| !wanderlan_core::at_least(v, config::BreakoutCheck::KEYS_SINCE));
+        notes.push(match version {
+            Some("") if old => {
+                format!("it {runs}: its version of wanderlan does not know strict")
+            }
+            Some(v) if old => format!(
+                "it {runs}: {} does not know strict",
+                wanderlan_core::release(v)
+            ),
+            _ => format!("it still {runs}: it has not taken over the network with strict yet"),
+        });
+    }
+    notes.extend(wanted.left_to(site));
+    notes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_says_where_a_client_runs_fast_or_may_end_strict() {
+        let mut site = config::Site {
+            uplink: Some(SiteId::from_bytes([1; 32])),
+            changes: config::Changes::Server,
+            ..config::Site::new("site3", std::net::Ipv4Addr::new(192, 0, 2, 3))
+        };
+        let mut check = config::BreakoutCheck {
+            mode: config::CheckMode::Firewall,
+            pace: config::CheckPace::Strict,
+            ..config::BreakoutCheck::default()
+        };
+        site.breakout.entry(20).or_default().check = check;
+        let reported = |mode: Option<&str>| ReportedBreakout {
+            vid: 20,
+            check: Some(wanderlan_core::api::BreakoutCheckStatus {
+                check_mode: mode.map(str::to_string),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let said = |site: &config::Site, version, mode| notes(site, version, &reported(mode));
+        assert!(said(&site, Some("1.5.0"), Some("strict")).is_empty());
+        let old = said(&site, Some("1.4.0 (c463aa1)"), None);
+        assert_eq!(old, ["it runs fast: 1.4.0 does not know strict"]);
+        assert!(said(&site, Some(""), None)[0].contains("does not know strict"));
+        assert!(said(&site, Some("1.5.0"), Some("fast"))[0].contains("not taken over"));
+        // Without any check, where it lets something out.
+        let mut none = ReportedBreakout {
+            ready: true,
+            ..reported(None)
+        };
+        none.check = None;
+        assert_eq!(
+            notes(&site, Some("1.4.0 (c463aa1)"), &none),
+            ["it runs without the check: 1.4.0 does not know strict"]
+        );
+        none.ready = false;
+        assert!(notes(&site, Some("1.4.0"), &none).is_empty());
+        // It may change its own tunnel.
+        site.changes = config::Changes::Both;
+        let left = said(&site, Some("1.5.0"), Some("strict"));
+        assert!(
+            left.len() == 1 && left[0].contains("changes = \"server\""),
+            "{left:?}"
+        );
+        // Not where the network says fast.
+        check.pace = config::CheckPace::Fast;
+        site.breakout.entry(20).or_default().check = check;
+        assert!(said(&site, Some("1.4.0"), None).is_empty());
+    }
 
     #[test]
     fn a_client_sends_its_report_when_it_is_due() {

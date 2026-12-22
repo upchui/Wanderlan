@@ -13,10 +13,12 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use super::box_interface::BoxInterfaces;
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
     RelayQueue, RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
+use super::strict::OwnPace;
 use crate::identity::SiteId;
 
 const NETWORK_HEADER: &str = "\
@@ -329,14 +331,30 @@ fn check_fields(check: &super::BreakoutCheck) -> Vec<String> {
     if check.mode != default.mode {
         fields.push(format!("check = {}", quote(check.mode.as_str())));
     }
+    if check.pace != default.pace {
+        fields.push(format!("check_mode = {}", quote(check.pace.as_str())));
+    }
     if check.silent != default.silent {
         fields.push(format!("check_silent = {}", quote(check.silent.as_str())));
     }
     if check.remember_secs != default.remember_secs {
         fields.push(format!("check_remember = {}", check.remember_secs));
     }
+    if let Some(secs) = check.outage_secs {
+        fields.push(format!("check_outage = {secs}"));
+    }
     if check.wait_ms != default.wait_ms {
         fields.push(format!("check_wait = {}", check.wait_ms));
+    }
+    let gateways: Vec<String> = check
+        .gateway
+        .iter()
+        .map(|g| quote(&g.to_string()))
+        .collect();
+    match &gateways[..] {
+        [] => {}
+        [one] => fields.push(format!("check_gateway = {one}")),
+        more => fields.push(format!("check_gateway = [{}]", more.join(", "))),
     }
     fields
 }
@@ -446,6 +464,16 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
             local.breakout_fastpath.as_str()
         );
     }
+    if local.breakout_check_mode != OwnPace::default() {
+        let _ = writeln!(
+            out,
+            "breakout_check_mode = \"{}\"",
+            local.breakout_check_mode.as_str()
+        );
+    }
+    if let Some(secs) = local.breakout_check_outage.0 {
+        let _ = writeln!(out, "breakout_check_outage = {secs}");
+    }
     if local.tcp_congestion != TcpCongestion::default() {
         let _ = writeln!(
             out,
@@ -500,8 +528,13 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         )
         .chain(local.shapes.keys())
         .chain(local.lanes.keys())
+        .chain(local.tunnel_interfaces.keys())
         .copied()
         .collect();
+    if !local.interfaces.is_empty() {
+        out.push_str("\n# Addresses of this box in VLANs of the network (wanderlan interface).\n");
+        box_interfaces(&mut out, "interfaces", &local.interfaces);
+    }
     for site in sites {
         let trunk = local.tunnel_trunks.get(&site);
         let mode = local.tunnel_pin(site);
@@ -605,8 +638,25 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         if let Some(address) = address {
             let _ = writeln!(out, "address = \"{address}\"");
         }
+        if let Some(interfaces) = local.tunnel_interfaces.get(&site) {
+            out.push_str("\n# Addresses of this box in VLANs of its trunk.\n");
+            let table = format!("tunnels.{}.interfaces", quote(&site.to_string()));
+            box_interfaces(&mut out, &table, interfaces);
+        }
     }
     out
+}
+
+/// The box interfaces of one segment, each a table of its own below
+/// `table`.
+fn box_interfaces(out: &mut String, table: &str, interfaces: &BoxInterfaces) {
+    for (i, (vid, interface)) in interfaces.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "[{table}.{vid}]");
+        interface.render(out);
+    }
 }
 
 /// The own ports of a site (nothing for the default ones).

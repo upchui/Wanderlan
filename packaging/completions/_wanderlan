@@ -354,13 +354,18 @@ _arguments "${_arguments_options[@]}" : \
 '--upnp=[Whether the devices of the VLANs may open ports on the uplink themselves, so the internet reaches them there (UPnP and NAT-PMP, answered by the box; IPv4)\: "on" or "off"]:UPNP:(on off)' \
 '--natpmp=[With UPnP\: NAT-PMP too ("on") or UPnP alone ("off", as --upnp on leaves it where UPnP was off; NAT-PMP takes the sender address on trust, UDP\: one device can open a port to another)]:NATPMP:(on off)' \
 '--check=[The breakout check\: every new connection of the breakout passes at once, a test packet of the same device to the same destination goes through the tunnel and the firewall of the server site, and what that firewall refuses is cut. Where the test ends\: "firewall" (TTL 1, at the gateway; only for pfSense and OPNsense, whose rules come before the TTL), "behind" (TTL 2, at the router behind it; any firewall), "destination" (a real attempt, the destination sees it) or "off" (the default)]:CHECK:(firewall behind destination off)' \
+'--check-mode=[What a new connection does until the firewall has answered\: "fast" (it passes at once and is cut shortly after when the firewall refuses it; while the server does not answer, everything passes untested; the default) or "strict" (its first packet waits in the box, one round through the tunnel; without a verdict nothing leaves, and while the server does not answer the breakout is closed for new connections). "strict" needs --check-gateway and goes neither with --upnp on nor with --check-silent allow]:CHECK_MODE:(fast strict)' \
 '--check-silent=[What a test without an answer means\: "block" (refused, as a Block rule drops silently; the default) or "allow" (only an answer that refuses cuts)]:CHECK_SILENT:(block allow)' \
 '--check-remember=[How long a verdict holds for new connections of the same device to the same destination and port, 1 to 86400 seconds (default 60)]:SECONDS:_default' \
+'--check-outage=[With --check-mode strict\: how long after its last test a target the firewall let through still works while the server does not answer, 0 to 86400 seconds (0\: nothing new leaves any more as soon as it is away), or "default" (as long as --check-remember). It works only as long as the device still knows the address of its gateway, in the lab about 12 seconds after the outage began\: nobody tells it that address while the server is away. As soon as the server answers again only --check-remember counts]:SECONDS:_default' \
 '--check-wait=[How long a test waits for an answer, 100 to 10000 milliseconds (default 1000)]:MS:_default' \
+'--check-gateway=[The gateways of the VLAN at the server site whose firewall decides, with commas\: addresses in the VLAN or MAC addresses, e.g. 10.20.0.1 or, for a pair of firewalls, the shared address and those of both. The tests go to the first one, and only they answer. "none"\: the gateway each device uses (the default)]:GATEWAYS:_default' \
+'(--uplink --except --upnp --natpmp --check --check-mode --check-silent --check-remember --check-outage --check-wait --check-gateway --confirm --dry-run --timeout)--forget=[The breakout checks of these VLANs of this site forget their verdicts now, e.g. 20,30 or "all"\: after a change at the firewall, the next connection of every device is tested anew]:VLANS:_default' \
 '(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
-'(--uplink --except --upnp --natpmp --check --check-silent --check-remember --check-wait --confirm --dry-run --timeout)--json[Print the breakouts of this site as JSON (without arguments)]' \
+'--cut[With --forget\: end the connections that run through these breakouts too (the devices open them again, then tested)]' \
+'(--uplink --except --upnp --natpmp --check --check-mode --check-silent --check-remember --check-outage --check-wait --check-gateway --forget --confirm --dry-run --timeout)--json[Print the breakouts of this site as JSON (without arguments)]' \
 '(--dry-run)--confirm[Confirm the change right away]' \
 '(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
 '-h[Print help (see more with '\''--help'\'')]' \
@@ -617,6 +622,8 @@ skip-conntrack\:"Which tunnel packets skip connection tracking\: clients (the cl
 fragments\:"Where IPv4 packets too large for the path are split\: auto (by this box towards the peers whose path loses fragments, else the tunnel packets outside; over IPv6 always by this box), inside (by this box towards every peer), outside. A tunnel with several lanes splits them by this box or between the boxes with each of the three"
 shape\:"What this box sends into a tunnel at most, counted as IP packets on the path\: off, auto, or a rate such as 90mbit; for every tunnel, or with a site for the one to it\: \`<site> 90mbit\`, \`<site> auto\`, \`<site> off\`, \`<site> default\` (as the box). On an encrypted tunnel it holds over all lanes and for everything in it, the lane relay too, and auto learns the rate in running traffic\: just below the one above which the path drops, and no limit until it knows it. On a plain tunnel (and an encrypted one with priority) it is a shaper (cake), and auto takes 90 % of what a speed test or calibration measured towards the peer. Several tunnels share the upload of the box\: with rates of your own, keep their sum below it"
 breakout-fastpath\:"The fast path of the local breakouts of this box (a flowtable)\: on (established connections skip connection tracking, routing and the firewall of the box) or off"
+breakout-check-mode\:"The mode of the breakout checks on this box\: network (as each VLAN says it there) or strict (every check of this box holds a new connection until the firewall at the server site has answered). A box can only be stricter than the network. A VLAN whose check has no check_gateway, or with UPnP, stays in the tunnel with it"
+breakout-check-outage\:"How long after its last test a target the firewall allowed still counts while the server is away, with a strict breakout check\: network (check_outage of each VLAN) or seconds, 0 to 86400 (0\: every new connection is refused then). A box can only shorten the time of the network. It works only as long as the device still knows the address of its gateway, in the lab about 12 seconds after the outage began"
 tcp-congestion\:"The TCP congestion control of this box itself, not of the devices behind it\: bbr (in place of the kernel'\''s own default, cubic) or system (the box'\''s own)"
 bridge\:"The name of the bridge of the default trunk (br0; another where this box has a br0 of its own; at most 15 characters). A new name makes a new bridge\: the trunk and the tunnels are off a bridge for a moment"
 storm\:"The most broadcast and multicast frames per second of a VLAN into each tunnel (the rest is dropped)\: off, or e.g. 1000"
@@ -942,6 +949,146 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (off)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(interface)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_wanderlan__subcmd__interface_commands" \
+"*::: :->interface" \
+&& ret=0
+
+    case $state in
+    (interface)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:wanderlan-interface-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--json[Print JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(add)
+_arguments "${_arguments_options[@]}" : \
+'--tunnel=[The site whose tunnel has a trunk of its own\: the VLAN of that trunk]:SITE:_default' \
+'--mac=[Its MAC address\: "derived" (the default\: computed from this box, the network and the VLAN, the same after a reinstallation), "random" (drawn once and kept) or an address of your own]:MAC:_default' \
+'--ipv4=["dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off"]:IPV4:_default' \
+'--gateway=[The gateway of the VLAN, "auto"\: the one DHCP names. Used only for --routes and --default-route]:GATEWAY:_default' \
+'--ipv6=["off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix]:IPV6:_default' \
+'--gateway6=[As --gateway, "auto"\: the router that advertises itself]:GATEWAY6:_default' \
+'--routes=[Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default)\: only the subnet of the VLAN]:ROUTES:_default' \
+'--default-route=[New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink]:DEFAULT_ROUTE:(on off)' \
+'--dns=[DNS servers for --dns-domains; "none"\: those of DHCP]:DNS:_default' \
+'--dns-domains=[The domains these DNS servers are asked for (needs systemd-resolved); "none" (the default)\: they are only shown]:DNS_DOMAINS:_default' \
+'--allow=[What the VLAN reaches on this box\: ssh, ping, http, https, snmp, or ports such as tcp/8443 or udp/5000-5010; "none"\: nothing. Default\: ssh,ping]:ALLOW:_default' \
+'--allow-from=[Only from these addresses or networks; "none" (the default)\: from everyone this box answers]:ALLOW_FROM:_default' \
+'(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'(--dry-run)--confirm[Confirm the change right away]' \
+'(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':vlan -- The VLAN (in the network), or "native":_default' \
+&& ret=0
+;;
+(set)
+_arguments "${_arguments_options[@]}" : \
+'--tunnel=[The site whose tunnel has a trunk of its own]:SITE:_default' \
+'--mac=[Its MAC address\: "derived" (the default\: computed from this box, the network and the VLAN, the same after a reinstallation), "random" (drawn once and kept) or an address of your own]:MAC:_default' \
+'--ipv4=["dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off"]:IPV4:_default' \
+'--gateway=[The gateway of the VLAN, "auto"\: the one DHCP names. Used only for --routes and --default-route]:GATEWAY:_default' \
+'--ipv6=["off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix]:IPV6:_default' \
+'--gateway6=[As --gateway, "auto"\: the router that advertises itself]:GATEWAY6:_default' \
+'--routes=[Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default)\: only the subnet of the VLAN]:ROUTES:_default' \
+'--default-route=[New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink]:DEFAULT_ROUTE:(on off)' \
+'--dns=[DNS servers for --dns-domains; "none"\: those of DHCP]:DNS:_default' \
+'--dns-domains=[The domains these DNS servers are asked for (needs systemd-resolved); "none" (the default)\: they are only shown]:DNS_DOMAINS:_default' \
+'--allow=[What the VLAN reaches on this box\: ssh, ping, http, https, snmp, or ports such as tcp/8443 or udp/5000-5010; "none"\: nothing. Default\: ssh,ping]:ALLOW:_default' \
+'--allow-from=[Only from these addresses or networks; "none" (the default)\: from everyone this box answers]:ALLOW_FROM:_default' \
+'(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'(--dry-run)--confirm[Confirm the change right away]' \
+'(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':vlan -- The VLAN (in the network), or "native":_default' \
+&& ret=0
+;;
+(renew)
+_arguments "${_arguments_options[@]}" : \
+'--tunnel=[The site whose tunnel has a trunk of its own]:SITE:_default' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+':vlan -- The VLAN (in the network), or "native":_default' \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" : \
+'--tunnel=[The site whose tunnel has a trunk of its own]:SITE:_default' \
+'(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'(--dry-run)--confirm[Confirm the change right away]' \
+'(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':vlan -- The VLAN (in the network), or "native":_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_wanderlan__subcmd__interface__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:wanderlan-interface-help-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(add)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(renew)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(remove)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -1322,6 +1469,42 @@ _arguments "${_arguments_options[@]}" : \
     ;;
 esac
 ;;
+(interface)
+_arguments "${_arguments_options[@]}" : \
+":: :_wanderlan__subcmd__help__subcmd__interface_commands" \
+"*::: :->interface" \
+&& ret=0
+
+    case $state in
+    (interface)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:wanderlan-help-interface-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(add)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(renew)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
 (history)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -1396,6 +1579,7 @@ _wanderlan_commands() {
 'networks:The networks of this box\: one box can take part in several networks, each with its own sites, identity and ports' \
 'upnp:The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing them' \
 'forward:Port forwards of clients\: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments\: the forwards of the network' \
+'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). Only its own subnet, until --routes or --default-route name more. Without arguments\: the interfaces of this box' \
 'history:The changes of the network this site kept (its last 100 revisions)\: when each was confirmed here, how it came (made here and by whom, via a peer, a join, the files), which sites signed it and how many lines it changed. With a revision\: what it changed' \
 'revert:Take back the change that made a revision; the changes after it stay (refused where one of them changed the same part again, or where this site did not keep the revision before it). With --to\: the whole network as it was at a revision (later changes and the sites added since go, sites removed since come back). Applied like every change\: who may change what and the signatures count' \
 'backup:Back up this box (as root)\: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of --passphrase-file). \`wanderlan restore\` puts it back' \
@@ -1560,6 +1744,7 @@ _wanderlan__subcmd__help_commands() {
 'networks:The networks of this box\: one box can take part in several networks, each with its own sites, identity and ports' \
 'upnp:The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing them' \
 'forward:Port forwards of clients\: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments\: the forwards of the network' \
+'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). Only its own subnet, until --routes or --default-route name more. Without arguments\: the interfaces of this box' \
 'history:The changes of the network this site kept (its last 100 revisions)\: when each was confirmed here, how it came (made here and by whom, via a peer, a join, the files), which sites signed it and how many lines it changed. With a revision\: what it changed' \
 'revert:Take back the change that made a revision; the changes after it stay (refused where one of them changed the same part again, or where this site did not keep the revision before it). With --to\: the whole network as it was at a revision (later changes and the sites added since go, sites removed since come back). Applied like every change\: who may change what and the signatures count' \
 'backup:Back up this box (as root)\: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of --passphrase-file). \`wanderlan restore\` puts it back' \
@@ -1654,6 +1839,42 @@ _wanderlan__subcmd__help__subcmd__history_commands() {
 _wanderlan__subcmd__help__subcmd__init_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan help init commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__interface_commands] )) ||
+_wanderlan__subcmd__help__subcmd__interface_commands() {
+    local commands; commands=(
+'list:List the interfaces with their addresses and how they are (the default)' \
+'add:Give this box an address in a VLAN, e.g. \`wanderlan interface add 10\` (DHCP), \`wanderlan interface add 20 --ipv4 192.0.2.57/24\`' \
+'set:Change an interface; what is not given stays as it is. E.g. \`wanderlan interface set 10 --allow ssh,ping,https\`' \
+'renew:Ask the DHCP server or the router of the VLAN for an address now' \
+'remove:Remove an interface with its address' \
+    )
+    _describe -t commands 'wanderlan help interface commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__interface__subcmd__add_commands] )) ||
+_wanderlan__subcmd__help__subcmd__interface__subcmd__add_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help interface add commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__interface__subcmd__list_commands] )) ||
+_wanderlan__subcmd__help__subcmd__interface__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help interface list commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__interface__subcmd__remove_commands] )) ||
+_wanderlan__subcmd__help__subcmd__interface__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help interface remove commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__interface__subcmd__renew_commands] )) ||
+_wanderlan__subcmd__help__subcmd__interface__subcmd__renew_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help interface renew commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__interface__subcmd__set_commands] )) ||
+_wanderlan__subcmd__help__subcmd__interface__subcmd__set_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help interface set commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__help__subcmd__invite_commands] )) ||
 _wanderlan__subcmd__help__subcmd__invite_commands() {
@@ -1912,6 +2133,85 @@ _wanderlan__subcmd__history_commands() {
 _wanderlan__subcmd__init_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan init commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface_commands] )) ||
+_wanderlan__subcmd__interface_commands() {
+    local commands; commands=(
+'list:List the interfaces with their addresses and how they are (the default)' \
+'add:Give this box an address in a VLAN, e.g. \`wanderlan interface add 10\` (DHCP), \`wanderlan interface add 20 --ipv4 192.0.2.57/24\`' \
+'set:Change an interface; what is not given stays as it is. E.g. \`wanderlan interface set 10 --allow ssh,ping,https\`' \
+'renew:Ask the DHCP server or the router of the VLAN for an address now' \
+'remove:Remove an interface with its address' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'wanderlan interface commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__add_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__add_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface add commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__help_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__help_commands() {
+    local commands; commands=(
+'list:List the interfaces with their addresses and how they are (the default)' \
+'add:Give this box an address in a VLAN, e.g. \`wanderlan interface add 10\` (DHCP), \`wanderlan interface add 20 --ipv4 192.0.2.57/24\`' \
+'set:Change an interface; what is not given stays as it is. E.g. \`wanderlan interface set 10 --allow ssh,ping,https\`' \
+'renew:Ask the DHCP server or the router of the VLAN for an address now' \
+'remove:Remove an interface with its address' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'wanderlan interface help commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__help__subcmd__add_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__help__subcmd__add_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface help add commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__help__subcmd__help_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface help help commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__help__subcmd__list_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface help list commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__help__subcmd__remove_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__help__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface help remove commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__help__subcmd__renew_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__help__subcmd__renew_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface help renew commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__help__subcmd__set_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__help__subcmd__set_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface help set commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__list_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface list commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__remove_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface remove commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__renew_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__renew_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface renew commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__interface__subcmd__set_commands] )) ||
+_wanderlan__subcmd__interface__subcmd__set_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan interface set commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__invite_commands] )) ||
 _wanderlan__subcmd__invite_commands() {

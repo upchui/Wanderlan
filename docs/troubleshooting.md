@@ -33,6 +33,26 @@
   module). Changes here wait for it, so nothing is lost on either side; it
   is tried again by itself, less and less often (at most every 10 minutes,
   at once when the peer has another revision).
+* **The box is not reached at its address in a VLAN**: `wanderlan
+  interface` says from where it is reached. From another subnet only with
+  that one in `routes` (`wanderlan interface set <vlan> --routes
+  198.51.100.0/24`), and only the services in `allow`. A note names another
+  firewall on the box that drops what it does not accept (ufw, Proxmox VE):
+  allow it there too.
+* **A box interface waits for DHCP**: `no tunnel with this VLAN is up` in its
+  state where the server is at another site; else the DHCP server of the
+  VLAN does not answer, or has no free address. `wanderlan interface renew
+  <vlan>` asks at once.
+* **The DHCP server gives the box another address than before**: its MAC
+  address is another one. The derived one changes with a new image and
+  when the medium moves to another board; `wanderlan interface` names the
+  parts it was made from. Renew the reservation, or keep one for good with
+  `--mac random` or an address of your own (see [The MAC
+  address](box-interfaces.md#the-mac-address)).
+* **"another program configures it again and again"** at a box interface: a
+  DHCP client or network manager of the box takes hold of `wlh*`; exclude
+  it there (see [NetworkManager, systemd-networkd and
+  dhcpcd](installation.md#networkmanager-systemd-networkd-and-dhcpcd)).
 * **Tunnel up but no traffic in a VLAN**: the VLAN must be one of the VLANs of
   both ends (`status` shows the VLANs per tunnel; for two clients also their
   server's), and the switch port or VM must carry it tagged. UDP to the
@@ -226,7 +246,9 @@
   (`4`) name such a chain. Docker's chain wanderlan opens itself where
   iptables runs on nftables ([Local breakout](local-breakout.md)). Where
   `/proc/sys` is read-only (a container), forwarding must be on already and
-  the source checks loose (`net.ipv4.conf.all.rp_filter = 2`). A VLAN with
+  the source checks loose (`net.ipv4.conf.all.rp_filter = 2`); a breakout
+  with `check_mode = "strict"` also needs
+  `net.ipv4.conf.all.src_valid_mark = 1` there. A VLAN with
   public addresses of its own (a DMZ) needs its network as an exception.
   Two segments of one box with a breakout must not use the same addresses.
 * **Large transfers stall**: compare the path MTU in `wanderlan status` with
@@ -561,18 +583,25 @@ in the middle of a transfer, look in the log for the reason:
 
 A connection that breaks off while its device takes nothing (a paused
 download) may have been reset because the box's TCP memory ran short: then
-the log has `Lane relay: the TCP memory of this box is short (…)`. `grep
-^TCP: /proc/net/sockstat` shows what all TCP of the box holds (`mem`, in pages),
+the log has `Lane relay: the TCP memory of this box is short (…)`. Where
+`wanderlan status` says `new connections go the plain way: the TCP memory
+of this box is short` (or that they went so a number of times since the
+start), the relay had no room beside the connections that carry data at the
+same time (idle ones and those that carry little do not count), or the
+kernel was under pressure: those connections went through the tunnel as
+without the relay, the others stayed on it. The line says what all TCP of
+the box held and the first mark of `net.ipv4.tcp_mem`; `grep ^TCP:
+/proc/net/sockstat` shows what all TCP of the box holds (`mem`, in pages),
 `sysctl net.ipv4.tcp_mem` the kernel's three marks in the same pages (by
 default by the RAM): beyond the second the relay resets connections that
 stand still, beyond the third no TCP of the box sends any more. Where it
-comes back, more RAM or higher marks help, or a smaller
-`WANDERLAN_LANE_RELAY_RCVBUF` (with `WANDERLAN_LANE_RELAY_SNDBUF` of the
-other end at a quarter of it or less). Before 1.3.27 the relay itself could
-fill that memory on a box with little RAM: `on, not ready (no leg to the
-peer: no answer to the hello within 5 s)` for about a quarter of an hour,
-with a `mem` beyond the third mark at one end. See *Devices that take
-nothing* in [The lane relay](how-it-works.md#the-lane-relay).
+comes back, more RAM or higher marks help: the relay's budget is half of
+the first mark. Before 1.3.27 the relay itself could fill that memory on a
+box with little RAM: `on, not ready (no leg to the peer: no answer to the
+hello within 5 s)` for about a quarter of an hour, with a `mem` beyond the
+third mark at one end; up to 1.4.0 one fast connection could stand for a
+second or two on a box with 1 or 2 GB. See *Memory* in [The lane
+relay](how-it-works.md#the-lane-relay).
 
 A device's connection that is reset right after it opened went to a
 closed port, or to a host that did not answer within 10 s: the relay
@@ -591,7 +620,8 @@ On the box itself:
   (TCP, one per lane, the lane being the relay port at either end), with
   their round trip, window and retransmissions.
 * `ip mptcp endpoint show` (the three signal endpoints at the inner
-  address, ports 51825 to 51827), `ip mptcp limits show` (6 subflows, 3
+  address, ports 51825 to 51827, on a box that is the lane server of a
+  peer; none on one that is lane client to all, such as a client site), `ip mptcp limits show` (6 subflows, 3
   accepted announcements at least), `sysctl net.mptcp.add_addr_timeout
   net.mptcp.blackhole_timeout` (1 and 0 while the relay runs), `ip rule
   show` (priorities 1090 to 1097, `proto 88`, `iif lo` unless `rp_filter`
@@ -639,7 +669,8 @@ attach to a report.
   of the box;
 * `ip-rule.json`, `ip-rule6.json`, `ip-mptcp-endpoint.txt`,
   `ip-mptcp-limits.txt`, `ss-mptcp.txt` and `nstat-mptcp.txt`: the
-  routing rules (the breakout's, the lane relay's by port), the MPTCP
+  routing rules (the breakout's, the lane relay's by port, those of the box
+  interfaces), the MPTCP
   endpoints and limits, the lane relay's legs and subflows (`ss -Mtni` of
   its ports 51824 to 51827 only) and the kernel's MPTCP counters (see
   [The lane relay](#the-lane-relay));

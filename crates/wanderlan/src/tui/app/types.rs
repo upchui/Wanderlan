@@ -16,7 +16,7 @@ use super::App;
 use crate::client::ClientError;
 use crate::service::Diagnosis;
 use crate::tui::diff::DiffLine;
-use crate::tui::form::Form;
+use crate::tui::form::{BoxPlace, Form};
 use crate::tui::ports::PortPicker;
 use crate::tui::ui::list;
 use crate::tui::uplinks::UplinkPicker;
@@ -213,6 +213,9 @@ pub enum AskAction {
         /// Selected row of the list.
         selected: usize,
     },
+    /// Remove an address of this box in a VLAN, at once (then back to the
+    /// list).
+    DeleteBoxInterface(BoxPlace),
     /// Close a form and lose its input (no: back to the form).
     DiscardInput(Box<Form>),
     /// Close the trunk port window and lose the choice (no: back to it).
@@ -401,6 +404,11 @@ pub enum Modal {
         /// Selected row.
         selected: usize,
     },
+    /// The addresses of this box itself in VLANs (the box interfaces).
+    BoxInterfaces {
+        /// The chosen one (`None`, or one that is gone: the first row).
+        at: Option<BoxPlace>,
+    },
     /// What a kept revision of the network changed (from the log, `h`).
     Change {
         /// The revision.
@@ -586,6 +594,8 @@ pub struct Scrolls {
     pub forwards: list::Scroll,
     /// The ports of a breakout (UPnP).
     pub upnp_ports: list::Scroll,
+    /// The box interfaces.
+    pub box_interfaces: list::Scroll,
     /// The changes of the network (in the log).
     pub changes: list::Scroll,
     /// Largest scroll offset of the help screen at its last size.

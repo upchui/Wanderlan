@@ -80,7 +80,7 @@ sites have the same name the name with the start of the identity
 VLANs are written like \fB10,20\fR, \fB10\-20\fR or \fBnative,30\-40\fR
 (\fBnative\fR: the untagged traffic).
 .SS "Applying a change"
-The commands that change the configuration (\fBapply\fR, \fBonline\fR, \fBoffline\fR, \fBmanage\fR, \fBrename\fR, \fBrole\fR, \fBown\-vlans\fR, \fBbreakout\fR, \fBtunnel\-vlans\fR, \fBencrypt\fR, \fBsite\fR, \fBvlans\fR, \fBmap\fR, \fBsettings\fR, \fBtrunk\fR, \fBnew\fR, \fBforward\fR, \fBrevert\fR) take these flags:
+The commands that change the configuration (\fBapply\fR, \fBonline\fR, \fBoffline\fR, \fBmanage\fR, \fBrename\fR, \fBrole\fR, \fBown\-vlans\fR, \fBbreakout\fR, \fBtunnel\-vlans\fR, \fBencrypt\fR, \fBsite\fR, \fBvlans\fR, \fBmap\fR, \fBsettings\fR, \fBtrunk\fR, \fBnew\fR, \fBforward\fR, \fBinterface\fR, \fBrevert\fR) take these flags:
 .TP
 \fB\-\-confirm\fR
 Confirm the change right away.
@@ -449,12 +449,12 @@ VLANs, e.g. 50,60\-70, or "none".
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan breakout"
 .SY "wanderlan breakout"
-[\fISITE\fR] [\fIVLANS\fR] [\fBon\fR|\fBoff\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-except\fR\ \fIEXCEPT\fR] [\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-check\fR\ \fICHECK\fR] [\fB\-\-check\-silent\fR\ \fBblock\fR|\fBallow\fR] [\fB\-\-check\-remember\fR\ \fISECONDS\fR] [\fB\-\-check\-wait\fR\ \fIMS\fR] [\fB\-\-json\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+[\fISITE\fR] [\fIVLANS\fR] [\fBon\fR|\fBoff\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-except\fR\ \fIEXCEPT\fR] [\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-check\fR\ \fICHECK\fR] [\fB\-\-check\-mode\fR\ \fBfast\fR|\fBstrict\fR] [\fB\-\-check\-silent\fR\ \fBblock\fR|\fBallow\fR] [\fB\-\-check\-remember\fR\ \fISECONDS\fR] [\fB\-\-check\-outage\fR\ \fISECONDS\fR] [\fB\-\-check\-wait\fR\ \fIMS\fR] [\fB\-\-check\-gateway\fR\ \fIGATEWAYS\fR] [\fB\-\-forget\fR\ \fIVLANS\fR] [\fB\-\-cut\fR] [\fB\-\-json\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
 The local internet breakout of VLANs of a client: their public IPv4 and IPv6 destinations leave through that site's own uplink (masqueraded) instead of the tunnel to its server; private destinations and the exceptions still go through the tunnel. "off": all through the tunnel again. A server breaks out nothing (the gateways are there). Without arguments: the breakouts of this site.
 .PP
-Examples: \fBwanderlan breakout office 10,20 on\fR, \fBwanderlan breakout office 20 on \-\-uplink ens20 \-\-except 203.0.113.0/24\fR, \fBwanderlan breakout office 20 off\fR.
+Examples: \fBwanderlan breakout office 10,20 on\fR, \fBwanderlan breakout office 20 on \-\-uplink ens20 \-\-except 203.0.113.0/24\fR, \fBwanderlan breakout office 20 off\fR, \fBwanderlan breakout \-\-forget 20\fR.
 .TP
 \fISITE\fR
 The site (none: show the breakouts of this site).
@@ -483,14 +483,29 @@ The breakout check: every new connection of the breakout passes at once, a test 
 Set the firewall's Block rules to Reject: then it answers what it refuses, and wanderlan sees a refusal at once and unambiguously.
 One of \fBfirewall\fR, \fBbehind\fR, \fBdestination\fR, \fBoff\fR.
 .TP
+\fB\-\-check\-mode\fR\ \fBfast\fR|\fBstrict\fR
+What a new connection does until the firewall has answered: "fast" (it passes at once and is cut shortly after when the firewall refuses it; while the server does not answer, everything passes untested; the default) or "strict" (its first packet waits in the box, one round through the tunnel; without a verdict nothing leaves, and while the server does not answer the breakout is closed for new connections). "strict" needs \-\-check\-gateway and goes neither with \-\-upnp on nor with \-\-check\-silent allow.
+.TP
 \fB\-\-check\-silent\fR\ \fBblock\fR|\fBallow\fR
 What a test without an answer means: "block" (refused, as a Block rule drops silently; the default) or "allow" (only an answer that refuses cuts).
 .TP
 \fB\-\-check\-remember\fR\ \fISECONDS\fR
 How long a verdict holds for new connections of the same device to the same destination and port, 1 to 86400 seconds (default 60).
 .TP
+\fB\-\-check\-outage\fR\ \fISECONDS\fR
+With \-\-check\-mode strict: how long after its last test a target the firewall let through still works while the server does not answer, 0 to 86400 seconds (0: nothing new leaves any more as soon as it is away), or "default" (as long as \-\-check\-remember). It works only as long as the device still knows the address of its gateway, in the lab about 12 seconds after the outage began: nobody tells it that address while the server is away. As soon as the server answers again only \-\-check\-remember counts.
+.TP
 \fB\-\-check\-wait\fR\ \fIMS\fR
 How long a test waits for an answer, 100 to 10000 milliseconds (default 1000).
+.TP
+\fB\-\-check\-gateway\fR\ \fIGATEWAYS\fR
+The gateways of the VLAN at the server site whose firewall decides, with commas: addresses in the VLAN or MAC addresses, e.g. 10.20.0.1 or, for a pair of firewalls, the shared address and those of both. The tests go to the first one, and only they answer. "none": the gateway each device uses (the default).
+.TP
+\fB\-\-forget\fR\ \fIVLANS\fR
+The breakout checks of these VLANs of this site forget their verdicts now, e.g. 20,30 or "all": after a change at the firewall, the next connection of every device is tested anew.
+.TP
+\fB\-\-cut\fR
+With \-\-forget: end the connections that run through these breakouts too (the devices open them again, then tested).
 .TP
 \fB\-\-json\fR
 Print the breakouts of this site as JSON (without arguments).
@@ -722,6 +737,12 @@ What this box sends into a tunnel at most, counted as IP packets on the path: of
 .TP
 \fBbreakout\-fastpath\fR
 The fast path of the local breakouts of this box (a flowtable): on (established connections skip connection tracking, routing and the firewall of the box) or off.
+.TP
+\fBbreakout\-check\-mode\fR
+The mode of the breakout checks on this box: network (as each VLAN says it there) or strict (every check of this box holds a new connection until the firewall at the server site has answered). A box can only be stricter than the network. A VLAN whose check has no check_gateway, or with UPnP, stays in the tunnel with it.
+.TP
+\fBbreakout\-check\-outage\fR
+How long after its last test a target the firewall allowed still counts while the server is away, with a strict breakout check: network (check_outage of each VLAN) or seconds, 0 to 86400 (0: every new connection is refused then). A box can only shorten the time of the network. It works only as long as the device still knows the address of its gateway, in the lab about 12 seconds after the outage began.
 .TP
 \fBtcp\-congestion\fR
 The TCP congestion control of this box itself, not of the devices behind it: bbr (in place of the kernel's own default, cubic) or system (the box's own).
@@ -1003,6 +1024,144 @@ Its number (as listed) or its name.
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan interface"
+.SY "wanderlan interface"
+[\fBlist\fR|\fBadd\fR|\fBset\fR|\fBrenew\fR|\fBremove\fR]
+.YS
+.PP
+Addresses of this box itself in VLANs of the network: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). Only its own subnet, until \-\-routes or \-\-default\-route name more. Without arguments: the interfaces of this box.
+.SS "wanderlan interface list"
+.SY "wanderlan interface list"
+[\fB\-\-json\fR]
+.YS
+.PP
+List the interfaces with their addresses and how they are (the default).
+.TP
+\fB\-\-json\fR
+Print JSON.
+.SS "wanderlan interface add"
+.SY "wanderlan interface add"
+\fIVLAN\fR [\fB\-\-tunnel\fR\ \fISITE\fR] [\fB\-\-mac\fR\ \fIMAC\fR] [\fB\-\-ipv4\fR\ \fIIPV4\fR] [\fB\-\-gateway\fR\ \fIGATEWAY\fR] [\fB\-\-ipv6\fR\ \fIIPV6\fR] [\fB\-\-gateway6\fR\ \fIGATEWAY6\fR] [\fB\-\-routes\fR\ \fIROUTES\fR] [\fB\-\-default\-route\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-dns\fR\ \fIDNS\fR] [\fB\-\-dns\-domains\fR\ \fIDNS_DOMAINS\fR] [\fB\-\-allow\fR\ \fIALLOW\fR] [\fB\-\-allow\-from\fR\ \fIALLOW_FROM\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Give this box an address in a VLAN, e.g. \fBwanderlan interface add 10\fR (DHCP), \fBwanderlan interface add 20 \-\-ipv4 192.0.2.57/24\fR.
+.TP
+\fIVLAN\fR
+The VLAN (in the network), or "native".
+.TP
+\fB\-\-tunnel\fR\ \fISITE\fR
+The site whose tunnel has a trunk of its own: the VLAN of that trunk.
+.TP
+\fB\-\-mac\fR\ \fIMAC\fR
+Its MAC address: "derived" (the default: computed from this box, the network and the VLAN, the same after a reinstallation), "random" (drawn once and kept) or an address of your own.
+.TP
+\fB\-\-ipv4\fR\ \fIIPV4\fR
+"dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off".
+.TP
+\fB\-\-gateway\fR\ \fIGATEWAY\fR
+The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes and \-\-default\-route.
+.TP
+\fB\-\-ipv6\fR\ \fIIPV6\fR
+"off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix.
+.TP
+\fB\-\-gateway6\fR\ \fIGATEWAY6\fR
+As \-\-gateway, "auto": the router that advertises itself.
+.TP
+\fB\-\-routes\fR\ \fIROUTES\fR
+Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default): only the subnet of the VLAN.
+.TP
+\fB\-\-default\-route\fR\ \fBon\fR|\fBoff\fR
+New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink.
+.TP
+\fB\-\-dns\fR\ \fIDNS\fR
+DNS servers for \-\-dns\-domains; "none": those of DHCP.
+.TP
+\fB\-\-dns\-domains\fR\ \fIDNS_DOMAINS\fR
+The domains these DNS servers are asked for (needs systemd\-resolved); "none" (the default): they are only shown.
+.TP
+\fB\-\-allow\fR\ \fIALLOW\fR
+What the VLAN reaches on this box: ssh, ping, http, https, snmp, or ports such as tcp/8443 or udp/5000\-5010; "none": nothing. Default: ssh,ping.
+.TP
+\fB\-\-allow\-from\fR\ \fIALLOW_FROM\fR
+Only from these addresses or networks; "none" (the default): from everyone this box answers.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan interface set"
+.SY "wanderlan interface set"
+\fIVLAN\fR [\fB\-\-tunnel\fR\ \fISITE\fR] [\fB\-\-mac\fR\ \fIMAC\fR] [\fB\-\-ipv4\fR\ \fIIPV4\fR] [\fB\-\-gateway\fR\ \fIGATEWAY\fR] [\fB\-\-ipv6\fR\ \fIIPV6\fR] [\fB\-\-gateway6\fR\ \fIGATEWAY6\fR] [\fB\-\-routes\fR\ \fIROUTES\fR] [\fB\-\-default\-route\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-dns\fR\ \fIDNS\fR] [\fB\-\-dns\-domains\fR\ \fIDNS_DOMAINS\fR] [\fB\-\-allow\fR\ \fIALLOW\fR] [\fB\-\-allow\-from\fR\ \fIALLOW_FROM\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Change an interface; what is not given stays as it is. E.g. \fBwanderlan interface set 10 \-\-allow ssh,ping,https\fR.
+.TP
+\fIVLAN\fR
+The VLAN (in the network), or "native".
+.TP
+\fB\-\-tunnel\fR\ \fISITE\fR
+The site whose tunnel has a trunk of its own.
+.TP
+\fB\-\-mac\fR\ \fIMAC\fR
+Its MAC address: "derived" (the default: computed from this box, the network and the VLAN, the same after a reinstallation), "random" (drawn once and kept) or an address of your own.
+.TP
+\fB\-\-ipv4\fR\ \fIIPV4\fR
+"dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off".
+.TP
+\fB\-\-gateway\fR\ \fIGATEWAY\fR
+The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes and \-\-default\-route.
+.TP
+\fB\-\-ipv6\fR\ \fIIPV6\fR
+"off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix.
+.TP
+\fB\-\-gateway6\fR\ \fIGATEWAY6\fR
+As \-\-gateway, "auto": the router that advertises itself.
+.TP
+\fB\-\-routes\fR\ \fIROUTES\fR
+Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default): only the subnet of the VLAN.
+.TP
+\fB\-\-default\-route\fR\ \fBon\fR|\fBoff\fR
+New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink.
+.TP
+\fB\-\-dns\fR\ \fIDNS\fR
+DNS servers for \-\-dns\-domains; "none": those of DHCP.
+.TP
+\fB\-\-dns\-domains\fR\ \fIDNS_DOMAINS\fR
+The domains these DNS servers are asked for (needs systemd\-resolved); "none" (the default): they are only shown.
+.TP
+\fB\-\-allow\fR\ \fIALLOW\fR
+What the VLAN reaches on this box: ssh, ping, http, https, snmp, or ports such as tcp/8443 or udp/5000\-5010; "none": nothing. Default: ssh,ping.
+.TP
+\fB\-\-allow\-from\fR\ \fIALLOW_FROM\fR
+Only from these addresses or networks; "none" (the default): from everyone this box answers.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan interface renew"
+.SY "wanderlan interface renew"
+\fIVLAN\fR [\fB\-\-tunnel\fR\ \fISITE\fR]
+.YS
+.PP
+Ask the DHCP server or the router of the VLAN for an address now.
+.TP
+\fIVLAN\fR
+The VLAN (in the network), or "native".
+.TP
+\fB\-\-tunnel\fR\ \fISITE\fR
+The site whose tunnel has a trunk of its own.
+.SS "wanderlan interface remove"
+.SY "wanderlan interface remove"
+\fIVLAN\fR [\fB\-\-tunnel\fR\ \fISITE\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Remove an interface with its address.
+.TP
+\fIVLAN\fR
+The VLAN (in the network), or "native".
+.TP
+\fB\-\-tunnel\fR\ \fISITE\fR
+The site whose tunnel has a trunk of its own.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan history"
 .SY "wanderlan history"
 [\fIREVISION\fR] [\fB\-n\fR|\fB\-\-count\fR\ \fICOUNT\fR] [\fB\-\-json\fR]
@@ -1196,14 +1355,23 @@ With \fBupnp\fR: NAT\-PMP too, or UPnP alone (\fBfalse\fR; NAT\-PMP takes the se
 \fBcheck\fR = \fI"firewall", "behind", "destination" or "off"\fR
 The breakout check: every new connection of the breakout passes at once, a test packet of the same device to the same destination goes through the tunnel and the firewall of the server site, and what that firewall refuses is cut. Where the test ends: \fB"firewall"\fR (TTL 1, at the gateway; right only for pfSense and OPNsense, which filter before they look at the TTL), \fB"behind"\fR (TTL 2, at the router behind it; any firewall), \fB"destination"\fR (a real attempt without payload, closed again; the destination sees it), \fB"off"\fR; \fB"on"\fR is \fB"firewall"\fR. Set the Block rules of the firewall to Reject, so a refusal is seen at once. Older sites do not read a network with it: update all sites first. Default: \fB"off"\fR.
 .TP
+\fBcheck_mode\fR = \fI"fast" or "strict"\fR
+What a new connection does until the firewall at the server site has answered. \fB"fast"\fR: it passes at once and is cut when that firewall refuses it; while the server is away everything passes. \fB"strict"\fR: its first packet waits in the box, one round through the tunnel, and leaves only once the firewall let the test through; without an answer within \fBcheck_wait\fR, and while the server is away, new connections are refused. Running connections never wait. Strict needs \fBcheck_gateway\fR and goes neither with \fBupnp\fR nor with \fBcheck_silent = "allow"\fR. With strict, set the Block rules of the firewall to Reject: else every refused connection waits for all of \fBcheck_wait\fR. Older sites do not read a network with it: update all sites first. Default: \fB"fast"\fR.
+.TP
 \fBcheck_silent\fR = \fI"block" or "allow"\fR
 What a test of the breakout check without an answer within \fBcheck_wait\fR means: \fB"block"\fR refused (a Block rule drops silently), \fB"allow"\fR passed (only an answer that refuses cuts). Default: \fB"block"\fR.
 .TP
 \fBcheck_remember\fR = \fIinteger, 1 to 86400 (seconds)\fR
 How long a verdict of the breakout check holds for new connections of the same device, protocol, destination and port. Default: \fB60\fR.
 .TP
+\fBcheck_outage\fR = \fIinteger, 0 to 86400 (seconds)\fR
+With \fBcheck_mode = "strict"\fR: how long after its last test a target the firewall allowed still counts while the server is away. \fB0\fR: every new connection is refused as soon as the server counts as away. It may be longer than \fBcheck_remember\fR: such a verdict counts only during the outage; once the server is back the next connection is tested again. Older sites do not read a network with it: update all sites first. Default: \fBas `check_remember`\fR.
+.TP
 \fBcheck_wait\fR = \fIinteger, 100 to 10000 (milliseconds)\fR
 How long a test of the breakout check waits for an answer. Default: \fB1000\fR.
+.TP
+\fBcheck_gateway\fR = \fIaddress or MAC address, or array of them\fR
+The gateways of the VLAN at the server site whose firewall the breakout check asks, at most 8, e.g. \fB"10.20.0.1"\fR; of a pair of firewalls the shared address, then those of both: \fB["10.20.0.1", "10.20.0.2", "10.20.0.3"]\fR. The tests go to the first one, and only they answer. The box asks for the MAC address of an address through the tunnel to the server; one named by its MAC address needs no question. Older sites do not read a network with it: update all sites first. Default: \fBthe gateway each device uses\fR.
 .SS "network.toml: forward = [ { \[u2026] } ]"
 A port forward of a client: a port of its uplink leads to a device of one of its VLANs, as a router at home does it (also without a local breakout), e.g. \fB{ name = "camera", vlan = 30, proto = "tcp", port = 443, to = "10.30.0.5:8443" }\fR.
 .TP
@@ -1278,6 +1446,12 @@ The most this box sends into each of its tunnels that has no \fBshape\fR of its 
 \fBbreakout_fastpath\fR = \fI"on" or "off"\fR
 The fast path of the local breakouts of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s (where the kernel has flowtables). Default: \fBon\fR.
 .TP
+\fBbreakout_check_mode\fR = \fI"network" or "strict"\fR
+The mode of the breakout checks on this box: \fB"network"\fR as \fBcheck_mode\fR of each VLAN says, \fB"strict"\fR every check of this box is strict. A box can only be stricter than the network. A VLAN whose check has no \fBcheck_gateway\fR, or with \fBupnp\fR, stays in the tunnel with it. Default: \fBnetwork\fR.
+.TP
+\fBbreakout_check_outage\fR = \fIinteger, 0 to 86400 (seconds), or "network"\fR
+The longest \fBcheck_outage\fR of the strict breakout checks on this box: the shorter one of the two counts. Default: \fBnetwork\fR.
+.TP
 \fBtcp_congestion\fR = \fI"bbr" or "system"\fR
 The TCP congestion control with which this box itself sends (the default of net.ipv4.tcp_congestion_control of its network namespace), over the TCP connections that start or end on the box: "bbr" in place of the kernel's own default (nearly always cubic), where the kernel has BBR and no sysctl file sets it; "system" leaves the box its own. The devices behind the trunk keep theirs. The value before comes back at a stop, a reset and with "system" (with several networks, "system" in one of them is enough). Default: \fBbbr\fR.
 .TP
@@ -1312,6 +1486,76 @@ The WireGuard lanes of the tunnel to that site: extra WireGuard devices of the t
 .TP
 \fBaddress\fR = \fIIP address\fR
 Where this box reaches that site, instead of at its address in the network: e.g. the public address of a router in front of it that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823). Probes, sync, the tunnel, WireGuard and speed tests go there, on the ports of that site. \fBwanderlan join\fR writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, another server), in the family of the network; elsewhere it is not used (a warning). Never synced. \fBwanderlan settings tunnel\-address <site> <address>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBits address in the network\fR.
+.SS "local.toml: [interfaces.<VLAN>]"
+An address of its own for this box in a VLAN of the network (\fBwanderlan interface\fR), e.g. \fB[interfaces.10]\fR; \fBnative\fR is the untagged traffic. Older versions refuse a local.toml with it: remove the interfaces before a downgrade.
+.TP
+\fBmac\fR = \fI"derived", "random" or a MAC address\fR
+Its MAC address, by which a DHCP server knows the box. \fB"derived"\fR: computed from the machine id and the serial number of the hardware (the device tree or the product UUID), the network and the VLAN; it stays after a restart, a new installation and a purge, and changes with a new image or another board. \fB"random"\fR: drawn once, and written back as \fB"random:<MAC>"\fR. Or the address itself, e.g. \fB"02:00:5e:00:53:1e"\fR. Default: \fBderived\fR.
+.TP
+\fBipv4\fR = \fI"dhcp", "off" or address/prefix\fR
+Its IPv4 address: from the DHCP server of the VLAN, or this one, e.g. \fB"192.0.2.57/24"\fR. Default: \fBdhcp\fR.
+.TP
+\fBgateway\fR = \fIIPv4 address\fR
+The gateway of the VLAN. It is used only for \fBroutes\fR and \fBdefault_route\fR. Default: \fBwhat DHCP names\fR.
+.TP
+\fBipv6\fR = \fI"off", "slaac" or address/prefix\fR
+Its IPv6 address: from the router advertisements of the VLAN and the MAC address, or this one, e.g. \fB"2001:db8::57/64"\fR. Default: \fBoff\fR.
+.TP
+\fBgateway6\fR = \fIIPv6 address\fR
+As \fBgateway\fR, for IPv6. Default: \fBthe router that advertises itself\fR.
+.TP
+\fBroutes\fR = \fIarray of networks\fR
+Networks behind the gateway that the box reaches through this interface and answers there, e.g. \fB["198.51.100.0/24"]\fR. Without them it is reached from the subnet of the VLAN only.
+.TP
+\fBdefault_route\fR = \fIboolean\fR
+New connections of the box to everywhere leave here, while a tunnel with the VLAN is up; what wanderlan itself sends, and networks the box knows another way to, stay where they are. One interface of the box can have it. Default: \fBfalse\fR.
+.TP
+\fBdns\fR = \fIarray of addresses\fR
+The DNS servers to ask for \fBdns_domains\fR. Default: \fBwhat DHCP names\fR.
+.TP
+\fBdns_domains\fR = \fIarray of domains\fR
+Only names in these domains are asked there, and only on a box with systemd\-resolved; the resolver of the box is never replaced.
+.TP
+\fBallow\fR = \fIarray of services\fR
+What the VLAN reaches on the box: \fBssh\fR, \fBping\fR, \fBhttp\fR, \fBhttps\fR, \fBsnmp\fR, or ports such as \fB"tcp/8443"\fR and \fB"udp/5000\-5010"\fR. All else is closed, and the ports of wanderlan always are. Default: \fB["ssh", "ping"]\fR.
+.TP
+\fBallow_from\fR = \fIarray of networks\fR
+Who reaches \fBallow\fR, of the senders the box answers (its subnet and \fBroutes\fR). Default: \fBall the box answers\fR.
+.SS "local.toml: [tunnels.\(dq<identity>\(dq.interfaces.<VLAN>]"
+The same in the VLANs of the tunnel to one site, where that tunnel has a trunk of its own.
+.TP
+\fBmac\fR = \fI"derived", "random" or a MAC address\fR
+As in \fB[interfaces.<VLAN>]\fR. Default: \fBderived\fR.
+.TP
+\fBipv4\fR = \fI"dhcp", "off" or address/prefix\fR
+As in \fB[interfaces.<VLAN>]\fR. Default: \fBdhcp\fR.
+.TP
+\fBgateway\fR = \fIIPv4 address\fR
+As in \fB[interfaces.<VLAN>]\fR.
+.TP
+\fBipv6\fR = \fI"off", "slaac" or address/prefix\fR
+As in \fB[interfaces.<VLAN>]\fR. Default: \fBoff\fR.
+.TP
+\fBgateway6\fR = \fIIPv6 address\fR
+As in \fB[interfaces.<VLAN>]\fR.
+.TP
+\fBroutes\fR = \fIarray of networks\fR
+As in \fB[interfaces.<VLAN>]\fR.
+.TP
+\fBdefault_route\fR = \fIboolean\fR
+As in \fB[interfaces.<VLAN>]\fR. Default: \fBfalse\fR.
+.TP
+\fBdns\fR = \fIarray of addresses\fR
+As in \fB[interfaces.<VLAN>]\fR.
+.TP
+\fBdns_domains\fR = \fIarray of domains\fR
+As in \fB[interfaces.<VLAN>]\fR.
+.TP
+\fBallow\fR = \fIarray of services\fR
+As in \fB[interfaces.<VLAN>]\fR. Default: \fB["ssh", "ping"]\fR.
+.TP
+\fBallow_from\fR = \fIarray of networks\fR
+As in \fB[interfaces.<VLAN>]\fR.
 .SS "network.toml: older forms"
 The forms of older versions are read too, and written back in the form above: \fB[site.<name>]\fR tables (1.0.21 and later) and \fB[[site]]\fR with \fBname\fR, \fB[[map]]\fR and \fB[[tunnel]]\fR (1.0.20 and older), with the sites named by their names. Where the daemon starts with such a file, the file as it was is kept as \fBnetwork.toml.v1\fR or \fB.v2\fR.
 .TP
@@ -1455,6 +1699,17 @@ A server breaks out nothing: the gateways are there.
 A port of the uplink of a client leads to a device of one of its VLANs, as
 a router at home does it, also without a local breakout.
 .TP
+.B Box interfaces
+A box has no address in the VLANs unless it gets one with \fBwanderlan
+interface\fR: by DHCP or entered, with a MAC address that stays the same.
+It is reached there, also through the tunnels, by SSH and ping (more with
+\fB\-\-allow\fR), from the subnet of the VLAN only (more with
+\fB\-\-routes\fR).
+The route of the box to its uplink never changes: each box interface has a
+routing table of its own.
+The derived MAC address is made from the machine id and the serial number
+of the hardware: a new image or another board gives a new one.
+.TP
 .B Identities and keys
 Every box has an \fIidentity\fR, a key pair it makes the first time it is
 configured or joins; its public half names the site.
@@ -1538,11 +1793,17 @@ says), TCP of IPv4, and of IPv6 where both boxes have 1.3.29 or later
 only the first network by name with encrypted
 tunnels; \fBWANDERLAN_LANE_RELAY=0\fR (see ENVIRONMENT) turns it off.
 It changes the MPTCP settings of the whole box while it runs (the limits,
-three signal endpoints, \fBnet.mptcp.add_addr_timeout\fR 1 s,
+three signal endpoints on a server, \fBnet.mptcp.add_addr_timeout\fR 1 s,
 \fBnet.mptcp.blackhole_timeout\fR 0: a peer away for a few seconds no
 longer turns MPTCP off for an hour), and a
 restart or an update of the daemon resets the connections it splits.
-Where the TCP memory of the box (\fBnet.ipv4.tcp_mem\fR) runs short, it
+Its buffers follow what each connection needs, within a budget of half of
+the first mark of the box's TCP memory (\fBnet.ipv4.tcp_mem\fR): where one
+more connection would not find 128 KiB in it (beside about 160 that carry
+data at the same time with 1 GB of RAM; idle ones and those that carry
+little do not count), or the kernel is under pressure, new connections go
+the plain way through the tunnel, and the status and the log say so.
+Where the TCP memory runs short all the same, it
 resets connections whose device took nothing for 10 s, the one that holds
 the most first, and the log says so.
 .PP
@@ -1638,10 +1899,11 @@ The congestion control of the lane relay's connections between the boxes
 (default \fBbbr\fR where the kernel has it, else \fBcubic\fR).
 .TP
 .B WANDERLAN_LANE_RELAY_SNDBUF\fR, \fBWANDERLAN_LANE_RELAY_RCVBUF
-Their send and receive buffers in bytes (default 4 MiB and 32 MiB; keep
-the send buffer a quarter of the other end's receive buffer or less).
-A connection whose device takes nothing gets a smaller receive buffer where
-the box's TCP memory (\fBnet.ipv4.tcp_mem\fR) is little.
+Their send and receive buffers in bytes at most (default 4 MiB and 32 MiB;
+keep the send buffer a quarter of the other end's receive buffer or less).
+Each connection gets what it needs within the box's budget, and a smaller
+receive buffer where its device takes nothing and the box's TCP memory
+(\fBnet.ipv4.tcp_mem\fR) is little.
 .TP
 .B WANDERLAN_LANE_RELAY_NODELAY
 Which relay sockets send at once instead of with Nagle: \fBnone\fR (the
@@ -1766,6 +2028,8 @@ splits went to); the relay removes both once no network has tunnels with
 lanes. \fBcompress\-table\fR holds the boot of the daemon's last start
 (the kernel's boot id): a start in the same boot waits 150 s before the
 table of the compression gives indexes.
+\fBbox\-interfaces.json\fR holds the addresses DHCP gave the box interfaces,
+which they ask for again after a restart.
 .TP
 .BI /var/lib/wanderlan/networks/ name /
 The same for a further network.
@@ -1864,6 +2128,15 @@ wanderlan map add lab 30 native \-\-confirm
 wanderlan forward add office 30 tcp 443 10.30.0.5:8443 \-\-name camera \-\-confirm
 .EE
 .PP
+An address of this box itself in VLAN 10, by DHCP, reached by SSH from its
+subnet; then also from a subnet behind the gateway of that VLAN:
+.PP
+.EX
+wanderlan interface add 10 \-\-confirm
+wanderlan interface set 10 \-\-routes 198.51.100.0/24 \-\-confirm
+wanderlan interface
+.EE
+.PP
 Monitoring with Nagios or Icinga (NRPE); a timer can run the same and
 alert on an exit status other than 0:
 .PP
@@ -1909,8 +2182,9 @@ sudo wanderlan support
 .\" SEE ALSO of man wanderlan.
 The documentation of the package, with more examples:
 /usr/share/doc/wanderlan/docs/ (its README.md lists the pages: installation,
-concepts, local breakout, port forwards, everyday tasks, configuration, how
-it works, performance, terminal UI, command line, troubleshooting), also at
+concepts, local breakout, port forwards, box interfaces, everyday tasks,
+configuration, how it works, performance, terminal UI, command line,
+troubleshooting), also at
 https://github.com/upchui/Wanderlan.
 .PP
 .BR systemctl (1),

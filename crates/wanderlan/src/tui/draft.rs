@@ -316,10 +316,14 @@ impl Draft {
                 fragments: local_setting!(fragments),
                 shape: local_setting!(shape),
                 breakout_fastpath: local_setting!(breakout_fastpath),
+                breakout_check_mode: local_setting!(breakout_check_mode),
+                breakout_check_outage: local_setting!(breakout_check_outage),
                 tcp_congestion: local_setting!(tcp_congestion),
                 storm: local_setting!(storm),
                 storm_vlans: local_setting!(storm_vlans),
                 priority: local_setting!(priority),
+                interfaces: local_setting!(interfaces),
+                tunnel_interfaces: local_setting!(tunnel_interfaces),
             };
         }
         self.rebase(running);
@@ -490,6 +494,8 @@ impl Draft {
                 + usize::from(l.fragments != self.local.fragments)
                 + usize::from(l.shape != self.local.shape)
                 + usize::from(l.breakout_fastpath != self.local.breakout_fastpath)
+                + usize::from(l.breakout_check_mode != self.local.breakout_check_mode)
+                + usize::from(l.breakout_check_outage != self.local.breakout_check_outage)
                 + usize::from(l.tcp_congestion != self.local.tcp_congestion)
                 + usize::from(l.storm != self.local.storm)
                 + usize::from(l.storm_vlans != self.local.storm_vlans)
@@ -542,6 +548,15 @@ impl Draft {
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .filter(|k| l.tunnel_address(**k) != self.local.tunnel_address(**k))
+                    .count()
+                + l.box_interfaces()
+                    .chain(self.local.box_interfaces())
+                    .map(|(tunnel, vid, _)| (tunnel, vid))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|(tunnel, vid)| {
+                        l.box_interface(*tunnel, *vid) != self.local.box_interface(*tunnel, *vid)
+                    })
                     .count()
         });
         settings + sites + maps + limits + pairs + local

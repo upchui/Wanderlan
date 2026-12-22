@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{
-    ConntrackSkip, Fastpath, Fragments, Local, LossBudget, MSS_MAX, MSS_MIN, Network, Priority,
-    RelayQueue, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm, TcpCongestion, TunnelPin,
-    VID_MAX, VID_MIN, address_error, family_name, format_rate,
+    ConntrackSkip, Fastpath, Fragments, Local, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage,
+    OwnPace, Priority, RelayQueue, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm,
+    TcpCongestion, TunnelPin, VID_MAX, VID_MIN, address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -46,6 +46,10 @@ pub enum Setting {
     Shape,
     /// The fast path of the local breakouts.
     BreakoutFastpath,
+    /// The mode of the breakout checks on this box.
+    BreakoutCheckMode,
+    /// The longest `check_outage` on this box.
+    BreakoutCheckOutage,
     /// The TCP congestion control of the box.
     TcpCongestion,
     /// The name of the bridge of the default trunk.
@@ -60,7 +64,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -73,6 +77,8 @@ impl Setting {
         Self::Fragments,
         Self::Shape,
         Self::BreakoutFastpath,
+        Self::BreakoutCheckMode,
+        Self::BreakoutCheckOutage,
         Self::TcpCongestion,
         Self::Bridge,
         Self::Storm,
@@ -95,6 +101,8 @@ impl Setting {
             Self::Fragments => "fragments",
             Self::Shape => "shape",
             Self::BreakoutFastpath => "breakout_fastpath",
+            Self::BreakoutCheckMode => "breakout_check_mode",
+            Self::BreakoutCheckOutage => "breakout_check_outage",
             Self::TcpCongestion => "tcp_congestion",
             Self::Bridge => "bridge",
             Self::Storm => "storm",
@@ -118,6 +126,7 @@ impl Setting {
             Self::SkipConntrack => ConntrackSkip::ALL.iter().map(|m| m.as_str()).collect(),
             Self::Fragments => Fragments::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutFastpath => Fastpath::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::BreakoutCheckMode => OwnPace::ALL.iter().map(|m| m.as_str()).collect(),
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
             _ => Vec::new(),
         }
@@ -162,6 +171,10 @@ pub enum Value {
     Shape(Shape),
     /// [`Setting::BreakoutFastpath`].
     BreakoutFastpath(Fastpath),
+    /// [`Setting::BreakoutCheckMode`].
+    BreakoutCheckMode(OwnPace),
+    /// [`Setting::BreakoutCheckOutage`].
+    BreakoutCheckOutage(OwnOutage),
     /// [`Setting::TcpCongestion`].
     TcpCongestion(TcpCongestion),
     /// [`Setting::Bridge`].
@@ -219,6 +232,8 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::Fragments => Value::Fragments(choice(text, default)?),
         Setting::Shape => Value::Shape(choice(text, default)?),
         Setting::BreakoutFastpath => Value::BreakoutFastpath(choice(text, default)?),
+        Setting::BreakoutCheckMode => Value::BreakoutCheckMode(choice(text, default)?),
+        Setting::BreakoutCheckOutage => Value::BreakoutCheckOutage(choice(text, default)?),
         Setting::TcpCongestion => Value::TcpCongestion(choice(text, default)?),
         Setting::Bridge if default || text == crate::BRIDGE_NAME => Value::Bridge(None),
         Setting::Bridge => match super::bridge_name_error(text) {
@@ -379,6 +394,25 @@ pub fn apply(
                 "The fast path of the local breakouts of this box: {}",
                 fastpath.label()
             )
+        }
+        Value::BreakoutCheckMode(pace) => {
+            local.breakout_check_mode = pace;
+            match pace {
+                OwnPace::Network => {
+                    "The breakout checks of this box run in the mode of the network".to_string()
+                }
+                OwnPace::Strict => "Every breakout check of this box is strict: a new connection waits for the firewall at the server site (a VLAN without check_gateway, or with UPnP, stays in the tunnel)".to_string(),
+            }
+        }
+        Value::BreakoutCheckOutage(outage) => {
+            local.breakout_check_outage = outage;
+            match outage.0 {
+                None => "While the server is away, remembered targets of strict breakout checks count as long as the network says".to_string(),
+                Some(0) => "While the server is away, strict breakout checks of this box refuse every new connection".to_string(),
+                Some(secs) => format!(
+                    "While the server is away, remembered targets of strict breakout checks count at most {secs} s after their last test on this box"
+                ),
+            }
         }
         Value::TcpCongestion(congestion) => {
             local.tcp_congestion = congestion;
@@ -1068,6 +1102,14 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             local.breakout_fastpath.label(),
             local.breakout_fastpath == Fastpath::default(),
         ),
+        Setting::BreakoutCheckMode => marked(
+            local.breakout_check_mode.label(),
+            local.breakout_check_mode == OwnPace::default(),
+        ),
+        Setting::BreakoutCheckOutage => match local.breakout_check_outage.0 {
+            None => marked("as the network says", true),
+            Some(secs) => format!("at most {secs} s"),
+        },
         Setting::TcpCongestion => marked(
             local.tcp_congestion.label(),
             local.tcp_congestion == TcpCongestion::default(),

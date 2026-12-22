@@ -5,6 +5,9 @@
 //! programs caught, and puts the verdicts into the table: a refused
 //! connection is cut.
 //!
+//! The test goes to the gateway the device uses, or to that of
+//! `check_gateway` ([`gateway`]), which is then the only one that answers.
+//!
 //! Nothing waits on a test: the connection runs meanwhile, as the breakout
 //! always let it. A connection gets no test (it passes, counted as
 //! unchecked) where the check cannot make one: the tunnel to the server is
@@ -19,7 +22,8 @@
 //! ([`crate::probe::Asker`]): where it does not, the test says nothing and
 //! the connection passes (unchecked).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,10 +32,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use wanderlan_core::api::{BreakoutCheckStatus, CheckedFlow};
-use wanderlan_core::config::{BreakoutCheck, CheckMode, CheckSilent};
+use wanderlan_core::config::{BreakoutCheck, CheckGateway, CheckMode, CheckSilent};
 use wanderlan_core::fwcheck::{
-    self, Flow, GwKey, NFLOG_GROUP, NFLOG_SNAPLEN, PROBE_MAP_SIZE, PROBE_MARK, ProbeKey, Put,
-    Verdict, VerdictKey,
+    self, Flow, GwKey, NFLOG_GROUP, NFLOG_SNAPLEN, PROBE_MAP_SIZE, PROBE_MARK, ProbeAnswer,
+    ProbeKey, Put, VERDICTS_MAX, Verdict, VerdictKey,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::sys::SysResult;
@@ -43,14 +47,16 @@ use crate::logging::log_change;
 use crate::probe::{Asker, ProbeTable};
 use crate::rawframe;
 
+mod gateway;
+mod hold;
+mod share;
+mod strict;
+
 /// How often the answers of waiting tests are read.
 const POLL: Duration = Duration::from_millis(5);
 /// A test goes out a second time this long after the first, unless an
 /// answer came: one lost packet makes no verdict.
 const RESEND_AFTER: Duration = Duration::from_millis(300);
-/// The most tests per second and breakout (more connections pass
-/// unchecked).
-const RATE: u32 = 500;
 /// How long the NFLOG thread waits for packets before it looks whether it
 /// should stop.
 const NFLOG_WAIT: Duration = Duration::from_millis(500);
@@ -71,6 +77,9 @@ const LOOK: Duration = Duration::from_secs(30);
 /// How soon the NFLOG group is bound again where another has it.
 const REBIND: Duration = Duration::from_secs(1);
 
+/// How long [`forget`] waits for the tables.
+const FORGET_WAIT: Duration = Duration::from_secs(10);
+
 /// Why connections pass untested while the server is silent.
 const SERVER_SILENT: &str = "the server does not answer";
 
@@ -87,6 +96,9 @@ pub struct Target {
     /// The tunnel of its segment to the server that carries the VLAN;
     /// `None`: there is none (enabled).
     pub way: Option<Way>,
+    /// The MAC address this box asks for the gateways from
+    /// (`check_gateway`).
+    pub source: [u8; 6],
     /// The setting.
     pub check: BreakoutCheck,
 }
@@ -119,6 +131,7 @@ fn statuses() -> &'static Mutex<BTreeMap<String, (u64, BreakoutCheckStatus)>> {
 /// The status of the check of the breakout with router `router`, where it
 /// has the check.
 pub fn status(router: &str) -> Option<BreakoutCheckStatus> {
+    strict::asked();
     statuses()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -136,19 +149,136 @@ fn with_status(router: &str, f: impl FnOnce(&mut BreakoutCheckStatus)) {
     }
 }
 
-/// Starts the service. `probes` and `asker`: whether the server answers.
+/// Starts the service: one task for the breakouts in fast mode ([`Check`]),
+/// one for those in strict mode ([`strict::Strict`]), each with its own
+/// table. `taken`: the breakouts both have taken up (their table is
+/// written, or cannot be); `probes` and `asker`: whether the server
+/// answers.
 pub fn spawn(
     targets: watch::Receiver<Targets>,
+    taken: watch::Sender<Targets>,
     sys: LinuxSystem,
     probes: ProbeTable,
     asker: Asker,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let (heard_tx, heard) = mpsc::unbounded_channel();
-        let mut check = Check::new(sys, probes, asker, heard_tx, targets.clone());
-        check.run(targets, heard).await;
-        check.stop().await;
+        let (fast_taken, fast) = watch::channel(Targets::default());
+        let (strict_taken, held) = watch::channel(Targets::default());
+        let mut check = Check::new(
+            sys.clone(),
+            probes.clone(),
+            asker.clone(),
+            heard_tx,
+            targets.clone(),
+        );
+        let mut strict = strict::Strict::new(sys, probes, asker, targets.clone());
+        let (_forget, forgets) = ForgetEntry::new(check.table.id);
+        let (_strict_forget, strict_forgets) = ForgetEntry::new(strict.id());
+        // (In this task, not in tasks of their own: where it is aborted,
+        // both go.)
+        let checks = async {
+            tokio::join!(
+                check.run(targets.clone(), fast_taken, heard, forgets),
+                strict.run(targets.clone(), strict_taken, strict_forgets),
+            )
+        };
+        tokio::select! {
+            _ = checks => {}
+            // (It never ends before them.)
+            () = both_took(fast, held, &taken) => {}
+        }
+        tokio::join!(check.stop(), strict.stop());
     })
+}
+
+/// Says in `taken` what both tasks have taken up.
+async fn both_took(
+    mut fast: watch::Receiver<Targets>,
+    mut strict: watch::Receiver<Targets>,
+    taken: &watch::Sender<Targets>,
+) {
+    loop {
+        let list = fast.borrow_and_update().clone();
+        if *strict.borrow_and_update() == list {
+            taken.send_if_modified(|t| {
+                let changed = *t != list;
+                if changed {
+                    *t = list;
+                }
+                changed
+            });
+        }
+        let changed = tokio::select! {
+            changed = fast.changed() => changed,
+            changed = strict.changed() => changed,
+        };
+        if changed.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// `wanderlan breakout --forget`: the verdicts of these breakouts (their
+/// numbers; `None`: of all) are forgotten.
+#[derive(Debug)]
+pub struct Forget {
+    ids: Option<BTreeSet<u16>>,
+    /// Told when it is done.
+    _done: mpsc::Sender<()>,
+}
+
+impl Forget {
+    /// Whether the breakout `id` is meant.
+    fn has(&self, id: u16) -> bool {
+        self.ids.as_ref().is_none_or(|ids| ids.contains(&id))
+    }
+}
+
+/// Where the checks of the box take a [`Forget`], by check
+/// ([`Leftover::id`]).
+static FORGETS: Mutex<BTreeMap<u64, mpsc::UnboundedSender<Forget>>> = Mutex::new(BTreeMap::new());
+
+/// The place of one check in [`FORGETS`].
+struct ForgetEntry(u64);
+
+impl ForgetEntry {
+    fn new(id: u64) -> (Self, mpsc::UnboundedReceiver<Forget>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        FORGETS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, tx);
+        (Self(id), rx)
+    }
+}
+
+impl Drop for ForgetEntry {
+    fn drop(&mut self) {
+        FORGETS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// The checks forget their verdicts about the breakouts `ids` (`None`: of
+/// all), so that the next connections are tested again. Returns once the
+/// tables are without them (false: that took too long).
+pub async fn forget(ids: Option<BTreeSet<u16>>) -> bool {
+    let (done, mut all) = mpsc::channel(1);
+    {
+        let checks = FORGETS.lock().unwrap_or_else(PoisonError::into_inner);
+        for tx in checks.values() {
+            let _ = tx.send(Forget {
+                ids: ids.clone(),
+                _done: done.clone(),
+            });
+        }
+    }
+    drop(done);
+    // (Nobody sends anything: it ends with the last [`Forget`].)
+    tokio::time::timeout(FORGET_WAIT, all.recv()).await.is_ok()
 }
 
 /// A test waiting for its answer.
@@ -176,6 +306,15 @@ struct Pending {
     conns: HashSet<Conn>,
     /// Of a blocked destination.
     again: bool,
+}
+
+impl Pending {
+    /// Whether `answer` is one to this test: with its number, through the
+    /// tunnel it went into.
+    fn answered_by(&self, answer: &ProbeAnswer) -> bool {
+        answer.is_about(&self.key, self.isn)
+            && index_of(&self.way.tunnel).is_ok_and(|index| index == answer.tunnel)
+    }
 }
 
 /// How far a test is.
@@ -229,6 +368,14 @@ impl Stage {
 
 /// The answer of a server: its round trip, `None`: none came.
 type Heard = (SiteId, Option<Duration>);
+
+/// Who answered for the gateways of a breakout (its router, the setting
+/// they are from): by address; `None`: they could not be asked.
+type Found = (
+    String,
+    CheckGateway,
+    Option<BTreeMap<IpAddr, BTreeSet<[u8; 6]>>>,
+);
 
 /// The NFLOG thread.
 struct Reader {
@@ -295,8 +442,52 @@ impl Drop for Reader {
 /// the table anew. Writes and deletes take their turns: a late delete of the
 /// check of the network that went leaves the new table alone.
 static OWNER: tokio::sync::Mutex<u64> = tokio::sync::Mutex::const_new(0);
+/// The same for the table of strict mode
+/// ([`wanderlan_core::fwcheck::strict::TABLE`]).
+static STRICT_OWNER: tokio::sync::Mutex<u64> = tokio::sync::Mutex::const_new(0);
 /// The number of the next check ([`OWNER`]).
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(1);
+
+/// The tables of the check: that of fast mode, that of strict mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Table {
+    Fast,
+    Strict,
+}
+
+impl Table {
+    /// Whether the breakout `t` is in it.
+    fn has(self, t: &Target) -> bool {
+        t.check.on() && t.check.strict() == (self == Self::Strict)
+    }
+
+    /// Writes it anew (`script`): it is that of check `id` then.
+    async fn write(self, id: u64, script: &str) -> SysResult<()> {
+        let mut owner = match self {
+            Self::Fast => OWNER.lock().await,
+            Self::Strict => STRICT_OWNER.lock().await,
+        };
+        *owner = id;
+        wanderlan_core::sys::fwcheck::apply_table(script).await
+    }
+
+    /// Deletes it where check `id` wrote it last ([`delete_own`]).
+    async fn delete(self, id: u64) -> SysResult<bool> {
+        use wanderlan_core::sys::fwcheck::{delete_strict_table, delete_table};
+        match self {
+            Self::Fast => delete_own(&OWNER, id, delete_table).await,
+            Self::Strict => delete_own(&STRICT_OWNER, id, delete_strict_table).await,
+        }
+    }
+
+    /// What the log says once it is gone.
+    fn off(self) -> &'static str {
+        match self {
+            Self::Fast => "Breakout check off",
+            Self::Strict => "Strict breakout check off",
+        }
+    }
+}
 
 /// The table of the check where its service does not get to delete it. The
 /// service of a network that goes deletes it (the reset does too where no
@@ -309,6 +500,7 @@ static NEXT_CHECK: AtomicU64 = AtomicU64::new(1);
 struct Leftover {
     /// This check, as [`OWNER`] names it.
     id: u64,
+    table: Table,
     /// The breakouts as the controller gave them last.
     wanted: watch::Receiver<Targets>,
     /// The table may be there: a write of it began, and it was not deleted
@@ -317,9 +509,10 @@ struct Leftover {
 }
 
 impl Leftover {
-    fn new(wanted: watch::Receiver<Targets>) -> Self {
+    fn new(table: Table, wanted: watch::Receiver<Targets>) -> Self {
         Self {
             id: NEXT_CHECK.fetch_add(1, Ordering::Relaxed),
+            table,
             wanted,
             there: false,
         }
@@ -328,14 +521,12 @@ impl Leftover {
     /// Writes the table anew (`script`): it is this check's then.
     async fn write(&mut self, script: &str) -> SysResult<()> {
         self.there = true;
-        let mut owner = OWNER.lock().await;
-        *owner = self.id;
-        wanderlan_core::sys::fwcheck::apply_table(script).await
+        self.table.write(self.id, script).await
     }
 
     /// Deletes the table, where this check wrote it last.
     async fn delete(&mut self) -> SysResult<()> {
-        delete_own(&OWNER, self.id, wanderlan_core::sys::fwcheck::delete_table).await?;
+        self.table.delete(self.id).await?;
         self.there = false;
         Ok(())
     }
@@ -343,15 +534,15 @@ impl Leftover {
 
 impl Drop for Leftover {
     fn drop(&mut self) {
-        let off = !self.wanted.borrow().list.iter().any(|t| t.check.on());
-        let id = self.id;
+        let (id, table) = (self.id, self.table);
+        let off = !self.wanted.borrow().list.iter().any(|t| table.has(t));
         if self.there
             && off
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(async move {
-                match delete_own(&OWNER, id, wanderlan_core::sys::fwcheck::delete_table).await {
-                    Ok(true) => log_change!("Breakout check off"),
+                match table.delete(id).await {
+                    Ok(true) => log_change!("{}", table.off()),
                     Ok(false) => {}
                     Err(e) => warn!("breakout check: {e}"),
                 }
@@ -400,11 +591,15 @@ struct Check {
     pending: HashMap<VerdictKey, Pending>,
     /// Verdicts made, until they end (`check_remember`): a connection
     /// reported meanwhile (the table had no element yet) gets it at once.
-    recent: HashMap<VerdictKey, (bool, Instant)>,
+    recent: Recent,
     /// Interface index → router.
     routers: HashMap<u32, String>,
-    /// Tests per breakout in the current second.
-    rate: HashMap<String, (u64, u32)>,
+    /// The tests of the current second, by router.
+    rate: HashMap<String, share::Rate>,
+    /// The gateways of `check_gateway`, by router (those with one).
+    gateways: HashMap<String, gateway::Gateways>,
+    found: mpsc::UnboundedSender<Found>,
+    founds: Option<mpsc::UnboundedReceiver<Found>>,
 }
 
 impl Check {
@@ -415,7 +610,11 @@ impl Check {
         heard: mpsc::UnboundedSender<Heard>,
         wanted: watch::Receiver<Targets>,
     ) -> Self {
+        let (found, founds) = mpsc::unbounded_channel();
         Self {
+            gateways: HashMap::new(),
+            found,
+            founds: Some(founds),
             sys,
             probes,
             asker,
@@ -423,13 +622,13 @@ impl Check {
             asking: HashMap::new(),
             targets: Vec::new(),
             written: None,
-            table: Leftover::new(wanted),
+            table: Leftover::new(Table::Fast, wanted),
             broken: None,
             rebind: None,
             reader: None,
             logged: None,
             pending: HashMap::new(),
-            recent: HashMap::new(),
+            recent: Recent::default(),
             routers: HashMap::new(),
             rate: HashMap::new(),
         }
@@ -438,28 +637,35 @@ impl Check {
     async fn run(
         &mut self,
         mut targets: watch::Receiver<Targets>,
+        taken: watch::Sender<Targets>,
         mut heard: mpsc::UnboundedReceiver<Heard>,
+        mut forgets: mpsc::UnboundedReceiver<Forget>,
     ) {
         let first = targets.borrow_and_update().clone();
-        self.update(first).await;
+        self.update(first.clone()).await;
+        taken.send_replace(first);
         let mut look = tokio::time::interval_at(tokio::time::Instant::now() + LOOK, LOOK);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // When the waiting tests are read next (`None`: none waits): that
         // moment stays, however many connections are reported before it.
         let mut next: Option<Instant> = None;
+        let mut founds = self.founds.take();
         loop {
             next = match next {
                 _ if self.pending.is_empty() => None,
                 None => Some(Instant::now() + POLL),
                 at => at,
             };
+            let now = Instant::now();
+            let ask = self.gateways.values().filter_map(|g| g.next(now)).min();
             tokio::select! {
                 changed = targets.changed() => {
                     if changed.is_err() {
                         return;
                     }
                     let list = targets.borrow_and_update().clone();
-                    self.update(list).await;
+                    self.update(list.clone()).await;
+                    taken.send_replace(list);
                 }
                 Some(p) = recv(&mut self.logged) => {
                     self.reported(p).await;
@@ -472,6 +678,16 @@ impl Check {
                     }
                 }
                 Some((server, rtt)) = heard.recv() => self.heard(server, rtt).await,
+                Some(found) = recv_found(&mut founds) => self.gateways_heard(found),
+                Some(what) = forgets.recv() => {
+                    // (Its sets know no breakout: all of them.)
+                    if self.targets.iter().any(|t| what.has(t.id)) {
+                        self.written = None;
+                        let list = self.targets.clone();
+                        self.update(Targets { list }).await;
+                    }
+                }
+                () = sleep_until(ask) => self.ask_gateways(),
                 () = sleep_until(next) => {
                     next = None;
                     self.poll().await;
@@ -527,13 +743,13 @@ impl Check {
             .unwrap_or(false)
     }
 
-    /// Takes the breakouts of the controller: the table and the NFLOG
-    /// group follow them.
+    /// Takes the breakouts of the controller that are in fast mode: the
+    /// table and the NFLOG group follow them.
     async fn update(&mut self, targets: Targets) {
-        let list = targets.list;
+        let mut list = targets.list;
+        list.retain(|t| Table::Fast.has(t));
         let checked: Vec<(String, u32)> = list
             .iter()
-            .filter(|t| t.check.on())
             .map(|t| (t.router.clone(), t.check.remember_secs))
             .collect();
         // The status of each router with the check, the counters kept; that
@@ -542,7 +758,7 @@ impl Check {
             let me = self.table.id;
             let mut all = statuses().lock().unwrap_or_else(PoisonError::into_inner);
             all.retain(|r, (owner, _)| *owner != me || checked.iter().any(|(c, _)| c == r));
-            for t in list.iter().filter(|t| t.check.on()) {
+            for t in &list {
                 let fresh = (me, BreakoutCheckStatus::default());
                 let (owner, s) = all.entry(t.router.clone()).or_insert(fresh);
                 if *owner != me {
@@ -550,12 +766,14 @@ impl Check {
                     *s = BreakoutCheckStatus::default();
                 }
                 s.mode = t.check.mode.as_str().to_string();
+                s.check_mode = Some(t.check.pace.as_str().to_string());
                 s.silent = t.check.silent.as_str().to_string();
                 s.remember_secs = t.check.remember_secs;
                 s.wait_ms = t.check.wait_ms;
             }
         }
-        self.targets = list.into_iter().filter(|t| t.check.on()).collect();
+        self.targets = list;
+        self.follow_gateways();
         self.routers.clear();
         for t in &self.targets {
             if let Ok(index) = index_of(&t.router) {
@@ -649,8 +867,79 @@ impl Check {
                     .is_none()
                     .then(|| "no tunnel to the server carries the VLAN".to_string())
             });
+            let reason = reason.or_else(|| self.gateways.get(&t.router)?.missing());
             with_status(&t.router, |s| s.paused = reason);
         }
+    }
+
+    /// The gateways of `check_gateway` as the targets have them: those of a
+    /// breakout whose setting stayed keep what is known of them.
+    fn follow_gateways(&mut self) {
+        let targets = &self.targets;
+        self.gateways.retain(|router, g| {
+            (targets.iter()).any(|t| t.router == *router && t.check.gateway == g.setting())
+        });
+        for t in targets {
+            if t.check.gateway.is_set() {
+                self.gateways
+                    .entry(t.router.clone())
+                    .or_insert_with(|| gateway::Gateways::new(t.check.gateway));
+            }
+            let known = self.gateways.get(&t.router).map(gateway::Gateways::status);
+            with_status(&t.router, |s| s.gateways = known.unwrap_or_default());
+        }
+    }
+
+    /// Asks for the gateways whose turn it is, where the server is there.
+    fn ask_gateways(&mut self) {
+        let now = Instant::now();
+        for t in &self.targets {
+            let there = (t.way.as_ref()).is_some_and(|w| self.reachable(w.server));
+            let Some(g) = self.gateways.get_mut(&t.router) else {
+                continue;
+            };
+            if g.next(now).is_none_or(|at| at > now) {
+                continue;
+            }
+            let addresses = g.ask();
+            let Some(way) = t.way.clone().filter(|_| there) else {
+                g.heard(None, now);
+                continue;
+            };
+            let (router, setting, found) = (t.router.clone(), g.setting(), self.found.clone());
+            let (vid, source) = (t.vid, t.source);
+            tokio::task::spawn_blocking(move || {
+                let heard = gateway::ask_for(&way.tunnel, vid, source, &addresses)
+                    .inspect_err(|e| debug!("breakout check: the gateways of {router}: {e}"))
+                    .ok();
+                let _ = found.send((router, setting, heard));
+            });
+        }
+    }
+
+    /// Who answered for the gateways of a breakout.
+    fn gateways_heard(&mut self, (router, setting, heard): Found) {
+        let Some(g) = self.gateways.get_mut(&router) else {
+            return;
+        };
+        if g.setting() != setting {
+            return;
+        }
+        let before = g.missing();
+        if !g.heard(heard.as_ref(), Instant::now()) {
+            return;
+        }
+        let (missing, known) = (g.missing(), g.status());
+        if let Some(why) = missing.as_ref().filter(|_| before.is_none()) {
+            warn!("breakout check: {router}: {why}");
+        }
+        with_status(&router, |s| {
+            s.gateways = known;
+            // (Another reason stays.)
+            if s.paused.is_none() || s.paused == before {
+                s.paused = missing;
+            }
+        });
     }
 
     /// A new connection the table reported, or one packet to a destination
@@ -697,10 +986,7 @@ impl Check {
         }
         // A verdict made a moment ago (its element was not in the table
         // yet when this one came).
-        if !again
-            && let Some(&(allow, until)) = self.recent.get(&vk)
-            && until > Instant::now()
-        {
+        if !again && let Some(allow) = self.recent.get(&vk, Instant::now()) {
             if !allow {
                 cut(vec![conn]).await;
                 with_status(&router, |s| s.cut += 1);
@@ -721,21 +1007,33 @@ impl Check {
             unchecked();
             return;
         }
-        if self.pending.len() >= PROBE_MAP_SIZE as usize || !self.take_rate(&router) {
-            unchecked();
-            return;
-        }
         let Some(device_mac) = logged.hwaddr else {
             unchecked();
             return;
         };
+        if !self.take_rate(&router, device_mac) || !self.has_place(device_mac) {
+            unchecked();
+            return;
+        }
+        // The gateway of `check_gateway`, else the one the device uses.
+        let set = self.gateways.get(&router);
         let gw_key = GwKey {
             id: target.id,
             family: flow.key.family,
             device: device_mac,
         };
-        let gateway = match self.sys.check_gateway(&gw_key) {
+        let learned = match set {
+            Some(set) => Ok(set.target(flow.key.family)),
+            None => self.sys.check_gateway(&gw_key),
+        };
+        let gateway = match learned {
             Ok(Some(mac)) => mac,
+            Ok(None) if set.is_some() => {
+                let why = set.and_then(gateway::Gateways::missing);
+                with_status(&router, |s| s.paused = why);
+                unchecked();
+                return;
+            }
             Ok(None) => {
                 debug!(
                     "breakout check: no gateway learned yet for {} in VLAN {}",
@@ -819,19 +1117,27 @@ impl Check {
         }
     }
 
-    /// Takes one test of the rate of `router`; false: none left this
-    /// second.
-    fn take_rate(&mut self, router: &str) -> bool {
+    /// Takes one test of the rate of `router` for `device`; false: none left
+    /// for it this second.
+    fn take_rate(&mut self, router: &str, device: [u8; 6]) -> bool {
         let second = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let (at, used) = self.rate.entry(router.to_string()).or_insert((second, 0));
-        if *at != second {
-            *at = second;
-            *used = 0;
-        }
-        *used += 1;
-        *used <= RATE
+        self.rate
+            .entry(router.to_string())
+            .or_default()
+            .take(device, second)
+    }
+
+    /// Whether one more test of `device` may wait for its answer.
+    fn has_place(&self, device: [u8; 6]) -> bool {
+        let own = || {
+            self.pending
+                .values()
+                .filter(|p| p.device_mac == device)
+                .count()
+        };
+        share::waits(self.pending.len(), PROBE_MAP_SIZE as usize, own)
     }
 
     /// Reads the answers of the waiting tests; makes the verdicts of those
@@ -845,10 +1151,18 @@ impl Check {
             let Some(p) = self.pending.get_mut(&vk) else {
                 continue;
             };
+            // With `check_gateway` only they answer.
+            let judge = |mac| self.gateways.get(&p.router).is_none_or(|g| g.is_one(mac));
             match self.sys.check_probe_answer(&p.key) {
-                Ok(Some(answer)) => {
+                Ok(Some(answer)) if p.answered_by(&answer) && judge(answer.mac) => {
                     done.push((vk, fwcheck::verdict(p.mode, &p.key, &answer)));
                     continue;
+                }
+                // Not to this test: it waits on, its entry anew (the
+                // programs write the first answer only).
+                Ok(Some(answer)) => {
+                    debug!("breakout check: not an answer to the test: {answer:?}");
+                    let _ = self.sys.check_probe_add(&p.key);
                 }
                 Ok(None) => {}
                 Err(e) => debug!("breakout check: {e}"),
@@ -880,6 +1194,11 @@ impl Check {
                 continue;
             };
             let _ = self.sys.check_probe_remove(&p.key);
+            if verdict == Verdict::Unanswered
+                && let Some(g) = self.gateways.get_mut(&p.router)
+            {
+                g.doubt(now);
+            }
             if p.mode == CheckMode::Destination && p.key.proto == fwcheck::PROTO_TCP {
                 let reset = fwcheck::reset_frame(&p.flow, p.device_mac, p.gateway, p.vid, p.isn);
                 let _ = rawframe::send_marked(&p.way.tunnel, &reset, PROBE_MARK);
@@ -909,7 +1228,7 @@ impl Check {
                         vk.destination(),
                         fwcheck::proto_name(vk.proto),
                     );
-                    self.recent.insert(vk, (true, now + remember));
+                    self.recent.insert(vk, true, now + remember, now);
                     script.push((vk, Put::Release, p.remember));
                 }
                 continue;
@@ -947,18 +1266,13 @@ impl Check {
                 );
                 cuts.extend(p.conns.iter().copied());
             }
-            self.recent.insert(vk, (allow, now + remember));
+            self.recent.insert(vk, allow, now + remember, now);
             let put = if allow { Put::Allow } else { Put::Block };
             script.push((vk, put, p.remember));
         }
-        self.recent.retain(|_, (_, until)| *until > now);
         self.set_pending().await;
         // The elements first: what the cut sends anew meets the block.
-        if let Err(e) =
-            wanderlan_core::sys::fwcheck::apply_verdicts(&fwcheck::verdict_script(&script)).await
-        {
-            warn!("breakout check: {e}");
-        }
+        put_verdicts(&script).await;
         if !cuts.is_empty() {
             cut(cuts).await;
         }
@@ -1018,13 +1332,7 @@ impl Check {
     /// Tells the BPF programs how many tests wait, with those of the checks
     /// of the other networks of the box ([`PENDING`]).
     async fn set_pending(&self) {
-        let count = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
-        // Under the lock: the last count written has the last share.
-        let mut shares = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-        let all = share(&mut shares, self.table.id, count);
-        if let Err(e) = self.sys.check_pending(all) {
-            debug!("breakout check: {e}");
-        }
+        set_share(&self.sys, self.table.id, self.pending.len());
     }
 
     /// Ends: the tests go, the NFLOG group is freed. The table stays (with
@@ -1064,6 +1372,18 @@ impl Drop for Check {
 /// leaves to the others.
 static PENDING: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
 
+/// Tells the BPF programs that `count` tests of check `id` wait, with those
+/// of the others.
+fn set_share(sys: &LinuxSystem, id: u64, count: usize) {
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    // Under the lock: the last count written has the last share.
+    let mut shares = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let all = share(&mut shares, id, count);
+    if let Err(e) = sys.check_pending(all) {
+        debug!("breakout check: {e}");
+    }
+}
+
 /// Notes `count` tests of check `id` in `shares`: how many wait on the box.
 fn share(shares: &mut BTreeMap<u64, u32>, id: u64, count: u32) -> u32 {
     if count == 0 {
@@ -1100,6 +1420,65 @@ fn conn_of(flow: &Flow) -> Conn {
     }
 }
 
+/// The verdicts made, each until it ends: at most [`VERDICTS_MAX`], as in
+/// the sets of the table. One beyond that is not remembered.
+#[derive(Debug, Default)]
+struct Recent {
+    made: HashMap<VerdictKey, (bool, Instant)>,
+    /// When those that ended were taken out last.
+    cleaned: Option<Instant>,
+}
+
+impl Recent {
+    /// How often those that ended are taken out.
+    const CLEAN: Duration = Duration::from_secs(1);
+
+    /// The verdict for `key` where one holds at `now`: passed, or refused.
+    fn get(&self, key: &VerdictKey, now: Instant) -> Option<bool> {
+        self.made
+            .get(key)
+            .filter(|(_, until)| *until > now)
+            .map(|(allow, _)| *allow)
+    }
+
+    /// Remembers one until `until`.
+    fn insert(&mut self, key: VerdictKey, allow: bool, until: Instant, now: Instant) {
+        if self.cleaned.is_none_or(|at| now >= at + Self::CLEAN) {
+            self.cleaned = Some(now);
+            self.made.retain(|_, (_, until)| *until > now);
+        }
+        if self.made.len() < VERDICTS_MAX as usize || self.made.contains_key(&key) {
+            self.made.insert(key, (allow, until));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.made.clear();
+    }
+}
+
+/// Puts verdicts into the sets of the table. A set that is full refuses all
+/// that comes with it: those that block go in alone then.
+async fn put_verdicts(script: &[(VerdictKey, Put, u32)]) {
+    use wanderlan_core::sys::fwcheck::apply_verdicts;
+    let Err(e) = apply_verdicts(&fwcheck::verdict_script(script)).await else {
+        return;
+    };
+    let blocks: Vec<(VerdictKey, Put, u32)> = script
+        .iter()
+        .filter(|(_, put, _)| *put == Put::Block)
+        .copied()
+        .collect();
+    if blocks.len() == script.len() {
+        warn!("breakout check: {e}");
+        return;
+    }
+    debug!("breakout check: {e}");
+    if let Err(e) = apply_verdicts(&fwcheck::verdict_script(&blocks)).await {
+        warn!("breakout check: {e}");
+    }
+}
+
 /// Cuts `conns` (off the runtime's threads).
 async fn cut(conns: Vec<Conn>) {
     let n = conns.len();
@@ -1118,6 +1497,13 @@ async fn cut(conns: Vec<Conn>) {
 }
 
 async fn recv(rx: &mut Option<mpsc::Receiver<Logged>>) -> Option<Logged> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_found(rx: &mut Option<mpsc::UnboundedReceiver<Found>>) -> Option<Found> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -1196,6 +1582,37 @@ mod tests {
         assert_eq!(deletes.load(Ordering::Relaxed), 1);
     }
 
+    /// A device that goes through ports and addresses makes a verdict per
+    /// destination: no more than the sets of the table hold are remembered,
+    /// and those that ended make room.
+    #[test]
+    fn verdicts_are_remembered_up_to_a_limit() {
+        let at = Instant::now();
+        let later = |secs| at + Duration::from_secs(secs);
+        let key = |n: u32| VerdictKey {
+            device: "10.20.0.5".parse().unwrap(),
+            proto: fwcheck::PROTO_TCP,
+            remote: std::net::Ipv4Addr::from(0xcb00_7100 + n / 60_000).into(),
+            port: u16::try_from(n % 60_000).unwrap(),
+        };
+        let mut recent = Recent::default();
+        for n in 0..VERDICTS_MAX + 10 {
+            recent.insert(key(n), n % 2 == 0, later(60), at);
+        }
+        assert_eq!(recent.made.len(), VERDICTS_MAX as usize);
+        assert_eq!(recent.get(&key(0), later(59)), Some(true));
+        assert_eq!(recent.get(&key(1), later(59)), Some(false));
+        assert_eq!(recent.get(&key(1), later(60)), None, "ended");
+        assert_eq!(recent.get(&key(VERDICTS_MAX), at), None, "no room");
+        // One that is there changes all the same.
+        recent.insert(key(1), true, later(60), at);
+        assert_eq!(recent.get(&key(1), at), Some(true));
+        // The others ended: there is room again.
+        recent.insert(key(VERDICTS_MAX), false, later(130), later(70));
+        assert_eq!(recent.made.len(), 1);
+        assert_eq!(recent.get(&key(VERDICTS_MAX), later(129)), Some(false));
+    }
+
     #[test]
     fn no_answer_counts_as_refused_only_where_the_server_answers() {
         let at = Instant::now();
@@ -1233,6 +1650,63 @@ mod tests {
         }
     }
 
+    /// What the programs caught under the key of a test is its answer only
+    /// with its number and from the tunnel it went into.
+    #[test]
+    fn an_answer_comes_back_through_the_tunnel_of_its_test() {
+        let packet = {
+            let mut p = vec![0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, fwcheck::PROTO_TCP, 0, 0];
+            p.extend_from_slice(&[10, 20, 0, 5, 203, 0, 113, 5]);
+            p.extend_from_slice(&[0x9c, 0x40, 1, 0xbb, 0, 0, 0, 0]);
+            p
+        };
+        let flow = fwcheck::parse_flow(&packet).unwrap();
+        let test = Pending {
+            key: flow.key,
+            flow,
+            router: "wlbo20".into(),
+            mode: CheckMode::Firewall,
+            silent: CheckSilent::Block,
+            remember: 60,
+            frame: Vec::new(),
+            // (An interface every box has.)
+            way: Way {
+                tunnel: "lo".into(),
+                server: SiteId::from_bytes([1; 32]),
+            },
+            device_mac: [2, 0, 0, 0, 0, 3],
+            gateway: [2, 0, 0, 0, 0, 1],
+            vid: 20,
+            isn: 7,
+            resend: None,
+            stage: Stage::Waiting(Instant::now()),
+            conns: HashSet::new(),
+            again: false,
+        };
+        let answer = ProbeAnswer {
+            at: 1,
+            kind: fwcheck::AnswerKind::TimeExceeded,
+            icmp_type: 11,
+            icmp_code: 0,
+            ttl: 64,
+            from: "10.20.0.1".parse().unwrap(),
+            tunnel: index_of("lo").unwrap(),
+            mac: [2, 0, 0, 0, 0, 1],
+            number: 7,
+        };
+        assert!(test.answered_by(&answer));
+        let another = ProbeAnswer {
+            number: 8,
+            ..answer
+        };
+        assert!(!test.answered_by(&another), "another number");
+        let elsewhere = ProbeAnswer {
+            tunnel: answer.tunnel + 1,
+            ..answer
+        };
+        assert!(!test.answered_by(&elsewhere), "another tunnel");
+    }
+
     /// The breakouts of two networks of the box have routers of the same
     /// name (`wlbo<vid>`), of which those of one network run at a time:
     /// where they pass from one to the other, the check of the network that
@@ -1247,6 +1721,7 @@ mod tests {
             vid: 20,
             router: router.into(),
             way: None,
+            source: [2, 0, 0, 0, 0, 9],
             check: BreakoutCheck {
                 mode,
                 ..BreakoutCheck::default()

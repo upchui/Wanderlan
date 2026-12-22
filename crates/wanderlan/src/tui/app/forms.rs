@@ -3,7 +3,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::Request;
-use wanderlan_core::config::Diagnostic;
+use wanderlan_core::config::{Diagnostic, Network};
 use wanderlan_core::identity::SiteId;
 
 use super::apply::SettingApply;
@@ -14,19 +14,26 @@ use crate::tui::ports::{PortPicker, PortTarget};
 use crate::tui::uplinks::UplinkPicker;
 
 /// The forms of the settings of this host (local.toml, its own ports, those
-/// of a tunnel): they are applied when saved, not kept in the
-/// draft.
+/// of a tunnel, its addresses in VLANs): they are applied when saved, not
+/// kept in the draft.
 fn applies_at_once(kind: &FormKind) -> bool {
     matches!(
         kind,
-        FormKind::Local | FormKind::OwnPorts(_) | FormKind::Tunnel(_)
+        FormKind::Local | FormKind::OwnPorts(_) | FormKind::Tunnel(_) | FormKind::BoxInterface(_)
     )
 }
 
 impl App {
     /// Where a form goes once closed: the settings of a tunnel back to the
-    /// details of its peer (`s` there), the others to the view.
+    /// details of its peer (`s` there), an address of this box to their
+    /// list, the others to the view.
     fn form_closed(&self, form: &Form) -> Option<Modal> {
+        if let FormKind::BoxInterface(_) = &form.kind {
+            let running = self.running.as_ref().and_then(Draft::from_running)?;
+            return Some(Modal::BoxInterfaces {
+                at: form.box_place(&running),
+            });
+        }
         let FormKind::Tunnel(site) = &form.kind else {
             return None;
         };
@@ -36,6 +43,16 @@ impl App {
             vlan: None,
             scroll: 0,
         })
+    }
+
+    /// Why the network `new` of a breakout form is not to be kept: a peer
+    /// cannot read its breakout checks yet.
+    fn check_too_new(&self, form: &Form, new: &Network) -> Option<String> {
+        if !matches!(form.kind, FormKind::Breakout(_)) {
+            return None;
+        }
+        let running = self.running.as_ref()?.network.as_ref()?;
+        self.status.as_ref()?.strict_check_too_new(running, new)
     }
 
     /// The form of the breakout of VLAN `selected.1` of site `selected.0`.
@@ -270,6 +287,10 @@ impl App {
             }
             FormEvent::Submit => {
                 if let Some(new) = form.submit(draft) {
+                    if let Some(why) = self.check_too_new(&form, &new.network) {
+                        form.set_note_error(why);
+                        return Some(Modal::Form(form));
+                    }
                     match form.kind {
                         FormKind::Site(None) => {
                             self.sites_selected = new.network.sites.len().saturating_sub(1);

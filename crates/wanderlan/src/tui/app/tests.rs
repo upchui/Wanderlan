@@ -1625,17 +1625,41 @@ fn several_trunk_ports_with_a_main_port() {
     );
 }
 
-#[test]
-fn a_restricted_site_sets_its_own_vlans() {
-    let mut app = restricted();
-    app.update(ch('3'));
-    app.update(ch('o'));
-    assert!(matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::OwnVlans(id("hq"))));
-    for c in "50".chars() {
+/// Puts the cursor of the open form on the field `name`.
+fn focus(app: &mut App, name: &str) {
+    let Some(Modal::Form(form)) = &mut app.modal else {
+        panic!("a form: {:?}", app.modal);
+    };
+    form.focus = form
+        .fields
+        .iter()
+        .position(|f| f.key == name && f.enabled)
+        .unwrap_or_else(|| panic!("no field {name} to change"));
+}
+
+fn typed(app: &mut App, text: &str) {
+    for c in text.chars() {
         app.update(ch(c));
     }
+}
+
+/// Where this site may change its own entry, its form has the field; a
+/// restricted site sets them with `wanderlan own-vlans` only.
+#[test]
+fn a_client_sets_its_own_vlans_in_its_form() {
+    let mut app = restricted();
+    app.update(ch('2'));
+    app.sites_selected = 0;
+    app.update(ch('e'));
+    assert!(app.modal.is_none(), "restricted: {:?}", app.modal);
+    let mut app = changes_itself();
+    app.update(ch('2'));
+    app.sites_selected = 0;
+    app.update(ch('e'));
+    focus(&mut app, "own_vlans");
+    typed(&mut app, "50");
     app.update(key(KeyCode::Enter));
-    assert!(app.modal.is_none(), "saved");
+    assert!(app.modal.is_none(), "saved: {:?}", app.message);
     let hq = app
         .draft
         .as_ref()
@@ -1652,6 +1676,121 @@ fn a_restricted_site_sets_its_own_vlans() {
         "{:?}",
         app.message
     );
+}
+
+/// The fixture app in a network whose sites hq and shop have own VLANs, set
+/// in the file or by the command line.
+fn with_own_vlans() -> App {
+    let mut app = connected();
+    let mut texts = fixtures::config_texts();
+    for (site, own) in [
+        ("name = \"hq\"\naddress = \"10.8.0.1\"\n", "60-70"),
+        ("name = \"shop\"\naddress = \"10.8.0.16\"\n", "80"),
+    ] {
+        assert!(texts.network.contains(site), "{}", texts.network);
+        texts.network = texts
+            .network
+            .replace(site, &format!("{site}own_vlans = \"{own}\"\n"));
+    }
+    app.update(reply(Request::GetConfig, Reply::Config(texts)));
+    app
+}
+
+/// The own VLANs of every site that has some, as a `network.toml` says.
+fn own_vlans_in(text: &str) -> Vec<(String, String)> {
+    let network = wanderlan_core::config::parse_network(text)
+        .unwrap()
+        .network
+        .unwrap();
+    network
+        .sites
+        .iter()
+        .filter_map(|s| Some((s.name.clone(), s.own_vlans.as_ref()?.to_string())))
+        .collect()
+}
+
+#[test]
+fn the_vlans_view_has_no_key_for_own_vlans() {
+    let mut app = with_own_vlans();
+    app.update(ch('3'));
+    let before = app.draft.clone();
+    for tunnels in [false, true] {
+        assert_eq!(app.vlans_tunnels, tunnels);
+        app.update(ch('o'));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert_eq!(app.draft, before);
+        app.update(ch('t'));
+    }
+}
+
+/// No key of the VLANs view sets the own VLANs of a site any more: what the
+/// file or the command line set stays as it is, whatever else is changed.
+#[test]
+fn own_vlans_stay_when_other_changes_are_saved() {
+    let expected = [("hq", "60-70"), ("shop", "80")].map(|(s, v)| (s.to_string(), v.to_string()));
+    let mut app = with_own_vlans();
+    let kept = |app: &App, what: &str| {
+        assert!(app.modal.is_none(), "{what}: {:?}", app.modal);
+        let text = app.draft.as_ref().unwrap().network_text();
+        assert_eq!(own_vlans_in(&text), expected, "{what}");
+        text
+    };
+    let mut last = kept(&app, "as it runs");
+    let mut changed = |app: &App, what: &str| {
+        let text = kept(app, what);
+        assert_ne!(text, last, "{what} changes something");
+        last = text;
+    };
+    // The VLANs of the network, a mapping removed, a tunnel limited.
+    app.update(ch('3'));
+    app.update(ch('v'));
+    typed(&mut app, ",55");
+    app.update(key(KeyCode::Enter));
+    changed(&app, "the VLANs of the network");
+    app.update(ch('d'));
+    app.update(ch('y'));
+    changed(&app, "a mapping");
+    app.update(ch('t'));
+    app.update(key(KeyCode::Enter));
+    focus(&mut app, "vlans");
+    typed(&mut app, "20-30");
+    app.update(key(KeyCode::Enter));
+    changed(&app, "the limit of a tunnel");
+    // The sites that have them: the form (which has a field for them), and
+    // online or offline.
+    let shop = app.draft.as_ref().unwrap().network.sites.len() - 1;
+    app.update(ch('2'));
+    app.sites_selected = shop;
+    app.update(ch('e'));
+    focus(&mut app, "vlans");
+    typed(&mut app, "10-30");
+    app.update(key(KeyCode::Enter));
+    changed(&app, "the VLANs of a site");
+    app.update(ch('o'));
+    changed(&app, "a site online");
+    // What goes to the daemon, with the key older versions know.
+    app.update(ch('a'));
+    let fx = app.update(key(KeyCode::Enter));
+    let Some(Request::Apply(params)) = requests(&fx).into_iter().next() else {
+        panic!("an apply: {fx:?} {:?}", app.modal);
+    };
+    assert_eq!(own_vlans_in(&params.config.network), expected);
+    assert!(params.config.network.contains("own_vlans = \"60-70\"\n"));
+
+    // A setting of this box is applied with the network that runs.
+    let mut app = with_own_vlans();
+    app.update(ch(View::Settings.key()));
+    for _ in 0..3 {
+        app.update(key(KeyCode::Down));
+    }
+    app.update(key(KeyCode::Enter));
+    typed(&mut app, "2m");
+    let fx = app.update(key(KeyCode::Enter));
+    let Some(Request::Apply(params)) = requests(&fx).into_iter().next() else {
+        panic!("an apply: {fx:?}");
+    };
+    assert!(params.config.local.contains("commit_timeout = \"2m\""));
+    assert_eq!(own_vlans_in(&params.config.network), expected);
 }
 
 /// The fixture app on a client that alone changes its tunnel ("only the

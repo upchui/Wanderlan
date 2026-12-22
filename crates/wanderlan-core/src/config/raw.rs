@@ -29,6 +29,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_spanned::Spanned;
 
+use super::check_gateway::CheckGateway;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::limits::{Limits, forwards};
 use super::model::{
@@ -38,8 +39,11 @@ use super::model::{
     RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
     VlanMap, site_pair,
 };
+use super::strict::{CheckPace, OwnOutage, OwnPace};
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
+
+mod box_interfaces;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,9 +124,10 @@ struct RawMap {
 }
 
 /// One VLAN of `breakout = { <VLAN> = { uplink = "ens20", except = [..],
-/// upnp = true, natpmp = false, check = "firewall", check_silent = "allow",
-/// check_remember = 300, check_wait = 2000 } }` (`natpmp`: on unless
-/// `false`; the check: off unless `check` is set, see
+/// upnp = true, natpmp = false, check = "firewall", check_mode = "strict",
+/// check_silent = "block", check_remember = 300, check_outage = 600,
+/// check_wait = 2000, check_gateway = "10.20.0.1" } }`
+/// (`natpmp`: on unless `false`; the check: off unless `check` is set, see
 /// [`super::BreakoutCheck`]).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,9 +138,20 @@ struct RawBreakout {
     upnp: bool,
     natpmp: Option<bool>,
     check: Option<Spanned<String>>,
+    check_mode: Option<Spanned<String>>,
     check_silent: Option<Spanned<String>>,
     check_remember: Option<Spanned<i64>>,
+    check_outage: Option<Spanned<i64>>,
     check_wait: Option<Spanned<i64>>,
+    check_gateway: Option<Spanned<RawWords>>,
+}
+
+/// One word, or a list of them.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawWords {
+    One(String),
+    Many(Vec<String>),
 }
 
 /// One port forward of `forward = [{ vlan = 20, proto = "tcp", port = 443,
@@ -262,12 +278,16 @@ struct RawLocal {
     fragments: Option<Spanned<String>>,
     shape: Option<Spanned<String>>,
     breakout_fastpath: Option<Spanned<String>>,
+    breakout_check_mode: Option<Spanned<String>>,
+    breakout_check_outage: Option<Spanned<RawLimit>>,
     tcp_congestion: Option<Spanned<String>>,
     storm: Option<Spanned<RawLimit>>,
     /// VLAN ID (key) = its limit.
     storm_vlans: Option<Spanned<Ordered<Spanned<RawLimit>>>>,
     /// VLAN ID (key) = its class in the shaper.
     priority: Option<Spanned<Ordered<Spanned<String>>>>,
+    /// VLAN ID (key) = the address of the box there.
+    interfaces: Option<box_interfaces::RawBoxInterfaces>,
 }
 
 /// A limit: a number, or a word (`off`).
@@ -289,6 +309,7 @@ struct RawLocalTunnel {
     shape: Option<Spanned<String>>,
     lanes: Option<Spanned<i64>>,
     address: Option<Spanned<String>>,
+    interfaces: Option<box_interfaces::RawBoxInterfaces>,
 }
 
 /// One interface or a list of them.
@@ -1488,9 +1509,12 @@ fn lower_breakout(
             label,
             vid,
             entry.check,
+            entry.check_mode,
             entry.check_silent,
             entry.check_remember,
+            entry.check_outage,
             entry.check_wait,
+            entry.check_gateway,
         );
         breakouts.insert(
             vid,
@@ -1506,8 +1530,8 @@ fn lower_breakout(
     breakouts
 }
 
-/// `check`, `check_silent`, `check_remember` and `check_wait` of one VLAN
-/// of `breakout` (each left out: its default).
+/// `check` and the keys that begin with `check_` of one VLAN of `breakout`
+/// (each left out: its default).
 #[allow(clippy::too_many_arguments)]
 fn lower_check(
     lw: &mut Lowering,
@@ -1515,9 +1539,12 @@ fn lower_check(
     label: &str,
     vid: u16,
     mode: Option<Spanned<String>>,
+    pace: Option<Spanned<String>>,
     silent: Option<Spanned<String>>,
     remember: Option<Spanned<i64>>,
+    outage: Option<Spanned<i64>>,
     wait: Option<Spanned<i64>>,
+    gateway: Option<Spanned<RawWords>>,
 ) -> BreakoutCheck {
     let mut check = BreakoutCheck::default();
     let field = |name: &str| FieldPath::site_field(i, &format!("breakout.{vid}.{name}"));
@@ -1528,6 +1555,17 @@ fn lower_check(
                 field("check"),
                 format!(
                     "{label}: breakout {vid}: check \"{text}\" is none of firewall, behind, destination, off"
+                ),
+            ),
+        }
+    }
+    if let Some(text) = lw.take(&field("check_mode"), pace) {
+        match CheckPace::parse(&text) {
+            Some(p) => check.pace = p,
+            None => lw.error(
+                field("check_mode"),
+                format!(
+                    "{label}: breakout {vid}: check_mode \"{text}\" is neither fast nor strict"
                 ),
             ),
         }
@@ -1574,6 +1612,13 @@ fn lower_check(
     ) {
         check.remember_secs = v;
     }
+    check.outage_secs = number(
+        lw,
+        "check_outage",
+        outage,
+        BreakoutCheck::OUTAGE_RANGE,
+        "seconds",
+    );
     if let Some(v) = number(
         lw,
         "check_wait",
@@ -1582,6 +1627,19 @@ fn lower_check(
         "milliseconds",
     ) {
         check.wait_ms = v;
+    }
+    if let Some(words) = lw.take(&field("check_gateway"), gateway) {
+        let read = match &words {
+            RawWords::One(text) => CheckGateway::parse(text),
+            RawWords::Many(list) => CheckGateway::from_words(list.iter().map(String::as_str)),
+        };
+        match read {
+            Ok(gateway) => check.gateway = gateway,
+            Err(why) => lw.error(
+                field("check_gateway"),
+                format!("{label}: breakout {vid}: check_gateway: {why}"),
+            ),
+        }
     }
     check
 }
@@ -1884,6 +1942,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let mut shapes = std::collections::BTreeMap::new();
     let mut lanes = std::collections::BTreeMap::new();
     let mut tunnel_addresses = std::collections::BTreeMap::new();
+    let mut tunnel_interfaces = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
         // (The first key of the table names it in an error.)
         let key = [
@@ -1894,6 +1953,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             (tunnel.shape.is_some(), "shape"),
             (tunnel.lanes.is_some(), "lanes"),
             (tunnel.address.is_some(), "address"),
+            (tunnel.interfaces.is_some(), "interfaces"),
         ]
         .into_iter()
         .find(|(there, _)| *there)
@@ -2011,6 +2071,12 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                 ),
             }
         }
+        // The addresses of this box in VLANs of its trunk.
+        let table = format!("tunnels.{id}.interfaces");
+        let own = box_interfaces::lower(&mut lw, &table, tunnel.interfaces);
+        if !own.is_empty() && tunnel_interfaces.insert(id, own).is_some() {
+            twice(&mut lw, FieldPath::local(&table));
+        }
     }
     let path = FieldPath::local("commit_timeout");
     let commit_timeout = lw
@@ -2049,6 +2115,21 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let fragments: Fragments = choice(&mut lw, "fragments", raw.fragments);
     let shape: Shape = choice(&mut lw, "shape", raw.shape);
     let breakout_fastpath: Fastpath = choice(&mut lw, "breakout_fastpath", raw.breakout_fastpath);
+    let breakout_check_mode: OwnPace =
+        choice(&mut lw, "breakout_check_mode", raw.breakout_check_mode);
+    let path = FieldPath::local("breakout_check_outage");
+    let breakout_check_outage = lw
+        .take(&path, raw.breakout_check_outage)
+        .and_then(|value| {
+            let text = match value {
+                RawLimit::Num(n) => n.to_string(),
+                RawLimit::Text(text) => text,
+            };
+            text.parse::<OwnOutage>()
+                .map_err(|e| lw.error(path, format!("breakout_check_outage: {e}")))
+                .ok()
+        })
+        .unwrap_or_default();
     let tcp_congestion: TcpCongestion = choice(&mut lw, "tcp_congestion", raw.tcp_congestion);
     // The storm limits: one for every VLAN, and those of single VLANs.
     let path = FieldPath::local("storm");
@@ -2118,6 +2199,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             }
         }
     }
+    let interfaces = box_interfaces::lower(&mut lw, "interfaces", raw.interfaces);
     let local = Local {
         self_id,
         trunk,
@@ -2139,10 +2221,14 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         fragments,
         shape,
         breakout_fastpath,
+        breakout_check_mode,
+        breakout_check_outage,
         tcp_congestion,
         storm,
         storm_vlans,
         priority,
+        interfaces,
+        tunnel_interfaces,
     };
     if lw.diags.is_empty() {
         Ok(ParsedLocal {

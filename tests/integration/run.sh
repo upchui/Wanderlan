@@ -40,15 +40,27 @@ if [ "${#cases[@]}" = 0 ]; then
   exit 1
 fi
 
+# The daemons are stopped before their containers go: a kernel may keep the
+# network namespace of a container that is gone, with the BPF programs on its
+# interfaces, and the check for what is left (case 99) of another run on the
+# machine would find them.
+take_down() {
+  local svc pids=()
+  for svc in $("${COMPOSE[@]}" ps --services 2>/dev/null); do
+    timeout 15 "${COMPOSE[@]}" exec -T "$svc" wl-daemon stop </dev/null >/dev/null 2>&1 &
+    pids+=($!)
+  done
+  # (Only these: a case may have left something that runs on.)
+  [ "${#pids[@]}" = 0 ] || wait "${pids[@]}"
+  "${COMPOSE[@]}" down -v --remove-orphans -t 2 >/dev/null 2>&1
+}
 cleanup() {
-  if [ "${KEEP:-0}" != 1 ]; then
-    "${COMPOSE[@]}" down -v --remove-orphans -t 2 >/dev/null 2>&1
-  fi
+  [ "${KEEP:-0}" = 1 ] || take_down
 }
 trap cleanup EXIT
 
 log "Starting the test topology"
-"${COMPOSE[@]}" down -v --remove-orphans -t 2 >/dev/null 2>&1
+take_down
 # What others left in the kernel (case 99 looks for what this run leaves).
 : >"$RUN_DIR/bpf-before"
 bpf_before=$(bpf_left | grep -E '^(prog|map) ')

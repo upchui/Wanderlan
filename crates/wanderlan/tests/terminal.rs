@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
-use wanderlan_core::api::{BreakoutCheckStatus, BreakoutFamily, CheckedFlow, ReportedBreakout};
+use wanderlan_core::api::{
+    BreakoutCheckStatus, BreakoutFamily, CheckClosed, CheckedFlow, CheckedGateway, ReportedBreakout,
+};
 use wanderlan_core::text::shown_as_is;
 
 /// A text with what a terminal acts on (an escape sequence, its start as
@@ -34,7 +36,16 @@ fn status() -> Value {
     let check = || BreakoutCheckStatus {
         mode: text.clone(),
         silent: text.clone(),
+        gateways: vec![CheckedGateway {
+            gateway: text.clone(),
+            mac: Some(text.clone()),
+        }],
         paused: Some(text.clone()),
+        closed: Some(CheckClosed {
+            reason: text.clone(),
+            text: text.clone(),
+            ..CheckClosed::default()
+        }),
         cut: 1,
         recent: vec![CheckedFlow {
             at: 1,
@@ -57,6 +68,7 @@ fn status() -> Value {
         ready: true,
         blocked: Some(text.clone()),
         check: Some(check()),
+        notes: vec![text.clone()],
     };
     json!({
         "version": "1.3.4", "state": "running", "site": text, "address": "10.0.0.1",
@@ -77,6 +89,7 @@ fn status() -> Value {
             "vid": 10, "bridge": "br0", "router": "wlbo10", "uplink": text, "except": [],
             "ipv4": family(), "ipv6": family(), "ready": true, "blocked": text,
             "rx_bps": 0, "tx_bps": 0, "traffic": traffic, "fastpath": text, "check": check(),
+            "notes": [text],
         }],
         "client_breakouts": [{
             "site": text, "site_id": text, "age_secs": 1, "stale": false,

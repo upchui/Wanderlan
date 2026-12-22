@@ -240,6 +240,32 @@ What it does is constants in
   `/proc/sys/net/ipv4/tcp_congestion_control`, see below), the rest of
   `/proc/sys` stays read-only. All of it runs in the kernel; only the
   breakout traffic is connection-tracked;
+* with a [box interface](box-interfaces.md), an address of the box itself in
+  a VLAN: a veth pair, `wlhp<vid>` a port of the bridge (only in that VLAN,
+  untagged), `wlh<vid>` its other end, a network card of the box. No BPF
+  program is on either, and those of the trunk and the tunnels do not
+  change: to them it is one more device. The main routing table does not
+  change either. Each has a table of its own (from `0x57800000` on) with
+  its subnet, its `routes` and `unreachable default`, and routing rules of
+  protocol 89 that lead there: 1110 what has its address or is bound to it,
+  1111 the peers (always the main table), 1112 the main table for the
+  networks of the interface, without its default route, 1113 and after
+  those networks, the longest prefix first, and only with `default_route`
+  32700 to 32702, just before the main table. IPv4 rules for new
+  connections match the source `0.0.0.0`, which a packet has only until the
+  kernel chose one. The rules and the `unreachable` are there before the
+  address, and the filter before the interface goes up. The filter is the
+  nftables table `netdev wanderlan-box`, with a chain at the ingress and one
+  at the egress hook of each `wlh<vid>` alone, without connection tracking
+  (the sets `asked4_…` and `asked6_…` remember for 60 s where the box sent
+  UDP); the table `inet wanderlan-box` drops what would be forwarded from or
+  to one, the table `arp wanderlan-box` keeps the uplink from answering ARP
+  for its address. The daemon does DHCP, the question whether an address
+  is free (RFC 5227) and the router advertisements itself, over a packet
+  socket per interface, and hears from the kernel when another program
+  changes the ruleset, an address or a route there. The addresses DHCP gave
+  are kept in `/var/lib/wanderlan/box-interfaces.json`, to ask for the same
+  after a restart;
 * with a [breakout check](local-breakout.md#breakout-check) on a VLAN of
   a breakout: the nftables table `inet wanderlan-fwcheck` (its own, so the
   verdicts in its sets stay when the table of the breakouts is written
@@ -267,6 +293,39 @@ What it does is constants in
   daemon's, not pinned; the check needs `nft_log` (or `nfnetlink_log`),
   `nft_reject_inet` and `nf_reject_ipv6` and pauses without them. Nothing
   changes at the server;
+* with that check in [strict mode](local-breakout.md#strict-mode): the
+  nftables table `inet wanderlan-strict` instead, before a packet is
+  routed. A running connection has the connection mark of the breakout
+  (`0x5742…`) and passes its first rules: no counter, no limit and no set is
+  on its way, and on the fast path it meets none of it. A new one gets the
+  mark `0x574a…` ("held"). To a target in the set `allow` it passes, to one
+  in `block` it is refused; any other goes into a queue of the kernel
+  (NFQUEUE 22344), which keeps the packet whole and gives the daemon its
+  headers. The daemon sends the test as above and answers the queue: the
+  packet runs through the same chain once more, with a mark that lets it
+  through (the connection gets the mark of the breakout there) or has it
+  refused (a TCP reset or an ICMP message). Datagrams that waited behind the
+  first one of their connection keep its port at the uplink
+  (`masquerade to :<source port>`). Each device has limits there (new
+  targets, waiting packets, refusals a second), so one that scans leaves the
+  others their share. While the server does not answer, the router is in the
+  set `closed`: only what is in the sets `away…` passes, with a timeout of
+  `check_outage` from its test on. The daemon renews that entry every 3 s
+  for 10 s, and takes it out at the first answer. In the table of the
+  breakouts only a connection with the mark of the breakout, or of a port
+  forward, is forwarded, masqueraded and put on the fast path. And only
+  its packets get the packet mark that gives them a route, in the last
+  chain of that table before the route (`route`): what comes from the router
+  of such a VLAN without it meets a `blackhole` rule. So where either table
+  is gone (a `nft flush ruleset`), or nobody reads the queue, nothing new
+  leaves. A last chain (`masked`) drops what would leave without the address
+  of the box. The
+  source checks of the kernel (`rp_filter`) look up the way back to a server
+  from that router, so they go by the mark of the packet there
+  (`net.ipv4.conf.<interface>.src_valid_mark = 1` on the uplink and on
+  `wlbo<vid>`, put back like the other sysctls of a breakout): an answer has
+  one. It needs `nft_queue` and `nfnetlink_queue` besides; without them the
+  VLAN stays in the tunnel;
 * where connection tracking is loaded and tunnel packets skip it
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
@@ -934,6 +993,25 @@ that, as it does since 1.3.31.) What it puts together is the packet as it was cu
 it was, so the rules of the table hold for it as for any other: one frame
 never gets to the device or VLAN of another. A box that starts again has
 another epoch, and pieces of two runs never meet.
+
+**The order behind WireGuard.** Where the kernel of the box that receives
+lets WireGuard receive in softirq (the default before Linux 6.16:
+`/sys/class/net/wlg*/threaded` says 0), some datagrams reach the devices
+behind a later one, bundled or not. WireGuard decrypts on every core, and the
+core that finished last hands on what is ready, so its delivery moves from
+core to core. The queues behind it (the GRO cells of the VXLAN interface, the
+backlogs of the veths) are one per core, and two cores empty theirs each in
+its own time. The bundles are still in order where the program puts them
+together: `behind` in the status stays 0. In VMs of three cores it was some
+10 of 10,000 datagrams at 50 Mbit/s (6.6 and 6.12) and 70 at 1.4 Gbit/s
+(6.12), four of five by one place, half of them by less than 10 µs. TCP, QUIC
+and the jitter buffer of a call take that nearly always without a loss;
+`iperf3 -u` counts it as out of order. From 6.16 on WireGuard receives in a
+kernel thread per peer (threaded NAPI, `threaded` says 1): with it none of
+1.9 million datagrams came late (6.18, and 6.6 and 6.12 with it switched on
+by hand). The daemon leaves the setting as the kernel has it: 6.6 and 6.12
+had the thread by default for some releases and took it back, since under
+heavy load the packets of a peer could stop for good (CVE-2026-52945).
 
 **Loss.** A lost packet costs the frames that had a piece in it, two at most;
 the next packet stands for itself. Of packets lost at random that is as many
@@ -1709,10 +1787,20 @@ them.
 
 **The legs.** A leg is an MPTCP connection between the inner addresses
 of the two boxes, inside WireGuard: opened to TCP 51824 over lane 1
-(`wlgx`). The MPTCP path manager of each box announces three signal
-endpoints, its inner address at TCP 51825 to 51827, and the lane
+(`wlgx`). The MPTCP path manager of the lane server announces three
+signal endpoints, its inner address at TCP 51825 to 51827, and the lane
 client's kernel joins them: the subflow of lane `n` has port
-51823 + `n` at one end. Rules by TCP port (priorities 1090 to 1097,
+51823 + `n` at one end. A box that is lane client to every peer it
+relays with (a client site always is) has no endpoints; they come and
+go with its roles, and go only once no leg has a lane there (the kernel
+would not listen at the port of such a lane again). What it announced its
+own guard would refuse (see below), and only cost time: every refused join
+made the server's kernel announce its next lane at once, the client's
+kernel holds one announcement at a time and dropped the one that came too
+early, and that lane joined a second late (1.4.0 and older, on many new
+legs). A server that is lane client to one peer and server to another
+announces to both.
+Rules by TCP port (priorities 1090 to 1097,
 `proto 88`) send each port into the routing table of its lane
 (`0x57470000` + `n` − 1), where the peer's inner address leaves by that
 lane's device. They take only what the box sends itself (`iif lo`): a
@@ -2080,32 +2168,118 @@ in its round trip too.
 The cap belongs to the box that sends: a box with this cap and one with an
 older one work together, each way as its sender's version does it.
 
-**Devices that take nothing.** What a device does not take (a paused
-download, a computer that is gone without a word) waits in the receive
-buffer of its leg, 32 MiB as set, which the kernel doubles. The kernel
-counts the buffers of all TCP and MPTCP sockets of the box together, over
-every network namespace, against the three marks of `net.ipv4.tcp_mem`: by
-default about 4.7, 6.2 and 9.4 % of the RAM (97, 130 and 195 MB of 2 GB).
-Beyond the second mark it clamps the windows of all of them to a few
-segments until they hold less than the first; beyond the third it refuses
-every socket to send, while MPTCP goes on receiving. Four full legs are
-beyond the third mark on a box with 2 GB, and then no leg sends any more, no
-hello is answered, no new split begins and no half close gets through, until
-the TCP towards those devices gives up after about a quarter of an hour. So:
+**Memory.** The kernel counts the buffers of all TCP and MPTCP sockets of
+the box together, over every network namespace, against the three marks of
+`net.ipv4.tcp_mem`: by default about 4.7, 6.2 and 9.4 % of the RAM (40, 54
+and 81 MiB of 1 GB; the same in bytes with pages of 16 KiB). Beyond the
+second mark it clamps the windows of all of them to a few segments until
+they hold less than the first; beyond the third it refuses every socket to
+send, while MPTCP goes on receiving. A connection's buffers are only
+limits, but a receive buffer cut below what it holds and what is on the way
+makes its subflows drop segments, and the connection stands for seconds. Up
+to 1.4.0 a leg received with 32 MiB as set (64 in the kernel), more than
+the first mark of a box with 1 GB: one connection at 3 Gbit/s whose device
+lagged held 45 MiB within a second there, the relay cut the leg, and the
+connection stood for 1 s or more in 2 of 6 runs (and for 0.75 s in the
+others). Eight at once took the box beyond the second mark, where each
+waited for a segment the kernel no longer took: all stood until the end of
+the run. A box with 2 GB stood in the same way, for up to 1.25 s in 2 of 3
+runs with one connection. So since 1.5.0 the relay sizes its buffers by
+what they need and by the marks, not by fixed numbers:
 
-* A leg with 1 MiB or more waiting for its device gets a share of the
-  memory as its receive buffer: half of what is left below half of the
-  first mark, in powers of two, at least 128 KiB and at most its full
-  buffer (as set, which the kernel doubles). The workers look ten times a
-  second while bytes move, else once. On a box with plenty of memory that is
-  the full buffer. Once nothing waits the leg has its full buffer again.
-* Every other leg keeps its full buffer, however little is left: an MPTCP
-  connection that holds more than its buffer out of order takes nothing
-  more, also not the piece it waits for, and would stand for good.
-* Beyond the second mark, until less than the first is held, each splice
-  worker resets one split a second that moved nothing for 10 s, the one
-  whose leg holds the most first. The log says so each time it begins
-  (`Lane relay: the TCP memory of this box is short (…)`).
+* A leg receives with 8 times what it delivered into the LAN in a round
+  trip, as its worker measures it every 100 ms. The round trip here is twice
+  the mean of the daemon's probes over the last seconds and 2 ms, at least
+  the same of the floor of the lanes (20 ms until one is known) and at most
+  three times that; while the legs carry much both boxes probe once a
+  second for it. The leg receives at least with an equal
+  share of the budget (below) among the splits that count, half of the
+  budget at most; its full buffer is the limit (32 MiB as set,
+  `WANDERLAN_LANE_RELAY_RCVBUF`). Up to Linux 6.18 a window can grow no
+  further than the kernel measured last, with the first data and after a
+  run of small segments: so a leg keeps its full buffer until 32 KiB came,
+  and is limited only then.
+* The other box sends with a quarter of the window its leg is offered (up
+  to Linux 7.4 MPTCP may send beyond the window, see the send buffer
+  below), and the cap where it is less. But a window stays offered,
+  whatever buffer the leg has since: a warm leg offers its full one before
+  any split has it, an idle one what it had when it was busy. A sender that
+  went by it sent 1.3 MB to a leg that had 64 KiB; the lanes dropped it
+  there and waited longer and longer to send it again, up to 39 s. So the
+  window counts only once it ends later than it did at the start of the
+  split. Until then the sender takes a quarter of what the split's header
+  or its OK said the leg receives with (half of that with each second), or
+  what the other box got of it in a round trip lately (the same as above);
+  four times of that the other box gives a leg whatever is left of its
+  budget. With twice the floor alone this was too little: on a line with a
+  floor of 33 ms and 70 to 170 ms under load two or three of four downloads
+  fell from 20 to 3 to 6 Mbit/s, as a smaller buffer made the leg slower and
+  the lower rate its buffer smaller, until 30 MB had gone by and the window
+  counted. A leg that sent little for a
+  second starts over so, with a sixteenth of what it started with, 16 to 64
+  KiB. The connection in the LAN at the sender receives with twice the
+  leg's send buffer, 128 KiB to 4 MiB (the kernel lets it grow to 6 MiB:
+  eight connections whose legs were slower than their devices held 47 MiB
+  on a box of 1 GB).
+* A leg that is full while nothing of it is in order gets room for as much
+  again within 100 ms, whatever is left of the budget. MPTCP takes nothing
+  from the lanes while a connection holds more than its buffer, not even
+  the one segment all the rest waits for, and a segment takes up to 4.6
+  times its bytes in memory: with 64 KiB as set and 128 KiB on the way 72
+  of 100 connections stood so, up to 12 s.
+* The splits share a budget: half of the first mark as set (the kernel
+  doubles it). A split costs its leg's receive buffer and four times its
+  send buffer. A new split starts with a share of what is left below three
+  quarters of the budget, divided by the splits that count and two (alone
+  2 MiB with 512 MB of RAM, 4 MiB with 1 GB, 16 MiB with 2 GB, 32 MiB with
+  4 GB), and 64 KiB at least. Where all splits together need more than the budget, each gets
+  that part of its need, 64 KiB to receive and 16 KiB to send at least, and
+  the others give up what they hold beyond it. A buffer grows at once, by
+  what is left, and shrinks by half at most once a second, and only while it
+  holds less than a quarter of itself: what the other box may still have on
+  the way fits, nothing is dropped. (Where more than three quarters of the
+  budget are given out, one whose device is slower than the path shrinks so
+  too, full as it is.) So however many connections begin at once and however
+  slow their devices are, they hold less than the second mark together.
+* Only splits that need more than those 64 KiB count (25 Mbit/s in a LAN, 1
+  Mbit/s on a line of 30 ms, 0.6 where it has 110 ms under load; for this
+  the round trip is not doubled), or whose device does not take what came, and
+  each for 2 s after. The others hold no more than what they have on the
+  way, so they count nothing, however many are open. One that moves more
+  again gets a share like a new split.
+* The connection in the LAN holds a quarter of what the leg receives with
+  for a device that has no room for it yet, at least 16 KiB
+  (`TCP_NOTSENT_LOWAT`): the kernel lets it hold up to 4 MiB, which no
+  budget counted.
+* A new connection goes the plain way, through the tunnel as without the
+  relay, only where one more split would not find 128 KiB in the budget
+  beside those that count (about 78 at the same time on a box with 512 MB of
+  RAM, 160 with 1 GB, 350 with 2 GB, 700 with 4 GB), or where the box's TCP
+  holds more than the second mark already (or than the first, where the
+  budget is all given out), until it holds an eighth less than the first.
+  The connections the relay carries go on. `wanderlan status` says so (`new
+  connections go the plain way: the TCP memory of this box is short`, and
+  how often that happened since the start), and so does the log (`Lane
+  relay: the TCP memory of this box is short for more splits (…)`, once a
+  minute at most, and `ride the relay again` when it ends).
+* A leg is cut down only where its device takes nothing (a paused
+  download, a computer that is gone without a word): the connection in the
+  LAN took nothing for a second while the leg had bytes for it. Then it
+  gets half of what is left below half of the first mark as its receive
+  buffer, in powers of two, at least 128 KiB, at once. On a box with plenty
+  of memory that is its full need. Once its device takes again, it grows
+  again. It is never cut beneath what it holds: MPTCP takes nothing from
+  the lanes while a connection holds more than its buffer, not even the one
+  segment all the rest waits for, so such a leg stood still for seconds.
+  (Toward a peer of 1.4.0 or older, whose buffers no budget bounds, a leg
+  with 1 MiB or more in order for a device that lags is cut so at once
+  while the memory is short.)
+* Beyond the second mark all the same, until less than the first is held,
+  each splice worker resets one split a second that moved nothing for 10
+  s, the one whose leg holds the most first, and the log says so.
+* A peer of 1.4.0 or older says nothing of its buffers and sends with its
+  own: toward it a leg keeps the buffers of 1.4.0, and its share of the
+  budget counts them.
 
 A leg is read only while its pipe is empty: on Linux 6.12 every look into a
 leg whose buffer is full takes one more packet in and wakes the worker
@@ -2145,9 +2319,9 @@ in its status (`lane relay: off (this box: …)`); its tunnels set at
 neither end have one lane.
 
 **What it changes on the box**, while a network has tunnels with lanes:
-the MPTCP path manager's three signal endpoints, which it announces on
-every MPTCP connection of the box, those of other programs too; its
-limits, raised to 6 subflows and 3 accepted announcements per connection
+the MPTCP path manager's three signal endpoints (only while the box is
+the lane server of a peer), which it announces on every MPTCP connection
+of the box, those of other programs too; its limits, raised to 6 subflows and 3 accepted announcements per connection
 (never lowered); `net.mptcp.add_addr_timeout` at 1 s;
 `net.mptcp.blackhole_timeout` at 0 (the detection of MPTCP blackholes
 off, for the box's other programs too: one that dials MPTCP over a path
@@ -2316,7 +2490,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_IPV6` | unset or `1`: the devices' connections of IPv6 are split too where the relay's namespace has IPv6; `0`: IPv4 only (this box says so to its peers, which then split no IPv6 to it either: as a box of 1.3.28) |
 | `WANDERLAN_LANE_RELAY_CC` | the congestion control of the legs (default `bbr` where the kernel has it, else `cubic`) |
 | `WANDERLAN_LANE_RELAY_SNDBUF` | `SO_SNDBUF` of the legs in bytes (default 4 MiB; keep it a quarter of the other end's receive buffer or less) |
-| `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes (default 32 MiB; less for a leg whose device takes nothing, where the box's TCP memory is little) |
+| `WANDERLAN_LANE_RELAY_RCVBUF` | `SO_RCVBUF` of the legs in bytes at most (default 32 MiB; each leg receives with what it needs, within the box's budget, see *Memory* in [The lane relay](#the-lane-relay)) |
 | `WANDERLAN_LANE_RELAY_NODELAY` | which relay sockets send at once instead of with Nagle: `none` (default), `msk` (the legs), `lan` (the device's and the server's connections), `all` |
 | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer as many as its splits began within a second at most over the last 10 minutes, 2 to 8; 4 at the start) |

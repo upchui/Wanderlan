@@ -387,6 +387,23 @@ fn natpmp_program() -> Vec<libc::sock_filter> {
     ])
 }
 
+/// Neighbour advertisements (IPv6 without extension headers) tagged with
+/// VLAN `vid`, their first 128 bytes.
+fn advert_program(vid: u16) -> Vec<libc::sock_filter> {
+    use wanderlan_core::fwcheck::{PROTO_ICMPV6, ask::ADVERT};
+    let mut program = vlan_check(Some(vid));
+    program.extend([
+        op(bpf::LD_H_ABS, 12),
+        op(bpf::JEQ_K, 0x86dd),
+        op(bpf::LD_B_ABS, 20),
+        op(bpf::JEQ_K, u32::from(PROTO_ICMPV6)),
+        op(bpf::LD_B_ABS, 54),
+        op(bpf::JEQ_K, u32::from(ADVERT)),
+        op(bpf::RET_K, 128),
+    ]);
+    with_reject(program)
+}
+
 /// The UDP port of the test frames of a speed test (discard).
 pub const TEST_PORT: u16 = wanderlan_core::sys::speed::TEST_PORT;
 
@@ -423,6 +440,63 @@ fn filter_program(ethertype: u16, magic: [u8; 4], vid: Option<u16>) -> Vec<libc:
     }
     program.push(op(bpf::RET_K, 256));
     with_reject(program)
+}
+
+/// The bytes of a frame [`box_program`] takes: a whole one.
+pub const BOX_SNAP: usize = 1600;
+
+/// What the daemon looks at on a box interface with `mac`: ARP, the answers
+/// of DHCP servers (IPv4, UDP to port 68, no later fragment), router
+/// advertisements (ICMPv6 type 134), and any frame from that MAC address
+/// itself (another device has it too, or the frame went round in a loop:
+/// what the box sends is not copied).
+fn box_program(mac: [u8; 6]) -> Vec<libc::sock_filter> {
+    const ACCEPT: usize = 19;
+    const REJECT: usize = 20;
+    let high = u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]]);
+    let low = u32::from(u16::from_be_bytes([mac[4], mac[5]]));
+    // Each test with where it goes, held and not held.
+    let program = [
+        (bpf::LD_W_ABS, 6, 0, 0),
+        (bpf::JEQ_K, high, 2, 4),
+        (bpf::LD_H_ABS, 10, 0, 0),
+        (bpf::JEQ_K, low, ACCEPT, 4),
+        (bpf::LD_H_ABS, 12, 0, 0),
+        (bpf::JEQ_K, 0x0806, ACCEPT, 6),
+        (bpf::JEQ_K, 0x0800, 7, 14),
+        (bpf::LD_B_ABS, 23, 0, 0),
+        (bpf::JEQ_K, 17, 9, REJECT),
+        (bpf::LD_H_ABS, 20, 0, 0),
+        (bpf::JSET_K, 0x1fff, REJECT, 11),
+        // X = length of the IP header.
+        (bpf::LDX_B_MSH, 14, 0, 0),
+        (bpf::LD_H_IND, 14 + 2, 0, 0),
+        (bpf::JEQ_K, 68, ACCEPT, REJECT),
+        (bpf::JEQ_K, 0x86dd, 15, REJECT),
+        (bpf::LD_B_ABS, 20, 0, 0),
+        (bpf::JEQ_K, 58, 17, REJECT),
+        (bpf::LD_B_ABS, 54, 0, 0),
+        (bpf::JEQ_K, 134, ACCEPT, REJECT),
+        (bpf::RET_K, BOX_SNAP as u32, 0, 0),
+        (bpf::RET_K, 0, 0, 0),
+    ];
+    program
+        .into_iter()
+        .enumerate()
+        .map(|(i, (code, k, held, not))| {
+            // (Only tests jump; the program is short.)
+            let to = |target: usize| match code {
+                bpf::JEQ_K | bpf::JSET_K => u8::try_from(target - i - 1).unwrap_or(u8::MAX),
+                _ => 0,
+            };
+            libc::sock_filter {
+                code,
+                jt: to(held),
+                jf: to(not),
+                k,
+            }
+        })
+        .collect()
 }
 
 /// Receives the frames a filter lets through that come in at one
@@ -462,6 +536,12 @@ impl Tap {
     /// check cannot watch them.
     pub fn open_dhcp(ifname: &str, vid: Option<u16>) -> io::Result<Self> {
         Self::open_with(ifname, dhcp_program(vid))
+    }
+
+    /// Opens the tap on `ifname` for the neighbour advertisements that
+    /// arrive in VLAN `vid`.
+    pub fn open_adverts(ifname: &str, vid: u16) -> io::Result<Self> {
+        Self::open_with(ifname, advert_program(vid))
     }
 
     /// Opens the tap on `ifname` for the NAT-PMP requests that come in
@@ -640,9 +720,134 @@ impl Tap {
     }
 }
 
+impl std::os::fd::AsRawFd for Tap {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.socket.as_raw_fd()
+    }
+}
+
+/// A [`Tap`] on a box interface for a task: it waits without a thread.
+pub struct BoxTap {
+    tap: tokio::io::unix::AsyncFd<Tap>,
+}
+
+impl BoxTap {
+    /// Opens it on `ifname`, which has `mac` ([`box_program`]).
+    #[allow(unsafe_code)]
+    pub fn open(ifname: &str, mac: [u8; 6]) -> io::Result<Self> {
+        let tap = Tap::open_with(ifname, box_program(mac))?;
+        // SAFETY: the tap keeps its socket, the same, until it is dropped,
+        // and the `AsyncFd` owns the tap.
+        let tap = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(tap, tokio::io::Interest::READABLE)
+        }
+        .map_err(io::Error::from)?;
+        Ok(Self { tap })
+    }
+
+    /// The interface is gone or was made anew ([`Tap::stale`]).
+    pub fn stale(&self) -> bool {
+        self.tap.get_ref().stale()
+    }
+
+    /// Waits for the next frame: its length in `buf`.
+    pub async fn next(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut ready = self.tap.readable().await?;
+            if let Some(n) = self.tap.get_ref().try_recv(buf) {
+                return Ok(n);
+            }
+            // (Also an error: the interface went down. It comes up again,
+            // or is gone, and the daemon opens another tap.)
+            ready.clear_ready();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `program` as the kernel does, for the instructions used here.
+    fn run(program: &[libc::sock_filter], frame: &[u8]) -> u32 {
+        let load = |at: usize, len: usize| {
+            frame
+                .get(at..at + len)
+                .map(|b| b.iter().fold(0u32, |sum, b| (sum << 8) | u32::from(*b)))
+        };
+        let (mut a, mut x, mut pc) = (0u32, 0usize, 0);
+        loop {
+            let ins = program[pc];
+            pc += 1;
+            let k = usize::try_from(ins.k).unwrap();
+            let loaded = match ins.code {
+                bpf::LD_W_ABS => load(k, 4),
+                bpf::LD_H_ABS => load(k, 2),
+                bpf::LD_B_ABS => load(k, 1),
+                bpf::LD_H_IND => load(x + k, 2),
+                bpf::LDX_B_MSH => load(k, 1).inspect(|b| {
+                    x = usize::try_from(*b & 0x0f).unwrap() * 4;
+                }),
+                bpf::JEQ_K | bpf::JSET_K => {
+                    let held = if ins.code == bpf::JEQ_K {
+                        a == ins.k
+                    } else {
+                        a & ins.k != 0
+                    };
+                    pc += usize::from(if held { ins.jt } else { ins.jf });
+                    continue;
+                }
+                bpf::RET_K => return ins.k,
+                other => panic!("{other:#x}"),
+            };
+            // (Past the end of the frame: the kernel takes none of it.)
+            let Some(loaded) = loaded else { return 0 };
+            if ins.code != bpf::LDX_B_MSH {
+                a = loaded;
+            }
+        }
+    }
+
+    #[test]
+    fn the_tap_of_a_box_interface_takes_what_the_daemon_reads() {
+        let own = [0x0a, 0x5e, 0x21, 0x9c, 0x44, 0xb7];
+        let program = box_program(own);
+        let frame = |src: [u8; 6], ethertype: u16, rest: &[(usize, u8)]| {
+            let mut out = vec![0u8; 100];
+            out[6..12].copy_from_slice(&src);
+            out[12..14].copy_from_slice(&ethertype.to_be_bytes());
+            for (at, byte) in rest {
+                out[*at] = *byte;
+            }
+            out
+        };
+        let other = [0x0a, 0x5e, 0x21, 0x9c, 0x44, 0xb8];
+        let udp = [(14, 0x45), (23, 17), (37, 68)];
+        let taken = |f: Vec<u8>| run(&program, &f) > 0;
+        assert!(taken(frame(other, 0x0806, &[])), "ARP");
+        assert!(taken(frame(other, 0x0800, &udp)), "DHCP");
+        // With options in the IP header the port is further back.
+        assert!(taken(frame(
+            other,
+            0x0800,
+            &[(14, 0x46), (23, 17), (41, 68)]
+        )));
+        assert!(taken(frame(other, 0x86dd, &[(20, 58), (54, 134)])), "RA");
+        assert!(taken(frame(own, 0x0800, &[(23, 6)])), "its own MAC");
+        for (what, rest) in [
+            ("to another port", vec![(14, 0x45), (23, 17), (37, 67)]),
+            ("TCP", vec![(14, 0x45), (23, 6), (37, 68)]),
+            (
+                "a later fragment",
+                vec![(14, 0x45), (21, 1), (23, 17), (37, 68)],
+            ),
+        ] {
+            assert!(!taken(frame(other, 0x0800, &rest)), "{what}");
+        }
+        assert!(!taken(frame(other, 0x86dd, &[(20, 58), (54, 135)])));
+        assert!(!taken(frame(other, 0x88cc, &[])));
+        assert!(!taken(vec![0; 13]), "too short");
+    }
 
     /// The index over a kept socket is what `if_nametoindex` gives, its
     /// errors too (any socket answers `SIOCGIFINDEX`: here one of
@@ -683,6 +888,8 @@ mod tests {
             dhcp_program(Some(30)),
             test_program(*b"wlst"),
             natpmp_program(),
+            box_program([2, 0, 0, 0, 0, 1]),
+            advert_program(30),
         ];
         for program in programs {
             let last = program.len() - 1;

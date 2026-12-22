@@ -75,7 +75,9 @@
 //!
 //! Side effects on the whole box while a network has tunnels with lanes:
 //! the path manager's signal endpoints (the inner address at the lane
-//! ports) are announced on every MPTCP connection of the box, its limits
+//! ports; only while the box is the lane server of a peer:
+//! [`NetInput::announces`]) are announced on every MPTCP connection of the
+//! box, its limits
 //! are raised (any other MPTCP user of the box may open more subflows) and
 //! its resend time of announcements is a second; the gate refuses a box
 //! that has endpoints of its own that do more than open subflows. Once no
@@ -118,6 +120,7 @@ mod sock;
 mod splice;
 mod split;
 mod subflows;
+mod trips;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -253,6 +256,16 @@ impl NetInput {
             .filter(|p| p.role == Role::Client)
             .map(|p| p.inner)
             .collect()
+    }
+
+    /// This box announces the ports of lanes 1 to 3 on its legs: while it is
+    /// the lane server of a peer, whose kernel joins there. The lane client
+    /// resets what would join at its own ports, so its announcements only
+    /// do harm: each reset lets the server's kernel announce the next lane
+    /// at once, before the client's took the last one (it keeps one at a
+    /// time), and a lane so dropped comes a second late.
+    fn announces(&self) -> bool {
+        self.peers.iter().any(|p| p.role == Role::Server)
     }
 
     /// The routes of its lane tables.
@@ -570,8 +583,12 @@ impl Relay {
             let splitter = self.inner.splitter.as_ref();
             let attached = relay::attached();
             let short = splitter.is_some_and(|s| s.short_of_fds());
+            // (The box's TCP memory: where it is short, new connections go
+            // the plain way, see `memory`.)
+            let plain = memory::observe(memory::TcpMemory::now());
             let ready = |p: Ipv4Addr| {
                 !short
+                    && !plain
                     && attached.contains(&p)
                     && legs.ready(p)
                     && splitter.is_some_and(|s| !s.tripped(p))
@@ -830,6 +847,10 @@ impl Relay {
                 _ if !relay::attached().contains(&peer) => {
                     "the tunnel's programs are not in place yet".to_string()
                 }
+                _ if memory::plain_now() => {
+                    "the TCP memory of this box is short: new connections go the plain way"
+                        .to_string()
+                }
                 _ => "not ready yet".to_string(),
             })
         };
@@ -894,6 +915,17 @@ impl Relay {
             outages: outages.count,
             outage_ms: (outages.count > 0)
                 .then(|| u64::try_from(outages.last.as_millis()).unwrap_or(u64::MAX)),
+            memory: memory::state().map(|(m, plain, times)| {
+                let (granted, budget, _) = memory::shared();
+                wanderlan_core::api::RelayMemory {
+                    used_bytes: m.used,
+                    low_bytes: m.low,
+                    granted_bytes: granted,
+                    budget_bytes: budget,
+                    plain,
+                    plain_times: times,
+                }
+            }),
         }
     }
 
@@ -999,6 +1031,8 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         Ok((send, receive)) => relay::set_leg_buffers(send, receive),
         Err(e) => return refuse(e, true),
     }
+    // (The budget of the splits' receive buffers, before the first.)
+    memory::observe(memory::TcpMemory::now());
     let record = state_dir.join(RECORD);
     // What a run left that ended without its stop (and no cleanup ran).
     setup::cleanup(net, &record).await;
@@ -1306,6 +1340,25 @@ mod tests {
         assert!(path_manager(Some("userspace\n"), Some("1\n")).is_err());
         // (A newer kernel's name for its own is not the kernel's either.)
         assert!(path_manager(Some("bpf"), None).is_err());
+    }
+
+    #[test]
+    fn a_box_announces_while_it_is_the_lane_server_of_a_peer() {
+        // No peer with lanes yet, or none any more.
+        assert!(!input(0).announces());
+        // The lane client of its only peer (a site without an address of its
+        // own, behind its server).
+        let mut i = input(1);
+        assert!(!i.announces());
+        // One more peer it is the lane server of; both; the first one gone.
+        i = input(2);
+        assert!(i.announces());
+        i.peers[1].role = Role::Client;
+        assert!(!i.announces());
+        i.peers[0].role = Role::Server;
+        assert!(i.announces());
+        i.peers.remove(0);
+        assert!(!i.announces());
     }
 
     #[test]

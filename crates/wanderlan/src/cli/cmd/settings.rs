@@ -40,7 +40,8 @@ impl SettingJson {
 }
 
 /// `wanderlan settings`: shows the settings of this site or changes one,
-/// always of this site (local.toml, or its own ports in the network).
+/// always of this site (local.toml, or its own ports in the network). The
+/// list ends with the box interfaces, which `wanderlan interface` changes.
 pub(crate) async fn settings(
     socket: &Path,
     setting: Option<SettingName>,
@@ -88,6 +89,13 @@ pub(crate) async fn settings(
                 None if *name == SettingName::Lanes => settings::show_lanes(&network, &local),
                 None => settings::show_tunnel_modes(&network, &local),
             };
+            if json {
+                all.push(SettingJson::new(label, &shown));
+            } else {
+                println!("{label:<19}{shown}");
+            }
+        }
+        for (label, shown) in super::interface::as_settings(&network, &local) {
             if json {
                 all.push(SettingJson::new(label, &shown));
             } else {
@@ -255,6 +263,8 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::Fragments => Setting::Fragments,
         SettingName::Shape => Setting::Shape,
         SettingName::BreakoutFastpath => Setting::BreakoutFastpath,
+        SettingName::BreakoutCheckMode => Setting::BreakoutCheckMode,
+        SettingName::BreakoutCheckOutage => Setting::BreakoutCheckOutage,
         SettingName::TcpCongestion => Setting::TcpCongestion,
         SettingName::Bridge => Setting::Bridge,
         SettingName::Storm => Setting::Storm,

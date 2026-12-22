@@ -273,6 +273,23 @@ of the firewall to Reject, so a refusal is seen at once. Older sites do \
 not read a network with it: update all sites first."""
 
 [[table.key]]
+key = "check_mode"
+type = "\"fast\" or \"strict\""
+default = "\"fast\""
+meaning = """
+What a new connection does until the firewall at the server site has \
+answered. `"fast"`: it passes at once and is cut when that firewall refuses \
+it; while the server is away everything passes. `"strict"`: its first packet \
+waits in the box, one round through the tunnel, and leaves only once the \
+firewall let the test through; without an answer within `check_wait`, and \
+while the server is away, new connections are refused. Running connections \
+never wait. Strict needs `check_gateway` and goes neither with `upnp` nor \
+with `check_silent = "allow"`. With strict, set the Block rules of the \
+firewall to Reject: else every refused connection waits for all of \
+`check_wait`. Older sites do not read a network with it: update all sites \
+first."""
+
+[[table.key]]
 key = "check_silent"
 type = "\"block\" or \"allow\""
 default = "\"block\""
@@ -290,10 +307,35 @@ How long a verdict of the breakout check holds for new connections of the \
 same device, protocol, destination and port."""
 
 [[table.key]]
+key = "check_outage"
+type = "integer, 0 to 86400 (seconds)"
+default = "as `check_remember`"
+meaning = """
+With `check_mode = "strict"`: how long after its last test a target the \
+firewall allowed still counts while the server is away. `0`: every new \
+connection is refused as soon as the server counts as away. It may be longer \
+than `check_remember`: such a verdict counts only during the outage; once the \
+server is back the next connection is tested again. Older sites do not read a \
+network with it: update all sites first."""
+
+[[table.key]]
 key = "check_wait"
 type = "integer, 100 to 10000 (milliseconds)"
 default = "1000"
 meaning = "How long a test of the breakout check waits for an answer."
+
+[[table.key]]
+key = "check_gateway"
+type = "address or MAC address, or array of them"
+default = "the gateway each device uses"
+meaning = """
+The gateways of the VLAN at the server site whose firewall the breakout check \
+asks, at most 8, e.g. `"10.20.0.1"`; of a pair of firewalls the shared \
+address, then those of both: `["10.20.0.1", "10.20.0.2", "10.20.0.3"]`. The \
+tests go to the first one, and only they answer. The box asks for the MAC \
+address of an address through the tunnel to the server; one named by its MAC \
+address needs no question. Older sites do not read a network with it: update \
+all sites first."""
 
 [[table]]
 file = "network.toml"
@@ -497,6 +539,24 @@ the box until they end or have been idle for 30 s (where the kernel has \
 flowtables)."""
 
 [[table.key]]
+key = "breakout_check_mode"
+type = "\"network\" or \"strict\""
+default = "network"
+meaning = """
+The mode of the breakout checks on this box: `"network"` as `check_mode` of \
+each VLAN says, `"strict"` every check of this box is strict. A box can only \
+be stricter than the network. A VLAN whose check has no `check_gateway`, or \
+with `upnp`, stays in the tunnel with it."""
+
+[[table.key]]
+key = "breakout_check_outage"
+type = "integer, 0 to 86400 (seconds), or \"network\""
+default = "network"
+meaning = """
+The longest `check_outage` of the strict breakout checks on this box: the \
+shorter one of the two counts."""
+
+[[table.key]]
 key = "tcp_congestion"
 type = "\"bbr\" or \"system\""
 default = "bbr"
@@ -645,6 +705,173 @@ this box sends to (its server, another server), in the family of the \
 network; elsewhere it is not used (a warning). Never synced. \
 `wanderlan settings tunnel-address <site> <address>|default`. Older \
 versions refuse a local.toml with it: take it back before a downgrade."""
+
+[[table]]
+file = "local.toml"
+path = "interfaces"
+name = "local.toml: [interfaces.<VLAN>]"
+about = """
+An address of its own for this box in a VLAN of the network (`wanderlan \
+interface`), e.g. `[interfaces.10]`; `native` is the untagged traffic. Older \
+versions refuse a local.toml with it: remove the interfaces before a \
+downgrade."""
+
+[[table.key]]
+key = "mac"
+type = "\"derived\", \"random\" or a MAC address"
+default = "derived"
+meaning = """
+Its MAC address, by which a DHCP server knows the box. `"derived"`: computed \
+from the machine id and the serial number of the hardware (the device tree or \
+the product UUID), the network and the VLAN; it stays after a restart, a new \
+installation and a purge, and changes with a new image or another board. \
+`"random"`: drawn once, and written back as `"random:<MAC>"`. Or the address \
+itself, e.g. `"02:00:5e:00:53:1e"`."""
+
+[[table.key]]
+key = "ipv4"
+type = "\"dhcp\", \"off\" or address/prefix"
+default = "dhcp"
+meaning = """
+Its IPv4 address: from the DHCP server of the VLAN, or this one, e.g. \
+`"192.0.2.57/24"`."""
+
+[[table.key]]
+key = "gateway"
+type = "IPv4 address"
+default = "what DHCP names"
+meaning = """
+The gateway of the VLAN. It is used only for `routes` and \
+`default_route`."""
+
+[[table.key]]
+key = "ipv6"
+type = "\"off\", \"slaac\" or address/prefix"
+default = "off"
+meaning = """
+Its IPv6 address: from the router advertisements of the VLAN and the MAC \
+address, or this one, e.g. `"2001:db8::57/64"`."""
+
+[[table.key]]
+key = "gateway6"
+type = "IPv6 address"
+default = "the router that advertises itself"
+meaning = "As `gateway`, for IPv6."
+
+[[table.key]]
+key = "routes"
+type = "array of networks"
+meaning = """
+Networks behind the gateway that the box reaches through this interface and \
+answers there, e.g. `["198.51.100.0/24"]`. Without them it is reached from \
+the subnet of the VLAN only."""
+
+[[table.key]]
+key = "default_route"
+type = "boolean"
+default = "false"
+meaning = """
+New connections of the box to everywhere leave here, while a tunnel with the \
+VLAN is up; what wanderlan itself sends, and networks the box knows another \
+way to, stay where they are. One interface of the box can have it."""
+
+[[table.key]]
+key = "dns"
+type = "array of addresses"
+default = "what DHCP names"
+meaning = "The DNS servers to ask for `dns_domains`."
+
+[[table.key]]
+key = "dns_domains"
+type = "array of domains"
+meaning = """
+Only names in these domains are asked there, and only on a box with \
+systemd-resolved; the resolver of the box is never replaced."""
+
+[[table.key]]
+key = "allow"
+type = "array of services"
+default = "[\"ssh\", \"ping\"]"
+meaning = """
+What the VLAN reaches on the box: `ssh`, `ping`, `http`, `https`, `snmp`, or \
+ports such as `"tcp/8443"` and `"udp/5000-5010"`. All else is closed, and \
+the ports of wanderlan always are."""
+
+[[table.key]]
+key = "allow_from"
+type = "array of networks"
+default = "all the box answers"
+meaning = """
+Who reaches `allow`, of the senders the box answers (its subnet and \
+`routes`)."""
+
+[[table]]
+file = "local.toml"
+path = "tunnels.interfaces"
+name = "local.toml: [tunnels.\"<identity>\".interfaces.<VLAN>]"
+about = """
+The same in the VLANs of the tunnel to one site, where that tunnel has a \
+trunk of its own."""
+
+[[table.key]]
+key = "mac"
+type = "\"derived\", \"random\" or a MAC address"
+default = "derived"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "ipv4"
+type = "\"dhcp\", \"off\" or address/prefix"
+default = "dhcp"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "gateway"
+type = "IPv4 address"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "ipv6"
+type = "\"off\", \"slaac\" or address/prefix"
+default = "off"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "gateway6"
+type = "IPv6 address"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "routes"
+type = "array of networks"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "default_route"
+type = "boolean"
+default = "false"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "dns"
+type = "array of addresses"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "dns_domains"
+type = "array of domains"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "allow"
+type = "array of services"
+default = "[\"ssh\", \"ping\"]"
+meaning = "As in `[interfaces.<VLAN>]`."
+
+[[table.key]]
+key = "allow_from"
+type = "array of networks"
+meaning = "As in `[interfaces.<VLAN>]`."
 
 [[table]]
 file = "network.toml"

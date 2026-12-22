@@ -905,10 +905,18 @@ pub(crate) fn parse_report(
     if breakouts.len() > MAX_REPORTED {
         return Err(format!("more than {MAX_REPORTED} breakouts in a report"));
     }
-    for check in breakouts.iter_mut().filter_map(|b| b.check.as_mut()) {
+    for b in &mut breakouts {
+        // (Those are this site's own.)
+        b.notes.clear();
+        let Some(check) = b.check.as_mut() else {
+            continue;
+        };
         check
             .recent
             .truncate(wanderlan_core::api::BreakoutCheckStatus::RECENT);
+        check
+            .gateways
+            .truncate(wanderlan_core::config::CheckGateway::MAX);
     }
     Ok(breakouts)
 }

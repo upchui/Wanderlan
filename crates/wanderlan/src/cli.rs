@@ -22,6 +22,7 @@ use cmd::changes::{history, revert};
 use cmd::files::{apply, init, validate};
 use cmd::forward::forward;
 use cmd::inspect::{check, check_unknown, macs, status, vlan};
+use cmd::interface::interface;
 use cmd::invite::invite;
 use cmd::join::{join_network, new_network};
 use cmd::log::log;
@@ -246,11 +247,13 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             upnp,
             natpmp,
             check,
+            forget,
             json,
             change,
         }) => {
             breakout(
-                &socket, site, vlans, state, uplink, except, upnp, natpmp, check, json, change,
+                &socket, site, vlans, state, uplink, except, upnp, natpmp, *check, *forget, json,
+                change,
             )
             .await
         }
@@ -307,6 +310,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         Some(Command::Networks { action }) => networks(&socket, action).await,
         Some(Command::Upnp { action }) => upnp(&socket, action).await,
         Some(Command::Forward { action }) => forward(&socket, action).await,
+        Some(Command::Interface { action }) => interface(&socket, action).await,
         Some(Command::History {
             revision,
             count,

@@ -9,8 +9,8 @@
 <g transform="translate(14 44)">
 <path fill="#56b6c2" d="M344.4 0h100.8v17h-100.8zM0 391h25.2v17h-25.2zM58.8 391h58.8v17h-58.8zM159.6 391h25.2v17h-25.2zM243.6 391h25.2v17h-25.2zM319.2 391h25.2v17h-25.2zM403.2 391h25.2v17h-25.2zM487.2 391h75.6v17h-75.6zM621.6 391h42v17h-42zM714 391h25.2v17h-25.2zM781.2 391h25.2v17h-25.2z"/>
 <path fill="#98c379" d="M226.8 153h75.6v17h-75.6z"/>
-<path fill="#d4d7dd" d="M8.4 153h218.4v17h-218.4zM302.4 153h33.6v17h-33.6zM386.4 153h613.2v17h-613.2z"/>
-<path fill="#e5c07b" d="M336 153h50.4v17h-50.4z"/>
+<path fill="#d4d7dd" d="M8.4 153h218.4v17h-218.4zM302.4 153h16.8v17h-16.8zM369.6 153h630v17h-630z"/>
+<path fill="#e5c07b" d="M319.2 153h50.4v17h-50.4z"/>
 <path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 25.5H8.4M184.8 25.5H1003.8M4.2 76.5H1003.8M4.2 93.5H8.4M235.2 93.5H1003.8M4.2 314.5H1003.8M4.2 25.5V76.5M4.2 93.5V314.5M1003.8 25.5V76.5M1003.8 93.5V314.5"/>
 <g font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="14" fill="#d4d7dd" xml:space="preserve">
 <text x="8.4" y="12.8" font-weight="bold" textLength="75.6">wanderlan</text>
@@ -32,31 +32,35 @@
 <text x="16.8" y="97.8" fill="#56b6c2" font-weight="bold" textLength="210">Local breakout: 3 VLAN(s)</text>
 <text x="25.2" y="114.8" fill="#56b6c2" font-weight="bold" textLength="168">TUNNEL / VLAN UPLINK</text>
 <text x="226.8" y="114.8" fill="#56b6c2" font-weight="bold" textLength="33.6">IPV4</text>
-<text x="336" y="114.8" fill="#56b6c2" font-weight="bold" textLength="33.6">IPV6</text>
-<text x="445.2" y="114.8" fill="#56b6c2" font-weight="bold" textLength="142.8">EXC UPNP OUT/BACK</text>
+<text x="319.2" y="114.8" fill="#56b6c2" font-weight="bold" textLength="33.6">IPV6</text>
+<text x="411.6" y="114.8" fill="#56b6c2" font-weight="bold" textLength="117.6">EXC UPNP CHECK</text>
+<text x="562.8" y="114.8" fill="#56b6c2" font-weight="bold" textLength="67.2">OUT/BACK</text>
 <text x="25.2" y="131.8" font-weight="bold" textLength="92.4">office → hq</text>
 <text x="142.8" y="131.8" fill="#81848a" textLength="58.8">2 VLANs</text>
 <text x="42" y="148.8" textLength="16.8">10</text>
 <text x="142.8" y="148.8" textLength="33.6">auto</text>
 <text x="226.8" y="148.8" fill="#98c379" textLength="75.6">out ens18</text>
-<text x="336" y="148.8" fill="#98c379" textLength="75.6">out ens18</text>
-<text x="478.8" y="148.8">-</text>
-<text x="520.8" y="148.8" textLength="92.4">12.4M/98.0M</text>
+<text x="319.2" y="148.8" fill="#98c379" textLength="75.6">out ens18</text>
+<text x="445.2" y="148.8">-</text>
+<text x="487.2" y="148.8" fill="#81848a">-</text>
+<text x="562.8" y="148.8" textLength="92.4">12.4M/98.0M</text>
 <text x="42" y="165.8" fill="#1b1e24" textLength="16.8">20</text>
 <text x="142.8" y="165.8" fill="#1b1e24" textLength="42">ens20</text>
 <text x="226.8" y="165.8" fill="#1b1e24" textLength="75.6">out ens20</text>
-<text x="336" y="165.8" fill="#1b1e24" textLength="50.4">tunnel</text>
-<text x="445.2" y="165.8" fill="#1b1e24">1</text>
-<text x="478.8" y="165.8" fill="#1b1e24">-</text>
-<text x="520.8" y="165.8" fill="#1b1e24" textLength="25.2">0/0</text>
+<text x="319.2" y="165.8" fill="#1b1e24" textLength="50.4">tunnel</text>
+<text x="411.6" y="165.8" fill="#1b1e24">1</text>
+<text x="445.2" y="165.8" fill="#1b1e24">-</text>
+<text x="487.2" y="165.8" fill="#6e7177">-</text>
+<text x="562.8" y="165.8" fill="#1b1e24" textLength="25.2">0/0</text>
 <text x="25.2" y="182.8" font-weight="bold" textLength="75.6">hq → shop</text>
 <text x="142.8" y="182.8" fill="#81848a" textLength="50.4">1 VLAN</text>
 <text x="42" y="199.8" textLength="16.8">30</text>
 <text x="142.8" y="199.8" textLength="33.6">auto</text>
 <text x="226.8" y="199.8" fill="#98c379" textLength="75.6">out ens18</text>
-<text x="336" y="199.8" fill="#e5c07b" textLength="50.4">tunnel</text>
-<text x="478.8" y="199.8">-</text>
-<text x="520.8" y="199.8" textLength="67.2">in place</text>
+<text x="319.2" y="199.8" fill="#e5c07b" textLength="50.4">tunnel</text>
+<text x="445.2" y="199.8">-</text>
+<text x="487.2" y="199.8" fill="#81848a">-</text>
+<text x="562.8" y="199.8" textLength="67.2">in place</text>
 <text x="8.4" y="335.8" fill="#e5c07b" textLength="520.8">IPv6 goes through the tunnel: ens20 has no global IPv6 address</text>
 <text x="8.4" y="352.8" fill="#81848a" textLength="596.4">IPv4: public destinations leave out of ens20 via 192.0.2.1, masqueraded</text>
 <text x="8.4" y="369.8" fill="#81848a" textLength="327.6">Through the tunnel also: 203.0.113.0/24</text>

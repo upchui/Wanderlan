@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use wanderlan_core::api::{self, SiteRules};
-use wanderlan_core::config::BreakoutCheck;
+use wanderlan_core::config::{BreakoutCheck, CheckGateway, VlanSet};
 
 /// Environment variable that chooses the network ([`Args::net`]).
 const NET_ENV: &str = "WANDERLAN_NET";
@@ -332,7 +332,8 @@ pub enum Command {
     ///
     /// Examples: `wanderlan breakout office 10,20 on`,
     /// `wanderlan breakout office 20 on --uplink ens20 --except 203.0.113.0/24`,
-    /// `wanderlan breakout office 20 off`.
+    /// `wanderlan breakout office 20 off`,
+    /// `wanderlan breakout --forget 20`.
     Breakout {
         /// The site (none: show the breakouts of this site).
         site: Option<String>,
@@ -360,13 +361,16 @@ pub enum Command {
         #[arg(long, value_parser = ["on", "off"])]
         natpmp: Option<String>,
         #[command(flatten)]
-        check: CheckArgs,
+        check: Box<CheckArgs>,
+        #[command(flatten)]
+        forget: Box<ForgetArgs>,
         /// Print the breakouts of this site as JSON (without arguments).
         #[arg(
             long,
             conflicts_with_all = [
-                "site", "uplink", "except", "upnp", "natpmp", "check", "check_silent",
-                "check_remember", "check_wait", "confirm", "dry_run", "timeout"
+                "site", "uplink", "except", "upnp", "natpmp", "check", "check_mode",
+                "check_silent", "check_remember", "check_outage", "check_wait", "check_gateway",
+                "forget", "confirm", "dry_run", "timeout"
             ]
         )]
         json: bool,
@@ -575,6 +579,15 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<ForwardAction>,
     },
+    /// Addresses of this box itself in VLANs of the network: an interface
+    /// per VLAN, reached through the tunnels and from the trunk like any
+    /// device there (SSH and ping, unless set otherwise). Only its own
+    /// subnet, until --routes or --default-route name more. Without
+    /// arguments: the interfaces of this box.
+    Interface {
+        #[command(subcommand)]
+        action: Option<InterfaceAction>,
+    },
     /// The changes of the network this site kept (its last 100 revisions):
     /// when each was confirmed here, how it came (made here and by whom,
     /// via a peer, a join, the files), which sites signed it and how many
@@ -696,6 +709,16 @@ pub struct CheckArgs {
     /// refuses, and wanderlan sees a refusal at once and unambiguously.
     #[arg(long, value_parser = ["firewall", "behind", "destination", "off"])]
     pub check: Option<String>,
+    /// What a new connection does until the firewall has answered: "fast"
+    /// (it passes at once and is cut shortly after when the firewall
+    /// refuses it; while the server does not answer, everything passes
+    /// untested; the default) or "strict" (its first packet waits in the
+    /// box, one round through the tunnel; without a verdict nothing leaves,
+    /// and while the server does not answer the breakout is closed for new
+    /// connections). "strict" needs --check-gateway and goes neither with
+    /// --upnp on nor with --check-silent allow.
+    #[arg(long, value_parser = ["fast", "strict"])]
+    pub check_mode: Option<String>,
     /// What a test without an answer means: "block" (refused, as a Block
     /// rule drops silently; the default) or "allow" (only an answer that
     /// refuses cuts).
@@ -709,6 +732,16 @@ pub struct CheckArgs {
         value_parser = clap::value_parser!(u32).range(wide(BreakoutCheck::REMEMBER_RANGE))
     )]
     pub check_remember: Option<u32>,
+    /// With --check-mode strict: how long after its last test a target the
+    /// firewall let through still works while the server does not answer, 0
+    /// to 86400 seconds (0: nothing new leaves any more as soon as it is
+    /// away), or "default" (as long as --check-remember). It works only as
+    /// long as the device still knows the address of its gateway, in the lab
+    /// about 12 seconds after the outage began: nobody tells it that address
+    /// while the server is away. As soon as the server answers again only
+    /// --check-remember counts.
+    #[arg(long, value_name = "SECONDS")]
+    pub check_outage: Option<Outage>,
     /// How long a test waits for an answer, 100 to 10000 milliseconds
     /// (default 1000).
     #[arg(
@@ -717,6 +750,13 @@ pub struct CheckArgs {
         value_parser = clap::value_parser!(u32).range(wide(BreakoutCheck::WAIT_RANGE))
     )]
     pub check_wait: Option<u32>,
+    /// The gateways of the VLAN at the server site whose firewall decides,
+    /// with commas: addresses in the VLAN or MAC addresses, e.g. 10.20.0.1
+    /// or, for a pair of firewalls, the shared address and those of both.
+    /// The tests go to the first one, and only they answer. "none": the
+    /// gateway each device uses (the default).
+    #[arg(long, value_name = "GATEWAYS", value_parser = CheckGateway::parse)]
+    pub check_gateway: Option<CheckGateway>,
 }
 
 impl CheckArgs {
@@ -724,6 +764,52 @@ impl CheckArgs {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// `--check-outage`: seconds, or `default` (as `--check-remember`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outage(pub Option<u32>);
+
+impl std::str::FromStr for Outage {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "default" {
+            return Ok(Self(None));
+        }
+        let range = BreakoutCheck::OUTAGE_RANGE;
+        match text.parse::<u32>() {
+            Ok(secs) if range.contains(&secs) => Ok(Self(Some(secs))),
+            _ => Err(format!(
+                "neither \"default\" nor seconds from {} to {}",
+                range.start(),
+                range.end()
+            )),
+        }
+    }
+}
+
+/// `wanderlan breakout --forget`: what the breakout checks of this box
+/// remember.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct ForgetArgs {
+    /// The breakout checks of these VLANs of this site forget their
+    /// verdicts now, e.g. 20,30 or "all": after a change at the firewall,
+    /// the next connection of every device is tested anew.
+    #[arg(
+        long,
+        value_name = "VLANS",
+        conflicts_with_all = [
+            "site", "uplink", "except", "upnp", "natpmp", "check", "check_mode", "check_silent",
+            "check_remember", "check_outage", "check_wait", "check_gateway", "confirm", "dry_run",
+            "timeout"
+        ]
+    )]
+    pub forget: Option<VlanSet>,
+    /// With --forget: end the connections that run through these breakouts
+    /// too (the devices open them again, then tested).
+    #[arg(long, requires = "forget")]
+    pub cut: bool,
 }
 
 /// A range of the configuration as clap's ranged parsers take it.
@@ -808,6 +894,139 @@ pub enum ForwardAction {
         #[command(flatten)]
         change: ChangeArgs,
     },
+}
+
+/// What `wanderlan interface` does.
+#[derive(Debug, Subcommand)]
+pub enum InterfaceAction {
+    /// List the interfaces with their addresses and how they are (the
+    /// default).
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give this box an address in a VLAN, e.g. `wanderlan interface add
+    /// 10` (DHCP), `wanderlan interface add 20 --ipv4 192.0.2.57/24`.
+    Add {
+        /// The VLAN (in the network), or "native".
+        vlan: String,
+        /// The site whose tunnel has a trunk of its own: the VLAN of that
+        /// trunk.
+        #[arg(long, value_name = "SITE")]
+        tunnel: Option<String>,
+        #[command(flatten)]
+        settings: InterfaceArgs,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+    /// Change an interface; what is not given stays as it is. E.g.
+    /// `wanderlan interface set 10 --allow ssh,ping,https`.
+    Set {
+        /// The VLAN (in the network), or "native".
+        vlan: String,
+        /// The site whose tunnel has a trunk of its own.
+        #[arg(long, value_name = "SITE")]
+        tunnel: Option<String>,
+        #[command(flatten)]
+        settings: InterfaceArgs,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+    /// Ask the DHCP server or the router of the VLAN for an address now.
+    Renew {
+        /// The VLAN (in the network), or "native".
+        vlan: String,
+        /// The site whose tunnel has a trunk of its own.
+        #[arg(long, value_name = "SITE")]
+        tunnel: Option<String>,
+    },
+    /// Remove an interface with its address.
+    Remove {
+        /// The VLAN (in the network), or "native".
+        vlan: String,
+        /// The site whose tunnel has a trunk of its own.
+        #[arg(long, value_name = "SITE")]
+        tunnel: Option<String>,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+}
+
+/// The settings of an interface of this box; each one left out stays as it
+/// is (with `add`: the default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct InterfaceArgs {
+    /// Its MAC address: "derived" (the default: computed from this box,
+    /// the network and the VLAN, the same after a reinstallation),
+    /// "random" (drawn once and kept) or an address of your own.
+    #[arg(long)]
+    pub mac: Option<String>,
+    /// "dhcp" (the default), an address with its prefix such as
+    /// 192.0.2.57/24, or "off".
+    #[arg(long)]
+    pub ipv4: Option<String>,
+    /// The gateway of the VLAN, "auto": the one DHCP names. Used only for
+    /// --routes and --default-route.
+    #[arg(long)]
+    pub gateway: Option<String>,
+    /// "off" (the default), "slaac" (from the router of the VLAN), or an
+    /// address with its prefix.
+    #[arg(long)]
+    pub ipv6: Option<String>,
+    /// As --gateway, "auto": the router that advertises itself.
+    #[arg(long)]
+    pub gateway6: Option<String>,
+    /// Networks behind the gateway that this box reaches through it and
+    /// that reach this box, e.g. 198.51.100.0/24; "none" (the default): only
+    /// the subnet of the VLAN.
+    #[arg(long)]
+    pub routes: Option<String>,
+    /// New connections of this box to everywhere else leave through the
+    /// gateway too ("on") or by the uplink as before ("off", the default).
+    /// The tunnels always stay on the uplink.
+    #[arg(long, value_parser = ["on", "off"])]
+    pub default_route: Option<String>,
+    /// DNS servers for --dns-domains; "none": those of DHCP.
+    #[arg(long)]
+    pub dns: Option<String>,
+    /// The domains these DNS servers are asked for (needs
+    /// systemd-resolved); "none" (the default): they are only shown.
+    #[arg(long)]
+    pub dns_domains: Option<String>,
+    /// What the VLAN reaches on this box: ssh, ping, http, https, snmp, or
+    /// ports such as tcp/8443 or udp/5000-5010; "none": nothing. Default:
+    /// ssh,ping.
+    #[arg(long)]
+    pub allow: Option<String>,
+    /// Only from these addresses or networks; "none" (the default): from
+    /// everyone this box answers.
+    #[arg(long)]
+    pub allow_from: Option<String>,
+}
+
+impl InterfaceArgs {
+    /// What was given, by its key in `local.toml`.
+    pub fn given(&self) -> Vec<(&'static str, &str)> {
+        let all = [
+            &self.mac,
+            &self.ipv4,
+            &self.gateway,
+            &self.ipv6,
+            &self.gateway6,
+            &self.routes,
+            &self.default_route,
+            &self.dns,
+            &self.dns_domains,
+            &self.allow,
+            &self.allow_from,
+        ];
+        wanderlan_core::config::BOX_KEYS
+            .into_iter()
+            .zip(all)
+            .filter_map(|(key, text)| Some((key, text.as_deref()?)))
+            .collect()
+    }
 }
 
 /// What `wanderlan upnp` does.
@@ -1087,6 +1306,20 @@ pub enum SettingName {
     /// (established connections skip connection tracking, routing and the
     /// firewall of the box) or off.
     BreakoutFastpath,
+    /// The mode of the breakout checks on this box: network (as each VLAN
+    /// says it there) or strict (every check of this box holds a new
+    /// connection until the firewall at the server site has answered). A
+    /// box can only be stricter than the network. A VLAN whose check has no
+    /// check_gateway, or with UPnP, stays in the tunnel with it.
+    BreakoutCheckMode,
+    /// How long after its last test a target the firewall allowed still
+    /// counts while the server is away, with a strict breakout check:
+    /// network (check_outage of each VLAN) or seconds, 0 to 86400 (0: every
+    /// new connection is refused then). A box can only shorten the time of
+    /// the network. It works only as long as the device still knows the
+    /// address of its gateway, in the lab about 12 seconds after the outage
+    /// began.
+    BreakoutCheckOutage,
     /// The TCP congestion control of this box itself, not of the devices
     /// behind it: bbr (in place of the kernel's own default, cubic) or
     /// system (the box's own).
@@ -1252,16 +1485,45 @@ mod tests {
             Some(Command::Breakout { json: true, .. })
         ));
         assert!(matches!(
+            parse(&["interface", "set", "10", "--default-route", "on", "--allow", "ssh"]),
+            Some(Command::Interface { action: Some(InterfaceAction::Set { settings, .. }) })
+                if settings.given() == [("default_route", "on"), ("allow", "ssh")]
+        ));
+        assert!(matches!(
             parse(&[
                 "breakout", "office", "20", "on", "--check", "behind", "--check-silent", "allow",
-                "--check-remember", "300", "--check-wait", "2000"
+                "--check-remember", "300", "--check-wait", "2000", "--check-gateway",
+                "10.20.0.1,fe80::1"
             ]),
-            Some(Command::Breakout { check, .. }) if check == CheckArgs {
+            Some(Command::Breakout { check, .. }) if *check == CheckArgs {
                 check: Some("behind".into()),
                 check_silent: Some("allow".into()),
                 check_remember: Some(300),
                 check_wait: Some(2000),
+                check_gateway: CheckGateway::parse("10.20.0.1, fe80::1").ok(),
+                ..CheckArgs::default()
             }
+        ));
+        for (text, secs) in [("0", Some(0)), ("600", Some(600)), ("default", None)] {
+            assert!(matches!(
+                parse(&[
+                    "breakout", "office", "20", "on", "--check-mode", "strict", "--check-outage",
+                    text
+                ]),
+                Some(Command::Breakout { check, .. })
+                    if check.check_mode.as_deref() == Some("strict")
+                        && check.check_outage == Some(Outage(secs))
+            ));
+        }
+        assert!(matches!(
+            parse(&["breakout", "--forget", "20,30"]),
+            Some(Command::Breakout { forget, .. })
+                if !forget.cut && forget.forget.as_ref().is_some_and(|v| v.contains(30))
+        ));
+        assert!(matches!(
+            parse(&["breakout", "--forget", "all", "--cut"]),
+            Some(Command::Breakout { forget, .. })
+                if forget.cut && forget.forget.as_ref().is_some_and(VlanSet::is_all)
         ));
         assert!(matches!(
             parse(&["encrypt", "natc1", "site3", "on", "--confirm"]),
@@ -1291,9 +1553,18 @@ mod tests {
             &["breakout", "office", "20", "on", "--check-silent", "drop"],
             &["breakout", "office", "20", "on", "--check-remember", "0"],
             &["breakout", "office", "20", "on", "--check-wait", "99"],
+            &["breakout", "office", "20", "on", "--check-mode", "slow"],
+            &["breakout", "office", "20", "on", "--check-outage", "86401"],
+            // --forget changes no setting, and --cut belongs to it.
+            &["breakout", "office", "20", "on", "--forget", "20"],
+            &["breakout", "--forget", "20", "--check-mode", "strict"],
+            &["breakout", "--forget", "20", "--json"],
+            &["breakout", "--cut"],
             &["settings", "--json", "--dry-run"],
             &["encrypt"],
             &["encrypt", "a", "b", "c", "on"],
+            &["interface", "add"],
+            &["interface", "set", "10", "--default-route", "yes"],
         ] {
             assert!(
                 Args::try_parse_from(std::iter::once("wanderlan").chain(wrong.iter().copied()))

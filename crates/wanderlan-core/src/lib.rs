@@ -6,6 +6,7 @@
 //! traits so that all logic can be tested without root privileges.
 
 pub mod api;
+pub mod boxif;
 pub mod breakout;
 pub mod channel;
 pub mod config;
@@ -83,9 +84,51 @@ pub fn release(version: &str) -> &str {
         .map_or(version, |(release, _)| release)
 }
 
+/// Whether `version` (as [`version_line`] gives it) is the release `least`
+/// or a later one. Empty (a peer whose probes say none) is an older one; one
+/// that is no release number counts as new enough.
+pub fn at_least(version: &str, least: (u32, u32, u32)) -> bool {
+    if version.is_empty() {
+        return false;
+    }
+    let mut parts = release(version).splitn(3, '.').map(|part| {
+        // (`1.4.1~rc1`, `1.2.4+test3`: the number in front.)
+        let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        part.get(..digits)?.parse::<u32>().ok()
+    });
+    let mut next = || parts.next().flatten();
+    match (next(), next(), next()) {
+        (Some(major), Some(minor), Some(patch)) => (major, minor, patch) >= least,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod version_tests {
-    use super::{format_version, release};
+    use super::{at_least, format_version, release};
+
+    #[test]
+    fn versions_are_compared_by_their_release() {
+        let least = (1, 4, 1);
+        for new in [
+            "1.4.1",
+            "1.4.1 (c463aa1)",
+            "1.4.1~rc1",
+            "1.10.2",
+            "2.0.0",
+            "dev",
+        ] {
+            assert!(at_least(new, least), "{new}");
+        }
+        for old in [
+            "",
+            "1.4.0 (c463aa1)",
+            "1.3.31+test2 (c463aa1-modified)",
+            "0.9.9",
+        ] {
+            assert!(!at_least(old, least), "{old}");
+        }
+    }
 
     #[test]
     fn the_version_names_its_commit() {

@@ -50,7 +50,9 @@ used=$({
 } | sort -u)
 
 list
-jq -rn --arg used "$used" --arg first "$first" --slurpfile progs <(echo "$progs") --slurpfile maps <(echo "$maps") '
+# (As files: with the test runs of a whole day in the kernel the lists are
+# longer than an argument may be.)
+jq -rn --rawfile used <(echo "$used") --rawfile first <(echo "$first") --slurpfile progs <(echo "$progs") --slurpfile maps <(echo "$maps") '
   def set: split("\n") | map({key: ., value: true}) | from_entries;
   ($used | set) as $direct | ($first | set) as $first
   | ([$progs[0][] | select($direct["prog \(.id)"]) | .map_ids[]? | {key: "map \(.)", value: true}]

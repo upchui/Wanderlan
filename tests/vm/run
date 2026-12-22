@@ -8,7 +8,7 @@
 #   dev-a ── brA ── site-a ═══ brT (transport) ═══ site-b ── brB ── dev-b
 #   (VLAN 20)       server     VXLAN direct        client           (VLAN 20)
 #
-#   site-a, site-b  VCPUS vCPUs (-cpu CPU), 1 GiB, virtio-net-pci with vhost,
+#   site-a, site-b  VCPUS vCPUs (-cpu CPU), SITE_MEM MiB, virtio-net-pci with vhost,
 #                   QUEUES queues and receive rings of RX_RING entries: eth0
 #                   the transport (10.152.0.1, .2), eth1 the trunk
 #   dev-a, dev-b    DEV_VCPUS vCPUs (-cpu host), one NIC on the trunk bridge
@@ -36,6 +36,7 @@
 # Environment (scripts/vm-bench.sh sets them):
 #   NAME        report /out/<NAME>.md, raw data /out/<NAME>/
 #   VCPUS QUEUES CPU ENDPOINT(dev|box) RX_RING ROUNDS DURATION UDP_RATES
+#               (UDP_RATES empty: no UDP runs)
 #   DEV_VCPUS
 #   PIN         auto (default) or off: vCPUs pinned to host CPUs
 #   CPUS        the host CPUs to place the VMs on, e.g. 4-15 (default: all
@@ -43,6 +44,14 @@
 #   LABEL VERSION REF HOST_DOCKER  for the report
 #   HOST_UID HOST_GID  owner of what is written to /out
 #   KEEP=1      keep the VMs running at the end (the container waits)
+#   SITE_MEM    MiB of site-a and site-b (default MEM, 1024)
+#   STALL_MBIT  the check of stalls: every TCP run reports per 0.25 s, and
+#               one that carried less than this many Mbit/s in any quarter
+#               after its first second fails, as does one of whose
+#               connections any stood for a second, or that went past the
+#               lane relay (the run exits 1 at the end).
+#               A box short of TCP memory whose relay cut a busy leg stood
+#               for seconds so (1.4.0 on 1 GiB).
 set -euo pipefail
 
 NAME=${NAME:?}
@@ -52,10 +61,12 @@ CPU=${CPU:-qemu64}
 ENDPOINT=${ENDPOINT:-dev}
 ROUNDS=${ROUNDS:-3}
 DURATION=${DURATION:-30}
-UDP_RATES=${UDP_RATES:-1G 2G 4G}
+UDP_RATES=${UDP_RATES-1G 2G 4G}
 DEV_VCPUS=${DEV_VCPUS:-1}
 PIN=${PIN:-auto}
 MEM=${MEM:-1024}
+SITE_MEM=${SITE_MEM:-$MEM}
+STALL_MBIT=${STALL_MBIT:-}
 RX_RING=${RX_RING:-256}
 TCP_TESTS=${TCP_TESTS:-P1 P4 P8 R}
 
@@ -171,12 +182,13 @@ fi
 mac() { printf '52:54:00:00:%02x:%02x' "$1" "$2"; }
 declare -A VMNUM=([site-a]=1 [site-b]=2 [dev-a]=3 [dev-b]=4)
 start_vm() {
-  local vm=$1 n=${VMNUM[$1]} cpus=$DEV_VCPUS cpu=host q=1 ring=256 nic=0 tap args=()
+  local vm=$1 n=${VMNUM[$1]} cpus=$DEV_VCPUS cpu=host q=1 ring=256 nic=0 tap args=() mem=$MEM
   if [[ $vm == site* ]]; then
     cpus=$VCPUS
     cpu=$CPU
     q=$QUEUES
     ring=$RX_RING
+    mem=$SITE_MEM
   fi
   qemu-img create -q -f qcow2 -F qcow2 -b /images/disk.qcow2 "$VMDIR/$vm.qcow2"
   for tap in ${TAP_OF[$vm]}; do
@@ -190,7 +202,7 @@ start_vm() {
     nic=$((nic + 1))
   done
   qemu-system-x86_64 -name "$vm,debug-threads=on" -machine pc,accel=kvm -cpu "$cpu" \
-    -smp "$cpus,sockets=1,cores=$cpus,threads=1" -m "$MEM" \
+    -smp "$cpus,sockets=1,cores=$cpus,threads=1" -m "$mem" \
     -nodefaults -no-user-config -display none -vga none \
     -kernel /images/vmlinuz -initrd /images/initrd.img \
     -append "root=/dev/vda rw console=ttyS0,115200 net.ifnames=0 systemd.hostname=$vm quiet" \
@@ -203,6 +215,7 @@ start_vm() {
   PID[$vm]=$(cat "$VMDIR/$vm.pid")
 }
 
+[ "$SITE_MEM" = "$MEM" ] || note "site-a and site-b with $SITE_MEM MiB of memory, dev-a and dev-b with $MEM"
 log "Booting ${VMS[*]}"
 for vm in "${VMS[@]}"; do start_vm "$vm"; done
 booted() { qga "$VMDIR/$1.qga" ping 2 && vmt 10 "$1" "systemctl is-system-running | grep -qE '^(running|degraded)\$'"; }
@@ -358,14 +371,19 @@ vm site-b "wanderlan join 10.152.0.1 $code --name site-b --trunk eth1" >>"$RAW/s
   { cat "$RAW/setup.log" >&2; give_up; }
 vm site-a "wanderlan online site-b --confirm" >>"$RAW/setup.log" 2>&1 || { cat "$RAW/setup.log" >&2; give_up; }
 
-# ready <site>: its peer confirmed, the tunnel up and direct, the MSS clamped
-# (after the first path MTU measurement).
+# ready <site>: its peer confirmed, the tunnel up and direct (an encrypted
+# one says "nat" where nothing is between: its VXLAN is that of the NAT
+# tunnels, inside WireGuard), the MSS clamped (after the first path MTU
+# measurement); for the check of stalls also the
+# lane relay ready with its four warm legs (else the first runs go the
+# plain way).
 ready() {
-  vm "$1" "wanderlan status --json" | jq -e '[.peers[] | .identity_state == "confirmed" and .port_state == "up"
-    and .mss != null and .tunnel == "direct"] | length > 0 and all' >/dev/null
+  vm "$1" "wanderlan status --json" | jq -e --arg relay "${STALL_MBIT:+1}" '[.peers[] | .identity_state == "confirmed" and .port_state == "up"
+    and .mss != null and (.tunnel == "direct" or .encrypted)
+    and ($relay == "" or (.relay.ready and .relay.warm >= 4))] | length > 0 and all' >/dev/null
 }
 for s in "${SITES[@]}"; do
-  wait_until 300 "$s: peer confirmed, tunnel up and direct, MSS clamped" ready "$s" || give_up
+  wait_until 300 "$s: peer confirmed, tunnel up and direct, MSS clamped${STALL_MBIT:+, lane relay ready}" ready "$s" || give_up
 done
 wait_until 60 "dev-a reaches $SERVER_ADDR ($SERVER) through the tunnel" \
   vm dev-a "ping -c 2 -i 0.2 -W 1 $SERVER_ADDR" || give_up
@@ -567,6 +585,32 @@ measure() {
       record "$test: seconds with retransmits" s "$secs"
       record "$test: most retransmits in one second" segments "$most"
     }
+    if [ -n "$STALL_MBIT" ]; then
+      # The quarters of the receiver after the first second (omitted)
+      # that carried less than STALL_MBIT (the last one, cut short by the
+      # end, not).
+      local stalled rates
+      stalled=$(jq --argjson m "$STALL_MBIT" '[.intervals[:-1][] | select(.sum.omitted != true)
+        | select(.sum.bits_per_second < $m * 1e6)] | length' "$file")
+      rates=$(jq -r '[.intervals[] | .sum.bits_per_second / 1e6 | floor] | map(tostring) | join(" ")' "$file")
+      record "$test: quarters below $STALL_MBIT Mbit/s" n "$stalled"
+      if [ "$stalled" != 0 ]; then
+        fail_note "round $ROUND: $test stood: $stalled quarters of a second below $STALL_MBIT Mbit/s (Mbit/s per quarter: $rates)"
+      fi
+      # Each connection by itself: the sum looks good where a few of many
+      # stand (11 of 60 did with 2.4 Gbit/s together).
+      stalled=$(jq '[.intervals[:-1][] | select(.sum.omitted != true) | .streams] | transpose
+        | map(reduce .[] as $q ({n: 0, most: 0};
+            if $q.bytes == 0 then .n += 1 | .most = ([.most, .n] | max) else .n = 0 end) | .most)
+        | map(select(. >= 4)) | length' "$file")
+      record "$test: connections that stood for a second" n "$stalled"
+      [ "$stalled" = 0 ] || fail_note "round $ROUND: $test: $stalled connections stood for a second or more"
+      # (Past the relay it would prove nothing.)
+      local splits
+      splits=$(splits)
+      [ "$splits" -gt "$SPLITS" ] || fail_note "round $ROUND: $test went past the lane relay ($SPLITS splits before it, $splits after)"
+      SPLITS=$splits
+    fi
   else
     record "$test: received" Mbit/s "$(jq '.end.sum_received.bits_per_second / 1e6' "$file")"
     record "$test: lost" % "$(jq '.end.sum_received.lost_percent // .end.sum.lost_percent' "$file")"
@@ -574,15 +618,26 @@ measure() {
   sleep 2
 }
 
+# splits: the connections the lane relay split since the start, of the site
+# that counts fewer.
+splits() {
+  local s
+  for s in "${SITES[@]}"; do
+    vm "$s" "wanderlan status --json" | jq '[.peers[] | .relay.splits // 0] | add // 0'
+  done | sort -n | head -n 1
+}
+
 round() {
-  local t rate
+  local t rate quarters=()
+  [ -z "$STALL_MBIT" ] || quarters=(-i 0.25)
   for t in $TCP_TESTS; do
     case "$t" in
-      P1) measure "TCP -P 1" tcp -t "$DURATION" -O 1 ;;
-      P4) measure "TCP -P 4" tcp -P 4 -t "$DURATION" -O 1 ;;
-      P8) measure "TCP -P 8" tcp -P 8 -t "$DURATION" -O 1 ;;
-      R) measure "TCP -R" tcp -R -t "$DURATION" -O 1 ;;
-      R4) measure "TCP -R -P 4" tcp -R -P 4 -t "$DURATION" -O 1 ;;
+      P1) measure "TCP -P 1" tcp -t "$DURATION" -O 1 "${quarters[@]}" ;;
+      P4) measure "TCP -P 4" tcp -P 4 -t "$DURATION" -O 1 "${quarters[@]}" ;;
+      P8) measure "TCP -P 8" tcp -P 8 -t "$DURATION" -O 1 "${quarters[@]}" ;;
+      P60) measure "TCP -P 60" tcp -P 60 -t "$DURATION" -O 1 "${quarters[@]}" ;;
+      R) measure "TCP -R" tcp -R -t "$DURATION" -O 1 "${quarters[@]}" ;;
+      R4) measure "TCP -R -P 4" tcp -R -P 4 -t "$DURATION" -O 1 "${quarters[@]}" ;;
       *) echo "unknown TCP test $t" >&2; exit 2 ;;
     esac
   done
@@ -593,6 +648,18 @@ round() {
 
 log "Warming up (not counted)"
 iperf "$RAW/iperf/warmup.json" -t 3 || true
+if [ -n "$STALL_MBIT" ]; then
+  # (The bridges forget their MACs at each change of the topology after the
+  # start: a connection in between goes the plain way.)
+  for _ in 1 2 3 4 5 6; do
+    SPLITS=$(splits)
+    [ "$SPLITS" = 0 ] || break
+    sleep 10
+    iperf "$RAW/iperf/warmup.json" -t 3 || true
+    sleep 2
+  done
+  log "The lane relay split $SPLITS connections before the runs"
+fi
 load_before=$(cut -d' ' -f1-3 /proc/loadavg)
 started=$SECONDS
 for ((ROUND = 1; ROUND <= ROUNDS; ROUND++)); do
@@ -632,3 +699,7 @@ jq -n \
   '$ARGS.named' >"$RAW/meta.json"
 report "$RAW" >"$REPORT"
 cat "$REPORT"
+if [ -n "$STALL_MBIT" ] && [ -s "$FAILURES" ]; then
+  log "FAILED: $(grep -c . "$FAILURES") failures, see $NAME.md"
+  exit 1
+fi

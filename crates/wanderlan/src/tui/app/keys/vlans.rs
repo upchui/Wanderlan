@@ -1,4 +1,5 @@
-//! Keys of view 3: the VLAN mappings, or (`t`) the tunnels.
+//! Keys of view 3: the VLAN mappings, or (`t`) the tunnels; `b` the
+//! addresses of this box in VLANs.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::identity::SiteId;
@@ -8,12 +9,16 @@ use crate::tui::form::Form;
 
 impl App {
     pub(in crate::tui::app) fn on_vlans_key(&mut self, key: &KeyEvent) {
+        if key.code == KeyCode::Char('b') {
+            self.show_box_interfaces(None);
+            return;
+        }
         if key.code == KeyCode::Char('t') {
             self.vlans_tunnels = !self.vlans_tunnels;
             self.clamp_selection();
             return;
         }
-        if self.vlans_tunnels && !matches!(key.code, KeyCode::Char('v' | 'o')) {
+        if self.vlans_tunnels && key.code != KeyCode::Char('v') {
             self.on_tunnels_key(key);
             return;
         }
@@ -75,14 +80,6 @@ impl App {
                     && let Some(draft) = &self.draft
                 {
                     self.modal = Some(Modal::Form(Form::vlans(draft)));
-                }
-            }
-            KeyCode::Char('o') => {
-                // Its own VLANs: always this site's own business.
-                let me = draft.local.self_id;
-                match draft.network.sites.iter().position(|s| Some(s.id) == me) {
-                    Some(i) => self.modal = Some(Modal::Form(Form::own_vlans(draft, i))),
-                    None => self.not_configured(),
                 }
             }
             KeyCode::Char('n') => {

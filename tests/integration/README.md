@@ -44,6 +44,19 @@ natc1). Invitations make encrypted tunnels; the cases that check the
 mechanics of plain tunnels (92, 93, the tunnel modes of 85) invite with
 `--plain`.
 
+In case 57 (addresses of the box itself in VLANs) site2 is the box and
+c-site1 the DHCP server, the gateway and the SSH client of the VLANs. Box
+interfaces need sysctls of their own: the case makes `/proc/sys` of site2
+writable and read-only again at its end. Case 58 goes on with what can go
+wrong around them, at site2 (the default route leads into a VLAN and all
+tunnels are cut; a start without a tunnel) and at site3 (an IPv6 address
+from c-site1 as the router of a VLAN; VLAN 44 with a breakout and an address
+of the box, for which site3 is a client of site2 meanwhile). Two containers
+have 203.0.113.1 there, one by the uplink and one behind the gateway of the
+VLAN, and each says who it is to whoever connects. In case 59 something is
+there twice: the subnet of the uplink or the address of a peer in a VLAN,
+one MAC address at two boxes; and a DHCP server refuses the address it gave.
+
 v6s1, v6s2 and v6c form a network of their own over IPv6 (case 93): the
 tunnels run over IPv6; v6c sits behind fw6, which lets in only the answers
 to its flows (and what goes to the ports of its set `open`), so v6s1 reaches
@@ -51,7 +64,10 @@ it like a client behind NAT until the firewall opens the tunnel port. Their
 trunks are veth pairs: the other end, `trunk0p`, stands in for the devices.
 
 Options: `KEEP=1` keeps the containers running, `CASES="10 20"` runs only
-some cases.
+some cases. Case 95 is three files, and the first is needed by the others
+(site3 becomes a client there): the breakout, its check in strict mode
+(`95-strict.sh`), and that check beside an address of the box in the VLAN
+(`95-strict-box.sh`).
 
 The containers have no BPF file system, so the daemons hang their BPF
 programs on filters of cls_bpf, not on TCX links (the systemd test and the

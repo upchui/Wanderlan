@@ -1,0 +1,201 @@
+//! The questions for the MAC address of a gateway (`check_gateway`) as
+//! frames for the tunnel to the server, and their answers.
+//!
+//! The box has no address in the VLAN. So it asks as one that has none yet
+//! does: an ARP probe (the sender's address 0.0.0.0, RFC 5227), a neighbour
+//! solicitation from `::` (RFC 4862). Every stack answers both for an
+//! address it has, the first to the MAC address that asks, the second to
+//! all nodes; neither leaves an entry of the box in the gateway's tables.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use super::{PROTO_ICMPV6, checksum};
+
+/// The Ethernet types.
+pub const ETH_ARP: u16 = 0x0806;
+const ETH_IPV6: u16 = 0x86dd;
+const ETH_VLAN: u16 = 0x8100;
+/// Ethernet and IPv4 in ARP, how the first bytes behind the Ethernet type
+/// of a frame of it read.
+pub const ARP_START: [u8; 4] = [0, 1, 8, 0];
+/// Neighbour solicitation, and advertisement.
+const SOLICIT: u8 = 135;
+pub const ADVERT: u8 = 136;
+
+/// The question for the MAC address of `address`: from `source` (a MAC
+/// address of this box only), tagged with VLAN `vid`.
+pub fn question(address: IpAddr, source: [u8; 6], vid: u16) -> Vec<u8> {
+    match address {
+        IpAddr::V4(v4) => arp(v4, source, vid),
+        IpAddr::V6(v6) => solicitation(v6, source, vid),
+    }
+}
+
+/// The start of a frame: addresses, tag, type.
+fn ethernet(to: [u8; 6], from: [u8; 6], vid: u16, kind: u16) -> Vec<u8> {
+    let mut f = Vec::with_capacity(90);
+    f.extend_from_slice(&to);
+    f.extend_from_slice(&from);
+    f.extend_from_slice(&ETH_VLAN.to_be_bytes());
+    f.extend_from_slice(&(vid & 0x0fff).to_be_bytes());
+    f.extend_from_slice(&kind.to_be_bytes());
+    f
+}
+
+fn arp(address: Ipv4Addr, source: [u8; 6], vid: u16) -> Vec<u8> {
+    let mut f = ethernet([0xff; 6], source, vid, ETH_ARP);
+    f.extend_from_slice(&ARP_START);
+    f.extend_from_slice(&[6, 4, 0, 1]);
+    f.extend_from_slice(&source);
+    f.extend_from_slice(&[0; 4]);
+    f.extend_from_slice(&[0; 6]);
+    f.extend_from_slice(&address.octets());
+    // The least an Ethernet frame has, with its tag.
+    f.resize(64, 0);
+    f
+}
+
+fn solicitation(address: Ipv6Addr, source: [u8; 6], vid: u16) -> Vec<u8> {
+    // To the group of the address, and its MAC address.
+    let a = address.octets();
+    let [.., x, y, z] = a;
+    let group = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, x, y, z];
+    let mut f = ethernet([0x33, 0x33, 0xff, x, y, z], source, vid, ETH_IPV6);
+    let mut icmp = vec![SOLICIT, 0, 0, 0, 0, 0, 0, 0];
+    icmp.extend_from_slice(&a);
+    let len = u16::try_from(icmp.len()).unwrap_or(0).to_be_bytes();
+    let pseudo = [
+        &[0u8; 16][..],
+        &group,
+        &[0, 0],
+        &len,
+        &[0, 0, 0, PROTO_ICMPV6],
+    ]
+    .concat();
+    let sum = checksum(&[&pseudo, &icmp]);
+    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+    f.extend_from_slice(&[0x60, 0, 0, 0]);
+    f.extend_from_slice(&len);
+    // A hop limit of 255: it was not routed.
+    f.extend_from_slice(&[PROTO_ICMPV6, 255]);
+    f.extend_from_slice(&[0; 16]);
+    f.extend_from_slice(&group);
+    f.extend_from_slice(&icmp);
+    f
+}
+
+/// The address and the MAC address an answer names: of `frame` without its
+/// tag, as a packet socket gives it. `None`: no answer.
+pub fn answer(frame: &[u8]) -> Option<(IpAddr, [u8; 6])> {
+    let bytes = |at: usize, len: usize| frame.get(at..at + len);
+    let mac = |at: usize| -> Option<[u8; 6]> {
+        let mac: [u8; 6] = bytes(at, 6)?.try_into().ok()?;
+        (mac[0] & 1 == 0 && mac != [0; 6]).then_some(mac)
+    };
+    let kind = u16::from_be_bytes(bytes(12, 2)?.try_into().ok()?);
+    match kind {
+        ETH_ARP => {
+            // A reply: the sender's MAC address and address.
+            if bytes(14, 8)? != [0, 1, 8, 0, 6, 4, 0, 2] {
+                return None;
+            }
+            let address: [u8; 4] = bytes(28, 4)?.try_into().ok()?;
+            Some((Ipv4Addr::from(address).into(), mac(22)?))
+        }
+        ETH_IPV6 => {
+            // An advertisement that was not routed.
+            if bytes(14, 1)?[0] >> 4 != 6
+                || bytes(20, 2)? != [PROTO_ICMPV6, 255]
+                || bytes(54, 2)? != [ADVERT, 0]
+            {
+                return None;
+            }
+            let address: [u8; 16] = bytes(62, 16)?.try_into().ok()?;
+            // Its link-layer address, the first option (the only one this
+            // message has); without one, who sent it.
+            let named = if bytes(78, 2) == Some(&[2, 1][..]) {
+                mac(80)?
+            } else {
+                mac(6)?
+            };
+            Some((Ipv6Addr::from(address).into(), named))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOX: [u8; 6] = [2, 0, 0, 0, 0, 9];
+    const GATEWAY: [u8; 6] = [2, 0, 0, 0, 0, 1];
+
+    /// A frame as a packet socket gives it: its tag is in its metadata.
+    fn untagged(frame: &[u8]) -> Vec<u8> {
+        assert_eq!(&frame[12..16], &[0x81, 0, 0, 44]);
+        [&frame[..12], &frame[16..]].concat()
+    }
+
+    #[test]
+    fn arp_asks_without_an_address_of_its_own() {
+        let f = question("10.44.0.1".parse().unwrap(), BOX, 44);
+        assert_eq!(f.len(), 64);
+        let f = untagged(&f);
+        assert_eq!(
+            &f[..14],
+            &[255, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0, 9, 8, 6]
+        );
+        assert_eq!(&f[14..22], &[0, 1, 8, 0, 6, 4, 0, 1]);
+        assert_eq!(&f[22..28], &BOX);
+        assert_eq!(&f[28..38], &[0; 10]);
+        assert_eq!(&f[38..42], &[10, 44, 0, 1]);
+        // A question is no answer.
+        assert_eq!(answer(&f), None);
+        // The reply: the gateway's own.
+        let mut reply = f.clone();
+        reply[21] = 2;
+        reply[22..28].copy_from_slice(&GATEWAY);
+        reply[28..32].copy_from_slice(&[10, 44, 0, 1]);
+        assert_eq!(
+            answer(&reply),
+            Some(("10.44.0.1".parse().unwrap(), GATEWAY))
+        );
+        assert_eq!(answer(&reply[..30]), None, "cut off");
+        reply[22] = 0xff;
+        assert_eq!(answer(&reply), None, "a group");
+    }
+
+    #[test]
+    fn neighbour_discovery_asks_from_no_address() {
+        let address: Ipv6Addr = "fe80::12:3456".parse().unwrap();
+        let f = untagged(&question(address.into(), BOX, 44));
+        assert_eq!(
+            &f[..14],
+            &[
+                0x33, 0x33, 0xff, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 9, 0x86, 0xdd
+            ]
+        );
+        assert_eq!(&f[18..22], &[0, 24, 58, 255]);
+        assert_eq!(&f[22..38], &[0; 16]);
+        let group: Ipv6Addr = "ff02::1:ff12:3456".parse().unwrap();
+        assert_eq!(&f[38..54], &group.octets());
+        assert_eq!(f[54], SOLICIT);
+        assert_eq!(&f[62..78], &address.octets());
+        assert_eq!(f.len(), 78);
+        let pseudo = [&f[22..54], &[0, 0, 0, 24, 0, 0, 0, 58]].concat();
+        assert_eq!(checksum(&[&pseudo, &f[54..]]), 0);
+        assert_eq!(answer(&f), None, "a question");
+
+        let mut advert = f.clone();
+        advert[6..12].copy_from_slice(&GATEWAY);
+        advert[54] = ADVERT;
+        assert_eq!(answer(&advert), Some((address.into(), GATEWAY)));
+        // With the MAC address as an option: that one.
+        advert.extend_from_slice(&[2, 1, 2, 0, 0, 0, 0, 7]);
+        assert_eq!(answer(&advert), Some((address.into(), [2, 0, 0, 0, 0, 7])));
+        // Routed: not from the segment.
+        advert[21] = 64;
+        assert_eq!(answer(&advert), None);
+    }
+}

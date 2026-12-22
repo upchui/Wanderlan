@@ -45,6 +45,9 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+pub mod ask;
+pub mod strict;
+
 /// The mark of the test packets (`SO_MARK` of the socket that sends them):
 /// the divert of the lane relay on the tunnel (block B1, see
 /// [`crate::sys::relay_hook`]) leaves frames with it alone, so a test SYN
@@ -67,6 +70,12 @@ pub const AGAIN: &str = "again";
 /// breakouts is written anew.
 pub const TABLE: &str = "wanderlan-fwcheck";
 
+/// The most verdicts of each kind and family the table holds at once, and
+/// the most the daemon remembers: a device that goes through ports and
+/// addresses makes a verdict per destination. Where a set is full, a verdict
+/// is not remembered: the next connection there is tested again.
+pub const VERDICTS_MAX: u32 = 65_536;
+
 /// Name of the map of the gateways of the devices of the breakouts with the
 /// check (LRU hash, owned by the daemon, not pinned). The ingress program
 /// of a trunk port writes it where it sends a frame of such a VLAN to its
@@ -88,14 +97,14 @@ pub const GW_VALUE_SIZE: u32 = 8;
 /// program of a trunk port looks up every IPv4 and IPv6 frame the bridge
 /// forwards there while [`PENDING_MAP`] counts any: an answer to a test
 /// (its key, [`ProbeKey::of_answer`]) is dropped, and the first one is
-/// written into the value ([`ProbeAnswer`]). Key 40 bytes, value 32.
+/// written into the value ([`ProbeAnswer`]). Key 40 bytes, value 48.
 pub const PROBE_MAP: &str = "wl_fwprobe";
 /// Entries of the map (the most tests waiting at once on the box).
 pub const PROBE_MAP_SIZE: u32 = 4096;
 /// The size of a key of [`PROBE_MAP`].
 pub const PROBE_KEY_SIZE: u32 = 40;
 /// The size of a value of [`PROBE_MAP`].
-pub const PROBE_VALUE_SIZE: u32 = 32;
+pub const PROBE_VALUE_SIZE: u32 = 48;
 
 /// Name of the map that says whether tests wait (array, one entry, u32 in
 /// the byte order of the host, owned by the daemon, not pinned): 0, the
@@ -272,7 +281,9 @@ impl AnswerKind {
 /// order) at byte 0, the kind ([`AnswerKind`]) at byte 8, the ICMP type at
 /// 9 and code at 10 (0 for TCP and UDP), the TTL or hop limit of the answer
 /// (its outer header) at 11, its source address at 12 (16 bytes, IPv4 as
-/// `::ffff:a.b.c.d`), four zeros.
+/// `::ffff:a.b.c.d`), the index of the tunnel it came in on at 28 (u32, host
+/// order), the source MAC of its frame at 32 and two zeros, its number at 40
+/// ([`Self::number`], network byte order), four zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProbeAnswer {
     /// When it came (`CLOCK_MONOTONIC`, nanoseconds); 0: none yet.
@@ -287,9 +298,28 @@ pub struct ProbeAnswer {
     pub ttl: u8,
     /// Who sent it.
     pub from: IpAddr,
+    /// The index of the tunnel it came in on.
+    pub tunnel: u32,
+    /// The source MAC of its frame: who sent it into the VLAN.
+    pub mac: [u8; 6],
+    /// TCP: the number it acknowledges. An ICMP error: the second word of
+    /// the transport header it quotes (TCP: the sequence number). Else 0.
+    pub number: u32,
 }
 
 impl ProbeAnswer {
+    /// Whether it answers the test of `key` that left with the sequence
+    /// number `isn`: a TCP segment acknowledges it, an ICMP error about a
+    /// TCP test quotes it. (UDP and an echo have none.)
+    pub fn is_about(&self, key: &ProbeKey, isn: u32) -> bool {
+        if key.proto != PROTO_TCP {
+            return true;
+        }
+        // (No ICMP error has the type 0.)
+        let segment = self.icmp_type == 0;
+        self.number == if segment { isn.wrapping_add(1) } else { isn }
+    }
+
     /// From a value of the map; `None`: no answer yet (or none the daemon
     /// understands).
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
@@ -308,6 +338,9 @@ impl ProbeAnswer {
             icmp_code: b[10],
             ttl: b[11],
             from: v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            tunnel: u32::from_ne_bytes(b[28..32].try_into().ok()?),
+            mac: b[32..38].try_into().ok()?,
+            number: u32::from_be_bytes(b[40..44].try_into().ok()?),
         })
     }
 
@@ -320,6 +353,9 @@ impl ProbeAnswer {
         b[10] = self.icmp_code;
         b[11] = self.ttl;
         b[12..28].copy_from_slice(&mapped(self.from).octets());
+        b[28..32].copy_from_slice(&self.tunnel.to_ne_bytes());
+        b[32..38].copy_from_slice(&self.mac);
+        b[40..44].copy_from_slice(&self.number.to_be_bytes());
         b
     }
 }
@@ -475,8 +511,8 @@ pub fn parse_flow(packet: &[u8]) -> Result<Flow, Untestable> {
             let dst = Ipv6Addr::from(
                 <[u8; 16]>::try_from(&packet[24..40]).map_err(|_| Untestable::Packet)?,
             );
-            // Extension headers: not tested (a new connection hardly has
-            // them; it passes).
+            // (With extension headers in front it opens no connection, see
+            // `nft_script`: none is reported.)
             (
                 FAMILY_V6,
                 packet[6],
@@ -752,6 +788,47 @@ pub fn verdict(mode: crate::config::CheckMode, key: &ProbeKey, answer: &ProbeAns
     }
 }
 
+/// [`verdict`] for strict mode: only an answer that says clearly that the
+/// firewall lets the connection out passes it; `None`: one that says
+/// nothing, the test waits on.
+///
+/// * at the gateway or behind it (`firewall`, `behind`) that is "time
+///   exceeded" alone. An answer of the destination cannot come from there:
+///   the firewall answered in its place (a redirect to itself, a proxy), so
+///   it does not let the connection out;
+/// * at the destination its own answers; every reset counts as refused (the
+///   TTL tells only mostly who sent it), and so does what another than the
+///   destination reports as unreachable.
+pub fn strict_verdict(
+    mode: crate::config::CheckMode,
+    key: &ProbeKey,
+    answer: &ProbeAnswer,
+) -> Option<Verdict> {
+    let near = !matches!(mode, crate::config::CheckMode::Destination);
+    Some(match answer.kind {
+        AnswerKind::TimeExceeded => Verdict::Passed,
+        AnswerKind::TcpReset => Verdict::Refused("tcp reset".into()),
+        AnswerKind::Unreachable => match verdict(mode, key, answer) {
+            Verdict::Passed if answer.from != key.remote => Verdict::Refused(format!(
+                "{} unreachable {}/{}",
+                if key.family == FAMILY_V4 {
+                    "icmp"
+                } else {
+                    "icmpv6"
+                },
+                answer.icmp_type,
+                answer.icmp_code
+            )),
+            verdict => verdict,
+        },
+        AnswerKind::SynAck | AnswerKind::EchoReply | AnswerKind::Udp if near => {
+            Verdict::Refused("answered by the firewall itself".into())
+        }
+        AnswerKind::SynAck | AnswerKind::EchoReply | AnswerKind::Udp => Verdict::Passed,
+        AnswerKind::Other => return None,
+    })
+}
+
 /// The table of the check for the routers of the breakouts with it
 /// (`checked`: the router, how long a verdict holds in seconds): the sets
 /// of the verdicts, a block in them refuses (and renews itself; one of its
@@ -779,11 +856,11 @@ pub fn nft_script(checked: &[(String, u32)]) -> String {
         ] {
             let _ = writeln!(
                 s,
-                "  set {verdict}{v} {{ type {addr} . inet_proto . {addr} . inet_service; flags {flags}; }}"
+                "  set {verdict}{v} {{ type {addr} . inet_proto . {addr} . inet_service; size {VERDICTS_MAX}; flags {flags}; }}"
             );
             let _ = writeln!(
                 s,
-                "  set {verdict}{v}i {{ type {addr} . {addr}; flags {flags}; }}"
+                "  set {verdict}{v}i {{ type {addr} . {addr}; size {VERDICTS_MAX}; flags {flags}; }}"
             );
         }
     }
@@ -815,6 +892,12 @@ pub fn nft_script(checked: &[(String, u32)]) -> String {
         }
     }
     let _ = writeln!(s, "    ct state != new accept");
+    // A test has no extension headers, so it says nothing about a packet
+    // with them. (A fragment arrives here put together.)
+    let _ = writeln!(
+        s,
+        "    meta nfproto ipv6 meta l4proto {{ tcp, udp, icmpv6 }} ip6 nexthdr != {{ tcp, udp, icmpv6 }} goto cut"
+    );
     for (v, ip, icmp) in [("4", "ip", "icmp"), ("6", "ip6", "icmpv6")] {
         let tuple = format!("{ip} saddr . {}", ports.replace("{d}", ip));
         let _ = writeln!(
@@ -938,9 +1021,58 @@ mod tests {
             icmp_code: 0,
             ttl: 64,
             from: "10.44.0.1".parse().unwrap(),
+            tunnel: 12,
+            mac: [2, 0, 0, 0, 0, 1],
+            number: 0x0102_0304,
         };
-        assert_eq!(ProbeAnswer::from_bytes(&answer.to_bytes()), Some(answer));
-        assert_eq!(ProbeAnswer::from_bytes(&[0; 32]), None);
+        let b = answer.to_bytes();
+        assert_eq!(&b[28..32], &12u32.to_ne_bytes());
+        assert_eq!(&b[32..44], &[2, 0, 0, 0, 0, 1, 0, 0, 1, 2, 3, 4]);
+        assert_eq!(ProbeAnswer::from_bytes(&b), Some(answer));
+        assert_eq!(ProbeAnswer::from_bytes(&[0; 48]), None);
+    }
+
+    /// An answer to a TCP test has its number: an ICMP error quotes it, a
+    /// segment acknowledges the one after it (around the end of the numbers
+    /// too). Any other is about an earlier test, or about none.
+    #[test]
+    fn an_answer_is_about_the_test_with_its_number() {
+        let answer = |kind, icmp_type, number| ProbeAnswer {
+            at: 1,
+            kind,
+            icmp_type,
+            icmp_code: 0,
+            ttl: 64,
+            from: "10.44.0.1".parse().unwrap(),
+            tunnel: 12,
+            mac: [2, 0, 0, 0, 0, 1],
+            number,
+        };
+        let tcp = flow4(PROTO_TCP).key;
+        for isn in [7, u32::MAX] {
+            for (kind, icmp_type, number) in [
+                (AnswerKind::TimeExceeded, 11, isn),
+                (AnswerKind::Unreachable, 3, isn),
+                (AnswerKind::TcpReset, 0, isn.wrapping_add(1)),
+                (AnswerKind::SynAck, 0, isn.wrapping_add(1)),
+                (AnswerKind::Other, 0, isn.wrapping_add(1)),
+            ] {
+                let right = answer(kind, icmp_type, number);
+                assert!(right.is_about(&tcp, isn), "{right:?}");
+                for wrong in [0, number.wrapping_sub(1), number.wrapping_add(1)] {
+                    let wrong = answer(kind, icmp_type, wrong);
+                    assert!(
+                        wrong.number == number || !wrong.is_about(&tcp, isn),
+                        "{wrong:?}"
+                    );
+                }
+            }
+        }
+        // UDP and an echo have no number of the test.
+        let udp = flow4(PROTO_UDP).key;
+        assert!(answer(AnswerKind::TimeExceeded, 11, 0x000c_0000).is_about(&udp, 7));
+        let echo = flow4(PROTO_ICMP).key;
+        assert!(answer(AnswerKind::EchoReply, 0, 0).is_about(&echo, 7));
     }
 
     fn flow4(proto: u8) -> Flow {
@@ -1001,6 +1133,60 @@ mod tests {
         assert_eq!(parse_flow(&f[18..]), Ok(flow));
     }
 
+    /// Strict mode lets pass only what says so clearly.
+    #[test]
+    fn a_strict_verdict_needs_a_clear_answer() {
+        use crate::config::CheckMode::{Behind, Destination, Firewall};
+        let key = flow4(PROTO_TCP).key;
+        let answer = |kind, icmp_code, ttl, from: &str| ProbeAnswer {
+            at: 1,
+            kind,
+            icmp_type: 3,
+            icmp_code,
+            ttl,
+            from: from.parse().unwrap(),
+            tunnel: 12,
+            mac: [2, 0, 0, 0, 0, 1],
+            number: 0,
+        };
+        let (fw, dst) = ("10.44.0.1", "203.0.113.1");
+        let refused = |v: Option<Verdict>| matches!(v, Some(Verdict::Refused(_)));
+        for mode in [Firewall, Behind] {
+            let of = |kind| strict_verdict(mode, &key, &answer(kind, 0, 64, fw));
+            assert_eq!(of(AnswerKind::TimeExceeded), Some(Verdict::Passed));
+            // Nothing of the destination comes from there.
+            for kind in [
+                AnswerKind::TcpReset,
+                AnswerKind::Unreachable,
+                AnswerKind::SynAck,
+                AnswerKind::EchoReply,
+                AnswerKind::Udp,
+            ] {
+                assert!(refused(of(kind)), "{mode:?} {kind:?}");
+            }
+            assert_eq!(of(AnswerKind::Other), None, "it waits on");
+        }
+        let of = |kind, code, ttl, from| {
+            strict_verdict(Destination, &key, &answer(kind, code, ttl, from))
+        };
+        for kind in [AnswerKind::SynAck, AnswerKind::EchoReply, AnswerKind::Udp] {
+            assert_eq!(of(kind, 0, 51, dst), Some(Verdict::Passed));
+        }
+        // A reset with any TTL: who sent it is not known for sure.
+        for ttl in [51, 64] {
+            assert!(refused(of(AnswerKind::TcpReset, 0, ttl, dst)));
+        }
+        // The port of the destination is closed: it got there.
+        assert_eq!(
+            of(AnswerKind::Unreachable, 3, 52, dst),
+            Some(Verdict::Passed)
+        );
+        assert_eq!(
+            of(AnswerKind::Unreachable, 1, 52, "198.51.100.1"),
+            Some(Verdict::Refused("icmp unreachable 3/1".into()))
+        );
+    }
+
     #[test]
     fn verdicts_follow_where_the_test_ends() {
         use crate::config::CheckMode::{Destination, Firewall};
@@ -1012,6 +1198,9 @@ mod tests {
             icmp_code,
             ttl,
             from: from.parse().unwrap(),
+            tunnel: 12,
+            mac: [2, 0, 0, 0, 0, 1],
+            number: 0,
         };
         let fw = "10.44.0.1";
         let dst = "203.0.113.1";
@@ -1092,13 +1281,14 @@ mod tests {
         for needle in [
             "table inet wanderlan-fwcheck {",
             "set checked { type ifname; elements = { \"wlbo44\" } }",
-            "set block4 { type ipv4_addr . inet_proto . ipv4_addr . inet_service; flags dynamic, timeout; }",
+            "set allow4 { type ipv4_addr . inet_proto . ipv4_addr . inet_service; size 65536; flags timeout; }",
+            "set block4 { type ipv4_addr . inet_proto . ipv4_addr . inet_service; size 65536; flags dynamic, timeout; }",
             "type filter hook forward priority filter - 5; policy accept;",
             "iifname != @checked accept",
             "iifname \"wlbo44\" meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @block4 update @block4 { ip saddr . meta l4proto . ip daddr . th dport timeout 60s } goto cut",
-            "set asked6i { type ipv6_addr . ipv6_addr; flags dynamic, timeout; }",
+            "set asked6i { type ipv6_addr . ipv6_addr; size 65536; flags dynamic, timeout; }",
             "iifname \"wlbo44\" meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @block4 ip saddr . meta l4proto . ip daddr . th dport != @asked4 add @asked4 { ip saddr . meta l4proto . ip daddr . th dport timeout 60s } log prefix \"again\" group 22344 snaplen 128\n",
-            "ct state != new accept",
+            "ct state != new accept\n    meta nfproto ipv6 meta l4proto { tcp, udp, icmpv6 } ip6 nexthdr != { tcp, udp, icmpv6 } goto cut\n",
             "meta nfproto ipv4 meta l4proto { tcp, udp } log group 22344 snaplen 128",
             "icmpv6 type echo-request log group 22344 snaplen 128",
             "meta l4proto tcp reject with tcp reset",

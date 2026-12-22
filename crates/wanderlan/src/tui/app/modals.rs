@@ -80,6 +80,13 @@ impl App {
                     // No: back where the question came from.
                     (false, AskAction::DiscardInput(form)) => Some(Modal::Form(*form)),
                     (false, AskAction::DiscardPorts(picker)) => Some(Modal::Ports(*picker)),
+                    (false, AskAction::DeleteBoxInterface(at)) => {
+                        Some(Modal::BoxInterfaces { at: Some(at) })
+                    }
+                    (true, AskAction::DeleteBoxInterface(at)) => {
+                        self.remove_box_interface(at, fx);
+                        Some(Modal::BoxInterfaces { at: None })
+                    }
                     (false, AskAction::DeleteInvite { selected, .. }) => {
                         Some(Modal::Invites { selected })
                     }
@@ -123,6 +130,7 @@ impl App {
             Modal::Form(form) => self.on_form_key(form, key, fx),
             Modal::Invites { selected } => self.on_invites_key(selected, key),
             Modal::UpnpPorts { router, selected } => self.on_upnp_ports_key(router, selected, key),
+            Modal::BoxInterfaces { at } => self.on_box_interfaces_key(at, key, fx),
             Modal::Networks { selected } => self.on_networks_key(selected, key, fx),
             Modal::Measurement { scroll } => {
                 // The wrapped lines, as drawn last.
@@ -396,7 +404,7 @@ impl App {
     }
 
     /// The VLAN window: Up/Down the previous or next VLAN, m its MAC
-    /// addresses, Esc back to the peer.
+    /// addresses, b the address of this box there, Esc back to the peer.
     fn on_vlan_key(
         &mut self,
         vid: u16,
@@ -428,6 +436,11 @@ impl App {
             KeyCode::Char('z') => {
                 self.next_range();
                 return Some(Modal::Vlan { vid, back });
+            }
+            KeyCode::Char('b') => {
+                return self
+                    .box_interface_of(vid)
+                    .or(Some(Modal::Vlan { vid, back }));
             }
             KeyCode::Char('m') => {
                 self.macs.filter.set(format!("vlan:{vid}"));
@@ -792,6 +805,7 @@ impl App {
             AskAction::Reset => {}
             AskAction::Rollback => self.rollback(fx),
             AskAction::EncryptAll(on) => self.encrypt_all(on),
+            AskAction::DeleteBoxInterface(at) => self.remove_box_interface(at, fx),
             AskAction::DeleteInvite { code, .. } => {
                 fx.push(Effect::Request(Request::DeleteInvite(InviteParams {
                     code,

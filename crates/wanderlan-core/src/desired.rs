@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use crate::boxif::IpNet;
 use crate::config::{
     Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT,
     SHAPE_MIN, Shape, TunnelMode, control_ports_needing,
@@ -425,6 +426,10 @@ pub struct Desired {
     /// The WireGuard devices of the encrypted tunnels: one per network
     /// with such a tunnel (the box puts the networks together).
     pub wireguard: Vec<WgSpec>,
+    /// The addresses of this box in VLANs of the network. Not part of the
+    /// reconcile: the daemon puts them in place beside it, so a failure of
+    /// one never stops a tunnel.
+    pub boxes: crate::boxif::Boxes,
 }
 
 impl Desired {
@@ -576,6 +581,10 @@ pub struct Runtime {
     /// Why this kernel runs no BPF programs of wanderlan, once that turned
     /// out: nothing breaks out (which frames go to a router is up to them).
     pub bpf_unavailable: Option<String>,
+    /// Why this box cannot hold new connections
+    /// ([`crate::fwcheck::strict`]), once that turned out: a strict
+    /// breakout stays in the tunnel.
+    pub strict_unavailable: Option<String>,
     /// The ports (control, tunnel) the direct peers say they use now, in
     /// their probes: they win over their entries in the network, which
     /// learn a change only with the sync.
@@ -689,6 +698,16 @@ pub struct Runtime {
     /// ([`crate::sys::limit::assign_got`]) by the peer it comes from: every
     /// encrypted one, as far as slots last.
     pub got_slots: BTreeMap<SiteId, u8>,
+    /// The machine id and the serial number of the box, for the derived
+    /// MAC addresses of the box interfaces.
+    pub hardware: crate::boxif::hardware::Hardware,
+    /// The peers whose tunnel passes packets now: they answer the probes,
+    /// and of an encrypted tunnel WireGuard shook hands a while ago at most
+    /// (kept only while there are box interfaces).
+    pub carrying: BTreeSet<SiteId>,
+    /// The public addresses the box itself has in VLANs of its networks:
+    /// no breakout takes what goes there.
+    pub box_addresses: BTreeSet<IpAddr>,
 }
 
 impl Runtime {
@@ -1348,6 +1367,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         _ => Vec::new(),
     };
     let breakout = breakouts(cfg, runtime, &trunks, &tunnels);
+    let boxes = crate::boxif::derive(scope, cfg, runtime, &trunks, &tunnels);
     let fixed = tunnels
         .iter()
         .filter(|t| t.params.source_port.is_some())
@@ -1405,6 +1425,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         local_address,
         breakout,
         wireguard,
+        boxes,
     }
 }
 
@@ -1643,9 +1664,26 @@ fn breakouts(
                 .filter(|f| f.enabled && f.vlan == *vid)
                 .cloned()
                 .collect();
+            // The breakout check as this box runs it.
+            let checked = b.map(|b| b.check).unwrap_or_default().on_box(
+                cfg.local.breakout_check_mode,
+                cfg.local.breakout_check_outage,
+            );
+            let conflict = checked.strict_conflict(b.is_some_and(|b| b.upnp));
             let check = |v6| -> Result<Egress, String> {
                 if v6 && b.is_none() {
                     return Err("only port forwards: IPv6 needs a breakout of the VLAN".into());
+                }
+                // (The network cannot say it; the box's own setting can.)
+                if let Some((_, why)) = conflict {
+                    return Err(format!("{why}: the VLAN stays in the tunnel"));
+                }
+                if checked.strict()
+                    && let Some(why) = &runtime.strict_unavailable
+                {
+                    return Err(format!(
+                        "check_mode \"strict\" needs the kernel modules nft_queue and nfnetlink_queue, which this box does not run ({why}): the VLAN stays in the tunnel"
+                    ));
                 }
                 if let Some(why) = &runtime.bpf_unavailable {
                     return Err(format!(
@@ -1668,7 +1706,7 @@ fn breakouts(
                     return Err("IPv6 is disabled on this box".into());
                 }
                 let egress = egress(v6, uplink, &runtime.uplinks)?;
-                forwarding(v6, egress.dev(), &router, runtime)?;
+                forwarding(v6, egress.dev(), &router, checked.strict(), runtime)?;
                 Ok(egress)
             };
             let v4 = check(false);
@@ -1677,7 +1715,15 @@ fn breakouts(
             // trunk ports, those wanderlan names (the bridge of the default
             // trunk may hold the box's own address).
             let not_taking = |d: &str| trunk_ports.contains(d) || is_own_name(d);
-            let sysctls = breakout_sysctls(&v4, &v6, &router, &port, runtime, &not_taking);
+            let sysctls = breakout_sysctls(
+                &v4,
+                &v6,
+                &router,
+                &port,
+                checked.strict(),
+                runtime,
+                &not_taking,
+            );
             let next_hops = [(false, &v4), (true, &v6)]
                 .into_iter()
                 .filter_map(|(v6, e)| next_hop(v6, e.as_ref().ok()?, &runtime.uplinks))
@@ -1697,7 +1743,9 @@ fn breakouts(
                 port,
                 trunks: ports.clone(),
                 untagged,
-                except: b.map(|b| b.except.clone()).unwrap_or_default(),
+                except: b
+                    .map(|b| excepted(&b.except, &runtime.box_addresses))
+                    .unwrap_or_default(),
                 v4,
                 v6,
                 sysctls,
@@ -1712,11 +1760,23 @@ fn breakouts(
                 public: b.is_some(),
                 forwards,
                 next_hops,
-                check: b.map(|b| b.check).unwrap_or_default(),
+                check: checked,
             });
         }
     }
     out
+}
+
+/// What a breakout leaves to the tunnel: the exceptions of its VLAN, and
+/// the addresses `own` of the box itself (as many as there is room for).
+fn excepted(except: &BTreeSet<IpNet>, own: &BTreeSet<IpAddr>) -> BTreeSet<IpNet> {
+    let room = crate::breakout::MAX_EXCEPT.saturating_sub(except.len());
+    let own = own
+        .iter()
+        .filter(|a| !except.iter().any(|net| net.contains(*a)))
+        .map(|a| IpNet::from(*a))
+        .take(room);
+    except.iter().copied().chain(own).collect()
 }
 
 /// True for the interfaces wanderlan makes itself, `bridge` the bridge of
@@ -1726,13 +1786,15 @@ fn is_own_interface(name: &str, bridge: &str) -> bool {
 }
 
 /// True for the interfaces wanderlan makes itself whose name tells it: the
-/// bridges of the other trunks, the tunnels, the breakouts (the bridge of
-/// the default trunk can have any name; its alias tells it).
+/// bridges of the other trunks, the tunnels, the breakouts, the box
+/// interfaces (the bridge of the default trunk can have any name; its alias
+/// tells it).
 pub fn is_own_name(name: &str) -> bool {
     name.starts_with(SEGMENT_PREFIX)
         || topology::is_tunnel_name(name)
         || topology::is_wg_device(name)
         || crate::breakout::is_breakout_name(name)
+        || crate::boxif::is_box_name(name)
 }
 
 /// How one family leaves: by the default route (`uplink` `None`) or out of
@@ -1809,8 +1871,16 @@ fn next_hop(v6: bool, egress: &Egress, uplinks: &Uplinks) -> Option<String> {
 }
 
 /// Whether the box can forward a family for the router `router` leaving by
-/// `dev`: it is on already, or the sysctls can be written.
-fn forwarding(v6: bool, dev: &str, router: &str, runtime: &Runtime) -> Result<(), String> {
+/// `dev`: it is on already, or the sysctls can be written. With `strict`
+/// also whether the source checks of both go by the mark of a packet (see
+/// [`breakout_sysctls`]).
+fn forwarding(
+    v6: bool,
+    dev: &str,
+    router: &str,
+    strict: bool,
+    runtime: &Runtime,
+) -> Result<(), String> {
     if runtime.sysctl_writable {
         return Ok(());
     }
@@ -1852,18 +1922,31 @@ fn forwarding(v6: bool, dev: &str, router: &str, runtime: &Runtime) -> Result<()
                     .into(),
             );
         }
+        let everywhere = value(&conf(false, "all", "src_valid_mark")) == Some("1");
+        let by_mark = |own: Option<&str>| everywhere || own == Some("1");
+        let dev_rp = all.max(level(value(&conf(false, dev, "rp_filter"))));
+        if strict
+            && (dev_rp != 0 && !by_mark(value(&conf(false, dev, "src_valid_mark")))
+                || router_rp != 0 && !by_mark(own_or_default("src_valid_mark", false)))
+        {
+            return Err(format!(
+                "check_mode \"strict\": reverse path filtering would drop the answers and the sysctls cannot be written (net.ipv4.conf.{dev}.src_valid_mark = 1 and net.ipv4.conf.default.src_valid_mark = 1 are needed)"
+            ));
+        }
     }
     Ok(())
 }
 
 /// The sysctls of a breakout: forwarding on the router and the uplink,
 /// IPv6 forwarding; where the sysctls can be written also what keeps the
-/// router quiet and the uplink taking its IPv6 router advertisements.
+/// router quiet and the uplink taking its IPv6 router advertisements. With
+/// `strict` the source checks of both go by the mark of a packet.
 fn breakout_sysctls(
     v4: &Result<Egress, String>,
     v6: &Result<Egress, String>,
     router: &str,
     port: &str,
+    strict: bool,
     runtime: &Runtime,
     not_taking: &dyn Fn(&str) -> bool,
 ) -> BTreeMap<String, String> {
@@ -1884,14 +1967,24 @@ fn breakout_sysctls(
             // The router answers no ARP request (it asks only).
             set(conf(false, router, "arp_ignore"), "8");
             set(conf(false, router, "arp_announce"), "2");
-            let strict = |d: &str| value(&conf(false, d, "rp_filter")) == Some("1");
+            let strict_source = |d: &str| value(&conf(false, d, "rp_filter")) == Some("1");
             let all = value(&conf(false, "all", "rp_filter"))
                 .and_then(|v| v.parse::<u8>().ok())
                 .unwrap_or(0);
-            if matches!(egress, Egress::Fixed { .. }) && (strict(dev) || all == 1) {
+            if matches!(egress, Egress::Fixed { .. }) && (strict_source(dev) || all == 1) {
                 // The answers of a second uplink come in where the main
                 // table does not lead.
                 set(conf(false, dev, "rp_filter"), "2");
+            }
+            if strict {
+                // The kernel checks the source of a packet by the route
+                // back to it, for an answer (and for what a device sends
+                // to a forwarded port of its own box) from the router.
+                // Without a mark that route is the blackhole for what has
+                // no verdict, so the check takes the mark of the packet.
+                for d in [dev, router] {
+                    set(conf(false, d, "src_valid_mark"), "1");
+                }
             }
         }
     }
@@ -1954,7 +2047,7 @@ pub fn breakout_sysctl_paths<'a>(
 ) -> Vec<String> {
     let mut out = BTreeSet::new();
     for dev in devs.into_iter().chain(["all", "default"]) {
-        for key in ["forwarding", "rp_filter"] {
+        for key in ["forwarding", "rp_filter", "src_valid_mark"] {
             out.insert(conf(false, dev, key));
         }
         for key in ["forwarding", "accept_ra", "disable_ipv6"] {

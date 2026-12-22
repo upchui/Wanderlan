@@ -417,6 +417,25 @@ impl Pool {
         }
     }
 
+    /// This box's role toward `peer`. Where it changed, the warm legs go
+    /// (the pool dials them anew): their lanes are at the ports of the box
+    /// that was the lane server, which gives them up once no leg has one
+    /// there ([`super::setup`]). The legs of the splits that run stay.
+    fn turn(&mut self, peer: Ipv4Addr, client: bool) {
+        if self.client == client {
+            return;
+        }
+        self.client = client;
+        self.abort_all();
+        let gone = self.legs.len() + self.fallbacks.len();
+        self.legs.clear();
+        self.fallbacks.clear();
+        debug!(
+            "Lane relay: this box is the lane {} of {peer} now: {gone} warm legs dialed anew",
+            if client { "client" } else { "server" }
+        );
+    }
+
     /// A split may take a leg (one with its subflows, or a fallback).
     fn usable(&self) -> bool {
         !self.fallbacks.is_empty() || self.legs.iter().any(|l| l.settled)
@@ -1117,7 +1136,7 @@ impl Legs {
             let pool = pools
                 .entry(peer)
                 .or_insert_with(|| Pool::new(now, p.lanes, client));
-            pool.client = client;
+            pool.turn(peer, client);
             if pool.lanes != p.lanes {
                 // Another count of lanes: the legs dialed for the old one
                 // go at the check (uncounted), the count of ticks with legs
@@ -1238,6 +1257,13 @@ impl Legs {
     /// one of 1.3.31 or older says no).
     pub fn takes_headers(&self, peer: Ipv4Addr) -> Option<bool> {
         self.takes(peer).map(|t| t.headers)
+    }
+
+    /// Whether the peer tells the receive buffer of the leg of each split
+    /// (it told that of its legs in its last OK to a hello; `None`: none
+    /// came yet; one of 1.4.0 or older does not).
+    pub fn tells_receive(&self, peer: Ipv4Addr) -> Option<bool> {
+        self.takes(peer).map(|t| t.receive.is_some())
     }
 
     fn takes(&self, peer: Ipv4Addr) -> Option<Takes> {
@@ -1611,7 +1637,7 @@ async fn open_one(
         })?
         .map_err(|e| fail(format!("{to}: {e}")))?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let hello = Header::hello(id, network_id(own, peer)).encode();
+    let hello = Header::hello(id, network_id(own, peer), Some(own_receive())).encode();
     let reply = timeout(HEADER_WAIT, async {
         stream.write_all(&hello).await?;
         let mut b = [0u8; REPLY_LEN];
@@ -1707,6 +1733,12 @@ fn accept(
     }
 }
 
+/// The receive buffer of this box's legs as a hello or its OK says it
+/// ([`relay::Takes::receive`]): what they are made with, as a power of two.
+fn own_receive() -> u32 {
+    super::memory::power_below(relay::leg_buffers().1)
+}
+
 /// A leg a peer opened: its hello answered, then the split it waits for.
 async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mutex<State>) {
     let mut b = [0u8; HEADER_LEN];
@@ -1741,6 +1773,7 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
     let takes = Takes {
         ipv6: super::splits_ipv6(),
         headers: wanderlan_core::sys::headers::missing().is_none(),
+        receive: Some(own_receive()),
     };
     let reply = Reply::hello(status, header.split_id, takes);
     if status != Status::Ok {
@@ -1857,7 +1890,7 @@ mod tests {
     fn a_header_of_another_network_or_version_is_refused() {
         let a = Ipv4Addr::new(240, 0, 0, 1);
         let b = Ipv4Addr::new(240, 0, 0, 2);
-        let hello = Header::hello(7, network_id(a, b)).encode();
+        let hello = Header::hello(7, network_id(a, b), None).encode();
         // At b, from a.
         assert_eq!(check(&hello, a, b).map(|h| h.kind), Ok(Kind::Hello));
         // The same at another box, or from another.
@@ -1944,6 +1977,12 @@ mod tests {
         );
         pool.trim(peer, 1);
         assert_eq!(ports(&pool), before[3..]);
+        // The roles of the two boxes change places: every warm leg goes,
+        // whose lanes are at the ports of the one that was the lane server.
+        pool.turn(peer, true);
+        assert_eq!(ports(&pool), before[3..], "the role is as before");
+        pool.turn(peer, false);
+        assert!(ports(&pool).is_empty() && !pool.client);
     }
 
     /// A subflow from port `local` to port `remote`.

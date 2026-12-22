@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+use wanderlan_core::boxif::is_box_name;
 use wanderlan_core::desired::is_own_name;
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::observe::{LinkChange, LinkEvent, ObserveOps as _};
@@ -113,6 +114,21 @@ impl Filter {
         true
     }
 
+    /// True for a change at a box interface (also wanderlan's own: that
+    /// look finds nothing to do) and where changes were lost. Asked before
+    /// [`Self::event`], which forgets an interface that went.
+    pub fn box_touched(&self, event: &LinkEvent) -> bool {
+        if event.change == LinkChange::Lost {
+            return true;
+        }
+        let known = || self.links.get(&event.index)?.name.as_deref();
+        event
+            .name
+            .as_deref()
+            .or_else(known)
+            .is_some_and(is_box_name)
+    }
+
     /// When the networks are to be told.
     pub fn due(&self) -> Option<Instant> {
         self.due
@@ -153,6 +169,9 @@ pub fn spawn(sys: &LinuxSystem, host: Arc<Host>) -> JoinHandle<()> {
                             event = events.recv() => {
                                 let Some(event) = event else { break };
                                 host.link_event();
+                                if filter.box_touched(&event) {
+                                    host.boxes.touched();
+                                }
                                 if filter.event(&event, &host.own_changes(), Instant::now()) {
                                     debug!("Interface changed: {event:?}");
                                 }
@@ -290,6 +309,12 @@ mod tests {
             ..new(8, "wg0", false)
         };
         assert!(f.event(&del, &quiet, at(6000)));
+        // A box interface is looked at, by its name or its index.
+        assert!(f.box_touched(&new(12, "wlh10", true)));
+        assert!(!f.box_touched(&addr(12, false)), "not heard of yet");
+        assert!(!f.event(&new(12, "wlh10", true), &quiet, at(6000)));
+        assert!(f.box_touched(&addr(12, false)));
+        assert!(!f.box_touched(&new(11, "eth2", false)));
         // Lost changes count (also while a reconcile changes the box).
         let lost = LinkEvent {
             index: 0,
