@@ -4971,7 +4971,7 @@ mod tests {
                 }
                 assert!(lab.caps.peers[&PEER].at_limit.is_none());
                 let resumed = lab.more(180, 40.0);
-                for (i, ten) in resumed.chunks_exact(10).enumerate() {
+                for (i, ten) in resumed.as_chunks::<10>().0.iter().enumerate() {
                     let rate = sums(ten).0 * 300.0;
                     let least = if i == 0 { 0.85 } else { 0.95 };
                     assert!(
