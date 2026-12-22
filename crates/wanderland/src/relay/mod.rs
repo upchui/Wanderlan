@@ -52,7 +52,7 @@
 //! | `WANDERLAN_LANE_RELAY_SUBFLOWS` | the most subflows of a leg (1 to 16; default 8, from Linux 7.2 on 16) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
 //! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; default 10 ms, latency first; `0`: no cap, the legs send from their buffer, throughput first); a tunnel's `relay_queue` in `local.toml` wins over it ([`PeerInput::queue_ms`]) |
-//! | `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after a short outage of the path the legs go on at once ([`resume`]); `0`: when the kernel's timers run out |
+//! | `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after a short outage of the path, or of one lane, the legs go on at once ([`resume`]); `0`: when the kernel's timers run out |
 //!
 //! Gates ([`can_try`], [`gates`]; a box that fails one says why once in
 //! its log, at info, and in the status of every encrypted tunnel, and
@@ -209,11 +209,11 @@ pub struct PeerInput {
     pub trial: bool,
     /// The lanes (beyond 0) that are live.
     pub live: BTreeSet<u8>,
-    /// The MTU of the leg's routes ([`relay::leg_mtu`]): of the subflows
-    /// whose packets may leave their MPTCP option at home ([`headers`]), and
-    /// of those above them.
+    /// The MTU of the leg's routes ([`relay::leg_mtu`]), and that of each of
+    /// the first subflows, whose packets may leave their MPTCP option at home
+    /// ([`headers`]).
     pub mtu: u16,
-    pub mtu_above: u16,
+    pub mtus: relay::LegMtus,
     /// The tunnel's ports on this box, where they are there: what the
     /// splits of the peer need at the server's side.
     pub tunnel: Option<TunnelPorts>,
@@ -336,7 +336,7 @@ impl NetInput {
                 active: p.active,
                 live: p.live.clone(),
                 mtu: p.mtu,
-                mtu_above: p.mtu_above,
+                mtus: p.mtus,
             })
             .collect();
         relay::routes(self.own, |l| self.device(l), &peers, subflows)
@@ -366,7 +366,7 @@ pub struct Settings {
     /// taken): [`relay::IPV6_ENV`] is not `0` and, once the relay started,
     /// its namespace has IPv6 ([`relay_net::RelayNs::ipv6`]).
     pub ipv6: bool,
-    /// After an outage of the path the subflows go on at once
+    /// After an outage of the path, or of one lane, the subflows go on at once
     /// ([`resume`]): [`relay::RESUME_ENV`] is not `0`.
     pub resume: bool,
 }
@@ -822,8 +822,8 @@ impl Relay {
             return;
         };
         for p in &mut input.peers {
-            if let Some(mtu) = mtus.get(&p.inner) {
-                p.mtu = *mtu;
+            if let Some(mtus) = mtus.get(&p.inner) {
+                p.mtus = *mtus;
             }
         }
         let own = input.own;
@@ -862,6 +862,9 @@ impl Relay {
         let mut rtts = subflows::Rtts::new();
         let mut carried = None;
         let sample = input.map(|i| subflows::dump(i.own));
+        if let (Some(i), Some(Ok(sample)), Some(s)) = (input, &sample, &self.inner.splitter) {
+            s.lanes(i.own, sample);
+        }
         let network = self.inputs().claim.clone();
         let mut v = self.view();
         v.network = network;
@@ -1025,14 +1028,17 @@ impl Relay {
                 None => (None, None),
             },
         };
-        let (short, short_why) = match self.follow().state(peer) {
-            Some(Ok(())) => (Some(true), None),
-            Some(Err(why)) => (Some(false), Some(why.to_string())),
-            None => (None, None),
-        };
+        let short = self.follow().state(peer);
+        let mut on_lanes = v.subflows.lanes(peer, lanes);
+        if let Some(short) = &short {
+            for l in &mut on_lanes {
+                // (Those above the first subflows go with it.)
+                l.short = Some(short.lanes.get(usize::from(l.lane)) == Some(&true));
+            }
+        }
         RelayStatus {
-            short,
-            short_why,
+            short: short.as_ref().map(|s| s.short),
+            short_why: short.and_then(|s| s.why),
             // (The network's: the status of the tunnels adds them.)
             short_drops: 0,
             on,
@@ -1052,7 +1058,7 @@ impl Relay {
             queue_ms: queue.map(|(ms, _)| ms),
             queue_set: queue.is_some_and(|(_, set)| set),
             queue_env: queue.is_some_and(|(_, set)| !set) && self.inner.settings.queue_env,
-            lanes: v.subflows.lanes(peer, lanes),
+            lanes: on_lanes,
             ipv6,
             ipv6_why,
             ipv6_splits: count.v6,
@@ -1482,7 +1488,7 @@ mod tests {
                     trial: false,
                     live: [1].into(),
                     mtu: 1420,
-                    mtu_above: 1420,
+                    mtus: [1420; 4],
                     tunnel: None,
                     queue_ms: None,
                     limit: None,

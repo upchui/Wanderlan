@@ -433,8 +433,8 @@ mod tests {
                         inner: peer,
                         active: 2,
                         live: [1].into(),
-                        mtu: 1440,
-                        mtu_above: 1420,
+                        mtu: 1420,
+                        mtus: [1440, 1440, 1420, 1440],
                     }],
                     16,
                 );

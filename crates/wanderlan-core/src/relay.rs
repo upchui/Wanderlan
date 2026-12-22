@@ -1367,12 +1367,15 @@ pub struct LegPeer {
     pub active: u8,
     /// The lanes (beyond 0) that are live.
     pub live: BTreeSet<u8>,
-    /// The MTU of the leg's routes to it ([`leg_mtu`]): for the first
-    /// [`SUBFLOWS_OLD`] subflows, and for those above them, whose packets
-    /// always have their MPTCP option.
+    /// The MTU of the leg's routes to it ([`leg_mtu`]), and that of each of
+    /// the first subflows, whose packets may leave their MPTCP option at home
+    /// ([`leg_mtu_short`]); those above them always have it.
     pub mtu: u16,
-    pub mtu_above: u16,
+    pub mtus: LegMtus,
 }
+
+/// The MTU of the routes of each of the first [`SUBFLOWS_OLD`] subflows.
+pub type LegMtus = [u16; SUBFLOWS_OLD as usize];
 
 /// The lane whose device carries subflow `slot` where a box sends on the
 /// first `active` lanes of a tunnel, `live` of them live: the lane `slot`
@@ -1416,11 +1419,7 @@ pub fn routes(
                 target: RouteTarget::Dev {
                     dev: device(lane_for(slot, p.active, &p.live)),
                     src: own,
-                    mtu: if slot < SUBFLOWS_OLD {
-                        p.mtu
-                    } else {
-                        p.mtu_above
-                    },
+                    mtu: p.mtus.get(usize::from(slot)).copied().unwrap_or(p.mtu),
                 },
             });
         }
@@ -1451,7 +1450,7 @@ pub fn leg_mtu(pmtu: Option<u16>, v6: bool) -> u16 {
     }
 }
 
-/// The MTU of the leg's routes whose MTU is `mtu` ([`leg_mtu`]) while every
+/// The MTU of a subflow's routes whose MTU is `mtu` ([`leg_mtu`]) while every
 /// packet of theirs leaves its MPTCP option at home
 /// ([`crate::sys::headers`]): that much more ([`crate::sys::headers::ROOM`]).
 /// WireGuard pads what is left to a multiple of 16, now below its route's
@@ -2253,15 +2252,15 @@ mod tests {
                 inner: a,
                 active: 3,
                 live: [1, 2].into(),
-                mtu: 1440,
-                mtu_above: 1420,
+                mtu: 1420,
+                mtus: [1440, 1440, 1420, 1440],
             },
             LegPeer {
                 inner: b,
                 active: 4,
                 live: [1, 3].into(),
                 mtu: 1408,
-                mtu_above: 1408,
+                mtus: [1408; 4],
             },
         ];
         let dev = |l: u8| {
@@ -2292,7 +2291,9 @@ mod tests {
         want.extend([
             route(0, a, "wlgx", 1440),
             route(1, a, "wlgx1", 1440),
-            route(2, a, "wlgx2", 1440),
+            // (That subflow keeps the room for its option: its data gets no
+            // answer, say.)
+            route(2, a, "wlgx2", 1420),
             // More subflows than lanes: over those there are; the subflow
             // above the first four keeps its MPTCP option.
             route(3, a, "wlgx", 1440),

@@ -49,6 +49,21 @@ All notable changes to wanderlan are documented in this file.
   later refused the program that sends their packets, and wanderlan took that
   for a lack of memory that passes. The program loads now, up to 16 lanes each
   for 50 tunnels and 8 for 85.
+- One lane that is out no longer takes the room of 28 bytes per packet from
+  the legs on the other lanes, for half a minute at least: only the lane
+  whose data gets no answer sends whole packets, until the peer acknowledges
+  data on it again. In the status `relay.short` stays `true` meanwhile and
+  `short_why` names the lane; before it was `false` then. New: `short` per
+  lane under `relay.lanes`. Many connections waiting on such a lane no
+  longer count as large packets that left with the MPTCP option, which took
+  the room away for ten minutes.
+- A few bytes that wait for their answer on a full line with many losses no
+  longer take the room from the legs: they fit with the option too. One such
+  connection beside a UDP flow larger than the upload was enough before, for
+  half a minute.
+- A lane that was out carries data again within some seconds after it is
+  back. Its subflows waited for their retransmission timers before, up to two
+  minutes. `WANDERLAN_LANE_RELAY_RESUME=0` turns this off with the rest.
 
 ## [1.5.0] - 2026-12-22
 

@@ -2471,8 +2471,16 @@ probes a client that stopped answering where it was for a minute still, for
 this alone. Each box does this for what it sends, so for both ways it takes
 the version on both.
 
+Where only one lane is gone (a router or a provider that drops one of the
+ports), the probes go on over another lane and the connections over the
+rest. The subflows on it would wait up to two minutes after the lane is
+back, and it would carry nothing until then. So once a second one of them
+tries again, one segment, and as soon as the peer acknowledges data on the
+lane all of them do.
+
 The log says it (`Lane relay: the path to 240.0.0.2 is back after 3.2 s: 4
-waiting subflows went on at once`, once a minute per peer at most), and the
+waiting subflows went on at once`, once a minute per peer at most; `Lane
+relay: lane 4 to 240.0.0.2 carries again after 40 s: …`), and the
 line `lane relay:` of the status counts it (`…; went on at once after 2
 outages of the path (the last 3.2 s)`). Where a firewall of the box drops
 the messages (they come in on `lo`), the subflows wait for their timers, as
@@ -2545,10 +2553,21 @@ the programs and the ranges are in place here and every established
 subflow to the peer goes without the option both ways. The relay looks at
 that every second, in the table of the programs, and takes the 28 bytes
 back at the first subflow for which it does not hold, also where the
-programs count nothing while the sockets send, for half a minute where
-the data of a subflow got no answer for a second, and for ten minutes
+programs count nothing while the sockets send, and for ten minutes
 where large packets leave with the option all the same. The warm legs that
 stood before the programs were in place are dialed anew.
+Where the data of a subflow got no answer for a second, the routes of its
+lane give the 28 bytes back, and only those: what is sent again there goes
+whole and has to fit, while the other lanes go on as they are. (Where all
+that waits fits into one packet whole, a few bytes on a line that is full,
+nothing changes.) If nothing
+at all was heard of the peer since the last look, it may be gone with its
+programs, and all lanes give them back. A lane gets them again with the
+first data the peer acknowledges on it; if it was out twice within half a
+minute, only half a minute after the second time, because each change
+costs every busy subflow of the lane a block that is sent twice. The
+status names such a lane (`packets without the MPTCP option (with it on
+lane 4: 1 subflow got no answer for a second)`).
 Where the path gets smaller, the routes have the MTU without the 28 bytes
 for the first five seconds and the warm legs from before are dialed anew:
 a subflow learns of it only as it sends, the kernel fragments what it
@@ -2599,7 +2618,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
 | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10: latency first; `0`: no cap, the legs send from their buffers, throughput first), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
 | `WANDERLAN_LANE_RELAY_HEADERS` | unset or `1`: the legs' packets leave their MPTCP option at home towards the peers that restore it; `0`: they keep it, both ways (this box says so to its peers: as a box of 1.3.31) |
-| `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after an outage of the path the legs go on as soon as the peer answers again; `0`: when the kernel's retransmission timers run out, up to some seconds later |
+| `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after an outage of the path the legs go on as soon as the peer answers again, after one of a single lane within some seconds; `0`: when the kernel's retransmission timers run out, up to some seconds later, on a single lane up to two minutes |
 | `WANDERLAN_LANE_RELAY_TIMESTAMPS` | `1`: the legs keep their TCP timestamps; unset or `0`: the box takes them out of the SYNs that come to its leg ports (not where `net.ipv4.tcp_syncookies` is 2) |
 
 ## Compression between the WireGuard devices

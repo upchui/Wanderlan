@@ -1035,7 +1035,7 @@ impl Controller {
                     trial: self.lane_trial(t.peer),
                     live: t.live.clone(),
                     mtu,
-                    mtu_above: mtu,
+                    mtus: [mtu; wanderlan_core::relay::SUBFLOWS_OLD as usize],
                     // (Read anew at every lanes tick: a change of
                     // local.toml holds without a restart.)
                     queue_ms: cfg.local.relay_queue(t.peer).ms(),
