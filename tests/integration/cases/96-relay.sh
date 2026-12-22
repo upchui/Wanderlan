@@ -1395,7 +1395,7 @@ early96() {
 # restart96 <tag> <size> <least MSS> <box>...: these boxes restart at
 # once. From marks96 until 20 s after both are ready again no tunnel has
 # another size (a wrong one lasted for 14 to 20 s after the start), and
-# those that restarted say theirs.
+# those that restarted say theirs. (Without a box: one was started before.)
 restart96() {
   local tag=$1 want=$2 least=$3 s peer mark sizes mss jobs=()
   shift 3
@@ -1403,7 +1403,7 @@ restart96() {
     xp "$s" "$relay_env wl-daemon restart" &
     jobs+=($!)
   done
-  wait "${jobs[@]}"
+  for s in "${jobs[@]}"; do wait "$s"; done
   mss=$(early96)
   check "$tag: the first connection between the clients has an MSS of ${mss:-none}, at least $least" \
     test "${mss:-0}" -ge "$least"
@@ -1453,9 +1453,15 @@ check "natc1's kernel has forgotten 1492" outer_restored96
 wait_for 90 "path 1500 since natc1's stop: its tables grow" lane_mtus96 natc1 "$s2" 1468
 wait_for 90 "path 1500 since natc1's stop: site2's too" lane_mtus96 site2 "$n1" 1468
 
-# A crash leaves the tunnel there with the size of before: on a path that
-# is smaller now it goes down with the first answer.
-x natc1 'kill -9 "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid'
+# A crash leaves the tunnel there with the size of before. It keeps that on
+# the same path, and on one that is smaller now it goes down with the first
+# answer.
+crash96() { x natc1 'kill -9 "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid'; }
+crash96
+marks96
+xp natc1 "$relay_env wl-daemon start"
+restart96 "path 1500, natc1 crashed" 1500 1334
+crash96
 marks96
 path96 1492
 restart96 "path 1492 since natc1's crash" 1492 1318 natc1
