@@ -2021,10 +2021,7 @@ mod tests {
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        // The digest is still the one without ARP round the lanes: it has to
-        // be measured. (The number of instructions is reckoned: 997 275 and
-        // the 372 of ARP.)
-        assert_eq!(relay_off_digest(), (0x7ec3_27e1, 496, 997_647));
+        assert_eq!(relay_off_digest(), (0x7f6a_46a2, 496, 997_647));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
