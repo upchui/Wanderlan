@@ -136,7 +136,10 @@ fn interface(out: &mut String, spec: &BoxSpec, live: &Live, common: &Common) {
     if let Some(net) = live.v6
         && live.gateway(true).is_none()
     {
-        rule(format!("ip6 saddr != {{ {}, fe80::/10 }} drop", net.trunc()));
+        rule(format!(
+            "ip6 saddr != {{ {}, fe80::/10 }} drop",
+            net.trunc()
+        ));
     }
     // Later fragments: nothing without the first one, which the rules see.
     if v4.is_some() {
