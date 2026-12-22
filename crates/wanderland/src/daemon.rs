@@ -1354,7 +1354,12 @@ impl Controller {
             ("keepalive", keepalive::spawn(keepalive_rx)),
             (
                 "loop guard",
-                fdb_guard::spawn(&shared.sys, ports_rx, inputs_tx.clone()),
+                fdb_guard::spawn(
+                    &shared.sys,
+                    ports_rx,
+                    inputs_tx.clone(),
+                    shared.relay.clone(),
+                ),
             ),
             (
                 "switch check",
@@ -1608,6 +1613,10 @@ impl Controller {
                     if let Some(at) = next_flush {
                         self.flushes.remove(&at);
                     }
+                    debug!(
+                        "Flushing learned MAC addresses of {} again after the topology changed",
+                        self.bridges.join(", ")
+                    );
                     self.flush_bridges().await;
                 }
                 // (The others end with `services`.)

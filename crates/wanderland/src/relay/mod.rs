@@ -147,6 +147,12 @@ pub use intercept::Segment;
 
 /// How often the task applies what the networks fed.
 pub const TICK: Duration = Duration::from_secs(1);
+/// The least time from one reading of the bridges' FDBs that a learned MAC
+/// asked for to the next one ([`Relay::learned`]), and how many times what
+/// the last one took it is at least: a storm of new addresses costs the task
+/// a tenth of its time at most, also with large tables on a small box.
+const REREAD_GAP: Duration = Duration::from_millis(100);
+const REREAD_SHARE: u32 = 10;
 /// How often the round trip to a peer is measured where the caps of the
 /// legs want it ([`cap`]): while they are busy.
 const SAMPLE: Duration = Duration::from_millis(200);
@@ -281,6 +287,12 @@ impl NetInput {
                 let same = next.peers.iter().find(|n| n.inner == p.inner);
                 same.is_some_and(|n| n.active != p.active)
             })
+    }
+
+    /// Whether `port` is the VXLAN port of one of its tunnels.
+    fn has_port(&self, port: u32) -> bool {
+        let of = |p: &PeerInput| p.tunnel.as_ref().is_some_and(|t| t.vx == port);
+        self.peers.iter().any(of)
     }
 
     /// The device of lane `lane` (that of lane 0 where it has none).
@@ -442,6 +454,8 @@ struct Inner {
     /// that ([`Relay::feed`]): the subflows move at once.
     applied: Mutex<Option<NetInput>>,
     moves: tokio::sync::Notify,
+    /// A bridge learned a MAC behind a tunnel ([`Relay::learned`]).
+    learned: tokio::sync::Notify,
 }
 
 /// What the status of the relay shows, as the last tick left it.
@@ -645,6 +659,34 @@ impl Relay {
         setup
             .apply(&self.inner.net, &self.inner.record, Some(&input))
             .await;
+    }
+
+    /// The bridge learned a MAC at its tunnel port `port`: where the relay
+    /// splits into that tunnel, the mirror of the FDBs is read again now and
+    /// not at the next tick ([`intercept::Intercept::mirror`]). Until then a
+    /// new connection to that MAC passes unsplit, and stays so to its end.
+    /// This only wakes the task: what the mirror takes is what the bridges
+    /// have when it reads them. (The kernel drops such events under load, and
+    /// so does the watch: the tick reads the FDBs in any case.)
+    pub fn learned(&self, port: u32) {
+        if self.applied().as_ref().is_some_and(|i| i.has_port(port)) {
+            self.inner.learned.notify_one();
+        }
+    }
+
+    /// The mirror of the FDBs read again between two ticks, all else as the
+    /// last tick left it.
+    async fn reread(&self) {
+        let Some(input) = self.applied().clone() else {
+            return;
+        };
+        let mut intercept = self.inner.intercept.lock().await;
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(i) = intercept.as_mut() {
+            i.mirror(&self.inner.net, Some(&input)).await;
+        }
     }
 
     /// What the legs to the peer at `inner` did up to the last tick (`None`:
@@ -1290,6 +1332,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             view: Mutex::default(),
             applied: Mutex::default(),
             moves: tokio::sync::Notify::new(),
+            learned: tokio::sync::Notify::new(),
         }),
     })
 }
@@ -1441,6 +1484,43 @@ async fn gates(net: &Netlink) -> Result<(), String> {
     Ok(())
 }
 
+/// When the FDBs are read between the ticks: at once where a MAC was
+/// learned, but [`REREAD_GAP`] and [`REREAD_SHARE`] after such a reading at
+/// the earliest.
+#[derive(Debug, Default)]
+struct Rereads {
+    /// A MAC was learned that no reading has yet.
+    due: bool,
+    /// Not before.
+    after: Option<Instant>,
+}
+
+impl Rereads {
+    /// Waits until they are to be read (a wait given up forgets nothing).
+    async fn wait(&mut self, learned: &tokio::sync::Notify) {
+        if !self.due {
+            learned.notified().await;
+            self.due = true;
+        }
+        if let Some(after) = self.after {
+            tokio::time::sleep_until(after).await;
+        }
+    }
+
+    /// They are read now, which has every MAC learned up to here (also those
+    /// told while a reading waited for its time).
+    fn begin(&mut self, learned: &tokio::sync::Notify) {
+        self.due = false;
+        std::pin::pin!(learned.notified()).enable();
+    }
+
+    /// They were read for a learned MAC, from `began` to `now`.
+    fn read(&mut self, began: Instant, now: Instant) {
+        let took = now.saturating_duration_since(began);
+        self.after = Some(began + REREAD_GAP.max(took * REREAD_SHARE));
+    }
+}
+
 /// The task of the relay (it never ends).
 pub fn spawn(relay: Relay) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1448,10 +1528,20 @@ pub fn spawn(relay: Relay) -> JoinHandle<()> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut sample = tokio::time::interval(SAMPLE);
         sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut rereads = Rereads::default();
         loop {
             let sampled = relay.inner.splitter.as_ref().filter(|s| s.samples());
             tokio::select! {
-                _ = tick.tick() => relay.tick().await,
+                _ = tick.tick() => {
+                    rereads.begin(&relay.inner.learned);
+                    relay.tick().await;
+                }
+                () = rereads.wait(&relay.inner.learned) => {
+                    let began = Instant::now();
+                    rereads.begin(&relay.inner.learned);
+                    relay.reread().await;
+                    rereads.read(began, Instant::now());
+                }
                 () = relay.inner.moves.notified() => relay.move_subflows().await,
                 _ = sample.tick(), if sampled.is_some() => {
                     if let Some(splitter) = sampled {
@@ -1500,6 +1590,110 @@ mod tests {
             segments: BTreeMap::new(),
             unrelayed: BTreeMap::new(),
         }
+    }
+
+    /// The turns of the relay's task ([`spawn`]) for `time`, where each
+    /// reading of the FDBs takes `took`: when those of the ticks and those
+    /// for a learned MAC began.
+    async fn turns(
+        learned: &tokio::sync::Notify,
+        took: Duration,
+        time: Duration,
+    ) -> (Vec<Duration>, Vec<Duration>) {
+        let start = Instant::now();
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // (Another turn that gives up the wait again and again.)
+        let mut other = tokio::time::interval(Duration::from_millis(7));
+        let mut rereads = Rereads::default();
+        let (mut ticks, mut between) = (Vec::new(), Vec::new());
+        while start.elapsed() < time {
+            tokio::select! {
+                _ = tick.tick() => {
+                    rereads.begin(learned);
+                    ticks.push(start.elapsed());
+                    tokio::time::sleep(took).await;
+                }
+                () = rereads.wait(learned) => {
+                    let began = Instant::now();
+                    rereads.begin(learned);
+                    between.push(start.elapsed());
+                    tokio::time::sleep(took).await;
+                    rereads.read(began, Instant::now());
+                }
+                _ = other.tick() => {}
+            }
+        }
+        (ticks, between)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_learned_mac_is_read_at_once_and_one_right_after_it_a_gap_later() {
+        let ms = Duration::from_millis;
+        let learned = tokio::sync::Notify::new();
+        let macs = async {
+            tokio::time::sleep(ms(300)).await;
+            learned.notify_one();
+            // One more while that reading runs, and many before the next.
+            for _ in 0..20 {
+                tokio::time::sleep(ms(1)).await;
+                learned.notify_one();
+            }
+            // One while the tick reads: after it.
+            tokio::time::sleep_until(Instant::now() + ms(681)).await;
+            learned.notify_one();
+        };
+        let ((ticks, between), ()) = tokio::join!(turns(&learned, ms(2), ms(1900)), macs);
+        assert_eq!(ticks, [ms(0), ms(1000)]);
+        assert_eq!(between, [ms(300), ms(400), ms(1002)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mac_whose_event_was_lost_waits_for_the_tick_alone() {
+        let ms = Duration::from_millis;
+        let learned = tokio::sync::Notify::new();
+        let (ticks, between) = turns(&learned, ms(2), ms(3500)).await;
+        assert_eq!(ticks, [ms(0), ms(1000), ms(2000), ms(3000)]);
+        assert!(between.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_storm_of_learned_macs_leaves_the_task_its_ticks() {
+        let ms = Duration::from_millis;
+        // A small table, and one whose reading takes 50 ms.
+        for (took, most) in [(ms(1), 100), (ms(50), 20)] {
+            let learned = tokio::sync::Notify::new();
+            let storm = async {
+                loop {
+                    learned.notify_one();
+                    tokio::time::sleep(Duration::from_micros(100)).await;
+                }
+            };
+            let (ticks, between) = tokio::select! {
+                t = turns(&learned, took, ms(10_000)) => t,
+                () = storm => unreachable!(),
+            };
+            assert!(ticks.len() >= 10, "{took:?}: {ticks:?}");
+            let late = ticks.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+            assert!(late <= TICK + took + ms(1), "{took:?}: {ticks:?}");
+            // (The peers stay ready for new splits.)
+            assert!(late < intercept::READY_FOR);
+            let n = between.len();
+            assert!((most / 2..=most + 1).contains(&n), "{took:?}: {n}");
+        }
+    }
+
+    #[test]
+    fn only_a_mac_at_a_tunnel_of_the_relay_wakes_it() {
+        let mut input = input(2);
+        assert!(!input.has_port(11));
+        input.peers[1].tunnel = Some(TunnelPorts {
+            bridge: 10,
+            vx: 11,
+            vlans: [20].into(),
+        });
+        assert!(input.has_port(11));
+        assert!(!input.has_port(10) && !input.has_port(12));
     }
 
     #[test]
