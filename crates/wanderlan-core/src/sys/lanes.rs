@@ -30,6 +30,12 @@
 //! read per new flow only, and a pin keeps the stripe its flow was pinned
 //! with (that of the weights, or before there are any the program's own).
 //!
+//! ARP is an exception to the pins. If one direction of a lane fails,
+//! packets still come back through it and it can stay live. Losing every
+//! reply to the same ARP request can then stop even the TCP connections
+//! on the other lanes: the server needs the device's MAC to send its ACKs
+//! to the local relay. See [`arp`].
+//!
 //! The mark: WireGuard compares the first four bytes of a message (type and
 //! three reserved bytes) as one little-endian number with its types, so a
 //! non-zero reserved byte makes it drop the message. The lane client puts
@@ -610,6 +616,7 @@ pub(super) fn emit_steer(a: &mut Asm, access: Access, steer: &Steer, next: Label
     }
     a.bind(later);
     h.ldx(a, Size::W, R9, 16);
+    arp(a, h);
     let labels: Vec<Label> = steer.peers.iter().map(|_| a.label()).collect();
     for (p, l) in steer.peers.iter().zip(&labels) {
         a.jmp32i(JEQ, R9, u32::from_ne_bytes(p.inner.octets()), *l);
@@ -620,6 +627,38 @@ pub(super) fn emit_steer(a: &mut Asm, access: Access, steer: &Steer, next: Label
         steer_peer(a, p, steer.stamp, next);
     }
 }
+
+/// r8 = 1 for an ordinary ARP packet (tagged or untagged), else 0.
+/// The steering sees the VXLAN packet before compression. Only look at
+/// the inner EtherType of a whole packet of the right size: IPv4, UDP
+/// and VXLAN (36), Ethernet and ARP (42), with a possible tag and padding
+/// (up to 64). In particular, never split the fragments of one packet
+/// between lanes. r9 already holds the peer.
+fn arp(a: &mut Asm, h: Bytes) {
+    let done = a.label();
+    let found = a.label();
+    a.movi(R8, 0);
+    a.ldx(Size::W, R2, R6, SKB_LEN);
+    a.jmpi(JGT, R2, 36 + 64, done);
+    a.jmpi(JLT, R2, 36 + 42, done);
+    h.ldx(a, Size::H, R2, 6);
+    a.alui(AND, R2, be16(0x3fff));
+    a.jmpi(JNE, R2, 0, done);
+    load_bytes(a, 36 + 12, 6, S_HDR, done);
+    a.ldx(Size::H, R2, R10, S_HDR);
+    a.jmpi(JEQ, R2, be16(0x0806), found);
+    a.jmpi(JNE, R2, be16(0x8100), done);
+    a.ldx(Size::H, R2, R10, S_HDR + 4);
+    a.jmpi(JNE, R2, be16(0x0806), done);
+    a.bind(found);
+    a.movi(R8, 1);
+    a.bind(done);
+}
+
+/// Rotate about once a second (2^30 ns). A neighbour asking three
+/// times a second apart reaches at least two lanes, regardless of the
+/// starting time. No copies, nor a pin shared with an unrelated flow.
+const ARP_SHIFT: i32 = 30;
 
 /// The lanes a new flow of `p` may take, lane 0 first.
 fn live(p: &SteerPeer) -> Vec<u8> {
@@ -635,7 +674,7 @@ fn live(p: &SteerPeer) -> Vec<u8> {
     out
 }
 
-/// The steering of one peer, r9 its inner address (as on the wire); with
+/// The steering of one peer, r8 as in [`arp`], r9 its inner address; with
 /// `stamp` the packets of a striped flow that [`reseq::emit_check`] took
 /// are stamped, the others go on its lane.
 fn steer_peer(a: &mut Asm, p: &SteerPeer, stamp: bool, next: Label) {
@@ -644,6 +683,18 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, stamp: bool, next: Label) {
     let first = if live.contains(&p.first) { p.first } else { 0 };
     let send: Vec<(u8, Label)> = live.iter().map(|l| (*l, a.label())).collect();
     let fresh = a.label();
+    if live.len() > 1 {
+        let flow = a.label();
+        a.jmpi(JEQ, R8, 0, flow);
+        a.call(KTIME_GET_NS);
+        a.alui(RSH, R0, ARP_SHIFT);
+        a.alu32i(MOD, R0, u32::try_from(live.len()).unwrap_or(1));
+        for (i, (_, label)) in send.iter().enumerate().skip(1) {
+            a.jmpi(JEQ, R0, i32::try_from(i).unwrap_or(0), *label);
+        }
+        a.ja(next);
+        a.bind(flow);
+    }
     // The key: the device, the peer, the flow hash (never 0: that is the
     // cursor).
     a.mov(R1, R6);

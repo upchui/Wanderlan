@@ -1548,7 +1548,15 @@ inside the tunnel (by the flow hash of its VXLAN packets) to a lane that
 is up, and every later packet of the flow follows its pin, so no flow is
 ever reordered. The parts of a frame split between the boxes share the hash
 and take the same lane (in 1.3.30 they all took lane 1, past the flow's
-smaller packets). What a lane decrypts goes to the VXLAN tunnels inside
+smaller packets). Ordinary ARP requests and replies are the exception.
+Even for a split TCP connection the server needs the other device's MAC
+to send ACKs to its own box. A lane can still receive packets when it
+has lost the way out. To keep an ARP reply and all its retries from
+staying on that lane, the sending box takes the live lanes in turn,
+changing about once a second. Each packet still goes once. This covers
+Ethernet ARP frames of 42 to 64 bytes with or without one VLAN tag.
+
+What a lane decrypts goes to the VXLAN tunnels inside
 where it comes in, as what `wlgx` decrypts does (the guard of the inner
 port lets in `wlgx` and its lane devices, each by its name; a firewall on
 the box must let in the lane devices as it does `wlgx`, `wlg*` takes them
