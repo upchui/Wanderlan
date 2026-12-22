@@ -19,6 +19,12 @@ All notable changes to wanderlan are documented in this file.
   `rps_tunnel` settings now mean `"auto"`. Set any of them to `"off"`
   to retain the old default. Fixed choices remain available in
   `local.toml`, `wanderlan settings` and the terminal UI.
+- A tunnel begins with the packet size its path takes at that moment: it
+  is measured at the first contact with the other box, before the tunnel is
+  built. Connections opened right after a restart no longer keep smaller
+  packets, nor larger ones than the path takes, and a peer that restarts, a
+  new lane or another port of a NAT leaves the size of a running tunnel
+  alone.
 - An encrypted tunnel without a fixed number of lanes (`lanes = auto`, the
   default) finds by itself how many bring something on its line, where both
   boxes run the lane relay: 2 to 16, each box for what it sends. It compares

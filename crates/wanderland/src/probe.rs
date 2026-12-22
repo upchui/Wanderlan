@@ -98,6 +98,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsFd as _;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
@@ -129,6 +130,10 @@ const MTU_RETRY: Duration = Duration::from_secs(30);
 const MTU_RECHECK: Duration = Duration::from_secs(30);
 /// Attempts per probe size before a size counts as too large.
 const MTU_ATTEMPTS: usize = 3;
+/// The sizes tried at once at the first contact ([`first_size`]), with that
+/// of a full frame: Ethernet, PPPoE, a tunnel of 20 bytes, WireGuard, the
+/// least of IPv6.
+const FIRST_SIZES: [u16; 5] = [1500, 1492, 1480, 1420, 1280];
 /// Consecutive lost probes after which a peer counts as unreachable.
 const LOST_LIMIT: u32 = 3;
 /// How long the round trips to a client that stopped answering
@@ -2526,7 +2531,9 @@ async fn hello_once(
 }
 
 /// Probing loop for one peer: reachability every few seconds, path MTU when
-/// due (at start, periodically and whenever the peer becomes reachable).
+/// due (at start, periodically and whenever the peer becomes reachable). The
+/// first answer tells the size the tunnel begins with ([`first_size`]) before
+/// it confirms the peer.
 async fn probe_peer(
     shared: Arc<Shared>,
     name: SiteId,
@@ -2548,6 +2555,8 @@ async fn probe_peer(
     };
     let mut next_mtu: Option<Instant> = Some(Instant::now());
     let mut last_pmtu: Option<u16> = None;
+    // What the first contact found: the first measurement starts there.
+    let mut first: Option<u16> = None;
     // The next measurement starts from scratch (asked for), not at the
     // last result.
     let mut from_scratch = false;
@@ -2876,8 +2885,37 @@ async fn probe_peer(
             next_mtu = Some(Instant::now());
             recheck = None;
         }
+        let mtu_interval = shared.config.borrow().mtu_interval;
         let keyed = shared.config.borrow().keys.contains_key(&name);
         if let Some(state) = identity_change(&table, name, keyed, outcome) {
+            // Before the controller hears it and builds the tunnel: the
+            // size the tunnel begins with. A connection keeps the MSS it
+            // opened with, so one that opens at once needs the right one.
+            if let (PeerIdentity::Confirmed, Some(rtt), Some(_)) = (state, rtt, mtu_interval) {
+                let started = Instant::now();
+                let sizer = Sizer {
+                    shared: &shared,
+                    name,
+                    target,
+                    timeout: mtu_timeout(rtt),
+                    flags,
+                };
+                first = first_size(sizer, encap_to(&shared, name, target)).await;
+                if let Some(pmtu) = first {
+                    debug!(
+                        "The path to \"{}\" takes {pmtu} bytes at the first contact",
+                        label(&shared, name)
+                    );
+                    let _ = events
+                        .send(ProbeEvent::Pmtu {
+                            peer: name,
+                            target,
+                            started,
+                            pmtu,
+                        })
+                        .await;
+                }
+            }
             match state {
                 PeerIdentity::Confirmed => {
                     info!(
@@ -2896,7 +2934,6 @@ async fn probe_peer(
                 .await;
         }
 
-        let mtu_interval = shared.config.borrow().mtu_interval;
         if mtu_interval.is_some()
             && rtt.is_some()
             && let Ok(mut t) = table.write()
@@ -2908,17 +2945,13 @@ async fn probe_peer(
         let due = next_mtu.is_some_and(|t| Instant::now() >= t);
         if let (Some(interval), true, Some(rtt)) = (mtu_interval, due, rtt) {
             let started = Instant::now();
-            // A loaded uplink answers late: wait at least twice the round trip.
-            let timeout = (rtt * 2).clamp(MTU_TIMEOUT, MTU_TIMEOUT_MAX);
-            let family = mtu::Family::of(target.ip());
-            let encap = mtu::Encap {
-                family,
-                wireguard: shared.config.borrow().encrypted.contains(&name),
-            };
+            let timeout = mtu_timeout(rtt);
+            let encap = encap_to(&shared, name, target);
+            let family = encap.family;
             // From the last result: where the path is as it was, that one
             // and the one a byte larger, sent once (a loss keeps the last
             // value).
-            let last = last_pmtu.filter(|_| !from_scratch);
+            let last = last_pmtu.or(first).filter(|_| !from_scratch);
             from_scratch = false;
             let above = last.map(|l| l.saturating_add(1));
             let (lo, hi) = (family.probe_min(), encap.probe_max());
@@ -3074,6 +3107,53 @@ async fn probe_peer(
     }
 }
 
+/// How long a probe of the path MTU waits for its answer: a loaded uplink
+/// answers late, so at least twice the round trip.
+fn mtu_timeout(rtt: Duration) -> Duration {
+    (rtt * 2).clamp(MTU_TIMEOUT, MTU_TIMEOUT_MAX)
+}
+
+/// How the tunnel to `name`, which answers at `target`, is wrapped.
+fn encap_to(shared: &Shared, name: SiteId, target: SocketAddr) -> mtu::Encap {
+    mtu::Encap {
+        family: mtu::Family::of(target.ip()),
+        wireguard: shared.config.borrow().encrypted.contains(&name),
+    }
+}
+
+/// The largest of [`FIRST_SIZES`] (and a full frame in its tunnel packet)
+/// that reaches the peer: all sent at once, the largest first, so on most
+/// paths one round trip tells what a search takes several for. Once a size
+/// is answered only larger ones are waited for, no longer than for any
+/// probe. It may be less than the path takes (another size, a loss): the
+/// search goes on from there. `None`: nothing was answered.
+async fn first_size(sizer: Sizer<'_>, encap: mtu::Encap) -> Option<u16> {
+    let (least, full) = (encap.family.probe_min(), encap.probe_max());
+    let mut open: Vec<_> = std::iter::once(full)
+        .chain(FIRST_SIZES)
+        .filter(|size| (least..=full).contains(size))
+        .map(|size| (size, Box::pin(sizer.once(size))))
+        .collect();
+    let mut best = None;
+    std::future::poll_fn(|cx| {
+        open.retain_mut(|(size, probe)| match probe.as_mut().poll(cx) {
+            Poll::Ready(true) => {
+                best = best.max(Some(*size));
+                false
+            }
+            Poll::Ready(false) => false,
+            Poll::Pending => true,
+        });
+        open.retain(|(size, _)| Some(*size) > best);
+        if open.is_empty() {
+            Poll::Ready(best)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 /// What the test whether fragments get through found ([`fragments_lost`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FragTest {
@@ -3135,6 +3215,24 @@ enum Fit {
 }
 
 impl Sizer<'_> {
+    /// Whether one probe of `size` is answered.
+    async fn once(self, size: u16) -> bool {
+        let seq = self.shared.seq.fetch_add(1, Ordering::Relaxed);
+        probe_seq(
+            self.shared,
+            self.name,
+            self.target,
+            size,
+            self.timeout,
+            self.flags,
+            seq,
+            false,
+        )
+        .await
+        .rtt()
+        .is_some()
+    }
+
     /// Up to `attempts` probes of `size` (`fragmented`: without DF, see
     /// [`send_fragmented`]) until one is answered. A lost one counts
     /// against the size only where the peer answers a small probe right
@@ -4865,6 +4963,84 @@ mod tests {
         // Where the peer answers: found.
         let tested = fragments_lost(sizer(port(&sb)), encap, Some(1400)).await;
         assert_eq!(tested, FragTest::Found(Some(false)));
+    }
+
+    /// A way to `to` that loses every IPv4 packet larger than `path`.
+    async fn narrow(to: SocketAddr, path: usize) -> SocketAddr {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let mut prober = None;
+            while let Ok((n, from)) = relay.recv_from(&mut buf).await {
+                let next = if from == to {
+                    prober
+                } else {
+                    prober = Some(from);
+                    (n + wire::IP_UDP <= path).then_some(to)
+                };
+                if let Some(next) = next {
+                    let _ = relay.send_to(&buf[..n], next).await;
+                }
+            }
+        });
+        at
+    }
+
+    /// The tunnel is built once the controller hears that the peer proved
+    /// its identity: it has the size the path takes by then, and the search
+    /// after it begins there.
+    #[tokio::test]
+    async fn the_first_contact_tells_the_size_before_the_identity() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let (sb, _) = service(&b, Some(a.id())).await;
+        for (path, first, found) in [
+            (1700, Some(1614), Some(1614)),
+            (1500, Some(1500), Some(1500)),
+            (1492, Some(1492), Some(1492)),
+            (1450, Some(1420), None),
+            (1000, None, None),
+        ] {
+            let (sa, table, _) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+                c.mtu_interval = Some(Duration::from_secs(300));
+                c.encrypted.insert(OTHER);
+            })
+            .await
+            .unwrap();
+            let way = narrow(port(&sb), path).await;
+            let (events, mut told) = mpsc::channel(16);
+            let prober = tokio::spawn(probe_peer(sa, OTHER, way, table, events));
+            let mut next = async || {
+                tokio::time::timeout(Duration::from_secs(5), told.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut sizes = Vec::new();
+            loop {
+                match next().await {
+                    ProbeEvent::Pmtu { target, pmtu, .. } => {
+                        assert_eq!(target, way);
+                        sizes.push(pmtu);
+                    }
+                    ProbeEvent::Identity { state, .. } => {
+                        assert_eq!(state, PeerIdentity::Confirmed);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(sizes, Vec::from_iter(first), "a path of {path}");
+            // (The search on the other paths takes longer.)
+            while found.is_some() {
+                if let ProbeEvent::Pmtu { pmtu, .. } = next().await {
+                    assert_eq!(Some(pmtu), found, "a path of {path}");
+                    break;
+                }
+            }
+            prober.abort();
+        }
     }
 
     #[test]
