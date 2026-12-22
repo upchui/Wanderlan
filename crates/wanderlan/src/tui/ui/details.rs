@@ -485,7 +485,7 @@ fn tuning_line(
             Span::raw(format!("RPS transport {}{tunnel} (setting)", mode.as_str())),
             Span::styled(
                 format!(
-                    "   (Settings {}: auto measures it; t: the peer's side)",
+                    "   (Settings {}: auto follows load, t tests the peer)",
                     View::Settings.key()
                 ),
                 theme::dim(),
@@ -495,8 +495,12 @@ fn tuning_line(
     let Some(t) = &peer.tuning else {
         return Line::from(vec![
             label("Tuning"),
-            Span::styled("not measured yet", theme::dim()),
-            Span::styled("   (t: optimize now)", theme::dim()),
+            Span::raw(format!(
+                "RPS transport {}, tunnel {}",
+                mode.as_str(),
+                tunnel.as_str()
+            )),
+            Span::styled("   (local load, t to test)", theme::dim()),
         ]);
     };
     let ago = format::age(t.age_secs);

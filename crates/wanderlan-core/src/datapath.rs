@@ -2390,8 +2390,17 @@ mod tests {
             ecn,
             [("eth0", false, vec![51822]), ("wg0", true, vec![51822])]
         );
-        let alone = &hooks[&("eth0".to_string(), Direction::Ingress)];
+        let ingress = ("eth0".to_string(), Direction::Ingress);
+        let default = &hooks[&ingress];
+        assert!(default.learn.is_none() && default.rehash.is_some());
+        // With tunnel steering fixed off ECN still works on its own.
+        let mut off = d.clone();
+        for tunnel in &mut off.tunnels {
+            tunnel.rps = false;
+        }
+        let alone = &super::hooks(&off, &there)[&ingress];
         assert!(alone.learn.is_none() && alone.rehash.is_none());
+        assert_eq!(alone.ecn, default.ecn);
         // Without tunnels: nothing on the uplinks.
         let mut none = d.clone();
         none.tunnels.clear();

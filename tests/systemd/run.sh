@@ -488,9 +488,9 @@ wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
 wait_for 60 "the tunnel runs through WireGuard at both ends" settled
 healthy
 
-begin "RPS as set under the hardened unit: on and off, auto measured with the peer"
+begin "RPS under the hardened unit, passive auto and a manual calibration"
 rps_off_of() { grep -Eq '^[0,]+$' <<<"$(x beta "cat /sys/class/net/$1/queues/rx-0/rps_cpus")"; }
-check "beta: RPS of trunk0 is off by default" rps_off_of trunk0
+check "beta: automatic RPS of trunk0 starts off" rps_off_of trunk0
 check "beta: rps-trunk on" x beta "wanderlan settings rps-trunk on --confirm"
 wait_for 20 "beta: RPS of trunk0 is on, as set (ReadWritePaths=/sys/devices)" eval '! rps_off_of trunk0'
 # Killed, the daemon cannot put it back itself: the cleanup does, from the
@@ -503,7 +503,9 @@ wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
 check "beta: rps-trunk off" x beta "wanderlan settings rps-trunk off --confirm"
 wait_for 20 "beta: RPS of trunk0 is off again (its value before)" rps_off_of trunk0
 for s in alpha beta; do
-  check "$s: rps-transport auto" x "$s" "wanderlan settings rps-transport auto --confirm"
+  check "$s: no calibration before a manual request" x "$s" \
+    "wanderlan status --json | jq -e 'all(.peers[]; .tuning == null)'"
+  check "$s: measure the transport alone" x "$s" "wanderlan settings rps-tunnel off --confirm"
 done
 x beta "wanderlan tune alpha" 2>&1 | sed 's/^/  info  /'
 line=$(x beta "journalctl -u wanderland -o cat | grep 'Calibrated the receive work with' | tail -1")
@@ -528,7 +530,7 @@ check "beta: after a stop RPS of $nic has its value before again" rps_off_of "$n
 x beta "systemctl start wanderland"
 wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
 for s in alpha beta; do
-  check "$s: rps-transport off again" x "$s" "wanderlan settings rps-transport default --confirm"
+  check "$s: rps-tunnel auto again" x "$s" "wanderlan settings rps-tunnel default --confirm"
 done
 healthy
 

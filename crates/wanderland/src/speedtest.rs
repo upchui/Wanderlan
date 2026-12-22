@@ -1982,9 +1982,6 @@ pub struct Calibration {
     /// here: none where nothing was measured, or where it collapsed under
     /// the frames.
     pub measured_up: Option<u64>,
-    /// The stage of the tunnel interfaces failed (why): an automatic
-    /// calibration is tried again, as one that failed as a whole.
-    pub tunnel_failed: Option<String>,
 }
 
 /// The middle of the measurements.
@@ -2344,7 +2341,7 @@ pub async fn calibrate(
         let fixed = crate::tuning::FIXED;
         if here.contains(fixed) && there.contains(fixed) {
             return Err(format!(
-                "{BOTH_FIXED} \"{}\" (`wanderlan settings rps-transport auto` measures it)",
+                "{BOTH_FIXED} \"{}\" (set `wanderlan settings rps-transport auto` before tuning)",
                 peer.name
             ));
         }
@@ -2383,7 +2380,6 @@ pub async fn calibrate(
         measure_stage(&peer, Stage::Transport, transport, Some(&tunnel), &mut pace).await?
     };
     let mut measured_tunnel = false;
-    let mut tunnel_failed = None;
     let (here_tunnel, there_tunnel) = if tunnel.neither() {
         (None, None)
     } else {
@@ -2399,7 +2395,6 @@ pub async fn calibrate(
                     "The tunnel interfaces with \"{}\" were not calibrated: {why}",
                     peer.name
                 );
-                tunnel_failed = Some(why.clone());
                 (
                     Some(unmeasured(here_nic, Some(why.clone()))),
                     Some(unmeasured(there_nic, Some(why))),
@@ -2444,7 +2439,6 @@ pub async fn calibrate(
         here_tunnel,
         there_tunnel,
         measured_up,
-        tunnel_failed,
     })
 }
 

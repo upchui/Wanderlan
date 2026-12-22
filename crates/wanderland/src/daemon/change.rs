@@ -381,25 +381,14 @@ impl Controller {
     /// of its trunks.
     fn forget_tunnels(&mut self) {
         crate::tuning::want(&self.network, BTreeMap::new(), BTreeMap::new());
-        let removed: BTreeSet<String> = self
-            .tunnel_peers
-            .iter()
-            .chain(&self.tunnels_up)
-            .map(ToString::to_string)
-            .collect();
+        let removed: BTreeSet<String> = self.tunnel_peers.iter().map(ToString::to_string).collect();
         crate::tuning::tunnels(
             &BTreeSet::new(),
             &BTreeSet::new(),
             &removed,
             &BTreeMap::new(),
         );
-        self.tunnels_up.clear();
         self.tunnel_peers.clear();
-        self.last_rps_transport = None;
-        self.calibration_tried.clear();
-        for (_, waiting) in std::mem::take(&mut self.calibrations_waiting) {
-            waiting.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         self.tuning.clear();
         self.deferred_direct.clear();
         self.kept_here = KeptHere::default();

@@ -82,19 +82,19 @@ pub const ROWS: [SettingRow; 21] = [
         key: "rps_transport",
         label: "RPS transport",
         scope: Scope::Local,
-        help: "Spread the receive work of the interface the tunnel packets come in by over the cores (RPS; only a card with one receive queue). off: as the system has it. on: always. auto: measured with each peer when its tunnel comes up (about 30 s of full load on the transport), the card keeps what all its tunnels speak for. On real hardware it can double the throughput. In a VM Multiqueue on the network device spreads the trunk and several tunnels over the cores; an encrypted tunnel is one flow and stays on one queue either way, and auto measures what RPS brings.",
+        help: "RPS spreads incoming tunnel traffic across cores on a single-queue card. Auto (default) watches local traffic and CPU load and waits for a pause to switch. It sends no test traffic. On always spreads flows, off leaves the system setting alone. A single encrypted flow stays on one core.",
     },
     SettingRow {
         key: "rps_trunk",
         label: "RPS trunk",
         scope: Scope::Local,
-        help: "The same for the trunk ports (off or on). Compare with a transfer between devices behind the trunks: a speed test between the boxes does not cross them.",
+        help: "RPS on the trunk ports. Auto (default) watches local receive and CPU load and waits for a pause to switch. On always spreads flows, off leaves the system setting alone. Compare with traffic between devices behind the trunks.",
     },
     SettingRow {
         key: "rps_tunnel",
         label: "RPS tunnel",
         scope: Scope::Local,
-        help: "Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS on each vx interface, by the flows inside the tunnel). A tunnel through NAT has one outer source port, so all its packets come in and are unpacked on one core of the transport, which RPS there cannot change; this spreads the rest of their work (bridge, trunk, tc) by their own flows. An encrypted tunnel is one flow too (WireGuard sends from its port to that of the peer), but WireGuard decrypts it on every core and goes on with it on one core at a time; this spreads what follows WireGuard. off: as the system has it. on: always. auto: measured with each peer on top of rps_transport (about 30 s more of full load). Costs a hand-off between cores per frame: worth it with several cores and a tunnel through NAT or an encrypted tunnel that carries most of the traffic.",
+        help: "RPS on each tunnel interface spreads the flows inside a NAT or encrypted tunnel after unpacking. Auto (default) watches local receive and CPU load and waits for a pause to switch. On always spreads flows, off leaves the system setting alone. Only t starts a calibration with a peer.",
     },
     SettingRow {
         key: "skip_conntrack",

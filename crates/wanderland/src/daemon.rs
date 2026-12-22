@@ -315,7 +315,7 @@ pub enum Input {
         event: shared_switch::DhcpEvent,
     },
     /// A calibration (optimization) of the tunnel to a peer, started by
-    /// this box, began measuring (after its delay and its turn).
+    /// this box, began measuring (after waiting its turn).
     TuningStarted {
         /// The peer.
         peer: SiteId,
@@ -324,8 +324,6 @@ pub enum Input {
     Calibrated {
         /// The peer.
         peer: SiteId,
-        /// Started by itself (not asked for).
-        automatic: bool,
         /// What came out, or why not.
         result: Result<Box<crate::speedtest::Calibration>, String>,
     },
@@ -816,27 +814,13 @@ struct Controller {
     upnp_rules_old: bool,
     /// The interfaces the tunnel packets leave and come in by.
     underlay_nics: BTreeSet<String>,
-    /// The peers whose tunnel moved to another interface since the last
-    /// round (calibrated there).
-    underlay_moved: BTreeSet<SiteId>,
     /// The interface the tunnel to each peer runs by.
     underlay_by_peer: BTreeMap<SiteId, String>,
-    /// The peers whose tunnel was up at the last reconcile: one that comes
-    /// up is calibrated with.
-    tunnels_up: BTreeSet<SiteId>,
     /// The peers with a tunnel in the configuration at the last reconcile.
     tunnel_peers: BTreeSet<SiteId>,
-    /// `rps_transport` and `rps_tunnel` at the last reconcile: going to
-    /// `auto` calibrates the tunnels that are up, not only new ones.
-    last_rps_transport: Option<(config::RpsMode, config::RpsMode)>,
     /// One calibration at a time on this box (each loads its tunnel fully);
     /// the others wait for their turn.
     calibration_turn: Arc<tokio::sync::Semaphore>,
-    /// Calibrations by itself that have not begun yet, by peer: set, one
-    /// stops (one by hand measures the same tunnel).
-    calibrations_waiting: BTreeMap<SiteId, Arc<std::sync::atomic::AtomicBool>>,
-    /// When the receive work of an interface was calibrated (or tried) last.
-    calibration_tried: BTreeMap<(String, SiteId), Instant>,
     /// The optimization of the tunnel to each peer (for the status), and
     /// when the peer last said something about one it runs.
     tuning: BTreeMap<SiteId, (api::TuningStatus, Instant)>,
@@ -1499,14 +1483,9 @@ impl Controller {
             upnp_written: None,
             upnp_rules_old: false,
             underlay_nics: BTreeSet::new(),
-            underlay_moved: BTreeSet::new(),
             underlay_by_peer: BTreeMap::new(),
-            tunnels_up: BTreeSet::new(),
             tunnel_peers: BTreeSet::new(),
-            last_rps_transport: None,
             calibration_turn: Arc::new(tokio::sync::Semaphore::new(1)),
-            calibrations_waiting: BTreeMap::new(),
-            calibration_tried: BTreeMap::new(),
             tuning: BTreeMap::new(),
             speedtests: Arc::default(),
             deferred_direct: BTreeMap::new(),
@@ -3447,15 +3426,11 @@ impl Controller {
                     let _ = reply.send(to_value(&api::Done {}));
                 }
             }
-            Input::Calibrated {
-                peer,
-                automatic,
-                result,
-            } => {
+            Input::Calibrated { peer, result } => {
                 // What the peer received from here (with what it keeps;
                 // the tunnel's stage, where measured, came last).
                 let up = result.as_ref().ok().and_then(|c| c.measured_up);
-                self.calibrated(peer, automatic, result);
+                self.calibrated(peer, result);
                 if let Some(bps) = up {
                     self.measured_up(peer, bps).await;
                 }
@@ -4725,17 +4700,6 @@ impl Controller {
         self.runtime.underlay_ether = ether;
         self.underlay_nics = underlay.values().cloned().collect();
         if self.underlay_by_peer != underlay {
-            // A tunnel that moved to another interface is calibrated there
-            // (see `calibrate_new_tunnels`).
-            for (peer, nic) in &underlay {
-                if self
-                    .underlay_by_peer
-                    .get(peer)
-                    .is_some_and(|old| old != nic)
-                {
-                    self.underlay_moved.insert(*peer);
-                }
-            }
             self.underlay_by_peer = underlay;
             // The peers learn which interface a calibration changes.
             self.publish();
@@ -4940,11 +4904,12 @@ impl Controller {
             .filter(|t| self.segments.contains_key(&t.bridge))
             .map(|t| (t.name.clone(), cfg.local.rps_trunk))
             .collect();
-        rps.extend(
-            self.underlay_nics
-                .iter()
-                .map(|n| (n.clone(), cfg.local.rps_transport)),
-        );
+        for name in &self.underlay_nics {
+            let mode = rps.entry(name.clone()).or_insert(cfg.local.rps_transport);
+            if crate::tuning::rank(cfg.local.rps_transport) > crate::tuning::rank(*mode) {
+                *mode = cfg.local.rps_transport;
+            }
+        }
         rps.extend(
             desired
                 .tunnels
@@ -4956,10 +4921,16 @@ impl Controller {
         let under = desired
             .tunnels
             .iter()
-            .filter_map(|t| Some((t.name.clone(), self.underlay_by_peer.get(&t.peer)?.clone())))
+            .filter_map(|t| {
+                let transport = crate::tuning::Transport {
+                    name: self.underlay_by_peer.get(&t.peer)?.clone(),
+                    single_flow: t.encap.wireguard || t.params.source_port.is_some(),
+                };
+                Some((t.name.clone(), transport))
+            })
             .collect();
         crate::tuning::want(&self.network, rps, under);
-        self.calibrate_new_tunnels(&cfg, &desired);
+        self.follow_calibrations(&desired);
         Ok(changes)
     }
 

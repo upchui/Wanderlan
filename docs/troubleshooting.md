@@ -274,9 +274,9 @@
   itself](performance.md#tcp-of-the-box-itself)). In a VM with one
   queue per network device, Multiqueue spreads the frames of the trunk and
   of several tunnels over the cores (an encrypted tunnel is one flow and
-  stays on one queue); meanwhile `rps_trunk = "on"` spreads the frames
-  from the trunk, and `rps_transport = "auto"` and `rps_tunnel = "auto"`
-  measure whether RPS helps the tunnel packets. For a lab of VMs see [Test
+  stays on one queue). [Automatic RPS](performance.md#automatic-receive-steering)
+  follows local load on the trunk, transport and tunnel. It waits for a
+  quiet interval to switch. For a lab of VMs see [Test
   labs in VMs](performance.md#test-labs-in-vms-proxmox): where the
   endpoint goes, pacing on the test senders, repeated runs and the drops
   in the host.

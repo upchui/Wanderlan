@@ -121,7 +121,7 @@ impl Setting {
     pub fn choices(self) -> Vec<&'static str> {
         match self {
             Self::RpsTransport | Self::RpsTrunk | Self::RpsTunnel => {
-                rps_modes(self).iter().map(|m| m.as_str()).collect()
+                RpsMode::ALL.iter().map(|m| m.as_str()).collect()
             }
             Self::SkipConntrack => ConntrackSkip::ALL.iter().map(|m| m.as_str()).collect(),
             Self::Fragments => Fragments::ALL.iter().map(|m| m.as_str()).collect(),
@@ -130,15 +130,6 @@ impl Setting {
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
             _ => Vec::new(),
         }
-    }
-}
-
-/// The RPS modes a setting offers: the trunk ports are never `auto` (a
-/// measurement between the boxes does not show the trunk's part).
-fn rps_modes(setting: Setting) -> &'static [RpsMode] {
-    match setting {
-        Setting::RpsTrunk => &[RpsMode::Off, RpsMode::On],
-        _ => &RpsMode::ALL,
     }
 }
 
@@ -209,15 +200,6 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
             _ => Err(format!("\"{text}\" is not {what} between {min} and {max}")),
         }
     };
-    let rps = || -> Result<RpsMode, String> {
-        let mode = choice::<RpsMode>(text, default)?;
-        if !rps_modes(setting).contains(&mode) {
-            return Err(
-                "rps-trunk cannot be auto (a measurement between the boxes does not show the trunk's part): off or on".into(),
-            );
-        }
-        Ok(mode)
-    };
     Ok(match setting {
         Setting::CommitTimeout => Value::CommitTimeout(duration()?),
         Setting::MtuCheck => Value::MtuCheck(duration()?),
@@ -225,9 +207,9 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::ControlPort => Value::ControlPort(number("a port number", 1, u16::MAX)?),
         // At most 65534 ([`super::model::tunnel_port_for`]).
         Setting::TunnelPort => Value::TunnelPort(number("a port number", 1, u16::MAX - 1)?),
-        Setting::RpsTransport => Value::RpsTransport(rps()?),
-        Setting::RpsTrunk => Value::RpsTrunk(rps()?),
-        Setting::RpsTunnel => Value::RpsTunnel(rps()?),
+        Setting::RpsTransport => Value::RpsTransport(choice(text, default)?),
+        Setting::RpsTrunk => Value::RpsTrunk(choice(text, default)?),
+        Setting::RpsTunnel => Value::RpsTunnel(choice(text, default)?),
         Setting::SkipConntrack => Value::SkipConntrack(choice(text, default)?),
         Setting::Fragments => Value::Fragments(choice(text, default)?),
         Setting::Shape => Value::Shape(choice(text, default)?),
@@ -1169,14 +1151,13 @@ mod tests {
             set(Setting::Mss, " 1300 ").unwrap(),
             "The TCP MSS of this site is 1300"
         );
-        // The trunk ports have no auto, the others do.
-        assert!(
-            set(Setting::RpsTrunk, "auto")
-                .unwrap_err()
-                .starts_with("rps-trunk cannot be auto")
-        );
-        assert_eq!(Setting::RpsTrunk.choices(), ["off", "on"]);
-        assert_eq!(Setting::RpsTunnel.choices(), ["off", "on", "auto"]);
+        for setting in [Setting::RpsTransport, Setting::RpsTrunk, Setting::RpsTunnel] {
+            assert_eq!(setting.choices(), ["off", "on", "auto"]);
+            for text in ["on", "off", "auto", "default"] {
+                set(setting, text).unwrap();
+            }
+            assert!(set(setting, "sometimes").is_err());
+        }
         set(Setting::RpsTrunk, "on").unwrap();
         set(Setting::RpsTunnel, "auto").unwrap();
         assert_eq!(
@@ -1199,7 +1180,7 @@ mod tests {
             shown(Setting::TunnelPort),
             "52822 (UDP)  (follows the control port)"
         );
-        assert_eq!(shown(Setting::RpsTransport), "off  (default)");
+        assert_eq!(shown(Setting::RpsTransport), "auto (local load)  (default)");
         assert_eq!(shown(Setting::RpsTrunk), "on");
 
         // "default" (or empty) gives it back to the network.

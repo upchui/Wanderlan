@@ -466,22 +466,22 @@ measured value."""
 [[table.key]]
 key = "rps_transport"
 type = "\"off\", \"on\" or \"auto\""
-default = "off"
+default = "auto"
 meaning = """
-Spread the receive work of the interfaces the tunnel packets come in by \
-over the cores (RPS); `"auto"`: measured with the peers \
-(`wanderlan tune`)."""
+Spread incoming tunnel traffic across cores on a single-queue card (RPS). \
+`"auto"` follows local receive and CPU load without sending test traffic. \
+`"on"` spreads flows and `"off"` leaves the system setting alone."""
 
 [[table.key]]
 key = "rps_trunk"
-type = "\"off\" or \"on\""
-default = "off"
+type = "\"off\", \"on\" or \"auto\""
+default = "auto"
 meaning = "The same for the trunk ports."
 
 [[table.key]]
 key = "rps_tunnel"
 type = "\"off\", \"on\" or \"auto\""
-default = "off"
+default = "auto"
 meaning = """
 The same for the tunnel interfaces, after the packets are unpacked \
 (spreads the flows inside a tunnel through NAT or an encrypted tunnel)."""

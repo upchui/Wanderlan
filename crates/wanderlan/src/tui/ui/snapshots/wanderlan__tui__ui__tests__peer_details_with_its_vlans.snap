@@ -16,7 +16,7 @@ expression: render(&app)
 "│ VXLAN        direct (the servers reach each other)   VNI 1193046             ║"
 "│ Mode         auto   (direct where reached; n pins it to NAT)                 ║"
 "│ Path MTU     1420   TCP MSS 1326   MACs behind it 12                         ║"
-"│ Tuning       RPS transport off (setting)   (Settings 8: auto measures it; t: ║"
+"│ Tuning       RPS transport auto, tunnel auto   (local load, t to test)       ║"
 "│┌ in 4.0 Mbit/s   out 462.5 kbit/s  10 min (z) ──┐┌ VLANs  Enter: open ──────┐│"
 "││  5.0M│⣀⣤⣤⣤⣤⣶⣶⣶⣀⣤⣤⣤⣤⣶⣶⣶⣄⣠⣤⣤⣤⣴⣶⣶⣆⣠⣤⣤⣤⣴⣶⣶⣆⣀⣤⣤⣤⣴⣶⣶⣶││VLAN  IN b/s   OUT b/s    ││"
 "││0 1.0M│⠟⠟⠛⠛⠟⠻⠻⠛⠛⠻⠛⠟⠻⠛⠟⠟⠛⠛⠟⠻⠻⠛⠛⠻⠛⠟⠿⠛⠛⠟⠻⠻⠟⠛⠻⠛⠟⠻⠛⠟⠟││10    56.0k    64.0k      ││"

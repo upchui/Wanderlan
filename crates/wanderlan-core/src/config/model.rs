@@ -588,12 +588,11 @@ impl std::str::FromStr for Changes {
 #[serde(rename_all = "lowercase")]
 pub enum RpsMode {
     /// Not changed (as the system has it).
-    #[default]
     Off,
     /// On the cards with one receive queue.
     On,
-    /// Measured with each peer when its tunnel comes up; the card keeps
-    /// what all its tunnels speak for.
+    /// Follow the local receive load, without generating traffic.
+    #[default]
     Auto,
 }
 
@@ -615,7 +614,7 @@ impl RpsMode {
         match self {
             Self::Off => "off",
             Self::On => "on",
-            Self::Auto => "auto (measured with the peers)",
+            Self::Auto => "auto (local load)",
         }
     }
 }
@@ -1806,8 +1805,7 @@ pub struct Local {
     pub mss: Option<u16>,
     /// RPS on the interfaces the tunnel packets come in by.
     pub rps_transport: RpsMode,
-    /// RPS on the trunk ports (`auto` is not possible: a measurement
-    /// between the boxes does not show their part).
+    /// RPS on the trunk ports.
     pub rps_trunk: RpsMode,
     /// RPS on the tunnel interfaces (the frames after they are unpacked;
     /// spreads the flows inside one tunnel through NAT, whose packets all

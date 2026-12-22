@@ -2,6 +2,18 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## Unreleased
+
+- [Automatic receive steering](docs/performance.md#automatic-receive-steering)
+  is the default for transport, trunk and tunnel interfaces. It follows
+  local traffic and CPU load and waits for a quiet interval to switch.
+  Bringing up a tunnel no longer starts a full-load test. Use
+  `wanderlan tune <site>` to request one.
+- On upgrade from 1.5.0, omitted `rps_transport`, `rps_trunk` and
+  `rps_tunnel` settings now mean `"auto"`. Set any of them to `"off"`
+  to retain the old default. Fixed choices remain available in
+  `local.toml`, `wanderlan settings` and the terminal UI.
+
 ## [1.5.0] - 2026-12-22
 
 - A box can have an address of its own in VLANs of its network: a [box
