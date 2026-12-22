@@ -11,6 +11,7 @@ mod calibration;
 mod change;
 mod join;
 mod lanes;
+mod pmtu;
 mod publish;
 mod report;
 mod signing;
@@ -602,6 +603,8 @@ struct Controller {
     config: Option<Config>,
     pending: Option<Pending>,
     runtime: Runtime,
+    /// Outer routes checked against the DF probes, per peer of this network.
+    path_mtus: BTreeMap<SiteId, pmtu::Recovery>,
     applied_key: Option<ForwardingKey>,
     last_error: Option<String>,
     /// The address of this site (IPv6) is not on the box: why, and what it
@@ -1408,6 +1411,7 @@ impl Controller {
             config: None,
             pending: None,
             runtime,
+            path_mtus: BTreeMap::new(),
             applied_key: None,
             last_error: None,
             address_problem: None,
@@ -2908,6 +2912,12 @@ impl Controller {
             .pmtu
             .retain(|peer, _| new_peers.contains_key(peer));
         self.runtime
+            .mtu_held
+            .retain(|peer| new_peers.contains_key(peer));
+        self.path_mtus.retain(|peer, _| new_peers.contains_key(peer));
+        self.control_endpoints
+            .retain(|peer, _| new_peers.contains_key(peer));
+        self.runtime
             .direct
             .retain(|peer, _| new_peers.contains_key(peer));
         self.deferred_direct
@@ -3513,12 +3523,20 @@ impl Controller {
                 let result = self.finish_join(params, result).await;
                 let _ = reply.send(result);
             }
-            Input::Probe(ProbeEvent::Pmtu { peer, pmtu }) => {
-                let old = match pmtu {
-                    Some(p) => self.runtime.pmtu.insert(peer, p),
-                    None => self.runtime.pmtu.remove(&peer),
-                };
-                if old != pmtu {
+            Input::Probe(ProbeEvent::Pmtu {
+                peer,
+                target,
+                started,
+                pmtu,
+            }) => {
+                let known = self.probe_config.borrow().peers.contains_key(&peer);
+                if known
+                    && self
+                        .path_mtus
+                        .entry(peer)
+                        .or_default()
+                        .measured(target, started, pmtu)
+                {
                     self.reconcile().await;
                 }
             }
@@ -4772,7 +4790,11 @@ impl Controller {
         }
         self.table_slots(&cfg);
         self.limit_slots(&cfg);
-        let desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
+        let mut desired = desired::derive_in(&self.scope(), &cfg, &self.runtime);
+        if self.refresh_path_mtus(&cfg, &desired).await {
+            desired = desired::derive_in(&self.scope(), &cfg, &self.runtime);
+        }
+        let desired = Arc::new(desired);
         for (peer, reason) in &desired.unbuilt {
             let peer = cfg.network.label(*peer);
             self.error_once(format!("No tunnel to site \"{peer}\": {reason}"));

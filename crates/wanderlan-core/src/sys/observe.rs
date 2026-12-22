@@ -3,10 +3,21 @@
 //! interfaces of the box.
 
 use std::future::Future;
+use std::net::IpAddr;
 
 use tokio::sync::mpsc;
 
 use super::SysResult;
+
+/// The path selected for an outer packet. A change invalidates evidence
+/// about the previous path, even if the remote address stayed the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutePath {
+    pub index: u32,
+    pub table: u32,
+    pub source: Option<IpAddr>,
+    pub gateway: Option<IpAddr>,
+}
 
 /// One entry of the bridge forwarding database.
 #[derive(Debug, Clone, PartialEq, Eq)]

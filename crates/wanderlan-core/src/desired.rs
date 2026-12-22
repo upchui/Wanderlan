@@ -516,8 +516,11 @@ pub fn bridge_for(trunk: &str, default_trunk: &str, bridge: &str) -> String {
 pub struct Runtime {
     /// Tunnel interfaces shut down by the loop guard.
     pub blocked: BTreeSet<String>,
-    /// Measured path MTU per peer site.
+    /// Usable outer MTU per peer, after the local route checks.
     pub pmtu: BTreeMap<SiteId, u16>,
+    /// A smaller local limit still applies, even if the DF probes or
+    /// the test of fragments would allow larger packets.
+    pub mtu_held: BTreeSet<SiteId>,
     /// The peers whose path loses fragments: tunnel packets larger than
     /// the path, fragmented, do not arrive (the probes found out).
     pub fragments_lost: BTreeSet<SiteId>,
@@ -2260,9 +2263,8 @@ fn bundle_tunnels(
 
 /// The tunnels that split frames larger than their path, with the limit.
 /// Those with lanes always (no lane depends on fragments of the path); of
-/// the others, with `auto`, those whose path loses fragments, and, whatever
-/// the test of the fragments says, those that bundle ([`bundle_room`]): that
-/// saves bytes on any path.
+/// the others, with `auto`, those whose path loses fragments, those still
+/// limited locally and those that bundle ([`bundle_room`]).
 fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeMap<String, u16> {
     tunnels
         .iter()
@@ -2272,6 +2274,7 @@ fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTree
                 || match cfg.local.fragments {
                     Fragments::Auto => {
                         t.encap.family.is_v6()
+                            || runtime.mtu_held.contains(&t.peer)
                             || runtime.fragments_lost.contains(&t.peer)
                             || bundle_room(t, runtime).is_some()
                     }
@@ -2615,6 +2618,16 @@ mod tests {
         // auto: only towards the peer whose path loses fragments.
         let d = derive(&cfg, &runtime);
         assert_eq!(d.frag, [(tunnel(&d, "buero"), 1446)].into());
+        // A local limit remains even after the test of fragments clears.
+        let held = Runtime {
+            fragments_lost: BTreeSet::new(),
+            mtu_held: [haus3].into(),
+            ..runtime.clone()
+        };
+        assert_eq!(
+            derive(&cfg, &held).frag,
+            [(tunnel(&d, "haus3"), 1346)].into()
+        );
         // inside: every peer whose path is too small for a full frame (one
         // not measured yet: as its interface, else 1500).
         cfg.local.fragments = Fragments::Inside;
