@@ -23,7 +23,9 @@
 //!   (a listener of IPv6 per veth); the MACs behind their tunnels (the bridges'
 //!   FDBs, and for [`REMEMBER`] the destinations of splits the bridge
 //!   forgot that no other port has: [`behind`]) are mirrored into
-//!   [`relay_hook::FDB_MAP`] (B1 splits no copy of a flood); entries of flows no split holds go after [`SWEEP_AGE`]; the
+//!   [`relay_hook::FDB_MAP`] (B1 splits no copy of a flood; also between
+//!   two ticks, once a bridge learned a MAC there: [`Intercept::mirror`]);
+//!   entries of flows no split holds go after [`SWEEP_AGE`]; the
 //!   counters go to the log when they changed. While a network has
 //!   tunnels with lanes, the maps are pinned below
 //!   `/sys/fs/bpf/wanderlan/relay/` (the cleanup after a killed run empties
@@ -65,7 +67,7 @@ const SWEEP_AGE: Duration = Duration::from_secs(30);
 /// server) after the bridge forgot it (its ageing, 300 s by default).
 /// Otherwise the first SYN after a quiet while (the router's MAC aged out)
 /// is a flood to B1, and so are the connections right behind it until the
-/// mirror's next tick: an iperf3 run's two, a browser's burst. Only such
+/// mirror is read again: an iperf3 run's two, a browser's burst. Only such
 /// MACs: a device that moved to a local port and has not sent since would
 /// get the relay's answer to a SYN as well as its own.
 const REMEMBER: Duration = Duration::from_secs(24 * 3600);
@@ -218,6 +220,172 @@ struct VethPair {
     _links: [OwnedFd; 2],
 }
 
+/// Where the mirror of the FDBs goes: [`relay_hook::FDB_MAP`].
+trait FdbMap {
+    fn set(&self, key: FdbKey, vx: u32) -> Result<(), String>;
+    fn remove(&self, key: FdbKey) -> Result<(), String>;
+}
+
+impl FdbMap for RelayMaps {
+    fn set(&self, key: FdbKey, vx: u32) -> Result<(), String> {
+        self.set_fdb(key, vx)
+    }
+
+    fn remove(&self, key: FdbKey) -> Result<(), String> {
+        self.remove_fdb(key)
+    }
+}
+
+/// The mirror of the bridges' FDBs: the MACs behind the tunnels of the
+/// peers with B1.
+struct Mirror {
+    /// As written ([`FdbMap`]).
+    fdb: BTreeMap<FdbKey, u32>,
+    /// The MACs splits went to that the bridges had behind the tunnels of
+    /// the peers with B1: the VXLAN port and when last ([`behind`]).
+    seen: BTreeMap<FdbKey, (u32, Instant)>,
+    /// Where they are kept over a restart ([`super::DESTINATIONS`]), those
+    /// read back there that wait for their peer's tunnel, the MACs last
+    /// saved there, and when.
+    seen_path: PathBuf,
+    restored: Vec<Restored>,
+    saved: BTreeSet<FdbKey>,
+    saved_at: Instant,
+    /// Why the FDBs are not read (logged once).
+    told: Option<String>,
+    /// The log said the mirror is full.
+    full: bool,
+}
+
+impl Mirror {
+    /// None yet, with what a run before kept at `seen_path`.
+    fn new(seen_path: &Path) -> Self {
+        Self {
+            fdb: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            seen_path: seen_path.to_path_buf(),
+            restored: load_seen(seen_path, Instant::now()),
+            saved: BTreeSet::new(),
+            saved_at: Instant::now(),
+            told: None,
+            full: false,
+        }
+    }
+
+    /// The MACs splits went to and their file go.
+    fn forget(&mut self) {
+        self.seen.clear();
+        self.restored.clear();
+        self.saved.clear();
+        match std::fs::remove_file(&self.seen_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("Lane relay: {}: {e}", self.seen_path.display()),
+        }
+    }
+
+    /// Reads the bridges' FDBs (`dump`) and writes what changed behind
+    /// `tunnels` (peer → VXLAN port and bridge) into `map`.
+    async fn read(
+        &mut self,
+        dump: impl Future<Output = SysResult<Vec<FdbEntry>>>,
+        tunnels: &BTreeMap<Ipv4Addr, (u32, u32)>,
+        shared: &Shared,
+        map: &impl FdbMap,
+    ) {
+        let began = Instant::now();
+        let ports: BTreeMap<u32, u32> = tunnels.values().copied().collect();
+        let max = usize::try_from(relay_hook::FDB_MAX).unwrap_or(usize::MAX);
+        let mut want = BTreeMap::new();
+        let mut live = 0;
+        if ports.is_empty() {
+            shared.take_split_to();
+            self.seen.clear();
+        } else {
+            match shared.fdb_with_splits(dump).await {
+                Ok((entries, split_to)) => {
+                    if self.told.take().is_some() {
+                        info!("Lane relay: the bridges' FDBs are read again");
+                    }
+                    let now = Instant::now();
+                    restore(&mut self.restored, tunnels, &mut self.seen, now);
+                    (want, live) = behind(&entries, &ports, &split_to, &mut self.seen, now, max);
+                    let peer_of: BTreeMap<u32, Ipv4Addr> =
+                        tunnels.iter().map(|(peer, (vx, _))| (*vx, *peer)).collect();
+                    self.save(&peer_of);
+                }
+                Err(e) => {
+                    // (What is mirrored stays.)
+                    let why = e.to_string();
+                    if self.told.as_ref() != Some(&why) {
+                        warn!("Lane relay: the bridges' FDBs are not read: {why}");
+                        self.told = Some(why);
+                    }
+                    return;
+                }
+            }
+        }
+        if live > max && !std::mem::replace(&mut self.full, true) {
+            warn!(
+                "Lane relay: {live} MACs behind its tunnels, {max} are mirrored; SYNs to the others are not split"
+            );
+        }
+        let gone: Vec<FdbKey> = self
+            .fdb
+            .keys()
+            .filter(|k| !want.contains_key(*k))
+            .copied()
+            .collect();
+        let (mut added, mut removed, mut failed) = (0_usize, 0_usize, None);
+        for k in gone {
+            match map.remove(k) {
+                Ok(()) => {
+                    self.fdb.remove(&k);
+                    removed += 1;
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        for (k, vx) in want {
+            if self.fdb.get(&k) == Some(&vx) {
+                continue;
+            }
+            match map.set(k, vx) {
+                Ok(()) => {
+                    self.fdb.insert(k, vx);
+                    added += 1;
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        if added + removed > 0 || failed.is_some() {
+            debug!(
+                "Lane relay: {} MACs behind its tunnels, {added} new, {removed} gone (read in {:.1} ms){}",
+                self.fdb.len(),
+                began.elapsed().as_secs_f64() * 1e3,
+                failed.map_or_else(String::new, |e| format!("; not all written: {e}"))
+            );
+        }
+    }
+
+    /// The remembered MACs into their file, when some came or went, or
+    /// after [`SAVE_EVERY`] (their times).
+    fn save(&mut self, peer_of: &BTreeMap<u32, Ipv4Addr>) {
+        let keys: BTreeSet<FdbKey> = self.seen.keys().copied().collect();
+        if keys == self.saved && (keys.is_empty() || self.saved_at.elapsed() < SAVE_EVERY) {
+            return;
+        }
+        let now = Instant::now();
+        let saved = saved_seen(&self.seen, peer_of, &self.restored, now, unix_now());
+        let text = serde_json::to_string(&saved).unwrap_or_default();
+        if let Err(e) = crate::files::write_atomic(&self.seen_path, &text) {
+            warn!("Lane relay: {e:#}");
+        }
+        self.saved = keys;
+        self.saved_at = now;
+    }
+}
+
 /// The interception of a run.
 pub struct Intercept {
     ns: &'static RelayNs,
@@ -239,22 +407,8 @@ pub struct Intercept {
     /// This box splits the devices' connections of IPv6 (a listener of
     /// IPv6 per veth, the rules and routes of IPv6 in the namespace).
     ipv6: bool,
-    /// The mirror of the FDBs as written ([`relay_hook::FDB_MAP`]), and
-    /// why it is not (logged once).
-    fdb: BTreeMap<FdbKey, u32>,
-    /// The MACs splits went to that the bridges had behind the tunnels of
-    /// the peers with B1: the VXLAN port and when last ([`behind`]).
-    seen: BTreeMap<FdbKey, (u32, Instant)>,
-    /// Where they are kept over a restart ([`super::DESTINATIONS`]), those
-    /// read back there that wait for their peer's tunnel, the MACs last
-    /// saved there, and when.
-    seen_path: PathBuf,
-    restored: Vec<Restored>,
-    saved: BTreeSet<FdbKey>,
-    saved_at: Instant,
-    fdb_told: Option<String>,
-    /// The log said the mirror is full.
-    fdb_full: bool,
+    /// The mirror of the bridges' FDBs.
+    mirror: Mirror,
     /// The numbers of veths taken by interfaces of someone else.
     foreign: BTreeSet<u8>,
     /// The peers with B1 whose blocks are not in the kernel yet: since
@@ -328,14 +482,7 @@ impl Intercept {
             ready: BTreeSet::new(),
             ready6: BTreeSet::new(),
             ipv6,
-            fdb: BTreeMap::new(),
-            seen: BTreeMap::new(),
-            seen_path: seen_path.to_path_buf(),
-            restored: load_seen(seen_path, Instant::now()),
-            saved: BTreeSet::new(),
-            saved_at: Instant::now(),
-            fdb_told: None,
-            fdb_full: false,
+            mirror: Mirror::new(seen_path),
             foreign: BTreeSet::new(),
             pending: BTreeMap::new(),
             shared: Arc::default(),
@@ -373,14 +520,7 @@ impl Intercept {
         if std::mem::take(&mut self.pinned) {
             relay_hook::remove_pins(&relay_hook::pin_dir());
         }
-        self.seen.clear();
-        self.restored.clear();
-        self.saved.clear();
-        match std::fs::remove_file(&self.seen_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => warn!("Lane relay: {}: {e}", self.seen_path.display()),
-        }
+        self.mirror.forget();
     }
 
     /// The peers whose tunnels' programs split into the relay, and those
@@ -473,8 +613,12 @@ impl Intercept {
     }
 
     /// The MACs behind the tunnels of the peers with B1, as the bridges'
-    /// FDBs have them, into [`relay_hook::FDB_MAP`] (only what changed).
-    async fn mirror(&mut self, net: &Netlink, input: Option<&NetInput>) {
+    /// FDBs have them, into [`relay_hook::FDB_MAP`]: at every tick, and
+    /// between two of them where a bridge learned one there
+    /// ([`super::Relay::learned`]), with the `input` of the last tick.
+    /// Nothing else of a tick: who is ready for new splits, and until when,
+    /// is up to [`Self::tick`] alone.
+    pub async fn mirror(&mut self, net: &Netlink, input: Option<&NetInput>) {
         // The tunnels of the peers with B1: their VXLAN ports and bridges.
         let tunnels: BTreeMap<Ipv4Addr, (u32, u32)> = input
             .map(|i| {
@@ -485,75 +629,9 @@ impl Intercept {
                     .collect()
             })
             .unwrap_or_default();
-        let ports: BTreeMap<u32, u32> = tunnels.values().copied().collect();
-        let max = usize::try_from(relay_hook::FDB_MAX).unwrap_or(usize::MAX);
-        let mut want = BTreeMap::new();
-        let mut live = 0;
-        if ports.is_empty() {
-            self.shared.take_split_to();
-            self.seen.clear();
-        } else {
-            match self.shared.fdb_with_splits(net.fdb()).await {
-                Ok((entries, split_to)) => {
-                    if self.fdb_told.take().is_some() {
-                        info!("Lane relay: the bridges' FDBs are read again");
-                    }
-                    let now = Instant::now();
-                    restore(&mut self.restored, &tunnels, &mut self.seen, now);
-                    (want, live) = behind(&entries, &ports, &split_to, &mut self.seen, now, max);
-                    let peer_of: BTreeMap<u32, Ipv4Addr> =
-                        tunnels.iter().map(|(peer, (vx, _))| (*vx, *peer)).collect();
-                    self.save_seen(&peer_of);
-                }
-                Err(e) => {
-                    // (What is mirrored stays.)
-                    let why = e.to_string();
-                    if self.fdb_told.as_ref() != Some(&why) {
-                        warn!("Lane relay: the bridges' FDBs are not read: {why}");
-                        self.fdb_told = Some(why);
-                    }
-                    return;
-                }
-            }
-        }
-        if live > max && !std::mem::replace(&mut self.fdb_full, true) {
-            warn!(
-                "Lane relay: {live} MACs behind its tunnels, {max} are mirrored; SYNs to the others are not split"
-            );
-        }
-        let gone: Vec<FdbKey> = self
-            .fdb
-            .keys()
-            .filter(|k| !want.contains_key(*k))
-            .copied()
-            .collect();
-        for k in gone {
-            if self.maps.remove_fdb(k).is_ok() {
-                self.fdb.remove(&k);
-            }
-        }
-        for (k, vx) in want {
-            if self.fdb.get(&k) != Some(&vx) && self.maps.set_fdb(k, vx).is_ok() {
-                self.fdb.insert(k, vx);
-            }
-        }
-    }
-
-    /// The remembered MACs into their file, when some came or went, or
-    /// after [`SAVE_EVERY`] (their times).
-    fn save_seen(&mut self, peer_of: &BTreeMap<u32, Ipv4Addr>) {
-        let keys: BTreeSet<FdbKey> = self.seen.keys().copied().collect();
-        if keys == self.saved && (keys.is_empty() || self.saved_at.elapsed() < SAVE_EVERY) {
-            return;
-        }
-        let now = Instant::now();
-        let saved = saved_seen(&self.seen, peer_of, &self.restored, now, unix_now());
-        let text = serde_json::to_string(&saved).unwrap_or_default();
-        if let Err(e) = crate::files::write_atomic(&self.seen_path, &text) {
-            warn!("Lane relay: {e:#}");
-        }
-        self.saved = keys;
-        self.saved_at = now;
+        self.mirror
+            .read(net.fdb(), &tunnels, &self.shared, &*self.maps)
+            .await;
     }
 
     /// The veths as the segments of `input` want them.
@@ -834,7 +912,7 @@ impl Intercept {
         for (peer, _) in self.maps.ready6_peers().unwrap_or_default() {
             let _ = self.maps.clear_ready6(peer);
         }
-        for k in std::mem::take(&mut self.fdb).into_keys() {
+        for k in std::mem::take(&mut self.mirror.fdb).into_keys() {
             let _ = self.maps.remove_fdb(k);
         }
         self.forget_flows(|_| true);
@@ -1227,6 +1305,150 @@ mod tests {
         );
         assert_eq!(live, 1);
         assert_eq!(want, [(key(9, 14), 11), (key(2, 14), 11)].into());
+    }
+
+    /// The map of the mirror without a kernel; it takes nothing new while
+    /// it is `full`.
+    #[derive(Default)]
+    struct Map {
+        macs: Mutex<BTreeMap<FdbKey, u32>>,
+        full: std::sync::atomic::AtomicBool,
+    }
+
+    impl FdbMap for Map {
+        fn set(&self, key: FdbKey, vx: u32) -> Result<(), String> {
+            if self.full.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("full".into());
+            }
+            self.macs.lock().unwrap().insert(key, vx);
+            Ok(())
+        }
+
+        fn remove(&self, key: FdbKey) -> Result<(), String> {
+            self.macs.lock().unwrap().remove(&key);
+            Ok(())
+        }
+    }
+
+    /// The mirror of bridge 10 with the VXLAN port 11 of a peer's tunnel,
+    /// and what it writes into.
+    struct Bench {
+        mirror: Mirror,
+        shared: Shared,
+        map: Map,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            Self {
+                mirror: Mirror::new(Path::new("/nonexistent/wl/relay-destinations.json")),
+                shared: Shared::default(),
+                map: Map::default(),
+            }
+        }
+
+        /// A reading that finds `fdb`, whether at a tick or for a learned
+        /// MAC: the MACs in the map after it.
+        async fn read(&mut self, fdb: SysResult<&[FdbEntry]>) -> BTreeMap<FdbKey, u32> {
+            let tunnels = [(Ipv4Addr::new(242, 0, 0, 1), (11, 10))].into();
+            let fdb = fdb.map(<[FdbEntry]>::to_vec);
+            self.mirror
+                .read(async { fdb }, &tunnels, &self.shared, &self.map)
+                .await;
+            self.map.macs.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mac_learned_again_after_a_flush_is_mirrored_by_the_next_reading_and_not_remembered()
+    {
+        let mut bench = Bench::new();
+        let fdb = [entry(1, Some(14), 11, Some(10))];
+        let there: BTreeMap<_, _> = [(key(1, 14), 11)].into();
+        assert_eq!(bench.read(Ok(&fdb)).await, there);
+        // The bridge was flushed: the tick finds nothing.
+        assert!(bench.read(Ok(&[])).await.is_empty());
+        // Learned again: there with the reading that asks for, but no split
+        // went there, so the next flush takes it out again.
+        assert_eq!(bench.read(Ok(&fdb)).await, there);
+        assert!(bench.mirror.seen.is_empty());
+        assert!(bench.read(Ok(&[])).await.is_empty());
+        // After a split it stays.
+        assert_eq!(bench.read(Ok(&fdb)).await, there);
+        bench.shared.split_to(key(1, 14), 11);
+        assert_eq!(bench.read(Ok(&[])).await, there);
+    }
+
+    #[tokio::test]
+    async fn a_reading_for_a_learned_mac_takes_what_the_bridge_has_then() {
+        let mut bench = Bench::new();
+        // By the time it reads, the MAC is at the trunk 3: not mirrored.
+        let local = [entry(1, Some(14), 3, Some(10))];
+        assert!(bench.read(Ok(&local)).await.is_empty());
+        // One that was mirrored goes, a split's destination too.
+        let fdb = [
+            entry(1, Some(14), 11, Some(10)),
+            entry(2, Some(14), 11, Some(10)),
+        ];
+        bench.shared.split_to(key(2, 14), 11);
+        assert_eq!(bench.read(Ok(&fdb)).await.len(), 2);
+        let moved = [
+            entry(1, Some(14), 3, Some(10)),
+            entry(2, Some(14), 3, Some(10)),
+        ];
+        assert!(bench.read(Ok(&moved)).await.is_empty());
+        assert!(bench.read(Ok(&[])).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reading_that_fails_changes_nothing_and_the_next_one_makes_up_for_it() {
+        let mut bench = Bench::new();
+        let one = [entry(1, Some(14), 11, Some(10))];
+        let two = [one[0].clone(), entry(2, Some(14), 11, Some(10))];
+        let there = bench.read(Ok(&one)).await;
+        let failed = wanderlan_core::sys::SysError::new("list bridge FDB", "interrupted");
+        assert_eq!(bench.read(Err(failed)).await, there);
+        // The map did not take the second one.
+        bench
+            .map
+            .full
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(bench.read(Ok(&two)).await, there);
+        bench
+            .map
+            .full
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(bench.read(Ok(&two)).await.len(), 2);
+    }
+
+    /// The maps of the kernel: `cargo test -- --ignored in_kernel` as root.
+    mod in_kernel {
+        use super::*;
+
+        #[tokio::test]
+        #[ignore = "needs CAP_BPF"]
+        async fn a_reading_leaves_who_is_ready_and_until_when() {
+            let maps = RelayMaps::create().unwrap();
+            let peer = Ipv4Addr::new(242, 0, 0, 1);
+            let until = now_ns() + 1_000_000_000;
+            maps.set_ready(peer, until).unwrap();
+            let mut mirror = Mirror::new(Path::new("/nonexistent/wl/relay-destinations.json"));
+            let (shared, tunnels) = (Shared::default(), [(peer, (11, 10))].into());
+            for n in 1..=50 {
+                let fdb = (1..=n)
+                    .map(|m| entry(m, Some(14), 11, Some(10)))
+                    .collect::<Vec<_>>();
+                mirror
+                    .read(async { Ok(fdb) }, &tunnels, &shared, &maps)
+                    .await;
+                assert_eq!(maps.fdb().unwrap().len(), usize::from(n));
+            }
+            mirror
+                .read(async { Ok(vec![]) }, &tunnels, &shared, &maps)
+                .await;
+            assert!(maps.fdb().unwrap().is_empty());
+            assert_eq!(maps.ready_peers().unwrap(), [(peer, until)]);
+        }
     }
 
     #[tokio::test]
