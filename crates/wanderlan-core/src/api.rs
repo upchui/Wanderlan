@@ -391,7 +391,7 @@ pub struct ApplyParams {
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     /// The identity of the box of a site added by hand that a user
-    /// confirms with the change; none: none. A daemon before 1.4.1 ignores
+    /// confirms with the change; none: none. A daemon before 1.5.1 ignores
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<SiteIdentity>,
@@ -1150,7 +1150,7 @@ pub struct PortTraffic {
     /// VLAN tag (802.1Q or 0x9100) inside, dropped (another switch would
     /// take them into that VLAN), since this daemon put its program in
     /// place. `None`: it carries no tagged VLAN beside its untagged one, or
-    /// a daemon before 1.4.1.
+    /// a daemon before 1.5.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hop_drops: Option<u64>,
     /// The same with a tag of 802.1ad inside: passed, counted.
@@ -1289,7 +1289,7 @@ pub struct PeerStatus {
     /// For a peer known by its name only (added by hand): the identity its
     /// box proved in full, which this site takes only once a user confirms
     /// it (`wanderlan online <site> --identity <key>`). Missing where none
-    /// was offered, and from a daemon before 1.4.1.
+    /// was offered, and from a daemon before 1.5.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offered_identity: Option<String>,
     /// For a tunnel with a key: whether the peer proved its identity.
@@ -2065,7 +2065,7 @@ pub struct RelayStatus {
     /// because it had as many splits and legs with this box as one peer
     /// may (this box's descriptors shared among the peers it serves, 64 at
     /// least); while it has that many, new connections to it pass
-    /// unsplit. None from a daemon before 1.4.1.
+    /// unsplit. None from a daemon before 1.5.1.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub capped: u64,
     /// The send buffers of this box's legs to the peer together (bytes as
@@ -3113,7 +3113,7 @@ pub struct Status {
     /// Ports shut down by the loop guard.
     pub blocked: Vec<String>,
     /// Those of [`Self::blocked`] that come up again on their own (all
-    /// but those a daemon before 1.4.1 shut down).
+    /// but those a daemon before 1.5.1 shut down).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_retry: Vec<BlockedRetry>,
     /// Addresses the loop guard saw moving between a tunnel and the trunk
@@ -3186,7 +3186,7 @@ pub struct Status {
     /// Tunnels not built because an identity collides with another one:
     /// the same VNI, inner address or WireGuard key as another tunnel of
     /// this site, as this box, or as a tunnel of an earlier network of the
-    /// box. Missing where none, and from a daemon before 1.4.1.
+    /// box. Missing where none, and from a daemon before 1.5.1.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collisions: Vec<String>,
     /// Trunks in one switch network with a peer, by mapped VLAN.
@@ -3558,7 +3558,7 @@ pub struct BreakoutStatus {
     pub routers6: Vec<Router6>,
     /// Why the VLAN learns no new IPv6 router for now: it learned as many
     /// new ones within the hour as a VLAN may (forged advertisements?);
-    /// missing where it learns them, and from a daemon before 1.4.1.
+    /// missing where it learns them, and from a daemon before 1.5.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routers6_full: Option<String>,
     /// Its fast path: "on" (established connections skip connection

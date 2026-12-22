@@ -204,7 +204,7 @@ pub fn problems(status: &Status) -> Vec<Problem> {
         ));
     }
     // Sites added by hand: a box offers an identity, or one is online
-    // without one confirmed (added before 1.4.1).
+    // without one confirmed (added before 1.5.1).
     let unconfirmed: Vec<String> = status
         .peers
         .iter()
