@@ -528,6 +528,128 @@ mod tests {
         }
     }
 
+    /// Exercise the whole path from raw counters to a fake RX queue. The
+    /// two fixed choices see the very same traffic as the automatic one.
+    #[test]
+    fn replay_on_two_and_four_cores_through_the_actual_mask_write() {
+        use std::fs;
+
+        struct QueueDir(std::path::PathBuf);
+        impl Drop for QueueDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        for (count, needed, full) in [(2, 5, "3"), (4, 3, "f")] {
+            let name = format!("wl-rps-replay-{}-{count}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            fs::create_dir(&dir).unwrap();
+            let _cleanup = QueueDir(dir.clone());
+            fs::create_dir_all(dir.join("queues/rx-0")).unwrap();
+            fs::create_dir(dir.join("statistics")).unwrap();
+            fs::write(dir.join("ifindex"), "7").unwrap();
+            let path = dir.join("queues/rx-0/rps_cpus");
+            fs::write(&path, "0").unwrap();
+            let mut state = State::default();
+            for mode in RpsMode::ALL {
+                let mut n = nic();
+                n.path = path.clone();
+                n.mode = mode;
+                state.nics.insert(mode.as_str().into(), n);
+            }
+
+            let cores: BTreeSet<_> = (0..count).collect();
+            let mut ticks = vec![[0u64; 3]; count];
+            let mut now = Instant::now();
+            let mut rx = Rx {
+                bytes: 0,
+                packets: 0,
+            };
+            let mut tick = |packets: u64, hot: bool, raced: bool| {
+                now += INTERVAL;
+                rx.packets += packets;
+                rx.bytes += packets * 512;
+                let devices = RpsMode::ALL.map(|mode| (mode.as_str().to_owned(), rx, 0));
+                let mut stat = String::new();
+                for (id, [user, idle, soft]) in ticks.iter_mut().enumerate() {
+                    // Exactly at the busy, softirq and spare-core limits.
+                    let (free, irq): (u64, u64) = match (hot, id, count) {
+                        (false, _, _) if packets > 32 => (50, 20),
+                        (false, _, _) => (100, 0),
+                        (true, 0, 2) => (5, 90),
+                        (true, 0, _) => (15, 50),
+                        (true, _, 2) => (80, 0),
+                        (true, _, _) => (40, 0),
+                    };
+                    *user += 100 - free - irq;
+                    *idle += free;
+                    *soft += irq;
+                    stat.push_str(&format!("cpu{id} {user} 0 0 {idle} 0 0 {soft} 0\n"));
+                }
+                let changes = state.candidates(now, &devices, (false, 0), || {
+                    (CpuTimes::parse(&stat), cores.clone())
+                });
+                assert_eq!(state.nics["off"].rps(), Rps::Off);
+                assert_eq!(state.nics["on"].rps(), Rps::On);
+                let candidate = !changes.is_empty();
+                for (name, seen) in changes {
+                    assert_eq!(name, "auto");
+                    assert!(state.may_switch(name, now));
+                    let current = seen + u64::from(raced);
+                    fs::write(dir.join("statistics/rx_packets"), current.to_string()).unwrap();
+                    let n = state.nics.get_mut(name).unwrap();
+                    assert_eq!(n.switch(&dir, now, &cores, seen), !raced);
+                }
+                let on = state.nics["auto"].rps() == Rps::On;
+                let expected = if on { full } else { "0" };
+                assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+                (candidate, on)
+            };
+
+            // From idle, the first busy sample only starts the CPU baseline.
+            let heavy = if count == 2 { 40_000 } else { 20_000 };
+            let off = (false, false);
+            let on = (false, true);
+            assert_eq!(tick(0, false, false), off);
+            for _ in 0..needed {
+                assert_eq!(tick(heavy, true, false), off);
+            }
+            assert_eq!(tick(0, false, false), off);
+            assert_eq!(tick(0, false, false), off);
+            if count == 2 {
+                // The four-core RX rate is too low even with a hot core.
+                for _ in 0..10 {
+                    assert_eq!(tick(20_000, true, false), off);
+                }
+                assert_eq!(tick(0, false, false), off);
+            }
+            assert_eq!(tick(0, false, false), off);
+            for _ in 0..=needed {
+                assert_eq!(tick(heavy, true, false), off);
+            }
+            // The very first eligible gap, with another packet arriving.
+            assert_eq!(tick(0, false, true), (true, false));
+            // A long unbroken transfer cannot commit the pending change.
+            for _ in 0..40 {
+                assert_eq!(tick(heavy, true, false), off);
+            }
+            assert_eq!(tick(33, false, false), off);
+            // A packet after the sample vetoes the write. A trickle of
+            // 16 packets/s can still be a live flow even with no such race.
+            assert_eq!(tick(32, false, true), (true, false));
+            assert_eq!(tick(32, false, false), (true, true));
+            for _ in 0..10 {
+                assert_eq!(tick(heavy, false, false), on);
+            }
+            for _ in 0..29 {
+                assert_eq!(tick(0, false, false), on);
+            }
+            assert_eq!(tick(0, false, true), (true, true));
+            assert_eq!(tick(1, false, false), (true, false));
+        }
+    }
+
     #[test]
     fn one_sampler_excludes_speed_tests_and_does_not_spread_idle_or_transmit_only_queues() {
         let mut state = State::default();
