@@ -43,6 +43,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use wanderlan_core::relay::{self, LISTEN_PORT, VETHS_MAX};
+use wanderlan_core::sys::SysResult;
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::observe::{FdbEntry, ObserveOps as _};
 use wanderlan_core::sys::relay_hook::{
@@ -115,9 +116,9 @@ pub struct Shared {
     held: Mutex<BTreeMap<AnyFlow, u32>>,
     /// The veths by (bridge, network VLAN).
     listeners: Mutex<Listeners>,
-    /// The MACs splits went to since the mirror's last tick (the bridge,
-    /// the network VLAN, the destination MAC of the SYN), each with the
-    /// VXLAN port of the tunnel it was behind.
+    /// The MACs splits went to since the mirror last read the FDBs (the
+    /// bridge, the network VLAN, the destination MAC of the SYN), each
+    /// with the VXLAN port of the tunnel it was behind.
     split_to: Mutex<BTreeMap<FdbKey, u32>>,
 }
 
@@ -133,6 +134,17 @@ impl Shared {
 
     fn take_split_to(&self) -> BTreeMap<FdbKey, u32> {
         std::mem::take(&mut *self.split_to.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Take the destinations only after a successful dump. A split can
+    /// arrive while the dump waits, just as a flush removes its MAC from
+    /// the bridge. On error the next dump still needs those destinations.
+    async fn fdb_with_splits(
+        &self,
+        read: impl Future<Output = SysResult<Vec<FdbEntry>>>,
+    ) -> SysResult<(Vec<FdbEntry>, BTreeMap<FdbKey, u32>)> {
+        let entries = read.await?;
+        Ok((entries, self.take_split_to()))
     }
 
     /// The peers whose splits are served (B1 splits a SYN to a peer only
@@ -475,14 +487,14 @@ impl Intercept {
             .unwrap_or_default();
         let ports: BTreeMap<u32, u32> = tunnels.values().copied().collect();
         let max = usize::try_from(relay_hook::FDB_MAX).unwrap_or(usize::MAX);
-        let split_to = self.shared.take_split_to();
         let mut want = BTreeMap::new();
         let mut live = 0;
         if ports.is_empty() {
+            self.shared.take_split_to();
             self.seen.clear();
         } else {
-            match net.fdb().await {
-                Ok(entries) => {
+            match self.shared.fdb_with_splits(net.fdb()).await {
+                Ok((entries, split_to)) => {
                     if self.fdb_told.take().is_some() {
                         info!("Lane relay: the bridges' FDBs are read again");
                     }
@@ -1215,6 +1227,57 @@ mod tests {
         );
         assert_eq!(live, 1);
         assert_eq!(want, [(key(9, 14), 11), (key(2, 14), 11)].into());
+    }
+
+    #[tokio::test]
+    async fn a_split_during_the_fdb_dump_counts_even_if_the_bridge_was_flushed() {
+        let shared = Shared::default();
+        let ports = [(11, 10)].into();
+        let mut seen = BTreeMap::new();
+        let start = Instant::now();
+        let fdb = [
+            entry(1, Some(14), 11, Some(10)),
+            entry(2, Some(14), 11, Some(10)),
+        ];
+        let (live, _) = behind(&fdb, &ports, &BTreeMap::new(), &mut seen, start, 100);
+        assert_eq!(live.len(), 2);
+
+        // A split to MAC 1 is accepted while the mirror waits for the
+        // dump. MAC 2 was learned too, but no split went there.
+        let (entries, split_to) = shared
+            .fdb_with_splits(async {
+                shared.split_to(key(1, 14), 11);
+                Ok(vec![])
+            })
+            .await
+            .unwrap();
+        let expected = [(key(1, 14), 11)].into();
+        assert_eq!(
+            behind(&entries, &ports, &split_to, &mut seen, start, 100).0,
+            expected
+        );
+        // The follow-up flushes bring no further splits or live entries.
+        for seconds in [10, 30] {
+            let now = start + Duration::from_secs(seconds);
+            assert_eq!(
+                behind(&[], &ports, &BTreeMap::new(), &mut seen, now, 100).0,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_fdb_dump_does_not_forget_a_split_before_a_flush() {
+        let shared = Shared::default();
+        shared.split_to(key(1, 14), 11);
+        let failed = wanderlan_core::sys::SysError::new("list bridge FDB", "interrupted");
+        assert!(shared.fdb_with_splits(async { Err(failed) }).await.is_err());
+        let (entries, split_to) = shared.fdb_with_splits(async { Ok(vec![]) }).await.unwrap();
+        let ports = [(11, 10)].into();
+        let mut seen = BTreeMap::new();
+        let (want, _) = behind(&entries, &ports, &split_to, &mut seen, Instant::now(), 100);
+        assert_eq!(want, [(key(1, 14), 11)].into());
+        assert!(shared.take_split_to().is_empty());
     }
 
     #[test]
