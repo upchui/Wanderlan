@@ -1439,7 +1439,12 @@ pub(super) fn emit_in(
     // frame leaves as a copy, back into this device; then the earlier one,
     // from the ring.
     park(a, off, bad);
+    // The last ring lookup is done. Keep this bundle's TOS in r9:
+    // frame_header writes the later frame's TOS into S_HDR, including
+    // any CE from its rest. The earlier frame never used that rest.
+    a.ldx(Size::B, R9, R10, S_HDR + 1);
     whole_with_next(a, off, bad);
+    a.stx(Size::B, R10, S_HDR + 1, R9);
     // (The packet was counted as it came: this frame shall not be.)
     if counted {
         limit::counted(a, true);
