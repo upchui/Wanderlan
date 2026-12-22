@@ -93,9 +93,10 @@ a router at home does it, also without a local breakout.
 .B Box interfaces
 A box has no address in the VLANs unless it gets one with \fBwanderlan
 interface\fR: by DHCP or entered, with a MAC address that stays the same.
-It is reached there, also through the tunnels, by SSH and ping (more with
-\fB\-\-allow\fR), from the subnet of the VLAN only (more with
-\fB\-\-routes\fR).
+With a VLAN gateway, SSH and ping are open by default to all networks
+routed to the VLAN. Without one only the local subnet can reach the box.
+Use \fB\-\-allow\fR to choose services and \fB\-\-allow\-from\fR to limit
+access to specific sources.
 The route of the box to its uplink never changes: each box interface has a
 routing table of its own.
 The derived MAC address is made from the machine id and the serial number

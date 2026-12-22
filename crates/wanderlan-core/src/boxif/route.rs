@@ -67,13 +67,32 @@ impl Live {
         }
     }
 
-    fn gateway(&self, v6: bool) -> Option<IpAddr> {
+    /// Only a router on this link can carry replies. A configured override
+    /// may no longer fit after DHCP or a router gives us a new prefix.
+    pub(super) fn gateway(&self, v6: bool) -> Option<IpAddr> {
         if v6 {
-            self.gateway6.map(IpAddr::V6)
+            let (net, g) = (self.v6?, self.gateway6?);
+            (g != net.addr()
+                && !g.is_unspecified()
+                && !g.is_loopback()
+                && !g.is_multicast()
+                && g.to_ipv4_mapped().is_none()
+                && (g.is_unicast_link_local() || net.contains(&g)))
+            .then_some(IpAddr::V6(g))
         } else {
-            self.gateway.map(IpAddr::V4)
+            let (net, g) = (self.v4?, self.gateway?);
+            gateway4(net, g).then_some(IpAddr::V4(g))
         }
     }
+}
+
+/// A possible next hop, including the other end of a /31.
+pub(super) fn gateway4(net: Ipv4Net, g: Ipv4Addr) -> bool {
+    g != net.addr()
+        && net.contains(&g)
+        && !g.is_unspecified()
+        && !g.is_broadcast()
+        && (net.prefix_len() >= 31 || (g != net.network() && g != net.broadcast()))
 }
 
 /// A routing rule of a box interface.
@@ -121,24 +140,6 @@ fn any(v6: bool) -> IpNet {
     } else {
         IpNet::V4(Ipv4Net::default())
     }
-}
-
-/// The networks whose devices reach the interface: its subnet, and through
-/// the gateway its `routes` (everything with `default_route`: a prefix of
-/// length 0). The filter lets in no others, as their answers could not go
-/// back. Empty without an address.
-pub fn reach(spec: &BoxSpec, live: &Live, v6: bool) -> Vec<IpNet> {
-    let Some(address) = live.address(v6) else {
-        return Vec::new();
-    };
-    let mut out = vec![address.trunc()];
-    if live.gateway(v6).is_some() {
-        if spec.settings.default_route {
-            return vec![any(v6)];
-        }
-        out.extend(spec.settings.routes.iter().filter(|n| is_v6(n) == v6));
-    }
-    out
 }
 
 fn is_v6(net: &IpNet) -> bool {
@@ -292,9 +293,9 @@ pub fn routes(spec: &BoxSpec, live: &Live) -> BTreeSet<BoxRoute> {
                     add(*net, Some(gateway));
                 }
             }
-            if spec.settings.default_route {
-                add(any(v6), Some(gateway));
-            }
+            // OWN sends replies here whatever the sender's network. Only
+            // rules() can direct new, unbound connections here too.
+            add(any(v6), Some(gateway));
         }
     }
     out
@@ -396,8 +397,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn by_default_only_the_subnet_goes_there() {
-        // The gateway is known (DHCP), but nothing uses it.
+    fn by_default_the_gateway_carries_replies_but_no_new_unbound_connections() {
         let spec = spec(BoxInterface::default());
         assert_eq!(
             texts(&spec, &live()),
@@ -411,11 +411,11 @@ pub(super) mod tests {
         );
         assert_eq!(
             route_texts(&spec, &live()),
-            ["unreachable 0.0.0.0/0", "192.0.2.0/24 dev wlh10"]
-        );
-        assert_eq!(
-            reach(&spec, &live(), false),
-            ["192.0.2.0/24".parse().unwrap()]
+            [
+                "unreachable 0.0.0.0/0",
+                "0.0.0.0/0 via 192.0.2.1 dev wlh10",
+                "192.0.2.0/24 dev wlh10"
+            ]
         );
         assert!(texts(&spec, &Live::default()).is_empty());
     }
@@ -433,18 +433,21 @@ pub(super) mod tests {
             route_texts(&spec, &live()),
             [
                 "unreachable 0.0.0.0/0",
+                "0.0.0.0/0 via 192.0.2.1 dev wlh10",
                 "192.0.2.0/24 dev wlh10",
                 "198.51.100.0/24 via 192.0.2.1 dev wlh10"
             ]
         );
-        assert_eq!(reach(&spec, &live(), false).len(), 2);
         // No gateway yet: the subnet alone.
         let bare = Live {
             gateway: None,
             ..live()
         };
-        assert_eq!(reach(&spec, &bare, false).len(), 1);
-        assert_eq!(route_texts(&spec, &bare).len(), 2);
+        assert_eq!(
+            route_texts(&spec, &bare),
+            ["unreachable 0.0.0.0/0", "192.0.2.0/24 dev wlh10"]
+        );
+        assert!(!texts(&spec, &bare).iter().any(|r| r.contains("198.51.100")));
     }
 
     #[test]
@@ -463,7 +466,6 @@ pub(super) mod tests {
             assert!(rules.contains(&wanted.into()), "{wanted}: {rules:#?}");
         }
         assert!(route_texts(&spec, &live()).contains(&"0.0.0.0/0 via 192.0.2.1 dev wlh10".into()));
-        assert_eq!(reach(&spec, &live(), false), ["0.0.0.0/0".parse().unwrap()]);
         // Without a tunnel that carries the VLAN new connections stay.
         spec.carried = false;
         assert!(texts(&spec, &live()).iter().all(|r| !r.starts_with("327")));
@@ -474,8 +476,17 @@ pub(super) mod tests {
         let spec = spec(BoxInterface::default());
         let live = Live {
             v6: Some("2001:db8:10::57/64".parse().unwrap()),
+            gateway6: Some("fe80::1".parse().unwrap()),
             ..Live::default()
         };
+        assert_eq!(
+            route_texts(&spec, &live),
+            [
+                "unreachable ::/0",
+                "::/0 via fe80::1 dev wlh10",
+                "2001:db8:10::/64 dev wlh10"
+            ]
+        );
         assert_eq!(
             texts(&spec, &live),
             [

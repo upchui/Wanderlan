@@ -2,6 +2,15 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [Unreleased]
+
+- **Upgrading to 1.5.1 changes access to existing box interfaces.** With a
+  VLAN gateway, SSH and ping are now reachable by default from all networks
+  routed to the VLAN. Existing `allow` and `allow_from` restrictions still
+  apply. To keep access local, set `allow_from = ["192.0.2.0/24"]` with
+  your VLAN subnet before upgrading. Include any networks previously
+  allowed through `routes` too. See [Who reaches the box](docs/box-interfaces.md#who-reaches-the-box).
+
 ## [1.5.0] - 2026-12-22
 
 - A box can have an address of its own in VLANs of its network: a [box

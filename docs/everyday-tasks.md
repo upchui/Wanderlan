@@ -77,9 +77,9 @@ address (forward the port at the router in front too). CLI:
 an address, and what is open (SSH and ping); then `c`. CLI: `wanderlan
 interface add 10 --confirm` (DHCP), `wanderlan interface add 20 --ipv4
 192.0.2.57/24 --confirm`; `wanderlan interface` shows the address, `wanderlan
-interface remove 10` removes it. The box is reached there from the subnet of
-the VLAN only; from another one after `wanderlan interface set 10 --routes
-198.51.100.0/24`. The route of the box to its uplink never changes. See [Box
+interface remove 10` removes it. A VLAN gateway lets the box answer other
+networks too. Use `wanderlan interface set 10 --allow-from 192.0.2.0/24` to
+limit access to one subnet. The route to the uplink stays the same. See [Box
 interfaces](box-interfaces.md).
 
 **Let a client change its own tunnel, move it.** Sites, `e` on the site:

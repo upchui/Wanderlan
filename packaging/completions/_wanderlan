@@ -994,10 +994,10 @@ _arguments "${_arguments_options[@]}" : \
 '--tunnel=[The site whose tunnel has a trunk of its own\: the VLAN of that trunk]:SITE:_default' \
 '--mac=[Its MAC address\: "derived" (the default\: computed from this box, the network and the VLAN, the same after a reinstallation), "random" (drawn once and kept) or an address of your own]:MAC:_default' \
 '--ipv4=["dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off"]:IPV4:_default' \
-'--gateway=[The gateway of the VLAN, "auto"\: the one DHCP names. Used only for --routes and --default-route]:GATEWAY:_default' \
+'--gateway=[The VLAN gateway for replies beyond the subnet. "auto" uses the gateway from DHCP]:GATEWAY:_default' \
 '--ipv6=["off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix]:IPV6:_default' \
 '--gateway6=[As --gateway, "auto"\: the router that advertises itself]:GATEWAY6:_default' \
-'--routes=[Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default)\: only the subnet of the VLAN]:ROUTES:_default' \
+'--routes=[Additional networks for new connections from this box through the gateway, e.g. 198.51.100.0/24. Defaults to "none"]:ROUTES:_default' \
 '--default-route=[New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink]:DEFAULT_ROUTE:(on off)' \
 '--dns=[DNS servers for --dns-domains; "none"\: those of DHCP]:DNS:_default' \
 '--dns-domains=[The domains these DNS servers are asked for (needs systemd-resolved); "none" (the default)\: they are only shown]:DNS_DOMAINS:_default' \
@@ -1018,10 +1018,10 @@ _arguments "${_arguments_options[@]}" : \
 '--tunnel=[The site whose tunnel has a trunk of its own]:SITE:_default' \
 '--mac=[Its MAC address\: "derived" (the default\: computed from this box, the network and the VLAN, the same after a reinstallation), "random" (drawn once and kept) or an address of your own]:MAC:_default' \
 '--ipv4=["dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off"]:IPV4:_default' \
-'--gateway=[The gateway of the VLAN, "auto"\: the one DHCP names. Used only for --routes and --default-route]:GATEWAY:_default' \
+'--gateway=[The VLAN gateway for replies beyond the subnet. "auto" uses the gateway from DHCP]:GATEWAY:_default' \
 '--ipv6=["off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix]:IPV6:_default' \
 '--gateway6=[As --gateway, "auto"\: the router that advertises itself]:GATEWAY6:_default' \
-'--routes=[Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default)\: only the subnet of the VLAN]:ROUTES:_default' \
+'--routes=[Additional networks for new connections from this box through the gateway, e.g. 198.51.100.0/24. Defaults to "none"]:ROUTES:_default' \
 '--default-route=[New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink]:DEFAULT_ROUTE:(on off)' \
 '--dns=[DNS servers for --dns-domains; "none"\: those of DHCP]:DNS:_default' \
 '--dns-domains=[The domains these DNS servers are asked for (needs systemd-resolved); "none" (the default)\: they are only shown]:DNS_DOMAINS:_default' \
@@ -1579,7 +1579,7 @@ _wanderlan_commands() {
 'networks:The networks of this box\: one box can take part in several networks, each with its own sites, identity and ports' \
 'upnp:The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing them' \
 'forward:Port forwards of clients\: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments\: the forwards of the network' \
-'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). Only its own subnet, until --routes or --default-route name more. Without arguments\: the interfaces of this box' \
+'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). With a VLAN gateway any routed network can reach it. Use --allow-from to restrict access. Without arguments\: the interfaces of this box' \
 'history:The changes of the network this site kept (its last 100 revisions)\: when each was confirmed here, how it came (made here and by whom, via a peer, a join, the files), which sites signed it and how many lines it changed. With a revision\: what it changed' \
 'revert:Take back the change that made a revision; the changes after it stay (refused where one of them changed the same part again, or where this site did not keep the revision before it). With --to\: the whole network as it was at a revision (later changes and the sites added since go, sites removed since come back). Applied like every change\: who may change what and the signatures count' \
 'backup:Back up this box (as root)\: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of --passphrase-file). \`wanderlan restore\` puts it back' \
@@ -1744,7 +1744,7 @@ _wanderlan__subcmd__help_commands() {
 'networks:The networks of this box\: one box can take part in several networks, each with its own sites, identity and ports' \
 'upnp:The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing them' \
 'forward:Port forwards of clients\: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments\: the forwards of the network' \
-'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). Only its own subnet, until --routes or --default-route name more. Without arguments\: the interfaces of this box' \
+'interface:Addresses of this box itself in VLANs of the network\: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). With a VLAN gateway any routed network can reach it. Use --allow-from to restrict access. Without arguments\: the interfaces of this box' \
 'history:The changes of the network this site kept (its last 100 revisions)\: when each was confirmed here, how it came (made here and by whom, via a peer, a join, the files), which sites signed it and how many lines it changed. With a revision\: what it changed' \
 'revert:Take back the change that made a revision; the changes after it stay (refused where one of them changed the same part again, or where this site did not keep the revision before it). With --to\: the whole network as it was at a revision (later changes and the sites added since go, sites removed since come back). Applied like every change\: who may change what and the signatures count' \
 'backup:Back up this box (as root)\: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of --passphrase-file). \`wanderlan restore\` puts it back' \

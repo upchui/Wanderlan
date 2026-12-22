@@ -47,12 +47,11 @@ wanderlan map add lab 30 native \-\-confirm
 wanderlan forward add office 30 tcp 443 10.30.0.5:8443 \-\-name camera \-\-confirm
 .EE
 .PP
-An address of this box itself in VLAN 10, by DHCP, reached by SSH from its
-subnet; then also from a subnet behind the gateway of that VLAN:
+Give the box an address in VLAN 10 by DHCP and restrict access to the
+local subnet and one network behind the gateway.
 .PP
 .EX
-wanderlan interface add 10 \-\-confirm
-wanderlan interface set 10 \-\-routes 198.51.100.0/24 \-\-confirm
+wanderlan interface add 10 \-\-allow\-from 192.0.2.0/24,198.51.100.0/24 \-\-confirm
 wanderlan interface
 .EE
 .PP

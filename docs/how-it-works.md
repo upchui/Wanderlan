@@ -246,8 +246,10 @@ What it does is constants in
   program is on either, and those of the trunk and the tunnels do not
   change: to them it is one more device. The main routing table does not
   change either. Each has a table of its own (from `0x57800000` on) with
-  its subnet, its `routes` and `unreachable default`, and routing rules of
-  protocol 89 that lead there: 1110 what has its address or is bound to it,
+  its subnet, its `routes`, a default via its gateway when known and
+  `unreachable default` last. Routing rules of protocol 89 lead there.
+  Rule 1110 sends replies with its address and traffic bound to it through
+  this table, even with no `routes` and `default_route = false`. Then come
   1111 the peers (always the main table), 1112 the main table for the
   networks of the interface, without its default route, 1113 and after
   those networks, the longest prefix first, and only with `default_route`

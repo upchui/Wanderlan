@@ -34,8 +34,8 @@ In the terminal UI: VLANs (`3`), `b` for the list, `n` for a new one; or
 address.
 
 Without more, the box gets its address by DHCP, has a MAC address that
-stays the same, and lets in **SSH and ping, from the subnet of the VLAN
-only**. Everything else is closed. Box interfaces are settings of this box
+stays the same, and lets in **SSH and ping**. With a gateway this includes
+all networks routed to the VLAN. Box interfaces are settings of this box
 (`[interfaces.<VLAN>]` in `local.toml`): the other sites do not see them
 among the settings, and need no new version for them. Each VLAN has one at
 most (and one more per [trunk of its own](#several-networks-trunks-of-their-own)).
@@ -55,10 +55,10 @@ allow = ["ssh", "ping", "https"]
 |-----|---------|---------|
 | `mac` | `"derived"` | Its MAC address: `"derived"`, `"random"` or one of your own, see [The MAC address](#the-mac-address). |
 | `ipv4` | `"dhcp"` | `"dhcp"`, an address with the prefix of its subnet (`"192.0.2.57/24"`), or `"off"`. |
-| `gateway` | what DHCP names | The gateway of the VLAN. Used only for `routes` and `default_route`. |
+| `gateway` | what DHCP names | The VLAN gateway for replies beyond the subnet and for outgoing routes. |
 | `ipv6` | `"off"` | `"off"`, `"slaac"` (from the router of the VLAN), or an address with its prefix. |
 | `gateway6` | the router that advertises itself | The same for IPv6. |
-| `routes` | none | Networks behind the gateway that reach the box here, and that the box reaches through it. |
+| `routes` | none | Additional networks for new connections from the box through this gateway. |
 | `default_route` | `false` | `true`: new connections of the box to everywhere else leave here too. |
 | `dns`, `dns_domains` | what DHCP names; none | DNS servers, and the domains they are asked for. |
 | `allow` | `["ssh", "ping"]` | What is open: `ssh`, `ping`, `http`, `https`, `snmp`, or ports such as `"tcp/8443"`, `"udp/5000-5010"`; `[]`: nothing. |
@@ -73,25 +73,37 @@ running and says so.
 
 ## Who reaches the box
 
-By default only the devices **in the subnet of the VLAN**. The gateway,
-from DHCP or entered, is known and shown (`gateway 192.0.2.1: not used`),
-but the box sends nothing through it, so a device of another subnet gets no
-answer, and the filter does not even let it in. Nor does an answer with the
-address of the VLAN ever leave by the uplink.
+**Since 1.5.1, including on upgrade**, any network routed to the VLAN can
+reach the services in `allow` when the box interface has a gateway.
+The box replies with its VLAN address through that gateway. If the gateway
+is missing or expires, only the local subnet can reach it. Replies with
+that address never fall back to the uplink. This applies independently
+to IPv4 and IPv6 on each interface.
 
-Who manages the box from another subnet names it in `routes`:
+For example, a PC at `198.51.100.7` in VLAN 11 connects by SSH to the client
+box at `192.0.2.57` in VLAN 10. The existing firewall allows SSH and routes
+the packet into VLAN 10. The wanderlan server carries VLAN 10 through the
+tunnel to the client box. The SSH server sees `198.51.100.7` unchanged. The
+reply goes through VLAN 10 to the firewall at `192.0.2.1`. No NAT, entry
+for VLAN 11 in `routes`, or `default_route = true` is needed. The SSH server
+must already listen on the VLAN address. wanderlan leaves SSH settings alone.
+
+Choose one of these commands on the client box.
 
 ```sh
-wanderlan interface set 10 --routes 198.51.100.0/24 --confirm
+# DHCP gives 192.0.2.57/24 and names 192.0.2.1 as the router
+wanderlan interface add 10 --ipv4 dhcp --gateway auto --confirm
+# Static address and gateway
+wanderlan interface add 10 --ipv4 192.0.2.57/24 --gateway 192.0.2.1 --confirm
 ```
 
-Then the box answers that network through the gateway of the VLAN, and
-opens its own connections to it that way. `wanderlan interface` and the
-terminal UI say in words what holds: `ssh, ping reachable from its own
-subnet only`, or `… its own subnet and 198.51.100.0/24`.
-
-`allow_from` narrows it further, for the services in `allow`:
-`--allow-from 192.0.2.10` lets in one device.
+**To keep the 1.5.0 limit**, set `allow_from` before updating. For just
+the local subnet use `wanderlan interface set 10 --allow-from 192.0.2.0/24
+--confirm`. If you also accepted networks listed in `routes`, include
+those too, e.g. `allow_from = ["192.0.2.0/24", "198.51.100.0/24"]`. Include
+the desired IPv6 prefixes as well. Keep any narrower restrictions in place.
+An empty `allow_from` removes the source limit. An empty `allow` closes
+all services.
 
 ## The uplink keeps its routes
 
@@ -187,14 +199,14 @@ comes up; `wanderlan interface renew 10` (`g` in the terminal UI) asks now.
 When wanderlan stops, the lease is not given back: the server keeps the
 address for the next start.
 
-**Static.** Address and prefix, the gateway only for `routes` or
-`default_route`.
+**Static.** Enter the address and prefix. For replies beyond the local
+subnet set `gateway` or `gateway6` as well.
 
 **IPv6.** `slaac` takes the prefix the router of the VLAN advertises and
 makes the address from the MAC address, or enter one. Addresses that only
 DHCPv6 gives are not asked for; the status says so where the router wants
-it. Like IPv4, it never changes the routes of the box, not even where the
-router advertises itself as the default router.
+it. An advertised default router carries IPv6 replies in the routing table
+of this interface until its router lifetime expires.
 
 Before an address is used, the box asks in the VLAN whether another device
 has it. If one does, the interface is red and names the MAC address of the

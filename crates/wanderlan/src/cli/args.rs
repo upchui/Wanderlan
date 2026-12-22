@@ -581,9 +581,9 @@ pub enum Command {
     },
     /// Addresses of this box itself in VLANs of the network: an interface
     /// per VLAN, reached through the tunnels and from the trunk like any
-    /// device there (SSH and ping, unless set otherwise). Only its own
-    /// subnet, until --routes or --default-route name more. Without
-    /// arguments: the interfaces of this box.
+    /// device there (SSH and ping, unless set otherwise). With a VLAN
+    /// gateway any routed network can reach it. Use --allow-from to
+    /// restrict access. Without arguments: the interfaces of this box.
     Interface {
         #[command(subcommand)]
         action: Option<InterfaceAction>,
@@ -966,8 +966,8 @@ pub struct InterfaceArgs {
     /// 192.0.2.57/24, or "off".
     #[arg(long)]
     pub ipv4: Option<String>,
-    /// The gateway of the VLAN, "auto": the one DHCP names. Used only for
-    /// --routes and --default-route.
+    /// The VLAN gateway for replies beyond the subnet. "auto" uses the
+    /// gateway from DHCP.
     #[arg(long)]
     pub gateway: Option<String>,
     /// "off" (the default), "slaac" (from the router of the VLAN), or an
@@ -977,9 +977,8 @@ pub struct InterfaceArgs {
     /// As --gateway, "auto": the router that advertises itself.
     #[arg(long)]
     pub gateway6: Option<String>,
-    /// Networks behind the gateway that this box reaches through it and
-    /// that reach this box, e.g. 198.51.100.0/24; "none" (the default): only
-    /// the subnet of the VLAN.
+    /// Additional networks for new connections from this box through the
+    /// gateway, e.g. 198.51.100.0/24. Defaults to "none".
     #[arg(long)]
     pub routes: Option<String>,
     /// New connections of this box to everywhere else leave through the

@@ -1029,7 +1029,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 [\fBlist\fR|\fBadd\fR|\fBset\fR|\fBrenew\fR|\fBremove\fR]
 .YS
 .PP
-Addresses of this box itself in VLANs of the network: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). Only its own subnet, until \-\-routes or \-\-default\-route name more. Without arguments: the interfaces of this box.
+Addresses of this box itself in VLANs of the network: an interface per VLAN, reached through the tunnels and from the trunk like any device there (SSH and ping, unless set otherwise). With a VLAN gateway any routed network can reach it. Use \-\-allow\-from to restrict access. Without arguments: the interfaces of this box.
 .SS "wanderlan interface list"
 .SY "wanderlan interface list"
 [\fB\-\-json\fR]
@@ -1059,7 +1059,7 @@ Its MAC address: "derived" (the default: computed from this box, the network and
 "dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off".
 .TP
 \fB\-\-gateway\fR\ \fIGATEWAY\fR
-The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes and \-\-default\-route.
+The VLAN gateway for replies beyond the subnet. "auto" uses the gateway from DHCP.
 .TP
 \fB\-\-ipv6\fR\ \fIIPV6\fR
 "off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix.
@@ -1068,7 +1068,7 @@ The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes an
 As \-\-gateway, "auto": the router that advertises itself.
 .TP
 \fB\-\-routes\fR\ \fIROUTES\fR
-Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default): only the subnet of the VLAN.
+Additional networks for new connections from this box through the gateway, e.g. 198.51.100.0/24. Defaults to "none".
 .TP
 \fB\-\-default\-route\fR\ \fBon\fR|\fBoff\fR
 New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink.
@@ -1107,7 +1107,7 @@ Its MAC address: "derived" (the default: computed from this box, the network and
 "dhcp" (the default), an address with its prefix such as 192.0.2.57/24, or "off".
 .TP
 \fB\-\-gateway\fR\ \fIGATEWAY\fR
-The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes and \-\-default\-route.
+The VLAN gateway for replies beyond the subnet. "auto" uses the gateway from DHCP.
 .TP
 \fB\-\-ipv6\fR\ \fIIPV6\fR
 "off" (the default), "slaac" (from the router of the VLAN), or an address with its prefix.
@@ -1116,7 +1116,7 @@ The gateway of the VLAN, "auto": the one DHCP names. Used only for \-\-routes an
 As \-\-gateway, "auto": the router that advertises itself.
 .TP
 \fB\-\-routes\fR\ \fIROUTES\fR
-Networks behind the gateway that this box reaches through it and that reach this box, e.g. 198.51.100.0/24; "none" (the default): only the subnet of the VLAN.
+Additional networks for new connections from this box through the gateway, e.g. 198.51.100.0/24. Defaults to "none".
 .TP
 \fB\-\-default\-route\fR\ \fBon\fR|\fBoff\fR
 New connections of this box to everywhere else leave through the gateway too ("on") or by the uplink as before ("off", the default). The tunnels always stay on the uplink.
@@ -1496,7 +1496,7 @@ Its MAC address, by which a DHCP server knows the box. \fB"derived"\fR: computed
 Its IPv4 address: from the DHCP server of the VLAN, or this one, e.g. \fB"192.0.2.57/24"\fR. Default: \fBdhcp\fR.
 .TP
 \fBgateway\fR = \fIIPv4 address\fR
-The gateway of the VLAN. It is used only for \fBroutes\fR and \fBdefault_route\fR. Default: \fBwhat DHCP names\fR.
+The gateway for replies beyond the VLAN subnet. Without a gateway only the local subnet can reach the box. Default: \fBwhat DHCP names\fR.
 .TP
 \fBipv6\fR = \fI"off", "slaac" or address/prefix\fR
 Its IPv6 address: from the router advertisements of the VLAN and the MAC address, or this one, e.g. \fB"2001:db8::57/64"\fR. Default: \fBoff\fR.
@@ -1505,7 +1505,7 @@ Its IPv6 address: from the router advertisements of the VLAN and the MAC address
 As \fBgateway\fR, for IPv6. Default: \fBthe router that advertises itself\fR.
 .TP
 \fBroutes\fR = \fIarray of networks\fR
-Networks behind the gateway that the box reaches through this interface and answers there, e.g. \fB["198.51.100.0/24"]\fR. Without them it is reached from the subnet of the VLAN only.
+Additional networks for new connections from the box through the gateway, e.g. \fB["198.51.100.0/24"]\fR. Replies need no entry.
 .TP
 \fBdefault_route\fR = \fIboolean\fR
 New connections of the box to everywhere leave here, while a tunnel with the VLAN is up; what wanderlan itself sends, and networks the box knows another way to, stay where they are. One interface of the box can have it. Default: \fBfalse\fR.
@@ -1520,7 +1520,7 @@ Only names in these domains are asked there, and only on a box with systemd\-res
 What the VLAN reaches on the box: \fBssh\fR, \fBping\fR, \fBhttp\fR, \fBhttps\fR, \fBsnmp\fR, or ports such as \fB"tcp/8443"\fR and \fB"udp/5000\-5010"\fR. All else is closed, and the ports of wanderlan always are. Default: \fB["ssh", "ping"]\fR.
 .TP
 \fBallow_from\fR = \fIarray of networks\fR
-Who reaches \fBallow\fR, of the senders the box answers (its subnet and \fBroutes\fR). Default: \fBall the box answers\fR.
+Limit access to the services in \fBallow\fR to these sources. With a gateway, the default includes all routed networks, also on upgrade to 1.5.1. Default: \fBall the box answers\fR.
 .SS "local.toml: [tunnels.\(dq<identity>\(dq.interfaces.<VLAN>]"
 The same in the VLANs of the tunnel to one site, where that tunnel has a trunk of its own.
 .TP
@@ -1702,9 +1702,10 @@ a router at home does it, also without a local breakout.
 .B Box interfaces
 A box has no address in the VLANs unless it gets one with \fBwanderlan
 interface\fR: by DHCP or entered, with a MAC address that stays the same.
-It is reached there, also through the tunnels, by SSH and ping (more with
-\fB\-\-allow\fR), from the subnet of the VLAN only (more with
-\fB\-\-routes\fR).
+With a VLAN gateway, SSH and ping are open by default to all networks
+routed to the VLAN. Without one only the local subnet can reach the box.
+Use \fB\-\-allow\fR to choose services and \fB\-\-allow\-from\fR to limit
+access to specific sources.
 The route of the box to its uplink never changes: each box interface has a
 routing table of its own.
 The derived MAC address is made from the machine id and the serial number
@@ -2128,12 +2129,11 @@ wanderlan map add lab 30 native \-\-confirm
 wanderlan forward add office 30 tcp 443 10.30.0.5:8443 \-\-name camera \-\-confirm
 .EE
 .PP
-An address of this box itself in VLAN 10, by DHCP, reached by SSH from its
-subnet; then also from a subnet behind the gateway of that VLAN:
+Give the box an address in VLAN 10 by DHCP and restrict access to the
+local subnet and one network behind the gateway.
 .PP
 .EX
-wanderlan interface add 10 \-\-confirm
-wanderlan interface set 10 \-\-routes 198.51.100.0/24 \-\-confirm
+wanderlan interface add 10 \-\-allow\-from 192.0.2.0/24,198.51.100.0/24 \-\-confirm
 wanderlan interface
 .EE
 .PP
