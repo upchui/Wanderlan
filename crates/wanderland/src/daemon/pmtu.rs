@@ -574,6 +574,7 @@ mod tests {
 
     #[test]
     fn learned_lane_endpoints_drive_the_limits_for_tcp_and_full_udp_frames() {
+        use wanderlan_core::identity::WgSecret;
         use wanderlan_core::sys::WgPeerState;
 
         let (cfg, mut runtime, peer) = encrypted_tunnel();
