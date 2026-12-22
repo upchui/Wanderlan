@@ -1680,6 +1680,12 @@ impl RelayMaps {
         self.fdb.delete(&key.bytes())
     }
 
+    /// The tunnel a MAC is behind in the mirror of the FDB, where it is
+    /// there.
+    pub fn fdb_of(&self, key: FdbKey) -> Result<Option<u32>, String> {
+        Ok(self.fdb.lookup(&key.bytes())?.map(|v| u32_at(&v, 0)))
+    }
+
     /// The MACs in the mirror of the FDB, with their tunnels.
     pub fn fdb(&self) -> Result<Vec<(FdbKey, u32)>, String> {
         Ok(self

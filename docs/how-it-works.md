@@ -1799,6 +1799,30 @@ every connection of a tunnel with one lane or of one where an end sends
 no relay bit (such as a box with `shape` and `[priority]`), whatever lanes are set
 there.
 
+The program looks the MAC up in a copy of the bridges' tables. The relay
+reads them again every second, and at once when a bridge learns a MAC at
+the port of a tunnel, but then at most ten times a second. A connection
+to a MAC that is not in the copy yet passes unsplit to its end, as the
+very first to a device that had to be found by ARP does. Measured in a
+virtual machine, a learned MAC was in the copy after 0.2 to 0.6 ms (1.4 ms
+at most), and after up to 100 ms where another one had been learned just
+before.
+
+The copy never has a MAC the bridge has forgotten. The bridge floods a SYN
+to such a MAC: into the tunnel, where the relay would answer it, and out of
+the ports of this box, where the device itself would if it moved here from
+the other site and has not sent anything since. The client would get two
+answers and the connection would break. So the daemon empties the copy
+before it makes the bridges forget what they learned, as it does when the
+topology changes and again 10 and 30 s later, and fills it from what they
+learn afterwards. A MAC that the bridge has at another port now, or no
+more, goes from the copy as soon as the bridge says so, and one that nothing
+came from for almost the ageing time of the bridge (5 min) goes 6 s before
+the bridge forgets it. The first connection to a device after that passes
+unsplit to its end; from its answer the bridge learns the MAC, and the
+connections after it are split (as above: after 0.1 s at the latest). What is
+split already goes on: the copy counts for new connections only.
+
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
 on the box, `rv<k>` in the namespace, at most 64), where the relay's
@@ -2436,8 +2460,7 @@ that really drops it waits about 3 s for each connection, which then
 goes on as plain TCP); the rules and
 routes above; the relay's chains in `ip wanderlan`; its veths and
 namespace, and its maps pinned below `/sys/fs/bpf/wanderlan/relay`;
-`relay.json` (what it added to the path manager, for the cleanup) and
-`relay-destinations.json` (the MACs its splits went to, kept a day) in
+and `relay.json` (what it added to the path manager, for the cleanup) in
 `/var/lib/wanderlan`. Once no network has tunnels with lanes and no leg
 is left (a reset, the last tunnel gone), all of it goes, the limits and
 the two settings back; the stop removes it all, and `wanderland

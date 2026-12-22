@@ -59,7 +59,7 @@ use wanderlan_core::relay::{
     self, Header, Reply, SplitSocket, Status, Syn, network_id, split_id, split_opts,
 };
 use wanderlan_core::sys::relay_hook::{
-    AnyFlow, DivKey, DivKey6, DivValue, FdbKey, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
+    AnyFlow, DivKey, DivKey6, DivValue, Flow, Flow6, FlowKeys, InjKey, InjKey6, InjValue,
     RelayMaps, now_ns,
 };
 use wanderlan_core::sys::relay_net::{self, RelayNs};
@@ -930,14 +930,6 @@ impl Splitter {
             return;
         };
         self.shared.hold(keys.flow());
-        // The MAC the device's SYN went to (the far router or the server):
-        // the mirror keeps it after the bridge forgot it.
-        let to = FdbKey {
-            net: bridge,
-            vlan,
-            mac: inj.src,
-        };
-        self.shared.split_to(to, div.vx);
         let ctx = Ctx {
             side: Side::Device,
             shown: self.next_id(),
