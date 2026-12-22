@@ -1948,6 +1948,16 @@ bytes that the path does not keep: while the tunnel carries what its limit
 lets out, the window does not grow because of it, and where the line falls
 below the limit the ping gets short again within seconds.
 
+With traffic such as a video beside the relay, both together can fill the
+send limit while the relay alone carries much less. The box counts the
+bytes sent by the whole tunnel and the bytes its limit allowed over the
+same time, including brief changes of rate by `auto`. At 90 % of that
+allowance, or when the legs alone carry 80 % of the limit, the relay uses
+what their subflows delivered to judge their rate. A burst into the sockets
+then cannot start the congestion control anew. The relay keeps this rule
+for five seconds after the last such sample. Turning the limit off ends it
+at the next tick.
+
 How the cap works: an MPTCP connection keeps each byte it was given in
 its send buffer until the peer acknowledged it, so the send buffers of the
 busy legs together are a window (`SO_SNDBUF`, which holds for the
@@ -2042,7 +2052,9 @@ relay steers that window by a round trip, not by a rate:
   counts as a stuck lane only below four fifths of it (four connections on
   a real line kept 0.6, each push took them for stuck and a third of their
   window). Pushes that find nothing come ever less often, every 48 s at
-  last.
+  last. The relay keeps separate best rates for one and for several busy
+  legs. When it switches between the two during a push or before it can
+  judge the result, it discards the comparison.
 * Where the probes stay above the aim by half its queue though the window
   went down by a fifth (or may not go down, or the transfer just began),
   the legs get half the window for one second (a **dip**), and no more

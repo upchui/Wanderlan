@@ -210,7 +210,8 @@ pub struct PeerInput {
     /// The send limit of the tunnel now (bits/s; [`crate::sendlimit`]; 0:
     /// it knows no rate yet), where it has one: what the legs hold goes by
     /// it ([`cap::Caps::set_limits`]).
-    pub limit_bps: Option<u64>,
+    /// The counters include traffic beside the legs.
+    pub limit: Option<(u64, crate::sendlimit::Passed)>,
     /// The daemon's last probe of the peer that was answered: when, and its
     /// round trip (for the wait of the path without load, [`cap`]).
     pub probed: Option<(std::time::Instant, Duration)>,
@@ -1298,7 +1299,7 @@ mod tests {
                     mtu: 1420,
                     tunnel: None,
                     queue_ms: None,
-                    limit_bps: None,
+                    limit: None,
                     probed: None,
                     round_trips: None,
                 })
