@@ -353,7 +353,9 @@ impl Netlink {
         }
     }
 
-    pub(super) async fn wg_device(&self, index: u32) -> SysResult<Option<WgDevice>> {
+    /// The UDP port and peers, including their current (possibly learned)
+    /// endpoints, without dumping inner addresses and routes for each lane.
+    pub async fn wg_transport(&self, index: u32) -> SysResult<Option<WgDevice>> {
         let op = format!("read WireGuard device #{index}");
         let msg = WireguardMessage {
             cmd: WireguardCmd::GetDevice,
@@ -372,6 +374,13 @@ impl Netlink {
             }
             r => r?,
         }
+        Ok(Some(device))
+    }
+
+    pub(super) async fn wg_device(&self, index: u32) -> SysResult<Option<WgDevice>> {
+        let Some(mut device) = self.wg_transport(index).await? else {
+            return Ok(None);
+        };
         let (addresses, routes) = self.inner_state(index).await?;
         device.addresses = addresses;
         device.routes = routes;

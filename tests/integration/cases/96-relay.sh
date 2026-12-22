@@ -903,8 +903,6 @@ relay_legdiag96() {
 wait_eq 90 "natc1: one leg each way again" "$want" relay_legs96 natc1 || relay_legdiag96
 wait_eq 30 "site2: the same legs" "$want" relay_legs96 site2 || relay_legdiag96
 
-# (Before the path of 1492 below: the kernel keeps a smaller path MTU it once
-# learned for 10 minutes, and fragments every full tunnel packet meanwhile.)
 begin "Lane relay: the legs' packets leave their MPTCP option at home"
 
 check "natc1: the programs of every WireGuard device take them, both ways" \
@@ -1052,7 +1050,7 @@ frags96() { # frags96 <box>: the IPv4 fragments its kernel made (FragCreates)
 dev96() { # dev96 <box> <address>: the interface it reaches the address by
   x "$1" "ip -o route get $2" | grep -o 'dev [^ ]*' | cut -d' ' -f2
 }
-# relay_fit96 <path MTU> <leg MTU> <tag>: both boxes' legs carry no
+# relay_fit96 <path MTU> <leg MTU> <tag> [return leg MTU]: both boxes' legs carry no
 # timestamps; 16 MiB each way through the splits arrive byte-exact; on the
 # path the largest packet of the legs each way is the leg MTU (what is left
 # of a packet without its MPTCP option) and the headers of WireGuard and
@@ -1061,7 +1059,7 @@ dev96() { # dev96 <box> <address>: the interface it reaches the address by
 # (The subflows' own path MTU, as ss shows it, changes only when they next
 # send: their packets on the path tell it.)
 relay_fit96() {
-  local pmtu=$1 mtu=$2 tag=$3 s n none ts mtus before after dev sizes up down me
+  local pmtu=$1 mtu=$2 tag=$3 back=${4:-$2} s n none ts mtus before after dev sizes up down me
   for s in natc1:site2 site2:natc1; do
     wait_eq 60 "path $pmtu: ${s%%:*}: the legs' packets go without the MPTCP option" true \
       relay_st96 "${s%%:*}" "${s#*:}" '.short'
@@ -1115,17 +1113,17 @@ relay_fit96() {
   # legs' 1456 since these go without the MPTCP option), a search from the
   # start sixteen. Up to four larger ones were allowed for them before, and
   # the check failed when a measurement fell into the transfer.
-  sizes=$(x natc1 "awk -v me=$me -v top=$((mtu + 32)) '{ l = 0; for (i = 1; i < NF; i++) if (\$i == \"length\") l = \$(i + 1) + 0
+  sizes=$(x natc1 "awk -v me=$me -v top=$((mtu + 32)) -v back=$((back + 32)) '{ l = 0; for (i = 1; i < NF; i++) if (\$i == \"length\") l = \$(i + 1) + 0
       w = index(\$3, me \".\") == 1 ? \"out\" : \"in\"
-      c[w \" \" l]++; if (l > top) big[w]++ }
+      c[w \" \" l]++; if (l > (w == \"out\" ? top : back)) big[w]++ }
     END { for (k in c) { split(k, a, \" \"); if (c[k] > n[a[1]]) { n[a[1]] = c[k]; m[a[1]] = a[2] } }
       print m[\"out\"] + 0, n[\"out\"] + 0, big[\"out\"] + 0, m[\"in\"] + 0, n[\"in\"] + 0, big[\"in\"] + 0 }' /tmp/fit96.txt")
   info "path $pmtu: the legs' packets on natc1's way out: UDP payload of most, how many, how many larger; on its way in: $sizes"
   read -r -a sizes <<<"$sizes"
   check "path $pmtu ($tag): natc1's legs send packets of $((mtu + 60)) bytes on the path (UDP payload $((mtu + 32))), none larger" \
     test "${sizes[0]:-0}" = $((mtu + 32)) -a "${sizes[1]:-0}" -ge 1000 -a "${sizes[2]:-9}" = 0
-  check "path $pmtu ($tag): site2's too" \
-    test "${sizes[3]:-0}" = $((mtu + 32)) -a "${sizes[4]:-0}" -ge 1000 -a "${sizes[5]:-9}" = 0
+  check "path $pmtu ($tag): site2 sends packets of $((back + 60)) bytes, none larger" \
+    test "${sizes[3]:-0}" = $((back + 32)) -a "${sizes[4]:-0}" -ge 1000 -a "${sizes[5]:-9}" = 0
 }
 relay_fit96 1500 1440 "fragments pass"
 
@@ -1316,16 +1314,60 @@ wait_eq 90 "natc1 bundles to site2 again" "true true true true" bund96 natc1 sit
 wait_eq 90 "site2: natc1 is ready for the relay again" true relay_st96 site2 natc1 '.ready'
 # (natc1 says ready until it sees that its legs are gone with site2's daemon.)
 wait_for 90 "natc1 splits a connection of its client to site2's again" relay_once96
-for s in natc1 site2; do
-  info "$s: fragments that came in and were dropped: $(x "$s" "nft list chain ip frag96 pre | grep -o 'packets [0-9]*'")"
-  frag_drop96 "$s" delete
-done
+
+begin "Lane relay: the path recovers before the local route does"
+
+# Keep dropping fragments. The DF probes ignore the cached exception on
+# natc1, whereas every lane's WireGuard packet is subject to it.
+lane_mtus96() { # <box> <inner peer address> <short route MTU>
+  x "$1" "for table in 1464270848 1464270849 1464270850 1464270851; do
+    ip route show table \$table | grep -q '^$2 dev wlgx[0-3]* .*mtu lock $3 ' || exit 1
+  done"
+}
+outer_mtu96() {
+  local route
+  route=$(x natc1 "ip -o route get 10.100.2.10 ipproto udp sport 51823 dport 51823") || return 1
+  awk '/ dev / { for (i=1; i<NF; i++) if ($i=="mtu") { print $(i+1); exit }
+                 print "link" }' <<<"$route"
+}
+outer_restored96() { case "$(outer_mtu96)" in link|1500) return 0;; *) return 1;; esac; }
+wait_eq 60 "natc1 sees the smaller path before recovery" 1492 relay_peer96 natc1 site2 .pmtu
 x router "ip link set dev $r2 mtu 1500"
 x site2 "ip link set dev $s2ul mtu 1500"
 xq natc1 "wanderlan probe"
 xq site2 "wanderlan probe"
-wait_for 90 "path 1500 again: the lane tables lead with MTU 1468 again" \
-  eval "x natc1 \"ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*mtu lock 1468 '\" && x site2 \"ip route show table 1464270849 | grep -q '^$n1 dev wlgx1 .*mtu lock 1468 '\""
+wait_eq 90 "the DF probes from natc1 find 1500 again" 1500 relay_peer96 natc1 site2 .pmtu
+wait_for 90 "site2 can use 1500 on the way back" lane_mtus96 site2 "$n1" 1468
+info "natc1 after the DF search: $(x natc1 'ip -o route get 10.100.2.10')"
+if [ "$(outer_mtu96)" = 1492 ]; then
+  wait_eq 30 "the split and MSS still fit 1492" "1370 1330" \
+    relay_peer96 natc1 site2 '"\(.split_above) \(.mss)"'
+  check "all four tables at natc1 still fit 1492" lane_mtus96 natc1 "$s2" 1452
+  # Include the first fragments that tc hands to ports 51825 to 51827.
+  # Exclude deliberate control-probe fragments and the inner VXLAN.
+  x site2 "nft insert rule ip frag96 pre 'iifname != \"wlg*\" udp dport 51823-51827 ip frag-off & 0x2000 != 0' counter"
+  relay_fit96 1500 1424 "natc1 still caches 1492, fragments lost" 1440
+  read -r ok _ <<<"$(comp_udp96 1472)"
+  check "full UDP datagrams pass while natc1 still caches 1492" test "$ok" = true
+  check "the exception was present throughout both transfers" test "$(outer_mtu96)" = 1492
+  # The same daemons must recover without a restart, a cache reset or a
+  # manual probe. The timeout covers the usual 600 s ICMP exception.
+  wait_for 660 "natc1's route no longer limits the path" outer_restored96
+  wait_for 90 "all four tables grow again" lane_mtus96 natc1 "$s2" 1468
+  wait_eq 90 "the split and MSS grow again" "1386 1346" \
+    relay_peer96 natc1 site2 '"\(.split_above) \(.mss)"'
+  relay_fit96 1500 1440 "cache expired, fragments still lost"
+  read -r ok _ <<<"$(comp_udp96 1472)"
+  check "full UDP datagrams pass after recovery" test "$ok" = true
+  check "site2 received no fragmented WireGuard packets" \
+    x site2 "nft list chain ip frag96 pre | grep 'dport 51823' | grep -q 'counter packets 0 '"
+else
+  fail "missing regression precondition: no 1492 exception on natc1 after the DF search"
+fi
+for s in natc1 site2; do
+  info "$s: fragments that came in and were dropped: $(x "$s" "nft list chain ip frag96 pre | grep -o 'packets [0-9]*'")"
+  frag_drop96 "$s" delete
+done
 
 begin "Lane relay: a lane that goes down, its subflows ride another"
 
@@ -1481,16 +1523,7 @@ check "natc1: its program of wlgx compresses nothing (it decodes still)" \
   x natc1 "wl-hooks wlgx ingress | grep -q ' decomp' && ! wl-hooks wlgx egress | grep -q ' comp='"
 comp_pass96 "off at site2" none
 # Fragments lost on the path of 1500 with the compression off: both boxes
-# split, UDP of the devices' sockets passes both ways. (natc1's kernel may
-# still hold the path MTU of 1492 to site2 that the router told it by
-# ICMP in the path of 1492 above, for ten minutes: it would cut the
-# WireGuard packets of 1500 bytes itself, and the drops would lose them;
-# the probes of the daemon ignore it and find 1500. The MTU of its
-# interface down and up again resets it.)
-ul96=$(dev96 natc1 10.100.2.10)
-x natc1 "m=\$(cat /sys/class/net/$ul96/mtu); ip link set dev $ul96 mtu 1280 && ip link set dev $ul96 mtu \$m"
-check "natc1 holds no path MTU below 1500 to site2 (before the drops)" \
-  x natc1 "ip route get 10.100.2.10 | grep -o ' mtu [0-9]*' | awk '\$2 < 1500 { low = 1 } END { exit low }'"
+# split, UDP of the devices' sockets passes both ways.
 for s in natc1 site2; do frag_drop96 "$s" add; done
 xq natc1 "wanderlan probe"
 xq site2 "wanderlan probe"

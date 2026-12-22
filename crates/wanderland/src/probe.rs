@@ -407,6 +407,10 @@ pub struct PeerProbe {
     pub pmtu: Option<u16>,
     /// When the path MTU was last measured.
     pub pmtu_measured: Option<SystemTime>,
+    /// The local route changed or stopped limiting this peer. Confirm the
+    /// path again on its next successful round trip.
+    #[serde(skip)]
+    pub mtu_again: bool,
     /// Fragmented packets do not reach the peer (`None`: not tested, or a
     /// full frame fits the path).
     pub fragments_lost: Option<bool>,
@@ -533,8 +537,14 @@ pub type ProbeTable = Arc<RwLock<BTreeMap<SiteId, PeerProbe>>>;
 /// Events for the controller.
 #[derive(Debug)]
 pub enum ProbeEvent {
-    /// The measured path MTU of a peer changed.
-    Pmtu { peer: SiteId, pmtu: Option<u16> },
+    /// A successful DF search, even if the answer stayed the same. A
+    /// search already in flight when the route changed cannot clear a cap.
+    Pmtu {
+        peer: SiteId,
+        target: SocketAddr,
+        started: Instant,
+        pmtu: u16,
+    },
     /// Whether fragmented packets reach a peer changed (`None`: not tested,
     /// or a full frame fits the path).
     Fragments { peer: SiteId, lost: Option<bool> },
@@ -2853,8 +2863,17 @@ async fn probe_peer(
         }
 
         let mtu_interval = shared.config.borrow().mtu_interval;
+        if mtu_interval.is_some()
+            && rtt.is_some()
+            && let Ok(mut t) = table.write()
+            && let Some(entry) = t.get_mut(&name)
+            && std::mem::take(&mut entry.mtu_again)
+        {
+            next_mtu = Some(Instant::now());
+        }
         let due = next_mtu.is_some_and(|t| Instant::now() >= t);
         if let (Some(interval), true, Some(rtt)) = (mtu_interval, due, rtt) {
+            let started = Instant::now();
             // A loaded uplink answers late: wait at least twice the round trip.
             let timeout = (rtt * 2).clamp(MTU_TIMEOUT, MTU_TIMEOUT_MAX);
             let family = mtu::Family::of(target.ip());
@@ -2954,7 +2973,16 @@ async fn probe_peer(
                     ),
                 }
                 last_pmtu = pmtu;
-                let _ = events.send(ProbeEvent::Pmtu { peer: name, pmtu }).await;
+            }
+            if let Some(pmtu) = measured {
+                let _ = events
+                    .send(ProbeEvent::Pmtu {
+                        peer: name,
+                        target,
+                        started,
+                        pmtu,
+                    })
+                    .await;
             }
             // Whether fragments get through: after every measurement, also
             // one that found the path as it was (a path may begin or stop
