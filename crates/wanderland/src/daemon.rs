@@ -2614,6 +2614,8 @@ impl Controller {
     /// and forth: the IPv4 MSS in the name of the outgoing program of a
     /// tunnel (`mss=1406/1386`), that of the smallest path with that MSS
     /// through such a tunnel ([`wanderlan_core::mtu::Encap::pmtu_for_mss`]).
+    /// Only where the tunnels are still there (a crash without the cleanup of
+    /// the service): one that is built anew asks the path first.
     fn seed_measurements(&mut self, actual: &reconcile::Actual) {
         let Some(cfg) = &self.config else { return };
         if cfg.mss().is_some() {
@@ -2646,6 +2648,7 @@ impl Controller {
                     wireguard: cfg.network.tunnel_encrypted(cfg.self_id(), peer.id),
                 };
                 self.runtime.pmtu.insert(peer.id, encap.pmtu_for_mss(mss));
+                self.path_mtus.entry(peer.id).or_default().adopt();
             }
         }
     }
@@ -3546,12 +3549,16 @@ impl Controller {
                 pmtu,
             }) => {
                 let known = self.probe_config.borrow().peers.contains_key(&peer);
+                // (Before its identity is confirmed there is no tunnel to
+                // the peer. The one built then takes the size.)
+                let confirmed = self.runtime.identity.get(&peer) == Some(&PeerIdentity::Confirmed);
                 if known
                     && self
                         .path_mtus
                         .entry(peer)
                         .or_default()
                         .measured(target, started, pmtu)
+                    && confirmed
                 {
                     self.reconcile().await;
                 }

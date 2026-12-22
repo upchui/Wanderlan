@@ -1367,6 +1367,111 @@ if [ "$(outer_mtu96)" = 1492 ]; then
 else
   fail "missing regression precondition: no 1492 exception on natc1 after the DF search"
 fi
+
+begin "MTU: a restart begins with the size the path takes then"
+
+# Fragments are still dropped. The log tells every size a tunnel had.
+# path96 <mtu>: the path between site2 and the router
+path96() {
+  x router "ip link set dev $r2 mtu $1"
+  x site2 "ip link set dev $s2ul mtu $1"
+}
+# sizes96 <box> <peer> <lines>: the sizes of its tunnel to the peer that it
+# told after these lines of its log, a repeated one once
+sizes96() {
+  x "$1" "tail -n +$(($3 + 1)) /var/log/wanderland.log | sed 's/\x1b\[[0-9;]*m//g' |
+    sed -n 's/.*Usable outer MTU to \"$2\" is \([0-9]*\) bytes.*/\1/p' | uniq | paste -sd' '"
+}
+marks96() { mark_natc1=$(log_lines96 natc1) mark_site2=$(log_lines96 site2); }
+# early96: the MSS of the first connection between the clients (it keeps
+# it, whatever the tunnel finds later)
+early96() {
+  x c-natc1 "for i in \$(seq 150); do
+      timeout 1 nc -z -w 1 10.20.0.2 5199 && break; sleep 0.1
+    done; sleep 0.2
+    (sleep 1 | timeout 3 nc 10.20.0.2 5199 >/dev/null 2>&1 &); sleep 0.4
+    ss -tinH state established 'dport = :5199' | grep -o ' mss:[0-9]*' | head -n 1 | cut -d: -f2"
+}
+# restart96 <tag> <size> <least MSS> <box>...: these boxes restart at
+# once. From marks96 until 20 s after both are ready again no tunnel has
+# another size (a wrong one lasted for 14 to 20 s after the start), and
+# those that restarted say theirs.
+restart96() {
+  local tag=$1 want=$2 least=$3 s peer mark sizes mss jobs=()
+  shift 3
+  for s in "$@"; do
+    xp "$s" "$relay_env wl-daemon restart" &
+    jobs+=($!)
+  done
+  wait "${jobs[@]}"
+  mss=$(early96)
+  check "$tag: the first connection between the clients has an MSS of ${mss:-none}, at least $least" \
+    test "${mss:-0}" -ge "$least"
+  wait_eq 90 "$tag: natc1: site2 is ready for the relay" true relay_st96 natc1 site2 '.ready'
+  wait_eq 90 "$tag: site2: natc1 is ready for the relay" true relay_st96 site2 natc1 '.ready'
+  sleep 20
+  for s in natc1:site2 site2:natc1; do
+    peer=${s#*:} s=${s%%:*}
+    mark=mark_$s
+    sizes=$(sizes96 "$s" "$peer" "${!mark}")
+    case " $* " in
+      *" $s "*) check "$tag: $s began and stayed with $want (said ${sizes:-nothing})" test "$sizes" = "$want" ;;
+      *) check "$tag: $s had no size but $want (said ${sizes:-nothing})" test "${sizes:-$want}" = "$want" ;;
+    esac
+  done
+}
+x c-site2 "touch /tmp/early96; (while [ -e /tmp/early96 ]; do timeout 20 nc -l 5199; done) >/dev/null 2>&1 &"
+marks96
+restart96 "path 1500, both restarted" 1500 1334 natc1 site2
+marks96
+restart96 "path 1500, natc1 restarted" 1500 1334 natc1
+marks96
+restart96 "path 1500, site2 restarted" 1500 1334 site2
+relay_fit96 1500 1440 "after restarts, fragments lost"
+
+# The path is smaller when natc1 comes back after a stop.
+x natc1 "wl-daemon stop"
+marks96
+path96 1492
+restart96 "path 1492 since natc1's stop" 1492 1318 natc1
+marks96
+restart96 "path 1492, both restarted" 1492 1318 natc1 site2
+relay_fit96 1492 1424 "after restarts, fragments lost"
+
+# And larger again, while natc1's kernel keeps 1492 for its WireGuard: the
+# tunnel has that size until the kernel forgets it. (After up to 600 s, as
+# above. Here its route is set anew, and what it kept goes with the old one.)
+x natc1 "wl-daemon stop"
+path96 1500
+xq site2 "wanderlan probe"
+check "natc1's kernel keeps 1492 while its daemon is stopped" test "$(outer_mtu96)" = 1492
+marks96
+restart96 "path 1500 since natc1's stop, its kernel keeps 1492" 1492 1318 natc1
+relay_fit96 1500 1424 "natc1 keeps 1492 after its start, fragments lost" 1440
+x natc1 'via=$(ip -4 route show default | head -n 1); ip -4 route del $via && ip -4 route add $via'
+check "natc1's kernel has forgotten 1492" outer_restored96
+wait_for 90 "path 1500 since natc1's stop: its tables grow" lane_mtus96 natc1 "$s2" 1468
+wait_for 90 "path 1500 since natc1's stop: site2's too" lane_mtus96 site2 "$n1" 1468
+
+# A crash leaves the tunnel there with the size of before: on a path that
+# is smaller now it goes down with the first answer.
+x natc1 'kill -9 "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid'
+marks96
+path96 1492
+restart96 "path 1492 since natc1's crash" 1492 1318 natc1
+relay_fit96 1492 1424 "after a crash, fragments lost"
+path96 1500
+x natc1 'via=$(ip -4 route show default | head -n 1); ip -4 route del $via && ip -4 route add $via'
+xq natc1 "wanderlan probe"
+xq site2 "wanderlan probe"
+wait_for 90 "path 1500 after the crash: natc1's tables grow" lane_mtus96 natc1 "$s2" 1468
+wait_for 90 "path 1500 after the crash: site2's too" lane_mtus96 site2 "$n1" 1468
+relay_fit96 1500 1440 "after all restarts, fragments lost"
+read -r ok _ <<<"$(comp_udp96 1472)"
+check "full UDP datagrams pass after all restarts" test "$ok" = true
+check "site2 received no fragmented WireGuard packets in all this" \
+  x site2 "nft list chain ip frag96 pre | grep 'dport 51823' | grep -q 'counter packets 0 '"
+x c-site2 "rm -f /tmp/early96; pkill -f 'nc -l 5199'" || true
 for s in natc1 site2; do
   info "$s: fragments that came in and were dropped: $(x "$s" "nft list chain ip frag96 pre | grep -o 'packets [0-9]*'")"
   frag_drop96 "$s" delete

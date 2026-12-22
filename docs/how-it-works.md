@@ -745,11 +745,17 @@ edit is put onto it (if both changed the same, the edit is kept as
 The daemon measures the path MTU to every neighbour with UDP probes that
 have the DF bit set: at start, every `mtu_probe_interval`, when a
 neighbour becomes reachable again and when its daemon starts again
-(another run or version). The first measurement is a binary
-search; a later one starts at the last result: where the path is as it
-was, two probes tell (that size arrives, one byte more does not; that one
-is sent once), else the search goes on above or below it. `wanderlan
-probe` (`p` in the terminal UI) searches anew. A size counts as too large
+(another run or version). With the first answer of a neighbour, before
+the tunnel to it is built, the usual sizes (a full frame, 1500, 1492,
+1480, 1420 and 1280 bytes) go out all at once: the tunnel begins with the
+largest that arrives, so a restart neither starts below the path nor
+trusts a size from before it. This takes one round trip, and up to 0.4 s
+(at least two round trips) where a larger one is lost. The first
+measurement is a binary search from there; a later one starts at the last
+result: where the path is as it was, two probes tell (that size arrives,
+one byte more does not; that one is sent once), else the search goes on
+above or below it. `wanderlan probe` (`p` in the terminal UI) searches
+anew. A size counts as too large
 only where the neighbour answers a small probe after each lost probe of
 it: a measurement during which it stopped answering at all (its daemon
 restarts, as when both boxes take an update at once) is void, keeps the
