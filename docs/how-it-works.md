@@ -1793,6 +1793,17 @@ every connection of a tunnel with one lane or of one where an end sends
 no relay bit (such as a box with `shape` and `[priority]`), whatever lanes are set
 there.
 
+The program looks the MAC up in a copy of the bridges' tables. The relay
+reads them again every second, and at once when a bridge learns a MAC at
+the port of a tunnel, but then at most ten times a second. A connection
+to a MAC that is not in the copy yet passes unsplit to its end, as the
+very first to a device that had to be found by ARP does. Measured in a
+virtual machine, a learned MAC was in the copy after 0.2 to 0.6 ms (1.4 ms
+at most), and after up to 100 ms where another one had been learned just
+before. A MAC that splits went to stays in the copy for a day after the
+bridge forgot it, as it does at a change of the topology, unless the
+bridge has it at another port.
+
 **A split.** The box on the device's side (A) diverts the SYN into the
 relay's own network namespace (a veth pair per network VLAN, `wlr<k>`
 on the box, `rv<k>` in the namespace, at most 64), where the relay's

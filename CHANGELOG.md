@@ -45,6 +45,11 @@ All notable changes to wanderlan are documented in this file.
   lane count and any explicit tunnel `auto` or count above four.
 - A box of 1.5.0 or older at the other end keeps what it had: four lanes at
   most, and no test.
+- The lane relay takes new connections to a device about a millisecond after
+  the bridge learned its MAC behind the tunnel (0.1 s where many are learned
+  at once), not up to a second later. In the first half minute after a tunnel
+  came up or the topology changed, the first connection back to a device
+  could stay outside the relay to its end.
 
 ## [1.5.0] - 2026-12-22
 
