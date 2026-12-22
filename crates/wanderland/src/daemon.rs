@@ -6121,19 +6121,16 @@ impl Controller {
     }
 
     /// Interface index → the peers whose tunnel leaves through it, as the
-    /// kernel routes the tunnel packets (from our address, with the policy
-    /// rules, e.g. of a VPN).
+    /// kernel routes the tunnel packets (including policy rules).
     async fn tunnel_interfaces(&self) -> BTreeMap<u32, Vec<SiteId>> {
         let mut out: BTreeMap<u32, Vec<SiteId>> = BTreeMap::new();
         let Some(cfg) = &self.config else {
             return out;
         };
-        // (A client whose address is gone sends from the one it has now.)
-        let local = self
-            .runtime
-            .source6
-            .map(IpAddr::V6)
-            .or_else(|| cfg.self_site().map(|s| s.address));
+        // As in desired::derive_in, only IPv6 binds a source. The IPv4
+        // address in the network may belong to a router in front of us,
+        // in which case a lookup from that address finds no interface.
+        let local = self.own_address();
         // Once per address (the clients behind one NAT share it).
         let mut routes: BTreeMap<IpAddr, Option<u32>> = BTreeMap::new();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {

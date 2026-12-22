@@ -216,6 +216,15 @@ setting goes back to `off` and when wanderlan stops or resets (after a
 crash or a kill: by the cleanup, from `rps-before` in the state directory,
 `/var/lib/wanderlan` or `--state-dir`; the log warns where it cannot be
 written).
+
+For each peer, wanderlan uses the interface of the route to that peer's
+outer address, including any local address override. Check it with
+`ip route get <peer>` on IPv4, where Linux chooses the source (the site's
+published address may belong to a NAT router). On IPv6 use
+`ip -6 route get <peer> from <source>` with the site's current source.
+If the lookup gives no interface, that peer contributes no transport card
+to `wanderlan perf` or to receive steering, even with `rps_transport = "on"`.
+
 A transport that is a VLAN interface or a bond takes no RPS itself (the
 kernel hands their frames on from the card they came in on, after its RPS):
 `rps_transport` sets the cards below it, and `wanderlan perf` reports their
