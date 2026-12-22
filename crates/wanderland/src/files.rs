@@ -379,6 +379,12 @@ impl Paths {
         self.state_dir.join("lanes.json")
     }
 
+    /// The numbers of lanes `lanes = auto` found (see
+    /// `crate::lanes::auto::Found`), for the next start.
+    pub fn lanes_found(&self) -> PathBuf {
+        self.state_dir.join("lanes-auto.json")
+    }
+
     /// Which client tunnels ran direct (see `crate::direct`), for the next
     /// start.
     pub fn direct(&self) -> PathBuf {

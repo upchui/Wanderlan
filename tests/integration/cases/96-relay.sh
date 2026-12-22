@@ -127,8 +127,8 @@ relay_sent96() {
 relay_dev96() {
   x "$1" "ip -o route get $3 from $2 ipproto tcp sport $4 dport $5" | grep -o 'dev [^ ]*' | cut -d' ' -f2
 }
-relay_rules96() { x "$1" "ip rule show | grep -c '^109[0-7]:.*ipproto tcp' || true"; }
-relay_rules_lo96() { x "$1" "ip rule show | grep -c '^109[0-7]:.*iif lo .*ipproto tcp' || true"; }
+relay_rules96() { x "$1" "ip rule show | grep -cE '^10(6[0-3]|7[6-9]):.*ipproto tcp' || true"; }
+relay_rules_lo96() { x "$1" "ip rule show | grep -cE '^10(6[0-3]|7[6-9]):.*iif lo .*ipproto tcp' || true"; }
 # Whether reverse path filtering is strict for a lane device of $1, as the
 # daemon reads it (the larger of all and default or the device is 1): then
 # the relay's rules take every interface, else only what the box sends.
@@ -337,7 +337,7 @@ for s in natc1 site2; do
 done
 # (Each split goes to the log at debug.)
 # (The table of the compression waits 5 s after a start, not 150.)
-relay_env="WANDERLAN_LANE_RELAY_POOL=1 WANDERLAN_COMPRESS_TABLE_HOLD=5 RUST_LOG=info,wanderland::relay=debug,wanderland::daemon=debug"
+relay_env="WANDERLAN_LANE_RELAY_POOL=1 WANDERLAN_LANE_RELAY_SUBFLOWS=4 WANDERLAN_COMPRESS_TABLE_HOLD=5 RUST_LOG=info,wanderland::relay=debug,wanderland::daemon=debug"
 xp natc1 "$relay_env wl-daemon restart"
 xp site2 "$relay_env wl-daemon restart"
 wait_for 30 "natc1: the daemon runs" x natc1 "wanderlan status --json"
@@ -369,6 +369,9 @@ wait_eq 60 "natc1 and site2 agree on four lanes, set at neither end (both run th
   relay_peer96 natc1 site2 '.wireguard.lanes.agreed // 1'
 wait_eq 120 "natc1: its lanes 1 to 3 shook hands" "up up up" \
   relay_peer96 natc1 site2 '[.wireguard.lanes.lanes[]?.state] | join(" ")'
+# This case checks all four paths throughout the transfers. The automatic
+# choice under load has a separate case, including on guests with two CPUs.
+check "natc1 keeps all four lanes active" x natc1 "wanderlan settings lanes site2 4 --confirm"
 n1=$(relay_inner96 natc1)
 s2=$(relay_inner96 site2)
 info "inner addresses: natc1 $n1, site2 $s2"
@@ -380,7 +383,7 @@ wait_eq 30 "site2: the path manager's signal endpoints at $s2, ports 51825 to 51
 for s in natc1 site2; do
   check "$s: its limits are 6 subflows, 3 announcements taken" \
     x "$s" "ip mptcp limits show | grep -q 'add_addr_accepted 3 subflows 6'"
-  check "$s: 8 rules by TCP port (prefs 1090 to 1097)" test "$(relay_rules96 "$s")" = 8
+  check "$s: 8 rules by TCP port (prefs 1060 to 1063 and 1076 to 1079)" test "$(relay_rules96 "$s")" = 8
   iif=8
   [ "$(rp_strict96 "$s")" = strict ] && iif=0
   check "$s: $iif of them take only what the box sends (iif lo; none where rp_filter is strict)" \
@@ -395,7 +398,7 @@ done
 wait_for 90 "natc1: lane 1's table leads to site2 over wlgx1, from its inner address, MTU 1468" \
   x natc1 "ip route show table 1464270849 | grep -q '^$s2 dev wlgx1 .*src $n1 .*mtu lock 1468 advmss 1514'"
 check "natc1: the join guard refuses site2's joins (natc1 is the lane client)" \
-  x natc1 "nft list chain ip wanderlan relay-in | grep -q 'ip saddr $s2 tcp dport 51825-51827'"
+  x natc1 "nft list chain ip wanderlan relay-in | grep -qE 'ip saddr $s2 tcp dport .*51825-51827'"
 check "site2: no join guard (it is no lane client)" \
   x site2 "! nft list chain ip wanderlan relay-in"
 check "natc1: it announces no ports (it is the lane client of its only peer)" \

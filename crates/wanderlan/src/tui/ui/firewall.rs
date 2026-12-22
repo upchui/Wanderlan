@@ -249,7 +249,20 @@ pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
     if encrypted_any {
         let tunnel = network.tunnel_port_of(me);
         let first = tunnel.saturating_add(2);
-        let last = tunnel.saturating_add(1 + u16::from(lanes::LANES_MAX));
+        let last = tunnel.saturating_add(1 + u16::from(lanes::LANES_REST));
+        // (Those of the lanes above them, for a tunnel that has more.)
+        let above: Vec<u16> = (lanes::LANES_REST..lanes::LANES_MAX)
+            .filter_map(|lane| wanderlan_core::config::lane_port_for(tunnel, lane))
+            .collect();
+        let above = match (above.first(), above.last()) {
+            (Some(first), Some(last)) => format!(
+                "; with more than {} lanes UDP {first}-{last} and TCP {}-{} too",
+                lanes::LANES_REST,
+                relay::PORT_RANGES[1].0,
+                relay::PORT_RANGES[1].1
+            ),
+            _ => String::new(),
+        };
         let inside = if (first, last) == (relay::PORT_FIRST, relay::PORT_LAST) {
             format!("UDP and TCP {first}-{last}")
         } else {
@@ -266,7 +279,7 @@ pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
         }
         not_needed.push(format!(
             "{inside} (inside the box: VXLAN inside WireGuard, the lanes, the lane \
-             relay; never on the wire, forward nothing)"
+             relay{above}; never on the wire, forward nothing)"
         ));
         out.extend(wrapped(
             &format!("Not needed: {}.", not_needed.join("; ")),

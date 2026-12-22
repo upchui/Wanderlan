@@ -1311,6 +1311,12 @@ fn a_restricted_site_changes_no_vlans() {
                     "relay_queue",
                     "shape",
                     "lanes",
+                    "lanes_min",
+                    "lanes_max",
+                    "lanes_start",
+                    "lanes_cpu",
+                    "lanes_retest",
+                    "lanes_gain",
                     "tunnel_address"
                 ]
             );

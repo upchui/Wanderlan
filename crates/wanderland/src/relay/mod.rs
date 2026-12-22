@@ -49,6 +49,7 @@
 //! | `WANDERLAN_LANE_RELAY_NODELAY` | `none` (default: Nagle on every relay socket, measured best), `msk`, `lan`, `all` |
 //! | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 //! | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer the most splits begun within a second over the last 10 minutes, 2 to 8; 4 at the start) |
+//! | `WANDERLAN_LANE_RELAY_SUBFLOWS` | the most subflows of a leg (1 to 16; default 8, from Linux 7.2 on 16) |
 //! | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split (a comma list; default all) |
 //! | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the bottleneck of the path ([`cap`]; default 10 ms, latency first; `0`: no cap, the legs send from their buffer, throughput first); a tunnel's `relay_queue` in `local.toml` wins over it ([`PeerInput::queue_ms`]) |
 //! | `WANDERLAN_LANE_RELAY_RESUME` | unset or `1`: after a short outage of the path the legs go on at once ([`resume`]); `0`: when the kernel's timers run out |
@@ -140,6 +141,7 @@ use wanderlan_core::sys::netlink_mptcp::{FLAG_BACKUP, FLAG_IMPLICIT, FLAG_SUBFLO
 use wanderlan_core::sys::relay_net;
 
 use crate::logging::log_change;
+pub use cap::Worked;
 
 pub use intercept::Segment;
 
@@ -194,12 +196,24 @@ pub struct PeerInput {
     pub inner: Ipv4Addr,
     /// This box's part ([`Role::Client`]: it rejects the peer's joins).
     pub role: Role,
-    /// The lanes both agreed on (lane 0 included).
-    pub lanes: u8,
-    /// The lanes (beyond 0) that take new flows.
+    /// The subflows of a leg to it, as both boxes reckon them: as many as the
+    /// tunnel has lanes, at most what a leg of either can have
+    /// ([`relay::subflows`]).
+    pub subflows: u8,
+    /// The lanes this box sends on now (lane 0 included;
+    /// [`relay::lane_for`]): a change moves the subflows of running legs to
+    /// other lanes.
+    pub active: u8,
+    /// Two numbers of lanes are compared on its legs right now
+    /// ([`cap::Caps::set_trials`]).
+    pub trial: bool,
+    /// The lanes (beyond 0) that are live.
     pub live: BTreeSet<u8>,
-    /// The MTU of the leg's routes ([`relay::leg_mtu`]).
+    /// The MTU of the leg's routes ([`relay::leg_mtu`]): of the subflows
+    /// whose packets may leave their MPTCP option at home ([`headers`]), and
+    /// of those above them.
     pub mtu: u16,
+    pub mtu_above: u16,
     /// The tunnel's ports on this box, where they are there: what the
     /// splits of the peer need at the server's side.
     pub tunnel: Option<TunnelPorts>,
@@ -214,8 +228,28 @@ pub struct PeerInput {
     /// The daemon's last probe of the peer that was answered: when, and its
     /// round trip (for the wait of the path without load, [`cap`]).
     pub probed: Option<(std::time::Instant, Duration)>,
+    /// How often the probes saw the peer's daemon start
+    /// ([`crate::probe::PeerProbe::starts`]): its legs of before are gone.
+    pub starts: u32,
     /// Measures the same while the legs are busy.
     pub round_trips: Option<crate::probe::RoundTrips>,
+}
+
+/// What the legs to a peer did up to the last tick of the relay, for the law
+/// of the tunnel's lanes ([`crate::lanes::auto`]): the counts run on from the
+/// start, the difference of two says what was in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneLoad {
+    /// When the tick looked.
+    pub at: std::time::Instant,
+    /// The bytes their subflows sent that the other box acknowledged.
+    pub bytes: u64,
+    /// The fewest subflows of a connection that sent much of those of the
+    /// last tick ([`subflows::Moved::spread`]).
+    pub spread: u8,
+    /// How long data waited for them, and whether the caps or a receiver are
+    /// what held them back ([`cap::Worked`]).
+    pub worked: Worked,
 }
 
 /// What the splits of one tunnel moved since the start
@@ -239,6 +273,15 @@ pub struct TunnelPorts {
 }
 
 impl NetInput {
+    /// Whether `next` sends on another number of lanes to a peer of both.
+    fn sends_otherwise(&self, next: &Self) -> bool {
+        self.own == next.own
+            && self.peers.iter().any(|p| {
+                let same = next.peers.iter().find(|n| n.inner == p.inner);
+                same.is_some_and(|n| n.active != p.active)
+            })
+    }
+
     /// The device of lane `lane` (that of lane 0 where it has none).
     fn device(&self, lane: u8) -> String {
         self.devices
@@ -258,7 +301,7 @@ impl NetInput {
             .collect()
     }
 
-    /// This box announces the ports of lanes 1 to 3 on its legs: while it is
+    /// This box announces the ports of its subflows on its legs: while it is
     /// the lane server of a peer, whose kernel joins there. The lane client
     /// resets what would join at its own ports, so its announcements only
     /// do harm: each reset lets the server's kernel announce the next lane
@@ -268,19 +311,34 @@ impl NetInput {
         self.peers.iter().any(|p| p.role == Role::Server)
     }
 
-    /// The routes of its lane tables.
-    fn routes(&self) -> BTreeSet<relay::RelayRoute> {
+    /// The most subflows a leg of it has.
+    fn subflows(&self) -> u8 {
+        self.peers.iter().map(|p| p.subflows).max().unwrap_or(0)
+    }
+
+    /// What the guards need of its peers.
+    fn guards(&self) -> relay::Guards {
+        relay::Guards {
+            clients_of: self.clients_of(),
+            peers: self.peers.iter().map(|p| (p.inner, p.subflows)).collect(),
+            announce: relay::subflows() > relay::SUBFLOWS_OLD,
+        }
+    }
+
+    /// The routes of the tables of `subflows` subflows.
+    fn routes(&self, subflows: u8) -> BTreeSet<relay::RelayRoute> {
         let peers: Vec<relay::LegPeer> = self
             .peers
             .iter()
             .map(|p| relay::LegPeer {
                 inner: p.inner,
-                lanes: p.lanes,
+                active: p.active,
                 live: p.live.clone(),
                 mtu: p.mtu,
+                mtu_above: p.mtu_above,
             })
             .collect();
-        relay::routes(self.own, |l| self.device(l), &peers)
+        relay::routes(self.own, |l| self.device(l), &peers, subflows)
     }
 }
 
@@ -379,12 +437,16 @@ struct Inner {
     follow: Mutex<headers::Follow>,
     /// What the status shows, as the last tick left it.
     view: Mutex<View>,
+    /// What the last tick took, and that a network sends on other lanes than
+    /// that ([`Relay::feed`]): the subflows move at once.
+    applied: Mutex<Option<NetInput>>,
+    moves: tokio::sync::Notify,
 }
 
 /// What the status of the relay shows, as the last tick left it.
 #[derive(Debug, Default)]
 struct View {
-    /// The network it serves, and the lanes of each of its peers.
+    /// The network it serves, and the subflows of a leg to each of its peers.
     network: Option<String>,
     lanes: BTreeMap<Ipv4Addr, u8>,
     /// The peers whose tunnels split into it, and those ready now.
@@ -393,6 +455,7 @@ struct View {
     /// The subflows of the legs, and what they carried.
     subflows: subflows::Tally,
     carried: subflows::Carried,
+    loads: BTreeMap<Ipv4Addr, LaneLoad>,
     /// Why they are not read (logged once until they are).
     subflows_told: Option<String>,
 }
@@ -475,8 +538,16 @@ impl Relay {
 
     /// What network `network` has for the relay now (`None`: nothing, no
     /// encrypted tunnels or no inner address; its tunnels with lanes may be
-    /// none).
+    /// none). Where it sends on another number of lanes to a peer than at
+    /// the last tick, the subflows move now and not at the next one: what is
+    /// measured with that number begins with this.
     pub fn feed(&self, network: &str, input: Option<NetInput>) {
+        if let Some(input) = &input
+            && let Some(applied) = self.applied().as_ref()
+            && applied.sends_otherwise(input)
+        {
+            self.inner.moves.notify_one();
+        }
         let mut inputs = self.inputs();
         match input {
             Some(input) => {
@@ -541,6 +612,46 @@ impl Relay {
             .filter(|i| !i.peers.is_empty())
     }
 
+    fn applied(&self) -> std::sync::MutexGuard<'_, Option<NetInput>> {
+        self.inner
+            .applied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The subflows on the lanes the network sends on now, all else as the
+    /// last tick had it ([`Self::feed`]).
+    async fn move_subflows(&self) {
+        let Some(now) = self.claimed() else {
+            return;
+        };
+        let mut setup = self.inner.setup.lock().await;
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let input = {
+            let mut applied = self.applied();
+            let Some(input) = applied.as_mut().filter(|a| a.own == now.own) else {
+                return;
+            };
+            for p in &mut input.peers {
+                if let Some(next) = now.peers.iter().find(|n| n.inner == p.inner) {
+                    p.active = next.active;
+                }
+            }
+            input.clone()
+        };
+        setup
+            .apply(&self.inner.net, &self.inner.record, Some(&input))
+            .await;
+    }
+
+    /// What the legs to the peer at `inner` did up to the last tick (`None`:
+    /// the relay does not serve it, or their subflows were not read).
+    pub fn lane_load(&self, inner: Ipv4Addr) -> Option<LaneLoad> {
+        self.view().loads.get(&inner).copied()
+    }
+
     /// One tick of its task: the kernel and the legs as the network it
     /// serves wants them. The splits of peers that go are reset first
     /// (before their routes); without splits no legs (a peer would split
@@ -560,6 +671,7 @@ impl Relay {
         setup
             .apply(&self.inner.net, &self.inner.record, input.as_ref())
             .await;
+        self.applied().clone_from(&input);
         let legs_input = input.as_ref().filter(|_| self.inner.splitter.is_some());
         let guarded = input.as_ref().is_some_and(|i| setup.guarded(i.own));
         self.inner
@@ -611,10 +723,36 @@ impl Relay {
         if let Some(s) = &self.inner.splitter {
             s.tick(input.as_ref());
         }
+        let at = std::time::Instant::now();
         let (floors, rtts, carried, waiting) = self.observe(input.as_ref(), peers);
+        let bytes = carried
+            .as_ref()
+            .map(|c| c.iter().map(|(peer, m)| (*peer, m.bytes)).collect());
         if let Some(s) = &self.inner.splitter {
-            s.steer(&floors, &rtts, carried, waiting);
+            s.steer(&floors, &rtts, bytes, waiting);
         }
+        self.load(at, carried.unwrap_or_default());
+    }
+
+    /// Adds what the subflows of each peer `carried` since the last tick, up
+    /// to `at`, to its load.
+    fn load(&self, at: std::time::Instant, carried: BTreeMap<Ipv4Addr, subflows::Moved>) {
+        let splitter = self.inner.splitter.as_ref();
+        let mut v = self.view();
+        let before = std::mem::take(&mut v.loads);
+        v.loads = carried
+            .into_iter()
+            .map(|(peer, moved)| {
+                let bytes = before.get(&peer).map_or(0, |l| l.bytes);
+                let load = LaneLoad {
+                    at,
+                    bytes: bytes.saturating_add(moved.bytes[0]),
+                    spread: moved.spread,
+                    worked: splitter.map(|s| s.worked(peer)).unwrap_or_default(),
+                };
+                (peer, load)
+            })
+            .collect();
     }
 
     /// The legs' packets without the MPTCP option ([`headers`]): the peers
@@ -649,10 +787,15 @@ impl Relay {
         }
         let now = std::time::Instant::now();
         let maps = core::made_header_maps();
-        let sample = match &input {
+        let mut sample = match &input {
             Some(i) => follow.sample(i.own),
             None => headers::Sample::default(),
         };
+        // (The programs know the ports of the first subflows only; those
+        // above them go whole, over routes with an MTU of their own.)
+        if let Some(sockets) = &mut sample.sockets {
+            sockets.retain(|s| s.lane < relay::SUBFLOWS_OLD);
+        }
         let set_mss = |peer, mss| {
             maps.as_ref().is_some_and(|m| match m.set_mss(peer, mss) {
                 Ok(()) => true,
@@ -710,7 +853,7 @@ impl Relay {
     ) -> (
         BTreeMap<(Ipv4Addr, u8), u32>,
         subflows::Rtts,
-        Option<BTreeMap<Ipv4Addr, [u64; 2]>>,
+        Option<BTreeMap<Ipv4Addr, subflows::Moved>>,
         BTreeSet<Ipv4Addr>,
     ) {
         let mut waiting = BTreeSet::new();
@@ -722,7 +865,7 @@ impl Relay {
         let mut v = self.view();
         v.network = network;
         v.lanes = input
-            .map(|i| i.peers.iter().map(|p| (p.inner, p.lanes)).collect())
+            .map(|i| i.peers.iter().map(|p| (p.inner, p.subflows)).collect())
             .unwrap_or_default();
         v.hooked = hooked;
         v.ready = ready;
@@ -1010,6 +1153,13 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     };
     settings.ipv6 = ipv6_off.is_none();
     let _ = IPV6_OFF.set(ipv6_off);
+    let most = match relay::most_subflows(
+        wanderlan_core::kernel::running(),
+        std::env::var(relay::SUBFLOWS_ENV).ok().as_deref(),
+    ) {
+        Ok(most) => announced(most).await,
+        Err(e) => return refuse(e, true),
+    };
     match leg_cc(std::env::var(relay::CC_ENV).ok().as_deref()) {
         Ok(cc) => relay::set_leg_cc(cc),
         Err(e) => return refuse(e, false),
@@ -1071,9 +1221,10 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
                 return refuse(format!("no splits: {e}"), false);
             }
         };
+    relay::set_subflows(most);
     relay::set_on();
     info!(
-        "Lane relay: on: TCP {} through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}; congestion control {}, buffers {} bytes to send and {} to receive, {}, Nagle off on {}, pipes of {} bytes, {})",
+        "Lane relay: on: TCP {} through the tunnels with lanes rides one MPTCP connection over all lanes where both boxes run the relay (legs at port {} of the inner address, lanes at {}-{}{}, up to {} subflows; congestion control {}, buffers {} bytes to send and {} to receive, {}, Nagle off on {}, pipes of {} bytes, {})",
         match IPV6_OFF.get().and_then(Option::as_ref) {
             None => "of IPv4 and IPv6".to_string(),
             Some(why) => format!("of IPv4 ({why})"),
@@ -1081,6 +1232,16 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
         relay::PORT_FIRST,
         relay::PORTS[1],
         relay::PORT_LAST,
+        if most > relay::SUBFLOWS_OLD {
+            format!(
+                " and {}-{}",
+                relay::PORT_RANGES[1].0,
+                relay::PORT_RANGES[1].1
+            )
+        } else {
+            String::new()
+        },
+        most,
         relay::leg_cc(),
         relay::leg_buffers().0,
         relay::leg_buffers().1,
@@ -1120,8 +1281,31 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             hooks: AtomicU64::new(0),
             follow: Mutex::default(),
             view: Mutex::default(),
+            applied: Mutex::default(),
+            moves: tokio::sync::Notify::new(),
         }),
     })
+}
+
+/// The most subflows of a leg: `most`, but no more than older versions have
+/// where nftables cannot tell what the kernel announces to a peer
+/// ([`relay::nft_announce_check`]).
+async fn announced(most: u8) -> u8 {
+    if most <= relay::SUBFLOWS_OLD {
+        return most;
+    }
+    let what = "try the guard of the lane relay's announcements";
+    let script = relay::nft_announce_check();
+    match wanderlan_core::sys::nft_ip::check_relay(what, &script).await {
+        Ok(()) => most,
+        Err(e) => {
+            info!(
+                "Lane relay: its connections have {} subflows at most, however many lanes there are: {e}",
+                relay::SUBFLOWS_OLD
+            );
+            relay::SUBFLOWS_OLD
+        }
+    }
 }
 
 /// The congestion control of the legs: the one [`relay::CC_ENV`] names
@@ -1259,14 +1443,13 @@ pub fn spawn(relay: Relay) -> JoinHandle<()> {
         sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let sampled = relay.inner.splitter.as_ref().filter(|s| s.samples());
-            match sampled {
-                Some(splitter) => tokio::select! {
-                    _ = tick.tick() => relay.tick().await,
-                    _ = sample.tick() => splitter.sample(),
-                },
-                None => {
-                    tick.tick().await;
-                    relay.tick().await;
+            tokio::select! {
+                _ = tick.tick() => relay.tick().await,
+                () = relay.inner.moves.notified() => relay.move_subflows().await,
+                _ = sample.tick(), if sampled.is_some() => {
+                    if let Some(splitter) = sampled {
+                        splitter.sample();
+                    }
                 }
             }
         }
@@ -1293,13 +1476,17 @@ mod tests {
                 .map(|i| PeerInput {
                     inner: Ipv4Addr::new(240, 0, 0, 10 + u8::try_from(i).unwrap()),
                     role: if i == 0 { Role::Client } else { Role::Server },
-                    lanes: 3,
+                    subflows: 3,
+                    active: 3,
+                    trial: false,
                     live: [1].into(),
                     mtu: 1420,
+                    mtu_above: 1420,
                     tunnel: None,
                     queue_ms: None,
                     limit_bps: None,
                     probed: None,
+                    starts: 0,
                     round_trips: None,
                 })
                 .collect(),
@@ -1367,9 +1554,9 @@ mod tests {
         assert_eq!(i.device(1), "wlgx1");
         assert_eq!(i.device(2), "wlgx");
         assert_eq!(i.clients_of(), [Ipv4Addr::new(240, 0, 0, 10)].into());
-        let routes = i.routes();
-        // Per lane table the unreachable route and one per peer where the
-        // tunnel has the lane (lane 2 rides lane 1, lane 3 is none's).
-        assert_eq!(routes.len(), 3 * 3 + 1);
+        // Per table the unreachable route and one per peer (the subflow on
+        // lane 2, which is not live, rides lane 1), four tables at least.
+        assert_eq!(i.routes(3).len(), 4 * 3);
+        assert_eq!(i.routes(16).len(), 16 * 3);
     }
 }

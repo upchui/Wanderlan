@@ -372,6 +372,8 @@ impl Splitter {
                     .filter_map(|p| Some((p.inner, p.queue_ms?)))
                     .collect(),
             );
+            let trials = peers.iter().filter(|p| p.trial);
+            caps.set_trials(&trials.map(|p| p.inner).collect());
             caps.set_limits(
                 peers
                     .iter()
@@ -666,6 +668,13 @@ impl Splitter {
     /// What the status shows of the caps of the legs to `peer`.
     pub fn caps(&self, peer: Ipv4Addr) -> Option<cap::View> {
         lock(&self.caps).view(peer)
+    }
+
+    /// What the legs to `peer` did up to the last tick of the caps.
+    pub fn worked(&self, peer: Ipv4Addr) -> cap::Worked {
+        let mut worked = lock(&self.caps).worked(std::time::Instant::now(), peer);
+        worked.ping = lock(&self.trips).last(peer);
+        worked
     }
 
     /// The queue allowance of the legs to `peer` (ms; 0: no cap), and

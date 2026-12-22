@@ -235,6 +235,8 @@ struct Shown {
     rate: Option<u64>,
     note: Option<String>,
     counts: Counters,
+    /// `auto` looks for the rate of the path, or tries a little more.
+    tries: bool,
 }
 
 /// The send limits of the box: the handle of their task.
@@ -324,7 +326,7 @@ impl SendLimits {
         if let Some(maps) = limit::made_limit_maps() {
             for l in tunnels.iter().filter_map(|t| t.limit.as_ref()) {
                 if !l.holds() {
-                    let _ = maps.set(l.slot, Ctl::default());
+                    let _ = maps.end(l.slot, false);
                 }
             }
         }
@@ -378,6 +380,35 @@ impl SendLimits {
             wait_relay_us: us(c.max_tcp),
             wait_rest_us: us(c.max_rest),
         })
+    }
+
+    /// The limit of the tunnel of `network` to `peer` is `lifted` from now on
+    /// or not, as its next feed says too.
+    pub fn lift(&self, network: &str, peer: SiteId, lifted: bool) {
+        let mut feeds = self.feeds();
+        let tunnels = feeds.networks.get_mut(network).map(|(_, t)| t);
+        let limit = tunnels
+            .and_then(|t| t.iter_mut().find(|t| t.peer == peer)?.limit.as_mut())
+            .filter(|l| l.lifted != lifted);
+        let Some(limit) = limit else {
+            return;
+        };
+        limit.lifted = lifted;
+        if lifted && let Some(maps) = limit::made_limit_maps() {
+            let _ = maps.end(limit.slot, false);
+        }
+        feeds.generation += 1;
+        drop(feeds);
+        self.inner.wake.notify_one();
+    }
+
+    /// Whether the limit of the tunnel of `network` to `peer` tries other
+    /// rates right now.
+    pub fn tries(&self, network: &str, peer: SiteId) -> bool {
+        let shown = self.inner.shown.read();
+        let shown = shown.unwrap_or_else(PoisonError::into_inner);
+        let key = (network.to_string(), peer);
+        shown.get(&key).is_some_and(|s| s.tries)
     }
 
     /// Ends every limit and the task, which writes what it learned.
@@ -586,7 +617,7 @@ async fn run(mut core: Core, limits: SendLimits, mut messages: mpsc::Receiver<Ca
     }
     if let Some(maps) = limit::made_limit_maps() {
         for l in core.live.values() {
-            let _ = maps.set(l.limit.slot, Ctl::default());
+            let _ = maps.end(l.limit.slot, false);
         }
     }
     core.keep(None);
@@ -912,11 +943,14 @@ impl Core {
             if !due {
                 continue;
             }
-            let ctl = Ctl {
-                stamp,
-                ..Ctl::new(rate, now_ns + LEASE_NS)
+            let slot = live.limit.slot;
+            let set = if rate == 0 {
+                maps.end(slot, stamp)
+            } else {
+                let ctl = Ctl::new(rate, now_ns + LEASE_NS);
+                maps.set(slot, Ctl { stamp, ..ctl })
             };
-            match maps.set(live.limit.slot, ctl) {
+            match set {
                 Ok(()) => live.written = Some(((rate, stamp), now_ns)),
                 Err(e) => warn!("The send limit to \"{}\": {e}", live.fed.name),
             }
@@ -1006,6 +1040,8 @@ impl Core {
                         rate: rate.map(bits),
                         note,
                         counts: live.counts,
+                        tries: live.limit.setting == Shape::Auto
+                            && law.is_some_and(|t| t.checking() || t.trying()),
                     },
                 )
             })

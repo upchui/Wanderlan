@@ -2,6 +2,35 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [Unreleased]
+
+- An encrypted tunnel without a fixed number of lanes (`lanes = auto`, the
+  default) finds by itself how many bring something on its line, where both
+  boxes run the lane relay: 2 to 16, each box for what it sends. It compares
+  two numbers in turns in the traffic that runs, without a speed test, starts
+  from the smaller usable CPU count up to eight, and checks CPU headroom,
+  throughput and ping before stepping up to 16. Comparisons pause while
+  the relay is limited by its memory allowance (see
+  [`lanes = auto`](docs/how-it-works.md#lanes-auto)).
+- A tunnel has up to 16 lanes instead of 4. The lanes from the fifth on take
+  UDP 61004 to 61015 on the box itself (for the default network); nothing
+  more is forwarded at the router. One connection of the lane relay goes over
+  up to 16 of them with Linux 7.2 or later at both ends, over 8 else, and
+  takes TCP 51804 to 51815 inside the tunnel for those beyond the fourth: a
+  firewall on the box that names the relay's ports has to let them in.
+- A number set at one end holds for both directions, as before, and switches
+  `auto` off at the other end too; `wanderlan status`, the JSON and the
+  terminal UI say whose number holds, what `auto` found, why, and what the
+  next test waits for.
+- `auto` can be set in every part, for the box or for one tunnel: the least
+  and the most lanes, the start, the rule of the cores, when it tests again
+  and the gain it asks for (`wanderlan settings lanes-min`, `lanes-max`,
+  `lanes-start`, `lanes-cpu`, `lanes-retest`, `lanes-gain`, and the terminal
+  UI). Before a downgrade reset them to `default` along with the box-wide
+  lane count and any explicit tunnel `auto` or count above four.
+- A box of 1.5.0 or older at the other end keeps what it had: four lanes at
+  most, and no test.
+
 ## [1.5.0] - 2026-12-22
 
 - A box can have an address of its own in VLANs of its network: a [box

@@ -42,6 +42,8 @@ pub struct Mean {
 struct Trip {
     /// The mean lately, and when the last answer of it came.
     mean: Option<(Duration, Instant)>,
+    /// Most recent unfiltered reply. A moving mean spans two lane counts.
+    last: Option<(Instant, Duration)>,
     /// The mean at the last tick and at the one before it (µs).
     ticks: Option<[u32; 2]>,
     /// When it was asked for last.
@@ -72,6 +74,12 @@ impl Trips {
             }
         };
         trip.mean = Some((mean, at));
+        trip.last = Some((at, rtt));
+    }
+
+    /// The unfiltered reply for comparisons of adjacent lane counts.
+    pub fn last(&self, peer: Ipv4Addr) -> Option<(Instant, Duration)> {
+        self.peers.get(&peer)?.last
     }
 
     /// The legs at a tick: the id of each, its peer and what it moved so
@@ -180,6 +188,7 @@ mod tests {
         t.answered(PEER, t0 + ms(10_000), ms(900));
         t.answered(PEER, t0 + ms(9_000), ms(900));
         assert_eq!(mean(&t), was);
+        assert_eq!(t.last(PEER), Some((t0 + ms(10_000), ms(900))));
     }
 
     #[test]

@@ -317,6 +317,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         }
         if let Some(lanes) = p.wireguard.as_ref().and_then(|w| w.lanes.as_ref()) {
             println!("  lanes: {}", lanes.text());
+            if let Some(auto) = &lanes.auto {
+                println!("  lanes = auto: {}", auto.text());
+            }
             for lane in &lanes.lanes {
                 println!("    {}", lane.text());
             }

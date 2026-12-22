@@ -311,7 +311,7 @@ pub struct PacerLanes {
     pub base: u32,
     /// The inner address of the peer (where the tunnel's packets go).
     pub peer: std::net::Ipv4Addr,
-    /// The lanes, lane 0 included (2 to 4).
+    /// The lanes, lane 0 included (2 to [`crate::lanes::LANES_MAX`]).
     pub n: u8,
 }
 

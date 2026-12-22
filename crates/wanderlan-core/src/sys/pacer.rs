@@ -102,7 +102,7 @@ pub const FLY_MAP: &str = "wl_tun_fly";
 /// fields of two lanes never share one, wherever the hash puts the value.
 pub const FLY_BLOCK: usize = 128;
 /// The lanes of a tunnel the pacer keeps apart (lane 0 its own device).
-pub const LANES_MAX: usize = 4;
+pub const LANES_MAX: usize = crate::lanes::LANES_MAX as usize;
 /// The value: block 0 the tunnel, block 1 + L lane L.
 pub const FLY_SIZE: usize = FLY_BLOCK * (1 + LANES_MAX);
 /// The map of the counters of a tunnel, per lane, a copy per CPU.
@@ -1071,6 +1071,15 @@ impl KernelMaps {
         self.made.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The lanes of the tunnel on `ifindex` whose counters were made, the
+    /// lowest first.
+    fn lanes_made(&self, ifindex: u32) -> Vec<u32> {
+        self.made()
+            .range((ifindex, 0)..(ifindex, LANES_MAX as u32))
+            .map(|(_, lane)| *lane)
+            .collect()
+    }
+
     /// What a read of the counters takes.
     fn scratch(&self) -> MutexGuard<'_, (Vec<u8>, Vec<TunStat>)> {
         self.scratch.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1134,7 +1143,7 @@ impl PacerMaps for KernelMaps {
         if !self.stat_cpus(ifindex, 0, &mut scratch)? {
             return Ok(None);
         }
-        for lane in 1..LANES_MAX as u32 {
+        for lane in self.lanes_made(ifindex).into_iter().filter(|l| *l > 0) {
             self.stat_cpus(ifindex, lane, &mut scratch)?;
         }
         let fly = self.fly(ifindex)?;
@@ -1152,15 +1161,17 @@ impl PacerMaps for KernelMaps {
         Ok(Some(lane_stat(&scratch.1, fly, lane as usize)))
     }
 
-    /// One read of each lane's counters (none before it: a lane without
-    /// them costs the one that finds none) and one of the shared sums.
+    /// One read of the counters of each lane that has some and one of the
+    /// shared sums.
     fn read(&self, ifindex: u32) -> Result<TunRead, String> {
         let mut scratch = self.scratch();
         scratch.1.clear();
         let mut at: [Option<std::ops::Range<usize>>; LANES_MAX] = Default::default();
-        for (lane, at) in (0u32..).zip(at.iter_mut()) {
+        for lane in self.lanes_made(ifindex) {
             let from = scratch.1.len();
-            if self.stat_cpus(ifindex, lane, &mut scratch)? {
+            if self.stat_cpus(ifindex, lane, &mut scratch)?
+                && let Some(at) = at.get_mut(lane as usize)
+            {
                 *at = Some(from..scratch.1.len());
             }
         }
@@ -1598,41 +1609,35 @@ mod tests {
     fn tun_ctl_layout() {
         // rwlayout.py: CTL = "<QQqQQQ20I" over CTL_FIELDS, then the lane
         // part.
-        assert_eq!(TunCtl::SIZE, 256);
+        assert_eq!(TunCtl::SIZE, 544);
         assert_eq!(
             fields(&TunCtl::layout()),
             "lease_ns@0:8 off_ns@8:8 bias@16:8 retrans_at_gen@24:8 cap_k@32:8 ramp_k@40:8 \
              flags@48:4 generation@52:4 phase@56:4 epoch@60:4 allow@64:4 fair@68:4 grow_k@72:4 \
              head@76:4 slack@80:4 floor@84:4 init_cap@88:4 cut_segs@92:4 h_cut@96:4 \
              bhat_npk@100:4 free_npk@104:4 line_npk@108:4 lead_max@112:4 lead_ramp@116:4 \
-             hold@120:4 own_iif@124:4 lanes@128:96 lane_live@224:4 reserved@228:28"
+             hold@120:4 own_iif@124:4 lanes@128:384 lane_live@512:4 reserved@516:28"
         );
         assert_eq!(
             fields(&CtlLane::layout()),
             "bias@0:8 allow@8:4 fair@12:4 npk@16:4 pad@20:4"
         );
-        let ctl = TunCtl {
+        let mut ctl = TunCtl {
             lease_ns: 3_000_000_000,
             bias: -1448,
             flags: CF_MEASURE,
             epoch: 41,
             own_iif: 9,
-            lanes: [
-                CtlLane::default(),
-                CtlLane {
-                    bias: -7,
-                    allow: 2,
-                    ..CtlLane::default()
-                },
-                CtlLane::default(),
-                CtlLane {
-                    npk: 4,
-                    ..CtlLane::default()
-                },
-            ],
             lane_live: 0b1011,
             ..TunCtl::default()
         };
+        ctl.lanes[1] = CtlLane {
+            bias: -7,
+            allow: 2,
+            ..CtlLane::default()
+        };
+        ctl.lanes[3].npk = 4;
+        ctl.lanes[LANES_MAX - 1].fair = 6;
         let b = ctl.to_bytes();
         assert_eq!(u64_at(&b, 0), 3_000_000_000);
         assert_eq!(i64::from_ne_bytes(b[16..24].try_into().unwrap()), -1448);
@@ -1641,7 +1646,8 @@ mod tests {
         assert_eq!(u32_at(&b, 124), 9);
         assert_eq!(i64::from_ne_bytes(b[152..160].try_into().unwrap()), -7);
         assert_eq!((u32_at(&b, 160), u32_at(&b, 128 + 72 + 16)), (2, 4));
-        assert_eq!(u32_at(&b, 224), 0b1011);
+        assert_eq!(u32_at(&b, 128 + 15 * 24 + 12), 6);
+        assert_eq!(u32_at(&b, 512), 0b1011);
         assert_eq!(TunCtl::from_bytes(&b).unwrap(), ctl);
     }
 
@@ -1704,7 +1710,7 @@ mod tests {
         );
         assert_eq!(fields(&StatKey::layout()), "ifindex@0:4 lane@4:4");
         const { assert!(TunState::SIZE <= FLY_BLOCK && FlyLane::SIZE <= FLY_BLOCK) };
-        assert_eq!((FLY_SIZE, ZEROS_SIZE), (640, 640));
+        assert_eq!((FLY_SIZE, ZEROS_SIZE), (2176, 2176));
         let mut b = vec![0u8; FLY_SIZE];
         b[8..16].copy_from_slice(&7u64.to_ne_bytes());
         b[FLY_BLOCK..FLY_BLOCK + 8].copy_from_slice(&(-5i64).to_ne_bytes());

@@ -34,7 +34,10 @@ join site1 in case 92 (clients behind NAT, plain VXLAN in `nat` mode) and
 site3 in case 94 (encrypted tunnels: WireGuard through the NAT; the case
 watches the NAT and the control port with tcpdump). natc1 joins site2 in
 case 98 (full frames on each of four WireGuard lanes, on paths that carry
-fragments, lose them and change under the traffic).
+fragments, lose them and change under the traffic) and in case 91 (the
+number of lanes goes up and down between 2 and 16 under checked transfers;
+`PARTS91="sent there"` runs some of its parts, and its part `old` needs
+binaries of older versions in `/opt/old` of the image).
 
 The sites of the networks over IPv4 but site3 (IPv6 for its breakout)
 have IPv6 off (Docker's default, `net.ipv6.conf.{all,default}.disable_ipv6
@@ -64,7 +67,9 @@ it like a client behind NAT until the firewall opens the tunnel port. Their
 trunks are veth pairs: the other end, `trunk0p`, stands in for the devices.
 
 Options: `KEEP=1` keeps the containers running, `CASES="10 20"` runs only
-some cases. Case 95 is three files, and the first is needed by the others
+some cases. Case 91 is opt-in. It needs case 10 first and a separate
+isolated lab slot. It can take about half an hour.
+Case 95 is three files, and the first is needed by the others
 (site3 becomes a client there): the breakout, its check in strict mode
 (`95-strict.sh`), and that check beside an address of the box in the VLAN
 (`95-strict-box.sh`).

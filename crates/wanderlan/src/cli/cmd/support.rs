@@ -28,8 +28,8 @@ const RUN_LIMIT: Duration = Duration::from_secs(30);
 
 /// The TCP sockets of the lane relay's legs: their subflows from or to its
 /// ports ([`wanderlan_core::relay::PORTS`], fixed), as `ss` filters them.
-const RELAY_SOCKETS: &str =
-    "( sport >= :51824 and sport <= :51827 ) or ( dport >= :51824 and dport <= :51827 )";
+const RELAY_SOCKETS: &str = "( sport >= :51824 and sport <= :51827 ) or ( dport >= :51824 and dport <= :51827 ) \
+     or ( sport >= :51804 and sport <= :51815 ) or ( dport >= :51804 and dport <= :51815 )";
 
 /// The commands of the system whose output goes into the bundle: the file,
 /// the program and its arguments.
@@ -636,13 +636,15 @@ mod tests {
         assert!(had.is_empty());
     }
 
-    /// `ss` lists the sockets of the lane relay's ports, first to last.
+    /// `ss` lists the sockets of the lane relay's ports, all ranges of them.
     #[test]
     fn the_relay_sockets_are_those_of_its_ports() {
-        use wanderlan_core::relay::{PORT_FIRST, PORT_LAST};
-        let first = format!(":{PORT_FIRST} ");
-        let last = format!(":{PORT_LAST} ");
-        assert_eq!(RELAY_SOCKETS.matches(&first).count(), 2, "{RELAY_SOCKETS}");
-        assert_eq!(RELAY_SOCKETS.matches(&last).count(), 2, "{RELAY_SOCKETS}");
+        for (first, last) in wanderlan_core::relay::PORT_RANGES {
+            for end in ["sport", "dport"] {
+                let range = format!("( {end} >= :{first} and {end} <= :{last} )");
+                assert_eq!(RELAY_SOCKETS.matches(&range).count(), 1, "{range}");
+            }
+        }
+        assert_eq!(RELAY_SOCKETS.matches(" or ").count(), 3, "{RELAY_SOCKETS}");
     }
 }

@@ -1448,29 +1448,43 @@ odd timestamp).
 A router on the way may spread flows over links of their own by the
 addresses and ports of each packet (its 5-tuple), stably: one flow always
 takes the same link. An encrypted tunnel is one UDP flow, so it gets one
-of them. **Lanes** give a tunnel up to three more flows: extra WireGuard
-devices of the network (`wlgx1` to `wlgx3`; `wlg`, the tag of the network
+of them. **Lanes** give a tunnel up to 15 more flows: extra WireGuard
+devices of the network (`wlgx1` to `wlgx15`; `wlg`, the tag of the network
 and the lane), with the key pair of `wlgx`, a preshared key of their own
 derived from that of the pair, and a local UDP port each (tunnel port + 3
-to + 5, 51825 to 51827 by default; on the box only: on the wire every
+to + 5, 51825 to 51827 by default, and from the fifth lane on 61004 to
+61015; on the box only: on the wire every
 lane arrives at the lane server's WireGuard port, see below, so nothing
 beyond that port is opened or forwarded for them). The status, the log
 and the terminal UI count the lanes from 1: lane 1 is `wlgx` itself (the
-VXLAN tunnel, the probes and everything else stay there), lanes 2 to 4
-are `wlgx1` to `wlgx3` (the JSON of the status counts from 0). A flow
+VXLAN tunnel, the probes and everything else stay there), lanes 2 to 16
+are `wlgx1` to `wlgx15` (the JSON of the status counts from 0). A flow
 stays on its lane; the [lane relay](#the-lane-relay) carries one TCP
-connection over all of them.
+connection over several of them.
 
-**Agreement.** Each end offers a count per tunnel in its probes: the
-count set in `local.toml` (`[tunnels."<identity>"] lanes`, see
-[Configuration](configuration.md)), capped by what the box can (its
-kernel, free ports), or one that follows the other end; and whether it
-runs the [lane relay](#the-lane-relay) on that tunnel (the relay bit of
-its offer). The tunnel gets the smaller of two set counts, the set count
-where the other end follows; where both follow, the smaller of what each
-can where both send the relay bit (four where nothing keeps them from
-it), else one; and one where the other end says nothing (an older
-version, which also ignores the relay bit). A box sends the relay bit
+**Agreement.** Each end says per tunnel what it can (its kernel, free
+ports), the number set in `local.toml` (`[tunnels."<identity>"] lanes`, see
+[Configuration](configuration.md)) or that none is, and whether it
+runs the [lane relay](#the-lane-relay) on that tunnel (the relay bit).
+Who wins:
+
+| this end | the other end | the tunnel has |
+|---|---|---|
+| a number | a number | the smaller of the two |
+| a number | `auto` | that number, in both directions |
+| `auto` | a number | that number, in both directions |
+| `auto` | `auto` | where both run the lane relay, as many as one of them wants (below), else one |
+
+Never more than both ends can. So **a number set at one end switches `auto`
+off at the other one too**: there are as many lanes as it says, both ends
+send on all of them, and nothing is tested. To let a tunnel find its number,
+set `auto` at both ends. `wanderlan status` says at `lanes:` which of these
+holds (`the number set at the other end holds for both directions`), the
+JSON in `decides`. A box says it in its probes as far as they have room for
+it (up to four lanes), and all of it in a message of its own to a peer that
+reads one. With a box of 1.5.0 or older, which does not, a tunnel has four
+lanes at most and finds no number: four where both run the relay and none is
+set, as before. One that says nothing gets one lane. A box sends the relay bit
 for the tunnels of the network its relay serves (the first by name of
 those with encrypted tunnels), but not for one with a shaper (`shape` on a
 box where VLANs have a class: the relay's connections would pass by cake;
@@ -1479,6 +1493,65 @@ it). The lane client
 (the client of a client tunnel; of two servers the one with the smaller
 identity) sends to its lane server; the server answers where the packets
 come from.
+
+<a id="lanes-auto"></a>**`lanes = auto`.** Where no number is set at either
+end and both run the lane relay, each box finds how many lanes bring
+something for what it sends, in the traffic that runs. It sends nothing of
+its own for it.
+
+* By default it starts with the smaller usable CPU count on the two
+  boxes, at least two and at most eight within the negotiated limits.
+  A saved choice on this path (`lanes-auto.json`, a week) can lower that
+  starting point. The final step to 16 needs evidence under current load.
+  Explicit `lanes_start` and `lanes_min` can override the starting point.
+* A test compares two numbers, half as many or twice as many against what it
+  has, in turns: 5 s with the one, 5 s with the other, the order by chance,
+  at least four such pairs (eight below four lanes). It counts the bytes the
+  other box acknowledged on the relay's connections. What a line carries
+  changes by itself, and two blocks next to each other see the same line.
+  Two tests in a row have to agree before the number changes. Each
+  pair also compares median round trips from fresh relay probe replies
+  after the first two seconds of each block. A missing block result or a
+  median increase above 5 ms vetoes the change. A binding relay buffer
+  budget or concurrent CPU tuning interrupts the pair.
+* It needs a transfer through the relay that fills the line for 20 s; without
+  one nothing is tested, and the number stays. While it compares, the caps of
+  the relay's connections and a `shape = auto` step aside, and the round trip
+  may be longer.
+* Where another's upload fills the line beside the relay's connections, it
+  tests nothing until that is over: more lanes would carry more there, but
+  only what they take from the other.
+* More lanes stay from a gain of 10 % on (`lanes_gain`). The next test comes
+  after 5 minutes, then twice as long each time, up to an hour
+  (`lanes_retest`); at once where the line became another one.
+* More lanes than cores are tried only while no core of either box is nearly
+  full (70 %). Where one is full with network work (85 % for 8 of 10 s), the
+  smaller number is tested at once, and the lanes above the cores go unless
+  they bring the gain (`lanes_cpu`). A fixed number does not look at the
+  cores.
+* Another number moves the subflows of the relay's running connections to
+  the lanes sent on now; nothing of them is lost and they go on. Every other
+  flow stays on its lane until it ends, and only new ones take the lanes sent
+  on. The tunnel keeps its provisioned devices throughout automatic
+  selection so long-lived flows can finish. Failed lanes, explicit changes
+  to the negotiated limit and eviction of flow state can still move a flow.
+* It goes up to 16 lanes where both boxes run Linux 7.2 or later, to 8 else
+  (one connection of the kernel's MPTCP has no more subflows), and to four
+  where the reverse path filtering of a box is strict
+  (`net.ipv4.conf.*.rp_filter = 1`). There it tests nothing and keeps four:
+  such a box drops a subflow that does not come by the lane its own route
+  says.
+* A site with many encrypted tunnels has fewer lanes for each, also where a
+  number is set, as the program that spreads the flows, and shortens, bundles
+  and limits what goes out, has to fit into the kernel: 16 up to 50 tunnels of
+  a network, 8 up to 85, four up to 140, two up to 190, then one. `wanderlan
+  status` says so. (From about 120 tunnels on there is no room for all of the
+  rest, whatever the lanes.)
+
+`wanderlan status` has a line `lanes = auto:` with the number, why and since
+when, what the next test waits for, the cores, and the settings that are not
+the default; the peer details of the terminal UI a row `Lanes auto`, the JSON
+`auto` with all settings and where each comes from.
 
 **Health.** Every 5 s the daemon reads the lane devices: a lane is
 waiting until its first handshake after its peer was put into its device
@@ -1530,7 +1603,7 @@ where the path carried them, and the lane server dropped those of lanes 2 to
 4.) Where fragments come all the same (from a lane client of 1.3.30 or
 older, on a path that got smaller since the boxes measured it, of a frame
 no box can split), the lane server gives the first one the port of its
-lane's device as destination (51825 to 51827), and the kernel puts the
+lane's device as destination (51825 to 51827, 61004 to 61015), and the kernel puts the
 packet together for that device. A firewall on the lane server sees such a
 packet at that port: one that lets in only the WireGuard port drops it, as
 it was lost before. The lane server skips connection tracking
@@ -1787,23 +1860,28 @@ them.
 
 **The legs.** A leg is an MPTCP connection between the inner addresses
 of the two boxes, inside WireGuard: opened to TCP 51824 over lane 1
-(`wlgx`). The MPTCP path manager of the lane server announces three
-signal endpoints, its inner address at TCP 51825 to 51827, and the lane
-client's kernel joins them: the subflow of lane `n` has port
-51823 + `n` at one end. A box that is lane client to every peer it
-relays with (a client site always is) has no endpoints; they come and
-go with its roles, and go only once no leg has a lane there (the kernel
-would not listen at the port of such a lane again). What it announced its
-own guard would refuse (see below), and only cost time: every refused join
-made the server's kernel announce its next lane at once, the client's
-kernel holds one announcement at a time and dropped the one that came too
-early, and that lane joined a second late (1.4.0 and older, on many new
-legs). A server that is lane client to one peer and server to another
-announces to both.
-Rules by TCP port (priorities 1090 to 1097,
-`proto 88`) send each port into the routing table of its lane
-(`0x57470000` + `n` − 1), where the peer's inner address leaves by that
-lane's device. They take only what the box sends itself (`iif lo`): a
+(`wlgx`). It has one subflow per lane of the tunnel, up to eight, and up to
+sixteen where both boxes run Linux 7.2 or later (a kernel before that takes
+eight beside the first); four with a box of 1.5.0 or older, and where
+reverse path filtering is strict on the lane devices of one. The MPTCP path
+manager of the lane server has a signal endpoint for each but the first, its inner
+address at TCP 51825 to 51827, then 51804 to 51815, and the lane client's
+kernel joins those of the lane server: subflow `n` has the port of its
+number at one end. (The endpoints are as many as a leg of this box can
+have, and stay until the box is no longer a lane server and no
+leg has a join there. A client with no such joins has no endpoints. The kernel announces them one after the other, 51825 first, so
+a leg with fewer subflows has its own at once. The chain `relay-out`
+keeps from each peer what it has no
+use for: the announcements of endpoints above the subflows of its leg, all
+of them where this box is the lane client, and refuses joins above that
+number.) Rules by TCP port (`proto 88`; priorities 1060 + `n` − 1 for the
+port as source, 1076 + `n` − 1 as destination) send each port into the
+routing table of its subflow (`0x57470000` + `n` − 1), where the peer's
+inner address leaves by the device of the lane that carries it: the subflows
+spread evenly over the lanes the box sends on, each on its own where there
+are as many. Where that number changes (`lanes = auto`, a lane that goes),
+the routes change and the subflows of the running legs go on by other
+lanes, unnoticed by the connections they carry. The rules take only what the box sends itself (`iif lo`): a
 rule by port for every input interface would make the kernel take apart
 every packet it routes on the way in, to find its ports. Only where
 reverse path filtering is strict on the lane devices (`rp_filter` 1)
@@ -1814,7 +1892,7 @@ the relay's chains in the table `ip wanderlan` drop what of these ports
 comes in or would leave by another device: nothing of a leg leaves
 outside WireGuard. Their join guard resets the joins of the lane server
 (with `nft_reject_ipv4`; else it drops them), so every leg has exactly
-one subflow per lane. A leg's routes have the MTU that the path to the
+one subflow per number. A leg's routes have the MTU that the path to the
 peer carries through WireGuard as the probes measured it (see [MTU and
 MSS](#mtu-and-mss)): the path less the outer IP and UDP headers and
 WireGuard's 32 bytes: 1440 on a path of 1500 over IPv4 (1420 over IPv6),
@@ -1859,8 +1937,8 @@ its edge. Each box keeps warm legs to each peer, as many as splits to
 the peer began within a second at most over the last 10 minutes (2 to 8;
 4 at the start), each opened with a
 hello the peer answered with OK, so a split waits for no handshake; a
-split takes one with exactly one subflow on every lane (where none has,
-the one with the most lanes, degraded, while the pool dials on), and the
+split takes one that has all its subflows, each once (where none has,
+the one with the most, degraded, while the pool dials on), and the
 pool refills at once: every leg it lacks in parallel, one more for each
 split that waits. Where no warm leg is left, the split of the lane client
 dials its own and uses it once the peer answered its hello (it is that
@@ -2402,7 +2480,8 @@ subflows, 19.0 MB out, 400.0 KB in`); the peer details of the terminal UI
 have the row `Lane relay` and the subflows of each lane in the column
 `RELAY` of the table of the lanes; `--json`: `relay` (see [API](api.md)). The
 line `lanes:` says whether both ends run the relay (`lane relay at both
-ends`), and why a tunnel has fewer than four lanes. See
+ends`), which end's number holds, and why a tunnel has fewer than four lanes;
+the line `lanes = auto:` what [`auto`](#lanes-auto) does. See
 [Troubleshooting](troubleshooting.md#the-lane-relay) for how to check
 it.
 
@@ -2494,6 +2573,7 @@ only the queue has a setting per tunnel, `relay_queue`).
 | `WANDERLAN_LANE_RELAY_NODELAY` | which relay sockets send at once instead of with Nagle: `none` (default), `msk` (the legs), `lan` (the device's and the server's connections), `all` |
 | `WANDERLAN_LANE_RELAY_PIPE` | bytes of each splice pipe (default 1 MiB) |
 | `WANDERLAN_LANE_RELAY_POOL` | warm legs per peer, 1 to 8 (default: per peer as many as its splits began within a second at most over the last 10 minutes, 2 to 8; 4 at the start) |
+| `WANDERLAN_LANE_RELAY_SUBFLOWS` | the most subflows of a leg, 1 to 16 (default 8, 16 from Linux 7.2 on; never more than the kernel takes) |
 | `WANDERLAN_LANE_RELAY_PORTS` | the destination ports split, a comma list (default all) |
 | `WANDERLAN_LANE_RELAY_QUEUE_MS` | the queue the legs to a peer may keep at the narrowest point of the path, in ms (default 10: latency first; `0`: no cap, the legs send from their buffers, throughput first), for the tunnels whose `relay_queue` is `auto`: a tunnel's own wins |
 | `WANDERLAN_LANE_RELAY_HEADERS` | unset or `1`: the legs' packets leave their MPTCP option at home towards the peers that restore it; `0`: they keep it, both ways (this box says so to its peers: as a box of 1.3.31) |

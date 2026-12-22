@@ -441,7 +441,7 @@ network of a box has this bridge; further networks bridge their trunks in \
 [[table.key]]
 key = "tunnels"
 type = "table"
-meaning = "The tunnels of this box with a trunk, mode, loss budget, relay queue, lanes or address of their own; below."
+meaning = "The tunnels of this box with a trunk, mode, loss budget, relay queue, shape, lanes or address of their own; below."
 
 [[table.key]]
 key = "commit_timeout"
@@ -595,6 +595,74 @@ every other VLAN is best effort. Only with `shape`: cake then runs with \
 four classes (diffserv4) and takes the class from the VLAN, not from the \
 DSCP of the packets. `wanderlan settings priority`."""
 
+[[table.key]]
+key = "lanes"
+type = "\"auto\" or integer, 1 to 16"
+default = "auto"
+meaning = """
+The default WireGuard lane count on this box. A tunnel can set its own \
+number or explicitly choose `"auto"`. `wanderlan settings lanes default` \
+removes this setting before a downgrade."""
+
+[[table.key]]
+key = "lanes_min"
+type = "integer, 2 to 16"
+default = "2"
+meaning = """
+How few WireGuard lanes a tunnel without a fixed number (`lanes` of the \
+tunnel) goes down to while it finds its own. This key and the five below \
+count for what this box sends (the other box goes by its own), hold for \
+every tunnel without one of its own (`[tunnels."<identity>"]`), and are \
+not used where the number is fixed. What contradicts another one (the \
+least above the most, a start outside of both) is refused. \
+`wanderlan settings lanes-min <n>|default`. Older versions refuse a \
+local.toml with any of the six: set them back to default before a \
+downgrade."""
+
+[[table.key]]
+key = "lanes_max"
+type = "integer, 2 to 16"
+default = "as many as both boxes can"
+meaning = """
+The most WireGuard lanes such a tunnel gets. The smaller number of the two \
+ends holds, both ways. `wanderlan settings lanes-max <n>|default`."""
+
+[[table.key]]
+key = "lanes_start"
+type = "\"cores\" or integer, 2 to 16"
+default = "cores"
+meaning = """
+How many lanes such a tunnel starts with. The default `"cores"` uses the \
+smaller usable count, up to 8 within the configured limits. \
+`wanderlan settings lanes-start <n>|cores|default`."""
+
+[[table.key]]
+key = "lanes_cpu"
+type = "\"on\" or \"off\""
+default = "on"
+meaning = """
+`"on"`: more lanes than cores only while no core is full, and back to the \
+cores where one is and the lanes above them bring nothing; `"off"`: \
+whatever the cores do. `wanderlan settings lanes-cpu on|off|default`."""
+
+[[table.key]]
+key = "lanes_retest"
+type = "\"auto\", a duration (1m to 7days) or \"never\""
+default = "auto"
+meaning = """
+When another number of lanes is tested again: `"auto"` 5 minutes after the \
+last test, then twice as long each time up to an hour; a time such as \
+`"30m"`: always after it; `"never"`: the first result stays until the line \
+is another one. `wanderlan settings lanes-retest <time>|auto|never`."""
+
+[[table.key]]
+key = "lanes_gain"
+type = "share in percent, \"3%\" to \"100%\""
+default = "10%"
+meaning = """
+The gain from which on more lanes stay. `wanderlan settings lanes-gain \
+<percent>|default`."""
+
 [[table]]
 file = "local.toml"
 path = "tunnels"
@@ -671,24 +739,79 @@ refuse a local.toml with it: set it back to default before a downgrade."""
 
 [[table.key]]
 key = "lanes"
-type = "integer, 1 to 4"
-default = "none: as the other end; set at neither end, 4 where both boxes run the lane relay, else 1"
+type = "\"auto\" or integer, 1 to 16"
+default = "as `lanes` of the box"
 meaning = """
 The WireGuard lanes of the tunnel to that site: extra WireGuard devices \
-of the tunnel (`wlgx1` to `wlgx3`, local UDP ports 51825 to 51827), \
-each its own UDP flow on the path, for paths whose routers spread flows \
-over links of their own; the lane relay carries one TCP connection of a \
-device over all of them (see DAEMON). The tunnel gets as many as both \
-ends can: the smaller of two set counts, the set count where the other \
-end sets none; where neither sets it, 4 where both boxes run the lane \
-relay, else one. `1` means never more than one, whatever the other end \
+of the tunnel (`wlgx1` to `wlgx15`, local UDP ports 51825 to 51827 and, \
+from the fifth lane on, 61004 to 61015), each its own UDP flow on the \
+path, for paths whose routers spread flows over links of their own; the \
+lane relay carries one TCP connection of a device over several of them \
+(see DAEMON). `"auto"`: the tunnel follows a number set \
+at the other end; set at neither end it finds its own where both boxes \
+run the lane relay (the six keys below), else it has one lane. A number: \
+fixed, whatever the cores do; the smaller of two set numbers counts, and \
+the tunnel gets as many as both ends can (four at most with a box of \
+1.5.0 or older). `1` means never more than one, whatever the other end \
 sets (and no split). Only an encrypted tunnel has lanes. Lanes need no \
 port forward and no rule at the router: on the wire they go to the \
 WireGuard port of the tunnel. A firewall on the box that lets in `wlgx` \
 by its name must let in the lane devices too (`wlg*`), and inside the \
-tunnel TCP 51824 to 51827 (the lane relay's connections). \
-`wanderlan settings lanes <site> <1-4>|default`. Older versions refuse a \
-local.toml with it: take it back before a downgrade."""
+tunnel TCP 51824 to 51827 and 51804 to 51815 (the lane relay's \
+connections). \
+`wanderlan settings lanes <site> <1-16>|auto|default`. Before going back \
+to 1.5.0 remove explicit auto and numbers above four with `default`."""
+
+[[table.key]]
+key = "lanes_min"
+type = "integer, 2 to 16"
+default = "as `lanes_min` of the box"
+meaning = """
+How few lanes the tunnel goes down to while it finds its own number, \
+instead of `lanes_min` of the box; not used beside a fixed `lanes`. \
+`wanderlan settings lanes-min <site> <n>|default`. Older versions refuse a \
+local.toml with it or one of the five below: set them back to default \
+before a downgrade."""
+
+[[table.key]]
+key = "lanes_max"
+type = "integer, 2 to 16"
+default = "as `lanes_max` of the box"
+meaning = """
+The most lanes the tunnel gets then; the smaller number of the two ends \
+holds. `wanderlan settings lanes-max <site> <n>|default`."""
+
+[[table.key]]
+key = "lanes_start"
+type = "\"cores\" or integer, 2 to 16"
+default = "as `lanes_start` of the box"
+meaning = """
+How many lanes the tunnel starts with then. `wanderlan settings \
+lanes-start <site> <n>|cores|default`."""
+
+[[table.key]]
+key = "lanes_cpu"
+type = "\"on\" or \"off\""
+default = "as `lanes_cpu` of the box"
+meaning = """
+Whether the tunnel takes more lanes than cores only while no core is full. \
+`wanderlan settings lanes-cpu <site> on|off|default`."""
+
+[[table.key]]
+key = "lanes_retest"
+type = "\"auto\", a duration (1m to 7days) or \"never\""
+default = "as `lanes_retest` of the box"
+meaning = """
+When the tunnel tests another number of lanes again. `wanderlan settings \
+lanes-retest <site> <time>|auto|never|default`."""
+
+[[table.key]]
+key = "lanes_gain"
+type = "share in percent, \"3%\" to \"100%\""
+default = "as `lanes_gain` of the box"
+meaning = """
+The gain from which on the tunnel keeps more lanes. `wanderlan settings \
+lanes-gain <site> <percent>|default`."""
 
 [[table.key]]
 key = "address"

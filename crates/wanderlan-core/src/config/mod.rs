@@ -8,6 +8,7 @@
 mod box_interface;
 mod check_gateway;
 mod diag;
+mod lanes;
 mod limits;
 mod model;
 mod raw;
@@ -20,6 +21,10 @@ mod vlan;
 pub use box_interface::*;
 pub use check_gateway::{CheckGateway, Gateway};
 pub use diag::{ConfigFile, Diagnostic, FieldPath, LineIndex, Severity, SpanMap, has_errors};
+pub use lanes::{
+    LANE_GAIN, LANE_GAIN_MAX, LANE_GAIN_MIN, LaneAuto, LaneFrom, LaneKey, LaneRetest, LaneSettings,
+    LaneStart,
+};
 pub use limits::{Limits, MAX_ENTRIES, MAX_SITES};
 pub use model::*;
 pub use raw::{
@@ -101,7 +106,7 @@ impl Config {
             .iter()
             .map(|t| t.peer.id)
             .filter(|peer| self.network.tunnel_encrypted(me, *peer))
-            .map(|peer| self.local.lanes(peer).unwrap_or(crate::lanes::LANES_MAX))
+            .map(|peer| self.local.lanes(peer).unwrap_or(crate::lanes::LANES_REST))
             .max();
         ports_for(self.control_port(), self.tunnel_port())
             .filter(|(what, _)| match what {
@@ -306,6 +311,7 @@ mod tests {
         let client = "server = \"a\"\nencrypted = true\n";
         let elsewhere = "\n[site.c]\naddress = \"10.0.0.3\"\nencrypted_tunnels = [\"b\"]\n";
         let two_lanes = "\n[tunnels.b]\nlanes = 2\n";
+        let six_lanes = "\n[tunnels.b]\nlanes = 6\n";
         // Its tunnel port is 51819, WireGuard's 51820, the one inside it
         // 51821, those of its lanes 51822 to 51824.
         for (network, local, last) in [
@@ -322,5 +328,10 @@ mod tests {
                 "{network}{local}"
             );
         }
+        // Lanes 5 and 6 have ports in a block further up.
+        let needed = load(encrypted, six_lanes).ports_needed();
+        let block = crate::config::lane_port_for(51819, 4).unwrap();
+        assert!(needed.starts_with(&[51818, 51819, 51820, 51821, 51822, 51823, 51824]));
+        assert_eq!(needed[7..], [block, block + 1]);
     }
 }

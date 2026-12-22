@@ -1,24 +1,23 @@
 //! What the relay puts into the kernel for the network it serves, compared
 //! with the kernel when that changes and every [`CHECK_EVERY`]:
-//! - the path manager's limits, raised to [`relay::LIMIT_SUBFLOWS`] and
-//!   [`relay::LIMIT_ADD_ADDR_ACCEPTED`] (never lowered), the settings of
+//! - the path manager's limits, raised to those of [`relay::limits`] for the
+//!   most subflows a leg has (never lowered), the settings of
 //!   [`MptcpSysctl`] (its resend time of announcements lowered to 1 s, the
-//!   kernel's detection of MPTCP blackholes off), and, while this box is
-//!   the lane server of a peer ([`NetInput::announces`]), its signal
-//!   endpoints at the inner address and the ports of lanes 1 to 3 (the
-//!   kernel listens there for joins and announces them on every MPTCP
-//!   connection; before one is added, the sockets in TIME_WAIT there are
-//!   cleared, which would keep the kernel from listening). Once it is no
-//!   peer's lane server any more they stay until no leg has a lane there:
-//!   the lane would go on without them, but keep the kernel from listening
-//!   at its port again ("Address in use"), and a box that is a lane server
-//!   again meanwhile would have no lanes 1 to 3 on its new legs;
+//!   kernel's detection of MPTCP blackholes off), and, while it is
+//!   a lane server or still has joins there, its signal
+//!   endpoints at the inner address and the ports of the subflows beside
+//!   the first (the kernel listens there for joins and announces them on
+//!   every MPTCP connection; before one is added, the sockets in TIME_WAIT
+//!   there are cleared, which would keep the kernel from listening). As many
+//!   as a leg of this box can have, from the start on and in one order
+//!   ([`announced`]): an endpoint that goes takes the subflows of running
+//!   legs with it;
 //! - the rules by TCP port and the routes of the lane tables (`proto`
 //!   [`relay::RT_PROTOCOL`]);
 //! - its chains in the table `ip wanderlan` where that is there (the
 //!   reconcile makes it), with the join guard rejecting the joins of the
 //!   peers this box is the lane client of (dropping them where the kernel
-//!   cannot reject).
+//!   cannot reject), and nothing announced to a peer that it has no use for.
 //!
 //! What it adds to the path manager is in the record ([`super::RECORD`])
 //! before it is added: the cleanup after a run removes it, and puts the
@@ -45,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 use wanderlan_core::relay::{
-    self, LIMIT_ADD_ADDR_ACCEPTED, LIMIT_SUBFLOWS, PORTS, RelayRoute, RelayRule, RouteTarget,
+    self, Guards, PORTS, RelayRoute, RelayRule, RouteTarget, SUBFLOWS_OLD,
 };
 use wanderlan_core::sys::mptcp_sysctl::MptcpSysctl;
 use wanderlan_core::sys::netlink::Netlink;
@@ -73,6 +72,10 @@ pub struct Record {
     /// The limits before it raised them.
     #[serde(default)]
     pub limits: Option<PmLimits>,
+    /// What it raised them to (`None` with those before: the relay of 1.5.0
+    /// or older, [`relay::limits`] of [`SUBFLOWS_OLD`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised: Option<PmLimits>,
     /// The resend time of announcements before it lowered it (seconds).
     #[serde(default)]
     pub add_addr_timeout: Option<u32>,
@@ -119,14 +122,15 @@ impl Record {
 struct Want {
     /// Its inner address.
     own: Ipv4Addr,
-    /// It announces the ports of lanes 1 to 3 ([`NetInput::announces`],
+    /// It announces the ports of its subflows ([`NetInput::announces`],
     /// [`Setup::joined`]).
     announces: bool,
     /// Reverse path filtering is strict on the lane devices.
     rp_strict: bool,
+    /// The subflows its legs have at most ([`Setup::subflows`]).
+    subflows: u8,
     routes: BTreeSet<RelayRoute>,
-    /// The peers whose joins it rejects.
-    clients: BTreeSet<Ipv4Addr>,
+    guards: Guards,
 }
 
 /// What the relay put into the kernel.
@@ -140,9 +144,13 @@ pub struct Setup {
     /// at the next tick).
     applied: Option<Want>,
     checked: Option<Instant>,
-    /// The guards as put (address, peers, rejecting, taking the TCP
-    /// timestamps out of the legs' SYNs).
-    nft: Option<(Ipv4Addr, BTreeSet<Ipv4Addr>, bool, bool)>,
+    /// The guards as put (address, what they know of the peers, rejecting,
+    /// taking the TCP timestamps out of the legs' SYNs).
+    nft: Option<(Ipv4Addr, Guards, bool, bool)>,
+    /// The most subflows a leg had since the relay put its setup there: the
+    /// limits, rules and routes are for so many, also once no leg has as
+    /// many any more.
+    subflows: u8,
     /// The kernel cannot reject (`nft_reject`): the join guard drops.
     drop_joins: bool,
     /// The legs keep their TCP timestamps: the environment says so
@@ -180,12 +188,17 @@ impl Setup {
             self.record = Record::load(path).unwrap_or_default();
             self.loaded = true;
         }
+        if let Some(i) = input {
+            self.subflows = self.subflows.max(i.subflows());
+        }
+        let subflows = self.subflows.max(SUBFLOWS_OLD);
         let want = input.map(|i| Want {
             own: i.own,
             announces: i.announces() || self.joined(i.own),
             rp_strict: i.rp_strict,
-            routes: i.routes(),
-            clients: i.clients_of(),
+            subflows,
+            routes: i.routes(subflows),
+            guards: i.guards(),
         });
         match &want {
             Some(w) => {
@@ -213,13 +226,13 @@ impl Setup {
                     let r = self.endpoints(net, path, None).await;
                     complete &= self.told("endpoints", r);
                     let only_unreachable =
-                        relay::routes(Ipv4Addr::UNSPECIFIED, |_| String::new(), &[]);
+                        relay::routes(Ipv4Addr::UNSPECIFIED, |_| String::new(), &[], subflows);
                     let r = put_routes(net, &only_unreachable).await;
                     complete &= self.told("routes", r);
                 }
             }
             Some(w) => {
-                let r = self.limits(net, path).await;
+                let r = self.limits(net, path, subflows).await;
                 complete &= self.told("limits", r);
                 // (Without them a dropped announcement only comes late,
                 // a leg dialed while the peer was away may turn MPTCP off
@@ -233,17 +246,17 @@ impl Setup {
                     };
                     self.told(what, r);
                 }
-                let r = rules(net, w.own, w.rp_strict).await;
+                // (The guards before the endpoints: what is announced at once
+                // passes them.)
+                let r = rules(net, w.own, w.rp_strict, subflows).await;
                 complete &= self.told("rules", r);
                 let r = put_routes(net, &w.routes).await;
                 complete &= self.told("routes", r);
-                let r = self.guards(w.own, &w.clients).await;
+                let r = self.guards(w.own, &w.guards).await;
                 complete &= self.told("guards", r);
-                // (After the guards: the kernel announces an endpoint on the
-                // legs that run at once, and only the joins of the peers
-                // this box is the lane server of may come.)
+                let most = subflows.max(relay::subflows());
                 let r = self
-                    .endpoints(net, path, w.announces.then_some(w.own))
+                    .endpoints(net, path, w.announces.then_some((w.own, most)))
                     .await;
                 complete &= self.told("endpoints", r);
             }
@@ -256,7 +269,7 @@ impl Setup {
     /// far as the kernel tells).
     fn joined(&self, own: Ipv4Addr) -> bool {
         !self.record.endpoints.is_empty()
-            && subflows::dump(own).is_ok_and(|all| subflows::joined(&all))
+            && subflows::dump(own).map_or(true, |all| subflows::joined(&all))
     }
 
     /// The guards are in place (for the address of the claim): the legs
@@ -285,18 +298,18 @@ impl Setup {
         }
     }
 
-    /// The path manager's limits at least those of the relay (the ones
-    /// before in the record first).
-    async fn limits(&mut self, net: &Netlink, path: &Path) -> Result<(), String> {
+    /// The path manager's limits at least those of the relay with legs of
+    /// `subflows` subflows (the ones before in the record first, and what
+    /// they are raised to).
+    async fn limits(&mut self, net: &Netlink, path: &Path, subflows: u8) -> Result<(), String> {
         let now = net.pm_limits().await.map_err(|e| e.to_string())?;
-        let want = raised(now);
+        let want = raised(now, relay::limits(subflows));
         if want == now {
             return Ok(());
         }
-        if self.record.limits.is_none() {
-            self.record.limits = Some(now);
-            self.record.save(path);
-        }
+        self.record.limits.get_or_insert(now);
+        self.record.raised = Some(want);
+        self.record.save(path);
         net.pm_set_limits(want).await.map_err(|e| e.to_string())?;
         log_change!(
             "Lane relay: MPTCP limits subflows {}, add_addr_accepted {} (were {}, {})",
@@ -341,17 +354,16 @@ impl Setup {
         Ok(())
     }
 
-    /// The signal endpoints at `own` and the ports of lanes 1 to 3
-    /// (`None`: none); those of the record elsewhere go.
+    /// The signal endpoints at the address and the ports of so many
+    /// subflows but the first (`None`: none), in the order of [`announced`];
+    /// those of the record elsewhere go.
     async fn endpoints(
         &mut self,
         net: &Netlink,
         path: &Path,
-        own: Option<Ipv4Addr>,
+        own: Option<(Ipv4Addr, u8)>,
     ) -> Result<(), String> {
-        let want: BTreeSet<(Ipv4Addr, u16)> = own
-            .map(|own| PORTS[1..].iter().map(|p| (own, *p)).collect())
-            .unwrap_or_default();
+        let want: Vec<(Ipv4Addr, u16)> = own.map(|(own, n)| announced(own, n)).unwrap_or_default();
         let have = net.pm_endpoints().await.map_err(|e| e.to_string())?;
         let mut present = BTreeSet::new();
         for e in &have {
@@ -382,8 +394,12 @@ impl Setup {
             }
             self.record.save(path);
         }
-        let missing: Vec<_> = want.difference(&present).copied().collect();
-        if let (Some(own), false) = (own, missing.is_empty()) {
+        let missing: Vec<_> = want
+            .iter()
+            .filter(|k| !present.contains(*k))
+            .copied()
+            .collect();
+        if let (Some((own, _)), false) = (own, missing.is_empty()) {
             self.clear_time_wait(own);
         }
         // (Each one is tried; the first failure is told.)
@@ -405,8 +421,8 @@ impl Setup {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Clears the sockets in TIME_WAIT at `own` and the ports of lanes 1
-    /// to 3 before their signal endpoints are added: the kernel's listener
+    /// Clears the sockets in TIME_WAIT at `own` and the ports of the subflows
+    /// beside the first before signal endpoints are added: the kernel's listener
     /// there binds without `SO_REUSEADDR`, and those of the closed
     /// subflows of a run before would keep it out (`EADDRINUSE`) for up to
     /// a minute after a restart. Where the kernel cannot, that is told
@@ -428,9 +444,10 @@ impl Setup {
         }
     }
 
-    /// The guards in `ip wanderlan` for `own`, rejecting the joins of
-    /// `clients` (where the table is there).
-    async fn guards(&mut self, own: Ipv4Addr, clients: &BTreeSet<Ipv4Addr>) -> Result<(), String> {
+    /// The guards in `ip wanderlan` for `own`, as `guards` says (where the
+    /// table is there).
+    async fn guards(&mut self, own: Ipv4Addr, guards: &Guards) -> Result<(), String> {
+        let clients = &guards.clients_of;
         let Some(chains) = nft_ip::relay_chains().await.map_err(|e| e.to_string())? else {
             // (The reconcile makes the table; the next check puts them.)
             self.nft = None;
@@ -446,7 +463,7 @@ impl Setup {
         // cookie for every SYN gets the timestamps back on its new legs.)
         let syncookies = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_syncookies").ok();
         let strip = relay::strips_timestamps(self.keep_timestamps, syncookies.as_deref());
-        if complete && self.nft.as_ref() == Some(&(own, clients.clone(), reject, strip)) {
+        if complete && self.nft.as_ref() == Some(&(own, guards.clone(), reject, strip)) {
             return Ok(());
         }
         let what = "put the guards of the lane relay";
@@ -458,7 +475,7 @@ impl Setup {
         if strip {
             tries.push((reject, false));
         }
-        if reject && !clients.is_empty() {
+        if reject {
             tries.push((false, strip));
             if strip {
                 tries.push((false, false));
@@ -466,7 +483,7 @@ impl Setup {
         }
         let mut first: Option<String> = None;
         for (rejects, strips) in tries {
-            let script = relay::nft_script(own, clients, rejects, strips);
+            let script = relay::nft_script(own, guards, rejects, strips);
             match nft_ip::apply_relay(what, &script).await {
                 Ok(()) => {
                     let why = first.unwrap_or_default();
@@ -484,7 +501,7 @@ impl Setup {
                         "Lane relay: guards for {own}, joins of {clients:?} refused, TCP timestamps of the legs {}",
                         if strips { "taken out" } else { "kept" }
                     );
-                    self.nft = Some((own, clients.clone(), rejects, strips));
+                    self.nft = Some((own, guards.clone(), rejects, strips));
                     return Ok(());
                 }
                 Err(e) => {
@@ -571,6 +588,7 @@ impl Setup {
         }
         self.applied = None;
         self.checked = None;
+        self.subflows = 0;
         if complete && limits && settings {
             let _ = std::fs::remove_file(path);
             self.record = Record::default();
@@ -585,13 +603,25 @@ impl Setup {
     }
 }
 
-/// The rules of the relay for `own` and the reverse path filtering of the
-/// box (`rp_strict`, [`relay::rules`]); others of its protocol go, after
+/// The signal endpoints for `n` subflows, in the order they are added: the
+/// last port first. The kernel puts one with a port before those it has
+/// (`mptcp_pm_nl_append_new_local_addr`, 6.6 to 7.3), and a leg announces them
+/// one after the other from there, the next once the peer answered or after
+/// three resends. The guards drop the announcements a leg to a peer has no use
+/// for, so those have to come last: 12 of them before the ones of a leg with
+/// [`SUBFLOWS_OLD`] subflows took it 18 s to get its lanes.
+fn announced(own: Ipv4Addr, n: u8) -> Vec<(Ipv4Addr, u16)> {
+    let ports = PORTS.iter().take(usize::from(n)).skip(1);
+    ports.rev().map(|p| (own, *p)).collect()
+}
+
+/// The rules of the relay for `own`, `subflows` subflows and the reverse path
+/// filtering of the box (`rp_strict`, [`relay::rules`]); others of its protocol go, after
 /// the missing ones are added: where those of `iif lo` take the place of
 /// those without (an update, the filtering no more strict) or back, no
 /// lane is without its rule for a moment.
-async fn rules(net: &Netlink, own: Ipv4Addr, rp_strict: bool) -> Result<(), String> {
-    let want: BTreeSet<RelayRule> = relay::rules(own, rp_strict).into_iter().collect();
+async fn rules(net: &Netlink, own: Ipv4Addr, rp_strict: bool, subflows: u8) -> Result<(), String> {
+    let want: BTreeSet<RelayRule> = relay::rules(own, rp_strict, subflows).into_iter().collect();
     let add_missing = async |have: &[(Option<RelayRule>, _)]| {
         let present: BTreeSet<RelayRule> = have.iter().filter_map(|(r, _)| *r).collect();
         for r in want.difference(&present) {
@@ -697,18 +727,19 @@ async fn remove_guards() -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// The path manager's limits `before` as the relay raises them.
-fn raised(before: PmLimits) -> PmLimits {
+/// The path manager's limits `before` as the relay raises them to its own
+/// (subflows, announcements taken; [`relay::limits`]).
+fn raised(before: PmLimits, (subflows, announcements): (u32, u32)) -> PmLimits {
     PmLimits {
-        add_addr_accepted: before.add_addr_accepted.max(LIMIT_ADD_ADDR_ACCEPTED),
-        subflows: before.subflows.max(LIMIT_SUBFLOWS),
+        add_addr_accepted: before.add_addr_accepted.max(announcements),
+        subflows: before.subflows.max(subflows),
     }
 }
 
-/// The limits to put back where they are `now` and were `before`: each one
-/// before where it is still the relay's, one set since as it is.
-fn limits_back(before: PmLimits, now: PmLimits) -> PmLimits {
-    let ours = raised(before);
+/// The limits to put back where they are `now`, were `before` and the relay
+/// made them `ours`: each one before where it is still the relay's, one set
+/// since as it is.
+fn limits_back(before: PmLimits, ours: PmLimits, now: PmLimits) -> PmLimits {
     let back = |now, ours, before| if now == ours { before } else { now };
     PmLimits {
         add_addr_accepted: back(
@@ -728,7 +759,10 @@ async fn restore_limits(net: &Netlink, record: &Record) -> bool {
     };
     let r = async {
         let now = net.pm_limits().await?;
-        let back = limits_back(before, now);
+        let ours = record
+            .raised
+            .unwrap_or_else(|| raised(before, relay::limits(SUBFLOWS_OLD)));
+        let back = limits_back(before, ours, now);
         if back != now {
             net.pm_set_limits(back).await?;
             log_change!(
@@ -833,17 +867,36 @@ mod tests {
             subflows,
         };
         let before = limits(0, 2);
-        let ours = raised(before);
-        assert_eq!(ours, limits(LIMIT_ADD_ADDR_ACCEPTED, LIMIT_SUBFLOWS));
-        assert_eq!(limits_back(before, ours), before);
+        let ours = raised(before, relay::limits(4));
+        assert_eq!(ours, limits(3, 6));
+        assert_eq!(limits_back(before, ours, ours), before);
         // One set by hand since stays, the other goes back.
-        assert_eq!(limits_back(before, limits(8, LIMIT_SUBFLOWS)), limits(8, 2));
-        assert_eq!(limits_back(before, limits(8, 8)), limits(8, 8));
+        assert_eq!(limits_back(before, ours, limits(8, 6)), limits(8, 2));
+        assert_eq!(limits_back(before, ours, limits(8, 8)), limits(8, 8));
         // As after a boot: nothing to put back.
-        assert_eq!(limits_back(before, before), before);
+        assert_eq!(limits_back(before, ours, before), before);
         // One that was high enough was never the relay's.
         let high = limits(8, 2);
-        assert_eq!(limits_back(high, raised(high)), high);
+        let ours = raised(high, relay::limits(4));
+        assert_eq!(limits_back(high, ours, ours), high);
+        // Raised again for more subflows: back to those before all the same.
+        let more = raised(raised(before, relay::limits(4)), relay::limits(8));
+        assert_eq!(more, limits(7, 8));
+        assert_eq!(limits_back(before, more, more), before);
+    }
+
+    /// The kernel announces the endpoint added last first: those every leg
+    /// needs are it.
+    #[test]
+    fn the_ports_every_leg_needs_are_added_last() {
+        let own = Ipv4Addr::new(242, 0, 0, 1);
+        let ports = |n| -> Vec<u16> { announced(own, n).iter().map(|(_, p)| *p).collect() };
+        assert_eq!(ports(SUBFLOWS_OLD), [51827, 51826, 51825]);
+        let all = ports(wanderlan_core::lanes::LANES_MAX);
+        assert_eq!(all.len(), PORTS.len() - 1);
+        assert_eq!(all[..2], [51815, 51814]);
+        assert_eq!(all[all.len() - 3..], ports(SUBFLOWS_OLD));
+        assert!(announced(own, 1).is_empty());
     }
 
     #[test]
@@ -852,6 +905,10 @@ mod tests {
             limits: Some(PmLimits {
                 add_addr_accepted: 0,
                 subflows: 2,
+            }),
+            raised: Some(PmLimits {
+                add_addr_accepted: 7,
+                subflows: 8,
             }),
             add_addr_timeout: Some(120),
             blackhole_timeout: Some(3600),

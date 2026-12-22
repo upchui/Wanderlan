@@ -6,8 +6,8 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
-use wanderlan_core::config::FieldPath;
 use wanderlan_core::config::settings as config_settings;
+use wanderlan_core::config::{FieldPath, LaneKey};
 use wanderlan_core::desired::bridge_for;
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::policy;
@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 21] = [
+pub const ROWS: [SettingRow; 28] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -157,6 +157,48 @@ pub const ROWS: [SettingRow; 21] = [
         help: "The class of VLANs in the shaper of the tunnels (only with Shape), e.g. 20=voice, 30=video, 40=bulk: cake gets four tins, and every frame goes into that of its VLAN. voice: before all others, up to a quarter of the rate. video: before best effort, up to half. bulk: last, at least a sixteenth. Every other VLAN is best effort, whatever DSCP its devices set. Empty: one tin for all.",
     },
     SettingRow {
+        key: "lanes",
+        label: "Lanes",
+        scope: Scope::Local,
+        help: "WireGuard lanes for tunnels without their own setting. Use auto or a fixed number from 1 to 16. In a tunnel, default restores this choice.",
+    },
+    SettingRow {
+        key: "lanes_min",
+        label: LaneKey::Min.label(),
+        scope: Scope::Local,
+        help: "How few WireGuard lanes a tunnel of this box without a fixed number goes down to while it finds its own (auto): 2 to 16; 2 where nothing is set. Every tunnel without one of its own has it (overview, Enter on a peer, s). Each box goes by its own for what it sends.",
+    },
+    SettingRow {
+        key: "lanes_max",
+        label: LaneKey::Max.label(),
+        scope: Scope::Local,
+        help: "The most WireGuard lanes a tunnel of this box without a fixed number gets: 2 to 16; where nothing is set, as many as both boxes can. Of the two ends the smaller number holds, so this one also bounds what the other box sends. Every tunnel without one of its own has it (overview, Enter on a peer, s).",
+    },
+    SettingRow {
+        key: "lanes_start",
+        label: LaneKey::Start.label(),
+        scope: Scope::Local,
+        help: "How many WireGuard lanes auto starts with, before it measured anything: cores (the smaller usable count, up to 8), or 2 to 16. Within the least and the most.",
+    },
+    SettingRow {
+        key: "lanes_cpu",
+        label: LaneKey::Cpu.label(),
+        scope: Scope::Local,
+        help: "on: auto takes more WireGuard lanes than cores only while no core of the two boxes is full, and goes back to the cores where one is and the lanes above them bring nothing. off: it goes by the measured gain alone. A fixed number of lanes never looks at the cores.",
+    },
+    SettingRow {
+        key: "lanes_retest",
+        label: LaneKey::Retest.label(),
+        scope: Scope::Local,
+        help: "When auto tests another number of lanes again (a test runs in the traffic that is there, in turns of a few seconds). auto: 5 minutes after the last one, then twice as long each time up to an hour, and at once where the line became another one. A time like 30m: always after it. never: the first result stays until the line is another one.",
+    },
+    SettingRow {
+        key: "lanes_gain",
+        label: LaneKey::Gain.label(),
+        scope: Scope::Local,
+        help: "From which gain on auto keeps more lanes: 3% to 100%; 10% where nothing is set. Less than 3 % no test tells from how a line varies by itself; a small gain needs more and longer tests.",
+    },
+    SettingRow {
         key: "control_port",
         label: "Control port",
         scope: Scope::OwnSite,
@@ -230,10 +272,17 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
                 None => format!("the shape of the tunnel to {name} as the box"),
             });
         }
-        if old.local.lanes(site.id) != new.local.lanes(site.id) {
+        if old.local.lanes.get(&site.id) != new.local.lanes.get(&site.id) {
             out.push(match new.local.lanes(site.id) {
                 Some(n) => format!("the tunnel to {name} {n} lanes"),
-                None => format!("the tunnel to {name} default lanes"),
+                None => format!("the tunnel to {name} auto lanes"),
+            });
+        }
+        let own = |d: &Draft| d.local.tunnel_lane_settings.get(&site.id).copied();
+        if own(old) != own(new) {
+            out.push(match own(new) {
+                Some(set) => format!("the auto lanes of the tunnel to {name}: {}", set.summary()),
+                None => format!("the auto lanes of the tunnel to {name} as the box"),
             });
         }
     }

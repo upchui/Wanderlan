@@ -1195,6 +1195,20 @@ impl Validator {
         for (path, msg) in box_interfaces::errors(network, local) {
             push(&path, msg);
         }
+        // The settings of `lanes = auto` that contradict each other.
+        for (site, key, why) in local.lane_conflicts() {
+            match site {
+                None => push(key.key(), format!("{}: {why}", key.key())),
+                Some(site) => push(
+                    &format!("tunnels.{site}.{}", key.key()),
+                    format!(
+                        "{} of the tunnel to \"{}\": {why}",
+                        key.key(),
+                        network.label(site)
+                    ),
+                ),
+            }
+        }
         let me = local.self_id;
         // The uplink of a breakout is never a trunk port.
         if let Some((i, site)) = network
@@ -1285,7 +1299,11 @@ impl Validator {
                     .map(|id| (id, "relay_queue", "relay queue")),
             )
             .chain(local.shapes.keys().map(|id| (id, "shape", "shape")))
-            .chain(local.lanes.keys().map(|id| (id, "lanes", "lanes setting")));
+            .chain(local.lanes.keys().map(|id| (id, "lanes", "lanes setting")))
+            .chain(local.tunnel_lane_settings.iter().flat_map(|(id, s)| {
+                s.written()
+                    .map(move |(key, _)| (id, key.key(), "setting of its lanes"))
+            }));
         for (id, key, what) in per_tunnel {
             let is_peer = me.is_some_and(|me| {
                 crate::topology::tunnels_for(network, me)
@@ -1302,17 +1320,51 @@ impl Validator {
                 ));
             }
         }
+        // How a tunnel finds its number, beside a fixed one.
+        for (id, settings) in &local.tunnel_lane_settings {
+            let Some(n) = local.lanes(*id) else { continue };
+            for (key, _) in settings.written() {
+                unused.push((
+                    format!("tunnels.{id}.{}", key.key()),
+                    format!(
+                        "the tunnel to \"{}\" has a fixed number of lanes (lanes = {n}); {} is not used",
+                        network.label(*id),
+                        key.key()
+                    ),
+                ));
+            }
+        }
         // Lanes are WireGuard devices: of a tunnel in the clear, unused.
         if let Some(me) = me {
             for (id, n) in &local.lanes {
                 let peer = crate::topology::tunnels_for(network, me)
                     .iter()
                     .any(|t| t.peer.id == *id);
-                if peer && *n > 1 && !network.tunnel_encrypted(me, *id) {
+                if peer && n.is_some_and(|n| n > 1) && !network.tunnel_encrypted(me, *id) {
                     unused.push((
                         format!("tunnels.{id}.lanes"),
                         format!(
                             "the tunnel to \"{}\" is not encrypted, and lanes are WireGuard devices; this lanes setting is not used until it is",
+                            network.label(*id)
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(me) = me {
+            for (id, settings) in &local.tunnel_lane_settings {
+                let peer = crate::topology::tunnels_for(network, me)
+                    .iter()
+                    .any(|t| t.peer.id == *id);
+                if peer
+                    && local.lanes(*id).is_none()
+                    && !network.tunnel_encrypted(me, *id)
+                    && let Some((key, _)) = settings.written().next()
+                {
+                    unused.push((
+                        format!("tunnels.{id}.{}", key.key()),
+                        format!(
+                            "the tunnel to \"{}\" is not encrypted, and lanes are WireGuard devices; the settings of its lanes are not used until it is",
                             network.label(*id)
                         ),
                     ));

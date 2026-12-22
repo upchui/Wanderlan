@@ -497,6 +497,7 @@ mod tests {
             sent_ms: 0,
             pmtu: SHORT.into(),
             doublings: 0,
+            token: 0,
         }
     }
 

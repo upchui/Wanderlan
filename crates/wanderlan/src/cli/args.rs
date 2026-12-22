@@ -461,21 +461,23 @@ pub enum Command {
     /// `wanderlan settings relay-queue hq 10ms`,
     /// `wanderlan settings shape hq 90mbit`,
     /// `wanderlan settings lanes hq 3`,
+    /// `wanderlan settings lanes-max hq 8`,
     /// `wanderlan settings storm-vlan 20 5000`,
     /// `wanderlan settings priority 20 voice`.
     Settings {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
         /// Its value, or "default" (the network's). For tunnel-mode,
-        /// tunnel-address, loss-budget, relay-queue and lanes (and shape,
-        /// for one tunnel): the site at the other end of the tunnel; for
-        /// storm-vlan and priority: the VLAN.
+        /// tunnel-address, loss-budget, relay-queue and lanes (and shape and
+        /// lanes-..., for one tunnel): the site at the other end of the
+        /// tunnel; for storm-vlan and priority: the VLAN.
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
         /// or default; for loss-budget: a share such as 1%, auto or off;
         /// for relay-queue: auto, off, or milliseconds such as 25ms;
         /// for shape of one tunnel: auto, off, a rate such as 90mbit, or
-        /// default (as the box); for lanes: 1 to 4 or default;
+        /// default (as the box); for lanes: 1 to 16 or auto; for lanes-...
+        /// of one tunnel: its value or default (as the box);
         /// for storm-vlan: frames/s, off or default; for priority: voice,
         /// video, bulk or default (without it: shown).
         mode: Option<String>,
@@ -1363,13 +1365,34 @@ pub enum SettingName {
     /// with a queue of your own). It caps what this box sends; set it at
     /// both ends for both ways.
     RelayQueue,
-    /// The WireGuard lanes of the tunnel to a site: `<site> 2` to `4`
-    /// (extra WireGuard devices of the tunnel, each its own UDP flow on
-    /// the path), `<site> 1` (never more than one), `<site> default`
-    /// (follow what the other end sets; set at neither end: four where
-    /// both boxes run the lane relay, else one). The tunnel gets as many
-    /// as both ends can (encrypted tunnels only).
+    /// The WireGuard lane count for this box or one tunnel. Use `auto`
+    /// (the default) or a fixed number from `1` to `16`. Use `<site> auto`
+    /// to override a fixed box and `<site> default` to inherit the box.
+    /// A fixed choice at either end applies in both directions. Two fixed
+    /// choices use the lower number. With 1.5.0 or older at most four
+    /// lanes are available.
     Lanes,
+    /// The least lanes auto goes down to (2 to 16; 2 where nothing is set):
+    /// `<n>` for every tunnel without a fixed number, `<site> <n>` for the
+    /// one to a site, `default` (as the box, or the default).
+    LanesMin,
+    /// The most lanes a tunnel without a fixed number gets (2 to 16; as many
+    /// as both boxes can where nothing is set): `<n>`, or `<site> <n>`.
+    /// Never more than the other end allows.
+    LanesMax,
+    /// The lanes auto starts with: cores (the smaller usable count,
+    /// up to 8) or 2 to 16: `<value>`, or `<site> <value>`.
+    LanesStart,
+    /// Whether auto takes more lanes than cores only while no core is full:
+    /// on or off: `<value>`, or `<site> <value>`.
+    LanesCpu,
+    /// When auto tests again: auto (after 5 minutes, then twice as long each
+    /// time up to an hour), a time such as 30m, or never (the first result
+    /// stays): `<value>`, or `<site> <value>`.
+    LanesRetest,
+    /// The gain from which on auto keeps more lanes (3% to 100%; 10% where
+    /// nothing is set): `<value>`, or `<site> <value>`.
+    LanesGain,
 }
 
 /// Whether a command line (without the program) that clap refuses is

@@ -1112,15 +1112,39 @@ pub const fn inner_port_for(tunnel: u16) -> u16 {
     tunnel.saturating_add(2)
 }
 
+/// The lanes whose port is beside the tunnel port ([`lane_port_for`]), lane
+/// 0 (which has none of its own) included.
+const LANES_BESIDE: u8 = 4;
+/// The first port of the blocks of the lanes above them: past the ports
+/// Linux gives to sockets that ask for any (32768 to 60999), so no program
+/// of the box gets one by chance.
+const LANE_BLOCKS: u16 = 61000;
+/// The ports between two of these blocks, and how many blocks there are.
+const LANE_BLOCK: u16 = 16;
+const LANE_BLOCK_COUNT: u16 = 64;
+
 /// The UDP port the device of WireGuard lane `lane` (1 or more,
 /// [`crate::lanes`]) listens on and sends from that goes with a tunnel
-/// port: the tunnel port + 2 + the lane (51825 to 51827 by default), in the
-/// step of 10 ports a network of the box has. On the box only: between
-/// the ends of a tunnel the programs of the uplinks translate it. `None`
-/// past 65535. Such a port yields to the ports of the other networks of
-/// the box: the lane is not built then.
+/// port. Lanes 1 to 3: the tunnel port + 2 + the lane (51825 to 51827 by
+/// default), in the step of 10 ports a network of the box has; `None` past
+/// 65535. The others would meet the ports of the next network there: they
+/// have a block for each step of 10 tunnel ports (61004 to 61015 by
+/// default, 61020 to 61031 for the next network). On the box only: between
+/// the ends of a tunnel the programs of the uplinks translate it. Such a
+/// port yields to the ports of the other networks of the box and to a
+/// program that has it: the lane is not built then.
 pub const fn lane_port_for(tunnel: u16, lane: u8) -> Option<u16> {
-    tunnel.checked_add(2 + lane as u16)
+    if lane < LANES_BESIDE {
+        return tunnel.checked_add(2 + lane as u16);
+    }
+    if lane >= crate::lanes::LANES_MAX {
+        return None;
+    }
+    // (Tunnel ports far from each other may share a block: then the lanes
+    // of one of the networks yield.)
+    let default = tunnel_port_for(DEFAULT_CONTROL_PORT);
+    let block = (tunnel.wrapping_sub(default) / 10) % LANE_BLOCK_COUNT;
+    Some(LANE_BLOCKS + LANE_BLOCK * block + lane as u16)
 }
 
 /// What a site has a port for ([`ports_for`]).
@@ -1159,8 +1183,9 @@ pub fn ports_for(control: u16, tunnel: u16) -> impl Iterator<Item = (PortUse, u1
 /// port from `port` to one of them no longer listens at `port`.
 pub fn control_ports_needing(port: u16) -> impl Iterator<Item = u16> {
     // Its ports go up from its control port, one per use (but for the last
-    // control ports of all).
-    let span = u16::from(crate::lanes::LANES_MAX) + 3;
+    // control ports of all, and for the lanes in a block of their own,
+    // where no site has its control port).
+    let span = u16::from(LANES_BESIDE) + 3;
     (port.saturating_sub(span).max(1)..=port.saturating_add(span)).filter(move |control| {
         *control != port
             && ports_for(*control, tunnel_port_for(*control)).any(|(_, needed)| needed == port)
@@ -1787,11 +1812,17 @@ pub struct Local {
     /// ([`Local::shape`], no entry). `off` is kept: it is not the same as
     /// following the box.
     pub shapes: BTreeMap<SiteId, Shape>,
-    /// The WireGuard lanes of single tunnels (peer site → 1 to
-    /// [`crate::lanes::LANES_MAX`]), as set here; every other tunnel
-    /// follows what its other end sets (no entry). `1` is kept: it means
-    /// never more than one, which is not the same as following.
-    pub lanes: BTreeMap<SiteId, u8>,
+    /// Default for tunnels without a choice of their own. None means auto.
+    pub box_lanes: Option<u8>,
+    /// A tunnel can explicitly select auto (None) even on a box with a
+    /// fixed default. Only an absent entry inherits the box's choice.
+    pub lanes: BTreeMap<SiteId, Option<u8>>,
+    /// How the tunnels without such a number find theirs, where the tunnel
+    /// has no setting of its own ([`Local::lane_auto`]).
+    pub lane_settings: super::LaneSettings,
+    /// The same for single tunnels (peer site → what is set for it; none
+    /// without any).
+    pub tunnel_lane_settings: BTreeMap<SiteId, super::LaneSettings>,
     /// Where this box reaches single peers (peer site → address), instead
     /// of at their address in the network: e.g. the public address of a
     /// router in front of a server that forwards its ports. Never synced
@@ -1975,19 +2006,14 @@ impl Local {
         };
     }
 
-    /// The WireGuard lanes of the tunnel to `peer`, as set here (`None`:
-    /// it follows the other end).
+    /// The effective choice here. None means auto.
     pub fn lanes(&self, peer: SiteId) -> Option<u8> {
-        self.lanes.get(&peer).copied()
+        self.lanes.get(&peer).copied().unwrap_or(self.box_lanes)
     }
 
-    /// Sets the WireGuard lanes of the tunnel to `peer` (`None`: follow
-    /// the other end, no entry).
+    /// Overrides the box on a tunnel, including an explicit auto.
     pub fn set_lanes(&mut self, peer: SiteId, lanes: Option<u8>) {
-        match lanes {
-            Some(n) => self.lanes.insert(peer, n),
-            None => self.lanes.remove(&peer),
-        };
+        self.lanes.insert(peer, lanes);
     }
 
     /// The address this box reaches `peer` at, as set here (`None`: its
@@ -2098,6 +2124,9 @@ impl Local {
         }
         if let Some(lanes) = self.lanes.remove(&old) {
             self.lanes.insert(new, lanes);
+        }
+        if let Some(settings) = self.tunnel_lane_settings.remove(&old) {
+            self.tunnel_lane_settings.insert(new, settings);
         }
         if let Some(address) = self.tunnel_addresses.remove(&old) {
             self.tunnel_addresses.insert(new, address);
@@ -2255,6 +2284,35 @@ mod tests {
             .find(|n| id(n) == site)
             .unwrap_or("?")
             .to_string()
+    }
+
+    /// The ports of the lanes: the first three beside the tunnel port, the
+    /// others in a block of their own, which no network of the box 10 ports
+    /// on shares, above the ports the kernel gives out by itself and below
+    /// the end of the range, for every tunnel port.
+    #[test]
+    fn the_lanes_of_the_networks_of_a_box_have_ports_of_their_own() {
+        let ports = |tunnel: u16| -> Vec<u16> {
+            (1..crate::lanes::LANES_MAX)
+                .filter_map(|lane| lane_port_for(tunnel, lane))
+                .collect()
+        };
+        let default: Vec<u16> = (51825..=51827).chain(61004..=61015).collect();
+        assert_eq!(ports(51822), default);
+        assert_eq!(ports(51832)[3..], (61020..=61031).collect::<Vec<u16>>());
+        assert_eq!(lane_port_for(51822, crate::lanes::LANES_MAX), None);
+        let mut seen = BTreeSet::new();
+        for network in 0..32 {
+            let (control, tunnel) = (51821 + 10 * network, 51822 + 10 * network);
+            for (what, port) in ports_for(control, tunnel) {
+                assert!(seen.insert(port), "network {network}: {what:?} at {port}");
+            }
+        }
+        for tunnel in [1, 1024, 51821, 60000, 65534, u16::MAX] {
+            for port in ports(tunnel).into_iter().filter(|p| p.abs_diff(tunnel) > 5) {
+                assert!((61004..=62023).contains(&port), "{tunnel}: {port}");
+            }
+        }
     }
 
     #[test]
