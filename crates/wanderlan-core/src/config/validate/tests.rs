@@ -108,9 +108,20 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         !text.contains("rps_") && !text.contains("skip_conntrack") && !text.contains("shape"),
         "{text}"
     );
-    local.rps_transport = RpsMode::Auto;
+    assert_eq!(
+        [local.rps_transport, local.rps_trunk, local.rps_tunnel],
+        [RpsMode::Auto; 3]
+    );
+    let explicit = format!("{EXAMPLE_LOCAL}rps_trunk = \"auto\"\n");
+    assert_eq!(
+        crate::config::parse_local(&explicit, Some(&network))
+            .unwrap()
+            .local,
+        local
+    );
+    local.rps_transport = RpsMode::Off;
     local.rps_trunk = RpsMode::On;
-    local.rps_tunnel = RpsMode::Auto;
+    local.rps_tunnel = RpsMode::Off;
     local.skip_conntrack = ConntrackSkip::All;
     local.shape = Shape::Rate(1_500_000_000);
     local.storm = Storm::Limit(1000);
@@ -118,9 +129,9 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.priority = [(20, Priority::Voice), (40, Priority::Bulk)].into();
     let text = render_local(&local, Some(&network));
     for line in [
-        "rps_transport = \"auto\"",
+        "rps_transport = \"off\"",
         "rps_trunk = \"on\"",
-        "rps_tunnel = \"auto\"",
+        "rps_tunnel = \"off\"",
         "skip_conntrack = \"all\"",
         "shape = \"1.5gbit\"",
         "storm = 1000\n",

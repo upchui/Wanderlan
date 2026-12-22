@@ -746,6 +746,41 @@ mod tests {
         }
     }
 
+    /// The interface announced for tuning comes from the same route as
+    /// the tunnel. A client's public IPv4 address can be its NAT's. Only
+    /// IPv6 selects a source, following the client to a new prefix.
+    #[tokio::test]
+    async fn the_transport_route_uses_the_source_of_the_tunnel() {
+        let this = TestBox::new("transport-route");
+        let cfg = this.config(51821, true);
+        let mut ctl = this.start(&cfg);
+        let own = cfg.self_site().unwrap().address;
+        let peer = cfg.network.site(this.b).unwrap().address;
+        // The kernel has no route from the address on the NAT.
+        let now = Instant::now();
+        *ctl.routes_cache.get_mut().unwrap() = BTreeMap::from([
+            ((peer, Some(own)), (now, None)),
+            ((peer, None), (now, Some(2))),
+        ]);
+        let via = |index| BTreeMap::from([(index, vec![this.b])]);
+        assert_eq!(ctl.tunnel_interfaces().await, via(2));
+
+        let own = "2001:db8::1".parse().unwrap();
+        let peer = "2001:db8::2".parse().unwrap();
+        let moved = "2001:db8:1::1".parse().unwrap();
+        for site in &mut ctl.config.as_mut().unwrap().network.sites {
+            site.address = if site.id == this.a { own } else { peer };
+        }
+        *ctl.routes_cache.get_mut().unwrap() = BTreeMap::from([
+            ((peer, None), (now, None)),
+            ((peer, Some(own)), (now, Some(3))),
+            ((peer, Some(IpAddr::V6(moved))), (now, Some(4))),
+        ]);
+        assert_eq!(ctl.tunnel_interfaces().await, via(3));
+        ctl.runtime.source6 = Some(moved);
+        assert_eq!(ctl.tunnel_interfaces().await, via(4));
+    }
+
     /// The former control ports of the probes.
     fn former(ctl: &Controller) -> Vec<u16> {
         let config = ctl.probe_config.borrow();

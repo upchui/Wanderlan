@@ -970,19 +970,19 @@ impl Form {
             setting_choice(
                 Setting::RpsTransport,
                 "RPS transport",
-                "receive work of the transport interface over the cores: off, on, auto (measured)",
+                "receive work of the transport interface over the cores: off, on, auto (local load)",
                 l.rps_transport.as_str(),
             ),
             setting_choice(
                 Setting::RpsTrunk,
                 "RPS trunk",
-                "receive work of the trunk ports over the cores: off or on",
+                "receive work of the trunk ports over the cores: off, on, auto (local load)",
                 l.rps_trunk.as_str(),
             ),
             setting_choice(
                 Setting::RpsTunnel,
                 "RPS tunnel",
-                "frames of the tunnel interfaces over the cores after unpacking: off, on, auto (measured)",
+                "frames of the tunnel interfaces over the cores after unpacking: off, on, auto (local load)",
                 l.rps_tunnel.as_str(),
             ),
             setting_choice(
@@ -3415,6 +3415,27 @@ mod tests {
                 .unwrap()
                 .contains("more than one native mapping"),
             "{local:?}"
+        );
+    }
+
+    #[test]
+    fn rps_choices_are_independent_and_default_to_auto() {
+        use wanderlan_core::config::RpsMode::{Auto, Off, On};
+        let d = draft();
+        let mut form = Form::local(&d, "rps_trunk");
+        for key in ["rps_transport", "rps_trunk", "rps_tunnel"] {
+            assert_eq!(form.field_value(key), "auto");
+            for mode in ["on", "off", "auto"] {
+                choose(&mut form, &d, key, mode);
+                assert_eq!(form.field_value(key), mode);
+            }
+        }
+        choose(&mut form, &d, "rps_trunk", "on");
+        choose(&mut form, &d, "rps_tunnel", "off");
+        let local = form.submit(&d).unwrap().local;
+        assert_eq!(
+            [local.rps_transport, local.rps_trunk, local.rps_tunnel],
+            [Auto, On, Off]
         );
     }
 

@@ -33,7 +33,7 @@
 //!
 //! Several networks of the box: BBR only while none of them has `system`,
 //! which is never the default and so always someone's choice (as a setting
-//! of RPS someone chose wins over the default `off`). It is decided again
+//! of RPS someone chose wins over the default `auto`). It is decided again
 //! only when that changes: a value someone sets meanwhile stays until then.
 
 use std::collections::BTreeMap;

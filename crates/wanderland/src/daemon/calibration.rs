@@ -6,16 +6,8 @@ use wanderlan_core::sys::shape::{Owner, ShapeOps as _};
 
 use super::*;
 
-/// How long after a tunnel came up its receive work is calibrated (both
-/// ends of the tunnel up).
-const CALIBRATE_DELAY: Duration = Duration::from_secs(10);
-/// An interface is calibrated (or tried) at most this often by itself.
-const CALIBRATE_AGAIN: Duration = Duration::from_secs(600);
-/// Tries of a calibration by itself.
-const CALIBRATE_ATTEMPTS: u32 = 3;
-/// How often a calibration asks again while a box is busy with another one
-/// (not a try): by itself, and asked for by hand.
-const CALIBRATE_WAITS: (u32, u32) = (20, 2);
+/// How often a requested calibration asks again while a box is busy.
+const CALIBRATE_WAITS: u32 = 2;
 /// The pause between two tries.
 const CALIBRATE_RETRY: Duration = Duration::from_secs(30);
 /// A peer that optimizes the tunnel to this box and says nothing for so
@@ -70,7 +62,7 @@ fn tuning_side(s: &crate::speedtest::Side) -> String {
     }
 }
 
-/// RPS of this site is measured with the peers (`rps_transport` or
+/// A manual calibration may measure RPS here (`rps_transport` or
 /// `rps_tunnel` is `auto`).
 fn auto_rps(local: &config::Local) -> bool {
     local.rps_transport == config::RpsMode::Auto || local.rps_tunnel == config::RpsMode::Auto
@@ -207,81 +199,41 @@ impl Controller {
             .and_then(|cfg| cfg.network.find(&params.site).map_err(ApiError::new))
             .map(|site| site.id);
         match peer {
-            Ok(peer) => self.start_calibration(peer, false, Some((params.detach, reply))),
+            Ok(peer) => self.start_calibration(peer, params.detach, reply),
             Err(e) => {
                 let _ = reply.send(Err(e));
             }
         }
     }
 
-    /// Starts the optimization of the tunnel to `peer`: by itself
-    /// (`automatic`: after [`CALIBRATE_DELAY`], with a few tries) or on
-    /// request (at once, `reply` gets the result). One at a time on this
-    /// box; one that finds a box busy with another asks again later.
-    fn start_calibration(
-        &mut self,
-        peer: SiteId,
-        automatic: bool,
-        reply: Option<(bool, ApiReply)>,
-    ) {
-        let refuse = |reply: Option<(bool, ApiReply)>, e: ApiError| {
-            if let Some((_, reply)) = reply {
-                let _ = reply.send(Err(e));
-            }
-        };
+    /// Only an explicit tune request starts a calibration. A busy peer
+    /// gets time to finish its other measurement.
+    fn start_calibration(&mut self, peer: SiteId, detach: bool, reply: ApiReply) {
         if self.tuning_running_here(peer) || self.tuning_waiters.contains_key(&peer) {
-            refuse(
-                reply,
-                ApiError::new("the tunnel to that site is being optimized already"),
-            );
+            let _ = reply.send(Err(ApiError::new(
+                "the tunnel to that site is being optimized already",
+            )));
             return;
         }
         let target = match self.speedtest_peer(&peer.to_string()) {
             Ok(target) => target,
-            Err(e) => return refuse(reply, e),
-        };
-        // One by itself waits already, or this one by hand makes it
-        // needless.
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if automatic {
-            if self.calibrations_waiting.contains_key(&peer) {
+            Err(e) => {
+                let _ = reply.send(Err(e));
                 return;
             }
-            self.calibrations_waiting.insert(peer, stop.clone());
-        } else if let Some(waiting) = self.calibrations_waiting.remove(&peer) {
-            waiting.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        };
         let nic = self.underlay_by_peer.get(&peer).cloned();
-        if let Some(nic) = &nic {
-            self.calibration_tried
-                .insert((nic.clone(), peer), Instant::now());
-        }
-        if let Some(reply) = reply {
-            self.tuning_waiters.insert(peer, reply);
-        }
-        if !automatic {
-            self.tuning_running(peer, false);
-        }
+        self.tuning_waiters.insert(peer, (detach, reply));
+        self.tuning_running(peer, false);
         let inputs = self.inputs.clone();
         let turn = self.calibration_turn.clone();
         tokio::spawn(async move {
-            let (attempts, waits) = if automatic {
-                // Both ends of the tunnel up first.
-                tokio::time::sleep(CALIBRATE_DELAY).await;
-                (CALIBRATE_ATTEMPTS, CALIBRATE_WAITS.0)
-            } else {
-                (1, CALIBRATE_WAITS.1)
-            };
             let name = target.name.clone();
-            let (mut failed, mut waited) = (0, 0);
+            let mut waited = 0;
             let result = loop {
                 let result = {
                     // The turn is given back for the pause.
                     let _turn = turn.acquire().await;
-                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        debug!("Calibration with \"{name}\" not needed: one by hand measured it");
-                        return;
-                    }
                     // The frames that fit the path as it is measured now.
                     let mut target = target.clone();
                     let (pmtu, now) = oneshot::channel();
@@ -296,25 +248,9 @@ impl Controller {
                     crate::speedtest::calibrate(target, nic.clone(), Some(inputs.clone())).await
                 };
                 match &result {
-                    Err(why) if crate::speedtest::is_busy(why) && waited < waits => {
+                    Err(why) if crate::speedtest::is_busy(why) && waited < CALIBRATE_WAITS => {
                         waited += 1;
                         debug!("Calibration with \"{name}\" waits: {why}");
-                    }
-                    Err(why)
-                        if failed + 1 < attempts
-                            && !why.contains("cannot be changed")
-                            && !why.contains(crate::speedtest::BOTH_FIXED) =>
-                    {
-                        failed += 1;
-                        debug!("Calibration with \"{name}\" failed ({why}); trying again");
-                    }
-                    // (Its transport's stage kept what it measured; the last
-                    // attempt's result stays where they all fail.)
-                    Ok(c) if failed + 1 < attempts && c.tunnel_failed.is_some() => {
-                        failed += 1;
-                        debug!(
-                            "Calibration with \"{name}\": its tunnel interfaces failed; trying again"
-                        );
                     }
                     _ => break result,
                 }
@@ -323,7 +259,6 @@ impl Controller {
             let _ = inputs
                 .send(Input::Calibrated {
                     peer,
-                    automatic,
                     result: result.map(Box::new),
                 })
                 .await;
@@ -371,20 +306,12 @@ impl Controller {
     pub(super) fn calibrated(
         &mut self,
         peer: SiteId,
-        automatic: bool,
         result: Result<Box<crate::speedtest::Calibration>, String>,
     ) {
-        if automatic {
-            self.calibrations_waiting.remove(&peer);
-        }
         let name = self
             .config
             .as_ref()
             .map_or_else(|| peer.fingerprint(), |c| c.network.label(peer));
-        // Asked by itself where this box does not measure, for the peer's
-        // side: only what was measured counts (a peer that is not reachable
-        // yet, the settings at both ends are not news).
-        let quiet = automatic && self.config.as_ref().is_none_or(|c| !auto_rps(&c.local));
         let status = |state, here, there, error| api::TuningStatus {
             state,
             by_peer: false,
@@ -418,7 +345,7 @@ impl Controller {
                 ))
             }
             // Fixed by the settings at both ends: nothing to show.
-            Err(why) if quiet || why.contains(crate::speedtest::BOTH_FIXED) => {
+            Err(why) if why.contains(crate::speedtest::BOTH_FIXED) => {
                 debug!("No calibration with \"{name}\": {why}");
                 None
             }
@@ -538,7 +465,7 @@ impl Controller {
             measured: self.runtime.measured_up.get(&id).copied(),
             lifted: self.runtime.unshaped.contains(&id),
             // A client measures the tunnel to its server. `tune` measures
-            // nothing where RPS is fixed at both ends (the defaults): only
+            // nothing where RPS is fixed at both ends: only
             // where it is `auto` here (the peer's setting is not known).
             hint: if t.kind == TunnelKind::Client {
                 format!("`wanderlan speedtest {}` on \"{name}\"", cfg.self_name())
@@ -702,13 +629,9 @@ impl Controller {
         });
     }
 
-    /// A tunnel that came up: the receive work is calibrated with its peer
-    /// (see `speedtest::calibrate`), by the side that can reach the other
-    /// (see [`starts_calibration`]), at most every [`CALIBRATE_AGAIN`] per
-    /// interface. Also where this
-    /// box's setting is not `auto` (the peer's may be); with `auto` on
-    /// neither side nothing is measured.
-    pub(super) fn calibrate_new_tunnels(&mut self, cfg: &Config, desired: &desired::Desired) {
+    /// Retire the results of explicit tune requests when tunnels move
+    /// or disappear. Changes to a tunnel never start a speed test.
+    pub(super) fn follow_calibrations(&mut self, desired: &desired::Desired) {
         let configured: BTreeSet<SiteId> = desired.tunnels.iter().map(|t| t.peer).collect();
         let up: BTreeSet<SiteId> = desired
             .tunnels
@@ -740,82 +663,13 @@ impl Controller {
             &names(&mut self.tunnel_peers.difference(&configured)),
             &carried,
         );
-        // Set to `auto` just now: the tunnels that are up are measured too.
-        let auto = config::RpsMode::Auto;
-        let now = (cfg.local.rps_transport, cfg.local.rps_tunnel);
-        let to_auto = self
-            .last_rps_transport
-            .is_some_and(|(t, v)| (now.0 == auto && t != auto) || (now.1 == auto && v != auto));
-        // Also those that moved to another interface: measured there.
-        let moved = std::mem::take(&mut self.underlay_moved);
-        let new: Vec<SiteId> = if to_auto {
-            self.calibration_tried.retain(|(_, p), _| !up.contains(p));
-            up.iter().copied().collect()
-        } else {
-            up.difference(&self.tunnels_up)
-                .chain(moved.intersection(&up))
-                .copied()
-                .collect()
-        };
-        self.tunnels_up = up;
         self.tunnel_peers = configured;
-        self.last_rps_transport = Some(now);
-        let me = self.own_id();
-        for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
-            let peer = tunnel.peer.id;
-            if !starts_calibration(tunnel.kind, me, peer, moved.contains(&peer))
-                || !new.contains(&peer)
-            {
-                continue;
-            }
-            let Some(nic) = self.underlay_by_peer.get(&peer).cloned() else {
-                continue;
-            };
-            // Each tunnel at most every CALIBRATE_AGAIN by itself.
-            if self
-                .calibration_tried
-                .get(&(nic, peer))
-                .is_some_and(|at| at.elapsed() < CALIBRATE_AGAIN)
-            {
-                continue;
-            }
-            self.start_calibration(peer, true, None);
-        }
-    }
-}
-
-/// This box starts the calibration of its tunnel of `kind` to `peer` by
-/// itself: a client towards its uplink, between servers the smaller
-/// identity, or the one whose interface for the tunnel changed (`moved`:
-/// the other end does not learn of it, and its setting for the new
-/// interface comes only from a measurement there). A server never starts
-/// one with its client: it cannot reach it (behind NAT).
-fn starts_calibration(kind: TunnelKind, me: Option<SiteId>, peer: SiteId, moved: bool) -> bool {
-    match kind {
-        TunnelKind::Uplink => true,
-        TunnelKind::Client => false,
-        TunnelKind::Server => moved || me.is_some_and(|me| me < peer),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_server_whose_interface_for_a_tunnel_changed_calibrates_it() {
-        let (a, b) = (SiteId::provisional("a"), SiteId::provisional("b"));
-        let (small, big) = (a.min(b), a.max(b));
-        let starts = |kind, me, peer, moved| starts_calibration(kind, Some(me), peer, moved);
-        // Between servers the smaller identity starts.
-        assert!(starts(TunnelKind::Server, small, big, false));
-        assert!(!starts(TunnelKind::Server, big, small, false));
-        // The other one too where its interface for the tunnel changed.
-        assert!(starts(TunnelKind::Server, big, small, true));
-        // A client towards its uplink, never a server towards its client.
-        assert!(starts(TunnelKind::Uplink, big, small, false));
-        assert!(!starts(TunnelKind::Client, small, big, true));
-    }
 
     #[test]
     fn the_tunnel_result_of_a_peer_joins_only_the_transport_result_of_its_calibration() {

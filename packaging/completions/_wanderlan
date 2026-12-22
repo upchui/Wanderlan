@@ -615,9 +615,9 @@ mtu-check\:"How often this site measures the path MTU (at least 10s)"
 mss\:"A fixed TCP MSS on this site'\''s tunnels (536-1460)"
 control-port\:"UDP and TCP port of this site'\''s daemon"
 tunnel-port\:"UDP port of this site'\''s tunnels"
-rps-transport\:"Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS)\: off, on, or auto (measured with each peer)"
-rps-trunk\:"Spread the receive work of the trunk ports over the cores (RPS)\: off or on"
-rps-tunnel\:"Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS; the flows inside a tunnel through NAT or an encrypted tunnel)\: off, on, or auto (measured with each peer)"
+rps-transport\:"Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS)\: off, on, or auto (default, local load)"
+rps-trunk\:"Spread the receive work of the trunk ports over the cores (RPS)\: off, on, or auto (default, local load)"
+rps-tunnel\:"Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS; the flows inside a tunnel through NAT or an encrypted tunnel)\: off, on, or auto (default, local load)"
 skip-conntrack\:"Which tunnel packets skip connection tracking\: clients (the client tunnels of a site with clients), all (on a server every tunnel), off"
 fragments\:"Where IPv4 packets too large for the path are split\: auto (by this box towards the peers whose path loses fragments, else the tunnel packets outside; over IPv6 always by this box), inside (by this box towards every peer), outside. A tunnel with several lanes splits them by this box or between the boxes with each of the three"
 shape\:"What this box sends into a tunnel at most, counted as IP packets on the path\: off, auto, or a rate such as 90mbit; for every tunnel, or with a site for the one to it\: \`<site> 90mbit\`, \`<site> auto\`, \`<site> off\`, \`<site> default\` (as the box). On an encrypted tunnel it holds over all lanes and for everything in it, the lane relay too, and auto learns the rate in running traffic\: just below the one above which the path drops, and no limit until it knows it. On a plain tunnel (and an encrypted one with priority) it is a shaper (cake), and auto takes 90 % of what a speed test or calibration measured towards the peer. Several tunnels share the upload of the box\: with rates of your own, keep their sum below it"
@@ -1556,7 +1556,7 @@ _wanderlan_commands() {
 'probe:Measure the path MTU to all peers now' \
 'perf:Look at what limits the throughput of this box\: the load of the cores (with WireGuard'\''s workers), the receive and send queues, packet sockets that copy every sent packet, the path MTU, connection tracking. Best during a transfer between devices behind the trunks' \
 'kernel:Check what this kernel has for wanderlan\: whether it is new enough (6.6 or later), the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel' \
-'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load; done by itself whenever a tunnel comes up)' \
+'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load per stage, only on request)' \
 'speedtest:Measure the throughput to a peer\: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client' \
 'invite:Invite a new site\: prints the command to run there' \
 'online:Take a site online\: its tunnels come up (sites that joined with an invitation start offline)' \
@@ -1721,7 +1721,7 @@ _wanderlan__subcmd__help_commands() {
 'probe:Measure the path MTU to all peers now' \
 'perf:Look at what limits the throughput of this box\: the load of the cores (with WireGuard'\''s workers), the receive and send queues, packet sockets that copy every sent packet, the path MTU, connection tracking. Best during a transfer between devices behind the trunks' \
 'kernel:Check what this kernel has for wanderlan\: whether it is new enough (6.6 or later), the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel' \
-'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load; done by itself whenever a tunnel comes up)' \
+'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load per stage, only on request)' \
 'speedtest:Measure the throughput to a peer\: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client' \
 'invite:Invite a new site\: prints the command to run there' \
 'online:Take a site online\: its tunnels come up (sites that joined with an invitation start offline)' \

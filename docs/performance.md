@@ -7,50 +7,14 @@ settings of each site (`wanderlan settings`, Settings `8`; the mode of a
 tunnel also with `n` in its details) tune it; all of them only change the
 box itself:
 
-* **`rps_transport`** (`off`, `on`, `auto`; default `off`): a network card
-  with one receive queue (a Proxmox VM without "Multiqueue", many small
-  boxes) does all the work of what it receives on one core: unpacking the
-  tunnel packets, the bridge, filters. RPS spreads that over the cores. On
-  real hardware it can double the throughput; in a VM every hand-off
-  between cores is an expensive interrupt, and with two vCPUs it cost a
-  third (measured: 450-520 instead of 750 Mbit/s, many retransmits; that
-  was before the calibration used frames that fit the path, with frames
-  split outside, and is to be measured again). `on` spreads it on the
-  interfaces the tunnel packets come in by. `auto` measures it: whenever a
-  tunnel comes up (the client towards its uplink, between servers the one
-  with the smaller identity starts; each tunnel at most every 10 minutes by
-  itself), both boxes measure their receive rate through it with RPS off
-  and on, three times each (about 30 s of full load on the transport),
-  with frames that fit the path (where full ones would be split outside,
-  their parts would all land on one core: RPS spreads IP fragments by
-  their addresses only). Where a card has interrupts of its own, a third
-  round measures RPS on without the cores that take them (see below). A
-  card carries the tunnels to several peers and
-  RPS is one setting of the card: each tunnel's measurement is kept, and the card
-  keeps RPS on only if it brings at least 10 % more over all its tunnels
-  and no tunnel loses more than 10 %. A measurement that cannot tell the
-  settings apart changes nothing: where the sending box limited the test
-  frames of the setting a box received the most with (nearly all of them
-  arrived, and they went out slower than their pace) and no setting
-  received 10 % more than another, what arrived says what the sender got
-  out, not what the box takes in; that box keeps what was measured before
-  (`wanderlan tune` and the status say `inconclusive`). A tunnel that is
-  down does not count
-  meanwhile, one that is removed drops out, and one whose packets come in
-  by another card now (a route to its peer changed) drops out of the old
-  card's decision and is measured on the new card. Each box decides for itself
-  from what it received; a box not on `auto` is not switched by the
-  measurement of a peer, but it still starts it where it is the side that
-  starts (`auto` on one end is enough; on neither, nothing is measured).
-  One calibration at a time per box. `wanderlan tune <site>` (or `t` on the
-  peer in the terminal UI) measures again; the status and the terminal UI
-  show while it runs and what it kept.
-* **`rps_trunk`** (`off`, `on`; default `off`): the same for the trunk
-  ports. A measurement between the boxes does not show their part, so
-  there is no `auto`: compare with a transfer between devices behind the
-  trunks. In a Proxmox VM with one queue, `on` carried 1120 instead of 788
-  Mbit/s with four flows and 643 instead of 602 with one.
-* **`rps_tunnel`** (`off`, `on`, `auto`; default `off`): RPS on the tunnel
+* **`rps_transport`** spreads incoming tunnel traffic over the cores on
+  a network card with a single receive queue. The unit of distribution
+  is a flow. A plain direct tunnel can have many outer flows. An encrypted
+  tunnel has one per lane.
+* **`rps_trunk`** spreads frames received on the trunk ports. A speed
+  test between the boxes never crosses the trunks. Use a transfer between
+  devices behind them for comparisons.
+* **`rps_tunnel`** spreads work on the tunnel
   interfaces (`vx…`, each with one receive queue), for the work after a
   packet is unpacked (the bridge, the trunk, tc), spread by the flows
   inside. It is for a tunnel through NAT: all its packets have one outer
@@ -70,19 +34,8 @@ box itself:
   (`wanderlan status` shows `rehash=<port>` in the program of the uplink,
   ingress; RPS of the transport picked its core before, so that stays):
   the kernel keeps a hash of layer 4 when it unpacks a packet, and every
-  frame of the tunnel would keep that of its one outer flow. `on` sets RPS
-  on every tunnel interface; `auto` measures it with the peers as
-  `rps_transport` does (its third setting leaves out the IRQ cores of the
-  cards of the transport), in a second round right after that of the
-  transport and on top of what it kept (about 30 s more; while the
-  transport is measured, RPS of the tunnel interfaces is off), and keeps
-  it per tunnel only where it brings at least 10 % more. Not every
-  combination of both is measured, and that is decided: it would take
-  twice as long again, and the tunnel interface takes over only the work
-  after a packet is unpacked, so its best setting hardly depends on the
-  transport's (where it does, the calibration may
-  keep a pair that is not the best; see [Project
-  decisions](design-decisions.md#rps-tunnel-on-top)).
+  frame of the tunnel would keep that of its one outer flow. All three
+  settings default to [passive auto](#automatic-receive-steering).
 * **`skip_conntrack`** (`clients`, `all`, `off`; default `clients`): see
   [Clients behind NAT](concepts.md#clients-behind-nat).
 * **`tunnel-mode <site>`** (`auto`, `nat`; per tunnel, default `auto`):
@@ -121,10 +74,8 @@ box itself:
   of the peak throughput (the rate is below the capacity, and each packet
   goes through the qdisc). `auto` shapes such a tunnel to 90 % of what was
   measured through it towards its peer: by `wanderlan speedtest <site>`
-  started on either box, and by the calibration where `rps_transport` or
-  `rps_tunnel` is `auto` (also `wanderlan tune <site>`; with RPS fixed at
-  both ends, the defaults, it measures nothing) (the box that measures
-  tells the peer what it received); the
+  started on either box, or by an explicit `wanderlan tune <site>` where
+  RPS can be measured. Passive RPS never measures a shaping rate. The
   latest measurement counts, kept for the next start of the daemon
   (`measured.json` in the state directory). A tunnel not measured yet has
   no shaper (the status says `not measured yet`); towards a client, start
@@ -194,12 +145,86 @@ box itself:
   control with which this box itself sends over TCP, not that of the
   devices behind it, see [TCP of the box itself](#tcp-of-the-box-itself).
 
+## Automatic receive steering
+
+Each of the three settings accepts `auto` (default), `on` and `off`.
+`auto` starts with steering off and observes ordinary traffic on this box.
+It sends no probes or test traffic. `on` spreads flows across the usable
+cores. `off` leaves the system setting alone. Choose these independently
+in `local.toml`, under Settings (`8`) in the terminal UI or with
+`wanderlan settings`. For example, these give the same choices on one site.
+
+```toml
+rps_transport = "off"
+rps_trunk = "on"
+rps_tunnel = "auto"
+```
+
+```sh
+wanderlan settings rps-transport off --confirm
+wanderlan settings rps-trunk on --confirm
+wanderlan settings rps-tunnel auto --confirm
+```
+
+**Upgrading from 1.5.0.** An omitted setting used to mean `off`. Set it to
+`"off"` explicitly after upgrading if you want to keep that behaviour.
+Check the files on each site because older versions omitted default values
+when writing the file. The new writer omits `auto`. Remove an explicit
+`rps_trunk = "auto"` before a downgrade. Older peers can still start a
+calibration when a tunnel comes up. Upgrade both ends to avoid that load.
+
+The daemon uses its existing two-second interface sampler. It reads
+`/proc/net/dev` before adding any relay traffic. A substantial burst
+starts a shared CPU sample from `/proc/stat`. The table gives the initial
+thresholds for **consecutive** intervals after that baseline.
+
+| Usable cores | RX rate on this interface | Busy and softirq on the same core | Idle on another core | Intervals |
+| --- | --- | --- | --- | --- |
+| 3 or more | ≥ 10,000 packets/s or 100 Mbit/s | ≥ 85% busy and ≥ 50% softirq | ≥ 40% | 3 |
+| 2 | ≥ 20,000 packets/s or 250 Mbit/s | ≥ 95% busy and ≥ 90% softirq | ≥ 80% | 5 |
+
+A VM with two cores pays a large share of its CPU time for hand-offs.
+Any eligible core losing 5% or more to hypervisor steal blocks activation.
+Speed tests in the sample window, missing data, changed CPU sets, counter
+resets and long gaps break a streak. An even spread of work after enabling
+RPS is a reason to keep it. Five busy receive intervals with steal or
+too little spare capacity (every eligible core below 15% idle, 25% on
+two cores) request a return to off. A full minute of quiet also turns
+steering off.
+
+A pending change expires after 30 seconds without fresh evidence. Auto
+holds each new setting for at least 30 seconds. It only changes a mask
+after an interval with at most 16 packets/s and 16 KiB/s received, and
+checks the RX packet counter again before writing. This reduces the risk
+of packets overtaking each other when a flow moves cores. The counters
+cannot prove that every queue has drained. A continuous first transfer
+can run entirely with the initial setting. A subsequent burst can use
+what auto learned. For a known steady workload, compare fixed settings
+with real traffic and watch latency as well as throughput.
+
+When both layers qualify together, auto prefers the transport for a direct
+plain tunnel and the tunnel interface for WireGuard or a fixed outer
+source port. It avoids adding another hand-off where the other layer is
+already steering. If several paths or networks share one physical queue,
+a fixed choice wins over auto and `on` wins over `off`. `wanderlan perf`
+shows the active mask as on or off alongside the setting. CPU counters
+cover the whole box, so unrelated traffic can influence the choice.
+
 RPS only touches cards with one receive queue, on a box with more than one
 core, where nobody set it before; the old value comes back when the
 setting goes back to `off` and when wanderlan stops or resets (after a
 crash or a kill: by the cleanup, from `rps-before` in the state directory,
 `/var/lib/wanderlan` or `--state-dir`; the log warns where it cannot be
 written).
+
+For each peer, wanderlan uses the interface of the route to that peer's
+outer address, including any local address override. Check it with
+`ip route get <peer>` on IPv4, where Linux chooses the source (the site's
+published address may belong to a NAT router). On IPv6 use
+`ip -6 route get <peer> from <source>` with the site's current source.
+If the lookup gives no interface, that peer contributes no transport card
+to `wanderlan perf` or to receive steering, even with `rps_transport = "on"`.
+
 A transport that is a VLAN interface or a bond takes no RPS itself (the
 kernel hands their frames on from the card they came in on, after its RPS):
 `rps_transport` sets the cards below it, and `wanderlan perf` reports their
@@ -208,10 +233,24 @@ More queues
 are better than RPS: in a Proxmox VM "Multiqueue" = number of vCPUs on the
 network devices.
 
+### Manual calibration
+
+`wanderlan tune <site>` (or `t` on a peer) explicitly loads the link
+for about 30–45 s per stage. It compares RPS settings on each end that
+allows `auto`, first on the transport, then on the tunnel interface
+[over the chosen transport setting](design-decisions.md#rps-tunnel-on-top).
+Each box keeps a setting only if it receives at least 10% more across
+all measured tunnels on the card and no tunnel loses more than 10%.
+An inconclusive measurement leaves the previous choice in place.
+A manual result takes precedence over passive decisions on that interface
+while its measured tunnel is up. Changing the mode away from auto clears
+the result, as does restarting the daemon. Fixed settings stay fixed.
+The status and terminal UI show the calibration and its result.
+
 **RPS on without the IRQ cores.** The core that takes the interrupts of a
 card runs its NAPI poll: it takes every frame from the card and hands it
 on. With RPS on over every core it also gets its share of the frames back,
-on top of that. So where a card has interrupts of its own, `auto` measures
+on top of that. So where a card has interrupts of its own, `tune` measures
 a third setting: RPS on over the cores without those that take them (the
 IRQ cores).
 
@@ -272,8 +311,8 @@ as busy, mostly with network work, the host where its steal takes their
 time. For one core perf names what moves the work: more queues. Where an
 encrypted tunnel comes in (one flow, on one core, which takes it in and
 decrypts a share like every core): more queues for the other flows of
-that card, the endpoint off the box, RPS of the transport only as
-measured, and `rps_tunnel` only for the work after WireGuard. Where
+that card, the endpoint off the box, RPS of the transport under
+load, and `rps_tunnel` only for the work after WireGuard. Where
 WireGuard's one send worker per tunnel holds the core, which more queues
 do not spread: a plain tunnel where the way is private, or a faster CPU.
 Where the system calls of a program fill it (before Linux 6.16 WireGuard
@@ -958,8 +997,8 @@ In a Proxmox VM most of the limits are the VM's:
   relay, see below) can spread over four where the ports of its lanes
   hash to different queues. Multiqueue also spreads the flows of the
   trunk, the return trip and several tunnels. For the work after the
-  unpacking `rps_tunnel = "auto"` measures whether RPS on the tunnel
-  interfaces helps. With one queue set `rps_trunk = "on"`: off, four
+  unpacking `rps_tunnel = "auto"` follows local load. With one queue
+  compare `rps_trunk = "on"` against off. In this lab, with off, four
   flows carried 788 instead of 1120 Mbit/s. Threaded NAPI, set by hand on
   a card, moves its receive work into kernel threads: `wanderlan perf`
   counts it as network work only with traffic through WireGuard.

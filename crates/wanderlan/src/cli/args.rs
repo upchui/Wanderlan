@@ -193,7 +193,7 @@ pub enum Command {
     },
     /// Measure with a peer whether spreading the receive work over the cores
     /// (RPS) helps, on both boxes, and keep the better setting (about 30 s
-    /// of full load; done by itself whenever a tunnel comes up).
+    /// of full load per stage, only on request).
     ///
     /// For `rps_transport = "auto"` (or `rps_tunnel`) here or there: both
     /// cards keep what all their tunnels speak for (the tunnel interfaces
@@ -1271,14 +1271,14 @@ pub enum SettingName {
     /// UDP port of this site's tunnels.
     TunnelPort,
     /// Spread the receive work of the interfaces the tunnel packets come in
-    /// by over the cores (RPS): off, on, or auto (measured with each peer).
+    /// by over the cores (RPS): off, on, or auto (default, local load).
     RpsTransport,
-    /// Spread the receive work of the trunk ports over the cores (RPS): off
-    /// or on.
+    /// Spread the receive work of the trunk ports over the cores (RPS): off,
+    /// on, or auto (default, local load).
     RpsTrunk,
     /// Spread the frames of the tunnel interfaces over the cores after they
     /// are unpacked (RPS; the flows inside a tunnel through NAT or an
-    /// encrypted tunnel): off, on, or auto (measured with each peer).
+    /// encrypted tunnel): off, on, or auto (default, local load).
     RpsTunnel,
     /// Which tunnel packets skip connection tracking: clients (the client
     /// tunnels of a site with clients), all (on a server every tunnel), off.
@@ -1436,6 +1436,23 @@ mod tests {
         Args::try_parse_from(std::iter::once("wanderlan").chain(args.iter().copied()))
             .map(|a| a.command)
             .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    #[test]
+    fn all_rps_paths_accept_auto_on_off_and_default() {
+        for (name, setting) in [
+            ("rps-transport", SettingName::RpsTransport),
+            ("rps-trunk", SettingName::RpsTrunk),
+            ("rps-tunnel", SettingName::RpsTunnel),
+        ] {
+            for mode in ["auto", "on", "off", "default"] {
+                assert!(matches!(
+                    parse(&["settings", name, mode, "--confirm"]),
+                    Some(Command::Settings { setting: Some(s), value: Some(v), .. })
+                        if s == setting && v == mode
+                ));
+            }
+        }
     }
 
     #[test]
