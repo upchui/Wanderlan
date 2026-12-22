@@ -37,6 +37,15 @@
 //!   the pool dials one leg at a time, after an OK every leg it lacks. A
 //!   peer with a warm leg that has its subflows is ready for
 //!   [`READY_HOLD`].
+//! - A warm leg rests while the peer answers the daemon's probes and
+//!   nothing says that it may be another one ([`Pool::rests`]): its
+//!   keepalive then asks a quarter as often ([`sock::KEEPALIVE_REST`]).
+//!   Where the probes go unanswered, are answered after a [`SILENCE`] or by
+//!   a daemon that started again, a hello of the peer comes or other lanes
+//!   are live, all of them ask at once and for [`WARY`] as often as before: a
+//!   leg whose peer is gone ends within a minute, one whose peer started
+//!   anew with the first answer, as without the rest. The legs that wait
+//!   here for the peer's splits do the same ([`serve`]).
 //! - A warm leg has its subflows where it has exactly one established
 //!   subflow on every lane of the tunnel and none on a lane port beyond
 //!   them (whose route ends in `unreachable`: it would stall), lane `L`
@@ -115,7 +124,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout};
@@ -162,6 +171,10 @@ const TAKE_LOOK: Duration = Duration::from_millis(10);
 /// before it looks again, where the path manager's events wake it (in case
 /// an event does not come).
 const TAKE_BACKSTOP: Duration = Duration::from_millis(50);
+/// How long the warm legs of a peer do not rest ([`Pool::rests`]) after a
+/// sign that it may be gone or started anew: until their keepalive found out
+/// (idle for [`sock::KEEPALIVE`], then its count of intervals).
+const WARY: Duration = Duration::from_secs(60);
 /// How often a leg waiting for a split checks that this box still serves
 /// its peer.
 const SERVE_CHECK: Duration = Duration::from_secs(1);
@@ -184,6 +197,8 @@ pub struct Leg {
     /// It was dialed beyond a pool full of fallbacks ([`Dial::Probe`]),
     /// and the pool has not taken it as one of its own yet.
     probe: bool,
+    /// Its keepalive is that of a leg at rest ([`Pool::rests`]).
+    rests: bool,
 }
 
 /// The legs of a run.
@@ -266,6 +281,13 @@ struct Pool {
     /// When the daemon's probes of the peer were last answered
     /// ([`Self::probed`]).
     probed: Option<std::time::Instant>,
+    /// The starts of the peer's daemon at the last tick
+    /// ([`Self::started`]).
+    starts: Option<u32>,
+    /// Until when the warm legs do not rest ([`Self::rests`]).
+    wary: Instant,
+    /// The lanes beyond 0 that were live at the last tick.
+    live: BTreeSet<u8>,
     /// When the next leg that looks for one with every lane may be dialed
     /// beyond a pool full of fallbacks ([`replace_wait`]).
     replace_after: Instant,
@@ -369,6 +391,9 @@ impl Pool {
             heard: None,
             heard_until: now,
             probed: None,
+            starts: None,
+            wary: now + WARY,
+            live: BTreeSet::new(),
             replace_after: now,
             ready_until: None,
             failed: None,
@@ -536,6 +561,7 @@ impl Pool {
     fn heard(&mut self, now: Instant) {
         self.capable = true;
         self.heard = Some(now);
+        self.wary = now + WARY;
         self.end_wait(now);
     }
 
@@ -549,9 +575,41 @@ impl Pool {
         let last = self.probed.replace(at);
         if last.is_some_and(|last| at.saturating_duration_since(last) >= SILENCE) {
             self.next_dial = self.next_dial.min(now);
+            self.wary = now + WARY;
         }
         if now.into_std().saturating_duration_since(at) >= SILENCE {
             self.answers = false;
+            self.wary = now + WARY;
+        }
+    }
+
+    /// The daemon's probes saw the peer's daemon start `starts` times: one
+    /// more, and the legs of before have no other end any more. (Mostly its
+    /// hello says so first. But it may start without the relay, or without
+    /// reaching this box for a while, and be back before a [`SILENCE`].)
+    fn started(&mut self, starts: u32, now: Instant) {
+        if self.starts.replace(starts).is_some_and(|s| s != starts) {
+            self.wary = now + WARY;
+        }
+    }
+
+    /// Whether the warm legs of the peer rest at `now`: it answers the
+    /// daemon's probes, and for [`WARY`] there was no sign that it was away
+    /// or that it is another one now (a running one sends hellos too, with
+    /// every leg it dials).
+    fn rests(&self, now: Instant) -> bool {
+        now >= self.wary
+            && self
+                .probed
+                .is_some_and(|at| now.into_std().saturating_duration_since(at) < SILENCE)
+    }
+
+    /// The warm legs rest, or no longer do ([`Self::rests`]).
+    fn rest(&mut self, now: Instant) {
+        let rests = self.rests(now);
+        let fallbacks = self.fallbacks.iter_mut().map(|(l, _)| l);
+        for l in self.legs.iter_mut().chain(fallbacks) {
+            rest(&l.stream, &mut l.rests, rests);
         }
     }
 
@@ -672,6 +730,38 @@ impl Pool {
     }
 }
 
+/// The keepalive of a warm leg where it changes ([`Pool::rests`]).
+fn rest(stream: &TcpStream, was: &mut bool, rests: bool) {
+    if *was == rests {
+        return;
+    }
+    *was = rests;
+    let keepalive = if rests {
+        sock::KEEPALIVE_REST
+    } else {
+        sock::KEEPALIVE
+    };
+    if let Err(e) = sock::keepalive(stream, keepalive) {
+        debug!("Lane relay: the keepalive of a warm leg: {e}");
+    }
+}
+
+/// Waits until there is something to read on a waiting leg, or its end. Not
+/// [`TcpStream::readable`]: that only says what the last read left behind,
+/// and a read that filled its buffer (the hello's) leaves "readable" there
+/// with nothing more to read, so that it returns at once.
+async fn something_to_read(stream: &TcpStream) {
+    let _ = stream
+        .async_io(Interest::READABLE, || {
+            if sock::alive(stream) {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+}
+
 /// Why a dial failed, and whether the peer relays all the same (it
 /// answered busy).
 pub(super) struct DialError {
@@ -718,7 +808,7 @@ fn lane_count(lanes: u8) -> usize {
 fn per_lane(subflows: &[sock::LegSubflow]) -> Vec<usize> {
     let mut counts = vec![0; relay::PORTS.len()];
     for s in subflows.iter().filter(|s| s.established) {
-        let lane = relay::lane_of_port(s.remote).or_else(|| relay::lane_of_port(s.local));
+        let lane = relay::subflow_of_ports(s.local, s.remote);
         if let Some(n) = lane.and_then(|l| counts.get_mut(usize::from(l))) {
             *n += 1;
         }
@@ -1135,21 +1225,28 @@ impl Legs {
             let client = p.role == Role::Client;
             let pool = pools
                 .entry(peer)
-                .or_insert_with(|| Pool::new(now, p.lanes, client));
+                .or_insert_with(|| Pool::new(now, p.subflows, client));
             pool.turn(peer, client);
-            if pool.lanes != p.lanes {
+            if pool.lanes != p.subflows {
                 // Another count of lanes: the legs dialed for the old one
                 // go at the check (uncounted), the count of ticks with legs
                 // lacking a lane and its wait start anew.
-                pool.lanes = p.lanes;
+                pool.lanes = p.subflows;
                 pool.completed(now);
             }
             if let Some((at, _)) = p.probed {
                 pool.probed(at, now);
             }
+            pool.started(p.starts, now);
+            if pool.live != p.live {
+                // (A lane that came or went: the subflows on it too.)
+                pool.live.clone_from(&p.live);
+                pool.wary = now + WARY;
+            }
             let size = pool.size(settings, now);
             let lacking = pool.check(peer, now, size);
             pool.trim(peer, size);
+            pool.rest(now);
             if lacking > 0 {
                 *replaced.entry(peer).or_default() += u64::from(lacking);
             }
@@ -1557,6 +1654,7 @@ async fn dial(
                 settled: false,
                 lanes,
                 probe,
+                rests: false,
             });
             pool.answered(now);
         }
@@ -1791,13 +1889,19 @@ async fn serve(mut stream: TcpStream, peer: Ipv4Addr, own: Ipv4Addr, state: &Mut
     *lock(state).waiting.entry(peer).or_default() += 1;
     // The split it waits for (or its end); reset where this box stops
     // serving the peer meanwhile (its pool dials anew and hears why).
+    let mut resting = false;
     let serving = loop {
         tokio::select! {
-            r = stream.readable() => break r.is_ok(),
+            // (First: a split that is there is never cut by the check.)
+            biased;
+            () = something_to_read(&stream) => break true,
             () = tokio::time::sleep(SERVE_CHECK) => {
                 if hello(state, peer) != Status::Ok {
                     break false;
                 }
+                let now = Instant::now();
+                let rests = lock(state).pools.get(&peer).is_some_and(|p| p.rests(now));
+                rest(&stream, &mut resting, rests);
             }
         }
     };
@@ -1956,6 +2060,7 @@ mod tests {
                 settled: i < 4,
                 lanes: 4,
                 probe: false,
+                rests: false,
             });
         }
         let ports = |pool: &Pool| -> Vec<u16> {
@@ -1996,7 +2101,7 @@ mod tests {
 
     #[test]
     fn a_leg_is_complete_with_one_established_subflow_on_every_lane() {
-        let [p0, p1, p2, p3] = relay::PORTS;
+        let [p0, p1, p2, p3, above @ ..] = relay::PORTS;
         let young = SETTLE / 2;
         // Dialed by the lane client: it joined the peer's ports (and the
         // peer's joins to its own were refused: not established).
@@ -2024,14 +2129,32 @@ mod tests {
             sf(40005, 443, true),
         ];
         assert_eq!(judge(Some(&other[..]), 2, SETTLE), Joins::Complete);
-        assert_eq!(per_lane(&other), vec![1, 1, 0, 0]);
-        assert_eq!(judge(Some(&client[..4]), 9, SETTLE), Joins::Complete);
+        assert_eq!(per_lane(&other), on_ports(&[1, 1]));
         assert!(complete(&[1, 0, 0, 0], 0));
+        // Sixteen of them: on the ports above the first four too, one
+        // joined at this box from such a port of the peer (free there).
+        let mut all = client[..4].to_vec();
+        all.extend(above.iter().map(|p| sf(40000, *p, true)));
+        assert_eq!(judge(Some(&all[..]), 16, young), Joins::Complete);
+        assert_eq!(judge(Some(&all[..8]), 8, young), Joins::Complete);
+        all[1] = sf(p1, above[11], true);
+        assert_eq!(judge(Some(&all[..8]), 8, young), Joins::Complete);
+        assert_eq!(judge(Some(&all[..15]), 16, young), Joins::Pending);
+        assert_eq!(judge(Some(&client[..4]), 8, SETTLE), {
+            Joins::Lacking(on_ports(&[1, 1, 1, 1]))
+        });
+    }
+
+    /// As many subflows per port as `n` says, none on those after.
+    fn on_ports(n: &[usize]) -> Vec<usize> {
+        let mut out = n.to_vec();
+        out.resize(relay::PORTS.len(), 0);
+        out
     }
 
     #[test]
     fn a_leg_that_lacks_a_lane_after_settle_does_not_have_its_subflows() {
-        let [p0, p1, p2, p3] = relay::PORTS;
+        let [p0, p1, p2, p3, ..] = relay::PORTS;
         // An announcement the kernel dropped: no join to lane 1's port.
         let dropped = [
             sf(40000, p0, true),
@@ -2041,7 +2164,7 @@ mod tests {
         assert_eq!(judge(Some(&dropped[..]), 4, SETTLE / 2), Joins::Pending);
         assert_eq!(
             judge(Some(&dropped[..]), 4, SETTLE),
-            Joins::Lacking(vec![1, 0, 1, 1])
+            Joins::Lacking(on_ports(&[1, 0, 1, 1]))
         );
         assert_eq!(lacks(&[1, 0, 1, 1], 4), "lane 2 has no subflow");
         // A join still on its way, or refused: not established.
@@ -2053,7 +2176,7 @@ mod tests {
         assert_eq!(judge(Some(&joining[..]), 3, SETTLE / 3), Joins::Pending);
         assert_eq!(
             judge(Some(&joining[..]), 3, SETTLE),
-            Joins::Lacking(vec![1, 0, 1, 0])
+            Joins::Lacking(on_ports(&[1, 0, 1, 0]))
         );
         // Two on a lane: not one per lane either.
         let twice = [
@@ -2063,7 +2186,7 @@ mod tests {
         ];
         assert_eq!(
             judge(Some(&twice[..]), 2, SETTLE),
-            Joins::Lacking(vec![1, 2, 0, 0])
+            Joins::Lacking(on_ports(&[1, 2, 0, 0]))
         );
         // The tunnel lost a lane: the subflow on its port leads to
         // `unreachable` and would stall.
@@ -2074,7 +2197,7 @@ mod tests {
         ];
         assert_eq!(
             judge(Some(&beyond[..]), 2, SETTLE),
-            Joins::Lacking(vec![1, 1, 0, 1])
+            Joins::Lacking(on_ports(&[1, 1, 0, 1]))
         );
         assert_eq!(
             lacks(&[1, 0, 2, 1], 3),
@@ -2083,7 +2206,7 @@ mod tests {
         // A leg that fell back to TCP: its one connection, on lane 0.
         assert_eq!(
             judge(Some(&[sf(40000, p0, true)][..]), 2, SETTLE),
-            Joins::Lacking(vec![1, 0, 0, 0])
+            Joins::Lacking(on_ports(&[1, 0, 0, 0]))
         );
         // The kernel does not list them: a split takes it after SETTLE.
         assert_eq!(judge(None, 4, SETTLE / 2), Joins::Pending);
@@ -2586,6 +2709,84 @@ mod tests {
         assert_eq!(pool.wants(settings(), at(108)), [Dial::Refill]);
     }
 
+    /// The keepalive of the warm legs at rest must not let a dead leg stand
+    /// longer than before: a minute after the peer was gone, at once where it
+    /// started anew.
+    #[test]
+    fn warm_legs_rest_only_while_the_peer_answers() {
+        let t = Instant::now();
+        let at = |s: f64| t + Duration::from_secs_f64(s);
+        let mut pool = Pool::new(t, 4, false);
+        // Never probed: as before.
+        assert!(!pool.rests(at(3600.0)));
+        // It answers every 5 s: at rest after the first minute, and on.
+        let answers = |pool: &mut Pool, from: u32, to: u32| {
+            for s in (from..to).step_by(5) {
+                pool.probed(at(s.into()).into_std(), at(f64::from(s) + 1.0));
+            }
+        };
+        answers(&mut pool, 0, 60);
+        assert!(!pool.rests(at(57.0)));
+        assert!(pool.rests(at(61.0)));
+        answers(&mut pool, 60, 300);
+        assert!(pool.rests(at(300.0)));
+        // Its last answer came at 295 s: what is left of the minute is
+        // enough for the keepalive to find out (it asks at once where the
+        // leg is idle for longer than its idle time, else once it is).
+        let awake = (0..)
+            .map(|i| 295.0 + f64::from(i))
+            .find(|s| !pool.rests(at(*s)));
+        let (idle, interval, count) = sock::KEEPALIVE;
+        let found = Duration::from_secs_f64(awake.unwrap() - 295.0).max(idle) + interval * count;
+        assert!(found <= Duration::from_secs(60), "{found:?}");
+        // The tick sees the silence, and the answer after it: awake until the
+        // keepalive went through.
+        pool.probed(at(295.0).into_std(), at(308.0));
+        pool.probed(at(330.0).into_std(), at(330.0));
+        answers(&mut pool, 335, 390);
+        assert!(!pool.rests(at(389.0)));
+        assert!(pool.rests(at(391.0)));
+        // A start too short for a silence: its hello says so.
+        pool.heard(at(391.0));
+        assert!(!pool.rests(at(392.0)));
+        // Or, where none comes, the probes alone, once for each start.
+        let mut pool = Pool::new(t, 4, false);
+        for s in (0..200).step_by(5) {
+            let s = f64::from(s);
+            pool.probed(at(s).into_std(), at(s));
+            // (What was counted before the pool was there says nothing.)
+            pool.started(if s < 100.0 { 7 } else { 8 }, at(s));
+            let awake = s < 60.0 || (100.0..160.0).contains(&s);
+            assert_eq!(pool.rests(at(s)), !awake, "{s}");
+        }
+    }
+
+    /// A leg whose hello was read waits for its split: for the check of the
+    /// box that serves it and for its rest there is time until then.
+    #[tokio::test]
+    async fn a_leg_read_to_its_last_byte_waits_for_the_next_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut near = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut far = listener.accept().await.unwrap().0;
+        let mut b = [0u8; HEADER_LEN];
+        let nothing = Duration::from_millis(100);
+        for _ in 0..3 {
+            near.write_all(&[7; HEADER_LEN]).await.unwrap();
+            // (What is there stays: it is only looked at.)
+            something_to_read(&far).await;
+            something_to_read(&far).await;
+            far.read_exact(&mut b).await.unwrap();
+            assert_eq!(b, [7; HEADER_LEN]);
+            assert!(timeout(nothing, something_to_read(&far)).await.is_err());
+            assert!(timeout(nothing, something_to_read(&far)).await.is_err());
+        }
+        drop(near);
+        something_to_read(&far).await;
+        assert!(far.read_exact(&mut b).await.is_err());
+    }
+
     /// The legs ended on their own (the peer restarts): one dial asks, the
     /// others follow its answer.
     #[tokio::test]
@@ -2606,6 +2807,7 @@ mod tests {
                 settled: true,
                 lanes: 4,
                 probe: false,
+                rests: false,
             });
         }
         pool.drop_ended();

@@ -1141,6 +1141,9 @@ pub(super) fn admit(
 
 // --- The daemon's side ----------------------------------------------------------
 
+/// The rate of a limit that ends (a KiB in a ns): next to no time.
+const NPK_ENDS: u64 = 1;
+
 /// What the daemon says of a slot: the rate and until when it holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Ctl {
@@ -1171,6 +1174,39 @@ impl Ctl {
             wait_rest: npk.saturating_mul(16).clamp(WAIT_REST_NS, most),
             wait_tcp: npk.saturating_mul(32).clamp(WAIT_TCP_NS, most),
             stamp: false,
+        }
+    }
+
+    /// What follows on it where the limit ends at `now`: without any, the next
+    /// packets of a flow would leave before those of it that still wait. So
+    /// the clocks go on for the longest wait there is, and what comes
+    /// takes nothing of them ([`NPK_ENDS`]): it leaves behind what waits, and
+    /// nothing is refused. (A small flow may wait with the rest then, where
+    /// the small ones had taken their part just before.)
+    fn ended(self, now: u64) -> Self {
+        let most = u64::from(WAIT_MOST_NS.unsigned_abs());
+        match self.npk {
+            0 => Self::default(),
+            _ if now > self.lease => Self::default(),
+            NPK_ENDS => self,
+            _ => Self {
+                npk: NPK_ENDS,
+                lease: now + most,
+                wait_rest: most,
+                wait_tcp: most,
+                stamp: false,
+            },
+        }
+    }
+
+    fn from_bytes(v: &[u8]) -> Self {
+        let at = |at: i16| usize::try_from(at).map_or(0, |at| u64_at(v, at));
+        Self {
+            npk: at(ctl::NPK),
+            lease: at(ctl::LEASE),
+            wait_rest: at(ctl::WAIT_REST),
+            wait_tcp: at(ctl::WAIT_TCP),
+            stamp: at(ctl::STAMP) != 0,
         }
     }
 
@@ -1304,6 +1340,18 @@ impl LimitMaps {
         self.ctl
             .update(&u32::from(slot).to_ne_bytes(), &ctl.to_bytes())
             .map_err(|e| format!("{CTL_MAP}: {e}"))
+    }
+
+    /// The limit of `slot` ends now, where it has one ([`Ctl::ended`]); with
+    /// `stamp` its packets carry numbers as before.
+    pub fn end(&self, slot: u8, stamp: bool) -> Result<(), String> {
+        let was = self
+            .ctl
+            .lookup(&u32::from(slot).to_ne_bytes())
+            .map_err(|e| format!("{CTL_MAP}: {e}"))?
+            .map_or_else(Ctl::default, |v| Ctl::from_bytes(&v));
+        let ended = was.ended(super::pacer::monotonic_ns());
+        self.set(slot, Ctl { stamp, ..ended })
     }
 
     /// Whether the packets to the peer of `slot` carry numbers (the tests).
@@ -1484,6 +1532,21 @@ mod tests {
         // At 1 Mbit/s a full packet takes 12 ms: more than one may wait.
         assert_eq!(Ctl::new(1_000_000, 5).wait_rest, 16 * 8_192_000);
         assert_eq!(Ctl::new(1_000, 5).wait_tcp, 500_000_000);
+        assert_eq!(Ctl::from_bytes(&c.to_bytes()), c);
+    }
+
+    #[test]
+    fn a_limit_that_ends_leaves_its_clocks_for_the_longest_wait() {
+        let c = Ctl::new(1_000_000, 1_000);
+        let e = c.ended(500);
+        assert_eq!((e.npk, e.lease), (NPK_ENDS, 500_000_500));
+        assert_eq!((e.wait_rest, e.wait_tcp), (500_000_000, 500_000_000));
+        // Said again it ends no later, and then there is none.
+        assert_eq!(e.ended(400_000_000), e);
+        assert_eq!(e.ended(500_000_501), Ctl::default());
+        // One whose lease is over has no clocks any more.
+        assert_eq!(c.ended(1_001), Ctl::default());
+        assert_eq!(Ctl::default().ended(0), Ctl::default());
     }
 
     #[test]
@@ -1969,12 +2032,14 @@ mod tests {
         /// them) when `change` happens: what the flow sends then leaves after
         /// them, a ping at once, and the flow is a small one again once they
         /// have left. For the relay and for the rest. Again where a slow
-        /// machine took so long that nothing waited any more.
+        /// machine took so long that nothing waited any more. (Where the limit
+        /// `ends` the ping may wait too.)
         fn keeps_its_order(
             what: &str,
             prog: &OwnedFd,
             maps: &LimitMaps,
             kinds: [(u8, u32); 2],
+            ends: bool,
             begin: impl Fn(u8),
             change: impl Fn(),
         ) {
@@ -1996,7 +2061,10 @@ mod tests {
                     let first = || maps.counters(SLOT).unwrap().first;
                     let before = first();
                     let (ret, _) = test_run(prog, &frame(1, 0x0800, 84)).unwrap();
-                    assert_eq!((ret, first() - before), (PASS, 1), "{what}: a ping");
+                    assert_eq!(ret, PASS, "{what}: a ping");
+                    if !ends {
+                        assert_eq!(first() - before, 1, "{what}: a ping");
+                    }
                     for _ in 0..3 {
                         order.send(prog, flow, 1400);
                     }
@@ -2034,24 +2102,30 @@ mod tests {
                     until(end() - 5_000_000);
                 };
                 let kinds = [(6, 40), (17, 10)];
-                keeps_its_order("40 flows more", prog, maps, kinds, begin, || until(end()));
+                let change = || until(end());
+                keeps_its_order("40 flows more", prog, maps, kinds, false, begin, change);
             });
         }
 
         /// The same where the rate changes while packets wait: at a lower one
-        /// a small flow may take more of the time.
+        /// a small flow may take more of the time. And where the limit ends
+        /// (the rate 0).
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn a_flow_keeps_its_order_where_the_rate_changes() {
             both(|prog, maps| {
-                for (from, to) in [(20, 5), (20, 10), (5, 10)] {
+                for (from, to) in [(20, 5), (20, 10), (5, 10), (20, 0), (5, 0)] {
                     let set = |mbit: u64| {
+                        if mbit == 0 {
+                            return maps.end(SLOT, false).unwrap();
+                        }
                         let ctl = Ctl::new(mbit * 1_000_000, u64::MAX);
                         maps.set(SLOT, ctl).unwrap();
                     };
                     let what = format!("{from} to {to} Mbit/s");
                     let kinds = [(6, 40), (17, 10)];
-                    keeps_its_order(&what, prog, maps, kinds, |_| set(from), || set(to));
+                    let (begin, change) = (|_| set(from), || set(to));
+                    keeps_its_order(&what, prog, maps, kinds, to == 0, begin, change);
                 }
             });
         }

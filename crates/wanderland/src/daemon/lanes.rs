@@ -6,12 +6,12 @@
 use std::collections::BTreeMap;
 use tokio::time::Instant;
 
-use tracing::debug;
+use tracing::{debug, info};
 use wanderlan_core::api;
 use wanderlan_core::datapath::{LanesApplied, LanesRefused};
-use wanderlan_core::desired::WgSpec;
+use wanderlan_core::desired::{Desired, WgSpec};
 use wanderlan_core::identity::SiteId;
-use wanderlan_core::lanes::{self, LaneOffer};
+use wanderlan_core::lanes::{self, LaneNote, LaneOffer};
 use wanderlan_core::sys::{LinkState, NetOps as _, WgDevice};
 use wanderlan_core::{config, topology};
 
@@ -19,7 +19,8 @@ use super::Controller;
 use crate::lanes::{FAILURE_PAUSE, LaneSample, TunnelSample};
 
 /// How many lanes this box can build for a tunnel, and why not more where
-/// it is fewer than [`lanes::LANES_MAX`].
+/// it is fewer than [`lanes::LANES_MAX`] (most tunnels want fewer:
+/// [`Controller::lanes_status`] says it only where it matters).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LaneCap {
     pub n: u8,
@@ -60,12 +61,12 @@ impl Controller {
             n: lanes::LANES_MAX,
             fewer: None,
         };
-        // Each lane takes a port of its own on the box (the tunnel port +
-        // 2 + the lane), which yields to the ports of the other networks,
-        // to the network's own control port and to any other program that
-        // binds it (tried with a socket of its own where this network has
-        // no lane device on it: its device would fail, and its lanes pause
-        // for a while, again and again).
+        // Each lane takes a port of its own on the box
+        // ([`config::lane_port_for`]), which yields to the ports of the
+        // other networks, to the network's own control port and to any
+        // other program that binds it (tried with a socket of its own where
+        // this network has no lane device on it: its device would fail, and
+        // its lanes pause for a while, again and again).
         let tunnel = cfg.tunnel_port();
         let control = cfg.control_port();
         let owners = self.host.port_owners(&self.network);
@@ -91,6 +92,19 @@ impl Controller {
                 cap = LaneCap { n: lane, fewer };
                 break;
             }
+        }
+        let encrypted = topology::tunnels_for(&cfg.network, cfg.self_id())
+            .into_iter()
+            .filter(|t| cfg.network.tunnel_encrypted(cfg.self_id(), t.peer.id))
+            .count();
+        let most = lanes::most_for(encrypted);
+        if most < cap.n {
+            cap = LaneCap {
+                n: most,
+                fewer: Some(format!(
+                    "this site has {encrypted} encrypted tunnels: room for {most} lanes each"
+                )),
+            };
         }
         match &self.lane_failure {
             Some((lane, why, at)) if *lane < cap.n && at.elapsed() < FAILURE_PAUSE => LaneCap {
@@ -247,8 +261,9 @@ impl Controller {
         }
     }
 
-    /// What this box offers of lanes to each peer of an encrypted tunnel.
-    pub(super) fn lane_offers(&self) -> BTreeMap<SiteId, LaneOffer> {
+    /// What this box offers of lanes to each peer of an encrypted tunnel,
+    /// and all it can and wants there, for a peer that reads it.
+    fn lane_offers(&self) -> BTreeMap<SiteId, (LaneOffer, LaneNote)> {
         let Some(cfg) = &self.config else {
             return BTreeMap::new();
         };
@@ -261,43 +276,260 @@ impl Controller {
             return BTreeMap::new();
         }
         let cap = self.lane_cap();
+        // RPS excludes isolated CPUs. Affinity and cgroup quotas can
+        // leave even fewer CPUs for the daemon and the relay workers.
+        let online = crate::tuning::online_cpus();
+        let usable = std::thread::available_parallelism().map_or(online, |n| n.get().min(online));
+        let cores = u8::try_from(usable).unwrap_or(u8::MAX);
         tunnels
             .into_iter()
             .map(|t| {
-                let role = lanes::role(t.kind, cfg.self_id(), t.peer.id);
-                let cap = self.tunnel_lane_cap(t.peer.id, role, now, &cap);
-                (
-                    t.peer.id,
-                    LaneOffer::new(self.lane_setting(t.peer.id), cap.n)
-                        .with_relay(self.relay_on(t.peer.id).is_ok()),
-                )
+                let peer = t.peer.id;
+                let role = lanes::role(t.kind, cfg.self_id(), peer);
+                let set = self.lane_setting(peer);
+                let mut can = self.tunnel_lane_cap(peer, role, now, &cap).n;
+                // (The most that is set holds for both ends.)
+                if set.is_none() {
+                    can = can.min(cfg.local.lane_auto(peer).max.unwrap_or(can));
+                }
+                let relay = self.relay_on(peer).is_ok();
+                let offer = LaneOffer::new(set, can).with_relay(relay);
+                let mut note = LaneNote {
+                    can,
+                    legs: if relay { self.relay_subflows() } else { 0 },
+                    set: set.unwrap_or(0),
+                    cores,
+                    wants: self.lanes_wanted(peer).min(can),
+                    active: 1,
+                    flags: self.lane_flags(peer),
+                };
+                let there = match self.runtime.peer_lane_notes.get(&peer) {
+                    Some(theirs) => lanes::there(&note, theirs),
+                    None => lanes::agreed(offer, self.runtime.peer_lanes.get(&peer).copied()),
+                };
+                note.active = self.lanes_active(peer, there);
+                (peer, (offer, note))
             })
             .collect()
     }
 
-    /// Takes this box's offers anew ([`Self::lane_offers`]); whether they
-    /// changed (the probes tell the peers).
-    pub(super) fn refresh_lane_offers(&mut self) -> bool {
-        let offers = self.lane_offers();
-        if offers == self.runtime.lane_offers {
+    /// On how many of the `there` lanes of its tunnel to `peer` this box
+    /// sends: new flows take one of the first so many, and the subflows of
+    /// the relay's legs share them (a flow on another lane stays there).
+    /// All of them where a number is set at an end; what `auto` found where
+    /// none is ([`super::lane_auto`]), or what a test forces
+    /// ([`crate::lanes::FORCE_ENV`]).
+    pub(super) fn lanes_active(&self, peer: SiteId, there: u8) -> u8 {
+        let there = there.max(1);
+        let forced = self.lane_force.get(&peer).copied();
+        forced
+            .or_else(|| Some(self.lane_laws.get(&peer)?.active()))
+            .map_or(there, |n| n.clamp(1, there))
+    }
+
+    /// Reads what a test forces ([`crate::lanes::FORCE_ENV`]): whether that
+    /// changed.
+    fn read_lane_force(&mut self) -> bool {
+        let Some(path) = std::env::var_os(crate::lanes::FORCE_ENV) else {
+            return false;
+        };
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let force: BTreeMap<SiteId, u8> = self
+            .config
+            .iter()
+            .flat_map(|c| &c.network.sites)
+            .filter_map(|s| Some((s.id, crate::lanes::forced(&text, &s.name)?)))
+            .collect();
+        if force == self.lane_force {
             return false;
         }
-        let before: BTreeMap<SiteId, u8> = offers
+        info!("the lanes this box sends on are forced: {force:?}");
+        self.lane_force = force;
+        true
+    }
+
+    /// Takes this box's offers anew ([`Self::lane_offers`]), and its notes
+    /// for the peers that read them, which hear a change at once; whether an
+    /// offer changed (the probes tell the peers) or what a tunnel has.
+    pub(super) fn refresh_lane_offers(&mut self) -> bool {
+        let says = self.lane_offers();
+        let before: BTreeMap<SiteId, (u8, u8)> = says
             .keys()
-            .map(|peer| (*peer, self.runtime.lanes_built(*peer)))
+            .map(|peer| {
+                let r = &self.runtime;
+                (*peer, (r.lanes_agreed(*peer), r.lanes_built(*peer)))
+            })
             .collect();
+        let offers = says.iter().map(|(peer, (offer, _))| (*peer, *offer));
+        let offers: BTreeMap<SiteId, LaneOffer> = offers.collect();
+        let mut changed = offers != self.runtime.lane_offers;
         self.runtime.lane_offers = offers;
-        // Fewer lanes from here: the devices of the others stay a while
-        // ([`KEEP_AFTER_DROP`]), until the peer heard it and stopped
-        // sending there.
-        let until = Instant::now() + KEEP_AFTER_DROP;
-        for (peer, built) in before {
-            if self.runtime.lanes_agreed(peer) < built {
-                self.runtime.lanes_kept.insert(peer, built);
-                self.lane_kept_until.insert(peer, until);
+        let notes: BTreeMap<SiteId, LaneNote> = says
+            .into_iter()
+            .filter(|(peer, _)| self.lane_readers.contains(peer))
+            .map(|(peer, (_, note))| (peer, note))
+            .collect();
+        let now = Instant::now();
+        self.lane_told.retain(|peer, _| notes.contains_key(peer));
+        for (peer, note) in &notes {
+            if self.runtime.lane_notes.get(peer) != Some(note) {
+                self.lane_told.insert(*peer, (now, 0));
             }
         }
-        true
+        self.runtime.lane_notes = notes;
+        self.tell_lanes(now);
+        for (peer, before) in before {
+            changed |= self.runtime.lanes_agreed(peer) != before.0;
+            self.keep_lanes(peer, before, now);
+        }
+        changed
+    }
+
+    /// The tunnel to `peer` agreed on `agreed` lanes until now and had
+    /// `built`: where it has fewer from here on, the devices of the others
+    /// stay a while ([`KEEP_AFTER_DROP`]), until the peer heard it and
+    /// stopped sending there.
+    fn keep_lanes(&mut self, peer: SiteId, (agreed, built): (u8, u8), now: Instant) {
+        if self.runtime.lanes_agreed(peer) < agreed {
+            self.runtime.lanes_kept.insert(peer, built);
+            self.lane_kept_until.insert(peer, now + KEEP_AFTER_DROP);
+        }
+    }
+
+    /// The lanes that the run of the daemon before this one had to a peer
+    /// stay a while ([`KEEP_AT_START`]), where they are more than this run
+    /// knows of: the other end goes on sending on them, and what it wants to
+    /// be there is heard only once this run counts for it. Whether there are
+    /// such (looked at once per tunnel, before the first round changes it).
+    pub(super) async fn keep_lanes_of_before(&mut self, desired: &Desired) -> bool {
+        let Some(spec) = desired.wireguard.first() else {
+            return false;
+        };
+        let new: Vec<SiteId> = spec
+            .peers
+            .iter()
+            .map(|p| p.peer)
+            .filter(|p| !self.lanes_looked.contains(p))
+            .collect();
+        if new.is_empty() {
+            return false;
+        }
+        let links = match self.sys.links().await {
+            Ok(links) => links,
+            Err(e) => {
+                debug!("{e}");
+                return false;
+            }
+        };
+        let devices = self.read_lane_devices(spec, &links).await;
+        let until = Instant::now() + KEEP_AT_START;
+        let mut kept = false;
+        for peer in new {
+            self.lanes_looked.insert(peer);
+            let key = spec.peer(peer).map(|p| p.set.public_key);
+            let had = key.and_then(|key| lanes_had(&devices, &key));
+            let Some(had) = had.filter(|n| *n > self.runtime.lanes_built(peer)) else {
+                continue;
+            };
+            debug!(
+                "The tunnel to \"{}\" had {had} WireGuard lanes: they stay until the other end says how many it wants",
+                self.peer_label(peer)
+            );
+            self.runtime.lanes_kept.insert(peer, had);
+            self.lane_kept_until.insert(peer, until);
+            kept = true;
+        }
+        kept
+    }
+
+    /// The daemon of `peer` takes messages of this run from now on: what was
+    /// told it before went to the run before its start
+    /// ([`crate::probe::ProbeEvent::Reachable`]).
+    pub(super) fn tell_lanes_again(&mut self, peer: SiteId) {
+        if self.lane_readers.contains(&peer) {
+            let now = Instant::now();
+            self.lane_told.insert(peer, (now, 0));
+            self.tell_lanes(now);
+        }
+    }
+
+    /// Tells the peers this box's notes on its lanes that are due: a new
+    /// one at once, again after 1 and 3 s (a message may get lost), then
+    /// every [`TELL_LANES_EVERY`].
+    pub(super) fn tell_lanes(&mut self, now: Instant) {
+        for (peer, (next, times)) in &mut self.lane_told {
+            let Some(note) = self.runtime.lane_notes.get(peer) else {
+                continue;
+            };
+            if *next > now {
+                continue;
+            }
+            // (A full queue takes nothing: in a second again.)
+            if self.teller.tell(*peer, note.to_bytes().to_vec()) {
+                *times = times.saturating_add(1);
+            }
+            *next = now
+                + match *times {
+                    0 | 1 => std::time::Duration::from_secs(1),
+                    2 => std::time::Duration::from_secs(2),
+                    _ => TELL_LANES_EVERY,
+                };
+        }
+    }
+
+    /// A peer reads this box's note on its lanes, or does not (an older
+    /// version: what a newer one said before no longer holds). Told with the
+    /// first answer of each run of its daemon: a new run hears the note at
+    /// once.
+    pub(super) async fn lane_reader(&mut self, peer: SiteId, reads: bool) {
+        let before = (
+            self.runtime.lanes_agreed(peer),
+            self.runtime.lanes_built(peer),
+        );
+        if reads {
+            self.lane_readers.insert(peer);
+            self.lane_told.insert(peer, (Instant::now(), 0));
+        } else {
+            self.lane_readers.remove(&peer);
+            self.runtime.peer_lane_notes.remove(&peer);
+        }
+        let offers = self.refresh_lane_offers();
+        // (After the notes went: what the offers say holds again.)
+        self.keep_lanes(peer, before, Instant::now());
+        if offers {
+            self.publish();
+        }
+        if offers || self.runtime.lanes_agreed(peer) != before.0 {
+            self.reconcile().await;
+        }
+    }
+
+    /// A peer told its note on its lanes: reconciles where the number of
+    /// lanes there changes with it.
+    pub(super) async fn peer_lane_note(&mut self, peer: SiteId, note: LaneNote) {
+        if self.runtime.peer_lane_notes.get(&peer) == Some(&note) {
+            return;
+        }
+        let before = (
+            self.runtime.lanes_agreed(peer),
+            self.runtime.lanes_built(peer),
+        );
+        self.runtime.peer_lane_notes.insert(peer, note);
+        self.keep_lanes(peer, before, Instant::now());
+        let offers = self.refresh_lane_offers();
+        if offers {
+            self.publish();
+        }
+        let now = self.runtime.lanes_agreed(peer);
+        if now != before.0 {
+            debug!(
+                "\"{}\" says {note:?} of its WireGuard lanes: {now} there",
+                self.peer_label(peer)
+            );
+        }
+        if offers || now != before.0 {
+            self.reconcile().await;
+        }
     }
 
     /// A peer offers `offer` of lanes for its tunnel (`None`: it says
@@ -362,11 +594,24 @@ impl Controller {
             .find(|t| t.peer.id == peer)?
             .kind;
         let role = lanes::role(kind, cfg.self_id(), peer);
+        // (A number set at an end may be more than the offers in the probes
+        // have room for: the notes say it.)
+        let note = self.runtime.peer_lane_notes.get(&peer);
+        let note = note.filter(|_| self.runtime.lane_notes.contains_key(&peer));
         // What this site would offer were nothing in the way: the number
-        // set here, else the most.
-        let wanted = set.unwrap_or(lanes::LANES_MAX);
+        // set here, else the lanes of a tunnel at rest.
+        let wanted = set.unwrap_or(lanes::LANES_REST);
         let now = Instant::now();
-        let cap = self.tunnel_lane_cap(peer, role, now, &self.lane_cap());
+        let mut cap = self.tunnel_lane_cap(peer, role, now, &self.lane_cap());
+        if set.is_none()
+            && let Some(max) = cfg.local.lane_auto(peer).max
+            && max < cap.n
+        {
+            cap = LaneCap {
+                n: max,
+                fewer: Some(format!("lanes_max is {max} here")),
+            };
+        }
         let lanes = spec
             .lanes
             .iter()
@@ -405,10 +650,16 @@ impl Controller {
             })
             .collect();
         Some(api::LanesStatus {
-            offer: own.n,
+            offer: match set {
+                Some(set) if note.is_some() => set.min(cap.n),
+                _ => own.n,
+            },
             follow: own.follow,
             set,
-            peer_offer: theirs.map(|t| t.n),
+            peer_offer: match note {
+                Some(note) if note.set > 0 => Some(note.set.min(note.can)),
+                _ => theirs.map(|t| t.n),
+            },
             peer_follow: theirs.is_some_and(|t| t.follow),
             relay: own.relay,
             relay_why: if own.relay {
@@ -419,9 +670,11 @@ impl Controller {
             peer_relay: theirs.is_some_and(|t| t.relay),
             agreed: self.runtime.lanes_agreed(peer),
             role: role.as_str().to_string(),
-            fewer: (own.n < wanted.min(lanes::LANES_MAX))
-                .then_some(cap.fewer)
-                .flatten(),
+            fewer: (cap.n < wanted).then_some(cap.fewer).flatten(),
+            decides: self.lanes_decided(peer).to_string(),
+            active: Some(self.lanes_active(peer, self.runtime.lanes_agreed(peer))),
+            peer_active: note.map(|n| n.active.min(self.runtime.lanes_agreed(peer))),
+            auto: Some(self.lane_auto_status(peer)),
             lanes,
         })
     }
@@ -449,6 +702,16 @@ impl Controller {
         ));
         if strict != self.runtime.lanes_rp_strict {
             self.runtime.lanes_rp_strict = strict;
+            again = true;
+            // (The other end has to hear it too: it keeps the subflows of
+            // the relay on their lanes then.)
+            if self.refresh_lane_offers() {
+                self.publish();
+            }
+        }
+        let forced = self.read_lane_force();
+        if (self.tick_lane_auto(spec, base, devices, now) || forced) && self.refresh_lane_offers() {
+            self.publish();
             again = true;
         }
         // A failed lane is tried again after its pause.
@@ -637,6 +900,63 @@ impl Controller {
         }
     }
 
+    /// How many subflows a leg of this box has at most. Where its reverse path
+    /// filtering is strict, those of 1.4.0: the steering keeps what comes in
+    /// at their ports on its lane
+    /// ([`wanderlan_core::relay::kept_ports`]), one range of ports.
+    fn relay_subflows(&self) -> u8 {
+        use wanderlan_core::relay;
+        if self.runtime.lanes_rp_strict {
+            relay::subflows().min(relay::SUBFLOWS_OLD)
+        } else {
+            relay::subflows()
+        }
+    }
+
+    /// How many subflows a leg between this box and `peer` has, whose tunnel
+    /// has `there` lanes: one per lane, at most what either box can (one
+    /// that does not say is of 1.5.0 or older). Both boxes reckon the same:
+    /// each from its own note and the other's.
+    fn leg_subflows(&self, peer: SiteId, there: u8) -> u8 {
+        let theirs = match self.runtime.peer_lane_notes.get(&peer) {
+            Some(note) if note.legs > 0 => note.legs,
+            _ => wanderlan_core::relay::SUBFLOWS_OLD,
+        };
+        there.max(1).min(self.relay_subflows()).min(theirs)
+    }
+
+    /// On how many of the `there` lanes of the tunnel to `peer` the
+    /// subflows of the relay leave: the active ones, or those a trial
+    /// compares them with; all of them where they may not move
+    /// ([`Self::may_move`]).
+    fn relay_active(&self, peer: SiteId, there: u8) -> u8 {
+        if self.may_move(peer).is_err() {
+            return there;
+        }
+        match self.lane_laws.get(&peer) {
+            Some(law) if !self.lane_force.contains_key(&peer) => law.lanes().clamp(1, there.max(1)),
+            _ => self.lanes_active(peer, there),
+        }
+    }
+
+    /// Whether the subflows of the relay to `peer` may go over other lanes
+    /// than their own, else why not: a box with strict reverse path
+    /// filtering drops a subflow that does not come by the lane its own
+    /// route for it says ([`LaneNote::STRICT`]). At either end: what comes
+    /// in here goes by the routes here too.
+    pub(super) fn may_move(&self, peer: SiteId) -> Result<(), &'static str> {
+        if self.runtime.lanes_rp_strict {
+            return Err("this site filters reverse paths strictly (net.ipv4.conf.*.rp_filter = 1)");
+        }
+        match self.runtime.peer_lane_notes.get(&peer) {
+            Some(note) if note.has(LaneNote::STRICT) => Err(
+                "the other end filters reverse paths strictly (net.ipv4.conf.*.rp_filter = 1 there)",
+            ),
+            Some(_) => Ok(()),
+            None => Err("the other end does not say what it can (1.5.0 or older?)"),
+        }
+    }
+
     /// What the lane relay needs of this network ([`crate::relay`]): its
     /// inner address, its lane devices, its tunnels with lanes that both
     /// ends relay on (the lanes live as the steering takes them, the MTU of
@@ -704,25 +1024,42 @@ impl Controller {
             .filter_map(|t| {
                 let site = cfg.network.site(t.peer)?;
                 let v6 = cfg.reach(site).is_ipv6();
+                let mtu =
+                    wanderlan_core::relay::leg_mtu(self.runtime.pmtu.get(&t.peer).copied(), v6);
                 Some(crate::relay::PeerInput {
                     tunnel: ports_of(&t.tunnel),
                     inner: t.inner,
                     role: t.role,
-                    lanes: t.lanes,
+                    subflows: self.leg_subflows(t.peer, t.lanes),
+                    active: self.relay_active(t.peer, t.lanes),
+                    trial: self.lane_trial(t.peer),
                     live: t.live.clone(),
-                    mtu: wanderlan_core::relay::leg_mtu(
-                        self.runtime.pmtu.get(&t.peer).copied(),
-                        v6,
-                    ),
+                    mtu,
+                    mtu_above: mtu,
                     // (Read anew at every lanes tick: a change of
                     // local.toml holds without a restart.)
                     queue_ms: cfg.local.relay_queue(t.peer).ms(),
-                    limit: self.limits.for_relay(&self.network, t.peer),
+                    // A suspended learned rate must not survive as a
+                    // second ceiling on the leg buffers, nor its counters
+                    // as a top of their window. Fixed rates stay.
+                    limit: if self.lane_trial(t.peer)
+                        && cfg.local.shape_of(t.peer) == wanderlan_core::config::Shape::Auto
+                    {
+                        None
+                    } else {
+                        self.limits.for_relay(&self.network, t.peer)
+                    },
                     probed: self.probes.read().ok().and_then(|probes| {
                         let p = probes.get(&t.peer)?;
                         let rtt = std::time::Duration::try_from_secs_f64(p.rtt_ms? / 1e3).ok()?;
                         Some((p.last_reply_at?, rtt))
                     }),
+                    starts: self
+                        .probes
+                        .read()
+                        .ok()
+                        .and_then(|probes| probes.get(&t.peer).map(|p| p.starts))
+                        .unwrap_or(0),
                     round_trips: Some(self.asker.round_trips(t.peer)),
                 })
             })
@@ -976,7 +1313,7 @@ impl Controller {
         devices: &LaneDevices,
         now: Instant,
     ) {
-        use wanderlan_core::sys::lanes::{Weights, kernel_maps};
+        use wanderlan_core::sys::lanes::{LANES, Weights, kernel_maps};
         if spec.lane_tunnels.iter().all(|t| t.live.is_empty()) {
             return;
         }
@@ -992,9 +1329,11 @@ impl Controller {
             let Some(lane0) = spec.peer(t.peer) else {
                 continue;
             };
+            let active = self.lanes_active(t.peer, t.lanes);
             let mut w = Weights {
                 generation: self.lane_gen,
                 stripe: u32::from(t.stripe),
+                idle: idle_lanes(active),
                 ..Weights::default()
             };
             let sent = |lane: u8| -> Option<u64> {
@@ -1048,15 +1387,24 @@ impl Controller {
                 });
             }
             for (lane, (score, step)) in lanes.iter().zip(weights(&lanes)) {
-                let i = usize::from(lane.lane.min(3));
-                w.score[i] = score;
-                w.step[i] = step;
+                let i = usize::from(lane.lane);
+                if i < LANES {
+                    w.score[i] = score;
+                    w.step[i] = step;
+                }
             }
             if let Err(e) = maps.set_weights(index, t.inner, &w) {
                 debug!("{e}");
             }
         }
     }
+}
+
+/// The lanes that take no new flows where a box sends on the first
+/// `active` ([`wanderlan_core::sys::lanes::Weights::idle`]).
+fn idle_lanes(active: u8) -> u32 {
+    let all = (1u32 << lanes::LANES_MAX) - 1;
+    all & !((1u32 << active.clamp(1, lanes::LANES_MAX)) - 1)
 }
 
 /// Whether the lane relay runs on a tunnel: this box runs it there (`own`,
@@ -1074,6 +1422,23 @@ fn relayed(own: Result<(), String>, peer: Option<LaneOffer>) -> Result<(), Strin
 /// How long a tunnel keeps the devices of lanes it no longer agrees on:
 /// two rounds of the probes that tell the peer.
 const KEEP_AFTER_DROP: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// How long the lanes of the run of the daemon before stay without a word of
+/// the other end: it takes 10 s until this run counts there
+/// (`NONCE_SWITCH` in [`crate::probe`]), then its note comes within a probe's
+/// interval; a lost one again after up to [`TELL_LANES_EVERY`].
+const KEEP_AT_START: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The lanes (lane 0 included) up to the highest one of `devices` that has the
+/// peer with `key`; `None`: none has it.
+fn lanes_had(devices: &LaneDevices, key: &wanderlan_core::sys::WgKey) -> Option<u8> {
+    let with = devices.iter().filter(|(_, (_, d))| d.peer(key).is_some());
+    with.map(|(lane, _)| lane + 1).max()
+}
+
+/// How often a box tells its note on its lanes again where nothing in it
+/// changed.
+const TELL_LANES_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What is left at `now` of the refusal of the lanes `held` (since when)
 /// after a reconcile that left `applied`. The box offers one lane for a
@@ -1159,7 +1524,7 @@ fn udp_port_in_use(port: u16) -> bool {
 }
 
 /// Seconds since the epoch.
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -1261,6 +1626,15 @@ mod relay_tests {
 mod weight_tests {
     use super::*;
 
+    #[test]
+    fn the_lanes_above_the_active_ones_take_no_new_flows() {
+        assert_eq!(idle_lanes(16), 0);
+        assert_eq!(idle_lanes(8), 0xff00);
+        assert_eq!(idle_lanes(2), 0xfffc);
+        assert_eq!(idle_lanes(1), 0xfffe);
+        assert_eq!(idle_lanes(0), 0xfffe, "never none");
+    }
+
     fn room(lane: u8, rate: u32, cap: Option<u32>, rtt_ms: Option<f64>) -> LaneRoom {
         LaneRoom {
             lane,
@@ -1329,6 +1703,46 @@ mod weight_tests {
         let w = weights(&[room(0, 0, Some(40_000), Some(24.0)), room(1, 0, None, None)]);
         assert_eq!(w[0], (40_000, 5_000));
         assert_eq!(w[1], (10_000, STEP_KIB / 4));
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use wanderlan_core::sys::{WgKey, WgPeerState};
+
+    /// The lanes a run of the daemon before this one left are counted up to
+    /// the highest device that has the peer, not those of another tunnel.
+    #[test]
+    fn the_lanes_of_before_are_those_whose_devices_have_the_peer() {
+        let key = |n: u8| -> WgKey { [n; 32] };
+        let device = |keys: &[u8]| {
+            let peers = keys.iter().map(|n| WgPeerState {
+                public_key: key(*n),
+                psk: wanderlan_core::identity::WgSecret::from_bytes([0; 32]),
+                endpoint: None,
+                endpoint_set: None,
+                keepalive: 0,
+                allowed: Vec::new(),
+                handshake: None,
+                rx_bytes: 0,
+                tx_bytes: 0,
+            });
+            let device = WgDevice {
+                peers: peers.collect(),
+                ..WgDevice::default()
+            };
+            (true, device)
+        };
+        let devices: LaneDevices = [
+            (1, device(&[1, 2])),
+            (2, device(&[1, 2])),
+            (7, device(&[1])),
+        ]
+        .into();
+        assert_eq!(lanes_had(&devices, &key(1)), Some(8));
+        assert_eq!(lanes_had(&devices, &key(2)), Some(3));
+        assert_eq!(lanes_had(&devices, &key(3)), None);
     }
 }
 

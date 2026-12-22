@@ -680,6 +680,31 @@ fn median(values: impl Iterator<Item = f64>) -> f64 {
         .unwrap_or(f64::INFINITY)
 }
 
+/// While the number of lanes is tried ([`crate::lanes::auto`]) the window
+/// is so many times what it was: what more lanes carry more has to fit in.
+const LANE_TRIAL: f64 = 2.0;
+/// The caps try nothing once the last start, push, dip or drain is this long
+/// ago.
+const QUIET: Duration = Duration::from_secs(3);
+
+/// What the legs of a peer did, for the law of its lanes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Worked {
+    /// How long data waited for them in all, since the peer is known (ns).
+    pub backlog_ns: u64,
+    /// Only legs had a backlog whose devices take nothing.
+    pub held: bool,
+    /// A sending leg ran into a memory grant or the other end's window.
+    pub memory_bound: bool,
+    /// Last raw reply, separate from the smoothed RTT used for sizing.
+    pub ping: Option<(Instant, Duration)>,
+    /// The caps try another window, or did just now.
+    pub tries: bool,
+    /// Another's upload fills the line beside them: more lanes would only
+    /// take more of what is its own.
+    pub beside: bool,
+}
+
 /// What the status shows of a peer's caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
@@ -1083,6 +1108,15 @@ struct Peer {
     used: Option<Instant>,
     /// When the log said its caps last.
     told: Option<Instant>,
+    /// How long data waited for its legs in all (ns), whether only legs
+    /// had a backlog in the last tick that their devices hold, and when the
+    /// caps tried another window last.
+    waited: u64,
+    only_held: bool,
+    memory_bound: bool,
+    varied: Option<Instant>,
+    /// Its number of lanes is tried ([`Caps::set_trials`]).
+    lane_trial: bool,
 }
 
 /// The round trips of the daemon's probes of a peer while the relay moved
@@ -2335,6 +2369,7 @@ impl Peer {
             Phase::Push => window * PUSH,
             Phase::Dip => window * self.dip_part,
             Phase::Drain => window * DRAINS * self.least().map_or(1.0, |l| l / aim),
+            _ if self.lane_trial => window * LANE_TRIAL,
             _ => window,
         })
     }
@@ -2360,6 +2395,22 @@ impl Peer {
         self.prior = None;
         self.full = 0;
         self.growing = false;
+    }
+
+    /// What runs of a comparison of windows ends, the next tick settles.
+    fn unsettle(&mut self) {
+        self.ticks.clear();
+        self.recent.clear();
+        self.blind = None;
+        self.untried();
+        self.most = [0.0; 2];
+        self.early.clear();
+        self.end_push();
+        self.dip = None;
+        self.above = None;
+        if self.phase != Phase::Start {
+            self.phase = Phase::Settle;
+        }
     }
 
     /// Nothing of the last transfer holds any more (the floor and the probes
@@ -2646,6 +2697,40 @@ impl Caps {
         Some((each as u32).clamp(least.min(self.max), self.max))
     }
 
+    /// The peers whose number of lanes is tried now: their window is larger
+    /// ([`LANE_TRIAL`]) and stays as it is, and nothing is learned from what
+    /// their legs do, which two numbers of lanes share. After it the next
+    /// ticks settle first, and a push may come at once (the window may not
+    /// fit the number that was found).
+    pub fn set_trials(&mut self, peers: &BTreeSet<Ipv4Addr>) {
+        for (peer, p) in &mut self.peers {
+            let trial = peers.contains(peer);
+            if p.lane_trial == trial {
+                continue;
+            }
+            p.lane_trial = trial;
+            p.unsettle();
+            p.next_push = 0;
+        }
+    }
+
+    /// What the legs of `peer` did up to the last tick, for the law of its
+    /// lanes.
+    pub fn worked(&self, now: Instant, peer: Ipv4Addr) -> Worked {
+        self.peers
+            .get(&peer)
+            .map_or_else(Worked::default, |p| Worked {
+                backlog_ns: p.waited,
+                held: p.only_held,
+                memory_bound: p.memory_bound,
+                ping: None,
+                tries: p
+                    .varied
+                    .is_some_and(|at| now.saturating_duration_since(at) < QUIET),
+                beside: p.beside.is_some(),
+            })
+    }
+
     /// The queue allowance of the legs to `peer` (ms; 0: no cap), and
     /// whether it is the peer's own.
     pub fn queue(&self, peer: Ipv4Addr) -> (u32, bool) {
@@ -2775,6 +2860,7 @@ impl Caps {
             return;
         };
         if load.ns == 0
+            || p.lane_trial
             || p.beside.is_some()
             || matches!(p.phase, Phase::Push | Phase::Drain | Phase::Dip)
         {
@@ -3001,6 +3087,17 @@ impl Caps {
         // then.)
         let moved = Self::moved(&mut self.seen, legs.iter());
         Self::hold(&mut self.held, &moved);
+        // Only this tick consumes the marker. Faster cap samples must not
+        // clear it, and an idle leg must not veto an unrelated transfer.
+        let mut constrained = BTreeSet::new();
+        for ((_, peer, counts), (_, _, d)) in legs.iter().zip(&moved) {
+            if counts.memory_bound.load(Ordering::Relaxed)
+                && counts.memory_bound.swap(false, Ordering::Relaxed)
+                && (d.ns != 0 || d.out != 0)
+            {
+                constrained.insert(*peer);
+            }
+        }
         let run: BTreeSet<u64> = moved.iter().map(|(id, ..)| *id).collect();
         self.seen.retain(|id, _| run.contains(id));
         self.sampled.retain(|id, _| run.contains(id));
@@ -3039,8 +3136,9 @@ impl Caps {
             .map_or(1.0, |at| now.saturating_duration_since(at).as_secs_f64())
             .max(0.1);
         // (The legs to all peers check at once: those to one would find the
-        // queue of those to another.)
-        let due = |p: &Peer| p.busy > 0 && p.beside.is_some_and(|b| b.next <= 1);
+        // queue of those to another. Those whose number of lanes is tried do
+        // not check, and the others do not wait for them.)
+        let due = |p: &Peer| p.busy > 0 && !p.lane_trial && p.beside.is_some_and(|b| b.next <= 1);
         let check = self.peers.values().any(due);
         let mut ended = false;
         self.peers.retain(|peer, p| {
@@ -3052,23 +3150,18 @@ impl Caps {
                 w.get(peer).copied().unwrap_or_default()
             });
             p.idle.moved(now, carried, load.busy > 0);
+            p.waited = p.waited.saturating_add(load.ns);
+            p.only_held = load.held > 0 && load.busy == 0;
+            p.memory_bound = constrained.contains(peer);
             if queue_ms == 0 {
                 // (Not capped: nothing of its transfers.)
                 if p.window.is_some() {
                     p.forget();
                 }
                 p.busy = 0;
-                p.ticks.clear();
+                p.unsettle();
                 p.rtts.clear();
-                p.recent.clear();
-                p.blind = None;
-                p.wider = None;
-                p.most = [0.0; 2];
-                p.early.clear();
                 p.answered = None;
-                p.end_push();
-                p.dip = None;
-                p.above = None;
                 p.beside = None;
                 p.freed = None;
                 return per.contains_key(peer) || samples.contains_key(peer);
@@ -3152,7 +3245,9 @@ impl Caps {
                         share,
                         wire,
                     };
-                    p.steer(now, tick, full, queue_ms, *peer);
+                    if !p.lane_trial {
+                        p.steer(now, tick, full, queue_ms, *peer);
+                    }
                 } else if p.phase == Phase::Dip {
                     // (No probe told what it took.)
                     p.phase = Phase::Settle;
@@ -3160,11 +3255,18 @@ impl Caps {
                 }
                 let most = max * count(p.legs);
                 let least = (f64::from(relay::LEG_CAP_MIN) * count(p.legs)).min(most);
+                // (Not while the number of lanes is tried: both numbers have
+                // the same window, whichever of them reaches the limit.)
                 let top = p
                     .aim(p.legs, queue_ms)
+                    .filter(|_| !p.lane_trial)
                     .map_or(f64::INFINITY, |aim| p.top(aim));
                 p.window = p.window.map(|w| w.min(top).clamp(least, most));
-                if p.phase == Phase::Steady && p.beside.is_none() && p.floor.wants_drain(now) {
+                if p.phase == Phase::Steady
+                    && !p.lane_trial
+                    && p.beside.is_none()
+                    && p.floor.wants_drain(now)
+                {
                     p.floor.drained = true;
                     p.phase = Phase::Drain;
                     debug!(
@@ -3174,23 +3276,18 @@ impl Caps {
             } else {
                 // (The next transfer settles first: its slow start says
                 // nothing of the window it has.)
-                p.ticks.clear();
-                p.recent.clear();
-                p.blind = None;
-                p.untried();
-                p.most = [0.0; 2];
-                p.early.clear();
-                p.end_push();
-                p.dip = None;
-                p.above = None;
-                if p.phase != Phase::Start {
-                    p.phase = Phase::Settle;
-                }
+                p.unsettle();
                 if p.used
                     .is_some_and(|at| now.saturating_duration_since(at) >= PRIOR_HOLD)
                 {
                     p.forget();
                 }
+            }
+            if p.busy > 0
+                && p.window.is_some()
+                && (p.push.is_some() || !matches!(p.phase, Phase::Steady | Phase::Settle))
+            {
+                p.varied = Some(now);
             }
             p.tell(now, &load, wire, seen.map(|s| s.0), queue_ms, *peer);
             per.contains_key(peer)
@@ -5793,6 +5890,25 @@ mod tests {
         // lower, but bounded both ways.)
         let (used, rtt) = sums(&run[30..]);
         assert!(used >= 0.9 && rtt <= 60.0, "{used:.3}, {rtt:.1} ms");
+    }
+
+    #[test]
+    fn a_binding_grant_only_blocks_the_interval_and_peer_that_used_it() {
+        let mut caps = Caps::new(0, relay::LEG_SNDBUF);
+        let at = Instant::now();
+        let legs = [leg(1), leg(2)];
+        legs[1].2.memory_bound.store(true, Ordering::Relaxed);
+        backlog(&legs[0], 900, 1_000_000);
+        caps.tick(at, &floors(30_000), &Rtts::new(), &legs);
+        assert!(!caps.worked(at, PEER).memory_bound, "idle leg");
+        legs[1].2.memory_bound.store(true, Ordering::Relaxed);
+        backlog(&legs[1], 900, 1_000_000);
+        caps.tick(at + S, &floors(30_000), &Rtts::new(), &legs);
+        assert!(caps.worked(at + S, PEER).memory_bound);
+        assert!(!caps.worked(at + S, Ipv4Addr::LOCALHOST).memory_bound);
+        backlog(&legs[1], 900, 1_000_000);
+        caps.tick(at + S * 2, &floors(30_000), &Rtts::new(), &legs);
+        assert!(!caps.worked(at + S * 2, PEER).memory_bound);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! `subscribe` request the daemon also sends `{"event":{...}}` lines on that
 //! connection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -1710,7 +1710,7 @@ impl WgPeerStatus {
 /// peer itself, [`WgPeerStatus`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanesStatus {
-    /// What this site offers (1 to 4).
+    /// What this site offers (1 to [`crate::lanes::LANES_MAX`]).
     pub offer: u8,
     /// This site set nothing for the tunnel: it follows the other end.
     #[serde(default)]
@@ -1744,13 +1744,146 @@ pub struct LanesStatus {
     #[serde(default)]
     pub role: String,
     /// Why this site offers fewer than it is set to, or than
-    /// [`crate::lanes::LANES_MAX`] where nothing is set (a lane port in
+    /// [`crate::lanes::LANES_REST`] where nothing is set (a lane port in
     /// use, the kernel's programs, a pause of the lanes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fewer: Option<String>,
+    /// Who says how many lanes there are: "here" or "peer" (the number set
+    /// at that end holds for both directions), "both" (the smaller of the
+    /// two set), "auto" (set at neither end: each end finds its own for what
+    /// it sends), "rest" (neither, and nothing is found: [`Self::auto`] says
+    /// why). Empty: an older daemon.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decides: String,
+    /// The lanes this site gives new flows of what it sends (the first so
+    /// many of those that are there), and those the other end says it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_active: Option<u8>,
+    /// What `lanes = auto` does here for what this site sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<LanesAutoStatus>,
     /// The lanes beyond lane 0.
     #[serde(default)]
     pub lanes: Vec<LaneStatus>,
+}
+
+/// What `lanes = auto` does for a tunnel, for what this site sends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanesAutoStatus {
+    /// It finds the number; else why not.
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_not: Option<String>,
+    /// The cores of the end with fewer of them (0: not known), whether one
+    /// of either end is full, and how busy the busiest one here is (%;
+    /// `None`: no traffic, not looked at).
+    #[serde(default)]
+    pub cores: u8,
+    #[serde(default)]
+    pub core_full: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_busy: Option<u32>,
+    /// Why the number is what it is ("start", "kept", "gain", "no-gain",
+    /// "cpu-full", "set"), in words, and since when (s).
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub why_text: String,
+    #[serde(default)]
+    pub since_secs: u64,
+    /// The test of another number: "off", "running", "waiting", "no-load",
+    /// "lanes", "cores", "memory", "ping", "other"; the two numbers that are compared, and how
+    /// long it waits at least (s).
+    #[serde(default)]
+    pub test: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_of: Option<(u8, u8)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_secs: Option<u64>,
+    /// Its settings by their key in `local.toml`.
+    #[serde(default)]
+    pub settings: BTreeMap<String, LaneSettingStatus>,
+}
+
+/// A setting of `lanes = auto` as it holds for a tunnel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneSettingStatus {
+    /// Its value (`None`: no bound).
+    #[serde(default)]
+    pub value: Option<String>,
+    /// "default", "box" (set for every tunnel of the box) or "tunnel".
+    pub from: String,
+}
+
+impl LanesAutoStatus {
+    /// In words: "8 instead of 4 (they carry 23 % more, by 6 comparisons), 12
+    /// min ago; tests again in 3 min at the earliest; 4 cores, the busiest
+    /// at 63 %; lanes-max 8 (set on the box)".
+    pub fn text(&self) -> String {
+        if let Some(why) = self.why_not.as_ref().filter(|_| !self.on) {
+            let mut out = format!("finds no number: {why}");
+            if self.cores > 0 {
+                out.push_str(&format!(", usable cores {}", self.cores));
+            }
+            if let Some(busy) = self.core_busy {
+                out.push_str(&format!(", the busiest here at {busy} %"));
+            }
+            return out;
+        }
+        let ago = |secs: u64| match secs {
+            0..=89 => format!("{secs} s"),
+            90..=5399 => format!("{} min", secs.div_ceil(60)),
+            _ => format!("{} h", secs / 3600),
+        };
+        let mut out = format!("{}, {} ago", self.why_text, ago(self.since_secs));
+        let pair = self.test_of.map(|(low, high)| format!("{low} and {high}"));
+        out.push_str(&match (self.test.as_str(), pair) {
+            ("running", Some(pair)) => format!("; compares {pair} lanes right now"),
+            ("waiting", _) => format!(
+                "; tests again in {} at the earliest",
+                ago(self.test_secs.unwrap_or(0))
+            ),
+            ("no-load", _) => {
+                "; the next test waits for a transfer that fills the line for 20 s".to_string()
+            }
+            ("lanes", _) => "; the next test waits for a connection over as many lanes".to_string(),
+            ("ping", _) => "; kept the lane count because ping rose or samples were missing".to_string(),
+            ("memory", _) => "; waiting for relay buffer space".to_string(),
+            ("cores", _) => "; the next test waits for room on the cores".to_string(),
+            ("other", _) => {
+                "; the next test waits for another measurement, or another upload".to_string()
+            }
+            _ => "; tests no other number".to_string(),
+        });
+        if self.cores > 0 {
+            out.push_str(&format!(
+                "; {} core{} at the end with fewer",
+                self.cores,
+                if self.cores == 1 { "" } else { "s" }
+            ));
+        }
+        if self.core_full {
+            out.push_str(", one is full");
+        } else if let Some(busy) = self.core_busy {
+            out.push_str(&format!(", the busiest here at {busy} %"));
+        }
+        let set: Vec<String> = self
+            .settings
+            .iter()
+            .filter(|(_, s)| s.from != "default")
+            .map(|(key, s)| {
+                let value = s.value.as_deref().unwrap_or("none");
+                let at = if s.from == "box" { "box" } else { "tunnel" };
+                format!("{key} = {value} (set for the {at})")
+            })
+            .collect();
+        if !set.is_empty() {
+            out.push_str(&format!("; {}", set.join(", ")));
+        }
+        out
+    }
 }
 
 /// One WireGuard lane (1 on) of an encrypted tunnel.
@@ -1812,7 +1945,7 @@ fn is_zero_u64(n: &u64) -> bool {
 impl LanesStatus {
     /// One line on the agreement: "3 lanes (set here 3, the peer
     /// follows), this site the lane client", with why the tunnel has
-    /// fewer than [`crate::lanes::LANES_MAX`] where the settings in it do
+    /// fewer than [`crate::lanes::LANES_REST`] where the settings in it do
     /// not say so ([`Self::why_fewer`]).
     pub fn text(&self) -> String {
         let here = match self.set {
@@ -1835,23 +1968,38 @@ impl LanesStatus {
             if self.agreed == 1 { "" } else { "s" },
             self.role
         );
+        // (What holds where the ends say different things.)
+        match self.decides.as_str() {
+            "here" => out.push_str("; the number set here holds for both directions"),
+            "peer" => {
+                out.push_str("; the number set at the other end holds for both directions");
+            }
+            "both" => out.push_str("; set at both ends, the smaller number holds"),
+            _ => {}
+        }
+        if let Some(n) = self.active.filter(|n| *n < self.agreed) {
+            out.push_str(&format!("; this site sends on {n} of them"));
+        }
+        if let Some(n) = self.peer_active.filter(|n| *n < self.agreed) {
+            out.push_str(&format!("; the other end on {n}"));
+        }
         let why = self.why_fewer();
         if !why.is_empty() {
             out.push_str(&format!(
                 "; fewer than {}: {}",
-                crate::lanes::LANES_MAX,
+                crate::lanes::LANES_REST,
                 why.join("; ")
             ));
         }
         out
     }
 
-    /// Why the tunnel has fewer than [`crate::lanes::LANES_MAX`] lanes,
+    /// Why the tunnel has fewer than [`crate::lanes::LANES_REST`] lanes,
     /// beyond a number set at either end (which [`Self::text`] shows): what
     /// keeps this site or the peer from more, and, set at neither end, the
     /// lane relay missing here or at the peer.
     pub fn why_fewer(&self) -> Vec<String> {
-        let max = crate::lanes::LANES_MAX;
+        let max = crate::lanes::LANES_REST;
         let mut why = Vec::new();
         if self.agreed >= max {
             return why;
@@ -4184,6 +4332,25 @@ mod tests {
             lanes.text(),
             "3 lanes (set here 3, the peer follows), this site the lane client"
         );
+        // One end has a number, the other one none: what holds.
+        let fixed = |decides: &str, set| LanesStatus {
+            set,
+            decides: decides.into(),
+            ..lanes.clone()
+        };
+        assert_eq!(
+            fixed("here", Some(3)).text(),
+            "3 lanes (set here 3, the peer follows), this site the lane client; the number set here holds for both directions"
+        );
+        let peer = LanesStatus {
+            peer_follow: false,
+            peer_offer: Some(3),
+            ..fixed("peer", None)
+        };
+        assert_eq!(
+            peer.text(),
+            "3 lanes (not set here, the peer 3), this site the lane client; the number set at the other end holds for both directions"
+        );
         // Set at neither end: four with the lane relay at both ends, else
         // one, and why.
         let neither = LanesStatus {
@@ -4200,6 +4367,16 @@ mod tests {
         assert_eq!(
             neither.text(),
             "4 lanes (not set here, the peer follows, lane relay at both ends), this site the lane server"
+        );
+        let fewer = LanesStatus {
+            decides: "auto".into(),
+            active: Some(2),
+            peer_active: Some(4),
+            ..neither.clone()
+        };
+        assert_eq!(
+            fewer.text(),
+            "4 lanes (not set here, the peer follows, lane relay at both ends), this site the lane server; this site sends on 2 of them"
         );
         let unshaped = LanesStatus {
             relay: false,
@@ -4244,6 +4421,43 @@ mod tests {
             failed.text(),
             "lane 3: waiting (no handshake in time 2 times in a row: on a new port, another in 4 min without one), 0 B in, 1.5 KB out, UDP 51826 (61002 on the wire)"
         );
+        // What auto does.
+        let auto = LanesAutoStatus {
+            on: true,
+            cores: 4,
+            core_busy: Some(63),
+            why: "gain".into(),
+            why_text: "8 instead of 4 (they carry 23 % more, by 6 comparisons)".into(),
+            since_secs: 700,
+            test: "waiting".into(),
+            test_secs: Some(45),
+            settings: BTreeMap::from([
+                (
+                    "lanes_max".into(),
+                    LaneSettingStatus {
+                        value: Some("8".into()),
+                        from: "box".into(),
+                    },
+                ),
+                (
+                    "lanes_gain".into(),
+                    LaneSettingStatus {
+                        value: Some("10%".into()),
+                        from: "default".into(),
+                    },
+                ),
+            ]),
+            ..LanesAutoStatus::default()
+        };
+        assert_eq!(
+            auto.text(),
+            "8 instead of 4 (they carry 23 % more, by 6 comparisons), 12 min ago; tests again in 45 s at the earliest; 4 cores at the end with fewer, the busiest here at 63 %; lanes_max = 8 (set for the box)"
+        );
+        let none = LanesAutoStatus {
+            why_not: Some("4 is set at the other end".into()),
+            ..LanesAutoStatus::default()
+        };
+        assert_eq!(none.text(), "finds no number: 4 is set at the other end");
         // Without lanes nothing of them is in the JSON (older clients and
         // daemons read the rest as before).
         let plain = serde_json::to_value(WgPeerStatus::default()).unwrap();

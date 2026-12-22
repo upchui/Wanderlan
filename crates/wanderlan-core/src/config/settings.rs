@@ -12,9 +12,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{
-    ConntrackSkip, Fastpath, Fragments, Local, LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage,
-    OwnPace, Priority, RelayQueue, RpsMode, SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm,
-    TcpCongestion, TunnelPin, VID_MAX, VID_MIN, address_error, family_name, format_rate,
+    ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings, Local,
+    LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, Priority, RelayQueue, RpsMode, SHAPE_AUTO_PERCENT,
+    Shape, SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN, address_error,
+    family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -60,11 +61,16 @@ pub enum Setting {
     StormVlans,
     /// The classes of VLANs in the shaper.
     Priority,
+    /// How a tunnel without a fixed number of WireGuard lanes finds its
+    /// number.
+    Lanes(LaneKey),
+    /// Default choice of WireGuard lanes on the box.
+    LaneCount,
 }
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 26] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -84,6 +90,13 @@ impl Setting {
         Self::Storm,
         Self::StormVlans,
         Self::Priority,
+        Self::LaneCount,
+        Self::Lanes(LaneKey::Min),
+        Self::Lanes(LaneKey::Max),
+        Self::Lanes(LaneKey::Start),
+        Self::Lanes(LaneKey::Cpu),
+        Self::Lanes(LaneKey::Retest),
+        Self::Lanes(LaneKey::Gain),
     ];
 
     /// Its key in `local.toml` or in the entry of the site.
@@ -108,6 +121,8 @@ impl Setting {
             Self::Storm => "storm",
             Self::StormVlans => "storm_vlans",
             Self::Priority => "priority",
+            Self::LaneCount => "lanes",
+            Self::Lanes(key) => key.key(),
         }
     }
 
@@ -128,6 +143,7 @@ impl Setting {
             Self::BreakoutFastpath => Fastpath::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutCheckMode => OwnPace::ALL.iter().map(|m| m.as_str()).collect(),
             Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::Lanes(LaneKey::Cpu) => vec!["on", "off"],
             _ => Vec::new(),
         }
     }
@@ -176,6 +192,10 @@ pub enum Value {
     StormVlans(BTreeMap<u16, Storm>),
     /// [`Setting::Priority`]: all of them.
     Priority(BTreeMap<u16, Priority>),
+    /// [`Setting::Lanes`]: its value as [`LaneSettings::set`] reads it.
+    Lanes(LaneKey, String),
+    /// Default choice on this box.
+    LaneCount(Option<u8>),
 }
 
 /// Reads the value of `setting` from `text`. Empty or `default`: the
@@ -227,6 +247,15 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::StormVlans => Value::StormVlans(per_vlan(text, |t| t.parse::<Storm>())?),
         Setting::Priority if default || text == "none" => Value::Priority(BTreeMap::new()),
         Setting::Priority => Value::Priority(per_vlan(text, |t| t.parse::<Priority>())?),
+        Setting::LaneCount if default || text == "auto" => Value::LaneCount(None),
+        Setting::LaneCount => {
+            let n = number("a lane count", 1, u16::from(crate::lanes::LANES_MAX))?;
+            Value::LaneCount(n.and_then(|n| u8::try_from(n).ok()))
+        }
+        Setting::Lanes(key) => {
+            LaneSettings::default().set(key, text)?;
+            Value::Lanes(key, text.to_string())
+        }
     })
 }
 
@@ -434,7 +463,56 @@ pub fn apply(
                 shaper_note(local)
             )
         }
+        Value::LaneCount(n) => {
+            local.box_lanes = n;
+            format!("WireGuard lanes on this box: {}", show_lanes(network, local))
+        }
+        Value::Lanes(key, text) => {
+            set_lanes_auto(network, local, None, key, &text)?;
+            let auto = LaneAuto::of(&local.lane_settings, None);
+            // (What the box sets is its own here, not taken over.)
+            let default = match auto.from(key) {
+                LaneFrom::Default => lanes_default(LaneFrom::Default),
+                LaneFrom::Box | LaneFrom::Tunnel => "",
+            };
+            format!(
+                "The tunnels of this box without one of their own: {}{default}",
+                auto.sentence(key)
+            )
+        }
     })
+}
+
+/// What tells a setting of `lanes = auto` that is none of its own.
+fn lanes_default(from: LaneFrom) -> &'static str {
+    match from {
+        LaneFrom::Default => " (the default)",
+        LaneFrom::Box => " (as the box)",
+        LaneFrom::Tunnel => "",
+    }
+}
+
+/// Sets `key` of `lanes = auto` for the tunnel to `peer` (`None`: for every
+/// tunnel without one of its own), unless it contradicts another one.
+fn set_lanes_auto(
+    network: &Network,
+    local: &mut Local,
+    peer: Option<SiteId>,
+    key: LaneKey,
+    text: &str,
+) -> Result<(), String> {
+    let mut new = local.clone();
+    new.set_lane_setting(peer, key, text)?;
+    if let Some((at, _, why)) = new.lane_conflicts().into_iter().next() {
+        // (Of the box, the one it meets may be that of a tunnel.)
+        let tunnel = at
+            .filter(|_| peer.is_none())
+            .map(|id| format!("the tunnel to {}: ", network.label(id)))
+            .unwrap_or_default();
+        return Err(format!("{tunnel}{why}; change that one first"));
+    }
+    *local = new;
+    Ok(())
 }
 
 /// What a class in the shaper needs: " (no effect while shape is off)".
@@ -754,9 +832,9 @@ pub fn show_shape(local: &Local, peer: SiteId) -> String {
 
 /// Sets the WireGuard lanes of the tunnel of this site `me` to `site` (a
 /// name or an identity): `value` is 1 to [`crate::lanes::LANES_MAX`], or
-/// `default` (follow what the other end sets: no entry; set at neither
-/// end, [`crate::lanes::LANES_MAX`] where both boxes run the lane relay,
-/// else one). Returns what changed, in a sentence.
+/// `auto` or `default` (no entry: the tunnel follows a number set at the
+/// other end; set at neither end, it finds its own where both boxes run the
+/// lane relay, else it has one lane). Returns what changed, in a sentence.
 pub fn apply_lanes(
     network: &Network,
     local: &mut Local,
@@ -766,12 +844,12 @@ pub fn apply_lanes(
 ) -> Result<String, String> {
     let max = crate::lanes::LANES_MAX;
     let lanes = match value.trim() {
-        "default" | "" => None,
+        "auto" | "default" | "" => None,
         other => match other.parse::<u8>() {
             Ok(n) if (1..=max).contains(&n) => Some(n),
             _ => {
                 return Err(format!(
-                    "\"{other}\" is no number of lanes: 1 to {max}, or default (follow the other end)"
+                    "\"{other}\" is no number of lanes: 1 to {max}, or auto (the tunnel finds its number by itself)"
                 ));
             }
         },
@@ -787,44 +865,142 @@ pub fn apply_lanes(
             "this site has no tunnel to \"{label}\"; lanes are only for the tunnel to a peer"
         ));
     }
-    local.set_lanes(peer, lanes);
+    if matches!(value.trim(), "default" | "") || !tunnel {
+        local.lanes.remove(&peer);
+    } else {
+        local.set_lanes(peer, lanes);
+    }
+    let lanes = tunnel.then(|| local.lanes(peer)).flatten();
+    // What is set of `auto` for the tunnel rests beside a fixed number.
+    let unused = match local.tunnel_lane_settings.get(&peer) {
+        Some(set) if lanes.is_some() => format!(
+            "; the settings of auto there ({}) are not used meanwhile",
+            set.summary()
+        ),
+        _ => String::new(),
+    };
     Ok(match (lanes, tunnel) {
         (None, false) => format!("The lanes of the tunnel to {label} are removed"),
         (None, true) => format!(
-            "The tunnel to {label} follows its other end again: as many WireGuard lanes as set there; set at neither end, {max} where both boxes run the lane relay, else one"
+            "The tunnel to {label} finds its number of WireGuard lanes by itself: {LANES_AUTO}"
         ),
         (Some(1), _) => {
-            format!("The tunnel to {label} has one WireGuard lane, whatever its other end sets")
+            format!(
+                "The tunnel to {label} has one WireGuard lane, whatever its other end sets{unused}"
+            )
         }
         (Some(n), _) if !network.tunnel_encrypted(me, peer) => format!(
-            "The tunnel to {label} offers {n} WireGuard lanes once it is encrypted (lanes are WireGuard devices; it runs in the clear now)"
+            "The tunnel to {label} offers {n} WireGuard lanes once it is encrypted (lanes are WireGuard devices; it runs in the clear now){unused}"
         ),
         (Some(n), _) => format!(
-            "The tunnel to {label} offers {n} WireGuard lanes; it gets as many as both ends can (the status says how many)"
+            "The tunnel to {label} offers {n} WireGuard lanes; it gets as many as both ends can (the status says how many){unused}"
         ),
     })
 }
 
+/// What a tunnel without a number of lanes here does.
+const LANES_AUTO: &str = "as many as the other end sets; set at neither end, as many as bring something where both boxes run the lane relay, else one";
+
+/// The lanes of the tunnel to `peer` as shown: its number, or `auto`.
+pub fn show_tunnel_lanes(local: &Local, peer: SiteId) -> String {
+    let own = local
+        .tunnel_lane_settings
+        .get(&peer)
+        .map_or_else(String::new, |set| format!("; {}", set.summary()));
+    match local.lanes(peer) {
+        None => format!("auto ({LANES_AUTO}{own})"),
+        Some(n) => n.to_string(),
+    }
+}
+
+/// Sets `key` of `lanes = auto` for the tunnel of this site `me` to `site`
+/// (a name or an identity): `value` as [`LaneSettings::set`] reads it,
+/// `default` is that of the box again. Returns what changed, in a sentence.
+pub fn apply_lane_setting(
+    network: &Network,
+    local: &mut Local,
+    me: SiteId,
+    key: LaneKey,
+    site: &str,
+    value: &str,
+) -> Result<String, String> {
+    let peer = network.find(site)?.id;
+    let label = network.label(peer);
+    let tunnel = topology::tunnels_for(network, me)
+        .iter()
+        .any(|t| t.peer.id == peer);
+    let default = matches!(value.trim(), "" | "default");
+    // `default` still removes the entry of a tunnel that is gone.
+    if !tunnel && !(default && local.tunnel_lane_settings.contains_key(&peer)) {
+        return Err(format!(
+            "this site has no tunnel to \"{label}\"; lanes are only for the tunnel to a peer"
+        ));
+    }
+    set_lanes_auto(network, local, Some(peer), key, value)?;
+    if !tunnel {
+        return Ok(format!(
+            "{} of the tunnel to {label} is removed",
+            key.option()
+        ));
+    }
+    let auto = local.lane_auto(peer);
+    let unused = if let Some(n) = local.lanes(peer) {
+        format!(
+            "; not used now: the tunnel has a fixed number of lanes ({n}), `wanderlan settings lanes {label} auto` lets it find its own"
+        )
+    } else if network.tunnel_encrypted(me, peer) {
+        String::new()
+    } else {
+        "; used once the tunnel is encrypted (lanes are WireGuard devices; it runs in the clear now)"
+            .to_string()
+    };
+    Ok(format!(
+        "The tunnel to {label}: {}{}{unused}",
+        auto.sentence(key),
+        lanes_default(auto.from(key))
+    ))
+}
+
+/// The value of `key` of `lanes = auto` for the tunnel to `peer` as shown:
+/// its own, that of the box, or the default; and where a fixed number makes
+/// it none.
+pub fn show_lane_setting(local: &Local, peer: SiteId, key: LaneKey) -> String {
+    let auto = local.lane_auto(peer);
+    let from = match auto.from(key) {
+        LaneFrom::Tunnel => "",
+        LaneFrom::Box => "  (as the box)",
+        LaneFrom::Default => "  (default)",
+    };
+    let unused = local.lanes(peer).map_or_else(String::new, |n| {
+        format!("; not used: the tunnel has a fixed number of lanes ({n})")
+    });
+    format!("{}{from}{unused}", auto.label(key))
+}
+
 /// The WireGuard lanes of the tunnels, as shown: those set here by name,
-/// the others following their other end (set at neither end:
-/// [`crate::lanes::LANES_MAX`] where both boxes run the lane relay, else
-/// one).
+/// the others `auto`.
 pub fn show_lanes(network: &Network, local: &Local) -> String {
     let mut set: Vec<String> = local
         .lanes
         .iter()
-        .map(|(id, n)| format!("{} {n}", network.label(*id)))
+        .map(|(id, n)| {
+            let choice = n.map_or_else(|| "auto".to_string(), |v| v.to_string());
+            format!("{} {choice}", network.label(*id))
+        })
         .collect();
     set.sort();
-    let neither = format!(
-        "set at neither end: {} where both boxes run the lane relay, else 1",
-        crate::lanes::LANES_MAX
-    );
+    if let Some(n) = local.box_lanes {
+        return if set.is_empty() {
+            format!("{n} for every tunnel")
+        } else {
+            format!("{} (set here), the others {n}", set.join(", "))
+        };
+    }
     if set.is_empty() {
-        format!("every tunnel follows its other end ({neither})  (default)")
+        format!("auto for every tunnel: {LANES_AUTO}  (default)")
     } else {
         format!(
-            "{} (set here); the others follow their other end ({neither})",
+            "{} (set here); the others auto: {LANES_AUTO}",
             set.join(", ")
         )
     }
@@ -1110,6 +1286,28 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             marked(&show_per_vlan(&local.priority), local.priority.is_empty()),
             shaper_note(local)
         ),
+        Setting::LaneCount => local.box_lanes.map_or_else(|| "auto".to_string(), |n| n.to_string()),
+        Setting::Lanes(key) => {
+            let auto = LaneAuto::of(&local.lane_settings, None);
+            let all = marked(&auto.label(key), auto.from(key) == LaneFrom::Default);
+            let mut own: Vec<String> = local
+                .tunnel_lane_settings
+                .iter()
+                .filter_map(|(id, set)| {
+                    let name = network.label(*id);
+                    let fixed = local.lanes(*id).map_or_else(String::new, |n| {
+                        format!(" (not used: a fixed number of lanes, {n})")
+                    });
+                    Some(format!("{name} {}{fixed}", set.get(key)?))
+                })
+                .collect();
+            own.sort();
+            if own.is_empty() {
+                all
+            } else {
+                format!("{all}; by tunnel: {}", own.join(", "))
+            }
+        }
     }
 }
 
@@ -1534,15 +1732,18 @@ mod tests {
             set("lab", "3").unwrap(),
             "The tunnel to lab offers 3 WireGuard lanes; it gets as many as both ends can (the status says how many)"
         );
-        for wrong in ["0", "5", "two", "-1"] {
-            assert!(set("lab", wrong).unwrap_err().contains("1 to 4"), "{wrong}");
+        for wrong in ["0", "17", "two", "-1"] {
+            assert!(
+                set("lab", wrong).unwrap_err().contains("1 to 16"),
+                "{wrong}"
+            );
         }
         assert!(set("heim", "2").unwrap_err().contains("no tunnel to"));
         assert!(set("nobody", "2").is_err());
         assert_eq!(local.lanes(lab), Some(3));
         assert_eq!(
             show_lanes(&network, &local),
-            "lab 3 (set here); the others follow their other end (set at neither end: 4 where both boxes run the lane relay, else 1)"
+            "lab 3 (set here); the others auto: as many as the other end sets; set at neither end, as many as bring something where both boxes run the lane relay, else one"
         );
         let mut set = |site: &str, value: &str| apply_lanes(&network, &mut local, me, site, value);
         assert_eq!(
@@ -1552,13 +1753,117 @@ mod tests {
         assert_eq!(local.lanes(lab), Some(1), "one is kept");
         assert_eq!(
             apply_lanes(&network, &mut local, me, "lab", "default").unwrap(),
-            "The tunnel to lab follows its other end again: as many WireGuard lanes as set there; set at neither end, 4 where both boxes run the lane relay, else one"
+            "The tunnel to lab finds its number of WireGuard lanes by itself: as many as the other end sets; set at neither end, as many as bring something where both boxes run the lane relay, else one"
         );
         assert!(local.lanes.is_empty(), "default is no entry");
+        local.set_lanes(lab, Some(2));
+        apply_lanes(&network, &mut local, me, "lab", "auto").unwrap();
+        assert_eq!(local.lanes.get(&lab), Some(&None));
         assert_eq!(
             show_lanes(&network, &local),
-            "every tunnel follows its other end (set at neither end: 4 where both boxes run the lane relay, else 1)  (default)"
+            "lab auto (set here); the others auto: as many as the other end sets; set at neither end, as many as bring something where both boxes run the lane relay, else one"
         );
+    }
+
+    #[test]
+    fn the_lanes_of_auto_are_set_for_the_box_and_for_a_tunnel() {
+        let (mut network, mut local, me) = config();
+        network.sites.push(Site {
+            uplink: Some(me),
+            ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
+        });
+        let lab = network.sites[1].id;
+        network.set_tunnel_encrypted(me, lab, true);
+        let box_wide = |network: &mut Network, local: &mut Local, key: LaneKey, text: &str| {
+            apply(network, local, me, parse(Setting::Lanes(key), text)?)
+        };
+        assert_eq!(
+            show(&network, &local, me, Setting::Lanes(LaneKey::Min)),
+            "2  (default)"
+        );
+        assert_eq!(
+            show(&network, &local, me, Setting::Lanes(LaneKey::Max)),
+            "as many as both boxes can  (default)"
+        );
+        assert_eq!(
+            box_wide(&mut network, &mut local, LaneKey::Max, "8").unwrap(),
+            "The tunnels of this box without one of their own: auto goes up to 8 WireGuard lanes at most"
+        );
+        let tunnel = |local: &mut Local, key: LaneKey, value: &str| {
+            apply_lane_setting(&network, local, me, key, "lab", value)
+        };
+        assert_eq!(
+            tunnel(&mut local, LaneKey::Max, "4").unwrap(),
+            "The tunnel to lab: auto goes up to 4 WireGuard lanes at most"
+        );
+        assert_eq!(
+            tunnel(&mut local, LaneKey::Retest, "never").unwrap(),
+            "The tunnel to lab: auto tests once, and the result stays until the line is another one"
+        );
+        // What contradicts another one is refused, and nothing changes.
+        let before = local.clone();
+        assert_eq!(
+            tunnel(&mut local, LaneKey::Min, "6").unwrap_err(),
+            "the least number of lanes, 6 (set for the tunnel), is above the most, 4 (set for the tunnel); change that one first"
+        );
+        assert!(tunnel(&mut local, LaneKey::Gain, "1%").is_err());
+        assert_eq!(local, before);
+        let e = box_wide(&mut network, &mut local, LaneKey::Min, "5").unwrap_err();
+        assert_eq!(
+            e,
+            "the tunnel to lab: the least number of lanes, 5 (set on the box), is above the most, 4 (set for the tunnel); change that one first"
+        );
+        assert_eq!(local, before);
+        assert_eq!(
+            show(&network, &local, me, Setting::Lanes(LaneKey::Max)),
+            "8; by tunnel: lab 4"
+        );
+        assert_eq!(show_lane_setting(&local, lab, LaneKey::Max), "4");
+        assert_eq!(
+            show_lane_setting(&local, lab, LaneKey::Cpu),
+            "on  (default)"
+        );
+        // A fixed number: they rest, and it says so.
+        let mut fixed = local.clone();
+        assert_eq!(
+            apply_lanes(&network, &mut fixed, me, "lab", "6").unwrap(),
+            "The tunnel to lab offers 6 WireGuard lanes; it gets as many as both ends can (the status says how many); the settings of auto there (most 4, test again never) are not used meanwhile"
+        );
+        assert_eq!(
+            show_lane_setting(&fixed, lab, LaneKey::Max),
+            "4; not used: the tunnel has a fixed number of lanes (6)"
+        );
+        let done = apply_lane_setting(&network, &mut fixed, me, LaneKey::Gain, "lab", "20");
+        assert!(
+            done.unwrap()
+                .contains("; not used now: the tunnel has a fixed number of lanes (6)")
+        );
+        // `default` is no entry: the box's holds again, then the default.
+        let tunnel = |local: &mut Local, key: LaneKey, value: &str| {
+            apply_lane_setting(&network, local, me, key, "lab", value)
+        };
+        assert_eq!(
+            tunnel(&mut local, LaneKey::Max, "default").unwrap(),
+            "The tunnel to lab: auto goes up to 8 WireGuard lanes at most (as the box)"
+        );
+        tunnel(&mut local, LaneKey::Retest, "default").unwrap();
+        assert!(local.tunnel_lane_settings.is_empty());
+        assert_eq!(
+            box_wide(&mut network, &mut local, LaneKey::Max, "default").unwrap(),
+            "The tunnels of this box without one of their own: auto goes up to as many WireGuard lanes as both boxes can (the default)"
+        );
+        assert_eq!(local, config_of(me));
+        // Only for a tunnel.
+        let e = apply_lane_setting(&network, &mut local, me, LaneKey::Min, "heim", "2");
+        assert!(e.unwrap_err().contains("no tunnel to"));
+    }
+
+    /// A `local.toml` of the site `me` with nothing set.
+    fn config_of(me: SiteId) -> Local {
+        Local {
+            self_id: Some(me),
+            ..Local::default()
+        }
     }
 
     #[test]

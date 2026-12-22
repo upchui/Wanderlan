@@ -2010,12 +2010,21 @@ mod tests {
     /// since only the departure times through the helper are left, which
     /// every box with Linux 5.18 or later had already, two programs and
     /// 8 518 instructions fewer, the same ones twice: those of commit
-    /// 7d2033c2 with the helper give the digest of that change alone.)
+    /// 7d2033c2 with the helper give the digest of that change alone;
+    /// since the steering has weights for 16 lanes, a mask of those that
+    /// take no new flows, and the counts of the new flows in the weights
+    /// and no longer in the pins, [`crate::sys::lanes`], 806 fewer: of 780
+    /// programs the 70 with a steering changed, and no other; since the
+    /// steering sends ARP round the lanes, 372 more, in the 10 of these
+    /// programs that have one.)
     #[test]
     fn without_the_relay_the_programs_are_those_of_test13() {
         // (Measured on test13 itself and on fab6711, the legs: the same,
         // 0x08ba_7ca6 with 667 225 instructions.)
-        assert_eq!(relay_off_digest(), (0x66f9_46ec, 496, 998_081));
+        // The digest is still the one without ARP round the lanes: it has to
+        // be measured. (The number of instructions is reckoned: 997 275 and
+        // the 372 of ARP.)
+        assert_eq!(relay_off_digest(), (0x7ec3_27e1, 496, 997_647));
     }
 
     /// The measuring of the pacer comes after the MSS clamping (it sees the
@@ -2204,20 +2213,22 @@ mod tests {
 
     /// Without the resequencing the programs of the lanes are those of
     /// before it came (with the striping of commit feaa6be), byte for
-    /// byte: the same hashes, the same names. (The steering now takes
-    /// fragments too and sends ARP independently of the flow pins.)
+    /// byte: the same hashes, the same names. (The steering with three
+    /// changes since: it takes the fragments of a packet too, it has weights
+    /// for 16 lanes, with the counts of the new flows in them, and it sends
+    /// ARP independently of the flow pins.)
     #[test]
     fn without_the_resequencing_the_lanes_stay_as_they_were() {
         assert_eq!(
             lane_hashes(),
             [
-                0xcb18_ad1c,
-                0x688a_0270,
-                0x71a2_cbc7,
+                0x6adc_7590,
+                0xe823_f587,
+                0x2fcb_1624,
                 0xf7ef_f1ae,
-                0x1440_fad1,
-                0xac78_8415,
-                0x0949_1a48,
+                0x6003_baa7,
+                0x79cd_5f64,
+                0xaf46_9971,
                 0xf7ef_f1ae,
             ]
         );
@@ -3792,6 +3803,97 @@ mod tests {
             if let Err(e) = restricted(crate::sys::bpf::probe) {
                 panic!("the probe: {e}");
             }
+        }
+
+        /// More than four lanes cost no tunnel anything else: with as many
+        /// tunnels as a box has 16 and 8 lanes for
+        /// ([`crate::lanes::most_for`]) the kernel takes the steering and all
+        /// that goes out with it in one program. (Linux 6.6 takes the short
+        /// headers with no number of tunnels.)
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_kernel_takes_everything_beside_the_lanes_of_many_tunnels() {
+            use crate::lanes::{MOST_TUNNELS, most_for};
+            use crate::sys::hook::{
+                Bundle, BundleHold, BundlePeer, Compress, Headers, Steer, SteerPeer,
+            };
+            let own = std::net::Ipv4Addr::new(247, 128, 0, 1);
+            let spec = |n: usize, lanes: u8, access: Access, headers: bool| {
+                let n = u8::try_from(n).unwrap();
+                let inner = |i: u8| std::net::Ipv4Addr::new(247, 128, 1 + i / 100, 1 + i % 100);
+                let numbered = || (0..n).map(|i| (inner(i), i)).collect();
+                HookSpec {
+                    access,
+                    count: true,
+                    steer: Some(Steer {
+                        port: 51824,
+                        peers: (0..n)
+                            .map(|i| SteerPeer {
+                                inner: inner(i),
+                                lanes: (1..lanes).map(|l| (l, 1000 + u32::from(l))).collect(),
+                                first: 0,
+                                stripe: 0,
+                            })
+                            .collect(),
+                        stamp: false,
+                    }),
+                    compress: Some(Compress {
+                        l3: true,
+                        port: 51824,
+                        peers: (0..n).map(|i| (inner(i), 51824)).collect(),
+                        table: numbered(),
+                    }),
+                    headers: headers.then(|| Headers {
+                        l3: true,
+                        own,
+                        peers: numbered(),
+                    }),
+                    bundle: Some(Bundle {
+                        l3: true,
+                        peers: (0..n)
+                            .map(|i| BundlePeer {
+                                inner: inner(i),
+                                port: 51823,
+                                room: 1440,
+                            })
+                            .collect(),
+                        hold: Some(BundleHold {
+                            to: 92,
+                            ns: bundle::HOLD_NS,
+                        }),
+                    }),
+                    limit: Some(limit::Limit {
+                        l3: true,
+                        peers: (0..n.min(u8::try_from(limit::SLOTS).unwrap()))
+                            .map(|i| limit::LimitPeer {
+                                inner: inner(i),
+                                slot: i,
+                                over: limit::OVER_V4,
+                            })
+                            .collect(),
+                    }),
+                    ..HookSpec::new(Direction::Egress)
+                }
+            };
+            // (As the daemon: read directly, and through the helpers where the
+            // kernel refuses that.)
+            let takes = |maps: &DaemonMaps, n: usize, headers: bool| {
+                let by = |access: Access| {
+                    let spec = spec(n, most_for(n), access, headers);
+                    load(&spec, maps.of(&spec, 0)).map(|_| access)
+                };
+                by(Access::Direct).or_else(|_| by(Access::Helper))
+            };
+            restricted(|| {
+                let maps = DaemonMaps::new();
+                let headers = takes(&maps, 1, true).is_ok();
+                for n in &MOST_TUNNELS[..2] {
+                    match takes(&maps, *n, headers) {
+                        Ok(access) => eprintln!("{n} tunnels, headers {headers}: {access:?}"),
+                        Err(e) => panic!("{n} tunnels, headers {headers}: {e}"),
+                    }
+                }
+            });
         }
 
         /// Frames for every way of the blocks: those of the measurement

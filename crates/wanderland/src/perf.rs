@@ -281,6 +281,22 @@ impl CpuTimes {
         Self(out)
     }
 
+    /// Of each core since `before`: its number, the share of its time it was
+    /// busy and that of the kernel's work in it (interrupts, softirqs, its
+    /// threads; %).
+    pub fn shares_since(&self, before: &Self) -> Vec<(u32, u32, u32)> {
+        let share = |part: u64, all: u64| u32::try_from(part * 100 / all).unwrap_or(100);
+        let cores = self.since(before).0.into_iter();
+        cores
+            .filter(|(_, t)| t.total > 0)
+            .map(|(cpu, t)| {
+                let busy = t.total.saturating_sub(t.idle);
+                let kernel = t.irq + t.softirq + t.system;
+                (cpu, share(busy, t.total), share(kernel, t.total))
+            })
+            .collect()
+    }
+
     /// The busiest core since `before` (its number and its share of network
     /// work in percent) and the share of all cores.
     pub fn busiest_since(&self, before: &Self) -> Option<(u32, u32, u32)> {

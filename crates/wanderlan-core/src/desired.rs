@@ -632,6 +632,11 @@ pub struct Runtime {
     /// What the peers offer of WireGuard lanes for their tunnel to this
     /// site, as their probes say it; a peer without an entry says nothing.
     pub peer_lanes: BTreeMap<SiteId, crate::lanes::LaneOffer>,
+    /// What this box tells the peers that read it about its lanes beyond
+    /// the offers ([`crate::lanes::LaneNote`]).
+    pub lane_notes: BTreeMap<SiteId, crate::lanes::LaneNote>,
+    /// The last note of each peer that told one.
+    pub peer_lane_notes: BTreeMap<SiteId, crate::lanes::LaneNote>,
     /// Lanes a tunnel keeps for a while beyond its agreement (devices and
     /// peers; no new flow goes there): after this box's offer for it
     /// dropped, the peer stops sending on them before they go.
@@ -764,8 +769,15 @@ impl Runtime {
     }
 
     /// The WireGuard lanes of the tunnel to `peer` both ends agree on
-    /// (lane 0 included; [`crate::lanes::agreed`]).
+    /// (lane 0 included): by the notes of both where both told one
+    /// ([`crate::lanes::there`]), else by the offers in the probes
+    /// ([`crate::lanes::agreed`]).
     pub fn lanes_agreed(&self, peer: SiteId) -> u8 {
+        if let (Some(own), Some(theirs)) =
+            (self.lane_notes.get(&peer), self.peer_lane_notes.get(&peer))
+        {
+            return crate::lanes::there(own, theirs);
+        }
         crate::lanes::agreed(
             self.lane_offers
                 .get(&peer)
@@ -2752,6 +2764,40 @@ mod tests {
         runtime.unbundlers.clear();
         let kept = derive(&cfg, &runtime);
         assert!(kept.whole.is_empty() && kept.wireguard[0].route_mtu.is_empty());
+    }
+
+    /// Two boxes that told each other a note on their lanes have what the
+    /// notes say, also more than the offers in the probes have room for; with
+    /// only one of the notes (an older peer, one on its way) the offers hold.
+    #[test]
+    fn the_notes_of_both_ends_take_the_place_of_their_offers() {
+        use crate::lanes::{LaneNote, LaneOffer};
+        let peer = SiteId::from("nat1");
+        let note = |set: u8| LaneNote {
+            can: 16,
+            legs: 4,
+            set,
+            cores: 4,
+            wants: 4,
+            active: 4,
+            flags: 0,
+        };
+        let mut runtime = Runtime::default();
+        assert_eq!(runtime.lanes_agreed(peer), 1);
+        runtime
+            .lane_offers
+            .insert(peer, LaneOffer::new(Some(12), 16));
+        runtime.peer_lanes.insert(peer, LaneOffer::new(None, 16));
+        assert_eq!(runtime.lanes_agreed(peer), 4);
+        runtime.lane_notes.insert(peer, note(12));
+        assert_eq!(runtime.lanes_agreed(peer), 4, "the peer told none");
+        runtime.peer_lane_notes.insert(peer, note(0));
+        assert_eq!(runtime.lanes_agreed(peer), 12);
+        assert_eq!(runtime.lanes_built(peer), 12);
+        runtime.peer_lane_notes.insert(peer, note(1));
+        runtime.lanes_kept.insert(peer, 12);
+        assert_eq!(runtime.lanes_agreed(peer), 1);
+        assert_eq!(runtime.lanes_built(peer), 12, "kept a while");
     }
 
     /// A tunnel with lanes never sends a frame too large for the path in

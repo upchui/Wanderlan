@@ -10,6 +10,7 @@ mod box_interfaces;
 mod calibration;
 mod change;
 mod join;
+mod lane_auto;
 mod lanes;
 mod pmtu;
 mod publish;
@@ -744,7 +745,7 @@ struct Controller {
     /// What the log said of the WireGuard of the encrypted peers.
     wg_watch: crate::wg_watch::WgWatch,
     /// When to look at WireGuard next.
-    wg_watch_next: Instant,
+    wg_watch_next: status::WatchAt,
     /// When [`Self::refresh_carrying`] looks next.
     carrying_next: Instant,
     /// The lowest WireGuard lane of the network that failed in a reconcile,
@@ -762,6 +763,16 @@ struct Controller {
     /// Until when each tunnel keeps the lanes it no longer agrees on
     /// (`Runtime::lanes_kept`).
     lane_kept_until: BTreeMap<SiteId, Instant>,
+    /// The tunnels whose lanes of the run of the daemon before this one were
+    /// looked for ([`Self::keep_lanes_of_before`]).
+    lanes_looked: BTreeSet<SiteId>,
+    /// The peers that read a note on the lanes
+    /// ([`ProbeEvent::LaneNotes`]).
+    lane_readers: BTreeSet<SiteId>,
+    /// When each note of this box goes to its peer again, and how often it
+    /// went since it changed (a message may get lost; see
+    /// `daemon/lanes.rs`).
+    lane_told: BTreeMap<SiteId, (Instant, u32)>,
     /// When the reconciles put the peers of the lanes into their devices,
     /// by (peer, lane).
     lane_set: BTreeMap<(SiteId, u8), Instant>,
@@ -883,6 +894,19 @@ struct Controller {
     /// The network the relay served at the last lanes tick
     /// ([`crate::relay::Relay::claim`]): the offers follow a change.
     relay_claim: Option<String>,
+    /// The lanes this box sends on as a test forces them
+    /// ([`crate::lanes::FORCE_ENV`]), by peer.
+    lane_force: BTreeMap<SiteId, u8>,
+    /// How `lanes = auto` finds the number of lanes of each tunnel that has
+    /// none set, and what the cores do meanwhile (see
+    /// `daemon/lane_auto.rs`).
+    lane_laws: BTreeMap<SiteId, lane_auto::TunnelLaw>,
+    lane_cores: crate::lanes::cores::Cores,
+    /// Total WireGuard traffic at the last CPU sample, including fixed lanes.
+    lane_moved: Option<(Instant, u64)>,
+    /// The tunnels whose send limit stepped aside for a comparison of two
+    /// numbers.
+    lane_trials: BTreeSet<SiteId>,
 }
 
 /// A network of the daemon: its controller and how to reach it.
@@ -1458,13 +1482,16 @@ impl Controller {
             wg_ready: BTreeMap::new(),
             moved_at: None,
             wg_watch: crate::wg_watch::WgWatch::default(),
-            wg_watch_next: Instant::now(),
+            wg_watch_next: status::WatchAt::Regular(Instant::now()),
             carrying_next: Instant::now(),
             lane_failure: None,
             lanes_refused: None,
             lanes_again: false,
             lane_endpoints: BTreeMap::new(),
             lane_kept_until: BTreeMap::new(),
+            lanes_looked: BTreeSet::new(),
+            lane_readers: BTreeSet::new(),
+            lane_told: BTreeMap::new(),
             lane_set: BTreeMap::new(),
             lane_health: crate::lanes::LaneHealth::default(),
             lane_paused: BTreeMap::new(),
@@ -1508,6 +1535,11 @@ impl Controller {
             relay: shared.relay.clone(),
             relay_hooks: 0,
             relay_claim: None,
+            lane_force: BTreeMap::new(),
+            lane_laws: BTreeMap::new(),
+            lane_cores: crate::lanes::cores::Cores::default(),
+            lane_moved: None,
+            lane_trials: BTreeSet::new(),
         };
         (ctl, inputs, probe_events, services)
     }
@@ -1547,6 +1579,7 @@ impl Controller {
         let mut applied = self.host.subscribe();
         let mut links = self.host.subscribe_links();
         loop {
+            let wg_due = self.wg_watch_next.wake();
             let next_flush = self.flushes.first().copied();
             let deadline = self.pending.as_ref().map(|p| p.deadline);
             tokio::select! {
@@ -1562,6 +1595,7 @@ impl Controller {
                 // uplink, say): what follows from it, now.
                 Ok(()) = links.changed() => self.reconcile().await,
                 _ = second.tick() => self.every_second().await,
+                () = sleep_until_opt(wg_due), if wg_due.is_some() => self.watch_wireguard(true).await,
                 Some(input) = inputs.recv() => self.handle(input).await,
                 Some(event) = probe_events.recv() => self.handle(Input::Probe(event)).await,
                 () = sleep_until_opt(deadline) => {
@@ -2845,17 +2879,19 @@ impl Controller {
         {
             self.sync.renamed_from = Some(before.name.clone());
         }
-        let old_lanes = self.config.as_ref().map(|c| c.local.lanes.clone());
+        let choices = |cfg: &Config| (cfg.local.box_lanes, cfg.local.lanes.clone());
+        let old_lanes = self.config.as_ref().map(choices);
         self.config = cfg;
         self.config_id += 1;
         // A lanes setting changed: the lanes are tried anew (a failed lane,
         // the pause of a tunnel whose setting changed).
-        let new_lanes = self.config.as_ref().map(|c| c.local.lanes.clone());
+        let new_lanes = self.config.as_ref().map(choices);
         if new_lanes != old_lanes {
             self.lane_failure = None;
             let (old, new) = (old_lanes.unwrap_or_default(), new_lanes.unwrap_or_default());
-            self.lane_paused
-                .retain(|peer, _| old.get(peer) == new.get(peer));
+            self.lane_paused.retain(|peer, _| {
+                old.1.get(peer).copied().unwrap_or(old.0) == new.1.get(peer).copied().unwrap_or(new.0)
+            });
         }
         // No tunnels without a configuration (a reset): the pacer forgets
         // them at once.
@@ -3641,10 +3677,17 @@ impl Controller {
                     self.reconcile().await;
                 }
             }
+            Input::Probe(ProbeEvent::LaneNotes { peer, reads }) => {
+                self.lane_reader(peer, reads).await;
+            }
+            Input::Probe(ProbeEvent::Reachable { peer }) => self.tell_lanes_again(peer),
             Input::Probe(ProbeEvent::Table { peer, plain }) => {
-                // (Not one of the table: what the peer says of the bundles.)
+                // (Not one of the table: what the peer says of the bundles,
+                // or of its lanes.)
                 if let Some(note) = wanderlan_core::sys::bundle::LossNote::decode(&plain) {
                     crate::bundle::heard(topology::inner_address(&peer), note);
+                } else if let Some(note) = wanderlan_core::lanes::LaneNote::from_bytes(&plain) {
+                    self.peer_lane_note(peer, note).await;
                 } else if self
                     .table_cmds
                     .try_send(crate::table::Cmd::Message { peer, plain })
@@ -4187,6 +4230,8 @@ impl Controller {
 
     /// Housekeeping: automatic confirmation of synced changes, sync retries.
     async fn every_second(&mut self) {
+        // What this box says of its lanes, again where it is due.
+        self.tell_lanes(Instant::now());
         // A client tells its server what its breakouts do.
         self.report_breakouts().await;
         // Settings of RPS for a measurement that ran out.
@@ -4247,7 +4292,7 @@ impl Controller {
         }
         self.learn_endpoints().await;
         self.recheck_wireguard_resets().await;
-        self.watch_wireguard().await;
+        self.watch_wireguard(false).await;
         self.refresh_carrying().await;
         // The names of the devices, for the next start.
         if self.names_at.elapsed() >= NAMES_EVERY {
@@ -4758,6 +4803,11 @@ impl Controller {
         self.table_slots(&cfg);
         self.limit_slots(&cfg);
         let mut desired = desired::derive_in(&self.scope(), &cfg, &self.runtime);
+        // The lanes of the run before first: the paths of all lanes that
+        // stay bound the MTU of their tunnel.
+        if self.keep_lanes_of_before(&desired).await {
+            desired = desired::derive_in(&self.scope(), &cfg, &self.runtime);
+        }
         if self.refresh_path_mtus(&cfg, &desired).await {
             desired = desired::derive_in(&self.scope(), &cfg, &self.runtime);
         }
@@ -5051,7 +5101,12 @@ impl Controller {
                             slot: *slot,
                             setting: cfg.local.shape_of(p.peer),
                             missing: applied.limit_missing.clone(),
-                            lifted: self.runtime.unshaped.contains(&p.peer),
+                            // (A trial of the lanes: a limit that was
+                            // learned with one number would hold the other
+                            // back too. One that is set stays.)
+                            lifted: self.runtime.unshaped.contains(&p.peer)
+                                || (self.lane_trial(p.peer)
+                                    && cfg.local.shape_of(p.peer) == config::Shape::Auto),
                         });
                     crate::sendlimit::Fed {
                         peer: p.peer,

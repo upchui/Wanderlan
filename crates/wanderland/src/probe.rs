@@ -307,6 +307,11 @@ impl ProbeConfig {
         let flag = |peers: &BTreeSet<SiteId>, flag| if peers.contains(&peer) { flag } else { 0 };
         flag(&self.reassembles, wire::MORE_REASSEMBLES)
             | flag(&self.unbundles, wire::MORE_UNBUNDLES)
+            | if self.lanes.contains_key(&peer) {
+                wire::MORE_LANES
+            } else {
+                0
+            }
     }
 }
 
@@ -612,6 +617,18 @@ pub enum ProbeEvent {
     /// ([`wire::MORE_UNBUNDLES`] in its answers; told like
     /// [`ProbeEvent::Decodes`]).
     Unbundles { peer: SiteId, unbundles: bool },
+    /// Whether a peer reads the note of this box on its lanes
+    /// ([`wire::MORE_LANES`] in its answers): told when it changes and with
+    /// the first answer of each run of its daemon, which knows no note yet.
+    /// (Not `false` while it starts again: what it said of its lanes holds
+    /// until an answer of the new run says something else.)
+    LaneNotes { peer: SiteId, reads: bool },
+    /// The requests of another run of a peer's daemon count here from now on
+    /// (its first, or the one after a start, once the run before was quiet
+    /// for [`NONCE_SWITCH`]): only what is sealed for that run reaches it
+    /// ([`Teller::tell`]). What was told before, though it answered already,
+    /// is lost.
+    Reachable { peer: SiteId },
 }
 
 /// A probe waiting for its reply: from where it was sent to, with that
@@ -1884,6 +1901,9 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             if requested_by_run(&table, peer, tag, restarted, before.is_none()) {
                 let _ = events.try_send(ProbeEvent::Restarted { peer });
             }
+            if shared.run(peer) != before {
+                let _ = events.try_send(ProbeEvent::Reachable { peer });
+            }
             if !passive && let Ok(mut t) = table.write() {
                 t.entry(peer).or_default().control_at = Some(from);
             }
@@ -2552,6 +2572,8 @@ async fn probe_peer(
     let mut reassembles: Option<bool> = None;
     // Whether it puts bundles together, the same.
     let mut unbundles: Option<bool> = None;
+    // Whether it reads notes on the lanes (`ProbeEvent::LaneNotes`).
+    let mut lane_notes: Option<bool> = None;
     let mut every = shared.config.borrow().mtu_interval;
     let mut generation = shared.config.borrow().generation;
     // At a client, towards its uplink: the test of the tunnel, and the own
@@ -2612,6 +2634,8 @@ async fn probe_peer(
                     })
                     .await;
             }
+            // (Told anew with the first answer of the new run.)
+            lane_notes = None;
         }
         // Another interval counts from the last measurement; measured at
         // once when the measurement starts (no fixed MSS any more).
@@ -2810,6 +2834,16 @@ async fn probe_peer(
                     .send(ProbeEvent::Unbundles {
                         peer: name,
                         unbundles: now,
+                    })
+                    .await;
+            }
+            let now = reply_more & wire::MORE_LANES != 0;
+            if lane_notes != Some(now) {
+                lane_notes = Some(now);
+                let _ = events
+                    .send(ProbeEvent::LaneNotes {
+                        peer: name,
+                        reads: now,
                     })
                     .await;
             }
@@ -3959,6 +3993,19 @@ mod tests {
         let nonce = [0; wire::NONCE_LEN];
         let out = former_answer(&cfg, &hello, elsewhere, &nonce, &mut HashMap::new(), &seq);
         assert_eq!(out.len(), 1, "{out:?}");
+    }
+
+    /// An answer says that this box reads notes on the lanes to each peer it
+    /// offers lanes (every one of an encrypted tunnel), and to no other.
+    #[test]
+    fn the_answer_to_a_peer_with_lanes_says_that_notes_on_them_are_read() {
+        let cfg = ProbeConfig {
+            lanes: [(OTHER, LaneOffer::ONE)].into(),
+            unbundles: [OTHER].into(),
+            ..ProbeConfig::default()
+        };
+        assert_eq!(cfg.more_for(OTHER), wire::MORE_LANES | wire::MORE_UNBUNDLES);
+        assert_eq!(cfg.more_for(SiteId::from_bytes([77; 32])), 0);
     }
 
     #[tokio::test]

@@ -359,7 +359,7 @@ where
 /// ([`wire::run_tag`]). A requester whose run nonce says that it reads more
 /// ([`wire::reads_more`]) gets a reply of kind 6 with a second byte of
 /// flags: bit 0 [`wire::MORE_REASSEMBLES`], bit 1
-/// [`wire::MORE_UNBUNDLES`].
+/// [`wire::MORE_UNBUNDLES`], bit 2 [`wire::MORE_LANES`].
 ///
 /// The flags of a request: bit 0 [`wire::FLAG_TEST_ME`], bit 1
 /// [`wire::FLAG_REACHED`], bit 2 [`wire::FLAG_NO_WIREGUARD`], bits 3-5 the
@@ -552,6 +552,11 @@ pub mod wire {
     /// may send the rest of a tunnel packet too large for the path in the
     /// packet of the next one.
     pub const MORE_UNBUNDLES: u8 = 2;
+    /// Flag of the second byte of a reply: the responder reads what the
+    /// requester says of its WireGuard lanes beyond the offer in its
+    /// requests ([`crate::lanes::LaneNote`], a message between the
+    /// daemons), and says the same of its own to a requester that reads it.
+    pub const MORE_LANES: u8 = 4;
     /// Flag of a request of a client to its server: send me a test frame
     /// for this request (see [`crate::nat`]).
     pub const FLAG_TEST_ME: u8 = 1;
@@ -565,8 +570,8 @@ pub mod wire {
     /// The bits of every request that carry the sender's offer of WireGuard
     /// lanes for the tunnel to the receiver ([`crate::lanes::LaneOffer`]),
     /// shifted by [`FLAG_LANES_SHIFT`]: 0 says nothing (every version
-    /// before lanes), 1 to 7 the number (above [`crate::lanes::LANES_MAX`]
-    /// it counts as that).
+    /// before lanes), 1 to 7 the number (above [`crate::lanes::LANES_OLD`]
+    /// it counts as that, as every version reads it).
     pub const FLAG_LANES_MASK: u8 = 0x38;
     /// The shift of [`FLAG_LANES_MASK`].
     pub const FLAG_LANES_SHIFT: u8 = 3;
@@ -579,9 +584,10 @@ pub mod wire {
     /// as this one does with a peer that does not send it).
     pub const FLAG_LANES_RELAY: u8 = 0x80;
 
-    /// The flags of a request that carry `offer`.
+    /// The flags of a request that carry `offer`, at most
+    /// [`crate::lanes::LANES_OLD`] lanes of it.
     pub fn lane_flags(offer: crate::lanes::LaneOffer) -> u8 {
-        let n = offer.n.clamp(1, crate::lanes::LANES_MAX);
+        let n = offer.n.clamp(1, crate::lanes::LANES_OLD);
         let follow = if offer.follow { FLAG_LANES_FOLLOW } else { 0 };
         let relay = if offer.relay { FLAG_LANES_RELAY } else { 0 };
         (n << FLAG_LANES_SHIFT) & FLAG_LANES_MASK | follow | relay
@@ -592,7 +598,7 @@ pub mod wire {
     pub fn lane_offer(flags: u8) -> Option<crate::lanes::LaneOffer> {
         let n = (flags & FLAG_LANES_MASK) >> FLAG_LANES_SHIFT;
         (n != 0).then(|| crate::lanes::LaneOffer {
-            n: n.min(crate::lanes::LANES_MAX),
+            n: n.min(crate::lanes::LANES_OLD),
             follow: flags & FLAG_LANES_FOLLOW != 0,
             relay: flags & FLAG_LANES_RELAY != 0,
         })
@@ -1391,7 +1397,7 @@ mod tests {
     fn the_lane_offer_rides_in_the_request_flags_beside_the_others() {
         use crate::lanes::LaneOffer;
         let all = wire::FLAG_TEST_ME | wire::FLAG_REACHED | wire::FLAG_NO_WIREGUARD;
-        for n in 1..=crate::lanes::LANES_MAX {
+        for n in 1..=crate::lanes::LANES_OLD {
             for follow in [false, true] {
                 for relay in [false, true] {
                     let offer = LaneOffer { n, follow, relay };
@@ -1412,15 +1418,18 @@ mod tests {
         ] {
             assert_eq!(wire::lane_offer(flags), None);
         }
-        // A later version's larger number counts as the most this one has.
-        assert_eq!(
-            wire::lane_offer(7 << wire::FLAG_LANES_SHIFT),
-            Some(LaneOffer {
-                n: crate::lanes::LANES_MAX,
-                follow: false,
-                relay: false,
-            })
-        );
+        // More lanes than the flags say count as the most they do, sent and
+        // read (the rest is in the lane note).
+        let four = LaneOffer {
+            n: crate::lanes::LANES_OLD,
+            follow: false,
+            relay: false,
+        };
+        assert_eq!(wire::lane_offer(7 << wire::FLAG_LANES_SHIFT), Some(four));
+        for n in [5, 8, crate::lanes::LANES_MAX] {
+            let flags = wire::lane_flags(LaneOffer { n, ..four });
+            assert_eq!(flags, wire::lane_flags(four), "{n}");
+        }
     }
 
     #[test]
