@@ -53,6 +53,10 @@ All notable changes to wanderlan are documented in this file.
   lane under `relay.lanes`. Many connections waiting on such a lane no
   longer count as large packets that left with the MPTCP option, which took
   the room away for ten minutes.
+- A few bytes that wait for their answer on a full line with many losses no
+  longer take the room from the legs: they fit with the option too. One such
+  connection beside a UDP flow larger than the upload was enough before, for
+  half a minute.
 - A lane that was out carries data again within some seconds after it is
   back. Its subflows waited for their retransmission timers before, up to two
   minutes. `WANDERLAN_LANE_RELAY_RESUME=0` turns this off with the rest.

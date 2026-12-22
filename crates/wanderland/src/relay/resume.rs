@@ -461,6 +461,7 @@ mod tests {
             pmtu: 0,
             doublings,
             unacked: 1,
+            flight: 1000,
             retrans: 0,
             token: 0,
         }

@@ -23,7 +23,9 @@
 //!   has to fit then. So the lane of a subflow whose data waits over a whole
 //!   tick gets the plain MTU, and that lane only: the subflows of the others
 //!   have routes of their own, and what the peer answers there shows that
-//!   its programs restore. Where nothing of the peer was heard on any lane
+//!   its programs restore. (Not so where all that waits fits into one packet
+//!   whole, a few bytes on a line that is full and loses many: nothing of it
+//!   can be too large.) Where nothing of the peer was heard on any lane
 //!   since the last tick, that is not shown, and all of them get it. A lane
 //!   has the larger MTU again with the first data the peer acknowledges
 //!   there; not before [`HOLD_SILENT`] where it fell so soon after it last
@@ -75,6 +77,9 @@ const LARGE_MAX: u64 = 16;
 /// segments again: after a silence it sends its first one again whole, at
 /// most this often in a tick (its timer doubles).
 const LARGE_AGAIN: u64 = 3;
+/// The largest IPv4 and TCP header: what waits and is less than the plain MTU
+/// by this fits whole, with every option.
+const HEADERS_MOST: u16 = 20 + 60;
 /// A socket that had this many bytes acknowledged since the last tick sent:
 /// its programs must have counted something.
 const MOVED: u64 = 100_000;
@@ -322,7 +327,8 @@ impl Follow {
         let mut out = BTreeMap::new();
         for (peer, want) in asked {
             let p = self.peers.entry(*peer).or_default();
-            let found = p.look(*peer, sample);
+            let fits = want.mtu.saturating_sub(HEADERS_MOST);
+            let found = p.look(*peer, sample, fits.into());
             let placed = in_place.contains(peer);
             if !placed {
                 p.placed = None;
@@ -539,8 +545,9 @@ impl Why {
 }
 
 impl Peer {
-    /// What `sample` says of `peer` (`None`: it was not read).
-    fn look(&mut self, peer: Ipv4Addr, sample: &Sample) -> Option<Found> {
+    /// What `sample` says of `peer` (`None`: it was not read). So many bytes
+    /// of data `fits` a packet whole with the plain MTU.
+    fn look(&mut self, peer: Ipv4Addr, sample: &Sample, fits: u64) -> Option<Found> {
         let (Some(sockets), Some(table)) = (&sample.sockets, &sample.table) else {
             self.moved.clear();
             self.waits.clear();
@@ -609,7 +616,9 @@ impl Peer {
             // (Where nothing is on its way, nothing is sent again.)
             if e.unanswered() && s.unacked > 0 {
                 waits.insert(s.ports, e.sent_ns);
-                if self.waits.get(&s.ports) == Some(&e.sent_ns) {
+                let before = self.whole_large.get(&s.ports);
+                let large = s.flight > fits || before.is_some_and(|n| e.whole_large > *n);
+                if large && self.waits.get(&s.ports) == Some(&e.sent_ns) {
                     lane.silent.entry(s.ports).or_insert(s.acked);
                 }
             }
@@ -800,6 +809,7 @@ mod tests {
             pmtu: SHORT.into(),
             doublings: 0,
             unacked: 10,
+            flight: 14_000,
             retrans: 0,
             token: 0,
         }
@@ -1020,6 +1030,35 @@ mod tests {
             assert!(r.follow.peers[&PEER].lanes[0].silent.is_empty());
             r.now += HOLD_SILENT;
             assert_eq!(r.tick(&next), SHORT);
+        }
+    }
+
+    /// A few bytes that wait on a full line that loses many (the control
+    /// connection of a test, say) fit whole: nothing changes, however long
+    /// they wait. It does as more waits than fits, or as something large left
+    /// whole all the same.
+    #[test]
+    fn what_fits_whole_needs_no_room() {
+        const FITS: u64 = MTU as u64 - 80;
+        let at = |flight, whole_large| {
+            let e = headers::Subflow {
+                sent_ns: 12,
+                heard_ns: 10,
+                ..entry(true, true, 5, whole_large)
+            };
+            let mut s = sample(&[(1, 7, Some(e))]);
+            s.sockets.as_mut().unwrap()[0].flight = flight;
+            s
+        };
+        for more in [at(FITS + 1, 3), at(300, 4), at(u64::MAX, 3)] {
+            let mut r = Run::new();
+            for _ in 0..20 {
+                assert_eq!(r.tick(&at(300, 3)), SHORT);
+                assert_eq!(r.tick(&at(FITS, 3)), SHORT);
+            }
+            assert_eq!(r.state(), all());
+            assert_eq!(r.tick(&more), MTU);
+            assert_eq!(r.why(), Some(Why::Silent(1)));
         }
     }
 

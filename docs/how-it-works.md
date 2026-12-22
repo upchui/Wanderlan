@@ -2558,7 +2558,9 @@ where large packets leave with the option all the same. The warm legs that
 stood before the programs were in place are dialed anew.
 Where the data of a subflow got no answer for a second, the routes of its
 lane give the 28 bytes back, and only those: what is sent again there goes
-whole and has to fit, while the other lanes go on as they are. If nothing
+whole and has to fit, while the other lanes go on as they are. (Where all
+that waits fits into one packet whole, a few bytes on a line that is full,
+nothing changes.) If nothing
 at all was heard of the peer since the last look, it may be gone with its
 programs, and all lanes give them back. A lane gets them again with the
 first data the peer acknowledges on it; if it was out twice within half a
