@@ -4960,11 +4960,7 @@ impl Controller {
                 "Flushing learned MAC addresses of {} because the topology changed",
                 bridges.join(", ")
             );
-            for bridge in bridges {
-                if let Err(e) = reconcile::flush_learned(&self.sys, bridge).await {
-                    warn!("{e}");
-                }
-            }
+            self.flush_bridges().await;
             let now = Instant::now();
             self.flushes
                 .extend(FOLLOW_UP_FLUSHES.iter().map(|d| now + *d));
@@ -5910,12 +5906,22 @@ impl Controller {
         self.segments.get(bridge).map_or(bridge, String::as_str)
     }
 
-    /// Forgets the learned MAC addresses of the bridges of this network.
+    /// Forgets the learned MAC addresses of the bridges of this network (the
+    /// lane relay those it mirrored before: [`crate::relay::Relay::flushing`]).
     async fn flush_bridges(&self) {
-        for name in &self.bridges {
-            if let Err(e) = reconcile::flush_learned(&self.sys, name).await {
-                warn!("{e}");
+        let flush = async {
+            for name in &self.bridges {
+                if let Err(e) = reconcile::flush_learned(&self.sys, name).await {
+                    warn!("{e}");
+                }
             }
+        };
+        match &self.relay {
+            Some(relay) => {
+                let bridges = self.bridges.iter().map(|b| crate::sockopt::ifindex(b));
+                relay.flushing(&bridges.collect::<Vec<_>>(), flush).await;
+            }
+            None => flush.await,
         }
     }
 

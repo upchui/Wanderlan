@@ -138,7 +138,7 @@ use wanderlan_core::lanes::Role;
 use wanderlan_core::relay::{self, Nodelay};
 use wanderlan_core::sys::netlink::Netlink;
 use wanderlan_core::sys::netlink_mptcp::{FLAG_BACKUP, FLAG_IMPLICIT, FLAG_SUBFLOW};
-use wanderlan_core::sys::relay_net;
+use wanderlan_core::sys::{relay_hook, relay_net};
 
 use crate::logging::log_change;
 pub use cap::Worked;
@@ -168,9 +168,9 @@ const KERNEL_MIN: (u32, u32) = wanderlan_core::kernel::LANE_RELAY_KERNEL;
 /// directory): what the cleanup removes after a run that ended without its
 /// stop.
 pub const RECORD: &str = "relay.json";
-/// The MACs the splits of this box went to, kept over a restart (in the
-/// state directory; [`intercept`]).
-pub const DESTINATIONS: &str = "relay-destinations.json";
+/// Where versions up to 1.5.0 kept the MACs their splits went to (in the
+/// state directory): it goes at the start.
+const DESTINATIONS: &str = "relay-destinations.json";
 /// The file of what the legs' caps learned of each peer, for the start of
 /// the next transfer after a restart ([`cap::Caps::keep_in`]).
 pub const CAPS: &str = "relay-caps.json";
@@ -441,8 +441,11 @@ struct Inner {
     setup: tokio::sync::Mutex<setup::Setup>,
     /// The stop came: the task changes nothing any more.
     stopped: AtomicBool,
-    /// The interception, where it runs ([`intercept`]).
+    /// The interception, where it runs ([`intercept`]), with its maps and
+    /// the MACs that left their tunnels.
     intercept: tokio::sync::Mutex<Option<intercept::Intercept>>,
+    maps: Arc<relay_hook::RelayMaps>,
+    left: Arc<intercept::Left>,
     /// How often the peers with B1 changed: a network whose tunnels have
     /// lanes reconciles when it sees a new count.
     hooks: AtomicU64,
@@ -672,6 +675,25 @@ impl Relay {
         if self.applied().as_ref().is_some_and(|i| i.has_port(port)) {
             self.inner.learned.notify_one();
         }
+    }
+
+    /// The bridge has the MAC of `key` behind the tunnel `at` now, or
+    /// (`None`) at a port of this box or nowhere: it is not mirrored behind
+    /// another one from now on.
+    pub fn left(&self, key: relay_hook::FdbKey, at: Option<u32>) {
+        self.inner.left.left(key, at, &*self.inner.maps);
+    }
+
+    /// Runs `flush`, which makes `bridges` forget what they learned, with
+    /// nothing of them in the mirror from before it until after it: they
+    /// flood a SYN then, also to a device that moved to a port of this box,
+    /// and only that one is to answer. What is split already goes on.
+    pub async fn flushing(&self, bridges: &[u32], flush: impl Future<Output = ()>) {
+        let mut intercept = self.inner.intercept.lock().await;
+        if let Some(i) = intercept.as_mut() {
+            i.flushing(bridges);
+        }
+        flush.await;
     }
 
     /// The mirror of the FDBs read again between two ticks, all else as the
@@ -1229,16 +1251,11 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
     let record = state_dir.join(RECORD);
     // What a run left that ended without its stop (and no cleanup ran).
     setup::cleanup(net, &record).await;
+    let _ = std::fs::remove_file(state_dir.join(DESTINATIONS));
     if let Err(e) = gates(net).await {
         return refuse(e, false);
     }
-    let intercept = match intercept::Intercept::start(
-        net,
-        &state_dir.join(DESTINATIONS),
-        settings.ipv6,
-    )
-    .await
-    {
+    let intercept = match intercept::Intercept::start(net, settings.ipv6).await {
         Ok(i) => i,
         Err(e) => {
             cleanup(net, state_dir).await;
@@ -1310,6 +1327,7 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             ),
         },
     );
+    let ((_, maps), left) = (intercept.kernel(), intercept.left());
     Some(Relay {
         inner: Arc::new(Inner {
             net: net.clone(),
@@ -1321,6 +1339,8 @@ pub async fn start(net: &Netlink, state_dir: &Path) -> Option<Relay> {
             setup: tokio::sync::Mutex::new(setup::Setup::new(settings.timestamps)),
             stopped: AtomicBool::new(false),
             intercept: tokio::sync::Mutex::new(Some(intercept)),
+            maps,
+            left,
             hooks: AtomicU64::new(0),
             follow: Mutex::default(),
             view: Mutex::default(),
@@ -1552,6 +1572,7 @@ pub fn spawn(relay: Relay) -> JoinHandle<()> {
 pub async fn cleanup(net: &Netlink, state_dir: &Path) {
     setup::cleanup(net, &state_dir.join(RECORD)).await;
     intercept::cleanup(net).await;
+    let _ = std::fs::remove_file(state_dir.join(DESTINATIONS));
 }
 
 #[cfg(test)]

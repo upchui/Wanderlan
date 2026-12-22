@@ -33,8 +33,7 @@ peer and what its connections kept on the way, and
 A reset removes them.
 What belongs to the box stays over a reset of the default network, among
 it \fBrelay.json\fR (what the lane relay changed on the box, which the
-cleanup takes back) and \fBrelay\-destinations.json\fR (the MACs its
-splits went to); the relay removes both once no network has tunnels with
+cleanup takes back); the relay removes it once no network has tunnels with
 lanes. \fBcompress\-table\fR holds the boot of the daemon's last start
 (the kernel's boot id): a start in the same boot waits 150 s before the
 table of the compression gives indexes.

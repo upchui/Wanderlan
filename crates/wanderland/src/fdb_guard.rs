@@ -1,7 +1,8 @@
 //! Loop guard: watches the FDB of wanderlan's bridges and reports MAC
 //! addresses that keep moving between ports of one bridge (tunnels, or a
 //! tunnel and the trunk). It tells the lane relay of every address learned
-//! behind a tunnel ([`crate::relay::Relay::learned`]).
+//! behind a tunnel ([`crate::relay::Relay::learned`]), and of those that
+//! moved or that the bridge forgot ([`crate::relay::Relay::left`]).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use tracing::{info, warn};
 use wanderlan_core::loopguard::{self, Finding, LoopGuard};
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::observe::{FdbEvent, ObserveOps as _};
+use wanderlan_core::sys::relay_hook::FdbKey;
 
 use crate::daemon::Input;
 use crate::relay::Relay;
@@ -90,10 +92,13 @@ pub fn spawn(
                             }
                             event = events.recv() => {
                                 let Some(event) = event else { break };
-                                if let Some(relay) = &relay
-                                    && let Some(port) = learned_behind(&event, &map)
-                                {
-                                    relay.learned(port);
+                                if let Some(relay) = &relay {
+                                    if let Some((key, at)) = tunnel_of(&event, &map) {
+                                        relay.left(key, at);
+                                    }
+                                    if let Some(port) = learned_behind(&event, &map) {
+                                        relay.learned(port);
+                                    }
                                 }
                                 if !handle(&mut guards, event, &map, &inputs).await {
                                     return;
@@ -132,6 +137,18 @@ fn learned_behind(event: &FdbEvent, map: &PortMap) -> Option<u32> {
     };
     let ours = entry.bridge.is_some_and(|b| map.bridges.contains(&b));
     (ours && !entry.permanent && map.tunnels.contains_key(&entry.port)).then_some(entry.port)
+}
+
+/// The address `event` is about, in a bridge of ours, and the tunnel port it
+/// is behind now (`None`: at a port of this box, or forgotten).
+fn tunnel_of(event: &FdbEvent, map: &PortMap) -> Option<(FdbKey, Option<u32>)> {
+    let (mac, vlan, bridge, at) = match event {
+        FdbEvent::Learned(e) => (e.mac, e.vlan, e.bridge, Some(e.port)),
+        FdbEvent::Removed { mac, vlan, bridge } => (*mac, *vlan, *bridge, None),
+    };
+    let net = bridge.filter(|b| map.bridges.contains(b))?;
+    let at = at.filter(|port| map.tunnels.contains_key(port));
+    vlan.map(|vlan| (FdbKey { net, vlan, mac }, at))
 }
 
 /// Processes one FDB event. Returns false once the controller is gone.
@@ -295,6 +312,42 @@ mod tests {
             bridge: Some(1),
         };
         assert_eq!(learned_behind(&removed, &map()), None);
+    }
+
+    #[test]
+    fn the_relay_hears_which_tunnel_an_address_is_behind_now() {
+        let mac = [2, 0, 0, 0, 0, 1];
+        let learned = |port, bridge, vlan| {
+            FdbEvent::Learned(FdbEntry {
+                mac,
+                vlan,
+                port,
+                bridge,
+                permanent: false,
+                updated_secs: None,
+            })
+        };
+        let removed = |bridge| FdbEvent::Removed {
+            mac,
+            vlan: Some(20),
+            bridge,
+        };
+        let now = |e: FdbEvent| tunnel_of(&e, &map());
+        let key = FdbKey {
+            net: 1,
+            vlan: 20,
+            mac,
+        };
+        // At a trunk port, or nowhere any more.
+        assert_eq!(now(learned(3, Some(1), Some(20))), Some((key, None)));
+        assert_eq!(now(removed(Some(1))), Some((key, None)));
+        // Behind a tunnel.
+        assert_eq!(now(learned(10, Some(1), Some(20))), Some((key, Some(10))));
+        // In another bridge, or without a VLAN.
+        assert_eq!(now(learned(3, Some(2), Some(20))), None);
+        assert_eq!(now(removed(Some(2))), None);
+        assert_eq!(now(removed(None)), None);
+        assert_eq!(now(learned(3, Some(1), None)), None);
     }
 
     #[tokio::test]

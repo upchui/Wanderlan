@@ -50,6 +50,15 @@ All notable changes to wanderlan are documented in this file.
   at once), not up to a second later. In the first half minute after a tunnel
   came up or the topology changed, the first connection back to a device
   could stay outside the relay to its end.
+- A device that moves from one site to another no longer gets its
+  connections answered twice, by itself and by the lane relay, which broke
+  them. That happened where the bridge had forgotten its MAC (a change of
+  the topology, 5 min of silence) and the relay had not. The relay now takes
+  a connection only to a MAC the bridge has behind the tunnel then. The
+  first connection to a device the bridge has forgotten therefore passes
+  beside the relay to its end, the next ones go through it.
+  `relay-destinations.json` in `/var/lib/wanderlan` is not used any more and
+  goes at the start.
 
 ## [1.5.0] - 2026-12-22
 

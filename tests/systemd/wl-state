@@ -103,8 +103,7 @@ if [ -r "$boot" ]; then
   [ "$blackhole" = "$(sed -n 3p "$boot")" ] || echo "relay mptcp blackhole_timeout $blackhole (at boot: $(sed -n 3p "$boot"))"
 fi
 for file in /run/wanderlan/wanderlan.sock /run/wanderlan/tcx-names /var/lib/wanderlan/breakout-sysctl /var/lib/wanderlan/rps-before \
-  /var/lib/wanderlan/tcp-congestion-before /var/lib/wanderlan/clsact /var/lib/wanderlan/relay.json \
-  /var/lib/wanderlan/relay-destinations.json; do
+  /var/lib/wanderlan/tcp-congestion-before /var/lib/wanderlan/clsact /var/lib/wanderlan/relay.json; do
   [ ! -e "$file" ] || echo "file $file"
 done
 pgrep -x wanderland >/dev/null && echo "process wanderland"
