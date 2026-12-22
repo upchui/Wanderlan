@@ -62,7 +62,11 @@ fn outer_flows(
                 (&wg.name, wg.listen_port, wg.peer(peer)?)
             } else {
                 let l = wg.lane(lane)?;
-                (&l.name, l.listen_port, l.peers.iter().find(|p| p.peer == peer)?)
+                (
+                    &l.name,
+                    l.listen_port,
+                    l.peers.iter().find(|p| p.peer == peer)?,
+                )
             };
             let device = devices.get(name)?;
             // The current reconcile may be about to move this socket.
@@ -147,8 +151,8 @@ impl Recovery {
         let old = current.unwrap_or(initial);
         let complete = routes.confirmed();
         let moved = self.path.as_ref().is_some_and(|p| *p != routes.paths);
-        let released = self.ceiling.is_some_and(|m| m <= old)
-            && routes.limit.is_some_and(|m| m > old);
+        let released =
+            self.ceiling.is_some_and(|m| m <= old) && routes.limit.is_some_and(|m| m > old);
         let recovered = self.ceiling.is_none() && self.confirm_after.is_some();
         let again = complete && (moved || released || recovered);
         if again || !complete {
@@ -200,11 +204,11 @@ impl Recovery {
         let was_held = runtime.mtu_held.contains(&peer);
         let was_provisional = runtime.provisional_pmtu.contains(&peer);
         let complete = routes.confirmed();
-        let measured = self.sample.is_some_and(|(to, _, _)| routes.target == Some(to));
+        let measured = self
+            .sample
+            .is_some_and(|(to, _, _)| routes.target == Some(to));
         let (mut limit, held, again) = self.update(routes, old, family, now);
-        if !complete
-            && let Some(&mtu) = runtime.underlay_mtu.get(&peer)
-        {
+        if !complete && let Some(&mtu) = runtime.underlay_mtu.get(&peer) {
             limit = limit.min(mtu);
         }
         // A successful initial measurement can leave the size unchanged.
@@ -394,17 +398,29 @@ mod tests {
         assert_eq!(a.update(full(), Some(1500), V4, at(3)).0, 1492);
         a.measured(target(1), at(4), 1500);
         for s in [5, 35, 605, 900] {
-            assert_eq!(a.update(cached(), Some(1492), V4, at(s)), (1492, true, false));
+            assert_eq!(
+                a.update(cached(), Some(1492), V4, at(s)),
+                (1492, true, false)
+            );
         }
         b.measured(target(2), at(4), 1500);
         assert_eq!(b.update(routes(2, &[1500]), None, V4, at(5)).0, 1500);
         // The exception went away. A search already in flight, or one
         // that went silent and supplied no result, does not lift the cap.
-        assert_eq!(a.update(full(), Some(1492), V4, at(901)), (1492, true, true));
+        assert_eq!(
+            a.update(full(), Some(1492), V4, at(901)),
+            (1492, true, true)
+        );
         a.measured(target(1), at(900), 1500);
-        assert_eq!(a.update(full(), Some(1492), V4, at(902)), (1492, true, false));
+        assert_eq!(
+            a.update(full(), Some(1492), V4, at(902)),
+            (1492, true, false)
+        );
         assert!(a.measured(target(1), at(903), 1500));
-        assert_eq!(a.update(full(), Some(1492), V4, at(904)), (1500, false, false));
+        assert_eq!(
+            a.update(full(), Some(1492), V4, at(904)),
+            (1500, false, false)
+        );
     }
 
     #[test]
@@ -415,11 +431,19 @@ mod tests {
         let mut state = Recovery::default();
         state.measured(target(1), now, 1500);
         let mut size = state.update(full(), None, V4, now).0;
-        size = state.update(routes(1, &[1492, 1500]), Some(size), V4, at(1)).0;
+        size = state
+            .update(routes(1, &[1492, 1500]), Some(size), V4, at(1))
+            .0;
         assert_eq!(size, 1492);
-        assert_eq!(state.update(full(), Some(size), V4, at(2)), (1492, true, true));
+        assert_eq!(
+            state.update(full(), Some(size), V4, at(2)),
+            (1492, true, true)
+        );
         state.measured(target(1), at(3), 1500);
-        assert_eq!(state.update(full(), Some(size), V4, at(4)), (1500, false, false));
+        assert_eq!(
+            state.update(full(), Some(size), V4, at(4)),
+            (1500, false, false)
+        );
     }
 
     #[test]
@@ -428,10 +452,16 @@ mod tests {
         let mut state = Recovery::default();
         let full = || routes(1, &[1500; 2]);
         state.measured(target(1), now, 1500);
-        assert_eq!(state.update(routes(1, &[1492, 1500]), None, V4, now).0, 1492);
+        assert_eq!(
+            state.update(routes(1, &[1492, 1500]), None, V4, now).0,
+            1492
+        );
         let mut partial = routes(1, &[1500]);
         partial.missing = true;
-        assert_eq!(state.update(partial, Some(1492), V4, now), (1492, true, false));
+        assert_eq!(
+            state.update(partial, Some(1492), V4, now),
+            (1492, true, false)
+        );
         let next = now + Duration::from_secs(1);
         state.measured(target(1), next, 1400);
         let failed = Routes {
@@ -441,7 +471,12 @@ mod tests {
         };
         assert_eq!(state.update(failed, Some(1492), V4, next).0, 1400);
         assert_eq!(state.update(full(), Some(1400), V4, next).0, 1400);
-        assert_eq!(Recovery::default().update(Routes::default(), None, V4, now).0, 1480);
+        assert_eq!(
+            Recovery::default()
+                .update(Routes::default(), None, V4, now)
+                .0,
+            1480
+        );
     }
 
     fn encrypted_tunnel() -> (Config, Runtime, SiteId) {
@@ -491,7 +526,10 @@ mod tests {
             missing: true,
             ..Routes::default()
         };
-        assert_eq!(state.apply(&mut runtime, peer, missing, V4, now), (true, false));
+        assert_eq!(
+            state.apply(&mut runtime, peer, missing, V4, now),
+            (true, false)
+        );
         assert_eq!(runtime.pmtu[&peer], 1420);
         assert!(runtime.provisional_pmtu.contains(&peer));
         assert!(runtime.mtu_held.contains(&peer));
@@ -500,7 +538,10 @@ mod tests {
         assert!(d.mss.iter().any(|r| !r.ipv6 && r.mss == 1266));
         assert_eq!(d.wireguard[0].bundle[0].room, 1360);
         assert_eq!(d.wireguard[0].route_mtu.values().next(), Some(&1360));
-        assert_eq!(relay::leg_mtu(runtime.pmtu.get(&peer).copied(), false), 1360);
+        assert_eq!(
+            relay::leg_mtu(runtime.pmtu.get(&peer).copied(), false),
+            1360
+        );
     }
 
     #[test]

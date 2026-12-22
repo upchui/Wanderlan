@@ -50,7 +50,11 @@ impl WatchAt {
         }
         // The last lane may have returned long after the gate.
         let due = due.max(observed + LANE_WATCH_EVERY / 2);
-        if defer { Self::Auto(due) } else { Self::Regular(due) }
+        if defer {
+            Self::Auto(due)
+        } else {
+            Self::Regular(due)
+        }
     }
 }
 
@@ -1008,8 +1012,12 @@ impl Controller {
             return;
         }
         let derived = self.derived();
-        if deferred && !derived.desired.as_ref().and_then(|d| d.wireguard.first())
-            .is_some_and(|s| self.can_defer_watch(s))
+        if deferred
+            && !derived
+                .desired
+                .as_ref()
+                .and_then(|d| d.wireguard.first())
+                .is_some_and(|s| self.can_defer_watch(s))
         {
             // The mode changed while waiting. Leave the regular call due.
             self.wg_watch_next = WatchAt::Regular(now);
@@ -1114,14 +1122,18 @@ impl Controller {
             // tick_lane_auto refreshed the laws and stamped the CPU counters
             // after the whole series of WG reads. No retry on partial reads.
             let any = !self.lane_laws.is_empty()
-                && spec.lane_tunnels.iter().any(|t| self.lane_laws.contains_key(&t.peer)
-                    && !self.lane_force.contains_key(&t.peer));
-            let complete = any && device.is_some()
-                && spec.lanes.iter().all(|l| lane_devices.contains_key(&l.lane));
+                && spec.lane_tunnels.iter().any(|t| {
+                    self.lane_laws.contains_key(&t.peer) && !self.lane_force.contains_key(&t.peer)
+                });
+            let complete = any
+                && device.is_some()
+                && spec
+                    .lanes
+                    .iter()
+                    .all(|l| lane_devices.contains_key(&l.lane));
             let observed = self.lane_moved.map_or_else(Instant::now, |(at, _)| at);
-            self.wg_watch_next = WatchAt::lanes(
-                now, observed, any, complete && self.can_defer_watch(&spec),
-            );
+            self.wg_watch_next =
+                WatchAt::lanes(now, observed, any, complete && self.can_defer_watch(&spec));
         }
     }
 

@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use super::{
     ConntrackSkip, Fastpath, Fragments, LaneAuto, LaneFrom, LaneKey, LaneSettings, Local,
-    LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, Priority, RelayQueue, RpsMode, SHAPE_AUTO_PERCENT,
-    Shape, SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN, address_error,
-    family_name, format_rate,
+    LossBudget, MSS_MAX, MSS_MIN, Network, OwnOutage, OwnPace, Priority, RelayQueue, RpsMode,
+    SHAPE_AUTO_PERCENT, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN,
+    address_error, family_name, format_rate,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -465,7 +465,10 @@ pub fn apply(
         }
         Value::LaneCount(n) => {
             local.box_lanes = n;
-            format!("WireGuard lanes on this box: {}", show_lanes(network, local))
+            format!(
+                "WireGuard lanes on this box: {}",
+                show_lanes(network, local)
+            )
         }
         Value::Lanes(key, text) => {
             set_lanes_auto(network, local, None, key, &text)?;
@@ -1286,7 +1289,9 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             marked(&show_per_vlan(&local.priority), local.priority.is_empty()),
             shaper_note(local)
         ),
-        Setting::LaneCount => local.box_lanes.map_or_else(|| "auto".to_string(), |n| n.to_string()),
+        Setting::LaneCount => local
+            .box_lanes
+            .map_or_else(|| "auto".to_string(), |n| n.to_string()),
         Setting::Lanes(key) => {
             let auto = LaneAuto::of(&local.lane_settings, None);
             let all = marked(&auto.label(key), auto.from(key) == LaneFrom::Default);

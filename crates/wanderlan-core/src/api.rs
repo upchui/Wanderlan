@@ -1849,7 +1849,9 @@ impl LanesAutoStatus {
                 "; the next test waits for a transfer that fills the line for 20 s".to_string()
             }
             ("lanes", _) => "; the next test waits for a connection over as many lanes".to_string(),
-            ("ping", _) => "; kept the lane count because ping rose or samples were missing".to_string(),
+            ("ping", _) => {
+                "; kept the lane count because ping rose or samples were missing".to_string()
+            }
             ("memory", _) => "; waiting for relay buffer space".to_string(),
             ("cores", _) => "; the next test waits for room on the cores".to_string(),
             ("other", _) => {

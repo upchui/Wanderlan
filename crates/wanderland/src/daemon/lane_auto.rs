@@ -283,12 +283,15 @@ impl Controller {
             .fold(0_u64, |sum, p| {
                 sum.saturating_add(p.tx_bytes).saturating_add(p.rx_bytes)
             });
-        let busy = self.lane_moved.replace((now, moved)).is_some_and(|(at, before)| {
-            let secs = now.saturating_duration_since(at).as_secs_f64();
-            #[allow(clippy::cast_precision_loss)]
-            let bytes = moved.saturating_sub(before) as f64;
-            bytes >= WATCHED * secs && secs > 0.0
-        });
+        let busy = self
+            .lane_moved
+            .replace((now, moved))
+            .is_some_and(|(at, before)| {
+                let secs = now.saturating_duration_since(at).as_secs_f64();
+                #[allow(clippy::cast_precision_loss)]
+                let bytes = moved.saturating_sub(before) as f64;
+                bytes >= WATCHED * secs && secs > 0.0
+            });
         if busy {
             self.lane_cores.see(CpuTimes::now());
         } else {

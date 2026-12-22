@@ -155,8 +155,10 @@ pub(crate) async fn settings(
         let local = config::render_local(&local, Some(&network));
         return send_edit(&client, Some(&running), &network, local, change, &done).await;
     };
-    if matches!(setting, Setting::Shape | Setting::LaneCount | Setting::Lanes(_))
-        && let Some(site) = value
+    if matches!(
+        setting,
+        Setting::Shape | Setting::LaneCount | Setting::Lanes(_)
+    ) && let Some(site) = value
         && (mode.is_some()
             || (settings::parse(setting, site).is_err() && network.find(site).is_ok()))
     {

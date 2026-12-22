@@ -16,8 +16,9 @@ use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
     BreakoutCheck, Changes, CheckGateway, CheckMode, CheckPace, CheckSilent, Diagnostic, FieldPath,
-    Forward, ForwardProto, LaneAuto, LaneKey, Local, LocalVid, LossBudget, Network, PortRange, RelayQueue, Severity,
-    Shape, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
+    Forward, ForwardProto, LaneAuto, LaneKey, Local, LocalVid, LossBudget, Network, PortRange,
+    RelayQueue, Severity, Shape, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet,
+    site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
@@ -1059,7 +1060,8 @@ impl Form {
             "lanes",
             "Lanes",
             "WireGuard lanes on this box unless set for a tunnel. Use auto or 1 to 16.",
-            l.box_lanes.map_or_else(|| "auto".to_string(), |n| n.to_string()),
+            l.box_lanes
+                .map_or_else(|| "auto".to_string(), |n| n.to_string()),
         ));
         // How the tunnels without a fixed number of lanes find theirs.
         let default = LaneAuto::default();

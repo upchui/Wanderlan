@@ -441,7 +441,8 @@ impl Trial {
         let ping = (!high.pings.is_empty() && !low.pings.is_empty())
             .then(|| median(&high.pings) - median(&low.pings));
         self.pairs.retain(|(at, ..)| now - at <= KEEP);
-        self.pairs.push((now, (high.rate() / low.rate()).ln(), ping));
+        self.pairs
+            .push((now, (high.rate() / low.rate()).ln(), ping));
         self.high_first = !self.high_first;
         self.pair = Some(Pair::default());
         true
@@ -695,8 +696,14 @@ impl Law {
         let kept = kept.filter(|_| limits.start == LaneStart::Cores);
         // A saved result is a hint. Recheck above the current CPU budget
         // and before using the last step on a new run.
-        let ceiling = if limits.cpu { limits.first() } else { limits.max.min(8) };
-        let active = kept.map_or(limits.first(), |n| n.clamp(limits.min, ceiling.max(limits.min)));
+        let ceiling = if limits.cpu {
+            limits.first()
+        } else {
+            limits.max.min(8)
+        };
+        let active = kept.map_or(limits.first(), |n| {
+            n.clamp(limits.min, ceiling.max(limits.min))
+        });
         Self {
             limits,
             active,
@@ -942,7 +949,9 @@ impl Law {
             let due = match way {
                 Way::Down => now >= self.down.at,
                 Way::Up => {
-                    now >= self.up.at && !self.down.once && self.limits.cores_let(high, s.room && !s.full)
+                    now >= self.up.at
+                        && !self.down.once
+                        && self.limits.cores_let(high, s.room && !s.full)
                 }
             };
             (due && s.fits(high)).then_some((way, low, high))
@@ -1028,9 +1037,11 @@ impl Law {
         let becomes = full && !self.full;
         self.full = full;
         let cores = self.limits.cores;
-        if self.trial.as_ref().is_some_and(|t| {
-            t.way == Way::Up && !self.limits.cores_let(t.high, s.room && !full)
-        }) {
+        if self
+            .trial
+            .as_ref()
+            .is_some_and(|t| t.way == Way::Up && !self.limits.cores_let(t.high, s.room && !full))
+        {
             self.trial = None;
             self.up = Due::from(now + AGAIN);
         }

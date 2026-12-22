@@ -2890,7 +2890,8 @@ impl Controller {
             self.lane_failure = None;
             let (old, new) = (old_lanes.unwrap_or_default(), new_lanes.unwrap_or_default());
             self.lane_paused.retain(|peer, _| {
-                old.1.get(peer).copied().unwrap_or(old.0) == new.1.get(peer).copied().unwrap_or(new.0)
+                old.1.get(peer).copied().unwrap_or(old.0)
+                    == new.1.get(peer).copied().unwrap_or(new.0)
             });
         }
         // No tunnels without a configuration (a reset): the pacer forgets
@@ -2932,7 +2933,8 @@ impl Controller {
         self.runtime
             .mtu_held
             .retain(|peer| new_peers.contains_key(peer));
-        self.path_mtus.retain(|peer, _| new_peers.contains_key(peer));
+        self.path_mtus
+            .retain(|peer, _| new_peers.contains_key(peer));
         self.control_endpoints
             .retain(|peer, _| new_peers.contains_key(peer));
         self.runtime
