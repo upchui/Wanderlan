@@ -181,7 +181,9 @@ daemon is older): `mode` (`firewall`, `behind`, `destination`), `silent`
 it does not answer), `paused` (why new
 connections pass untested now; missing: the check runs; never with strict),
 the counters since the start `checked`, `passed`, `refused`, `unanswered` (of those tested:
-without an answer), `unchecked` (passed without a test) and `cut`, and
+without an answer), `unchecked` (passed without a test) and `cut` (also a TCP
+connection that began in the tunnel and got no answer: reset, and not counted
+as tested), and
 `recent`, the last connections it cut, the newest first (at most 8): `at`
 (seconds since the epoch), `device` (its address), `proto` (`tcp`, `udp`,
 `icmp`, `icmpv6`), `destination` (`203.0.113.5:25`, `[2001:db8::5]:25`)

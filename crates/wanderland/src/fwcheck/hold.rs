@@ -567,6 +567,7 @@ mod tests {
                 remote: "203.0.113.5".parse().unwrap(),
             },
             seq: 0,
+            running: false,
         }
     }
 

@@ -290,7 +290,12 @@ What it does is constants in
   block; so one in each `check_remember` (the sets `asked`) is reported
   too, and tested, and the block goes where the firewall lets it out now.
   Before no answer counts as a refusal, the daemon asks the server over the
-  control port whether it is there. A table that is gone (a `nft flush
+  control port whether it is there, and looks whether anything came from it
+  through the WireGuard device yet. A TCP connection whose first packet here
+  is no SYN began in the tunnel: where its test gets no answer, the firewall
+  may know it, and only this connection goes into a set of its own (`reset`)
+  for a minute, by its addresses and ports; its next packet gets a TCP
+  reset. A table that is gone (a `nft flush
   ruleset`) is written again within half a minute. The maps are the
   daemon's, not pinned; the check needs `nft_log` (or `nfnetlink_log`),
   `nft_reject_inet` and `nf_reject_ipv6` and pauses without them. Nothing

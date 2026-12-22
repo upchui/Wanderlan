@@ -278,7 +278,14 @@ mod tests {
         assert!(f.event(&addr(7, false), &quiet, at(3000)));
         // wanderlan's own interfaces do not count: by their names, the
         // bridge of the default trunk by its alias.
-        for name in ["wl-ens20", "vbabcdefghijklm", "vx-lab", "wlbo20"] {
+        for name in [
+            "wl-ens20",
+            "vbabcdefghijklm",
+            "vx-lab",
+            "wlbo20",
+            "wlr12",
+            "wlsum",
+        ] {
             assert!(!f.event(&new(9, name, true), &quiet, at(3000)), "{name}");
             assert!(!f.event(&addr(9, false), &quiet, at(3000)), "{name}");
         }

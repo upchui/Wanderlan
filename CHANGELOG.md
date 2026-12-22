@@ -25,6 +25,19 @@ All notable changes to wanderlan are documented in this file.
   packets, nor larger ones than the path takes, and a peer that restarts, a
   new lane or another port of a NAT leaves the size of a running tunnel
   alone.
+- A local breakout that is in place keeps the traffic of its devices while
+  something else changes on the box. Every new network interface (those the
+  lane relay makes in the first seconds after a start, that of a container),
+  IPv6 that comes to the uplink later than IPv4, and a new port forward sent
+  the traffic of all breakouts through the tunnel for 0.1 to 0.7 s before.
+  Connections opened in such a moment broke when the breakout came back.
+- The [breakout check](docs/local-breakout.md#breakout-check) in fast mode no
+  longer blocks a destination for a minute because of a TCP connection that
+  began in the tunnel and gets no answer to its test: the firewall at the
+  server site may know that connection and drops the test. Only this
+  connection is reset, as strict mode does with it, and the next one is
+  tested like any other. And no answer is no refusal, in both modes, while
+  nothing came through the encrypted tunnel from the server yet.
 - An encrypted tunnel without a fixed number of lanes (`lanes = auto`, the
   default) finds by itself how many bring something on its line, where both
   boxes run the lane relay: 2 to 16, each box for what it sends. It compares

@@ -3060,6 +3060,73 @@ async fn a_breakout_gets_frames_only_once_its_router_can_route_them() {
     assert!(run(&net, &d).await.is_empty(), "nothing left to do");
 }
 
+/// What comes to a box beside a breakout that stands (the veths of the lane
+/// relay after a start, those of a container, IPv6 at the uplink, a port
+/// forward) takes the frames of its devices to the tunnel in no round.
+#[tokio::test]
+async fn a_breakout_that_stands_keeps_its_frames_whatever_comes_beside_it() {
+    use crate::sys::breakout::Uplink;
+    let net = fresh();
+    let mut runtime = breakout_runtime();
+    let cfg = config_from(&with_breakout("{ 20 = {}, 30 = {} }"), "haus2");
+    run(&net, &derive(&cfg, &runtime)).await;
+    assert_eq!(diverted(&net), [20, 30]);
+    let stands = |log: &[Change]| log.iter().filter_map(diverts).all(|v| v == [20, 30]);
+    // IPv6 comes to the uplink: the breakout has more to put in place, and
+    // the frames of IPv4 go on.
+    let eth0 = runtime.uplinks.by_name.get_mut("eth0").unwrap();
+    eth0.v6 = vec!["2001:db8::2".parse().unwrap()];
+    eth0.default6 = Some(Some("fe80::1".parse().unwrap()));
+    runtime.uplinks.auto6 = Some("eth0".into());
+    let d = derive(&cfg, &runtime);
+    assert!(d.breakout[0].v6.is_ok());
+    let log = logged(&net, &d).await;
+    let set = |log: &[Change]| log.iter().any(|c| matches!(c, Change::SetBreakout { .. }));
+    assert!(set(&log) && stands(&log), "{log:?}");
+    assert!(run(&net, &d).await.is_empty(), "nothing left to do");
+    // Interfaces that take router advertisements, as the kernel makes them.
+    let came = |runtime: &mut Runtime, dev: &str| {
+        let path = format!("ipv6/conf/{dev}/accept_ra");
+        runtime.uplinks.by_name.insert(
+            dev.into(),
+            Uplink {
+                up: true,
+                admin_up: true,
+                ..Uplink::default()
+            },
+        );
+        net.set_sysctl(&path, "1");
+        // (What the daemon reads: not those it leaves alone.)
+        if crate::desired::breakout_sysctl_paths([], &runtime.uplinks).contains(&path) {
+            runtime.sysctls.insert(path, "1".into());
+        }
+    };
+    // The veths of the lane relay and its like are its own.
+    for dev in ["wlr0", "wlr63", "wlsum", "wlsumb", "wlrest", "wlrestb"] {
+        came(&mut runtime, dev);
+    }
+    assert!(run(&net, &derive(&cfg, &runtime)).await.is_empty());
+    // One of a container gets its accept_ra beside the breakout.
+    came(&mut runtime, "veth1a2b3c");
+    let log = logged(&net, &derive(&cfg, &runtime)).await;
+    assert!(set(&log) && stands(&log), "{log:?}");
+    assert_eq!(
+        net.sysctl("ipv6/conf/veth1a2b3c/accept_ra").as_deref(),
+        Some("2")
+    );
+    // A port forward with NAT reflection.
+    use crate::forward::{Forward, PortRange, Proto};
+    let mut d = derive(&cfg, &runtime);
+    d.breakout[0].forwards = vec![Forward::new(
+        20,
+        Proto::Tcp,
+        PortRange::single(443),
+        "10.20.0.5".parse().unwrap(),
+    )];
+    let log = logged(&net, &d).await;
+    assert!(set(&log) && stands(&log), "{log:?}");
+}
+
 #[tokio::test]
 async fn a_breakout_that_goes_gets_no_frames_before_its_router_goes() {
     let net = fresh();
@@ -3137,7 +3204,7 @@ async fn a_refused_program_of_a_new_breakout_keeps_its_router_from_being_set_up(
     assert!(net.link("wlbo30").is_some());
     assert_eq!(diverted(&net), [20]);
     assert_eq!(net.state().breakout.nft, before.nft);
-    assert!(!net.state().breakout.holds(&two.breakout[1]));
+    assert!(!net.state().breakout.holds(&two.breakout[1], false));
 }
 
 #[tokio::test]
@@ -3168,7 +3235,7 @@ async fn a_refused_retreat_keeps_the_router_that_still_gets_frames() {
     );
     assert_eq!(diverted(&net), [20, 30]);
     assert!(net.link("wlbp30").is_some());
-    assert!(net.state().breakout.holds(&both.breakout[1]));
+    assert!(net.state().breakout.holds(&both.breakout[1], false));
 }
 
 #[tokio::test]
